@@ -2390,22 +2390,29 @@ dependency facts, and the parts of its action that the script's text doesn't
 decide. The next such build first computes from the record alone the action
 it would send, checking the record's files and directories with `stat` as the
 plan record does, hashing the script, and analysing it again when its hash
-moved. This fast path runs in shadow mode: the full path still plans, sends
-and decides every build, and the summary's `resubmit_shadow` says how the
-two compared. `state` is `declined` with a `reason` when the fast path
-couldn't take the build (no record, a changed toolchain, action toolchain
+moved. When it can, this fast path uploads the action's spec, script and
+scratch inputs and sends its batch before planning; the plan is made while
+the batch runs, and the build then follows the batch, restores its outputs
+and reports a failure as any other. A plan whose input key for the theory
+differs from the fast path's has the batch cancelled and sends its own.
+The summary's `resubmit_shadow` says how it went. `state` is `submitted`
+when the fast path's batch decided the build, and `declined` with a `reason`
+when the full path did (no record, a changed toolchain, action toolchain
 key, runtime, command line or scratch inputs, a changed file, directory or
-file mode, changed dependency facts, a batch that came back for missing inputs, or an edit that
-landed while the build ran), and `compared` otherwise; a full path that
-sent no action, or one other than the fast path's, is an `action_bytes`
-mismatch. `fields` gives
-`match` or `mismatch` for `action_bytes` (the action's input key, spec and
-blobs), `verdict`, `diagnostics`, `exit_status` and `json_events`, counted in
-`matches` and `mismatches`, with `detail` saying what differed, and
-`fast_ms` is the fast path's time. Both paths share one batch, so the fast
-path's verdict and exit status are the batch's answer for its action, and
-its diagnostics and events are the build's own: those can differ from the
-full path's only when the script changed while the build ran.
+file mode, changed dependency facts, an action the local or remote cache
+already holds, a batch that came back for missing inputs, a plan whose
+input key differs, or an edit that landed while the build ran). One build
+in ten is `sampled`: it also runs the full path's export, sending nothing,
+and compares; a full path that exported no action, or one other than the
+fast path's, is an `action_bytes` mismatch. `fields` gives `match` or
+`mismatch` for `input_key` (the plan's against the fast path's, on every
+submitted build) and, when sampled, `action_bytes` (the action's input key,
+spec and blobs), `verdict`, `diagnostics`, `exit_status` and `json_events`,
+counted in `matches` and `mismatches`, with `detail` saying what differed,
+and `fast_ms` is the fast path's time. Both paths share one batch, so the
+fast path's verdict and exit status are the batch's answer for its action,
+and its diagnostics and events are the build's own: those can differ from
+the full path's only when the script changed while the build ran.
 
 Supervisors can set `HOLBUILD_COMMAND_RECORD` to a destination file and
 `HOLBUILD_COMMAND_RECORD_PID` to the process ID which will exec holbuild.
