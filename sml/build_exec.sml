@@ -2173,8 +2173,8 @@ fun tail_text path =
   else
     let
       val tmp = HolbuildTempPath.temporary "log-tail"
-      val _ = OS.Process.system ("tail -n 80 " ^ HolbuildToolchain.quote path ^
-                                 " > " ^ HolbuildToolchain.quote tmp ^ " 2>/dev/null")
+      val _ = OS.Process.system ("tail -c 65536 " ^ HolbuildToolchain.quote path ^
+                                 " 2>/dev/null | tail -n 80 > " ^ HolbuildToolchain.quote tmp)
       val text = read_text tmp handle _ => ""
       val _ = remove_file tmp
     in

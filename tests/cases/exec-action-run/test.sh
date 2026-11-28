@@ -346,6 +346,11 @@ require_grep 'the nested HOL child failed' "$tmpdir/oom.log"
 read -r key spec < <(export_run store.sml hol:bool)
 worker store "$spec"
 expect store 2 status=failed failure=memory memory-cause=poly-out-of-store
+require_grep 'Run out of store - interrupting threads' "$tmpdir/store.log"
+if (( $(wc -c < "$tmpdir/store.log") > 70000 )); then
+  echo "the failure message read the whole oversized child-log line" >&2
+  exit 1
+fi
 if grep -q '^memory-cause=' "$tmpdir/raise-counted.result"; then
   echo "a script failure has a memory cause" >&2
   exit 1
