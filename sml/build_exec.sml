@@ -13741,8 +13741,9 @@ fun exception_failure e =
    each published heap and the checkpoints built on it, one directory per
    heap, and never writes one in place.  The action's checkpoint tree is its
    own: emptied before and after the action and filled from the store, its
-   Poly/ML states and records by copies. The child never receives writable
-   inodes belonging to the store or another action. *)
+   Poly/ML states by links to the store's files and its records by copies.
+   The run never writes into a linked state: it removes or renames over one
+   before saving its own (begin_replacement, advance_failed_prefix_checkpoint). *)
 
 (* A blob a shared entry names that the remote cache no longer holds. *)
 exception MissingSharedBlob of string
@@ -14219,12 +14220,12 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
     val no_files = {heap = NONE, files = []}
     fun wipe () = remove_tree checkpoint_root
     fun place heap (sha, dst) = place_shared_blob remote store heap {sha = sha, dst = dst, save = true}
+    (* States, failed prefixes' too, are linked: the run removes or renames
+       over a state before saving its own (begin_replacement,
+       advance_failed_prefix_checkpoint), never writing into it.  Sidecars
+       are copies: a failed prefix's first save writes its .meta and .prefix
+       in place. *)
     fun place_sidecar heap (sha, dst) = place_shared_blob remote store heap {sha = sha, dst = dst, save = false}
-    (* The run replaces failed prefixes in place and saves new ones beside
-       them, so one there, a leaf or under a context, gets a copy of its own:
-       a link would leave the directory read-only. *)
-    fun place_state_file (file as (_, dst)) =
-      (if Path.file (Path.dir dst) = failed_prefix_dir_name then place_sidecar else place, file)
     fun heap_placed heap =
       (write_text (checkpoint_ok_path deps_loaded) (deps_checkpoint_ok_text deps_key);
        touch_dir (Path.concat(store, heap)))
@@ -14405,9 +14406,8 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
         else
           (restore_step "rstplace" (fn () =>
              (transfer_all (fn (placer, file) => placer family file)
-                (map (fn file => (place, file)) heap_files @ map place_state_file spine @
-                 map (fn f => (place_sidecar, f)) spine_sidecars @
-                 [place_state_file (leaf, #path c)]);
+                (map (fn file => (place, file)) (heap_files @ spine @ [(leaf, #path c)]) @
+                 map (fn f => (place_sidecar, f)) spine_sidecars);
               Option.app heap_placed heap));
            if (not (Option.isSome heap) orelse shared_heap_parent_ok ctx andalso heap_modules_ok ()) andalso
               chain_ok heap (#path c :: rev (map #2 spine)) andalso #accepts c () then
