@@ -2554,6 +2554,43 @@ async def test_a_disconnected_claim_after_its_ahead_turn_leases_nothing(
         assert await states(http, ready_batch) == {"c": "ready"}
 
 
+async def test_a_disconnected_claim_after_the_ahead_batch_lock_leases_nothing(
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    batch_id = UUID(await submit(http, ["a", "b"], [("b", "a")], speculative_loading="1", priority="1"))
+    parent = await coordinator.claim(["standard"], "parent")
+    assert parent is not None and parent.theory == "pkg:a"
+    ready_batch = await submit(http, ["c"])
+
+    acquiring = asyncio.Event()
+    disconnected = False
+
+    async def gone() -> bool:
+        return disconnected
+
+    def before_execute(_: object, __: object, statement: str, *args: object) -> None:
+        if statement.startswith("SELECT ahead_cap, max_heap_mb") and "FOR UPDATE" in statement:
+            acquiring.set()
+
+    def unexpected_lease(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("disconnected batch lock waiter tried to lease an action")
+
+    monkeypatch.setattr(coordinator, "_lease", unexpected_lease)
+    engine = coordinator.engine.sync_engine
+    async with asyncio.TaskGroup() as claims, contextlib.AsyncExitStack() as listener:
+        async with coordinator.engine.begin() as blocker:
+            await blocker.execute(sa.text("SELECT id FROM batches WHERE id = :id FOR UPDATE"), {"id": batch_id})
+            sa.event.listen(engine, "before_cursor_execute", before_execute)
+            listener.callback(sa.event.remove, engine, "before_cursor_execute", before_execute)
+            waiting = claims.create_task(coordinator.claim(["standard"], "w", 30, gone, ahead=True))
+            await asyncio.wait_for(acquiring.wait(), 5)
+            assert not waiting.done()
+            disconnected = True
+        assert await asyncio.wait_for(waiting, 5) is None
+    assert await states(http, str(batch_id)) == {"a": "running", "b": "waiting"}
+    assert await states(http, ready_batch) == {"c": "ready"}
+
+
 async def test_a_waiting_claim_finds_an_action_another_coordinator_process_made_ready(
     http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
