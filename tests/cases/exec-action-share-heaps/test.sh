@@ -191,6 +191,39 @@ resumed() {
   fi
 }
 
+# store_intact VERSION: every blob in the worker's checkpoint store still has
+# the SHA-256 it is named by, whatever the run did to the states it linked.
+store_intact() {
+  local blob
+  for blob in "$shared"/checkpoint-store/*/*; do
+    [[ $(sha256sum < "$blob" | cut -c1-64) == "$(basename "$blob")" ]] || {
+      echo "version $1 changed store blob $blob" >&2; exit 1; }
+  done
+}
+
+# traced_worker NAME ARGS...: worker NAME ARGS..., with the link and symlink
+# calls of the worker and its children in $tmpdir/NAME.links: the action's
+# checkpoint tree is emptied after its result, so how its states were placed
+# shows only in the calls that placed them.
+command -v strace > /dev/null || { echo "strace is required" >&2; exit 1; }
+traced_worker() {
+  local name=$1 real=$HOLBUILD_BIN
+  cat > "$tmpdir/traced-holbuild" <<SH
+#!/usr/bin/env bash
+exec strace -f -qq -s 4096 -e trace=link,linkat,symlink,symlinkat -o "$tmpdir/$name.links" "$real" "\$@"
+SH
+  chmod +x "$tmpdir/traced-holbuild"
+  HOLBUILD_BIN=$tmpdir/traced-holbuild worker "$@"
+}
+
+# store_linked VERSION THEOREM: VERSION placed THEOREM's failed prefix with a
+# hard link from the checkpoint store (or across file systems, which v10
+# covers for contexts, a symbolic one).
+store_linked() {
+  grep -qE "checkpoint-store/[^\"]*\",( AT_FDCWD,)? \"[^\"]*/\.failed/$2_failed_prefix\.save\"" "$tmpdir/$1.links" || {
+    echo "version $1 did not link $2's failed prefix from the store:" >&2; cat "$tmpdir/$1.links" >&2; exit 1; }
+}
+
 write_t "T" "simp[]"
 export_t v1
 # The dependency, which isn't a target, passed and so shared nothing.
@@ -424,7 +457,7 @@ restored_steps() {
 write_t "T \\/ F" "ALL_TAC >> FAIL_TAC \"later failure\""
 export_t v4a
 forget_local
-worker v4a "$shared_url" "$shared" "$spec_t" --share-heaps
+traced_worker v4a "$shared_url" "$shared" "$spec_t" --share-heaps
 expect v4a 1 "status=failed" "failure=proof"
 require_grep "later failure" "$tmpdir/v4a.log"
 resumed v4a "failed-prefix checkpoint in t3" "failed_prefix checkpoint"
@@ -455,8 +488,12 @@ done
 tactic=$(grep -bo 'CONJ_TAC >- ACCEPT_TAC TRUTH >> ALL_TAC' "$project/src/TScript.sml" | cut -d: -f1)
 grep -qE "^phase-ms=(.*,)?resbyten:$((tactic + 28))(,|\$)" "$tmpdir/v4a.result" || {
   echo "v4a's resbyten is not $((tactic + 28)):" >&2; cat "$tmpdir/v4a.result" >&2; exit 1; }
+# Its restored failed prefix was a link to the store, which the newer prefix
+# it saved replaced without writing into it.
+store_linked v4a t3
+store_intact v4a
 forget_local
-worker v4b "$shared_url" "$shared" "$spec_t" --share-heaps
+traced_worker v4b "$shared_url" "$shared" "$spec_t" --share-heaps
 expect v4b 1 "status=failed" "failure=proof"
 resumed v4b "failed-prefix checkpoint in t3" "failed_prefix checkpoint"
 v4a_steps=$(restored_steps v4a)
@@ -468,6 +505,16 @@ v4b_steps=$(restored_steps v4b)
 }
 [[ "$(grep -cx "$failed_prefix_key" "$tmpdir/control/no-cache-gets")" -ge 2 ]] || {
   echo "v4b did not revalidate the advanced failed-prefix manifest" >&2; exit 1; }
+# Its restored failed prefix is the store's blob, linked rather than copied:
+# only the sidecars were copied, fewer kilobytes than the state holds.
+store_linked v4b t3
+state=$(sed -n 's/^[0-9]* *[a-z]*(\(AT_FDCWD, \)\?"\([^"]*checkpoint-store\/[^"]*\)".*\/\.failed\/t3_failed_prefix\.save".*/\2/p' \
+          "$tmpdir/v4b.links" | head -1)
+state_kb=$(( $(stat -c %s "$state") / 1024 ))
+(( $(phase_ms v4b rstcopykb) < state_kb )) || {
+  echo "v4b copied $(phase_ms v4b rstcopykb) KiB with a $state_kb KiB failed prefix:" >&2
+  cat "$tmpdir/v4b.result" >&2; exit 1; }
+store_intact v4b
 # Under machine memory admission a resumed check's record has the time its
 # child took to be admitted, and holload starts once it was: here first with
 # nothing else reserved, then behind a lease filling the budget for 5 s from
@@ -612,7 +659,7 @@ same_outputs v7
 write_t "T \\/ F" "rw[]" "ACCEPT_TAC TRUTH" "FAIL_TAC \"after the context\""
 export_t v7f
 forget_local
-worker v7f "$shared_url" "$shared" "$spec_t" --share-heaps
+traced_worker v7f "$shared_url" "$shared" "$spec_t" --share-heaps
 expect v7f 1 "status=failed" "failure=proof"
 require_grep "after the context" "$tmpdir/v7f.log"
 resumed v7f "theorem-context checkpoint after t4" "theorem_context checkpoint"
@@ -621,6 +668,8 @@ if grep -q "Permission denied" "$tmpdir/v7f.log"; then
   cat "$tmpdir/v7f.log" >&2
   exit 1
 fi
+store_linked v7f t3
+store_intact v7f
 
 # The cache loses the heap's blob but keeps the entries naming it: the
 # worker loads cold, replaces the entries, and the next edit resumes again.
