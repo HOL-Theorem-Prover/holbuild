@@ -191,32 +191,39 @@ resumed() {
   fi
 }
 
-# store_intact VERSION: every blob in the worker's checkpoint store still has
-# the SHA-256 it is named by, whatever the run did to the states it linked.
+# store_intact VERSION: every blob in the worker's checkpoint store before
+# VERSION's traced run is still there, and every blob still has the SHA-256
+# it is named by, whatever the run did to the states it linked.
 store_intact() {
   local blob
+  while read -r blob; do
+    [[ -f $blob ]] || { echo "version $1 removed store blob $blob" >&2; exit 1; }
+  done < "$tmpdir/$1.store"
   for blob in "$shared"/checkpoint-store/*/*; do
     [[ $(sha256sum < "$blob" | cut -c1-64) == "$(basename "$blob")" ]] || {
       echo "version $1 changed store blob $blob" >&2; exit 1; }
   done
 }
 
-# traced_worker NAME ARGS...: worker NAME ARGS..., with the link and symlink
-# calls of the worker and its children in $tmpdir/NAME.links: the action's
-# checkpoint tree is emptied after its result, so how its states were placed
-# shows only in the calls that placed them.  Traced on Linux only, with
-# strace; elsewhere the link checks are skipped.
+# traced_worker NAME ARGS...: worker NAME ARGS..., with the checkpoint store's
+# blobs before it in $tmpdir/NAME.store, and the link and symlink calls of the
+# worker and its children in $tmpdir/NAME.links.<pid>, a file per thread, so
+# no call is split across lines when threads place states at once: the
+# action's checkpoint tree is emptied after its result, so how its states were
+# placed shows only in the calls that placed them.  Traced on Linux only,
+# with strace; elsewhere the link checks are skipped.
 trace_links=
 if [[ $(uname -s) == Linux ]]; then
   command -v strace > /dev/null || { echo "strace is required" >&2; exit 1; }
   trace_links=1
 fi
 traced_worker() {
+  compgen -G "$shared/checkpoint-store/*/*" > "$tmpdir/$1.store" || true
   [[ -n $trace_links ]] || { worker "$@"; return; }
   local name=$1 real=$HOLBUILD_BIN
   cat > "$tmpdir/traced-holbuild" <<SH
 #!/usr/bin/env bash
-exec strace -f -qq -s 4096 -e trace=link,linkat,symlink,symlinkat -o "$tmpdir/$name.links" "$real" "\$@"
+exec strace -ff -qq -s 4096 -e trace=link,linkat,symlink,symlinkat -o "$tmpdir/$name.links" "$real" "\$@"
 SH
   chmod +x "$tmpdir/traced-holbuild"
   HOLBUILD_BIN=$tmpdir/traced-holbuild worker "$@"
@@ -228,8 +235,8 @@ SH
 # back to a copy that rstcopykb doesn't count.
 store_linked() {
   [[ -n $trace_links ]] || return 0
-  grep -qE "checkpoint-store/[^\"]*\",( AT_FDCWD,)? \"[^\"]*/\.failed/$2_failed_prefix\.save\".* = 0\$" "$tmpdir/$1.links" || {
-    echo "version $1 did not link $2's failed prefix from the store:" >&2; cat "$tmpdir/$1.links" >&2; exit 1; }
+  grep -qE "checkpoint-store/[^\"]*\",( AT_FDCWD,)? \"[^\"]*/\.failed/$2_failed_prefix\.save\".* = 0\$" "$tmpdir/$1.links".* || {
+    echo "version $1 did not link $2's failed prefix from the store:" >&2; cat "$tmpdir/$1.links".* >&2; exit 1; }
 }
 
 write_t "T" "simp[]"
@@ -518,7 +525,7 @@ v4b_steps=$(restored_steps v4b)
 store_linked v4b t3
 if [[ -n $trace_links ]]; then
   state=$(sed -n 's/^[0-9]* *[a-z]*(\(AT_FDCWD, \)\?"\([^"]*checkpoint-store\/[^"]*\)".*\/\.failed\/t3_failed_prefix\.save".* = 0$/\2/p' \
-            "$tmpdir/v4b.links" | head -1)
+            "$tmpdir/v4b.links".* | head -1)
   state_kb=$(( $(stat -c %s "$state") / 1024 ))
   (( $(phase_ms v4b rstcopykb) < state_kb )) || {
     echo "v4b copied $(phase_ms v4b rstcopykb) KiB with a $state_kb KiB failed prefix:" >&2
