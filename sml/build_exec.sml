@@ -6307,7 +6307,9 @@ fun start_in_background f =
                 until_returned ())
       in
         locked (fn () => stopped := true);
-        ignore (Thread.fork (until_returned, []))
+        (* With no thread to stop it in, stop it here: a scan it stops
+           returns at once. *)
+        ignore (Thread.fork (until_returned, [])) handle _ => until_returned ()
       end
   in
     {wait = wait, stop = stop}
@@ -17575,8 +17577,10 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
            before add_hydrate_steps ())
           handle e => (add_hydrate_steps (); raise e)
         val _ = light_records := Option.map #records light
-        (* The script's analysis, which the build needs before it restores,
-           runs while the lookups below do; one nobody takes is stopped. *)
+        (* The script's analysis with proof steps, which the build needs
+           before it restores, runs while the lookups below do; one nobody
+           takes is stopped.  Without proof steps the boundary scan runs
+           after them, as before. *)
         val _ =
           if not (scans_with_proof_ir_plans (spec_policy spec)) then ()
           else

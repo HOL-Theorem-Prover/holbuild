@@ -126,7 +126,12 @@ else sleep 2; fi
 while [ "$#" -gt 0 ]; do
   # HOLBUILD_FAKE_OUTLINE: publish an outline a second before the result, as exec-action --pipeline does
   if [ "$1" = --result ] && [ -n "$HOLBUILD_FAKE_OUTLINE" ]; then : > "$2.outline"; sleep 1; fi
-  if [ "$1" = --result ]; then printf '%s' "${{HOLBUILD_FAKE_RECORD:-{RECORD}}}" > "$2.tmp"; mv "$2.tmp" "$2"; fi
+  # HOLBUILD_FAKE_RENAME_AFTER: write the result's temporary file that many seconds before renaming it
+  if [ "$1" = --result ]; then
+    printf '%s' "${{HOLBUILD_FAKE_RECORD:-{RECORD}}}" > "$2.tmp"
+    [ -z "$HOLBUILD_FAKE_RENAME_AFTER" ] || sleep "$HOLBUILD_FAKE_RENAME_AFTER"
+    mv "$2.tmp" "$2"
+  fi
   shift
 done
 [ -z "$HOLBUILD_FAKE_HOLD" ] || {{ sleep "$HOLBUILD_FAKE_HOLD"; : > "$HOLBUILD_FAKE_LOG.released"; }}
@@ -1340,6 +1345,8 @@ def test_the_result_is_reported_when_it_is_written_without_polling(
     server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
     monkeypatch.setattr(worker, "POLL_SECONDS", 30.0)
     monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "20")
+    # The temporary file's creation wakes the worker too early: only the rename can report the result.
+    monkeypatch.setenv("HOLBUILD_FAKE_RENAME_AFTER", "1")
     if registered == "after":
         start = worker.ResultWake.start
 
