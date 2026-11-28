@@ -55,7 +55,9 @@ val analyser_min_heap_mb = 128
 val analyser_gc_percent = 30
 
 fun analyser_runtime_args () =
-  ["--minheap", Int.toString analyser_min_heap_mb, "--gcpercent", Int.toString analyser_gc_percent]
+  ["--minheap", Int.toString analyser_min_heap_mb,
+   "--maxheap", "4096",
+   "--gcpercent", Int.toString analyser_gc_percent]
 
 fun is_word_start c = Char.isAlpha c orelse c = #"_"
 fun is_word_char c = Char.isAlphaNum c orelse c = #"_" orelse c = #"'"

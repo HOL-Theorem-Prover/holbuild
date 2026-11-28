@@ -131,6 +131,8 @@ val _ = raise Fail "the nested HOL child failed";
 SML
 # Fails as a script whose nested HOL Poly/ML ran out of store fails.
 cat > "$runner/store.sml" <<'SML'
+val padding = CharVector.tabulate (65530, fn _ => #"x");
+val _ = List.app (fn _ => TextIO.output (TextIO.stdErr, padding)) [(), (), ()];
 val _ = TextIO.output (TextIO.stdErr, "Run out of store - interrupting threads\n");
 val _ = raise Fail "the nested HOL child failed";
 SML
@@ -344,6 +346,11 @@ require_grep 'the nested HOL child failed' "$tmpdir/oom.log"
 read -r key spec < <(export_run store.sml hol:bool)
 worker store "$spec"
 expect store 2 status=failed failure=memory memory-cause=poly-out-of-store
+require_grep 'Run out of store - interrupting threads' "$tmpdir/store.log"
+if (( $(wc -c < "$tmpdir/store.log") > 70000 )); then
+  echo "the failure message read the whole oversized child-log line" >&2
+  exit 1
+fi
 if grep -q '^memory-cause=' "$tmpdir/raise-counted.result"; then
   echo "a script failure has a memory cause" >&2
   exit 1
