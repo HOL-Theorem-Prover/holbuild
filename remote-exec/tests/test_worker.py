@@ -577,7 +577,7 @@ def test_the_worker_claims_again_once_exec_action_lets_go_of_the_action_root_and
         assert Path(f"/proc/{first}").exists()
         server.next_claim = claim()
         post = Path(f"{logs[1]}.post")
-        until(lambda: len(post.read_text().split()) == 2)
+        until(lambda: post.exists() and len(post.read_text().split()) == 2)
         assert server.completed == [RECORD, RECORD], (tmp_path / "worker.log").read_text()
         second = pid.read_text().strip()
         # The second's work after its result waited for the first, which its result stopped
