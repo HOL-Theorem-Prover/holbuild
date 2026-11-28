@@ -1412,9 +1412,9 @@ directory the tool may read and write. NAME is letters, digits, `.`, `_` and
 `-`. Locally the directory is `$HOLBUILD_CACHE/tool-cache/NAME`, shared by
 every build that names it and never cleaned by holbuild. A theory built on a
 remote worker (`--remote-exec`) gets a directory filled from the remote cache
-and saved back to it after the build, keyed by the theory's dependencies and
-toolchain. Edits that leave the dependency outputs and load context unchanged
-keep the same entry (see "Running one theory action as a remote worker").
+and saved back to it after the build, keyed by the theory's built dependency
+outputs and toolchain. Changes to the preload list or order keep the same entry
+when those outputs match (see "Running one theory action as a remote worker").
 The flag doesn't change a theory's cache key: a theory built or cached
 without it is reused as is.
 
@@ -2004,14 +2004,11 @@ sha256("holbuild-tool-cache-v1\nname=" ^ NAME ^ "\ndeps_key=" ^ <deps_key> ^ "\n
 ```
 
 and gives the theory's HOL processes that directory as
-`HOLBUILD_TOOL_CACHE_DIR`. The `<deps_key>` is the dependency context key
-used by the shared dependency heap, computed from the built dependency
-outputs and the preload order with skipped loads removed.
+`HOLBUILD_TOOL_CACHE_DIR`. The `<deps_key>` is the built dependency outputs
+digest. The choice and order of preloads do not enter that digest.
 
 ```text
 deps_output_key = sha256(lines("holbuild-remote-deps-output-v1", theory files, libraries, library manifests))
-deps_key = sha256(lines("holbuild-remote-dependency-context-v2", "toolchain=" ^ <toolchain key>,
-                        "deps-output=" ^ deps_output_key, effective dep lines))
 ```
 
 Here `lines` joins the records with newlines and ends with a newline.
@@ -2020,12 +2017,11 @@ The output records are `theory-file <path> <digest>` for each dependency's
 by `library <path> <sha256>` and `lib <target> <stem> <suffix> <loads...>`
 records from the spec. A `.dat`
 uses the digest from its generated theory source, or its SHA-1 if that
-digest is unavailable. The other files use SHA-256. The effective `dep=`
-lines come from the action text with input keys and skipped loads removed.
-An ancestor edit that leaves this context unchanged keeps the same entry.
-If the worker cannot compute the output context, it uses the input-based
-`deps-key` from the spec. The output context includes paths under the
-action root, so workers use the same action-root path to share an entry.
+digest is unavailable. The other files use SHA-256. An edit that leaves
+these records unchanged keeps the same entry. If the worker cannot compute
+early cutoff, it uses the input-based `deps-key` from the spec. The digest
+includes paths under the action root, so workers use the same action-root
+path to share an entry.
 
 The worker keeps the entry's files in its host store
 (`<cache root>/checkpoint-store`), so it fetches each from the remote cache
@@ -2178,6 +2174,15 @@ checkpoints), `toolrestore` (the tool cache), `scratch` (staging the
 0 when the worker's cache held each), `hol`, `publish` (shared
 checkpoints), `toolpublish` (the tool cache), `check` (the publication
 checks) and `log`; stderr ends with the same times and `wall`.
+The result also includes numbers from the worker's last tool-cache restore.
+`toolcachekey` is the first 12 hex
+digits of the tool-cache key as a decimal number. `toolcachefallback` is
+1 for the spec's dependency key and 0 for the built dependency outputs digest.
+`toolcachefiles` counts the files actually restored, including 0 on an empty
+restore. When cutoff computed a context, `toolcachecontextkey` reports the
+key the worker would get with the shared heap's dependency context, which
+includes effective preloads. It uses the same encoding as `toolcachekey`.
+The fleet carries these fields in the action's `timings`.
 Under `--cooperate-dir`, `holadmit` is the time the theory's HOL children
 waited for their machine memory reservations, which their start-up time
 (`holload`, and a load ahead's `aheadload`) leaves out.

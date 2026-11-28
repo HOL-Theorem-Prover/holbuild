@@ -49,13 +49,13 @@ Proof
 QED
 SML
 
-# write_t VERSION WRITES [PROOF]: T prints what its tool cache's file `seen`
-# held, writes WRITES there, and proves its theorem by PROOF.  VERSION names
-# the theorem, so each version is a new action on the same dependencies.
+# write_t VERSION WRITES [PROOF [ANCESTOR [LIBRARY]]]: T prints what its
+# tool cache's file `seen` held, runs WRITES, and tries its proof.
 write_t() {
   cat > "$project/src/TScript.sml" <<SML
 Theory T
-Ancestors A
+Ancestors ${4:-A}
+${5:+Libs $5}
 
 val tool_dir = valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR");
 fun tool_put name text =
@@ -116,19 +116,21 @@ expect() {
   }
 }
 
-# export VERSION [OPTION...]: T's spec, with A built first if it isn't cached.
+# export_t VERSION [OPTION...]: T's spec, with any missing dependencies built first.
 export_t() {
   local version=$1
   shift
   (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload "$@" TTheory) \
     > "$tmpdir/batch-$version.txt"
   spec_t=$(field "$tmpdir/batch-$version.txt" tools:TTheory 4)
-  local spec_a
-  spec_a=$(field "$tmpdir/batch-$version.txt" tools:ATheory 4)
-  if [[ -n "$spec_a" ]]; then
-    worker "a-$version" "$spec_a"
-    [[ "$worker_status" == 0 ]] || { cat "$tmpdir/a-$version.log" >&2; exit 1; }
-  fi
+  local dep_spec target name
+  while read -r dep_spec target; do
+    name=${target#*:}
+    name=${name%Theory}
+    name=${name,,}-$version
+    worker "$name" "$dep_spec"
+    [[ "$worker_status" == 0 ]] || { cat "$tmpdir/$name.log" >&2; exit 1; }
+  done < <(awk '$1 == "action" && $5 != "tools:TTheory" {print $4, $5}' "$tmpdir/batch-$version.txt")
   [[ -n "$spec_t" ]] || { cat "$tmpdir/batch-$version.txt" >&2; exit 1; }
 }
 
@@ -154,7 +156,7 @@ require_grep "\-\-tool-cache NAME takes letters" "$tmpdir/bad-name.log"
 worker v1 "$spec_t"
 expect v1 0 nothing
 require_grep "published tool cache (1 files)" "$tmpdir/v1.log"
-# The documented key uses the output context of T's sole dependency, A.
+# The documented key uses the outputs of T's sole dependency, A.
 spec_file=$specs/$spec_t
 a_stem=$(awk '$1 == "dep" && $2 == "theory" && $3 == "tools:ATheory" { print $4 }' "$spec_file")
 a_live=$tmpdir/action-worker/action/$a_stem
@@ -172,9 +174,18 @@ deps_output=$(
 deps_key=$(printf 'holbuild-remote-dependency-context-v2\ntoolchain=%s\ndeps-output=%s\ndep=tools:ATheory\n' \
   "$toolchain" "$deps_output" | sha256sum | cut -d' ' -f1)
 tool_key=$(printf 'holbuild-tool-cache-v1\nname=probe\ndeps_key=%s\ntoolchain=%s' \
+  "$deps_output" "$toolchain" | sha256sum | cut -d' ' -f1)
+tool_context_key=$(printf 'holbuild-tool-cache-v1\nname=probe\ndeps_key=%s\ntoolchain=%s' \
   "$deps_key" "$toolchain" | sha256sum | cut -d' ' -f1)
 tool_ac=$(printf 'holbuild-remote-ac-v1\n%s\n' "$tool_key" | sha256sum | cut -d' ' -f1)
 [[ -f "$tmpdir/remote/ac/$tool_ac" ]] || { echo "no tool cache entry at the documented key" >&2; exit 1; }
+expect_restore() {
+  local result=$tmpdir/$1.result
+  local key_prefix=$((16#${tool_key:0:12}))
+  local context_prefix=$((16#${tool_context_key:0:12}))
+  require_grep "^phase-ms=.*,toolcachekey:$key_prefix,toolcachefallback:0,toolcachefiles:$2,toolcachecontextkey:$context_prefix," "$result"
+}
+expect_restore v1 0
 
 # Another worker restores it into its own action root.
 write_t v2 'val _ = tool_put "seen" "v2";'
@@ -182,6 +193,7 @@ export_t v2 --tool-cache probe
 worker v2 "$spec_t"
 expect v2 0 v1
 require_grep "restored tool cache (1 files)" "$tmpdir/v2.log"
+expect_restore v2 1
 
 # A comment inside A's proof changes its action key but keeps T's tool cache.
 # Hold A's newly built entry until T is loading ahead. T's first script-time
@@ -198,6 +210,7 @@ mv "$tmpdir/remote/ac/$edited_a_ac" "$tmpdir/edited-a.entry"
   worker proof-edit "$spec_t" proof-edit --ahead-parent "$edited_a_key:$edited_a_spec" --ahead-wait-seconds 30
   expect proof-edit 0 v2
   require_grep '^phase-ms=.*aheadload:[0-9][0-9]*,aheadwait:[0-9]' "$tmpdir/proof-edit.result"
+  expect_restore proof-edit 1
 ) &
 ahead_pid=$!
 waiting=$tmpdir/action-worker/action/.holbuild/ahead/waiting-ATheory
@@ -240,6 +253,9 @@ export_t v6
 worker v6 "$spec_t"
 [[ "$worker_status" != 0 ]] && ! grep -q "tool cache held" "$tmpdir/v6.hol" || {
   echo "T found a tool cache without --tool-cache" >&2; exit 1; }
+if grep -q '^phase-ms=.*toolcache' "$tmpdir/v6.result"; then
+  echo "worker reported a tool cache restore without --tool-cache" >&2; exit 1
+fi
 
 # A worker keeps the files in its host store: it restores them there after
 # the remote cache has lost them.
@@ -453,3 +469,71 @@ write_t output_edit ''
 export_t output-edit --tool-cache probe
 worker output-edit "$spec_t"
 expect output-edit 0 nothing
+
+# Proof and lemma edits, and naming a transitive theory before its loader,
+# all keep the dependency outputs. The latter changes the old context key.
+# These probes fail in the script, so an unchanged repeat really runs again.
+cat > "$project/src/BScript.sml" <<'SML'
+Theory B
+Ancestors A
+
+Theorem b_thm:
+  T
+Proof
+  ACCEPT_TAC ATheory.a_thm
+QED
+SML
+probe() {
+  export_t "$1" --tool-cache probe
+  worker "$1" "$spec_t"
+  expect "$1" 1 "$2"
+  require_grep '^failure=proof$' "$tmpdir/$1.result"
+}
+restore_value() {
+  sed -n 's/^phase-ms=//p' "$tmpdir/$1.result" | tr ',' '\n' | sed -n "s/^$2://p"
+}
+pending='FAIL_TAC "pending"'
+write_t transitive 'val _ = tool_put "seen" "index";' "$pending" B
+probe transitive-seed nothing
+write_t transitive 'val _ = tool_put "seen" "index";' "ALL_TAC >> $pending" B
+probe transitive-proof index
+lemma=$(cat <<'SML'
+Theorem earlier_lemma:
+  T
+Proof
+  ACCEPT_TAC TRUTH
+QED
+SML
+)
+write_t transitive "$lemma" "ALL_TAC >> $pending" B
+probe transitive-lemma index
+mention=$(printf '%s\n%s' "$lemma" 'val _ = ignore ATheory.a_thm;')
+write_t transitive "$mention" "ALL_TAC >> $pending" B
+probe transitive-mention index
+probe transitive-repeat index
+[[ "$(field "$tmpdir/batch-transitive-mention.txt" tools:TTheory 4)" == \
+   "$(field "$tmpdir/batch-transitive-repeat.txt" tools:TTheory 4)" ]]
+seed_key=$(restore_value transitive-seed toolcachekey)
+seed_context=$(restore_value transitive-seed toolcachecontextkey)
+mention_context=$(restore_value transitive-mention toolcachecontextkey)
+[[ -n "$seed_key" && -n "$seed_context" && -n "$mention_context" && "$seed_context" != "$mention_context" ]]
+for edit in proof lemma mention repeat; do
+  [[ "$(restore_value "transitive-$edit" toolcachekey)" == "$seed_key" ]]
+  [[ "$(restore_value "transitive-$edit" toolcachefiles)" == 1 ]]
+done
+write_t transitive "$mention" "ALL_TAC >> $pending" B sortingLib
+probe transitive-library nothing
+library_key=$(restore_value transitive-library toolcachekey)
+[[ -n "$library_key" && "$library_key" != "$seed_key" ]]
+[[ "$(restore_value transitive-library toolcachefiles)" == 0 ]]
+
+# A worker without a cutoff result addresses the entry by the spec key.
+cat > "$tmpdir/fallback.sml" <<'SML'
+val _ = OS.FileSys.chDir (valOf (OS.Process.getEnv "HOLBUILD_ROOT"));
+use "sml/holbuild-script.sml";
+val _ =
+  if HolbuildBuildExec.tool_cache_deps_keys "spec-key" NONE = ("spec-key", NONE) then ()
+  else raise Fail "tool cache did not fall back to the spec key";
+SML
+"${HOLBUILD_POLY:-poly}" --script "$tmpdir/fallback.sml" > "$tmpdir/fallback.log" 2>&1 ||
+  { cat "$tmpdir/fallback.log" >&2; exit 1; }

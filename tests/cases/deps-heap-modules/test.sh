@@ -391,6 +391,35 @@ phase healed-B 'rstmodn:1'
 require_grep 'restored shared' "$tmpdir/healed-B.log"
 resumed healed-B 'theorem-context checkpoint after b_first'
 
+# W records the modules it hashed, once their stat is over a second old,
+# and hashes them again only when the stat changes: a module rewritten in
+# place, even with its size and mtime kept, is fetched again.
+sleep 1
+edit_b recorded
+exec_theory B recorded
+resumed recorded-B
+grep -q -- '-A-' "$(dirname "$modules")/.verified-modules" ||
+  { echo "W didn't record A's module as hashed" >&2; exit 1; }
+edit_b trusted
+exec_theory B trusted
+resumed trusted-B
+if grep -qE '^phase-ms=(.*,)?rstmodhashn:' "$tmpdir/trusted-B.result"; then
+  echo 'W hashed a module whose stat it recorded' >&2; cat "$tmpdir/trusted-B.result" >&2; exit 1
+fi
+cp -p "$modules" "$tmpdir/A-trusted.pmo"
+last=$(tail -c 1 "$modules" | od -An -tu1 | tr -d ' ')
+chmod u+w "$modules"
+printf "\\$(printf '%03o' $(((last + 1) % 256)))" |
+  dd of="$modules" bs=1 seek=$(($(stat -c %s "$modules") - 1)) conv=notrunc 2>/dev/null
+touch -r "$tmpdir/A-trusted.pmo" "$modules"
+if cmp -s "$tmpdir/A-trusted.pmo" "$modules"; then echo "A's module wasn't rewritten" >&2; exit 1; fi
+edit_b rewritten
+exec_theory B rewritten
+phase rewritten-B 'rstmodhashn:[1-9][0-9]*'
+phase rewritten-B 'rstmodn:1'
+resumed rewritten-B
+cmp "$tmpdir/A-trusted.pmo" "$modules"
+
 # A heap needs its own manifest to identify A's module even if the file is
 # already present. Reject missing or conflicting entries without changing it.
 heap_entry=$(grep -lx 'holbuild-shared-heap-v1' "$tmpdir"/remote/ac/*)
