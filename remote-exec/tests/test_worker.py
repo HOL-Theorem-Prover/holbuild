@@ -2771,6 +2771,31 @@ def test_process_tree_sums_only_anonymous_rss(monkeypatch: pytest.MonkeyPatch) -
     assert worker.process_tree_anon_kib(worker.process_tree_pids(1)) == (7200, ("proc-3", 3, 3600))
 
 
+def test_worker_reaps_the_action_when_the_memory_sampler_cannot_start(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
+    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    started: list[subprocess.Popen] = []
+
+    def fail_to_start(process: subprocess.Popen, _cap_mb: int, _theory: str) -> None:
+        started.append(process)
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(worker, "ActionMemory", fail_to_start)
+    try:
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+                    Protection(None, None), claim(), Phases())
+        (process,) = started
+        assert process.returncode is not None
+        assert server.completed == [failed_record(SPEC, "internal")]
+    finally:
+        for process in started:
+            if process.returncode is None:
+                worker.stop_group(process)
+
+
 @pytest.mark.parametrize(("heap", "worker_heap", "cap", "log_name"), [
     (100, 12000, 4196, "stage/key/subdir/holbuild-build.log"),
     (None, 12000, 16096, "stage/key/subdir/holbuild-build.log"),

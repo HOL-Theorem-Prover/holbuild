@@ -1600,6 +1600,7 @@ def execute(
         # Its own session, so a lost lease stops holbuild's HOL children with it.
         cooperate_dir = None if args.cooperate_dir is None else os.path.realpath(args.cooperate_dir)
         spans = ExecSpans()
+        heap_mb = effective_max_heap(args, claim.get("max_heap_mb")) or args.max_heap or DEFAULT_MAX_HEAP_MB
         stepped = time.monotonic()
         process = subprocess.Popen(
             exec_action_command(
@@ -1609,8 +1610,11 @@ def execute(
             env=exec_action_env(version=version, discovery_config=releases.discovery_config),
             start_new_session=True
         )
-        heap_mb = effective_max_heap(args, claim.get("max_heap_mb")) or args.max_heap or DEFAULT_MAX_HEAP_MB
-        memory = ActionMemory(process, heap_mb + ANON_HEADROOM_MIB, claim["theory"])
+        try:
+            memory = ActionMemory(process, heap_mb + ANON_HEADROOM_MIB, claim["theory"])
+        except BaseException:
+            stop_group(process)
+            raise
         drained_out = lost = handed = False
         # exec-action writes its result (atomically) before publishing for later actions; it is reported then,
         # and the worker waits for the rest without the lease, at most POST_RESULT_SECONDS: with a reaper, only
