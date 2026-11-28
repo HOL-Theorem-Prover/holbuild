@@ -14199,8 +14199,9 @@ fun module_hash_record store =
    entry into this host's module store, and returns the files whose blob
    has another id and the digests of the blobs the cache has lost.
    DECLINES says whether the run leaves the published heap and its
-   checkpoints, to preload afresh (declines_short_heap); it is asked only
-   when no failed prefix on a short heap resumes. *)
+   checkpoints, to preload afresh (declines_short_heap); on a short heap
+   with a failed-prefix candidate, it is asked only when no candidate
+   restores. *)
 fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key, index_key, standalone_key, base_state,
                                               deps_key, deps_loaded, module_store,
                                               requested_timeout, candidates, theory, ...} : shared_context) resumes
@@ -14574,24 +14575,22 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
            NONE => no_files
          | SOME heap =>
              let
-               val resumable = if resumes then listed candidates else []
-               (* An edit's own failed prefix on a short heap resumes: a
-                  decline would replay the theory up to it. *)
-               val (prefixes, others) =
-                 if short_heap_entry false text
-                 then List.partition (fn c => #kind c = "failed_prefix") resumable
-                 else ([], resumable)
                fun given_up () = (lookup := "stale"; no_files)
+               fun declined () = declines {key = heap_key, heap = heap, entry = text}
+               (* An edit with a failed prefix on a short heap resumes from
+                  its candidates first: a decline would replay the theory. *)
+               val short = resumes andalso short_heap_entry false text
+               val short_listed = if short then listed candidates else []
+               val resumes_first = List.exists (fn c => #kind c = "failed_prefix") short_listed
              in
-               case first_window heap prefixes of
-                   SOME restored => restored
-                 | NONE =>
-                     if modules_given_up () then given_up ()
-                     else if declines {key = heap_key, heap = heap, entry = text} then (lookup := "declined"; no_files)
-                     else
-                       case first_window heap others of
-                           SOME restored => restored
-                         | NONE => if modules_given_up () then given_up () else try_heap heap
+               if not resumes_first andalso declined () then (lookup := "declined"; no_files)
+               else
+                 case first_window heap (if short then short_listed else if resumes then listed candidates else []) of
+                     SOME restored => restored
+                   | NONE =>
+                       if modules_given_up () then given_up ()
+                       else if resumes_first andalso declined () then (lookup := "declined"; no_files)
+                       else try_heap heap
              end)
       handle RefreshHeap fresh =>
         (wipe ();
