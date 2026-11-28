@@ -1440,7 +1440,12 @@ class ResultWake:
         except (AttributeError, OSError):
             os.close(inotify)
             return None
-        return cls(inotify, pidfd, wake)
+        try:
+            return cls(inotify, pidfd, wake)
+        except (OSError, RuntimeError):
+            os.close(inotify)
+            os.close(pidfd)
+            return None
 
     def __init__(self, inotify: int, pidfd: int, wake: threading.Event) -> None:
         self.inotify = inotify
@@ -1449,7 +1454,12 @@ class ResultWake:
         # Closing the write end stops the thread.
         self.stop_read, self.stop_write = os.pipe()
         self.thread = threading.Thread(target=self._watch, daemon=True)
-        self.thread.start()
+        try:
+            self.thread.start()
+        except RuntimeError:
+            os.close(self.stop_read)
+            os.close(self.stop_write)
+            raise
 
     def close(self) -> None:
         os.close(self.stop_write)
@@ -1548,9 +1558,12 @@ def execute(
         outline = result + ".outline"
         told_outline = False
         try:
-            while process.poll() is None:
-                # Cleared before the looks below, so that whatever happens after them ends the wait at the end.
+            while True:
+                # Cleared before the looks below, exec-action's exit included, so that whatever happens after
+                # them ends the wait at the end.
                 drain.wake.clear()
+                if process.poll() is not None:
+                    break
                 if reported is None:
                     if lease.check():
                         lost = True

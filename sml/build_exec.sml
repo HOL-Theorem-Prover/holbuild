@@ -6265,21 +6265,25 @@ fun declaration_checkpoints_for_action policy checkpoint_root (action : theory_a
 
 (* Runs F on a thread of its own.  WAIT waits for F's value and the time F
    took, raising what F raised; STOP stops the processes F runs, for a value
-   nobody will wait for. *)
+   nobody will wait for.  F's processes register themselves only once they
+   launch, so a stop can come before them: it keeps stopping the thread's
+   children until F has returned, from a thread of its own, and an F not yet
+   begun doesn't run. *)
 fun start_in_background f =
   let
     val mutex = Mutex.mutex ()
     val finished = ConditionVar.conditionVar ()
     val outcome = ref NONE
+    val stopped = ref false
+    fun locked g = (Mutex.lock mutex; g () before Mutex.unlock mutex)
     fun run () =
       let
         val t0 = Time.now ()
-        val value = HolbuildDependencies.Done (f ()) handle e => HolbuildDependencies.Failed e
+        val value =
+          (if locked (fn () => !stopped) then raise Thread.Interrupt else HolbuildDependencies.Done (f ()))
+          handle e => HolbuildDependencies.Failed e
       in
-        Mutex.lock mutex;
-        outcome := SOME (value, Time.- (Time.now (), t0));
-        ConditionVar.broadcast finished;
-        Mutex.unlock mutex
+        locked (fn () => (outcome := SOME (value, Time.- (Time.now (), t0)); ConditionVar.broadcast finished))
       end
     val thread = Thread.fork (run, [])
     fun wait () =
@@ -6294,8 +6298,19 @@ fun start_in_background f =
       in
         (HolbuildDependencies.outcome_value value, took)
       end
+    fun stop () =
+      let
+        fun until_returned () =
+          if isSome (locked (fn () => !outcome)) then ()
+          else (HolbuildProcessGroup.kill_thread_children thread;
+                OS.Process.sleep (Time.fromMilliseconds 50);
+                until_returned ())
+      in
+        locked (fn () => stopped := true);
+        ignore (Thread.fork (until_returned, []))
+      end
   in
-    {wait = wait, stop = fn () => HolbuildProcessGroup.kill_thread_children thread}
+    {wait = wait, stop = stop}
   end
 
 (* Whether action_checkpoints scans the script with one analyser process

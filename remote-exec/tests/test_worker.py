@@ -1374,6 +1374,24 @@ def test_an_exec_action_that_exits_without_a_result_is_seen_at_once(
     assert "failure=memory" in server.completed[0].splitlines()
 
 
+def test_a_result_wake_whose_thread_cannot_start_closes_what_it_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    process = subprocess.Popen(["sleep", "30"])
+    try:
+        before = set(os.listdir("/proc/self/fd"))
+        monkeypatch.setattr(threading.Thread, "start", refuse)
+        # The worker then polls, as where inotify or pidfd is unavailable.
+        assert worker.ResultWake.start(str(tmp_path), process, threading.Event()) is None
+        assert set(os.listdir("/proc/self/fd")) == before
+    finally:
+        process.kill()
+        process.wait()
+
+
 @pytest.mark.parametrize(
     ("lines", "deps_key"),
     [(f"deps-key={'c' * 64}\n", "c" * 64), ("", None), ("deps-key=nope\n", None), (f"deps-key={'c' * 64}\n" * 2, None)],
