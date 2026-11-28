@@ -26,9 +26,10 @@ a container image with both.
 - **Worker loop** (`remote_exec/worker.py`): claims an action, runs `holbuild
   exec-action` on it with the holbuild release that exported it, heartbeats
   while it runs, and reports the result record. It hands `exec-action` the
-  spec it fetched (`--spec-file`, from 0.15.26) and waits for the record by
-  inotify and the process's pidfd, so it reports as soon as the record is
-  written or `exec-action` exits; where either is unavailable it polls. It runs one action at a time,
+  spec it fetched, once it has checked its digest (`--spec-file`, from
+  0.15.27), and waits for the record by inotify and the process's pidfd, so
+  it reports as soon as the record is written or `exec-action` exits; where
+  either is unavailable it polls. It runs one action at a time,
   under a name no other worker shares (`--name`, by default
   `<boot8>/<host>:<pid>`), so a
   lease of that name it isn't running, one whose claim's answer never reached

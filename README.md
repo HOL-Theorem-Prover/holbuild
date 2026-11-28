@@ -2170,8 +2170,9 @@ their parents; two of them are counts, not times: `hydstatn` the cache
 manifests trusted on their recorded stat, `hydinstn` the dependencies the
 check sent to `hydinst`), `cutoff` (whether an earlier build stands), `analyse`
 (the script's proof steps and checkpoints; when the spec takes both, the scan
-starts with the `cutoff` lookups and `analyse` is only the wait for it after
-them, while `analyserun` is the scan's own time), `restore` (shared
+starts with the `cutoff` lookups and `analyse` is the wait for it after them
+plus the checkpoint plan built from it, while `analyserun` is the scan's own
+time), `restore` (shared
 checkpoints), `toolrestore` (the tool cache), `scratch` (staging the
 `--scratch-input` files, followed by the count `scratchcopyn` of those fetched,
 0 when the worker's cache held each), `hol`, `publish` (shared

@@ -2,6 +2,7 @@ import argparse
 import contextlib
 import errno
 import fcntl
+import hashlib
 import io
 import itertools
 import json
@@ -1237,13 +1238,16 @@ def test_worker_runs_the_action_on_the_release_that_exported_it(
     expected_heap: int,
 ) -> None:
     release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    text = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    # The spec's own digest, so the worker hands it over.
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    server.specs[digest] = text
     switch = tmp_path / "protect"
     switch.write_text(f'#!/bin/sh\necho "$1" >> {tmp_path}/protection\n')
     switch.chmod(0o755)
     extra = [] if worker_heap is None else ["--max-heap", str(worker_heap)]
     args = worker_args(tmp_path, server, "--protection-cmd", str(switch), *extra)
-    claimed = {**claim(), "max_heap_mb": batch_heap}
+    claimed = {**claim(), "spec_sha256": digest, "max_heap_mb": batch_heap}
 
     run_one(
         Coordinator(server.url, "w"), args, releases(tmp_path, server), Protection(str(switch), None), claimed, Phases()
@@ -1256,7 +1260,7 @@ def test_worker_runs_the_action_on_the_release_that_exported_it(
         "--max-heap",
         str(expected_heap),
         "exec-action",
-        SPEC,
+        digest,
         "--cache-limit-gb",
         "50",
         "--cache-min-free-gb",
@@ -1291,24 +1295,29 @@ def test_worker_passes_the_free_space_floor_only_to_releases_that_take_it(
         assert words[words.index("--cache-min-free-gb") + 1] == "30"
 
 
-@pytest.mark.parametrize(("version", "handed"), [("0.15.25", False), ("0.15.26", True)])
-def test_worker_hands_the_spec_it_fetched_to_releases_that_take_it(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path], version: str, handed: bool
+@pytest.mark.parametrize(
+    ("version", "verified", "handed"), [("0.15.26", True, False), ("0.15.27", True, True), ("0.15.27", False, False)]
+)
+def test_worker_hands_the_spec_it_fetched_to_releases_that_take_it_if_it_has_its_digest(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], version: str, verified: bool, handed: bool
 ) -> None:
     release_tarball(tmp_path / f"holbuild-{version}.tar.gz", version)
-    server.zstd_specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
+    text = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
+    # Unverified: a corrupt body, which exec-action is left to fetch again.
+    digest = hashlib.sha256(text.encode()).hexdigest() if verified else SPEC
+    server.zstd_specs[digest] = text
+    claimed = {**claim(), "spec_sha256": digest}
 
     run_one(
         Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-        Protection(None, None), claim(), Phases(),
+        Protection(None, None), claimed, Phases(),
     )
 
-    assert server.completed == [RECORD]
+    assert len(server.completed) == 1
     assert ("--spec-file" in logs[1].read_text().split()) == handed
     spec = Path(f"{logs[1]}.spec")
     # Decompressed: as exec-action would have fetched it.
-    assert (spec.read_text() if handed else None) == (server.zstd_specs[SPEC] if handed else None)
-    assert spec.exists() == handed
+    assert (spec.read_text() if spec.exists() else None) == (text if handed else None)
 
 
 def run_in_background(target: Callable[[], object]) -> threading.Thread:

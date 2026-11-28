@@ -17077,18 +17077,22 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
       case !early_scan of
           SOME {stop, ...} => (early_scan := NONE; stop ())
         | NONE => ()
-    (* The early scan, if it scanned SOURCE_TEXT at SOURCE_FILE and POLICY
-       scans that way; the analyser's own time is phase analyserun.  Any
-       other is stopped. *)
+    (* The early scan's wait, if it scanned SOURCE_TEXT at SOURCE_FILE and
+       POLICY scans that way; the analyser's own time is phase analyserun.
+       Any other is stopped.  It stays early_scan until it is waited for,
+       so a build stopped before then still stops it. *)
     fun take_early_scan policy source_file source_text =
       case !early_scan of
           SOME (scan as {wait, ...}) =>
             if #source_file scan = source_file andalso #source_text scan = source_text andalso
                scans_with_proof_ir_plans policy then
-              (early_scan := NONE;
-               SOME (fn () =>
-                       let val (scanned, took) = wait ()
-                       in phases := ("analyserun", Time.toMilliseconds took) :: !phases; scanned end))
+              SOME (fn () =>
+                      let val (scanned, took) = wait ()
+                      in
+                        early_scan := NONE;
+                        phases := ("analyserun", Time.toMilliseconds took) :: !phases;
+                        scanned
+                      end)
             else (stop_early_scan (); NONE)
         | NONE => NONE
     (* A late parent's entry restores here, outside what the child may write;
@@ -17456,8 +17460,10 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
             in
               early_scan := SOME {source_file = source_file, source_text = source_text, wait = wait, stop = stop}
             end
-            (* The build reads it again, and says what is wrong. *)
-            handle IO.Io _ => ()
+            (* The scan is only a head start: if the source can't be read
+               or no thread started, the build scans after the lookups, and
+               says what is wrong. *)
+            handle _ => ()
         fun known path = Option.mapPartial (fn records => Resident.file_hash records path) (!light_records)
         val (done, cutoff, earlier) =
           phase "cutoff" (fn () =>

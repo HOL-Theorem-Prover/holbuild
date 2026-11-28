@@ -14,6 +14,7 @@ import ctypes
 import errno
 import fcntl
 import functools
+import hashlib
 import http.client
 import itertools
 import json
@@ -53,7 +54,7 @@ MIN_FREE_FLOOR_RELEASE = (0, 14, 57)  # the first whose exec-action takes --cach
 MIN_SWEEP_ONLY_RELEASE = (0, 14, 60)  # the first whose exec-action takes --sweep-only
 MIN_PIPELINE_RELEASE = (0, 14, 75)  # the first whose exec-action takes --pipeline
 MIN_SHARE_DEPS_HEAP_RELEASE = (0, 14, 99)  # the first whose exec-action takes --share-deps-heap
-MIN_SPEC_FILE_RELEASE = (0, 15, 26)  # the first whose exec-action takes --spec-file
+MIN_SPEC_FILE_RELEASE = (0, 15, 27)  # the first whose exec-action takes --spec-file
 CACHE_MIN_FREE_GB = 16  # --cache-min-free-gb's default: the free space the cache cap keeps on the cache's disk for writers it doesn't count
 
 
@@ -1138,8 +1139,8 @@ def exec_action_command(
     if tuple(map(int, version.split("."))) >= MIN_FREE_FLOOR_RELEASE:
         command += ["--cache-min-free-gb", str(args.cache_min_free_gb)]
     command += ["--result", result]
-    # An older release fetches the spec itself.
-    if spec_file is not None and tuple(map(int, version.split("."))) >= MIN_SPEC_FILE_RELEASE:
+    # Given only to a release that takes it (execute); an older one fetches the spec itself.
+    if spec_file is not None:
         command += ["--spec-file", spec_file]
     if args.share_heaps:
         command.append("--share-heaps")
@@ -1528,10 +1529,16 @@ def execute(
         return failed_record(spec, "unavailable", DRAINING)
     with tempfile.TemporaryDirectory() as scratch:
         result = os.path.join(scratch, "result")
-        # The spec as the worker fetched it; exec-action checks it against its digest.
-        spec_file = os.path.join(scratch, "spec")
-        with open(spec_file, "wb") as file:
-            file.write(head.text)
+        # The spec as the worker fetched it, for a release that takes it.  One that doesn't have its digest (a corrupt
+        # cache body) isn't: exec-action fetches the spec itself then, and reports a mismatch as a retryable failure.
+        spec_file: str | None = None
+        if (
+            tuple(map(int, version.split("."))) >= MIN_SPEC_FILE_RELEASE
+            and hashlib.sha256(head.text).hexdigest() == spec
+        ):
+            spec_file = os.path.join(scratch, "spec")
+            with open(spec_file, "wb") as file:
+                file.write(head.text)
         # Its own session, so a lost lease stops holbuild's HOL children with it.
         cooperate_dir = None if args.cooperate_dir is None else os.path.realpath(args.cooperate_dir)
         spans = ExecSpans()
