@@ -2,6 +2,7 @@ import argparse
 import contextlib
 import errno
 import fcntl
+import hashlib
 import io
 import itertools
 import json
@@ -20,6 +21,7 @@ from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -93,6 +95,8 @@ if [ -n "$HOLBUILD_FAKE_HANG" ]; then
 fi
 echo "$@" >> "$HOLBUILD_FAKE_LOG"
 env > "$HOLBUILD_FAKE_LOG.env"
+previous=
+for arg in "$@"; do [ "$previous" != --spec-file ] || cp "$arg" "$HOLBUILD_FAKE_LOG.spec"; previous=$arg; done
 # HOLBUILD_FAKE_PUBLISH: on TERM, publish for 3 s, then write INTERRUPTED, as exec-action does when interrupted
 if [ -n "$HOLBUILD_FAKE_PUBLISH" ]; then
   result=; previous=
@@ -573,7 +577,7 @@ def test_the_worker_claims_again_once_exec_action_lets_go_of_the_action_root_and
         assert Path(f"/proc/{first}").exists()
         server.next_claim = claim()
         post = Path(f"{logs[1]}.post")
-        until(lambda: len(post.read_text().split()) == 2)
+        until(lambda: post.exists() and len(post.read_text().split()) == 2)
         assert server.completed == [RECORD, RECORD], (tmp_path / "worker.log").read_text()
         second = pid.read_text().strip()
         # The second's work after its result waited for the first, which its result stopped
@@ -1238,13 +1242,16 @@ def test_worker_runs_the_action_on_the_release_that_exported_it(
     expected_heap: int,
 ) -> None:
     release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    text = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    # The spec's own digest, so the worker hands it over.
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    server.specs[digest] = text
     switch = tmp_path / "protect"
     switch.write_text(f'#!/bin/sh\necho "$1" >> {tmp_path}/protection\n')
     switch.chmod(0o755)
     extra = [] if worker_heap is None else ["--max-heap", str(worker_heap)]
     args = worker_args(tmp_path, server, "--protection-cmd", str(switch), *extra)
-    claimed = {**claim(), "max_heap_mb": batch_heap}
+    claimed = {**claim(), "spec_sha256": digest, "max_heap_mb": batch_heap}
 
     run_one(
         Coordinator(server.url, "w"), args, releases(tmp_path, server), Protection(str(switch), None), claimed, Phases()
@@ -1257,13 +1264,15 @@ def test_worker_runs_the_action_on_the_release_that_exported_it(
         "--max-heap",
         str(expected_heap),
         "exec-action",
-        SPEC,
+        digest,
         "--cache-limit-gb",
         "50",
         "--cache-min-free-gb",
         "16",
         "--result",
         logs[1].read_text().split()[11],
+        "--spec-file",
+        logs[1].read_text().split()[13],
         "--share-heaps",
     ]
     held = (tmp_path / "protection").read_text().split()
@@ -1288,6 +1297,112 @@ def test_worker_passes_the_free_space_floor_only_to_releases_that_take_it(
     assert ("--cache-min-free-gb" in words) == floor
     if floor:
         assert words[words.index("--cache-min-free-gb") + 1] == "30"
+
+
+@pytest.mark.parametrize(
+    ("version", "verified", "handed"), [("0.15.26", True, False), ("0.15.27", True, True), ("0.15.27", False, False)]
+)
+def test_worker_hands_the_spec_it_fetched_to_releases_that_take_it_if_it_has_its_digest(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], version: str, verified: bool, handed: bool
+) -> None:
+    release_tarball(tmp_path / f"holbuild-{version}.tar.gz", version)
+    text = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
+    # Unverified: a corrupt body, which exec-action is left to fetch again.
+    digest = hashlib.sha256(text.encode()).hexdigest() if verified else SPEC
+    server.zstd_specs[digest] = text
+    claimed = {**claim(), "spec_sha256": digest}
+
+    run_one(
+        Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+        Protection(None, None), claimed, Phases(),
+    )
+
+    assert len(server.completed) == 1
+    assert ("--spec-file" in logs[1].read_text().split()) == handed
+    spec = Path(f"{logs[1]}.spec")
+    # Decompressed: as exec-action would have fetched it.
+    assert (spec.read_text() if spec.exists() else None) == (text if handed else None)
+
+
+def run_in_background(target: Callable[[], object]) -> threading.Thread:
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    return thread
+
+
+@pytest.mark.parametrize("registered", ["before", "after"])
+def test_the_result_is_reported_when_it_is_written_without_polling(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, registered: str,
+) -> None:
+    """With polls 30 s apart and a lease far from running out, only a wake reports the result before exec-action
+    exits. ``after``: the wake starts watching only once the result is there, which the look after it sees."""
+    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
+    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    monkeypatch.setattr(worker, "POLL_SECONDS", 30.0)
+    monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "20")
+    if registered == "after":
+        start = worker.ResultWake.start
+
+        def late(directory: str, process: subprocess.Popen[Any], wake: threading.Event) -> worker.ResultWake | None:
+            wait_for_file(Path(directory) / "result")
+            return start(directory, process, wake)
+
+        monkeypatch.setattr(worker.ResultWake, "start", late)
+    coordinator = Coordinator(server.url, "w")
+    thread = run_in_background(lambda: run_one(
+        coordinator, worker_args(tmp_path, server), releases(tmp_path, server), Protection(None, None),
+        {**claim(), "lease_s": 120}, Phases(),
+    ))
+    try:
+        deadline = time.monotonic() + 15
+        while not server.completed and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert server.completed == [RECORD]
+        assert not Path(f"{logs[1]}.after").exists()
+    finally:
+        # The fake exits on TERM after its result, which ends run_one.
+        with contextlib.suppress(ProcessLookupError, FileNotFoundError):
+            os.kill(int(Path(f"{logs[1]}.pid").read_text()), signal.SIGTERM)
+        thread.join(30)
+    assert not thread.is_alive()
+
+
+def test_an_exec_action_that_exits_without_a_result_is_seen_at_once(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
+    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    monkeypatch.setattr(worker, "POLL_SECONDS", 30.0)
+    monkeypatch.setenv("HOLBUILD_FAKE_CRASH", "KILL")
+    started = time.monotonic()
+
+    run_one(
+        Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+        Protection(None, None), {**claim(), "lease_s": 120}, Phases(),
+    )
+
+    # The fake runs 2 s before it is killed; a poll would have looked again after 30.
+    assert time.monotonic() - started < 15
+    assert len(server.completed) == 1
+    assert "failure=memory" in server.completed[0].splitlines()
+
+
+def test_a_result_wake_whose_thread_cannot_start_closes_what_it_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    process = subprocess.Popen(["sleep", "30"])
+    try:
+        before = set(os.listdir("/proc/self/fd"))
+        monkeypatch.setattr(threading.Thread, "start", refuse)
+        # The worker then polls, as where inotify or pidfd is unavailable.
+        assert worker.ResultWake.start(str(tmp_path), process, threading.Event()) is None
+        assert set(os.listdir("/proc/self/fd")) == before
+    finally:
+        process.kill()
+        process.wait()
 
 
 @pytest.mark.parametrize(

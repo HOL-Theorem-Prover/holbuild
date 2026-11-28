@@ -1941,6 +1941,10 @@ HOLBUILD_CACHE=/var/cache/holbuild holbuild --remote-cache https://cache.example
   exec-action SPEC-SHA256 --result result.txt --cache-limit-gb 200 [--share-heaps | --share-deps-heap]
 ```
 
+`--spec-file FILE` gives it a copy of the spec, from a worker that already
+fetched it: it refuses one that doesn't hash to `SPEC-SHA256` (`spec-rejected`)
+and doesn't fetch the spec again.
+
 It runs in `<cache root>/action`, which it locks. The dependencies it
 restores there stay for the next action, which keeps those it names again and
 removes the rest; HOL may read them but writes only the action's stage, logs,
@@ -2161,7 +2165,10 @@ for stale dependency copies, `hydmisfit` checking the dependencies against
 their parents; two of them are counts, not times: `hydstatn` the cache
 manifests trusted on their recorded stat, `hydinstn` the dependencies the
 check sent to `hydinst`), `cutoff` (whether an earlier build stands), `analyse`
-(the script's proof steps and checkpoints), `restore` (shared
+(the script's proof steps and checkpoints; when the spec takes both, the scan
+starts with the `cutoff` lookups and `analyse` is the wait for it after them
+plus the checkpoint plan built from it, while `analyserun` is the scan's own
+time), `restore` (shared
 checkpoints), `toolrestore` (the tool cache), `scratch` (staging the
 `--scratch-input` files, followed by the count `scratchcopyn` of those fetched,
 0 when the worker's cache held each), `hol`, `publish` (shared

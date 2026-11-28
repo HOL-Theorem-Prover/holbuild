@@ -6263,15 +6263,71 @@ fun declaration_checkpoints_for_action policy checkpoint_root (action : theory_a
              "; building without termination-definition checkpoints for this theory\n" ^ msg);
        [])
 
-(* The theory's proof-step and checkpoint plan, from its script. *)
-fun action_checkpoints policy checkpoint_root (action : theory_action) source_text =
+(* Runs F on a thread of its own.  WAIT waits for F's value and the time F
+   took, raising what F raised; STOP stops the processes F runs, for a value
+   nobody will wait for.  F's processes register themselves only once they
+   launch, so a stop can come before them: it keeps stopping the thread's
+   children until F has returned, from a thread of its own, and an F not yet
+   begun doesn't run. *)
+fun start_in_background f =
+  let
+    val mutex = Mutex.mutex ()
+    val finished = ConditionVar.conditionVar ()
+    val outcome = ref NONE
+    val stopped = ref false
+    fun locked g = (Mutex.lock mutex; g () before Mutex.unlock mutex)
+    fun run () =
+      let
+        val t0 = Time.now ()
+        val value =
+          (if locked (fn () => !stopped) then raise Thread.Interrupt else HolbuildDependencies.Done (f ()))
+          handle e => HolbuildDependencies.Failed e
+      in
+        locked (fn () => (outcome := SOME (value, Time.- (Time.now (), t0)); ConditionVar.broadcast finished))
+      end
+    val thread = Thread.fork (run, [])
+    fun wait () =
+      let
+        fun loop () =
+          case !outcome of
+              SOME result => result
+            | NONE => (ConditionVar.wait (finished, mutex); loop ())
+        val _ = Mutex.lock mutex
+        val (value, took) = loop ()
+        val _ = Mutex.unlock mutex
+      in
+        (HolbuildDependencies.outcome_value value, took)
+      end
+    fun stop () =
+      let
+        fun until_returned () =
+          if isSome (locked (fn () => !outcome)) then ()
+          else (HolbuildProcessGroup.kill_thread_children thread;
+                OS.Process.sleep (Time.fromMilliseconds 50);
+                until_returned ())
+      in
+        locked (fn () => stopped := true);
+        ignore (Thread.fork (until_returned, []))
+      end
+  in
+    {wait = wait, stop = stop}
+  end
+
+(* Whether action_checkpoints scans the script with one analyser process
+   (scan_with_proof_ir_plans), the scan that can be started early. *)
+fun scans_with_proof_ir_plans policy = proof_steps_enabled policy andalso proof_ir_enabled policy
+
+(* The theory's proof-step and checkpoint plan, from its script.  EARLY, if
+   given, waits for a scan_with_proof_ir_plans of this source that was
+   started before (exec-action starts it alongside its cache lookups). *)
+fun action_checkpoints_with early policy checkpoint_root (action : theory_action) source_text =
   let
     (* One analyser process finds the spans and plans their proofs, rather
        than one for each.  It reads the whole source, so when it fails no
        other request over the source is made: one would most likely fail
        the same way, and the theory builds without proof steps. *)
     val (scanned, source_spans) =
-      if proof_steps_enabled policy andalso proof_ir_enabled policy then
+      if scans_with_proof_ir_plans policy then
         let
           val scanned as {boundaries, errors, terminations, termination_error, ...} =
             detail_time_phase "build.exec.node.analyse_boundaries"
@@ -6279,7 +6335,10 @@ fun action_checkpoints policy checkpoint_root (action : theory_action) source_te
                   detail_time_phase "build.exec.node.analyse_terminations"
                     (fn () =>
                         detail_time_phase "build.exec.node.proof_ir_plan"
-                          (fn () => HolbuildTheorySpans.scan_with_proof_ir_plans (#source_file action) source_text)))
+                          (fn () =>
+                              case early of
+                                  SOME wait => wait ()
+                                | NONE => HolbuildTheorySpans.scan_with_proof_ir_plans (#source_file action) source_text)))
         in
           (SOME scanned,
            {source_boundaries = SOME {boundaries = boundaries, errors = errors},
@@ -6303,6 +6362,9 @@ fun action_checkpoints policy checkpoint_root (action : theory_action) source_te
      declaration_checkpoints = declaration_checkpoints,
      termination_diagnostics = termination_diagnostics}
   end
+
+fun action_checkpoints policy checkpoint_root action source_text =
+  action_checkpoints_with NONE policy checkpoint_root action source_text
 
 (* Runs a theory action in action root `root` with the plan above, keeping
    its checkpoints in checkpoint root `checkpoint_root`, again after
@@ -17046,7 +17108,7 @@ fun snapshot_outline stage logical snapshot =
    `toolchain` ensures the spec's HOL toolchain and returns it; AHEAD_PARENTS are
    the late parents (--ahead-parent), each its input key and spec; PIPELINE
    lets the theory build pipelined if its spec allows it. *)
-fun exec_action {spec_sha256, result_file, cache_cap, share_heaps, deps_heap_only, toolchain, ahead_parents, pipeline} =
+fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, deps_heap_only, toolchain, ahead_parents, pipeline} =
   let
     val cancelled = ref false
     val publishing_checkpoints = ref false
@@ -17130,6 +17192,32 @@ fun exec_action {spec_sha256, result_file, cache_cap, share_heaps, deps_heap_onl
     val light_records = ref (NONE : HolbuildActionResident.t option)
     (* A light build that passed though HOL found no file it asked for. *)
     exception LightRerun
+    (* The analyser's scan of the action's script, started alongside the
+       cache lookups (run_plain) for the build to take (take_early_scan):
+       the source it scans, WAIT and STOP as start_in_background gives. *)
+    val early_scan = ref NONE
+    fun stop_early_scan () =
+      case !early_scan of
+          SOME {stop, ...} => (early_scan := NONE; stop ())
+        | NONE => ()
+    (* The early scan's wait, if it scanned SOURCE_TEXT at SOURCE_FILE and
+       POLICY scans that way; the analyser's own time is phase analyserun.
+       Any other is stopped.  It stays early_scan until it is waited for,
+       so a build stopped before then still stops it. *)
+    fun take_early_scan policy source_file source_text =
+      case !early_scan of
+          SOME (scan as {wait, ...}) =>
+            if #source_file scan = source_file andalso #source_text scan = source_text andalso
+               scans_with_proof_ir_plans policy then
+              SOME (fn () =>
+                      let val (scanned, took) = wait ()
+                      in
+                        early_scan := NONE;
+                        phases := ("analyserun", Time.toMilliseconds took) :: !phases;
+                        scanned
+                      end)
+            else (stop_early_scan (); NONE)
+        | NONE => NONE
     (* A late parent's entry restores here, outside what the child may write;
        its outline in the other, and this action's own outline is copied to
        the third before it is published. *)
@@ -17368,15 +17456,24 @@ fun exec_action {spec_sha256, result_file, cache_cap, share_heaps, deps_heap_onl
         val _ = phase "reset" reset
         val spec_path = Path.concat(root, ".holbuild/action-spec")
         (* Only a spec the cache doesn't have is rejected; a failed fetch is
-           retryable. *)
+           retryable.  The worker hands over the spec it fetched already
+           (--spec-file), which must have the digest it was claimed by. *)
+        fun fetch_spec () =
+          case HolbuildRemoteCache.required (fn () =>
+                 HolbuildRemoteCache.fetch_unlisted_blob remote {hash = spec_sha256, dst = spec_path}) of
+              HolbuildCacheBackend.Hit => ()
+            | HolbuildCacheBackend.Miss => reject_spec ("the cache has no spec " ^ spec_sha256)
+            | HolbuildCacheBackend.Corrupt msg => raise action_failed InternalFailure ("cannot fetch the spec: " ^ msg)
+        fun take_spec file =
+          let val text = read_text file
+          in
+            if HolbuildHash.string_sha256 text = spec_sha256 then write_text spec_path text
+            else reject_spec ("the spec file " ^ file ^ " does not have digest " ^ spec_sha256)
+          end
         val _ =
           phase "spec" (fn () =>
-          (ensure_parent spec_path;
-           case HolbuildRemoteCache.required (fn () =>
-                  HolbuildRemoteCache.fetch_unlisted_blob remote {hash = spec_sha256, dst = spec_path}) of
-               HolbuildCacheBackend.Hit => ()
-             | HolbuildCacheBackend.Miss => reject_spec ("the cache has no spec " ^ spec_sha256)
-             | HolbuildCacheBackend.Corrupt msg => raise action_failed InternalFailure ("cannot fetch the spec: " ^ msg)))
+            (ensure_parent spec_path;
+             case spec_file of SOME file => take_spec file | NONE => fetch_spec ()))
         val spec_text = read_text spec_path
       in
         if String.isPrefix (run_spec_header ^ "\n") spec_text then run_script spec_text
@@ -17462,6 +17559,9 @@ fun exec_action {spec_sha256, result_file, cache_cap, share_heaps, deps_heap_onl
            plain ())
         else raise ActionFailed (kind, msg)
     and run_plain spec tc forced pipelined =
+      (run_plain_scanning spec tc forced pipelined before stop_early_scan ())
+      handle e => (stop_early_scan (); raise e)
+    and run_plain_scanning spec tc forced pipelined =
       let
         val _ = hydrate_steps := []
         (* A check-only action, or a target, which resumes from a checkpoint
@@ -17475,6 +17575,23 @@ fun exec_action {spec_sha256, result_file, cache_cap, share_heaps, deps_heap_onl
            before add_hydrate_steps ())
           handle e => (add_hydrate_steps (); raise e)
         val _ = light_records := Option.map #records light
+        (* The script's analysis, which the build needs before it restores,
+           runs while the lookups below do; one nobody takes is stopped. *)
+        val _ =
+          if not (scans_with_proof_ir_plans (spec_policy spec)) then ()
+          else
+            let
+              val source_file = in_root root (action_source_path (#package spec) (#path (#source spec)))
+              val source_text = read_text source_file
+              val {wait, stop} =
+                start_in_background (fn () => HolbuildTheorySpans.scan_with_proof_ir_plans source_file source_text)
+            in
+              early_scan := SOME {source_file = source_file, source_text = source_text, wait = wait, stop = stop}
+            end
+            (* The scan is only a head start: if the source can't be read
+               or no thread started, the build scans after the lookups, and
+               says what is wrong. *)
+            handle _ => ()
         fun known path = Option.mapPartial (fn records => Resident.file_hash records path) (!light_records)
         val (done, cutoff, earlier) =
           phase "cutoff" (fn () =>
@@ -17724,7 +17841,9 @@ fun exec_action {spec_sha256, result_file, cache_cap, share_heaps, deps_heap_onl
                 deferred_source (has_suspension_pruning tc) original_source
                   (discover_theorem_boundaries_strict (#source_file action) original_source)
                 handle Error msg => raise ActionFailed (ScriptFailure, "cannot defer the proofs: " ^ msg)
-            val checkpoints = phase "analyse" (fn () => action_checkpoints policy checkpoint_root action source_text)
+            val early = take_early_scan policy (#source_file action) source_text
+            val checkpoints =
+              phase "analyse" (fn () => action_checkpoints_with early policy checkpoint_root action source_text)
             val shared =
               if not share_heaps orelse not (checkpoint_enabled policy) then NONE
               else
