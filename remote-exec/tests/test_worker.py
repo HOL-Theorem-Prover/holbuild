@@ -20,6 +20,7 @@ from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -89,6 +90,8 @@ if [ -n "$HOLBUILD_FAKE_HANG" ]; then
 fi
 echo "$@" >> "$HOLBUILD_FAKE_LOG"
 env > "$HOLBUILD_FAKE_LOG.env"
+previous=
+for arg in "$@"; do [ "$previous" != --spec-file ] || cp "$arg" "$HOLBUILD_FAKE_LOG.spec"; previous=$arg; done
 # HOLBUILD_FAKE_PUBLISH: on TERM, publish for 3 s, then write INTERRUPTED, as exec-action does when interrupted
 if [ -n "$HOLBUILD_FAKE_PUBLISH" ]; then
   result=; previous=
@@ -1260,6 +1263,8 @@ def test_worker_runs_the_action_on_the_release_that_exported_it(
         "16",
         "--result",
         logs[1].read_text().split()[11],
+        "--spec-file",
+        logs[1].read_text().split()[13],
         "--share-heaps",
     ]
     held = (tmp_path / "protection").read_text().split()
@@ -1284,6 +1289,89 @@ def test_worker_passes_the_free_space_floor_only_to_releases_that_take_it(
     assert ("--cache-min-free-gb" in words) == floor
     if floor:
         assert words[words.index("--cache-min-free-gb") + 1] == "30"
+
+
+@pytest.mark.parametrize(("version", "handed"), [("0.15.25", False), ("0.15.26", True)])
+def test_worker_hands_the_spec_it_fetched_to_releases_that_take_it(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], version: str, handed: bool
+) -> None:
+    release_tarball(tmp_path / f"holbuild-{version}.tar.gz", version)
+    server.zstd_specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
+
+    run_one(
+        Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+        Protection(None, None), claim(), Phases(),
+    )
+
+    assert server.completed == [RECORD]
+    assert ("--spec-file" in logs[1].read_text().split()) == handed
+    spec = Path(f"{logs[1]}.spec")
+    # Decompressed: as exec-action would have fetched it.
+    assert (spec.read_text() if handed else None) == (server.zstd_specs[SPEC] if handed else None)
+    assert spec.exists() == handed
+
+
+def run_in_background(target: Callable[[], object]) -> threading.Thread:
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    return thread
+
+
+@pytest.mark.parametrize("registered", ["before", "after"])
+def test_the_result_is_reported_when_it_is_written_without_polling(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, registered: str,
+) -> None:
+    """With polls 30 s apart and a lease far from running out, only a wake reports the result before exec-action
+    exits. ``after``: the wake starts watching only once the result is there, which the look after it sees."""
+    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
+    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    monkeypatch.setattr(worker, "POLL_SECONDS", 30.0)
+    monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "20")
+    if registered == "after":
+        start = worker.ResultWake.start
+
+        def late(directory: str, process: subprocess.Popen[Any], wake: threading.Event) -> worker.ResultWake | None:
+            wait_for_file(Path(directory) / "result")
+            return start(directory, process, wake)
+
+        monkeypatch.setattr(worker.ResultWake, "start", late)
+    coordinator = Coordinator(server.url, "w")
+    thread = run_in_background(lambda: run_one(
+        coordinator, worker_args(tmp_path, server), releases(tmp_path, server), Protection(None, None),
+        {**claim(), "lease_s": 120}, Phases(),
+    ))
+    try:
+        deadline = time.monotonic() + 15
+        while not server.completed and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert server.completed == [RECORD]
+        assert not Path(f"{logs[1]}.after").exists()
+    finally:
+        # The fake exits on TERM after its result, which ends run_one.
+        with contextlib.suppress(ProcessLookupError, FileNotFoundError):
+            os.kill(int(Path(f"{logs[1]}.pid").read_text()), signal.SIGTERM)
+        thread.join(30)
+    assert not thread.is_alive()
+
+
+def test_an_exec_action_that_exits_without_a_result_is_seen_at_once(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
+    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    monkeypatch.setattr(worker, "POLL_SECONDS", 30.0)
+    monkeypatch.setenv("HOLBUILD_FAKE_CRASH", "KILL")
+    started = time.monotonic()
+
+    run_one(
+        Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+        Protection(None, None), {**claim(), "lease_s": 120}, Phases(),
+    )
+
+    # The fake runs 2 s before it is killed; a poll would have looked again after 30.
+    assert time.monotonic() - started < 15
+    assert len(server.completed) == 1
+    assert "failure=memory" in server.completed[0].splitlines()
 
 
 @pytest.mark.parametrize(

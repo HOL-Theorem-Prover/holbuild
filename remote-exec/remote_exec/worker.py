@@ -21,6 +21,7 @@ import math
 import os
 import random
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -52,6 +53,7 @@ MIN_FREE_FLOOR_RELEASE = (0, 14, 57)  # the first whose exec-action takes --cach
 MIN_SWEEP_ONLY_RELEASE = (0, 14, 60)  # the first whose exec-action takes --sweep-only
 MIN_PIPELINE_RELEASE = (0, 14, 75)  # the first whose exec-action takes --pipeline
 MIN_SHARE_DEPS_HEAP_RELEASE = (0, 14, 99)  # the first whose exec-action takes --share-deps-heap
+MIN_SPEC_FILE_RELEASE = (0, 15, 26)  # the first whose exec-action takes --spec-file
 CACHE_MIN_FREE_GB = 16  # --cache-min-free-gb's default: the free space the cache cap keeps on the cache's disk for writers it doesn't count
 
 
@@ -88,7 +90,8 @@ IDLE_EXIT_SECONDS = 600
 # a request it accepted is answered rather than given up on and repeated.
 REQUEST_TIMEOUT_S = 15.0
 CHECKPOINT_PUBLISH_SECONDS = 15
-# How often a running exec-action is checked for exit and for its result, and how often its HOL children are.
+# How often a running exec-action is checked for exit and for its result where the worker can't wait for them
+# (ResultWake), and for letting go of the action root after its result; how often its HOL children are.
 POLL_SECONDS = 0.1
 HOL_SAMPLE_SECONDS = 1.0
 # How long exec-action may go on after its result is reported: publishing checkpoints for later actions, which parks
@@ -446,10 +449,12 @@ class Protection:
 @dataclass(frozen=True)
 class SpecHead:
     """What the worker reads of an action spec: the holbuild release that runs it, and its dependency context's key,
-    which the worker reports with the result for the coordinator's placement (Coordinator._learn_locality)."""
+    which the worker reports with the result for the coordinator's placement (Coordinator._learn_locality); and the
+    spec itself, which it hands to exec-action rather than have it fetched again."""
 
     version: str
     deps_key: str | None
+    text: bytes = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -489,7 +494,7 @@ class Releases:
         # exec-action checks the spec itself; a deps-key that isn't one line of a SHA-256 is only left unreported.
         deps_keys = [line.removeprefix("deps-key=") for line in lines if line.startswith("deps-key=")]
         deps_key = deps_keys[0] if len(deps_keys) == 1 and SHA256.fullmatch(deps_keys[0]) else None
-        return SpecHead(versions[0], deps_key)
+        return SpecHead(versions[0], deps_key, spec)
 
     def _fetch_spec(self, spec_sha256: str, path: str, digest: str) -> bytes | None:
         """The body at ``path`` on the first node ranked by ``digest`` that has it; None when every node answers
@@ -1123,7 +1128,7 @@ def exec_action_env(*, version: str, discovery_config: str | None = None) -> dic
 
 def exec_action_command(
     args: argparse.Namespace, holbuild: str, version: str, spec: str, result: str, max_heap_mb: int | None,
-    ahead_parents: list[dict[str, str]], *, pipeline: bool = False,
+    ahead_parents: list[dict[str, str]], *, pipeline: bool = False, spec_file: str | None = None,
 ) -> list[str]:
     command = [holbuild, "--remote-cache", args.remote_cache]
     command += ["--max-heap", str(effective_max_heap(args, max_heap_mb))]
@@ -1133,6 +1138,9 @@ def exec_action_command(
     if tuple(map(int, version.split("."))) >= MIN_FREE_FLOOR_RELEASE:
         command += ["--cache-min-free-gb", str(args.cache_min_free_gb)]
     command += ["--result", result]
+    # An older release fetches the spec itself.
+    if spec_file is not None and tuple(map(int, version.split("."))) >= MIN_SPEC_FILE_RELEASE:
+        command += ["--spec-file", spec_file]
     if args.share_heaps:
         command.append("--share-heaps")
     # An older release has no deps-heap-only mode: it shares nothing then.
@@ -1406,6 +1414,69 @@ def read_result(path: str) -> str | None:
         return None
 
 
+# inotify(7)'s events for a file created in, or renamed into, a watched directory.
+IN_CREATE, IN_MOVED_TO = 0x100, 0x80
+
+
+class ResultWake:
+    """Sets ``wake`` when a file appears in exec-action's scratch directory (its result, which it renames into place
+    whole, or its outline) and when exec-action exits, so that the worker waits for those instead of looking every
+    POLL_SECONDS. The worker looks once after ``start``, which sees what came before it; a wake, what comes after.
+    Where inotify or pidfd_open(2) aren't available, ``start`` gives None and the worker polls."""
+
+    @classmethod
+    def start(cls, directory: str, process: subprocess.Popen[Any], wake: threading.Event) -> "ResultWake | None":
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            inotify = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        except (AttributeError, OSError):
+            return None
+        if inotify < 0:
+            return None
+        try:
+            if libc.inotify_add_watch(inotify, os.fsencode(directory), IN_CREATE | IN_MOVED_TO) < 0:
+                raise OSError(ctypes.get_errno(), "inotify_add_watch")
+            pidfd = os.pidfd_open(process.pid)
+        except (AttributeError, OSError):
+            os.close(inotify)
+            return None
+        return cls(inotify, pidfd, wake)
+
+    def __init__(self, inotify: int, pidfd: int, wake: threading.Event) -> None:
+        self.inotify = inotify
+        self.pidfd = pidfd
+        self.wake = wake
+        # Closing the write end stops the thread.
+        self.stop_read, self.stop_write = os.pipe()
+        self.thread = threading.Thread(target=self._watch, daemon=True)
+        self.thread.start()
+
+    def close(self) -> None:
+        os.close(self.stop_write)
+        self.thread.join()
+
+    def _watch(self) -> None:
+        poller = select.poll()
+        for fd in (self.inotify, self.pidfd, self.stop_read):
+            poller.register(fd, select.POLLIN)
+        try:
+            while True:
+                ready = {fd for fd, _ in poller.poll()}
+                if self.stop_read in ready:
+                    return
+                if self.inotify in ready:
+                    with contextlib.suppress(BlockingIOError):
+                        while os.read(self.inotify, 4096):
+                            pass
+                    self.wake.set()
+                if self.pidfd in ready:
+                    self.wake.set()
+                    return
+        finally:
+            for fd in (self.inotify, self.pidfd, self.stop_read):
+                os.close(fd)
+
+
 def execute(
     args: argparse.Namespace,
     releases: Releases,
@@ -1447,6 +1518,10 @@ def execute(
         return failed_record(spec, "unavailable", DRAINING)
     with tempfile.TemporaryDirectory() as scratch:
         result = os.path.join(scratch, "result")
+        # The spec as the worker fetched it; exec-action checks it against its digest.
+        spec_file = os.path.join(scratch, "spec")
+        with open(spec_file, "wb") as file:
+            file.write(head.text)
         # Its own session, so a lost lease stops holbuild's HOL children with it.
         cooperate_dir = None if args.cooperate_dir is None else os.path.realpath(args.cooperate_dir)
         spans = ExecSpans()
@@ -1454,11 +1529,12 @@ def execute(
         process = subprocess.Popen(
             exec_action_command(
                 args, holbuild, version, spec, result, claim.get("max_heap_mb"), ahead_parents,
-                pipeline=claim.get("pipeline", False),
+                pipeline=claim.get("pipeline", False), spec_file=spec_file,
             ),
             env=exec_action_env(version=version, discovery_config=releases.discovery_config),
             start_new_session=True
         )
+        waker = ResultWake.start(scratch, process, drain.wake)
         drained_out = lost = handed = False
         # exec-action writes its result (atomically) before publishing for later actions; it is reported then,
         # and the worker waits for the rest without the lease, at most POST_RESULT_SECONDS: with a reaper, only
@@ -1473,6 +1549,8 @@ def execute(
         told_outline = False
         try:
             while process.poll() is None:
+                # Cleared before the looks below, so that whatever happens after them ends the wait at the end.
+                drain.wake.clear()
                 if reported is None:
                     if lease.check():
                         lost = True
@@ -1508,14 +1586,24 @@ def execute(
                 if drain.remaining() == 0:
                     drained_out = reported is None and process.poll() is None
                     break
-                drain.wake.clear()
-                drain.wake.wait(min(POLL_SECONDS, drain.remaining()))
+                now = time.monotonic()
+                if reported is None and waker is not None:
+                    # Woken by the result, the outline, exec-action's exit, a drain or a lost lease; the lease's
+                    # expiry and the next HOL sample are looked at on time.
+                    wait = min(drain.remaining(), max(0.0, lease.expires - now))
+                    if cooperate_dir is not None:
+                        wait = min(wait, max(0.0, sampled + HOL_SAMPLE_SECONDS - now))
+                else:
+                    wait = min(POLL_SECONDS, drain.remaining())
+                drain.wake.wait(wait)
                 # HOL is sampled once a second, as walking /proc each poll would cost more than it tells.
                 now = time.monotonic()
                 if reported is None and cooperate_dir is not None and now - sampled >= HOL_SAMPLE_SECONDS:
                     spans.step(now - stepped, hol=runs_hol(process.pid, cooperate_dir))
                     stepped = sampled = now
         finally:
+            if waker is not None:
+                waker.close()
             if hard_stop is not None:
                 hard_stop.cancel()
             timed_out = seen > 0 and time.monotonic() - seen >= POST_RESULT_SECONDS

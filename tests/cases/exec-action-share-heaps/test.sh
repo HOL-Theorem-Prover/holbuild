@@ -430,9 +430,11 @@ require_grep "later failure" "$tmpdir/v4a.log"
 resumed v4a "failed-prefix checkpoint in t3" "failed_prefix checkpoint"
 [[ "$(grep -cx "$failed_prefix_key" "$tmpdir/control/no-cache-gets")" -ge 1 ]] || {
   echo "v4a did not revalidate the failed-prefix manifest" >&2; exit 1; }
-# A failed action's record still has the HOL child's phases and the resume.
+# A failed action's record still has the HOL child's phases and the resume,
+# and the analyser's own time (analyserun): its scan ran alongside the cache
+# lookups, and selected the checkpoint resumed above and the byte offset below.
 for step in resfpn resstepn resboundary holload holsalvage holrewind holleaves holtactics holprint holsave resbyten \
-            reset cap rstmodhash holplan holreplay holresume holgap holtail holexit holdriver; do
+            reset cap rstmodhash holplan holreplay holresume holgap holtail holexit holdriver analyse analyserun; do
   grep -qE "^phase-ms=(.*,)?$step:[0-9]+(,|\$)" "$tmpdir/v4a.result" || {
     echo "v4a's record lacks phase $step:" >&2; cat "$tmpdir/v4a.result" >&2; exit 1; }
 done
