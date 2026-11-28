@@ -309,6 +309,8 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                  defer : checkpoint -> deferral}) =
   let
     val n = size source
+    (* Once: it walks the whole source, and every theorem's factories use it. *)
+    val code_pragma = generated_code_pragma source
     val deferred = ref 0
     fun one_line text = String.map (fn #"\n" => #" " | c => c) text
     fun source_slice i j = String.substring(source, i, j - i)
@@ -364,7 +366,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                 val theorem_pragma = resume_at theorem_start
                 val boundary_pragma = resume_at boundary
                 fun factories_suffix factories =
-                  ")) (let\n" ^ generated_code_pragma source ^ "in " ^ factories ^ " end)"
+                  ")) (let\n" ^ code_pragma ^ "in " ^ factories ^ " end)"
                 fun emit setup opening closing after =
                   loop boundary rest
                     (boundary_pragma ::
@@ -454,7 +456,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
     val prelude_text = prelude ()
     val start_pragma = resume_at start_offset
   in
-    String.concat [generated_code_pragma source, prelude_text, file_pragma source_name, start_pragma,
+    String.concat [code_pragma, prelude_text, file_pragma source_name, start_pragma,
                    loop start_offset (sorted_events ()) []]
   end
 
