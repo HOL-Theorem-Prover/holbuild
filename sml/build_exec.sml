@@ -17198,7 +17198,10 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
     val early_scan = ref NONE
     fun stop_early_scan () =
       case !early_scan of
-          SOME {stop, ...} => (early_scan := NONE; stop ())
+          SOME {stop, ...} =>
+            (* A scan that can't be stopped (no thread to stop it in) ends
+               on its own; the action's verdict stands. *)
+            (early_scan := NONE; stop () handle _ => ())
         | NONE => ()
     (* The early scan's wait, if it scanned SOURCE_TEXT at SOURCE_FILE and
        POLICY scans that way; the analyser's own time is phase analyserun.
@@ -17575,8 +17578,10 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
            before add_hydrate_steps ())
           handle e => (add_hydrate_steps (); raise e)
         val _ = light_records := Option.map #records light
-        (* The script's analysis, which the build needs before it restores,
-           runs while the lookups below do; one nobody takes is stopped. *)
+        (* The script's analysis with proof steps, which the build needs
+           before it restores, runs while the lookups below do; one nobody
+           takes is stopped.  Without proof steps the boundary scan runs
+           after them, as before. *)
         val _ =
           if not (scans_with_proof_ir_plans (spec_policy spec)) then ()
           else
