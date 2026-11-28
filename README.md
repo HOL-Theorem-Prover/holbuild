@@ -2850,7 +2850,8 @@ make test
 ```
 
 On Linux the suite needs `strace`, which the `bounded-writes` case uses to
-check the size of every file write; the case skips without OpenSSL 3's
+check the size of every file write and `exec-action-share-heaps` to check
+that restored states are linked from the checkpoint store; `bounded-writes` skips without OpenSSL 3's
 `libcrypto`, without which holbuild links cached blobs instead of copying them.
 
 The runner sets `HOLBUILD_PLAN_RECORD=check` unless it is already set, so

@@ -204,9 +204,15 @@ store_intact() {
 # traced_worker NAME ARGS...: worker NAME ARGS..., with the link and symlink
 # calls of the worker and its children in $tmpdir/NAME.links: the action's
 # checkpoint tree is emptied after its result, so how its states were placed
-# shows only in the calls that placed them.
-command -v strace > /dev/null || { echo "strace is required" >&2; exit 1; }
+# shows only in the calls that placed them.  Traced on Linux only, with
+# strace; elsewhere the link checks are skipped.
+trace_links=
+if [[ $(uname -s) == Linux ]]; then
+  command -v strace > /dev/null || { echo "strace is required" >&2; exit 1; }
+  trace_links=1
+fi
 traced_worker() {
+  [[ -n $trace_links ]] || { worker "$@"; return; }
   local name=$1 real=$HOLBUILD_BIN
   cat > "$tmpdir/traced-holbuild" <<SH
 #!/usr/bin/env bash
@@ -218,9 +224,11 @@ SH
 
 # store_linked VERSION THEOREM: VERSION placed THEOREM's failed prefix with a
 # hard link from the checkpoint store (or across file systems, which v10
-# covers for contexts, a symbolic one).
+# covers for contexts, a symbolic one) that succeeded: a failed link falls
+# back to a copy that rstcopykb doesn't count.
 store_linked() {
-  grep -qE "checkpoint-store/[^\"]*\",( AT_FDCWD,)? \"[^\"]*/\.failed/$2_failed_prefix\.save\"" "$tmpdir/$1.links" || {
+  [[ -n $trace_links ]] || return 0
+  grep -qE "checkpoint-store/[^\"]*\",( AT_FDCWD,)? \"[^\"]*/\.failed/$2_failed_prefix\.save\".* = 0\$" "$tmpdir/$1.links" || {
     echo "version $1 did not link $2's failed prefix from the store:" >&2; cat "$tmpdir/$1.links" >&2; exit 1; }
 }
 
@@ -508,12 +516,14 @@ v4b_steps=$(restored_steps v4b)
 # Its restored failed prefix is the store's blob, linked rather than copied:
 # only the sidecars were copied, fewer kilobytes than the state holds.
 store_linked v4b t3
-state=$(sed -n 's/^[0-9]* *[a-z]*(\(AT_FDCWD, \)\?"\([^"]*checkpoint-store\/[^"]*\)".*\/\.failed\/t3_failed_prefix\.save".*/\2/p' \
-          "$tmpdir/v4b.links" | head -1)
-state_kb=$(( $(stat -c %s "$state") / 1024 ))
-(( $(phase_ms v4b rstcopykb) < state_kb )) || {
-  echo "v4b copied $(phase_ms v4b rstcopykb) KiB with a $state_kb KiB failed prefix:" >&2
-  cat "$tmpdir/v4b.result" >&2; exit 1; }
+if [[ -n $trace_links ]]; then
+  state=$(sed -n 's/^[0-9]* *[a-z]*(\(AT_FDCWD, \)\?"\([^"]*checkpoint-store\/[^"]*\)".*\/\.failed\/t3_failed_prefix\.save".* = 0$/\2/p' \
+            "$tmpdir/v4b.links" | head -1)
+  state_kb=$(( $(stat -c %s "$state") / 1024 ))
+  (( $(phase_ms v4b rstcopykb) < state_kb )) || {
+    echo "v4b copied $(phase_ms v4b rstcopykb) KiB with a $state_kb KiB failed prefix:" >&2
+    cat "$tmpdir/v4b.result" >&2; exit 1; }
+fi
 store_intact v4b
 # Under machine memory admission a resumed check's record has the time its
 # child took to be admitted, and holload starts once it was: here first with
