@@ -161,7 +161,7 @@ open(path, "w").write("\n".join(lines))
 PY
 }
 
-all_fields=(fields.input_key=match fields.action_bytes=match fields.verdict=match fields.diagnostics=match fields.exit_status=match fields.json_events=match)
+all_fields=(fields.input_key=match fields.action_bytes=match fields.verdict=match fields.exit_status=match)
 
 # The first check sends A and B, of which no record is written; the second
 # sends B alone and writes the record the third uses.
@@ -177,16 +177,16 @@ echo "PASS record written for a batch of the target alone"
 
 write_b 2
 check match 0
-shadow match state=submitted sampled=True matches=6 mismatches=0 "${all_fields[@]}"
+shadow match state=submitted sampled=True matches=4 mismatches=0 "${all_fields[@]}"
 write_b 3 A 'FAIL_TAC "edit 3"'
 check match-fail 1
-shadow match-fail state=submitted sampled=True matches=6 mismatches=0 "${all_fields[@]}"
+shadow match-fail state=submitted sampled=True matches=4 mismatches=0 "${all_fields[@]}"
 # A failure the client can't report asks for a local build: exit 75 on
 # either path.
 echo "rr:BTheory memory" > "$state/fail-kind"
 write_b 3m
 check match-memory 75
-shadow match-memory state=submitted sampled=True matches=6 mismatches=0 "${all_fields[@]}"
+shadow match-memory state=submitted sampled=True matches=4 mismatches=0 "${all_fields[@]}"
 echo "PASS fast path matches the full path on a pass and a failure"
 
 # Unsampled, the fast path's batch is the only one sent, before planning,
@@ -207,9 +207,9 @@ echo "PASS fast path's action is the one sent, on a pass and a failure"
 
 # Each outcome field, spoiled on the fast side, is counted as a mismatch.
 write_b 4
-HOLBUILD_TEST_RESUBMIT_SHADOW_PERTURB=verdict,diagnostics,exit_status,json_events check perturbed 0
-shadow perturbed state=submitted matches=2 mismatches=4 fields.action_bytes=match fields.verdict=mismatch \
-  fields.diagnostics=mismatch fields.exit_status=mismatch fields.json_events=mismatch
+HOLBUILD_TEST_RESUBMIT_SHADOW_PERTURB=verdict,exit_status check perturbed 0
+shadow perturbed state=submitted matches=2 mismatches=2 fields.action_bytes=match fields.verdict=mismatch \
+  fields.exit_status=mismatch
 # A stale record field makes the action differ.
 spoil_record p 2 '' "$(printf '0%.0s' {1..64})"
 write_b 5
@@ -220,8 +220,16 @@ shadow stale-spec state=submitted matches=1 mismatches=1 fields.action_bytes=mis
 spoil_record a 0 kind= other
 write_b 5k
 HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check plan-key 0
-shadow plan-key state=declined "reason=the plan's input key differs" matches=0 mismatches=1 fields.input_key=mismatch
-require_grep "POST /v1/batches/b[0-9]*/cancel" "$state/requests.log"
+# The fast batch, sent first, is the one cancelled; the full path's,
+# which decides, carries the plan's key.
+mapfile -t sent < <(grep -o 'remote batch b[0-9]*' "$tmpdir/plan-key.log" | cut -d' ' -f3)
+[[ ${#sent[@]} -eq 2 ]] || { echo "wanted the fast and the full batch: ${sent[*]}" >&2; exit 1; }
+fast_key=$(awk '$1 == "action" { print $2 }' "$state/${sent[0]}.batch")
+plan_key=$(awk '$1 == "action" { print $2 }' "$state/${sent[1]}.batch")
+shadow plan-key state=declined "reason=the plan's input key differs" matches=0 mismatches=1 fields.input_key=mismatch \
+  "detail=input_key: plan $plan_key, fast $fast_key"
+require_grep "POST /v1/batches/${sent[0]}/cancel" "$state/requests.log"
+! grep -q "POST /v1/batches/${sent[1]}/cancel" "$state/requests.log" || { echo "the deciding batch was cancelled" >&2; exit 1; }
 echo "PASS each kind of mismatch is counted"
 
 # Declines, each with its reason.
@@ -248,6 +256,14 @@ shadow timing state=declined "reason=the execution options changed"
 write_b 12
 check timing-reset 0
 shadow timing-reset state=declined "reason=the execution options changed"
+# HOLBUILD_PIPELINE, like other HOLBUILD_* settings that decide the build,
+# is in the plan record's fingerprint, which names the record.
+write_b 12p
+HOLBUILD_PIPELINE=off check pipeline 0
+shadow pipeline state=declined "reason=no re-submit record"
+write_b 12q
+check pipeline-reset 0
+shadow pipeline-reset state=submitted mismatches=0
 
 sed -i 's/simp\[\]/simp[] (* A edited *)/' "$project/src/AScript.sml"
 write_b 13
@@ -311,15 +327,15 @@ check cached 0
 shadow cached state=declined "reason=a cache holds the action" matches=0
 echo "PASS fast path declines on an action a cache holds"
 
-# With --json, the event streams are compared too.
+# With --json, as without it.
 write_b 20 'A bool'
 check json-reset 0 --json
 shadow json-reset state=declined "reason=the execution options changed"
 write_b 21 'A bool'
 check json 0 --json
-shadow json state=submitted matches=6 mismatches=0 "${all_fields[@]}"
+shadow json state=submitted matches=4 mismatches=0 "${all_fields[@]}"
 require_grep '"event"' "$tmpdir/json.log"
-echo "PASS fast path matches the full path's --json events"
+echo "PASS fast path matches the full path with --json"
 
 # The script unchanged since a passing check: its outputs are current, and
 # the full path sends nothing.

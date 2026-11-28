@@ -2414,13 +2414,11 @@ compares; a full path that exported no action, one other than the fast
 path's, or whose export failed, is an `action_bytes` mismatch. `fields` gives `match` or
 `mismatch` for `input_key` (the plan's against the fast path's, on every
 submitted build) and, when sampled, `action_bytes` (the action's input key,
-spec and blobs), `verdict`, `diagnostics`, `exit_status` and `json_events`,
-counted in `matches` and `mismatches`, with `detail` saying what differed,
+spec and blobs), `verdict` and `exit_status`, counted in `matches` and `mismatches`, with `detail` saying what differed,
 and `fast_ms` is the fast path's time. Both paths share one batch, so the
 fast path's verdict and exit status are the batch's answer for its action,
 except where the tail both share asks for a local build (exit 75, as for a
-worker out of memory), which it would on either path; its diagnostics and
-events are the build's own. When the script changed while the batch ran,
+worker out of memory), which it would on either path. When the script changed while the batch ran,
 the outcomes aren't compared, and `detail` says so.
 
 Supervisors can set `HOLBUILD_COMMAND_RECORD` to a destination file and

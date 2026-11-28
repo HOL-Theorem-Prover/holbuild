@@ -15,20 +15,20 @@
    or directory, changed dependency facts, a batch that came back for
    missing inputs, or an edit that landed while the check ran.
 
-   It also declines when the local or remote cache already holds the
-   action, as the full path then sends nothing.
+   It also declines when the theory's outputs are current here, or the
+   local or remote cache already holds the action, as the full path then
+   sends nothing.
 
    The fast path decides: its action is sent before the full path plans,
    and the plan is made while the batch runs, for the full path's tail to
    follow it, restore the outputs and report a failure.  A plan whose
    input key for the theory isn't the fast path's has the batch cancelled
    and the full path send its own.  A sampled share of the checks also
-   runs the full path's export and compares it, and the outcomes, with the
-   fast path's, as shadow mode did; the command summary's resubmit_shadow
+   runs the full path's export and compares it, and the verdict and exit
+   status, with the fast path's; the command summary's resubmit_shadow
    field says how each check went.  With one batch for both, the fast
    path's outcome is the batch's answer for its action, so the outcomes
-   differ only where the full path's tail changes the answer or the script
-   changed under the check. *)
+   differ only where the full path's tail changes the answer. *)
 structure HolbuildResubmit =
 struct
 
@@ -364,7 +364,6 @@ val followed_once = ref false
 val edited = ref false
 (* The batch's answer for the fast path's action: "done" or "failed". *)
 val fast_state = ref (NONE : string option)
-val json_events = ref ""
 
 (* One check in sample_every runs the full path's comparison too; a test
    sets HOLBUILD_TEST_RESUBMIT_SAMPLE to 1 for every check, 0 for none. *)
@@ -527,8 +526,6 @@ fun check_followed () =
             else (edited := true; detail := "outcomes: not compared, an edit landed while the check ran" :: !detail))
        | NONE => ())
 
-fun observe_json line = if active () then json_events := HolbuildHash.string_sha256 (!json_events ^ line) else ()
-
 (* The outcomes of a sampled check, compared at exit: the fast path's is
    the batch's answer for its action; the full path's is what the command
    reported.  A test names in HOLBUILD_TEST_RESUBMIT_SHADOW_PERTURB the
@@ -556,16 +553,12 @@ fun compare_outcomes () =
         else case !fast_state of SOME "done" => "pass" | SOME "failed" => "fail" | _ => "none"
       val fast_exit =
         if local_build then "75" else case fast_verdict of "pass" => "0" | "fail" => "1" | _ => "none"
-      val diagnostics =
-        HolbuildHash.string_sha256 (String.concatWith "\n" (map #3 (!HolbuildCommandSummary.failures)))
       fun field name full fast_value =
         let val fast_value = fast name fast_value
         in compare name (full = fast_value) ("full " ^ full ^ ", fast " ^ fast_value) end
     in
       field "verdict" full_verdict fast_verdict;
-      field "diagnostics" diagnostics diagnostics;
-      field "exit_status" (Int.toString exit) fast_exit;
-      field "json_events" (!json_events) (!json_events)
+      field "exit_status" (Int.toString exit) fast_exit
     end
 
 (* The command summary's resubmit_shadow: "submitted" when the fast path's
@@ -598,6 +591,5 @@ fun summary_fields () =
         end
 
 val _ = HolbuildCommandSummary.extra_fields := summary_fields
-val _ = J.json_event := observe_json
 
 end

@@ -1876,13 +1876,15 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
             (fn batch =>
                let val (response, timing) = submit_batch batch
                in
+                 (* Registered first, until its follow ends, so that an
+                    interrupt from now on cancels it. *)
+                 (case response of
+                      HolbuildRemoteExec.Ok batch_id => HolbuildRemoteExec.register url batch_id
+                    | HolbuildRemoteExec.Refused _ => ());
                  HolbuildToolchain.append_timing timing;
-                 (* Registered from now until its follow ends, so that an
-                    interrupt cancels it. *)
                  (case response of
                       HolbuildRemoteExec.Ok batch_id =>
-                        (HolbuildRemoteExec.register url batch_id;
-                         HolbuildStatus.message_stderr ("holbuild: remote batch " ^ batch_id ^ "\n"))
+                        HolbuildStatus.message_stderr ("holbuild: remote batch " ^ batch_id ^ "\n")
                     | HolbuildRemoteExec.Refused _ => ());
                  response
                end)
