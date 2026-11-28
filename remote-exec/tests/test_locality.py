@@ -1213,6 +1213,26 @@ async def test_the_last_host_is_the_host_of_the_latest_finished_action_that_save
     assert coordinator.last_host == {}
 
 
+@pytest.mark.parametrize("target", [True, False])
+async def test_a_build_killed_without_a_record_takes_the_last_host_only_as_a_target(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, target: bool
+) -> None:
+    """``b`` ran on host-1, then a build of it on host-2 was killed before it wrote a record, as by the OOM killer:
+    as a target it saved checkpoints as it ran, so host-2 is its last host; as a non-target it saved none."""
+    monkeypatch.setattr(coordinator_module, "LOCALITY_HOLD_SECONDS", 0)  # no build is left for its holder here
+    await run_on(http, cache, "host-1", "b0", "b", D1)
+    await submit_as(http, "b1", "b")
+    claimed = await claim_on(http, "host-2")
+    assert claimed is not None and claimed["theory"] == "pkg:b", claimed
+    record = (
+        f"holbuild-action-result-v1\nspec={spec('b1')}\ninput-key=\nstatus=failed\nfailure=memory\n"
+        f"memory-cause=sigkill-unknown\ndetail=killed\n{'checkpoint-target=true' if target else ''}\n"
+    )
+
+    assert (await complete(http, claimed["attempt_token"], record)).status_code == 200
+    assert coordinator.last_host == {"pkg:b": "host-2" if target else "host-1"}
+
+
 @pytest.mark.parametrize("claiming", [False, True])
 async def test_a_build_left_for_its_last_host_waits_at_most_the_hold_and_counts_until_that_host_claims(
     http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, claiming: bool
@@ -1324,6 +1344,8 @@ async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last
         cache.keys.add(ac_key(f"c{i}"))
         failure = None if outcome == "built" else outcome
         record = result(f"c{i}", "failed" if failure else "built", failure)
+        held = {host: dict(keys) for host, keys in coordinator.host_keys.items()}
         assert (await complete(http, claimed["attempt_token"], record)).status_code == 200
+        coordinator.host_keys = held  # its host holds the theory once the check finished on the fleet
 
     assert (repeats, on_last) == (821, 821 if locality else 260)  # the fleet's claimers: 260

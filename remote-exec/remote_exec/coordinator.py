@@ -2827,8 +2827,9 @@ class Coordinator:
     def _learn_locality(self, host_id: str, theory: str, result: Result, *, build: bool) -> None:
         """Take the dependency context ``result`` reports for ``theory``, which ran on ``host_id``, and the host as the
         theory's last (see _level) if the action was a ``build`` that saved checkpoints: a checkpoint target, or one
-        that failed with a prefix to save; not a run, which only loads the theory, a cache hit, a passing non-target,
-        or one under no-checkpoint-saves or skip-checkpoints. A host that failed an action for its own reasons
+        whose exec-action failed with a prefix to save; not a run, which only loads the theory, a cache hit, a
+        passing non-target, one killed before it wrote a record (which the worker wrote, with no input key) unless a
+        target, or one under no-checkpoint-saves or skip-checkpoints. A host that failed an action for its own reasons
         forgets the action's theory and context, so its retry isn't sent back there."""
         learned = self.theory_deps.get(theory)
         if result.deps_key is not None:
@@ -2844,7 +2845,8 @@ class Coordinator:
                 del self.last_host[theory]
         elif result.status != "failed" or result.failure in RAN_FAILURES:
             self._ran_on(host_id, theory)
-            saved = result.status == "failed" or (result.checkpoint_target and result.status != "cached")
+            prefix = result.status == "failed" and result.input_key is not None
+            saved = prefix or (result.checkpoint_target and result.status != "cached")
             if build and saved and result.checkpoint_saves:
                 self.last_host.pop(theory, None)
                 self.last_host[theory] = host_id
