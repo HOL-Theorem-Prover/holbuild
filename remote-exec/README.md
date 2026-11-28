@@ -546,9 +546,10 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   report) together, for 30 minutes after the host's last worker went quiet;
   a host loses those of an action that failed for an infrastructure reason.
   A host holds a theory's checkpoints if the theory ran there, its newest
-  ones if the theory's latest finished action that saved checkpoints (not
-  a run, a cache hit, nor one under `no-checkpoint-saves` or
-  `skip-checkpoints`, which its worker reports) ran there,
+  ones if the theory's latest finished action that saved checkpoints (a
+  checkpoint target, or a failure with a prefix to save; not a run, a cache
+  hit, a passing non-target, nor one under `no-checkpoint-saves` or
+  `skip-checkpoints`, as its worker reports) ran there,
   else possibly its context, whose heap a cold host fetches from the cache. Only hosts
   below the scale-in line count as holders: where the hosts, in packing
   order and counting each host's leases and its other workers that take
@@ -1139,8 +1140,12 @@ the fields as for a claim, from a worker that isn't claiming, as while it waits 
 `POST /v1/work/<attempt_token>/complete` with the `holbuild-action-result-v1`
 record `exec-action --result` wrote as the body (`text/plain`), to which the
 worker adds a `deps-key=<sha256>` line with the spec's dependency context
-when the spec has one, and to a `memory` failure a `max-heap-mb=<n>` line with
-the `--max-heap` it ran `exec-action` under
+when the spec has one, a `checkpoint-saves=false` line when the spec says
+`no-checkpoint-saves=true` or `skip-checkpoints=true` (a record without it
+counts as allowed to save), a `checkpoint-target=true` line when the spec
+says `checkpoint-target=true` (a record without it counts as a non-target,
+which saves only a failed prefix), and to a `memory` failure a
+`max-heap-mb=<n>` line with the `--max-heap` it ran `exec-action` under
 
 - 200 `{"accepted": true}`; for a lease its batch revoked, only the record's
   log is kept

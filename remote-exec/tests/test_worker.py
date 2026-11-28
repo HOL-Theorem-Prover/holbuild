@@ -1307,9 +1307,10 @@ def test_worker_adds_the_specs_dependency_context_to_the_result_it_reports(
 @pytest.mark.parametrize(
     ("lines", "added"),
     [("option no-checkpoint-saves=true\n", "checkpoint-saves=false\n"), ("option no-checkpoint-saves=false\n", ""),
-     ("option skip-checkpoints=true\n", "checkpoint-saves=false\n"), ("action-text\noption no-checkpoint-saves=true\n", "")],
+     ("option skip-checkpoints=true\n", "checkpoint-saves=false\n"), ("action-text\noption no-checkpoint-saves=true\n", ""),
+     ("option checkpoint-target=true\n", "checkpoint-target=true\n"), ("action-text\noption checkpoint-target=true\n", "")],
 )
-def test_worker_reports_that_the_spec_saves_no_checkpoints(
+def test_worker_reports_whether_the_spec_saves_checkpoints(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], lines: str, added: str
 ) -> None:
     release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")

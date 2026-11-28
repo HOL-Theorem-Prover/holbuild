@@ -62,9 +62,11 @@ async def run_on(
     saves: bool = True,
     cached: bool = False,
     action_class: str = "build",
+    target: bool = True,
 ) -> None:
     """Build ``name`` of ``pkg:<theory>`` on ``host`` (or run a script in it: ``action_class``), its worker
-    reporting ``deps_key``, and that it saved no checkpoints unless ``saves``; a cache hit if ``cached``."""
+    reporting ``deps_key``, that it saved no checkpoints unless ``saves``, and that it was a checkpoint target if
+    ``target``; a cache hit if ``cached``."""
     await submit_as(http, name, theory, action_class=action_class)
     claimed = await claim_on(http, host, rank)
     assert claimed is not None and claimed["theory"] == f"pkg:{theory}", claimed
@@ -72,6 +74,8 @@ async def run_on(
     extra = {} if deps_key is None else {"deps_key": deps_key}
     if not saves:
         extra["checkpoint_saves"] = "false"
+    if target:
+        extra["checkpoint_target"] = "true"
     record = result(name, "failed" if failure else "cached" if cached else "built", failure, **extra)
     assert (await complete(http, claimed["attempt_token"], record)).status_code == 200
 
@@ -296,8 +300,12 @@ def test_result_records_carry_an_optional_deps_key() -> None:
 def test_result_records_carry_whether_the_action_saved_checkpoints() -> None:
     assert parse_result(result("a", "built", checkpoint_saves="false")).checkpoint_saves is False
     assert parse_result(result("a", "built")).checkpoint_saves is True
+    assert parse_result(result("a", "built", checkpoint_target="true")).checkpoint_target is True
+    assert parse_result(result("a", "built")).checkpoint_target is False
     with pytest.raises(FormatError, match="checkpoint-saves"):
         parse_result(result("a", "built", checkpoint_saves="no"))
+    with pytest.raises(FormatError, match="checkpoint-target"):
+        parse_result(result("a", "built", checkpoint_target="yes"))
 
 
 def counts(coordinator: Coordinator, *names: str) -> dict[str, int]:
@@ -1186,9 +1194,9 @@ async def test_a_host_that_ran_a_theory_earlier_leaves_it_to_the_host_that_ran_i
 async def test_the_last_host_is_the_host_of_the_latest_finished_action_that_saved_checkpoints(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``b`` ran on host-1, then a probe of it under no-checkpoint-saves on host-2, a cache hit on host-3 and a script
-    run in it on host-3, which saved nothing newer: host-1 stays its last host, until ``b`` ran on host-2, and then
-    until an infrastructure failure there."""
+    """``b`` ran on host-1, then a probe of it under no-checkpoint-saves on host-2, and on host-3 a cache hit, a
+    script run in it and a passing build of it as a dependency of another target, which saved nothing newer: host-1
+    stays its last host, until ``b`` ran on host-2, and then until an infrastructure failure there."""
     monkeypatch.setattr(coordinator_module, "LOCALITY_HOLD_SECONDS", 0)  # no build is left for its holder here
     await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof")
     await run_on(http, cache, "host-2", "b1", "b", D1, failure="proof", saves=False)
@@ -1197,6 +1205,7 @@ async def test_the_last_host_is_the_host_of_the_latest_finished_action_that_save
     assert (coordinator._level("host-1", "pkg:b"), coordinator._level("host-2", "pkg:b")) == (3, 2)
     await run_on(http, cache, "host-3", "b4", "b", D1, cached=True)
     await run_on(http, cache, "host-3", "b5", "b", D1, action_class="run")
+    await run_on(http, cache, "host-3", "b6", "b", D1, target=False)
     assert coordinator.last_host == {"pkg:b": "host-1"}
     await run_on(http, cache, "host-2", "b2", "b", D1)
     assert coordinator.last_host == {"pkg:b": "host-2"}
