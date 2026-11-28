@@ -6307,9 +6307,7 @@ fun start_in_background f =
                 until_returned ())
       in
         locked (fn () => stopped := true);
-        (* With no thread to stop it in, stop it here: a scan it stops
-           returns at once. *)
-        ignore (Thread.fork (until_returned, [])) handle _ => until_returned ()
+        ignore (Thread.fork (until_returned, []))
       end
   in
     {wait = wait, stop = stop}
@@ -17200,7 +17198,10 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
     val early_scan = ref NONE
     fun stop_early_scan () =
       case !early_scan of
-          SOME {stop, ...} => (early_scan := NONE; stop ())
+          SOME {stop, ...} =>
+            (* A scan that can't be stopped (no thread to stop it in) ends
+               on its own; the action's verdict stands. *)
+            (early_scan := NONE; stop () handle _ => ())
         | NONE => ()
     (* The early scan's wait, if it scanned SOURCE_TEXT at SOURCE_FILE and
        POLICY scans that way; the analyser's own time is phase analyserun.
