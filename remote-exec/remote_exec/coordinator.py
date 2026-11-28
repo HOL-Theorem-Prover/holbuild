@@ -2111,6 +2111,8 @@ class Coordinator:
                         {"id": batch_id},
                     )
                 ).first()
+                if disconnected is not None and await disconnected():
+                    return None
                 row = None
                 depth = self.settings.ahead_depth_limit
                 waiting = 0
