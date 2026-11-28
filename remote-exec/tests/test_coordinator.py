@@ -1841,29 +1841,30 @@ async def test_rechecking_tail_host_defers_ready_work_to_a_better_waiter(
 ) -> None:
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 0.01)
     attempts = 0
-    checks = 0
+    first_attempt_finished = False
     batch_id = ""
     claim_once = coordinator._claim
     wake = asyncio.get_running_loop().create_future()
     waiter = (["high", "standard"], _claim_rank(["high", "standard"], "host-a"), wake, False)
 
     async def counted(tiers: list[str], worker: str, *rest: Any) -> Any:
-        nonlocal attempts
+        nonlocal attempts, first_attempt_finished
         attempts += 1
-        return await claim_once(tiers, worker, *rest)
+        claimed = await claim_once(tiers, worker, *rest)
+        first_attempt_finished = True
+        return claimed
 
     async def disconnected() -> bool:
-        nonlocal checks, batch_id
-        checks += 1
-        if checks == 1:
-            # The polling claim has left claim_waiters, so this ready action doesn't wake it.
+        nonlocal batch_id
+        if first_attempt_finished and not batch_id:
+            # The tail has tried once and is outside claim_waiters, so the ready action doesn't wake it.
             batch_id = await submit(http, ["a"])
             coordinator.claim_waiters.append(waiter)
-        return checks == 2
+        return False
 
     monkeypatch.setattr(coordinator, "_claim", counted)
-    assert await coordinator.claim(["high", "standard"], "tail", 10, disconnected, "host-b") is None
-    assert checks == 2 and attempts == 1
+    assert await coordinator.claim(["high", "standard"], "tail", 0.5, disconnected, "host-b") is None
+    assert attempts == 1
     assert await states(http, batch_id) == {"a": "ready"}
     coordinator.claim_waiters.remove(waiter)
     claimed = await coordinator.claim(["high", "standard"], "preferred", host_id="host-a")
@@ -2495,27 +2496,28 @@ async def test_a_disconnected_ahead_claim_after_candidates_read_leases_nothing(
 
 
 async def test_a_disconnected_claim_after_its_ahead_turn_leases_nothing(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     batch_id = UUID(await submit(http, ["a", "b"], [("b", "a")], speculative_loading="1"))
     parent = await coordinator.claim(["standard"], "parent")
     assert parent is not None and parent.theory == "pkg:a"
 
-    gone_state = False
+    disconnected = False
 
     async def gone() -> bool:
-        return gone_state
+        return disconnected
 
-    turn = coordinator._ahead_turn(batch_id)
-    await turn.__aenter__()
-    waiting = asyncio.create_task(coordinator.claim(["standard"], "w", 30, gone, ahead=True))
-    try:
-        await wait_until(lambda: coordinator.ahead_turns[batch_id].claims == 2 or waiting.done())
-        assert not waiting.done()
-        gone_state = True
-    finally:
-        await turn.__aexit__(None, None, None)
-    assert await asyncio.wait_for(waiting, 10) is None
+    def unexpected_lease(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("disconnected claim tried to lease an action")
+
+    monkeypatch.setattr(coordinator, "_lease", unexpected_lease)
+    async with asyncio.TaskGroup() as claims:
+        async with coordinator._ahead_turn(batch_id):
+            waiting = claims.create_task(coordinator.claim(["standard"], "w", 30, gone, ahead=True))
+            await wait_until(lambda: coordinator.ahead_turns[batch_id].claims == 2 or waiting.done(), 5)
+            assert not waiting.done()
+            disconnected = True
+        assert await asyncio.wait_for(waiting, 5) is None
     assert await states(http, batch_id) == {"a": "running", "b": "waiting"}
 
 
