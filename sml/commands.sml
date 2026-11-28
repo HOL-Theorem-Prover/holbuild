@@ -1877,21 +1877,25 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                let val (response, timing) = submit_batch batch
                in
                  HolbuildToolchain.append_timing timing;
+                 (* Registered from now until its follow ends, so that an
+                    interrupt cancels it. *)
                  (case response of
                       HolbuildRemoteExec.Ok batch_id =>
-                        HolbuildStatus.message_stderr ("holbuild: remote batch " ^ batch_id ^ "\n")
+                        (HolbuildRemoteExec.register url batch_id;
+                         HolbuildStatus.message_stderr ("holbuild: remote batch " ^ batch_id ^ "\n"))
                     | HolbuildRemoteExec.Refused _ => ());
                  response
                end)
         (* The plan, and the fast path's batch if the plan sends the same
            action; else that batch is cancelled, for the full path to send
            its own, and the decline noted. *)
+        fun cancel_fast batch_id = (HolbuildRemoteExec.unregister (); ignore (HolbuildRemoteExec.cancel url batch_id))
         fun plan_and_confirm () =
           let
             val planned as ({plan, ...}, _, keys) = plan_build_with true
             fun drop reason =
               case fast_batch of
-                  SOME batch_id => (HolbuildResubmit.note_decline reason; ignore (HolbuildRemoteExec.cancel url batch_id); NONE)
+                  SOME batch_id => (HolbuildResubmit.note_decline reason; cancel_fast batch_id; NONE)
                 | NONE => (HolbuildResubmit.stop (); NONE)
             val confirmed =
               case HolbuildBuildPlan.root_nodes plan of
@@ -1903,20 +1907,17 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                            SOME batch_id =>
                              if HolbuildResubmit.confirm_plan (HolbuildBuildPlan.input_key_for (keys ()) root)
                              then SOME batch_id
-                             else (ignore (HolbuildRemoteExec.cancel url batch_id); NONE)
+                             else (cancel_fast batch_id; NONE)
                          | NONE => NONE)
                 | _ => drop "the plan has more than one root"
           in
             (planned, confirmed)
           end
         val (({index, entry_plan, plan, toolchain_key, components, ...}, build_options, keys), fast_batch) =
-          (case fast_batch of
-               SOME batch_id => HolbuildRemoteExec.while_followed url batch_id plan_and_confirm
-             | NONE => plan_and_confirm ())
+          plan_and_confirm ()
           handle Thread.Interrupt => raise Thread.Interrupt
                | e => ((case fast_batch of
-                            SOME batch_id => (HolbuildResubmit.note_decline "planning failed";
-                                              ignore (HolbuildRemoteExec.cancel url batch_id))
+                            SOME batch_id => (HolbuildResubmit.note_decline "planning failed"; cancel_fast batch_id)
                           | NONE => ());
                        raise e)
         (* Writes the re-submit record of the check whose batch held only EXPORTED. *)
@@ -2589,11 +2590,16 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                       val key = HolbuildBuildPlan.input_key_for keys (hd (HolbuildBuildPlan.root_nodes plan))
                     in
                       (* A sampled check exports as the full path would, for
-                         the comparison, and sends nothing. *)
+                         the comparison, and sends nothing.  The root is
+                         forced, so that the batch's own result, once
+                         published, isn't taken for a cache hit; forcing
+                         changes nothing in its action.  A failure only
+                         counts: the batch still decides. *)
                       if HolbuildResubmit.comparing () then
-                        ignore (export (not detach) [] [])
-                        handle HolbuildBuildExec.Error reason =>
-                          HolbuildResubmit.compare "action_bytes" false ("the full path's export failed: " ^ reason)
+                        ignore (export (not detach) [] [key])
+                        handle Thread.Interrupt => raise Thread.Interrupt
+                             | HolbuildBuildExec.Error reason => HolbuildResubmit.export_failed reason
+                             | e => HolbuildResubmit.export_failed (General.exnMessage e)
                       else ();
                       submitted_keys := [key];
                       HolbuildRemoteExec.while_followed url batch_id (fn () => finish [] [] (SOME [key]) batch_id)
@@ -2675,6 +2681,10 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
             val _ = HolbuildCommandSummary.observe_plan project actual
           in remote_build_plan arguments attached fast_batch end
       end
+      (* The fast path's batch stays registered until its follow starts: a
+         failure before then cancels it. *)
+      handle Thread.Interrupt => raise Thread.Interrupt
+           | e => (HolbuildRemoteExec.cancel_followed (); raise e)
   in
     case mode of
         ExportActionSpecs {upload} =>

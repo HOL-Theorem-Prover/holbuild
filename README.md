@@ -2405,11 +2405,13 @@ when the fast path's batch decided the build, and `declined` with a `reason`
 when the full path did (no record, a changed toolchain, action toolchain
 key, runtime, command line or scratch inputs, a changed file, directory or
 file mode, changed dependency facts, an action the local or remote cache
-already holds, a batch that came back for missing inputs, a plan whose
-input key differs, or an edit that landed while the build ran). One build
-in ten is `sampled`: it also runs the full path's export, sending nothing,
-and compares; a full path that exported no action, or one other than the
-fast path's, is an `action_bytes` mismatch. `fields` gives `match` or
+already holds or whose outputs are current here, a batch that came back for
+missing inputs, a plan whose input key differs, or an edit that landed
+before the plan was made). An interrupt or a failure before the build
+follows the batch cancels it. One build in ten is `sampled`: it also runs
+the full path's export, with the theory forced, sending nothing, and
+compares; a full path that exported no action, one other than the fast
+path's, or whose export failed, is an `action_bytes` mismatch. `fields` gives `match` or
 `mismatch` for `input_key` (the plan's against the fast path's, on every
 submitted build) and, when sampled, `action_bytes` (the action's input key,
 spec and blobs), `verdict`, `diagnostics`, `exit_status` and `json_events`,
@@ -2418,8 +2420,8 @@ and `fast_ms` is the fast path's time. Both paths share one batch, so the
 fast path's verdict and exit status are the batch's answer for its action,
 except where the tail both share asks for a local build (exit 75, as for a
 worker out of memory), which it would on either path; its diagnostics and
-events are the build's own. Those can differ from the full path's only when
-the script changed while the build ran.
+events are the build's own. When the script changed while the batch ran,
+the outcomes aren't compared, and `detail` says so.
 
 Supervisors can set `HOLBUILD_COMMAND_RECORD` to a destination file and
 `HOLBUILD_COMMAND_RECORD_PID` to the process ID which will exec holbuild.

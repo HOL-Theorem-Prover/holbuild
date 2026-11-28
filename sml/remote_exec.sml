@@ -596,6 +596,11 @@ fun while_followed url batch_id f =
    f () before followed := NONE)
   handle e => (followed := NONE; raise e)
 
+(* Registers a batch sent before the build can follow it, as followed until
+   a follow of it ends (while_followed) or unregister. *)
+fun register url batch_id = followed := SOME (url, batch_id)
+fun unregister () = followed := NONE
+
 (* Whoever interrupts a build may kill it soon after, so this waits briefly. *)
 val interrupt_cancel_seconds = 5
 

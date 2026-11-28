@@ -54,6 +54,8 @@ type record =
    script : {path : string, cache_path : string, deps : HolbuildDependencies.t},
    (* The theory as its batch line names it: package:logical name. *)
    name : string,
+   (* The theory's output metadata. *)
+   metadata : string,
    action : {head : string list, tail : string list},
    spec : BE.spec_parts,
    scratch : string list,
@@ -78,7 +80,7 @@ fun identity {runtime, action_toolchain_key} =
 (* ---- Encoding, as the plan record's ---- *)
 
 fun encode ({fingerprint, identity, toolchain = {hol, state, racy}, members, dirs, files, input_dirs,
-             script = {path, cache_path, deps}, name, action = {head, tail},
+             script = {path, cache_path, deps}, name, metadata, action = {head, tail},
              spec = {runtime, toolchain_line, deps_key, target, body, options, timing, files = spec_files},
              scratch, blobs} : record) =
   String.concat
@@ -87,7 +89,7 @@ fun encode ({fingerprint, identity, toolchain = {hol, state, racy}, members, dir
       PR.line "I" [PR.items identity],
       PR.line "T" [PR.stamp_text hol, PR.stamp_text state, PR.bool_text racy],
       PR.line "S" ([PR.check_text path, PR.check_text cache_path] @ PR.deps_fields deps),
-      PR.line "n" [PR.check_text name],
+      PR.line "n" [PR.check_text name, PR.check_text metadata],
       PR.line "a" [PR.items head, PR.items tail],
       PR.line "p" [PR.check_text runtime, PR.check_text toolchain_line, PR.check_text deps_key,
                    PR.items target, PR.items body, PR.items options, PR.items timing, PR.items spec_files],
@@ -105,7 +107,8 @@ fun encode ({fingerprint, identity, toolchain = {hol, state, racy}, members, dir
 fun decode text : record =
   let
     val fingerprint = ref NONE val identity = ref NONE val toolchain = ref NONE val script = ref NONE
-    val action = ref NONE val spec = ref NONE val scratch = ref NONE val name = ref NONE val complete = ref false
+    val action = ref NONE val spec = ref NONE val scratch = ref NONE val name = ref NONE val metadata = ref NONE
+    val complete = ref false
     val members = ref [] val dirs = ref [] val files = ref [] val input_dirs = ref [] val blobs = ref []
     val split = PR.split_items
     fun deps [loads, uses, extra_deps, extra_outputs, holdep_mentions] =
@@ -124,7 +127,7 @@ fun decode text : record =
                   toolchain := SOME {hol = PR.parse_stamp hol, state = PR.parse_stamp state, racy = PR.parse_bool racy}
               | (#"S", path :: cache_path :: facts) =>
                   script := SOME {path = path, cache_path = cache_path, deps = deps facts}
-              | (#"n", [value]) => name := SOME value
+              | (#"n", [value, path]) => (name := SOME value; metadata := SOME path)
               | (#"a", [head, tail]) => action := SOME {head = split head, tail = split tail}
               | (#"p", [runtime, toolchain_line, deps_key, target, body, options, timing, spec_files]) =>
                   spec := SOME {runtime = runtime, toolchain_line = toolchain_line, deps_key = deps_key,
@@ -152,7 +155,7 @@ fun decode text : record =
     else
       {fingerprint = get (!fingerprint), identity = get (!identity), toolchain = get (!toolchain),
        members = rev (!members), dirs = rev (!dirs), files = rev (!files), input_dirs = rev (!input_dirs),
-       script = get (!script), name = get (!name), action = get (!action), spec = get (!spec), scratch = get (!scratch),
+       script = get (!script), name = get (!name), metadata = get (!metadata), action = get (!action), spec = get (!spec), scratch = get (!scratch),
        blobs = rev (!blobs)}
   end
 
@@ -182,7 +185,7 @@ fun write project (plan_record : PR.t) {runtime, action_toolchain_key}
        members = #members plan_record, dirs = #dirs plan_record, files = #files plan_record,
        input_dirs = #input_dirs plan_record,
        script = {path = path, cache_path = BP.dependency_cache_path source, deps = deps},
-       name = BP.package node ^ ":" ^ BP.logical_name node,
+       name = BP.package node ^ ":" ^ BP.logical_name node, metadata = BE.metadata_path project node,
        action = action_parts, spec = spec_parts, scratch = scratch, blobs = kept}
   in
     PR.write_record (OS.Path.concat (record_dir project, #fingerprint plan_record)) (encode record);
@@ -315,9 +318,14 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint} =
         {input_key = input_key, action_text = action_text, source_hash = hash,
          source_size = Position.fromInt size, scratch_hashes = map #2 scratch}
     val _ = mark "assemble"
-    (* The full path sends no action a cache holds: it restores it. *)
+    (* The full path sends no action whose outputs are current here, nor
+       one a cache holds: it restores it. *)
     val _ =
-      if (Option.isSome (HolbuildCache.get_action (HolbuildCache.cache_root ()) input_key) orelse
+      if (case BE.current_metadata (#metadata record) of
+              SOME text => BE.metadata_input_key_matches input_key text
+            | NONE => false)
+      then decline "the theory's outputs are current"
+      else if (Option.isSome (HolbuildCache.get_action (HolbuildCache.cache_root ()) input_key) orelse
          (case HolbuildRemoteCacheConfig.url () of
               SOME url => Option.isSome (HolbuildRemoteCache.get_action (HolbuildRemoteCache.remote url) input_key)
             | NONE => decline "no remote cache"))
@@ -352,6 +360,8 @@ val compared = ref ([] : (string * bool) list)
 val detail = ref ([] : string list)
 val exported_once = ref false
 val followed_once = ref false
+(* Whether the script changed while the batch ran. *)
+val edited = ref false
 (* The batch's answer for the fast path's action: "done" or "failed". *)
 val fast_state = ref (NONE : string option)
 val json_events = ref ""
@@ -379,6 +389,11 @@ fun note_decline reason =
 fun compare field matched what =
   (compared := (field, matched) :: !compared;
    if matched then () else detail := (field ^ ": " ^ what) :: !detail)
+
+(* A sampled check's full-path export that failed: counted once, and the
+   fast path's batch still decides. *)
+fun export_failed what =
+  (exported_once := true; compare "action_bytes" false ("the full path's export failed: " ^ what))
 
 (* Whether the full path's comparison runs: on a sampled check whose batch
    the fast path sent. *)
@@ -498,8 +513,9 @@ fun observe_action (key, state) =
     | NONE => ()
 
 (* After the first batch is followed, on a sampled check, whether the
-   script is still the one the fast path read: one that changed has it
-   report on bytes no longer there. *)
+   script is still the one the fast path read: one that changed has the
+   tail report on bytes no longer there, so the outcomes aren't compared.
+   The batch still decided the check. *)
 fun check_followed () =
   if !followed_once orelse not (comparing ()) then ()
   else
@@ -508,9 +524,7 @@ fun check_followed () =
          SOME {script, hash, ...} =>
            (HolbuildHolSharedCache.wait_test_gate "HOLBUILD_TEST_RESUBMIT_FOLLOWED_GATE";
             if (HolbuildHash.file_sha256 script handle _ => "") = hash then ()
-            else (List.app (fn field => compare field false "the script changed under the check")
-                    ["verdict", "diagnostics", "exit_status", "json_events"];
-                  note_decline "an edit landed while the check ran"))
+            else (edited := true; detail := "outcomes: not compared, an edit landed while the check ran" :: !detail))
        | NONE => ())
 
 fun observe_json line = if active () then json_events := HolbuildHash.string_sha256 (!json_events ^ line) else ()
@@ -523,6 +537,7 @@ fun compare_outcomes () =
   if not (comparing ()) then ()
   else if not (!exported_once) then compare "action_bytes" false "the full path exported no action"
   else if not (List.exists (fn (field, matched) => field = "action_bytes" andalso matched) (!compared)) then ()
+  else if !edited then ()
   else
     let
       val perturbed =

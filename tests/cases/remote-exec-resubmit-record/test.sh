@@ -299,8 +299,9 @@ write_b 19 'A bool'
 # The client opens the gate only if the fast path was ready; don't hang if not.
 timeout 60 bash -c 'echo go > "$1"' _ "$gate" || { echo "the check never reached the gate" >&2; exit 1; }
 wait "$landed_pid"
-shadow landed state=declined "reason=an edit landed while the check ran" fields.action_bytes=match \
-  fields.verdict=mismatch fields.diagnostics=mismatch fields.exit_status=mismatch fields.json_events=mismatch
+# The batch still decides; its outcomes aren't compared.
+shadow landed state=submitted matches=2 mismatches=0 fields.action_bytes=match fields.input_key=match \
+  fields.verdict=None "detail~outcomes: not compared, an edit landed while the check ran"
 echo "PASS fast path declines on each change it can't take"
 
 # A script back to a version the cache holds: the full path restores it
@@ -319,3 +320,11 @@ check json 0 --json
 shadow json state=submitted matches=6 mismatches=0 "${all_fields[@]}"
 require_grep '"event"' "$tmpdir/json.log"
 echo "PASS fast path matches the full path's --json events"
+
+# The script unchanged since a passing check: its outputs are current, and
+# the full path sends nothing.
+batches_before=$(ls "$state"/*.batch | wc -l)
+check current 0 --json
+shadow current state=declined "reason=the theory's outputs are current" matches=0
+[[ $(ls "$state"/*.batch | wc -l) -eq $batches_before ]] || { echo "a batch was sent" >&2; exit 1; }
+echo "PASS fast path declines on current outputs"
