@@ -988,9 +988,10 @@ async def test_a_claim_whose_worker_left_as_the_endpoint_answered_gives_its_acti
     left = False
     release_unheld = coordinator.release_unheld
 
-    async def leaving(*args: Any) -> None:
+    async def leaving(worker: str, held: str | None, before: datetime) -> None:
         nonlocal left
-        await release_unheld(*args)
+        assert held is not None
+        await release_unheld(worker, held, before)
         left = True
 
     async def gone(_: Request) -> bool:
@@ -1007,9 +1008,12 @@ async def test_a_claim_whose_worker_left_as_the_endpoint_answered_gives_its_acti
             ),
             {"batch_id": batch_id},
         )
-    response = await http.post("/v1/work/claim", json={"tier": "standard", "worker": "w9"}, headers=WORKER)
-    assert response.status_code == 204 and left
-    await coordinator.released()
+    # Exceed the combined interruption and attempt budgets on the same action.
+    for _ in range(coordinator.settings.max_interruptions + coordinator.settings.max_attempts + 1):
+        left = False
+        response = await http.post("/v1/work/claim", json={"tier": "standard", "worker": "w9"}, headers=WORKER)
+        assert response.status_code == 204 and left
+        await coordinator.released()
     (action,) = (await batch(http, batch_id))["actions"]
     assert (
         action["state"], action["attempts"], action["interruptions"], action["last_failure"], action["failure_detail"]
@@ -2478,29 +2482,42 @@ async def test_a_disconnected_ahead_claim_after_candidates_read_leases_nothing(
     parent = await coordinator.claim(["standard"], "parent")
     assert parent is not None and parent.theory == "pkg:a"
 
+    reading = asyncio.Event()
+    disconnected = False
+    ahead_candidates = coordinator._ahead_candidates
+
+    async def queued() -> Any:
+        reading.set()
+        return await ahead_candidates()
+
     async def gone() -> bool:
-        return True
+        return disconnected
 
-    calls = 0
-    claim_ahead = coordinator._claim_ahead
+    def unexpected_claim(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("disconnected claim continued after reading ahead candidates")
 
-    async def spy(*args: Any, **kwargs: Any) -> Any:
-        nonlocal calls
-        calls += 1
-        return await claim_ahead(*args, **kwargs)
-
-    monkeypatch.setattr(coordinator, "_claim_ahead", spy)
-    assert await coordinator.claim(["standard"], "w", disconnected=gone, ahead=True) is None
-    assert calls == 0
+    monkeypatch.setattr(coordinator, "_ahead_candidates", queued)
+    monkeypatch.setattr(coordinator, "_claim", unexpected_claim)
+    monkeypatch.setattr(coordinator, "_claim_ahead", unexpected_claim)
+    async with asyncio.TaskGroup() as claims:
+        async with coordinator.ahead_lock:
+            waiting = claims.create_task(coordinator.claim(["standard"], "w", 30, gone, ahead=True))
+            await asyncio.wait_for(reading.wait(), 5)
+            disconnected = True
+        assert await asyncio.wait_for(waiting, 5) is None
     assert await states(http, batch_id) == {"a": "running", "b": "waiting"}
 
 
+@pytest.mark.parametrize("ready_build", [False, True])
 async def test_a_disconnected_claim_after_its_ahead_turn_leases_nothing(
-    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, ready_build: bool
 ) -> None:
-    batch_id = UUID(await submit(http, ["a", "b"], [("b", "a")], speculative_loading="1"))
+    batch_id = UUID(await submit(http, ["a", "b"], [("b", "a")], speculative_loading="1", priority="1"))
     parent = await coordinator.claim(["standard"], "parent")
     assert parent is not None and parent.theory == "pkg:a"
+    if ready_build:
+        # The claim tries the higher-priority load-ahead action before this ready build.
+        ready_batch = await submit(http, ["c"])
 
     disconnected = False
 
@@ -2518,7 +2535,9 @@ async def test_a_disconnected_claim_after_its_ahead_turn_leases_nothing(
             assert not waiting.done()
             disconnected = True
         assert await asyncio.wait_for(waiting, 5) is None
-    assert await states(http, batch_id) == {"a": "running", "b": "waiting"}
+    assert await states(http, str(batch_id)) == {"a": "running", "b": "waiting"}
+    if ready_build:
+        assert await states(http, ready_batch) == {"c": "ready"}
 
 
 async def test_a_waiting_claim_finds_an_action_another_coordinator_process_made_ready(
