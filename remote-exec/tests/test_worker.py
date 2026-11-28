@@ -2865,6 +2865,48 @@ def test_worker_stops_an_action_when_process_tree_anonymous_memory_exceeds_cap(
         assert child_status.read_text().split()[2] == "Z"
 
 
+def test_worker_reports_memory_when_the_cap_trips_as_it_reads_the_child_result(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
+    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "60")
+    monkeypatch.setattr(worker, "HOL_SAMPLE_SECONDS", 0.05)
+    result_read = threading.Event()
+    action_killed = threading.Event()
+
+    def sample(pids: set[int]) -> tuple[int, tuple[str, int, int] | None]:
+        if not result_read.is_set():
+            return 0, None
+        pid = int(Path(f"{logs[1]}.pid").read_text())
+        assert pid in pids
+        return 20000 * 1024, ("holbuild", pid, 20000 * 1024)
+
+    kill_group = worker.kill_group
+    read_result = worker.read_result
+
+    def kill(process: subprocess.Popen) -> None:
+        kill_group(process)
+        action_killed.set()
+
+    def read(path: str) -> str | None:
+        record = read_result(path)
+        if record is not None:
+            result_read.set()
+            assert action_killed.wait(10), "worker did not kill the action during result selection"
+        return record
+
+    monkeypatch.setattr(worker, "process_tree_anon_kib", sample)
+    monkeypatch.setattr(worker, "kill_group", kill)
+    monkeypatch.setattr(worker, "read_result", read)
+    run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+            Protection(None, None), claim(), Phases())
+
+    (record,) = server.completed
+    result = parse_result(record)
+    assert (result.failure, result.memory_cause) == ("memory", "worker-anon-cap")
+
+
 def test_worker_caps_memory_after_the_result_and_reaper_handoff(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
