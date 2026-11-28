@@ -1,5 +1,6 @@
 # One-theory edit checks claimed on the fleet in a 33-minute window, in claim order: the theory, the host whose
 # worker claimed it and how it ended. Theories and hosts are renamed; see test_locality.py's replay.
+# None was a no-checkpoint-saves probe or a cache hit, so each one moves its theory's last host.
 t1 h1 proof
 t2 h1 built
 t3 h1 proof

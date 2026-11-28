@@ -57,9 +57,10 @@ async def run_on(
     failure: str | None = None,
     rank: int = 0,
     saves: bool = True,
+    cached: bool = False,
 ) -> None:
     """Build ``name`` of ``pkg:<theory>`` on ``host``, its worker reporting ``deps_key``, and that it saved no
-    checkpoints unless ``saves``."""
+    checkpoints unless ``saves``; a cache hit if ``cached``."""
     await submit_as(http, name, theory)
     claimed = await claim_on(http, host, rank)
     assert claimed is not None and claimed["theory"] == f"pkg:{theory}", claimed
@@ -67,7 +68,7 @@ async def run_on(
     extra = {} if deps_key is None else {"deps_key": deps_key}
     if not saves:
         extra["checkpoint_saves"] = "false"
-    record = result(name, "failed" if failure else "built", failure, **extra)
+    record = result(name, "failed" if failure else "cached" if cached else "built", failure, **extra)
     assert (await complete(http, claimed["attempt_token"], record)).status_code == 200
 
 
@@ -1181,27 +1182,34 @@ async def test_a_host_that_ran_a_theory_earlier_leaves_it_to_the_host_that_ran_i
 async def test_the_last_host_is_the_host_of_the_latest_finished_action_that_saved_checkpoints(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``b`` ran on host-1, then a probe of it under no-checkpoint-saves on host-2, which saved nothing newer: host-1
-    stays its last host, until an infrastructure failure there."""
+    """``b`` ran on host-1, then a probe of it under no-checkpoint-saves on host-2 and a cache hit on host-3, which
+    saved nothing newer: host-1 stays its last host, until ``b`` ran on host-2, and then until an infrastructure
+    failure there."""
     monkeypatch.setattr(coordinator_module, "LOCALITY_HOLD_SECONDS", 0)  # no build is left for its holder here
     await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof")
     await run_on(http, cache, "host-2", "b1", "b", D1, failure="proof", saves=False)
 
     assert coordinator.last_host == {"pkg:b": "host-1"}
     assert (coordinator._level("host-1", "pkg:b"), coordinator._level("host-2", "pkg:b")) == (3, 2)
+    await run_on(http, cache, "host-3", "b4", "b", D1, cached=True)
+    assert coordinator.last_host == {"pkg:b": "host-1"}
     await run_on(http, cache, "host-2", "b2", "b", D1)
     assert coordinator.last_host == {"pkg:b": "host-2"}
     await run_on(http, cache, "host-2", "b3", "b", D1, failure="internal")
     assert coordinator.last_host == {}
 
 
+@pytest.mark.parametrize("claiming", [False, True])
 async def test_a_build_left_for_its_last_host_waits_at_most_the_hold_and_counts_until_that_host_claims(
-    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, claiming: bool
 ) -> None:
-    """Only ``b1`` is ready and host-2 ran ``b`` last: host-1, which ran it before, takes it once the hold ends, as
-    host-2 has no claim waiting; host-2's next claim counts the time since."""
+    """Only ``b1`` is ready and host-2 ran ``b`` last: host-1, which ran it before, takes it once the hold ends,
+    counted as host-2 having no claim under way unless one is (``claiming``: one woken that hasn't claimed yet);
+    host-2's next claim counts the time since."""
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)  # only the hold's end ends the wait in time
     ran_on(coordinator, "b", "host-1", "host-2")
+    if claiming:
+        coordinator.claiming[("host-2", "host-2-w")] += 1
     await submit_as(http, "b1", "b")
     loop = asyncio.get_running_loop()
     started = loop.time()
@@ -1211,12 +1219,34 @@ async def test_a_build_left_for_its_last_host_waits_at_most_the_hold_and_counts_
     assert claimed is not None and claimed.theory == "pkg:b"
     assert coordinator_module.LOCALITY_HOLD_SECONDS <= loop.time() - started < 5
     assert counts(coordinator, "last_hold_expired", "last_not_waiting", "last_reclaims") == {
-        "last_hold_expired": 1, "last_not_waiting": 1, "last_reclaims": 0
+        "last_hold_expired": 1, "last_not_waiting": 0 if claiming else 1, "last_reclaims": 0
     }
     await submit_as(http, "a1", "a")
 
     assert await claim_on(http, "host-2") is not None
     assert coordinator.locality.last_reclaims == 1
+
+
+async def test_the_time_until_the_last_host_claims_again_runs_from_the_end_of_the_hold(
+    http: httpx.AsyncClient, coordinator: Coordinator
+) -> None:
+    """host-1 leaves ``b1`` to host-2, which ran ``b`` last, and takes it well after the hold ended: host-2's next
+    claim counts the time from the hold's end, not from host-1's claim."""
+    ran_on(coordinator, "b", "host-1", "host-2")
+    await submit_as(http, "b1", "b")
+    loop = asyncio.get_running_loop()
+    assert await coordinator.claim(["standard"], "host-1-w", 0, host_id="host-1") is None
+    ended = loop.time() + coordinator_module.LOCALITY_HOLD_SECONDS  # the hold began during that claim
+    await asyncio.sleep(2 * coordinator_module.LOCALITY_HOLD_SECONDS)
+
+    claimed = await coordinator.claim(["standard"], "host-1-w", 0, host_id="host-1")
+    taken = loop.time()
+    await submit_as(http, "a1", "a")
+
+    assert claimed is not None and claimed.theory == "pkg:b"
+    assert await claim_on(http, "host-2") is not None
+    assert coordinator.locality.last_reclaims == 1
+    assert coordinator.locality.last_reclaim_ms_total >= round((taken - ended) * 1000)
 
 
 async def test_claims_count_whether_the_theory_s_last_host_was_known_and_kept(

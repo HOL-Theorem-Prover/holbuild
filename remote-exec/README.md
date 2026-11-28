@@ -546,8 +546,9 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   report) together, for 30 minutes after the host's last worker went quiet;
   a host loses those of an action that failed for an infrastructure reason.
   A host holds a theory's checkpoints if the theory ran there, its newest
-  ones if the theory's latest finished action that could save checkpoints
-  (not one under `no-checkpoint-saves`, which its worker reports) ran there,
+  ones if the theory's latest finished action that saved checkpoints (not
+  a cache hit, nor one under `no-checkpoint-saves`, which its worker reports)
+  ran there,
   else possibly its context, whose heap a cold host fetches from the cache. Only hosts
   below the scale-in line count as holders: where the hosts, in packing
   order and counting each host's leases and its other workers that take
@@ -1063,12 +1064,13 @@ nested phase durations. Do not add their totals to obtain elapsed wall time.
   host held either, `unheld`); builds left for a holder, once claimed
   (`held_waits`, with `held_ms_total` from their first hold to the claim);
   and each such claim again by the host that ran the theory's latest action
-  that could save checkpoints: claimed by it (`last_hit`), none known
+  that saved checkpoints: claimed by it (`last_hit`), none known
   (`last_unknown`), known but above the scale-in line (`last_above_line`),
   claimed elsewhere after its hold ended (`last_hold_expired`) or with no hold
   (`last_unheld`), the claims elsewhere while it was kept that found no claim
-  of it waiting (`last_not_waiting`), and after an ended hold, how often it
-  claimed a build later (`last_reclaims`) and the milliseconds until then
+  of it under way, waiting or woken (`last_not_waiting`), and after an ended
+  hold, how often it claimed a build later (`last_reclaims`) and the
+  milliseconds from the end of the first such hold until then
   (`last_reclaim_ms_total`).
   The phases:
   ```json

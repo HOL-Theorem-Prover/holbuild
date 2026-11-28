@@ -422,10 +422,11 @@ class LocalityCounts:
     held_waits: int = 0
     held_ms_total: int = 0
     # Each build claim from a known host, with locality off too, counts once by the host of its theory's latest
-    # action that could save state (see Coordinator._level): claimed by it; none known; known but above the
+    # action that saved state (see Coordinator._level): claimed by it; none known; known but above the
     # scale-in line for the tier; claimed elsewhere after its hold ended; claimed elsewhere with no hold. Claims
-    # elsewhere while it was kept also count when no claim of its was waiting then; and after an ended hold, the
-    # milliseconds until it next claimed a build, once it did.
+    # elsewhere while it was kept also count when no claim of its for the tier was under way then (waiting, or
+    # woken and trying); and from the end of the first hold left to another host, the milliseconds until it next
+    # claimed a build, once it did.
     last_hit: int = 0
     last_unknown: int = 0
     last_above_line: int = 0
@@ -1373,9 +1374,9 @@ class Coordinator:
         # what locality did. See _local_entry.
         self.theory_deps: dict[str, str] = {}
         self.host_keys: dict[str, dict[str, None]] = {}
-        # The host of each theory's latest finished action that could save state, least recent first; and since
-        # when each such host has had a build of its left to another host after the build's hold ended, until it
-        # next claims one (see _count_claim).
+        # The host of each theory's latest finished action that saved state (not a cache hit), least recent first;
+        # and since when each such host has had a build of its left to another host after the build's hold ended:
+        # the end of the first such hold, until it next claims one (see _count_claim).
         self.last_host: dict[str, str] = {}
         self.last_missed: dict[str, float] = {}
         self.keys_seen: dict[str, datetime] = {}
@@ -2753,7 +2754,7 @@ class Coordinator:
 
     def _level(self, host_id: str, theory: str) -> int:
         """What ``host_id`` holds of ``theory``: 3 its newest checkpoints, as the theory's latest finished action that
-        could save them ran there; 2 its checkpoints, as the theory ran there; 1 only its dependency context, as a
+        saved them ran there; 2 its checkpoints, as the theory ran there; 1 only its dependency context, as a
         theory sharing it ran there; 0 neither (or the context isn't known yet)."""
         keys = self.host_keys.get(host_id)
         if not keys:
@@ -2796,10 +2797,12 @@ class Coordinator:
         else:
             if hold is not None and hold[2] == theory and now >= hold[1]:
                 self.locality.last_hold_expired += 1
-                self.last_missed.setdefault(last, now)
+                self.last_missed.setdefault(last, hold[1])
             else:
                 self.locality.last_unheld += 1
-            if not any(w[1].host_id == last and tier in w[0] and not w[2].done() for w in self.claim_waiters):
+            # Claims under way count from entry to return, so also a waiting claim woken for this build.
+            workers = self.host_workers.get(last, {})
+            if not any(h == last and tier in workers.get(w, (None, ()))[1] for h, w in self.claiming):
                 self.locality.last_not_waiting += 1
         if mine >= 2:
             self.locality.hit_theory += 1
@@ -2823,7 +2826,8 @@ class Coordinator:
 
     def _learn_locality(self, host_id: str, theory: str, result: Result) -> None:
         """Take the dependency context ``result`` reports for ``theory``, which ran on ``host_id``, and the host as the
-        theory's last (see _level) unless the action saved no checkpoints. A host that failed an action for its own
+        theory's last (see _level) unless the action saved no checkpoints: a cache hit, or one under
+        no-checkpoint-saves. A host that failed an action for its own
         reasons forgets the action's theory and context, so its retry isn't sent back there."""
         learned = self.theory_deps.get(theory)
         if result.deps_key is not None:
@@ -2839,7 +2843,7 @@ class Coordinator:
                 del self.last_host[theory]
         elif result.status != "failed" or result.failure in RAN_FAILURES:
             self._ran_on(host_id, theory)
-            if result.checkpoint_saves:
+            if result.checkpoint_saves and result.status != "cached":  # a cache hit installs outputs, saves nothing
                 self.last_host.pop(theory, None)
                 self.last_host[theory] = host_id
                 if len(self.last_host) > MAX_THEORY_DEPS:
