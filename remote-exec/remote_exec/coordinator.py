@@ -1844,6 +1844,8 @@ class Coordinator:
             if held_until is not None:
                 return None, held_until
             if stopped is not None and (not ranking.ranked or ranking.at >= started):
+                if disconnected is not None and await disconnected():
+                    return None, None
                 # The next ready build ranks after an action that may be claimed ahead, by a ranking read since
                 # this claim started.
                 assert outranked is not None
@@ -1860,6 +1862,8 @@ class Coordinator:
                     if claimed is not None:
                         return claimed, None
                     ranking.running_priority -= 1
+                    if disconnected is not None and await disconnected():
+                        return None, None
                 if (batch_id, tier) in outranked.deepest:
                     ready = ranking.depths.get((batch_id, tier))
                     if ready is None:  # a claim since the read took the batch's first ready build
@@ -1867,6 +1871,8 @@ class Coordinator:
                             row = (await conn.execute(FIRST_READY_PLACE, {"batch_id": batch_id, "tier": tier})).first()
                         if row is not None:
                             ready = ranking.depths[(batch_id, tier)] = (row.critical_depth, row.descendant_count)
+                        if disconnected is not None and await disconnected():
+                            return None, None
                     if ready is not None and outranked.deeper(batch_id, tier, ready):
                         # Counted in the ranking as a build of the batch is (_claim_build), before the claim's
                         # await, so concurrent claims spread over batches and keep to the priority cap.

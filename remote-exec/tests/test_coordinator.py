@@ -915,7 +915,7 @@ async def test_a_claim_that_gets_an_action_ends_the_leases_its_worker_got_no_ans
 
 @pytest.mark.parametrize("quarantined", [False, True])
 async def test_a_claim_whose_worker_has_gone_gives_its_action_back(
-    http: httpx.AsyncClient, coordinator: Coordinator, quarantined: bool
+    http: httpx.AsyncClient, coordinator: Coordinator, quarantined: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A worker stopped while its claim waited gets no answer: the action goes back at once, not when the lease
     expires, and its host isn't taken to run it. A quarantined host's probe claim gives it back too."""
@@ -932,10 +932,20 @@ async def test_a_claim_whose_worker_has_gone_gives_its_action_back(
             {"batch_id": batch_id},
         )
 
-    async def gone() -> bool:
-        return True
+    left = False
+    lease = coordinator._lease
 
-    assert await coordinator.claim(["standard"], "w9", 0, gone, "host-a") is None
+    async def leaving(*args: Any, **kwargs: Any) -> Claim:
+        nonlocal left
+        claimed = await lease(*args, **kwargs)
+        left = True
+        return claimed
+
+    async def gone() -> bool:
+        return left
+
+    monkeypatch.setattr(coordinator, "_lease", leaving)
+    assert await coordinator.claim(["standard"], "w9", 0, gone, "host-a") is None and left
     await coordinator.released()
     (action,) = (await batch(http, batch_id))["actions"]
     assert (
@@ -986,11 +996,13 @@ async def test_a_claim_whose_worker_left_as_the_endpoint_answered_gives_its_acti
     """The worker is there through the coordinator's checks and leaves while the endpoint ends its unheld leases:
     the endpoint's last check gives the claim back and answers 204."""
     left = False
+    leased = 0
     release_unheld = coordinator.release_unheld
 
     async def leaving(worker: str, held: str | None, before: datetime) -> None:
-        nonlocal left
-        assert held is not None
+        nonlocal left, leased
+        if held is not None:
+            leased += 1
         await release_unheld(worker, held, before)
         left = True
 
@@ -1009,7 +1021,8 @@ async def test_a_claim_whose_worker_left_as_the_endpoint_answered_gives_its_acti
             {"batch_id": batch_id},
         )
     # Exceed the combined interruption and attempt budgets on the same action.
-    for _ in range(coordinator.settings.max_interruptions + coordinator.settings.max_attempts + 1):
+    claims = coordinator.settings.max_interruptions + coordinator.settings.max_attempts + 1
+    for _ in range(claims):
         left = False
         response = await http.post("/v1/work/claim", json={"tier": "standard", "worker": "w9"}, headers=WORKER)
         assert response.status_code == 204 and left
@@ -1020,6 +1033,7 @@ async def test_a_claim_whose_worker_left_as_the_endpoint_answered_gives_its_acti
     ) == (
         "ready", 0, 2, "memory", "earlier"
     )
+    assert leased == claims
 
 
 async def test_a_late_claim_leaves_the_leases_its_worker_claimed_since(
