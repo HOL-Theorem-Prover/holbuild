@@ -13741,8 +13741,9 @@ fun exception_failure e =
    each published heap and the checkpoints built on it, one directory per
    heap, and never writes one in place.  The action's checkpoint tree is its
    own: emptied before and after the action and filled from the store, its
-   Poly/ML states and records by copies. The child never receives writable
-   inodes belonging to the store or another action. *)
+   Poly/ML states by links to the store's files and its records by copies.
+   The run never writes into a linked state: it removes or renames over one
+   before saving its own (begin_replacement, advance_failed_prefix_checkpoint). *)
 
 (* A blob a shared entry names that the remote cache no longer holds. *)
 exception MissingSharedBlob of string

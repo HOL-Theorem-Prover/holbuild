@@ -690,6 +690,9 @@ if grep -q "Permission denied" "$tmpdir/v7f.log"; then
 fi
 store_linked v7f t3
 store_intact v7f
+# and shares it, the first failed prefix of t5 any version saved.
+grep -qs "t5_failed_prefix\.save" "$tmpdir"/remote/ac/* || {
+  echo "v7f shared no failed prefix of t5" >&2; exit 1; }
 
 # The cache loses the heap's blob but keeps the entries naming it: the
 # worker loads cold, replaces the entries, and the next edit resumes again.
