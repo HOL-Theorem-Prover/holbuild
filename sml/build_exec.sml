@@ -2173,8 +2173,8 @@ fun tail_text path =
   else
     let
       val tmp = HolbuildTempPath.temporary "log-tail"
-      val _ = OS.Process.system ("tail -n 80 " ^ HolbuildToolchain.quote path ^
-                                 " > " ^ HolbuildToolchain.quote tmp ^ " 2>/dev/null")
+      val _ = OS.Process.system ("tail -c 65536 " ^ HolbuildToolchain.quote path ^
+                                 " 2>/dev/null | tail -n 80 > " ^ HolbuildToolchain.quote tmp)
       val text = read_text tmp handle _ => ""
       val _ = remove_file tmp
     in
@@ -12794,13 +12794,56 @@ fun peak_rss_mb stage =
     | _ => NONE)
   handle _ => NONE
 
-(* The child's own report of a full disk; a checkpoint write that failed
-   only warned, and the run went on. *)
-fun child_reports_no_space log_text =
-  List.exists
-    (fn line => String.isSubstring no_space line andalso
-                not (String.isPrefix "holbuild: warning: dropping checkpoint" line))
-    (String.fields (fn c => c = #"\n") log_text)
+fun scan_child_log path scan =
+  let val input = TextIO.openIn path
+  in
+    (scan input before TextIO.closeIn input) handle e => (TextIO.closeIn input; raise e)
+  end
+  handle IO.Io _ => false | OS.SysErr _ => false
+
+val failure_log_chunk_size = 65536
+
+(* A diagnostic can straddle two chunks. MATCH gets the next chunk with
+   the previous chunk's tail, and whether this is the end of the log. *)
+fun log_contains_with_tail keep matches path =
+  scan_child_log path (fn input =>
+    let
+      fun scan tail =
+        case TextIO.inputN (input, failure_log_chunk_size) of
+            "" => matches true tail
+          | chunk =>
+              let val text = tail ^ chunk
+              in
+                matches false text orelse
+                scan (String.extract (text, Int.max (0, size text - keep), NONE))
+              end
+    in scan "" end)
+
+(* A checkpoint write that failed only warned, and the run went on.
+   Keep the first segment's warning status and a short tail if a line
+   continues into the next chunk. *)
+fun child_reports_no_space path =
+  scan_child_log path (fn input =>
+    let
+      val warning = "holbuild: warning: dropping checkpoint"
+      val keep = Int.max (size warning, size no_space)
+      fun should_skip (at_start, skip) line = skip orelse
+        (at_start andalso Substring.isPrefix warning line)
+      fun has_error state line =
+        not (should_skip state line) andalso Substring.isSubstring no_space line
+      fun scan (tail, state) =
+        case TextIO.inputN (input, failure_log_chunk_size) of
+            "" => has_error state (Substring.full tail)
+          | chunk => lines state (Substring.fields (fn c => c = #"\n") (Substring.full (tail ^ chunk)))
+      and lines _ [] = false
+        | lines (state as (at_start, _)) [last] =
+            let val drop = Int.max (0, Substring.size last - keep)
+            in
+              has_error state last orelse
+              scan (Substring.string (Substring.triml drop last), (at_start andalso drop = 0, should_skip state last))
+            end
+        | lines state (line :: rest) = has_error state line orelse lines (true, false) rest
+    in scan ("", (true, false)) end)
 
 (* What the latest classify_run_failure found behind a memory failure:
    "kernel-oom" (the cgroup's OOM kill count rose), "poly-out-of-store"
@@ -12813,7 +12856,7 @@ val memory_cause : string option ref = ref NONE
    raised lost a process to the OOM killer, which the child can't report
    itself.  The peak is that of the largest child this process waited for so
    far, which a killed child, unlike the exporter's report, still has. *)
-fun classify_run_failure stage log_text oom_before msg =
+fun classify_run_failure stage log_path oom_before msg =
   let
     val (child_failed, signal) =
       case !last_child_status of
@@ -12841,7 +12884,9 @@ fun classify_run_failure stage log_text oom_before msg =
            | NONE => []
        else [])
     val diagnostic = HolbuildStatus.without_source_excerpts msg
-    val out_of_store = String.isSubstring "Run out of store" (diagnostic ^ "\n" ^ log_text)
+    val out_of_store = String.isSubstring "Run out of store" diagnostic orelse
+                       log_contains_with_tail (size "Run out of store")
+                         (fn _ => String.isSubstring "Run out of store") log_path
     val _ =
       memory_cause :=
         (case (Option.isSome oom_kills, out_of_store) of
@@ -12851,7 +12896,7 @@ fun classify_run_failure stage log_text oom_before msg =
            | (false, false) => NONE)
     val failure =
       if Option.isSome oom_kills orelse out_of_store then MemoryFailure
-      else if (if child_failed then child_reports_no_space log_text orelse disk_full stage
+      else if (if child_failed then child_reports_no_space log_path orelse disk_full stage
                else String.isSubstring no_space diagnostic) then DiskFailure
       else if not child_failed then InternalFailure
       else if String.isPrefix "tactic timed out" diagnostic then TacticTimeoutFailure
@@ -12924,7 +12969,7 @@ fun log_names_missing_file wanted path =
 (* Whether HOL's output says it couldn't find a file under the action root
    ROOT that the records RESIDENT say the hydrate put there: a dependency's
    file, a library manifest or a fetched file. *)
-fun lost_restored_file resident root text =
+fun lost_restored_file resident root text log_path =
   let
     fun restored path =
       case Resident.find resident path of
@@ -12933,24 +12978,6 @@ fun lost_restored_file resident root text =
         | _ =>
             List.exists (fn ext => Path.ext path = SOME ext) ["sig", "sml", "dat", "ui", "uo"] andalso
             Option.isSome (Resident.theory resident (Path.base path))
-    fun paths what =
-      let
-        val prefix = what ^ root ^ "/"
-        fun from text =
-          let val (_, found) = Substring.position prefix text
-          in
-            if Substring.isEmpty found then []
-            else
-              let
-                val (path, rest) = Substring.splitl (not o Char.isSpace) (Substring.triml (size what) found)
-                (* What the message wraps the path in: an exception's
-                   quotes, a following colon. *)
-                val path = Substring.dropr (fn c => c = #"\"" orelse c = #"'" orelse c = #":") path
-              in Substring.string path :: from rest end
-          end
-      in
-        from (Substring.full text)
-      end
     (* HOL names the path it was asked for, or the .hol/objs copy it reads
        a .ui or .uo at; the records name the path beside the source. *)
     fun unmapped path =
@@ -12960,8 +12987,29 @@ fun lost_restored_file resident root text =
     fun lost path =
       restored path orelse restored (hfs_remapped_path path) orelse
       (case unmapped path of SOME path => restored path | NONE => false)
+    fun text_lost finished text =
+      let
+        fun paths what =
+          let
+            val prefix = what ^ root ^ "/"
+            fun from remaining =
+              let val (_, found) = Substring.position prefix remaining
+              in
+                if Substring.isEmpty found then false
+                else
+                  let
+                    val (path, rest) = Substring.splitl (not o Char.isSpace) (Substring.triml (size what) found)
+                    (* Exception quotes and a following colon do not name the file. *)
+                    val path = Substring.dropr (fn c => c = #"\"" orelse c = #"'" orelse c = #":") path
+                  in
+                    ((finished orelse not (Substring.isEmpty rest)) andalso lost (Substring.string path))
+                    orelse from rest
+                  end
+              end
+          in from (Substring.full text) end
+      in List.exists paths missing_file_messages end
   in
-    List.exists lost (List.concat (map paths missing_file_messages))
+    text_lost true text orelse log_contains_with_tail (4096 + size root) text_lost log_path
   end
 
 (* The worker cache cap covers everything a worker keeps between
@@ -15558,7 +15606,7 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
         let
           val msg = String.concatWith "\n" ("the script failed" :: exit_detail status log)
           val failure =
-            case classify_run_failure root (read_text log handle _ => "") oom_before msg of
+            case classify_run_failure root log oom_before msg of
                 (ProofFailure, msg) => (ScriptFailure, msg)
               | classified => classified
         in
@@ -17842,13 +17890,13 @@ fun exec_action {spec_sha256, result_file, cache_cap, share_heaps, deps_heap_onl
                raise action_failed InternalFailure msg
              else
              let
-               val log_text = read_text (build_log ()) handle _ => ""
-               val (failure, text) = classify_run_failure stage log_text oom_before msg
+               val log_path = build_log ()
+               val (failure, text) = classify_run_failure stage log_path oom_before msg
              in
                (* HOL found a file of the root missing, which the hydrate
                   left in place: no fault of the proof.  The records can't
                   be trusted, so the next action starts from an empty root. *)
-               if failure = ProofFailure andalso lost_restored_file (!resident) root (msg ^ "\n" ^ log_text) then
+               if failure = ProofFailure andalso lost_restored_file (!resident) root msg log_path then
                  (remove_file resident_file;
                   raise ActionFailed (InternalFailure, "the action root lost a file the hydrate restored:\n" ^ text))
                (* The child may have failed for want of it; the retry

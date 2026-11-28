@@ -83,8 +83,12 @@ if [ -n "$HOLBUILD_FAKE_LOCK" ]; then
 fi
 if [ -n "$HOLBUILD_FAKE_HANG" ]; then
   trap '' TERM
-  (while :; do sleep 1; done) &
-  echo $! > "$HOLBUILD_FAKE_LOG.child"
+  if [ -n "$HOLBUILD_FAKE_CHILD_LOG" ]; then
+    python3 -c 'import os, sys, time; os.setsid(); print("active child output", flush=True); print(os.getpid(), file=open(sys.argv[1], "w")); time.sleep(60)' "$HOLBUILD_FAKE_LOG.child" > "$HOLBUILD_FAKE_CHILD_LOG" &
+  else
+    (while :; do sleep 1; done) &
+    echo $! > "$HOLBUILD_FAKE_LOG.child"
+  fi
   wait
 fi
 echo "$@" >> "$HOLBUILD_FAKE_LOG"
@@ -611,11 +615,11 @@ def test_an_exec_action_that_exits_before_its_result_is_seen_still_stops_the_one
 def test_the_reaper_stops_its_exec_action_at_the_deadline_and_holds_one_at_a_time() -> None:
     reaper = worker.Reaper(worker.Drain(), "/nonexistent/action.lock")
     first = subprocess.Popen(["sleep", "60"], start_new_session=True)
-    reaper.hand(first, time.monotonic() + 60, "pkg:A")
+    reaper.hand(first, time.monotonic() + 60, "pkg:A", worker.ActionMemory(first, 16096, "pkg:A"))
     # One that ignores SIGTERM is killed at its deadline, not 2 s after it
     second = subprocess.Popen(["sh", "-c", "trap '' TERM; while :; do sleep 0.1; done"], start_new_session=True)
     stop_at = time.monotonic() + 0.5
-    reaper.hand(second, stop_at, "pkg:B")
+    reaper.hand(second, stop_at, "pkg:B", worker.ActionMemory(second, 16096, "pkg:B"))
     assert first.returncode is not None
     while second.poll() is None and time.monotonic() < stop_at + 5:
         time.sleep(0.05)
@@ -2751,6 +2755,149 @@ def test_without_a_cooperate_dir_an_action_s_time_is_all_exec(
 
     seconds = phases.take()
     assert seconds["exec"] >= 2 and seconds["before_hol"] == seconds["hol"] == seconds["after_hol"] == 0
+
+
+def test_process_tree_sums_only_anonymous_rss(monkeypatch: pytest.MonkeyPatch) -> None:
+    children = {1: [2], 2: [3, 4], 3: [], 4: []}
+    monkeypatch.setattr(worker, "child_pids", children.__getitem__)
+
+    def status(path: str, **_: object) -> io.StringIO:
+        pid = int(path.split("/")[2])
+        if pid == 4:
+            raise FileNotFoundError(path)
+        return io.StringIO(f"Name:\tproc-{pid}\nVmRSS:\t9000 kB\nRssAnon:\t{pid * 1200} kB\nRssFile:\t5000 kB\n")
+
+    monkeypatch.setattr(worker, "open", status, raising=False)
+    assert worker.process_tree_anon_kib(worker.process_tree_pids(1)) == (7200, ("proc-3", 3, 3600))
+
+
+def test_worker_reaps_the_action_when_the_memory_sampler_cannot_start(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
+    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    started: list[subprocess.Popen] = []
+
+    def fail_to_start(process: subprocess.Popen, _cap_mb: int, _theory: str) -> None:
+        started.append(process)
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(worker, "ActionMemory", fail_to_start)
+    try:
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+                    Protection(None, None), claim(), Phases())
+        (process,) = started
+        assert process.returncode is not None
+        assert server.completed == [failed_record(SPEC, "internal")]
+    finally:
+        for process in started:
+            if process.returncode is None:
+                worker.stop_group(process)
+
+
+@pytest.mark.parametrize(("heap", "worker_heap", "cap", "log_name"), [
+    (100, 12000, 4196, "stage/key/subdir/holbuild-build.log"),
+    (None, 12000, 16096, "stage/key/subdir/holbuild-build.log"),
+    (None, 8000, 12096, "run.log"),
+])
+def test_worker_stops_an_action_when_process_tree_anonymous_memory_exceeds_cap(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    heap: int | None, worker_heap: int, cap: int, log_name: str,
+) -> None:
+    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
+    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\ntarget pkg:ATheory\n"
+    capped = claim()
+    if heap is not None:
+        capped["max_heap_mb"] = heap
+    monkeypatch.setenv("HOLBUILD_FAKE_HANG", "1")
+    cache = tmp_path / "cache"
+    current_log = cache / "action/.holbuild/logs/current/pkg/ATheory/build.log"
+    current_log.parent.mkdir(parents=True)
+    current_log.write_text("previous child output\n")
+    active_log = cache / "action/.holbuild" / log_name
+    active_log.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOLBUILD_CACHE", str(cache))
+    monkeypatch.setenv("HOLBUILD_FAKE_CHILD_LOG", str(active_log))
+    monkeypatch.setattr(worker, "HOL_SAMPLE_SECONDS", 0.2)
+
+    child_file = Path(f"{logs[1]}.child")
+    samples: list[int] = []
+
+    def sample(pids: set[int]) -> tuple[int, tuple[str, int, int] | None]:
+        if not child_file.exists():
+            return 0, None
+        if not (text := child_file.read_text()):
+            return 0, None
+        child = int(text)
+        if child not in pids:
+            return 0, None
+        assert os.getpgid(child) == child
+        samples.append(child)
+        # Equality is allowed. On the next sample, two processes together exceed the cap.
+        return cap * 1024 + (512 if len(samples) > 1 else 0), ("z3", child, (cap - 100) * 1024)
+
+    monkeypatch.setattr(worker, "process_tree_anon_kib", sample)
+    run_one(
+        Coordinator(server.url, "w"),
+        worker_args(tmp_path, server, "--max-heap", str(worker_heap)),
+        releases(tmp_path, server),
+        Protection(None, None),
+        capped,
+        Phases(),
+    )
+
+    assert len(samples) == 2
+    child = int(child_file.read_text())
+    detail = (
+        f"worker RssAnon cap exceeded: process_tree_anon_peak_mb={cap}.50 "
+        f"largest_process comm='z3' pid={child} anon_mb={cap - 100}.00 cap_mb={cap}"
+    )
+    (record,) = server.completed
+    result = parse_result(record)
+    assert (result.failure, result.memory_cause, result.max_heap_mb, result.detail) == (
+        "memory", "worker-anon-cap", heap or worker_heap, detail,
+    )
+    assert active_log.read_text() == f"active child output\n\nholbuild: {detail}\n"
+    assert current_log.read_text() == "previous child output\n"
+    child_status = Path(f"/proc/{child}/stat")
+    with contextlib.suppress(FileNotFoundError):
+        assert child_status.read_text().split()[2] == "Z"
+
+
+def test_worker_caps_memory_after_the_result_and_reaper_handoff(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
+    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("HOLBUILD_CACHE", str(cache))
+    monkeypatch.setenv("HOLBUILD_FAKE_LOCK", "1")
+    monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "60")
+    monkeypatch.setattr(worker, "HOL_SAMPLE_SECONDS", 0.2)
+    over_cap = threading.Event()
+
+    def sample(pids: set[int]) -> tuple[int, tuple[str, int, int] | None]:
+        if not over_cap.is_set():
+            return 0, None
+        pid = int(Path(f"{logs[1]}.pid").read_text())
+        assert pid in pids
+        return 20000 * 1024, ("holbuild", pid, 20000 * 1024)
+
+    monkeypatch.setattr(worker, "process_tree_anon_kib", sample)
+    coordinator = Coordinator(server.url, "w")
+    reaper = worker.Reaper(coordinator.drain, str(cache / "action.lock"))
+    log = cache / "action-memory/build.log"
+    try:
+        run_one(coordinator, worker_args(tmp_path, server), releases(tmp_path, server),
+                Protection(None, None), claim(), Phases(), reaper=reaper)
+        assert reaper.busy()
+        over_cap.set()
+        wait_for_file(log)
+    finally:
+        reaper.stop()
+    assert "worker RssAnon cap exceeded" in log.read_text()
+    assert server.completed == [RECORD]
 
 
 def test_bootstrap_spec_uses_second_node_when_primary_is_unreachable(tmp_path: Path, server: Server) -> None:
