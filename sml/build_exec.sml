@@ -15073,7 +15073,7 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
    earlier build's input key. *)
 val early_cutoff_header = "holbuild-early-cutoff-v1"
 
-type early_cutoff = {pair_key : string, deps_key : string, loads : theory_load list}
+type early_cutoff = {pair_key : string, deps_output_key : string, deps_key : string, loads : theory_load list}
 
 fun unkeyed_dep_line line =
   if String.isPrefix "dep=" line then
@@ -15230,6 +15230,7 @@ fun spec_early_cutoff_with {dat_hash, file_hashes, skip_loaded} root (spec : act
             HolbuildHash.string_sha256
               (String.concatWith "\n"
                  [early_cutoff_header, "self=" ^ self_key, "deps-output=" ^ deps_output_key] ^ "\n"),
+          deps_output_key = deps_output_key,
           deps_key =
             HolbuildHash.string_sha256
               (String.concatWith "\n"
@@ -16826,9 +16827,9 @@ fun prefetch_modules remote root tc wanted =
 
 (* Tool caches (build --tool-cache NAME).  A theory child may keep files in
    HOLBUILD_TOOL_CACHE_DIR that a later action with the same dependency
-   outputs and toolchain can reuse on any worker. The key uses the same
-   dependency context as the shared heap. The worker restores the files
-   before the theory script runs and publishes them after it, whether or
+   outputs and toolchain can reuse on any worker. The key uses the
+   dependency outputs digest, with the spec key as a fallback. The worker
+   restores the files before the theory script runs and publishes them after it, whether or
    not the build succeeded. The directory is flat and holds at most
    tool_cache_max_files files of tool_cache_max_bytes in all; a tool writes
    each file whole (to a temporary name, then renamed), as a failed build's
@@ -16837,6 +16838,12 @@ fun prefetch_modules remote root tc wanted =
 val tool_cache_header = "holbuild-tool-cache-v1"
 val tool_cache_max_files = 16
 val tool_cache_max_bytes = 256 * 1024 * 1024
+
+(* The previous load-context key is reported only as a diagnostic. *)
+fun tool_cache_deps_keys spec_key (cutoff : early_cutoff option) =
+  case cutoff of
+      SOME {deps_output_key, deps_key, ...} => (deps_output_key, SOME deps_key)
+    | NONE => (spec_key, NONE)
 
 fun tool_cache_key (spec : action_spec) deps_key name =
   HolbuildHash.string_sha256
@@ -17205,15 +17212,20 @@ fun exec_action {spec_sha256, result_file, cache_cap, share_heaps, deps_heap_onl
         tool_cache_dir := SOME dir;
         dir
       end
-    fun setup_tool_cache (spec : action_spec) deps_key =
+    val tool_cache_restore = ref (NONE : {key : string, context_key : string option, files : int} option)
+    fun setup_tool_cache (spec : action_spec) cutoff =
       case #tool_cache spec of
           NONE => NONE
         | SOME name =>
             let
+              val (deps_key, context) = tool_cache_deps_keys (#deps_key spec) cutoff
               val key = tool_cache_key spec deps_key name
               val dir = prepare_tool_cache_dir name
+              val restored = phase "toolrestore" (fn () => restore_tool_cache remote (share_store cache) key dir)
+              val context_key = Option.map (fn k => tool_cache_key spec k name) context
             in
-              SOME (key, dir, phase "toolrestore" (fn () => restore_tool_cache remote (share_store cache) key dir))
+              tool_cache_restore := SOME {key = key, context_key = context_key, files = length (#files restored)};
+              SOME (key, dir, restored)
             end
     (* A theory child reads each scratch input in place, the local cache's
        blob itself, through .holbuild/scratch/<sha> in the root, which it
@@ -17831,9 +17843,9 @@ fun exec_action {spec_sha256, result_file, cache_cap, share_heaps, deps_heap_onl
                before drop_heap_snapshot ())
               handle e => (drop_heap_snapshot (); raise e)
             (* A load-ahead child is still behind the preload barrier.
-               Restore from the final dependency context before its join
-               lets it run the theory script. *)
-            val tool_cache = setup_tool_cache spec (#deps_key action)
+               Restore using the dependency outputs before its join lets
+               it run the theory script. *)
+            val tool_cache = setup_tool_cache spec cutoff
               handle e => (release_heap_decline (); raise e)
             val _ = (if Option.isSome ahead then () else stage_scratch_input spec)
                     handle e => (release_heap_decline (); raise e)
@@ -18517,7 +18529,19 @@ fun exec_action {spec_sha256, result_file, cache_cap, share_heaps, deps_heap_onl
                       then [("holdriver", LargeInt.max (0, hol - children))]
                       else []
                   | _ => []
-              val phases = merged @ driver @
+              (* Report only the last restore, even when a build ran again.
+                 A 48-bit key prefix fits exactly in a JSON number. *)
+              fun key_prefix key =
+                valOf (StringCvt.scanString (LargeInt.scan StringCvt.HEX) (String.substring (key, 0, 12)))
+              val tool_cache_fields =
+                case !tool_cache_restore of
+                    NONE => []
+                  | SOME {key, context_key, files} =>
+                      [("toolcachekey", key_prefix key),
+                       ("toolcachefallback", if Option.isSome context_key then 0 else 1),
+                       ("toolcachefiles", LargeInt.fromInt files)] @
+                      (case context_key of SOME k => [("toolcachecontextkey", key_prefix k)] | NONE => [])
+              val phases = merged @ driver @ tool_cache_fields @
                 [("started", Time.toMilliseconds start),
                  ("finished", Time.toMilliseconds (Time.now ()))] @
                 (if !theory_action then [("rebuilt", if status = "built" then 1 else 0)] else [])
