@@ -530,8 +530,17 @@ fun compare_outcomes () =
       fun fast field value = if List.exists (fn f => f = field) perturbed then value ^ "~" else value
       val exit = !HolbuildCommandSummary.exit_code
       val full_verdict = case exit of 0 => "pass" | 1 => "fail" | _ => "none"
-      val fast_verdict = case !fast_state of SOME "done" => "pass" | SOME "failed" => "fail" | _ => "none"
-      val fast_exit = case fast_verdict of "pass" => "0" | "fail" => "1" | _ => "none"
+      (* The tail both paths share makes the batch's answer the build's,
+         except where it asks for a local build (exit 75): a failure it
+         can't report here, such as a worker out of memory, whose log it
+         can't fetch.  That comes of the batch, not of the action, so the
+         fast path would report it too. *)
+      val local_build = exit = 75
+      val fast_verdict =
+        if local_build then "none"
+        else case !fast_state of SOME "done" => "pass" | SOME "failed" => "fail" | _ => "none"
+      val fast_exit =
+        if local_build then "75" else case fast_verdict of "pass" => "0" | "fail" => "1" | _ => "none"
       val diagnostics =
         HolbuildHash.string_sha256 (String.concatWith "\n" (map #3 (!HolbuildCommandSummary.failures)))
       fun field name full fast_value =
