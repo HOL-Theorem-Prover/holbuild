@@ -2173,8 +2173,8 @@ fun tail_text path =
   else
     let
       val tmp = HolbuildTempPath.temporary "log-tail"
-      val _ = OS.Process.system ("tail -n 80 " ^ HolbuildToolchain.quote path ^
-                                 " > " ^ HolbuildToolchain.quote tmp ^ " 2>/dev/null")
+      val _ = OS.Process.system ("tail -c 65536 " ^ HolbuildToolchain.quote path ^
+                                 " 2>/dev/null | tail -n 80 > " ^ HolbuildToolchain.quote tmp)
       val text = read_text tmp handle _ => ""
       val _ = remove_file tmp
     in
@@ -12794,13 +12794,56 @@ fun peak_rss_mb stage =
     | _ => NONE)
   handle _ => NONE
 
-(* The child's own report of a full disk; a checkpoint write that failed
-   only warned, and the run went on. *)
-fun child_reports_no_space log_text =
-  List.exists
-    (fn line => String.isSubstring no_space line andalso
-                not (String.isPrefix "holbuild: warning: dropping checkpoint" line))
-    (String.fields (fn c => c = #"\n") log_text)
+fun scan_child_log path scan =
+  let val input = TextIO.openIn path
+  in
+    (scan input before TextIO.closeIn input) handle e => (TextIO.closeIn input; raise e)
+  end
+  handle IO.Io _ => false | OS.SysErr _ => false
+
+val failure_log_chunk_size = 65536
+
+(* A diagnostic can straddle two chunks. MATCH gets the next chunk with
+   the previous chunk's tail, and whether this is the end of the log. *)
+fun log_contains_with_tail keep matches path =
+  scan_child_log path (fn input =>
+    let
+      fun scan tail =
+        case TextIO.inputN (input, failure_log_chunk_size) of
+            "" => matches true tail
+          | chunk =>
+              let val text = tail ^ chunk
+              in
+                matches false text orelse
+                scan (String.extract (text, Int.max (0, size text - keep), NONE))
+              end
+    in scan "" end)
+
+(* A checkpoint write that failed only warned, and the run went on.
+   Keep the first segment's warning status and a short tail if a line
+   continues into the next chunk. *)
+fun child_reports_no_space path =
+  scan_child_log path (fn input =>
+    let
+      val warning = "holbuild: warning: dropping checkpoint"
+      val keep = Int.max (size warning, size no_space)
+      fun should_skip (at_start, skip) line = skip orelse
+        (at_start andalso Substring.isPrefix warning line)
+      fun has_error state line =
+        not (should_skip state line) andalso Substring.isSubstring no_space line
+      fun scan (tail, state) =
+        case TextIO.inputN (input, failure_log_chunk_size) of
+            "" => has_error state (Substring.full tail)
+          | chunk => lines state (Substring.fields (fn c => c = #"\n") (Substring.full (tail ^ chunk)))
+      and lines _ [] = false
+        | lines (state as (at_start, _)) [last] =
+            let val drop = Int.max (0, Substring.size last - keep)
+            in
+              has_error state last orelse
+              scan (Substring.string (Substring.triml drop last), (at_start andalso drop = 0, should_skip state last))
+            end
+        | lines state (line :: rest) = has_error state line orelse lines (true, false) rest
+    in scan ("", (true, false)) end)
 
 (* What the latest classify_run_failure found behind a memory failure:
    "kernel-oom" (the cgroup's OOM kill count rose), "poly-out-of-store"
@@ -12813,7 +12856,7 @@ val memory_cause : string option ref = ref NONE
    raised lost a process to the OOM killer, which the child can't report
    itself.  The peak is that of the largest child this process waited for so
    far, which a killed child, unlike the exporter's report, still has. *)
-fun classify_run_failure stage log_text oom_before msg =
+fun classify_run_failure stage log_path oom_before msg =
   let
     val (child_failed, signal) =
       case !last_child_status of
@@ -12841,7 +12884,9 @@ fun classify_run_failure stage log_text oom_before msg =
            | NONE => []
        else [])
     val diagnostic = HolbuildStatus.without_source_excerpts msg
-    val out_of_store = String.isSubstring "Run out of store" (diagnostic ^ "\n" ^ log_text)
+    val out_of_store = String.isSubstring "Run out of store" diagnostic orelse
+                       log_contains_with_tail (size "Run out of store")
+                         (fn _ => String.isSubstring "Run out of store") log_path
     val _ =
       memory_cause :=
         (case (Option.isSome oom_kills, out_of_store) of
@@ -12851,7 +12896,7 @@ fun classify_run_failure stage log_text oom_before msg =
            | (false, false) => NONE)
     val failure =
       if Option.isSome oom_kills orelse out_of_store then MemoryFailure
-      else if (if child_failed then child_reports_no_space log_text orelse disk_full stage
+      else if (if child_failed then child_reports_no_space log_path orelse disk_full stage
                else String.isSubstring no_space diagnostic) then DiskFailure
       else if not child_failed then InternalFailure
       else if String.isPrefix "tactic timed out" diagnostic then TacticTimeoutFailure
@@ -12924,7 +12969,7 @@ fun log_names_missing_file wanted path =
 (* Whether HOL's output says it couldn't find a file under the action root
    ROOT that the records RESIDENT say the hydrate put there: a dependency's
    file, a library manifest or a fetched file. *)
-fun lost_restored_file resident root text =
+fun lost_restored_file resident root text log_path =
   let
     fun restored path =
       case Resident.find resident path of
@@ -12933,24 +12978,6 @@ fun lost_restored_file resident root text =
         | _ =>
             List.exists (fn ext => Path.ext path = SOME ext) ["sig", "sml", "dat", "ui", "uo"] andalso
             Option.isSome (Resident.theory resident (Path.base path))
-    fun paths what =
-      let
-        val prefix = what ^ root ^ "/"
-        fun from text =
-          let val (_, found) = Substring.position prefix text
-          in
-            if Substring.isEmpty found then []
-            else
-              let
-                val (path, rest) = Substring.splitl (not o Char.isSpace) (Substring.triml (size what) found)
-                (* What the message wraps the path in: an exception's
-                   quotes, a following colon. *)
-                val path = Substring.dropr (fn c => c = #"\"" orelse c = #"'" orelse c = #":") path
-              in Substring.string path :: from rest end
-          end
-      in
-        from (Substring.full text)
-      end
     (* HOL names the path it was asked for, or the .hol/objs copy it reads
        a .ui or .uo at; the records name the path beside the source. *)
     fun unmapped path =
@@ -12960,8 +12987,29 @@ fun lost_restored_file resident root text =
     fun lost path =
       restored path orelse restored (hfs_remapped_path path) orelse
       (case unmapped path of SOME path => restored path | NONE => false)
+    fun text_lost finished text =
+      let
+        fun paths what =
+          let
+            val prefix = what ^ root ^ "/"
+            fun from remaining =
+              let val (_, found) = Substring.position prefix remaining
+              in
+                if Substring.isEmpty found then false
+                else
+                  let
+                    val (path, rest) = Substring.splitl (not o Char.isSpace) (Substring.triml (size what) found)
+                    (* Exception quotes and a following colon do not name the file. *)
+                    val path = Substring.dropr (fn c => c = #"\"" orelse c = #"'" orelse c = #":") path
+                  in
+                    ((finished orelse not (Substring.isEmpty rest)) andalso lost (Substring.string path))
+                    orelse from rest
+                  end
+              end
+          in from (Substring.full text) end
+      in List.exists paths missing_file_messages end
   in
-    List.exists lost (List.concat (map paths missing_file_messages))
+    text_lost true text orelse log_contains_with_tail (4096 + size root) text_lost log_path
   end
 
 (* The worker cache cap covers everything a worker keeps between
@@ -14080,6 +14128,69 @@ val nothing_restored : shared_restore =
 (* A module file, against the heap entry's digest and the heap's id. *)
 datatype heap_module_state = ModuleMatches | ModuleWrong | ModulePoisoned
 
+(* The module files of a store this host hashed, with their stat, in
+   HolbuildStatCache's format keyed by file name. *)
+val module_store_verified = ".verified-modules"
+
+(* The SHA-256 of the module files of STORE (HASH), read again only when a
+   file's stat differs from the one recorded when this host last hashed it;
+   each file read counts one rstmodhashn.  git's index scheme, as for the
+   action manifests' stats: a stat is recorded only when taken before the
+   read, equal after it, and older than this record's start by more than a
+   second, so a file replaced or rewritten since shows in its stat.  SAVE
+   writes back what HASH recorded; a damaged record only means the files
+   are hashed again. *)
+fun module_hash_record store =
+  let
+    val record = Path.concat (store, module_store_verified)
+    val start_ns = Time.toNanoseconds (Time.now ())
+    val known = ref (NONE : (string, HolbuildStatCache.entry) Binarymap.dict option)
+    val changed = ref false
+    val mutex = Mutex.mutex ()
+    fun locked f =
+      (Mutex.lock mutex;
+       (f () before Mutex.unlock mutex)
+       handle e => (Mutex.unlock mutex; raise e))
+    fun entries () =
+      case !known of
+          SOME entries => entries
+        | NONE =>
+            let val entries = !(#entries (HolbuildStatCache.load {path = record}))
+                              handle Overflow => HolbuildStatCache.empty_entries ()
+            in known := SOME entries; entries end
+    fun read path =
+      (add_restore_step "rstmodhashn" 1; HolbuildHash.file_sha256 path)
+    fun rehash path ident =
+      let val sha = read path
+      in
+        case HolbuildStatCache.stat_ident path of
+            SOME after =>
+              if HolbuildStatCache.same_ident (ident, after) andalso not (HolbuildPlanRecord.racy_at start_ns ident)
+              then locked (fn () => (known := SOME (Binarymap.insert (entries (), Path.file path, (ident, sha)));
+                                     changed := true))
+              else ()
+          | NONE => ();
+        sha
+      end
+    fun hash path =
+      case HolbuildStatCache.stat_ident path of
+          NONE => read path
+        | SOME ident =>
+            case locked (fn () => Binarymap.peek (entries (), Path.file path)) of
+                SOME (recorded, sha) => if HolbuildStatCache.same_ident (recorded, ident) then sha else rehash path ident
+              | NONE => rehash path ident
+    fun save () =
+      if not (!changed) then ()
+      else
+        (HolbuildStatCache.write_text_atomically record
+           (HolbuildStatCache.version ^ "\n" ^
+            String.concat (map HolbuildStatCache.entry_line (Binarymap.listItems (entries ()))));
+         changed := false)
+        handle OS.SysErr _ => () | IO.Io _ => ()
+  in
+    {hash = hash, save = save}
+  end
+
 (* Before the run: the latest checkpoint the cache holds for this source,
    else the heap, placed in the action's checkpoint tree, which is empty. *)
 (* With RESUMES false the run saves every boundary itself, so only the heap
@@ -14129,6 +14240,7 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
       | add_digest (_, digests) = digests
     fun digest path =
       if Path.dir path = module_store then Redblackmap.peek (!heap_modules, Path.file path) else NONE
+    val module_hashes = module_hash_record module_store
     (* A module at the right path may have been written on another host
        with a different ID. Match the blob recorded alongside the heap
        before attempting to load it.  A file of the entry's digest but
@@ -14143,10 +14255,12 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
               fun observe file =
                 if not (Posix.FileSys.ST.isReg (Posix.FileSys.lstat file)) then ModuleWrong
                 else
-                  case (module_file_id file, (add_restore_step "rstmodhashn" 1; HolbuildHash.file_sha256 file = sha)) of
+                  case (module_file_id file, #hash module_hashes file = sha) of
                       (_, false) => ModuleWrong
                     | (NONE, true) => ModuleMatches
                     | (SOME found, true) => if found = id then ModuleMatches else ModulePoisoned
+              (* The link changes the file's ctime, so it is hashed again
+                 and not recorded. *)
               fun confirm () =
                 let val link = store_temp path
                 in
@@ -14164,7 +14278,9 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
     fun module_states modules =
       let val checks = map (fn module => (module, ref ModuleWrong)) modules
       in
-        restore_step "rstmodhash" (fn () => transfer_all (fn (module, state) => state := module_state module) checks);
+        restore_step "rstmodhash" (fn () =>
+          (transfer_all (fn (module, state) => state := module_state module) checks;
+           #save module_hashes ()));
         map (fn (module, state) => (module, !state)) checks
       end
     fun in_state state checks = List.mapPartial (fn (module, s) => if s = state then SOME module else NONE) checks
@@ -14957,7 +15073,7 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
    earlier build's input key. *)
 val early_cutoff_header = "holbuild-early-cutoff-v1"
 
-type early_cutoff = {pair_key : string, deps_key : string, loads : theory_load list}
+type early_cutoff = {pair_key : string, deps_output_key : string, deps_key : string, loads : theory_load list}
 
 fun unkeyed_dep_line line =
   if String.isPrefix "dep=" line then
@@ -15114,6 +15230,7 @@ fun spec_early_cutoff_with {dat_hash, file_hashes, skip_loaded} root (spec : act
             HolbuildHash.string_sha256
               (String.concatWith "\n"
                  [early_cutoff_header, "self=" ^ self_key, "deps-output=" ^ deps_output_key] ^ "\n"),
+          deps_output_key = deps_output_key,
           deps_key =
             HolbuildHash.string_sha256
               (String.concatWith "\n"
@@ -15490,7 +15607,7 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
         let
           val msg = String.concatWith "\n" ("the script failed" :: exit_detail status log)
           val failure =
-            case classify_run_failure root (read_text log handle _ => "") oom_before msg of
+            case classify_run_failure root log oom_before msg of
                 (ProofFailure, msg) => (ScriptFailure, msg)
               | classified => classified
         in
@@ -16710,9 +16827,9 @@ fun prefetch_modules remote root tc wanted =
 
 (* Tool caches (build --tool-cache NAME).  A theory child may keep files in
    HOLBUILD_TOOL_CACHE_DIR that a later action with the same dependency
-   outputs and toolchain can reuse on any worker. The key uses the same
-   dependency context as the shared heap. The worker restores the files
-   before the theory script runs and publishes them after it, whether or
+   outputs and toolchain can reuse on any worker. The key uses the
+   dependency outputs digest, with the spec key as a fallback. The worker
+   restores the files before the theory script runs and publishes them after it, whether or
    not the build succeeded. The directory is flat and holds at most
    tool_cache_max_files files of tool_cache_max_bytes in all; a tool writes
    each file whole (to a temporary name, then renamed), as a failed build's
@@ -16721,6 +16838,12 @@ fun prefetch_modules remote root tc wanted =
 val tool_cache_header = "holbuild-tool-cache-v1"
 val tool_cache_max_files = 16
 val tool_cache_max_bytes = 256 * 1024 * 1024
+
+(* The previous load-context key is reported only as a diagnostic. *)
+fun tool_cache_deps_keys spec_key (cutoff : early_cutoff option) =
+  case cutoff of
+      SOME {deps_output_key, deps_key, ...} => (deps_output_key, SOME deps_key)
+    | NONE => (spec_key, NONE)
 
 fun tool_cache_key (spec : action_spec) deps_key name =
   HolbuildHash.string_sha256
@@ -17089,15 +17212,20 @@ fun exec_action {spec_sha256, result_file, cache_cap, share_heaps, deps_heap_onl
         tool_cache_dir := SOME dir;
         dir
       end
-    fun setup_tool_cache (spec : action_spec) deps_key =
+    val tool_cache_restore = ref (NONE : {key : string, context_key : string option, files : int} option)
+    fun setup_tool_cache (spec : action_spec) cutoff =
       case #tool_cache spec of
           NONE => NONE
         | SOME name =>
             let
+              val (deps_key, context) = tool_cache_deps_keys (#deps_key spec) cutoff
               val key = tool_cache_key spec deps_key name
               val dir = prepare_tool_cache_dir name
+              val restored = phase "toolrestore" (fn () => restore_tool_cache remote (share_store cache) key dir)
+              val context_key = Option.map (fn k => tool_cache_key spec k name) context
             in
-              SOME (key, dir, phase "toolrestore" (fn () => restore_tool_cache remote (share_store cache) key dir))
+              tool_cache_restore := SOME {key = key, context_key = context_key, files = length (#files restored)};
+              SOME (key, dir, restored)
             end
     (* A theory child reads each scratch input in place, the local cache's
        blob itself, through .holbuild/scratch/<sha> in the root, which it
@@ -17715,9 +17843,9 @@ fun exec_action {spec_sha256, result_file, cache_cap, share_heaps, deps_heap_onl
                before drop_heap_snapshot ())
               handle e => (drop_heap_snapshot (); raise e)
             (* A load-ahead child is still behind the preload barrier.
-               Restore from the final dependency context before its join
-               lets it run the theory script. *)
-            val tool_cache = setup_tool_cache spec (#deps_key action)
+               Restore using the dependency outputs before its join lets
+               it run the theory script. *)
+            val tool_cache = setup_tool_cache spec cutoff
               handle e => (release_heap_decline (); raise e)
             val _ = (if Option.isSome ahead then () else stage_scratch_input spec)
                     handle e => (release_heap_decline (); raise e)
@@ -17774,13 +17902,13 @@ fun exec_action {spec_sha256, result_file, cache_cap, share_heaps, deps_heap_onl
                raise action_failed InternalFailure msg
              else
              let
-               val log_text = read_text (build_log ()) handle _ => ""
-               val (failure, text) = classify_run_failure stage log_text oom_before msg
+               val log_path = build_log ()
+               val (failure, text) = classify_run_failure stage log_path oom_before msg
              in
                (* HOL found a file of the root missing, which the hydrate
                   left in place: no fault of the proof.  The records can't
                   be trusted, so the next action starts from an empty root. *)
-               if failure = ProofFailure andalso lost_restored_file (!resident) root (msg ^ "\n" ^ log_text) then
+               if failure = ProofFailure andalso lost_restored_file (!resident) root msg log_path then
                  (remove_file resident_file;
                   raise ActionFailed (InternalFailure, "the action root lost a file the hydrate restored:\n" ^ text))
                (* The child may have failed for want of it; the retry
@@ -18401,7 +18529,19 @@ fun exec_action {spec_sha256, result_file, cache_cap, share_heaps, deps_heap_onl
                       then [("holdriver", LargeInt.max (0, hol - children))]
                       else []
                   | _ => []
-              val phases = merged @ driver @
+              (* Report only the last restore, even when a build ran again.
+                 A 48-bit key prefix fits exactly in a JSON number. *)
+              fun key_prefix key =
+                valOf (StringCvt.scanString (LargeInt.scan StringCvt.HEX) (String.substring (key, 0, 12)))
+              val tool_cache_fields =
+                case !tool_cache_restore of
+                    NONE => []
+                  | SOME {key, context_key, files} =>
+                      [("toolcachekey", key_prefix key),
+                       ("toolcachefallback", if Option.isSome context_key then 0 else 1),
+                       ("toolcachefiles", LargeInt.fromInt files)] @
+                      (case context_key of SOME k => [("toolcachecontextkey", key_prefix k)] | NONE => [])
+              val phases = merged @ driver @ tool_cache_fields @
                 [("started", Time.toMilliseconds start),
                  ("finished", Time.toMilliseconds (Time.now ()))] @
                 (if !theory_action then [("rebuilt", if status = "built" then 1 else 0)] else [])

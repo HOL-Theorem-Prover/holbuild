@@ -25,6 +25,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -88,9 +89,11 @@ IDLE_EXIT_SECONDS = 600
 # a request it accepted is answered rather than given up on and repeated.
 REQUEST_TIMEOUT_S = 15.0
 CHECKPOINT_PUBLISH_SECONDS = 15
-# How often a running exec-action is checked for exit and for its result, and how often its HOL children are.
+# How often a running exec-action is checked for exit and its result, and how often its process tree is sampled.
 POLL_SECONDS = 0.1
 HOL_SAMPLE_SECONDS = 1.0
+DEFAULT_MAX_HEAP_MB = 12000
+ANON_HEADROOM_MIB = 4096
 # How long exec-action may go on after its result is reported: publishing checkpoints for later actions, which parks
 # the worker, and then the cache sweep and the module writer, which run on while the worker takes its next action. A
 # large theory's publish takes up to ~30 s; past this a hung upload stops parking the worker.
@@ -1025,6 +1028,148 @@ def child_pids(pid: int) -> list[int]:
     return children
 
 
+def process_anon_kib(pid: int) -> tuple[str, int] | None:
+    """Return ``(comm, RssAnon KiB)`` for a process, or None if it exited."""
+    comm = "unknown"
+    with contextlib.suppress(OSError), open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as status:
+        for line in status:
+            if line.startswith("Name:"):
+                comm = line.removeprefix("Name:").strip()
+            elif line.startswith("RssAnon:"):
+                return comm, int(line.split()[1])
+    return None
+
+
+def process_tree_pids(pid: int) -> set[int]:
+    """Return the process IDs reachable from ``pid`` through its threads' children."""
+    pending = [pid]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        pending += child_pids(current)
+    return seen
+
+
+def process_tree_anon_kib(pids: set[int]) -> tuple[int, tuple[str, int, int] | None]:
+    """Return total anonymous KiB and the largest ``(comm, pid, anon_kib)`` in a process tree."""
+    total = 0
+    largest: tuple[str, int, int] | None = None
+    for pid in pids:
+        if (sample := process_anon_kib(pid)) is None:
+            continue
+        comm, anon_kib = sample
+        total += anon_kib
+        if largest is None or anon_kib > largest[2]:
+            largest = (comm, pid, anon_kib)
+    return total, largest
+
+
+def open_active_action_log(cache: str, pids: set[int]) -> int | None:
+    """Open the live child's log before killing it. A theory's current-log copy may be from an earlier action."""
+    state = os.path.join(os.path.realpath(cache), "action", ".holbuild")
+    for pid in pids:
+        stdout = f"/proc/{pid}/fd/1"
+        with contextlib.suppress(OSError):
+            path = os.readlink(stdout)
+            if path != f"{state}/run.log" and not (
+                path.startswith(f"{state}/stage/") and path.endswith("/holbuild-build.log")
+            ):
+                continue
+            # Reopen the actual output file even if the child has since renamed it. Reject a different FD target.
+            before = os.stat(stdout)
+            fd = os.open(stdout, os.O_WRONLY | os.O_APPEND | os.O_NONBLOCK)
+            try:
+                info = os.fstat(fd)
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and os.path.samestat(before, info):
+                    return fd
+            except OSError:
+                os.close(fd)
+                raise
+            os.close(fd)
+    return None
+
+
+def append_worker_memory_log(cache: str, line: bytes) -> None:
+    """Keep worker diagnostics when an action has no open child log, such as during post-result work."""
+    directory = os.path.join(cache, "action-memory")
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(directory)
+    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open("build.log", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     0o644, dir_fd=dir_fd)
+        try:
+            info = os.fstat(fd)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                os.write(fd, line)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+
+
+class ActionMemory:
+    """Sample until exec-action exits, including during result reporting and after handoff to Reaper."""
+
+    def __init__(self, process: subprocess.Popen[Any], cap_mb: int, theory: str) -> None:
+        self.process = process
+        self.cap_mb = cap_mb
+        self.theory = theory
+        self.detail: str | None = None
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self._monitor, daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.done.set()
+        self.thread.join()
+
+    def _monitor(self) -> None:
+        while not self.done.wait(HOL_SAMPLE_SECONDS) and self.process.returncode is None:
+            pids = process_tree_pids(self.process.pid)
+            anon_kib, largest = process_tree_anon_kib(pids)
+            if largest is not None and anon_kib > self.cap_mb * 1024 and self.process.returncode is None:
+                self._kill(pids, anon_kib, largest)
+                return
+
+    def _kill(self, pids: set[int], anon_kib: int, largest: tuple[str, int, int]) -> None:
+        comm, pid, process_kib = largest
+        self.detail = sanitize_detail(
+            f"worker RssAnon cap exceeded: process_tree_anon_peak_mb={anon_kib / 1024:.2f} "
+            f"largest_process comm={comm!r} pid={pid} anon_mb={process_kib / 1024:.2f} cap_mb={self.cap_mb}"
+        )
+        pids |= process_tree_pids(self.process.pid)
+        cache = os.environ.get("HOLBUILD_CACHE")
+        log = open_active_action_log(cache, pids) if cache else None
+        try:
+            # HOL starts its own sessions. Collect their groups while the tree is still attached.
+            groups: set[int] = set()
+            for member in pids - {self.process.pid}:
+                with contextlib.suppress(ProcessLookupError):
+                    groups.add(os.getpgid(member))
+            kill_group(self.process)
+            for group in groups - {self.process.pid, os.getpgrp()}:
+                try:
+                    os.killpg(group, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError as error:
+                    print(f"could not kill action process group {group}: {error}", file=sys.stderr, flush=True)
+            print(f"{self.theory}: {self.detail}", file=sys.stderr, flush=True)
+            if log is not None:
+                os.write(log, f"\nholbuild: {self.detail}\n".encode())
+            elif cache:
+                append_worker_memory_log(cache, f"holbuild: {self.theory}: {self.detail}\n".encode())
+        except OSError as error:
+            print(f"could not append the action memory diagnostic: {error}", file=sys.stderr, flush=True)
+        finally:
+            if log is not None:
+                os.close(log)
+
+
 def runs_hol(pid: int, cooperate_dir: str) -> bool:
     """Whether a descendant of process ``pid`` holds a lease of ``cooperate_dir`` (canonical) open: a HOL child,
     which inherits the lease holbuild's admission took for it. Process ``pid`` itself also opens other workers'
@@ -1354,11 +1499,11 @@ class Reaper:
         self.lock = lock  # exec-action's action-root lock, $HOLBUILD_CACHE/action.lock
         self.running: tuple[threading.Thread, threading.Event] | None = None
 
-    def hand(self, process: subprocess.Popen[Any], deadline: float, theory: str) -> None:
-        """Takes over ``process``, stopping it at ``deadline`` (``time.monotonic()``) at the latest."""
+    def hand(self, process: subprocess.Popen[Any], deadline: float, theory: str, memory: ActionMemory) -> None:
+        """Takes over ``process`` and its memory sampler, stopping them at ``deadline`` at the latest."""
         self.stop()
         stop = threading.Event()
-        thread = threading.Thread(target=self._reap, args=(process, deadline, theory, stop), daemon=True)
+        thread = threading.Thread(target=self._reap, args=(process, deadline, theory, stop, memory), daemon=True)
         thread.start()
         self.running = thread, stop
 
@@ -1380,7 +1525,8 @@ class Reaper:
         thread.join()
         self.running = None
 
-    def _reap(self, process: subprocess.Popen[Any], deadline: float, theory: str, stop: threading.Event) -> None:
+    def _reap(self, process: subprocess.Popen[Any], deadline: float, theory: str, stop: threading.Event,
+              memory: ActionMemory) -> None:
         # As in execute: killed at the deadline, also while stop_group gives it time to exit.
         hard_stop = threading.Timer(max(0.0, deadline - time.monotonic()), kill_group, (process,))
         hard_stop.daemon = True
@@ -1391,9 +1537,13 @@ class Reaper:
                     break
             if process.poll() is None:
                 print(f"{theory}: stopping exec-action's work after its result", file=sys.stderr, flush=True)
-            stop_group(process)
+            if memory.detail is None:
+                stop_group(process)
+            else:
+                process.wait()
         finally:
             hard_stop.cancel()
+            memory.stop()
         print(f"{theory}: exit {process.returncode} after the result", file=sys.stderr, flush=True)
 
 
@@ -1450,6 +1600,7 @@ def execute(
         # Its own session, so a lost lease stops holbuild's HOL children with it.
         cooperate_dir = None if args.cooperate_dir is None else os.path.realpath(args.cooperate_dir)
         spans = ExecSpans()
+        heap_mb = effective_max_heap(args, claim.get("max_heap_mb")) or args.max_heap or DEFAULT_MAX_HEAP_MB
         stepped = time.monotonic()
         process = subprocess.Popen(
             exec_action_command(
@@ -1459,6 +1610,11 @@ def execute(
             env=exec_action_env(version=version, discovery_config=releases.discovery_config),
             start_new_session=True
         )
+        try:
+            memory = ActionMemory(process, heap_mb + ANON_HEADROOM_MIB, claim["theory"])
+        except BaseException:
+            stop_group(process)
+            raise
         drained_out = lost = handed = False
         # exec-action writes its result (atomically) before publishing for later actions; it is reported then,
         # and the worker waits for the rest without the lease, at most POST_RESULT_SECONDS: with a reaper, only
@@ -1467,12 +1623,13 @@ def execute(
         seen = after_result = 0.0
         # The bound holds while the result is being posted too, which retries for as long as the lease.
         hard_stop: threading.Timer | None = None
-        sampled = stepped
         # exec-action --pipeline creates it once it published the action's outline.
         outline = result + ".outline"
         told_outline = False
         try:
             while process.poll() is None:
+                if memory.detail is not None:
+                    break
                 if reported is None:
                     if lease.check():
                         lost = True
@@ -1508,18 +1665,21 @@ def execute(
                 if drain.remaining() == 0:
                     drained_out = reported is None and process.poll() is None
                     break
-                drain.wake.clear()
-                drain.wake.wait(min(POLL_SECONDS, drain.remaining()))
-                # HOL is sampled once a second, as walking /proc each poll would cost more than it tells.
                 now = time.monotonic()
-                if reported is None and cooperate_dir is not None and now - sampled >= HOL_SAMPLE_SECONDS:
-                    spans.step(now - stepped, hol=runs_hol(process.pid, cooperate_dir))
-                    stepped = sampled = now
+                until_sample = POLL_SECONDS
+                if reported is None and cooperate_dir is not None:
+                    until_sample = HOL_SAMPLE_SECONDS - (now - stepped)
+                    if until_sample <= 0:
+                        spans.step(now - stepped, hol=runs_hol(process.pid, cooperate_dir))
+                        stepped = now
+                        until_sample = HOL_SAMPLE_SECONDS
+                drain.wake.clear()
+                drain.wake.wait(min(POLL_SECONDS, drain.remaining(), until_sample))
         finally:
             if hard_stop is not None:
                 hard_stop.cancel()
             timed_out = seen > 0 and time.monotonic() - seen >= POST_RESULT_SECONDS
-            if not handed and process.poll() is None and not timed_out:
+            if not handed and memory.detail is None and process.poll() is None and not timed_out:
                 drain.publish_seconds = DRAIN_CHECKPOINT_PUBLISH_SECONDS
                 # Signal only the driver: it stops HOL, uploads the log, writes its record and then publishes
                 # the saves. Killing its group here loses them.
@@ -1538,7 +1698,13 @@ def execute(
                     except subprocess.TimeoutExpired:
                         pass
             if not handed:
-                stop_group(process)
+                try:
+                    if memory.detail is None:
+                        stop_group(process)
+                    else:
+                        process.wait()
+                finally:
+                    memory.stop()
             if reported is not None:
                 phases.add("after_result", time.monotonic() - after_result)
             elif cooperate_dir is None:
@@ -1551,7 +1717,7 @@ def execute(
                 phases.add("after_hol", spans.after_hol)
         if handed:
             assert reaper is not None
-            reaper.hand(process, seen + POST_RESULT_SECONDS, claim["theory"])
+            reaper.hand(process, seen + POST_RESULT_SECONDS, claim["theory"], memory)
             return reported
         if reaper is not None:
             # This one exited, or was stopped, before the worker saw its result.
@@ -1560,6 +1726,8 @@ def execute(
             # Reported already: whatever the driver did after its result changes nothing for the client.
             print(f"{claim['theory']}: exit {process.returncode} after the result", file=sys.stderr, flush=True)
             return reported
+        if memory.detail is not None:
+            return failed_record(spec, "memory", memory.detail, memory_cause="worker-anon-cap")
         if lost:
             if (record := read_result(result)) is not None:
                 report(record)
@@ -1672,7 +1840,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="claims pack onto hosts of lower rank first, so hosts of higher rank empty first and scale in "
         "(default: %(default)s)",
     )
-    parser.add_argument("--max-heap", type=int, default=12000, help="default holbuild --max-heap MB (default: %(default)s)")
+    parser.add_argument(
+        "--max-heap", type=int, default=DEFAULT_MAX_HEAP_MB,
+        help="default holbuild --max-heap MB (default: %(default)s)",
+    )
     parser.add_argument("--cooperate-dir", help="holbuild --cooperate-dir, shared by a host's workers")
     sharing = parser.add_mutually_exclusive_group()
     sharing.add_argument("--share-heaps", action="store_true", help="holbuild exec-action --share-heaps")

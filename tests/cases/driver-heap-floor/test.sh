@@ -19,9 +19,21 @@ heap_minimum() {
   sed -n 's/.*Initial heap .* minimum \([^ ]*\) maximum.*/\1/p' "$log"
 }
 
+heap_maximum() {
+  local log=$tmpdir/heap-$1.log
+  shift
+  "$HOLBUILD_BIN" --debug heapsize --logfile "$log" "$@" --version > /dev/null
+  sed -n 's/.*Initial heap .* minimum [^ ]* maximum \([^ ]*\).*/\1/p' "$log"
+}
+
 minimum=$(heap_minimum default)
 [ "$minimum" = 128.00M ] || {
   echo "expected holbuild's heap floor to be 128.00M, got '$minimum'" >&2
+  exit 1
+}
+maximum=$(heap_maximum default)
+[ "$maximum" = 4.00G ] || {
+  echo "expected holbuild's default heap cap to be 4.00G, got '$maximum'" >&2
   exit 1
 }
 

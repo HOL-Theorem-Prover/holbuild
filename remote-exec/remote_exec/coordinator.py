@@ -1810,9 +1810,7 @@ class Coordinator:
         run_tiers = [t for t in tiers if t not in hint_only]
         floor = min(self.settings.run_floor, self.settings.run_slots)
         if floor > 0 and run_tiers:
-            if disconnected is not None and await disconnected():
-                return None, None
-            claimed, _ = await self._claim_run(run_tiers, worker, floor)
+            claimed, _ = await self._claim_run(run_tiers, worker, floor, disconnected=disconnected)
             if claimed is not None:
                 return claimed, None
         while True:
@@ -1896,10 +1894,8 @@ class Coordinator:
             if not any(e[7] not in hint_only for e in ranking.heap) and (not ranking.ranked or ranking.at >= started):
                 if not run_tiers:
                     return None, None
-                if disconnected is not None and await disconnected():
-                    return None, None
                 claimed, retry_builds = await self._claim_run(
-                    run_tiers, worker, self.settings.run_slots, builds_first=True
+                    run_tiers, worker, self.settings.run_slots, builds_first=True, disconnected=disconnected
                 )
                 if not retry_builds:
                     return claimed, None
@@ -1923,10 +1919,18 @@ class Coordinator:
                 return
 
     async def _claim_run(
-        self, tiers: list[str], worker: str, slots: int, *, builds_first: bool = False
+        self,
+        tiers: list[str],
+        worker: str,
+        slots: int,
+        *,
+        builds_first: bool = False,
+        disconnected: Callable[[], Awaitable[bool]] | None = None,
     ) -> tuple[Claim | None, bool]:
         """Return a run lease or a request to retry builds, queuing before taking a pooled connection."""
         if slots == 0:
+            return None, False
+        if disconnected is not None and await disconnected():
             return None, False
         available = sa.text(
             "SELECT EXISTS (SELECT 1 FROM actions WHERE state = 'ready' AND class = 'run' "
@@ -1944,18 +1948,23 @@ class Coordinator:
                     self.no_runs[key] = now
                 return None, False
         # Only one connection per process may wait for cross-replica run admission. Builds bypass this gate.
-        async with self.run_admission, self.engine.begin() as conn:
-            await conn.execute(sa.text("SELECT pg_advisory_xact_lock(1752132706, 1)"))
-            # A build made ready during the wait still precedes a fallback run. Rank it outside this transaction.
-            if builds_first and await conn.scalar(READY_BUILD, params):
-                return None, True
-            # A preceding admission may have filled the floor/cap; don't rank every batch again in that case.
-            if not await conn.scalar(available, params):
+        async with self.run_admission:
+            if disconnected is not None and await disconnected():
                 return None, False
-            row = await self._claim_first(conn, params)
-            if row is None:
-                return None, False
-            claimed = await self._lease(conn, row, worker)
+            async with self.engine.begin() as conn:
+                await conn.execute(sa.text("SELECT pg_advisory_xact_lock(1752132706, 1)"))
+                if disconnected is not None and await disconnected():
+                    return None, False
+                # A build made ready during the wait still precedes a fallback run. Rank it outside this transaction.
+                if builds_first and await conn.scalar(READY_BUILD, params):
+                    return None, True
+                # A preceding admission may have filled the floor/cap; don't rank every batch again in that case.
+                if not await conn.scalar(available, params):
+                    return None, False
+                row = await self._claim_first(conn, params)
+                if row is None:
+                    return None, False
+                claimed = await self._lease(conn, row, worker)
         self._batch_changed(row.batch_id)
         return claimed, False
 
