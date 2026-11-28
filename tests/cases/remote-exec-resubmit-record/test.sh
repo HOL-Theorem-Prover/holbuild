@@ -7,10 +7,12 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
 
-# The re-submit record's fast path in shadow mode: a remote check of one
-# named theory computes the action the record says it would send, compares
-# it and the outcome with the full path's, and says in the command summary
-# what matched or why it declined.
+# The re-submit record's fast path: a remote check of one named theory
+# sends the action the record says it would send, before planning, unless
+# it declines; a sampled check also compares that action and the outcome
+# with the full path's.  The command summary says what was sent, what
+# matched or why it declined.  Checks here are sampled unless they say not.
+export HOLBUILD_TEST_RESUBMIT_SAMPLE=1
 
 tmpdir=$(make_temp_dir)
 cleanup() {
@@ -153,7 +155,7 @@ open(path, "w").write("\n".join(lines))
 PY
 }
 
-all_fields=(fields.action_bytes=match fields.verdict=match fields.diagnostics=match fields.exit_status=match fields.json_events=match)
+all_fields=(fields.input_key=match fields.action_bytes=match fields.verdict=match fields.diagnostics=match fields.exit_status=match fields.json_events=match)
 
 # The first check sends A and B, of which no record is written; the second
 # sends B alone and writes the record the third uses.
@@ -169,22 +171,45 @@ echo "PASS record written for a batch of the target alone"
 
 write_b 2
 check match 0
-shadow match state=compared matches=5 mismatches=0 "${all_fields[@]}"
+shadow match state=submitted sampled=True matches=6 mismatches=0 "${all_fields[@]}"
 write_b 3 A 'FAIL_TAC "edit 3"'
 check match-fail 1
-shadow match-fail state=compared matches=5 mismatches=0 "${all_fields[@]}"
+shadow match-fail state=submitted sampled=True matches=6 mismatches=0 "${all_fields[@]}"
 echo "PASS fast path matches the full path on a pass and a failure"
+
+# Unsampled, the fast path's batch is the only one sent, before planning,
+# and no export runs; the plan's input key is still checked.
+batches_before=$(ls "$state"/*.batch | wc -l)
+write_b 2u
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 HOLBUILD_TIMING_LOG="$tmpdir/fast.timing" check fast 0
+shadow fast state=submitted sampled=False matches=1 mismatches=0 fields.input_key=match
+! grep -q "name=action_spec.export" "$tmpdir/fast.timing" || { echo "the full path exported" >&2; exit 1; }
+first_phases=$(grep -o 'name=[a-z_.]*' "$tmpdir/fast.timing" | grep -n -m1 -e 'name=remote_exec.submit' -e 'name=plan.record' || true)
+[[ $first_phases == *remote_exec.submit ]] || { echo "the batch wasn't sent before planning: $first_phases" >&2; exit 1; }
+[[ $(ls "$state"/*.batch | wc -l) -eq $((batches_before + 1)) ]] || { echo "not one batch sent" >&2; exit 1; }
+write_b 3u A 'FAIL_TAC "edit 3u"'
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check fast-fail 1
+shadow fast-fail state=submitted sampled=False matches=1 mismatches=0
+require_grep 'edit 3u' "$tmpdir/fast-fail.log"
+echo "PASS fast path's action is the one sent, on a pass and a failure"
 
 # Each outcome field, spoiled on the fast side, is counted as a mismatch.
 write_b 4
 HOLBUILD_TEST_RESUBMIT_SHADOW_PERTURB=verdict,diagnostics,exit_status,json_events check perturbed 0
-shadow perturbed state=compared matches=1 mismatches=4 fields.action_bytes=match fields.verdict=mismatch \
+shadow perturbed state=submitted matches=2 mismatches=4 fields.action_bytes=match fields.verdict=mismatch \
   fields.diagnostics=mismatch fields.exit_status=mismatch fields.json_events=mismatch
 # A stale record field makes the action differ.
 spoil_record p 2 '' "$(printf '0%.0s' {1..64})"
 write_b 5
 check stale-spec 0
-shadow stale-spec state=compared matches=0 mismatches=1 fields.action_bytes=mismatch "detail~action_bytes: spec differ"
+shadow stale-spec state=submitted matches=1 mismatches=1 fields.action_bytes=mismatch "detail~action_bytes: spec differ"
+# A fast action whose input key isn't the plan's: the batch is cancelled
+# and the full path sends its own, sampled or not.
+spoil_record a 0 kind= other
+write_b 5k
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check plan-key 0
+shadow plan-key state=declined "reason=the plan's input key differs" matches=0 mismatches=1 fields.input_key=mismatch
+require_grep "POST /v1/batches/b[0-9]*/cancel" "$state/requests.log"
 echo "PASS each kind of mismatch is counted"
 
 # Declines, each with its reason.
@@ -204,7 +229,7 @@ check reset 0
 shadow reset state=declined "reason=the execution options changed"
 write_b 10
 check reset-done 0
-shadow reset-done state=compared mismatches=0
+shadow reset-done state=submitted mismatches=0
 write_b 11
 HOLBUILD_TIMING_SOURCE_LOADS=1 check timing 0
 shadow timing state=declined "reason=the execution options changed"
@@ -239,7 +264,7 @@ check deps 0
 shadow deps state=declined "reason=the script's dependency facts changed"
 write_b 16 'A bool'
 check deps-done 0
-shadow deps-done state=compared mismatches=0
+shadow deps-done state=submitted mismatches=0
 
 echo "rr:BTheory blob $(printf 'f%.0s' {1..64})" > "$state/fail-missing"
 write_b 17 'A bool'
@@ -266,12 +291,12 @@ shadow landed state=declined "reason=an edit landed while the check ran" fields.
   fields.verdict=mismatch fields.diagnostics=mismatch fields.exit_status=mismatch fields.json_events=mismatch
 echo "PASS fast path declines on each change it can't take"
 
-# A full path that sends no action (the script is back to a version the
-# cache holds) differs from the fast path's.
+# A script back to a version the cache holds: the full path restores it
+# and sends nothing.
 write_b 16 'A bool'
 check cached 0
-shadow cached state=compared matches=0 mismatches=1 fields.action_bytes=mismatch "detail~action_bytes: the full path"
-echo "PASS a full path that sends no action is counted as a mismatch"
+shadow cached state=declined "reason=a cache holds the action" matches=0
+echo "PASS fast path declines on an action a cache holds"
 
 # With --json, the event streams are compared too.
 write_b 20 'A bool'
@@ -279,6 +304,6 @@ check json-reset 0 --json
 shadow json-reset state=declined "reason=the execution options changed"
 write_b 21 'A bool'
 check json 0 --json
-shadow json state=compared matches=5 mismatches=0 "${all_fields[@]}"
+shadow json state=submitted matches=6 mismatches=0 "${all_fields[@]}"
 require_grep '"event"' "$tmpdir/json.log"
 echo "PASS fast path matches the full path's --json events"

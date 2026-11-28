@@ -1835,7 +1835,8 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
           if Option.isSome (HolbuildRemoteCacheConfig.url ()) then ()
           else raise Error "--remote-exec needs a remote cache: pass --remote-cache URL"
         (* A check of one named theory runs the re-submit record's fast path
-           beside the full path, in shadow mode. *)
+           first: when it is ready, its batch is sent before planning, and the
+           plan is made while the batch runs. *)
         val _ =
           if Option.isSome attach orelse detach orelse Option.isSome prepared orelse watch orelse
              length targets <> 1 orelse HolbuildPlanRecord.mode () = HolbuildPlanRecord.Off
@@ -1849,11 +1850,75 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                                  {project = project, graph = graph, holdir = #holdir tc,
                                   kernel_variant = #kernel_variant tc, targets = targets}}
               end)
-        val ({index, entry_plan, plan, toolchain_key, components, ...}, build_options, keys) = plan_build_with true
-        val _ =
-          case HolbuildBuildPlan.root_nodes plan of
-              [_] => if null (HolbuildBuildPlan.generated_source_owners plan) then () else HolbuildResubmit.stop ()
-            | _ => HolbuildResubmit.stop ()
+        fun submit_batch batch =
+          let
+            val submit_start = Time.now ()
+            fun submit_line status =
+              HolbuildToolchain.phase_line
+                {name = "remote_exec.submit", status = status, start = submit_start, finish = Time.now ()}
+            val response =
+              HolbuildRemoteExec.submit_with_query (remote_only orelse detach) url
+                (case (if fail_fast then ["fail_fast=true"] else []) @
+                      (if priority = 0 then [] else ["priority=" ^ Int.toString priority]) @
+                      (case speculative_loading of
+                           SOME n => ["speculative_loading=" ^ Int.toString n]
+                         | NONE => []) of
+                     [] => ""
+                   | params => "?" ^ String.concatWith "&" params)
+                (#maxheap tc) batch
+              handle e => (HolbuildToolchain.append_timing (submit_line "fail"); raise e)
+          in
+            (response, submit_line (case response of HolbuildRemoteExec.Refused _ => "refused" | _ => "ok"))
+          end
+        val fast_batch =
+          HolbuildResubmit.send
+            {spec_dir = OS.Path.concat (HolbuildProject.artifact_root project, ".holbuild/action-specs"), jobs = jobs}
+            (fn batch =>
+               let val (response, timing) = submit_batch batch
+               in
+                 HolbuildToolchain.append_timing timing;
+                 (case response of
+                      HolbuildRemoteExec.Ok batch_id =>
+                        HolbuildStatus.message_stderr ("holbuild: remote batch " ^ batch_id ^ "\n")
+                    | HolbuildRemoteExec.Refused _ => ());
+                 response
+               end)
+        (* The plan, and the fast path's batch if the plan sends the same
+           action; else that batch is cancelled, for the full path to send
+           its own, and the decline noted. *)
+        fun plan_and_confirm () =
+          let
+            val planned as ({plan, ...}, _, keys) = plan_build_with true
+            fun drop reason =
+              case fast_batch of
+                  SOME batch_id => (HolbuildResubmit.note_decline reason; ignore (HolbuildRemoteExec.cancel url batch_id); NONE)
+                | NONE => (HolbuildResubmit.stop (); NONE)
+            val confirmed =
+              case HolbuildBuildPlan.root_nodes plan of
+                  [root] =>
+                    if not (null (HolbuildBuildPlan.generated_source_owners plan)) then
+                      drop "the plan has theories that write SML sources"
+                    else
+                      (case fast_batch of
+                           SOME batch_id =>
+                             if HolbuildResubmit.confirm_plan (HolbuildBuildPlan.input_key_for (keys ()) root)
+                             then SOME batch_id
+                             else (ignore (HolbuildRemoteExec.cancel url batch_id); NONE)
+                         | NONE => NONE)
+                | _ => drop "the plan has more than one root"
+          in
+            (planned, confirmed)
+          end
+        val (({index, entry_plan, plan, toolchain_key, components, ...}, build_options, keys), fast_batch) =
+          (case fast_batch of
+               SOME batch_id => HolbuildRemoteExec.while_followed url batch_id plan_and_confirm
+             | NONE => plan_and_confirm ())
+          handle Thread.Interrupt => raise Thread.Interrupt
+               | e => ((case fast_batch of
+                            SOME batch_id => (HolbuildResubmit.note_decline "planning failed";
+                                              ignore (HolbuildRemoteExec.cancel url batch_id))
+                          | NONE => ());
+                       raise e)
         (* Writes the re-submit record of the check whose batch held only EXPORTED. *)
         fun write_resubmit_record plan_record exported =
           HolbuildResubmit.write project plan_record
@@ -1863,7 +1928,9 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                | e => if HolbuildStatus.verbose_mode ()
                       then HolbuildStatus.message_stderr ("holbuild: re-submit record not written: " ^ General.exnMessage e ^ "\n")
                       else ()
-        fun remote_build_plan (build_options, plan, keys, toolchain_key) attach =
+        (* FAST: the batch the re-submit record's fast path sent, which the
+           plan's tail follows in place of its own export. *)
+        fun remote_build_plan (build_options, plan, keys, toolchain_key) attach fast =
           let
             (* The theories the last export deferred: they wait for their
                dependencies' batch, then for early cutoff to settle them. *)
@@ -2471,25 +2538,9 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                  end)
               else
                 let
-                  val submit_start = Time.now ()
-                  fun submit_line status =
-                    HolbuildToolchain.phase_line
-                      {name = "remote_exec.submit", status = status, start = submit_start, finish = Time.now ()}
-                  val response =
-                    HolbuildRemoteExec.submit_with_query (remote_only orelse detach) url
-                      (case (if fail_fast then ["fail_fast=true"] else []) @
-                            (if priority = 0 then [] else ["priority=" ^ Int.toString priority]) @
-                            (case speculative_loading of
-                                 SOME n => ["speculative_loading=" ^ Int.toString n]
-                               | NONE => []) of
-                           [] => ""
-                         | params => "?" ^ String.concatWith "&" params)
-                      (#maxheap tc) batch
-                    handle e => (HolbuildToolchain.append_timing (submit_line "fail"); raise e)
-                  (* Written once the batch is followed, so that an interrupt
-                     during the write still cancels it. *)
-                  val submit_timing =
-                    submit_line (case response of HolbuildRemoteExec.Refused _ => "refused" | _ => "ok")
+                  (* The timing is written once the batch is followed, so
+                     that an interrupt during the write still cancels it. *)
+                  val (response, submit_timing) = submit_batch batch
                 in
                   case response of
                       HolbuildRemoteExec.Refused reason =>
@@ -2531,9 +2582,23 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                 | HolbuildRemoteExec.Refused reason => (record_pending (); fall_back reason)
           in
             (* The outcomes a restore carried are this plan's alone. *)
-            ((case attach of
-                  SOME batch_id => finish [] [] NONE batch_id
-                | NONE => export_and_submit [] (not detach) NONE [] [])
+            ((case (attach, fast) of
+                  (SOME batch_id, _) => finish [] [] NONE batch_id
+                | (NONE, SOME batch_id) =>
+                    let
+                      val key = HolbuildBuildPlan.input_key_for keys (hd (HolbuildBuildPlan.root_nodes plan))
+                    in
+                      (* A sampled check exports as the full path would, for
+                         the comparison, and sends nothing. *)
+                      if HolbuildResubmit.comparing () then
+                        ignore (export (not detach) [] [])
+                        handle HolbuildBuildExec.Error reason =>
+                          HolbuildResubmit.compare "action_bytes" false ("the full path's export failed: " ^ reason)
+                      else ();
+                      submitted_keys := [key];
+                      HolbuildRemoteExec.while_followed url batch_id (fn () => finish [] [] (SOME [key]) batch_id)
+                    end
+                | (NONE, NONE) => export_and_submit [] (not detach) NONE [] [])
              handle e => (HolbuildStatus.forget_carried_outcomes (); raise e))
             before HolbuildStatus.forget_carried_outcomes ()
           end
@@ -2551,7 +2616,7 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                 HolbuildBuildPlan.input_keys (HolbuildBuildExec.build_config_lines_for_node owner_options project)
                   (action_toolchain_key toolchain_key) owner_plan,
                 toolchain_key)
-               NONE
+               NONE NONE
              handle e => (restore (); raise e)) before restore ()
           end
         fun replan () =
@@ -2608,7 +2673,7 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
             val (arguments as (_, actual, _, _), attached) =
               prepare_requested () handle e => (HolbuildCommandSummary.observe_plan project plan; raise e)
             val _ = HolbuildCommandSummary.observe_plan project actual
-          in remote_build_plan arguments attached end
+          in remote_build_plan arguments attached fast_batch end
       end
   in
     case mode of
