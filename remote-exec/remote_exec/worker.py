@@ -1125,6 +1125,7 @@ class ActionMemory:
         self.cap_mb = cap_mb
         self.theory = theory
         self.detail: str | None = None
+        self.result_lock = threading.Lock()
         self.done = threading.Event()
         self.thread = threading.Thread(target=self._monitor, daemon=True)
         self.thread.start()
@@ -1135,18 +1136,20 @@ class ActionMemory:
 
     def _monitor(self) -> None:
         while not self.done.wait(HOL_SAMPLE_SECONDS) and self.process.returncode is None:
-            pids = process_tree_pids(self.process.pid)
-            anon_kib, largest = process_tree_anon_kib(pids)
-            if largest is not None and anon_kib > self.cap_mb * 1024 and self.process.returncode is None:
-                self._kill(pids, anon_kib, largest)
-                return
+            with self.result_lock:
+                pids = process_tree_pids(self.process.pid)
+                anon_kib, largest = process_tree_anon_kib(pids)
+                if largest is None or anon_kib <= self.cap_mb * 1024 or self.process.returncode is not None:
+                    continue
+                comm, pid, process_kib = largest
+                self.detail = sanitize_detail(
+                    f"worker RssAnon cap exceeded: process_tree_anon_peak_mb={anon_kib / 1024:.2f} "
+                    f"largest_process comm={comm!r} pid={pid} anon_mb={process_kib / 1024:.2f} cap_mb={self.cap_mb}"
+                )
+            self._kill(pids)
+            return
 
-    def _kill(self, pids: set[int], anon_kib: int, largest: tuple[str, int, int]) -> None:
-        comm, pid, process_kib = largest
-        self.detail = sanitize_detail(
-            f"worker RssAnon cap exceeded: process_tree_anon_peak_mb={anon_kib / 1024:.2f} "
-            f"largest_process comm={comm!r} pid={pid} anon_mb={process_kib / 1024:.2f} cap_mb={self.cap_mb}"
-        )
+    def _kill(self, pids: set[int]) -> None:
         pids |= process_tree_pids(self.process.pid)
         cache = os.environ.get("HOLBUILD_CACHE")
         log = open_active_action_log(cache, pids) if cache else None
@@ -1664,8 +1667,13 @@ def execute(
                         hard_stop = threading.Timer(POST_RESULT_SECONDS, kill_group, (process,))
                         hard_stop.daemon = True
                         hard_stop.start()
+                        # Choose the result between samples. Keep enforcing the cap while the network call runs.
+                        with memory.result_lock:
+                            if memory.detail is not None:
+                                break
+                            reported = record
+                        after_result = time.monotonic()
                         report(record)
-                        reported = record
                         stepped = after_result = time.monotonic()
                         if reaper is not None:
                             # At most one exec-action after its result: this one waits for the previous one's
