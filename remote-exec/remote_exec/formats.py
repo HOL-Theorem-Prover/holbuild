@@ -74,7 +74,8 @@ class Result:
     # for an exec-action killed without a record). Later holbuilds may name others.
     memory_cause: str | None = None
     max_heap_mb: int | None = None  # the --max-heap the worker ran exec-action under, which the worker adds
-    # False when the spec says no-checkpoint-saves=true, which the worker adds: the action saved no checkpoints.
+    # False when the spec says no-checkpoint-saves=true or skip-checkpoints=true, which the worker adds: the action
+    # saved no checkpoints.
     checkpoint_saves: bool = True
 
 

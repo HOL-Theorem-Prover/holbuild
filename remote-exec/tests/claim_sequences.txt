@@ -1,903 +1,904 @@
 # One-theory edit checks claimed on the fleet in a 33-minute window, in claim order: the theory, the host whose
-# worker claimed it and how it ended. Theories and hosts are renamed; see test_locality.py's replay.
-# None was a no-checkpoint-saves probe or a cache hit, so each one moves its theory's last host.
-t1 h1 proof
-t2 h1 built
-t3 h1 proof
-t4 h2 built
-t5 h3 proof
-t6 h3 built
-t7 h3 proof
-t8 h3 proof
-t9 h1 proof
-t10 h4 proof
-t1 h1 proof
-t11 h5 proof
-t12 h6 proof
-t13 h7 proof
-t14 h7 proof
-t15 h5 built
-t16 h7 proof
-t17 h6 proof
-t18 h7 proof
-t19 h8 proof
-t20 h6 proof
-t21 h6 proof
-t22 h6 proof
-t23 h7 proof
-t16 h7 proof
-t24 h6 proof
-t25 h7 proof
-t11 h7 built
-t12 h6 proof
-t26 h7 proof
-t22 h6 tactic-timeout
-t24 h6 proof
-t16 h7 built
-t9 h1 tactic-timeout
-t25 h1 proof
-t27 h1 proof
-t20 h9 proof
-t3 h9 proof
-t28 h5 tactic-timeout
-t5 h5 proof
-t29 h7 proof
-t12 h10 proof
-t3 h9 proof
-t17 h6 proof
-t14 h7 proof
-t22 h8 tactic-timeout
-t30 h8 proof
-t3 h9 proof
-t9 h1 proof
-t23 h1 proof
-t31 h1 proof
-t1 h10 proof
-t21 h1 proof
-t9 h3 proof
-t13 h3 proof
-t3 h9 proof
-t24 h8 proof
-t20 h9 proof
-t10 h6 tactic-timeout
-t17 h6 proof
-t30 h5 proof
-t28 h5 built
-t22 h5 tactic-timeout
-t5 h5 built
-t3 h9 tactic-timeout
-t20 h7 proof
-t25 h9 proof
-t27 h10 proof
-t32 h10 proof
-t31 h10 proof
-t33 h5 proof
-t21 h7 proof
-t22 h1 built
-t25 h7 proof
-t20 h6 tactic-timeout
-t30 h6 proof
-t16 h6 built
-t25 h7 proof
-t17 h6 proof
-t31 h7 proof
-t3 h6 proof
-t18 h7 proof
-t23 h5 proof
-t28 h5 built
-t12 h11 built
-t17 h6 proof
-t31 h7 proof
-t30 h12 tactic-timeout
-t5 h8 proof
-t34 h8 proof
-t3 h1 proof
-t6 h3 proof
-t20 h7 proof
-t26 h8 proof
-t28 h8 built
-t23 h1 proof
-t24 h6 proof
-t31 h1 proof
-t27 h1 proof
-t3 h6 tactic-timeout
-t5 h6 proof
-t35 h5 proof
-t24 h6 proof
-t17 h6 built
-t30 h1 tactic-timeout
-t31 h6 built
-t20 h6 proof
-t36 h6 proof
-t34 h6 proof
-t33 h1 proof
-t5 h6 proof
-t25 h6 proof
-t16 h6 proof
-t1 h6 proof
-t33 h1 proof
-t24 h6 built
-t5 h8 built
-t30 h1 tactic-timeout
-t3 h6 tactic-timeout
-t21 h6 proof
-t37 h6 built
-t33 h1 proof
-t38 h6 proof
-t25 h1 proof
-t16 h7 proof
-t18 h7 built
-t31 h7 proof
-t39 h1 proof
-t14 h7 proof
-t33 h7 proof
-t29 h7 proof
-t25 h7 tactic-timeout
-t23 h5 tactic-timeout
-t19 h8 built
-t32 h1 proof
-t38 h7 proof
-t3 h1 proof
-t33 h7 built
-t30 h1 proof
-t5 h5 proof
-t24 h8 proof
-t40 h5 proof
-t16 h7 built
-t20 h7 built
-t21 h7 proof
-t5 h5 proof
-t3 h8 proof
-t38 h7 proof
-t10 h8 proof
-t1 h7 proof
-t41 h5 proof
-t24 h8 proof
-t25 h7 proof
-t21 h7 proof
-t5 h5 proof
-t3 h8 proof
-t38 h7 proof
-t5 h8 built
-t25 h7 proof
-t21 h7 proof
-t36 h7 proof
-t23 h7 proof
-t24 h8 proof
-t3 h1 proof
-t29 h7 proof
-t42 h5 built
-t38 h7 proof
-t30 h1 proof
-t21 h7 built
-t20 h1 built
-t37 h8 built
-t25 h7 proof
-t5 h8 built
-t16 h7 built
-t14 h7 proof
-t43 h8 proof
-t41 h7 proof
-t38 h7 proof
-t31 h8 proof
-t26 h8 proof
-t25 h9 proof
-t35 h9 proof
-t23 h5 proof
-t1 h13 proof
-t30 h5 proof
-t36 h6 built
-t44 h5 proof
-t3 h6 proof
-t38 h6 proof
-t1 h7 proof
-t29 h6 proof
-t16 h7 proof
-t39 h7 proof
-t41 h7 proof
-t14 h7 proof
-t3 h6 built
-t9 h8 built
-t19 h8 proof
-t1 h8 proof
-t16 h8 proof
-t40 h5 proof
-t45 h5 proof
-t46 h7 proof
-t38 h7 proof
-t36 h7 built
-t1 h7 proof
-t23 h5 proof
-t30 h5 built
-t47 h5 proof
-t10 h3 proof
-t26 h7 proof
-t6 h3 built
-t48 h3 proof
-t49 h1 proof
-t19 h1 proof
-t40 h1 built
-t44 h1 proof
-t41 h7 proof
-t8 h1 proof
-t24 h1 proof
-t6 h9 built
-t16 h1 proof
-t3 h1 built
-t30 h1 built
-t29 h1 proof
-t50 h1 proof
-t13 h7 proof
-t10 h1 proof
-t1 h7 built
-t24 h8 built
-t23 h1 proof
-t38 h1 proof
-t14 h7 proof
-t16 h1 built
-t35 h1 proof
-t47 h7 proof
-t38 h1 proof
-t1 h6 tactic-timeout
-t49 h1 proof
-t30 h1 built
-t23 h7 proof
-t32 h1 proof
-t51 h6 proof
-t49 h9 proof
-t40 h1 proof
-t7 h1 proof
-t16 h5 proof
-t38 h7 proof
-t44 h1 proof
-t14 h7 proof
-t13 h1 proof
-t8 h1 proof
-t6 h8 built
-t18 h7 proof
-t26 h3 proof
-t27 h7 proof
-t40 h5 built
-t10 h8 proof
-t6 h7 built
-t30 h1 built
-t38 h1 proof
-t41 h14 tactic-timeout
-t19 h1 proof
-t46 h7 proof
-t16 h6 built
-t29 h1 proof
-t38 h1 proof
-t48 h1 proof
-t39 h1 proof
-t44 h8 proof
-t51 h8 built
-t14 h7 proof
-t47 h5 built
-t23 h5 proof
-t10 h6 proof
-t13 h1 proof
-t38 h1 proof
-t52 h5 proof
-t53 h5 proof
-t1 h1 proof
-t54 h7 built
-t43 h7 proof
-t7 h1 proof
-t6 h1 proof
-t55 h1 proof
-t23 h6 proof
-t45 h14 proof
-t13 h14 proof
-t27 h1 proof
-t19 h8 built
-t32 h6 proof
-t26 h14 proof
-t38 h14 proof
-t10 h9 proof
-t16 h3 proof
-t6 h1 built
-t48 h1 proof
-t44 h1 built
-t51 h8 proof
-t40 h3 tactic-timeout
-t49 h1 tactic-timeout
-t39 h1 proof
-t41 h6 proof
-t46 h6 proof
-t6 h1 built
-t1 h13 built
-t16 h3 proof
-t48 h8 proof
-t56 h3 proof
-t8 h1 proof
-t38 h14 proof
-t23 h1 proof
-t51 h6 proof
-t49 h5 proof
-t38 h7 proof
-t40 h5 proof
-t13 h5 proof
-t38 h1 proof
-t35 h9 proof
-t16 h9 proof
-t51 h9 proof
-t14 h7 proof
-t40 h6 built
-t18 h7 proof
-t10 h7 proof
-t48 h1 tactic-timeout
-t57 h7 proof
-t41 h7 proof
-t45 h14 proof
-t39 h1 proof
-t53 h5 proof
-t23 h6 proof
-t29 h6 proof
-t49 h7 proof
-t51 h6 proof
-t46 h6 proof
-t38 h14 proof
-t58 h14 proof
-t8 h1 proof
-t52 h9 proof
-t27 h8 proof
-t14 h6 built
-t49 h9 proof
-t23 h1 proof
-t51 h8 proof
-t26 h8 proof
-t16 h1 proof
-t38 h6 proof
-t13 h1 proof
-t51 h6 proof
-t58 h8 proof
-t45 h5 proof
-t19 h1 proof
-t35 h14 tactic-timeout
-t49 h14 proof
-t1 h3 proof
-t16 h5 proof
-t32 h8 proof
-t27 h8 proof
-t38 h5 proof
-t57 h7 proof
-t49 h5 built
-t13 h6 proof
-t8 h8 proof
-t43 h8 proof
-t10 h14 proof
-t16 h5 built
-t23 h9 proof
-t58 h9 proof
-t26 h9 built
-t18 h14 proof
-t59 h14 proof
-t38 h6 tactic-timeout
-t48 h14 tactic-timeout
-t56 h7 proof
-t52 h5 proof
-t51 h5 proof
-t12 h8 proof
-t14 h7 built
-t8 h8 proof
-t57 h5 proof
-t60 h6 built
-t38 h6 tactic-timeout
-t48 h8 proof
-t23 h9 proof
-t1 h14 proof
-t27 h6 proof
-t46 h6 proof
-t16 h7 proof
-t61 h7 built
-t45 h6 proof
-t58 h1 proof
-t7 h1 proof
-t53 h5 proof
-t13 h6 proof
-t23 h5 proof
-t1 h8 proof
-t51 h5 proof
-t38 h6 proof
-t16 h5 built
-t8 h6 proof
-t52 h13 proof
-t56 h6 proof
-t57 h7 proof
-t1 h6 built
-t44 h1 proof
-t38 h5 tactic-timeout
-t51 h9 proof
-t10 h9 proof
-t48 h3 proof
-t23 h1 built
-t45 h5 proof
-t35 h5 proof
-t41 h6 proof
-t43 h7 proof
-t18 h14 proof
-t38 h14 tactic-timeout
-t62 h5 proof
-t48 h1 proof
-t8 h8 proof
-t12 h1 proof
-t32 h1 tactic-timeout
-t58 h8 built
-t49 h14 proof
-t51 h8 tactic-timeout
-t48 h1 proof
-t57 h5 tactic-timeout
-t58 h9 built
-t10 h1 proof
-t56 h6 proof
-t49 h14 proof
-t52 h5 proof
-t19 h14 built
-t27 h9 proof
-t16 h9 proof
-t48 h9 tactic-timeout
-t45 h6 proof
-t13 h1 proof
-t8 h7 proof
-t46 h1 proof
-t53 h3 proof
-t38 h1 proof
-t18 h8 proof
-t7 h8 proof
-t48 h6 tactic-timeout
-t49 h5 proof
-t57 h5 proof
-t1 h6 proof
-t10 h3 proof
-t41 h5 proof
-t51 h5 proof
-t63 h1 built
-t44 h1 proof
-t49 h5 proof
-t35 h14 proof
-t16 h8 proof
-t12 h8 proof
-t43 h8 proof
-t48 h14 proof
-t57 h5 proof
-t29 h1 proof
-t8 h8 proof
-t13 h7 proof
-t51 h7 tactic-timeout
-t49 h7 proof
-t38 h1 proof
-t48 h8 proof
-t27 h5 proof
-t16 h5 proof
-t57 h8 tactic-timeout
-t58 h7 tactic-timeout
-t49 h14 proof
-t48 h14 proof
-t38 h14 built
-t16 h1 proof
-t1 h14 proof
-t8 h1 built
-t12 h1 tactic-timeout
-t48 h1 proof
-t51 h8 tactic-timeout
-t56 h1 proof
-t46 h1 proof
-t49 h1 proof
-t19 h1 built
-t10 h1 proof
-t18 h14 proof
-t1 h14 proof
-t48 h14 proof
-t38 h14 proof
-t48 h1 built
-t10 h14 proof
-t57 h8 built
-t53 h5 built
-t12 h7 proof
-t49 h14 proof
-t58 h14 proof
-t44 h5 proof
-t38 h7 proof
-t1 h14 proof
-t49 h5 built
-t10 h1 proof
-t1 h1 proof
-t35 h1 proof
-t41 h7 tactic-timeout
-t13 h7 proof
-t57 h5 built
-t51 h7 proof
-t8 h8 built
-t52 h1 proof
-t51 h5 built
-t43 h7 proof
-t38 h14 tactic-timeout
-t56 h1 proof
-t16 h8 proof
-t62 h8 proof
-t29 h7 proof
-t1 h1 proof
-t48 h5 built
-t8 h6 proof
-t16 h5 built
-t39 h1 proof
-t58 h1 proof
-t7 h3 built
-t59 h14 proof
-t18 h8 proof
-t64 h14 proof
-t41 h14 proof
-t56 h1 proof
-t52 h1 built
-t58 h1 built
-t65 h14 built
-t44 h1 proof
-t29 h1 proof
-t35 h1 proof
-t53 h3 built
-t1 h1 proof
-t45 h8 proof
-t16 h5 proof
-t43 h8 proof
-t66 h8 proof
-t58 h8 built
-t16 h1 proof
-t8 h6 proof
-t62 h5 built
-t12 h6 proof
-t59 h14 proof
-t41 h6 built
-t38 h6 proof
-t51 h6 proof
-t58 h6 built
-t13 h6 proof
-t29 h6 proof
-t44 h5 proof
-t56 h6 tactic-timeout
-t64 h6 proof
-t46 h1 proof
-t27 h5 proof
-t7 h5 proof
-t10 h1 proof
-t45 h5 proof
-t65 h14 built
-t53 h5 built
-t1 h1 proof
-t12 h7 proof
-t35 h8 proof
-t32 h1 proof
-t8 h6 proof
-t39 h7 proof
-t38 h1 proof
-t43 h8 proof
-t66 h8 proof
-t44 h1 proof
-t67 h14 built
-t16 h6 proof
-t12 h8 proof
-t62 h1 built
-t26 h1 proof
-t18 h1 proof
-t66 h6 proof
-t68 h6 proof
-t52 h1 built
-t29 h6 proof
-t8 h1 built
-t16 h5 proof
-t51 h6 built
-t16 h1 built
-t64 h14 built
-t10 h8 proof
-t59 h14 proof
-t12 h6 proof
-t66 h14 built
-t48 h5 built
-t1 h6 built
-t58 h1 built
-t10 h5 proof
-t1 h1 proof
-t55 h1 proof
-t8 h5 proof
-t13 h1 proof
-t10 h6 proof
-t16 h5 proof
-t56 h6 proof
-t27 h5 proof
-t10 h5 proof
-t48 h13 proof
-t64 h6 proof
-t16 h1 proof
-t48 h8 proof
-t13 h5 proof
-t12 h6 proof
-t16 h13 proof
-t56 h5 proof
-t66 h14 proof
-t10 h1 proof
-t44 h14 proof
-t58 h3 built
-t48 h8 built
-t16 h5 proof
-t66 h1 proof
-t16 h8 tactic-timeout
-t27 h1 proof
-t69 h14 proof
-t8 h8 proof
-t58 h1 built
-t16 h1 proof
-t64 h14 built
-t35 h1 tactic-timeout
-t16 h1 built
-t13 h5 proof
-t7 h8 proof
-t12 h1 built
-t51 h8 proof
-t62 h8 built
-t48 h3 proof
-t16 h3 proof
-t27 h1 proof
-t18 h1 proof
-t55 h5 proof
-t41 h7 built
-t52 h14 built
-t8 h1 built
-t43 h8 tactic-timeout
-t26 h5 proof
-t29 h6 built
-t39 h6 proof
-t16 h5 built
-t59 h6 proof
-t44 h1 proof
-t10 h6 proof
-t45 h6 proof
-t66 h6 built
-t64 h5 proof
-t13 h5 proof
-t70 h6 proof
-t8 h6 proof
-t48 h6 built
-t10 h6 proof
-t58 h6 built
-t32 h1 tactic-timeout
-t1 h1 proof
-t64 h5 built
-t12 h1 proof
-t10 h5 proof
-t13 h5 proof
-t27 h7 proof
-t56 h1 proof
-t10 h5 proof
-t10 h14 proof
-t58 h14 built
-t12 h1 proof
-t69 h14 proof
-t48 h14 built
-t8 h5 proof
-t12 h1 built
-t51 h8 proof
-t70 h14 proof
-t27 h14 built
-t58 h14 built
-t66 h14 built
-t48 h14 proof
-t56 h1 proof
-t13 h5 proof
-t51 h5 proof
-t16 h1 proof
-t71 h1 proof
-t1 h1 proof
-t10 h1 proof
-t48 h1 proof
-t10 h1 proof
-t51 h5 proof
-t56 h5 proof
-t48 h5 proof
-t8 h1 proof
-t10 h1 proof
-t16 h1 proof
-t51 h8 proof
-t1 h1 proof
-t13 h5 built
-t70 h1 proof
-t69 h5 proof
-t72 h5 proof
-t10 h1 proof
-t71 h1 proof
-t51 h6 proof
-t1 h1 proof
-t72 h1 proof
-t58 h6 proof
-t48 h5 built
-t66 h1 proof
-t51 h5 proof
-t72 h1 proof
-t1 h1 proof
-t51 h8 proof
-t56 h1 proof
-t13 h1 built
-t69 h1 proof
-t72 h1 proof
-t51 h8 built
-t1 h1 proof
-t48 h1 proof
-t58 h1 built
-t71 h6 proof
-t16 h1 built
-t8 h1 proof
-t1 h8 tactic-timeout
-t66 h1 proof
-t1 h1 proof
-t58 h8 built
-t10 h6 proof
-t56 h5 proof
-t27 h6 proof
-t70 h5 proof
-t13 h1 proof
-t48 h1 built
-t40 h6 proof
-t66 h1 proof
-t48 h8 built
-t8 h1 proof
-t72 h6 proof
-t40 h5 proof
-t66 h6 proof
-t69 h1 proof
-t40 h1 proof
-t66 h1 proof
-t10 h5 proof
-t16 h1 proof
-t73 h1 proof
-t72 h6 proof
-t1 h8 proof
-t56 h1 proof
-t40 h1 built
-t8 h5 tactic-timeout
-t1 h1 proof
-t13 h6 proof
-t66 h1 proof
-t16 h1 proof
-t71 h6 proof
-t27 h6 proof
-t72 h1 proof
-t16 h1 proof
-t69 h1 proof
-t72 h6 proof
-t71 h6 proof
-t16 h6 proof
-t66 h6 proof
-t74 h5 proof
-t73 h6 proof
-t56 h1 proof
-t13 h6 proof
-t66 h6 built
-t72 h5 proof
-t1 h1 proof
-t72 h6 proof
-t27 h5 proof
-t48 h5 built
-t13 h5 built
-t1 h6 proof
-t16 h1 proof
-t72 h6 proof
-t56 h5 proof
-t70 h5 tactic-timeout
-t20 h6 proof
-t20 h6 proof
-t10 h5 proof
-t48 h6 proof
-t69 h5 proof
-t8 h5 proof
-t73 h6 built
-t16 h8 proof
-t72 h1 built
-t74 h5 proof
-t20 h6 proof
-t27 h6 proof
-t56 h6 proof
-t20 h8 proof
-t1 h8 proof
-t66 h8 proof
-t16 h1 proof
-t27 h1 proof
-t48 h1 proof
-t71 h1 proof
-t20 h1 proof
-t1 h1 proof
-t70 h1 proof
-t10 h8 proof
-t56 h6 proof
-t16 h14 built
-t48 h14 proof
-t72 h1 proof
-t73 h14 proof
-t69 h5 proof
-t66 h6 proof
-t71 h1 proof
-t40 h1 built
-t10 h6 proof
-t1 h1 tactic-timeout
-t48 h1 proof
-t72 h6 proof
-t70 h1 proof
-t20 h8 proof
-t66 h14 proof
-t74 h8 proof
-t27 h6 proof
-t10 h14 tactic-timeout
-t48 h8 proof
-t73 h14 proof
-t56 h14 tactic-timeout
-t72 h14 proof
-t20 h7 built
-t71 h6 proof
-t69 h14 proof
-t66 h5 built
-t48 h6 proof
-t1 h1 proof
-t75 h14 proof
-t73 h6 tactic-timeout
-t70 h5 tactic-timeout
-t76 h6 proof
-t16 h1 built
-t77 h8 proof
-t72 h6 built
-t77 h6 proof
-t27 h8 proof
-t76 h8 built
-t12 h7 built
-t48 h8 proof
-t76 h7 built
-t71 h1 proof
-t78 h7 proof
-t77 h7 proof
-t10 h6 proof
-t74 h7 proof
-t69 h14 proof
-t75 h14 proof
-t76 h7 proof
-t10 h7 proof
-t70 h5 built
-t78 h6 built
-t76 h14 proof
-t73 h6 built
-t75 h14 proof
-t10 h5 proof
-t77 h8 proof
-t48 h8 tactic-timeout
-t76 h7 proof
-t69 h1 proof
-t16 h7 proof
-t27 h5 proof
-t1 h7 proof
-t10 h7 proof
-t74 h7 proof
-t66 h8 built
-t76 h6 proof
-t10 h6 built
-t48 h14 tactic-timeout
-t74 h1 proof
-t56 h1 proof
-t77 h6 proof
-t20 h6 proof
-t16 h14 proof
-t76 h6 built
-t75 h12 proof
-t69 h7 proof
-t20 h6 proof
-t66 h7 proof
-t76 h6 proof
-t71 h14 proof
-t74 h6 proof
-t48 h6 proof
-t1 h6 proof
-t27 h14 proof
-t78 h14 proof
-t20 h14 proof
-t75 h6 proof
-t16 h14 proof
-t76 h8 built
-t56 h14 proof
-t20 h6 proof
-t48 h5 built
-t75 h5 built
+# worker claimed it, how it ended, and the index (from 0, in this order) of the first check claimed after it
+# finished. None was a no-checkpoint-saves probe or a cache hit, so each one moves its theory's last host once
+# it finishes. Theories and hosts are renamed; see test_locality.py's replay.
+t1 h1 proof 43
+t2 h1 built 19
+t3 h1 proof 32
+t4 h2 built 16
+t5 h3 proof 29
+t6 h3 built 55
+t7 h3 proof 211
+t8 h3 proof 200
+t9 h1 proof 26
+t10 h4 proof 42
+t1 h1 proof 84
+t11 h5 proof 15
+t12 h6 proof 16
+t13 h7 proof 29
+t14 h7 proof 16
+t15 h5 built 22
+t16 h7 proof 18
+t17 h6 proof 30
+t18 h7 proof 24
+t19 h8 proof 25
+t20 h6 proof 22
+t21 h6 proof 42
+t22 h6 proof 25
+t23 h7 proof 24
+t16 h7 proof 27
+t24 h6 proof 29
+t25 h7 proof 30
+t11 h7 built 32
+t12 h6 proof 31
+t26 h7 proof 30
+t22 h6 tactic-timeout 42
+t24 h6 proof 42
+t16 h7 built 47
+t9 h1 tactic-timeout 42
+t25 h1 proof 62
+t27 h1 proof 51
+t20 h9 proof 39
+t3 h9 proof 40
+t28 h5 tactic-timeout 42
+t5 h5 proof 60
+t29 h7 proof 42
+t12 h10 proof 80
+t3 h9 proof 43
+t17 h6 proof 49
+t14 h7 proof 47
+t22 h8 tactic-timeout 53
+t30 h8 proof 55
+t3 h9 proof 52
+t9 h1 proof 53
+t23 h1 proof 66
+t31 h1 proof 67
+t1 h10 proof 143
+t21 h1 proof 63
+t9 h3 proof 186
+t13 h3 proof 200
+t3 h9 proof 60
+t24 h8 proof 84
+t20 h9 proof 59
+t10 h6 tactic-timeout 120
+t17 h6 proof 67
+t30 h5 proof 61
+t28 h5 built 63
+t22 h5 tactic-timeout 67
+t5 h5 built 67
+t3 h9 tactic-timeout 75
+t20 h7 proof 66
+t25 h9 proof 67
+t27 h10 proof 68
+t32 h10 proof 73
+t31 h10 proof 71
+t33 h5 proof 90
+t21 h7 proof 105
+t22 h1 built 79
+t25 h7 proof 75
+t20 h6 tactic-timeout 75
+t30 h6 proof 79
+t16 h6 built 84
+t25 h7 proof 79
+t17 h6 proof 80
+t31 h7 proof 81
+t3 h6 proof 81
+t18 h7 proof 86
+t23 h5 proof 84
+t28 h5 built 84
+t12 h11 built 93
+t17 h6 proof 89
+t31 h7 proof 90
+t30 h12 tactic-timeout 92
+t5 h8 proof 93
+t34 h8 proof 92
+t3 h1 proof 93
+t6 h3 proof 206
+t20 h7 proof 93
+t26 h8 proof 98
+t28 h8 built 98
+t23 h1 proof 99
+t24 h6 proof 99
+t31 h1 proof 99
+t27 h1 proof 99
+t3 h6 tactic-timeout 111
+t5 h6 proof 102
+t35 h5 proof 131
+t24 h6 proof 105
+t17 h6 built 105
+t30 h1 tactic-timeout 108
+t31 h6 built 110
+t20 h6 proof 108
+t36 h6 proof 131
+t34 h6 proof 111
+t33 h1 proof 111
+t5 h6 proof 111
+t25 h6 proof 114
+t16 h6 proof 118
+t1 h6 proof 161
+t33 h1 proof 115
+t24 h6 built 120
+t5 h8 built 120
+t30 h1 tactic-timeout 121
+t3 h6 tactic-timeout 129
+t21 h6 proof 139
+t37 h6 built 126
+t33 h1 proof 123
+t38 h6 proof 131
+t25 h1 proof 126
+t16 h7 proof 139
+t18 h7 built 128
+t31 h7 proof 127
+t39 h1 proof 131
+t14 h7 proof 131
+t33 h7 proof 132
+t29 h7 proof 131
+t25 h7 tactic-timeout 135
+t23 h5 tactic-timeout 139
+t19 h8 built 135
+t32 h1 proof 135
+t38 h7 proof 139
+t3 h1 proof 138
+t33 h7 built 139
+t30 h1 proof 157
+t5 h5 proof 143
+t24 h8 proof 143
+t40 h5 proof 186
+t16 h7 built 145
+t20 h7 built 144
+t21 h7 proof 147
+t5 h5 proof 147
+t3 h8 proof 150
+t38 h7 proof 151
+t10 h8 proof 196
+t1 h7 proof 179
+t41 h5 proof 155
+t24 h8 proof 156
+t25 h7 proof 156
+t21 h7 proof 156
+t5 h5 proof 155
+t3 h8 proof 156
+t38 h7 proof 158
+t5 h8 built 161
+t25 h7 proof 161
+t21 h7 proof 164
+t36 h7 proof 166
+t23 h7 proof 163
+t24 h8 proof 166
+t3 h1 proof 171
+t29 h7 proof 166
+t42 h5 built 181
+t38 h7 proof 168
+t30 h1 proof 174
+t21 h7 built 172
+t20 h1 built 172
+t37 h8 built 175
+t25 h7 proof 174
+t5 h8 built 177
+t16 h7 built 177
+t14 h7 proof 175
+t43 h8 proof 210
+t41 h7 proof 181
+t38 h7 proof 180
+t31 h8 proof 187
+t26 h8 proof 189
+t25 h9 proof 181
+t35 h9 proof 198
+t23 h5 proof 186
+t1 h13 proof 184
+t30 h5 proof 186
+t36 h6 built 187
+t44 h5 proof 200
+t3 h6 proof 188
+t38 h6 proof 190
+t1 h7 proof 195
+t29 h6 proof 193
+t16 h7 proof 195
+t39 h7 proof 195
+t41 h7 proof 195
+t14 h7 proof 195
+t3 h6 built 196
+t9 h8 built 200
+t19 h8 proof 200
+t1 h8 proof 229
+t16 h8 proof 212
+t40 h5 proof 205
+t45 h5 proof 208
+t46 h7 proof 220
+t38 h7 proof 204
+t36 h7 built 209
+t1 h7 proof 214
+t23 h5 proof 211
+t30 h5 built 209
+t47 h5 proof 232
+t10 h3 proof 222
+t26 h7 proof 211
+t6 h3 built 215
+t48 h3 proof 256
+t49 h1 proof 224
+t19 h1 proof 218
+t40 h1 built 236
+t44 h1 proof 236
+t41 h7 proof 220
+t8 h1 proof 221
+t24 h1 proof 223
+t6 h9 built 223
+t16 h1 proof 227
+t3 h1 built 234
+t30 h1 built 228
+t29 h1 proof 231
+t50 h1 proof 236
+t13 h7 proof 228
+t10 h1 proof 234
+t1 h7 built 295
+t24 h8 built 234
+t23 h1 proof 232
+t38 h1 proof 233
+t14 h7 proof 234
+t16 h1 built 234
+t35 h1 proof 236
+t47 h7 proof 263
+t38 h1 proof 238
+t1 h6 tactic-timeout 266
+t49 h1 proof 239
+t30 h1 built 248
+t23 h7 proof 243
+t32 h1 proof 243
+t51 h6 proof 269
+t49 h9 proof 291
+t40 h1 proof 253
+t7 h1 proof 253
+t16 h5 proof 256
+t38 h7 proof 252
+t44 h1 proof 253
+t14 h7 proof 252
+t13 h1 proof 253
+t8 h1 proof 253
+t6 h8 built 254
+t18 h7 proof 256
+t26 h3 proof 269
+t27 h7 proof 256
+t40 h5 built 272
+t10 h8 proof 265
+t6 h7 built 263
+t30 h1 built 265
+t38 h1 proof 262
+t41 h14 tactic-timeout 266
+t19 h1 proof 263
+t46 h7 proof 266
+t16 h6 built 272
+t29 h1 proof 266
+t38 h1 proof 269
+t48 h1 proof 269
+t39 h1 proof 269
+t44 h8 proof 272
+t51 h8 built 276
+t14 h7 proof 272
+t47 h5 built 286
+t23 h5 proof 275
+t10 h6 proof 283
+t13 h1 proof 277
+t38 h1 proof 278
+t52 h5 proof 293
+t53 h5 proof 293
+t1 h1 proof 374
+t54 h7 built 283
+t43 h7 proof 283
+t7 h1 proof 284
+t6 h1 proof 286
+t55 h1 proof 307
+t23 h6 proof 290
+t45 h14 proof 291
+t13 h14 proof 302
+t27 h1 proof 290
+t19 h8 built 295
+t32 h6 proof 294
+t26 h14 proof 293
+t38 h14 proof 293
+t10 h9 proof 320
+t16 h3 proof 299
+t6 h1 built 298
+t48 h1 proof 298
+t44 h1 built 299
+t51 h8 proof 300
+t40 h3 tactic-timeout 310
+t49 h1 tactic-timeout 307
+t39 h1 proof 307
+t41 h6 proof 308
+t46 h6 proof 311
+t6 h1 built 307
+t1 h13 built 347
+t16 h3 proof 316
+t48 h8 proof 313
+t56 h3 proof 324
+t8 h1 proof 319
+t38 h14 proof 313
+t23 h1 proof 313
+t51 h6 proof 313
+t49 h5 proof 315
+t38 h7 proof 315
+t40 h5 proof 317
+t13 h5 proof 329
+t38 h1 proof 320
+t35 h9 proof 324
+t16 h9 proof 341
+t51 h9 proof 329
+t14 h7 proof 323
+t40 h6 built 342
+t18 h7 proof 326
+t10 h7 proof 327
+t48 h1 tactic-timeout 326
+t57 h7 proof 355
+t41 h7 proof 329
+t45 h14 proof 329
+t39 h1 proof 334
+t53 h5 proof 344
+t23 h6 proof 335
+t29 h6 proof 341
+t49 h7 proof 337
+t51 h6 proof 340
+t46 h6 proof 341
+t38 h14 proof 341
+t58 h14 proof 345
+t8 h1 proof 341
+t52 h9 proof 343
+t27 h8 proof 341
+t14 h6 built 348
+t49 h9 proof 345
+t23 h1 proof 345
+t51 h8 proof 345
+t26 h8 proof 348
+t16 h1 proof 348
+t38 h6 proof 349
+t13 h1 proof 355
+t51 h6 proof 363
+t58 h8 proof 355
+t45 h5 proof 355
+t19 h1 proof 376
+t35 h14 tactic-timeout 358
+t49 h14 proof 355
+t1 h3 proof 385
+t16 h5 proof 359
+t32 h8 proof 363
+t27 h8 proof 362
+t38 h5 proof 363
+t57 h7 proof 372
+t49 h5 built 364
+t13 h6 proof 370
+t8 h8 proof 370
+t43 h8 proof 374
+t10 h14 proof 370
+t16 h5 built 371
+t23 h9 proof 370
+t58 h9 proof 385
+t26 h9 built 384
+t18 h14 proof 374
+t59 h14 proof 386
+t38 h6 tactic-timeout 376
+t48 h14 tactic-timeout 376
+t56 h7 proof 379
+t52 h5 proof 376
+t51 h5 proof 391
+t12 h8 proof 415
+t14 h7 built 382
+t8 h8 proof 383
+t57 h5 proof 393
+t60 h6 built 394
+t38 h6 tactic-timeout 386
+t48 h8 proof 385
+t23 h9 proof 385
+t1 h14 proof 420
+t27 h6 proof 390
+t46 h6 proof 391
+t16 h7 proof 392
+t61 h7 built 401
+t45 h6 proof 391
+t58 h1 proof 405
+t7 h1 proof 419
+t53 h5 proof 397
+t13 h6 proof 399
+t23 h5 proof 399
+t1 h8 proof 401
+t51 h5 proof 401
+t38 h6 proof 400
+t16 h5 built 414
+t8 h6 proof 401
+t52 h13 proof 403
+t56 h6 proof 404
+t57 h7 proof 415
+t1 h6 built 469
+t44 h1 proof 410
+t38 h5 tactic-timeout 412
+t51 h9 proof 416
+t10 h9 proof 423
+t48 h3 proof 415
+t23 h1 built 413
+t45 h5 proof 414
+t35 h5 proof 414
+t41 h6 proof 415
+t43 h7 proof 415
+t18 h14 proof 418
+t38 h14 tactic-timeout 420
+t62 h5 proof 419
+t48 h1 proof 420
+t8 h8 proof 422
+t12 h1 proof 445
+t32 h1 tactic-timeout 426
+t58 h8 built 425
+t49 h14 proof 425
+t51 h8 tactic-timeout 439
+t48 h1 proof 426
+t57 h5 tactic-timeout 441
+t58 h9 built 430
+t10 h1 proof 436
+t56 h6 proof 432
+t49 h14 proof 434
+t52 h5 proof 436
+t19 h14 built 452
+t27 h9 proof 436
+t16 h9 proof 446
+t48 h9 tactic-timeout 439
+t45 h6 proof 441
+t13 h1 proof 441
+t8 h7 proof 439
+t46 h1 proof 444
+t53 h3 proof 445
+t38 h1 proof 444
+t18 h8 proof 452
+t7 h8 proof 451
+t48 h6 tactic-timeout 450
+t49 h5 proof 446
+t57 h5 proof 452
+t1 h6 proof 456
+t10 h3 proof 472
+t41 h5 proof 453
+t51 h5 proof 456
+t63 h1 built 463
+t44 h1 proof 462
+t49 h5 proof 457
+t35 h14 proof 456
+t16 h8 proof 467
+t12 h8 proof 461
+t43 h8 proof 463
+t48 h14 proof 461
+t57 h5 proof 462
+t29 h1 proof 463
+t8 h8 proof 464
+t13 h7 proof 464
+t51 h7 tactic-timeout 476
+t49 h7 proof 466
+t38 h1 proof 467
+t48 h8 proof 467
+t27 h5 proof 468
+t16 h5 proof 469
+t57 h8 tactic-timeout 482
+t58 h7 tactic-timeout 479
+t49 h14 proof 474
+t48 h14 proof 474
+t38 h14 built 476
+t16 h1 proof 477
+t1 h14 proof 479
+t8 h1 built 477
+t12 h1 tactic-timeout 483
+t48 h1 proof 481
+t51 h8 tactic-timeout 498
+t56 h1 proof 483
+t46 h1 proof 483
+t49 h1 proof 484
+t19 h1 built 489
+t10 h1 proof 486
+t18 h14 proof 489
+t1 h14 proof 492
+t48 h14 proof 488
+t38 h14 proof 489
+t48 h1 built 491
+t10 h14 proof 495
+t57 h8 built 497
+t53 h5 built 495
+t12 h7 proof 531
+t49 h14 proof 495
+t58 h14 proof 507
+t44 h5 proof 499
+t38 h7 proof 498
+t1 h14 proof 509
+t49 h5 built 501
+t10 h1 proof 502
+t1 h1 proof 533
+t35 h1 proof 505
+t41 h7 tactic-timeout 507
+t13 h7 proof 506
+t57 h5 built 509
+t51 h7 proof 507
+t8 h8 built 511
+t52 h1 proof 512
+t51 h5 built 515
+t43 h7 proof 512
+t38 h14 tactic-timeout 518
+t56 h1 proof 516
+t16 h8 proof 518
+t62 h8 proof 527
+t29 h7 proof 516
+t1 h1 proof 591
+t48 h5 built 518
+t8 h6 proof 521
+t16 h5 built 521
+t39 h1 proof 533
+t58 h1 proof 523
+t7 h3 built 526
+t59 h14 proof 526
+t18 h8 proof 528
+t64 h14 proof 546
+t41 h14 proof 530
+t56 h1 proof 530
+t52 h1 built 531
+t58 h1 built 531
+t65 h14 built 535
+t44 h1 proof 533
+t29 h1 proof 533
+t35 h1 proof 535
+t53 h3 built 537
+t1 h1 proof 555
+t45 h8 proof 541
+t16 h5 proof 570
+t43 h8 proof 542
+t66 h8 proof 567
+t58 h8 built 542
+t16 h1 proof 567
+t8 h6 proof 545
+t62 h5 built 556
+t12 h6 proof 550
+t59 h14 proof 550
+t41 h6 built 551
+t38 h6 proof 550
+t51 h6 proof 572
+t58 h6 built 551
+t13 h6 proof 551
+t29 h6 proof 553
+t44 h5 proof 555
+t56 h6 tactic-timeout 559
+t64 h6 proof 582
+t46 h1 proof 557
+t27 h5 proof 557
+t7 h5 proof 570
+t10 h1 proof 560
+t45 h5 proof 561
+t65 h14 built 565
+t53 h5 built 567
+t1 h1 proof 567
+t12 h7 proof 567
+t35 h8 proof 569
+t32 h1 proof 567
+t8 h6 proof 567
+t39 h7 proof 570
+t38 h1 proof 570
+t43 h8 proof 570
+t66 h8 proof 573
+t44 h1 proof 572
+t67 h14 built 603
+t16 h6 proof 581
+t12 h8 proof 585
+t62 h1 built 588
+t26 h1 proof 594
+t18 h1 proof 584
+t66 h6 proof 586
+t68 h6 proof 606
+t52 h1 built 585
+t29 h6 proof 583
+t8 h1 built 585
+t16 h5 proof 599
+t51 h6 built 603
+t16 h1 built 591
+t64 h14 built 591
+t10 h8 proof 591
+t59 h14 proof 593
+t12 h6 proof 594
+t66 h14 built 592
+t48 h5 built 592
+t1 h6 built 650
+t58 h1 built 598
+t10 h5 proof 598
+t1 h1 proof 657
+t55 h1 proof 598
+t8 h5 proof 599
+t13 h1 proof 599
+t10 h6 proof 600
+t16 h5 proof 603
+t56 h6 proof 603
+t27 h5 proof 603
+t10 h5 proof 606
+t48 h13 proof 606
+t64 h6 proof 608
+t16 h1 proof 611
+t48 h8 proof 608
+t13 h5 proof 611
+t12 h6 proof 627
+t16 h13 proof 614
+t56 h5 proof 623
+t66 h14 proof 616
+t10 h1 proof 640
+t44 h14 proof 616
+t58 h3 built 618
+t48 h8 built 618
+t16 h5 proof 620
+t66 h1 proof 629
+t16 h8 tactic-timeout 629
+t27 h1 proof 623
+t69 h14 proof 629
+t8 h8 proof 625
+t58 h1 built 627
+t16 h1 proof 625
+t64 h14 built 628
+t35 h1 tactic-timeout 629
+t16 h1 built 629
+t13 h5 proof 629
+t7 h8 proof 632
+t12 h1 built 639
+t51 h8 proof 670
+t62 h8 built 644
+t48 h3 proof 636
+t16 h3 proof 640
+t27 h1 proof 639
+t18 h1 proof 640
+t55 h5 proof 643
+t41 h7 built 650
+t52 h14 built 643
+t8 h1 built 642
+t43 h8 tactic-timeout 649
+t26 h5 proof 650
+t29 h6 built 646
+t39 h6 proof 650
+t16 h5 built 650
+t59 h6 proof 651
+t44 h1 proof 650
+t10 h6 proof 650
+t45 h6 proof 651
+t66 h6 built 663
+t64 h5 proof 657
+t13 h5 proof 657
+t70 h6 proof 657
+t8 h6 proof 657
+t48 h6 built 659
+t10 h6 proof 657
+t58 h6 built 663
+t32 h1 tactic-timeout 663
+t1 h1 proof 722
+t64 h5 built 663
+t12 h1 proof 663
+t10 h5 proof 663
+t13 h5 proof 666
+t27 h7 proof 666
+t56 h1 proof 667
+t10 h5 proof 667
+t10 h14 proof 670
+t58 h14 built 671
+t12 h1 proof 670
+t69 h14 proof 681
+t48 h14 built 672
+t8 h5 proof 676
+t12 h1 built 675
+t51 h8 proof 676
+t70 h14 proof 682
+t27 h14 built 677
+t58 h14 built 682
+t66 h14 built 688
+t48 h14 proof 685
+t56 h1 proof 682
+t13 h5 proof 682
+t51 h5 proof 685
+t16 h1 proof 692
+t71 h1 proof 689
+t1 h1 proof 687
+t10 h1 proof 687
+t48 h1 proof 688
+t10 h1 proof 690
+t51 h5 proof 691
+t56 h5 proof 692
+t48 h5 proof 692
+t8 h1 proof 694
+t10 h1 proof 698
+t16 h1 proof 716
+t51 h8 proof 698
+t1 h1 proof 700
+t13 h5 built 699
+t70 h1 proof 702
+t69 h5 proof 706
+t72 h5 proof 702
+t10 h1 proof 702
+t71 h1 proof 712
+t51 h6 proof 706
+t1 h1 proof 706
+t72 h1 proof 707
+t58 h6 proof 713
+t48 h5 built 708
+t66 h1 proof 713
+t51 h5 proof 711
+t72 h1 proof 712
+t1 h1 proof 713
+t51 h8 proof 713
+t56 h1 proof 718
+t13 h1 built 717
+t69 h1 proof 727
+t72 h1 proof 721
+t51 h8 built 721
+t1 h1 proof 722
+t48 h1 proof 722
+t58 h1 built 724
+t71 h6 proof 735
+t16 h1 built 725
+t8 h1 proof 725
+t1 h8 tactic-timeout 742
+t66 h1 proof 730
+t1 h1 proof 744
+t58 h8 built 732
+t10 h6 proof 741
+t56 h5 proof 732
+t27 h6 proof 731
+t70 h5 proof 737
+t13 h1 proof 735
+t48 h1 built 735
+t40 h6 proof 737
+t66 h1 proof 737
+t48 h8 built 737
+t8 h1 proof 740
+t72 h6 proof 740
+t40 h5 proof 741
+t66 h6 proof 741
+t69 h1 proof 754
+t40 h1 proof 748
+t66 h1 proof 748
+t10 h5 proof 761
+t16 h1 proof 748
+t73 h1 proof 758
+t72 h6 proof 748
+t1 h8 proof 761
+t56 h1 proof 752
+t40 h1 built 770
+t8 h5 tactic-timeout 757
+t1 h1 proof 771
+t13 h6 proof 756
+t66 h1 proof 760
+t16 h1 proof 757
+t71 h6 proof 759
+t27 h6 proof 758
+t72 h1 proof 759
+t16 h1 proof 760
+t69 h1 proof 772
+t72 h6 proof 767
+t71 h6 proof 776
+t16 h6 proof 772
+t66 h6 proof 767
+t74 h5 proof 779
+t73 h6 proof 779
+t56 h1 proof 771
+t13 h6 proof 770
+t66 h6 built 772
+t72 h5 proof 772
+t1 h1 proof 791
+t72 h6 proof 773
+t27 h5 proof 774
+t48 h5 built 775
+t13 h5 built 777
+t1 h6 proof 794
+t16 h1 proof 782
+t72 h6 proof 782
+t56 h5 proof 782
+t70 h5 tactic-timeout 785
+t20 h6 proof 782
+t20 h6 proof 784
+t10 h5 proof 787
+t48 h6 proof 785
+t69 h5 proof 790
+t8 h5 proof 791
+t73 h6 built 791
+t16 h8 proof 794
+t72 h1 built 791
+t74 h5 proof 810
+t20 h6 proof 794
+t27 h6 proof 793
+t56 h6 proof 794
+t20 h8 proof 797
+t1 h8 proof 821
+t66 h8 proof 801
+t16 h1 proof 801
+t27 h1 proof 800
+t48 h1 proof 800
+t71 h1 proof 807
+t20 h1 proof 803
+t1 h1 proof 810
+t70 h1 proof 807
+t10 h8 proof 810
+t56 h6 proof 807
+t16 h14 built 807
+t48 h14 proof 809
+t72 h1 proof 812
+t73 h14 proof 811
+t69 h5 proof 812
+t66 h6 proof 812
+t71 h1 proof 816
+t40 h1 built 836
+t10 h6 proof 817
+t1 h1 tactic-timeout 872
+t48 h1 proof 817
+t72 h6 proof 821
+t70 h1 proof 821
+t20 h8 proof 823
+t66 h14 proof 823
+t74 h8 proof 834
+t27 h6 proof 825
+t10 h14 tactic-timeout 840
+t48 h8 proof 825
+t73 h14 proof 829
+t56 h14 tactic-timeout 834
+t72 h14 proof 833
+t20 h7 built 829
+t71 h6 proof 832
+t69 h14 proof 833
+t66 h5 built 835
+t48 h6 proof 833
+t1 h1 proof 860
+t75 h14 proof 840
+t73 h6 tactic-timeout 846
+t70 h5 tactic-timeout 842
+t76 h6 proof 840
+t16 h1 built 841
+t77 h8 proof 840
+t72 h6 built 841
+t77 h6 proof 843
+t27 h8 proof 843
+t76 h8 built 857
+t12 h7 built 864
+t48 h8 proof 857
+t76 h7 built 851
+t71 h1 proof 851
+t78 h7 proof 851
+t77 h7 proof 851
+t10 h6 proof 851
+t74 h7 proof 857
+t69 h14 proof 857
+t75 h14 proof 856
+t76 h7 proof 857
+t10 h7 proof 857
+t70 h5 built 857
+t78 h6 built 860
+t76 h14 proof 862
+t73 h6 built 862
+t75 h14 proof 862
+t10 h5 proof 864
+t77 h8 proof 866
+t48 h8 tactic-timeout 870
+t76 h7 proof 866
+t69 h1 proof 872
+t16 h7 proof 872
+t27 h5 proof 870
+t1 h7 proof 881
+t10 h7 proof 870
+t74 h7 proof 872
+t66 h8 built 873
+t76 h6 proof 873
+t10 h6 built 877
+t48 h14 tactic-timeout 878
+t74 h1 proof 879
+t56 h1 proof 879
+t77 h6 proof 879
+t20 h6 proof 879
+t16 h14 proof 881
+t76 h6 built 881
+t75 h12 proof 884
+t69 h7 proof 887
+t20 h6 proof 884
+t66 h7 proof 894
+t76 h6 proof 888
+t71 h14 proof 890
+t74 h6 proof 896
+t48 h6 proof 892
+t1 h6 proof 897
+t27 h14 proof 892
+t78 h14 proof 894
+t20 h14 proof 894
+t75 h6 proof 895
+t16 h14 proof 896
+t76 h8 built 899
+t56 h14 proof 899
+t20 h6 proof 900
+t48 h5 built 899
+t75 h5 built 900

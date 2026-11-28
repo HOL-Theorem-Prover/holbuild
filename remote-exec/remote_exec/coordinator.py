@@ -2824,11 +2824,11 @@ class Coordinator:
         while len(keys) > HOST_LOCALITY_KEYS:
             del keys[next(iter(keys))]
 
-    def _learn_locality(self, host_id: str, theory: str, result: Result) -> None:
+    def _learn_locality(self, host_id: str, theory: str, result: Result, *, build: bool) -> None:
         """Take the dependency context ``result`` reports for ``theory``, which ran on ``host_id``, and the host as the
-        theory's last (see _level) unless the action saved no checkpoints: a cache hit, or one under
-        no-checkpoint-saves. A host that failed an action for its own
-        reasons forgets the action's theory and context, so its retry isn't sent back there."""
+        theory's last (see _level) if the action was a ``build`` that saved checkpoints: not a run, which only loads
+        the theory, a cache hit, or one under no-checkpoint-saves or skip-checkpoints. A host that failed an action
+        for its own reasons forgets the action's theory and context, so its retry isn't sent back there."""
         learned = self.theory_deps.get(theory)
         if result.deps_key is not None:
             self.theory_deps.pop(theory, None)
@@ -2843,7 +2843,7 @@ class Coordinator:
                 del self.last_host[theory]
         elif result.status != "failed" or result.failure in RAN_FAILURES:
             self._ran_on(host_id, theory)
-            if result.checkpoint_saves and result.status != "cached":  # a cache hit installs outputs, saves nothing
+            if build and result.checkpoint_saves and result.status != "cached":
                 self.last_host.pop(theory, None)
                 self.last_host[theory] = host_id
                 if len(self.last_host) > MAX_THEORY_DEPS:
@@ -3607,7 +3607,7 @@ class Coordinator:
             # Seen now, so its host keeps the worker's slot on the scale-in line until it claims again.
             self.report_worker(*leased)
             self._record_result(leased[0], batch_id, result)
-            self._learn_locality(leased[0], action.theory, result)
+            self._learn_locality(leased[0], action.theory, result, build=action.action_class == "build")
         self._batch_changed(batch_id)
         self.request_release(batch_id)
         if unblocked:

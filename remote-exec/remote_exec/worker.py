@@ -492,7 +492,8 @@ class Releases:
         deps_keys = [line.removeprefix("deps-key=") for line in lines if line.startswith("deps-key=")]
         deps_key = deps_keys[0] if len(deps_keys) == 1 and SHA256.fullmatch(deps_keys[0]) else None
         head = lines[: lines.index("action-text")] if "action-text" in lines else lines
-        return SpecHead(versions[0], deps_key, "option no-checkpoint-saves=true" not in head)
+        saves = not {"option no-checkpoint-saves=true", "option skip-checkpoints=true"} & set(head)
+        return SpecHead(versions[0], deps_key, saves)
 
     def _fetch_spec(self, spec_sha256: str, path: str, digest: str) -> bytes | None:
         """The body at ``path`` on the first node ranked by ``digest`` that has it; None when every node answers

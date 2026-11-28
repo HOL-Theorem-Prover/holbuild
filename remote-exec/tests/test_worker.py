@@ -1307,7 +1307,7 @@ def test_worker_adds_the_specs_dependency_context_to_the_result_it_reports(
 @pytest.mark.parametrize(
     ("lines", "added"),
     [("option no-checkpoint-saves=true\n", "checkpoint-saves=false\n"), ("option no-checkpoint-saves=false\n", ""),
-     ("action-text\noption no-checkpoint-saves=true\n", "")],
+     ("option skip-checkpoints=true\n", "checkpoint-saves=false\n"), ("action-text\noption no-checkpoint-saves=true\n", "")],
 )
 def test_worker_reports_that_the_spec_saves_no_checkpoints(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], lines: str, added: str

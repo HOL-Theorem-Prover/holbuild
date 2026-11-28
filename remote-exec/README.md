@@ -547,8 +547,8 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   a host loses those of an action that failed for an infrastructure reason.
   A host holds a theory's checkpoints if the theory ran there, its newest
   ones if the theory's latest finished action that saved checkpoints (not
-  a cache hit, nor one under `no-checkpoint-saves`, which its worker reports)
-  ran there,
+  a run, a cache hit, nor one under `no-checkpoint-saves` or
+  `skip-checkpoints`, which its worker reports) ran there,
   else possibly its context, whose heap a cold host fetches from the cache. Only hosts
   below the scale-in line count as holders: where the hosts, in packing
   order and counting each host's leases and its other workers that take
