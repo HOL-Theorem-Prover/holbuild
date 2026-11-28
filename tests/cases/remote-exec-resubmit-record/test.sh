@@ -27,7 +27,8 @@ use_case_cache "$tmpdir/cache"
 
 # Stand-in workers: run each action with exec-action, in order, until one
 # fails; a theory named in fail-missing ("THEORY blob SHA256") is first
-# reported missing that blob, once.
+# reported missing that blob, once, and one named in fail-kind ("THEORY
+# KIND") fails once with that kind and no log, as a worker out of memory.
 state=$tmpdir/coordinator
 mkdir -p "$state" "$tmpdir/worker-cwd"
 link_hol_toolchain_cache "$tmpdir/worker-cache"
@@ -39,6 +40,11 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
   if [[ -e "$state/fail-missing" && "\$(cut -d' ' -f1 "$state/fail-missing")" == "\$theory" ]]; then
     cut -d' ' -f2- "$state/fail-missing" > "$state/missing"
     rm "$state/fail-missing"
+    exit 1
+  fi
+  if [[ -e "$state/fail-kind" && "\$(cut -d' ' -f1 "$state/fail-kind")" == "\$theory" ]]; then
+    printf 'result\nstatus=failed\nfailure=%s\n' "\$(cut -d' ' -f2 "$state/fail-kind")" > "$state/result-\$key"
+    rm "$state/fail-kind"
     exit 1
   fi
   status=0
@@ -173,6 +179,12 @@ shadow match state=compared matches=5 mismatches=0 "${all_fields[@]}"
 write_b 3 A 'FAIL_TAC "edit 3"'
 check match-fail 1
 shadow match-fail state=compared matches=5 mismatches=0 "${all_fields[@]}"
+# A failure the client can't report asks for a local build: exit 75 on
+# either path.
+echo "rr:BTheory memory" > "$state/fail-kind"
+write_b 3m
+check match-memory 75
+shadow match-memory state=compared matches=5 mismatches=0 "${all_fields[@]}"
 echo "PASS fast path matches the full path on a pass and a failure"
 
 # Each outcome field, spoiled on the fast side, is counted as a mismatch.
