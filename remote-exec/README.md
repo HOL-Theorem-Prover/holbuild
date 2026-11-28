@@ -545,8 +545,12 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   its actions ran and their dependency contexts (the `deps-key` its workers
   report) together, for 30 minutes after the host's last worker went quiet;
   a host loses those of an action that failed for an infrastructure reason.
-  A host holds a theory's checkpoints if the theory ran there, else possibly
-  its context, whose heap a cold host fetches from the cache. Only hosts
+  A host holds a theory's checkpoints if the theory ran there, its newest
+  ones if the theory's latest finished action that saved checkpoints (a
+  checkpoint target, or a failure with a prefix to save; not a run, a cache
+  hit, a passing non-target, nor one under `no-checkpoint-saves` or
+  `skip-checkpoints`, as its worker reports) ran there,
+  else possibly its context, whose heap a cold host fetches from the cache. Only hosts
   below the scale-in line count as holders: where the hosts, in packing
   order and counting each host's leases and its other workers that take
   the work's tier and are claiming or were seen in the last 15 s, as one is
@@ -562,7 +566,7 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   With `REMOTE_EXEC_LOCALITY` on, a claim from a kept host that holds less
   of the head batch's next build takes, of the next 8 batches with the same
   tier, priority and running count, the first it holds the most of
-  (checkpoints before context) where no other kept host taking its tier
+  (newest checkpoints, then checkpoints, then context) where no other kept host taking its tier
   holds more; each batch is passed over that way at most 8 times in a row. A claim from any host that holds less
   of the head's build than a kept host taking its tier leaves it to such
   hosts for 0.5 s from the first time a claim did, waking a claim waiting on
@@ -1058,8 +1062,17 @@ nested phase durations. Do not add their totals to obtain elapsed wall time.
   those no host below the scale-in line held; each build claim from a known
   host, also with locality off, by what its host held of the claimed theory
   (`hit_theory`, `hit_deps` for only its context, `missed_held` while a kept
-  host held either, `unheld`); and builds left for a holder, once claimed
-  (`held_waits`, with `held_ms_total` from their first hold to the claim).
+  host held either, `unheld`); builds left for a holder, once claimed
+  (`held_waits`, with `held_ms_total` from their first hold to the claim);
+  and each such claim again by the host that ran the theory's latest action
+  that saved checkpoints: claimed by it (`last_hit`), none known
+  (`last_unknown`), known but above the scale-in line (`last_above_line`),
+  claimed elsewhere after its hold ended (`last_hold_expired`) or with no hold
+  (`last_unheld`), the claims elsewhere while it was kept that found no claim
+  of it under way, waiting or woken (`last_not_waiting`), and after an ended
+  hold, how often it claimed a build later (`last_reclaims`) and the
+  milliseconds from the end of the first such hold until then
+  (`last_reclaim_ms_total`).
   The phases:
   ```json
   {"window_s": 600, "reports": 4210, "seconds": {"memory_wait": 0.0, "claim": 812.4, "idle": 0.0, "lease": 12.5, "release": 31.0, "before_hol": 40210.7, "hol": 52300.2, "after_hol": 44102.9, "exec": 0.0, "complete": 950.3, "after_result": 3020.4}}
@@ -1127,8 +1140,12 @@ the fields as for a claim, from a worker that isn't claiming, as while it waits 
 `POST /v1/work/<attempt_token>/complete` with the `holbuild-action-result-v1`
 record `exec-action --result` wrote as the body (`text/plain`), to which the
 worker adds a `deps-key=<sha256>` line with the spec's dependency context
-when the spec has one, and to a `memory` failure a `max-heap-mb=<n>` line with
-the `--max-heap` it ran `exec-action` under
+when the spec has one, a `checkpoint-saves=false` line when the spec says
+`no-checkpoint-saves=true` or `skip-checkpoints=true` (a record without it
+counts as allowed to save), a `checkpoint-target=true` line when the spec
+says `checkpoint-target=true` (a record without it counts as a non-target,
+which saves only a failed prefix), and to a `memory` failure a
+`max-heap-mb=<n>` line with the `--max-heap` it ran `exec-action` under
 
 - 200 `{"accepted": true}`; for a lease its batch revoked, only the record's
   log is kept

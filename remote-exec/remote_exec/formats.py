@@ -74,6 +74,12 @@ class Result:
     # for an exec-action killed without a record). Later holbuilds may name others.
     memory_cause: str | None = None
     max_heap_mb: int | None = None  # the --max-heap the worker ran exec-action under, which the worker adds
+    # False when the spec says no-checkpoint-saves=true or skip-checkpoints=true, which the worker adds: the action
+    # saved no checkpoints.
+    checkpoint_saves: bool = True
+    # True when the spec says checkpoint-target=true, which the worker adds: the build saved checkpoints as it ran,
+    # where any other saves only a failed proof's prefix.
+    checkpoint_target: bool = False
 
 
 def sanitize_detail(text: str) -> str:
@@ -180,6 +186,12 @@ def parse_result(text: str) -> Result:
     max_heap = fields.get("max-heap-mb")
     if max_heap is not None and not (max_heap.isascii() and max_heap.isdigit()):
         raise FormatError(f"bad max-heap-mb: {max_heap!r}")
+    saves = fields.get("checkpoint-saves", "true")
+    if saves not in ("true", "false"):
+        raise FormatError(f"bad checkpoint-saves: {saves!r}")
+    target = fields.get("checkpoint-target", "false")
+    if target not in ("true", "false"):
+        raise FormatError(f"bad checkpoint-target: {target!r}")
     timings: dict[str, int] = {}
     for item in fields["phase-ms"].split(",") if "phase-ms" in fields else []:
         name, sep, ms = item.partition(":")
@@ -205,4 +217,6 @@ def parse_result(text: str) -> Result:
         deps_key=_expect(SHA256, fields["deps-key"], "deps-key") if fields.get("deps-key") else None,
         memory_cause=_expect(MEMORY_CAUSE, fields["memory-cause"], "memory-cause") if fields.get("memory-cause") else None,
         max_heap_mb=int(max_heap) if max_heap is not None else None,
+        checkpoint_saves=saves == "true",
+        checkpoint_target=target == "true",
     )

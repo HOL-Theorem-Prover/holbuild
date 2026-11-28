@@ -1308,6 +1308,26 @@ def test_worker_adds_the_specs_dependency_context_to_the_result_it_reports(
     assert server.completed == [RECORD if deps_key is None else f"{RECORD}deps-key={deps_key}\n"]
 
 
+@pytest.mark.parametrize(
+    ("lines", "added"),
+    [("option no-checkpoint-saves=true\n", "checkpoint-saves=false\n"), ("option no-checkpoint-saves=false\n", ""),
+     ("option skip-checkpoints=true\n", "checkpoint-saves=false\n"), ("action-text\noption no-checkpoint-saves=true\n", ""),
+     ("option checkpoint-target=true\n", "checkpoint-target=true\n"), ("action-text\noption checkpoint-target=true\n", "")],
+)
+def test_worker_reports_whether_the_spec_saves_checkpoints(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], lines: str, added: str
+) -> None:
+    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
+    server.specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version=1.2.3\n{lines}"
+
+    run_one(
+        Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+        Protection(None, None), claim(), Phases(),
+    )
+
+    assert server.completed == [RECORD + added]
+
+
 @pytest.mark.parametrize(("extra", "line"), [
     ({"batch_id": "b1"}, f"running pkg:A ({'6' * 64}) in batch b1"),
     ({}, f"running pkg:A ({'6' * 64})"),  # a coordinator before 0.14.80 names no batch
