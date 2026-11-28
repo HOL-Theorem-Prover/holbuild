@@ -14080,6 +14080,69 @@ val nothing_restored : shared_restore =
 (* A module file, against the heap entry's digest and the heap's id. *)
 datatype heap_module_state = ModuleMatches | ModuleWrong | ModulePoisoned
 
+(* The module files of a store this host hashed, with their stat, in
+   HolbuildStatCache's format keyed by file name. *)
+val module_store_verified = ".verified-modules"
+
+(* The SHA-256 of the module files of STORE (HASH), read again only when a
+   file's stat differs from the one recorded when this host last hashed it;
+   each file read counts one rstmodhashn.  git's index scheme, as for the
+   action manifests' stats: a stat is recorded only when taken before the
+   read, equal after it, and older than this record's start by more than a
+   second, so a file replaced or rewritten since shows in its stat.  SAVE
+   writes back what HASH recorded; a damaged record only means the files
+   are hashed again. *)
+fun module_hash_record store =
+  let
+    val record = Path.concat (store, module_store_verified)
+    val start_ns = Time.toNanoseconds (Time.now ())
+    val known = ref (NONE : (string, HolbuildStatCache.entry) Binarymap.dict option)
+    val changed = ref false
+    val mutex = Mutex.mutex ()
+    fun locked f =
+      (Mutex.lock mutex;
+       (f () before Mutex.unlock mutex)
+       handle e => (Mutex.unlock mutex; raise e))
+    fun entries () =
+      case !known of
+          SOME entries => entries
+        | NONE =>
+            let val entries = !(#entries (HolbuildStatCache.load {path = record}))
+                              handle Overflow => HolbuildStatCache.empty_entries ()
+            in known := SOME entries; entries end
+    fun read path =
+      (add_restore_step "rstmodhashn" 1; HolbuildHash.file_sha256 path)
+    fun rehash path ident =
+      let val sha = read path
+      in
+        case HolbuildStatCache.stat_ident path of
+            SOME after =>
+              if HolbuildStatCache.same_ident (ident, after) andalso not (HolbuildPlanRecord.racy_at start_ns ident)
+              then locked (fn () => (known := SOME (Binarymap.insert (entries (), Path.file path, (ident, sha)));
+                                     changed := true))
+              else ()
+          | NONE => ();
+        sha
+      end
+    fun hash path =
+      case HolbuildStatCache.stat_ident path of
+          NONE => read path
+        | SOME ident =>
+            case locked (fn () => Binarymap.peek (entries (), Path.file path)) of
+                SOME (recorded, sha) => if HolbuildStatCache.same_ident (recorded, ident) then sha else rehash path ident
+              | NONE => rehash path ident
+    fun save () =
+      if not (!changed) then ()
+      else
+        (HolbuildStatCache.write_text_atomically record
+           (HolbuildStatCache.version ^ "\n" ^
+            String.concat (map HolbuildStatCache.entry_line (Binarymap.listItems (entries ()))));
+         changed := false)
+        handle OS.SysErr _ => () | IO.Io _ => ()
+  in
+    {hash = hash, save = save}
+  end
+
 (* Before the run: the latest checkpoint the cache holds for this source,
    else the heap, placed in the action's checkpoint tree, which is empty. *)
 (* With RESUMES false the run saves every boundary itself, so only the heap
@@ -14129,6 +14192,7 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
       | add_digest (_, digests) = digests
     fun digest path =
       if Path.dir path = module_store then Redblackmap.peek (!heap_modules, Path.file path) else NONE
+    val module_hashes = module_hash_record module_store
     (* A module at the right path may have been written on another host
        with a different ID. Match the blob recorded alongside the heap
        before attempting to load it.  A file of the entry's digest but
@@ -14143,10 +14207,12 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
               fun observe file =
                 if not (Posix.FileSys.ST.isReg (Posix.FileSys.lstat file)) then ModuleWrong
                 else
-                  case (module_file_id file, (add_restore_step "rstmodhashn" 1; HolbuildHash.file_sha256 file = sha)) of
+                  case (module_file_id file, #hash module_hashes file = sha) of
                       (_, false) => ModuleWrong
                     | (NONE, true) => ModuleMatches
                     | (SOME found, true) => if found = id then ModuleMatches else ModulePoisoned
+              (* The link changes the file's ctime, so it is hashed again
+                 and not recorded. *)
               fun confirm () =
                 let val link = store_temp path
                 in
@@ -14164,7 +14230,9 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
     fun module_states modules =
       let val checks = map (fn module => (module, ref ModuleWrong)) modules
       in
-        restore_step "rstmodhash" (fn () => transfer_all (fn (module, state) => state := module_state module) checks);
+        restore_step "rstmodhash" (fn () =>
+          (transfer_all (fn (module, state) => state := module_state module) checks;
+           #save module_hashes ()));
         map (fn (module, state) => (module, !state)) checks
       end
     fun in_state state checks = List.mapPartial (fn (module, s) => if s = state then SOME module else NONE) checks
