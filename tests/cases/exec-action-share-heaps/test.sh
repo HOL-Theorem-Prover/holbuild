@@ -192,13 +192,16 @@ resumed() {
 }
 
 # store_intact VERSION: every blob in the worker's checkpoint store before
-# VERSION's traced run is still there, and every blob still has the SHA-256
-# it is named by, whatever the run did to the states it linked.
+# VERSION's traced run, and every blob it linked, is still there, and every
+# blob still has the SHA-256 it is named by, whatever the run did to the
+# states it linked.
 store_intact() {
   local blob
   while read -r blob; do
     [[ -f $blob ]] || { echo "version $1 removed store blob $blob" >&2; exit 1; }
-  done < "$tmpdir/$1.store"
+  done < <(cat "$tmpdir/$1.store"
+           [[ -z $trace_links ]] ||
+             sed -n 's/^[a-z]*(\(AT_FDCWD, \)\?"\([^"]*checkpoint-store\/[^"]*\)".* = 0$/\2/p' "$tmpdir/$1.links".*)
   for blob in "$shared"/checkpoint-store/*/*; do
     [[ $(sha256sum < "$blob" | cut -c1-64) == "$(basename "$blob")" ]] || {
       echo "version $1 changed store blob $blob" >&2; exit 1; }
