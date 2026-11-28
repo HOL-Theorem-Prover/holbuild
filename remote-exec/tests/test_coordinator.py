@@ -4568,6 +4568,53 @@ async def test_run_admission_waiters_leave_connections_for_heartbeats_and_comple
 
 
 @pytest.mark.parametrize("floor", [0, 1])
+@pytest.mark.parametrize("cross_replica", [False, True])
+async def test_a_disconnected_run_admission_waiter_leases_nothing(
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, floor: int, cross_replica: bool
+) -> None:
+    coordinator.settings.run_floor = floor
+    batch_id = await submit(http, ["run"], **{"class": "run"})
+    acquiring = asyncio.Event()
+    disconnected = False
+    admission = coordinator.run_admission
+    acquire = admission.acquire
+
+    async def queued() -> bool:
+        acquiring.set()
+        return await acquire()
+
+    def before_execute(_: object, __: object, statement: str, *args: object) -> None:
+        if "pg_advisory_xact_lock" in statement:
+            assert cross_replica, "disconnected waiter took a database admission turn"
+            acquiring.set()
+
+    def unexpected_lease(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("disconnected waiter tried to lease a run action")
+
+    async def gone() -> bool:
+        return disconnected
+
+    monkeypatch.setattr(coordinator, "_lease", unexpected_lease)
+    engine = coordinator.engine.sync_engine
+    async with asyncio.TaskGroup() as claims, contextlib.AsyncExitStack() as listener:
+        async with contextlib.AsyncExitStack() as hold:
+            if cross_replica:
+                blocker = await hold.enter_async_context(coordinator.engine.begin())
+                await blocker.execute(sa.text("SELECT pg_advisory_xact_lock(1752132706, 1)"))
+            else:
+                await hold.enter_async_context(admission)
+                monkeypatch.setattr(admission, "acquire", queued)
+            sa.event.listen(engine, "before_cursor_execute", before_execute)
+            listener.callback(sa.event.remove, engine, "before_cursor_execute", before_execute)
+            waiting = claims.create_task(coordinator.claim(["standard"], "waiting", 30, gone))
+            await asyncio.wait_for(acquiring.wait(), 5)
+            assert not waiting.done()
+            disconnected = True
+        assert await asyncio.wait_for(waiting, 5) is None
+    assert await states(http, batch_id) == {"run": "ready"}
+
+
+@pytest.mark.parametrize("floor", [0, 1])
 async def test_fallback_run_admission_retries_a_build_made_ready_by_another_replica(
     http: httpx.AsyncClient, coordinator: Coordinator, floor: int
 ) -> None:
