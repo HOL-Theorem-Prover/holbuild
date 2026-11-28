@@ -202,16 +202,31 @@ fun decline reason = raise Decline reason
 
 fun same_stamp (a, b) = HolbuildStatCache.same_ident (a, b)
 
+(* Under fine timing, each stage of the fast path as a phase: MARK NAME
+   times what ran since the last mark. *)
+val marked = ref (Time.now ())
+fun mark name =
+  if HolbuildToolchain.timing_detail_at 1 then
+    let val now = Time.now ()
+    in
+      HolbuildToolchain.append_timing
+        (HolbuildToolchain.phase_line {name = "resubmit.fast." ^ name, status = "ok", start = !marked, finish = now});
+      marked := now
+    end
+  else ()
+
 (* The action the record says a check of FINGERPRINT would send now, or why
    it can't say. *)
 fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint} =
   let
+    val _ = mark "inputs"
     val text =
       case PR.read_optional (OS.Path.concat (record_dir project, fingerprint)) of
           SOME text => text
         | NONE => decline "no re-submit record"
     val record = decode text handle PR.Error msg => decline msg
     val _ = if #fingerprint record = fingerprint then () else decline "the record names other inputs"
+    val _ = mark "read"
     val {hol, state, racy} = #toolchain record
     val _ =
       case (PR.stamp (HolbuildToolchain.hol tc), PR.stamp (HolbuildToolchain.base_state tc)) of
@@ -238,6 +253,7 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint} =
             else decline "a package member appeared or vanished"
     (* The directories whose stat held, whose entries' modes are checked
        as the plan record's are. *)
+    val _ = mark "identity"
     val held =
       List.mapPartial
         (fn {path, stamp = recorded, racy, entries} =>
@@ -278,6 +294,7 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint} =
                    else if (HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)) = hash then ()
                    else decline ("file changed: " ^ path))
         (#files record)
+    val _ = mark "cone"
     val size = case PR.stamp script of SOME {size, ...} => size | NONE => decline ("cannot stat " ^ script)
     val hash = HolbuildHash.file_sha256 script handle _ => decline ("cannot read " ^ script)
     val _ =
@@ -288,6 +305,7 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint} =
                 [{cache_path = cache_path, source_path = script, source_hash = hash}] of
              [SOME now] => if now = deps then () else decline "the script's dependency facts changed"
            | _ => decline ("cannot analyse " ^ script))
+    val _ = mark "script"
     val action_text = BP.action_text_of (#action record) hash
     val input_key = HolbuildToolchain.hash_text action_text
     val scratch = map (fn path => (path, HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)))
@@ -296,6 +314,7 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint} =
       BE.action_spec_assemble (#spec record)
         {input_key = input_key, action_text = action_text, source_hash = hash,
          source_size = Position.fromInt size, scratch_hashes = map #2 scratch}
+    val _ = mark "assemble"
     (* The full path sends no action a cache holds: it restores it. *)
     val _ =
       if (Option.isSome (HolbuildCache.get_action (HolbuildCache.cache_root ()) input_key) orelse
@@ -307,6 +326,7 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint} =
               | e => decline ("cannot look the action up in the caches: " ^ General.exnMessage e)
       then decline "a cache holds the action"
       else ()
+    val _ = mark "caches"
   in
     Ready {input_key = input_key, spec_sha256 = HolbuildHash.string_sha256 text, text = text,
            blobs = (script, hash) :: #blobs record @ scratch,
@@ -369,6 +389,7 @@ fun comparing () = !sampled andalso Option.isSome (!submitted) andalso Option.is
 fun start inputs =
   let
     val began = Time.now ()
+    val _ = marked := began
     val attempt = attempt (inputs ())
                   handle Thread.Interrupt => raise Thread.Interrupt
                        | e => Declined ("internal error: " ^ General.exnMessage e)
