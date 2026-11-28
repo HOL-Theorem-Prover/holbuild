@@ -385,6 +385,8 @@ if [[ ${HOLBUILD_TEST_REQUIRE_THEORY_MODULES:-0} == 1 ]]; then
   expect_worker kept-short 1 "status=failed" "failure=proof"
   require_grep "kept failure" "$tmpdir/kept-short.log"
   hydrated kept-short 0 0
+  phases kept-short | grep -qx 'resfpn:1' ||
+    { echo "kept-short didn't resume from its failed prefix:" >&2; cat "$tmpdir/kept-short.result" >&2; exit 1; }
 fi
 restore_kept
 write_t "ALL_TAC >> ALL_TAC >> ALL_TAC >> ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH"

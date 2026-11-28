@@ -14200,8 +14200,8 @@ fun module_hash_record store =
    has another id and the digests of the blobs the cache has lost.
    DECLINES says whether the run leaves the published heap and its
    checkpoints, to preload afresh (declines_short_heap); on a short heap
-   with a failed-prefix candidate, it is asked only when no candidate
-   restores. *)
+   whose checkpoint index lists a failed prefix, it is asked only when no
+   candidate restores. *)
 fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key, index_key, standalone_key, base_state,
                                               deps_key, deps_loaded, module_store,
                                               requested_timeout, candidates, theory, ...} : shared_context) resumes
@@ -14519,8 +14519,9 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
     (* Without an index (a heap published before there were any) every
        candidate is probed.  Every build of the theory replaces the index,
        so the cache is asked to check its copy: one in front of the store
-       may still hold an index from before the last build's publish. *)
-    fun listed [] = []
+       may still hold an index from before the last build's publish.  Also
+       says whether an index was read. *)
+    fun listed [] = ([], false)
       | listed candidates =
           let val count = Int.toString (length candidates)
           in
@@ -14532,7 +14533,7 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                   (add_restore_step "rstindexn" 0;
                    HolbuildStatus.message_stdout
                      ("no shared checkpoint index: probing all " ^ count ^ " candidates\n");
-                   candidates)
+                   (candidates, false))
               | SOME keys =>
                   let
                     val _ = add_restore_step "rstindexn" 1
@@ -14542,7 +14543,7 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                     HolbuildStatus.message_stdout
                       ("shared checkpoint index lists " ^ Int.toString (length kept) ^ " of " ^ count ^
                        " candidates\n");
-                    kept
+                    (kept, true)
                   end
           end
     fun try_heap heap =
@@ -14577,15 +14578,16 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
              let
                fun given_up () = (lookup := "stale"; no_files)
                fun declined () = declines {key = heap_key, heap = heap, entry = text}
-               (* An edit with a failed prefix on a short heap resumes from
-                  its candidates first: a decline would replay the theory. *)
+               (* An edit with a failed prefix the index lists on a short heap
+                  resumes from its candidates first: a decline would replay
+                  the theory. *)
                val short = resumes andalso short_heap_entry false text
-               val short_listed = if short then listed candidates else []
-               val resumes_first = List.exists (fn c => #kind c = "failed_prefix") short_listed
+               val (short_listed, indexed) = if short then listed candidates else ([], false)
+               val resumes_first = indexed andalso List.exists (fn c => #kind c = "failed_prefix") short_listed
              in
                if not resumes_first andalso declined () then (lookup := "declined"; no_files)
                else
-                 case first_window heap (if short then short_listed else if resumes then listed candidates else []) of
+                 case first_window heap (if short then short_listed else if resumes then #1 (listed candidates) else []) of
                      SOME restored => restored
                    | NONE =>
                        if modules_given_up () then given_up ()

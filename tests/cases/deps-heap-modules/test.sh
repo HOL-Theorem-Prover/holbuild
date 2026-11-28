@@ -882,3 +882,14 @@ if grep -qE '^phase-ms=(.*,)?rstheapdeclinen:' "$tmpdir/rebroken-B.result"; then
   echo "rebroken-B declined the short heap under its failed prefix" >&2; cat "$tmpdir/rebroken-B.result" >&2; exit 1
 fi
 [[ -z $(declined) ]] || { echo "rebroken-B kept a decline:" >&2; declined >&2; exit 1; }
+# Without the heap's checkpoint index every candidate is probed, among them
+# a failed prefix in each theorem, so nothing says the edit has one: the
+# short heap is declined.
+indexes=$(grep -lx 'holbuild-shared-checkpoint-index-v1' "$tmpdir"/remote/ac/* || true)
+[[ -n $indexes ]] || { echo "no checkpoint index was published" >&2; exit 1; }
+rm -f $indexes
+rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
+sed -i 's/b_second still broken/b_second broken again/' "$project/src/BScript.sml"
+proof_fails=1 exec_theory B unindexed
+require_grep 'no shared checkpoint index' "$tmpdir/unindexed-B.log"
+phase unindexed-B 'rstheapdeclinen:1'
