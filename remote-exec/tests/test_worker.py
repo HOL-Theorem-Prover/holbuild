@@ -2753,6 +2753,86 @@ def test_without_a_cooperate_dir_an_action_s_time_is_all_exec(
     assert seconds["exec"] >= 2 and seconds["before_hol"] == seconds["hol"] == seconds["after_hol"] == 0
 
 
+def test_process_tree_sums_only_anonymous_rss(monkeypatch: pytest.MonkeyPatch) -> None:
+    children = {1: [2], 2: [3, 4], 3: [], 4: []}
+    monkeypatch.setattr(worker, "child_pids", children.__getitem__)
+
+    def status(path: str, **_: object) -> io.StringIO:
+        pid = int(path.split("/")[2])
+        if pid == 4:
+            raise FileNotFoundError(path)
+        return io.StringIO(f"Name:\tproc-{pid}\nVmRSS:\t9000 kB\nRssAnon:\t{pid * 1200} kB\nRssFile:\t5000 kB\n")
+
+    monkeypatch.setattr(worker, "open", status, raising=False)
+    assert worker.process_tree_anon_kib(1) == (7200, ("proc-3", 3, 3600))
+
+
+@pytest.mark.parametrize(("heap", "worker_heap", "cap"), [(100, 12000, 4196), (None, 12000, 16096), (None, 8000, 12096)])
+def test_worker_stops_an_action_when_process_tree_anonymous_memory_exceeds_cap(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    heap: int | None, worker_heap: int, cap: int,
+) -> None:
+    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
+    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\ntarget pkg:ATheory\n"
+    capped = claim()
+    if heap is not None:
+        capped["max_heap_mb"] = heap
+    monkeypatch.setenv("HOLBUILD_FAKE_HANG", "1")
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv("HOLBUILD_CACHE", str(cache))
+    monkeypatch.setattr(worker, "HOL_SAMPLE_SECONDS", 0.2)
+
+    child_file = Path(f"{logs[1]}.child")
+    samples: list[int] = []
+
+    def sample(pid: int) -> tuple[int, tuple[str, int, int] | None]:
+        if not child_file.exists():
+            return 0, None
+        child = int(child_file.read_text())
+        samples.append(pid)
+        # Equality is allowed. On the next sample, two processes together exceed the cap.
+        return cap * 1024 + (512 if len(samples) > 1 else 0), ("z3", child, (cap - 100) * 1024)
+
+    monkeypatch.setattr(worker, "process_tree_anon_kib", sample)
+    run_one(
+        Coordinator(server.url, "w"),
+        worker_args(tmp_path, server, "--max-heap", str(worker_heap)),
+        releases(tmp_path, server),
+        Protection(None, None),
+        capped,
+        Phases(),
+    )
+
+    assert len(samples) == 2
+    child = int(child_file.read_text())
+    detail = (
+        f"worker RssAnon cap exceeded: process_tree_anon_peak_mb={cap}.50 "
+        f"largest_process comm='z3' pid={child} anon_mb={cap - 100}.00 cap_mb={cap}"
+    )
+    (record,) = server.completed
+    result = parse_result(record)
+    assert (result.failure, result.memory_cause, result.max_heap_mb, result.detail) == (
+        "memory", "worker-anon-cap", heap or worker_heap, detail,
+    )
+    log = cache / "action/.holbuild/logs/current/pkg/ATheory/build.log"
+    assert log.read_text() == f"\nholbuild: {detail}\n"
+    child_status = Path(f"/proc/{child}/stat")
+    with contextlib.suppress(FileNotFoundError):
+        assert child_status.read_text().split()[2] == "Z"
+
+
+def test_worker_appends_memory_diagnostic_to_run_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    log = tmp_path / "cache/action/.holbuild/run.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("child output\n")
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+
+    worker.append_action_memory_diagnostic(("run.log",), "worker RssAnon cap exceeded")
+
+    assert log.read_text() == "child output\n\nholbuild: worker RssAnon cap exceeded\n"
+
+
 def test_bootstrap_spec_uses_second_node_when_primary_is_unreachable(tmp_path: Path, server: Server) -> None:
     import hashlib
 

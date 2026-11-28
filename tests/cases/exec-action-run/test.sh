@@ -131,6 +131,8 @@ val _ = raise Fail "the nested HOL child failed";
 SML
 # Fails as a script whose nested HOL Poly/ML ran out of store fails.
 cat > "$runner/store.sml" <<'SML'
+val padding = CharVector.tabulate (65530, fn _ => #"x");
+val _ = List.app (fn _ => TextIO.output (TextIO.stdErr, padding)) [(), (), ()];
 val _ = TextIO.output (TextIO.stdErr, "Run out of store - interrupting threads\n");
 val _ = raise Fail "the nested HOL child failed";
 SML

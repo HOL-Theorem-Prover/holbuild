@@ -14,17 +14,19 @@ cat > "$tmpdir/bin/analyser" <<'HELPER'
 #!/bin/sh
 set -eu
 state=$(dirname "$(dirname "$0")")
-request= response= minheap=
+request= response= minheap= maxheap=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --request) request=$2; shift 2 ;;
     --response) response=$2; shift 2 ;;
     --minheap) minheap=$2; shift 2 ;;
+    --maxheap) maxheap=$2; shift 2 ;;
     --gcpercent) shift 2 ;;
     *) exit 79 ;;
   esac
 done
 [ "$minheap" = 128 ] || exit 79
+[ "$maxheap" = 4096 ] || exit 79
 [ -f "$request" ]
 # Stale output from a previous attempt must never reach a retry.
 [ ! -e "$response" ] || exit 78

@@ -25,6 +25,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -88,9 +89,11 @@ IDLE_EXIT_SECONDS = 600
 # a request it accepted is answered rather than given up on and repeated.
 REQUEST_TIMEOUT_S = 15.0
 CHECKPOINT_PUBLISH_SECONDS = 15
-# How often a running exec-action is checked for exit and for its result, and how often its HOL children are.
+# How often a running exec-action is checked for exit and its result, and how often its process tree is sampled.
 POLL_SECONDS = 0.1
 HOL_SAMPLE_SECONDS = 1.0
+DEFAULT_MAX_HEAP_MB = 12000
+ANON_HEADROOM_MIB = 4096
 # How long exec-action may go on after its result is reported: publishing checkpoints for later actions, which parks
 # the worker, and then the cache sweep and the module writer, which run on while the worker takes its next action. A
 # large theory's publish takes up to ~30 s; past this a hung upload stops parking the worker.
@@ -450,6 +453,7 @@ class SpecHead:
 
     version: str
     deps_key: str | None
+    log_parts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -489,7 +493,17 @@ class Releases:
         # exec-action checks the spec itself; a deps-key that isn't one line of a SHA-256 is only left unreported.
         deps_keys = [line.removeprefix("deps-key=") for line in lines if line.startswith("deps-key=")]
         deps_key = deps_keys[0] if len(deps_keys) == 1 and SHA256.fullmatch(deps_keys[0]) else None
-        return SpecHead(versions[0], deps_key)
+        log_parts: tuple[str, ...] = ()
+        if lines[0] == "holbuild-run-spec-v1":
+            log_parts = ("run.log",)
+        elif lines[0] == "holbuild-action-spec-v1":
+            targets = [line.removeprefix("target ") for line in lines if line.startswith("target ")]
+            if len(targets) == 1:
+                package, sep, logical = targets[0].partition(":")
+                if sep and all(part not in ("", ".", "..") and "/" not in part and "\0" not in part
+                               for part in (package, logical)):
+                    log_parts = ("logs", "current", package, logical, "build.log")
+        return SpecHead(versions[0], deps_key, log_parts)
 
     def _fetch_spec(self, spec_sha256: str, path: str, digest: str) -> bytes | None:
         """The body at ``path`` on the first node ranked by ``digest`` that has it; None when every node answers
@@ -1025,6 +1039,66 @@ def child_pids(pid: int) -> list[int]:
     return children
 
 
+def process_anon_kib(pid: int) -> tuple[str, int] | None:
+    """Return ``(comm, RssAnon KiB)`` for a process, or None if it exited."""
+    comm = "unknown"
+    with contextlib.suppress(OSError), open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as status:
+        for line in status:
+            if line.startswith("Name:"):
+                comm = line.removeprefix("Name:").strip()
+            elif line.startswith("RssAnon:"):
+                return comm, int(line.split()[1])
+    return None
+
+
+def process_tree_anon_kib(pid: int) -> tuple[int, tuple[str, int, int] | None]:
+    """Return total anonymous KiB and the largest ``(comm, pid, anon_kib)`` in a process tree."""
+    pending = [pid]
+    seen: set[int] = set()
+    total = 0
+    largest: tuple[str, int, int] | None = None
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        pending += child_pids(current)
+        if (sample := process_anon_kib(current)) is None:
+            continue
+        comm, anon_kib = sample
+        total += anon_kib
+        if largest is None or anon_kib > largest[2]:
+            largest = (comm, current, anon_kib)
+    return total, largest
+
+
+def append_action_memory_diagnostic(log_parts: tuple[str, ...], detail: str) -> None:
+    """Leave the diagnostic in the action's log, which HOL may not have created or finished yet."""
+    cache = os.environ.get("HOLBUILD_CACHE")
+    if not cache or not log_parts:
+        return
+    try:
+        with contextlib.ExitStack() as stack:
+            directory = os.open(cache, os.O_RDONLY | os.O_DIRECTORY)
+            stack.callback(os.close, directory)
+            # A stopped child can have replaced any component of its log path. Stay inside the cache root.
+            for name in ("action", ".holbuild", *log_parts[:-1]):
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(name, dir_fd=directory)
+                directory = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                stack.callback(os.close, directory)
+            fd = os.open(
+                log_parts[-1], os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                0o644, dir_fd=directory,
+            )
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                os.write(fd, f"\nholbuild: {detail}\n".encode())
+    except (OSError, ValueError) as error:
+        print(f"could not append the action memory diagnostic: {error}", file=sys.stderr, flush=True)
+
+
 def runs_hol(pid: int, cooperate_dir: str) -> bool:
     """Whether a descendant of process ``pid`` holds a lease of ``cooperate_dir`` (canonical) open: a HOL child,
     which inherits the lease holbuild's admission took for it. Process ``pid`` itself also opens other workers'
@@ -1468,6 +1542,9 @@ def execute(
         # The bound holds while the result is being posted too, which retries for as long as the lease.
         hard_stop: threading.Timer | None = None
         sampled = stepped
+        heap_mb = effective_max_heap(args, claim.get("max_heap_mb")) or args.max_heap or DEFAULT_MAX_HEAP_MB
+        anon_cap_mb = heap_mb + ANON_HEADROOM_MIB
+        anon_failure_detail: str | None = None
         # exec-action --pipeline creates it once it published the action's outline.
         outline = result + ".outline"
         told_outline = False
@@ -1508,18 +1585,33 @@ def execute(
                 if drain.remaining() == 0:
                     drained_out = reported is None and process.poll() is None
                     break
-                drain.wake.clear()
-                drain.wake.wait(min(POLL_SECONDS, drain.remaining()))
-                # HOL is sampled once a second, as walking /proc each poll would cost more than it tells.
                 now = time.monotonic()
-                if reported is None and cooperate_dir is not None and now - sampled >= HOL_SAMPLE_SECONDS:
-                    spans.step(now - stepped, hol=runs_hol(process.pid, cooperate_dir))
-                    stepped = sampled = now
+                until_sample = POLL_SECONDS
+                if reported is None:
+                    until_sample = HOL_SAMPLE_SECONDS - (now - sampled)
+                    if until_sample <= 0:
+                        anon_kib, largest = process_tree_anon_kib(process.pid)
+                        if largest is not None and anon_kib > anon_cap_mb * 1024:
+                            kill_group(process)
+                            comm, pid, process_kib = largest
+                            anon_failure_detail = sanitize_detail(
+                                f"worker RssAnon cap exceeded: process_tree_anon_peak_mb={anon_kib / 1024:.2f} "
+                                f"largest_process comm={comm!r} pid={pid} anon_mb={process_kib / 1024:.2f} "
+                                f"cap_mb={anon_cap_mb}"
+                            )
+                            break
+                        if cooperate_dir is not None:
+                            spans.step(now - stepped, hol=runs_hol(process.pid, cooperate_dir))
+                            stepped = now
+                        sampled = now
+                        until_sample = HOL_SAMPLE_SECONDS
+                drain.wake.clear()
+                drain.wake.wait(min(POLL_SECONDS, drain.remaining(), until_sample))
         finally:
             if hard_stop is not None:
                 hard_stop.cancel()
             timed_out = seen > 0 and time.monotonic() - seen >= POST_RESULT_SECONDS
-            if not handed and process.poll() is None and not timed_out:
+            if not handed and anon_failure_detail is None and process.poll() is None and not timed_out:
                 drain.publish_seconds = DRAIN_CHECKPOINT_PUBLISH_SECONDS
                 # Signal only the driver: it stops HOL, uploads the log, writes its record and then publishes
                 # the saves. Killing its group here loses them.
@@ -1537,7 +1629,9 @@ def execute(
                         process.wait(timeout=min(0.1, remaining))
                     except subprocess.TimeoutExpired:
                         pass
-            if not handed:
+            if anon_failure_detail is not None:
+                process.wait()
+            elif not handed:
                 stop_group(process)
             if reported is not None:
                 phases.add("after_result", time.monotonic() - after_result)
@@ -1560,6 +1654,10 @@ def execute(
             # Reported already: whatever the driver did after its result changes nothing for the client.
             print(f"{claim['theory']}: exit {process.returncode} after the result", file=sys.stderr, flush=True)
             return reported
+        if anon_failure_detail is not None:
+            print(f"{claim['theory']}: {anon_failure_detail}", file=sys.stderr, flush=True)
+            append_action_memory_diagnostic(head.log_parts, anon_failure_detail)
+            return failed_record(spec, "memory", anon_failure_detail, memory_cause="worker-anon-cap")
         if lost:
             if (record := read_result(result)) is not None:
                 report(record)
@@ -1672,7 +1770,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="claims pack onto hosts of lower rank first, so hosts of higher rank empty first and scale in "
         "(default: %(default)s)",
     )
-    parser.add_argument("--max-heap", type=int, default=12000, help="default holbuild --max-heap MB (default: %(default)s)")
+    parser.add_argument(
+        "--max-heap", type=int, default=DEFAULT_MAX_HEAP_MB,
+        help="default holbuild --max-heap MB (default: %(default)s)",
+    )
     parser.add_argument("--cooperate-dir", help="holbuild --cooperate-dir, shared by a host's workers")
     sharing = parser.add_mutually_exclusive_group()
     sharing.add_argument("--share-heaps", action="store_true", help="holbuild exec-action --share-heaps")
