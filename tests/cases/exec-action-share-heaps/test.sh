@@ -477,7 +477,9 @@ restored_steps() {
 write_t "T \\/ F" "ALL_TAC >> FAIL_TAC \"later failure\""
 export_t v4a
 forget_local
+before_v4a=$(wc -l < "$requests")
 traced_worker v4a "$shared_url" "$shared" "$spec_t" --share-heaps
+after_v4a=$(wc -l < "$requests")
 expect v4a 1 "status=failed" "failure=proof"
 require_grep "later failure" "$tmpdir/v4a.log"
 resumed v4a "failed-prefix checkpoint in t3" "failed_prefix checkpoint"
@@ -497,14 +499,35 @@ done
 phase_ms() {
   grep '^phase-ms=' "$tmpdir/$1.result" | tr ',=' '\n\n' | sed -n "s/^$2:\([0-9]*\)\$/\1/p"
 }
-# v4's record counts the entries its restore and its publish read, each
-# one a GET of the cache's /ac/.
-rst_gets=$(phase_ms v4 rstgetn)
-pub_gets=$(phase_ms v4 pubgetn)
-ac_gets=$(sed -n "$((before_v4 + 1)),${after_v4}p" "$requests" | awk '$1 == "GET" && $2 ~ /^\/ac\// { n++ } END { print n + 0 }')
-(( ${rst_gets:-0} > 0 && ${pub_gets:-0} > 0 && rst_gets + pub_gets <= ac_gets )) || {
-  echo "v4 counted ${rst_gets:-no} restore and ${pub_gets:-no} publish reads, of $ac_gets /ac/ GETs:" >&2
-  cat "$tmpdir/v4.result" >&2; exit 1; }
+# shared_reads NAME FROM TO: NAME's record counts the entries its restore
+# (rstgetn) and its publish (pubgetn) read, each a GET of the cache's /ac/
+# among request log lines FROM to TO: together at most all of those, and at
+# least those of checkpoint and index entries, which only the restore and
+# the publish read; the restore at least those before the first upload.
+shared_reads() {
+  local name=$1 rst pub counts all shared restored
+  rst=$(phase_ms "$name" rstgetn)
+  pub=$(phase_ms "$name" pubgetn)
+  counts=$(sed -n "$(($2 + 1)),${3}p" "$requests" |
+    while read -r method path _; do
+      [[ $method == PUT ]] && echo put
+      [[ $method == GET && $path == /ac/* ]] || continue
+      if [[ -f "$tmpdir/remote$path" ]] &&
+         grep -qxE 'holbuild-shared-checkpoint(-index)?-v1' "$tmpdir/remote$path"; then
+        echo shared
+      else
+        echo other
+      fi
+    done | awk '$1 == "put" { put = 1 } $1 != "put" { all++ } $1 == "shared" { shared++; if (!put) restored++ }
+                END { print all + 0, shared + 0, restored + 0 }')
+  read -r all shared restored <<< "$counts"
+  (( ${rst:-0} > 0 && ${pub:-0} > 0 && rst + pub <= all && rst + pub >= shared && rst >= restored )) || {
+    echo "$name counted ${rst:-no} restore and ${pub:-no} publish reads, of $all /ac/ GETs," \
+         "$shared of shared checkpoint entries, $restored before its first upload:" >&2
+    cat "$tmpdir/$name.result" >&2; exit 1; }
+}
+shared_reads v4 "$before_v4" "$after_v4"
+shared_reads v4a "$before_v4a" "$after_v4a"
 hol_ms=$(phase_ms v4a hol)
 parts_ms=0
 for step in holdriver holload holplan holreplay holresume holgap holsalvage holrewind holleaves holtactics holprint holsave \
@@ -523,8 +546,11 @@ grep -qE "^phase-ms=(.*,)?resbyten:$((tactic + 28))(,|\$)" "$tmpdir/v4a.result" 
 store_linked v4a t3
 store_intact v4a
 forget_local
+before_v4b=$(wc -l < "$requests")
 traced_worker v4b "$shared_url" "$shared" "$spec_t" --share-heaps
+after_v4b=$(wc -l < "$requests")
 expect v4b 1 "status=failed" "failure=proof"
+shared_reads v4b "$before_v4b" "$after_v4b"
 resumed v4b "failed-prefix checkpoint in t3" "failed_prefix checkpoint"
 v4a_steps=$(restored_steps v4a)
 v4b_steps=$(restored_steps v4b)

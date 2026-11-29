@@ -4851,7 +4851,9 @@ val dropped_checkpoints = ref 0
 val published_checkpoints = ref 0
 
 (* Entries this exec-action's publish of shared checkpoints read from the
-   remote cache, since the build started: its pubgetn. *)
+   remote cache, since the build started: a failed action's pubgetn, as it
+   publishes before its result.  A passing action publishes after it, off
+   the client's path, so its record has none. *)
 val publish_remote_reads = ref 0
 val publish_remote_reads_mutex = Mutex.mutex ()
 
