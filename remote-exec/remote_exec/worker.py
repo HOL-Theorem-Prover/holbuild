@@ -1232,6 +1232,11 @@ def effective_max_heap(args: argparse.Namespace, max_heap_mb: int | None) -> int
     return args.max_heap if max_heap_mb is None else max_heap_mb
 
 
+def declined_record(spec_sha256: str) -> str:
+    """The record of a claim given back unstarted because ECS refused to protect the worker's task for it."""
+    return failed_record(spec_sha256, "declined", "ECS refused scale-in protection: the task is being scaled in")
+
+
 def failed_record(spec_sha256: str, failure: str, detail: str | None = None, *, memory_cause: str | None = None) -> str:
     """A result record the worker writes itself: ``spec-rejected`` for an action it won't run, which fails it
     finally like exec-action's own; ``unavailable`` for one whose spec the cache couldn't give (no answer, 429 or
@@ -1483,12 +1488,18 @@ def run_one(
             finally:
                 lease.done.set()
 
+        def given_back(record: str) -> str:
+            """``record`` for an action that ends unreported, or ``declined`` if ECS refused to protect the task: then
+            exec-action never started, and another worker takes the action at once, at no cost to it."""
+            refused = lease.refused if lease.enabled.is_set() else not lease.protected(phases)
+            return declined_record(spec) if refused else record
+
         try:
             record = execute(args, releases, lease, claim, phases, report, reaper=reaper)
         except CacheUnavailable as error:
             # The cache couldn't give the spec, as while it restarts: the action is retried without counting it.
             if not completed:
-                report(failed_record(spec, "unavailable", str(error)))
+                report(given_back(failed_record(spec, "unavailable", str(error))))
             raise
         except Exception as error:
             # The coordinator retries the action now rather than when the lease expires. One the disk had no room
@@ -1496,11 +1507,14 @@ def run_one(
             # another host.
             if not completed:
                 full = full_disk(error)
-                report(failed_record(spec, "internal") if full is None else failed_record(spec, "unavailable", full))
+                report(given_back(
+                    failed_record(spec, "internal") if full is None else failed_record(spec, "unavailable", full)
+                ))
             raise
         if record is None:
             return False
         if not completed:
+            record = given_back(record)
             report(record)
         lines = record.splitlines()
         return "failure=unavailable" in lines or "failure=declined" in lines
@@ -1681,16 +1695,8 @@ def execute(
     spec = claim["spec_sha256"]
     drain = releases.drain
     drain.publish_seconds = 0.0
-
-    # The record once ECS refused to protect the task: another worker takes the action at once, at no cost to it.
-    declined = failed_record(spec, "declined", "ECS refused scale-in protection: the task is being scaled in")
-
-    def given_up(record: str) -> str:
-        """``record``, for an action the worker doesn't start, unless ECS refused to protect the task."""
-        return record if lease.protected(phases) else declined
-
     if drain.stop.is_set():
-        return given_up(failed_record(spec, "unavailable", DRAINING))
+        return failed_record(spec, "unavailable", DRAINING)
     ahead_parents = claim.get("ahead_parents", [])
     try:
         with phases.timed("release"):
@@ -1700,22 +1706,18 @@ def execute(
             claim["checkpoint_saves"] = head.checkpoint_saves
             claim["checkpoint_target"] = head.checkpoint_target
             if drain.stop.is_set():
-                return given_up(failed_record(spec, "unavailable", DRAINING))
+                return failed_record(spec, "unavailable", DRAINING)
             if ahead_parents and RELEASE.fullmatch(version) and tuple(map(int, version.split("."))) < MIN_AHEAD_RELEASE:
-                return given_up(failed_record(spec, "ahead-abandoned", f"holbuild {version} predates loading ahead"))
+                return failed_record(spec, "ahead-abandoned", f"holbuild {version} predates loading ahead")
             holbuild = releases.holbuild(version)
     except DrainStopped:
-        return given_up(failed_record(spec, "unavailable", DRAINING))
+        return failed_record(spec, "unavailable", DRAINING)
     except Unreleased as error:
         print(f"refusing {spec}: {error}", file=sys.stderr)
-        return given_up(failed_record(spec, "spec-rejected", f"the worker refuses the action: {error}"))
-    except CacheUnavailable:
-        if lease.protected(phases):
-            raise  # run_one reports it as unavailable
-        return declined
+        return failed_record(spec, "spec-rejected", f"the worker refuses the action: {error}")
     if not lease.protected(phases):
         # Started now, the action would run until the scale-in stops the task.
-        return declined
+        return declined_record(spec)
     if lease.check():
         return None
     if drain.stop.is_set():

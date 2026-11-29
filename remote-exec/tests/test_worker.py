@@ -879,20 +879,21 @@ def test_exec_action_starts_only_once_the_protection_enable_sent_alongside_the_s
         assert spawned == [True]
 
 
-@pytest.mark.parametrize("cause", ["spec-rejected", "cache-unavailable"])
+@pytest.mark.parametrize("cause", ["spec-rejected", "cache-unavailable", "internal"])
 def test_a_claim_ecs_refuses_to_protect_is_declined_when_the_worker_gives_it_up_before_starting_it(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], cause: str,
 ) -> None:
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.4\n"  # no such release
+    # A holbuild with no release, a spec transfer cut short, or a spec naming no holbuild version.
+    server.specs[SPEC] = "holbuild-action-spec-v1\n" + ("" if cause == "internal" else "holbuild-version=1.2.4\n")
     server.cut_short = cause == "cache-unavailable"
     server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
 
-    unavailable = run_one(
-        Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-        Protection(None, server.url), claim(), Phases(),
-    )
-
-    assert unavailable
+    # The worker's own errors are raised after the report, for main to wait before it claims again.
+    with contextlib.nullcontext() if cause == "spec-rejected" else pytest.raises(RuntimeError):
+        assert run_one(
+            Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+            Protection(None, server.url), claim(), Phases(),
+        )
     assert server.completed == [
         failed_record(SPEC, "declined", "ECS refused scale-in protection: the task is being scaled in")
     ]
