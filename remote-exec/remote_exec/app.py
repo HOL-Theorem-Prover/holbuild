@@ -58,6 +58,13 @@ class HeartbeatRequest(BaseModel):
     host: HostReport | None = None
 
 
+class PublishedRequest(BaseModel):
+    """A worker's report that the upload of the saved state an attempt answered before (``publication=pending``)
+    ended: ``ok`` if it finished, else it failed."""
+
+    ok: bool
+
+
 class ReportRequest(BaseModel):
     """A worker's report of its host while it doesn't claim, as while it waits for disk space."""
 
@@ -432,6 +439,10 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
     @app.post("/v1/work/{attempt_token}/outlined", status_code=204, dependencies=worker)
     async def outlined(attempt_token: UUID) -> None:
         await coordinator.outlined(attempt_token)
+
+    @app.post("/v1/work/{attempt_token}/published", status_code=204, dependencies=worker)
+    async def published(attempt_token: UUID, body: PublishedRequest) -> None:
+        coordinator.published(attempt_token, body.ok)
 
     @app.post("/v1/work/{attempt_token}/complete", dependencies=worker)
     async def complete(attempt_token: UUID, request: Request) -> dict[str, bool]:
