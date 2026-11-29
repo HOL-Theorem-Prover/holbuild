@@ -890,10 +890,13 @@ in the worker (also when an earlier request's outcome is unknown), and when
 it exits (once a SIGTERM drains it, each clear waits at most 2 seconds, so a
 stalled agent or `--protection-cmd` can't hold it past the container's stop),
 and a worker that dies takes its task down with it. An idle worker
-claims unprotected, so a scale-in can take idle workers. When ECS refuses to
+claims unprotected, so a scale-in can take idle workers. A worker asks for
+protection for an action it just claimed while it reads the action's spec, and
+starts the action only once the answer is in. When ECS refuses to
 protect an unprotected worker for an action it just claimed, the task is
 about to be stopped: the worker gives the action back as `declined` without
-starting it, so another worker takes it at once, and claims again only once
+starting it, even one it would have refused or given up for another reason, so
+another worker takes it at once, and claims again only once
 ECS protects it; past the 180 minutes of the last window ECS applied, the
 worker takes protection for lapsed. With ECS protection, a worker that has gone from action to
 action for an hour clears protection at its next action's end, waits a minute

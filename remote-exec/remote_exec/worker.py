@@ -1232,6 +1232,11 @@ def effective_max_heap(args: argparse.Namespace, max_heap_mb: int | None) -> int
     return args.max_heap if max_heap_mb is None else max_heap_mb
 
 
+def declined_record(spec_sha256: str) -> str:
+    """The record of a claim given back unstarted because ECS refused to protect the worker's task for it."""
+    return failed_record(spec_sha256, "declined", "ECS refused scale-in protection: the task is being scaled in")
+
+
 def failed_record(spec_sha256: str, failure: str, detail: str | None = None, *, memory_cause: str | None = None) -> str:
     """A result record the worker writes itself: ``spec-rejected`` for an action it won't run, which fails it
     finally like exec-action's own; ``unavailable`` for one whose spec the cache couldn't give (no answer, 429 or
@@ -1319,7 +1324,8 @@ def exec_action_command(
 
 class Lease:
     """Heartbeats an action's lease from a thread while the action runs and its result is posted, and holds scale-in
-    protection. A lease the coordinator can't renew is lost once it may have expired there."""
+    protection, which that thread enables first, while the worker reads the action's spec. A lease the coordinator
+    can't renew is lost once it may have expired there."""
 
     def __init__(
         self, coordinator: Coordinator, token: str, lease_s: float, protection: Protection,
@@ -1338,6 +1344,7 @@ class Lease:
         self.checking = threading.Lock()
         self.done = threading.Event()
         self.refused = False  # ECS refused to protect the task for the action: it is being scaled in or replaced
+        self.enabled = threading.Event()  # the enable at the lease's start has its answer: ``refused`` is final
         self.thread = threading.Thread(target=self._beat, daemon=True)
 
     @contextlib.contextmanager
@@ -1345,8 +1352,6 @@ class Lease:
         """Holds the lease, adding the time taking and giving it up blocks for to ``phases``' ``lease``. Protection
         stays on after it, for the worker's next claim (Protection)."""
         with phases.timed("lease"):
-            if not self.coordinator.drain.stop.is_set():
-                self.refused = not self.protection.set(enabled=True, timeout=5)
             self.thread.start()
         try:
             yield self
@@ -1357,6 +1362,13 @@ class Lease:
                 self.thread.join(timeout=None if deadline is None else max(
                     0.0, deadline + self.coordinator.drain.publish_seconds + 7 - time.monotonic()
                 ))
+
+    def protected(self, phases: Phases) -> bool:
+        """Whether ECS didn't refuse to protect the task for the action, once the enable has its answer, adding the
+        time waited for it to ``phases``' ``lease``."""
+        with phases.timed("lease"):
+            self.enabled.wait()
+        return not self.refused
 
     def check(self) -> bool:
         """Whether the lease is lost, marking it lost once it may have expired at the coordinator before the result
@@ -1369,6 +1381,9 @@ class Lease:
         return self.lost.is_set()
 
     def _beat(self) -> None:
+        if not self.coordinator.drain.stop.is_set():
+            self.refused = not self.protection.set(enabled=True, timeout=5)
+        self.enabled.set()
         wait = self.interval
         retry = HEARTBEAT_RETRY_SECONDS
         while not self.check():
@@ -1437,9 +1452,10 @@ def run_one(
 ) -> bool:
     """Run one claimed action to its end, or until its lease is lost, and report it, adding its phases' time to
     ``phases``. An error in the worker is reported for a retry and then raised, so that ``main`` waits before it
-    claims again. True when exec-action reported the remote cache ``unavailable``, after which ``main`` waits too.
-    ``claimed`` is when the claim's request was sent (``time.monotonic()``), by default now. With a ``reaper``,
-    exec-action's work after its result goes on there once it lets go of the action root."""
+    claims again. True when exec-action reported the remote cache ``unavailable``, or the worker gave the claim back
+    as ``declined`` because ECS refused to protect the task, after which ``main`` waits too. ``claimed`` is when the
+    claim's request was sent (``time.monotonic()``), by default now. With a ``reaper``, exec-action's work after its
+    result goes on there once it lets go of the action root."""
     token = claim["attempt_token"]
     spec = claim["spec_sha256"]
     drain = coordinator.drain
@@ -1472,16 +1488,18 @@ def run_one(
             finally:
                 lease.done.set()
 
-        if lease.refused:
-            # Started now, the action would run until the scale-in stops the task; another worker takes it at once.
-            report(failed_record(spec, "declined", "ECS refused scale-in protection: the task is being scaled in"))
-            return True
+        def given_back(record: str) -> str:
+            """``record`` for an action that ends unreported, or ``declined`` if ECS refused to protect the task: then
+            exec-action never started, and another worker takes the action at once, at no cost to it."""
+            refused = lease.refused if lease.enabled.is_set() else not lease.protected(phases)
+            return declined_record(spec) if refused else record
+
         try:
             record = execute(args, releases, lease, claim, phases, report, reaper=reaper)
         except CacheUnavailable as error:
             # The cache couldn't give the spec, as while it restarts: the action is retried without counting it.
             if not completed:
-                report(failed_record(spec, "unavailable", str(error)))
+                report(given_back(failed_record(spec, "unavailable", str(error))))
             raise
         except Exception as error:
             # The coordinator retries the action now rather than when the lease expires. One the disk had no room
@@ -1489,13 +1507,17 @@ def run_one(
             # another host.
             if not completed:
                 full = full_disk(error)
-                report(failed_record(spec, "internal") if full is None else failed_record(spec, "unavailable", full))
+                report(given_back(
+                    failed_record(spec, "internal") if full is None else failed_record(spec, "unavailable", full)
+                ))
             raise
         if record is None:
             return False
         if not completed:
+            record = given_back(record)
             report(record)
-        return "failure=unavailable" in record.splitlines()
+        lines = record.splitlines()
+        return "failure=unavailable" in lines or "failure=declined" in lines
 
 
 def released(lock: str) -> bool:
@@ -1693,6 +1715,9 @@ def execute(
     except Unreleased as error:
         print(f"refusing {spec}: {error}", file=sys.stderr)
         return failed_record(spec, "spec-rejected", f"the worker refuses the action: {error}")
+    if not lease.protected(phases):
+        # Started now, the action would run until the scale-in stops the task.
+        return declined_record(spec)
     if lease.check():
         return None
     if drain.stop.is_set():

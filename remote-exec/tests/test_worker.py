@@ -191,6 +191,8 @@ class Server:
     spilled: bool = False  # whether a claim finding no work says the host is one claims fill after Spot
     protection_reply: dict[str, object] = field(default_factory=dict)
     protection_status: int = 200
+    protection_answering: Callable[[], None] | None = None  # runs before each protection answer, as a slow agent
+    spec_reads: int = 0  # /cas/ requests
 
 
 @pytest.fixture
@@ -227,6 +229,7 @@ def server() -> Iterator[Server]:
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            state.spec_reads += self.path.startswith("/cas/")
             spec = state.specs.get(self.path.removeprefix("/cas/"))
             self.reply(404) if spec is None else self.reply(200, spec)
 
@@ -267,6 +270,8 @@ def server() -> Iterator[Server]:
 
         def do_PUT(self) -> None:
             state.protection.append(json.loads(self.body()))
+            if state.protection_answering is not None:
+                state.protection_answering()
             self.reply(state.protection_status, json.dumps(state.protection_reply))
 
         def log_message(self, format: str, *args: object) -> None:
@@ -819,17 +824,76 @@ def test_ecs_protection_refused_with_an_http_error_is_logged(
     assert "HTTP Error 400" in capsys.readouterr().err
 
 
-def test_a_claim_ecs_refuses_to_protect_is_given_back_without_running_it(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path]
+@pytest.mark.parametrize(
+    ("reply", "slow", "declined"),
+    [({}, False, False), ({}, True, False), ({"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}, True, True)],
+    ids=["enabled", "slow", "refused"],
+)
+def test_exec_action_starts_only_once_the_protection_enable_sent_alongside_the_spec_read_has_its_answer(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    reply: dict[str, object], slow: bool, declined: bool,
 ) -> None:
-    server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
+    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
+    releases(tmp_path, server).holbuild("1.2.3")  # built already, so the worker is ready to start it at once
+    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    server.protection_reply = reply
+    answered: list[int] = []  # at each answer, the spec reads so far
+    spawned: list[bool] = []  # at each exec-action start, whether the enable had its answer
+    popen = subprocess.Popen
+
+    def spawn(command: list[str], *args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+        if "exec-action" in command:
+            spawned.append(bool(answered))
+        return popen(command, *args, **kwargs)
+
+    def answer() -> None:
+        # A slow agent answers the enable only once the worker has read the spec, which it does meanwhile, and a while
+        # longer, in which a worker that didn't wait for the answer would start exec-action.
+        deadline = time.monotonic() + 10
+        while slow and not answered and server.spec_reads == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        deadline = time.monotonic() + 2
+        while slow and not answered and not spawned and time.monotonic() < deadline:
+            time.sleep(0.01)
+        answered.append(server.spec_reads)
+
+    server.protection_answering = answer
+    monkeypatch.setattr(subprocess, "Popen", spawn)
 
     unavailable = run_one(
         Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-        Protection(None, server.url), claim(), Phases(),
+        Protection(None, server.url), {**claim(), "lease_s": 30}, Phases(),  # a lease outlasting the slow answer
     )
 
-    assert unavailable
+    if slow:
+        assert answered[0] == 1
+    if declined:
+        assert unavailable
+        assert server.completed == [
+            failed_record(SPEC, "declined", "ECS refused scale-in protection: the task is being scaled in")
+        ]
+        assert spawned == []
+    else:
+        assert not unavailable
+        assert server.completed == [RECORD]
+        assert spawned == [True]
+
+
+@pytest.mark.parametrize("cause", ["spec-rejected", "cache-unavailable", "internal"])
+def test_a_claim_ecs_refuses_to_protect_is_declined_when_the_worker_gives_it_up_before_starting_it(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], cause: str,
+) -> None:
+    # A holbuild with no release, a spec transfer cut short, or a spec naming no holbuild version.
+    server.specs[SPEC] = "holbuild-action-spec-v1\n" + ("" if cause == "internal" else "holbuild-version=1.2.4\n")
+    server.cut_short = cause == "cache-unavailable"
+    server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
+
+    # The worker's own errors are raised after the report, for main to wait before it claims again.
+    with contextlib.nullcontext() if cause == "spec-rejected" else pytest.raises(RuntimeError):
+        assert run_one(
+            Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+            Protection(None, server.url), claim(), Phases(),
+        )
     assert server.completed == [
         failed_record(SPEC, "declined", "ECS refused scale-in protection: the task is being scaled in")
     ]
@@ -935,7 +999,7 @@ def scripted_main(
         events.append("run")
         if drain:
             coordinator.drain.request()
-        # As Lease.held: a refusal for an unprotected worker gives the claim back, reported like ``unavailable``.
+        # As run_one: a refusal for an unprotected worker gives the claim back, reported like ``unavailable``.
         if unknown_before:
             protection.on = None
         refused = not protection.set(enabled=True, timeout=5)
@@ -2874,7 +2938,7 @@ def test_an_action_s_time_is_split_around_its_hol_child(
     seconds = phases.take()
     assert server.completed == [RECORD]
     assert seconds["before_hol"] >= 0.5 and seconds["hol"] >= 1 and seconds["after_hol"] >= 0.5
-    assert timed_phases == ["lease", "release", "complete", "lease"]
+    assert timed_phases == ["lease", "release", "lease", "complete", "lease"]  # the wait for protection before exec-action
     assert seconds["exec"] == 0
     assert sum(seconds.values()) == pytest.approx(time.monotonic() - started, abs=0.5)
 
