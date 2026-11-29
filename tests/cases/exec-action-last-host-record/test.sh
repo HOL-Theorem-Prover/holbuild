@@ -241,7 +241,8 @@ require_grep "^theory=rec:TTheory$" "$rec"
 require_grep "^kind=failed_prefix$" "$rec"
 require_grep "^blob=[0-9a-f]\{64\} leaf " "$rec"
 cp "$rec" "$tmpdir/v1.record"
-# The record is named by the theory's checkpoint index key.
+# Without --checkout, the record is named by the theory's checkpoint index
+# key.
 index_key=$(basename "$rec")
 
 # The next check on the same host: without --last-host it asks the cache
@@ -403,3 +404,29 @@ if grep -q "local failed_prefix record" "$tmpdir/v7.log"; then
   echo "v7 read the record though it saves no checkpoints:" >&2; cat "$tmpdir/v7.log" >&2; exit 1
 fi
 cmp -s "$tmpdir/planted.record" "$rec" || { echo "v7 changed the record" >&2; exit 1; }
+
+# Checkouts of T on one host keep a record each (--checkout): checkout y's
+# failure in t3 neither replaces nor deletes checkout x's record of its
+# prefix in t4, which x's next check resumes from.
+rm -rf "$host_a/checkpoint-store"
+write_t "simp[]" "FAIL_TAC \"fourth failure\""
+export_t x1
+worker x1 "$host_a" --checkout x
+expect x1 1 "status=failed" "failure=proof"
+rec_x=$(record "$host_a")
+[[ "$(basename "$rec_x")" == "$(printf '%s\ncheckout=x\n' "$index_key" | sha256sum | cut -d' ' -f1)" ]] || {
+  echo "x1's record isn't named by the index key and its checkout: $rec_x" >&2; exit 1; }
+cp "$rec_x" "$tmpdir/x1.record"
+write_t "FAIL_TAC \"third failure\""
+export_t y1
+worker y1 "$host_a" --checkout y --last-host
+expect y1 1 "status=failed" "failure=proof"
+cmp -s "$tmpdir/x1.record" "$rec_x" || { echo "y1 changed or deleted x's record" >&2; exit 1; }
+[[ $(compgen -G "$host_a/checkpoint-store/*/records/*" | grep -c .) == 2 ]] || {
+  echo "y1 left no record of its own beside x's" >&2; exit 1; }
+write_t "simp[]" "ALL_TAC >> FAIL_TAC \"fourth failure\""
+export_t x2
+worker x2 "$host_a" --checkout x --last-host
+expect x2 1 "status=failed" "failure=proof"
+require_grep "fourth failure" "$tmpdir/x2.log"
+from_record x2 t4

@@ -14153,8 +14153,15 @@ fun shared_standalone_key heap_key (action : theory_action) =
    the restore checks as it does a remote entry's. *)
 val local_record_header = "holbuild-local-prefix-record-v1"
 
-fun local_record_path store heap index_key =
-  Path.concat (Path.concat (Path.concat (store, heap), "records"), index_key)
+fun local_record_path store heap record_key =
+  Path.concat (Path.concat (Path.concat (store, heap), "records"), record_key)
+
+(* The name of a host's failed-prefix record for INDEX_KEY: one per client
+   CHECKOUT (exec-action --checkout), so that checkouts building the same
+   theory each keep their own; one per INDEX_KEY without one. *)
+fun local_record_key index_key NONE = index_key
+  | local_record_key index_key (SOME checkout) =
+      HolbuildHash.string_sha256 (index_key ^ "\ncheckout=" ^ checkout ^ "\n")
 
 fun local_record_text {theory, deps, root, heap, key} entries =
   String.concat
@@ -14165,7 +14172,8 @@ fun local_record_text {theory, deps, root, heap, key} entries =
 (* THEORY: the action's theory as its batch names it, package:Theory, for
    the worker's log lines (shared_heap_line). *)
 type shared_context =
-  {store : string, checkpoint_root : string, heap_key : string, index_key : string, standalone_key : string,
+  {store : string, checkpoint_root : string, heap_key : string, index_key : string, record_key : string,
+   standalone_key : string,
    base_state : string, deps_key : string, deps_loaded : string, requested_timeout : real option,
    candidates : shared_candidate list, module_store : string, modules : bool, heap_only : bool,
    theory : string}
@@ -14180,13 +14188,15 @@ fun shared_heap_line what theory heap_key result =
 (* HEAP_ONLY (exec-action --share-deps-heap): the deps heap is shared, and
    no checkpoint the script saved: a script checkpoint's state, a failed
    prefix's above all, may hold what code outside its key did. *)
-fun shared_context heap_only cache checkpoint_root tc root policy (action : theory_action) checkpoints : shared_context =
+fun shared_context heap_only checkout cache checkpoint_root tc root policy (action : theory_action) checkpoints
+    : shared_context =
   let
     val base = action_checkpoint_base checkpoint_root action
     val heap_key = shared_heap_key tc root action
+    val index_key = shared_index_key heap_key action
   in
     {store = share_store cache, checkpoint_root = checkpoint_root,
-     heap_key = heap_key, index_key = shared_index_key heap_key action,
+     heap_key = heap_key, index_key = index_key, record_key = local_record_key index_key checkout,
      standalone_key = shared_standalone_key heap_key action,
      base_state = FS.fullPath (HolbuildToolchain.base_state tc),
      deps_key = #deps_key action,
@@ -14680,7 +14690,7 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
        remote entry. *)
     fun try_record heap =
       let
-        val path = local_record_path store heap index_key
+        val path = local_record_path store heap (#record_key ctx)
         val text = (lease_store_family store heap; SOME (read_text path)) handle _ => NONE
         (* CODE says why in phase-ms (rstlocalrejwhy): 1 the record is of
            another theory, deps, root or heap, or doesn't parse; 2 its key
@@ -15197,7 +15207,7 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
        past a later context. *)
     fun record_prefix heap accepted_entries =
       let
-        val path = local_record_path store heap index_key
+        val path = local_record_path store heap (#record_key ctx)
         val latest =
           List.find (fn c => checkpoint_exists (#path c) andalso #accepts c ()) candidates
         (* The record's entries, if any, and what became of it (published_record). *)
@@ -17312,9 +17322,11 @@ fun snapshot_outline stage logical snapshot =
 (* Runs one ActionSpec, writes its result record and returns the exit code.
    `toolchain` ensures the spec's HOL toolchain and returns it; AHEAD_PARENTS are
    the late parents (--ahead-parent), each its input key and spec; PIPELINE
-   lets the theory build pipelined if its spec allows it. *)
+   lets the theory build pipelined if its spec allows it; CHECKOUT
+   (--checkout) names the client checkout whose failed-prefix record the
+   host keeps (local_record_key). *)
 fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, deps_heap_only, toolchain, ahead_parents, pipeline,
-                 last_host} =
+                 last_host, checkout} =
   let
     val cancelled = ref false
     val publishing_checkpoints = ref false
@@ -18060,7 +18072,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
             val shared =
               if not share_heaps orelse not (checkpoint_enabled policy) then NONE
               else
-                SOME (shared_context deps_heap_only cache checkpoint_root tc root policy action checkpoints)
+                SOME (shared_context deps_heap_only checkout cache checkpoint_root tc root policy action checkpoints)
                 handle e => (warn ("not sharing heaps: " ^ General.exnMessage e); NONE)
             val _ = capture_deps_heap := Option.isSome shared
             (* Loading ahead found no heap to restore before it went on. *)

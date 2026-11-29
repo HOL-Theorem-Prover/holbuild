@@ -953,6 +953,15 @@ answer it never got (it timed out, or a proxy failed) under the same id makes
 no second copy. A retry that comes while the first is still being stored waits
 for it. holbuild sends one random id with every attempt of a submission.
 
+A `Holbuild-Checkout: <sha256>` header names the client checkout the batch
+comes from, as an opaque id (holbuild sends the SHA-256 of its host name and
+project root; any other value returns 422). The coordinator then keeps its theories'
+locality per checkout: the host that ran a theory's latest action that saved
+checkpoints, and the hosts that ran it, are those of this checkout's actions,
+so checkouts building the same theory at once each follow their own. A
+theory's dependency context is shared by every checkout. The coordinator
+remembers the checkouts of its latest 10,000 such batches.
+
 - 201 `{"batch_id": "<uuid>"}`
 - 400 when the batch is malformed (bad header or line, duplicate action, an
   edge to a theory outside the batch), or is a run batch with edges or
@@ -1119,12 +1128,14 @@ the worker's report of its host, a host of `GET /v1/queue` without `age_s`, `qua
 with `cpu_idle_pct` measured since the worker's previous CPU sample, or null
 when that is under a second old)
 
-- 200 `{"attempt_token": "<uuid>", "batch_id": "<uuid>", "spec_sha256": "<sha256>", "input_key": "<sha256>", "theory": "<package>:<theory>", "lease_s": 120, "max_heap_mb": null, "ahead_parents": [{"input_key": "<sha256>", "spec_sha256": "<sha256>"}, …], "pipeline": false, "last_host": false}`:
+- 200 `{"attempt_token": "<uuid>", "batch_id": "<uuid>", "spec_sha256": "<sha256>", "input_key": "<sha256>", "theory": "<package>:<theory>", "lease_s": 120, "max_heap_mb": null, "ahead_parents": [{"input_key": "<sha256>", "spec_sha256": "<sha256>"}, …], "pipeline": false, "last_host": false, "checkout": null}`:
   `batch_id` is the batch the action belongs to, which the worker names in its log; `ahead_parents` lists the ancestors still building when the action was claimed ahead of them, each after its
   own such ancestors, and is empty for any other claim; `pipeline` asks the worker to build the action
   pipelined (see "Pipelining"); `last_host` says the claiming host ran the theory's latest action that saved
   checkpoints, so its worker passes `exec-action --last-host` (releases 0.15.32 and later) to try the failed
-  prefix it recorded before the remote cache's checkpoint index and candidate entries
+  prefix it recorded before the remote cache's checkpoint index and candidate entries; `checkout` is the
+  batch's `Holbuild-Checkout`, if any, which the worker passes as `exec-action --checkout` (releases
+  0.15.34 and later) so that the host keeps that record per checkout
 - 204 when nothing became ready for the tier within `wait_s`, with
   `Holbuild-Spilled: 1` when the claim's first tier isn't `standard` and the
   host it reported is an On-Demand burst host that claims fill after Spot

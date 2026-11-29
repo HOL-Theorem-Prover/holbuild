@@ -229,6 +229,11 @@ class ResultMismatch(ValueError):
     """A result record for another action than the one its attempt token leases."""
 
 
+def _plain_theory(key: str) -> str:
+    """The theory of a locality key (see Coordinator._theory_key); a theory has no whitespace (formats.THEORY)."""
+    return key.split(" ", 1)[0]
+
+
 @dataclass(frozen=True)
 class AheadParent:
     """A parent still building when its child was claimed ahead of it."""
@@ -249,6 +254,7 @@ class Claim:
     ahead_parents: tuple[AheadParent, ...] = ()  # empty unless the action was claimed ahead of these parents
     pipeline: bool = False  # build pipelined where the spec allows it; see Settings.pipeline
     last_host: bool = False  # the claiming host ran the theory's latest action that saved checkpoints (_level 3)
+    checkout: str | None = None  # the checkout its batch named, if any; see Coordinator._theory_key
 
 
 @dataclass(frozen=True)
@@ -1379,6 +1385,8 @@ class Coordinator:
         # and since when each such host has had a build of its left to another host after the build's hold ended:
         # the end of the first such hold, until it next claims one (see _count_claim).
         self.last_host: dict[str, str] = {}
+        # The checkout each batch that named one came from, least recent first; see _theory_key.
+        self.batch_checkout: dict[UUID, str] = {}
         self.last_missed: dict[str, float] = {}
         self.keys_seen: dict[str, datetime] = {}
         self.passed_over: dict[tuple[UUID, str], int] = {}
@@ -1439,14 +1447,21 @@ class Coordinator:
     async def submit(
         self, batch: Batch, profile: str, action_class: str = "build", max_heap_mb: int | None = None,
         *, fail_fast: bool = False, priority: int = 0, ahead_cap: int | None = None, batch_id: UUID | None = None,
+        checkout: str | None = None,
     ) -> UUID:
         """Store a batch; its actions without uncached parents become ready. With ``ahead_cap``, up to that many
         of its actions at once may be claimed ahead of their parents; see _claim_ahead.
 
         The batch is stored under ``batch_id``, a new id if None. A batch already stored under it is kept as it is,
         and its id returned: that is a client's retry of a submission whose answer it never got. A retry that comes
-        while the first submission is still storing waits for it."""
+        while the first submission is still storing waits for it. ``checkout`` names the client checkout the batch
+        came from, which its theories' locality is kept per (see _theory_key)."""
         batch_id = batch_id or uuid4()
+        if checkout is not None:
+            self.batch_checkout.pop(batch_id, None)
+            self.batch_checkout[batch_id] = checkout
+            if len(self.batch_checkout) > MAX_THEORY_DEPS:
+                del self.batch_checkout[next(iter(self.batch_checkout))]
         parents: defaultdict[str, int] = defaultdict(int)
         for child, _ in batch.edges:
             parents[child] += 1
@@ -1670,7 +1685,7 @@ class Coordinator:
                             self._lease_host(claimed.attempt_token, host_id, worker, tiers)
                         claimed = await self._answered(claimed, disconnected)
                         if claimed is not None:
-                            self._ran_on(host_id, claimed.theory)
+                            self._ran_on(host_id, self._theory_key(claimed.batch_id, claimed.theory))
                         return claimed
                     remaining = deadline - loop.time()
                     if remaining <= 0:
@@ -1734,7 +1749,7 @@ class Coordinator:
                         self._lease_host(claimed.attempt_token, host_id, worker, tiers)
                     claimed = await self._answered(claimed, disconnected)
                     if claimed is not None and host_id is not None:
-                        self._ran_on(host_id, claimed.theory)
+                        self._ran_on(host_id, self._theory_key(claimed.batch_id, claimed.theory))
                     return claimed
                 woken = loop.create_future()
                 if (self.made_ready, self.ahead_changes if ahead else 0) == seen:
@@ -1845,11 +1860,13 @@ class Coordinator:
                         worker=worker,
                     )
                     if row is not None:
-                        last_host = host_id is not None and self._level(host_id, row.theory) == 3
+                        last_host = (
+                            host_id is not None and self._level(host_id, self._theory_key(row.batch_id, row.theory)) == 3
+                        )
                         claimed = await self._lease(conn, row, worker, last_host=last_host)
             except BaseException:
                 if row is not None and row.hold is not None:  # the build stays ready
-                    ranking.theories.setdefault(row.hold[0], row.theory)
+                    ranking.theories.setdefault(row.hold[0], self._theory_key(row.batch_id, row.theory))
                     self._put_back_hold(*row.hold)
                 raise
             if row is not None:
@@ -2033,7 +2050,7 @@ class Coordinator:
         )
         return Claim(
             token, row.batch_id, row.spec_sha256, row.input_key, row.theory, self.settings.lease_seconds, row.max_heap_mb,
-            ahead_parents, self.settings.pipeline and bool(pipelined), last_host,
+            ahead_parents, self.settings.pipeline and bool(pipelined), last_host, self.batch_checkout.get(row.batch_id),
         )
 
     async def _claim_ahead(
@@ -2399,17 +2416,18 @@ class Coordinator:
                 if hold is not None:
                     self._put_back_hold((batch_id, tier), hold)
                 raise
-            if row is not None and only_held and (hold is None or row.theory != hold[2]):
+            theory_key = None if row is None else self._theory_key(batch_id, row.theory)
+            if row is not None and only_held and (hold is None or theory_key != hold[2]):
                 row = None  # another build of the batch; the lock ends with the transaction
             self.passed_over.pop((batch_id, tier), None)
             if row is not None:
                 if passed is not None:
                     self.locality.claims += 1
-                if hold is not None and row.theory == hold[2]:
+                if hold is not None and theory_key == hold[2]:
                     self.locality.held_waits += 1
                     self.locality.held_ms_total += round((asyncio.get_running_loop().time() - hold[0]) * 1000)
                 if host_id is not None:
-                    self._count_claim(row.theory, tier, host_id, kept, hold)
+                    self._count_claim(theory_key, tier, host_id, kept, hold)
                 contention = self._contention(
                     kept, worker, host_id, (priority, running, batch_id, tier), row, competitor, chosen
                 )
@@ -2771,6 +2789,14 @@ class Coordinator:
             self.claim_waiters.remove(waiter)
             self.locality.wakes += 1
 
+    def _theory_key(self, batch_id: UUID, theory: str) -> str:
+        """The key ``theory`` of batch ``batch_id`` has in locality (host_keys, last_host, holds, wakes, the ranking's
+        theories): the theory and, when the batch named one, its checkout, so that a checkout's checks of a theory
+        follow its own last host rather than that of any checkout of the theory. Its dependency context (theory_deps)
+        is the theory's, whatever the checkout (_plain_theory)."""
+        checkout = self.batch_checkout.get(batch_id)
+        return theory if checkout is None else f"{theory} {checkout}"
+
     def _level(self, host_id: str, theory: str) -> int:
         """What ``host_id`` holds of ``theory``: 3 its newest checkpoints, as the theory's latest finished action that
         saved them ran there; 2 its checkpoints, as the theory ran there; 1 only its dependency context, as a
@@ -2780,7 +2806,7 @@ class Coordinator:
             return 0
         if theory in keys:
             return 3 if self.last_host.get(theory) == host_id else 2
-        deps = self.theory_deps.get(theory)
+        deps = self.theory_deps.get(_plain_theory(theory))
         return 1 if deps is not None and deps in keys else 0
 
     def _best_level(self, theory: str, tier: str, host_id: str, kept: Callable[[str], set[str]]) -> int:
@@ -2836,7 +2862,7 @@ class Coordinator:
         """Note that ``host_id`` runs an action of ``theory``, so holds its checkpoints and its dependency context, if
         known, from now on."""
         keys = self.host_keys.setdefault(host_id, {})
-        for key in (self.theory_deps.get(theory), theory):
+        for key in (self.theory_deps.get(_plain_theory(theory)), theory):
             if key is not None:
                 keys.pop(key, None)
                 keys[key] = None
@@ -2850,10 +2876,11 @@ class Coordinator:
         passing non-target, one killed before it wrote a record (which the worker wrote, with no input key) unless a
         target, or one under no-checkpoint-saves or skip-checkpoints. A host that failed an action for its own reasons
         forgets the action's theory and context, so its retry isn't sent back there."""
-        learned = self.theory_deps.get(theory)
+        plain = _plain_theory(theory)
+        learned = self.theory_deps.get(plain)
         if result.deps_key is not None:
-            self.theory_deps.pop(theory, None)
-            self.theory_deps[theory] = result.deps_key
+            self.theory_deps.pop(plain, None)
+            self.theory_deps[plain] = result.deps_key
             if len(self.theory_deps) > MAX_THEORY_DEPS:
                 del self.theory_deps[next(iter(self.theory_deps))]
         keys = self.host_keys.get(host_id, {})
@@ -3006,7 +3033,7 @@ class Coordinator:
         heapq.heapify(heap)
         ranking = _Ranking(
             at, forgotten, heap, {(row.batch_id, row.tier) for row in rows}, set(),
-            rows[0].running_priority if rows else 0, {(row.batch_id, row.tier): row.theory for row in rows},
+            rows[0].running_priority if rows else 0, {(row.batch_id, row.tier): self._theory_key(row.batch_id, row.theory) for row in rows},
             {(row.batch_id, row.tier): (row.critical_depth, row.descendant_count) for row in rows},
         )
         self._cap_priorities(ranking)
@@ -3630,7 +3657,7 @@ class Coordinator:
             # Seen now, so its host keeps the worker's slot on the scale-in line until it claims again.
             self.report_worker(*leased)
             self._record_result(leased[0], batch_id, result)
-            self._learn_locality(leased[0], action.theory, result, build=action.action_class == "build")
+            self._learn_locality(leased[0], self._theory_key(batch_id, action.theory), result, build=action.action_class == "build")
         self._batch_changed(batch_id)
         self.request_release(batch_id)
         if unblocked:
@@ -3844,7 +3871,7 @@ class Coordinator:
             if any(row.action_class == "run" for row in made_ready):
                 self._runs_changed()
             for row in made_ready:
-                self._wake_claim(row.tier, batch_id=batch_id, theory=row.theory)
+                self._wake_claim(row.tier, batch_id=batch_id, theory=self._theory_key(batch_id, row.theory))
         requeued = False
         for parents in candidates.values():
             for parent, ac_key in parents:

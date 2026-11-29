@@ -315,7 +315,7 @@ fun exec_action_help () = print
   "Usage:\n\
   \  holbuild --remote-cache URL [GLOBAL OPTIONS] exec-action SPEC-SHA256\n\
   \      --cache-limit-gb N [--cache-reserve-gb N] [--cache-min-free-gb N]\n\
-  \      [--share-heaps | --share-deps-heap] [--pipeline] [--last-host]\n\
+  \      [--share-heaps | --share-deps-heap] [--pipeline] [--last-host] [--checkout ID]\n\
   \      [--result FILE] [--spec-file FILE]\n\
   \      [--ahead-parent INPUT_KEY:SPEC-SHA256 ... [--ahead-wait-seconds N]]\n\
   \  holbuild [GLOBAL OPTIONS] exec-action --sweep-only\n\
@@ -356,6 +356,10 @@ fun exec_action_help () = print
   \                     cache. A record that fails the checks a remote one\n\
   \                     would is deleted, and the remote cache asked. An\n\
   \                     action that saves no checkpoints ignores it.\n\
+  \--checkout ID        The client checkout the action's batch came from: the\n\
+  \                     host keeps the failed-prefix record --last-host tries\n\
+  \                     per checkout, so checkouts building the same theory\n\
+  \                     keep their own.\n\
   \--spec-file FILE     Take the spec from FILE instead of fetching it; refuse\n\
   \                     it (exit status 4) unless it hashes to SPEC-SHA256.\n\
   \--ahead-parent INPUT_KEY:SPEC-SHA256\n\
@@ -1750,7 +1754,7 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
             fun on_change (key, state, failure, log, _) = states := Redblackmap.insert (!states, key, (state, failure, log))
           in
             (* A run never runs here, so an unreachable coordinator is waited for. *)
-            case HolbuildRemoteExec.submit_with_query true url query (#maxheap tc) batch of
+            case HolbuildRemoteExec.submit_with_query true url query (#maxheap tc) NONE batch of
                 HolbuildRemoteExec.Refused reason => stopped := SOME (reason, true)
               | HolbuildRemoteExec.Ok batch_id =>
                   HolbuildRemoteExec.while_followed url batch_id (fn () =>
@@ -2493,7 +2497,7 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                                | NONE => []) of
                            [] => ""
                          | params => "?" ^ String.concatWith "&" params)
-                      (#maxheap tc) batch
+                      (#maxheap tc) (SOME (HolbuildRemoteExec.checkout_id (#root project))) batch
                     handle e => (HolbuildToolchain.append_timing (submit_line "fail"); raise e)
                   (* Written once the batch is followed, so that an interrupt
                      during the write still cancels it. *)
@@ -4510,6 +4514,7 @@ fun exec_action_command maxheap jobs args =
                            floor = floor, share = share} xs
                 | SOME _ => raise Error "exec-action takes one SPEC-SHA256"
     val ahead_parents = ref []
+    val checkout = ref (NONE : string option)
     fun ahead_parent text =
       case String.fields (fn c => c = #":") text of
           [input_key, spec_sha256] =>
@@ -4531,6 +4536,8 @@ fun exec_action_command maxheap jobs args =
                  else raise Error "--ahead-wait-seconds must be a positive integer"
              | NONE => raise Error "--ahead-wait-seconds must be a positive integer";
            take_ahead xs)
+      | take_ahead ("--checkout" :: id :: xs) = (checkout := SOME id; take_ahead xs)
+      | take_ahead ["--checkout"] = raise Error "--checkout requires ID"
       | take_ahead ["--ahead-parent"] = raise Error "--ahead-parent requires INPUT_KEY:SPEC-SHA256"
       | take_ahead ["--ahead-wait-seconds"] = raise Error "--ahead-wait-seconds requires N"
       | take_ahead (x :: xs) = x :: take_ahead xs
@@ -4577,7 +4584,7 @@ fun exec_action_command maxheap jobs args =
          {spec_sha256 = spec, spec_file = spec_file, result_file = result, cache_cap = cache_cap, share_heaps = share,
           deps_heap_only = deps_heap_only,
           toolchain = toolchain, ahead_parents = rev (!ahead_parents), pipeline = pipeline,
-          last_host = last_host})
+          last_host = last_host, checkout = !checkout})
       handle e =>
         (HolbuildStatus.message_stderr
            ("holbuild: exec-action failed: " ^
