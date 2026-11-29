@@ -1681,8 +1681,16 @@ def execute(
     spec = claim["spec_sha256"]
     drain = releases.drain
     drain.publish_seconds = 0.0
+
+    # The record once ECS refused to protect the task: another worker takes the action at once, at no cost to it.
+    declined = failed_record(spec, "declined", "ECS refused scale-in protection: the task is being scaled in")
+
+    def given_up(record: str) -> str:
+        """``record``, for an action the worker doesn't start, unless ECS refused to protect the task."""
+        return record if lease.protected(phases) else declined
+
     if drain.stop.is_set():
-        return failed_record(spec, "unavailable", DRAINING)
+        return given_up(failed_record(spec, "unavailable", DRAINING))
     ahead_parents = claim.get("ahead_parents", [])
     try:
         with phases.timed("release"):
@@ -1692,18 +1700,22 @@ def execute(
             claim["checkpoint_saves"] = head.checkpoint_saves
             claim["checkpoint_target"] = head.checkpoint_target
             if drain.stop.is_set():
-                return failed_record(spec, "unavailable", DRAINING)
+                return given_up(failed_record(spec, "unavailable", DRAINING))
             if ahead_parents and RELEASE.fullmatch(version) and tuple(map(int, version.split("."))) < MIN_AHEAD_RELEASE:
-                return failed_record(spec, "ahead-abandoned", f"holbuild {version} predates loading ahead")
+                return given_up(failed_record(spec, "ahead-abandoned", f"holbuild {version} predates loading ahead"))
             holbuild = releases.holbuild(version)
     except DrainStopped:
-        return failed_record(spec, "unavailable", DRAINING)
+        return given_up(failed_record(spec, "unavailable", DRAINING))
     except Unreleased as error:
         print(f"refusing {spec}: {error}", file=sys.stderr)
-        return failed_record(spec, "spec-rejected", f"the worker refuses the action: {error}")
+        return given_up(failed_record(spec, "spec-rejected", f"the worker refuses the action: {error}"))
+    except CacheUnavailable:
+        if lease.protected(phases):
+            raise  # run_one reports it as unavailable
+        return declined
     if not lease.protected(phases):
-        # Started now, the action would run until the scale-in stops the task; another worker takes it at once.
-        return failed_record(spec, "declined", "ECS refused scale-in protection: the task is being scaled in")
+        # Started now, the action would run until the scale-in stops the task.
+        return declined
     if lease.check():
         return None
     if drain.stop.is_set():

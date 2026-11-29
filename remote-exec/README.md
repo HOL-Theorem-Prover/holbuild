@@ -895,7 +895,8 @@ protection for an action it just claimed while it reads the action's spec, and
 starts the action only once the answer is in. When ECS refuses to
 protect an unprotected worker for an action it just claimed, the task is
 about to be stopped: the worker gives the action back as `declined` without
-starting it, so another worker takes it at once, and claims again only once
+starting it, even one it would have refused or given up for another reason, so
+another worker takes it at once, and claims again only once
 ECS protects it; past the 180 minutes of the last window ECS applied, the
 worker takes protection for lapsed. With ECS protection, a worker that has gone from action to
 action for an hour clears protection at its next action's end, waits a minute
