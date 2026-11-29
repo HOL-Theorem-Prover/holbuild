@@ -437,12 +437,11 @@ fun compare_outcomes () =
     | SOME _ =>
         if not (!exported_once) then compare "action_bytes" false "the full path exported no action"
         else if not (List.exists (fn (field, matched) => field = "action_bytes" andalso matched) (!compared)) then ()
-        (* A build that failed with no failure to report while its batch
-           hadn't finished the action, as when it was interrupted or the
-           batch cancelled, has no answer for it: the outcome then comes of
-           the caller or the batch, the same for both paths. *)
-        else if not (Option.isSome (!fast_state)) andalso !HolbuildCommandSummary.exit_code = 1 andalso
-                null (!HolbuildCommandSummary.failures) then
+        (* A batch that never finished the action, as when the build was
+           interrupted, or the batch cancelled or abandoned for a local
+           build, gave no answer for it: the build's outcome then comes of
+           the caller or of what the tail both paths share did instead. *)
+        else if not (Option.isSome (!fast_state)) then
           detail := "outcomes: not compared, the batch didn't finish the action" :: !detail
         else
           let

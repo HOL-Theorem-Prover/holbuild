@@ -100,7 +100,8 @@ QED
 SML
 }
 
-# check NAME EXPECTED-EXIT [BUILD-ARGS...]: a remote check of BTheory, its
+# check NAME EXPECTED-EXIT [BUILD-ARGS...]: a remote check of BTheory
+# (--remote-only unless REMOTE_ONLY says otherwise), its
 # output in NAME.log, its command summary in NAME.json and its PID in NAME.pid;
 # it runs the binary itself, not the suite's timing wrapper, for its own
 # PID's record.
@@ -108,7 +109,7 @@ check() {
   local name=$1 code=$2 status=0
   shift 2
   (cd "$project" && echo "$BASHPID" > "$tmpdir/$name.pid" && HOLBUILD_COMMAND_RECORD="$tmpdir/$name.json" exec env HOLBUILD_COMMAND_RECORD_PID=$BASHPID \
-     "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" build --remote-exec "$coordinator" --remote-only "$@" BTheory) \
+     "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" build --remote-exec "$coordinator" ${REMOTE_ONLY---remote-only} "$@" BTheory) \
     > "$tmpdir/$name.log" 2>&1 || status=$?
   if [[ $status -ne $code ]]; then
     echo "$name exited $status, wanted $code" >&2
@@ -342,3 +343,17 @@ rm "$state/hang"
 shadow held state=compared matches=1 mismatches=0 fields.action_bytes=match \
   "detail=outcomes: not compared, the batch didn't finish the action"
 echo "PASS an interrupted check leaves the outcomes uncompared"
+
+# A batch cancelled under a check without --remote-only never finishes the
+# action, and the check builds it locally: the batch gave no answer to
+# compare.  The first check writes the record for this command line.
+write_b 23 'A bool'
+REMOTE_ONLY= check local-record 0
+touch "$state/cancelled"
+write_b 24 'A bool'
+REMOTE_ONLY= check cancelled 0
+rm "$state/cancelled"
+require_grep "building locally" "$tmpdir/cancelled.log"
+shadow cancelled state=compared matches=1 mismatches=0 fields.action_bytes=match \
+  "detail=outcomes: not compared, the batch didn't finish the action"
+echo "PASS a cancelled batch the check built locally leaves the outcomes uncompared"
