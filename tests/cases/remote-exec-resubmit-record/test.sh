@@ -348,7 +348,8 @@ shadow current state=declined "reason=the theory's outputs are current" matches=
 echo "PASS fast path declines on current outputs"
 
 # An interrupted check has no answer from its batch to compare: the batch
-# stays running (hang) until the client is killed.
+# stays running (hang) until the client is killed, before or after the
+# full path's export.
 touch "$state/hang"
 write_b 22 'A bool'
 check held 1 --json &
@@ -361,6 +362,6 @@ require_grep "remote batch" "$tmpdir/held.log"
 kill -TERM "$(< "$tmpdir/held.pid")"
 wait "$held_pid"
 rm "$state/hang"
-shadow held state=submitted sampled=True matches=2 mismatches=0 fields.action_bytes=match fields.input_key=match \
+shadow held state=submitted sampled=True mismatches=0 \
   "detail=outcomes: not compared, the batch didn't finish the action"
 echo "PASS an interrupted check leaves the outcomes uncompared"

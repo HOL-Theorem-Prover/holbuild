@@ -557,16 +557,17 @@ fun check_followed () =
    fields whose fast value it spoils, to see each mismatch counted. *)
 fun compare_outcomes () =
   if not (comparing ()) then ()
-  else if not (!exported_once) then compare "action_bytes" false "the full path exported no action"
-  else if not (List.exists (fn (field, matched) => field = "action_bytes" andalso matched) (!compared)) then ()
   else if !edited then ()
   (* A build that failed with no failure to report while its batch hadn't
      finished the action, as when it was interrupted or the batch
      cancelled, has no answer for it: the outcome then comes of the caller
-     or the batch, the same for both paths. *)
+     or the batch, the same for both paths, and an interrupt may come
+     before the full path's export. *)
   else if not (Option.isSome (!fast_state)) andalso !HolbuildCommandSummary.exit_code = 1 andalso
           null (!HolbuildCommandSummary.failures) then
     detail := "outcomes: not compared, the batch didn't finish the action" :: !detail
+  else if not (!exported_once) then compare "action_bytes" false "the full path exported no action"
+  else if not (List.exists (fn (field, matched) => field = "action_bytes" andalso matched) (!compared)) then ()
   else
     let
       val perturbed =
