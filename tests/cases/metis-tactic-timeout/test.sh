@@ -7,8 +7,8 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
 
-# Steps naming metis get twice the tactic timeout, or --heavy-tactic-timeout,
-# which reaches a remote worker through one spec line.
+# Steps naming metis or BV_DECIDE_TAC get twice the tactic timeout, or
+# --heavy-tactic-timeout, which reaches a remote worker through one spec line.
 
 tmpdir=$(make_temp_dir)
 server_pid=""
@@ -35,7 +35,7 @@ members = ["src"]
 tactic_timeout = 1.0
 TOML
 
-# Steps naming metis get 2 s, twice the project's 1 s timeout.
+# Steps naming metis or BV_DECIDE_TAC get 2 s, twice the project's 1 s timeout.
 cat > "$project/src/MetisScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Metis";
@@ -43,6 +43,7 @@ fun sleep_tac seconds g = (OS.Process.sleep (Time.fromReal seconds); ACCEPT_TAC 
 structure X = struct
   fun metis_tac _ = sleep_tac 1.4;
   val METIS_TAC = metis_tac;
+  val BV_DECIDE_TAC = sleep_tac 1.4;
   val Z3_TAC = ALL_TAC;
 end;
 structure Nested = struct structure M = X; end;
@@ -63,6 +64,10 @@ QED
 Theorem reexported: T
 Proof
   Nested.M.METIS_TAC []
+QED
+Theorem bv_decide: T
+Proof
+  X.BV_DECIDE_TAC
 QED
 (* An SMT call anywhere in the step leaves it untimed, metis or not. *)
 Theorem smt_wins: T

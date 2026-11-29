@@ -122,8 +122,8 @@ fun build_help () = print
   \  --proof-scope root|all (default: root)\n\
   \  --tactic-timeout SECONDS\n\
   \  --heavy-tactic-timeout SECONDS (default: twice the tactic timeout)\n\
-  \      The timeout of steps calling metis_tac or METIS_TAC; 0 leaves them\n\
-  \      untimed.\n\
+  \      The timeout of steps calling metis_tac, METIS_TAC or BV_DECIDE_TAC;\n\
+  \      0 leaves them untimed.\n\
   \  --trace-steps\n\
   \  --repl-on-failure\n\
   \  --retain-debug-artifacts\n\

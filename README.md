@@ -1157,11 +1157,13 @@ holbuild build --skip-checkpoints MyTheory
   Steps containing public `HolSmtLib` tactic names (such as `Z3_TAC`, `CVC_TAC`,
   or `z3_tac`) are automatically untimed, including under other structure
   qualifiers. Other work in the same step shares that exemption; separate steps
-  retain their limits. Steps containing `metis_tac` or `METIS_TAC`, matched the
-  same way, get twice the timeout (5 seconds at the 2.5 second default).
+  retain their limits. Steps containing `metis_tac`, `METIS_TAC` or
+  `BV_DECIDE_TAC` (a bit-vector decision procedure that calls an external SAT
+  solver), matched the same way, get twice the timeout (5 seconds at the 2.5
+  second default).
 - `--heavy-tactic-timeout SECONDS` sets the timeout of steps containing
-  `metis_tac` or `METIS_TAC` instead; `0` leaves them untimed. It applies only
-  where steps are timed at all.
+  `metis_tac`, `METIS_TAC` or `BV_DECIDE_TAC` instead; `0` leaves them
+  untimed. It applies only where steps are timed at all.
   A step that times out runs once more with half the timeout; if that
   finishes, the step passes and the theory's build log says so
   (`holbuild tactic timeout retry passed: ...`). Otherwise it fails the build,
