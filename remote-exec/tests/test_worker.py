@@ -2974,7 +2974,70 @@ def test_process_tree_sums_only_anonymous_rss(monkeypatch: pytest.MonkeyPatch) -
         return io.StringIO(f"Name:\tproc-{pid}\nVmRSS:\t9000 kB\nRssAnon:\t{pid * 1200} kB\nRssFile:\t5000 kB\n")
 
     monkeypatch.setattr(worker, "open", status, raising=False)
-    assert worker.process_tree_anon_kib(worker.process_tree_pids(1)) == (7200, ("proc-3", 3, 3600))
+    assert worker.process_tree_anon_kib(worker.process_tree_pids(1), 7200) == (7200, ("proc-3", 3, 3600))
+
+
+# A Python process holding 64 MiB of its own memory, in a tree shaped by its first argument: "single"; "fork", with a
+# forked child sharing the buffer copy-on-write; "distinct", with a forked child holding its own 64 MiB; "vfork", with
+# a posix_spawn (CLONE_VFORK) child held before execve, in the parent's memory, by opening a FIFO nobody writes.
+MEMORY_TREE = """
+import os, sys, time
+mode, fifo = sys.argv[1:]
+if mode == "distinct" and os.fork() == 0:
+    buffer = b"1" * (64 << 20)
+    time.sleep(60)
+buffer = b"1" * (64 << 20)
+if mode == "fork" and os.fork() == 0:
+    time.sleep(60)
+print(flush=True)
+if mode == "vfork":
+    os.posix_spawn("/bin/true", ["true"], os.environ, file_actions=[(os.POSIX_SPAWN_OPEN, 3, fifo, os.O_RDONLY, 0)])
+time.sleep(60)
+"""
+
+
+@contextlib.contextmanager
+def memory_tree(tmp_path: Path, mode: str) -> Iterator[int]:
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    process = subprocess.Popen([sys.executable, "-I", "-c", MEMORY_TREE, mode, str(fifo)],
+                               stdout=subprocess.PIPE, start_new_session=True)
+    try:
+        assert process.stdout is not None and process.stdout.readline() == b"\n"
+        deadline = time.monotonic() + 10
+        while mode == "distinct" and len(worker.process_tree_pids(process.pid)) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        # The spawned child waits in open(), and the thread that spawned it waits for its execve.
+        while mode == "vfork" and not (
+            [state(child) for child in worker.child_pids(process.pid)] == ["S"] and state(process.pid) == "D"
+        ) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        yield process.pid
+    finally:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
+def state(pid: int) -> str:
+    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+
+
+@pytest.mark.parametrize(("mode", "cap_share", "over"), [
+    ("vfork", 1.5, False), ("fork", 1.5, False), ("distinct", 1.5, True), ("single", 0.5, True),
+])
+def test_process_tree_counts_memory_a_child_shares_with_its_parent_once(
+    tmp_path: Path, mode: str, cap_share: float, over: bool,
+) -> None:
+    with memory_tree(tmp_path, mode) as pid:
+        pids = worker.process_tree_pids(pid)
+        _, parent_kib = worker.process_anon_kib(pid) or ("", 0)
+        cap_kib = int(parent_kib * cap_share)
+        rss_kib, _ = worker.process_tree_anon_kib(pids, 1 << 40)
+        total_kib, largest = worker.process_tree_anon_kib(pids, cap_kib)
+    assert len(pids) == (1 if mode == "single" else 2)
+    assert rss_kib > cap_kib
+    assert (total_kib > cap_kib) == over, (rss_kib, total_kib, cap_kib)
+    assert largest is not None and largest[2] > 64 << 9
 
 
 def test_worker_reaps_the_action_when_the_memory_sampler_cannot_start(
@@ -3030,7 +3093,7 @@ def test_worker_stops_an_action_when_process_tree_anonymous_memory_exceeds_cap(
     child_file = Path(f"{logs[1]}.child")
     samples: list[int] = []
 
-    def sample(pids: set[int]) -> tuple[int, tuple[str, int, int] | None]:
+    def sample(pids: set[int], _cap_kib: int) -> tuple[int, tuple[str, int, int] | None]:
         if not child_file.exists():
             return 0, None
         if not (text := child_file.read_text()):
@@ -3081,7 +3144,7 @@ def test_worker_reports_memory_when_the_cap_trips_as_it_reads_the_child_result(
     result_read = threading.Event()
     action_killed = threading.Event()
 
-    def sample(pids: set[int]) -> tuple[int, tuple[str, int, int] | None]:
+    def sample(pids: set[int], _cap_kib: int) -> tuple[int, tuple[str, int, int] | None]:
         if not result_read.is_set():
             return 0, None
         pid = int(Path(f"{logs[1]}.pid").read_text())
@@ -3125,7 +3188,7 @@ def test_worker_caps_memory_after_the_result_and_reaper_handoff(
     monkeypatch.setattr(worker, "HOL_SAMPLE_SECONDS", 0.2)
     over_cap = threading.Event()
 
-    def sample(pids: set[int]) -> tuple[int, tuple[str, int, int] | None]:
+    def sample(pids: set[int], _cap_kib: int) -> tuple[int, tuple[str, int, int] | None]:
         if not over_cap.is_set():
             return 0, None
         pid = int(Path(f"{logs[1]}.pid").read_text())

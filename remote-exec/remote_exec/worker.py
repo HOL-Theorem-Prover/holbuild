@@ -1030,14 +1030,19 @@ class ExecSpans:
             self.before_hol += seconds
 
 
-def child_pids(pid: int) -> list[int]:
-    """The children of process ``pid``, none once it's gone."""
-    children: list[int] = []
+def child_tasks(pid: int) -> list[tuple[int, int]]:
+    """``(thread, child)`` for each child of process ``pid`` and the thread that created it, none once it's gone."""
+    children: list[tuple[int, int]] = []
     with contextlib.suppress(OSError):
         for task in os.listdir(f"/proc/{pid}/task"):
             with contextlib.suppress(OSError), open(f"/proc/{pid}/task/{task}/children") as file:
-                children += [int(child) for child in file.read().split()]
+                children += [(int(task), int(child)) for child in file.read().split()]
     return children
+
+
+def child_pids(pid: int) -> list[int]:
+    """The children of process ``pid``, none once it's gone."""
+    return [child for _, child in child_tasks(pid)]
 
 
 def process_anon_kib(pid: int) -> tuple[str, int] | None:
@@ -1065,14 +1070,70 @@ def process_tree_pids(pid: int) -> set[int]:
     return seen
 
 
-def process_tree_anon_kib(pids: set[int]) -> tuple[int, tuple[str, int, int] | None]:
-    """Return total anonymous KiB and the largest ``(comm, pid, anon_kib)`` in a process tree."""
+def process_pss_anon_kib(pid: int) -> int | None:
+    """Return a process's ``Pss_Anon`` KiB, which splits pages it shares with others, or None if unreadable."""
+    with contextlib.suppress(OSError), open(f"/proc/{pid}/smaps_rollup") as rollup:
+        for line in rollup:
+            if line.startswith("Pss_Anon:"):
+                return int(line.split()[1])
+    return None
+
+
+def proc_stat_fields(path: str) -> list[bytes]:
+    """The fields of a ``/proc/.../stat`` file from the state on; the command name before it may hold anything."""
+    with open(path, "rb") as file:
+        data = file.read()
+    return data[data.rindex(b")") + 2:].split()
+
+
+# The kernel's PF_FORKNOEXEC task flag: the process was forked and hasn't called execve yet.
+PF_FORKNOEXEC = 0x40
+
+
+def shares_parent_memory(pid: int, parent: int, thread: int) -> bool:
+    """Whether child ``pid`` is still between ``vfork()`` and ``execve()``, running in its parent's memory: it hasn't
+    exec'd, and ``thread``, which created it, waits for it uninterruptibly (state D, as in wait_for_vfork_done).
+    A forked child whose creator happens to be in D is skipped for that one sample, which only undercounts."""
+    with contextlib.suppress(OSError, ValueError, IndexError):
+        if int(proc_stat_fields(f"/proc/{pid}/stat")[6]) & PF_FORKNOEXEC:
+            return proc_stat_fields(f"/proc/{parent}/task/{thread}/stat")[0] == b"D"
+    return False
+
+
+def process_tree_anon_kib(pids: set[int], cap_kib: int) -> tuple[int, tuple[str, int, int] | None]:
+    """Return total anonymous KiB and the largest ``(comm, pid, anon_kib)`` in a process tree.
+
+    The sum of ``RssAnon`` is cheap but counts memory a ``fork()`` or ``vfork()`` child shares with its parent once
+    for each. Only when it exceeds ``cap_kib`` is the tree recounted: ``Pss_Anon`` splits pages shared copy-on-write,
+    and a child still in its parent's memory after ``vfork()`` (``OS.Process.system``) counts nothing."""
+    total, largest = sum_anon_kib(pids, process_anon_kib)
+    if total <= cap_kib:
+        return total, largest
+    creators = {child: (pid, thread) for pid in pids for thread, child in child_tasks(pid)}
+
+    def unshared_anon_kib(pid: int) -> tuple[str, int] | None:
+        # A child that execs between these reads is then read with its own new memory.
+        if pid in creators and shares_parent_memory(pid, *creators[pid]):
+            return None
+        if (sample := process_anon_kib(pid)) is None:
+            return None
+        comm, anon_kib = sample
+        pss_kib = process_pss_anon_kib(pid)
+        return comm, anon_kib if pss_kib is None else pss_kib
+
+    return sum_anon_kib(pids, unshared_anon_kib)
+
+
+def sum_anon_kib(
+    pids: set[int], sample: Callable[[int], tuple[str, int] | None],
+) -> tuple[int, tuple[str, int, int] | None]:
+    """Sum ``sample``'s KiB over ``pids`` and find the largest ``(comm, pid, anon_kib)``."""
     total = 0
     largest: tuple[str, int, int] | None = None
     for pid in pids:
-        if (sample := process_anon_kib(pid)) is None:
+        if (result := sample(pid)) is None:
             continue
-        comm, anon_kib = sample
+        comm, anon_kib = result
         total += anon_kib
         if largest is None or anon_kib > largest[2]:
             largest = (comm, pid, anon_kib)
@@ -1144,7 +1205,7 @@ class ActionMemory:
         while not self.done.wait(HOL_SAMPLE_SECONDS) and self.process.returncode is None:
             with self.result_lock:
                 pids = process_tree_pids(self.process.pid)
-                anon_kib, largest = process_tree_anon_kib(pids)
+                anon_kib, largest = process_tree_anon_kib(pids, self.cap_mb * 1024)
                 if largest is None or anon_kib <= self.cap_mb * 1024 or self.process.returncode is not None:
                     continue
                 comm, pid, process_kib = largest
