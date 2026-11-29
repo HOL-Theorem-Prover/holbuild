@@ -954,8 +954,8 @@ no second copy. A retry that comes while the first is still being stored waits
 for it. holbuild sends one random id with every attempt of a submission.
 
 A `Holbuild-Checkout: <sha256>` header names the client checkout the batch
-comes from, as an opaque id (holbuild sends the SHA-256 of its project root;
-any other value returns 422). The coordinator then keeps its theories'
+comes from, as an opaque id (holbuild sends the SHA-256 of its host name and
+project root; any other value returns 422). The coordinator then keeps its theories'
 locality per checkout: the host that ran a theory's latest action that saved
 checkpoints, and the hosts that ran it, are those of this checkout's actions,
 so checkouts building the same theory at once each follow their own. A

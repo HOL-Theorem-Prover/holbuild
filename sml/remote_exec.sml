@@ -173,6 +173,12 @@ fun new_batch_id () =
     String.concatWith "-" [part (0, 8), part (8, 4), part (12, 4), part (16, 4), part (20, 12)]
   end
 
+(* The Holbuild-Checkout id of the project at ROOT on this machine: the same
+   path on two machines (CI runners, say) names two checkouts. *)
+fun checkout_id root =
+  let val host = #2 (valOf (List.find (fn (field, _) => field = "nodename") (Posix.ProcEnv.uname ())))
+  in HolbuildHash.string_sha256 ("host=" ^ host ^ "\nroot=" ^ root ^ "\n") end
+
 (* Submits a batch, with QUERY ("" or "?...") after the path; Ok carries
    its id.  A 5xx answer (a proxy's 502-504 while the coordinator restarts,
    or the coordinator's own 500 while it's overloaded) or a 429 is retried after each of retry_delays_seconds, since

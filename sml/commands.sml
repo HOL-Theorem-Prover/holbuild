@@ -2497,7 +2497,7 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                                | NONE => []) of
                            [] => ""
                          | params => "?" ^ String.concatWith "&" params)
-                      (#maxheap tc) (SOME (HolbuildHash.string_sha256 (#root project))) batch
+                      (#maxheap tc) (SOME (HolbuildRemoteExec.checkout_id (#root project))) batch
                     handle e => (HolbuildToolchain.append_timing (submit_line "fail"); raise e)
                   (* Written once the batch is followed, so that an interrupt
                      during the write still cancels it. *)
