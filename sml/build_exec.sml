@@ -4850,6 +4850,13 @@ val dropped_checkpoints = ref 0
    started: a failed action's pubckptn, as it publishes before its result. *)
 val published_checkpoints = ref 0
 
+(* Entries this exec-action's publish of shared checkpoints read from the
+   remote cache, since the build started: a failed action's pubgetn, as it
+   publishes before its result.  A passing action publishes after it, off
+   the client's path, so its record has none. *)
+val publish_remote_reads = ref 0
+val publish_remote_reads_mutex = Mutex.mutex ()
+
 (* How often the child, since the build started, failed to load the deps
    heap for a theory module it loads that is missing or has another id:
    exec-action's rstmodrejn. *)
@@ -13812,7 +13819,8 @@ exception MissingSharedBlob of string
 
 (* The restore's steps, reported beside its phase as the hydrate's are:
    milliseconds, or for the names ending in n and kb a count and KiB
-   (rsthitn counts blobs already in the store, rstfetchn those fetched).
+   (rsthitn counts blobs already in the store, rstfetchn those fetched,
+   rstgetn the entries read from the remote cache).
    Blobs are placed in parallel, so the steps summed per blob can exceed
    the restore's wall time. *)
 val restore_steps = ref ([] : (string * LargeInt.int) list)
@@ -13952,14 +13960,15 @@ fun read_shared_heap_claim remote key =
    heap, wait-hit, wait-miss (released without it) or wait-timeout when one
    did.  The worker that built the heap
    reports its result before uploading it, so the next action on the same
-   ancestors would otherwise load them all itself. *)
-fun await_shared_heap remote heap_key deadline =
+   ancestors would otherwise load them all itself.  COUNTED runs each
+   read of the cache. *)
+fun await_shared_heap counted remote heap_key deadline =
   let
     val claim_key = shared_heap_claim_key heap_key
-    fun heap () = read_heap_entry remote heap_key
+    fun heap () = counted (fn () => read_heap_entry remote heap_key)
     (* A restore holds no claim, so any claim is another worker's. *)
     fun claimed () =
-      case read_shared_heap_claim remote claim_key of
+      case counted (fn () => read_shared_heap_claim remote claim_key) of
           SOME text =>
             shared_heap_claim_holds shared_heap_upload_seconds "" (Time.toSeconds (Time.now ())) text
         | NONE => false
@@ -14278,6 +14287,8 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
     val heap_rechecked = ref false
     val poisoned = ref (NONE : string option)
     exception RefreshHeap of string option
+    (* Each entry read from the remote cache counts one rstgetn. *)
+    fun remote_read f = (add_restore_step "rstgetn" 1; f ())
     fun missing_blob key sha =
       (warn ("the cache lost blob " ^ sha ^ " of shared entry " ^ key);
        stale := key :: !stale; missing := sha :: !missing)
@@ -14361,7 +14372,7 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
       else
         let
           val fresh = restore_step "rstprobe" (fn () =>
-            HolbuildRemoteCache.required (fn () => read_heap_entry remote heap_key))
+            HolbuildRemoteCache.required (fn () => remote_read (fn () => read_heap_entry remote heap_key)))
           val _ = heap_rechecked := true
         in
           if fresh = !heap_entry then () else raise RefreshHeap fresh
@@ -14515,8 +14526,8 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                        store's own is asked for before the entry is rejected. *)
                     val current =
                       if on_published action then SOME action
-                      else HolbuildRemoteCache.revalidating (fn () =>
-                             HolbuildRemoteCache.fetch_action remote (candidate_key c))
+                      else remote_read (fn () => HolbuildRemoteCache.revalidating (fn () =>
+                             HolbuildRemoteCache.fetch_action remote (candidate_key c)))
                   in
                     case current of
                         SOME found =>
@@ -14532,8 +14543,8 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
        the path its manifest names. *)
     fun try_standalone () =
       case restore_step "rstprobe" (fn () =>
-             HolbuildRemoteCache.revalidating (fn () =>
-               HolbuildRemoteCache.fetch_action remote standalone_key)) of
+             remote_read (fn () => HolbuildRemoteCache.revalidating (fn () =>
+               HolbuildRemoteCache.fetch_action remote standalone_key))) of
           NONE => NONE
         | SOME action =>
             counting_rejection "standalone failed_prefix" standalone_key (restore_entry standalone_key (fn () =>
@@ -14567,10 +14578,10 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                                             val fetch = fn () =>
                                               HolbuildRemoteCache.fetch_action remote (candidate_key c)
                                           in
-                                            fetched :=
-                                              (if #kind c = "failed_prefix" then
-                                                 HolbuildRemoteCache.revalidating fetch
-                                               else fetch ())
+                                            fetched := remote_read (fn () =>
+                                              if #kind c = "failed_prefix" then
+                                                HolbuildRemoteCache.revalidating fetch
+                                              else fetch ())
                                           end)
                                        window)
             in
@@ -14589,8 +14600,8 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
           in
             case Option.mapPartial (shared_index_keys o #manifest)
                                    (restore_step "rstprobe" (fn () =>
-                                      HolbuildRemoteCache.revalidating (fn () =>
-                                        HolbuildRemoteCache.fetch_action remote index_key))) of
+                                      remote_read (fn () => HolbuildRemoteCache.revalidating (fn () =>
+                                        HolbuildRemoteCache.fetch_action remote index_key)))) of
                 NONE =>
                   (add_restore_step "rstindexn" 0;
                    HolbuildStatus.message_stdout
@@ -14679,11 +14690,11 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
            | SOME text => restore_heap text)
     (* No other checkpoint is published without its heap. *)
     val initial =
-      case restore_step "rstprobe" (fn () => read_heap_entry remote heap_key) of
+      case restore_step "rstprobe" (fn () => remote_read (fn () => read_heap_entry remote heap_key)) of
           NONE =>
             let
               val (heap, verdict) = restore_step "rstwait" (fn () =>
-                await_shared_heap remote heap_key (Time.+ (Time.now (), shared_heap_wait)))
+                await_shared_heap remote_read remote heap_key (Time.+ (Time.now (), shared_heap_wait)))
               val _ = lookup := verdict
             in
               heap
@@ -14713,6 +14724,12 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
     val heap_verdict = ref "none"
     fun verdict v = heap_verdict := v
     fun member x xs = List.exists (fn y => y = x) xs
+    (* Probes read in parallel. *)
+    fun remote_read f =
+      (Mutex.lock publish_remote_reads_mutex;
+       publish_remote_reads := !publish_remote_reads + 1;
+       Mutex.unlock publish_remote_reads_mutex;
+       f ())
     (* An entry naming a blob the cache lost is replaced, as if absent. *)
     fun present key = not (member key stale) andalso Option.isSome (HolbuildRemoteCache.get_action remote key)
     (* So is a heap entry the restore could not verify, unless another
@@ -14731,7 +14748,7 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
     fun heap_present () =
       let
         val lost = member heap_key stale
-        fun read () = read_heap_entry remote heap_key
+        fun read () = remote_read (fn () => read_heap_entry remote heap_key)
         val found =
           if Option.isSome poisoned then HolbuildRemoteCache.required read else read ()
       in
@@ -14809,7 +14826,7 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
           val claim_key = shared_heap_claim_key heap_key
           val owner = HolbuildTempPath.new_token ()
           fun now () = Time.toSeconds (Time.now ())
-          fun read_claim () = read_shared_heap_claim remote claim_key
+          fun read_claim () = remote_read (fn () => read_shared_heap_claim remote claim_key)
           fun write_claim text = HolbuildRemoteCache.publish_action remote {key = claim_key, text = text}
           fun claim_new () =
             let val text = shared_heap_claim_text owner (now ())
@@ -14869,7 +14886,8 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                       | NONE => ()
                   val _ = HolbuildRemoteCache.replace_action_everywhere remote {key = heap_key, text = manifest}
                 in
-                  if HolbuildRemoteCache.required (fn () => read_heap_entry remote heap_key) = SOME manifest then
+                  if HolbuildRemoteCache.required (fn () => remote_read (fn () => read_heap_entry remote heap_key))
+                     = SOME manifest then
                     (verdict "published"; store_add store sha {sha = sha, src = heap_file, save = true}; SOME sha)
                   else (verdict "failed"; NONE)
                 end
@@ -14929,7 +14947,8 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
         val old =
           if SOME heap <> restored_heap then NONE
           else Option.mapPartial (shared_index_keys o #manifest)
-                 (HolbuildRemoteCache.revalidating (fn () => HolbuildRemoteCache.fetch_action remote index_key))
+                 (remote_read (fn () =>
+                    HolbuildRemoteCache.revalidating (fn () => HolbuildRemoteCache.fetch_action remote index_key)))
         fun add (key, (seen, kept)) =
           if Redblackset.member (seen, key) then (seen, kept) else (Redblackset.add (seen, key), key :: kept)
         val merged = rev (#2 (List.foldl add (Redblackset.empty String.compare, []) (used @ getOpt (old, []))))
@@ -15001,14 +15020,15 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
        the heap entry is read past any cache's stale copy, since a replaced
        short heap may still be served there. *)
     fun current heap =
-      case HolbuildRemoteCache.revalidating (fn () => HolbuildRemoteCache.fetch_action remote heap_key) of
+      case remote_read (fn () =>
+             HolbuildRemoteCache.revalidating (fn () => HolbuildRemoteCache.fetch_action remote heap_key)) of
           SOME action => on_heap heap (#manifest action)
         | NONE => false
     fun probe heap (c, key, absent) =
       (* Presence alone must not mark an un-restored entry's blobs as known:
          its /ac/ entry can outlive those blobs. *)
       absent := (member key stale andalso replace key orelse
-                 (case HolbuildRemoteCache.fetch_action remote key of
+                 (case remote_read (fn () => HolbuildRemoteCache.fetch_action remote key) of
                       NONE => true
                     | SOME action =>
                         (not (on_heap heap (#manifest action)) andalso current heap orelse
@@ -17856,6 +17876,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         val _ = dropped_checkpoints := 0
         val _ = rejected_heap_modules := 0
         val _ = published_checkpoints := 0
+        val _ = publish_remote_reads := 0
         val _ = discarded_deps_heap := false
         val _ = preloaded_deps_heap := false
         (* Built on a late parent's outline, the run is the load ahead's:
@@ -18672,7 +18693,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                 else []
               fun count (name, n) = if !n > 0 then [(name, LargeInt.fromInt (!n))] else []
               val drops = count ("rstdropn", dropped_checkpoints) @ count ("rstmodrejn", rejected_heap_modules) @
-                          count ("pubckptn", published_checkpoints)
+                          count ("pubckptn", published_checkpoints) @ count ("pubgetn", publish_remote_reads)
               val admission =
                 if !hol_children_admitted = 0 then [] else [("holadmit", !hol_children_admission_ms)]
               val _ = phases := rev (admission @ hol_phases @ !resume_steps @ drops) @ !phases
