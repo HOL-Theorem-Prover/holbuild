@@ -57,6 +57,7 @@ MIN_PIPELINE_RELEASE = (0, 14, 75)  # the first whose exec-action takes --pipeli
 MIN_SHARE_DEPS_HEAP_RELEASE = (0, 14, 99)  # the first whose exec-action takes --share-deps-heap
 MIN_SPEC_FILE_RELEASE = (0, 15, 27)  # the first whose exec-action takes --spec-file
 MIN_LAST_HOST_RELEASE = (0, 15, 32)  # the first whose exec-action takes --last-host
+MIN_CHECKOUT_RELEASE = (0, 15, 34)  # the first whose exec-action takes --checkout
 CACHE_MIN_FREE_GB = 16  # --cache-min-free-gb's default: the free space the cache cap keeps on the cache's disk for writers it doesn't count
 
 
@@ -1380,7 +1381,7 @@ def exec_action_env(*, version: str, discovery_config: str | None = None) -> dic
 def exec_action_command(
     args: argparse.Namespace, holbuild: str, version: str, spec: str, result: str, max_heap_mb: int | None,
     ahead_parents: list[dict[str, str]], *, pipeline: bool = False, last_host: bool = False,
-    spec_file: str | None = None,
+    spec_file: str | None = None, checkout: str | None = None,
 ) -> list[str]:
     command = [holbuild, "--remote-cache", args.remote_cache]
     command += ["--max-heap", str(effective_max_heap(args, max_heap_mb))]
@@ -1402,6 +1403,8 @@ def exec_action_command(
         command.append("--pipeline")
     if last_host and tuple(map(int, version.split("."))) >= MIN_LAST_HOST_RELEASE:
         command.append("--last-host")
+    if checkout is not None and tuple(map(int, version.split("."))) >= MIN_CHECKOUT_RELEASE:
+        command += ["--checkout", checkout]
     for parent in ahead_parents:
         command += ["--ahead-parent", f"{parent['input_key']}:{parent['spec_sha256']}"]
     if ahead_parents and args.ahead_wait_seconds is not None:
@@ -1830,6 +1833,7 @@ def execute(
             exec_action_command(
                 args, holbuild, version, spec, result, claim.get("max_heap_mb"), ahead_parents,
                 pipeline=claim.get("pipeline", False), last_host=claim.get("last_host", False), spec_file=spec_file,
+                checkout=claim.get("checkout"),
             ),
             env=exec_action_env(version=version, discovery_config=releases.discovery_config),
             start_new_session=True

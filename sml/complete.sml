@@ -69,7 +69,7 @@ fun command name : command =
         {flags = ["--share-heaps", "--share-deps-heap", "--sweep-only", "--last-host"],
          valued = [("--cache-limit-gb", Nothing), ("--cache-reserve-gb", Nothing), ("--cache-min-free-gb", Nothing),
                    ("--result", Nothing), ("--spec-file", Nothing), ("--ahead-parent", Nothing),
-                   ("--ahead-wait-seconds", Nothing)],
+                   ("--ahead-wait-seconds", Nothing), ("--checkout", Nothing)],
          operands = Nothing}
     | "run-action" =>
         {flags = ["--remote-only", "--closure", "--fetch-only", "--export-only"],

@@ -183,8 +183,11 @@ fun new_batch_id () =
    names the same batch id, chosen here, so an attempt the coordinator stored
    but never answered (it was slower than request_max_time_seconds, or was
    stopped between storing and answering) leaves no second copy: the
-   coordinator answers a repeat with the batch it stored. *)
-fun submit_with_query wait_unreachable url query maxheap batch_text : attempt =
+   coordinator answers a repeat with the batch it stored.  CHECKOUT, if
+   given, is an opaque id of the client checkout the batch comes from
+   (Holbuild-Checkout), which the coordinator keeps its theories' locality
+   per, so that one checkout's checks follow its own last host. *)
+fun submit_with_query wait_unreachable url query maxheap checkout batch_text : attempt =
   let
     val _ = HolbuildOffline.require_online "submit a remote batch"
     val query = query ^ (case maxheap of
@@ -192,7 +195,9 @@ fun submit_with_query wait_unreachable url query maxheap batch_text : attempt =
       | SOME n => (if query = "" then "?" else "&") ^ "max_heap_mb=" ^ Int.toString n)
     val id = new_batch_id ()
     val target = endpoint url ("/v1/batches" ^ query)
-    val request_headers = ["Content-Type: text/plain", "Holbuild-Batch-Id: " ^ id]
+    val request_headers =
+      ["Content-Type: text/plain", "Holbuild-Batch-Id: " ^ id] @
+      (case checkout of SOME c => ["Holbuild-Checkout: " ^ c] | NONE => [])
     val body = HolbuildTempPath.temporary "remote-exec-batch"
     val _ = write_text body batch_text
     (* The HTTP status, 0 when no answer came, and the answer's lines.  Each
@@ -248,7 +253,7 @@ fun submit_with_query wait_unreachable url query maxheap batch_text : attempt =
   end
 
 fun submit wait_unreachable url maxheap batch_text =
-  submit_with_query wait_unreachable url "" maxheap batch_text
+  submit_with_query wait_unreachable url "" maxheap NONE batch_text
 
 (* The input keys of the theories a failed batch's workers could not use,
    when the coordinator failed it for resubmission naming each as

@@ -244,6 +244,8 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         action_class: Literal["build", "run"] = Query(default="build", alias="class"),
         speculative_loading: int | None = Query(default=None, ge=1, le=64),
         batch_id: UUID | None = Header(default=None, alias="Holbuild-Batch-Id"),
+        # The client checkout the batch comes from, as an opaque SHA-256: locality is kept per checkout.
+        checkout: str | None = Header(default=None, alias="Holbuild-Checkout", pattern="^[0-9a-f]{64}$"),
     ) -> dict[str, UUID]:
         started = time.monotonic()
         batch: Batch | None = None
@@ -260,7 +262,7 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
                 )
             return {"batch_id": await coordinator.submit(
                 batch, profile, action_class, max_heap_mb, fail_fast=fail_fast, priority=priority,
-                ahead_cap=speculative_loading, batch_id=batch_id,
+                ahead_cap=speculative_loading, batch_id=batch_id, checkout=checkout,
             )}
         finally:
             # Timed from before the body is read, so a slow upload or parse shows too.

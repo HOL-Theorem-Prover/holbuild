@@ -30,12 +30,15 @@ def fresh_rankings(coordinator: Coordinator) -> None:
 
 
 async def submit_as(
-    http: httpx.AsyncClient, name: str, theory: str, priority: int = 0, action_class: str = "build"
+    http: httpx.AsyncClient, name: str, theory: str, priority: int = 0, action_class: str = "build",
+    checkout: str | None = None,
 ) -> UUID:
-    """A batch of one action, ``name``, building ``pkg:<theory>`` (or running a script in it: ``action_class``)."""
+    """A batch of one action, ``name``, building ``pkg:<theory>`` (or running a script in it: ``action_class``), from
+    client checkout ``checkout`` if given."""
     text = f"holbuild-action-batch-v1\naction {input_key(name)} {ac_key(name)} {spec(name)} pkg:{theory}\n"
     params = {"priority": priority, "class": action_class}
-    response = await http.post("/v1/batches", content=text, headers=CLIENT, params=params)
+    headers = CLIENT if checkout is None else {**CLIENT, "Holbuild-Checkout": checkout}
+    response = await http.post("/v1/batches", content=text, headers=headers, params=params)
     assert response.status_code == 201, response.text
     return UUID(response.json()["batch_id"])
 
@@ -63,11 +66,12 @@ async def run_on(
     cached: bool = False,
     action_class: str = "build",
     target: bool = True,
+    checkout: str | None = None,
 ) -> None:
-    """Build ``name`` of ``pkg:<theory>`` on ``host`` (or run a script in it: ``action_class``), its worker
-    reporting ``deps_key``, that it saved no checkpoints unless ``saves``, and that it was a checkpoint target if
-    ``target``; a cache hit if ``cached``."""
-    await submit_as(http, name, theory, action_class=action_class)
+    """Build ``name`` of ``pkg:<theory>`` on ``host`` (or run a script in it: ``action_class``), from client
+    checkout ``checkout`` if given, its worker reporting ``deps_key``, that it saved no checkpoints unless ``saves``,
+    and that it was a checkpoint target if ``target``; a cache hit if ``cached``."""
+    await submit_as(http, name, theory, action_class=action_class, checkout=checkout)
     claimed = await claim_on(http, host, rank)
     assert claimed is not None and claimed["theory"] == f"pkg:{theory}", claimed
     cache.keys.add(ac_key(name))
@@ -1213,6 +1217,38 @@ async def test_the_last_host_is_the_host_of_the_latest_finished_action_that_save
     assert coordinator.last_host == {"pkg:b": "host-2"}
     await run_on(http, cache, "host-2", "b3", "b", D1, failure="internal")
     assert coordinator.last_host == {}
+
+
+async def test_each_checkout_of_a_theory_follows_its_own_last_host(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checkouts A and B both check ``b``: A's failed on host-1, then B's on host-2. Each checkout's next check is
+    from its own last host only, with its checkout in the claim, and a batch naming no checkout keeps the theory's
+    own last host. A checkout that never built ``b`` still finds its dependency context where it ran."""
+    monkeypatch.setattr(coordinator_module, "LOCALITY_HOLD_SECONDS", 0)  # no build is left for its holder here
+    a, b, c = "a" * 64, "b" * 64, "c" * 64
+    await run_on(http, cache, "host-3", "b0", "b", D1, failure="proof")
+    await run_on(http, cache, "host-1", "b1", "b", D1, failure="proof", checkout=a)
+    await run_on(http, cache, "host-2", "b2", "b", D1, failure="proof", checkout=b)
+
+    assert coordinator.last_host == {"pkg:b": "host-3", f"pkg:b {a}": "host-1", f"pkg:b {b}": "host-2"}
+    assert [coordinator._level(h, f"pkg:b {c}") for h in ("host-1", "host-2", "host-3")] == [1, 1, 1]
+    await submit_as(http, "b3", "b", checkout=a)
+    from_last = await claim_on(http, "host-1")
+    await submit_as(http, "b4", "b", checkout=b)
+    from_another = await claim_on(http, "host-1")
+    assert from_last is not None and from_another is not None
+    assert (from_last["last_host"], from_last["checkout"]) == (True, a)
+    assert (from_another["last_host"], from_another["checkout"]) == (False, b)
+    await submit_as(http, "b5", "b")
+    plain = await claim_on(http, "host-3")
+    assert plain is not None and (plain["last_host"], plain["checkout"]) == (True, None)
+
+
+async def test_a_batch_naming_a_malformed_checkout_is_refused(http: httpx.AsyncClient) -> None:
+    text = f"holbuild-action-batch-v1\naction {input_key('b1')} {ac_key('b1')} {spec('b1')} pkg:b\n"
+    response = await http.post("/v1/batches", content=text, headers={**CLIENT, "Holbuild-Checkout": "/home/x"})
+    assert response.status_code == 422, response.text
 
 
 @pytest.mark.parametrize("target", [True, False])
