@@ -123,10 +123,11 @@ field() { awk -v want="$2" -v col="$3" '$1 == "action" && $5 == want { print $co
 host_a=$tmpdir/host-a
 host_b=$tmpdir/host-b
 
-# export_t VERSION: T's spec in the cache as $spec, and A built there.
+# export_t VERSION [OPTION...]: T's spec in the cache as $spec, and A built
+# there.
 export_t() {
   local batch=$tmpdir/batch-$1.txt
-  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload TTheory) > "$batch"
+  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "${@:2}" TTheory) > "$batch"
   spec=$(field "$batch" rec:ATheory 4)
   if [[ -n "$spec" ]]; then
     worker "a-$1" "$host_a"
@@ -148,15 +149,25 @@ record() {
   printf '%s' "$found"
 }
 
-# from_record NAME: NAME resumed from its host's record, read no checkpoint
-# index, and counted no refusal.
+# from_record NAME [THEOREM]: NAME resumed from its host's record (a prefix
+# in THEOREM, t3 by default), counted no refusal, and of the remote entries
+# read only the deps heap's: neither the checkpoint index nor the entry of
+# the prefix it resumed from.
 from_record() {
+  local key
   require_grep "holbuild resume: restored local failed_prefix record" "$tmpdir/$1.log"
-  require_grep "from: failed-prefix checkpoint in t3" "$tmpdir/$1.log"
+  require_grep "from: failed-prefix checkpoint in ${2:-t3}" "$tmpdir/$1.log"
   [[ "$(phase_ms "$1" rstlocaln)" == 1 && -z "$(phase_ms "$1" rstlocalrejn)" ]] || {
     echo "$1 counted no restore from its record:" >&2; cat "$tmpdir/$1.result" >&2; exit 1; }
   if grep -q "shared checkpoint index lists" "$tmpdir/$1.log"; then
     echo "$1 read the checkpoint index though its record restored:" >&2; cat "$tmpdir/$1.log" >&2; exit 1
+  fi
+  [[ "$(phase_ms "$1" rstgetn)" == 1 ]] || {
+    echo "$1 read $(phase_ms "$1" rstgetn) entries restoring, wanted the heap's only" >&2; exit 1; }
+  key=$(sed -n 's/^holbuild resume: selected shared failed_prefix checkpoint \([0-9a-f]*\)$/\1/p' "$tmpdir/$1.log")
+  [[ -n "$key" ]] || { echo "$1 named no selected checkpoint:" >&2; cat "$tmpdir/$1.log" >&2; exit 1; }
+  if grep -q "^GET /ac/$key" "$tmpdir/$1.requests"; then
+    echo "$1 read the entry $key it restored from its record" >&2; exit 1
   fi
 }
 
@@ -170,10 +181,24 @@ refused() {
   require_grep "from: failed-prefix checkpoint in t3" "$tmpdir/$1.log"
 }
 
-# same_failure NAME: NAME failed t3 as the clean run v2 did.
+# diagnostics NAME: the log NAME's result names, as the client gets it,
+# without the lines saying where it resumed and how long it took.
+diagnostics() {
+  local log
+  log=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/$1.result")
+  [[ -f "$tmpdir/remote/cas/$log" ]] || { echo "$1 uploaded no log" >&2; cat "$tmpdir/$1.result" >&2; exit 1; }
+  grep -v -E '^resuming |^  from: |restoring proof-ir prefix|^holbuild hol-phases |^holbuild finished in |took [0-9.]+s|[0-9.]+s elapsed' \
+    "$tmpdir/remote/cas/$log"
+}
+
+# same_failure NAME [CLEAN]: NAME failed t3 as the clean run CLEAN (v2 by
+# default) did: same verdict, input and diagnostics.
 same_failure() {
-  expect "$1" 1 "status=failed" "failure=proof" "$(grep '^input-key=' "$tmpdir/v2.result")"
+  local clean=${2:-v2}
+  expect "$1" 1 "status=failed" "failure=proof" "$(grep '^input-key=' "$tmpdir/$clean.result")"
   require_grep "second failure" "$tmpdir/$1.log"
+  diff -u <(diagnostics "$clean") <(diagnostics "$1") >&2 || {
+    echo "$1 reported other diagnostics than $clean" >&2; exit 1; }
 }
 
 # A failure records the failed prefix it shared.
@@ -242,6 +267,11 @@ plant "s/^blob=$leaf leaf /blob=$other leaf /"
 worker wrong-blob "$host_a" --last-host
 same_failure wrong-blob
 refused wrong-blob "failed validation"
+# A blob line that doesn't parse.
+plant "s/^blob=$leaf leaf /blob=not-a-sha leaf /"
+worker bad-line "$host_a" --last-host
+same_failure bad-line
+refused bad-line "failed validation"
 
 # Evicted: a blob gone from the store family is fetched, as for a remote
 # entry; a family gone takes its record with it, and the check asks the
@@ -263,17 +293,19 @@ require_grep "shared checkpoint index lists" "$tmpdir/family-gone.log"
   echo "family-gone counted a record:" >&2; cat "$tmpdir/family-gone.result" >&2; exit 1; }
 
 # Stale: host B advances the shared prefix past the one host A's record
-# names; that older prefix still restores, to the same result.
-rec=$(record "$host_a")
-[[ -n "$rec" ]] || { echo "family-gone left no record" >&2; exit 1; }
-cp "$tmpdir/v1.record" "$rec"
+# names; that older prefix still restores, to the result host A gets
+# without the flag, from the cache's newer prefix.
 write_t "ALL_TAC >> ALL_TAC >> FAIL_TAC \"second failure\""
 export_t v3
 worker v3-b "$host_b"
 expect v3-b 1 "status=failed" "failure=proof"
+worker v3-clean "$host_a"
+expect v3-clean 1 "status=failed" "failure=proof"
+rec=$(record "$host_a")
+[[ -n "$rec" ]] || { echo "v3-clean left no record" >&2; exit 1; }
+cp "$tmpdir/v1.record" "$rec"
 worker v3-stale "$host_a" --last-host
-expect v3-stale 1 "status=failed" "failure=proof" "$(grep '^input-key=' "$tmpdir/v3-b.result")"
-require_grep "second failure" "$tmpdir/v3-stale.log"
+same_failure v3-stale v3-clean
 from_record v3-stale
 # and the record now names the newer prefix it left.
 cmp -s "$tmpdir/v1.record" "$(record "$host_a")" && { echo "v3-stale kept the stale record" >&2; exit 1; }
@@ -314,5 +346,18 @@ export_t v6
 worker v6 "$host_a" --last-host
 expect v6 1 "status=failed" "failure=proof"
 require_grep "fourth failure" "$tmpdir/v6.log"
-require_grep "holbuild resume: restored local failed_prefix record" "$tmpdir/v6.log"
-require_grep "from: failed-prefix checkpoint in t4" "$tmpdir/v6.log"
+from_record v6 t4
+
+# A run that saves no checkpoints neither reads nor deletes the host's
+# record, even one it would refuse.
+rec=$(record "$host_a")
+[[ -n "$rec" ]] || { echo "v6 left no record" >&2; exit 1; }
+sed -i '1s/.*/holbuild-local-prefix-record-v0/' "$rec"
+cp "$rec" "$tmpdir/planted.record"
+export_t v7 --no-checkpoint-saves
+worker v7 "$host_a" --last-host
+expect v7 1 "status=failed" "failure=proof"
+if grep -q "local failed_prefix record" "$tmpdir/v7.log"; then
+  echo "v7 read the record though it saves no checkpoints:" >&2; cat "$tmpdir/v7.log" >&2; exit 1
+fi
+cmp -s "$tmpdir/planted.record" "$rec" || { echo "v7 changed the record" >&2; exit 1; }

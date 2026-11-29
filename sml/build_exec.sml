@@ -14038,13 +14038,14 @@ fun shared_candidates policy base {theorem_checkpoints, declaration_checkpoints,
 
 (* Manifest lines are `blob=<sha256> <role> [<argument>]`, which the remote
    cache lists as the entry's blobs. *)
+fun shared_manifest_blob_line (role, sha, arg) =
+  "blob=" ^ sha ^ " " ^ role ^ (if arg = "" then "" else " " ^ arg) ^ "\n"
+
 fun shared_manifest header kind entries =
   String.concat
     (header ^ "\n" ::
      (case kind of SOME k => "kind=" ^ k ^ "\n" | NONE => "") ::
-     map (fn (role, sha, arg) =>
-             "blob=" ^ sha ^ " " ^ role ^ (if arg = "" then "" else " " ^ arg) ^ "\n")
-         entries)
+     map shared_manifest_blob_line entries)
 
 (* The fewest missing modules a writer starts for once the store has its
    base theories.  A writer costs about as much to start as loading
@@ -14151,9 +14152,7 @@ fun local_record_text {theory, deps, root, heap, key} entries =
   String.concat
     [local_record_header, "\ntheory=", theory, "\ndeps=", deps, "\nroot=", root, "\nheap=", heap,
      "\nkind=failed_prefix\nkey=", key, "\n",
-     String.concat (map (fn (role, sha, arg) =>
-                           "blob=" ^ sha ^ " " ^ role ^ (if arg = "" then "" else " " ^ arg) ^ "\n")
-                        (List.filter (fn (role, _, _) => role <> "heap") entries))]
+     String.concat (map shared_manifest_blob_line (List.filter (fn (role, _, _) => role <> "heap") entries))]
 
 (* THEORY: the action's theory as its batch names it, package:Theory, for
    the worker's log lines (shared_heap_line). *)
@@ -14705,9 +14704,8 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                     NONE => refuse key "not this action's"
                   | SOME c =>
                       let
-                        val entries = shared_manifest_entries text
                         val restored =
-                          restore_chain (candidate_key c) (SOME heap) c entries
+                          restore_chain (candidate_key c) (SOME heap) c (shared_manifest_entries text)
                           handle e as RefreshHeap _ => raise e
                                | e => (warn ("could not restore the local failed prefix record: " ^
                                              General.exnMessage e);
@@ -14718,11 +14716,11 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                           case restored of
                               NONE => refuse key "failed validation"
                             | SOME found =>
-                                ((List.app (fn (_, sha, _) =>
+                                ((List.app (fn (_, sha) =>
                                               HolbuildRemoteCache.remember_blob remote
                                                 {sha256 = sha,
                                                  size = Position.toString (FS.fileSize (store_path store heap sha))})
-                                           entries
+                                           (List.filter (fn (_, sha) => sha <> heap) (#files found))
                                   handle OS.SysErr _ => ());
                                  add_restore_step "rstlocaln" 1;
                                  HolbuildStatus.message_stdout
@@ -15185,7 +15183,7 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
        failed prefix this run published or restored unchanged, is recorded;
        otherwise the record goes, lest it resume an earlier theorem's prefix
        past a later context. *)
-    fun record_prefix heap complete =
+    fun record_prefix heap accepted_entries =
       let
         val path = local_record_path store heap index_key
         val latest =
@@ -15195,7 +15193,7 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
               SOME (c as {kind = "failed_prefix", ...}) =>
                 if not failed then NONE
                 else
-                  (case List.find (fn (p : shared_candidate, _, _, _) => #path p = #path c) complete of
+                  (case List.find (fn (p : shared_candidate, _, _, _) => #path p = #path c) accepted_entries of
                        SOME (_, _, entries, _) => SOME (c, entries)
                      | NONE =>
                          case prefix of
@@ -15276,7 +15274,7 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                              candidates @
              List.mapPartial (fn (_, key, absent) => if !absent then NONE else SOME key) probes @
              map (fn (_, key, _, _) => key) complete);
-        record_prefix heap complete
+        record_prefix heap (if publishing then map #1 (List.filter (! o #2) sending) else [])
       end
     (* With no deps heap, the theory's latest failed prefix, chained to the
        base state, unless it is the one restored. *)
@@ -18063,7 +18061,9 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                         (restore_steps := [];
                          declining_heap := NONE;
                          (phase "restore" (fn () =>
-                            restore_shared_checkpoints remote ctx (resumes_from_checkpoints policy action) last_host
+                            restore_shared_checkpoints remote ctx (resumes_from_checkpoints policy action)
+                              (* A throwaway run leaves the host's records alone. *)
+                              (last_host andalso checkpoint_saves_enabled policy)
                               (fetch_heap_modules remote tc)
                               (* A check-only action has no store to
                                  judge, and a non-target, or a run under

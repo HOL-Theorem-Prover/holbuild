@@ -1124,7 +1124,7 @@ when that is under a second old)
   own such ancestors, and is empty for any other claim; `pipeline` asks the worker to build the action
   pipelined (see "Pipelining"); `last_host` says the claiming host ran the theory's latest action that saved
   checkpoints, so its worker passes `exec-action --last-host` (releases 0.15.32 and later) to try the failed
-  prefix it recorded before the remote cache's
+  prefix it recorded before the remote cache's checkpoint index and candidate entries
 - 204 when nothing became ready for the tier within `wait_s`, with
   `Holbuild-Spilled: 1` when the claim's first tier isn't `standard` and the
   host it reported is an On-Demand burst host that claims fill after Spot

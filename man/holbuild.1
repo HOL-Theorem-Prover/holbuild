@@ -421,6 +421,7 @@ try the failed prefix this host recorded then, under the published heap's
 family in the host store, before looking for one in the remote cache.
 The record is checked as a remote checkpoint is; one that fails is deleted
 and the remote cache asked.
+An action that saves no checkpoints ignores the record.
 .TP
 .BI \-\-result " FILE"
 Where to write the result record (default: standard output).

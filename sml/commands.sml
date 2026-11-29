@@ -354,7 +354,8 @@ fun exec_action_help () = print
   \                     checkpoints: with --share-heaps, try the failed prefix\n\
   \                     it recorded then before looking for one in the remote\n\
   \                     cache. A record that fails the checks a remote one\n\
-  \                     would is deleted, and the remote cache asked.\n\
+  \                     would is deleted, and the remote cache asked. An\n\
+  \                     action that saves no checkpoints ignores it.\n\
   \--spec-file FILE     Take the spec from FILE instead of fetching it; refuse\n\
   \                     it (exit status 4) unless it hashes to SPEC-SHA256.\n\
   \--ahead-parent INPUT_KEY:SPEC-SHA256\n\
