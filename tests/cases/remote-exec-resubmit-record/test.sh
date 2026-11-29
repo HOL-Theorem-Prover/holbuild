@@ -14,7 +14,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() {
-  rm -f "${state:-}/hold"
+  rm -f "${state:-}/hang"
   for pid in ${server_pid:-} ${coordinator_pid:-} ${landed_pid:-} ${held_pid:-}; do
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
@@ -30,7 +30,6 @@ use_case_cache "$tmpdir/cache"
 # fails; a theory named in fail-missing ("THEORY blob SHA256") is first
 # reported missing that blob, once, and one named in fail-kind ("THEORY
 # KIND") fails once with that kind and no log, as a worker out of memory.
-# While a file named hold exists, an action waits before it runs.
 state=$tmpdir/coordinator
 mkdir -p "$state" "$tmpdir/worker-cwd"
 link_hol_toolchain_cache "$tmpdir/worker-cache"
@@ -39,7 +38,6 @@ cat > "$tmpdir/run-batch" <<SH
 set -eu
 cd "$tmpdir/worker-cwd"
 awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec theory; do
-  for _ in {1..600}; do [[ -e "$state/hold" ]] || break; sleep 0.1; done
   if [[ -e "$state/fail-missing" && "\$(cut -d' ' -f1 "$state/fail-missing")" == "\$theory" ]]; then
     cut -d' ' -f2- "$state/fail-missing" > "$state/missing"
     rm "$state/fail-missing"
@@ -303,10 +301,33 @@ shadow json state=compared matches=5 mismatches=0 "${all_fields[@]}"
 require_grep '"event"' "$tmpdir/json.log"
 echo "PASS fast path matches the full path's --json events"
 
-# An interrupted check has no answer from its batch to compare.  Last, as
-# its abandoned batch still runs once released; with --json, as the record
-# the check before wrote.
-touch "$state/hold"
+# A full path that sends no action as the outputs are current, while the
+# fast path's input key for the theory isn't the plan's, still differs.
+record_file=$(ls -d "$project"/.holbuild/resubmit/*)
+cp "$record_file" "$tmpdir/record.saved"
+python3 - "$record_file" <<'PY'
+import sys
+path = sys.argv[1]
+lines = open(path).read().split("\n")
+for i, line in enumerate(lines):
+    if line.startswith("a"):
+        fields = line[1:].split("\x01")
+        items = fields[0].split("\x02")
+        items[0] += " spoiled"
+        fields[0] = "\x02".join(items)
+        lines[i] = "a" + "\x01".join(fields)
+open(path, "w").write("\n".join(lines))
+PY
+check stale-key 0 --json
+shadow stale-key state=compared matches=0 mismatches=1 fields.action_bytes=mismatch \
+  "detail~action_bytes: the full path sent 0 actions; input key: plan "
+cp "$tmpdir/record.saved" "$record_file"
+echo "PASS an empty export under another input key is a mismatch"
+
+# An interrupted check has no answer from its batch to compare: the batch
+# stays running (hang) until the client is killed.  With --json, as the
+# record the check before wrote.
+touch "$state/hang"
 write_b 22 'A bool'
 check held 1 --json &
 held_pid=$!
@@ -317,7 +338,7 @@ done
 require_grep "remote batch" "$tmpdir/held.log"
 kill -TERM "$(< "$tmpdir/held.pid")"
 wait "$held_pid"
-rm "$state/hold"
+rm "$state/hang"
 shadow held state=compared matches=1 mismatches=0 fields.action_bytes=match \
   "detail=outcomes: not compared, the batch didn't finish the action"
 echo "PASS an interrupted check leaves the outcomes uncompared"

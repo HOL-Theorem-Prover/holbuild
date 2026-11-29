@@ -345,8 +345,8 @@ fun stop () = shadow := Off
 
 fun active () = case !shadow of Off => false | Shadow _ => true
 
-(* Whether the full path had no action of ROOT to send for INPUT_KEY: the
-   theory's outputs are current here, or a cache holds the action. *)
+(* Whether ROOT's outputs are current here for INPUT_KEY, or a cache holds
+   its action: the fast path's own declines once it decides. *)
 fun nothing_to_send project root input_key =
   (case BE.current_metadata (BE.metadata_path project root) of
        SOME text => BE.metadata_input_key_matches input_key text
@@ -360,8 +360,10 @@ fun nothing_to_send project root input_key =
 (* Compares the full path's first export with the fast path's action, and
    says whether its batch held only ROOT, of which a record can be written.
    Any other batch differs from the fast path's, but for none at all where
-   the action needn't run, which the fast path declines as well. *)
-fun compare_export project root (exported : BE.exported_spec list) =
+   the full path's key for ROOT, ROOT_KEY, is the fast path's and its
+   outputs are current or a cache holds its action, which the fast path
+   declines as well. *)
+fun compare_export project root root_key (exported : BE.exported_spec list) =
   if not (active ()) orelse !exported_once then false
   else
     let
@@ -372,7 +374,9 @@ fun compare_export project root (exported : BE.exported_spec list) =
           [] =>
             ((case ready () of
                   SOME {input_key, ...} =>
-                    if nothing_to_send project root input_key
+                    if root_key <> input_key
+                    then differ ("the full path sent 0 actions; input key: plan " ^ root_key ^ ", fast " ^ input_key)
+                    else if nothing_to_send project root input_key
                     then note_decline "the theory's outputs are current or a cache holds the action"
                     else differ "the full path sent 0 actions"
                 | NONE => ());
@@ -433,11 +437,12 @@ fun compare_outcomes () =
     | SOME _ =>
         if not (!exported_once) then compare "action_bytes" false "the full path exported no action"
         else if not (List.exists (fn (field, matched) => field = "action_bytes" andalso matched) (!compared)) then ()
-        (* A batch that didn't finish the action, as when the build was
-           interrupted or the batch cancelled, has no answer for it: the
-           build's outcome then comes of the batch or the caller, the same
-           for both paths. *)
-        else if not (Option.isSome (!fast_state)) andalso !HolbuildCommandSummary.exit_code <> 75 then
+        (* A build that failed with no failure to report while its batch
+           hadn't finished the action, as when it was interrupted or the
+           batch cancelled, has no answer for it: the outcome then comes of
+           the caller or the batch, the same for both paths. *)
+        else if not (Option.isSome (!fast_state)) andalso !HolbuildCommandSummary.exit_code = 1 andalso
+                null (!HolbuildCommandSummary.failures) then
           detail := "outcomes: not compared, the batch didn't finish the action" :: !detail
         else
           let

@@ -1902,7 +1902,7 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                 val record =
                   case HolbuildBuildPlan.root_nodes plan of
                       [root] =>
-                        (case (HolbuildResubmit.compare_export project root exported, !last_plan_record) of
+                        (case (HolbuildResubmit.compare_export project root (HolbuildBuildPlan.input_key_for keys root) exported, !last_plan_record) of
                              (true, SOME plan_record) =>
                                (fn () => (record (); write_resubmit_record plan_record (hd exported)))
                            | _ => record)

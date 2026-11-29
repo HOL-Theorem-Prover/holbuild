@@ -2412,7 +2412,8 @@ couldn't take the build (no record, a changed toolchain, action toolchain
 key, runtime, command line or scratch inputs, a changed file, directory or
 file mode, changed dependency facts, a batch that came back for missing inputs, an edit that
 landed while the build ran, or a full path that sent no action as the
-theory's outputs are current or a cache holds it), and `compared`
+theory's outputs are current or a cache holds it, under the fast path's
+input key), and `compared`
 otherwise; a full path that sent no action otherwise, or one other than the
 fast path's, is an `action_bytes` mismatch. `fields` gives
 `match` or `mismatch` for `action_bytes` (the action's input key, spec and
@@ -2421,9 +2422,10 @@ blobs), `verdict`, `diagnostics`, `exit_status` and `json_events`, counted in
 `fast_ms` is the fast path's time. Both paths share one batch, so the fast
 path's verdict and exit status are the batch's answer for its action, and
 its diagnostics and events are the build's own: those can differ from the
-full path's only when the script changed while the build ran. A batch that
-didn't finish the action, as when the build was interrupted, leaves the
-outcomes uncompared, and `detail` says so.
+full path's only when the script changed while the build ran. A build that
+failed with no failure to report while its batch hadn't finished the
+action, as when it was interrupted, leaves the outcomes uncompared, and
+`detail` says so.
 
 Supervisors can set `HOLBUILD_COMMAND_RECORD` to a destination file and
 `HOLBUILD_COMMAND_RECORD_PID` to the process ID which will exec holbuild.
