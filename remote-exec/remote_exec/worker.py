@@ -1090,13 +1090,17 @@ def proc_stat_fields(path: str) -> list[bytes]:
 PF_FORKNOEXEC = 0x40
 
 
-def shares_parent_memory(pid: int, parent: int, thread: int) -> bool:
-    """Whether child ``pid`` is still between ``vfork()`` and ``execve()``, running in its parent's memory: it hasn't
-    exec'd, and ``thread``, which created it, waits for it uninterruptibly (state D, as in wait_for_vfork_done).
-    A forked child whose creator happens to be in D is skipped for that one sample, which only undercounts."""
+def forked_before_exec(pid: int) -> bool:
+    """Whether process ``pid`` was forked and hasn't exec'd yet; False once it's gone."""
     with contextlib.suppress(OSError, ValueError, IndexError):
-        if int(proc_stat_fields(f"/proc/{pid}/stat")[6]) & PF_FORKNOEXEC:
-            return proc_stat_fields(f"/proc/{parent}/task/{thread}/stat")[0] == b"D"
+        return bool(int(proc_stat_fields(f"/proc/{pid}/stat")[6]) & PF_FORKNOEXEC)
+    return False
+
+
+def waits_uninterruptibly(pid: int, thread: int) -> bool:
+    """Whether ``thread`` of process ``pid`` is in state D, as a ``vfork()`` caller is until its child execs."""
+    with contextlib.suppress(OSError, IndexError):
+        return proc_stat_fields(f"/proc/{pid}/task/{thread}/stat")[0] == b"D"
     return False
 
 
@@ -1104,24 +1108,37 @@ def process_tree_anon_kib(pids: set[int], cap_kib: int) -> tuple[int, tuple[str,
     """Return total anonymous KiB and the largest ``(comm, pid, anon_kib)`` in a process tree.
 
     The sum of ``RssAnon`` is cheap but counts memory a ``fork()`` or ``vfork()`` child shares with its parent once
-    for each. Only when it exceeds ``cap_kib`` is the tree recounted: ``Pss_Anon`` splits pages shared copy-on-write,
-    and a child still in its parent's memory after ``vfork()`` (``OS.Process.system``) counts nothing."""
+    for each. Only when it exceeds ``cap_kib`` is the tree recounted, and any error there only undercounts:
+
+    - ``Pss_Anon`` splits pages a forked child shares copy-on-write with its parent.
+    - A child that hasn't exec'd while the thread that created it waits in state D is a ``vfork()`` child running in
+      its parent's memory (``OS.Process.system``), and counts nothing. So does a forked child while its creator
+      stays in D for another reason.
+    - A forked child that execs or exits during the recount can leave its parent read with the whole heap they
+      shared, so it is left out of that recount."""
     total, largest = sum_anon_kib(pids, process_anon_kib)
     if total <= cap_kib:
         return total, largest
     creators = {child: (pid, thread) for pid in pids for thread, child in child_tasks(pid)}
+    forked: set[int] = set()
 
     def unshared_anon_kib(pid: int) -> tuple[str, int] | None:
-        # A child that execs between these reads is then read with its own new memory.
-        if pid in creators and shares_parent_memory(pid, *creators[pid]):
-            return None
+        # Flags, then the creator's state, then the memory: a child that execs in between is read with its own.
+        if forked_before_exec(pid):
+            if pid in creators and waits_uninterruptibly(*creators[pid]):
+                return None
+            forked.add(pid)
         if (sample := process_anon_kib(pid)) is None:
             return None
         comm, anon_kib = sample
         pss_kib = process_pss_anon_kib(pid)
         return comm, anon_kib if pss_kib is None else pss_kib
 
-    return sum_anon_kib(pids, unshared_anon_kib)
+    samples = {pid: sample for pid in pids if (sample := unshared_anon_kib(pid)) is not None}
+    for pid in forked:
+        if not forked_before_exec(pid):
+            samples.pop(pid, None)
+    return sum_anon_kib(set(samples), samples.get)
 
 
 def sum_anon_kib(

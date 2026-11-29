@@ -2985,6 +2985,7 @@ import os, sys, time
 mode, fifo = sys.argv[1:]
 if mode == "distinct" and os.fork() == 0:
     buffer = b"1" * (64 << 20)
+    print(flush=True)
     time.sleep(60)
 buffer = b"1" * (64 << 20)
 if mode == "fork" and os.fork() == 0:
@@ -3003,10 +3004,11 @@ def memory_tree(tmp_path: Path, mode: str) -> Iterator[int]:
     process = subprocess.Popen([sys.executable, "-I", "-c", MEMORY_TREE, mode, str(fifo)],
                                stdout=subprocess.PIPE, start_new_session=True)
     try:
-        assert process.stdout is not None and process.stdout.readline() == b"\n"
+        assert process.stdout is not None
+        # Each process holding a buffer prints a line once it's written.
+        for _ in range(2 if mode == "distinct" else 1):
+            assert process.stdout.readline() == b"\n"
         deadline = time.monotonic() + 10
-        while mode == "distinct" and len(worker.process_tree_pids(process.pid)) < 2 and time.monotonic() < deadline:
-            time.sleep(0.01)
         # The spawned child waits in open(), and the thread that spawned it waits for its execve.
         while mode == "vfork" and not (
             [state(child) for child in worker.child_pids(process.pid)] == ["S"] and state(process.pid) == "D"
@@ -3038,6 +3040,18 @@ def test_process_tree_counts_memory_a_child_shares_with_its_parent_once(
     assert rss_kib > cap_kib
     assert (total_kib > cap_kib) == over, (rss_kib, total_kib, cap_kib)
     assert largest is not None and largest[2] > 64 << 9
+
+
+def test_process_tree_leaves_out_a_forked_child_that_execs_during_the_recount(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Child 2 is read before it execs, holding half the heap it shares with parent 1; the parent, read after the
+    # child exec'd, holds all of it.
+    child_state = iter([True, False])
+    monkeypatch.setattr(worker, "child_tasks", {1: [(1, 2)], 2: []}.__getitem__)
+    monkeypatch.setattr(worker, "process_anon_kib", lambda pid: (f"proc-{pid}", 100))
+    monkeypatch.setattr(worker, "process_pss_anon_kib", {1: 100, 2: 50}.__getitem__)
+    monkeypatch.setattr(worker, "forked_before_exec", lambda pid: pid == 2 and next(child_state))
+    monkeypatch.setattr(worker, "waits_uninterruptibly", lambda _pid, _thread: False)
+    assert worker.process_tree_anon_kib({1, 2}, 140) == (100, ("proc-1", 1, 100))
 
 
 def test_worker_reaps_the_action_when_the_memory_sampler_cannot_start(
