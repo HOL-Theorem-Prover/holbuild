@@ -149,17 +149,24 @@ record() {
   printf '%s' "$found"
 }
 
+# read_entry NAME KEY: NAME's restore read the cache's entry KEY, whose
+# address in the cache is the hash of KEY.  The restore's reads are those
+# before the action's first upload (its log); the publish after it reads
+# the index and the prefix's entry again, to update them.
+read_entry() {
+  local address
+  address=$(printf 'holbuild-remote-ac-v1\n%s\n' "$2" | sha256sum | cut -d' ' -f1)
+  awk -v want="GET /ac/$address" '/^PUT / { exit } $0 == want { found = 1; exit } END { exit !found }' \
+    "$tmpdir/$1.requests"
+}
+
 # read_selected NAME: NAME's restore read the cache's entry of the failed
-# prefix it resumed from (whose address in the cache is the hash of its
-# key).  The restore's reads are those before the action's first upload;
-# the publish after it reads that entry again, to replace it with the
-# prefix the run leaves.
+# prefix it resumed from.
 read_selected() {
   local key
   key=$(sed -n 's/^holbuild resume: selected shared failed_prefix checkpoint \([0-9a-f]*\)$/\1/p' "$tmpdir/$1.log")
   [[ -n "$key" ]] || { echo "$1 named no selected checkpoint:" >&2; cat "$tmpdir/$1.log" >&2; exit 1; }
-  key=$(printf 'holbuild-remote-ac-v1\n%s\n' "$key" | sha256sum | cut -d' ' -f1)
-  awk '/^PUT /{exit} {print}' "$tmpdir/$1.requests" | grep -q "^GET /ac/$key"
+  read_entry "$1" "$key"
 }
 
 # from_record NAME [THEOREM]: NAME resumed from its host's record (a prefix
@@ -171,7 +178,7 @@ from_record() {
   require_grep "from: failed-prefix checkpoint in ${2:-t3}" "$tmpdir/$1.log"
   [[ "$(phase_ms "$1" rstlocaln)" == 1 && -z "$(phase_ms "$1" rstlocalrejn)" ]] || {
     echo "$1 counted no restore from its record:" >&2; cat "$tmpdir/$1.result" >&2; exit 1; }
-  if grep -q "shared checkpoint index lists" "$tmpdir/$1.log"; then
+  if grep -q "shared checkpoint index lists" "$tmpdir/$1.log" || read_entry "$1" "$index_key"; then
     echo "$1 read the checkpoint index though its record restored:" >&2; cat "$tmpdir/$1.log" >&2; exit 1
   fi
   [[ "$(phase_ms "$1" rstgetn)" == 1 ]] || {
@@ -223,6 +230,8 @@ require_grep "^theory=rec:TTheory$" "$rec"
 require_grep "^kind=failed_prefix$" "$rec"
 require_grep "^blob=[0-9a-f]\{64\} leaf " "$rec"
 cp "$rec" "$tmpdir/v1.record"
+# The record is named by the theory's checkpoint index key.
+index_key=$(basename "$rec")
 
 # The next check on the same host: without --last-host it asks the cache
 # as before; with it, it resumes from the record, reads fewer entries, and
@@ -234,6 +243,7 @@ expect v2 1 "status=failed" "failure=proof"
 require_grep "second failure" "$tmpdir/v2.log"
 require_grep "shared checkpoint index lists" "$tmpdir/v2.log"
 read_selected v2 || { echo "v2 read no entry of the prefix it resumed from" >&2; exit 1; }
+read_entry v2 "$index_key" || { echo "v2 read no checkpoint index" >&2; exit 1; }
 if grep -q "local failed_prefix record" "$tmpdir/v2.log"; then
   echo "v2 used its record without --last-host" >&2; cat "$tmpdir/v2.log" >&2; exit 1
 fi
