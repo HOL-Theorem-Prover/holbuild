@@ -97,7 +97,10 @@ CHECKPOINT_PUBLISH_SECONDS = 15
 POLL_SECONDS = 0.1
 HOL_SAMPLE_SECONDS = 1.0
 DEFAULT_MAX_HEAP_MB = 12000
-ANON_HEADROOM_MIB = 4096
+# What an action's process tree may hold above its HOL heap cap: Poly/ML's permanent space, where holbuild moves
+# preloaded ancestors and which --maxheap doesn't bound (several GiB on large projects), exec-action itself and
+# solver subprocesses. Runaway actions reaching tens of GiB are still stopped.
+ANON_HEADROOM_MIB = 12288
 # How long exec-action may go on after its result is reported: publishing checkpoints for later actions, which parks
 # the worker, and then the cache sweep and the module writer, which run on while the worker takes its next action. A
 # large theory's publish takes up to ~30 s; past this a hung upload stops parking the worker.

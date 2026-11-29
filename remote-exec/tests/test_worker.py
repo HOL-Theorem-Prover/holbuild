@@ -3095,9 +3095,9 @@ def test_worker_reaps_the_action_when_the_memory_sampler_cannot_start(
 
 
 @pytest.mark.parametrize(("heap", "worker_heap", "cap", "log_name"), [
-    (100, 12000, 4196, "stage/key/subdir/holbuild-build.log"),
-    (None, 12000, 16096, "stage/key/subdir/holbuild-build.log"),
-    (None, 8000, 12096, "run.log"),
+    (100, 12000, 12388, "stage/key/subdir/holbuild-build.log"),
+    (None, 12000, 24288, "stage/key/subdir/holbuild-build.log"),
+    (None, 8000, 20288, "run.log"),
 ])
 def test_worker_stops_an_action_when_process_tree_anonymous_memory_exceeds_cap(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
@@ -3178,7 +3178,7 @@ def test_worker_reports_memory_when_the_cap_trips_as_it_reads_the_child_result(
             return 0, None
         pid = int(Path(f"{logs[1]}.pid").read_text())
         assert pid in pids
-        return 20000 * 1024, ("holbuild", pid, 20000 * 1024)
+        return 30000 * 1024, ("holbuild", pid, 30000 * 1024)
 
     kill_group = worker.kill_group
     read_result = worker.read_result
@@ -3222,7 +3222,7 @@ def test_worker_caps_memory_after_the_result_and_reaper_handoff(
             return 0, None
         pid = int(Path(f"{logs[1]}.pid").read_text())
         assert pid in pids
-        return 20000 * 1024, ("holbuild", pid, 20000 * 1024)
+        return 30000 * 1024, ("holbuild", pid, 30000 * 1024)
 
     monkeypatch.setattr(worker, "process_tree_anon_kib", sample)
     coordinator = Coordinator(server.url, "w")
