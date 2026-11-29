@@ -1123,7 +1123,7 @@ when that is under a second old)
   `batch_id` is the batch the action belongs to, which the worker names in its log; `ahead_parents` lists the ancestors still building when the action was claimed ahead of them, each after its
   own such ancestors, and is empty for any other claim; `pipeline` asks the worker to build the action
   pipelined (see "Pipelining"); `last_host` says the claiming host ran the theory's latest action that saved
-  checkpoints, so its worker passes `exec-action --last-host` (releases 0.15.31 and later) to try the failed
+  checkpoints, so its worker passes `exec-action --last-host` (releases 0.15.32 and later) to try the failed
   prefix it recorded before the remote cache's
 - 204 when nothing became ready for the tier within `wait_s`, with
   `Holbuild-Spilled: 1` when the claim's first tier isn't `standard` and the

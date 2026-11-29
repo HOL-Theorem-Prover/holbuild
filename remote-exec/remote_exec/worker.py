@@ -56,7 +56,7 @@ MIN_SWEEP_ONLY_RELEASE = (0, 14, 60)  # the first whose exec-action takes --swee
 MIN_PIPELINE_RELEASE = (0, 14, 75)  # the first whose exec-action takes --pipeline
 MIN_SHARE_DEPS_HEAP_RELEASE = (0, 14, 99)  # the first whose exec-action takes --share-deps-heap
 MIN_SPEC_FILE_RELEASE = (0, 15, 27)  # the first whose exec-action takes --spec-file
-MIN_LAST_HOST_RELEASE = (0, 15, 31)  # the first whose exec-action takes --last-host
+MIN_LAST_HOST_RELEASE = (0, 15, 32)  # the first whose exec-action takes --last-host
 CACHE_MIN_FREE_GB = 16  # --cache-min-free-gb's default: the free space the cache cap keeps on the cache's disk for writers it doesn't count
 
 

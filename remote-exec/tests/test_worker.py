@@ -1592,8 +1592,8 @@ def test_ahead_wait_seconds_must_be_a_positive_whole_number(tmp_path: Path, serv
     [
         ("pipeline", "--pipeline", "0.14.74", False),
         ("pipeline", "--pipeline", "0.14.75", True),
-        ("last_host", "--last-host", "0.15.30", False),
-        ("last_host", "--last-host", "0.15.31", True),
+        ("last_host", "--last-host", "0.15.31", False),
+        ("last_host", "--last-host", "0.15.32", True),
     ],
 )
 def test_worker_passes_a_claim_s_flag_to_a_release_that_takes_it(
