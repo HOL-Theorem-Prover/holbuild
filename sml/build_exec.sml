@@ -14200,8 +14200,8 @@ fun module_hash_record store =
    has another id and the digests of the blobs the cache has lost.
    DECLINES says whether the run leaves the published heap and its
    checkpoints, to preload afresh (declines_short_heap); on a short heap
-   whose checkpoint index lists a failed prefix, it is asked only when no
-   candidate restores. *)
+   whose checkpoint index lists a failed prefix ahead of any deeper
+   checkpoint, it is asked only when no such failed prefix restores. *)
 fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key, index_key, standalone_key, base_state,
                                               deps_key, deps_loaded, module_store,
                                               requested_timeout, candidates, theory, ...} : shared_context) resumes
@@ -14578,21 +14578,37 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
              let
                fun given_up () = (lookup := "stale"; no_files)
                fun declined () = declines {key = heap_key, heap = heap, entry = text}
-               (* An edit with a failed prefix the index lists on a short heap
-                  resumes from its candidates first: a decline would replay
-                  the theory. *)
-               val short = resumes andalso short_heap_entry false text
-               val (short_listed, indexed) = if short then listed candidates else ([], false)
-               val resumes_first = indexed andalso List.exists (fn c => #kind c = "failed_prefix") short_listed
+               fun rest resumable =
+                 case first_window heap resumable of
+                     SOME restored => restored
+                   | NONE => if modules_given_up () then given_up () else try_heap heap
+               fun leading_prefixes (c :: cs) =
+                     if #kind c = "failed_prefix"
+                     then let val (prefixes, others) = leading_prefixes cs in (c :: prefixes, others) end
+                     else ([], c :: cs)
+                 | leading_prefixes [] = ([], [])
+               (* An edit's failed prefix that the index lists ahead of any
+                  deeper checkpoint, on a short heap, resumes before the
+                  decline is judged: a decline would replay the theory. *)
+               val short_listed =
+                 if resumes andalso short_heap_entry false text then SOME (listed candidates) else NONE
+               val (prefixes, others) =
+                 case short_listed of
+                     SOME (listed_candidates, true) => leading_prefixes listed_candidates
+                   | SOME (listed_candidates, false) => ([], listed_candidates)
+                   | NONE => ([], [])
              in
-               if not resumes_first andalso declined () then (lookup := "declined"; no_files)
+               if null prefixes then
+                 if declined () then (lookup := "declined"; no_files)
+                 else rest (if Option.isSome short_listed then others
+                            else if resumes then #1 (listed candidates) else [])
                else
-                 case first_window heap (if short then short_listed else if resumes then #1 (listed candidates) else []) of
+                 case first_window heap prefixes of
                      SOME restored => restored
                    | NONE =>
                        if modules_given_up () then given_up ()
-                       else if resumes_first andalso declined () then (lookup := "declined"; no_files)
-                       else try_heap heap
+                       else if declined () then (lookup := "declined"; no_files)
+                       else rest others
              end)
       handle RefreshHeap fresh =>
         (wipe ();

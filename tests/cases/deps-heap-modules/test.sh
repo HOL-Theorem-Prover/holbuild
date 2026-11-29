@@ -882,14 +882,56 @@ if grep -qE '^phase-ms=(.*,)?rstheapdeclinen:' "$tmpdir/rebroken-B.result"; then
   echo "rebroken-B declined the short heap under its failed prefix" >&2; cat "$tmpdir/rebroken-B.result" >&2; exit 1
 fi
 [[ -z $(declined) ]] || { echo "rebroken-B kept a decline:" >&2; declined >&2; exit 1; }
+# Each check below starts from the store as rebroken-B left it.
+cp -a "$tmpdir/remote/ac" "$tmpdir/ac-rebroken"
+from_rebroken() {
+  find "$tmpdir/remote/ac" -type f -delete
+  cp -a "$tmpdir/ac-rebroken/." "$tmpdir/remote/ac/"
+  rm -f $(declined)
+  rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
+}
+# A failed prefix the index lists that no longer restores leaves the
+# decline to be judged.
+for entry in $(grep -lx "blob=$short_heap heap.*" "$tmpdir"/remote/ac/*); do
+  [[ $entry == "$short_entry" ]] || rm "$entry"
+done
+rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
+sed -i 's/b_second still broken/b_second broken once more/' "$project/src/BScript.sml"
+proof_fails=1 exec_theory B unrestored
+phase unrestored-B 'rstheapdeclinen:1'
+# The repaired proof resumes from the failed prefix too, and publishes the
+# checkpoints past it (here, after b_second, which a theorem added after it
+# gives).  The index keeps listing the failed prefix, but a later build
+# lists those deeper checkpoints ahead of it, so the decline is judged
+# first, and the host replaces the short heap once.
+from_rebroken
+edit_b repaired
+cat >> "$project/src/BScript.sml" <<'SML'
+
+Theorem b_third:
+  T
+Proof
+  simp[]
+QED
+SML
+exec_theory B repaired
+phase repaired-B 'resfpn:1'
+if grep -qE '^phase-ms=(.*,)?rstheapdeclinen:' "$tmpdir/repaired-B.result"; then
+  echo "repaired-B declined the short heap under its failed prefix" >&2; cat "$tmpdir/repaired-B.result" >&2; exit 1
+fi
+rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
+echo '(* salted *)' >> "$project/src/BScript.sml"
+exec_theory B salted
+phase salted-B 'rstheapdeclinen:1'
+sed -i -e '/^(\* salted \*)$/d' -e '/^Theorem b_third:/,/^QED$/d' "$project/src/BScript.sml"
 # Without the heap's checkpoint index every candidate is probed, among them
 # a failed prefix in each theorem, so nothing says the edit has one: the
 # short heap is declined.
+from_rebroken
 indexes=$(grep -lx 'holbuild-shared-checkpoint-index-v1' "$tmpdir"/remote/ac/* || true)
 [[ -n $indexes ]] || { echo "no checkpoint index was published" >&2; exit 1; }
 rm -f $indexes
-rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
-sed -i 's/b_second still broken/b_second broken again/' "$project/src/BScript.sml"
+break_b
 proof_fails=1 exec_theory B unindexed
 require_grep 'no shared checkpoint index' "$tmpdir/unindexed-B.log"
 phase unindexed-B 'rstheapdeclinen:1'
