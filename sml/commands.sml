@@ -1891,9 +1891,12 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                       HolbuildRemoteExec.Ok batch_id => HolbuildRemoteExec.register url batch_id
                     | HolbuildRemoteExec.Refused _ => ());
                  HolbuildToolchain.append_timing timing;
+                 (* Once accepted, the batch is the fast path's whatever its
+                    announcement does. *)
                  (case response of
                       HolbuildRemoteExec.Ok batch_id =>
-                        HolbuildStatus.message_stderr ("holbuild: remote batch " ^ batch_id ^ "\n")
+                        (HolbuildStatus.message_stderr ("holbuild: remote batch " ^ batch_id ^ "\n")
+                         handle Thread.Interrupt => raise Thread.Interrupt | _ => ())
                     | HolbuildRemoteExec.Refused _ => ());
                  response
                end)
@@ -2607,7 +2610,8 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                          changes nothing in its action.  A failure only
                          counts: the batch still decides. *)
                       if HolbuildResubmit.comparing () then
-                        ignore (export (not detach) [] [key])
+                        (HolbuildHolSharedCache.wait_test_gate "HOLBUILD_TEST_RESUBMIT_EXPORT_GATE";
+                         ignore (export (not detach) [] [key]))
                         handle Thread.Interrupt => raise Thread.Interrupt
                              | HolbuildBuildExec.Error reason => HolbuildResubmit.export_failed reason
                              | e => HolbuildResubmit.export_failed (General.exnMessage e)

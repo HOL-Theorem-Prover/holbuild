@@ -17,7 +17,7 @@ export HOLBUILD_TEST_RESUBMIT_SAMPLE=1
 tmpdir=$(make_temp_dir)
 cleanup() {
   rm -f "${state:-}/hang"
-  for pid in ${server_pid:-} ${coordinator_pid:-} ${landed_pid:-} ${held_pid:-}; do
+  for pid in ${server_pid:-} ${coordinator_pid:-} ${landed_pid:-} ${held_pid:-} ${gate_writer:-}; do
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   done
@@ -347,21 +347,48 @@ shadow current state=declined "reason=the theory's outputs are current" matches=
 [[ $(ls "$state"/*.batch | wc -l) -eq $batches_before ]] || { echo "a batch was sent" >&2; exit 1; }
 echo "PASS fast path declines on current outputs"
 
-# An interrupted check has no answer from its batch to compare: the batch
-# stays running (hang) until the client is killed, before or after the
-# full path's export.
+# An interrupted check has no answer from its batch to compare, whether the
+# client is killed before the sampled export (held at a gate) or after it,
+# while it follows the batch, which stays running (hang); either way the
+# batch is cancelled.
+# held_check NAME STAMP: a check, in the background, to be killed.
+held_check() {
+  write_b "$2" 'A bool'
+  check "$1" 1 --json &
+  held_pid=$!
+}
+held_cancelled() {
+  local batch
+  batch=$(grep -o 'remote batch b[0-9]*' "$tmpdir/$1.log" | cut -d' ' -f3)
+  [[ -n $batch ]] || { echo "$1: no batch" >&2; exit 1; }
+  require_grep "POST /v1/batches/$batch/cancel" "$state/requests.log"
+}
 touch "$state/hang"
-write_b 22 'A bool'
-check held 1 --json &
-held_pid=$!
+export_gate=$tmpdir/export-gate
+mkfifo "$export_gate"
+# The writer's open returns once the client opens the gate to read.
+( exec 3>"$export_gate"; touch "$tmpdir/at-export-gate"; sleep 600 ) &
+gate_writer=$!
+HOLBUILD_TEST_RESUBMIT_EXPORT_GATE=$export_gate held_check held-before 22
+for _ in {1..600}; do [[ -e $tmpdir/at-export-gate ]] && break; sleep 0.1; done
+[[ -e $tmpdir/at-export-gate ]] || { echo "the check never reached the export gate" >&2; exit 1; }
+kill -TERM "$(< "$tmpdir/held-before.pid")"
+wait "$held_pid"
+kill "$gate_writer" 2>/dev/null || true
+wait "$gate_writer" 2>/dev/null || true
+shadow held-before state=submitted sampled=True matches=1 mismatches=0 fields.input_key=match \
+  fields.action_bytes=None "detail=outcomes: not compared, the batch didn't finish the action"
+held_cancelled held-before
+held_check held-after 23
 for _ in {1..600}; do
-  grep -q "remote batch" "$tmpdir/held.log" 2>/dev/null && break
+  grep -q "remote rr:BTheory: running" "$tmpdir/held-after.log" 2>/dev/null && break
   sleep 0.1
 done
-require_grep "remote batch" "$tmpdir/held.log"
-kill -TERM "$(< "$tmpdir/held.pid")"
+require_grep "remote rr:BTheory: running" "$tmpdir/held-after.log"
+kill -TERM "$(< "$tmpdir/held-after.pid")"
 wait "$held_pid"
 rm "$state/hang"
-shadow held state=submitted sampled=True mismatches=0 \
-  "detail=outcomes: not compared, the batch didn't finish the action"
-echo "PASS an interrupted check leaves the outcomes uncompared"
+shadow held-after state=submitted sampled=True matches=2 mismatches=0 fields.input_key=match \
+  fields.action_bytes=match "detail=outcomes: not compared, the batch didn't finish the action"
+held_cancelled held-after
+echo "PASS an interrupted check leaves the outcomes uncompared, before or after the export"
