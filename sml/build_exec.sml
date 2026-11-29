@@ -4850,6 +4850,14 @@ val dropped_checkpoints = ref 0
    started: a failed action's pubckptn, as it publishes before its result. *)
 val published_checkpoints = ref 0
 
+(* What this exec-action's publish did with the host's failed-prefix record
+   (record_prefix), reported for a failed action as pubrecwhy: 1 recorded
+   the prefix the cache took, 2 recorded the prefix restored unchanged, 3
+   removed it as the run passed, 4 removed it as the newest checkpoint is
+   no failed prefix, 5 removed it as the cache took no prefix and none was
+   restored unchanged, 6 could not write it.  0: no record was considered. *)
+val published_record = ref 0
+
 (* Entries this exec-action's publish of shared checkpoints read from the
    remote cache, since the build started: a failed action's pubgetn, as it
    publishes before its result.  A passing action publishes after it, off
@@ -14674,16 +14682,20 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
       let
         val path = local_record_path store heap index_key
         val text = (lease_store_family store heap; SOME (read_text path)) handle _ => NONE
-        fun refuse key why =
+        (* CODE says why in phase-ms (rstlocalrejwhy): 1 the record is of
+           another theory, deps, root or heap, or doesn't parse; 2 its key
+           is none of this action's failed prefixes; 3 it didn't restore. *)
+        fun refuse key code why =
           (wipe ();
            remove_file path;
            add_restore_step "rstlocalrejn" 1;
+           add_restore_step "rstlocalrejwhy" code;
            HolbuildStatus.message_stdout
              ("holbuild resume: refused local failed_prefix record " ^ key ^ ": " ^ why ^ "\n");
            NONE)
       in
         case text of
-            NONE => NONE
+            NONE => (add_restore_step "rstlocalmissn" 1; NONE)
           | SOME text =>
               let
                 val lines = metadata_lines text
@@ -14701,7 +14713,7 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                   else NONE
               in
                 case candidate of
-                    NONE => refuse key "not this action's"
+                    NONE => if fits then refuse key 2 "not this action's" else refuse key 1 "not this action's"
                   | SOME c =>
                       let
                         val restored =
@@ -14714,7 +14726,7 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                         if modules_given_up () then NONE
                         else
                           case restored of
-                              NONE => refuse key "failed validation"
+                              NONE => refuse key 3 "failed validation"
                             | SOME found =>
                                 ((List.app (fn (_, sha) =>
                                               HolbuildRemoteCache.remember_blob remote
@@ -15188,30 +15200,34 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
         val path = local_record_path store heap index_key
         val latest =
           List.find (fn c => checkpoint_exists (#path c) andalso #accepts c ()) candidates
-        val entries =
+        (* The record's entries, if any, and what became of it (published_record). *)
+        val (entries, why) =
           case latest of
               SOME (c as {kind = "failed_prefix", ...}) =>
-                if not failed then NONE
+                if not failed then (NONE, 3)
                 else
                   (case List.find (fn (p : shared_candidate, _, _, _) => #path p = #path c) accepted_entries of
-                       SOME (_, _, entries, _) => SOME (c, entries)
+                       SOME (_, _, entries, _) => (SOME (c, entries), 1)
                      | NONE =>
                          case prefix of
                              SOME {key, entries} =>
-                               if key = #key c andalso was_restored (#path c) then SOME (c, entries) else NONE
-                           | NONE => NONE)
-            | _ => NONE
+                               if key = #key c andalso was_restored (#path c) then (SOME (c, entries), 2)
+                               else (NONE, 5)
+                           | NONE => (NONE, 5))
+            | _ => (NONE, if failed then 4 else 3)
       in
         case entries of
-            NONE => remove_file path
+            NONE => (published_record := why; remove_file path)
           | SOME (c, entries) =>
               let val tmp = store_temp path
               in
+                published_record := 6;
                 lease_store_family store heap;
                 ensure_parent tmp;
                 (write_text tmp (local_record_text {theory = #theory ctx, deps = deps_key, root = checkpoint_root,
                                                     heap = heap, key = #key c} entries);
-                 FS.rename {old = tmp, new = path})
+                 FS.rename {old = tmp, new = path};
+                 published_record := why)
                 handle e => (remove_file tmp; raise e)
               end
       end
@@ -18013,6 +18029,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         val _ = dropped_checkpoints := 0
         val _ = rejected_heap_modules := 0
         val _ = published_checkpoints := 0
+        val _ = published_record := 0
         val _ = publish_remote_reads := 0
         val _ = discarded_deps_heap := false
         val _ = preloaded_deps_heap := false
@@ -18832,7 +18849,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                 else []
               fun count (name, n) = if !n > 0 then [(name, LargeInt.fromInt (!n))] else []
               val drops = count ("rstdropn", dropped_checkpoints) @ count ("rstmodrejn", rejected_heap_modules) @
-                          count ("pubckptn", published_checkpoints) @ count ("pubgetn", publish_remote_reads)
+                          count ("pubckptn", published_checkpoints) @ count ("pubgetn", publish_remote_reads) @
+                          count ("pubrecwhy", published_record)
               val admission =
                 if !hol_children_admitted = 0 then [] else [("holadmit", !hol_children_admission_ms)]
               val _ = phases := rev (admission @ hol_phases @ !resume_steps @ drops) @ !phases

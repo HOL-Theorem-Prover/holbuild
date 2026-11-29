@@ -188,12 +188,15 @@ from_record() {
   fi
 }
 
-# refused NAME WHY: NAME refused its host's record for WHY, counted it, and
-# resumed from the cache's failed prefix as it would without one.
+# refused NAME WHY CODE: NAME refused its host's record for WHY, counted it
+# with reason CODE, and resumed from the cache's failed prefix as it would
+# without one.
 refused() {
   require_grep "holbuild resume: refused local failed_prefix record .*: $2" "$tmpdir/$1.log"
   [[ "$(phase_ms "$1" rstlocalrejn)" == 1 && -z "$(phase_ms "$1" rstlocaln)" ]] || {
     echo "$1 did not count one refused record:" >&2; cat "$tmpdir/$1.result" >&2; exit 1; }
+  [[ "$(phase_ms "$1" rstlocalrejwhy)" == "$3" ]] || {
+    echo "$1 gave refusal reason $(phase_ms "$1" rstlocalrejwhy), wanted $3" >&2; exit 1; }
   require_grep "shared checkpoint index lists" "$tmpdir/$1.log"
   require_grep "from: failed-prefix checkpoint in t3" "$tmpdir/$1.log"
 }
@@ -218,11 +221,19 @@ same_failure() {
     echo "$1 reported other diagnostics than $clean" >&2; exit 1; }
 }
 
+# recorded NAME CODE: NAME's publish said CODE of its host's record (1 the
+# prefix the cache took recorded, 2 the one restored unchanged).
+recorded() {
+  [[ "$(phase_ms "$1" pubrecwhy)" == "$2" ]] || {
+    echo "$1 reported record outcome $(phase_ms "$1" pubrecwhy), wanted $2" >&2; exit 1; }
+}
+
 # A failure records the failed prefix it shared.
 write_t "FAIL_TAC \"first failure\""
 export_t v1
 worker v1 "$host_a"
 expect v1 1 "status=failed" "failure=proof"
+recorded v1 1
 rec=$(record "$host_a")
 [[ -n "$rec" ]] || { echo "v1 recorded no failed prefix" >&2; cat "$tmpdir/v1.log" >&2; exit 1; }
 require_grep "^holbuild-local-prefix-record-v1$" "$rec"
@@ -270,21 +281,21 @@ plant() { cp "$tmpdir/v2.record" "$rec"; sed -i "$1" "$rec"; }
 plant '1s/.*/holbuild-local-prefix-record-v0/'
 worker garbled "$host_a" --last-host
 same_failure garbled
-refused garbled "not this action's"
+refused garbled "not this action's" 1
 plant "s/^key=.*/key=$(printf '0%.0s' {1..64})/"
 worker wrong-key "$host_a" --last-host
 same_failure wrong-key
-refused wrong-key "not this action's"
+refused wrong-key "not this action's" 2
 # Another heap's, theory's, deps' or checkpoint root's record.
 plant "s/^heap=.*/heap=$(printf 'f%.0s' {1..64})/"
 worker foreign "$host_a" --last-host
 same_failure foreign
-refused foreign "not this action's"
+refused foreign "not this action's" 1
 for field in theory deps root; do
   plant "s/^$field=.*/$field=other/"
   worker "foreign-$field" "$host_a" --last-host
   same_failure "foreign-$field"
-  refused "foreign-$field" "not this action's"
+  refused "foreign-$field" "not this action's" 1
 done
 # Another blob of the store named as the leaf: the chain doesn't validate.
 leaf=$(sed -n 's/^blob=\([0-9a-f]*\) leaf .*/\1/p' "$tmpdir/v2.record")
@@ -293,12 +304,12 @@ other=$(sed -n 's/^blob=\([0-9a-f]*\) sidecar .*/\1/p' "$tmpdir/v2.record" | hea
 plant "s/^blob=$leaf leaf /blob=$other leaf /"
 worker wrong-blob "$host_a" --last-host
 same_failure wrong-blob
-refused wrong-blob "failed validation"
+refused wrong-blob "failed validation" 3
 # A blob line that doesn't parse.
 plant "s/^blob=$leaf leaf /blob=not-a-sha leaf /"
 worker bad-line "$host_a" --last-host
 same_failure bad-line
-refused bad-line "failed validation"
+refused bad-line "failed validation" 3
 
 # Evicted: a blob gone from the store family is fetched, as for a remote
 # entry; a family gone takes its record with it, and the check asks the
@@ -318,6 +329,8 @@ same_failure family-gone
 require_grep "shared checkpoint index lists" "$tmpdir/family-gone.log"
 [[ -z "$(phase_ms family-gone rstlocaln)$(phase_ms family-gone rstlocalrejn)" ]] || {
   echo "family-gone counted a record:" >&2; cat "$tmpdir/family-gone.result" >&2; exit 1; }
+[[ "$(phase_ms family-gone rstlocalmissn)" == 1 && -z "$(phase_ms v2 rstlocalmissn)" ]] || {
+  echo "family-gone did not count the missing record, or v2 (no --last-host) did" >&2; exit 1; }
 
 # Stale: host B advances the shared prefix past the one host A's record
 # names; that older prefix still restores, to the result host A gets
@@ -343,6 +356,7 @@ rm -rf "$host_b/checkpoint-store"
 worker v3-b-again "$host_b"
 expect v3-b-again 1 "status=failed" "failure=proof"
 [[ -n "$(record "$host_b")" ]] || { echo "v3-b-again recorded no failed prefix" >&2; exit 1; }
+recorded v3-b-again 2
 worker v3-b-last "$host_b" --last-host
 expect v3-b-last 1 "status=failed" "failure=proof"
 from_record v3-b-last
@@ -368,6 +382,7 @@ if grep -q "local failed_prefix record" "$tmpdir/v5.log"; then
   echo "v5 used a record though none was left:" >&2; cat "$tmpdir/v5.log" >&2; exit 1
 fi
 require_grep "^blob=[0-9a-f]* leaf .*t4_failed_prefix" "$(record "$host_a")"
+recorded v5 1
 write_t "simp[]" "ALL_TAC >> FAIL_TAC \"fourth failure\""
 export_t v6
 worker v6 "$host_a" --last-host
