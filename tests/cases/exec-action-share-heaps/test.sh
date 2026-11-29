@@ -313,7 +313,7 @@ resumed v3 "theorem-context checkpoint after t2" "theorem_context checkpoint"
 require_grep "shared checkpoint index lists [1-9][0-9]* of" "$tmpdir/v3.log"
 same_outputs v3
 # With an empty store the restore fetched the heap and its chain, and says so.
-for step in rstprobe rstplace rstfetch rstfetchn rstfetchkb rstheap rstheapkb rstindexn resctxn resboundary; do
+for step in rstprobe rstplace rstfetch rstfetchn rstfetchkb rstheap rstheapkb rstindexn rstgetn resctxn resboundary; do
   grep -qE "^phase-ms=(.*,)?$step:[0-9]+(,|\$)" "$tmpdir/v3.result" || {
     echo "v3's record lacks restore step $step:" >&2; cat "$tmpdir/v3.result" >&2; exit 1; }
 done
@@ -423,7 +423,9 @@ grep -qE '^holbuild shared-heap publish theory=share:[^ ]* heap=[0-9a-f]{64} res
 write_t "T \\/ F" "FAIL_TAC \"seeded failure\""
 export_t v4
 touch "$tmpdir/before-v4"
+before_v4=$(wc -l < "$requests")
 worker v4 "$shared_url" "$shared" "$spec_t" --share-heaps
+after_v4=$(wc -l < "$requests")
 expect v4 1 "status=failed" "failure=proof"
 require_grep "seeded failure" "$tmpdir/v4.log"
 # A failed action shares its checkpoints before its result, which the next
@@ -495,6 +497,14 @@ done
 phase_ms() {
   grep '^phase-ms=' "$tmpdir/$1.result" | tr ',=' '\n\n' | sed -n "s/^$2:\([0-9]*\)\$/\1/p"
 }
+# v4's record counts the entries its restore and its publish read, each
+# one a GET of the cache's /ac/.
+rst_gets=$(phase_ms v4 rstgetn)
+pub_gets=$(phase_ms v4 pubgetn)
+ac_gets=$(sed -n "$((before_v4 + 1)),${after_v4}p" "$requests" | awk '$1 == "GET" && $2 ~ /^\/ac\// { n++ } END { print n + 0 }')
+(( ${rst_gets:-0} > 0 && ${pub_gets:-0} > 0 && rst_gets + pub_gets <= ac_gets )) || {
+  echo "v4 counted ${rst_gets:-no} restore and ${pub_gets:-no} publish reads, of $ac_gets /ac/ GETs:" >&2
+  cat "$tmpdir/v4.result" >&2; exit 1; }
 hol_ms=$(phase_ms v4a hol)
 parts_ms=0
 for step in holdriver holload holplan holreplay holresume holgap holsalvage holrewind holleaves holtactics holprint holsave \
