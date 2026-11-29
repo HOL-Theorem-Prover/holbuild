@@ -1315,6 +1315,9 @@ async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last
     earlier check finished lands on that check's host; without, the fleet's own claimer takes each, so as many land
     there as on the fleet."""
     coordinator.settings.locality = locality
+    # Every host stays free and kept: on a slow runner, a host idle for TURNAROUND_SECONDS would leave the line.
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
     checks = [line.split() for line in CLAIM_SEQUENCES.read_text().splitlines() if not line.startswith("#")]
     hosts = sorted({host for _, host, _, _ in checks})
     coordinator.settings.warm_workers = len(hosts)
