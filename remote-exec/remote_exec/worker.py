@@ -98,7 +98,10 @@ CHECKPOINT_PUBLISH_SECONDS = 15
 POLL_SECONDS = 0.1
 HOL_SAMPLE_SECONDS = 1.0
 DEFAULT_MAX_HEAP_MB = 12000
-ANON_HEADROOM_MIB = 4096
+# What an action's process tree may hold above its HOL heap cap: Poly/ML's permanent space, where holbuild moves
+# preloaded ancestors and which --maxheap doesn't bound (several GiB on large projects), exec-action itself and
+# solver subprocesses. Runaway actions reaching tens of GiB are still stopped.
+ANON_HEADROOM_MIB = 12288
 # How long exec-action may go on after its result is reported: publishing checkpoints for later actions, which parks
 # the worker, and then the cache sweep and the module writer, which run on while the worker takes its next action. A
 # large theory's publish takes up to ~30 s; past this a hung upload stops parking the worker.
@@ -1031,14 +1034,19 @@ class ExecSpans:
             self.before_hol += seconds
 
 
-def child_pids(pid: int) -> list[int]:
-    """The children of process ``pid``, none once it's gone."""
-    children: list[int] = []
+def child_tasks(pid: int) -> list[tuple[int, int]]:
+    """``(thread, child)`` for each child of process ``pid`` and the thread that created it, none once it's gone."""
+    children: list[tuple[int, int]] = []
     with contextlib.suppress(OSError):
         for task in os.listdir(f"/proc/{pid}/task"):
             with contextlib.suppress(OSError), open(f"/proc/{pid}/task/{task}/children") as file:
-                children += [int(child) for child in file.read().split()]
+                children += [(int(task), int(child)) for child in file.read().split()]
     return children
+
+
+def child_pids(pid: int) -> list[int]:
+    """The children of process ``pid``, none once it's gone."""
+    return [child for _, child in child_tasks(pid)]
 
 
 def process_anon_kib(pid: int) -> tuple[str, int] | None:
@@ -1066,14 +1074,89 @@ def process_tree_pids(pid: int) -> set[int]:
     return seen
 
 
-def process_tree_anon_kib(pids: set[int]) -> tuple[int, tuple[str, int, int] | None]:
-    """Return total anonymous KiB and the largest ``(comm, pid, anon_kib)`` in a process tree."""
+def process_pss_anon_kib(pid: int) -> int | None:
+    """Return a process's ``Pss_Anon`` KiB, which splits pages it shares with others, or None if unreadable."""
+    with contextlib.suppress(OSError), open(f"/proc/{pid}/smaps_rollup") as rollup:
+        for line in rollup:
+            if line.startswith("Pss_Anon:"):
+                return int(line.split()[1])
+    return None
+
+
+def proc_stat_fields(path: str) -> list[bytes]:
+    """The fields of a ``/proc/.../stat`` file from the state on; the command name before it may hold anything."""
+    with open(path, "rb") as file:
+        data = file.read()
+    return data[data.rindex(b")") + 2:].split()
+
+
+# The kernel's task flags: PF_EXITING, set before an exiting process gives up its memory, and PF_FORKNOEXEC, the
+# process was forked and hasn't called execve (which a zombie keeps).
+PF_EXITING = 0x4
+PF_FORKNOEXEC = 0x40
+
+
+def forked_before_exec(pid: int) -> bool:
+    """Whether process ``pid`` was forked and hasn't exec'd yet, nor started to exit; False once it's gone."""
+    with contextlib.suppress(OSError, ValueError, IndexError):
+        return int(proc_stat_fields(f"/proc/{pid}/stat")[6]) & (PF_FORKNOEXEC | PF_EXITING) == PF_FORKNOEXEC
+    return False
+
+
+def waits_uninterruptibly(pid: int, thread: int) -> bool:
+    """Whether ``thread`` of process ``pid`` is in state D, as a ``vfork()`` caller is until its child execs."""
+    with contextlib.suppress(OSError, IndexError):
+        return proc_stat_fields(f"/proc/{pid}/task/{thread}/stat")[0] == b"D"
+    return False
+
+
+def process_tree_anon_kib(pids: set[int], cap_kib: int) -> tuple[int, tuple[str, int, int] | None]:
+    """Return total anonymous KiB and the largest ``(comm, pid, anon_kib)`` in a process tree.
+
+    The sum of ``RssAnon`` is cheap but counts memory a ``fork()`` or ``vfork()`` child shares with its parent once
+    for each. Only when it exceeds ``cap_kib`` is the tree recounted, and any error there only undercounts:
+
+    - ``Pss_Anon`` splits pages a forked child shares copy-on-write with its parent.
+    - A child that hasn't exec'd while the thread that created it waits in state D is a ``vfork()`` child running in
+      its parent's memory (``OS.Process.system``), and counts nothing. So does a forked child while its creator
+      stays in D for another reason.
+    - A forked child that execs or exits during the recount can leave its parent read with the whole heap they
+      shared, so it is left out of that recount."""
+    total, largest = sum_anon_kib(pids, process_anon_kib)
+    if total <= cap_kib:
+        return total, largest
+    creators = {child: (pid, thread) for pid in pids for thread, child in child_tasks(pid)}
+    forked: set[int] = set()
+
+    def unshared_anon_kib(pid: int) -> tuple[str, int] | None:
+        # Flags, then the creator's state, then the memory: a child that execs in between is read with its own.
+        if forked_before_exec(pid):
+            if pid in creators and waits_uninterruptibly(*creators[pid]):
+                return None
+            forked.add(pid)
+        if (sample := process_anon_kib(pid)) is None:
+            return None
+        comm, anon_kib = sample
+        pss_kib = process_pss_anon_kib(pid)
+        return comm, anon_kib if pss_kib is None else pss_kib
+
+    samples = {pid: sample for pid in pids if (sample := unshared_anon_kib(pid)) is not None}
+    for pid in forked:
+        if not forked_before_exec(pid):
+            samples.pop(pid, None)
+    return sum_anon_kib(set(samples), samples.get)
+
+
+def sum_anon_kib(
+    pids: set[int], sample: Callable[[int], tuple[str, int] | None],
+) -> tuple[int, tuple[str, int, int] | None]:
+    """Sum ``sample``'s KiB over ``pids`` and find the largest ``(comm, pid, anon_kib)``."""
     total = 0
     largest: tuple[str, int, int] | None = None
     for pid in pids:
-        if (sample := process_anon_kib(pid)) is None:
+        if (result := sample(pid)) is None:
             continue
-        comm, anon_kib = sample
+        comm, anon_kib = result
         total += anon_kib
         if largest is None or anon_kib > largest[2]:
             largest = (comm, pid, anon_kib)
@@ -1145,7 +1228,7 @@ class ActionMemory:
         while not self.done.wait(HOL_SAMPLE_SECONDS) and self.process.returncode is None:
             with self.result_lock:
                 pids = process_tree_pids(self.process.pid)
-                anon_kib, largest = process_tree_anon_kib(pids)
+                anon_kib, largest = process_tree_anon_kib(pids, self.cap_mb * 1024)
                 if largest is None or anon_kib <= self.cap_mb * 1024 or self.process.returncode is not None:
                     continue
                 comm, pid, process_kib = largest
