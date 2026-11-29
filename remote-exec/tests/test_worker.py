@@ -1587,10 +1587,19 @@ def test_ahead_wait_seconds_must_be_a_positive_whole_number(tmp_path: Path, serv
         worker_args(tmp_path, server, "--ahead-wait-seconds", seconds)
 
 
-@pytest.mark.parametrize(("version", "passed"), [("0.14.74", False), ("0.14.75", True)])
-def test_worker_asks_a_release_that_can_to_build_a_pipelined_claim_pipelined(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path], version: str, passed: bool
+@pytest.mark.parametrize(
+    ("field", "flag", "version", "passed"),
+    [
+        ("pipeline", "--pipeline", "0.14.74", False),
+        ("pipeline", "--pipeline", "0.14.75", True),
+        ("last_host", "--last-host", "0.15.31", False),
+        ("last_host", "--last-host", "0.15.32", True),
+    ],
+)
+def test_worker_passes_a_claim_s_flag_to_a_release_that_takes_it(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], field: str, flag: str, version: str, passed: bool
 ) -> None:
+    """A claim built pipelined, or from the theory's last host, adds its exec-action flag for a release that has it."""
     release_tarball(tmp_path / f"holbuild-{version}.tar.gz", version)
     server.specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
 
@@ -1599,12 +1608,12 @@ def test_worker_asks_a_release_that_can_to_build_a_pipelined_claim_pipelined(
         worker_args(tmp_path, server),
         releases(tmp_path, server),
         Protection(None, None),
-        {**claim(), "pipeline": True},
+        {**claim(), field: True},
         Phases(),
     )
 
     assert server.completed == [RECORD]
-    assert ("--pipeline" in logs[1].read_text().split()) == passed
+    assert (flag in logs[1].read_text().split()) == passed
 
 
 @pytest.mark.parametrize(("version", "passed"), [("0.14.98", False), ("0.14.99", True)])

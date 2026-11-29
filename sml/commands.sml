@@ -315,8 +315,8 @@ fun exec_action_help () = print
   "Usage:\n\
   \  holbuild --remote-cache URL [GLOBAL OPTIONS] exec-action SPEC-SHA256\n\
   \      --cache-limit-gb N [--cache-reserve-gb N] [--cache-min-free-gb N]\n\
-  \      [--share-heaps | --share-deps-heap] [--pipeline] [--result FILE]\n\
-  \      [--spec-file FILE]\n\
+  \      [--share-heaps | --share-deps-heap] [--pipeline] [--last-host]\n\
+  \      [--result FILE] [--spec-file FILE]\n\
   \      [--ahead-parent INPUT_KEY:SPEC-SHA256 ... [--ahead-wait-seconds N]]\n\
   \  holbuild [GLOBAL OPTIONS] exec-action --sweep-only\n\
   \      --cache-limit-gb N [--cache-reserve-gb N] [--cache-min-free-gb N]\n\n\
@@ -350,6 +350,12 @@ fun exec_action_help () = print
   \                     parent's outline, and install nothing until the\n\
   \                     parent's entry is in and matches it. With --result\n\
   \                     FILE, create FILE.outline once the outline is out.\n\
+  \--last-host          This host ran the theory's latest action that saved\n\
+  \                     checkpoints: with --share-heaps, try the failed prefix\n\
+  \                     it recorded then before looking for one in the remote\n\
+  \                     cache. A record that fails the checks a remote one\n\
+  \                     would is deleted, and the remote cache asked. An\n\
+  \                     action that saves no checkpoints ignores it.\n\
   \--spec-file FILE     Take the spec from FILE instead of fetching it; refuse\n\
   \                     it (exit status 4) unless it hashes to SPEC-SHA256.\n\
   \--ahead-parent INPUT_KEY:SPEC-SHA256\n\
@@ -4465,9 +4471,10 @@ fun exec_action_command maxheap jobs args =
         | NONE => raise Error (label ^ " must be a non-negative integer")
     val sweep_only = List.exists (fn arg => arg = "--sweep-only") args
     val pipeline = List.exists (fn arg => arg = "--pipeline") args
+    val last_host = List.exists (fn arg => arg = "--last-host") args
     val deps_heap_only = List.exists (fn arg => arg = "--share-deps-heap") args
     val args = List.filter (fn arg => arg <> "--sweep-only" andalso arg <> "--pipeline" andalso
-                                      arg <> "--share-deps-heap") args
+                                      arg <> "--last-host" andalso arg <> "--share-deps-heap") args
     fun parse (opts as {spec, result, spec_file, limit, reserve, floor, share}) rest =
       case rest of
           [] => opts
@@ -4569,7 +4576,8 @@ fun exec_action_command maxheap jobs args =
        HolbuildBuildExec.exec_action
          {spec_sha256 = spec, spec_file = spec_file, result_file = result, cache_cap = cache_cap, share_heaps = share,
           deps_heap_only = deps_heap_only,
-          toolchain = toolchain, ahead_parents = rev (!ahead_parents), pipeline = pipeline})
+          toolchain = toolchain, ahead_parents = rev (!ahead_parents), pipeline = pipeline,
+          last_host = last_host})
       handle e =>
         (HolbuildStatus.message_stderr
            ("holbuild: exec-action failed: " ^

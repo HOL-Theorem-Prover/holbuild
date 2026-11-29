@@ -320,7 +320,7 @@ Sweep the worker cache only, as
 .B \-\-sweep\-only
 below says, and run no action.
 .TP
-.B exec\-action \fISPEC\-SHA256\fR \fB\-\-cache\-limit\-gb \fIN\fR [\fB\-\-cache\-reserve\-gb \fIN\fR] [\fB\-\-cache\-min\-free\-gb \fIN\fR] [\fB\-\-share\-heaps\fR | \fB\-\-share\-deps\-heap\fR] [\fB\-\-pipeline\fR] [\fB\-\-result \fIFILE\fR] [\fB\-\-spec\-file \fIFILE\fR] [\fB\-\-ahead\-parent \fIINPUT_KEY\fB:\fISPEC\-SHA256\fR ... [\fB\-\-ahead\-wait\-seconds \fIN\fR]]
+.B exec\-action \fISPEC\-SHA256\fR \fB\-\-cache\-limit\-gb \fIN\fR [\fB\-\-cache\-reserve\-gb \fIN\fR] [\fB\-\-cache\-min\-free\-gb \fIN\fR] [\fB\-\-share\-heaps\fR | \fB\-\-share\-deps\-heap\fR] [\fB\-\-pipeline\fR] [\fB\-\-last\-host\fR] [\fB\-\-result \fIFILE\fR] [\fB\-\-spec\-file \fIFILE\fR] [\fB\-\-ahead\-parent \fIINPUT_KEY\fB:\fISPEC\-SHA256\fR ... [\fB\-\-ahead\-wait\-seconds \fIN\fR]]
 Run the action specification stored in the remote cache as
 .I SPEC\-SHA256
 (see
@@ -412,6 +412,16 @@ With
 create
 .I FILE.outline
 once the outline is out.
+.TP
+.B \-\-last\-host
+This host ran the theory's latest action that saved checkpoints.
+With
+.BR \-\-share\-heaps ,
+try the failed prefix this host recorded then, under the published heap's
+family in the host store, before looking for one in the remote cache.
+The record is checked as a remote checkpoint is; one that fails is deleted
+and the remote cache asked.
+An action that saves no checkpoints ignores the record.
 .TP
 .BI \-\-result " FILE"
 Where to write the result record (default: standard output).
