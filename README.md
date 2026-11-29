@@ -827,7 +827,8 @@ allow_empty = false
   checking a named target or a `--check-only` one that resumes from a
   checkpoint installs none until the theory passes, since the checkpoint has
   them loaded (a host that may rebuild the checkpoint's heap with theory
-  modules installs them first); a script that loads one it didn't either reads a
+  modules installs them first, unless the check resumes from its failed
+  prefix on that heap); a script that loads one it didn't either reads a
   current copy the worker kept or fails to find its file, and then the worker
   installs them all and builds the theory again. A script that loads, by a
   path it builds itself, a theory its dependencies don't name may find an

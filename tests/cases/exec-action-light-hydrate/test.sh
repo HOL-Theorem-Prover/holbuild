@@ -351,8 +351,9 @@ hydrated unnamed full 2
 # built again: a failing check resumes from the checkpoint the copy's records
 # give, and reports its verdict; a passing one finds the install differs from
 # those records, an internal failure, which the retry, on the remote's copy,
-# passes.  So does a failing one on a host that may decline the checkpoint's
-# short deps heap, which installs the dependencies first to weigh it.
+# passes.  A failing one resumes so on a host that may decline the
+# checkpoint's short deps heap too: its failed prefix on that heap keeps
+# the heap, with nothing installed to weigh a decline.
 write_t "ALL_TAC >> ALL_TAC >> ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH"
 worker kept-pass
 expect_worker kept-pass 0 "status=built"
@@ -381,9 +382,11 @@ if [[ ${HOLBUILD_TEST_REQUIRE_THEORY_MODULES:-0} == 1 ]]; then
   find "$worker_cache/theory-modules" -mindepth 2 -maxdepth 2 -type f -name '[0-9a-fA-F]*-*' | grep -q . ||
     { echo "the host stored no theory module" >&2; exit 1; }
   run_spec kept-short keep
-  expect_worker kept-short 3 "status=failed" "failure=internal"
-  cat "$tmpdir/kept-short.result" "$tmpdir/kept-short.log" > "$tmpdir/kept-short.both"
-  require_grep "the dependencies installed differ from the records the build started from" "$tmpdir/kept-short.both"
+  expect_worker kept-short 1 "status=failed" "failure=proof"
+  require_grep "kept failure" "$tmpdir/kept-short.log"
+  hydrated kept-short 0 0
+  phases kept-short | grep -qx 'resfpn:1' ||
+    { echo "kept-short didn't resume from its failed prefix:" >&2; cat "$tmpdir/kept-short.result" >&2; exit 1; }
 fi
 restore_kept
 write_t "ALL_TAC >> ALL_TAC >> ALL_TAC >> ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH"

@@ -14262,7 +14262,9 @@ fun module_hash_record store =
    entry into this host's module store, and returns the files whose blob
    has another id and the digests of the blobs the cache has lost.
    DECLINES says whether the run leaves the published heap and its
-   checkpoints, to preload afresh (declines_short_heap). *)
+   checkpoints, to preload afresh (declines_short_heap); on a short heap
+   whose checkpoint index lists a failed prefix ahead of any deeper
+   checkpoint, it is asked only when no such failed prefix restores. *)
 fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key, index_key, standalone_key, base_state,
                                               deps_key, deps_loaded, module_store,
                                               requested_timeout, candidates, theory, ...} : shared_context) resumes
@@ -14579,8 +14581,9 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
     (* Without an index (a heap published before there were any) every
        candidate is probed.  Every build of the theory replaces the index,
        so the cache is asked to check its copy: one in front of the store
-       may still hold an index from before the last build's publish. *)
-    fun listed [] = []
+       may still hold an index from before the last build's publish.  Also
+       says whether an index was read. *)
+    fun listed [] = ([], false)
       | listed candidates =
           let val count = Int.toString (length candidates)
           in
@@ -14592,7 +14595,7 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                   (add_restore_step "rstindexn" 0;
                    HolbuildStatus.message_stdout
                      ("no shared checkpoint index: probing all " ^ count ^ " candidates\n");
-                   candidates)
+                   (candidates, false))
               | SOME keys =>
                   let
                     val _ = add_restore_step "rstindexn" 1
@@ -14602,7 +14605,7 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                     HolbuildStatus.message_stdout
                       ("shared checkpoint index lists " ^ Int.toString (length kept) ^ " of " ^ count ^
                        " candidates\n");
-                    kept
+                    (kept, true)
                   end
           end
     fun try_heap heap =
@@ -14634,11 +14637,41 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                           warn ("could not restore the shared heap: " ^ General.exnMessage e); NONE)) of
            NONE => no_files
          | SOME heap =>
-             if declines {key = heap_key, heap = heap, entry = text} then (lookup := "declined"; no_files)
-             else
-               case first_window heap (if resumes then listed candidates else []) of
-                   SOME restored => restored
-                 | NONE => if modules_given_up () then (lookup := "stale"; no_files) else try_heap heap)
+             let
+               fun given_up () = (lookup := "stale"; no_files)
+               fun declined () = declines {key = heap_key, heap = heap, entry = text}
+               fun rest resumable =
+                 case first_window heap resumable of
+                     SOME restored => restored
+                   | NONE => if modules_given_up () then given_up () else try_heap heap
+               fun leading_prefixes (c :: cs) =
+                     if #kind c = "failed_prefix"
+                     then let val (prefixes, others) = leading_prefixes cs in (c :: prefixes, others) end
+                     else ([], c :: cs)
+                 | leading_prefixes [] = ([], [])
+               (* An edit's failed prefix that the index lists ahead of any
+                  deeper checkpoint, on a short heap, resumes before the
+                  decline is judged: a decline would replay the theory. *)
+               val short_listed =
+                 if resumes andalso short_heap_entry false text then SOME (listed candidates) else NONE
+               val (prefixes, others) =
+                 case short_listed of
+                     SOME (listed_candidates, true) => leading_prefixes listed_candidates
+                   | SOME (listed_candidates, false) => ([], listed_candidates)
+                   | NONE => ([], [])
+             in
+               if null prefixes then
+                 if declined () then (lookup := "declined"; no_files)
+                 else rest (if Option.isSome short_listed then others
+                            else if resumes then #1 (listed candidates) else [])
+               else
+                 case first_window heap prefixes of
+                     SOME restored => restored
+                   | NONE =>
+                       if modules_given_up () then given_up ()
+                       else if declined () then (lookup := "declined"; no_files)
+                       else rest others
+             end)
       handle RefreshHeap fresh =>
         (wipe ();
          case fresh of

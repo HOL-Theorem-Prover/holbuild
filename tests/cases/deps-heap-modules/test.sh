@@ -229,9 +229,9 @@ server_pids+=("$server_pid")
 worker=$tmpdir/worker
 # exec_theory THEORY NAME [unshared] [tool cache name]: exec-action of THEORY's current spec
 # on W, sharing heaps unless told otherwise, after A's on another worker if
-# A has one.
+# A has one.  With proof_fails=1, THEORY's proof fails.
 exec_theory() {
-  local theory=$1 name=$2 batch=$tmpdir/$2.batch spec dep cache share=(--share-heaps) options=()
+  local theory=$1 name=$2 batch=$tmpdir/$2.batch spec dep cache share=(--share-heaps) options=() want
   [[ ${3:-} != unshared ]] || share=()
   [[ -z ${4:-} ]] || options=(--tool-cache "$4")
   (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload \
@@ -243,10 +243,13 @@ exec_theory() {
     cache=$worker
     [[ $dep == "$theory" ]] || cache=$tmpdir/worker-deps
     link_hol_toolchain_cache "$cache"
+    want='status=(built|cached)'
+    [[ $dep != "$theory" || ${proof_fails:-0} != 1 ]] || want='failure=proof'
     HOLBUILD_CACHE=$cache "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$spec" ${share[@]+"${share[@]}"} \
       --cache-limit-gb 1000 --result "$tmpdir/$name-$dep.result" > "$tmpdir/$name-$dep.log" 2>&1 ||
+      [[ $want == failure=proof ]] ||
       { cat "$tmpdir/$name-$dep.log" "$tmpdir/$name-$dep.result" >&2; return 1; }
-    grep -qxE 'status=(built|cached)' "$tmpdir/$name-$dep.result" ||
+    grep -qxE "$want" "$tmpdir/$name-$dep.result" ||
       { cat "$tmpdir/$name-$dep.result" "$tmpdir/$name-$dep.log" >&2; return 1; }
   done
 }
@@ -860,3 +863,75 @@ fi
 require_grep 'restored shared' "$tmpdir/kept-B.log"
 [[ $(declined | wc -l) -eq 1 ]] ||
   { echo "W recorded the declined heap again:" >&2; declined >&2; exit 1; }
+
+# An edit's own failed prefix on a short heap resumes rather than the heap
+# being declined, which would replay B up to it.  B fails on the short heap
+# W keeps (it declined it once), publishing a failed prefix on it; with the
+# decline forgotten, the next failing edit resumes from that prefix.
+cp "$tmpdir/short.entry" "$short_entry"
+rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
+break_b
+proof_fails=1 exec_theory B broken
+require_grep 'restored shared' "$tmpdir/broken-B.log"
+rm -f $(declined)
+rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
+sed -i 's/b_second broken/b_second still broken/' "$project/src/BScript.sml"
+proof_fails=1 exec_theory B rebroken
+phase rebroken-B 'resfpn:1'
+if grep -qE '^phase-ms=(.*,)?rstheapdeclinen:' "$tmpdir/rebroken-B.result"; then
+  echo "rebroken-B declined the short heap under its failed prefix" >&2; cat "$tmpdir/rebroken-B.result" >&2; exit 1
+fi
+[[ -z $(declined) ]] || { echo "rebroken-B kept a decline:" >&2; declined >&2; exit 1; }
+# Each check below starts from the store as rebroken-B left it.
+cp -a "$tmpdir/remote/ac" "$tmpdir/ac-rebroken"
+from_rebroken() {
+  find "$tmpdir/remote/ac" -type f -delete
+  cp -a "$tmpdir/ac-rebroken/." "$tmpdir/remote/ac/"
+  rm -f $(declined)
+  rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
+}
+# A failed prefix the index lists that no longer restores leaves the
+# decline to be judged.
+for entry in $(grep -lx "blob=$short_heap heap.*" "$tmpdir"/remote/ac/*); do
+  [[ $entry == "$short_entry" ]] || rm "$entry"
+done
+rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
+sed -i 's/b_second still broken/b_second broken once more/' "$project/src/BScript.sml"
+proof_fails=1 exec_theory B unrestored
+phase unrestored-B 'rstheapdeclinen:1'
+# The repaired proof resumes from the failed prefix too, and publishes the
+# checkpoints past it (here, after b_second, which a theorem added after it
+# gives).  The index keeps listing the failed prefix, but a later build
+# lists those deeper checkpoints ahead of it, so the decline is judged
+# first, and the host replaces the short heap once.
+from_rebroken
+edit_b repaired
+cat >> "$project/src/BScript.sml" <<'SML'
+
+Theorem b_third:
+  T
+Proof
+  simp[]
+QED
+SML
+exec_theory B repaired
+phase repaired-B 'resfpn:1'
+if grep -qE '^phase-ms=(.*,)?rstheapdeclinen:' "$tmpdir/repaired-B.result"; then
+  echo "repaired-B declined the short heap under its failed prefix" >&2; cat "$tmpdir/repaired-B.result" >&2; exit 1
+fi
+rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
+echo '(* salted *)' >> "$project/src/BScript.sml"
+exec_theory B salted
+phase salted-B 'rstheapdeclinen:1'
+sed -i -e '/^(\* salted \*)$/d' -e '/^Theorem b_third:/,/^QED$/d' "$project/src/BScript.sml"
+# Without the heap's checkpoint index every candidate is probed, among them
+# a failed prefix in each theorem, so nothing says the edit has one: the
+# short heap is declined.
+from_rebroken
+indexes=$(grep -lx 'holbuild-shared-checkpoint-index-v1' "$tmpdir"/remote/ac/* || true)
+[[ -n $indexes ]] || { echo "no checkpoint index was published" >&2; exit 1; }
+rm -f $indexes
+break_b
+proof_fails=1 exec_theory B unindexed
+require_grep 'no shared checkpoint index' "$tmpdir/unindexed-B.log"
+phase unindexed-B 'rstheapdeclinen:1'
