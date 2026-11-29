@@ -3054,6 +3054,21 @@ def test_process_tree_leaves_out_a_forked_child_that_execs_during_the_recount(mo
     assert worker.process_tree_anon_kib({1, 2}, 140) == (100, ("proc-1", 1, 100))
 
 
+def test_an_exited_forked_child_is_no_longer_forked_before_exec() -> None:
+    # A zombie keeps PF_FORKNOEXEC, but its memory went back to its parent.
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    try:
+        deadline = time.monotonic() + 10
+        while state(pid) != "Z" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert state(pid) == "Z"
+        assert not worker.forked_before_exec(pid)
+    finally:
+        os.waitpid(pid, 0)
+
+
 def test_worker_reaps_the_action_when_the_memory_sampler_cannot_start(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:

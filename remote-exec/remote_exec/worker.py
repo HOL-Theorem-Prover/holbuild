@@ -1086,14 +1086,16 @@ def proc_stat_fields(path: str) -> list[bytes]:
     return data[data.rindex(b")") + 2:].split()
 
 
-# The kernel's PF_FORKNOEXEC task flag: the process was forked and hasn't called execve yet.
+# The kernel's task flags: PF_EXITING, set before an exiting process gives up its memory, and PF_FORKNOEXEC, the
+# process was forked and hasn't called execve (which a zombie keeps).
+PF_EXITING = 0x4
 PF_FORKNOEXEC = 0x40
 
 
 def forked_before_exec(pid: int) -> bool:
-    """Whether process ``pid`` was forked and hasn't exec'd yet; False once it's gone."""
+    """Whether process ``pid`` was forked and hasn't exec'd yet, nor started to exit; False once it's gone."""
     with contextlib.suppress(OSError, ValueError, IndexError):
-        return bool(int(proc_stat_fields(f"/proc/{pid}/stat")[6]) & PF_FORKNOEXEC)
+        return int(proc_stat_fields(f"/proc/{pid}/stat")[6]) & (PF_FORKNOEXEC | PF_EXITING) == PF_FORKNOEXEC
     return False
 
 
