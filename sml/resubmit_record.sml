@@ -435,7 +435,14 @@ fun compare_outcomes () =
   case ready () of
       NONE => ()
     | SOME _ =>
-        if not (!exported_once) then compare "action_bytes" false "the full path exported no action"
+        (* A build that stopped before the full path's export, as when it
+           was interrupted or failed to plan, made no choice to compare;
+           one that passed without exporting sent nothing the fast path
+           would have. *)
+        if not (!exported_once) then
+          if !HolbuildCommandSummary.exit_code = 0
+          then compare "action_bytes" false "the full path exported no action"
+          else detail := "outcomes: not compared, the build stopped before the full path's export" :: !detail
         else if not (List.exists (fn (field, matched) => field = "action_bytes" andalso matched) (!compared)) then ()
         (* A batch that never finished the action, as when the build was
            interrupted, or the batch cancelled or abandoned for a local
