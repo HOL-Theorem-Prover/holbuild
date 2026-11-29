@@ -29,7 +29,7 @@ val _ =
   case OS.Process.getEnv "WAIT_SECONDS" of
       SOME seconds =>
         (* The wait alone, with a deadline the test can afford. *)
-        write (case BE.await_shared_heap remote heap_key
+        write (case BE.await_shared_heap (fn read => read ()) remote heap_key
                       (Time.+ (Time.now (), Time.fromSeconds (valOf (LargeInt.fromString seconds)))) of
                    (_, verdict) => verdict)
     | NONE =>
