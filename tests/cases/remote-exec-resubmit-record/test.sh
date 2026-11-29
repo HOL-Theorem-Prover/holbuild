@@ -198,8 +198,10 @@ write_b 2u
 HOLBUILD_TEST_RESUBMIT_SAMPLE=0 HOLBUILD_TIMING_LOG="$tmpdir/fast.timing" check fast 0
 shadow fast state=submitted sampled=False matches=1 mismatches=0 fields.input_key=match
 ! grep -q "name=action_spec.export" "$tmpdir/fast.timing" || { echo "the full path exported" >&2; exit 1; }
-first_phases=$(grep -o 'name=[a-z_.]*' "$tmpdir/fast.timing" | grep -n -m1 -e 'name=remote_exec.submit' -e 'name=plan.record' || true)
-[[ $first_phases == *remote_exec.submit ]] || { echo "the batch wasn't sent before planning: $first_phases" >&2; exit 1; }
+submit_at=$(grep -o 'name=[a-z_.]*' "$tmpdir/fast.timing" | grep -n -m1 -x 'name=remote_exec.submit' | cut -d: -f1 || true)
+plan_at=$(grep -o 'name=[a-z_.]*' "$tmpdir/fast.timing" | grep -n -m1 -x 'name=plan.record' | cut -d: -f1 || true)
+[[ -n $submit_at && -n $plan_at && $submit_at -lt $plan_at ]] ||
+  { echo "the batch wasn't sent before planning: submit at ${submit_at:-none}, plan.record at ${plan_at:-none}" >&2; exit 1; }
 [[ $(ls "$state"/*.batch | wc -l) -eq $((batches_before + 1)) ]] || { echo "not one batch sent" >&2; exit 1; }
 write_b 3u A 'FAIL_TAC "edit 3u"'
 HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check fast-fail 1
@@ -301,6 +303,18 @@ write_b 17 'A bool'
 check missing 0
 shadow missing state=declined "reason=the batch came back for missing inputs" fields.action_bytes=match
 require_grep "resubmitting" "$tmpdir/missing.log"
+# The fast batch sends no dependencies: an ancestor it finds missing goes to
+# the full path's export, which finds it published, and nothing is rebuilt
+# or dropped from the local cache.
+key_a=$(sed -n 's/^input_key=//p' "$project/.holbuild/dep/rr/src/AScript.sml.key")
+[[ -d "$HOLBUILD_CACHE/actions/$key_a" ]] || { echo "A has no local cache entry" >&2; exit 1; }
+echo "rr:BTheory theory $key_a" > "$state/fail-missing"
+write_b 17a 'A bool'
+check missing-ancestor 0
+shadow missing-ancestor state=declined "reason=the batch came back for missing inputs"
+require_grep "resubmitting" "$tmpdir/missing-ancestor.log"
+if grep -q "rebuilt or rechecked" "$tmpdir/missing-ancestor.log"; then cat "$tmpdir/missing-ancestor.log" >&2; exit 1; fi
+[[ -d "$HOLBUILD_CACHE/actions/$key_a" ]] || { echo "A's local cache entry was dropped" >&2; exit 1; }
 
 # An edit landing after the batch ran, before the check reads its answer.
 gate=$tmpdir/followed-gate

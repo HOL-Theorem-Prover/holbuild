@@ -1903,7 +1903,8 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
         (* The plan, and the fast path's batch if the plan sends the same
            action; else that batch is cancelled, for the full path to send
            its own, and the decline noted. *)
-        fun cancel_fast batch_id = (HolbuildRemoteExec.unregister (); ignore (HolbuildRemoteExec.cancel url batch_id))
+        (* Registered until its cancel answers, for an interrupt then to cancel it. *)
+        fun cancel_fast batch_id = (ignore (HolbuildRemoteExec.cancel url batch_id); HolbuildRemoteExec.unregister ())
         fun plan_and_confirm () =
           let
             val planned as ({plan, ...}, _, keys) = plan_build_with true
@@ -2323,6 +2324,9 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
             val misfits = ref []
             (* The input keys of every batch this build submitted. *)
             val submitted_keys = ref ([] : string list)
+            (* Whether the batch followed is the fast path's, which sent no
+               dependencies. *)
+            val following_fast = ref false
             (* The input keys of the "theory <key>" items of a resubmission. *)
             fun theory_keys items =
               List.mapPartial (fn item => if String.isPrefix "theory " item
@@ -2339,6 +2343,8 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
               let
                 val (outcome, batch_logs, seen_logs, misfit, settled, failure_spans, early) = follow in_batch batch_id
                 val _ = HolbuildResubmit.check_followed ()
+                val fast = !following_fast
+                val _ = following_fast := false
                 val failed =
                   case outcome of
                       (HolbuildRemoteExec.Failed (_, failures), _) => map #input_key failures
@@ -2381,14 +2387,18 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                     val _ = if resubmit andalso misfit then misfits := theory_keys missing @ !misfits else ()
                     val _ = if resubmit then HolbuildResubmit.note_decline "the batch came back for missing inputs" else ()
                     (* Every theory a resubmission was for is rebuilt again: a batch
-                       that fails may have cancelled an earlier one's repair. *)
+                       that fails may have cancelled an earlier one's repair.
+                       The fast batch sent no dependencies, so what it missed
+                       goes first to the full path's export, which checks and
+                       republishes the local entries an expired remote one
+                       needs: nothing is rebuilt or dropped for it. *)
                     val forced =
-                      if not resubmit then []
+                      if not resubmit orelse fast then []
                       else
                         HolbuildBuildExec.theory_keys_depending_on build_options tc project plan keys toolchain_key
                           {missing = theory_keys (List.concat (missing :: retried)), misfits = !misfits}
                     val missing_blob = resubmit andalso List.exists (fn item => item = "blob") missing
-                    val final = null forced andalso not missing_blob
+                    val final = not (resubmit andalso fast) andalso null forced andalso not missing_blob
                     (* Last, after the required restores and failure logs. *)
                     fun restore_finished_logs () =
                       if final then
@@ -2432,7 +2442,7 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                          HolbuildBuildExec.drop_local_cache_entries forced;
                          resubmitted_logs := logs;
                          resubmitted_from := SOME (batch_id, seen_logs);
-                         export_and_submit (missing :: retried) false NONE skip forced)
+                         export_and_submit (if fast then retried else missing :: retried) false NONE skip forced)
                   end
                 | (HolbuildRemoteExec.Cancelled (cancelled_logs, _), progress) =>
                     let val reason = "batch " ^ batch_id ^ " cancelled; " ^ finished progress
@@ -2617,6 +2627,7 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                              | e => HolbuildResubmit.export_failed (General.exnMessage e)
                       else ();
                       submitted_keys := [key];
+                      following_fast := true;
                       HolbuildRemoteExec.while_followed url batch_id (fn () => finish [] [] (SOME [key]) batch_id)
                     end
                 | (NONE, NONE) => export_and_submit [] (not detach) NONE [] [])

@@ -2409,7 +2409,10 @@ moved. When it can, this fast path uploads the action's spec, script and
 scratch inputs and sends its batch before planning; the plan is made while
 the batch runs, and the build then follows the batch, restores its outputs
 and reports a failure as any other. A plan whose input key for the theory
-differs from the fast path's has the batch cancelled and sends its own.
+differs from the fast path's has the batch cancelled and sends its own. The
+fast path's batch carries no dependencies, so when it comes back for a
+missing input the full path's export sends the next batch, publishing the
+local entries it needs, before anything is rebuilt.
 The summary's `resubmit_shadow` says how it went. `state` is `submitted`
 when the fast path's batch decided the build, and `declined` with a `reason`
 when the full path did (no record, a changed toolchain, action toolchain
