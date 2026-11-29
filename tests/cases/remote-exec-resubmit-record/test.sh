@@ -292,10 +292,23 @@ check current 0
 shadow current state=declined "reason=the theory's outputs are current or a cache holds the action" matches=0
 echo "PASS a full path that sends no action needn't run is a decline"
 
-# An interrupted check has no answer from its batch to compare.
+
+# With --json, the event streams are compared too.
+write_b 20 'A bool'
+check json-reset 0 --json
+shadow json-reset state=declined "reason=the execution options changed"
+write_b 21 'A bool'
+check json 0 --json
+shadow json state=compared matches=5 mismatches=0 "${all_fields[@]}"
+require_grep '"event"' "$tmpdir/json.log"
+echo "PASS fast path matches the full path's --json events"
+
+# An interrupted check has no answer from its batch to compare.  Last, as
+# its abandoned batch still runs once released; with --json, as the record
+# the check before wrote.
 touch "$state/hold"
 write_b 22 'A bool'
-check held 1 &
+check held 1 --json &
 held_pid=$!
 for _ in {1..600}; do
   grep -q "remote batch" "$tmpdir/held.log" 2>/dev/null && break
@@ -308,13 +321,3 @@ rm "$state/hold"
 shadow held state=compared matches=1 mismatches=0 fields.action_bytes=match \
   "detail=outcomes: not compared, the batch didn't finish the action"
 echo "PASS an interrupted check leaves the outcomes uncompared"
-
-# With --json, the event streams are compared too.
-write_b 20 'A bool'
-check json-reset 0 --json
-shadow json-reset state=declined "reason=the execution options changed"
-write_b 21 'A bool'
-check json 0 --json
-shadow json state=compared matches=5 mismatches=0 "${all_fields[@]}"
-require_grep '"event"' "$tmpdir/json.log"
-echo "PASS fast path matches the full path's --json events"
