@@ -2422,10 +2422,10 @@ blobs), `verdict`, `diagnostics`, `exit_status` and `json_events`, counted in
 `fast_ms` is the fast path's time. Both paths share one batch, so the fast
 path's verdict and exit status are the batch's answer for its action, and
 its diagnostics and events are the build's own: those can differ from the
-full path's only when the script changed while the build ran. A build that
-failed with no failure to report while its batch hadn't finished the
-action, as when it was interrupted, leaves the outcomes uncompared, and
-`detail` says so.
+full path's only when the script changed while the build ran. A build
+whose batch never finished the action, as when it was interrupted, or the
+batch was cancelled and the build went on locally, leaves the outcomes
+uncompared, and `detail` says so.
 
 Supervisors can set `HOLBUILD_COMMAND_RECORD` to a destination file and
 `HOLBUILD_COMMAND_RECORD_PID` to the process ID which will exec holbuild.
