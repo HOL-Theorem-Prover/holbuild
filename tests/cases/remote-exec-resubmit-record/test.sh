@@ -14,7 +14,8 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() {
-  for pid in ${server_pid:-} ${coordinator_pid:-} ${landed_pid:-}; do
+  rm -f "${state:-}/hang"
+  for pid in ${server_pid:-} ${coordinator_pid:-} ${landed_pid:-} ${held_pid:-}; do
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   done
@@ -100,12 +101,13 @@ SML
 }
 
 # check NAME EXPECTED-EXIT [BUILD-ARGS...]: a remote check of BTheory, its
-# output in NAME.log and its command summary in NAME.json; it runs the binary
-# itself, not the suite's timing wrapper, for its own PID's record.
+# output in NAME.log, its command summary in NAME.json and its PID in NAME.pid;
+# it runs the binary itself, not the suite's timing wrapper, for its own
+# PID's record.
 check() {
   local name=$1 code=$2 status=0
   shift 2
-  (cd "$project" && HOLBUILD_COMMAND_RECORD="$tmpdir/$name.json" exec env HOLBUILD_COMMAND_RECORD_PID=$BASHPID \
+  (cd "$project" && echo "$BASHPID" > "$tmpdir/$name.pid" && HOLBUILD_COMMAND_RECORD="$tmpdir/$name.json" exec env HOLBUILD_COMMAND_RECORD_PID=$BASHPID \
      "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" build --remote-exec "$coordinator" --remote-only "$@" BTheory) \
     > "$tmpdir/$name.log" 2>&1 || status=$?
   if [[ $status -ne $code ]]; then
@@ -278,12 +280,16 @@ shadow landed state=declined "reason=an edit landed while the check ran" fields.
   fields.verdict=mismatch fields.diagnostics=mismatch fields.exit_status=mismatch fields.json_events=mismatch
 echo "PASS fast path declines on each change it can't take"
 
-# A full path that sends no action (the script is back to a version the
-# cache holds) differs from the fast path's.
+# A full path that sends no action, as the script is back to a version the
+# cache holds or the theory's outputs are current, has the fast path
+# decline too.
 write_b 16 'A bool'
 check cached 0
-shadow cached state=compared matches=0 mismatches=1 fields.action_bytes=mismatch "detail~action_bytes: the full path"
-echo "PASS a full path that sends no action is counted as a mismatch"
+shadow cached state=declined "reason=the theory's outputs are current or a cache holds the action" matches=0
+check current 0
+shadow current state=declined "reason=the theory's outputs are current or a cache holds the action" matches=0
+echo "PASS a full path that sends no action needn't run is a decline"
+
 
 # With --json, the event streams are compared too.
 write_b 20 'A bool'
@@ -294,3 +300,45 @@ check json 0 --json
 shadow json state=compared matches=5 mismatches=0 "${all_fields[@]}"
 require_grep '"event"' "$tmpdir/json.log"
 echo "PASS fast path matches the full path's --json events"
+
+# A full path that sends no action as the outputs are current, while the
+# fast path's input key for the theory isn't the plan's, still differs.
+record_file=$(ls -d "$project"/.holbuild/resubmit/*)
+cp "$record_file" "$tmpdir/record.saved"
+python3 - "$record_file" <<'PY'
+import sys
+path = sys.argv[1]
+lines = open(path).read().split("\n")
+for i, line in enumerate(lines):
+    if line.startswith("a"):
+        fields = line[1:].split("\x01")
+        items = fields[0].split("\x02")
+        items[0] += " spoiled"
+        fields[0] = "\x02".join(items)
+        lines[i] = "a" + "\x01".join(fields)
+open(path, "w").write("\n".join(lines))
+PY
+check stale-key 0 --json
+shadow stale-key state=compared matches=0 mismatches=1 fields.action_bytes=mismatch \
+  "detail~action_bytes: the full path sent 0 actions; input key: plan "
+cp "$tmpdir/record.saved" "$record_file"
+echo "PASS an empty export under another input key is a mismatch"
+
+# An interrupted check has no answer from its batch to compare: the batch
+# stays running (hang) until the client is killed.  With --json, as the
+# record the check before wrote.
+touch "$state/hang"
+write_b 22 'A bool'
+check held 1 --json &
+held_pid=$!
+for _ in {1..600}; do
+  grep -q "remote batch" "$tmpdir/held.log" 2>/dev/null && break
+  sleep 0.1
+done
+require_grep "remote batch" "$tmpdir/held.log"
+kill -TERM "$(< "$tmpdir/held.pid")"
+wait "$held_pid"
+rm "$state/hang"
+shadow held state=compared matches=1 mismatches=0 fields.action_bytes=match \
+  "detail=outcomes: not compared, the batch didn't finish the action"
+echo "PASS an interrupted check leaves the outcomes uncompared"
