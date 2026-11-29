@@ -2909,7 +2909,7 @@ def test_an_action_s_time_is_split_around_its_hol_child(
     seconds = phases.take()
     assert server.completed == [RECORD]
     assert seconds["before_hol"] >= 0.5 and seconds["hol"] >= 1 and seconds["after_hol"] >= 0.5
-    assert timed_phases == ["lease", "release", "complete", "lease"]
+    assert timed_phases == ["lease", "release", "lease", "complete", "lease"]  # the wait for protection before exec-action
     assert seconds["exec"] == 0
     assert sum(seconds.values()) == pytest.approx(time.monotonic() - started, abs=0.5)
 
