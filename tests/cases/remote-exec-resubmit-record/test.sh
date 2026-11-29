@@ -14,7 +14,8 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() {
-  for pid in ${server_pid:-} ${coordinator_pid:-} ${landed_pid:-}; do
+  rm -f "${state:-}/hold"
+  for pid in ${server_pid:-} ${coordinator_pid:-} ${landed_pid:-} ${held_pid:-}; do
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   done
@@ -29,6 +30,7 @@ use_case_cache "$tmpdir/cache"
 # fails; a theory named in fail-missing ("THEORY blob SHA256") is first
 # reported missing that blob, once, and one named in fail-kind ("THEORY
 # KIND") fails once with that kind and no log, as a worker out of memory.
+# While a file named hold exists, an action waits before it runs.
 state=$tmpdir/coordinator
 mkdir -p "$state" "$tmpdir/worker-cwd"
 link_hol_toolchain_cache "$tmpdir/worker-cache"
@@ -37,6 +39,7 @@ cat > "$tmpdir/run-batch" <<SH
 set -eu
 cd "$tmpdir/worker-cwd"
 awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec theory; do
+  for _ in {1..600}; do [[ -e "$state/hold" ]] || break; sleep 0.1; done
   if [[ -e "$state/fail-missing" && "\$(cut -d' ' -f1 "$state/fail-missing")" == "\$theory" ]]; then
     cut -d' ' -f2- "$state/fail-missing" > "$state/missing"
     rm "$state/fail-missing"
@@ -100,12 +103,13 @@ SML
 }
 
 # check NAME EXPECTED-EXIT [BUILD-ARGS...]: a remote check of BTheory, its
-# output in NAME.log and its command summary in NAME.json; it runs the binary
-# itself, not the suite's timing wrapper, for its own PID's record.
+# output in NAME.log, its command summary in NAME.json and its PID in NAME.pid;
+# it runs the binary itself, not the suite's timing wrapper, for its own
+# PID's record.
 check() {
   local name=$1 code=$2 status=0
   shift 2
-  (cd "$project" && HOLBUILD_COMMAND_RECORD="$tmpdir/$name.json" exec env HOLBUILD_COMMAND_RECORD_PID=$BASHPID \
+  (cd "$project" && echo "$BASHPID" > "$tmpdir/$name.pid" && HOLBUILD_COMMAND_RECORD="$tmpdir/$name.json" exec env HOLBUILD_COMMAND_RECORD_PID=$BASHPID \
      "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" build --remote-exec "$coordinator" --remote-only "$@" BTheory) \
     > "$tmpdir/$name.log" 2>&1 || status=$?
   if [[ $status -ne $code ]]; then
@@ -278,12 +282,32 @@ shadow landed state=declined "reason=an edit landed while the check ran" fields.
   fields.verdict=mismatch fields.diagnostics=mismatch fields.exit_status=mismatch fields.json_events=mismatch
 echo "PASS fast path declines on each change it can't take"
 
-# A full path that sends no action (the script is back to a version the
-# cache holds) differs from the fast path's.
+# A full path that sends no action, as the script is back to a version the
+# cache holds or the theory's outputs are current, has the fast path
+# decline too.
 write_b 16 'A bool'
 check cached 0
-shadow cached state=compared matches=0 mismatches=1 fields.action_bytes=mismatch "detail~action_bytes: the full path"
-echo "PASS a full path that sends no action is counted as a mismatch"
+shadow cached state=declined "reason=the theory's outputs are current or a cache holds the action" matches=0
+check current 0
+shadow current state=declined "reason=the theory's outputs are current or a cache holds the action" matches=0
+echo "PASS a full path that sends no action needn't run is a decline"
+
+# An interrupted check has no answer from its batch to compare.
+touch "$state/hold"
+write_b 22 'A bool'
+check held 1 &
+held_pid=$!
+for _ in {1..600}; do
+  grep -q "remote batch" "$tmpdir/held.log" 2>/dev/null && break
+  sleep 0.1
+done
+require_grep "remote batch" "$tmpdir/held.log"
+kill -TERM "$(< "$tmpdir/held.pid")"
+wait "$held_pid"
+rm "$state/hold"
+shadow held state=compared matches=1 mismatches=0 fields.action_bytes=match \
+  "detail=outcomes: not compared, the batch didn't finish the action"
+echo "PASS an interrupted check leaves the outcomes uncompared"
 
 # With --json, the event streams are compared too.
 write_b 20 'A bool'
