@@ -248,6 +248,7 @@ class Claim:
     max_heap_mb: int | None
     ahead_parents: tuple[AheadParent, ...] = ()  # empty unless the action was claimed ahead of these parents
     pipeline: bool = False  # build pipelined where the spec allows it; see Settings.pipeline
+    last_host: bool = False  # the claiming host ran the theory's latest action that saved checkpoints (_level 3)
 
 
 @dataclass(frozen=True)
@@ -1844,7 +1845,8 @@ class Coordinator:
                         worker=worker,
                     )
                     if row is not None:
-                        claimed = await self._lease(conn, row, worker)
+                        last_host = host_id is not None and self._level(host_id, row.theory) == 3
+                        claimed = await self._lease(conn, row, worker, last_host=last_host)
             except BaseException:
                 if row is not None and row.hold is not None:  # the build stays ready
                     ranking.theories.setdefault(row.hold[0], row.theory)
@@ -1988,10 +1990,16 @@ class Coordinator:
         return claimed, False
 
     async def _lease(
-        self, conn: AsyncConnection, row: _Claimed, worker: str, ahead_parents: tuple[AheadParent, ...] = ()
+        self,
+        conn: AsyncConnection,
+        row: _Claimed,
+        worker: str,
+        ahead_parents: tuple[AheadParent, ...] = (),
+        *,
+        last_host: bool = False,
     ) -> Claim:
         """Record a lease for the action locked by this transaction, claimed ahead of ``ahead_parents`` when there
-        are any.
+        are any, from the theory's last host if ``last_host`` (see Claim.last_host).
 
         A plain claim of an action a claim ahead left waiting isn't one ahead; one abandoned stays so. Its waiting
         children, which may now be claimed ahead, are left to the claims ahead's next read (see _ahead_candidates):
@@ -2025,7 +2033,7 @@ class Coordinator:
         )
         return Claim(
             token, row.batch_id, row.spec_sha256, row.input_key, row.theory, self.settings.lease_seconds, row.max_heap_mb,
-            ahead_parents, self.settings.pipeline and bool(pipelined),
+            ahead_parents, self.settings.pipeline and bool(pipelined), last_host,
         )
 
     async def _claim_ahead(

@@ -198,11 +198,12 @@ resumed() {
 store_intact() {
   local blob
   while read -r blob; do
-    [[ -f $blob ]] || { echo "version $1 removed store blob $blob" >&2; exit 1; }
+    [[ -e $blob ]] || { echo "version $1 removed store blob $blob" >&2; exit 1; }
   done < <(cat "$tmpdir/$1.store"
            [[ -z $trace_links ]] ||
              sed -n 's/^[a-z]*(\(AT_FDCWD, \)\?"\([^"]*checkpoint-store\/[^"]*\)".* = 0$/\2/p' "$tmpdir/$1.links".*)
   for blob in "$shared"/checkpoint-store/*/*; do
+    [[ -f $blob ]] || continue  # a family's records/ directory
     [[ $(sha256sum < "$blob" | cut -c1-64) == "$(basename "$blob")" ]] || {
       echo "version $1 changed store blob $blob" >&2; exit 1; }
   done
