@@ -149,12 +149,24 @@ record() {
   printf '%s' "$found"
 }
 
+# read_selected NAME: NAME's restore read the cache's entry of the failed
+# prefix it resumed from (whose address in the cache is the hash of its
+# key).  The restore's reads are those before the action's first upload;
+# the publish after it reads that entry again, to replace it with the
+# prefix the run leaves.
+read_selected() {
+  local key
+  key=$(sed -n 's/^holbuild resume: selected shared failed_prefix checkpoint \([0-9a-f]*\)$/\1/p' "$tmpdir/$1.log")
+  [[ -n "$key" ]] || { echo "$1 named no selected checkpoint:" >&2; cat "$tmpdir/$1.log" >&2; exit 1; }
+  key=$(printf 'holbuild-remote-ac-v1\n%s\n' "$key" | sha256sum | cut -d' ' -f1)
+  awk '/^PUT /{exit} {print}' "$tmpdir/$1.requests" | grep -q "^GET /ac/$key"
+}
+
 # from_record NAME [THEOREM]: NAME resumed from its host's record (a prefix
 # in THEOREM, t3 by default), counted no refusal, and of the remote entries
 # read only the deps heap's: neither the checkpoint index nor the entry of
 # the prefix it resumed from.
 from_record() {
-  local key
   require_grep "holbuild resume: restored local failed_prefix record" "$tmpdir/$1.log"
   require_grep "from: failed-prefix checkpoint in ${2:-t3}" "$tmpdir/$1.log"
   [[ "$(phase_ms "$1" rstlocaln)" == 1 && -z "$(phase_ms "$1" rstlocalrejn)" ]] || {
@@ -164,10 +176,8 @@ from_record() {
   fi
   [[ "$(phase_ms "$1" rstgetn)" == 1 ]] || {
     echo "$1 read $(phase_ms "$1" rstgetn) entries restoring, wanted the heap's only" >&2; exit 1; }
-  key=$(sed -n 's/^holbuild resume: selected shared failed_prefix checkpoint \([0-9a-f]*\)$/\1/p' "$tmpdir/$1.log")
-  [[ -n "$key" ]] || { echo "$1 named no selected checkpoint:" >&2; cat "$tmpdir/$1.log" >&2; exit 1; }
-  if grep -q "^GET /ac/$key" "$tmpdir/$1.requests"; then
-    echo "$1 read the entry $key it restored from its record" >&2; exit 1
+  if read_selected "$1"; then
+    echo "$1 read the cache's entry of the prefix it restored from its record" >&2; exit 1
   fi
 }
 
@@ -223,6 +233,7 @@ worker v2 "$host_a"
 expect v2 1 "status=failed" "failure=proof"
 require_grep "second failure" "$tmpdir/v2.log"
 require_grep "shared checkpoint index lists" "$tmpdir/v2.log"
+read_selected v2 || { echo "v2 read no entry of the prefix it resumed from" >&2; exit 1; }
 if grep -q "local failed_prefix record" "$tmpdir/v2.log"; then
   echo "v2 used its record without --last-host" >&2; cat "$tmpdir/v2.log" >&2; exit 1
 fi
@@ -254,11 +265,17 @@ plant "s/^key=.*/key=$(printf '0%.0s' {1..64})/"
 worker wrong-key "$host_a" --last-host
 same_failure wrong-key
 refused wrong-key "not this action's"
-# Another heap's record of the theory.
+# Another heap's, theory's, deps' or checkpoint root's record.
 plant "s/^heap=.*/heap=$(printf 'f%.0s' {1..64})/"
 worker foreign "$host_a" --last-host
 same_failure foreign
 refused foreign "not this action's"
+for field in theory deps root; do
+  plant "s/^$field=.*/$field=other/"
+  worker "foreign-$field" "$host_a" --last-host
+  same_failure "foreign-$field"
+  refused "foreign-$field" "not this action's"
+done
 # Another blob of the store named as the leaf: the chain doesn't validate.
 leaf=$(sed -n 's/^blob=\([0-9a-f]*\) leaf .*/\1/p' "$tmpdir/v2.record")
 other=$(sed -n 's/^blob=\([0-9a-f]*\) sidecar .*/\1/p' "$tmpdir/v2.record" | head -1)
