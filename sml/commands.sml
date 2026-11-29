@@ -1862,6 +1862,7 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                                  {project = project, graph = graph, holdir = #holdir tc,
                                   kernel_variant = #kernel_variant tc, targets = targets}}
               end)
+        val _ = HolbuildHolSharedCache.wait_test_gate "HOLBUILD_TEST_RESUBMIT_PLAN_GATE"
         val ({index, entry_plan, plan, toolchain_key, components, ...}, build_options, keys) = plan_build_with true
         val _ =
           case HolbuildBuildPlan.root_nodes plan of

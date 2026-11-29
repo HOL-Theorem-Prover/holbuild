@@ -2425,7 +2425,8 @@ its diagnostics and events are the build's own: those can differ from the
 full path's only when the script changed while the build ran. A build
 whose batch never finished the action, as when it was interrupted, or the
 batch was cancelled and the build went on locally, leaves the outcomes
-uncompared, and `detail` says so.
+uncompared, and `detail` says so; so does one that failed before the full
+path's export, as when it was interrupted while planning.
 
 Supervisors can set `HOLBUILD_COMMAND_RECORD` to a destination file and
 `HOLBUILD_COMMAND_RECORD_PID` to the process ID which will exec holbuild.
