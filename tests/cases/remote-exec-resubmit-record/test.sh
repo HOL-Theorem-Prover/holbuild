@@ -16,7 +16,8 @@ export HOLBUILD_TEST_RESUBMIT_SAMPLE=1
 
 tmpdir=$(make_temp_dir)
 cleanup() {
-  for pid in ${server_pid:-} ${coordinator_pid:-} ${landed_pid:-}; do
+  rm -f "${state:-}/hang"
+  for pid in ${server_pid:-} ${coordinator_pid:-} ${landed_pid:-} ${held_pid:-}; do
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   done
@@ -102,12 +103,13 @@ SML
 }
 
 # check NAME EXPECTED-EXIT [BUILD-ARGS...]: a remote check of BTheory, its
-# output in NAME.log and its command summary in NAME.json; it runs the binary
-# itself, not the suite's timing wrapper, for its own PID's record.
+# output in NAME.log, its command summary in NAME.json and its PID in NAME.pid;
+# it runs the binary itself, not the suite's timing wrapper, for its own
+# PID's record.
 check() {
   local name=$1 code=$2 status=0
   shift 2
-  (cd "$project" && HOLBUILD_COMMAND_RECORD="$tmpdir/$name.json" exec env HOLBUILD_COMMAND_RECORD_PID=$BASHPID \
+  (cd "$project" && echo "$BASHPID" > "$tmpdir/$name.pid" && HOLBUILD_COMMAND_RECORD="$tmpdir/$name.json" exec env HOLBUILD_COMMAND_RECORD_PID=$BASHPID \
      "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" build --remote-exec "$coordinator" --remote-only "$@" BTheory) \
     > "$tmpdir/$name.log" 2>&1 || status=$?
   if [[ $status -ne $code ]]; then
@@ -344,3 +346,21 @@ check current 0 --json
 shadow current state=declined "reason=the theory's outputs are current" matches=0
 [[ $(ls "$state"/*.batch | wc -l) -eq $batches_before ]] || { echo "a batch was sent" >&2; exit 1; }
 echo "PASS fast path declines on current outputs"
+
+# An interrupted check has no answer from its batch to compare: the batch
+# stays running (hang) until the client is killed.
+touch "$state/hang"
+write_b 22 'A bool'
+check held 1 --json &
+held_pid=$!
+for _ in {1..600}; do
+  grep -q "remote batch" "$tmpdir/held.log" 2>/dev/null && break
+  sleep 0.1
+done
+require_grep "remote batch" "$tmpdir/held.log"
+kill -TERM "$(< "$tmpdir/held.pid")"
+wait "$held_pid"
+rm "$state/hang"
+shadow held state=submitted sampled=True matches=2 mismatches=0 fields.action_bytes=match fields.input_key=match \
+  "detail=outcomes: not compared, the batch didn't finish the action"
+echo "PASS an interrupted check leaves the outcomes uncompared"

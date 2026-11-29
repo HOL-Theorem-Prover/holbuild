@@ -472,10 +472,25 @@ fun confirm_plan root_key =
            note_decline "the plan's input key differs"; false)
     | _ => false
 
+(* Whether ROOT's outputs are current here for INPUT_KEY, or a cache holds
+   its action: the fast path's own declines once it decides. *)
+fun nothing_to_send project root input_key =
+  (case BE.current_metadata (BE.metadata_path project root) of
+       SOME text => BE.metadata_input_key_matches input_key text
+     | NONE => false) orelse
+  Option.isSome (HolbuildCache.get_action (HolbuildCache.cache_root ()) input_key) orelse
+  (case HolbuildRemoteCacheConfig.url () of
+       SOME url => Option.isSome (HolbuildRemoteCache.get_action (HolbuildRemoteCache.remote url) input_key)
+     | NONE => false)
+  handle Thread.Interrupt => raise Thread.Interrupt | _ => false
+
 (* Compares the full path's first export with the fast path's action, and
    says whether its batch held only ROOT, of which a record can be written.
-   Any other batch differs from the fast path's. *)
-fun compare_export root (exported : BE.exported_spec list) =
+   Any other batch differs from the fast path's, but for none at all where
+   the full path's key for ROOT, ROOT_KEY, is the fast path's and its
+   outputs are current or a cache holds its action, which the fast path
+   declines as well. *)
+fun compare_export project root root_key (exported : BE.exported_spec list) =
   if not (active ()) orelse !exported_once then false
   else
     let
@@ -483,7 +498,17 @@ fun compare_export root (exported : BE.exported_spec list) =
       fun differ what = if comparing () then compare "action_bytes" false what else ()
     in
       case exported of
-          [spec as {node, ...}] =>
+          [] =>
+            ((case ready () of
+                  SOME {input_key, ...} =>
+                    if root_key <> input_key
+                    then differ ("the full path sent 0 actions; input key: plan " ^ root_key ^ ", fast " ^ input_key)
+                    else if nothing_to_send project root input_key
+                    then note_decline "the theory's outputs are current or a cache holds the action"
+                    else differ "the full path sent 0 actions"
+                | NONE => ());
+             false)
+        | [spec as {node, ...}] =>
             if BP.key node <> BP.key root then
               (differ ("the full path sent " ^ BP.logical_name node ^ "'s action"); false)
             else
@@ -535,6 +560,13 @@ fun compare_outcomes () =
   else if not (!exported_once) then compare "action_bytes" false "the full path exported no action"
   else if not (List.exists (fn (field, matched) => field = "action_bytes" andalso matched) (!compared)) then ()
   else if !edited then ()
+  (* A build that failed with no failure to report while its batch hadn't
+     finished the action, as when it was interrupted or the batch
+     cancelled, has no answer for it: the outcome then comes of the caller
+     or the batch, the same for both paths. *)
+  else if not (Option.isSome (!fast_state)) andalso !HolbuildCommandSummary.exit_code = 1 andalso
+          null (!HolbuildCommandSummary.failures) then
+    detail := "outcomes: not compared, the batch didn't finish the action" :: !detail
   else
     let
       val perturbed =

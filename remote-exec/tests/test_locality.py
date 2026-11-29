@@ -4,6 +4,7 @@
 import asyncio
 import logging
 from collections.abc import Callable
+from pathlib import Path
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -28,10 +29,13 @@ def fresh_rankings(coordinator: Coordinator) -> None:
     coordinator.settings.claim_ranking_seconds = 0
 
 
-async def submit_as(http: httpx.AsyncClient, name: str, theory: str, priority: int = 0) -> UUID:
-    """A batch of one action, ``name``, building ``pkg:<theory>``."""
+async def submit_as(
+    http: httpx.AsyncClient, name: str, theory: str, priority: int = 0, action_class: str = "build"
+) -> UUID:
+    """A batch of one action, ``name``, building ``pkg:<theory>`` (or running a script in it: ``action_class``)."""
     text = f"holbuild-action-batch-v1\naction {input_key(name)} {ac_key(name)} {spec(name)} pkg:{theory}\n"
-    response = await http.post("/v1/batches", content=text, headers=CLIENT, params={"priority": priority})
+    params = {"priority": priority, "class": action_class}
+    response = await http.post("/v1/batches", content=text, headers=CLIENT, params=params)
     assert response.status_code == 201, response.text
     return UUID(response.json()["batch_id"])
 
@@ -55,14 +59,24 @@ async def run_on(
     deps_key: str | None,
     failure: str | None = None,
     rank: int = 0,
+    saves: bool = True,
+    cached: bool = False,
+    action_class: str = "build",
+    target: bool = True,
 ) -> None:
-    """Build ``name`` of ``pkg:<theory>`` on ``host``, its worker reporting ``deps_key``."""
-    await submit_as(http, name, theory)
+    """Build ``name`` of ``pkg:<theory>`` on ``host`` (or run a script in it: ``action_class``), its worker
+    reporting ``deps_key``, that it saved no checkpoints unless ``saves``, and that it was a checkpoint target if
+    ``target``; a cache hit if ``cached``."""
+    await submit_as(http, name, theory, action_class=action_class)
     claimed = await claim_on(http, host, rank)
     assert claimed is not None and claimed["theory"] == f"pkg:{theory}", claimed
     cache.keys.add(ac_key(name))
     extra = {} if deps_key is None else {"deps_key": deps_key}
-    record = result(name, "failed" if failure else "built", failure, **extra)
+    if not saves:
+        extra["checkpoint_saves"] = "false"
+    if target:
+        extra["checkpoint_target"] = "true"
+    record = result(name, "failed" if failure else "cached" if cached else "built", failure, **extra)
     assert (await complete(http, claimed["attempt_token"], record)).status_code == 200
 
 
@@ -281,6 +295,17 @@ def test_result_records_carry_an_optional_deps_key() -> None:
     assert parse_result(result("a", "built")).deps_key is None
     with pytest.raises(FormatError, match="deps-key"):
         parse_result(result("a", "built", deps_key="nope"))
+
+
+def test_result_records_carry_whether_the_action_saved_checkpoints() -> None:
+    assert parse_result(result("a", "built", checkpoint_saves="false")).checkpoint_saves is False
+    assert parse_result(result("a", "built")).checkpoint_saves is True
+    assert parse_result(result("a", "built", checkpoint_target="true")).checkpoint_target is True
+    assert parse_result(result("a", "built")).checkpoint_target is False
+    with pytest.raises(FormatError, match="checkpoint-saves"):
+        parse_result(result("a", "built", checkpoint_saves="no"))
+    with pytest.raises(FormatError, match="checkpoint-target"):
+        parse_result(result("a", "built", checkpoint_target="yes"))
 
 
 def counts(coordinator: Coordinator, *names: str) -> dict[str, int]:
@@ -1133,3 +1158,199 @@ async def test_a_holder_swapping_to_its_held_build_takes_no_other_build_of_its_b
         claimed = await coordinator.claim(["standard"], "host-1-w", 0, host_id="host-1")
 
     assert claimed is not None and claimed.theory == "pkg:a"
+
+
+def ran_on(coordinator: Coordinator, theory: str, *hosts: str) -> None:
+    """``pkg:<theory>`` ran on each of ``hosts`` in turn, which have a worker each and are kept, saving its
+    checkpoints."""
+    coordinator.settings.warm_workers = len(hosts)
+    for host in hosts:
+        coordinator.report_worker(host, f"{host}-w", ["standard"])
+        coordinator.host_keys.setdefault(host, {})[f"pkg:{theory}"] = None
+        coordinator.last_host[f"pkg:{theory}"] = host
+
+
+@pytest.mark.parametrize("locality", [True, False])
+async def test_a_host_that_ran_a_theory_earlier_leaves_it_to_the_host_that_ran_it_last(
+    http: httpx.AsyncClient, coordinator: Coordinator, locality: bool
+) -> None:
+    """``b`` ran on host-1, then on host-2: host-1's claim leaves ``b1``, the head, to host-2 and takes ``a1``."""
+    coordinator.settings.locality = locality
+    ran_on(coordinator, "b", "host-1", "host-2")
+    await submit_as(http, "b1", "b")
+    await submit_as(http, "a1", "a")
+
+    earlier = await coordinator.claim(["standard"], "host-1-w", 0, host_id="host-1")
+    last = await coordinator.claim(["standard"], "host-2-w", 0, host_id="host-2")
+
+    assert earlier is not None and last is not None
+    assert (earlier.theory, last.theory) == (("pkg:a", "pkg:b") if locality else ("pkg:b", "pkg:a"))
+    # Only a claim from the theory's last host says so (_level 3), not one from a host that ran it before.
+    assert (earlier.last_host, last.last_host) == ((False, True) if locality else (False, False))
+    assert counts(coordinator, "last_hit", "last_unheld", "last_unknown", "held_waits") == (
+        {"last_hit": 1, "last_unheld": 0, "last_unknown": 1, "held_waits": 1} if locality
+        else {"last_hit": 0, "last_unheld": 1, "last_unknown": 1, "held_waits": 0}
+    )
+
+
+async def test_the_last_host_is_the_host_of_the_latest_finished_action_that_saved_checkpoints(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``b`` ran on host-1, then a probe of it under no-checkpoint-saves on host-2, and on host-3 a cache hit, a
+    script run in it and a passing build of it as a dependency of another target, which saved nothing newer: host-1
+    stays its last host, until ``b`` ran on host-2, and then until an infrastructure failure there."""
+    monkeypatch.setattr(coordinator_module, "LOCALITY_HOLD_SECONDS", 0)  # no build is left for its holder here
+    await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof")
+    await run_on(http, cache, "host-2", "b1", "b", D1, failure="proof", saves=False)
+
+    assert coordinator.last_host == {"pkg:b": "host-1"}
+    assert (coordinator._level("host-1", "pkg:b"), coordinator._level("host-2", "pkg:b")) == (3, 2)
+    await run_on(http, cache, "host-3", "b4", "b", D1, cached=True)
+    await run_on(http, cache, "host-3", "b5", "b", D1, action_class="run")
+    await run_on(http, cache, "host-3", "b6", "b", D1, target=False)
+    assert coordinator.last_host == {"pkg:b": "host-1"}
+    await run_on(http, cache, "host-2", "b2", "b", D1)
+    assert coordinator.last_host == {"pkg:b": "host-2"}
+    await run_on(http, cache, "host-2", "b3", "b", D1, failure="internal")
+    assert coordinator.last_host == {}
+
+
+@pytest.mark.parametrize("target", [True, False])
+async def test_a_build_killed_without_a_record_takes_the_last_host_only_as_a_target(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, target: bool
+) -> None:
+    """``b`` ran on host-1, then a build of it on host-2 was killed before it wrote a record, as by the OOM killer:
+    as a target it saved checkpoints as it ran, so host-2 is its last host; as a non-target it saved none."""
+    monkeypatch.setattr(coordinator_module, "LOCALITY_HOLD_SECONDS", 0)  # no build is left for its holder here
+    await run_on(http, cache, "host-1", "b0", "b", D1)
+    await submit_as(http, "b1", "b")
+    claimed = await claim_on(http, "host-2")
+    assert claimed is not None and claimed["theory"] == "pkg:b", claimed
+    record = (
+        f"holbuild-action-result-v1\nspec={spec('b1')}\ninput-key=\nstatus=failed\nfailure=memory\n"
+        f"memory-cause=sigkill-unknown\ndetail=killed\n{'checkpoint-target=true' if target else ''}\n"
+    )
+
+    assert (await complete(http, claimed["attempt_token"], record)).status_code == 200
+    assert coordinator.last_host == {"pkg:b": "host-2" if target else "host-1"}
+
+
+@pytest.mark.parametrize("claiming", [False, True])
+async def test_a_build_left_for_its_last_host_waits_at_most_the_hold_and_counts_until_that_host_claims(
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, claiming: bool
+) -> None:
+    """Only ``b1`` is ready and host-2 ran ``b`` last: host-1, which ran it before, takes it once the hold ends,
+    counted as host-2 having no claim under way unless one is (``claiming``: one woken that hasn't claimed yet);
+    host-2's next claim counts the time since."""
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)  # only the hold's end ends the wait in time
+    ran_on(coordinator, "b", "host-1", "host-2")
+    if claiming:
+        coordinator.claiming[("host-2", "host-2-w")] += 1
+    await submit_as(http, "b1", "b")
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    claimed = await coordinator.claim(["standard"], "host-1-w", 10, host_id="host-1")
+
+    assert claimed is not None and claimed.theory == "pkg:b"
+    assert coordinator_module.LOCALITY_HOLD_SECONDS <= loop.time() - started < 5
+    assert counts(coordinator, "last_hold_expired", "last_not_waiting", "last_reclaims") == {
+        "last_hold_expired": 1, "last_not_waiting": 0 if claiming else 1, "last_reclaims": 0
+    }
+    await submit_as(http, "a1", "a")
+
+    assert await claim_on(http, "host-2") is not None
+    assert coordinator.locality.last_reclaims == 1
+
+
+async def test_the_time_until_the_last_host_claims_again_runs_from_the_end_of_the_hold(
+    http: httpx.AsyncClient, coordinator: Coordinator
+) -> None:
+    """host-1 leaves ``b1`` to host-2, which ran ``b`` last, and takes it well after the hold ended: host-2's next
+    claim counts the time from the hold's end, not from host-1's claim."""
+    ran_on(coordinator, "b", "host-1", "host-2")
+    await submit_as(http, "b1", "b")
+    loop = asyncio.get_running_loop()
+    assert await coordinator.claim(["standard"], "host-1-w", 0, host_id="host-1") is None
+    ended = loop.time() + coordinator_module.LOCALITY_HOLD_SECONDS  # the hold began during that claim
+    await asyncio.sleep(2 * coordinator_module.LOCALITY_HOLD_SECONDS)
+
+    claimed = await coordinator.claim(["standard"], "host-1-w", 0, host_id="host-1")
+    taken = loop.time()
+    await submit_as(http, "a1", "a")
+
+    assert claimed is not None and claimed.theory == "pkg:b"
+    assert await claim_on(http, "host-2") is not None
+    assert coordinator.locality.last_reclaims == 1
+    assert coordinator.locality.last_reclaim_ms_total >= round((taken - ended) * 1000)
+
+
+async def test_claims_count_whether_the_theory_s_last_host_was_known_and_kept(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
+) -> None:
+    """``u`` never ran; ``b``'s last host, host-9 (rank 1), is above the line while host-0's workers can run the
+    ready builds, so host-0 takes ``b2`` at once."""
+    await run_on(http, cache, "host-9", "b0", "b", D1, rank=1)
+    for worker in range(3):
+        coordinator.report_worker("host-0", f"w{worker}", ["standard"])
+    await submit_as(http, "u1", "u")
+    await submit_as(http, "b1", "b")
+
+    first = await claim_on(http, "host-0")
+    second = await claim_on(http, "host-0")
+
+    assert first is not None and second is not None
+    assert counts(coordinator, "last_unknown", "last_above_line") == {"last_unknown": 2, "last_above_line": 1}
+
+
+CLAIM_SEQUENCES = Path(__file__).with_name("claim_sequences.txt")
+
+
+@pytest.mark.parametrize("locality", [True, False])
+async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last_host(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, locality: bool
+) -> None:
+    """Replay claim_sequences.txt against the fleet's own history: each check's build is made ready, the host that
+    claimed it on the fleet claims first and, if that claim leaves it, the host its theory's latest finished check
+    ran on claims next, every host kept and free; whichever took it, the theory ran where it ran on the fleet, which
+    the coordinator learns once the check finished on the fleet. With locality, every check of a theory whose
+    earlier check finished lands on that check's host; without, the fleet's own claimer takes each, so as many land
+    there as on the fleet."""
+    coordinator.settings.locality = locality
+    # Every host stays free and kept: on a slow runner, a host idle for TURNAROUND_SECONDS would leave the line.
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    checks = [line.split() for line in CLAIM_SEQUENCES.read_text().splitlines() if not line.startswith("#")]
+    hosts = sorted({host for _, host, _, _ in checks})
+    coordinator.settings.warm_workers = len(hosts)
+    finished: dict[int, list[tuple[str, str]]] = {}
+    for theory, host, _, done in checks:
+        finished.setdefault(int(done), []).append((f"pkg:{theory}", host))
+    last: dict[str, str] = {}
+    repeats = on_last = 0
+    for i, (theory, host, outcome, _) in enumerate(checks):
+        for done_theory, done_host in finished.pop(i, []):
+            coordinator._ran_on(done_host, done_theory)
+            last[done_theory] = done_host
+        theory = f"pkg:{theory}"
+        coordinator.last_host = dict(last)
+        await submit_as(http, f"c{i}", theory.removeprefix("pkg:"))
+        claimed, by = None, ""
+        for by in dict.fromkeys([host, last.get(theory, host)]):
+            body = {"tier": "standard", "worker": f"{by}-w", "host": {"id": by, "rank": 0}}
+            response = await http.post("/v1/work/claim", json=body, headers=WORKER)
+            if response.status_code == 200:
+                claimed = response.json()
+                break
+        assert claimed is not None and claimed["theory"] == theory, (i, theory, host)
+        if theory in last:
+            repeats += 1
+            on_last += by == last[theory]
+        cache.keys.add(ac_key(f"c{i}"))
+        failure = None if outcome == "built" else outcome
+        record = result(f"c{i}", "failed" if failure else "built", failure)
+        held = {host: dict(keys) for host, keys in coordinator.host_keys.items()}
+        assert (await complete(http, claimed["attempt_token"], record)).status_code == 200
+        coordinator.host_keys = held  # its host holds the theory once the check finished on the fleet
+
+    assert (repeats, on_last) == (821, 821 if locality else 260)  # the fleet's claimers: 260

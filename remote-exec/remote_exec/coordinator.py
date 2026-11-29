@@ -248,6 +248,7 @@ class Claim:
     max_heap_mb: int | None
     ahead_parents: tuple[AheadParent, ...] = ()  # empty unless the action was claimed ahead of these parents
     pipeline: bool = False  # build pipelined where the spec allows it; see Settings.pipeline
+    last_host: bool = False  # the claiming host ran the theory's latest action that saved checkpoints (_level 3)
 
 
 @dataclass(frozen=True)
@@ -421,6 +422,20 @@ class LocalityCounts:
     unheld: int = 0
     held_waits: int = 0
     held_ms_total: int = 0
+    # Each build claim from a known host, with locality off too, counts once by the host of its theory's latest
+    # action that saved state (see Coordinator._level): claimed by it; none known; known but above the
+    # scale-in line for the tier; claimed elsewhere after its hold ended; claimed elsewhere with no hold. Claims
+    # elsewhere while it was kept also count when no claim of its for the tier was under way then (waiting, or
+    # woken and trying); and from the end of the first hold left to another host, the milliseconds until it next
+    # claimed a build, once it did.
+    last_hit: int = 0
+    last_unknown: int = 0
+    last_above_line: int = 0
+    last_hold_expired: int = 0
+    last_unheld: int = 0
+    last_not_waiting: int = 0
+    last_reclaims: int = 0
+    last_reclaim_ms_total: int = 0
 
 
 @dataclass(frozen=True)
@@ -1360,6 +1375,11 @@ class Coordinator:
         # what locality did. See _local_entry.
         self.theory_deps: dict[str, str] = {}
         self.host_keys: dict[str, dict[str, None]] = {}
+        # The host of each theory's latest finished action that saved state (not a cache hit), least recent first;
+        # and since when each such host has had a build of its left to another host after the build's hold ended:
+        # the end of the first such hold, until it next claims one (see _count_claim).
+        self.last_host: dict[str, str] = {}
+        self.last_missed: dict[str, float] = {}
         self.keys_seen: dict[str, datetime] = {}
         self.passed_over: dict[tuple[UUID, str], int] = {}
         # When the claim contention line last logged a batch and tier passed over; see _contention.
@@ -1825,7 +1845,8 @@ class Coordinator:
                         worker=worker,
                     )
                     if row is not None:
-                        claimed = await self._lease(conn, row, worker)
+                        last_host = host_id is not None and self._level(host_id, row.theory) == 3
+                        claimed = await self._lease(conn, row, worker, last_host=last_host)
             except BaseException:
                 if row is not None and row.hold is not None:  # the build stays ready
                     ranking.theories.setdefault(row.hold[0], row.theory)
@@ -1969,10 +1990,16 @@ class Coordinator:
         return claimed, False
 
     async def _lease(
-        self, conn: AsyncConnection, row: _Claimed, worker: str, ahead_parents: tuple[AheadParent, ...] = ()
+        self,
+        conn: AsyncConnection,
+        row: _Claimed,
+        worker: str,
+        ahead_parents: tuple[AheadParent, ...] = (),
+        *,
+        last_host: bool = False,
     ) -> Claim:
         """Record a lease for the action locked by this transaction, claimed ahead of ``ahead_parents`` when there
-        are any.
+        are any, from the theory's last host if ``last_host`` (see Claim.last_host).
 
         A plain claim of an action a claim ahead left waiting isn't one ahead; one abandoned stays so. Its waiting
         children, which may now be claimed ahead, are left to the claims ahead's next read (see _ahead_candidates):
@@ -2006,7 +2033,7 @@ class Coordinator:
         )
         return Claim(
             token, row.batch_id, row.spec_sha256, row.input_key, row.theory, self.settings.lease_seconds, row.max_heap_mb,
-            ahead_parents, self.settings.pipeline and bool(pipelined),
+            ahead_parents, self.settings.pipeline and bool(pipelined), last_host,
         )
 
     async def _claim_ahead(
@@ -2092,6 +2119,8 @@ class Coordinator:
                         {"id": batch_id},
                     )
                 ).first()
+                if disconnected is not None and await disconnected():
+                    return None
                 row = None
                 depth = self.settings.ahead_depth_limit
                 waiting = 0
@@ -2380,7 +2409,7 @@ class Coordinator:
                     self.locality.held_waits += 1
                     self.locality.held_ms_total += round((asyncio.get_running_loop().time() - hold[0]) * 1000)
                 if host_id is not None:
-                    self._count_claim(row.theory, tier, host_id, kept)
+                    self._count_claim(row.theory, tier, host_id, kept, hold)
                 contention = self._contention(
                     kept, worker, host_id, (priority, running, batch_id, tier), row, competitor, chosen
                 )
@@ -2564,8 +2593,9 @@ class Coordinator:
         """The candidate a claim from ``host_id`` takes instead of ``entry``, popped from ``ranking``, or None.
 
         A host keeps the checkpoints of each theory it ran, and the shared heap of each dependency context
-        (deps-key), which a cold host fetches from the cache: most of what restoring a checkpoint moves. So a claim
-        from a host that doesn't hold ``entry``'s theory takes, of the next LOCALITY_WINDOW candidates of the same
+        (deps-key), which a cold host fetches from the cache: most of what restoring a checkpoint moves, and the
+        newest checkpoints of each theory whose latest saving action ran there. So a claim from a host that didn't
+        run ``entry``'s theory last takes, of the next LOCALITY_WINDOW candidates of the same
         band (tier, priority and running actions), the first of those it holds most of (_level), if that is more
         than it holds of ``entry``'s and no other kept host holds more of it (_holds_most). Each candidate may be
         passed over LOCALITY_WINDOW times, so no batch waits for long. Only a host below the scale-in line (``kept``)
@@ -2575,7 +2605,7 @@ class Coordinator:
         head = (entry[6], entry[7])
         theory = ranking.theories.get(head)
         mine = 0 if theory is None else self._level(host_id, theory)
-        if mine == 2 or self.passed_over.get(head, 0) >= LOCALITY_WINDOW or self._hold_ended(ranking, head):
+        if mine == 3 or self.passed_over.get(head, 0) >= LOCALITY_WINDOW or self._hold_ended(ranking, head):
             return None
         band = heapq.nsmallest(
             LOCALITY_WINDOW,
@@ -2586,7 +2616,7 @@ class Coordinator:
             t = ranking.theories.get((e[6], e[7]))
             if t is not None and (level := self._level(host_id, t)) > mine and self._holds_most(host_id, t, e[7], kept):
                 local, mine = e, level
-                if level == 2:
+                if level == 3:
                     break
         return local
 
@@ -2629,7 +2659,7 @@ class Coordinator:
         if not self.settings.locality or host_id is None or theory is None:
             return False
         mine = self._level(host_id, theory)
-        return mine != 2 and self._best_level(theory, entry[7], host_id, kept) > mine
+        return mine != 3 and self._best_level(theory, entry[7], host_id, kept) > mine
 
     def _hold_ended(self, ranking: "_Ranking", head: tuple[UUID, str]) -> bool:
         """Whether the build of ``head`` that ``ranking`` knows was held for a holder (see _held) and its hold has
@@ -2742,13 +2772,14 @@ class Coordinator:
             self.locality.wakes += 1
 
     def _level(self, host_id: str, theory: str) -> int:
-        """What ``host_id`` holds of ``theory``: 2 its checkpoints, as the theory ran there; 1 only its dependency
-        context, as a theory sharing it ran there; 0 neither (or the context isn't known yet)."""
+        """What ``host_id`` holds of ``theory``: 3 its newest checkpoints, as the theory's latest finished action that
+        saved them ran there; 2 its checkpoints, as the theory ran there; 1 only its dependency context, as a
+        theory sharing it ran there; 0 neither (or the context isn't known yet)."""
         keys = self.host_keys.get(host_id)
         if not keys:
             return 0
         if theory in keys:
-            return 2
+            return 3 if self.last_host.get(theory) == host_id else 2
         deps = self.theory_deps.get(theory)
         return 1 if deps is not None and deps in keys else 0
 
@@ -2765,10 +2796,34 @@ class Coordinator:
         mine = self._level(host_id, theory)
         return mine > 0 and host_id in kept(tier) and mine >= self._best_level(theory, tier, host_id, kept)
 
-    def _count_claim(self, theory: str, tier: str, host_id: str, kept: Callable[[str], set[str]]) -> None:
-        """Count a build of ``theory`` and ``tier`` claimed from ``host_id`` by what its host held of it."""
+    def _count_claim(
+        self, theory: str, tier: str, host_id: str, kept: Callable[[str], set[str]], hold: Hold | None
+    ) -> None:
+        """Count a build of ``theory`` and ``tier`` claimed from ``host_id`` by what its host held of it, and by the
+        theory's last host (see LocalityCounts); ``hold`` is the build's hold the claim took, if any."""
+        now = asyncio.get_running_loop().time()
+        if (missed := self.last_missed.pop(host_id, None)) is not None:
+            self.locality.last_reclaims += 1
+            self.locality.last_reclaim_ms_total += round((now - missed) * 1000)
         mine = self._level(host_id, theory)
-        if mine == 2:
+        last = self.last_host.get(theory)
+        if mine == 3:
+            self.locality.last_hit += 1
+        elif last is None or self._level(last, theory) != 3:
+            self.locality.last_unknown += 1
+        elif last not in kept(tier):
+            self.locality.last_above_line += 1
+        else:
+            if hold is not None and hold[2] == theory and now >= hold[1]:
+                self.locality.last_hold_expired += 1
+                self.last_missed.setdefault(last, hold[1])
+            else:
+                self.locality.last_unheld += 1
+            # Claims under way count from entry to return, so also a waiting claim woken for this build.
+            workers = self.host_workers.get(last, {})
+            if not any(h == last and tier in workers.get(w, (None, ()))[1] for h, w in self.claiming):
+                self.locality.last_not_waiting += 1
+        if mine >= 2:
             self.locality.hit_theory += 1
         elif mine == 1:
             self.locality.hit_deps += 1
@@ -2788,9 +2843,13 @@ class Coordinator:
         while len(keys) > HOST_LOCALITY_KEYS:
             del keys[next(iter(keys))]
 
-    def _learn_locality(self, host_id: str, theory: str, result: Result) -> None:
-        """Take the dependency context ``result`` reports for ``theory``, which ran on ``host_id``. A host that failed
-        an action for its own reasons forgets the action's theory and context, so its retry isn't sent back there."""
+    def _learn_locality(self, host_id: str, theory: str, result: Result, *, build: bool) -> None:
+        """Take the dependency context ``result`` reports for ``theory``, which ran on ``host_id``, and the host as the
+        theory's last (see _level) if the action was a ``build`` that saved checkpoints: a checkpoint target, or one
+        whose exec-action failed with a prefix to save; not a run, which only loads the theory, a cache hit, a
+        passing non-target, one killed before it wrote a record (which the worker wrote, with no input key) unless a
+        target, or one under no-checkpoint-saves or skip-checkpoints. A host that failed an action for its own reasons
+        forgets the action's theory and context, so its retry isn't sent back there."""
         learned = self.theory_deps.get(theory)
         if result.deps_key is not None:
             self.theory_deps.pop(theory, None)
@@ -2801,8 +2860,17 @@ class Coordinator:
         if result.status == "failed" and result.failure in INFRA_FAILURES:
             for key in {theory, learned, result.deps_key} - {None}:
                 keys.pop(key, None)
+            if self.last_host.get(theory) == host_id:
+                del self.last_host[theory]
         elif result.status != "failed" or result.failure in RAN_FAILURES:
             self._ran_on(host_id, theory)
+            prefix = result.status == "failed" and result.input_key is not None
+            saved = prefix or (result.checkpoint_target and result.status != "cached")
+            if build and saved and result.checkpoint_saves:
+                self.last_host.pop(theory, None)
+                self.last_host[theory] = host_id
+                if len(self.last_host) > MAX_THEORY_DEPS:
+                    del self.last_host[next(iter(self.last_host))]
 
     def _kept_hosts(self, ready: int = 0, tier: str = "standard", *, ahead: bool = False) -> set[str]:
         """The hosts below the scale-in line for work of ``tier``: in the order claims pack onto them (warm hosts,
@@ -3562,7 +3630,7 @@ class Coordinator:
             # Seen now, so its host keeps the worker's slot on the scale-in line until it claims again.
             self.report_worker(*leased)
             self._record_result(leased[0], batch_id, result)
-            self._learn_locality(leased[0], action.theory, result)
+            self._learn_locality(leased[0], action.theory, result, build=action.action_class == "build")
         self._batch_changed(batch_id)
         self.request_release(batch_id)
         if unblocked:
@@ -4067,6 +4135,7 @@ class Coordinator:
         self.keys_seen = {host: at for host, at in self.keys_seen.items() if host in self.host_keys}
         self.infra_streak = {host: n for host, n in self.infra_streak.items() if host in known}
         self.probe_at = {host: at for host, at in self.probe_at.items() if host in known}
+        self.last_missed = {host: at for host, at in self.last_missed.items() if host in self.host_keys}
 
     async def _counts(self, conn: AsyncConnection, statement: sa.TextClause) -> QueueCounts:
         """The actions ``statement`` counts, by state and tier; see COUNT_UNFINISHED."""

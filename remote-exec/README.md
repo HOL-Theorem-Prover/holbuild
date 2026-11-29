@@ -25,7 +25,11 @@ a container image with both.
   loses batch status and costs rebuilds, never a wrong build.
 - **Worker loop** (`remote_exec/worker.py`): claims an action, runs `holbuild
   exec-action` on it with the holbuild release that exported it, heartbeats
-  while it runs, and reports the result record. It runs one action at a time,
+  while it runs, and reports the result record. It hands `exec-action` the
+  spec it fetched, once it has checked its digest (`--spec-file`, from
+  0.15.27), and waits for the record by inotify and the process's pidfd, so
+  it reports as soon as the record is written or `exec-action` exits; where
+  either is unavailable it polls. It runs one action at a time,
   under a name no other worker shares (`--name`, by default
   `<boot8>/<host>:<pid>`), so a
   lease of that name it isn't running, one whose claim's answer never reached
@@ -545,8 +549,12 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   its actions ran and their dependency contexts (the `deps-key` its workers
   report) together, for 30 minutes after the host's last worker went quiet;
   a host loses those of an action that failed for an infrastructure reason.
-  A host holds a theory's checkpoints if the theory ran there, else possibly
-  its context, whose heap a cold host fetches from the cache. Only hosts
+  A host holds a theory's checkpoints if the theory ran there, its newest
+  ones if the theory's latest finished action that saved checkpoints (a
+  checkpoint target, or a failure with a prefix to save; not a run, a cache
+  hit, a passing non-target, nor one under `no-checkpoint-saves` or
+  `skip-checkpoints`, as its worker reports) ran there,
+  else possibly its context, whose heap a cold host fetches from the cache. Only hosts
   below the scale-in line count as holders: where the hosts, in packing
   order and counting each host's leases and its other workers that take
   the work's tier and are claiming or were seen in the last 15 s, as one is
@@ -562,7 +570,7 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   With `REMOTE_EXEC_LOCALITY` on, a claim from a kept host that holds less
   of the head batch's next build takes, of the next 8 batches with the same
   tier, priority and running count, the first it holds the most of
-  (checkpoints before context) where no other kept host taking its tier
+  (newest checkpoints, then checkpoints, then context) where no other kept host taking its tier
   holds more; each batch is passed over that way at most 8 times in a row. A claim from any host that holds less
   of the head's build than a kept host taking its tier leaves it to such
   hosts for 0.5 s from the first time a claim did, waking a claim waiting on
@@ -882,10 +890,13 @@ in the worker (also when an earlier request's outcome is unknown), and when
 it exits (once a SIGTERM drains it, each clear waits at most 2 seconds, so a
 stalled agent or `--protection-cmd` can't hold it past the container's stop),
 and a worker that dies takes its task down with it. An idle worker
-claims unprotected, so a scale-in can take idle workers. When ECS refuses to
+claims unprotected, so a scale-in can take idle workers. A worker asks for
+protection for an action it just claimed while it reads the action's spec, and
+starts the action only once the answer is in. When ECS refuses to
 protect an unprotected worker for an action it just claimed, the task is
 about to be stopped: the worker gives the action back as `declined` without
-starting it, so another worker takes it at once, and claims again only once
+starting it, even one it would have refused or given up for another reason, so
+another worker takes it at once, and claims again only once
 ECS protects it; past the 180 minutes of the last window ECS applied, the
 worker takes protection for lapsed. With ECS protection, a worker that has gone from action to
 action for an hour clears protection at its next action's end, waits a minute
@@ -1058,8 +1069,17 @@ nested phase durations. Do not add their totals to obtain elapsed wall time.
   those no host below the scale-in line held; each build claim from a known
   host, also with locality off, by what its host held of the claimed theory
   (`hit_theory`, `hit_deps` for only its context, `missed_held` while a kept
-  host held either, `unheld`); and builds left for a holder, once claimed
-  (`held_waits`, with `held_ms_total` from their first hold to the claim).
+  host held either, `unheld`); builds left for a holder, once claimed
+  (`held_waits`, with `held_ms_total` from their first hold to the claim);
+  and each such claim again by the host that ran the theory's latest action
+  that saved checkpoints: claimed by it (`last_hit`), none known
+  (`last_unknown`), known but above the scale-in line (`last_above_line`),
+  claimed elsewhere after its hold ended (`last_hold_expired`) or with no hold
+  (`last_unheld`), the claims elsewhere while it was kept that found no claim
+  of it under way, waiting or woken (`last_not_waiting`), and after an ended
+  hold, how often it claimed a build later (`last_reclaims`) and the
+  milliseconds from the end of the first such hold until then
+  (`last_reclaim_ms_total`).
   The phases:
   ```json
   {"window_s": 600, "reports": 4210, "seconds": {"memory_wait": 0.0, "claim": 812.4, "idle": 0.0, "lease": 12.5, "release": 31.0, "before_hol": 40210.7, "hol": 52300.2, "after_hol": 44102.9, "exec": 0.0, "complete": 950.3, "after_result": 3020.4}}
@@ -1099,10 +1119,12 @@ the worker's report of its host, a host of `GET /v1/queue` without `age_s`, `qua
 with `cpu_idle_pct` measured since the worker's previous CPU sample, or null
 when that is under a second old)
 
-- 200 `{"attempt_token": "<uuid>", "batch_id": "<uuid>", "spec_sha256": "<sha256>", "input_key": "<sha256>", "theory": "<package>:<theory>", "lease_s": 120, "max_heap_mb": null, "ahead_parents": [{"input_key": "<sha256>", "spec_sha256": "<sha256>"}, …], "pipeline": false}`:
+- 200 `{"attempt_token": "<uuid>", "batch_id": "<uuid>", "spec_sha256": "<sha256>", "input_key": "<sha256>", "theory": "<package>:<theory>", "lease_s": 120, "max_heap_mb": null, "ahead_parents": [{"input_key": "<sha256>", "spec_sha256": "<sha256>"}, …], "pipeline": false, "last_host": false}`:
   `batch_id` is the batch the action belongs to, which the worker names in its log; `ahead_parents` lists the ancestors still building when the action was claimed ahead of them, each after its
   own such ancestors, and is empty for any other claim; `pipeline` asks the worker to build the action
-  pipelined (see "Pipelining")
+  pipelined (see "Pipelining"); `last_host` says the claiming host ran the theory's latest action that saved
+  checkpoints, so its worker passes `exec-action --last-host` (releases 0.15.32 and later) to try the failed
+  prefix it recorded before the remote cache's checkpoint index and candidate entries
 - 204 when nothing became ready for the tier within `wait_s`, with
   `Holbuild-Spilled: 1` when the claim's first tier isn't `standard` and the
   host it reported is an On-Demand burst host that claims fill after Spot
@@ -1127,8 +1149,12 @@ the fields as for a claim, from a worker that isn't claiming, as while it waits 
 `POST /v1/work/<attempt_token>/complete` with the `holbuild-action-result-v1`
 record `exec-action --result` wrote as the body (`text/plain`), to which the
 worker adds a `deps-key=<sha256>` line with the spec's dependency context
-when the spec has one, and to a `memory` failure a `max-heap-mb=<n>` line with
-the `--max-heap` it ran `exec-action` under
+when the spec has one, a `checkpoint-saves=false` line when the spec says
+`no-checkpoint-saves=true` or `skip-checkpoints=true` (a record without it
+counts as allowed to save), a `checkpoint-target=true` line when the spec
+says `checkpoint-target=true` (a record without it counts as a non-target,
+which saves only a failed prefix), and to a `memory` failure a
+`max-heap-mb=<n>` line with the `--max-heap` it ran `exec-action` under
 
 - 200 `{"accepted": true}`; for a lease its batch revoked, only the record's
   log is kept

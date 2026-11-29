@@ -122,8 +122,8 @@ fun build_help () = print
   \  --proof-scope root|all (default: root)\n\
   \  --tactic-timeout SECONDS\n\
   \  --heavy-tactic-timeout SECONDS (default: twice the tactic timeout)\n\
-  \      The timeout of steps calling metis_tac or METIS_TAC; 0 leaves them\n\
-  \      untimed.\n\
+  \      The timeout of steps calling metis_tac, METIS_TAC or BV_DECIDE_TAC;\n\
+  \      0 leaves them untimed.\n\
   \  --trace-steps\n\
   \  --repl-on-failure\n\
   \  --retain-debug-artifacts\n\
@@ -315,7 +315,8 @@ fun exec_action_help () = print
   "Usage:\n\
   \  holbuild --remote-cache URL [GLOBAL OPTIONS] exec-action SPEC-SHA256\n\
   \      --cache-limit-gb N [--cache-reserve-gb N] [--cache-min-free-gb N]\n\
-  \      [--share-heaps | --share-deps-heap] [--pipeline] [--result FILE]\n\
+  \      [--share-heaps | --share-deps-heap] [--pipeline] [--last-host]\n\
+  \      [--result FILE] [--spec-file FILE]\n\
   \      [--ahead-parent INPUT_KEY:SPEC-SHA256 ... [--ahead-wait-seconds N]]\n\
   \  holbuild [GLOBAL OPTIONS] exec-action --sweep-only\n\
   \      --cache-limit-gb N [--cache-reserve-gb N] [--cache-min-free-gb N]\n\n\
@@ -349,6 +350,14 @@ fun exec_action_help () = print
   \                     parent's outline, and install nothing until the\n\
   \                     parent's entry is in and matches it. With --result\n\
   \                     FILE, create FILE.outline once the outline is out.\n\
+  \--last-host          This host ran the theory's latest action that saved\n\
+  \                     checkpoints: with --share-heaps, try the failed prefix\n\
+  \                     it recorded then before looking for one in the remote\n\
+  \                     cache. A record that fails the checks a remote one\n\
+  \                     would is deleted, and the remote cache asked. An\n\
+  \                     action that saves no checkpoints ignores it.\n\
+  \--spec-file FILE     Take the spec from FILE instead of fetching it; refuse\n\
+  \                     it (exit status 4) unless it hashes to SPEC-SHA256.\n\
   \--ahead-parent INPUT_KEY:SPEC-SHA256\n\
   \                     Load ahead of this parent, a dependency of the theory\n\
   \                     that another worker is still building from SPEC-SHA256:\n\
@@ -1969,7 +1978,7 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                 val record =
                   case HolbuildBuildPlan.root_nodes plan of
                       [root] =>
-                        (case (HolbuildResubmit.compare_export root exported, !last_plan_record) of
+                        (case (HolbuildResubmit.compare_export project root (HolbuildBuildPlan.input_key_for keys root) exported, !last_plan_record) of
                              (true, SOME plan_record) =>
                                (fn () => (record (); write_resubmit_record plan_record (hd exported)))
                            | _ => record)
@@ -4539,26 +4548,33 @@ fun exec_action_command maxheap jobs args =
         | NONE => raise Error (label ^ " must be a non-negative integer")
     val sweep_only = List.exists (fn arg => arg = "--sweep-only") args
     val pipeline = List.exists (fn arg => arg = "--pipeline") args
+    val last_host = List.exists (fn arg => arg = "--last-host") args
     val deps_heap_only = List.exists (fn arg => arg = "--share-deps-heap") args
     val args = List.filter (fn arg => arg <> "--sweep-only" andalso arg <> "--pipeline" andalso
-                                      arg <> "--share-deps-heap") args
-    fun parse (opts as {spec, result, limit, reserve, floor, share}) rest =
+                                      arg <> "--last-host" andalso arg <> "--share-deps-heap") args
+    fun parse (opts as {spec, result, spec_file, limit, reserve, floor, share}) rest =
       case rest of
           [] => opts
         | "--result" :: file :: xs =>
-            parse {spec = spec, result = SOME file, limit = limit, reserve = reserve, floor = floor, share = share} xs
+            parse {spec = spec, result = SOME file, spec_file = spec_file, limit = limit, reserve = reserve,
+                   floor = floor, share = share} xs
+        | "--spec-file" :: file :: xs =>
+            parse {spec = spec, result = result, spec_file = SOME file, limit = limit, reserve = reserve,
+                   floor = floor, share = share} xs
         | "--cache-limit-gb" :: n :: xs =>
-            parse {spec = spec, result = result, limit = SOME (gb "--cache-limit-gb" n), reserve = reserve,
-                   floor = floor, share = share} xs
+            parse {spec = spec, result = result, spec_file = spec_file, limit = SOME (gb "--cache-limit-gb" n),
+                   reserve = reserve, floor = floor, share = share} xs
         | "--cache-reserve-gb" :: n :: xs =>
-            parse {spec = spec, result = result, limit = limit, reserve = SOME (gb "--cache-reserve-gb" n),
-                   floor = floor, share = share} xs
+            parse {spec = spec, result = result, spec_file = spec_file, limit = limit,
+                   reserve = SOME (gb "--cache-reserve-gb" n), floor = floor, share = share} xs
         | "--cache-min-free-gb" :: n :: xs =>
-            parse {spec = spec, result = result, limit = limit, reserve = reserve,
+            parse {spec = spec, result = result, spec_file = spec_file, limit = limit, reserve = reserve,
                    floor = gb "--cache-min-free-gb" n, share = share} xs
         | "--share-heaps" :: xs =>
-            parse {spec = spec, result = result, limit = limit, reserve = reserve, floor = floor, share = true} xs
+            parse {spec = spec, result = result, spec_file = spec_file, limit = limit, reserve = reserve,
+                   floor = floor, share = true} xs
         | ["--result"] => raise Error "--result requires FILE"
+        | ["--spec-file"] => raise Error "--spec-file requires FILE"
         | ["--cache-limit-gb"] => raise Error "--cache-limit-gb requires N"
         | ["--cache-reserve-gb"] => raise Error "--cache-reserve-gb requires N"
         | ["--cache-min-free-gb"] => raise Error "--cache-min-free-gb requires N"
@@ -4567,8 +4583,8 @@ fun exec_action_command maxheap jobs args =
             else
               case spec of
                   NONE =>
-                    parse {spec = SOME arg, result = result, limit = limit, reserve = reserve, floor = floor,
-                           share = share} xs
+                    parse {spec = SOME arg, result = result, spec_file = spec_file, limit = limit, reserve = reserve,
+                           floor = floor, share = share} xs
                 | SOME _ => raise Error "exec-action takes one SPEC-SHA256"
     val ahead_parents = ref []
     fun ahead_parent text =
@@ -4595,8 +4611,9 @@ fun exec_action_command maxheap jobs args =
       | take_ahead ["--ahead-parent"] = raise Error "--ahead-parent requires INPUT_KEY:SPEC-SHA256"
       | take_ahead ["--ahead-wait-seconds"] = raise Error "--ahead-wait-seconds requires N"
       | take_ahead (x :: xs) = x :: take_ahead xs
-    val {spec, result, limit, reserve, floor, share} =
-      parse {spec = NONE, result = NONE, limit = NONE, reserve = NONE, floor = 0, share = deps_heap_only} (take_ahead args)
+    val {spec, result, spec_file, limit, reserve, floor, share} =
+      parse {spec = NONE, result = NONE, spec_file = NONE, limit = NONE, reserve = NONE, floor = 0,
+             share = deps_heap_only} (take_ahead args)
     val _ =
       if deps_heap_only andalso List.exists (fn arg => arg = "--share-heaps") args then
         raise Error "exec-action takes --share-heaps or --share-deps-heap, not both"
@@ -4634,9 +4651,10 @@ fun exec_action_command maxheap jobs args =
     val code =
       (HolbuildRemoteCacheConfig.setup_client ();
        HolbuildBuildExec.exec_action
-         {spec_sha256 = spec, result_file = result, cache_cap = cache_cap, share_heaps = share,
+         {spec_sha256 = spec, spec_file = spec_file, result_file = result, cache_cap = cache_cap, share_heaps = share,
           deps_heap_only = deps_heap_only,
-          toolchain = toolchain, ahead_parents = rev (!ahead_parents), pipeline = pipeline})
+          toolchain = toolchain, ahead_parents = rev (!ahead_parents), pipeline = pipeline,
+          last_host = last_host})
       handle e =>
         (HolbuildStatus.message_stderr
            ("holbuild: exec-action failed: " ^

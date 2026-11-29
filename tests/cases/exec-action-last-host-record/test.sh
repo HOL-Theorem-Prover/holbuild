@@ -1,0 +1,390 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HOLBUILD_BIN=$1
+HOLDIR=$2
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../../lib.sh
+source "$SCRIPT_DIR/../../lib.sh"
+
+# exec-action --share-heaps records, in the store family of its deps heap,
+# the failed prefix a failed action left; with --last-host it resumes from
+# that record before asking the cache for the theory's checkpoint index or
+# entries.  A record that doesn't fit or doesn't validate is deleted and
+# counted, and the action resumes as it would without one, to the same
+# result.
+
+tmpdir=$(make_temp_dir)
+server_pids=()
+cleanup() {
+  for pid in ${server_pids[@]+"${server_pids[@]}"}; do
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  cleanup_temp_dir "$tmpdir"
+}
+trap cleanup EXIT
+
+start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
+server_pids+=("$server_pid")
+url=$remote_url
+requests=$tmpdir/server/requests.log
+use_case_cache "$tmpdir/cache"
+
+project=$tmpdir/project
+mkdir -p "$project/src"
+cat > "$project/holproject.toml" <<TOML
+$(write_schema2_prelude)
+[project]
+name = "rec"
+
+[build]
+members = ["src"]
+TOML
+cat > "$project/src/AScript.sml" <<'SML'
+Theory A
+Ancestors bool
+
+Theorem a_thm:
+  T
+Proof
+  simp[]
+QED
+SML
+
+# write_t THIRD [FOURTH]: theory T, its third theorem's proof varied after
+# a first step every version keeps, and its fourth's.
+write_t() {
+  cat > "$project/src/TScript.sml" <<SML
+Theory T
+Ancestors A
+
+Theorem t1:
+  T
+Proof
+  simp[]
+QED
+
+Theorem t2:
+  T /\\ T
+Proof
+  ACCEPT_TAC (CONJ a_thm a_thm)
+QED
+
+Theorem t3:
+  T /\\ (1 = 1)
+Proof
+  CONJ_TAC >- ACCEPT_TAC TRUTH >> $1
+QED
+
+Theorem t4:
+  T
+Proof
+  ${2:-simp[]}
+QED
+SML
+}
+
+# worker NAME CACHE [OPTION...]: exec-action of $spec, sharing heaps, on the
+# cache root CACHE (a host); the record goes to $tmpdir/NAME.result, the
+# requests it made of the cache to $tmpdir/NAME.requests.
+worker() {
+  local name=$1 cache=$2 before
+  shift 2
+  link_hol_toolchain_cache "$cache"
+  before=$(wc -l < "$requests")
+  set +e
+  HOLBUILD_CACHE=$cache "$HOLBUILD_BIN" --remote-cache "$url" exec-action "$spec" --share-heaps \
+    --cache-limit-gb 1000 --result "$tmpdir/$name.result" "$@" > "$tmpdir/$name.log" 2>&1
+  worker_status=$?
+  set -e
+  tail -n +"$((before + 1))" "$requests" > "$tmpdir/$name.requests"
+}
+
+expect() {
+  local name=$1 code=$2
+  shift 2
+  if [[ "$worker_status" != "$code" ]]; then
+    echo "worker $name exited $worker_status, wanted $code" >&2
+    cat "$tmpdir/$name.log" "$tmpdir/$name.result" >&2 || true
+    exit 1
+  fi
+  for line in "$@"; do
+    grep -qxF -- "$line" "$tmpdir/$name.result" || {
+      echo "worker $name result lacks '$line':" >&2
+      cat "$tmpdir/$name.result" "$tmpdir/$name.log" >&2
+      exit 1
+    }
+  done
+}
+
+field() { awk -v want="$2" -v col="$3" '$1 == "action" && $5 == want { print $col }' "$1"; }
+
+host_a=$tmpdir/host-a
+host_b=$tmpdir/host-b
+
+# export_t VERSION [OPTION...]: T's spec in the cache as $spec, and A built
+# there.
+export_t() {
+  local batch=$tmpdir/batch-$1.txt
+  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "${@:2}" TTheory) > "$batch"
+  spec=$(field "$batch" rec:ATheory 4)
+  if [[ -n "$spec" ]]; then
+    worker "a-$1" "$host_a"
+    expect "a-$1" 0 "status=built"
+  fi
+  spec=$(field "$batch" rec:TTheory 4)
+  [[ -n "$spec" ]] || { cat "$batch" >&2; exit 1; }
+}
+
+phase_ms() {
+  grep '^phase-ms=' "$tmpdir/$1.result" | tr ',=' '\n\n' | sed -n "s/^$2:\([0-9]*\)\$/\1/p"
+}
+
+# record CACHE: the failed-prefix record on host CACHE, if any.
+record() {
+  local found
+  found=$(compgen -G "$1/checkpoint-store/*/records/*" || true)
+  [[ $(printf '%s' "$found" | grep -c .) -le 1 ]] || { echo "more than one record: $found" >&2; exit 1; }
+  printf '%s' "$found"
+}
+
+# read_entry NAME KEY: NAME's restore read the cache's entry KEY, whose
+# address in the cache is the hash of KEY.  The restore's reads are those
+# before the action's first upload (its log); the publish after it reads
+# the index and the prefix's entry again, to update them.
+read_entry() {
+  local address
+  address=$(printf 'holbuild-remote-ac-v1\n%s\n' "$2" | sha256sum | cut -d' ' -f1)
+  awk -v want="GET /ac/$address" '/^PUT / { exit } $0 == want { found = 1; exit } END { exit !found }' \
+    "$tmpdir/$1.requests"
+}
+
+# read_selected NAME: NAME's restore read the cache's entry of the failed
+# prefix it resumed from.
+read_selected() {
+  local key
+  key=$(sed -n 's/^holbuild resume: selected shared failed_prefix checkpoint \([0-9a-f]*\)$/\1/p' "$tmpdir/$1.log")
+  [[ -n "$key" ]] || { echo "$1 named no selected checkpoint:" >&2; cat "$tmpdir/$1.log" >&2; exit 1; }
+  read_entry "$1" "$key"
+}
+
+# from_record NAME [THEOREM]: NAME resumed from its host's record (a prefix
+# in THEOREM, t3 by default), counted no refusal, and of the remote entries
+# read only the deps heap's: neither the checkpoint index nor the entry of
+# the prefix it resumed from.
+from_record() {
+  require_grep "holbuild resume: restored local failed_prefix record" "$tmpdir/$1.log"
+  require_grep "from: failed-prefix checkpoint in ${2:-t3}" "$tmpdir/$1.log"
+  [[ "$(phase_ms "$1" rstlocaln)" == 1 && -z "$(phase_ms "$1" rstlocalrejn)" ]] || {
+    echo "$1 counted no restore from its record:" >&2; cat "$tmpdir/$1.result" >&2; exit 1; }
+  if grep -q "shared checkpoint index lists" "$tmpdir/$1.log" || read_entry "$1" "$index_key"; then
+    echo "$1 read the checkpoint index though its record restored:" >&2; cat "$tmpdir/$1.log" >&2; exit 1
+  fi
+  [[ "$(phase_ms "$1" rstgetn)" == 1 ]] || {
+    echo "$1 read $(phase_ms "$1" rstgetn) entries restoring, wanted the heap's only" >&2; exit 1; }
+  if read_selected "$1"; then
+    echo "$1 read the cache's entry of the prefix it restored from its record" >&2; exit 1
+  fi
+}
+
+# refused NAME WHY: NAME refused its host's record for WHY, counted it, and
+# resumed from the cache's failed prefix as it would without one.
+refused() {
+  require_grep "holbuild resume: refused local failed_prefix record .*: $2" "$tmpdir/$1.log"
+  [[ "$(phase_ms "$1" rstlocalrejn)" == 1 && -z "$(phase_ms "$1" rstlocaln)" ]] || {
+    echo "$1 did not count one refused record:" >&2; cat "$tmpdir/$1.result" >&2; exit 1; }
+  require_grep "shared checkpoint index lists" "$tmpdir/$1.log"
+  require_grep "from: failed-prefix checkpoint in t3" "$tmpdir/$1.log"
+}
+
+# diagnostics NAME: the log NAME's result names, as the client gets it,
+# without the lines saying where it resumed and how long it took.
+diagnostics() {
+  local log
+  log=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/$1.result")
+  [[ -f "$tmpdir/remote/cas/$log" ]] || { echo "$1 uploaded no log" >&2; cat "$tmpdir/$1.result" >&2; exit 1; }
+  grep -v -E '^resuming |^  from: |restoring proof-ir prefix|^holbuild hol-phases |^holbuild finished in |took [0-9.]+s|[0-9.]+s elapsed' \
+    "$tmpdir/remote/cas/$log"
+}
+
+# same_failure NAME [CLEAN]: NAME failed t3 as the clean run CLEAN (v2 by
+# default) did: same verdict, input and diagnostics.
+same_failure() {
+  local clean=${2:-v2}
+  expect "$1" 1 "status=failed" "failure=proof" "$(grep '^input-key=' "$tmpdir/$clean.result")"
+  require_grep "second failure" "$tmpdir/$1.log"
+  diff -u <(diagnostics "$clean") <(diagnostics "$1") >&2 || {
+    echo "$1 reported other diagnostics than $clean" >&2; exit 1; }
+}
+
+# A failure records the failed prefix it shared.
+write_t "FAIL_TAC \"first failure\""
+export_t v1
+worker v1 "$host_a"
+expect v1 1 "status=failed" "failure=proof"
+rec=$(record "$host_a")
+[[ -n "$rec" ]] || { echo "v1 recorded no failed prefix" >&2; cat "$tmpdir/v1.log" >&2; exit 1; }
+require_grep "^holbuild-local-prefix-record-v1$" "$rec"
+require_grep "^theory=rec:TTheory$" "$rec"
+require_grep "^kind=failed_prefix$" "$rec"
+require_grep "^blob=[0-9a-f]\{64\} leaf " "$rec"
+cp "$rec" "$tmpdir/v1.record"
+# The record is named by the theory's checkpoint index key.
+index_key=$(basename "$rec")
+
+# The next check on the same host: without --last-host it asks the cache
+# as before; with it, it resumes from the record, reads fewer entries, and
+# uploads none of the blobs the record named.
+write_t "ALL_TAC >> FAIL_TAC \"second failure\""
+export_t v2
+worker v2 "$host_a"
+expect v2 1 "status=failed" "failure=proof"
+require_grep "second failure" "$tmpdir/v2.log"
+require_grep "shared checkpoint index lists" "$tmpdir/v2.log"
+read_selected v2 || { echo "v2 read no entry of the prefix it resumed from" >&2; exit 1; }
+read_entry v2 "$index_key" || { echo "v2 read no checkpoint index" >&2; exit 1; }
+if grep -q "local failed_prefix record" "$tmpdir/v2.log"; then
+  echo "v2 used its record without --last-host" >&2; cat "$tmpdir/v2.log" >&2; exit 1
+fi
+rec=$(record "$host_a")
+cp "$tmpdir/v1.record" "$rec"
+worker v2-last "$host_a" --last-host
+same_failure v2-last
+from_record v2-last
+(( $(phase_ms v2-last rstgetn) < $(phase_ms v2 rstgetn) )) || {
+  echo "v2-last read $(phase_ms v2-last rstgetn) entries, v2 $(phase_ms v2 rstgetn)" >&2; exit 1; }
+while read -r sha; do
+  if grep -q "^PUT /cas/$sha" "$tmpdir/v2-last.requests"; then
+    echo "v2-last uploaded blob $sha, which it restored from its record" >&2; exit 1
+  fi
+done < <(sed -n 's/^blob=\([0-9a-f]*\) .*/\1/p' "$tmpdir/v1.record")
+# Its record now names the prefix it left.
+rec=$(record "$host_a")
+[[ -n "$rec" ]] || { echo "v2-last left no record" >&2; exit 1; }
+cp "$rec" "$tmpdir/v2.record"
+
+# Planted records: each is refused, counted and deleted, and the check
+# fails as the clean run did.
+plant() { cp "$tmpdir/v2.record" "$rec"; sed -i "$1" "$rec"; }
+plant '1s/.*/holbuild-local-prefix-record-v0/'
+worker garbled "$host_a" --last-host
+same_failure garbled
+refused garbled "not this action's"
+plant "s/^key=.*/key=$(printf '0%.0s' {1..64})/"
+worker wrong-key "$host_a" --last-host
+same_failure wrong-key
+refused wrong-key "not this action's"
+# Another heap's, theory's, deps' or checkpoint root's record.
+plant "s/^heap=.*/heap=$(printf 'f%.0s' {1..64})/"
+worker foreign "$host_a" --last-host
+same_failure foreign
+refused foreign "not this action's"
+for field in theory deps root; do
+  plant "s/^$field=.*/$field=other/"
+  worker "foreign-$field" "$host_a" --last-host
+  same_failure "foreign-$field"
+  refused "foreign-$field" "not this action's"
+done
+# Another blob of the store named as the leaf: the chain doesn't validate.
+leaf=$(sed -n 's/^blob=\([0-9a-f]*\) leaf .*/\1/p' "$tmpdir/v2.record")
+other=$(sed -n 's/^blob=\([0-9a-f]*\) sidecar .*/\1/p' "$tmpdir/v2.record" | head -1)
+[[ -n "$leaf" && -n "$other" ]] || { echo "no leaf or sidecar blob in the record" >&2; exit 1; }
+plant "s/^blob=$leaf leaf /blob=$other leaf /"
+worker wrong-blob "$host_a" --last-host
+same_failure wrong-blob
+refused wrong-blob "failed validation"
+# A blob line that doesn't parse.
+plant "s/^blob=$leaf leaf /blob=not-a-sha leaf /"
+worker bad-line "$host_a" --last-host
+same_failure bad-line
+refused bad-line "failed validation"
+
+# Evicted: a blob gone from the store family is fetched, as for a remote
+# entry; a family gone takes its record with it, and the check asks the
+# cache as before, counting nothing.
+rec=$(record "$host_a")
+[[ -n "$rec" ]] || { echo "wrong-blob left no record" >&2; exit 1; }
+family=$(dirname "$(dirname "$rec")")
+rm "$family/$(sed -n 's/^blob=\([0-9a-f]*\) leaf .*/\1/p' "$rec")"
+worker blobs-gone "$host_a" --last-host
+same_failure blobs-gone
+from_record blobs-gone
+(( $(phase_ms blobs-gone rstfetchn) > 0 )) || {
+  echo "blobs-gone fetched no blob:" >&2; cat "$tmpdir/blobs-gone.result" >&2; exit 1; }
+rm -rf "$host_a/checkpoint-store"
+worker family-gone "$host_a" --last-host
+same_failure family-gone
+require_grep "shared checkpoint index lists" "$tmpdir/family-gone.log"
+[[ -z "$(phase_ms family-gone rstlocaln)$(phase_ms family-gone rstlocalrejn)" ]] || {
+  echo "family-gone counted a record:" >&2; cat "$tmpdir/family-gone.result" >&2; exit 1; }
+
+# Stale: host B advances the shared prefix past the one host A's record
+# names; that older prefix still restores, to the result host A gets
+# without the flag, from the cache's newer prefix.
+write_t "ALL_TAC >> ALL_TAC >> FAIL_TAC \"second failure\""
+export_t v3
+worker v3-b "$host_b"
+expect v3-b 1 "status=failed" "failure=proof"
+worker v3-clean "$host_a"
+expect v3-clean 1 "status=failed" "failure=proof"
+rec=$(record "$host_a")
+[[ -n "$rec" ]] || { echo "v3-clean left no record" >&2; exit 1; }
+cp "$tmpdir/v1.record" "$rec"
+worker v3-stale "$host_a" --last-host
+same_failure v3-stale v3-clean
+from_record v3-stale
+# and the record now names the newer prefix it left.
+cmp -s "$tmpdir/v1.record" "$(record "$host_a")" && { echo "v3-stale kept the stale record" >&2; exit 1; }
+
+# A host that restored the cache's failed prefix and failed at the same step
+# records that prefix, and resumes from it next.
+rm -rf "$host_b/checkpoint-store"
+worker v3-b-again "$host_b"
+expect v3-b-again 1 "status=failed" "failure=proof"
+[[ -n "$(record "$host_b")" ]] || { echo "v3-b-again recorded no failed prefix" >&2; exit 1; }
+worker v3-b-last "$host_b" --last-host
+expect v3-b-last 1 "status=failed" "failure=proof"
+from_record v3-b-last
+
+# Once the proof passes, the newest checkpoint is no failed prefix, and the
+# record goes.
+write_t "simp[]"
+export_t v4
+worker v4 "$host_a" --last-host
+expect v4 0 "status=built"
+from_record v4
+[[ -z "$(record "$host_a")" ]] || { echo "v4 kept its record after the proof passed" >&2; exit 1; }
+# A later theorem's failure then resumes as without a record, from the
+# newest checkpoint the cache lists, and records the prefix it leaves, which
+# the next check of that theorem resumes from.
+write_t "simp[]" "FAIL_TAC \"fourth failure\""
+export_t v5
+worker v5 "$host_a" --last-host
+expect v5 1 "status=failed" "failure=proof"
+require_grep "fourth failure" "$tmpdir/v5.log"
+require_grep "shared checkpoint index lists" "$tmpdir/v5.log"
+if grep -q "local failed_prefix record" "$tmpdir/v5.log"; then
+  echo "v5 used a record though none was left:" >&2; cat "$tmpdir/v5.log" >&2; exit 1
+fi
+require_grep "^blob=[0-9a-f]* leaf .*t4_failed_prefix" "$(record "$host_a")"
+write_t "simp[]" "ALL_TAC >> FAIL_TAC \"fourth failure\""
+export_t v6
+worker v6 "$host_a" --last-host
+expect v6 1 "status=failed" "failure=proof"
+require_grep "fourth failure" "$tmpdir/v6.log"
+from_record v6 t4
+
+# A run that saves no checkpoints neither reads nor deletes the host's
+# record, even one it would refuse.
+rec=$(record "$host_a")
+[[ -n "$rec" ]] || { echo "v6 left no record" >&2; exit 1; }
+sed -i '1s/.*/holbuild-local-prefix-record-v0/' "$rec"
+cp "$rec" "$tmpdir/planted.record"
+export_t v7 --no-checkpoint-saves
+worker v7 "$host_a" --last-host
+expect v7 1 "status=failed" "failure=proof"
+if grep -q "local failed_prefix record" "$tmpdir/v7.log"; then
+  echo "v7 read the record though it saves no checkpoints:" >&2; cat "$tmpdir/v7.log" >&2; exit 1
+fi
+cmp -s "$tmpdir/planted.record" "$rec" || { echo "v7 changed the record" >&2; exit 1; }

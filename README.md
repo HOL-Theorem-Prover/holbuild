@@ -827,7 +827,8 @@ allow_empty = false
   checking a named target or a `--check-only` one that resumes from a
   checkpoint installs none until the theory passes, since the checkpoint has
   them loaded (a host that may rebuild the checkpoint's heap with theory
-  modules installs them first); a script that loads one it didn't either reads a
+  modules installs them first, unless the check resumes from its failed
+  prefix on that heap); a script that loads one it didn't either reads a
   current copy the worker kept or fails to find its file, and then the worker
   installs them all and builds the theory again. A script that loads, by a
   path it builds itself, a theory its dependencies don't name may find an
@@ -1157,11 +1158,13 @@ holbuild build --skip-checkpoints MyTheory
   Steps containing public `HolSmtLib` tactic names (such as `Z3_TAC`, `CVC_TAC`,
   or `z3_tac`) are automatically untimed, including under other structure
   qualifiers. Other work in the same step shares that exemption; separate steps
-  retain their limits. Steps containing `metis_tac` or `METIS_TAC`, matched the
-  same way, get twice the timeout (5 seconds at the 2.5 second default).
+  retain their limits. Steps containing `metis_tac`, `METIS_TAC` or
+  `BV_DECIDE_TAC` (a bit-vector decision procedure that calls an external SAT
+  solver), matched the same way, get twice the timeout (5 seconds at the 2.5
+  second default).
 - `--heavy-tactic-timeout SECONDS` sets the timeout of steps containing
-  `metis_tac` or `METIS_TAC` instead; `0` leaves them untimed. It applies only
-  where steps are timed at all.
+  `metis_tac`, `METIS_TAC` or `BV_DECIDE_TAC` instead; `0` leaves them
+  untimed. It applies only where steps are timed at all.
   A step that times out runs once more with half the timeout; if that
   finishes, the step passes and the theory's build log says so
   (`holbuild tactic timeout retry passed: ...`). Otherwise it fails the build,
@@ -1941,6 +1944,10 @@ HOLBUILD_CACHE=/var/cache/holbuild holbuild --remote-cache https://cache.example
   exec-action SPEC-SHA256 --result result.txt --cache-limit-gb 200 [--share-heaps | --share-deps-heap]
 ```
 
+`--spec-file FILE` gives it a copy of the spec, from a worker that already
+fetched it: it refuses one that doesn't hash to `SPEC-SHA256` (`spec-rejected`)
+and doesn't fetch the spec again.
+
 It runs in `<cache root>/action`, which it locks. The dependencies it
 restores there stay for the next action, which keeps those it names again and
 removes the rest; HOL may read them but writes only the action's stage, logs,
@@ -2161,7 +2168,10 @@ for stale dependency copies, `hydmisfit` checking the dependencies against
 their parents; two of them are counts, not times: `hydstatn` the cache
 manifests trusted on their recorded stat, `hydinstn` the dependencies the
 check sent to `hydinst`), `cutoff` (whether an earlier build stands), `analyse`
-(the script's proof steps and checkpoints), `restore` (shared
+(the script's proof steps and checkpoints; when the spec takes both, the scan
+starts with the `cutoff` lookups and `analyse` is the wait for it after them
+plus the checkpoint plan built from it, while `analyserun` is the scan's own
+time), `restore` (shared
 checkpoints), `toolrestore` (the tool cache), `scratch` (staging the
 `--scratch-input` files, followed by the count `scratchcopyn` of those fetched,
 0 when the worker's cache held each), `hol`, `publish` (shared
@@ -2419,7 +2429,9 @@ and `fast_ms` is the fast path's time. Both paths share one batch, so the
 fast path's verdict and exit status are the batch's answer for its action,
 except where the tail both share asks for a local build (exit 75, as for a
 worker out of memory), which it would on either path. When the script changed while the batch ran,
-the outcomes aren't compared, and `detail` says so.
+or the build failed with no failure to report while the batch hadn't
+finished the action (as when it was interrupted), the outcomes aren't
+compared, and `detail` says so.
 
 Supervisors can set `HOLBUILD_COMMAND_RECORD` to a destination file and
 `HOLBUILD_COMMAND_RECORD_PID` to the process ID which will exec holbuild.
@@ -2864,7 +2876,8 @@ make test
 ```
 
 On Linux the suite needs `strace`, which the `bounded-writes` case uses to
-check the size of every file write; the case skips without OpenSSL 3's
+check the size of every file write and `exec-action-share-heaps` to check
+that restored states are linked from the checkpoint store; `bounded-writes` skips without OpenSSL 3's
 `libcrypto`, without which holbuild links cached blobs instead of copying them.
 
 The runner sets `HOLBUILD_PLAN_RECORD=check` unless it is already set, so

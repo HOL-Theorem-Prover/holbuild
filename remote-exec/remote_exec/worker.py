@@ -14,6 +14,7 @@ import ctypes
 import errno
 import fcntl
 import functools
+import hashlib
 import http.client
 import itertools
 import json
@@ -21,6 +22,7 @@ import math
 import os
 import random
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -53,6 +55,8 @@ MIN_FREE_FLOOR_RELEASE = (0, 14, 57)  # the first whose exec-action takes --cach
 MIN_SWEEP_ONLY_RELEASE = (0, 14, 60)  # the first whose exec-action takes --sweep-only
 MIN_PIPELINE_RELEASE = (0, 14, 75)  # the first whose exec-action takes --pipeline
 MIN_SHARE_DEPS_HEAP_RELEASE = (0, 14, 99)  # the first whose exec-action takes --share-deps-heap
+MIN_SPEC_FILE_RELEASE = (0, 15, 27)  # the first whose exec-action takes --spec-file
+MIN_LAST_HOST_RELEASE = (0, 15, 32)  # the first whose exec-action takes --last-host
 CACHE_MIN_FREE_GB = 16  # --cache-min-free-gb's default: the free space the cache cap keeps on the cache's disk for writers it doesn't count
 
 
@@ -89,11 +93,15 @@ IDLE_EXIT_SECONDS = 600
 # a request it accepted is answered rather than given up on and repeated.
 REQUEST_TIMEOUT_S = 15.0
 CHECKPOINT_PUBLISH_SECONDS = 15
-# How often a running exec-action is checked for exit and its result, and how often its process tree is sampled.
+# How often a running exec-action is checked for exit and for its result where the worker can't wait for them
+# (ResultWake), and for letting go of the action root after its result.
 POLL_SECONDS = 0.1
 HOL_SAMPLE_SECONDS = 1.0
 DEFAULT_MAX_HEAP_MB = 12000
-ANON_HEADROOM_MIB = 4096
+# What an action's process tree may hold above its HOL heap cap: Poly/ML's permanent space, where holbuild moves
+# preloaded ancestors and which --maxheap doesn't bound (several GiB on large projects), exec-action itself and
+# solver subprocesses. Runaway actions reaching tens of GiB are still stopped.
+ANON_HEADROOM_MIB = 12288
 # How long exec-action may go on after its result is reported: publishing checkpoints for later actions, which parks
 # the worker, and then the cache sweep and the module writer, which run on while the worker takes its next action. A
 # large theory's publish takes up to ~30 s; past this a hung upload stops parking the worker.
@@ -449,10 +457,16 @@ class Protection:
 @dataclass(frozen=True)
 class SpecHead:
     """What the worker reads of an action spec: the holbuild release that runs it, and its dependency context's key,
-    which the worker reports with the result for the coordinator's placement (Coordinator._learn_locality)."""
+    whether it may save checkpoints and whether it is a checkpoint target (which saves them as it runs; any other
+    build saves only a failed prefix), which the worker reports with the result for the coordinator's placement
+    (Coordinator._learn_locality); and the spec itself, which it hands to exec-action rather than have it fetched
+    again."""
 
     version: str
     deps_key: str | None
+    checkpoint_saves: bool
+    checkpoint_target: bool
+    text: bytes = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -492,7 +506,9 @@ class Releases:
         # exec-action checks the spec itself; a deps-key that isn't one line of a SHA-256 is only left unreported.
         deps_keys = [line.removeprefix("deps-key=") for line in lines if line.startswith("deps-key=")]
         deps_key = deps_keys[0] if len(deps_keys) == 1 and SHA256.fullmatch(deps_keys[0]) else None
-        return SpecHead(versions[0], deps_key)
+        head = lines[: lines.index("action-text")] if "action-text" in lines else lines
+        saves = not {"option no-checkpoint-saves=true", "option skip-checkpoints=true"} & set(head)
+        return SpecHead(versions[0], deps_key, saves, "option checkpoint-target=true" in head, spec)
 
     def _fetch_spec(self, spec_sha256: str, path: str, digest: str) -> bytes | None:
         """The body at ``path`` on the first node ranked by ``digest`` that has it; None when every node answers
@@ -1018,14 +1034,19 @@ class ExecSpans:
             self.before_hol += seconds
 
 
-def child_pids(pid: int) -> list[int]:
-    """The children of process ``pid``, none once it's gone."""
-    children: list[int] = []
+def child_tasks(pid: int) -> list[tuple[int, int]]:
+    """``(thread, child)`` for each child of process ``pid`` and the thread that created it, none once it's gone."""
+    children: list[tuple[int, int]] = []
     with contextlib.suppress(OSError):
         for task in os.listdir(f"/proc/{pid}/task"):
             with contextlib.suppress(OSError), open(f"/proc/{pid}/task/{task}/children") as file:
-                children += [int(child) for child in file.read().split()]
+                children += [(int(task), int(child)) for child in file.read().split()]
     return children
+
+
+def child_pids(pid: int) -> list[int]:
+    """The children of process ``pid``, none once it's gone."""
+    return [child for _, child in child_tasks(pid)]
 
 
 def process_anon_kib(pid: int) -> tuple[str, int] | None:
@@ -1053,14 +1074,89 @@ def process_tree_pids(pid: int) -> set[int]:
     return seen
 
 
-def process_tree_anon_kib(pids: set[int]) -> tuple[int, tuple[str, int, int] | None]:
-    """Return total anonymous KiB and the largest ``(comm, pid, anon_kib)`` in a process tree."""
+def process_pss_anon_kib(pid: int) -> int | None:
+    """Return a process's ``Pss_Anon`` KiB, which splits pages it shares with others, or None if unreadable."""
+    with contextlib.suppress(OSError), open(f"/proc/{pid}/smaps_rollup") as rollup:
+        for line in rollup:
+            if line.startswith("Pss_Anon:"):
+                return int(line.split()[1])
+    return None
+
+
+def proc_stat_fields(path: str) -> list[bytes]:
+    """The fields of a ``/proc/.../stat`` file from the state on; the command name before it may hold anything."""
+    with open(path, "rb") as file:
+        data = file.read()
+    return data[data.rindex(b")") + 2:].split()
+
+
+# The kernel's task flags: PF_EXITING, set before an exiting process gives up its memory, and PF_FORKNOEXEC, the
+# process was forked and hasn't called execve (which a zombie keeps).
+PF_EXITING = 0x4
+PF_FORKNOEXEC = 0x40
+
+
+def forked_before_exec(pid: int) -> bool:
+    """Whether process ``pid`` was forked and hasn't exec'd yet, nor started to exit; False once it's gone."""
+    with contextlib.suppress(OSError, ValueError, IndexError):
+        return int(proc_stat_fields(f"/proc/{pid}/stat")[6]) & (PF_FORKNOEXEC | PF_EXITING) == PF_FORKNOEXEC
+    return False
+
+
+def waits_uninterruptibly(pid: int, thread: int) -> bool:
+    """Whether ``thread`` of process ``pid`` is in state D, as a ``vfork()`` caller is until its child execs."""
+    with contextlib.suppress(OSError, IndexError):
+        return proc_stat_fields(f"/proc/{pid}/task/{thread}/stat")[0] == b"D"
+    return False
+
+
+def process_tree_anon_kib(pids: set[int], cap_kib: int) -> tuple[int, tuple[str, int, int] | None]:
+    """Return total anonymous KiB and the largest ``(comm, pid, anon_kib)`` in a process tree.
+
+    The sum of ``RssAnon`` is cheap but counts memory a ``fork()`` or ``vfork()`` child shares with its parent once
+    for each. Only when it exceeds ``cap_kib`` is the tree recounted, and any error there only undercounts:
+
+    - ``Pss_Anon`` splits pages a forked child shares copy-on-write with its parent.
+    - A child that hasn't exec'd while the thread that created it waits in state D is a ``vfork()`` child running in
+      its parent's memory (``OS.Process.system``), and counts nothing. So does a forked child while its creator
+      stays in D for another reason.
+    - A forked child that execs or exits during the recount can leave its parent read with the whole heap they
+      shared, so it is left out of that recount."""
+    total, largest = sum_anon_kib(pids, process_anon_kib)
+    if total <= cap_kib:
+        return total, largest
+    creators = {child: (pid, thread) for pid in pids for thread, child in child_tasks(pid)}
+    forked: set[int] = set()
+
+    def unshared_anon_kib(pid: int) -> tuple[str, int] | None:
+        # Flags, then the creator's state, then the memory: a child that execs in between is read with its own.
+        if forked_before_exec(pid):
+            if pid in creators and waits_uninterruptibly(*creators[pid]):
+                return None
+            forked.add(pid)
+        if (sample := process_anon_kib(pid)) is None:
+            return None
+        comm, anon_kib = sample
+        pss_kib = process_pss_anon_kib(pid)
+        return comm, anon_kib if pss_kib is None else pss_kib
+
+    samples = {pid: sample for pid in pids if (sample := unshared_anon_kib(pid)) is not None}
+    for pid in forked:
+        if not forked_before_exec(pid):
+            samples.pop(pid, None)
+    return sum_anon_kib(set(samples), samples.get)
+
+
+def sum_anon_kib(
+    pids: set[int], sample: Callable[[int], tuple[str, int] | None],
+) -> tuple[int, tuple[str, int, int] | None]:
+    """Sum ``sample``'s KiB over ``pids`` and find the largest ``(comm, pid, anon_kib)``."""
     total = 0
     largest: tuple[str, int, int] | None = None
     for pid in pids:
-        if (sample := process_anon_kib(pid)) is None:
+        if (result := sample(pid)) is None:
             continue
-        comm, anon_kib = sample
+        comm, anon_kib = result
         total += anon_kib
         if largest is None or anon_kib > largest[2]:
             largest = (comm, pid, anon_kib)
@@ -1119,6 +1215,7 @@ class ActionMemory:
         self.cap_mb = cap_mb
         self.theory = theory
         self.detail: str | None = None
+        self.result_lock = threading.Lock()
         self.done = threading.Event()
         self.thread = threading.Thread(target=self._monitor, daemon=True)
         self.thread.start()
@@ -1129,18 +1226,20 @@ class ActionMemory:
 
     def _monitor(self) -> None:
         while not self.done.wait(HOL_SAMPLE_SECONDS) and self.process.returncode is None:
-            pids = process_tree_pids(self.process.pid)
-            anon_kib, largest = process_tree_anon_kib(pids)
-            if largest is not None and anon_kib > self.cap_mb * 1024 and self.process.returncode is None:
-                self._kill(pids, anon_kib, largest)
-                return
+            with self.result_lock:
+                pids = process_tree_pids(self.process.pid)
+                anon_kib, largest = process_tree_anon_kib(pids, self.cap_mb * 1024)
+                if largest is None or anon_kib <= self.cap_mb * 1024 or self.process.returncode is not None:
+                    continue
+                comm, pid, process_kib = largest
+                self.detail = sanitize_detail(
+                    f"worker RssAnon cap exceeded: process_tree_anon_peak_mb={anon_kib / 1024:.2f} "
+                    f"largest_process comm={comm!r} pid={pid} anon_mb={process_kib / 1024:.2f} cap_mb={self.cap_mb}"
+                )
+            self._kill(pids)
+            return
 
-    def _kill(self, pids: set[int], anon_kib: int, largest: tuple[str, int, int]) -> None:
-        comm, pid, process_kib = largest
-        self.detail = sanitize_detail(
-            f"worker RssAnon cap exceeded: process_tree_anon_peak_mb={anon_kib / 1024:.2f} "
-            f"largest_process comm={comm!r} pid={pid} anon_mb={process_kib / 1024:.2f} cap_mb={self.cap_mb}"
-        )
+    def _kill(self, pids: set[int]) -> None:
         pids |= process_tree_pids(self.process.pid)
         cache = os.environ.get("HOLBUILD_CACHE")
         log = open_active_action_log(cache, pids) if cache else None
@@ -1192,11 +1291,18 @@ def runs_hol(pid: int, cooperate_dir: str) -> bool:
 DRAINING = "the worker is draining"
 
 
-def with_claim_fields(record: str, deps_key: str | None, max_heap_mb: int) -> str:
-    """``record`` with the spec's ``deps-key`` added, when the worker read one, and, for a memory failure, the
-    ``max-heap-mb`` exec-action ran under, which tells the coordinator's memory lines whether retries ran under the
-    same cap."""
+def with_claim_fields(
+    record: str, deps_key: str | None, max_heap_mb: int, *, checkpoint_saves: bool, checkpoint_target: bool
+) -> str:
+    """``record`` with the spec's ``deps-key`` added, when the worker read one, ``checkpoint-saves=false`` when the
+    spec saves no checkpoints, ``checkpoint-target=true`` when it is a checkpoint target, and, for a memory failure,
+    the ``max-heap-mb`` exec-action ran under, which tells the coordinator's memory lines whether retries ran under
+    the same cap."""
     added = "" if deps_key is None else f"deps-key={deps_key}\n"
+    if not checkpoint_saves:
+        added += "checkpoint-saves=false\n"
+    if checkpoint_target:
+        added += "checkpoint-target=true\n"
     if "failure=memory" in record.splitlines():
         added += f"max-heap-mb={max_heap_mb}\n"
     if not added:
@@ -1208,6 +1314,11 @@ def with_claim_fields(record: str, deps_key: str | None, max_heap_mb: int) -> st
 def effective_max_heap(args: argparse.Namespace, max_heap_mb: int | None) -> int:
     """The ``--max-heap`` exec-action runs under: the claim's, or else the worker's default."""
     return args.max_heap if max_heap_mb is None else max_heap_mb
+
+
+def declined_record(spec_sha256: str) -> str:
+    """The record of a claim given back unstarted because ECS refused to protect the worker's task for it."""
+    return failed_record(spec_sha256, "declined", "ECS refused scale-in protection: the task is being scaled in")
 
 
 def failed_record(spec_sha256: str, failure: str, detail: str | None = None, *, memory_cause: str | None = None) -> str:
@@ -1268,7 +1379,8 @@ def exec_action_env(*, version: str, discovery_config: str | None = None) -> dic
 
 def exec_action_command(
     args: argparse.Namespace, holbuild: str, version: str, spec: str, result: str, max_heap_mb: int | None,
-    ahead_parents: list[dict[str, str]], *, pipeline: bool = False,
+    ahead_parents: list[dict[str, str]], *, pipeline: bool = False, last_host: bool = False,
+    spec_file: str | None = None,
 ) -> list[str]:
     command = [holbuild, "--remote-cache", args.remote_cache]
     command += ["--max-heap", str(effective_max_heap(args, max_heap_mb))]
@@ -1278,6 +1390,9 @@ def exec_action_command(
     if tuple(map(int, version.split("."))) >= MIN_FREE_FLOOR_RELEASE:
         command += ["--cache-min-free-gb", str(args.cache_min_free_gb)]
     command += ["--result", result]
+    # Given only to a release that takes it (execute); an older one fetches the spec itself.
+    if spec_file is not None:
+        command += ["--spec-file", spec_file]
     if args.share_heaps:
         command.append("--share-heaps")
     # An older release has no deps-heap-only mode: it shares nothing then.
@@ -1285,6 +1400,8 @@ def exec_action_command(
         command.append("--share-deps-heap")
     if pipeline and tuple(map(int, version.split("."))) >= MIN_PIPELINE_RELEASE:
         command.append("--pipeline")
+    if last_host and tuple(map(int, version.split("."))) >= MIN_LAST_HOST_RELEASE:
+        command.append("--last-host")
     for parent in ahead_parents:
         command += ["--ahead-parent", f"{parent['input_key']}:{parent['spec_sha256']}"]
     if ahead_parents and args.ahead_wait_seconds is not None:
@@ -1294,7 +1411,8 @@ def exec_action_command(
 
 class Lease:
     """Heartbeats an action's lease from a thread while the action runs and its result is posted, and holds scale-in
-    protection. A lease the coordinator can't renew is lost once it may have expired there."""
+    protection, which that thread enables first, while the worker reads the action's spec. A lease the coordinator
+    can't renew is lost once it may have expired there."""
 
     def __init__(
         self, coordinator: Coordinator, token: str, lease_s: float, protection: Protection,
@@ -1313,6 +1431,7 @@ class Lease:
         self.checking = threading.Lock()
         self.done = threading.Event()
         self.refused = False  # ECS refused to protect the task for the action: it is being scaled in or replaced
+        self.enabled = threading.Event()  # the enable at the lease's start has its answer: ``refused`` is final
         self.thread = threading.Thread(target=self._beat, daemon=True)
 
     @contextlib.contextmanager
@@ -1320,8 +1439,6 @@ class Lease:
         """Holds the lease, adding the time taking and giving it up blocks for to ``phases``' ``lease``. Protection
         stays on after it, for the worker's next claim (Protection)."""
         with phases.timed("lease"):
-            if not self.coordinator.drain.stop.is_set():
-                self.refused = not self.protection.set(enabled=True, timeout=5)
             self.thread.start()
         try:
             yield self
@@ -1332,6 +1449,13 @@ class Lease:
                 self.thread.join(timeout=None if deadline is None else max(
                     0.0, deadline + self.coordinator.drain.publish_seconds + 7 - time.monotonic()
                 ))
+
+    def protected(self, phases: Phases) -> bool:
+        """Whether ECS didn't refuse to protect the task for the action, once the enable has its answer, adding the
+        time waited for it to ``phases``' ``lease``."""
+        with phases.timed("lease"):
+            self.enabled.wait()
+        return not self.refused
 
     def check(self) -> bool:
         """Whether the lease is lost, marking it lost once it may have expired at the coordinator before the result
@@ -1344,6 +1468,9 @@ class Lease:
         return self.lost.is_set()
 
     def _beat(self) -> None:
+        if not self.coordinator.drain.stop.is_set():
+            self.refused = not self.protection.set(enabled=True, timeout=5)
+        self.enabled.set()
         wait = self.interval
         retry = HEARTBEAT_RETRY_SECONDS
         while not self.check():
@@ -1412,9 +1539,10 @@ def run_one(
 ) -> bool:
     """Run one claimed action to its end, or until its lease is lost, and report it, adding its phases' time to
     ``phases``. An error in the worker is reported for a retry and then raised, so that ``main`` waits before it
-    claims again. True when exec-action reported the remote cache ``unavailable``, after which ``main`` waits too.
-    ``claimed`` is when the claim's request was sent (``time.monotonic()``), by default now. With a ``reaper``,
-    exec-action's work after its result goes on there once it lets go of the action root."""
+    claims again. True when exec-action reported the remote cache ``unavailable``, or the worker gave the claim back
+    as ``declined`` because ECS refused to protect the task, after which ``main`` waits too. ``claimed`` is when the
+    claim's request was sent (``time.monotonic()``), by default now. With a ``reaper``, exec-action's work after its
+    result goes on there once it lets go of the action root."""
     token = claim["attempt_token"]
     spec = claim["spec_sha256"]
     drain = coordinator.drain
@@ -1438,23 +1566,27 @@ def run_one(
                     coordinator.complete(
                         token,
                         with_claim_fields(
-                            record, claim.get("deps_key"), effective_max_heap(args, claim.get("max_heap_mb"))
+                            record, claim.get("deps_key"), effective_max_heap(args, claim.get("max_heap_mb")),
+                            checkpoint_saves=claim.get("checkpoint_saves", True),
+                            checkpoint_target=claim.get("checkpoint_target", False),
                         ),
                         claim["lease_s"],
                     )
             finally:
                 lease.done.set()
 
-        if lease.refused:
-            # Started now, the action would run until the scale-in stops the task; another worker takes it at once.
-            report(failed_record(spec, "declined", "ECS refused scale-in protection: the task is being scaled in"))
-            return True
+        def given_back(record: str) -> str:
+            """``record`` for an action that ends unreported, or ``declined`` if ECS refused to protect the task: then
+            exec-action never started, and another worker takes the action at once, at no cost to it."""
+            refused = lease.refused if lease.enabled.is_set() else not lease.protected(phases)
+            return declined_record(spec) if refused else record
+
         try:
             record = execute(args, releases, lease, claim, phases, report, reaper=reaper)
         except CacheUnavailable as error:
             # The cache couldn't give the spec, as while it restarts: the action is retried without counting it.
             if not completed:
-                report(failed_record(spec, "unavailable", str(error)))
+                report(given_back(failed_record(spec, "unavailable", str(error))))
             raise
         except Exception as error:
             # The coordinator retries the action now rather than when the lease expires. One the disk had no room
@@ -1462,13 +1594,17 @@ def run_one(
             # another host.
             if not completed:
                 full = full_disk(error)
-                report(failed_record(spec, "internal") if full is None else failed_record(spec, "unavailable", full))
+                report(given_back(
+                    failed_record(spec, "internal") if full is None else failed_record(spec, "unavailable", full)
+                ))
             raise
         if record is None:
             return False
         if not completed:
+            record = given_back(record)
             report(record)
-        return "failure=unavailable" in record.splitlines()
+        lines = record.splitlines()
+        return "failure=unavailable" in lines or "failure=declined" in lines
 
 
 def released(lock: str) -> bool:
@@ -1556,6 +1692,79 @@ def read_result(path: str) -> str | None:
         return None
 
 
+# inotify(7)'s events for a file created in, or renamed into, a watched directory.
+IN_CREATE, IN_MOVED_TO = 0x100, 0x80
+
+
+class ResultWake:
+    """Sets ``wake`` when a file appears in exec-action's scratch directory (its result, which it renames into place
+    whole, or its outline) and when exec-action exits, so that the worker waits for those instead of looking every
+    POLL_SECONDS. The worker looks once after ``start``, which sees what came before it; a wake, what comes after.
+    Where inotify or pidfd_open(2) aren't available, ``start`` gives None and the worker polls."""
+
+    @classmethod
+    def start(cls, directory: str, process: subprocess.Popen[Any], wake: threading.Event) -> "ResultWake | None":
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            inotify = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        except (AttributeError, OSError):
+            return None
+        if inotify < 0:
+            return None
+        try:
+            if libc.inotify_add_watch(inotify, os.fsencode(directory), IN_CREATE | IN_MOVED_TO) < 0:
+                raise OSError(ctypes.get_errno(), "inotify_add_watch")
+            pidfd = os.pidfd_open(process.pid)
+        except (AttributeError, OSError):
+            os.close(inotify)
+            return None
+        try:
+            return cls(inotify, pidfd, wake)
+        except (OSError, RuntimeError):
+            os.close(inotify)
+            os.close(pidfd)
+            return None
+
+    def __init__(self, inotify: int, pidfd: int, wake: threading.Event) -> None:
+        self.inotify = inotify
+        self.pidfd = pidfd
+        self.wake = wake
+        # Closing the write end stops the thread.
+        self.stop_read, self.stop_write = os.pipe()
+        self.thread = threading.Thread(target=self._watch, daemon=True)
+        try:
+            self.thread.start()
+        except RuntimeError:
+            os.close(self.stop_read)
+            os.close(self.stop_write)
+            raise
+
+    def close(self) -> None:
+        os.close(self.stop_write)
+        self.thread.join()
+
+    def _watch(self) -> None:
+        poller = select.poll()
+        for fd in (self.inotify, self.pidfd, self.stop_read):
+            poller.register(fd, select.POLLIN)
+        try:
+            while True:
+                ready = {fd for fd, _ in poller.poll()}
+                if self.stop_read in ready:
+                    return
+                if self.inotify in ready:
+                    with contextlib.suppress(BlockingIOError):
+                        while os.read(self.inotify, 4096):
+                            pass
+                    self.wake.set()
+                if self.pidfd in ready:
+                    self.wake.set()
+                    return
+        finally:
+            for fd in (self.inotify, self.pidfd, self.stop_read):
+                os.close(fd)
+
+
 def execute(
     args: argparse.Namespace,
     releases: Releases,
@@ -1581,6 +1790,8 @@ def execute(
             head = releases.read_spec(spec)
             version = head.version
             claim["deps_key"] = head.deps_key
+            claim["checkpoint_saves"] = head.checkpoint_saves
+            claim["checkpoint_target"] = head.checkpoint_target
             if drain.stop.is_set():
                 return failed_record(spec, "unavailable", DRAINING)
             if ahead_parents and RELEASE.fullmatch(version) and tuple(map(int, version.split("."))) < MIN_AHEAD_RELEASE:
@@ -1591,12 +1802,25 @@ def execute(
     except Unreleased as error:
         print(f"refusing {spec}: {error}", file=sys.stderr)
         return failed_record(spec, "spec-rejected", f"the worker refuses the action: {error}")
+    if not lease.protected(phases):
+        # Started now, the action would run until the scale-in stops the task.
+        return declined_record(spec)
     if lease.check():
         return None
     if drain.stop.is_set():
         return failed_record(spec, "unavailable", DRAINING)
     with tempfile.TemporaryDirectory() as scratch:
         result = os.path.join(scratch, "result")
+        # The spec as the worker fetched it, for a release that takes it.  One that doesn't have its digest (a corrupt
+        # cache body) isn't: exec-action fetches the spec itself then, and reports a mismatch as a retryable failure.
+        spec_file: str | None = None
+        if (
+            tuple(map(int, version.split("."))) >= MIN_SPEC_FILE_RELEASE
+            and hashlib.sha256(head.text).hexdigest() == spec
+        ):
+            spec_file = os.path.join(scratch, "spec")
+            with open(spec_file, "wb") as file:
+                file.write(head.text)
         # Its own session, so a lost lease stops holbuild's HOL children with it.
         cooperate_dir = None if args.cooperate_dir is None else os.path.realpath(args.cooperate_dir)
         spans = ExecSpans()
@@ -1605,7 +1829,7 @@ def execute(
         process = subprocess.Popen(
             exec_action_command(
                 args, holbuild, version, spec, result, claim.get("max_heap_mb"), ahead_parents,
-                pipeline=claim.get("pipeline", False),
+                pipeline=claim.get("pipeline", False), last_host=claim.get("last_host", False), spec_file=spec_file,
             ),
             env=exec_action_env(version=version, discovery_config=releases.discovery_config),
             start_new_session=True
@@ -1615,6 +1839,7 @@ def execute(
         except BaseException:
             stop_group(process)
             raise
+        waker = ResultWake.start(scratch, process, drain.wake)
         drained_out = lost = handed = False
         # exec-action writes its result (atomically) before publishing for later actions; it is reported then,
         # and the worker waits for the rest without the lease, at most POST_RESULT_SECONDS: with a reaper, only
@@ -1627,8 +1852,11 @@ def execute(
         outline = result + ".outline"
         told_outline = False
         try:
-            while process.poll() is None:
-                if memory.detail is not None:
+            while True:
+                # Cleared before the looks below, exec-action's exit included, so that whatever happens after
+                # them ends the wait at the end.
+                drain.wake.clear()
+                if process.poll() is not None or memory.detail is not None:
                     break
                 if reported is None:
                     if lease.check():
@@ -1647,8 +1875,13 @@ def execute(
                         hard_stop = threading.Timer(POST_RESULT_SECONDS, kill_group, (process,))
                         hard_stop.daemon = True
                         hard_stop.start()
+                        # Choose the result between samples. Keep enforcing the cap while the network call runs.
+                        with memory.result_lock:
+                            if memory.detail is not None:
+                                break
+                            reported = record
+                        after_result = time.monotonic()
                         report(record)
-                        reported = record
                         stepped = after_result = time.monotonic()
                         if reaper is not None:
                             # At most one exec-action after its result: this one waits for the previous one's
@@ -1673,9 +1906,18 @@ def execute(
                         spans.step(now - stepped, hol=runs_hol(process.pid, cooperate_dir))
                         stepped = now
                         until_sample = HOL_SAMPLE_SECONDS
-                drain.wake.clear()
-                drain.wake.wait(min(POLL_SECONDS, drain.remaining(), until_sample))
+                if reported is None and waker is not None:
+                    # Woken by the result, the outline, exec-action's exit, a drain or a lost lease; the lease's
+                    # expiry and the next HOL sample are looked at on time.
+                    wait = min(drain.remaining(), max(0.0, lease.expires - now))
+                    if cooperate_dir is not None:
+                        wait = min(wait, until_sample)
+                else:
+                    wait = min(POLL_SECONDS, drain.remaining(), until_sample)
+                drain.wake.wait(wait)
         finally:
+            if waker is not None:
+                waker.close()
             if hard_stop is not None:
                 hard_stop.cancel()
             timed_out = seen > 0 and time.monotonic() - seen >= POST_RESULT_SECONDS

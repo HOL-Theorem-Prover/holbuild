@@ -307,6 +307,21 @@ done
 worker absent "$(printf 'absent' | sha256sum | cut -d' ' -f1)"
 expect absent 4 "status=failed" "failure=spec-rejected"
 
+# A worker hands over the spec it fetched (--spec-file): exec-action refuses
+# one whose digest isn't the spec it runs, and takes the right one without
+# fetching it again (the early run above fetched it).
+worker handed-wrong "$spec_c" --spec-file "$tmpdir/tampered"
+expect handed-wrong 4 "status=failed" "failure=spec-rejected"
+require_grep "does not have digest $spec_c" "$tmpdir/handed-wrong.log"
+fetched=$(grep -c "^GET /cas/$spec_c" "$request_log" || true)
+[[ "$fetched" -gt 0 ]] || { echo "the early run fetched no spec" >&2; exit 1; }
+worker handed "$spec_c" --spec-file "$project/.holbuild/action-specs/$spec_c"
+expect handed 3 "spec=$spec_c" "status=failed" "failure=input-missing" "missing=theory $key_a"
+[[ "$(grep -c "^GET /cas/$spec_c" "$request_log" || true)" == "$fetched" ]] || {
+  echo "exec-action fetched the spec it was handed" >&2
+  exit 1
+}
+
 # Two workers run the same spec at once: both succeed, and the cache holds
 # one entry for it.
 worker_bg() {

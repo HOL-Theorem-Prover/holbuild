@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx
+import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 from alembic.config import Config as AlembicConfig
@@ -19,6 +20,14 @@ from remote_exec.coordinator import Coordinator, Settings
 REMOTE_EXEC_DIR = Path(__file__).resolve().parents[1]
 CLIENT_TOKEN = "client-secret"
 WORKER_TOKEN = "worker-secret"
+
+
+@pytest.fixture(autouse=True)
+def no_ambient_cache_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A test sees only the cache and exec settings it sets itself, whatever the shell exports."""
+    for name in list(os.environ):
+        if name.startswith(("HOLBUILD_REMOTE_CACHE_", "HOLBUILD_REMOTE_EXEC_")):
+            monkeypatch.delenv(name)
 
 
 def entry_blob(key: str) -> str:
