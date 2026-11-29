@@ -1899,6 +1899,8 @@ class Coordinator:
                     self._put_back_hold(*row.hold)
                 raise
             if row is not None:
+                if row.hold is not None:
+                    self.publication_holds.discard(row.hold[0])
                 self._batch_changed(row.batch_id)
                 if host_id is not None and worker_tiers is not None:
                     self._lease_host(claimed.attempt_token, host_id, worker, worker_tiers)
@@ -2459,7 +2461,6 @@ class Coordinator:
                     if (batch_id, tier) in self.publication_holds:
                         self.locality.pending_held += 1
                         self.locality.pending_held_ms_total += waited
-                self.publication_holds.discard((batch_id, tier))
                 if host_id is not None:
                     self._count_claim(theory_key, tier, host_id, kept, hold)
                 contention = self._contention(
@@ -2706,6 +2707,14 @@ class Coordinator:
                 self.publication_holds.discard(evicted := next(iter(self.holds)))
                 del self.holds[evicted]
             loop.call_later(seconds, self._wake_at_hold_end, head, hold)
+        elif head in self.publication_holds and now < hold[1] and not self._publication_holds_builds(
+            theory, entry[7], kept
+        ):
+            # Its publication's host left the scale-in line (or is no longer the last host): an ordinary hold.
+            self.publication_holds.discard(head)
+            hold = self.holds[head] = (hold[0], min(hold[1], hold[0] + LOCALITY_HOLD_SECONDS), theory)
+            if now < hold[1]:
+                loop.call_later(hold[1] - now, self._wake_at_hold_end, head, hold)
         if now >= hold[1]:
             return None
         self._wake_holders(ranking, entry, host_id, kept)
@@ -2797,9 +2806,13 @@ class Coordinator:
 
     def _put_back_hold(self, key: tuple[UUID, str], hold: Hold) -> None:
         """Put back the hold a claim took for the build of ``key`` it didn't lease, for a concurrent claim leasing
-        it; if the hold ended meanwhile, its end's wake found none, so wake a claim now."""
+        it; if the hold ended meanwhile, its end's wake found none, so wake a claim now. A hold for a pending
+        publication that ended meanwhile, which ending it couldn't see, ends now."""
+        now = asyncio.get_running_loop().time()
+        if key in self.publication_holds and hold[2] not in self.publications:
+            hold = (hold[0], min(hold[1], now), hold[2])
         self.holds.setdefault(key, hold)
-        if asyncio.get_running_loop().time() >= hold[1]:
+        if now >= hold[1]:
             self._wake_at_hold_end(key, hold)
 
     def _wake_holders(
