@@ -1310,7 +1310,10 @@ global variable counter), so a theory's data can differ from a plain build's
 in the dependencies of its theorems, though not in what its digest covers.
 Any failure costs only time. A deferred proof that fails, leaves
 an extra hypothesis, changes the theory, or writes theory data makes the
-theory build again with its proofs in place. "Changes the theory" means a
+theory build again with its proofs in place. So does one that runs past 600 s
+(`HOLBUILD_DEFERRED_PROOF_TIMEOUT` sets the bound in seconds): run after the
+script, a proof can read state that later top-level code changed in place
+(an EVAL compset's entries, say) and never end. "Changes the theory" means a
 theory change HOL reports (a new constant, type or saved theorem) or a write
 to theory data of a type holbuild knows. A proof that changes some other ML
 state that a later declaration reads isn't caught, since the declaration
