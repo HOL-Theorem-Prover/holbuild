@@ -80,6 +80,9 @@ class Result:
     # True when the spec says checkpoint-target=true, which the worker adds: the build saved checkpoints as it ran,
     # where any other saves only a failed proof's prefix.
     checkpoint_target: bool = False
+    # True when the record says publication=pending: the build answered before uploading the saved state it left,
+    # and its worker posts /published when the upload ends.
+    publication_pending: bool = False
 
 
 def sanitize_detail(text: str) -> str:
@@ -192,6 +195,9 @@ def parse_result(text: str) -> Result:
     target = fields.get("checkpoint-target", "false")
     if target not in ("true", "false"):
         raise FormatError(f"bad checkpoint-target: {target!r}")
+    publication = fields.get("publication")
+    if publication not in (None, "pending"):
+        raise FormatError(f"bad publication: {publication!r}")
     timings: dict[str, int] = {}
     for item in fields["phase-ms"].split(",") if "phase-ms" in fields else []:
         name, sep, ms = item.partition(":")
@@ -219,4 +225,5 @@ def parse_result(text: str) -> Result:
         max_heap_mb=int(max_heap) if max_heap is not None else None,
         checkpoint_saves=saves == "true",
         checkpoint_target=target == "true",
+        publication_pending=publication == "pending",
     )
