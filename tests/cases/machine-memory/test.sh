@@ -313,6 +313,11 @@ make_project live3 0 Live3
   exit 1
 }
 require_grep '^START Live3' "$events"
+if grep -q 'waiting for machine memory' "$tmpdir/live3.out"; then
+  echo "Live3 waited for memory under a budget above the default" >&2
+  cat "$tmpdir/live3.out" >&2
+  exit 1
+fi
 if sed -n '/^START Live3/q;p' "$events" | grep -q '^END Hold2'; then
   echo "Live3 waited for Hold2 under a budget above the default" >&2
   cat "$events" >&2
