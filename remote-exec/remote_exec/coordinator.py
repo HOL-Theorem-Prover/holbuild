@@ -2689,7 +2689,7 @@ class Coordinator:
         theory than ``host_id`` (_level), for LOCALITY_HOLD_SECONDS from the first claim it was left by, or while
         the theory's last host has a pending publication (_publication_holds_builds) until that ends, for at most
         PUBLICATION_CAP_SECONDS from that claim (see _end_publication); each claim leaving it sets which, as the
-        publication and the scale-in line stand then. It is held
+        publication and the scale-in line stand then, a hold live when the publication registered included. It is held
         for the kept hosts holding the most of it (_holds_most), as they are when a claim from one comes (_held_here):
         the scale-in line and what hosts hold move during a hold. Each claim leaving it wakes a claim waiting on one
         of them, if one waits, and its end wakes the best-ranked waiting claim (_wake_at_hold_end), after which no claim
@@ -2714,8 +2714,12 @@ class Coordinator:
                 self.publication_holds.discard(evicted := next(iter(self.holds)))
                 del self.holds[evicted]
             loop.call_later(seconds, self._wake_at_hold_end, head, hold)
-        elif pending and now < hold[1] < hold[0] + PUBLICATION_CAP_SECONDS:
-            # A publication registered since the hold began, or while a claim had taken the hold.
+        elif (
+            pending and hold[1] < hold[0] + PUBLICATION_CAP_SECONDS and now < hold[0] + PUBLICATION_CAP_SECONDS
+            and hold[1] > self.publications[theory][2] - PUBLICATION_CAP_SECONDS
+        ):
+            # Live when its theory's publication registered, or taken by a claim then: held for the publication,
+            # though its usual end may have passed since with no claim to lengthen it.
             self.publication_holds.add(head)
             hold = self.holds[head] = (hold[0], hold[0] + PUBLICATION_CAP_SECONDS, theory)
             loop.call_later(hold[1] - now, self._wake_at_hold_end, head, hold)
@@ -2795,8 +2799,8 @@ class Coordinator:
         return best
 
     def _wake_at_hold_end(self, head: tuple[UUID, str], hold: Hold) -> None:
-        """Wake the best-ranked compatible claim waiting, if one is, for the build of ``head`` whose hold just ended
-        (or may now last longer, see _register_publication), unless a claim took it: the claim that left it may have taken another build, and nothing else would come
+        """Wake the best-ranked compatible claim waiting, if one is, for the build of ``head`` whose hold just ended,
+        unless a claim took it: the claim that left it may have taken another build, and nothing else would come
         for it until work is next made ready. A burst host above the scale-in line isn't woken (see _wake_claim). It
         makes no new work ready, so made_ready stays."""
         if self.holds.get(head) != hold:
@@ -2816,17 +2820,12 @@ class Coordinator:
     def _put_back_hold(self, key: tuple[UUID, str], hold: Hold) -> None:
         """Put back the hold a claim took for the build of ``key`` it didn't lease, for a concurrent claim leasing
         it; if the hold ended meanwhile, its end's wake found none, so wake a claim now. A hold for a pending
-        publication that ended meanwhile, which ending it couldn't see, ends now; an ordinary one whose theory's
-        publication registered meanwhile, which registering couldn't see, is lengthened by the next claim leaving
-        it, so a claim is woken (and one under way goes round again) for that, as registering does."""
+        publication that ended meanwhile, which ending it couldn't see, ends now."""
         now = asyncio.get_running_loop().time()
         if _lengthened(hold) and hold[2] not in self.publications:
             hold = (hold[0], min(hold[1], now), hold[2])
         self.holds.setdefault(key, hold)
         if now >= hold[1]:
-            self._wake_at_hold_end(key, hold)
-        elif not _lengthened(hold) and hold[2] in self.publications:
-            self.made_ready += 1
             self._wake_at_hold_end(key, hold)
 
     def _wake_holders(
@@ -2981,11 +2980,11 @@ class Coordinator:
                     self._end_publication(theory, "replaced")
 
     def _register_publication(self, theory: str, host_id: str, token: UUID) -> None:
-        """Note that ``host_id``, now ``theory``'s last host, answered attempt ``token`` before uploading the saved state
-        it left, which a build of the theory restores fastest there until the upload ends: builds left for the host
-        (see _held), those already held included as the next claim leaving them finds, are held until the
-        publication ends (_end_publication), and a claim waiting on the host is woken for one held now. The theory's
-        earlier one, if any, is replaced, and the builds held for it stay held for this one."""
+        """Note that ``host_id``, now ``theory``'s last host, answered attempt ``token`` before uploading the saved
+        state it left, which a build of the theory restores fastest there until the upload ends: builds left for the
+        host (see _held), those held now included from the next claim leaving them, are held until the publication
+        ends (_end_publication), and a claim waiting on the host is woken for one held now. The theory's earlier
+        one, if any, is replaced, and the builds held for it stay held for this one."""
         self._end_publication(theory, "replaced", release=False)
         self.locality.pending_registered += 1
         if self._quarantine(host_id) is not None:
@@ -2998,11 +2997,7 @@ class Coordinator:
         loop.call_later(PUBLICATION_CAP_SECONDS, self._expire_publication, theory, publication)
         for head, hold in list(self.holds.items()):
             if hold[2] == theory and now < hold[1]:
-                # The claim woken goes round again, so a hold it leaves the build by is lengthened (see _held); so
-                # does a claim under way that left the build already, as made_ready changed.
-                self.made_ready += 1
                 self._wake_holder(head[1], head[0], theory, {host_id})
-                self._wake_at_hold_end(head, hold)
 
     def _publication_holds_builds(self, theory: str, tier: str, kept: Callable[[str], set[str]]) -> bool:
         """Whether ``theory`` has a pending publication whose host is below the scale-in line for ``tier``, so the

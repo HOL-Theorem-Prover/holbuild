@@ -585,9 +585,8 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   checkpoints are still uploading from its last host (its result said
   `publication=pending`) is held for that host, if kept, until the upload
   ends, for at most 11 s from its first hold instead of 0.5 s; one held
-  when the result comes gets it at the next claim that leaves it, and a
-  waiting claim is woken to come again; a hold that already ended isn't
-  renewed. The upload ends when the worker posts
+  when the result comes gets it from the next claim that leaves it, even
+  after its usual end; a hold that had already ended then isn't renewed. The upload ends when the worker posts
   `published`, a later build of the theory (and checkout) saves checkpoints,
   the host fails the theory's action for its own reasons, quarantines or goes
   quiet, the coordinator restarts or the 11 s pass; then the builds held for

@@ -1395,6 +1395,12 @@ async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last
                 coordinator._end_publication(done_theory, "replaced")
         theory = f"pkg:{theory}"
         coordinator.last_host = dict(last)
+        upload = coordinator.publications.get(theory)
+        # Where master puts it with the same claims, but a build held for an upload, which stays with its host.
+        if uploads == "pending" and upload is not None and last.get(theory) == upload[1]:
+            expected = upload[1]
+        else:
+            expected = last.get(theory, host) if locality and not late else host
         await submit_as(http, f"c{i}", theory.removeprefix("pkg:"))
         claimed, by = None, ""
         for n, by in enumerate([host, host, last.get(theory, host)] if late else [host, last.get(theory, host)]):
@@ -1405,7 +1411,7 @@ async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last
             if response.status_code == 200:
                 claimed = response.json()
                 break
-        assert claimed is not None and claimed["theory"] == theory, (i, theory, host)
+        assert claimed is not None and claimed["theory"] == theory and by == expected, (i, theory, host, by)
         if theory in last:
             repeats += 1
             on_last += by == last[theory]
@@ -1689,6 +1695,31 @@ async def test_a_claim_under_way_when_its_theory_s_upload_becomes_pending_holds_
     await published(http, running["attempt_token"])
     claimed = await claim
 
+    assert claimed is not None and claimed.theory == "pkg:b"
+
+
+async def test_a_hold_live_when_its_theory_s_upload_becomes_pending_holds_a_claim_coming_after_its_usual_end(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
+) -> None:
+    """host-3's claim leaves ``b1`` to host-1, which runs ``b0`` of ``b``, and takes nothing else; ``b0`` fails with
+    its upload pending during the usual hold: host-3's next claim, after the usual hold's end, finds ``b1`` held
+    until the upload ends."""
+    ran_on(coordinator, "b", "host-1")
+    await submit_as(http, "b0", "b")
+    running = await claim_on(http, "host-1")
+    assert running is not None
+    await submit_as(http, "b1", "b")
+    assert await coordinator.claim(["standard"], "host-3-w", 0, host_id="host-3") is None
+    cache.keys.add(ac_key("b0"))
+    record = result("b0", "failed", "proof", deps_key=D1, publication="pending")
+    assert (await complete(http, running["attempt_token"], record)).status_code == 200
+    await asyncio.sleep(2 * coordinator_module.LOCALITY_HOLD_SECONDS)
+
+    left = await coordinator.claim(["standard"], "host-3-w", 0, host_id="host-3")
+    await published(http, running["attempt_token"])
+    claimed = await coordinator.claim(["standard"], "host-3-w", 0, host_id="host-3")
+
+    assert left is None
     assert claimed is not None and claimed.theory == "pkg:b"
 
 
