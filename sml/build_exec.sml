@@ -6553,6 +6553,15 @@ fun sweep_local_heap_store () =
   end
   handle e => warn ("could not sweep the host deps heap store: " ^ General.exnMessage e)
 
+(* Whether the action's theory has a deps heap, or a failed prefix saved
+   without one, to resume from: either holds its dependencies loaded. *)
+fun has_resumable_heap checkpoint_root (action : theory_action) =
+  let val base = action_checkpoint_base checkpoint_root action
+  in
+    deps_checkpoint_exists (deps_loaded_path base (#deps_key action)) (#deps_key action) orelse
+    contains_failed_prefix_ok (theorem_checkpoints_for_deps_root base (#deps_key action))
+  end
+
 (* Before a theory runs: a missing deps_loaded comes from the store, if it
    holds one whose parent is this build's base state.  The store file placed,
    identified as it was: a copy has an identity of its own. *)
@@ -6617,14 +6626,22 @@ fun restore_local_heap tc heap_context base_context checkpoint_root (action : th
     (* Placing a heap removes the theorem checkpoints on this deps_key, among
        them a failed prefix the theory saved with no deps_loaded (while not
        a target), which resumes later than the heap would. *)
-    if deps_checkpoint_exists deps_loaded deps_key orelse
-       contains_failed_prefix_ok (theorem_checkpoints_for_deps_root base deps_key) then NONE
+    if has_resumable_heap checkpoint_root action then NONE
     else
       case (SOME (local_heap_location tc heap_context action)
             handle e => (warn ("could not find the host store's deps heap: " ^ General.exnMessage e); NONE)) of
           SOME location => if file_exists (#stored location) then place location else NONE
         | NONE => NONE
   end
+
+(* Fills the toolchain's theory module store for the theories a child
+   loads (WANTED, as an action spec gives them), before a local build's
+   child that has no heap to resume from (fill_module_store_before_child,
+   set once fill_module_store is defined). *)
+val fill_modules_before_child =
+  ref (fn (_ : {root : string, tc : HolbuildToolchain.t,
+                wanted : {deps : {target : string, stem : string, key : string} list,
+                          loads : theory_load list}}) => ())
 
 (* Builds a theory from its source in the project: runs its theory action with
    the project's artifact root as action root, then puts the extra outputs in
@@ -6645,6 +6662,17 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
       Option.mapPartial
         (fn heap_context => restore_local_heap tc heap_context base_context checkpoint_root action)
         heap_context
+    (* A child that loads its dependencies afresh loads them from their
+       theory modules, not into its own heap from their .dat files. *)
+    val _ =
+      if cache_allowed andalso not (has_resumable_heap checkpoint_root action) then
+        !fill_modules_before_child
+          {root = root, tc = tc,
+           wanted = {deps = map (fn dep => {target = package dep ^ ":" ^ logical_name dep, stem = load_stem dep,
+                                            key = HolbuildBuildPlan.input_key_for keys dep})
+                                (project_theory_deps plan node),
+                     loads = #loads action}}
+      else ()
     val deps_loaded = deps_loaded_path (action_checkpoint_base checkpoint_root action) (#deps_key action)
     val prior = file_stamp deps_loaded
     (* Also after a failure: a stored heap HOL couldn't resume from was
@@ -17041,6 +17069,39 @@ fun fill_module_store remote root tc wanted deadline =
      probed = probed, fetched = fetched, published = published, trace = trace}
   end
 
+(* Before a local build's child (build_theory), with a remote cache that
+   is on: fills the store as a worker does after an action, run after run,
+   each as long as a worker's (a deep cone takes several), while a run
+   shares what it stores: until one fetches and publishes no module, or the
+   cache goes off.  Its gates leave a store that
+   lacks fewer than module_writer_min_missing of WANTED's modules as it
+   is.  Writing the modules costs the run that writes them more than its
+   child saves by loading them; only a remote cache spreads that over later
+   runs and hosts.  Without one, the child's own loader writes a few as
+   before. *)
+fun fill_module_store_before_child {root, tc, wanted} =
+  case HolbuildRemoteCacheConfig.url () of
+      NONE => ()
+    | SOME url =>
+        let
+          val remote = HolbuildRemoteCache.remote url
+          fun cache_on () =
+            not (HolbuildRemoteCache.disabled () handle HolbuildRemoteCache.Unavailable _ => true)
+          fun fill () =
+            if not (cache_on ()) then ()
+            else
+              let
+                val {fetched, published, ...} =
+                  fill_module_store remote root tc wanted (Time.+ (Time.now (), module_writer_budget))
+              in
+                if fetched + published > 0 then fill () else ()
+              end
+        in
+          fill ()
+        end
+
+val _ = fill_modules_before_child := fill_module_store_before_child
+
 (* The modules of a store whose remote cache entries were looked up and
    found missing (prefetch_modules), one `<theory>-<.dat SHA-1>.pmo` name
    and the time it was looked up, in seconds, per line.  A line older than
@@ -17072,10 +17133,14 @@ val module_prefetch_time = Time.fromSeconds (Int.toLarge HolbuildRemoteCache.sta
    loads (WANTED, as for fill_module_store) that another host published.
    A new store (for a new toolchain, or under a new name) would otherwise
    leave the action, and the deps heap it saves, without modules, until
-   the writer ran after enough results.  Only when the store has its base
-   theories and lacks module_writer_min_missing or more modules not
-   already found unpublished; it waits a little for the store's writer
-   lock, and goes on without it. *)
+   the writer ran after enough results.  Only when the store lacks
+   module_writer_min_missing or more modules not already found
+   unpublished; before a writer has recorded the store's base theories,
+   those count as missing too, and are found unpublished once.  It waits
+   a little for the store's writer lock, so that actions starting
+   together fetch a module once, and then goes on without it: installs
+   are first-wins (install_module), and a writer can hold the lock for a
+   minute. *)
 fun prefetch_modules remote root tc wanted =
   if not (module_writer_supported tc) then ()
   else
@@ -17087,7 +17152,7 @@ fun prefetch_modules remote root tc wanted =
         if file_exists probed_file then probed_missing_lines (Time.now ()) (read_text probed_file) else []
       fun unprobed () =
         let
-          val {expected, base_theories, ...} = expected_modules root tc wanted
+          val {expected, ...} = expected_modules root tc wanted
           val known =
             Binaryset.addList
               (Binaryset.empty String.compare,
@@ -17095,7 +17160,7 @@ fun prefetch_modules remote root tc wanted =
                map (hd o String.tokens Char.isSpace) (probed ()))
           val missing = List.filter (fn (e, _) => not (Binaryset.member (known, e))) expected
         in
-          if isSome base_theories andalso length missing >= module_writer_min_missing () then missing else []
+          if length missing >= module_writer_min_missing () then missing else []
         end
       val give_up = Time.+ (Time.now (), module_prefetch_lock_wait)
       fun acquire () =
@@ -17131,7 +17196,7 @@ fun prefetch_modules remote root tc wanted =
       if null (unprobed ()) then ()
       else
         case acquire () of
-            NONE => ()
+            NONE => fetch ()
           | SOME lock =>
               ((if HolbuildFileLock.at_path lock then fetch () else ()) before HolbuildFileLock.release lock)
               handle e => (HolbuildFileLock.release lock; raise e)

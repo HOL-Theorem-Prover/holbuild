@@ -481,9 +481,9 @@ val _ = check "a module whose blob one node lacks was not fetched from the other
            E.read_text (OS.Path.concat (store "hol6", p14)) = p14_bytes);
 
 (* Before an action's first child, a new store fetches what another host
-   published, once it has its base theories (from the v2 store) and lacks
-   16 or more modules not found unpublished before; it records those found
-   unpublished, and gives the store's lock up after a while. *)
+   published, when it lacks 16 or more modules not found unpublished
+   before; it records those found unpublished, and stops waiting for the
+   store's lock after a while. *)
 val _ = E.write_text "$tmpdir/hol7/tools-poly/poly/theory_modules.ML" "";
 val _ = OS.FileSys.mkDir (E.module_store_v2 "$tmpdir/hol7");
 val _ = E.write_text (OS.Path.concat (E.module_store_v2 "$tmpdir/hol7", "base-theories")) "bool\n";
@@ -538,8 +538,8 @@ val _ = remove7 [List.nth (published16, 15)];
 val holder = lock_store "hol7";
 val t0 = Time.now ();
 val _ = prefetch ();
-val _ = check "a prefetch didn't give a held lock up in time"
-          (Time.< (Time.- (Time.now (), t0), Time.fromSeconds 25) andalso requests () = before_requests);
+val _ = check "a prefetch didn't fetch without a lock held too long, in time"
+          (Time.< (Time.- (Time.now (), t0), Time.fromSeconds 25) andalso stored "hol7" (List.nth (published16, 15)));
 val _ = unlock holder;
 val _ = prefetch ();
 val _ = check "16 missing modules were not prefetched" (List.all (stored "hol7") published16);
@@ -558,6 +558,12 @@ val _ = prefetch ();
 val _ = check "a prefetch didn't wait for the lock" (Time.>= (Time.- (Time.now (), t0), Time.fromSeconds 2));
 val _ = check "a prefetch fetched modules another writer stored while it waited"
           (requests () = before_requests);
+(* A store whose base theories no writer has recorded yet (a host's first
+   action for a toolchain) fetches too. *)
+val _ = OS.FileSys.remove (OS.Path.concat (E.module_store_v2 "$tmpdir/hol7", "base-theories"));
+val _ = remove_store "hol7";
+val _ = prefetch ();
+val _ = check "a store without its base theories was not prefetched" (List.all (stored "hol7") published16);
 
 (* With a cache, the writer's child is stopped in time for a stalled
    request before the publishing deadline, 10 s past the writer's. *)
