@@ -72,7 +72,7 @@ fun global_help () = print
   \With --cooperate-dir, each theory, generator or heap-export child reserves\n\
   \--child-charge, and starts only while all reservations in DIR plus its own fit\n\
   \the budget, and, while other children hold reservations, MemAvailable less the\n\
-  \charges of children started in the last 30 s covers its charge plus a margin.\n\
+  \charges of children started in the last 5 s covers its charge plus a margin.\n\
   \The reserve is a quarter of MemTotal, at least 1 GiB and at most 30 GiB; the\n\
   \margin is the reserve, or what the budget leaves out of MemTotal if that is\n\
   \less (at least 1 GiB).\n\
