@@ -5107,6 +5107,14 @@ fun set_attached_child join = Thread.setLocal (attached_child_tag, join)
 fun take_attached_child () =
   Option.join (Thread.getLocal attached_child_tag) before set_attached_child NONE
 
+(* Set by a local build (build_theory) for its theory's runs on the same
+   thread: what to do before a child that preloads the theory's
+   dependencies afresh, its first run's or a retry's. *)
+val fresh_preload_fill_tag : (unit -> unit) option Universal.tag = Universal.tag ()
+
+fun fill_before_fresh_preload () =
+  Option.app (fn fill => fill ()) (Option.join (Thread.getLocal fresh_preload_fill_tag))
+
 (* exec-action --share-heaps: whether a theory run's preload hands the deps
    heap it saves to the parent before the script runs, and the SHA-256 the
    parent took, the only deps heap of the action's own it publishes. *)
@@ -5294,7 +5302,10 @@ fun run_theory_action check_cancelled speculative_log cache_allowed policy tc ro
     val run_spec = write_theory_script capture (if speculative andalso proof_steps_enabled policy then SOME (has_suspension_pruning tc) else NONE) policy root checkpoint_root base_context action source_text
                                     theorem_checkpoints declaration_checkpoints termination_diagnostics script_start preload timeout_marker
     val fresh_preload = #files run_spec = [preload, script_start]
-    val _ = if not (Option.isSome attached) andalso fresh_preload then !before_fresh_preload () else ()
+    val _ =
+      if not (Option.isSome attached) andalso fresh_preload then
+        (!before_fresh_preload (); fill_before_fresh_preload ())
+      else ()
     (* A speculative child runs no checkpoints, so it starts from the
        preload, which then also loads the runtime its deferred proofs use. *)
     val _ =
@@ -6553,15 +6564,6 @@ fun sweep_local_heap_store () =
   end
   handle e => warn ("could not sweep the host deps heap store: " ^ General.exnMessage e)
 
-(* Whether the action's theory has a deps heap, or a failed prefix saved
-   without one, to resume from: either holds its dependencies loaded. *)
-fun has_resumable_heap checkpoint_root (action : theory_action) =
-  let val base = action_checkpoint_base checkpoint_root action
-  in
-    deps_checkpoint_exists (deps_loaded_path base (#deps_key action)) (#deps_key action) orelse
-    contains_failed_prefix_ok (theorem_checkpoints_for_deps_root base (#deps_key action))
-  end
-
 (* Before a theory runs: a missing deps_loaded comes from the store, if it
    holds one whose parent is this build's base state.  The store file placed,
    identified as it was: a copy has an identity of its own. *)
@@ -6626,7 +6628,8 @@ fun restore_local_heap tc heap_context base_context checkpoint_root (action : th
     (* Placing a heap removes the theorem checkpoints on this deps_key, among
        them a failed prefix the theory saved with no deps_loaded (while not
        a target), which resumes later than the heap would. *)
-    if has_resumable_heap checkpoint_root action then NONE
+    if deps_checkpoint_exists deps_loaded deps_key orelse
+       contains_failed_prefix_ok (theorem_checkpoints_for_deps_root base deps_key) then NONE
     else
       case (SOME (local_heap_location tc heap_context action)
             handle e => (warn ("could not find the host store's deps heap: " ^ General.exnMessage e); NONE)) of
@@ -6636,8 +6639,8 @@ fun restore_local_heap tc heap_context base_context checkpoint_root (action : th
 
 (* Fills the toolchain's theory module store for the theories a child
    loads (WANTED, as an action spec gives them), before a local build's
-   child that has no heap to resume from (fill_module_store_before_child,
-   set once fill_module_store is defined). *)
+   child that preloads them afresh (fill_module_store_before_child, set
+   once fill_module_store is defined). *)
 val fill_modules_before_child =
   ref (fn (_ : {root : string, tc : HolbuildToolchain.t,
                 wanted : {deps : {target : string, stem : string, key : string} list,
@@ -6664,15 +6667,18 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
         heap_context
     (* A child that loads its dependencies afresh loads them from their
        theory modules, not into its own heap from their .dat files. *)
-    val _ =
-      if cache_allowed andalso not (has_resumable_heap checkpoint_root action) then
-        !fill_modules_before_child
-          {root = root, tc = tc,
-           wanted = {deps = map (fn dep => {target = package dep ^ ":" ^ logical_name dep, stem = load_stem dep,
-                                            key = HolbuildBuildPlan.input_key_for keys dep})
-                                (project_theory_deps plan node),
-                     loads = #loads action}}
-      else ()
+    fun fill () =
+      !fill_modules_before_child
+        {root = root, tc = tc,
+         wanted = {deps = map (fn dep => {target = package dep ^ ":" ^ logical_name dep, stem = load_stem dep,
+                                          key = HolbuildBuildPlan.input_key_for keys dep})
+                              (project_theory_deps plan node),
+                   loads = #loads action}}
+    fun run_action () =
+      (Thread.setLocal (fresh_preload_fill_tag, if cache_allowed then SOME fill else NONE);
+       build_theory_action cache_allowed policy tc root checkpoint_root base_context action
+       before Thread.setLocal (fresh_preload_fill_tag, NONE))
+      handle e => (Thread.setLocal (fresh_preload_fill_tag, NONE); raise e)
     val deps_loaded = deps_loaded_path (action_checkpoint_base checkpoint_root action) (#deps_key action)
     val prior = file_stamp deps_loaded
     (* Also after a failure: a stored heap HOL couldn't resume from was
@@ -6680,9 +6686,7 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
     fun publish_heap () =
       Option.app (fn heap_context => publish_local_heap tc heap_context action deps_loaded prior placed)
                  heap_context
-    val generated_metadata =
-      build_theory_action cache_allowed policy tc root checkpoint_root base_context action
-      handle e => (publish_heap (); raise e)
+    val generated_metadata = run_action () handle e => (publish_heap (); raise e)
     val _ = publish_heap ()
     val stage = action_stage root action
     val extra_output_paths = source_extra_output_paths plan node

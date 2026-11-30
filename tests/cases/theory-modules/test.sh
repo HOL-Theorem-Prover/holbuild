@@ -142,6 +142,16 @@ start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 rm -rf "$module_cache"
 HOLBUILD_REMOTE_CACHE_URL=$remote_url rebuild "$tmpdir/cold-remote.log"
 require_grep 'module-cache hits=3 misses=0' "$log"
+# A deps heap on disk doesn't stop the fill before a child that preloads
+# afresh all the same, here under --skip-checkpoints.
+printf '\n' >> "$project/src/DScript.sml"
+(cd "$project" && "$HOLBUILD_BIN" --cache-dir ../cache -j1 build DTheory) > "$tmpdir/heap.log" 2>&1 ||
+  { cat "$tmpdir/heap.log" >&2; exit 1; }
+[[ -n $(find "$project/.holbuild/checkpoints" -name deps_loaded.save) ]] ||
+  { echo 'D saved no deps heap' >&2; exit 1; }
+rm -rf "$module_cache"
+HOLBUILD_REMOTE_CACHE_URL=$remote_url rebuild "$tmpdir/cold-remote-heap.log"
+require_grep 'module-cache hits=3 misses=0' "$log"
 # A run that can't share what it wrote, with the cache unreachable, is the
 # last.
 rm -rf "$module_cache"
