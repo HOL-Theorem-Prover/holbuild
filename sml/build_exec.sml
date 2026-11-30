@@ -16296,7 +16296,7 @@ fun install_downloaded_module store (file as {src, ...}) =
 fun fetch_published_modules remote {store, staging, wanted, deadline} =
   let
     val remote_required = !HolbuildRemoteCache.fail_closed
-    val probe_by = if remote_required then module_confirmation_reserve deadline else deadline
+    val probe_by = module_confirmation_reserve deadline
     val probes = ref 0
     val installed = ref 0
     val unpublished = ref ([] : string list)
@@ -16313,10 +16313,9 @@ fun fetch_published_modules remote {store, staging, wanted, deadline} =
       let fun get () = HolbuildRemoteCache.probe_action remote key
       in
         count (fn () => probes := !probes + 1);
-        case (if remote_required then HolbuildRemoteCache.revalidating get else get ()) of
+        case HolbuildRemoteCache.revalidating get of
             {found = NONE, missing = true} => count (fn () => unpublished := name :: !unpublished)
-          | {found = SOME text, ...} =>
-              if remote_required then count (fn () => observed := item :: !observed) else fetch name text
+          | {found = SOME _, ...} => count (fn () => observed := item :: !observed)
           | _ => ()
       end
     fun confirm (name, key) =
@@ -16338,13 +16337,16 @@ fun fetch_published_modules remote {store, staging, wanted, deadline} =
 
 datatype module_confirmation = WrittenModule | ObservedModule of {src : string, name : string}
 
-(* A worker stores only modules published in the remote cache. Its one
-   URL can be a host cache in front of a shared store, so confirm even a
-   single-node write. The standalone writer keeps its local fallback. *)
+(* Stores a module only once the remote cache's entry for it is read back:
+   its one URL can be a host cache in front of a shared store, and two
+   hosts that both found no entry can both write one (put_action_if is not
+   atomic), so even a single-node write is confirmed, and the entry read
+   back wins.  A worker stores only modules published there; a local
+   build stores its own module when it can't publish or confirm it. *)
 fun converge_modules remote {store, staging, modules, deadline} =
   let
     val remote_required = !HolbuildRemoteCache.fail_closed
-    val publish_by = if remote_required then module_confirmation_reserve deadline else deadline
+    val publish_by = module_confirmation_reserve deadline
     fun fits limit = module_transfer_fits remote_required limit
     val mutex = Mutex.mutex ()
     val installed = ref []
@@ -16368,10 +16370,6 @@ fun converge_modules remote {store, staging, modules, deadline} =
           | HolbuildCacheBackend.AlreadyPresent => SOME sha
           | _ => NONE
       end
-    fun finish_put (file, key, text) =
-      if remote_required orelse length (HolbuildRemoteCache.action_urls remote key) > 1
-      then SOME (file, key, text, WrittenModule)
-      else (published_one (); install_own file; NONE)
     fun download limit file text =
       case module_file_theory_part file of
           SOME wanted => HolbuildRemoteCache.required (fn () =>
@@ -16381,9 +16379,7 @@ fun converge_modules remote {store, staging, modules, deadline} =
       if install_downloaded_module store downloaded then count (fn () => won := file :: !won) else ()
     fun take_existing (file, key) text repair =
       case download publish_by file text of
-          DownloadedModule downloaded =>
-            if remote_required then SOME (file, key, text, ObservedModule downloaded)
-            else (install_winner file downloaded; NONE)
+          DownloadedModule downloaded => SOME (file, key, text, ObservedModule downloaded)
         | MissingModuleBlob => repair ()
         | UnusableModuleEntry => NONE
     fun heal (module as (file, key)) broken =
@@ -16394,8 +16390,7 @@ fun converge_modules remote {store, staging, modules, deadline} =
             if fits publish_by andalso
                HolbuildRemoteCache.replace_action_everywhere remote {key = key, text = text}
                = HolbuildCacheBackend.Published
-            then if remote_required then SOME (file, key, text, WrittenModule)
-                 else (published_one (); install_own file; NONE)
+            then SOME (file, key, text, WrittenModule)
             else (local_fallback file; NONE)
           end
       in
@@ -16428,7 +16423,7 @@ fun converge_modules remote {store, staging, modules, deadline} =
                         case HolbuildRemoteCache.revalidating (fn () =>
                                HolbuildRemoteCache.put_action_if (fn () => fits publish_by)
                                  remote HolbuildCacheBackend.PutIfAbsent {key = key, text = text}) of
-                            HolbuildCacheBackend.Published => finish_put (file, key, text)
+                            HolbuildCacheBackend.Published => SOME (file, key, text, WrittenModule)
                           | HolbuildCacheBackend.Conflict at =>
                               if at <> hd (HolbuildRemoteCache.action_urls remote key)
                               then (local_fallback file; NONE)
@@ -16438,7 +16433,13 @@ fun converge_modules remote {store, staging, modules, deadline} =
                     end
     fun read_back (file, key, text, pending) =
       let
-        fun unconfirmed () = if remote_required then () else (published_one (); install_own file)
+        (* A local build keeps a module it couldn't confirm. *)
+        fun unconfirmed () =
+          if remote_required then ()
+          else
+            case pending of
+                ObservedModule downloaded => install_winner file downloaded
+              | WrittenModule => (published_one (); install_own file)
         fun confirmed () =
           case pending of
               ObservedModule downloaded => install_winner file downloaded
@@ -16886,15 +16887,15 @@ fun write_missing_modules remote root tc wanted deadline =
          (file = module_store_base_theories andalso not (isSome base_theories))
       then FS.rename {old = Path.concat (output, file), new = Path.concat (store, file)}
       else ()
-    (* Reserve time to publish the child's finished modules, when the
-       child can still get its minimum running time. *)
+    (* Reserve time to publish and confirm the child's finished modules,
+       when the child can still get its minimum running time. *)
     fun child_deadline () =
       let
         val now = Time.now ()
         fun earliest (a, b) = if Time.< (a, b) then a else b
         val limit = earliest (Time.+ (now, module_writer_time), deadline)
         val publish_by =
-          Time.- (Time.+ (deadline, module_publish_grace),
+          Time.- (module_confirmation_reserve (Time.+ (deadline, module_publish_grace)),
                   Time.fromSeconds (Int.toLarge HolbuildRemoteCache.stall_timeout_seconds + 2))
       in
         (* With fail_closed, an open breaker raises rather than says the

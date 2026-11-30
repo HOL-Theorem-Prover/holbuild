@@ -335,12 +335,13 @@ val _ = E.write_text "$tmpdir/plant" ("printf restored > " ^ OS.Path.concat (sto
 val {installed, published, ...} = fill_by "hol5" 100;
 val _ = check "a module in the store was replaced"
           (installed = 0 andalso published = 1 andalso E.read_text (OS.Path.concat (store "hol5", a)) = "restored");
-(* On a cache of one node, an entry put is not read back. *)
+(* On a cache of one node too, an entry put is read back before its
+   module is stored: another host can have put one at the same time. *)
 val requests_after_put =
   List.foldl (fn (line, after) => if line = "PUT /ac/" ^ a_entry then [] else line :: after) []
     (String.tokens (fn c => c = #"\n") (E.read_text "$tmpdir/server/requests.log"));
-val _ = check "an entry put on a cache of one node was read back"
-          (not (List.exists (fn line => line = "GET /ac/" ^ a_entry) requests_after_put));
+val _ = check "an entry put on a cache of one node was not read back"
+          (List.exists (fn line => line = "GET /ac/" ^ a_entry) requests_after_put);
 
 (* Another host published A, and a restore put A in the store, while
    this writer ran: the published module isn't stored over it. *)
@@ -884,3 +885,78 @@ val _ = check_stalled_lookups "C";
 SML
 (cd "$ROOT" && HOLBUILD_CACHE="$tmpdir/cache" \
   "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$tmpdir/worker-writer.sml")
+
+# Two local builds' fills (not fail-closed) race the same way: each keeps
+# the module the upstream ends with, and so does a fetch that read the
+# first entry between the writes.
+start_remote_cache_server "$tmpdir/local-upstream" "$tmpdir/host3" "$tmpdir/host3-control"
+host3_url=$remote_url
+server_pids+=("$server_pid")
+start_remote_cache_server "$tmpdir/local-upstream" "$tmpdir/host4" "$tmpdir/host4-control"
+host4_url=$remote_url
+server_pids+=("$server_pid")
+cat > "$tmpdir/local-writer.sml" <<SML
+use "sml/holbuild-script.sml";
+structure E = HolbuildBuildExec;
+structure Cache = HolbuildRemoteCache;
+fun check message condition = if condition then () else raise Fail message;
+fun exists path = OS.FileSys.access (path, []);
+fun deadline seconds = Time.+ (Time.now (), Time.fromSeconds seconds);
+val host3 = Cache.remote "$host3_url";
+val host4 = Cache.remote "$host4_url";
+val _ = HolbuildRemoteCacheConfig.set_url "$host3_url";
+val _ = HolbuildRemoteCacheConfig.setup_client ();
+val _ = check "a local build's fill is fail-closed" (not (!Cache.fail_closed));
+fun dir name = let val path = "$tmpdir/local-" ^ name in E.ensure_dir path; path end;
+val store1 = dir "store1";
+val store2 = dir "store2";
+val reader_store = dir "reader-store";
+val staged1 = dir "stage1";
+val staged2 = dir "stage2";
+val control1 = "$tmpdir/host3-control/";
+val control2 = "$tmpdir/host4-control/";
+val file = "ab12-A-$a_sha.pmo";
+val race = HolbuildHash.string_sha256 "racing local module";
+val key = Cache.remote_action_key race;
+val action = "$tmpdir/local-upstream/ac/" ^ key;
+val read_between_writes = "$tmpdir/local-read-between-writes";
+val _ = E.write_text (staged1 ^ "/" ^ file) "first local module";
+val _ = E.write_text (staged2 ^ "/" ^ file) "second local module";
+fun put_gate control phase = control ^ "action-put-1-" ^ phase;
+fun await_event event =
+  let
+    val limit = deadline 10
+    fun wait () =
+      if exists event then ()
+      else if Time.< (Time.now (), limit) then (OS.Process.sleep (Time.fromMilliseconds 10); wait ())
+      else raise Fail ("a fill did not reach " ^ event)
+  in wait () end;
+fun await control phase = await_event (put_gate control phase ^ "-event");
+fun release control phase = E.write_text (put_gate control phase ^ "-release") "";
+val _ = List.app (fn control => List.app (fn phase => E.write_text (put_gate control phase ^ "-enable") "")
+                                   ["before", "after"]) [control1, control2];
+fun interleave () =
+  (await control1 "before"; await control2 "before";
+   release control1 "before"; await control1 "after";
+   E.write_text read_between_writes "";
+   release control2 "before"; await control2 "after";
+   release control1 "after"; release control2 "after");
+val until = deadline 60;
+fun install remote store staging =
+  ignore (E.converge_modules remote {store = store, staging = staging, modules = [(file, race)], deadline = until});
+val _ = E.parallel_all 4 (fn f => f ()) [
+  fn () => install host3 store1 staged1,
+  fn () => install host4 store2 staged2,
+  fn () =>
+    (await_event read_between_writes;
+     ignore (E.fetch_published_modules host4
+               {store = reader_store, staging = dir "reader-stage", wanted = [(valOf (E.module_file_theory_part file), race)],
+                deadline = until})),
+  interleave];
+val winner = E.read_text (reader_store ^ "/" ^ file) handle _ => "none";
+val _ = check ("local fills did not all keep the upstream's module, " ^ winner)
+  (winner = "second local module" andalso
+   E.read_text (store1 ^ "/" ^ file) = winner andalso E.read_text (store2 ^ "/" ^ file) = winner);
+SML
+(cd "$ROOT" && HOLBUILD_CACHE="$tmpdir/cache" \
+  "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$tmpdir/local-writer.sml")
