@@ -5,8 +5,9 @@ protocol kept outside this repository.
 ``conftest.py`` registers this plugin only when ``REMOTE_EXEC_LEASE_TRACE`` names an output file; otherwise nothing
 here is imported. Once a test database is migrated, row triggers on the three tables log each change with its
 transaction, the transaction's ``now()`` and its writer's tag, and a deferred trigger numbers the writing transactions
-as they reach commit. The numbers follow commit order between transactions that write a common row or take a common
-lock (a batch's lock among them); two that share neither may commit in the other order.
+as they reach commit. The numbers follow commit order only between transactions whose locks conflict: both write a
+common row, or one locks a row ``FOR UPDATE`` (a batch's exclusive lock) that the other locks or writes. Others, such as
+two holders of a batch's ``FOR SHARE`` lock, may commit in the other order.
 
 Wrappers around the coordinator's methods set the writer of what each one writes:
 
