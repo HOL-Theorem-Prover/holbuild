@@ -233,6 +233,11 @@ class ResultMismatch(ValueError):
     """A result record for another action than the one its attempt token leases."""
 
 
+def _lengthened(hold: "Hold") -> bool:
+    """Whether ``hold`` was made longer than LOCALITY_HOLD_SECONDS for a pending publication (see Coordinator._held)."""
+    return hold[1] - hold[0] > LOCALITY_HOLD_SECONDS
+
+
 def _plain_theory(key: str) -> str:
     """The theory of a locality key (see Coordinator._theory_key); a theory has no whitespace (formats.THEORY)."""
     return key.split(" ", 1)[0]
@@ -1412,7 +1417,7 @@ class Coordinator:
         self.last_host: dict[str, str] = {}
         # Each locality key's pending publication, least recent first, held by its last host (see _learn_locality).
         self.publications: dict[str, Publication] = {}
-        # The builds whose hold is for a pending publication (see _held).
+        # The builds held for a pending publication during their current hold, counted once leased (see _held).
         self.publication_holds: set[tuple[UUID, str]] = set()
         # The checkout each batch that named one came from, least recent first; see _theory_key.
         self.batch_checkout: dict[UUID, str] = {}
@@ -2709,14 +2714,13 @@ class Coordinator:
                 self.publication_holds.discard(evicted := next(iter(self.holds)))
                 del self.holds[evicted]
             loop.call_later(seconds, self._wake_at_hold_end, head, hold)
-        elif pending and hold[1] < hold[0] + PUBLICATION_CAP_SECONDS and now < hold[0] + PUBLICATION_CAP_SECONDS:
+        elif pending and now < hold[1] < hold[0] + PUBLICATION_CAP_SECONDS:
             # A publication registered since the hold began, or while a claim had taken the hold.
             self.publication_holds.add(head)
             hold = self.holds[head] = (hold[0], hold[0] + PUBLICATION_CAP_SECONDS, theory)
             loop.call_later(hold[1] - now, self._wake_at_hold_end, head, hold)
-        elif not pending and head in self.publication_holds and now < hold[1]:
+        elif not pending and now < hold[1] and _lengthened(hold):
             # Its publication's host left the scale-in line (or is no longer the last host): an ordinary hold.
-            self.publication_holds.discard(head)
             hold = self.holds[head] = (hold[0], min(hold[1], hold[0] + LOCALITY_HOLD_SECONDS), theory)
             if now < hold[1]:
                 loop.call_later(hold[1] - now, self._wake_at_hold_end, head, hold)
@@ -2791,8 +2795,8 @@ class Coordinator:
         return best
 
     def _wake_at_hold_end(self, head: tuple[UUID, str], hold: Hold) -> None:
-        """Wake the best-ranked compatible claim waiting, if one is, for the build of ``head`` whose hold just ended,
-        unless a claim took it: the claim that left it may have taken another build, and nothing else would come
+        """Wake the best-ranked compatible claim waiting, if one is, for the build of ``head`` whose hold just ended
+        (or may now last longer, see _register_publication), unless a claim took it: the claim that left it may have taken another build, and nothing else would come
         for it until work is next made ready. A burst host above the scale-in line isn't woken (see _wake_claim). It
         makes no new work ready, so made_ready stays."""
         if self.holds.get(head) != hold:
@@ -2814,7 +2818,7 @@ class Coordinator:
         it; if the hold ended meanwhile, its end's wake found none, so wake a claim now. A hold for a pending
         publication that ended meanwhile, which ending it couldn't see, ends now."""
         now = asyncio.get_running_loop().time()
-        if key in self.publication_holds and hold[2] not in self.publications:
+        if _lengthened(hold) and hold[2] not in self.publications:
             hold = (hold[0], min(hold[1], now), hold[2])
         self.holds.setdefault(key, hold)
         if now >= hold[1]:
@@ -2987,9 +2991,11 @@ class Coordinator:
         now = loop.time()
         self.publications[theory] = publication = (token, host_id, now + PUBLICATION_CAP_SECONDS)
         loop.call_later(PUBLICATION_CAP_SECONDS, self._expire_publication, theory, publication)
-        for (batch_id, tier), (_, until, held) in list(self.holds.items()):
-            if held == theory and now < until:
-                self._wake_holder(tier, batch_id, theory, {host_id})
+        for head, hold in list(self.holds.items()):
+            if hold[2] == theory and now < hold[1]:
+                # The claim woken goes round again, so a hold it leaves the build by is lengthened (see _held).
+                self._wake_holder(head[1], head[0], theory, {host_id})
+                self._wake_at_hold_end(head, hold)
 
     def _publication_holds_builds(self, theory: str, tier: str, kept: Callable[[str], set[str]]) -> bool:
         """Whether ``theory`` has a pending publication whose host is below the scale-in line for ``tier``, so the
@@ -3008,18 +3014,21 @@ class Coordinator:
             self._release_holds(theory)
 
     def _release_holds(self, theory: str) -> None:
-        """End the holds of the builds of ``theory`` held for a pending publication that haven't ended (see
+        """End the holds of the builds of ``theory`` lengthened for a pending publication that haven't ended (see
         _release_hold); they stay counted as held for one once claimed."""
         now = asyncio.get_running_loop().time()
         for head in [
-            h for h in self.publication_holds if (hold := self.holds.get(h)) and hold[2] == theory and now < hold[1]
+            h for h, hold in self.holds.items() if hold[2] == theory and now < hold[1] and _lengthened(hold)
         ]:
             self._release_hold(head)
 
     def _release_hold(self, head: tuple[UUID, str]) -> None:
-        """End the hold of the build of ``head`` now, as if its time had passed."""
+        """End the hold of the build of ``head`` now, as if its time had passed. The build is free earlier than claims
+        under way reckoned, so it counts as made ready: such a claim goes round again rather than wait for the hold's
+        reckoned end."""
         start, _, theory = self.holds[head]
         hold = self.holds[head] = (start, asyncio.get_running_loop().time(), theory)
+        self.made_ready += 1
         self._wake_at_hold_end(head, hold)
 
     def _expire_publication(self, theory: str, publication: Publication) -> None:

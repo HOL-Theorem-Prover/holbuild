@@ -1359,8 +1359,8 @@ async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last
     earlier check finished lands on that check's host; without, the fleet's own claimer takes each, so as many land
     there as on the fleet. With every failing check's upload pending (``pending``) from the check's finish on the
     fleet, on its fleet host, the same claims land where they did, the builds left for an uploading last host held
-    for its upload; the replay has no clock, so an upload stays pending until a later check of its theory replaces
-    it."""
+    for its upload; the replay has no clock, so an upload stays pending until a later check of its theory finishes
+    and replaces it."""
     coordinator.settings.locality = locality
     monkeypatch.setattr(coordinator_module, "PUBLICATION_CAP_SECONDS", 3600.0)
     # Every host stays free and kept: on a slow runner, a host idle for TURNAROUND_SECONDS would leave the line.
@@ -1381,6 +1381,8 @@ async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last
             if pending and done_outcome != "built":
                 coordinator.last_host = dict(last)
                 coordinator._register_publication(done_theory, done_host, uuid4())
+            elif pending:
+                coordinator._end_publication(done_theory, "replaced")
         theory = f"pkg:{theory}"
         coordinator.last_host = dict(last)
         await submit_as(http, f"c{i}", theory.removeprefix("pkg:"))
@@ -1406,7 +1408,7 @@ async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last
 
     assert (repeats, on_last) == (821, 821 if locality else 260)  # the fleet's claimers: 260
     assert counts(coordinator, "held_waits", "pending_registered", "pending_replaced", "pending_held") == (
-        {"held_waits": 561, "pending_registered": 738, "pending_replaced": 671, "pending_held": 506} if pending
+        {"held_waits": 561, "pending_registered": 738, "pending_replaced": 707, "pending_held": 480} if pending
         else {"held_waits": 561 if locality else 0, "pending_registered": 0, "pending_replaced": 0, "pending_held": 0}
     )
 
@@ -1596,7 +1598,7 @@ async def test_a_hold_for_an_upload_whose_host_left_the_scale_in_line_lasts_as_a
 ) -> None:
     """``b1`` is held for host-1's upload; host-1 then leaves the scale-in line while host-2, which also ran ``b``,
     is still on it: the next claim from host-3 finds the hold ordinary, so it takes ``b1`` once
-    LOCALITY_HOLD_SECONDS from the hold's start passed, not at the cap."""
+    LOCALITY_HOLD_SECONDS from the hold's start passed, not at the cap; ``b1`` still counts as held for the upload."""
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
     coordinator.settings.warm_workers = 2
     await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending=True)
@@ -1612,7 +1614,49 @@ async def test_a_hold_for_an_upload_whose_host_left_the_scale_in_line_lasts_as_a
 
     assert claimed is not None and claimed.theory == "pkg:b"
     assert loop.time() < start + 2
-    assert counts(coordinator, "pending_held") == {"pending_held": 0}
+    assert counts(coordinator, "pending_held") == {"pending_held": 1}
+
+
+async def test_a_claim_that_an_upload_s_end_overtakes_takes_the_build_without_waiting_out_the_hold(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """host-3's claim leaves ``b1`` for host-1's upload, which ends before the claim waits: the claim takes ``b1``
+    at once rather than wait for the hold's end it reckoned."""
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
+    token = await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending=True)
+    held = await submit_as(http, "b1", "b")
+
+    async def upload_ends_once_held() -> bool:
+        if (held, "standard") in coordinator.publication_holds:
+            coordinator.published(UUID(token), True)
+        return False
+
+    claimed = await asyncio.wait_for(
+        coordinator.claim(["standard"], "host-3-w", 30, upload_ends_once_held, host_id="host-3"), 2
+    )
+
+    assert claimed is not None and claimed.theory == "pkg:b"
+
+
+async def test_a_hold_that_ended_is_not_held_again_for_an_upload_registered_after(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
+) -> None:
+    """host-3's claim leaves ``b1`` to host-1, which runs ``b0`` of ``b``, for the usual hold; once it has ended,
+    ``b0`` fails with its upload pending: host-3's next claim takes ``b1``."""
+    ran_on(coordinator, "b", "host-1")
+    await submit_as(http, "b0", "b")
+    running = await claim_on(http, "host-1")
+    assert running is not None
+    await submit_as(http, "b1", "b")
+    assert await coordinator.claim(["standard"], "host-3-w", 0, host_id="host-3") is None
+    await asyncio.sleep(2 * coordinator_module.LOCALITY_HOLD_SECONDS)
+    cache.keys.add(ac_key("b0"))
+    record = result("b0", "failed", "proof", deps_key=D1, publication="pending")
+    assert (await complete(http, running["attempt_token"], record)).status_code == 200
+
+    claimed = await coordinator.claim(["standard"], "host-3-w", 0, host_id="host-3")
+
+    assert claimed is not None and claimed.theory == "pkg:b"
 
 
 async def test_the_uploading_host_takes_a_build_of_its_theory_at_once(
