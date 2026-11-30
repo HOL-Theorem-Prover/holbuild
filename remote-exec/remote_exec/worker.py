@@ -127,6 +127,7 @@ PROXY_ENV = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")  # in either 
 DEFAULT_CHARGE_MIB = 3072
 STARTUP_SECONDS = 30
 MEMORY_POLL_SECONDS = 2  # between two looks at the host's memory while waiting to claim
+MEMORY_REPORT_SECONDS = 10  # between two reports of the host while waiting for memory to claim
 BOOT_ID = "/proc/sys/kernel/random/boot_id"  # one per host and boot, the same in every container on the host
 MAX_HOST_RANK = 1000  # the coordinator's bound on a host's rank
 PROC_STAT = "/proc/stat"
@@ -734,22 +735,24 @@ def child_charge(max_heap: int | None) -> int:
 
 
 def wait_for_memory(
-    directory: str, charge: int, drain: Drain | None = None, *, before_wait: Callable[[], None] | None = None
+    directory: str, charge: int, drain: Drain | None = None, *, while_waiting: Callable[[], None] | None = None
 ) -> None:
     """Return once holbuild's admission in ``directory`` would start a child charged ``charge`` bytes, so that a
     worker on a host whose memory is taken doesn't claim an action only to wait on it while other hosts could run it.
     A check, not a reservation: workers racing past it still wait in exec-action's own admission.
 
-    Calls ``before_wait`` once before it waits."""
+    Calls ``while_waiting`` as it starts to wait, and every MEMORY_REPORT_SECONDS it still waits."""
     logged = False
+    called = 0.0
     if drain is not None and drain.stop.is_set():
         return
     while (why := HostMemory.read(directory).shortfall(charge)) is not None:
         if not logged:
             print(f"waiting for memory before claiming: {why}", file=sys.stderr, flush=True)
             logged = True
-            if before_wait is not None:
-                before_wait()
+        if while_waiting is not None and (not called or time.monotonic() - called >= MEMORY_REPORT_SECONDS):
+            called = time.monotonic()
+            while_waiting()
         if drain is None:
             time.sleep(MEMORY_POLL_SECONDS)
         elif drain.stop.wait(MEMORY_POLL_SECONDS):
@@ -2242,9 +2245,9 @@ def main() -> None:
 
         resources.callback(unprotect)
 
-        def memory_wait_starts() -> None:
-            """A worker that waits for memory is idle, and its host short of it: the coordinator hears so now, rather
-            than at the next claim, so it holds no build for this host meanwhile."""
+        def waiting_for_memory() -> None:
+            """A worker that waits for memory is idle, and its host short of it: the coordinator hears so as it starts
+            to wait and while it waits, rather than at the next claim, so it holds no build for this host meanwhile."""
             unprotect()
             try:
                 coordinator.report(tiers, args.name)
@@ -2267,7 +2270,7 @@ def main() -> None:
             if args.cooperate_dir is not None:
                 try:
                     with phases.timed("memory_wait"), drain.interruptible():
-                        wait_for_memory(args.cooperate_dir, charge, drain, before_wait=memory_wait_starts)
+                        wait_for_memory(args.cooperate_dir, charge, drain, while_waiting=waiting_for_memory)
                 except DrainStopped:
                     break
             if drain.stop.is_set():

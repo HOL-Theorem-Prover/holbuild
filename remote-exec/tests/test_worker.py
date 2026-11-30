@@ -2550,6 +2550,29 @@ def test_worker_waits_for_memory_and_says_so_once(
     assert capsys.readouterr().err.count("waiting for memory before claiming") == 1
 
 
+def test_a_worker_waiting_for_memory_reports_as_it_starts_and_while_it_waits(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(worker, "MEMORY_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(worker, "MEMORY_REPORT_SECONDS", 0.3)
+    host.available(10 * GIB)
+    host.lease(3 * GIB)
+    calls: list[float] = []
+    args = (str(host.dir), 3 * GIB)
+    waiter = threading.Thread(
+        target=wait_for_memory, args=args, kwargs={"while_waiting": lambda: calls.append(time.monotonic())},
+        daemon=True,
+    )
+    waiter.start()
+    time.sleep(1)
+    host.available(20 * GIB)
+    waiter.join(timeout=10)
+
+    assert not waiter.is_alive()
+    assert 2 <= len(calls) <= 5
+    assert all(b - a >= 0.3 for a, b in itertools.pairwise(calls))
+
+
 def test_iowait_is_not_idle_cpu_time() -> None:
     # user nice system idle iowait irq softirq steal guest guest_nice
     assert cpu_times("cpu  10 1 5 100 20 0 2 0 7 0") == (100, 138)
@@ -2664,8 +2687,8 @@ def test_a_worker_reports_its_host_short_of_memory_as_it_starts_waiting_and_not_
     host.available(10 * GIB)
     host.lease(3 * GIB)
 
-    def wait(*_args: object, before_wait: Callable[[], None], **_kwargs: object) -> None:
-        before_wait()
+    def wait(*_args: object, while_waiting: Callable[[], None], **_kwargs: object) -> None:
+        while_waiting()
         host.available(20 * GIB)
 
     claiming: list[bool] = []

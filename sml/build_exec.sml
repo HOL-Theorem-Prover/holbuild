@@ -2328,11 +2328,12 @@ fun plain_file_name name =
   name <> "" andalso name <> "." andalso name <> ".." andalso
   CharVector.all (fn c => Char.isAlphaNum c orelse c = #"." orelse c = #"_" orelse c = #"-") name
 
-(* The oom_score_adj of theory children (HolbuildToolchain.oom_score_setup):
-   when a host runs out of memory, the kernel kills a child loading ahead,
-   which holds its loaded heap while it waits, first, then another theory
-   child, and never exec-action or the worker, which report the kill and
-   retry the action. *)
+(* The oom_score_adj of theory children (HolbuildToolchain.oom_score_setup),
+   best effort: when a host runs out of memory, these bias the kernel, which
+   also weighs each process's size, to kill a child loading ahead, which holds
+   its loaded heap while it waits, before another theory child, and either
+   before exec-action or the worker, which report the kill and retry the
+   action. *)
 val theory_child_oom_score = 200
 val ahead_child_oom_score = 700
 
