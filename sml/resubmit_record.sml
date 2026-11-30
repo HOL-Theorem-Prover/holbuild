@@ -38,7 +38,7 @@ structure BP = HolbuildBuildPlan
 structure SI = HolbuildSourceIndex
 structure J = HolbuildStatus
 
-val format = "holbuild-resubmit-record-v2"
+val format = "holbuild-resubmit-record-v3"
 
 fun record_dir project =
   OS.Path.concat (OS.Path.concat (HolbuildProject.artifact_root project, ".holbuild"), "resubmit")
@@ -59,7 +59,10 @@ type record =
    action : {head : string list, tail : string list},
    spec : BE.spec_parts,
    scratch : string list,
-   blobs : (string * string) list}
+   blobs : (string * string) list,
+   (* How many sources the plan selected, of how many: for the command
+      summary of a check that doesn't plan. *)
+   plan_size : {selected : int, universe : int}}
 
 (* What, besides the plan record's inputs, decides the action and its spec:
    holbuild itself, the execution options (the command line, source-load
@@ -97,7 +100,7 @@ fun record_name fingerprint identity =
 fun encode ({fingerprint, identity, toolchain = {hol, state, racy}, members, dirs, files, input_dirs,
              script = {path, cache_path, deps}, name, metadata, action = {head, tail},
              spec = {runtime, toolchain_line, deps_key, target, body, options, timing, files = spec_files},
-             scratch, blobs} : record) =
+             scratch, blobs, plan_size = {selected, universe}} : record) =
   String.concat
     ([format ^ "\n",
       PR.line "F" [fingerprint],
@@ -108,7 +111,8 @@ fun encode ({fingerprint, identity, toolchain = {hol, state, racy}, members, dir
       PR.line "a" [PR.items head, PR.items tail],
       PR.line "p" [PR.check_text runtime, PR.check_text toolchain_line, PR.check_text deps_key,
                    PR.items target, PR.items body, PR.items options, PR.items timing, PR.items spec_files],
-      PR.line "x" [PR.items scratch]] @
+      PR.line "x" [PR.items scratch],
+      PR.line "z" [Int.toString selected, Int.toString universe]] @
      map (fn (path, kind) => PR.line "M" [PR.check_text path, kind]) members @
      map (fn {path, stamp, racy, entries} =>
             PR.line "D" [PR.check_text path, PR.stamp_text stamp, PR.bool_text racy, PR.items entries]) dirs @
@@ -123,6 +127,7 @@ fun decode text : record =
   let
     val fingerprint = ref NONE val identity = ref NONE val toolchain = ref NONE val script = ref NONE
     val action = ref NONE val spec = ref NONE val scratch = ref NONE val name = ref NONE val metadata = ref NONE
+    val plan_size = ref NONE
     val complete = ref false
     val members = ref [] val dirs = ref [] val files = ref [] val input_dirs = ref [] val blobs = ref []
     val split = PR.split_items
@@ -149,6 +154,8 @@ fun decode text : record =
                                 target = split target, body = split body, options = split options,
                                 timing = split timing, files = split spec_files}
               | (#"x", [values]) => scratch := SOME (split values)
+              | (#"z", [selected, universe]) =>
+                  plan_size := SOME {selected = PR.parse_int selected, universe = PR.parse_int universe}
               | (#"M", [path, kind]) => members := (path, kind) :: !members
               | (#"D", [path, st, racy, entries]) =>
                   dirs := {path = path, stamp = PR.parse_stamp st, racy = PR.parse_bool racy,
@@ -171,14 +178,15 @@ fun decode text : record =
       {fingerprint = get (!fingerprint), identity = get (!identity), toolchain = get (!toolchain),
        members = rev (!members), dirs = rev (!dirs), files = rev (!files), input_dirs = rev (!input_dirs),
        script = get (!script), name = get (!name), metadata = get (!metadata), action = get (!action), spec = get (!spec), scratch = get (!scratch),
-       blobs = rev (!blobs)}
+       blobs = rev (!blobs), plan_size = get (!plan_size)}
   end
 
 (* ---- Writing ---- *)
 
 (* The record of a check whose batch held only the action EXPORTED, of the
-   plan whose plan record is PLAN_RECORD. *)
-fun write project (plan_record : PR.t) {runtime, action_toolchain_key}
+   plan whose plan record is PLAN_RECORD and that selected PLAN_SIZE's
+   sources. *)
+fun write project (plan_record : PR.t) plan_size {runtime, action_toolchain_key}
           ({node, blobs, action_parts, spec_parts, ...} : BE.exported_spec) =
   let
     val source = BP.source_of node
@@ -202,7 +210,7 @@ fun write project (plan_record : PR.t) {runtime, action_toolchain_key}
        input_dirs = #input_dirs plan_record,
        script = {path = path, cache_path = BP.dependency_cache_path source, deps = deps},
        name = BP.package node ^ ":" ^ BP.logical_name node, metadata = BE.metadata_path project node,
-       action = action_parts, spec = spec_parts, scratch = scratch, blobs = kept}
+       action = action_parts, spec = spec_parts, scratch = scratch, blobs = kept, plan_size = plan_size}
   in
     PR.write_record (OS.Path.concat (record_dir project, record_name (#fingerprint plan_record) identity))
       (encode record);
@@ -213,7 +221,8 @@ fun write project (plan_record : PR.t) {runtime, action_toolchain_key}
 
 type ready =
   {input_key : string, spec_sha256 : string, text : string, blobs : (string * string) list,
-   script : string, hash : string, name : string, scratch : (string * string) list}
+   script : string, hash : string, name : string, scratch : (string * string) list,
+   plan_size : {selected : int, universe : int}}
 
 datatype attempt = Ready of ready | Declined of string
 
@@ -379,7 +388,7 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint} =
   in
     Ready {input_key = input_key, spec_sha256 = HolbuildHash.string_sha256 text, text = text,
            blobs = (script, hash) :: #blobs record @ scratch,
-           script = script, hash = hash, name = #name record, scratch = scratch}
+           script = script, hash = hash, name = #name record, scratch = scratch, plan_size = #plan_size record}
   end
   handle Decline reason => Declined reason
 

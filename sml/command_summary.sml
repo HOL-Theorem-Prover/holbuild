@@ -59,6 +59,13 @@ fun kind node =
     | HolbuildSourceIndex.Sml => "sml"
     | HolbuildSourceIndex.Sig => "sig"
 
+(* Records a plan's ENTRY in the summary of a command in ROOT. *)
+fun add_plan root entry =
+  (plans := entry :: !plans;
+   if Option.isSome (!destination) then () else
+     destination := SOME (OS.Path.concat (root, ".holbuild/commands/" ^
+       LargeInt.toString (Time.toMicroseconds (!started)) ^ "-" ^ pid () ^ ".json")))
+
 fun observe_plan project plan = best_effort (fn () =>
   let
     val root = HolbuildProject.artifact_root project
@@ -110,11 +117,50 @@ fun observe_plan project plan = best_effort (fn () =>
     val text = String.concat (map (fn (key, hash) => PR.line "" [PR.check_text key, hash]) (Binarymap.listItems updated))
     val _ = PR.write_record state text
   in
-    plans := entry :: !plans;
-    if Option.isSome (!destination) then () else
-      destination := SOME (OS.Path.concat (root, ".holbuild/commands/" ^
-        LargeInt.toString (Time.toMicroseconds (!started)) ^ "-" ^ pid () ^ ".json"))
+    add_plan root entry
   end)
+
+(* For a check that reports its one theory's failure without planning: the
+   theory ROOT_KEY (PACKAGE, PATH, NAME) of a plan that selected SELECTED of
+   UNIVERSE sources, its script now HASH, as observe_plan would record it.
+   Every other source of that plan is as an earlier plan observed it, so
+   this needs the theory in .holbuild/command-sources; false, recording
+   nothing, without it. *)
+fun observe_resubmit_plan project {root_key, package, path, name, hash, selected, universe} = locked (fn () =>
+  let
+    val root = HolbuildProject.artifact_root project
+    val state = OS.Path.concat (root, ".holbuild/command-sources")
+  in
+    case Option.mapPartial (fn known => Option.map (fn old => (known, old)) (Binarymap.peek (known, root_key)))
+           (read_sources state) of
+        NONE => false
+      | SOME (known, old_hash) =>
+          let
+            val source = object
+              [J.json_string_field "package" package,
+               J.json_string_field "path" path,
+               J.json_string_field "name" name,
+               J.json_string_field "kind" "theory",
+               J.json_string_field "sha256" hash,
+               J.json_int_field "affected_theories_in_plan" 1]
+            val entry = object
+              [J.json_string_field "project" root,
+               J.json_bool_field "cold_worktree" false,
+               J.json_int_field "selected_sources" selected,
+               J.json_bool_field "source_hashes_complete" true,
+               J.json_int_field "universe_sources" universe,
+               J.json_string_field "cone_scope" "requested_plan_including_self",
+               "\"changed_sources\":" ^ array (if old_hash = hash then [] else [source]),
+               "\"newly_observed_sources\":[]"]
+            val updated = Binarymap.insert (known, root_key, hash)
+          in
+            PR.write_record state
+              (String.concat (map (fn (key, hash) => PR.line "" [PR.check_text key, hash]) (Binarymap.listItems updated)));
+            add_plan root entry;
+            true
+          end
+  end
+  handle IO.Io _ => false | OS.SysErr _ => false | PR.Unencodable _ => false)
 
 (* Records theory LABEL's failure as soon as it is seen, so that a build
    stopped after it still records it.  DETAIL holds the record's fields; a

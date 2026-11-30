@@ -2416,7 +2416,8 @@ without assigning an execution identity.
 These diagnostic snapshots do not participate in build or cache keys.
 
 A `--remote-exec` build of one named theory also keeps a re-submit record in
-`.holbuild/resubmit/` after a batch that held that theory alone: the stats
+`.holbuild/resubmit/` after a batch that held that theory alone, once the
+build restored the batch's outputs: the stats
 and hashes of the files and directories its plan read, the script's
 dependency facts, and the parts of its action that the script's text doesn't
 decide. Records are kept per command line and toolchain, keyed on the
@@ -2425,10 +2426,15 @@ which record a build uses. The next such build first computes from the record al
 it would send, checking the record's files and directories with `stat` as the
 plan record does, hashing the script, and analysing it again when its hash
 moved. When it can, this fast path uploads the action's spec, script and
-scratch inputs and sends its batch before planning; the plan is made while
-the batch runs, and the build then follows the batch, restores its outputs
-and reports a failure as any other. A plan whose input key for the theory
-differs from the fast path's has the batch cancelled and sends its own. The
+scratch inputs and sends its batch before planning, and follows it at once.
+When the theory's proof fails there, and the batch built nothing else, the
+build reports the failure from the record alone, as a local build would,
+without planning or restoring anything; it plans as usual when
+`.holbuild/command-sources` doesn't know the theory yet. Otherwise it plans
+once the batch ended, then restores its outputs and reports a failure as any
+other. A plan whose input key for the theory differs from the fast path's
+sends its own batch, cancelling the fast path's if it still runs. A sampled
+build (below) plans while the batch runs and follows it after. The
 fast path's batch carries no dependencies, so when it comes back for a
 missing input the full path's export sends the next batch, publishing the
 local entries it needs, before anything is rebuilt.
