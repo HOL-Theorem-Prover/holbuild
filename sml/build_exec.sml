@@ -488,10 +488,13 @@ fun promote_preload_threshold () =
    permanent space.  So once the loads hold the threshold or more, this
    preload saves a transient child heap the same way, with or without
    modules, and removes it at once: the promoted data stays in memory,
-   nothing reads the file.  A save that can't write its file leaves the
-   preload as it was.  The child's log says what was in use and whether it
-   was promoted.  A later saveChild here would name the removed file as its
-   parent, so only a theory that saves no checkpoint promotes. *)
+   nothing reads the file.  Poly/ML promotes once it has opened the file,
+   before writing it, so a failed write leaves the data promoted if the
+   file exists, and a failed open leaves the preload as it was.  The
+   child's log says what was in use, whether it was promoted, and which
+   step (write, fileSize, remove) failed.  A later saveChild here would
+   name the removed file as its parent, so only a theory that saves no
+   checkpoint promotes. *)
 fun write_promoting_preload load_lines path =
   let
     val scratch = HolbuildToolchain.sml_string (promote_scratch_path path)
@@ -503,6 +506,7 @@ fun write_promoting_preload load_lines path =
          "  val threshold : LargeInt.int = ", Int.toString (promote_preload_threshold ()), "\n",
          "  fun report text = TextIO.output (TextIO.stdErr, \"holbuild preload in_use=\" ^ LargeInt.toString in_use ^ \" threshold=\" ^ LargeInt.toString threshold ^ \" \" ^ text ^ \"\\n\")\n",
          "  fun seconds (a, b) = Real.fmt (StringCvt.FIX (SOME 3)) (Time.toReal (Time.- (b, a)))\n",
+         "  val step = ref \"write\"\n",
          "  fun promote () =\n",
          "    let\n",
          "      val share = HolbuildRuntime.deps_save_shares true\n",
@@ -514,7 +518,9 @@ fun write_promoting_preload load_lines path =
          "      val t1 = Time.now ()\n",
          "      val _ = OS.FileSys.remove ", scratch, " handle OS.SysErr _ => ()\n",
          "      val _ = save (", scratch, ", HolbuildRuntime.save_hierarchy_depth ())\n",
+         "      val _ = step := \"fileSize\"\n",
          "      val size = OS.FileSys.fileSize ", scratch, "\n",
+         "      val _ = step := \"remove\"\n",
          "      val _ = OS.FileSys.remove ", scratch, "\n",
          "    in\n",
          "      report (\"promoted share=\" ^ Bool.toString share ^ \" share_s=\" ^ seconds (t0, t1) ^\n",
@@ -524,7 +530,12 @@ fun write_promoting_preload load_lines path =
          "      if List.exists (fn e => e = err)\n",
          "           ([Posix.Error.nospc, Posix.Error.fbig, Posix.Error.acces, Posix.Error.perm, Posix.Error.rofs, Posix.Error.io] @\n",
          "            List.mapPartial Posix.Error.syserror [\"EDQUOT\"])\n",
-         "      then (OS.FileSys.remove ", scratch, " handle OS.SysErr _ => (); report (\"not promoted: \" ^ msg))\n",
+         "      then let\n",
+         "             val promoted = !step <> \"write\" orelse (OS.FileSys.access (", scratch, ", []) handle OS.SysErr _ => false)\n",
+         "           in\n",
+         "             OS.FileSys.remove ", scratch, " handle OS.SysErr _ => ();\n",
+         "             report ((if promoted then \"promoted, then \" else \"not promoted: \") ^ !step ^ \" failed: \" ^ msg)\n",
+         "           end\n",
          "      else raise OS.SysErr (msg, SOME err)\n",
          "in\n",
          "  if in_use < threshold then report \"not promoted\" else promote ()\n",

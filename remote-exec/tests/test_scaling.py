@@ -11,7 +11,7 @@ from pydantic import ValidationError
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from conftest import CLIENT_TOKEN, WORKER_TOKEN, Settled
+from conftest import CLIENT_TOKEN, WORKER_TOKEN, FakeCache, Settled
 from remote_exec import app as app_module
 from remote_exec import coordinator as coordinator_module
 from remote_exec.cache_pool import CacheSlot
@@ -27,7 +27,7 @@ from remote_exec.coordinator import (
     is_auth_failure,
 )
 from test_cache_pool import Provider
-from test_coordinator import claim, input_key, submit
+from test_coordinator import ac_key, claim, complete, input_key, result, submit
 
 CLIENT = {"Authorization": f"Bearer {CLIENT_TOKEN}"}
 WORKER = {"Authorization": f"Bearer {WORKER_TOKEN}"}
@@ -757,3 +757,142 @@ def test_quarantined_burst_workers_are_replaced_only_for_demand_beyond_the_actio
     assert coordinator._burst_demand(ahead) == 1
     # A high-tier action is demand of its own, so the quarantined burst workers are replaced on top of it.
     assert coordinator._burst_demand(QueueCounts(0, 0, 1, 1, 0, waiting_ahead_standard=1)) == 2 + 4
+
+
+class BurstHosts:
+    """Burst and warm workers of named hosts running a test's actions, against a coordinator with no warm workers,
+    2 free burst workers, the 60 s scale-down and 180 s scale-up holds, and a clock the test sets."""
+
+    def __init__(self, http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache) -> None:
+        coordinator.settings = coordinator.settings.model_copy(update={
+            "warm_workers": 0,
+            "max_burst_workers": 40,
+            "scale_down_hold_s": 60.0,
+            "scale_up_hold_s": 180.0,
+            "scale_up_free_workers": 2,
+        })
+        self.http, self.coordinator, self.cache = http, coordinator, cache
+        self.now = START
+        coordinator.clock = lambda: self.now
+        self.leases: dict[str, tuple[str, str, str]] = {}  # the leases running, by worker: host, token and action
+
+    def at(self, second: int) -> None:
+        self.now = START + timedelta(seconds=second)
+
+    async def run(self, host: str, worker: str, *, tier: str = "high") -> None:
+        body = {"tier": tier, "also_claim": ["standard"], "worker": worker, "host": host_report(host, 50.0)}
+        response = await self.http.post("/v1/work/claim", json=body, headers=WORKER)
+        assert response.status_code == 200, response.text
+        claimed = response.json()
+        self.leases[worker] = (host, claimed["attempt_token"], claimed["theory"].removeprefix("pkg:"))
+
+    async def heartbeat(self, only: str | None = None, *, disk_free: int = 100 << 30) -> None:
+        """Heartbeat the leases running, or those on host ``only``, with their host's report."""
+        for host, token, _ in self.leases.values():
+            if only in (None, host):
+                body = {"host": {**host_report(host, 50.0), "disk_free": disk_free}}
+                response = await self.http.post(f"/v1/work/{token}/heartbeat", json=body, headers=WORKER)
+                assert response.status_code == 200
+
+    async def finish(self, worker: str) -> None:
+        """Complete ``worker``'s action; the worker then stops, as one ECS stops after a dip does."""
+        _, token, name = self.leases.pop(worker)
+        self.cache.keys.add(ac_key(name))
+        assert (await complete(self.http, token, result(name, "built", peak_rss_mb="100"))).status_code == 200
+
+    async def desired(self) -> int:
+        await self.coordinator.scale()
+        return (await self.coordinator.queue()).desired_burst_workers
+
+
+async def test_a_new_wave_refills_the_live_burst_hosts_at_once_and_only_more_waits_for_the_scale_up_hold(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache
+) -> None:
+    fleet = BurstHosts(http, coordinator, cache)
+    await submit(http, [f"a{i}" for i in range(8)])
+    for host in ("h1", "h2"):
+        for i in range(4):
+            await fleet.run(host, f"{host}-w{i}")
+    assert await fleet.desired() == 8
+
+    # A dip: each host keeps one of its 4 workers, and the target drops once the 60 s hold ends.
+    fleet.at(30)
+    for host in ("h1", "h2"):
+        for i in range(1, 4):
+            await fleet.finish(f"{host}-w{i}")
+    assert await fleet.desired() == 8
+    fleet.at(95)
+    await fleet.heartbeat()
+    assert await fleet.desired() == 2
+
+    # The next wave refills both hosts at once; the 4 actions beyond their 8 slots need new hosts and wait.
+    fleet.at(100)
+    await submit(http, [f"b{i}" for i in range(10)])
+    assert await fleet.desired() == 8
+    # The refilled workers come under new names while the stopped ones are still seen: the hosts stay at 4 slots.
+    for host in ("h1", "h2"):
+        for i in range(4, 7):
+            await fleet.run(host, f"{host}-w{i}")
+    assert await fleet.desired() == 8
+    for second in (150, 200, 250, 279):
+        fleet.at(second)
+        await fleet.heartbeat()
+        assert await fleet.desired() == 8
+    fleet.at(280)
+    assert await fleet.desired() == 12
+
+
+@pytest.mark.parametrize(("wave_second", "expected"), [(100, 8), (135, 4)])
+async def test_a_drained_burst_host_counts_its_slots_until_its_last_worker_ages_out(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, wave_second: int, expected: int
+) -> None:
+    fleet = BurstHosts(http, coordinator, cache)
+    await submit(http, [f"a{i}" for i in range(8)])
+    for host in ("h1", "h2"):
+        for i in range(4):
+            await fleet.run(host, f"{host}-w{i}")
+    assert await fleet.desired() == 8
+    # h2 drains, last seen at 10 s; h1 keeps one worker.
+    fleet.at(10)
+    for worker in ["h1-w1", "h1-w2", "h1-w3", "h2-w0", "h2-w1", "h2-w2", "h2-w3"]:
+        await fleet.finish(worker)
+    assert await fleet.desired() == 8
+    fleet.at(50)
+    await fleet.heartbeat()
+    fleet.at(wave_second)
+    await fleet.heartbeat()
+    assert await fleet.desired() == 1
+
+    await submit(http, [f"b{i}" for i in range(7)])
+    assert await fleet.desired() == expected
+
+
+@pytest.mark.parametrize(("quarantined", "expected"), [(False, 4), (True, 2)])
+async def test_warm_and_quarantined_hosts_add_no_burst_slots(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, quarantined: bool, expected: int
+) -> None:
+    fleet = BurstHosts(http, coordinator, cache)
+    await submit(http, [f"a{i}" for i in range(8)])
+    for i in range(4):
+        await fleet.run("warm", f"warm-w{i}", tier="standard")
+    for i in range(4):
+        await fleet.run("burst", f"burst-w{i}")
+    if quarantined:
+        await fleet.heartbeat("burst", disk_free=coordinator_module.DISK_FLOOR - 1)
+    # Demand is 8; only the burst host's 4 slots, if not quarantined, raise the 2 free workers.
+    assert await fleet.desired() == expected
+
+
+async def test_a_target_admitted_for_live_burst_slots_holds_when_the_host_is_quarantined(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache
+) -> None:
+    fleet = BurstHosts(http, coordinator, cache)
+    await submit(http, [f"a{i}" for i in range(4)])
+    for i in range(4):
+        await fleet.run("h1", f"h1-w{i}")
+    assert await fleet.desired() == 4
+    # Its slots no longer count, but the target admitted for them holds while the demand does.
+    for second in (5, 60, 120):
+        fleet.at(second)
+        await fleet.heartbeat(disk_free=coordinator_module.DISK_FLOOR - 1)
+        assert await fleet.desired() == 4
