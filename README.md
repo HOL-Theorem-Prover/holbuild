@@ -2188,6 +2188,13 @@ digits of the tool-cache key as a decimal number. `toolcachefallback` is
 restore. When cutoff computed a context, `toolcachecontextkey` reports the
 key the worker would get with the shared heap's dependency context, which
 includes effective preloads. It uses the same encoding as `toolcachekey`.
+The result also reports what the shared deps heap's key hashes, in the same
+encoding: `heapdepskey` the dependency key it hashed, `heapdepsout` the
+dependency outputs digest that key came from (when cutoff computed a
+context), `heaploads` the digest of the preloads the heap runs, `heapskipn`
+how many of the spec's preloads cutoff skipped, and `heaprest` a digest of the
+key's other inputs (toolchain, HOL directory, action root, platform and
+runtime), so two actions on different heaps show which input differs.
 The fleet carries these fields in the action's `timings`.
 Under `--cooperate-dir`, `holadmit` is the time the theory's HOL children
 waited for their machine memory reservations, which their start-up time
