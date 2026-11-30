@@ -512,8 +512,12 @@ def held_target(
     up_hold_s: float,
     free_workers: int,
     cap: int,
+    live_slots: Iterable[tuple[datetime, int]] = (),
 ) -> int:
-    """Replay time-ordered demand. Only sustained demand can raise the target beyond the free or held workers."""
+    """Replay time-ordered demand. Only sustained demand can raise the target beyond the free or held workers, or
+    the burst slots the time-ordered ``live_slots`` gave from each time on (see Coordinator._live_burst_slots): each
+    sample is admitted with the slots of its own time, so slots that shrink later don't take back a target admitted
+    within the scale-down hold."""
     down_hold = timedelta(seconds=down_hold_s)
     down_since = now - down_hold
     if up_hold_s <= 0:
@@ -528,7 +532,11 @@ def held_target(
     raw_min: deque[int] = deque()
     effective_max: deque[tuple[datetime, int]] = deque()
     first = 0
+    slots_since = iter(live_slots)
+    slots, upcoming = 0, next(slots_since, None)
     for index, (at, workers) in enumerate(history):
+        while upcoming is not None and upcoming[0] <= at:
+            slots, upcoming = upcoming[1], next(slots_since, None)
         since = at - up_hold
         while first < index and history[first + 1][0] <= since:
             first += 1
@@ -542,7 +550,7 @@ def held_target(
         while effective_max and effective_max[0][0] < at - down_hold:
             effective_max.popleft()
         held = effective_max[0][1] if effective_max else 0
-        effective = min(max(0, workers), max(free_workers, held, sustained), cap)
+        effective = min(max(0, workers), max(free_workers, slots, held, sustained), cap)
         while effective_max and effective_max[-1][1] <= effective:
             effective_max.pop()
         effective_max.append((at, effective))
@@ -1404,8 +1412,10 @@ class Coordinator:
         self.infra_streak: dict[str, tuple[int, UUID | None]] = {}
         self.probe_at: dict[str, datetime] = {}
         self.host_workers: dict[str, dict[str, tuple[datetime, tuple[str, ...]]]] = {}  # when seen, and its tiers
-        # The most burst workers seen running at once on each burst host while it is live (see _live_burst_slots).
+        # The most burst workers seen running at once on each burst host while it is live, and the live burst hosts'
+        # slots each target check found over the demand replay window, in time order (see _held_burst_target).
         self.burst_host_peaks: dict[str, int] = {}
+        self.live_slots: deque[tuple[datetime, int]] = deque()
         # For locality, also in memory: the dependency context (deps-key) workers last reported for each theory; the
         # theories each host last ran and their contexts, least recent first, and when the host last had a worker
         # seen lately; the times a batch and tier was passed over for them; each batch and tier a claim left for its
@@ -4442,15 +4452,23 @@ class Coordinator:
         return [(at, workers) for at, workers in rows]
 
     def _held_burst_target(self, samples: list[tuple[datetime, int]], now: datetime) -> int:
-        """The held target, which may rise at once to the free workers or the slots of the burst hosts still live:
-        only demand beyond both, which needs new hosts, waits for the scale-up hold."""
+        """The held target, which may rise at once to the free workers or the slots of the burst hosts live at the
+        time: only demand beyond both, which needs new hosts, waits for the scale-up hold. The slots are recorded at
+        each check, so the replay admits each sample with those of its time; it has none from before a restart."""
+        while self.live_slots and self.live_slots[-1][0] >= now:
+            self.live_slots.pop()
+        self.live_slots.append((now, self._live_burst_slots(now)))
+        since = now - timedelta(seconds=self._burst_demand_history_s)
+        while self.live_slots[0][0] < since:
+            self.live_slots.popleft()
         return held_target(
             samples,
             now,
             down_hold_s=self.settings.scale_down_hold_s,
             up_hold_s=self.settings.scale_up_hold_s,
-            free_workers=max(self.settings.scale_up_free_workers, self._live_burst_slots(now)),
+            free_workers=self.settings.scale_up_free_workers,
             cap=self.settings.max_burst_workers,
+            live_slots=self.live_slots,
         )
 
     def _live_burst_slots(self, now: datetime) -> int:

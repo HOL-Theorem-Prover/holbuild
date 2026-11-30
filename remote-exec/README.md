@@ -822,7 +822,10 @@ that count, which needs new hosts, must persist for the full scale-up hold
 before raising the target. A live burst host is one not quarantined with a
 burst worker seen in the last two minutes; its slots are the most burst
 workers it ran at once (holding a lease or claiming) while live, so a host a
-dip partly drained is refilled at once when the next wave comes. Brief dips
+dip partly drained is refilled at once when the next wave comes. Each check
+records the slots it found, and the replay admits each sample with those of
+its time, so a host leaving or quarantined doesn't take back a target already
+admitted for it before the scale-down hold ends. Brief dips
 can keep a higher count while sustained waves keep renewing it. If demand
 stays choppy, an earlier qualifying wave eventually ages out of the replay
 window, which spans twice the sum of the two holds.

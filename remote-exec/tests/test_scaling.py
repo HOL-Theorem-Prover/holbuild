@@ -881,3 +881,18 @@ async def test_warm_and_quarantined_hosts_add_no_burst_slots(
         await fleet.heartbeat("burst", disk_free=coordinator_module.DISK_FLOOR - 1)
     # Demand is 8; only the burst host's 4 slots, if not quarantined, raise the 2 free workers.
     assert await fleet.desired() == expected
+
+
+async def test_a_target_admitted_for_live_burst_slots_holds_when_the_host_is_quarantined(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache
+) -> None:
+    fleet = BurstHosts(http, coordinator, cache)
+    await submit(http, [f"a{i}" for i in range(4)])
+    for i in range(4):
+        await fleet.run("h1", f"h1-w{i}")
+    assert await fleet.desired() == 4
+    # Its slots no longer count, but the target admitted for them holds while the demand does.
+    for second in (5, 60, 120):
+        fleet.at(second)
+        await fleet.heartbeat(disk_free=coordinator_module.DISK_FLOOR - 1)
+        assert await fleet.desired() == 4
