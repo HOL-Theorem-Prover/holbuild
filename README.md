@@ -2399,8 +2399,9 @@ return their logs when attached.
 Each planned build also leaves a command record in
 `.holbuild/commands/<start>-<pid>.json`. It contains the command's timestamps
 and exit status, local build/restore counts, source changes since this
-worktree's previous attempted build, and fleet batch events with worker
-timings. Source comparisons survive changes of target; newly observed
+worktree's previous attempted build, when the coordinator accepted each
+batch (`fleet_submissions`) and when the build followed it (`fleet_follows`),
+and fleet batch events with worker timings. Source comparisons survive changes of target; newly observed
 sources are reported separately. `source_hashes_complete` reports whether the
 planner supplied every selected source hash; recording never prepares or
 generates an extra source. A changed source's affected-theory count

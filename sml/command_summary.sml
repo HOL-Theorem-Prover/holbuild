@@ -10,6 +10,8 @@ val exit_code = ref 1
 val destination = ref (NONE : string option)
 val plans = ref ([] : string list)
 val follows = ref ([] : string list)
+(* Each batch the coordinator accepted, and when. *)
+val submissions = ref ([] : string list)
 val batches = ref (Binaryset.empty String.compare)
 val actions = ref (Binarymap.mkDict String.compare : (string, string) Binarymap.dict)
 val counts = Array.array (4, 0)
@@ -254,6 +256,10 @@ fun observe_follow (batch, start, finish) =
    follows := object [J.json_string_field "batch_id" batch,
      timestamp "started_at_ms" start, timestamp "ended_at_ms" finish] :: !follows)
 
+fun observe_submission batch =
+  (batches := Binaryset.add (!batches, batch);
+   submissions := object [J.json_string_field "batch_id" batch, timestamp "submitted_at_ms" (Time.now ())] :: !submissions)
+
 fun finish () = best_effort (fn () =>
   case !destination of
       NONE => ()
@@ -264,6 +270,7 @@ fun finish () = best_effort (fn () =>
            timestamp "started_at_ms" (!started), timestamp "ended_at_ms" (Time.now ()),
            J.json_int_field "exit_code" (!exit_code),
            "\"plans\":" ^ array (rev (!plans)),
+           "\"fleet_submissions\":" ^ array (rev (!submissions)),
            "\"fleet_follows\":" ^ array (rev (!follows)),
            "\"fleet_batches\":" ^ array (map (fn id => "\"" ^ J.json_escape id ^ "\"") (Binaryset.listItems (!batches))),
            J.json_bool_field "fleet_history_complete" (fleet_history_complete ()),
@@ -284,7 +291,7 @@ fun initialize () =
    J.command_failure := observe_failure;
    HolbuildRemoteExec.command_action := observe_action;
    HolbuildRemoteExec.command_follow := observe_follow;
-   HolbuildRemoteExec.command_batch := (fn batch => batches := Binaryset.add (!batches, batch));
+   HolbuildRemoteExec.command_batch := observe_submission;
    OS.Process.atExit finish)
 
 end
