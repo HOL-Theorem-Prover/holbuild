@@ -307,10 +307,13 @@ check missing 0
 shadow missing state=declined "reason=the batch came back for missing inputs" fields.action_bytes=match
 require_grep "resubmitting" "$tmpdir/missing.log"
 # The fast batch sends no dependencies: an ancestor it finds missing goes to
-# the full path's export, which finds it published, and nothing is rebuilt
-# or dropped from the local cache.
+# the full path's export, which republishes it from the local cache, and
+# nothing is rebuilt or dropped from the local cache.
 key_a=$(sed -n 's/^input_key=//p' "$project/.holbuild/dep/rr/src/AScript.sml.key")
 [[ -d "$HOLBUILD_CACHE/actions/$key_a" ]] || { echo "A has no local cache entry" >&2; exit 1; }
+remote_a=$tmpdir/remote/ac/$(printf 'holbuild-remote-ac-v1\n%s\n' "$key_a" | sha256sum | cut -d' ' -f1)
+[[ -f "$remote_a" ]] || { echo "A has no remote cache entry" >&2; exit 1; }
+rm "$remote_a"
 echo "rr:BTheory theory $key_a" > "$state/fail-missing"
 write_b 17a 'A bool'
 check missing-ancestor 0
@@ -318,6 +321,7 @@ shadow missing-ancestor state=declined "reason=the batch came back for missing i
 require_grep "resubmitting" "$tmpdir/missing-ancestor.log"
 if grep -q "rebuilt or rechecked" "$tmpdir/missing-ancestor.log"; then cat "$tmpdir/missing-ancestor.log" >&2; exit 1; fi
 [[ -d "$HOLBUILD_CACHE/actions/$key_a" ]] || { echo "A's local cache entry was dropped" >&2; exit 1; }
+[[ -f "$remote_a" ]] || { echo "A was not republished" >&2; exit 1; }
 
 # An edit landing after the batch ran, before the check reads its answer.
 gate=$tmpdir/followed-gate
