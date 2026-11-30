@@ -485,10 +485,25 @@ struct
       val failed = ref []
       fun locked f = (Mutex.lock mutex; f () before Mutex.unlock mutex)
                      handle e => (Mutex.unlock mutex; raise e)
+      (* A proof that never ends here, though it ended in place (top-level
+         code after it changed state its tactic reads), would hold the
+         build forever: nothing raises, so the plain build never runs.
+         Past this bound, the phase ends and the theory builds plain. *)
+      val bound =
+        case OS.Process.getEnv "HOLBUILD_DEFERRED_PROOF_TIMEOUT" of
+            NONE => 600
+          | SOME text =>
+              case Int.fromString text of
+                  SOME n => if n > 0 then n else raise Fail ("HOLBUILD_DEFERRED_PROOF_TIMEOUT must be positive, not " ^ text)
+                | NONE => raise Fail ("HOLBUILD_DEFERRED_PROOF_TIMEOUT must be a positive integer, not " ^ text)
+      (* The proofs being proved, by k, with their names and start times. *)
+      val started = ref []
       fun take () =
         locked (fn () => case !items of
-                             item :: rest => (items := rest; SOME item)
+                             (item as {k, name, ...} : item) :: rest =>
+                               (items := rest; started := (k, name, Time.now ()) :: !started; SOME item)
                            | [] => NONE)
+      fun finished k = locked (fn () => started := List.filter (fn (k', _, _) => k' <> k) (!started))
       fun prove (item as {k, ...} : item) =
         let val r = result k (prove_one types item)
         in locked (fn () => results := r :: !results) end
@@ -511,9 +526,17 @@ struct
       val running = ref count
       fun worker () =
         case take () of
-            SOME item => (run item; worker ())
+            SOME (item as {k, ...} : item) => (run item; finished k; worker ())
           | NONE => locked (fn () => (running := !running - 1; ConditionVar.broadcast cv))
-      fun wait () = if !running = 0 then () else (ConditionVar.wait (cv, mutex); wait ())
+      fun overdue () =
+        List.find (fn (_, _, at) => Time.now () - at >= Time.fromSeconds (Int.toLarge bound)) (!started)
+      (* Once a proof is overdue, the others aren't waited for, and its
+         thread is left to the process's exit. *)
+      fun wait () =
+        if !running = 0 then NONE
+        else case overdue () of
+                 SOME (_, name, _) => SOME name
+               | NONE => (ignore (ConditionVar.waitUntil (cv, mutex, Time.now () + Time.fromSeconds 1)); wait ())
       (* A change to the theory now would come after its export, unlike in
          a build that runs each proof in place. *)
       val change = ref NONE
@@ -526,8 +549,10 @@ struct
       if in_place then results := prove_in_place types (!items)
       else
         (List.app (fn _ => ignore (Thread.fork (worker, []))) (List.tabulate (count, fn i => i));
-         Mutex.lock mutex; wait (); Mutex.unlock mutex;
-         List.app retry (rev (!failed)));
+         Mutex.lock mutex;
+         case wait () before Mutex.unlock mutex of
+             SOME name => raise Fail ("deferred proof of " ^ name ^ " ran past " ^ Int.toString bound ^ " s")
+           | NONE => List.app retry (rev (!failed)));
       ignore (Listener.remove_listener Theory.delta_hook listener);
       (* In place, each proof's writes were checked before the next restore. *)
       case (!change, if in_place then NONE else changed_thydata live) of

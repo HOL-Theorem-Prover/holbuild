@@ -397,6 +397,32 @@ require_grep "pipeline: attempt failed: ATheory" "$log"
 require_grep "deferred proofs depend on each other" "$log"
 require_same_as_unpipelined cycle CTheory A B C
 
+# A deferred proof that never ends, though it ended in place: its tactic
+# waits while a reference the script sets after the theorem holds.  It is
+# stopped at the deferred-proof bound (lowered here), and A builds again
+# with its proofs in place.
+new_project diverge
+cat > "$tmpdir/diverge/src/AScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "A";
+val spin = ref false;
+fun wait_while_spin () =
+  if !spin then (OS.Process.sleep (Time.fromMilliseconds 50); wait_while_spin ()) else ();
+Theorem a_thm:
+  T
+Proof
+  (fn g => (wait_while_spin (); ACCEPT_TAC TRUTH g))
+QED
+val _ = spin := true;
+val _ = export_theory();
+SML
+write_b_and_c diverge
+HOLBUILD_DEFERRED_PROOF_TIMEOUT=2 build_pipelined diverge CTheory || { tail -n 60 "$tmpdir/diverge.log" >&2; exit 1; }
+log=$tmpdir/diverge.log
+require_grep "pipeline: attempt failed: ATheory" "$log"
+require_grep "deferred proof of a_thm ran past 2 s" "$log"
+require_same_as_unpipelined diverge CTheory A B C
+
 # A cheat in scope: B's proof uses A's cheated theorem, so it carries the
 # cheat once proved, which an outline can't predict.  B publishes no outline,
 # and C builds on the committed B: its attempt either waits for B's commit or,
