@@ -2816,12 +2816,17 @@ class Coordinator:
     def _put_back_hold(self, key: tuple[UUID, str], hold: Hold) -> None:
         """Put back the hold a claim took for the build of ``key`` it didn't lease, for a concurrent claim leasing
         it; if the hold ended meanwhile, its end's wake found none, so wake a claim now. A hold for a pending
-        publication that ended meanwhile, which ending it couldn't see, ends now."""
+        publication that ended meanwhile, which ending it couldn't see, ends now; an ordinary one whose theory's
+        publication registered meanwhile, which registering couldn't see, is lengthened by the next claim leaving
+        it, so a claim is woken (and one under way goes round again) for that, as registering does."""
         now = asyncio.get_running_loop().time()
         if _lengthened(hold) and hold[2] not in self.publications:
             hold = (hold[0], min(hold[1], now), hold[2])
         self.holds.setdefault(key, hold)
         if now >= hold[1]:
+            self._wake_at_hold_end(key, hold)
+        elif not _lengthened(hold) and hold[2] in self.publications:
+            self.made_ready += 1
             self._wake_at_hold_end(key, hold)
 
     def _wake_holders(
