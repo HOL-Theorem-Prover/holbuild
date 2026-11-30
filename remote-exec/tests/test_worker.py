@@ -2550,15 +2550,6 @@ def test_worker_waits_for_memory_and_says_so_once(
     assert capsys.readouterr().err.count("waiting for memory before claiming") == 1
 
 
-def test_wait_for_memory_says_whether_it_waited(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(worker, "MEMORY_POLL_SECONDS", 0.05)
-    assert not wait_for_memory(str(host.dir), 3 * GIB)
-    host.available(10 * GIB)
-    host.lease(3 * GIB)
-    threading.Timer(0.2, host.available, (20 * GIB,)).start()
-    assert wait_for_memory(str(host.dir), 3 * GIB)
-
-
 def test_iowait_is_not_idle_cpu_time() -> None:
     # user nice system idle iowait irq softirq steal guest guest_nice
     assert cpu_times("cpu  10 1 5 100 20 0 2 0 7 0") == (100, 138)
@@ -2660,16 +2651,38 @@ def test_only_the_host_id_and_rank_while_an_admission_holds_the_lock_or_the_host
     assert isinstance(reports[1], dict) and reports[1]["leases"] == 1
 
 
-def test_a_wait_for_memory_shows_as_memory_short_in_the_next_report(
-    host: Host, telemetry: tuple[HostTelemetry, Path]
+def test_a_worker_reports_its_host_short_of_memory_as_it_starts_waiting_and_not_once_memory_is_back(
+    host: Host, telemetry: tuple[HostTelemetry, Path], tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     reporter, _ = telemetry
+    monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "worker-secret")
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+    args = worker_args(tmp_path, server)
+    args.cooperate_dir = str(host.dir)
+    monkeypatch.setattr(worker, "parse_args", lambda: args)
+    monkeypatch.setattr(worker, "HostTelemetry", lambda *_: reporter)
+    host.available(10 * GIB)
     host.lease(3 * GIB)
-    reporter.waited = True
-    report = reporter.report()
-    assert report is not None and report.memory_short
-    report = reporter.report()
-    assert report is not None and not report.memory_short
+
+    def wait(*_args: object, before_wait: Callable[[], None], **_kwargs: object) -> None:
+        before_wait()
+        host.available(20 * GIB)
+
+    claiming: list[bool] = []
+
+    def claim_reporting(*_args: object) -> None:
+        report = reporter.report()
+        assert report is not None
+        claiming.append(report.memory_short)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(worker, "wait_for_memory", wait)
+    monkeypatch.setattr(worker, "claim_reporting", claim_reporting)
+    with pytest.raises(KeyboardInterrupt):
+        worker.main()
+
+    assert [report["host"]["memory_short"] for report in server.reports] == [True]
+    assert claiming == [False]
 
 
 def test_a_worker_without_telemetry_sends_no_host(server: Server) -> None:

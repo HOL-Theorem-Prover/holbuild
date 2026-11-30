@@ -162,23 +162,35 @@ fun run_interactive argv =
 fun run_in_dir dir argv =
   timed_shell "run_in_dir" argv NONE ("cd " ^ quote dir ^ " && " ^ command argv)
 
-(* Runs RUN, ARGV as wrapped for the child, in DIR with its output in OUTPUT;
-   exit status 125 if it can't enter DIR, open OUTPUT or find ARGV's program,
-   so a child's own exit status stays its result. *)
-fun child_script dir argv run output =
+(* Sets the oom_score_adj of the shell running a child, and so of the child,
+   to SCORE if given: the higher, the sooner the kernel's OOM killer takes it
+   over other processes.  Raising it needs no privilege; where
+   /proc/self/oom_score_adj is missing or refuses it, the child starts as it
+   would without. *)
+fun oom_score_setup NONE = ""
+  | oom_score_setup (SOME score) =
+      "{ echo " ^ Int.toString score ^ " > /proc/self/oom_score_adj; } 2>/dev/null; "
+
+(* Runs RUN, ARGV as wrapped for the child, in DIR with its output in OUTPUT,
+   at OOM_SCORE (oom_score_setup); exit status 125 if it can't enter DIR, open
+   OUTPUT or find ARGV's program, so a child's own exit status stays its
+   result. *)
+fun child_script oom_score dir argv run output =
   let
     val program = hd argv
     val found =
       if CharVector.exists (fn c => c = #"/") program then "test -x " ^ quote program
       else "command -v " ^ quote program ^ " > /dev/null"
   in
+    oom_score_setup oom_score ^
     "cd " ^ quote dir ^ " && true > " ^ quote output ^ " && " ^ found ^ " || exit 125; " ^
     command run ^ " > " ^ quote output ^ " 2>&1"
   end
 
 (* Theory children, generators and heap exports all start here, so this is
-   where they take a machine memory reservation (--cooperate-dir). *)
-fun run_in_dir_to_file dir argv output =
+   where they take a machine memory reservation (--cooperate-dir).  A theory
+   child passes its OOM_SCORE (oom_score_setup). *)
+fun run_scored_in_dir_to_file oom_score dir argv output =
   HolbuildMachineMemory.with_reservation
     (fn lease =>
         timed_system "run_in_dir_to_file" argv (SOME output)
@@ -186,9 +198,11 @@ fun run_in_dir_to_file dir argv output =
               HolbuildActionSandbox.launch argv
                 (fn run =>
                     HolbuildProcessGroup.run_shell_inheriting lease
-                      (child_script dir argv run output))
+                      (child_script oom_score dir argv run output))
                 (fn status => status)))
   handle HolbuildMachineMemory.Error msg => raise Error msg
+
+fun run_in_dir_to_file dir argv output = run_scored_in_dir_to_file NONE dir argv output
 
 (* As run_in_dir_to_file, killing the child at the time DEADLINE () gives
    once the memory reservation is granted. *)
@@ -205,7 +219,7 @@ fun run_in_dir_to_file_by dir argv output deadline =
                       HolbuildActionSandbox.launch argv
                         (fn run =>
                             HolbuildProcessGroup.run_shell_inheriting_until lease (deadline ())
-                              (child_script dir argv run output))
+                              (child_script NONE dir argv run output))
                         #status
                   in
                     timed_out := #timed_out result;

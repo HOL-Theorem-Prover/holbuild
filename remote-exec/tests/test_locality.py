@@ -1260,8 +1260,9 @@ async def test_a_batch_naming_a_malformed_checkout_is_refused(http: httpx.AsyncC
 async def test_a_build_killed_without_a_record_takes_the_last_host_only_as_a_target(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, target: bool
 ) -> None:
-    """``b`` ran on host-1, then a build of it on host-2 was killed before it wrote a record, as by the OOM killer:
-    as a target it saved checkpoints as it ran, so host-2 is its last host; as a non-target it saved none."""
+    """``b`` ran on host-1, then a build of it on host-2 was killed before it wrote a record, as by its own heap
+    running out: as a target it saved checkpoints as it ran, so host-2 is its last host; as a non-target it saved
+    none."""
     monkeypatch.setattr(coordinator_module, "LOCALITY_HOLD_SECONDS", 0)  # no build is left for its holder here
     await run_on(http, cache, "host-1", "b0", "b", D1)
     await submit_as(http, "b1", "b")
@@ -1269,11 +1270,54 @@ async def test_a_build_killed_without_a_record_takes_the_last_host_only_as_a_tar
     assert claimed is not None and claimed["theory"] == "pkg:b", claimed
     record = (
         f"holbuild-action-result-v1\nspec={spec('b1')}\ninput-key=\nstatus=failed\nfailure=memory\n"
-        f"memory-cause=sigkill-unknown\ndetail=killed\n{'checkpoint-target=true' if target else ''}\n"
+        f"memory-cause=poly-out-of-store\ndetail=killed\n{'checkpoint-target=true' if target else ''}\n"
     )
 
     assert (await complete(http, claimed["attempt_token"], record)).status_code == 200
     assert coordinator.last_host == {"pkg:b": "host-2" if target else "host-1"}
+
+
+@pytest.mark.parametrize("cause", ["kernel-oom", "both", "sigkill-unknown", None])
+async def test_a_host_that_ran_out_of_memory_for_a_theory_is_not_its_last_host(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+    cause: str | None,
+) -> None:
+    """Host-2 ran out of memory building ``b``, whose last host is host-1, and ``c``, whose last host it was: neither
+    retry is held for host-2, whose memory is taken, and ``b``'s is still held for host-1."""
+    monkeypatch.setattr(coordinator_module, "LOCALITY_HOLD_SECONDS", 0)  # no build is left for its holder here
+    extra = {"checkpoint_target": "true"} | ({} if cause is None else {"memory_cause": cause})
+
+    async def out_of_memory(name: str, theory: str) -> None:
+        await submit_as(http, name, theory)
+        claimed = await claim_on(http, "host-2")
+        assert claimed is not None and claimed["theory"] == f"pkg:{theory}", claimed
+        record = result(name, "failed", "memory", **extra)
+        assert (await complete(http, claimed["attempt_token"], record)).status_code == 200
+
+    await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof")
+    await out_of_memory("b1", "b")
+    await run_on(http, cache, "host-2", "c0", "c", D2, failure="proof")
+    assert coordinator.last_host == {"pkg:b": "host-1", "pkg:c": "host-2"}
+    await out_of_memory("c1", "c")
+
+    assert coordinator.last_host == {"pkg:b": "host-1"}
+    assert coordinator._level("host-2", "pkg:c") == 2
+
+
+@pytest.mark.parametrize("short", [False, True])
+async def test_a_build_is_not_left_for_a_holder_short_of_memory(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, short: bool
+) -> None:
+    """``b`` ran on host-1: a claim from cold host-3 leaves ``b1``, the head, to host-1 and takes ``a1``, unless
+    host-1 reported itself short of memory, its workers waiting before they claim: then host-3 takes ``b1`` now."""
+    await run_on(http, cache, "host-1", "b0", "b", D1)
+    coordinator.report_host(HostReport(id="host-1", memory_short=short, leases=1))
+    await submit_as(http, "b1", "b")
+    await submit_as(http, "a1", "a")
+
+    cold = await claim_on(http, "host-3")
+
+    assert cold is not None and cold["theory"] == ("pkg:b" if short else "pkg:a")
 
 
 @pytest.mark.parametrize("claiming", [False, True])

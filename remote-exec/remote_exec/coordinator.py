@@ -2892,10 +2892,25 @@ class Coordinator:
 
     def _best_level(self, theory: str, tier: str, host_id: str, kept: Callable[[str], set[str]]) -> int:
         """The most of ``theory`` (_level) a host below the scale-in line other than ``host_id`` that takes ``tier``
-        holds. The line is computed only if some host holds any of it."""
+        and isn't short of memory (_memory_short) holds. The line is computed only if some host holds any of it."""
         if not any(self._level(h, theory) for h in self.host_keys if h != host_id):
             return 0
-        return max((self._level(h, theory) for h in kept(tier) if h != host_id), default=0)
+        return max(
+            (
+                level for h in kept(tier)
+                if h != host_id and (level := self._level(h, theory)) and not self._memory_short(h)
+            ),
+            default=0,
+        )
+
+    def _memory_short(self, host_id: str) -> bool:
+        """Whether the fresh report of ``host_id`` says it is short of memory: its workers wait for memory before
+        they claim, so a build left for it would wait while another host could run it now."""
+        entry = self.hosts.get(host_id)
+        return (
+            entry is not None and bool(entry[1].memory_short)
+            and (self.clock() - entry[0]).total_seconds() < HOST_REPORT_SECONDS
+        )
 
     def _holds_most(self, host_id: str, theory: str, tier: str, kept: Callable[[str], set[str]]) -> bool:
         """Whether ``host_id`` is below the scale-in line and holds some of ``theory`` and no less of it than any
@@ -2958,7 +2973,9 @@ class Coordinator:
         whose exec-action failed with a prefix to save; not a run, which only loads the theory, a cache hit, a
         passing non-target, one killed before it wrote a record (which the worker wrote, with no input key) unless a
         target, or one under no-checkpoint-saves or skip-checkpoints. A host that failed an action for its own reasons
-        forgets the action's theory and context, so its retry isn't sent back there.
+        forgets the action's theory and context, so its retry isn't sent back there. A host that ran out of memory
+        for an action (a memory failure other than Poly/ML's own heap running out) isn't, or is no longer, the
+        theory's last host, so its retry doesn't wait for the host whose memory is taken.
 
         The theory's pending publication (see _register_publication) is replaced by a later build making a host its
         last, with that build's own if its result has ``publication=pending`` (attempt ``token``), and ends as lost
@@ -2981,7 +2998,11 @@ class Coordinator:
             self._ran_on(host_id, theory)
             prefix = result.status == "failed" and result.input_key is not None
             saved = prefix or (result.checkpoint_target and result.status != "cached")
-            if build and saved and result.checkpoint_saves:
+            if result.failure == "memory" and result.memory_cause != "poly-out-of-store":
+                if self.last_host.get(theory) == host_id:
+                    del self.last_host[theory]
+                    self._end_publication(theory, "lost")
+            elif build and saved and result.checkpoint_saves:
                 self.last_host.pop(theory, None)
                 self.last_host[theory] = host_id
                 if len(self.last_host) > MAX_THEORY_DEPS:

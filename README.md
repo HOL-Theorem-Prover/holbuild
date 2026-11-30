@@ -527,7 +527,11 @@ event with `--json`. A charge larger than the whole budget fails at once.
 
 This bounds admission; it does not enforce RSS: children already running can
 still grow together, up to their `--max-heap`, past what the machine has left,
-since nothing re-checks a child once it has started. The HOL session of
+since nothing re-checks a child once it has started. When the machine runs
+out, Linux's OOM killer takes a theory child first: each starts with
+`oom_score_adj` 200, and a child loading ahead, which holds its loaded
+dependencies while it waits, 700 (where `/proc/self/oom_score_adj` exists).
+holbuild itself keeps its own, so it lives to report the failure. The HOL session of
 fingerprint checks and `run` takes a reservation like a theory child; HOL toolchain
 builds and `repl` take none.
 

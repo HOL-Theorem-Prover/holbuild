@@ -735,15 +735,15 @@ def child_charge(max_heap: int | None) -> int:
 
 def wait_for_memory(
     directory: str, charge: int, drain: Drain | None = None, *, before_wait: Callable[[], None] | None = None
-) -> bool:
+) -> None:
     """Return once holbuild's admission in ``directory`` would start a child charged ``charge`` bytes, so that a
     worker on a host whose memory is taken doesn't claim an action only to wait on it while other hosts could run it.
     A check, not a reservation: workers racing past it still wait in exec-action's own admission.
 
-    Calls ``before_wait`` once before it waits. Returns whether it waited."""
+    Calls ``before_wait`` once before it waits."""
     logged = False
     if drain is not None and drain.stop.is_set():
-        return False
+        return
     while (why := HostMemory.read(directory).shortfall(charge)) is not None:
         if not logged:
             print(f"waiting for memory before claiming: {why}", file=sys.stderr, flush=True)
@@ -754,7 +754,6 @@ def wait_for_memory(
             time.sleep(MEMORY_POLL_SECONDS)
         elif drain.stop.wait(MEMORY_POLL_SECONDS):
             break
-    return logged
 
 
 def file_system(path: str) -> os.statvfs_result:
@@ -918,7 +917,7 @@ def cpu_times(stat_line: str) -> tuple[int, int]:
 @dataclass(frozen=True)
 class HostReport:
     """A worker's report of its host to the coordinator; memory in bytes as in HostMemory, ``memory_short`` when
-    admission would hold a child back now or held this worker back since its last report, and the host's ``rank``
+    admission would hold a child back now, and the host's ``rank``
     (``--host-rank``)."""
 
     id: str
@@ -944,7 +943,6 @@ class HostTelemetry:
         self.charge = charge
         self.lock = threading.Lock()
         self.cpu: tuple[float, int, int] | None = None  # when, idle and total of the CPU sample measured from
-        self.waited = False  # whether wait_for_memory held the worker back since the last report
 
     def report(self) -> HostReport | None:
         """The host now, or None when it can't be read now. It doesn't wait for the cooperate dir's lock, which
@@ -961,7 +959,6 @@ class HostTelemetry:
             return None
         now = time.monotonic()
         with self.lock:
-            waited, self.waited = self.waited, False
             idle_pct = None
             if self.cpu is None or now - self.cpu[0] >= CPU_SAMPLE_SECONDS:
                 # The kernel's iowait count can go backwards (Documentation/filesystems/proc.rst), so a share
@@ -977,7 +974,7 @@ class HostTelemetry:
             memory.budget,
             memory.reserved,
             memory.leases,
-            memory.shortfall(self.charge) is not None or waited,
+            memory.shortfall(self.charge) is not None,
             self.rank,
             disk_free,
         )
@@ -2244,6 +2241,16 @@ def main() -> None:
                 protection.set(enabled=False, timeout=2 if drain.stop.is_set() else 30)
 
         resources.callback(unprotect)
+
+        def memory_wait_starts() -> None:
+            """A worker that waits for memory is idle, and its host short of it: the coordinator hears so now, rather
+            than at the next claim, so it holds no build for this host meanwhile."""
+            unprotect()
+            try:
+                coordinator.report(tiers, args.name)
+            except COORDINATOR_ERRORS as error:
+                print(f"reporting the host failed: {error}", file=sys.stderr)
+
         # Set when ECS refused protection for a claim or the worker dropped it after PROTECTED_SPELL_SECONDS: the
         # worker then claims only once ECS protects it, so a task being stopped takes no action it would give back.
         protect_first = False
@@ -2260,11 +2267,9 @@ def main() -> None:
             if args.cooperate_dir is not None:
                 try:
                     with phases.timed("memory_wait"), drain.interruptible():
-                        waited = wait_for_memory(args.cooperate_dir, charge, drain, before_wait=unprotect)
+                        wait_for_memory(args.cooperate_dir, charge, drain, before_wait=memory_wait_starts)
                 except DrainStopped:
                     break
-                if waited and host is not None:
-                    host.waited = True
             if drain.stop.is_set():
                 break
             if protect_first:
