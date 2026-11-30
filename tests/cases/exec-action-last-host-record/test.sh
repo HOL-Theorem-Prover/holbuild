@@ -391,19 +391,24 @@ expect v6 1 "status=failed" "failure=proof"
 require_grep "fourth failure" "$tmpdir/v6.log"
 from_record v6 t4
 
-# A run that saves no checkpoints neither reads nor deletes the host's
-# record, even one it would refuse.
+# A run that saves no checkpoints (a probe) only reads the host's record: it
+# resumes from it, and leaves one it refuses in place, counting that apart.
 rec=$(record "$host_a")
 [[ -n "$rec" ]] || { echo "v6 left no record" >&2; exit 1; }
-sed -i '1s/.*/holbuild-local-prefix-record-v0/' "$rec"
-cp "$rec" "$tmpdir/planted.record"
+cp "$rec" "$tmpdir/v6.record"
 export_t v7 --no-checkpoint-saves
 worker v7 "$host_a" --last-host
 expect v7 1 "status=failed" "failure=proof"
-if grep -q "local failed_prefix record" "$tmpdir/v7.log"; then
-  echo "v7 read the record though it saves no checkpoints:" >&2; cat "$tmpdir/v7.log" >&2; exit 1
-fi
-cmp -s "$tmpdir/planted.record" "$rec" || { echo "v7 changed the record" >&2; exit 1; }
+from_record v7 t4
+cmp -s "$tmpdir/v6.record" "$rec" || { echo "v7 changed the record" >&2; exit 1; }
+sed -i '1s/.*/holbuild-local-prefix-record-v0/' "$rec"
+cp "$rec" "$tmpdir/planted.record"
+worker v7-refused "$host_a" --last-host
+expect v7-refused 1 "status=failed" "failure=proof"
+require_grep "holbuild resume: refused local failed_prefix record .*: not this action's" "$tmpdir/v7-refused.log"
+[[ "$(phase_ms v7-refused rstlocalrorejn)" == 1 && -z "$(phase_ms v7-refused rstlocalrejn)" ]] || {
+  echo "v7-refused did not count one read-only refusal:" >&2; cat "$tmpdir/v7-refused.result" >&2; exit 1; }
+cmp -s "$tmpdir/planted.record" "$rec" || { echo "v7-refused changed or deleted the record" >&2; exit 1; }
 
 # Checkouts of T on one host keep a record each (--checkout): checkout y's
 # failure in t3 neither replaces nor deletes checkout x's record of its

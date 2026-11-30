@@ -153,7 +153,10 @@ fun build_help () = print
   \submitted batch and restores it. --speculative-loading starts loading a\n\
   \theory's ancestors on a worker before its parents are built, at most N\n\
   \theories of the batch at a time (1-64, default 16); it costs worker time\n\
-  \when a parent fails.\n\n\
+  \when a parent fails. A batch names its checkout (the host and project\n\
+  \root), whose theories' next builds the coordinator sends to the host\n\
+  \that built them last; HOLBUILD_CHECKOUT_ROOT, when set, names another\n\
+  \project root to follow, as a copy of a project does its original.\n\n\
   \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
 
 fun context_help () = print
@@ -316,6 +319,7 @@ fun exec_action_help () = print
   \  holbuild --remote-cache URL [GLOBAL OPTIONS] exec-action SPEC-SHA256\n\
   \      --cache-limit-gb N [--cache-reserve-gb N] [--cache-min-free-gb N]\n\
   \      [--share-heaps | --share-deps-heap] [--pipeline] [--last-host] [--checkout ID]\n\
+  \      [--answer-before-upload]\n\
   \      [--result FILE] [--spec-file FILE]\n\
   \      [--ahead-parent INPUT_KEY:SPEC-SHA256 ... [--ahead-wait-seconds N]]\n\
   \  holbuild [GLOBAL OPTIONS] exec-action --sweep-only\n\
@@ -355,11 +359,18 @@ fun exec_action_help () = print
   \                     it recorded then before looking for one in the remote\n\
   \                     cache. A record that fails the checks a remote one\n\
   \                     would is deleted, and the remote cache asked. An\n\
-  \                     action that saves no checkpoints ignores it.\n\
+  \                     action that saves no checkpoints only reads it, and\n\
+  \                     leaves one it refuses.\n\
   \--checkout ID        The client checkout the action's batch came from: the\n\
   \                     host keeps the failed-prefix record --last-host tries\n\
   \                     per checkout, so checkouts building the same theory\n\
   \                     keep their own.\n\
+  \--answer-before-upload\n\
+  \                     With --share-heaps, a failed action that left a failed\n\
+  \                     prefix on the deps heap it restored puts it in the\n\
+  \                     host store and record, writes its result with\n\
+  \                     publication=pending, and only then uploads it. With\n\
+  \                     --result FILE, FILE.published then says ok or failed.\n\
   \--spec-file FILE     Take the spec from FILE instead of fetching it; refuse\n\
   \                     it (exit status 4) unless it hashes to SPEC-SHA256.\n\
   \--ahead-parent INPUT_KEY:SPEC-SHA256\n\
@@ -1273,6 +1284,16 @@ datatype build_mode =
   | RemoteExec of {url : string, remote_only : bool, detach : bool, attach : string option, priority : int,
                    speculative_loading : int option}
 
+(* The project root a remote batch names as its checkout: PROJECT's, or
+   HOLBUILD_CHECKOUT_ROOT's when set, for a copy of a project (a scratch
+   export) whose checks follow the original's last host and record. *)
+fun checkout_root (project : HolbuildProject.t) =
+  case OS.Process.getEnv "HOLBUILD_CHECKOUT_ROOT" of
+      SOME root =>
+        (* As a build run there finds it: with symbolic links resolved. *)
+        if root = "" then #root project else (OS.FileSys.fullPath root handle OS.SysErr _ => root)
+    | NONE => #root project
+
 fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, force, use_cache, verify_cache, no_stat_cache, skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, fail_fast, all_checkpoints, proof_steps, new_ir, proof_scope, tactic_timeout, tactic_timeout_set, heavy_tactic_timeout, trace_steps, repl_on_failure, retain_debug_artifacts, warn_unreachable, emit_output_hashes, allow_cache_timeout_discrepancy, promote_preload, check_only}, targets) =
   let
     val project =
@@ -1887,7 +1908,7 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                          | NONE => []) of
                      [] => ""
                    | params => "?" ^ String.concatWith "&" params)
-                (#maxheap tc) (SOME (HolbuildRemoteExec.checkout_id (#root project))) batch
+                (#maxheap tc) (SOME (HolbuildRemoteExec.checkout_id (checkout_root project))) batch
               handle e => (HolbuildToolchain.append_timing (submit_line "fail"); raise e)
           in
             (response, submit_line (case response of HolbuildRemoteExec.Refused _ => "refused" | _ => "ok"))
@@ -4774,9 +4795,11 @@ fun exec_action_command maxheap jobs args =
     val sweep_only = List.exists (fn arg => arg = "--sweep-only") args
     val pipeline = List.exists (fn arg => arg = "--pipeline") args
     val last_host = List.exists (fn arg => arg = "--last-host") args
+    val answer_before_upload = List.exists (fn arg => arg = "--answer-before-upload") args
     val deps_heap_only = List.exists (fn arg => arg = "--share-deps-heap") args
     val args = List.filter (fn arg => arg <> "--sweep-only" andalso arg <> "--pipeline" andalso
-                                      arg <> "--last-host" andalso arg <> "--share-deps-heap") args
+                                      arg <> "--last-host" andalso arg <> "--share-deps-heap" andalso
+                                      arg <> "--answer-before-upload") args
     fun parse (opts as {spec, result, spec_file, limit, reserve, floor, share}) rest =
       case rest of
           [] => opts
@@ -4882,7 +4905,7 @@ fun exec_action_command maxheap jobs args =
          {spec_sha256 = spec, spec_file = spec_file, result_file = result, cache_cap = cache_cap, share_heaps = share,
           deps_heap_only = deps_heap_only,
           toolchain = toolchain, ahead_parents = rev (!ahead_parents), pipeline = pipeline,
-          last_host = last_host, checkout = !checkout})
+          last_host = last_host, checkout = !checkout, answer_before_upload = answer_before_upload})
       handle e =>
         (HolbuildStatus.message_stderr
            ("holbuild: exec-action failed: " ^

@@ -1066,6 +1066,16 @@ fun blob_present cache sha256 =
   handle e as Unavailable _ => raise e
        | _ => true
 
+(* Whether the remote cache says it holds the blob: only a 200 to HEAD
+   does.  No answer or another status says nothing, and the caller then
+   puts the blob rather than taking it as present. *)
+fun blob_confirmed cache sha256 =
+  (case send_urls "HEAD" (cas_urls cache sha256) "" head_status of
+       SOME (_, HolbuildHttp.Response 200) => true
+     | _ => false)
+  handle e as Unavailable _ => raise e
+       | _ => false
+
 (* blob_present, by a GET: a node can answer HEAD for a blob its store lost. *)
 fun blob_served cache sha256 =
   let

@@ -3488,3 +3488,29 @@ write_theories header-file
 HOLBUILD_REMOTE_EXEC_CURL_CONFIG=$tmpdir/transport-file.curl \
   run header-file 0 build --remote-exec "$coordinator" --remote-only BTheory
 through curl header-file
+
+# A copy of the project names the checkout of the project it follows with
+# HOLBUILD_CHECKOUT_ROOT, as a build there does, through a symbolic link
+# too; without it, its own.
+: > "$state/submitted-checkouts"
+write_theories checkout-own
+run checkout-own 0 build --remote-exec "$coordinator" --remote-only BTheory
+copy=$tmpdir/project-copy
+mkdir -p "$copy/src"
+cp "$project/holproject.toml" "$copy/"
+ln -s "$project" "$tmpdir/project-link"
+for name in checkout-followed checkout-copy; do
+  project=$copy write_theories "$name"
+  set +e
+  (cd "$copy" &&
+   if [[ $name == checkout-followed ]]; then export HOLBUILD_CHECKOUT_ROOT=$tmpdir/project-link; fi &&
+   "$HOLBUILD_BIN" --remote-cache "$remote_url" build --remote-exec "$coordinator" --remote-only BTheory) \
+    > "$tmpdir/$name.log" 2>&1
+  status=$?
+  set -e
+  [[ $status == 0 ]] || { echo "$name exited $status" >&2; cat "$tmpdir/$name.log" >&2; exit 1; }
+done
+mapfile -t checkouts < "$state/submitted-checkouts"
+[[ ${#checkouts[@]} == 3 && ${checkouts[0]} != - && ${checkouts[1]} == "${checkouts[0]}" &&
+   ${checkouts[2]} != - && ${checkouts[2]} != "${checkouts[0]}" ]] || {
+  echo "checkouts named (own, followed, copy's): ${checkouts[*]}" >&2; exit 1; }

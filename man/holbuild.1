@@ -320,7 +320,7 @@ Sweep the worker cache only, as
 .B \-\-sweep\-only
 below says, and run no action.
 .TP
-.B exec\-action \fISPEC\-SHA256\fR \fB\-\-cache\-limit\-gb \fIN\fR [\fB\-\-cache\-reserve\-gb \fIN\fR] [\fB\-\-cache\-min\-free\-gb \fIN\fR] [\fB\-\-share\-heaps\fR | \fB\-\-share\-deps\-heap\fR] [\fB\-\-pipeline\fR] [\fB\-\-last\-host\fR] [\fB\-\-checkout \fIID\fR] [\fB\-\-result \fIFILE\fR] [\fB\-\-spec\-file \fIFILE\fR] [\fB\-\-ahead\-parent \fIINPUT_KEY\fB:\fISPEC\-SHA256\fR ... [\fB\-\-ahead\-wait\-seconds \fIN\fR]]
+.B exec\-action \fISPEC\-SHA256\fR \fB\-\-cache\-limit\-gb \fIN\fR [\fB\-\-cache\-reserve\-gb \fIN\fR] [\fB\-\-cache\-min\-free\-gb \fIN\fR] [\fB\-\-share\-heaps\fR | \fB\-\-share\-deps\-heap\fR] [\fB\-\-pipeline\fR] [\fB\-\-last\-host\fR] [\fB\-\-checkout \fIID\fR] [\fB\-\-answer\-before\-upload\fR] [\fB\-\-result \fIFILE\fR] [\fB\-\-spec\-file \fIFILE\fR] [\fB\-\-ahead\-parent \fIINPUT_KEY\fB:\fISPEC\-SHA256\fR ... [\fB\-\-ahead\-wait\-seconds \fIN\fR]]
 Run the action specification stored in the remote cache as
 .I SPEC\-SHA256
 (see
@@ -419,15 +419,34 @@ With
 .BR \-\-share\-heaps ,
 try the failed prefix this host recorded then, under the published heap's
 family in the host store, before looking for one in the remote cache.
-The record is checked as a remote checkpoint is; one that fails is deleted
-and the remote cache asked.
-An action that saves no checkpoints ignores the record.
+The record is checked as a remote checkpoint is; one that fails is deleted,
+unless a later check on the host replaced it meanwhile or its lock can't be
+taken, and the remote cache asked.
+An action that saves no checkpoints only reads the record, and leaves one it
+refuses.
 .TP
 .BI \-\-checkout " ID"
 The client checkout the action's batch came from.
 The host keeps the failed\-prefix record that
 .B \-\-last\-host
 tries per checkout, so checkouts building the same theory keep their own.
+.TP
+.B \-\-answer\-before\-upload
+With
+.BR \-\-share\-heaps ,
+a failed action that left a failed prefix on the deps-loaded heap it restored
+puts the prefix in the host store and record, writes its result with
+.BR publication=pending ,
+and only then uploads it.
+With
+.BR \-\-result " FILE" ,
+.I FILE.published
+then says
+.B ok
+or
+.BR failed .
+Any other action keeps the order it has without the flag: other failures
+upload before their result, passing and interrupted actions after it.
 .TP
 .BI \-\-result " FILE"
 Where to write the result record (default: standard output).
@@ -1046,6 +1065,11 @@ setting.
 .TP
 .B HOLBUILD_REMOTE_EXEC_CURL_CONFIG
 A curl configuration file for requests to the remote-execution coordinator.
+.TP
+.B HOLBUILD_CHECKOUT_ROOT
+The project root a remote-execution batch names as its checkout, instead of
+the project's own: a copy of a project sets the original's, so its builds go
+to the host that built the original's theories last.
 .TP
 .B HOLBUILD_KEEP_BATCH_ON_INTERRUPT
 .B 1

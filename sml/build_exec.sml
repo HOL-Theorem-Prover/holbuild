@@ -4872,8 +4872,36 @@ val published_checkpoints = ref 0
    the prefix the cache took, 2 recorded the prefix restored unchanged, 3
    removed it as the run passed, 4 removed it as the newest checkpoint is
    no failed prefix, 5 removed it as the cache took no prefix and none was
-   restored unchanged, 6 could not write it.  0: no record was considered. *)
+   restored unchanged, 6 could not write it, 7 recorded the prefix staged
+   for an upload after the result, 8 left the record of a run that started
+   after this one.  0: no record was considered. *)
 val published_record = ref 0
+
+(* When this exec-action started, which every host record it writes says
+   (run=): a record written by a run that started later stays. *)
+val run_started = ref Time.zeroTime
+fun run_stamp t = StringCvt.padLeft #"0" 24 (LargeInt.toString (Time.toNanoseconds t))
+(* Whether record TEXT was written by a run that started after this one. *)
+fun later_run text =
+  List.exists (fn line => String.isPrefix "run=" line andalso
+                          String.extract (line, size "run=", NONE) > run_stamp (!run_started))
+              (String.tokens (fn c => c = #"\n") text)
+
+(* The blobs a restore took from this host's record (try_record): another
+   action's upload of them may have failed, so they count as in the remote
+   cache only once a read or a put there says so. *)
+val record_blobs = ref ([] : string list)
+
+(* The attempt that record named, if any (a check that answered before its
+   upload), whose upload may have been skipped or cut short: the files it
+   restored are then published again unless the cache's entry holds them,
+   and a record rewritten for them without an upload still names it. *)
+val record_attempt = ref (NONE : string option)
+
+(* Whether an upload after the result (PublishStaged) left the staged
+   failed prefix's entry in the remote cache: what the worker reports to
+   the coordinator as the publication's end. *)
+val staged_prefix_published = ref false
 
 (* Entries this exec-action's publish of shared checkpoints read from the
    remote cache, since the build started: a failed action's pubgetn, as it
@@ -13829,12 +13857,17 @@ fun result_detail msg =
    diagnostic of it; one with a log has the message in the log.  An action
    that succeeded says there why its log upload failed, and why its
    pipelined attempt was given up (FALLBACK), which its log holds too. *)
-fun result_text (spec_sha256, input_key) {status, failure, memory_cause, wall_ms, phases, peak, log, log_error, fallback} =
+(* PENDING: the action answers before it uploads the failed prefix it left
+   (publication=pending), and its worker tells the coordinator when the
+   upload ends. *)
+fun result_text (spec_sha256, input_key) {status, failure, memory_cause, wall_ms, phases, peak, log, log_error, fallback,
+                                          pending} =
   String.concatWith "\n"
     ([action_result_header,
       "spec=" ^ spec_sha256,
       "input-key=" ^ input_key,
       "status=" ^ status] @
+     (if pending then ["publication=pending"] else []) @
      (case failure of
           NONE =>
             let
@@ -14260,9 +14293,36 @@ fun shared_standalone_key heap_key (action : theory_action) =
    index and candidates; it names the blobs of the prefix's chain, which
    the restore checks as it does a remote entry's. *)
 val local_record_header = "holbuild-local-prefix-record-v1"
+(* A record of a prefix staged and not yet uploaded, which releases that
+   predate staging refuse: they would take its blobs as in the cache. *)
+val local_staged_record_header = "holbuild-local-staged-prefix-record-v1"
 
 fun local_record_path store heap record_key =
   Path.concat (Path.concat (Path.concat (store, heap), "records"), record_key)
+
+(* The lock that orders a record's uploads and removals on the host. *)
+fun local_record_lock_path store heap record_key =
+  Path.concat (Path.concat (Path.concat (store, heap), "record-locks"), record_key)
+
+(* The lock held only while a record is checked and written or removed:
+   staging takes it without waiting for an upload. *)
+fun local_record_write_lock_path store heap record_key =
+  local_record_lock_path store heap record_key ^ ".write"
+
+(* SOME (F ()) under the lock at PATH; NONE, without running F, if the
+   lock can't be taken. *)
+fun under_lock path f =
+  case (SOME (HolbuildFileLock.acquire_exclusive_path_wait {path = path}) handle _ => NONE) of
+      NONE => NONE
+    | SOME lock =>
+        (SOME (f ()) before HolbuildFileLock.release lock)
+        handle e => (HolbuildFileLock.release lock; raise e)
+
+(* Removes the record at PATH only while it still reads TEXT: another slot
+   may have written a later record since TEXT was read.  Under the record's
+   write lock, which every writer holds. *)
+fun remove_record_if_unchanged path text =
+  if ((read_text path = text) handle _ => false) then remove_file path else ()
 
 (* The name of a host's failed-prefix record for INDEX_KEY: one per client
    CHECKOUT (exec-action --checkout), so that checkouts building the same
@@ -14271,10 +14331,16 @@ fun local_record_key index_key NONE = index_key
   | local_record_key index_key (SOME checkout) =
       HolbuildHash.string_sha256 (index_key ^ "\ncheckout=" ^ checkout ^ "\n")
 
-fun local_record_text {theory, deps, root, heap, key} entries =
+(* ATTEMPT: the exec-action that staged the prefix for an upload after its
+   result (StageOnly), which uploads it only while the record still names
+   it; NONE for a prefix the cache already took.  RUN: when the writing run
+   started (run_stamp). *)
+fun local_record_text {theory, deps, root, heap, key, attempt, run} entries =
   String.concat
-    [local_record_header, "\ntheory=", theory, "\ndeps=", deps, "\nroot=", root, "\nheap=", heap,
-     "\nkind=failed_prefix\nkey=", key, "\n",
+    [case attempt of SOME _ => local_staged_record_header | NONE => local_record_header,
+     "\ntheory=", theory, "\ndeps=", deps, "\nroot=", root, "\nheap=", heap,
+     "\nkind=failed_prefix\nkey=", key, "\nrun=", run, "\n",
+     case attempt of SOME a => "attempt=" ^ a ^ "\n" | NONE => "",
      String.concat (map shared_manifest_blob_line (List.filter (fn (role, _, _) => role <> "heap") entries))]
 
 (* THEORY: the action's theory as its batch names it, package:Theory, for
@@ -14424,11 +14490,12 @@ fun module_hash_record store =
    checkpoint, it is asked only when no such failed prefix restores.
    LAST_HOST (exec-action --last-host): this host ran the theory's latest
    action that saved checkpoints, so its own record of the failed prefix
-   it left (local_record_path) is tried first. *)
+   it left (local_record_path) is tried first; only read with
+   RECORD_READ_ONLY. *)
 fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key, index_key, standalone_key, base_state,
                                               deps_key, deps_loaded, module_store,
                                               requested_timeout, candidates, theory, ...} : shared_context) resumes
-                               last_host fetch_modules declines =
+                               last_host record_read_only fetch_modules declines =
   let
     (* What the lookup of the deps heap found (shared_heap_line). *)
     val lookup = ref "miss"
@@ -14795,18 +14862,33 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
     (* This host's record of the failed prefix it left on HEAP, checked as a
        remote entry is; a lost blob is fetched, as for one.  A record that
        doesn't restore is deleted and counted, and says nothing about any
-       remote entry. *)
+       remote entry.  A run that saves no checkpoints (RECORD_READ_ONLY)
+       only reads it: one it refuses stays for the checks that save, and
+       is counted apart (rstlocalrorejn). *)
     fun try_record heap =
       let
         val path = local_record_path store heap (#record_key ctx)
         val text = (lease_store_family store heap; SOME (read_text path)) handle _ => NONE
+        (* A refused record goes only under its lock, so no upload checking
+           the record meanwhile finds it gone: while one holds the lock, it
+           stays for the next check. *)
+        fun remove_refused heap text =
+          case (HolbuildFileLock.try_acquire_path
+                  {path = local_record_lock_path store heap (#record_key ctx), obsolete_kind = NONE}
+                handle _ => NONE) of
+              NONE => ()
+            | SOME lock =>
+                (ignore (under_lock (local_record_write_lock_path store heap (#record_key ctx)) (fn () =>
+                           remove_record_if_unchanged path text))
+                 before HolbuildFileLock.release lock)
+                handle e => (HolbuildFileLock.release lock; raise e)
         (* CODE says why in phase-ms (rstlocalrejwhy): 1 the record is of
            another theory, deps, root or heap, or doesn't parse; 2 its key
            is none of this action's failed prefixes; 3 it didn't restore. *)
         fun refuse key code why =
           (wipe ();
-           remove_file path;
-           add_restore_step "rstlocalrejn" 1;
+           if record_read_only then add_restore_step "rstlocalrorejn" 1
+           else (Option.app (remove_refused heap) text; add_restore_step "rstlocalrejn" 1);
            add_restore_step "rstlocalrejwhy" code;
            HolbuildStatus.message_stdout
              ("holbuild resume: refused local failed_prefix record " ^ key ^ ": " ^ why ^ "\n");
@@ -14820,7 +14902,8 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                 fun field name = metadata_value name lines
                 val key = getOpt (field "key", "?")
                 val fits =
-                  List.take (lines, 1) = [local_record_header] andalso
+                  (List.take (lines, 1) = [local_record_header] orelse
+                   List.take (lines, 1) = [local_staged_record_header]) andalso
                   field "theory" = SOME theory andalso field "deps" = SOME deps_key andalso
                   field "root" = SOME checkpoint_root andalso field "heap" = SOME heap andalso
                   field "kind" = SOME "failed_prefix"
@@ -14846,12 +14929,8 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                           case restored of
                               NONE => refuse key 3 "failed validation"
                             | SOME found =>
-                                ((List.app (fn (_, sha) =>
-                                              HolbuildRemoteCache.remember_blob remote
-                                                {sha256 = sha,
-                                                 size = Position.toString (FS.fileSize (store_path store heap sha))})
-                                           (List.filter (fn (_, sha) => sha <> heap) (#files found))
-                                  handle OS.SysErr _ => ());
+                                (record_blobs := map #2 (List.filter (fn (_, sha) => sha <> heap) (#files found));
+                                 record_attempt := field "attempt";
                                  add_restore_step "rstlocaln" 1;
                                  HolbuildStatus.message_stdout
                                    ("holbuild resume: restored local failed_prefix record " ^ key ^ "\n");
@@ -14938,6 +15017,18 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                  (case e of HolbuildRemoteCache.Unavailable _ => "unavailable" | _ => "error");
                remove_tree (#checkpoint_root ctx); nothing_restored)
 
+(* When a failed action's checkpoints go out (exec-action
+   --answer-before-upload).  PublishNow: all at once, as for any other
+   action.  StageOnly ATTEMPT, before the result of a failure on a heap it
+   restored: the newest failed prefix, with its chain and sidecars, only
+   into this host's store and record (naming ATTEMPT), so that the next
+   check here resumes from it before it is uploaded.  PublishStaged
+   ATTEMPT, after the result: under the record's lock, what PublishNow
+   publishes but the record, unless the record names a later attempt by
+   then, whose upload replaces the same entries.  PublishNow on a heap it
+   restored takes that lock too. *)
+datatype publish_mode = PublishNow | StageOnly of string | PublishStaged of string
+
 (* After the run, successful or not (FAILED): the heap if this run saved
    it, then, if the heap under them is the published one, the new
    checkpoints, and this host's record of the failed prefix it leaves.
@@ -14946,7 +15037,7 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
 fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key, index_key, standalone_key, base_state,
                                               deps_key, deps_loaded, candidates, module_store, ...} : shared_context)
                                ({heap = restored_heap, files = restored, stale, missing, poisoned, prefix, ...} : shared_restore)
-                               (captured : {missing : int, cone : int} option) failed =
+                               (captured : {missing : int, cone : int} option) failed mode =
   let
     (* What became of the deps heap (shared_heap_line). *)
     val heap_verdict = ref "none"
@@ -15017,7 +15108,9 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
         | HolbuildCacheBackend.AlreadyPresent => ()
         | _ => raise Error ("could not upload " ^ path)
     (* Puts each missing blob once. A failed transfer must not prevent
-       unrelated candidates from publishing their complete spines. *)
+       unrelated candidates from publishing their complete spines.  A blob
+       restored from this host's record is asked for first: the action that
+       left the record usually uploaded it, but may have failed to. *)
     fun upload_all pairs =
       let
         val pending =
@@ -15025,9 +15118,25 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                              if Redblackset.member (seen, sha) orelse not (needs_upload sha) then (seen, kept)
                              else (Redblackset.add (seen, sha), (path, sha, ref false) :: kept))
                          (Redblackset.empty String.compare, []) pairs)
+        (* A blob the cache confirms is remembered as one it holds, as a
+           put one is, for the entries that name it.  The HEAD asks the
+           cache to check with its store: a cache in front of it may still
+           answer for a blob the store lost. *)
+        fun confirm (path, sha, succeeded) =
+          if member sha (!record_blobs) andalso
+             (HolbuildRemoteCache.revalidating (fn () => HolbuildRemoteCache.blob_confirmed remote sha)
+              handle HolbuildRemoteCache.Unavailable _ => false)
+          then
+            (HolbuildRemoteCache.remember_blob remote {sha256 = sha, size = Position.toString (FS.fileSize path)};
+             succeeded := true)
+            handle OS.SysErr _ => ()
+          else ()
+        val _ = parallel_all remote_probe_width confirm pending
         fun upload (path, sha, succeeded) =
-          (put path sha; succeeded := true)
-          handle e => warn ("could not publish shared checkpoint blob " ^ path ^ ": " ^ General.exnMessage e)
+          if !succeeded then ()
+          else
+            (put path sha; succeeded := true)
+            handle e => warn ("could not publish shared checkpoint blob " ^ path ^ ": " ^ General.exnMessage e)
       in
         transfer_all upload (rev pending);
         uploaded := Redblackset.addList
@@ -15149,7 +15258,7 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
            before remove_file copy)
           handle e => (remove_file copy; raise e)
         end
-    val heap =
+    fun publish_deps_heap () =
       if not (deps_checkpoint_exists deps_loaded deps_key) then NONE
       else
         let val current = hash deps_loaded
@@ -15228,8 +15337,15 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                   restored
     fun warning (c : shared_candidate) e =
       warn ("could not publish shared checkpoint " ^ #path c ^ ": " ^ General.exnMessage e)
+    (* A file restored unchanged from this host's record of a check that
+       answered before its upload (record_attempt), which may never have
+       reached the cache. *)
+    fun from_staged_record path =
+      Option.isSome (!record_attempt) andalso was_restored path andalso (member (hash path) (!record_blobs) handle _ => false)
     fun eligible (c : shared_candidate) =
-      if checkpoint_exists (#path c) andalso not (was_restored (#path c)) andalso #accepts c () then
+      if checkpoint_exists (#path c) andalso (not (was_restored (#path c)) orelse from_staged_record (#path c)) andalso
+         #accepts c ()
+      then
         SOME (c, shared_checkpoint_key heap_key (#kind c) (#key c), ref false)
       else NONE
       handle e => (warning c e; NONE)
@@ -15252,15 +15368,36 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
              HolbuildRemoteCache.revalidating (fn () => HolbuildRemoteCache.fetch_action remote heap_key)) of
           SOME action => on_heap heap (#manifest action)
         | NONE => false
+    (* Whether the cache's entry of C's key is C, on HEAP, with every blob
+       it names still there: an older prefix of the theorem has the same
+       key, and a blob of the entry may have expired. *)
+    fun prefix_in_cache heap (c : shared_candidate) =
+      case remote_read (fn () =>
+             HolbuildRemoteCache.revalidating (fn () =>
+               HolbuildRemoteCache.fetch_action remote (shared_checkpoint_key heap_key (#kind c) (#key c)))) of
+          SOME action =>
+            let
+              val entries = shared_manifest_entries (#manifest action) handle _ => []
+              fun held (_, sha, _) =
+                remote_read (fn () =>
+                  HolbuildRemoteCache.revalidating (fn () => HolbuildRemoteCache.blob_confirmed remote sha))
+            in
+              on_heap heap (#manifest action) andalso
+              List.exists (fn (role, sha, _) => role = "leaf" andalso sha = hash (#path c)) entries andalso
+              List.all held entries
+            end
+        | NONE => false
     fun probe heap (c, key, absent) =
       (* Presence alone must not mark an un-restored entry's blobs as known:
          its /ac/ entry can outlive those blobs. *)
       absent := (member key stale andalso replace key orelse
-                 (case remote_read (fn () => HolbuildRemoteCache.fetch_action remote key) of
-                      NONE => true
-                    | SOME action =>
-                        (not (on_heap heap (#manifest action)) andalso current heap orelse
-                         #kind c = "failed_prefix" andalso replaces_restored (#path c)) andalso replace key))
+                 (if from_staged_record (#path c) then not (prefix_in_cache heap c) andalso replace key
+                  else
+                    case remote_read (fn () => HolbuildRemoteCache.fetch_action remote key) of
+                        NONE => true
+                      | SOME action =>
+                          (not (on_heap heap (#manifest action)) andalso current heap orelse
+                           #kind c = "failed_prefix" andalso replaces_restored (#path c)) andalso replace key))
       handle e => warning c e
     fun prepare on_base (c : shared_candidate, key, absent) =
       if not (!absent) then NONE
@@ -15313,11 +15450,26 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
        failed prefix this run published or restored unchanged, is recorded;
        otherwise the record goes, lest it resume an earlier theorem's prefix
        past a later context. *)
+    fun latest_checkpoint () = List.find (fn c => checkpoint_exists (#path c) andalso #accepts c ()) candidates
+    fun write_record heap (c : shared_candidate) entries attempt why =
+      let
+        val path = local_record_path store heap (#record_key ctx)
+        val tmp = store_temp path
+      in
+        published_record := 6;
+        lease_store_family store heap;
+        ensure_parent tmp;
+        (write_text tmp (local_record_text {theory = #theory ctx, deps = deps_key, root = checkpoint_root,
+                                            heap = heap, key = #key c, attempt = attempt,
+                                            run = run_stamp (!run_started)} entries);
+         FS.rename {old = tmp, new = path};
+         published_record := why)
+        handle e => (remove_file tmp; raise e)
+      end
     fun record_prefix heap accepted_entries =
       let
         val path = local_record_path store heap (#record_key ctx)
-        val latest =
-          List.find (fn c => checkpoint_exists (#path c) andalso #accepts c ()) candidates
+        val latest = latest_checkpoint ()
         (* The record's entries, if any, and what became of it (published_record). *)
         val (entries, why) =
           case latest of
@@ -15333,24 +15485,72 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                                else (NONE, 5)
                            | NONE => (NONE, 5))
             | _ => (NONE, if failed then 4 else 3)
+        (* A run that started after this one, on another slot of the host,
+           may have written the record (this one publishes after its result
+           if it passed or was interrupted): its record stays. *)
+        fun staged_later () = later_run (read_text path) handle _ => false
       in
-        case entries of
-            NONE => (published_record := why; remove_file path)
-          | SOME (c, entries) =>
-              let val tmp = store_temp path
-              in
-                published_record := 6;
-                lease_store_family store heap;
-                ensure_parent tmp;
-                (write_text tmp (local_record_text {theory = #theory ctx, deps = deps_key, root = checkpoint_root,
-                                                    heap = heap, key = #key c} entries);
-                 FS.rename {old = tmp, new = path};
-                 published_record := why)
-                handle e => (remove_file tmp; raise e)
-              end
+        (* Without the write lock, the record stays as it is. *)
+        ignore (under_lock (local_record_write_lock_path store heap (#record_key ctx)) (fn () =>
+          if staged_later () then published_record := 8
+          else
+            case entries of
+                NONE => (published_record := why; remove_file path)
+              | SOME (c, entries) =>
+                  (* Restored unchanged from a staged record and not
+                     uploaded: the record still names the attempt, so a
+                     later check publishes it again. *)
+                  write_record heap c entries
+                    (if why = 2 andalso from_staged_record (#path c) then !record_attempt else NONE) why))
       end
       handle e => warn ("could not record the failed prefix this host left: " ^ General.exnMessage e)
-    fun publish_candidates heap =
+    (* The store gets each file once, on the main thread. *)
+    fun store_once heap stored (path, sha, save) =
+      if Redblackset.member (!stored, path) then ()
+      else
+        (stored := Redblackset.add (!stored, path);
+         store_add store heap {sha = sha, src = path, save = save})
+    fun add_to_store heap stored (item as (path, _, _)) =
+      store_once heap stored item
+      handle e => warn ("could not store shared checkpoint " ^ path ^ ": " ^ General.exnMessage e)
+    (* StageOnly: the newest checkpoint, if it is a failed prefix, into the
+       store and the record, restored unchanged or saved by this run.  A
+       file the store can't take leaves no record, and the action uploads
+       before its result.  A record an attempt that started after this one
+       staged stays: it supersedes this one, which then answers after its
+       publish step finds that record and uploads nothing. *)
+    fun stage heap attempt =
+      case latest_checkpoint () of
+          SOME (c as {kind = "failed_prefix", ...}) =>
+            (let
+              val entries =
+                if was_restored (#path c) then
+                  case prefix of
+                      SOME {key, entries} => if key = #key c then SOME entries else NONE
+                    | NONE => NONE
+                else
+                  (prehash (#path c :: getOpt (ancestors false (#path c), []));
+                   case prepare false (c, shared_checkpoint_key heap_key (#kind c) (#key c), ref true) of
+                       SOME (_, _, entries, blobs) =>
+                         (List.app (store_once heap (ref (Redblackset.empty String.compare))) blobs;
+                          SOME entries)
+                     | NONE => NONE)
+            in
+              case entries of
+                  NONE => false
+                | SOME entries =>
+                    (* Without the write lock, nothing is staged and the
+                       action uploads first. *)
+                    (under_lock (local_record_write_lock_path store heap (#record_key ctx)) (fn () =>
+                         if (later_run (read_text (local_record_path store heap (#record_key ctx)))
+                             handle _ => false)
+                         then (published_record := 8; false)
+                         else (write_record heap c entries (SOME attempt) 7; true))) = SOME true
+            end
+            handle e => (warn ("could not stage the failed prefix this host left: " ^ General.exnMessage e); false))
+        | _ => false
+    (* STAGED: the record was written before the result, and stays. *)
+    fun publish_candidates heap staged =
       let
         val eligible = List.mapPartial eligible candidates
         val (_, unique) = List.foldl
@@ -15390,13 +15590,16 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
           else HolbuildStatus.message_stdout "the shared deps-loaded heap was replaced: not publishing its checkpoints\n"
         (* Store mutation stays on the main thread, once per physical file,
            rather than once for every manifest that names the file. *)
-        val stored = ref (Redblackset.empty String.compare)
-        fun add (path, sha, save) =
-          if Redblackset.member (!stored, path) then ()
-          else
-            (stored := Redblackset.add (!stored, path);
-             store_add store heap {sha = sha, src = path, save = save})
-          handle e => warn ("could not store shared checkpoint " ^ path ^ ": " ^ General.exnMessage e)
+        val add = add_to_store heap (ref (Redblackset.empty String.compare))
+        (* The staged prefix is published if the cache took it now, or
+           holds it already. *)
+        fun staged_published () =
+          case latest_checkpoint () of
+              SOME (c as {kind = "failed_prefix", ...}) =>
+                publishing andalso
+                (List.exists (fn ((p : shared_candidate, _, _, _), sent) => #path p = #path c andalso !sent) sending
+                 orelse (prefix_in_cache heap c handle _ => false))
+            | _ => false
       in
         List.app (fn (_, _, _, blobs) => List.app add blobs) complete;
         if not publishing then ()
@@ -15408,7 +15611,8 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                              candidates @
              List.mapPartial (fn (_, key, absent) => if !absent then NONE else SOME key) probes @
              map (fn (_, key, _, _) => key) complete);
-        record_prefix heap (if publishing then map #1 (List.filter (! o #2) sending) else [])
+        if staged then staged_prefix_published := staged_published ()
+        else record_prefix heap (if publishing then map #1 (List.filter (! o #2) sending) else [])
       end
     (* With no deps heap, the theory's latest failed prefix, chained to the
        base state, unless it is the one restored. *)
@@ -15441,10 +15645,83 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                                  blobs
                       end
                   end
+    (* F under HEAP's record lock, which orders the uploads on this host
+       that replace the theory's failed-prefix entry. *)
+    fun with_record_lock heap f = under_lock (local_record_lock_path store heap (#record_key ctx)) f
+    fun skip_unlocked () =
+      (verdict "unlocked";
+       warn "could not lock this host's failed-prefix record: not uploading this check's checkpoints")
+    fun skip_superseded () =
+      (verdict "superseded";
+       HolbuildStatus.message_stdout
+         "holbuild publish: a later check's failed prefix is recorded here: not uploading this one's\n")
+    (* Once ATTEMPT's staged prefix is in the cache, its record, if it still
+       names ATTEMPT, becomes a plain one, which any release may take. *)
+    fun promote_record heap attempt =
+      let
+        val path = local_record_path store heap (#record_key ctx)
+      in
+        ignore (under_lock (local_record_write_lock_path store heap (#record_key ctx)) (fn () =>
+          let
+            val lines = String.tokens (fn c => c = #"\n") (read_text path)
+          in
+            if List.exists (fn line => line = "attempt=" ^ attempt) lines then
+              let val tmp = store_temp path
+              in
+                (write_text tmp (String.concat
+                   (map (fn line => (if line = local_staged_record_header then local_record_header else line) ^ "\n")
+                        (List.filter (not o String.isPrefix "attempt=") lines)));
+                 FS.rename {old = tmp, new = path})
+                handle e => (remove_file tmp; raise e)
+              end
+            else ()
+          end))
+      end
+      handle e => warn ("could not mark the uploaded failed prefix in this host's record: " ^ General.exnMessage e)
+    (* Whether this host's record was written by a run that started after
+       this one: its prefix stands in for this one's.  Every record this
+       release writes says its run; one gone (a check refused it), or of a
+       release before staging, stands in for none. *)
+    fun recorded_later heap =
+      later_run (read_text (local_record_path store heap (#record_key ctx))) handle _ => false
+    fun publish staged =
+      case publish_deps_heap () of
+          NONE => if #heap_only ctx orelse deps_checkpoint_exists deps_loaded deps_key then () else publish_standalone ()
+        | SOME heap => if #heap_only ctx then () else publish_candidates heap staged
   in
-    (case heap of
-         NONE => if #heap_only ctx orelse deps_checkpoint_exists deps_loaded deps_key then () else publish_standalone ()
-       | SOME heap => if #heap_only ctx then () else publish_candidates heap)
+    (case mode of
+         PublishNow =>
+           (case restored_heap of
+                NONE => publish false
+              | SOME heap =>
+                  (* Without the lock, it uploads nothing: a later
+                     attempt here could replace the theory's entry
+                     meanwhile, and this one's must not overwrite it. *)
+                  (case with_record_lock heap (fn () => if recorded_later heap then skip_superseded () else publish false) of
+                       SOME () => ()
+                     | NONE => skip_unlocked ()))
+       | StageOnly attempt =>
+           (* Only on the heap restored: a heap this run saved enters the
+              cache only by winning its claim. *)
+           (case restored_heap of
+                SOME heap =>
+                  if not (#heap_only ctx) andalso deps_checkpoint_exists deps_loaded deps_key andalso
+                     hash deps_loaded = heap andalso stage heap attempt
+                  then verdict "staged"
+                  else verdict "unstaged"
+              | NONE => verdict "unstaged")
+       | PublishStaged attempt =>
+           (case restored_heap of
+                NONE => publish false
+              | SOME heap =>
+                  (* Without the lock, it uploads nothing: the record still
+                     names the attempt, so a later check here publishes
+                     the prefix. *)
+                  (case with_record_lock heap (fn () =>
+                          if recorded_later heap then skip_superseded ()
+                          else (publish true; if !staged_prefix_published then promote_record heap attempt else ())) of
+                       SOME () => ()
+                     | NONE => skip_unlocked ())))
     handle e => warn ("shared checkpoint publish failed: " ^ General.exnMessage e);
     !heap_verdict
   end
@@ -17472,7 +17749,7 @@ fun snapshot_outline stage logical snapshot =
    (--checkout) names the client checkout whose failed-prefix record the
    host keeps (local_record_key). *)
 fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, deps_heap_only, toolchain, ahead_parents, pipeline,
-                 last_host, checkout} =
+                 last_host, checkout, answer_before_upload} =
   let
     val cancelled = ref false
     val publishing_checkpoints = ref false
@@ -17484,6 +17761,11 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
        shared checkpoints, and anything left over, run after the result:
        DEFERRED. *)
     val deferred = ref (fn () => ())
+    (* A failed action that answers before its upload (ANSWER_BEFORE_UPLOAD,
+       exec-action --answer-before-upload): STAGE_FAILED ATTEMPT puts the failed
+       prefix it left into this host's store and record (StageOnly) and
+       publishes its tool cache, and true then, with DEFERRED its upload. *)
+    val stage_failed = ref (fn (_ : string) => false)
     val tools_first = ref (fn () => ())
     fun publish_tools_now () =
       let val publish = !tools_first
@@ -17510,6 +17792,9 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
     val _ = HolbuildOffline.require_online "execute a remote action"
     val _ = HolbuildRemoteCache.fail_closed := true
     val start = Time.now ()
+    (* The attempt's place among this host's: when its driver started, not
+       when its build began, which hydration and reruns delay. *)
+    val _ = run_started := start
     val remote =
       case HolbuildRemoteCacheConfig.url () of
           SOME url => HolbuildRemoteCache.remote url
@@ -18078,6 +18363,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
            publications were of a script that lacked a file. *)
         fun rerun () =
           (deferred := (fn () => ());
+           stage_failed := (fn _ => false);
            tools_first := (fn () => ());
            write_modules := NONE;
            drop_heap_snapshot ();
@@ -18207,6 +18493,10 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         val _ = rejected_heap_modules := 0
         val _ = published_checkpoints := 0
         val _ = published_record := 0
+        val _ = record_blobs := []
+        val _ = record_attempt := NONE
+        (* Tests hold an attempt here, its build not yet begun. *)
+        val _ = test_pause "HOLBUILD_TEST_BUILD_PAUSE"
         val _ = publish_remote_reads := 0
         val _ = discarded_deps_heap := false
         val _ = preloaded_deps_heap := false
@@ -18216,6 +18506,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         val outlined = case ahead of SOME {outlined, ...} => outlined | NONE => false
         fun abandon_failure e =
           (deferred := (fn () => ());
+           stage_failed := (fn _ => false);
            tools_first := (fn () => ());
            raise ActionFailed (AheadAbandoned,
                                "built on an outline: " ^
@@ -18256,8 +18547,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                          declining_heap := NONE;
                          (phase "restore" (fn () =>
                             restore_shared_checkpoints remote ctx (resumes_from_checkpoints policy action)
-                              (* A throwaway run leaves the host's records alone. *)
-                              (last_host andalso checkpoint_saves_enabled policy)
+                              (* A throwaway run only reads the host's records. *)
+                              last_host (not (checkpoint_saves_enabled policy))
                               (fetch_heap_modules remote tc)
                               (* A check-only action has no store to
                                  judge, and a non-target, or a run under
@@ -18340,19 +18631,34 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                     shared_heap_line "publish" (#theory ctx) (#heap_key ctx)
                       (verdict ^ " checkpoints=" ^ Int.toString (!published_checkpoints))
                 | NONE => ()
-            fun publish_shared failed =
+            fun publish_shared failed mode =
               ((if not (!HolbuildActionSandbox.child_completed) then publish_line "unvalidated"
                 else if not (checkpoint_saves_enabled policy) then publish_line "no-checkpoint-saves" else
                 case shared of
                     SOME ctx =>
                       (publishing_checkpoints := true;
                        publish_line (phase "publish" (fn () =>
-                                       publish_shared_checkpoints remote ctx restored (captured_missing ()) failed)
+                                       publish_shared_checkpoints remote ctx restored (captured_missing ()) failed mode)
                                      before publishing_checkpoints := false)
                        handle e => (publishing_checkpoints := false; publish_line "failed"; raise e))
                   | NONE => ())
                before drop_heap_snapshot ())
               handle e => (drop_heap_snapshot (); raise e)
+            (* Only a run that left a failed prefix on the heap it restored
+               stages it; anything else publishes before its result, as
+               before. *)
+            fun stage_shared attempt =
+              !HolbuildActionSandbox.child_completed andalso checkpoint_saves_enabled policy andalso
+              (case shared of
+                   SOME ctx =>
+                     let
+                       val verdict =
+                         phase "stage" (fn () =>
+                           publish_shared_checkpoints remote ctx restored (captured_missing ()) true (StageOnly attempt))
+                     in
+                       verdict = "staged" andalso (publish_line verdict; true)
+                     end
+                 | NONE => false)
             (* A load-ahead child is still behind the preload barrier.
                Restore using the dependency outputs before its join lets
                it run the theory script. *)
@@ -18382,8 +18688,17 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                  tools_first := (fn () => ());
                  deferred :=
                    (fn () =>
-                      (publish_shared true;
+                      (publish_shared true PublishNow;
                        if !cancelled orelse checks_only policy then () else publish_tools ()));
+                 (* Its tool cache goes before its result either way. *)
+                 stage_failed :=
+                   (fn attempt =>
+                      stage_shared attempt andalso
+                      (deferred := (fn () => publish_shared true (PublishStaged attempt));
+                       if !cancelled orelse checks_only policy then () else publish_tools ();
+                       (* Interrupted meanwhile, it answers with nothing
+                          pending and publishes after its result. *)
+                       not (!cancelled)));
                  (* An abandoned load ahead is built plain later, which
                     writes the modules after its own result. *)
                  (case e of
@@ -18397,7 +18712,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
             deferred :=
               (fn () =>
                  ((* A passing non-target has no checkpoint to share. *)
-                  if checkpoint_target_enabled policy then publish_shared false
+                  if checkpoint_target_enabled policy then publish_shared false PublishNow
                   else (publish_line "non-target"; drop_heap_snapshot ());
                   if !cancelled orelse not (checkpoint_saves_enabled policy) then () else
                   (* After the publish: the checkpoints saved after
@@ -18982,6 +19297,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
               fun share () =
                 let val t0 = Time.now ()
                 in
+                  (* Tests hold an upload before the result here. *)
+                  test_pause "HOLBUILD_TEST_UPLOAD_PAUSE";
                   !deferred () handle e => warn ("deferred publishing failed: " ^ General.exnMessage e);
                   deferred := (fn () => ());
                   (* A run that failed after its HOL passed still holds its
@@ -18993,12 +19310,28 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
               (* A failed action's go after its log, whose upload they could
                  otherwise stop by tripping the breaker, but before its
                  result: the next build, which often starts as soon as the
-                 client has the result, resumes from them.  An interrupted
+                 client has the result, resumes from them.  One that left a
+                 failed prefix on a heap it restored, with
+                 --answer-before-upload, only stages it into this host's
+                 store and record first (the next build here resumes from
+                 that), and uploads it after its result, which says
+                 publication=pending: the coordinator holds the theory's
+                 next builds for this host meanwhile.  An interrupted
                  action's go after its result: it has a few seconds to stop
                  in and is killed once they pass, so its log and result go
-                 first.  The worker reads the result only once the driver
-                 exits, so the checkpoints that fit still precede it. *)
-              val _ = if Option.isSome failure andalso not (!cancelled) then share () else ()
+                 first. *)
+              val attempt = HolbuildTempPath.new_token ()
+              (* Tests hold a failed attempt here, before it stages or
+                 uploads, while a later one fails. *)
+              val _ = if Option.isSome failure andalso not (!cancelled) then test_pause "HOLBUILD_TEST_SHARE_PAUSE" else ()
+              val pending =
+                answer_before_upload andalso Option.isSome failure andalso not (!cancelled) andalso
+                let val t0 = Time.now ()
+                in
+                  (!stage_failed attempt handle e => (warn ("could not stage the failed prefix: " ^ General.exnMessage e); false))
+                  before phases := ("share", Time.toMilliseconds (Time.-(Time.now (), t0))) :: !phases
+                end
+              val _ = if Option.isSome failure andalso not (!cancelled) andalso not pending then share () else ()
               (* A final failure's log is its only diagnostic and nothing
                  retries the action to recover it. *)
               val failure =
@@ -19069,7 +19402,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
               val text =
                 result_text (spec_sha256, !input_key)
                   {status = status, failure = failure, memory_cause = !memory_cause, wall_ms = wall_ms, phases = phases,
-                   peak = !peak, log = log, log_error = !log_error, fallback = !fallback}
+                   peak = !peak, log = log, log_error = !log_error, fallback = !fallback, pending = pending}
             in
               (case failure of
                    SOME (_, msg) => HolbuildStatus.message_stderr ("holbuild: exec-action failed: " ^ msg ^ "\n")
@@ -19084,7 +19417,24 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
               handle e => (drop_heap_snapshot () handle _ => (); raise e);
               let
                 val t0 = Time.now ()
+                val _ = staged_prefix_published := false
+                (* Tests hold a pending upload (HOLBUILD_TEST_PUBLISH_PAUSE)
+                   to run followers, or kill the action, before it starts;
+                   any other action's publish after its result, a passing
+                   one's, with HOLBUILD_TEST_DEFERRED_PAUSE. *)
+                val _ = test_pause (if pending then "HOLBUILD_TEST_PUBLISH_PAUSE" else "HOLBUILD_TEST_DEFERRED_PAUSE")
                 val _ = !deferred () handle e => warn ("deferred publishing failed: " ^ General.exnMessage e)
+                (* The worker tells the coordinator how the upload ended. *)
+                val _ =
+                  case (pending, result_file) of
+                      (true, SOME path) =>
+                        (let val tmp = path ^ ".published.tmp"
+                         in
+                           write_text tmp (if !staged_prefix_published then "ok\n" else "failed\n");
+                           FS.rename {old = tmp, new = path ^ ".published"}
+                         end
+                         handle e => warn ("could not report the upload's end: " ^ General.exnMessage e))
+                    | _ => ()
                 (* After the checkpoints, as in share (): this is a passing
                    action whose log upload failed, or one with no tool cache
                    to publish. *)

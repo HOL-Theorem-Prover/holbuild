@@ -203,7 +203,7 @@ store_intact() {
            [[ -z $trace_links ]] ||
              sed -n 's/^[a-z]*(\(AT_FDCWD, \)\?"\([^"]*checkpoint-store\/[^"]*\)".* = 0$/\2/p' "$tmpdir/$1.links".*)
   for blob in "$shared"/checkpoint-store/*/*; do
-    [[ -f $blob ]] || continue  # a family's records/ directory
+    [[ -f $blob ]] || continue  # a family's records/ and record-locks/ directories
     [[ $(sha256sum < "$blob" | cut -c1-64) == "$(basename "$blob")" ]] || {
       echo "version $1 changed store blob $blob" >&2; exit 1; }
   done
@@ -785,6 +785,7 @@ if [[ -d /dev/shm && -w /dev/shm && $(stat -c %d /dev/shm) != $(stat -c %d "$tmp
   require_grep 'linking its states symbolically' "$tmpdir/v10.log"
   resumed v10 "theorem-context checkpoint after t4" "theorem_context checkpoint"
   for state in "$other_fs"/*/*; do
+    [[ -f $state ]] || continue  # a family's records/ and record-locks/ directories
     [[ $(sha256sum "$state" | cut -d' ' -f1) == "$(basename "$state")" ]] || { echo "store state changed: $state" >&2; exit 1; }
   done
   same_outputs v10
