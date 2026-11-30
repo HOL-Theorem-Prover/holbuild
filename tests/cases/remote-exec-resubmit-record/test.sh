@@ -145,14 +145,13 @@ for pair in sys.argv[2:]:
 PY
 }
 
-# Rewrites one item of the re-submit record: on line TAG, in field FIELD,
-# the item starting PREFIX gets the value VALUE.
+# Rewrites one item of the newest re-submit record: on line TAG, in field
+# FIELD, the item starting PREFIX gets the value VALUE.
 spoil_record() {
   python3 - "$project/.holbuild/resubmit" "$@" <<'PY'
 import os, sys
 directory, tag, field, prefix, value = sys.argv[1:]
-[name] = os.listdir(directory)
-path = os.path.join(directory, name)
+path = max((os.path.join(directory, name) for name in os.listdir(directory)), key=os.path.getmtime)
 lines = open(path).read().split("\n")
 for i, line in enumerate(lines):
     if line.startswith(tag):
@@ -248,21 +247,23 @@ spoil_record I 0 runtime= other
 write_b 7
 check runtime 0
 shadow runtime state=declined "reason=the runtime identity changed"
+# Each set of options keeps its own record, so switching back finds the
+# old one.
 write_b 8
 check option 0 -j1
 shadow option state=declined "reason=the execution options changed"
 write_b 9
 check reset 0
-shadow reset state=declined "reason=the execution options changed"
+shadow reset state=submitted mismatches=0
 write_b 10
-check reset-done 0
-shadow reset-done state=submitted mismatches=0
+check option-again 0 -j1
+shadow option-again state=submitted mismatches=0
 write_b 11
 HOLBUILD_TIMING_SOURCE_LOADS=1 check timing 0
 shadow timing state=declined "reason=the execution options changed"
 write_b 12
 check timing-reset 0
-shadow timing-reset state=declined "reason=the execution options changed"
+shadow timing-reset state=submitted mismatches=0
 # HOLBUILD_PIPELINE, like other HOLBUILD_* settings that decide the build,
 # is in the plan record's fingerprint, which names the record.
 write_b 12p
@@ -350,15 +351,16 @@ check cached 0
 shadow cached state=declined "reason=a cache holds the action" matches=0
 echo "PASS fast path declines on an action a cache holds"
 
-# With --json, as without it.
-write_b 20 'A bool'
-check json-reset 0 --json
-shadow json-reset state=declined "reason=the execution options changed"
+# With --json or a batch priority, as without them: neither changes the
+# action, so the record of a plain check serves.
 write_b 21 'A bool'
 check json 0 --json
 shadow json state=submitted matches=4 mismatches=0 "${all_fields[@]}"
 require_grep '"event"' "$tmpdir/json.log"
-echo "PASS fast path matches the full path with --json"
+write_b 21p 'A bool'
+check priority 0 --priority 3
+shadow priority state=submitted matches=4 mismatches=0 "${all_fields[@]}"
+echo "PASS fast path matches the full path with --json and --priority"
 
 # The script unchanged since a passing check: its outputs are current, and
 # the full path sends nothing.

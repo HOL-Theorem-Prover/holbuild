@@ -66,16 +66,31 @@ type record =
    timing, which the plan record's fingerprint leaves out, and the scratch
    inputs), the runtime the worker loads and the toolchain the action keys
    on. *)
+(* The command line without what doesn't change the action: --json and a
+   batch's --priority. *)
+fun action_arguments args =
+  case args of
+      [] => []
+    | "--json" :: rest => action_arguments rest
+    | "--priority" :: _ :: rest => action_arguments rest
+    | arg :: rest =>
+        if String.isPrefix "--priority=" arg then action_arguments rest else arg :: action_arguments rest
+
 fun identity {runtime, action_toolchain_key} =
   ["version=" ^ HolbuildVersion.version,
    (* A digest: the command line may name credentials, as in a remote
       cache URL's userinfo. *)
-   "argv=" ^ HolbuildHash.string_sha256 (String.concatWith "\003" (CommandLine.arguments ())),
+   "argv=" ^ HolbuildHash.string_sha256 (String.concatWith "\003" (action_arguments (CommandLine.arguments ()))),
    "source-load-timing=" ^ Bool.toString (BE.timing_source_loads ()),
    (* As resolved this run: one argument may name another file each time. *)
    "scratch-inputs=" ^ String.concatWith "\003" (!BE.scratch_input_files),
    "runtime=" ^ runtime,
    "action-toolchain=" ^ action_toolchain_key]
+
+(* A record is named for its inputs and its identity, so that checks of the
+   same inputs under other options (a timing level, -j) keep a record each. *)
+fun record_name fingerprint identity =
+  fingerprint ^ "-" ^ HolbuildHash.string_sha256 (String.concatWith "\n" identity)
 
 (* ---- Encoding, as the plan record's ---- *)
 
@@ -178,9 +193,10 @@ fun write project (plan_record : PR.t) {runtime, action_toolchain_key}
     val scratch = !BE.scratch_input_files
     (* The source and the scratch inputs are hashed afresh. *)
     val kept = List.filter (fn (file, _) => file <> path andalso not (List.exists (fn s => s = file) scratch)) blobs
+    val identity = identity {runtime = runtime, action_toolchain_key = action_toolchain_key}
     val record =
       {fingerprint = #fingerprint plan_record,
-       identity = identity {runtime = runtime, action_toolchain_key = action_toolchain_key},
+       identity = identity,
        toolchain = {hol = hol, state = state, racy = racy},
        members = #members plan_record, dirs = #dirs plan_record, files = #files plan_record,
        input_dirs = #input_dirs plan_record,
@@ -188,7 +204,8 @@ fun write project (plan_record : PR.t) {runtime, action_toolchain_key}
        name = BP.package node ^ ":" ^ BP.logical_name node, metadata = BE.metadata_path project node,
        action = action_parts, spec = spec_parts, scratch = scratch, blobs = kept}
   in
-    PR.write_record (OS.Path.concat (record_dir project, #fingerprint plan_record)) (encode record);
+    PR.write_record (OS.Path.concat (record_dir project, record_name (#fingerprint plan_record) identity))
+      (encode record);
     PR.prune_records (record_dir project)
   end
 
@@ -223,10 +240,22 @@ fun mark name =
 fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint} =
   let
     val _ = mark "inputs"
+    val action_toolchain_key =
+      HolbuildToolchain.action_toolchain_key tc (fn _ => decline "a tracing kernel keys on the exact toolchain")
+    val runtime = BE.runtime_identity ()
+    val current = identity {runtime = runtime, action_toolchain_key = action_toolchain_key}
+    val dir = record_dir project
+    (* Without a record for this identity, the newest for these inputs says
+       which part of the identity changed. *)
     val text =
-      case PR.read_optional (OS.Path.concat (record_dir project, fingerprint)) of
+      case PR.read_optional (OS.Path.concat (dir, record_name fingerprint current)) of
           SOME text => text
-        | NONE => decline "no re-submit record"
+        | NONE =>
+            case Option.mapPartial PR.read_optional
+                   (List.find (fn path => String.isPrefix (fingerprint ^ "-") (OS.Path.file path))
+                      (PR.records_newest_first dir)) of
+                SOME text => text
+              | NONE => decline "no re-submit record"
     val record = decode text handle PR.Error msg => decline msg
     val _ = if #fingerprint record = fingerprint then () else decline "the record names other inputs"
     val _ = mark "read"
@@ -237,9 +266,6 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint} =
             if not racy andalso same_stamp (h, hol) andalso same_stamp (s, state) then ()
             else decline "the toolchain changed"
         | _ => decline "the toolchain is missing"
-    val action_toolchain_key =
-      HolbuildToolchain.action_toolchain_key tc (fn _ => decline "a tracing kernel keys on the exact toolchain")
-    val runtime = BE.runtime_identity ()
     val _ =
       ListPair.appEq
         (fn (now, recorded) =>
@@ -250,7 +276,7 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint} =
                                ["argv=", "source-load-timing=", "scratch-inputs="]
            then decline "the execution options changed"
            else decline "holbuild changed")
-        (identity {runtime = runtime, action_toolchain_key = action_toolchain_key}, #identity record)
+        (current, #identity record)
       handle ListPair.UnequalLengths => decline "malformed re-submit record: identity"
     val _ = if PR.member_kinds graph = #members record then ()
             else decline "a package member appeared or vanished"
