@@ -12,10 +12,12 @@ source "$SCRIPT_DIR/../../lib.sh"
 # it and the outcome with the full path's, and says in the command summary
 # what matched or why it declined.
 
+# check's own switch, never the caller's.
+unset REMOTE_ONLY
 tmpdir=$(make_temp_dir)
 cleanup() {
   rm -f "${state:-}/hang"
-  for pid in ${server_pid:-} ${coordinator_pid:-} ${landed_pid:-} ${held_pid:-}; do
+  for pid in ${server_pid:-} ${coordinator_pid:-} ${landed_pid:-} ${held_pid:-} ${gate_writer:-}; do
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   done
@@ -357,3 +359,23 @@ require_grep "building locally" "$tmpdir/cancelled.log"
 shadow cancelled state=compared matches=1 mismatches=0 fields.action_bytes=match \
   "detail=outcomes: not compared, the batch didn't finish the action"
 echo "PASS a cancelled batch the check built locally leaves the outcomes uncompared"
+
+# A check interrupted after the fast path, before the full path's export
+# (held at a gate before planning), made no choice to compare.
+plan_gate=$tmpdir/plan-gate
+mkfifo "$plan_gate"
+# The writer's open returns once the client opens the gate to read.
+( exec 3>"$plan_gate"; touch "$tmpdir/at-plan-gate"; sleep 600 ) &
+gate_writer=$!
+write_b 25 'A bool'
+HOLBUILD_TEST_RESUBMIT_PLAN_GATE=$plan_gate REMOTE_ONLY= check before-export 1 &
+held_pid=$!
+for _ in {1..600}; do [[ -e $tmpdir/at-plan-gate ]] && break; sleep 0.1; done
+[[ -e $tmpdir/at-plan-gate ]] || { echo "the check never reached the plan gate" >&2; exit 1; }
+kill -TERM "$(< "$tmpdir/before-export.pid")"
+wait "$held_pid"
+kill "$gate_writer" 2>/dev/null || true
+wait "$gate_writer" 2>/dev/null || true
+shadow before-export state=compared matches=0 mismatches=0 fields.action_bytes=None \
+  "detail=outcomes: not compared, the build stopped before the full path's export"
+echo "PASS a check stopped before the full path's export leaves the outcomes uncompared"
