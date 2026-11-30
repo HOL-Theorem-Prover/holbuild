@@ -2186,7 +2186,8 @@ restore. When cutoff computed a context, `toolcachecontextkey` reports the
 key the worker would get with the shared heap's dependency context, which
 includes effective preloads. It uses the same encoding as `toolcachekey`.
 The result also reports what the shared deps heap's key hashes, in the same
-encoding: `heapdepsout` the dependency outputs digest (when cutoff computed a
+encoding: `heapdepskey` the dependency key it hashed, `heapdepsout` the
+dependency outputs digest that key came from (when cutoff computed a
 context), `heaploads` the digest of the preloads the heap runs, `heapskipn`
 how many of the spec's preloads cutoff skipped, and `heaprest` a digest of the
 key's other inputs (toolchain, HOL directory, action root, platform and

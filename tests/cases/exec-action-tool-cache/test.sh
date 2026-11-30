@@ -185,7 +185,7 @@ expect_restore() {
   local context_prefix=$((16#${tool_context_key:0:12}))
   require_grep "^phase-ms=.*,toolcachekey:$key_prefix,toolcachefallback:0,toolcachefiles:$2,toolcachecontextkey:$context_prefix," "$result"
   # The shared heap key's inputs: the same dependency outputs digest.
-  require_grep "^phase-ms=.*,heapdepsout:$((16#${deps_output:0:12})),heaploads:[0-9]*,heapskipn:[0-9]*,heaprest:[0-9]*," "$result"
+  require_grep "^phase-ms=.*,heapdepskey:[0-9][0-9]*,heapdepsout:$((16#${deps_output:0:12})),heaploads:[0-9][0-9]*,heapskipn:[0-9][0-9]*,heaprest:[0-9][0-9]*," "$result"
 }
 expect_restore v1 0
 
@@ -528,6 +528,25 @@ probe transitive-library nothing
 library_key=$(restore_value transitive-library toolcachekey)
 [[ -n "$library_key" && "$library_key" != "$seed_key" ]]
 [[ "$(restore_value transitive-library toolcachefiles)" == 0 ]]
+# The heap key's inputs say what moved: the mention changes the preloads and
+# so the deps key, not the dependency outputs; the cutoff skips the same base
+# preloads throughout, and the key's other inputs never change.
+seed_heap() { restore_value transitive-seed "$1"; }
+[[ "$(seed_heap heapskipn)" -gt 0 ]]
+for edit in proof lemma mention repeat library; do
+  [[ "$(restore_value "transitive-$edit" heaprest)" == "$(seed_heap heaprest)" ]]
+  [[ "$(restore_value "transitive-$edit" heapskipn)" == "$(seed_heap heapskipn)" ]]
+done
+for edit in proof lemma mention repeat; do
+  [[ "$(restore_value "transitive-$edit" heapdepsout)" == "$(seed_heap heapdepsout)" ]]
+done
+for field in heapdepskey heaploads; do
+  for edit in proof lemma; do
+    [[ "$(restore_value "transitive-$edit" "$field")" == "$(seed_heap "$field")" ]]
+  done
+  [[ "$(restore_value transitive-mention "$field")" != "$(seed_heap "$field")" ]]
+  [[ "$(restore_value transitive-repeat "$field")" == "$(restore_value transitive-mention "$field")" ]]
+done
 
 # A worker without a cutoff result addresses the entry by the spec key.
 cat > "$tmpdir/fallback.sml" <<'SML'

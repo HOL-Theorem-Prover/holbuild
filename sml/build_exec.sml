@@ -17537,19 +17537,23 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
       end
     val tool_cache_restore = ref (NONE : {key : string, context_key : string option, files : int} option)
     (* The inputs of the shared heap key of the action built last, for the
-       result's phases: the deps' output key (with early cutoff), the
-       loads' digest, how many of the spec's loads the cutoff skipped, and
-       a digest of the key's other lines. *)
+       result's phases: the deps key it hashed, the deps' output key (with
+       early cutoff), the loads' digest, how many of the spec's loads the
+       cutoff skipped, and a digest of the key's other lines. Diagnostic
+       only: when they can't be computed, the phases go without them. *)
     val heap_key_inputs =
-      ref (NONE : {deps_output : string option, preload : string, skipped : int, rest : string} option)
+      ref (NONE : {deps_key : string, deps_output : string option, preload : string, skipped : int,
+                   rest : string} option)
     fun note_heap_key_inputs tc (spec : action_spec) (cutoff : early_cutoff option) (action : theory_action) =
       let val {preload, rest} = shared_heap_key_parts tc root action
       in
         heap_key_inputs :=
-          SOME {deps_output = Option.map #deps_output_key cutoff, preload = preload,
-                skipped = length (#loads spec) - length (#loads action),
+          SOME {deps_key = #deps_key action, deps_output = Option.map #deps_output_key cutoff,
+                preload = preload, skipped = length (#loads spec) - length (#loads action),
                 rest = HolbuildHash.string_sha256 (String.concatWith "\n" rest ^ "\n")}
       end
+      handle e => (heap_key_inputs := NONE;
+                   warn ("could not compute the shared heap key's inputs: " ^ General.exnMessage e))
     fun setup_tool_cache (spec : action_spec) cutoff =
       case #tool_cache spec of
           NONE => NONE
@@ -18921,7 +18925,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
               val heap_key_fields =
                 case !heap_key_inputs of
                     NONE => []
-                  | SOME {deps_output, preload, skipped, rest} =>
+                  | SOME {deps_key, deps_output, preload, skipped, rest} =>
+                      [("heapdepskey", key_prefix deps_key)] @
                       (case deps_output of SOME k => [("heapdepsout", key_prefix k)] | NONE => []) @
                       [("heaploads", key_prefix preload), ("heapskipn", LargeInt.fromInt skipped),
                        ("heaprest", key_prefix rest)]
