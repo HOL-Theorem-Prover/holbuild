@@ -4390,7 +4390,10 @@ async def test_a_batch_past_the_deadline_cancelled_before_its_workers_report_end
             sa.text("UPDATE batches SET created_at = now() - interval '13 hours' WHERE id = :id"), {"id": UUID(overdue)}
         )
     await coordinator.sweep()
-    assert (await batch(http, overdue))["state"] == "running"
+    status = await batch(http, overdue)
+    assert (status["state"], status["failure"]) == ("running", "deadline: still running after 12 h")
+    action = status["actions"][0]
+    assert (action["state"], action["last_failure"]) == ("cancelled", "deadline")
 
     assert (await http.post(f"/v1/batches/{overdue}/cancel", headers=CLIENT)).json() == {"state": "cancelled"}
     assert (await batch(http, overdue))["state"] == "cancelled"
