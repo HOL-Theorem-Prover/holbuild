@@ -2608,11 +2608,24 @@ fun resume_failed_prefix name metadata_text tactic_text failed_prefix_path faile
 
 (* The resumed theorem's call: the gap since the last part, from the plan
    to here, is the theorem's declaration (holreplay), and the resume's own
-   work outside its parts is holresume. *)
-fun finish_failed_prefix name metadata_text tactic_text failed_prefix_path failed_prefix_ok =
+   work outside its parts is holresume.  The metadata comes from the
+   checkpoint's .meta file, not a string literal in the script: it grows
+   with the steps times the events before each, and compiling it took
+   seconds and, past some size, overflowed the compiler's stack. *)
+fun finish_failed_prefix name tactic_text failed_prefix_path failed_prefix_ok =
   (end_gap "holreplay";
    timed_hol_phase "holresume" (fn () =>
-     resume_failed_prefix name metadata_text tactic_text failed_prefix_path failed_prefix_ok))
+     let
+       val input = TextIO.openIn (failed_prefix_path ^ ".meta")
+       (* In pieces: one large read can abort Poly with "Run out of store". *)
+       fun read pieces =
+         case TextIO.inputN (input, 65536) of
+             "" => String.concat (rev pieces)
+           | piece => read (piece :: pieces)
+       val metadata_text = read [] before TextIO.closeIn input
+     in
+       resume_failed_prefix name metadata_text tactic_text failed_prefix_path failed_prefix_ok
+     end))
 
 fun prove_outer_theorem ctxt (g, tac) (_, name, tactic_text, _, _, _, _, _, _) =
   let

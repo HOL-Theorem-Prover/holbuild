@@ -3717,8 +3717,7 @@ fun failed_prefix_metadata path =
                 if version = "5" then
                   Option.mapPartial
                     (fn step_count =>
-                       if step_count = 0 orelse Option.isSome prefix_signature then
-                         SOME {step_count = step_count, metadata_text = text}
+                       if step_count = 0 orelse Option.isSome prefix_signature then SOME step_count
                        else NONE)
                     (strict_nonnegative_int step_count_text)
                 else NONE
@@ -3741,8 +3740,7 @@ fun failed_prefix_checkpoint requested_timeout (checkpoint : HolbuildTheoryCheck
   if not (null (#proof_attrs checkpoint)) then NONE
   else if checkpoint_ok_text_matches_ordered requested_timeout (#failed_prefix_path checkpoint) (#failed_prefix_ok checkpoint) then
     case failed_prefix_metadata (#failed_prefix_path checkpoint) of
-        SOME {step_count, metadata_text} =>
-          SOME {checkpoint = checkpoint, step_count = step_count, metadata_text = metadata_text}
+        SOME step_count => SOME {checkpoint = checkpoint, step_count = step_count}
       | NONE => NONE
   else NONE
 
@@ -4506,7 +4504,7 @@ fun failed_prefix_resume_message logical checkpoint step_count =
 (* CONTEXTS: whether the resumed run saves theorem and definition contexts:
    not on a failed prefix with no deps_loaded under it, since a context is
    reused only on a current deps_loaded. *)
-fun failed_prefix_resume_source policy contexts timeout_marker source_name source checkpoints declaration_checkpoints terminations checkpoint metadata_text =
+fun failed_prefix_resume_source policy contexts timeout_marker source_name source checkpoints declaration_checkpoints terminations checkpoint =
   let
     val runtime_config =
       {checkpoint_enabled = theorem_saves_enabled policy,
@@ -4524,7 +4522,6 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
       String.concat
         ["HolbuildProofRuntime.finish_failed_prefix ",
          HolbuildToolchain.sml_string (#name checkpoint), " ",
-         HolbuildToolchain.sml_string metadata_text, " ",
          HolbuildToolchain.sml_string (#tactic_text checkpoint),
          " " ^ HolbuildToolchain.sml_string (#failed_prefix_path checkpoint) ^
          " " ^ HolbuildToolchain.sml_string (#failed_prefix_ok checkpoint)]
@@ -4915,12 +4912,12 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
          else write_plain_preload load_lines preload;
          write_text generated_script (instrumented_source NONE policy (not (saves_progress policy)) (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations);
          {context = base_context, files = [preload, script_start], failure_checkpoints = [], failed_prefix_context = NONE})
-      fun run_from_failed_prefix {checkpoint, step_count, metadata_text} =
+      fun run_from_failed_prefix {checkpoint, step_count} =
         let
           val path = #failed_prefix_path checkpoint
           val _ = ensure_source_checkpoint_parents ()
           val contexts = deps_checkpoint_exists deps_loaded deps_key
-          val _ = write_text generated_script (failed_prefix_resume_source policy contexts timeout_marker source_name source_text checkpoints declaration_checkpoints terminations checkpoint metadata_text)
+          val _ = write_text generated_script (failed_prefix_resume_source policy contexts timeout_marker source_name source_text checkpoints declaration_checkpoints terminations checkpoint)
           val _ = failed_prefix_resume_message logical checkpoint step_count
           val _ = resume_steps := [("resfpn", 1), ("resstepn", LargeInt.fromInt step_count),
                                    ("resboundary", LargeInt.fromInt (#boundary checkpoint))] @
