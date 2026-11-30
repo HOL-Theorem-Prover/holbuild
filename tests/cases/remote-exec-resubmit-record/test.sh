@@ -431,7 +431,10 @@ mkfifo "$plan_gate"
 # The writer's open returns once the client opens the gate to read.
 ( exec 3>"$plan_gate"; touch "$tmpdir/at-plan-gate"; sleep 600 ) &
 gate_writer=$!
-HOLBUILD_TEST_RESUBMIT_PLAN_GATE=$plan_gate held_check before-plan 26
+# The command line of the checks before, whose record it takes.
+write_b 26 'A bool'
+HOLBUILD_TEST_RESUBMIT_PLAN_GATE=$plan_gate REMOTE_ONLY= check before-plan 1 &
+held_pid=$!
 for _ in {1..600}; do [[ -e $tmpdir/at-plan-gate ]] && break; sleep 0.1; done
 [[ -e $tmpdir/at-plan-gate ]] || { echo "the check never reached the plan gate" >&2; exit 1; }
 kill -TERM "$(< "$tmpdir/before-plan.pid")"
