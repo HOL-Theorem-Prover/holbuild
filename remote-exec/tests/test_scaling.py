@@ -298,7 +298,9 @@ async def test_queue_reports_counts_and_the_desired_burst_workers(
             "claims": 0, "wakes": 0, "hosts_left": 0, "keys_left": 0, "keys_lost": 0, "hit_theory": 0, "hit_deps": 0,
             "missed_held": 0, "unheld": 0, "held_waits": 0, "held_ms_total": 0, "last_hit": 0, "last_unknown": 0,
             "last_above_line": 0, "last_hold_expired": 0, "last_unheld": 0, "last_not_waiting": 0, "last_reclaims": 0,
-            "last_reclaim_ms_total": 0,
+            "last_reclaim_ms_total": 0, "pending_registered": 0, "pending_finished": 0, "pending_failed": 0,
+            "pending_replaced": 0, "pending_lost": 0, "pending_quarantined": 0, "pending_expired": 0, "pending_hit": 0,
+            "pending_held": 0, "pending_held_ms_total": 0,
         },
     }
     assert (await scaled.queue()).desired_burst_workers == 4

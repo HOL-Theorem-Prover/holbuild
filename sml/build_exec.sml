@@ -3717,8 +3717,7 @@ fun failed_prefix_metadata path =
                 if version = "5" then
                   Option.mapPartial
                     (fn step_count =>
-                       if step_count = 0 orelse Option.isSome prefix_signature then
-                         SOME {step_count = step_count, metadata_text = text}
+                       if step_count = 0 orelse Option.isSome prefix_signature then SOME step_count
                        else NONE)
                     (strict_nonnegative_int step_count_text)
                 else NONE
@@ -3741,8 +3740,7 @@ fun failed_prefix_checkpoint requested_timeout (checkpoint : HolbuildTheoryCheck
   if not (null (#proof_attrs checkpoint)) then NONE
   else if checkpoint_ok_text_matches_ordered requested_timeout (#failed_prefix_path checkpoint) (#failed_prefix_ok checkpoint) then
     case failed_prefix_metadata (#failed_prefix_path checkpoint) of
-        SOME {step_count, metadata_text} =>
-          SOME {checkpoint = checkpoint, step_count = step_count, metadata_text = metadata_text}
+        SOME step_count => SOME {checkpoint = checkpoint, step_count = step_count}
       | NONE => NONE
   else NONE
 
@@ -4506,7 +4504,7 @@ fun failed_prefix_resume_message logical checkpoint step_count =
 (* CONTEXTS: whether the resumed run saves theorem and definition contexts:
    not on a failed prefix with no deps_loaded under it, since a context is
    reused only on a current deps_loaded. *)
-fun failed_prefix_resume_source policy contexts timeout_marker source_name source checkpoints declaration_checkpoints terminations checkpoint metadata_text =
+fun failed_prefix_resume_source policy contexts timeout_marker source_name source checkpoints declaration_checkpoints terminations checkpoint =
   let
     val runtime_config =
       {checkpoint_enabled = theorem_saves_enabled policy,
@@ -4524,7 +4522,6 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
       String.concat
         ["HolbuildProofRuntime.finish_failed_prefix ",
          HolbuildToolchain.sml_string (#name checkpoint), " ",
-         HolbuildToolchain.sml_string metadata_text, " ",
          HolbuildToolchain.sml_string (#tactic_text checkpoint),
          " " ^ HolbuildToolchain.sml_string (#failed_prefix_path checkpoint) ^
          " " ^ HolbuildToolchain.sml_string (#failed_prefix_ok checkpoint)]
@@ -4850,6 +4847,14 @@ val dropped_checkpoints = ref 0
    started: a failed action's pubckptn, as it publishes before its result. *)
 val published_checkpoints = ref 0
 
+(* What this exec-action's publish did with the host's failed-prefix record
+   (record_prefix), reported for a failed action as pubrecwhy: 1 recorded
+   the prefix the cache took, 2 recorded the prefix restored unchanged, 3
+   removed it as the run passed, 4 removed it as the newest checkpoint is
+   no failed prefix, 5 removed it as the cache took no prefix and none was
+   restored unchanged, 6 could not write it.  0: no record was considered. *)
+val published_record = ref 0
+
 (* Entries this exec-action's publish of shared checkpoints read from the
    remote cache, since the build started: a failed action's pubgetn, as it
    publishes before its result.  A passing action publishes after it, off
@@ -4907,12 +4912,12 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
          else write_plain_preload load_lines preload;
          write_text generated_script (instrumented_source NONE policy (not (saves_progress policy)) (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations);
          {context = base_context, files = [preload, script_start], failure_checkpoints = [], failed_prefix_context = NONE})
-      fun run_from_failed_prefix {checkpoint, step_count, metadata_text} =
+      fun run_from_failed_prefix {checkpoint, step_count} =
         let
           val path = #failed_prefix_path checkpoint
           val _ = ensure_source_checkpoint_parents ()
           val contexts = deps_checkpoint_exists deps_loaded deps_key
-          val _ = write_text generated_script (failed_prefix_resume_source policy contexts timeout_marker source_name source_text checkpoints declaration_checkpoints terminations checkpoint metadata_text)
+          val _ = write_text generated_script (failed_prefix_resume_source policy contexts timeout_marker source_name source_text checkpoints declaration_checkpoints terminations checkpoint)
           val _ = failed_prefix_resume_message logical checkpoint step_count
           val _ = resume_steps := [("resfpn", 1), ("resstepn", LargeInt.fromInt step_count),
                                    ("resboundary", LargeInt.fromInt (#boundary checkpoint))] @
@@ -14145,8 +14150,15 @@ fun shared_standalone_key heap_key (action : theory_action) =
    the restore checks as it does a remote entry's. *)
 val local_record_header = "holbuild-local-prefix-record-v1"
 
-fun local_record_path store heap index_key =
-  Path.concat (Path.concat (Path.concat (store, heap), "records"), index_key)
+fun local_record_path store heap record_key =
+  Path.concat (Path.concat (Path.concat (store, heap), "records"), record_key)
+
+(* The name of a host's failed-prefix record for INDEX_KEY: one per client
+   CHECKOUT (exec-action --checkout), so that checkouts building the same
+   theory each keep their own; one per INDEX_KEY without one. *)
+fun local_record_key index_key NONE = index_key
+  | local_record_key index_key (SOME checkout) =
+      HolbuildHash.string_sha256 (index_key ^ "\ncheckout=" ^ checkout ^ "\n")
 
 fun local_record_text {theory, deps, root, heap, key} entries =
   String.concat
@@ -14157,7 +14169,8 @@ fun local_record_text {theory, deps, root, heap, key} entries =
 (* THEORY: the action's theory as its batch names it, package:Theory, for
    the worker's log lines (shared_heap_line). *)
 type shared_context =
-  {store : string, checkpoint_root : string, heap_key : string, index_key : string, standalone_key : string,
+  {store : string, checkpoint_root : string, heap_key : string, index_key : string, record_key : string,
+   standalone_key : string,
    base_state : string, deps_key : string, deps_loaded : string, requested_timeout : real option,
    candidates : shared_candidate list, module_store : string, modules : bool, heap_only : bool,
    theory : string}
@@ -14172,13 +14185,15 @@ fun shared_heap_line what theory heap_key result =
 (* HEAP_ONLY (exec-action --share-deps-heap): the deps heap is shared, and
    no checkpoint the script saved: a script checkpoint's state, a failed
    prefix's above all, may hold what code outside its key did. *)
-fun shared_context heap_only cache checkpoint_root tc root policy (action : theory_action) checkpoints : shared_context =
+fun shared_context heap_only checkout cache checkpoint_root tc root policy (action : theory_action) checkpoints
+    : shared_context =
   let
     val base = action_checkpoint_base checkpoint_root action
     val heap_key = shared_heap_key tc root action
+    val index_key = shared_index_key heap_key action
   in
     {store = share_store cache, checkpoint_root = checkpoint_root,
-     heap_key = heap_key, index_key = shared_index_key heap_key action,
+     heap_key = heap_key, index_key = index_key, record_key = local_record_key index_key checkout,
      standalone_key = shared_standalone_key heap_key action,
      base_state = FS.fullPath (HolbuildToolchain.base_state tc),
      deps_key = #deps_key action,
@@ -14672,18 +14687,22 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
        remote entry. *)
     fun try_record heap =
       let
-        val path = local_record_path store heap index_key
+        val path = local_record_path store heap (#record_key ctx)
         val text = (lease_store_family store heap; SOME (read_text path)) handle _ => NONE
-        fun refuse key why =
+        (* CODE says why in phase-ms (rstlocalrejwhy): 1 the record is of
+           another theory, deps, root or heap, or doesn't parse; 2 its key
+           is none of this action's failed prefixes; 3 it didn't restore. *)
+        fun refuse key code why =
           (wipe ();
            remove_file path;
            add_restore_step "rstlocalrejn" 1;
+           add_restore_step "rstlocalrejwhy" code;
            HolbuildStatus.message_stdout
              ("holbuild resume: refused local failed_prefix record " ^ key ^ ": " ^ why ^ "\n");
            NONE)
       in
         case text of
-            NONE => NONE
+            NONE => (add_restore_step "rstlocalmissn" 1; NONE)
           | SOME text =>
               let
                 val lines = metadata_lines text
@@ -14701,7 +14720,7 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                   else NONE
               in
                 case candidate of
-                    NONE => refuse key "not this action's"
+                    NONE => if fits then refuse key 2 "not this action's" else refuse key 1 "not this action's"
                   | SOME c =>
                       let
                         val restored =
@@ -14714,7 +14733,7 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                         if modules_given_up () then NONE
                         else
                           case restored of
-                              NONE => refuse key "failed validation"
+                              NONE => refuse key 3 "failed validation"
                             | SOME found =>
                                 ((List.app (fn (_, sha) =>
                                               HolbuildRemoteCache.remember_blob remote
@@ -15185,33 +15204,37 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
        past a later context. *)
     fun record_prefix heap accepted_entries =
       let
-        val path = local_record_path store heap index_key
+        val path = local_record_path store heap (#record_key ctx)
         val latest =
           List.find (fn c => checkpoint_exists (#path c) andalso #accepts c ()) candidates
-        val entries =
+        (* The record's entries, if any, and what became of it (published_record). *)
+        val (entries, why) =
           case latest of
               SOME (c as {kind = "failed_prefix", ...}) =>
-                if not failed then NONE
+                if not failed then (NONE, 3)
                 else
                   (case List.find (fn (p : shared_candidate, _, _, _) => #path p = #path c) accepted_entries of
-                       SOME (_, _, entries, _) => SOME (c, entries)
+                       SOME (_, _, entries, _) => (SOME (c, entries), 1)
                      | NONE =>
                          case prefix of
                              SOME {key, entries} =>
-                               if key = #key c andalso was_restored (#path c) then SOME (c, entries) else NONE
-                           | NONE => NONE)
-            | _ => NONE
+                               if key = #key c andalso was_restored (#path c) then (SOME (c, entries), 2)
+                               else (NONE, 5)
+                           | NONE => (NONE, 5))
+            | _ => (NONE, if failed then 4 else 3)
       in
         case entries of
-            NONE => remove_file path
+            NONE => (published_record := why; remove_file path)
           | SOME (c, entries) =>
               let val tmp = store_temp path
               in
+                published_record := 6;
                 lease_store_family store heap;
                 ensure_parent tmp;
                 (write_text tmp (local_record_text {theory = #theory ctx, deps = deps_key, root = checkpoint_root,
                                                     heap = heap, key = #key c} entries);
-                 FS.rename {old = tmp, new = path})
+                 FS.rename {old = tmp, new = path};
+                 published_record := why)
                 handle e => (remove_file tmp; raise e)
               end
       end
@@ -17296,9 +17319,11 @@ fun snapshot_outline stage logical snapshot =
 (* Runs one ActionSpec, writes its result record and returns the exit code.
    `toolchain` ensures the spec's HOL toolchain and returns it; AHEAD_PARENTS are
    the late parents (--ahead-parent), each its input key and spec; PIPELINE
-   lets the theory build pipelined if its spec allows it. *)
+   lets the theory build pipelined if its spec allows it; CHECKOUT
+   (--checkout) names the client checkout whose failed-prefix record the
+   host keeps (local_record_key). *)
 fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, deps_heap_only, toolchain, ahead_parents, pipeline,
-                 last_host} =
+                 last_host, checkout} =
   let
     val cancelled = ref false
     val publishing_checkpoints = ref false
@@ -18013,6 +18038,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         val _ = dropped_checkpoints := 0
         val _ = rejected_heap_modules := 0
         val _ = published_checkpoints := 0
+        val _ = published_record := 0
         val _ = publish_remote_reads := 0
         val _ = discarded_deps_heap := false
         val _ = preloaded_deps_heap := false
@@ -18043,7 +18069,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
             val shared =
               if not share_heaps orelse not (checkpoint_enabled policy) then NONE
               else
-                SOME (shared_context deps_heap_only cache checkpoint_root tc root policy action checkpoints)
+                SOME (shared_context deps_heap_only checkout cache checkpoint_root tc root policy action checkpoints)
                 handle e => (warn ("not sharing heaps: " ^ General.exnMessage e); NONE)
             val _ = capture_deps_heap := Option.isSome shared
             (* Loading ahead found no heap to restore before it went on. *)
@@ -18832,7 +18858,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                 else []
               fun count (name, n) = if !n > 0 then [(name, LargeInt.fromInt (!n))] else []
               val drops = count ("rstdropn", dropped_checkpoints) @ count ("rstmodrejn", rejected_heap_modules) @
-                          count ("pubckptn", published_checkpoints) @ count ("pubgetn", publish_remote_reads)
+                          count ("pubckptn", published_checkpoints) @ count ("pubgetn", publish_remote_reads) @
+                          count ("pubrecwhy", published_record)
               val admission =
                 if !hol_children_admitted = 0 then [] else [("holadmit", !hol_children_admission_ms)]
               val _ = phases := rev (admission @ hol_phases @ !resume_steps @ drops) @ !phases

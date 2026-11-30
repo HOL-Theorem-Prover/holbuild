@@ -2423,8 +2423,9 @@ missing inputs, a plan whose input key differs, or an edit that landed
 before the plan was made). An interrupt or a failure before the build
 follows the batch cancels it. One build in ten is `sampled`: it also runs
 the full path's export, with the theory forced, sending nothing, and
-compares; a full path that exported no action, one other than the fast
-path's, or whose export failed, is an `action_bytes` mismatch. `fields` gives `match` or
+compares; a full path that passed without exporting an action, exported one
+other than the fast path's, or whose export failed, is an `action_bytes`
+mismatch. `fields` gives `match` or
 `mismatch` for `input_key` (the plan's against the fast path's, on every
 submitted build) and, when sampled, `action_bytes` (the action's input key,
 spec and blobs), `verdict` and `exit_status`, counted in `matches` and `mismatches`, with `detail` saying what differed,
@@ -2432,9 +2433,11 @@ and `fast_ms` is the fast path's time. Both paths share one batch, so the
 fast path's verdict and exit status are the batch's answer for its action,
 except where the tail both share asks for a local build (exit 75, as for a
 worker out of memory), which it would on either path. When the script changed while the batch ran,
-or the build failed with no failure to report while the batch hadn't
-finished the action (as when it was interrupted), the outcomes aren't
-compared, and `detail` says so.
+or the batch never finished the action (as when the build was interrupted,
+or the batch was cancelled and the build went on locally), the outcomes
+aren't compared, and `detail` says so. A build that failed before the full
+path's export, as when it was interrupted while planning, isn't compared at
+all: it has no `action_bytes` field, and `detail` says so.
 
 Supervisors can set `HOLBUILD_COMMAND_RECORD` to a destination file and
 `HOLBUILD_COMMAND_RECORD_PID` to the process ID which will exec holbuild.

@@ -173,6 +173,12 @@ fun new_batch_id () =
     String.concatWith "-" [part (0, 8), part (8, 4), part (12, 4), part (16, 4), part (20, 12)]
   end
 
+(* The Holbuild-Checkout id of the project at ROOT on this machine: the same
+   path on two machines (CI runners, say) names two checkouts. *)
+fun checkout_id root =
+  let val host = #2 (valOf (List.find (fn (field, _) => field = "nodename") (Posix.ProcEnv.uname ())))
+  in HolbuildHash.string_sha256 ("host=" ^ host ^ "\nroot=" ^ root ^ "\n") end
+
 (* Submits a batch, with QUERY ("" or "?...") after the path; Ok carries
    its id.  A 5xx answer (a proxy's 502-504 while the coordinator restarts,
    or the coordinator's own 500 while it's overloaded) or a 429 is retried after each of retry_delays_seconds, since
@@ -183,8 +189,11 @@ fun new_batch_id () =
    names the same batch id, chosen here, so an attempt the coordinator stored
    but never answered (it was slower than request_max_time_seconds, or was
    stopped between storing and answering) leaves no second copy: the
-   coordinator answers a repeat with the batch it stored. *)
-fun submit_with_query wait_unreachable url query maxheap batch_text : attempt =
+   coordinator answers a repeat with the batch it stored.  CHECKOUT, if
+   given, is an opaque id of the client checkout the batch comes from
+   (Holbuild-Checkout), which the coordinator keeps its theories' locality
+   per, so that one checkout's checks follow its own last host. *)
+fun submit_with_query wait_unreachable url query maxheap checkout batch_text : attempt =
   let
     val _ = HolbuildOffline.require_online "submit a remote batch"
     val query = query ^ (case maxheap of
@@ -192,7 +201,9 @@ fun submit_with_query wait_unreachable url query maxheap batch_text : attempt =
       | SOME n => (if query = "" then "?" else "&") ^ "max_heap_mb=" ^ Int.toString n)
     val id = new_batch_id ()
     val target = endpoint url ("/v1/batches" ^ query)
-    val request_headers = ["Content-Type: text/plain", "Holbuild-Batch-Id: " ^ id]
+    val request_headers =
+      ["Content-Type: text/plain", "Holbuild-Batch-Id: " ^ id] @
+      (case checkout of SOME c => ["Holbuild-Checkout: " ^ c] | NONE => [])
     val body = HolbuildTempPath.temporary "remote-exec-batch"
     val _ = write_text body batch_text
     (* The HTTP status, 0 when no answer came, and the answer's lines.  Each
@@ -248,7 +259,7 @@ fun submit_with_query wait_unreachable url query maxheap batch_text : attempt =
   end
 
 fun submit wait_unreachable url maxheap batch_text =
-  submit_with_query wait_unreachable url "" maxheap batch_text
+  submit_with_query wait_unreachable url "" maxheap NONE batch_text
 
 (* The input keys of the theories a failed batch's workers could not use,
    when the coordinator failed it for resubmission naming each as

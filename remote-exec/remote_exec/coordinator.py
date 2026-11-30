@@ -93,6 +93,10 @@ HOST_KEYS_SECONDS = 1800
 MAX_THEORY_DEPS = 10_000
 LOCALITY_WINDOW = 8
 LOCALITY_HOLD_SECONDS = 0.5
+# How long at most a build is left for the host whose upload of its theory's newest saved state is pending (see
+# Coordinator._held): the p99 of the `share` phase of failing builds measured on a fleet, 9.3 s over 3,070 of them
+# (10.3 s over the 2,048 of one release), rounded up.
+PUBLICATION_CAP_SECONDS = 11.0
 # Claim contention lines (see Coordinator._contention): a claimed build of a positive critical depth ready this
 # long, a deeper candidate of another batch passed over (once per batch and tier this often), and this share of the
 # claims another batch's candidate contested, so a replay of the lines has a denominator.
@@ -229,6 +233,16 @@ class ResultMismatch(ValueError):
     """A result record for another action than the one its attempt token leases."""
 
 
+def _lengthened(hold: "Hold") -> bool:
+    """Whether ``hold`` was made longer than LOCALITY_HOLD_SECONDS for a pending publication (see Coordinator._held)."""
+    return hold[1] - hold[0] > LOCALITY_HOLD_SECONDS
+
+
+def _plain_theory(key: str) -> str:
+    """The theory of a locality key (see Coordinator._theory_key); a theory has no whitespace (formats.THEORY)."""
+    return key.split(" ", 1)[0]
+
+
 @dataclass(frozen=True)
 class AheadParent:
     """A parent still building when its child was claimed ahead of it."""
@@ -249,6 +263,7 @@ class Claim:
     ahead_parents: tuple[AheadParent, ...] = ()  # empty unless the action was claimed ahead of these parents
     pipeline: bool = False  # build pipelined where the spec allows it; see Settings.pipeline
     last_host: bool = False  # the claiming host ran the theory's latest action that saved checkpoints (_level 3)
+    checkout: str | None = None  # the checkout its batch named, if any; see Coordinator._theory_key
 
 
 @dataclass(frozen=True)
@@ -436,6 +451,22 @@ class LocalityCounts:
     last_not_waiting: int = 0
     last_reclaims: int = 0
     last_reclaim_ms_total: int = 0
+    # Publications a failing build reported pending (``publication=pending``: its result came before the upload of
+    # the saved state it left), by how each ended (see Coordinator._end_publication): the worker reported the upload
+    # finished or failed, a later saving build of the theory replaced it, its host was lost or quarantined, or
+    # PUBLICATION_CAP_SECONDS passed. Every end but finished leaves a follower an older saved state. Claims by the host
+    # of a live one; and builds left for it (see Coordinator._held), once claimed, and the milliseconds from their
+    # first hold to the claim.
+    pending_registered: int = 0
+    pending_finished: int = 0
+    pending_failed: int = 0
+    pending_replaced: int = 0
+    pending_lost: int = 0
+    pending_quarantined: int = 0
+    pending_expired: int = 0
+    pending_hit: int = 0
+    pending_held: int = 0
+    pending_held_ms_total: int = 0
 
 
 @dataclass(frozen=True)
@@ -1232,6 +1263,11 @@ Wake = tuple[str, bool, UUID | None, str | None]
 Hint = tuple[UUID, str, str]
 # A build's hold for its holders (see Coordinator._held): when it began and ends, and its theory.
 Hold = tuple[float, float, str]
+# A theory's pending publication (see Coordinator._learn_locality): the attempt token of the build that left the saved
+# state being uploaded, its host, and the loop time at which it ends at the latest (PUBLICATION_CAP_SECONDS).
+Publication = tuple[UUID, str, float]
+# How a pending publication ended, each counted in LocalityCounts as ``pending_<end>``.
+PublicationEnd = Literal["finished", "failed", "replaced", "lost", "quarantined", "expired"]
 # A shared ranking's entry; see _Ranking.
 RankEntry = tuple[int, int, int, bool, datetime, datetime, UUID, str, int | None]
 
@@ -1379,6 +1415,12 @@ class Coordinator:
         # and since when each such host has had a build of its left to another host after the build's hold ended:
         # the end of the first such hold, until it next claims one (see _count_claim).
         self.last_host: dict[str, str] = {}
+        # Each locality key's pending publication, least recent first, held by its last host (see _learn_locality).
+        self.publications: dict[str, Publication] = {}
+        # The builds held for a pending publication during their current hold, counted once leased (see _held).
+        self.publication_holds: set[tuple[UUID, str]] = set()
+        # The checkout each batch that named one came from, least recent first; see _theory_key.
+        self.batch_checkout: dict[UUID, str] = {}
         self.last_missed: dict[str, float] = {}
         self.keys_seen: dict[str, datetime] = {}
         self.passed_over: dict[tuple[UUID, str], int] = {}
@@ -1439,14 +1481,21 @@ class Coordinator:
     async def submit(
         self, batch: Batch, profile: str, action_class: str = "build", max_heap_mb: int | None = None,
         *, fail_fast: bool = False, priority: int = 0, ahead_cap: int | None = None, batch_id: UUID | None = None,
+        checkout: str | None = None,
     ) -> UUID:
         """Store a batch; its actions without uncached parents become ready. With ``ahead_cap``, up to that many
         of its actions at once may be claimed ahead of their parents; see _claim_ahead.
 
         The batch is stored under ``batch_id``, a new id if None. A batch already stored under it is kept as it is,
         and its id returned: that is a client's retry of a submission whose answer it never got. A retry that comes
-        while the first submission is still storing waits for it."""
+        while the first submission is still storing waits for it. ``checkout`` names the client checkout the batch
+        came from, which its theories' locality is kept per (see _theory_key)."""
         batch_id = batch_id or uuid4()
+        if checkout is not None:
+            self.batch_checkout.pop(batch_id, None)
+            self.batch_checkout[batch_id] = checkout
+            if len(self.batch_checkout) > MAX_THEORY_DEPS:
+                del self.batch_checkout[next(iter(self.batch_checkout))]
         parents: defaultdict[str, int] = defaultdict(int)
         for child, _ in batch.edges:
             parents[child] += 1
@@ -1670,7 +1719,7 @@ class Coordinator:
                             self._lease_host(claimed.attempt_token, host_id, worker, tiers)
                         claimed = await self._answered(claimed, disconnected)
                         if claimed is not None:
-                            self._ran_on(host_id, claimed.theory)
+                            self._ran_on(host_id, self._theory_key(claimed.batch_id, claimed.theory))
                         return claimed
                     remaining = deadline - loop.time()
                     if remaining <= 0:
@@ -1734,7 +1783,7 @@ class Coordinator:
                         self._lease_host(claimed.attempt_token, host_id, worker, tiers)
                     claimed = await self._answered(claimed, disconnected)
                     if claimed is not None and host_id is not None:
-                        self._ran_on(host_id, claimed.theory)
+                        self._ran_on(host_id, self._theory_key(claimed.batch_id, claimed.theory))
                     return claimed
                 woken = loop.create_future()
                 if (self.made_ready, self.ahead_changes if ahead else 0) == seen:
@@ -1845,14 +1894,22 @@ class Coordinator:
                         worker=worker,
                     )
                     if row is not None:
-                        last_host = host_id is not None and self._level(host_id, row.theory) == 3
+                        last_host = (
+                            host_id is not None and self._level(host_id, self._theory_key(row.batch_id, row.theory)) == 3
+                        )
                         claimed = await self._lease(conn, row, worker, last_host=last_host)
             except BaseException:
                 if row is not None and row.hold is not None:  # the build stays ready
-                    ranking.theories.setdefault(row.hold[0], row.theory)
+                    ranking.theories.setdefault(row.hold[0], self._theory_key(row.batch_id, row.theory))
                     self._put_back_hold(*row.hold)
                 raise
             if row is not None:
+                if row.hold is not None and row.hold[0] in self.publication_holds:
+                    self.publication_holds.discard(row.hold[0])
+                    if row.hold[1][2] == self._theory_key(row.batch_id, row.theory):
+                        waited = asyncio.get_running_loop().time() - row.hold[1][0]
+                        self.locality.pending_held += 1
+                        self.locality.pending_held_ms_total += round(waited * 1000)
                 self._batch_changed(row.batch_id)
                 if host_id is not None and worker_tiers is not None:
                     self._lease_host(claimed.attempt_token, host_id, worker, worker_tiers)
@@ -2033,7 +2090,7 @@ class Coordinator:
         )
         return Claim(
             token, row.batch_id, row.spec_sha256, row.input_key, row.theory, self.settings.lease_seconds, row.max_heap_mb,
-            ahead_parents, self.settings.pipeline and bool(pipelined), last_host,
+            ahead_parents, self.settings.pipeline and bool(pipelined), last_host, self.batch_checkout.get(row.batch_id),
         )
 
     async def _claim_ahead(
@@ -2399,17 +2456,19 @@ class Coordinator:
                 if hold is not None:
                     self._put_back_hold((batch_id, tier), hold)
                 raise
-            if row is not None and only_held and (hold is None or row.theory != hold[2]):
+            theory_key = None if row is None else self._theory_key(batch_id, row.theory)
+            if row is not None and only_held and (hold is None or theory_key != hold[2]):
                 row = None  # another build of the batch; the lock ends with the transaction
             self.passed_over.pop((batch_id, tier), None)
             if row is not None:
                 if passed is not None:
                     self.locality.claims += 1
-                if hold is not None and row.theory == hold[2]:
+                if hold is not None and theory_key == hold[2]:
+                    waited = round((asyncio.get_running_loop().time() - hold[0]) * 1000)
                     self.locality.held_waits += 1
-                    self.locality.held_ms_total += round((asyncio.get_running_loop().time() - hold[0]) * 1000)
+                    self.locality.held_ms_total += waited
                 if host_id is not None:
-                    self._count_claim(row.theory, tier, host_id, kept, hold)
+                    self._count_claim(theory_key, tier, host_id, kept, hold)
                 contention = self._contention(
                     kept, worker, host_id, (priority, running, batch_id, tier), row, competitor, chosen
                 )
@@ -2627,7 +2686,10 @@ class Coordinator:
         ``host_id`` may take it now.
 
         A build is left for a host below the scale-in line (``kept``) that takes its tier and holds more of its
-        theory than ``host_id`` (_level), for LOCALITY_HOLD_SECONDS from the first claim it was left by. It is held
+        theory than ``host_id`` (_level), for LOCALITY_HOLD_SECONDS from the first claim it was left by, or while
+        the theory's last host has a pending publication (_publication_holds_builds) until that ends, for at most
+        PUBLICATION_CAP_SECONDS from that claim (see _end_publication); each claim leaving it sets which, as the
+        publication and the scale-in line stand then, a hold live when the publication registered included. It is held
         for the kept hosts holding the most of it (_holds_most), as they are when a claim from one comes (_held_here):
         the scale-in line and what hosts hold move during a hold. Each claim leaving it wakes a claim waiting on one
         of them, if one waits, and its end wakes the best-ranked waiting claim (_wake_at_hold_end), after which no claim
@@ -2639,12 +2701,33 @@ class Coordinator:
         theory = ranking.theories[head]
         loop = asyncio.get_running_loop()
         now = loop.time()
+        pending = self._publication_holds_builds(theory, entry[7], kept)
         # A hold another process's claim ended leaves the batch's next build, of another theory, a hold of its own.
         if (hold := self.holds.get(head)) is None or hold[2] != theory:
-            hold = self.holds[head] = (now, now + LOCALITY_HOLD_SECONDS, theory)
+            seconds = PUBLICATION_CAP_SECONDS if pending else LOCALITY_HOLD_SECONDS
+            hold = self.holds[head] = (now, now + seconds, theory)
+            if pending:
+                self.publication_holds.add(head)
+            else:
+                self.publication_holds.discard(head)
             if len(self.holds) > MAX_LEASE_HOSTS:  # those of batches that ended unclaimed
-                del self.holds[next(iter(self.holds))]
-            loop.call_later(LOCALITY_HOLD_SECONDS, self._wake_at_hold_end, head, hold)
+                self.publication_holds.discard(evicted := next(iter(self.holds)))
+                del self.holds[evicted]
+            loop.call_later(seconds, self._wake_at_hold_end, head, hold)
+        elif (
+            pending and hold[1] < hold[0] + PUBLICATION_CAP_SECONDS and now < hold[0] + PUBLICATION_CAP_SECONDS
+            and hold[1] > self.publications[theory][2] - PUBLICATION_CAP_SECONDS
+        ):
+            # Live when its theory's publication registered, or taken by a claim then: held for the publication,
+            # though its usual end may have passed since with no claim to lengthen it.
+            self.publication_holds.add(head)
+            hold = self.holds[head] = (hold[0], hold[0] + PUBLICATION_CAP_SECONDS, theory)
+            loop.call_later(hold[1] - now, self._wake_at_hold_end, head, hold)
+        elif not pending and now < hold[1] and _lengthened(hold):
+            # Its publication's host left the scale-in line (or is no longer the last host): an ordinary hold.
+            hold = self.holds[head] = (hold[0], min(hold[1], hold[0] + LOCALITY_HOLD_SECONDS), theory)
+            if now < hold[1]:
+                loop.call_later(hold[1] - now, self._wake_at_hold_end, head, hold)
         if now >= hold[1]:
             return None
         self._wake_holders(ranking, entry, host_id, kept)
@@ -2736,9 +2819,13 @@ class Coordinator:
 
     def _put_back_hold(self, key: tuple[UUID, str], hold: Hold) -> None:
         """Put back the hold a claim took for the build of ``key`` it didn't lease, for a concurrent claim leasing
-        it; if the hold ended meanwhile, its end's wake found none, so wake a claim now."""
+        it; if the hold ended meanwhile, its end's wake found none, so wake a claim now. A hold for a pending
+        publication that ended meanwhile, which ending it couldn't see, ends now."""
+        now = asyncio.get_running_loop().time()
+        if _lengthened(hold) and hold[2] not in self.publications:
+            hold = (hold[0], min(hold[1], now), hold[2])
         self.holds.setdefault(key, hold)
-        if asyncio.get_running_loop().time() >= hold[1]:
+        if now >= hold[1]:
             self._wake_at_hold_end(key, hold)
 
     def _wake_holders(
@@ -2771,6 +2858,14 @@ class Coordinator:
             self.claim_waiters.remove(waiter)
             self.locality.wakes += 1
 
+    def _theory_key(self, batch_id: UUID, theory: str) -> str:
+        """The key ``theory`` of batch ``batch_id`` has in locality (host_keys, last_host, holds, wakes, the ranking's
+        theories): the theory and, when the batch named one, its checkout, so that a checkout's checks of a theory
+        follow its own last host rather than that of any checkout of the theory. Its dependency context (theory_deps)
+        is the theory's, whatever the checkout (_plain_theory)."""
+        checkout = self.batch_checkout.get(batch_id)
+        return theory if checkout is None else f"{theory} {checkout}"
+
     def _level(self, host_id: str, theory: str) -> int:
         """What ``host_id`` holds of ``theory``: 3 its newest checkpoints, as the theory's latest finished action that
         saved them ran there; 2 its checkpoints, as the theory ran there; 1 only its dependency context, as a
@@ -2780,7 +2875,7 @@ class Coordinator:
             return 0
         if theory in keys:
             return 3 if self.last_host.get(theory) == host_id else 2
-        deps = self.theory_deps.get(theory)
+        deps = self.theory_deps.get(_plain_theory(theory))
         return 1 if deps is not None and deps in keys else 0
 
     def _best_level(self, theory: str, tier: str, host_id: str, kept: Callable[[str], set[str]]) -> int:
@@ -2809,6 +2904,8 @@ class Coordinator:
         last = self.last_host.get(theory)
         if mine == 3:
             self.locality.last_hit += 1
+            if (publication := self.publications.get(theory)) is not None and publication[1] == host_id:
+                self.locality.pending_hit += 1
         elif last is None or self._level(last, theory) != 3:
             self.locality.last_unknown += 1
         elif last not in kept(tier):
@@ -2836,24 +2933,29 @@ class Coordinator:
         """Note that ``host_id`` runs an action of ``theory``, so holds its checkpoints and its dependency context, if
         known, from now on."""
         keys = self.host_keys.setdefault(host_id, {})
-        for key in (self.theory_deps.get(theory), theory):
+        for key in (self.theory_deps.get(_plain_theory(theory)), theory):
             if key is not None:
                 keys.pop(key, None)
                 keys[key] = None
         while len(keys) > HOST_LOCALITY_KEYS:
             del keys[next(iter(keys))]
 
-    def _learn_locality(self, host_id: str, theory: str, result: Result, *, build: bool) -> None:
+    def _learn_locality(self, host_id: str, theory: str, result: Result, token: UUID, *, build: bool) -> None:
         """Take the dependency context ``result`` reports for ``theory``, which ran on ``host_id``, and the host as the
         theory's last (see _level) if the action was a ``build`` that saved checkpoints: a checkpoint target, or one
         whose exec-action failed with a prefix to save; not a run, which only loads the theory, a cache hit, a
         passing non-target, one killed before it wrote a record (which the worker wrote, with no input key) unless a
         target, or one under no-checkpoint-saves or skip-checkpoints. A host that failed an action for its own reasons
-        forgets the action's theory and context, so its retry isn't sent back there."""
-        learned = self.theory_deps.get(theory)
+        forgets the action's theory and context, so its retry isn't sent back there.
+
+        The theory's pending publication (see _register_publication) is replaced by a later build making a host its
+        last, with that build's own if its result has ``publication=pending`` (attempt ``token``), and ends as lost
+        when a failure of the host's own clears it as the theory's last host."""
+        plain = _plain_theory(theory)
+        learned = self.theory_deps.get(plain)
         if result.deps_key is not None:
-            self.theory_deps.pop(theory, None)
-            self.theory_deps[theory] = result.deps_key
+            self.theory_deps.pop(plain, None)
+            self.theory_deps[plain] = result.deps_key
             if len(self.theory_deps) > MAX_THEORY_DEPS:
                 del self.theory_deps[next(iter(self.theory_deps))]
         keys = self.host_keys.get(host_id, {})
@@ -2862,6 +2964,7 @@ class Coordinator:
                 keys.pop(key, None)
             if self.last_host.get(theory) == host_id:
                 del self.last_host[theory]
+                self._end_publication(theory, "lost")
         elif result.status != "failed" or result.failure in RAN_FAILURES:
             self._ran_on(host_id, theory)
             prefix = result.status == "failed" and result.input_key is not None
@@ -2871,6 +2974,84 @@ class Coordinator:
                 self.last_host[theory] = host_id
                 if len(self.last_host) > MAX_THEORY_DEPS:
                     del self.last_host[next(iter(self.last_host))]
+                if result.publication_pending:
+                    self._register_publication(theory, host_id, token)
+                else:
+                    self._end_publication(theory, "replaced")
+
+    def _register_publication(self, theory: str, host_id: str, token: UUID) -> None:
+        """Note that ``host_id``, now ``theory``'s last host, answered attempt ``token`` before uploading the saved
+        state it left, which a build of the theory restores fastest there until the upload ends: builds left for the
+        host (see _held), those held now included from the next claim leaving them, are held until the publication
+        ends (_end_publication), and a claim waiting on the host is woken for one held now. The theory's earlier
+        one, if any, is replaced, and the builds held for it stay held for this one."""
+        self._end_publication(theory, "replaced", release=False)
+        self.locality.pending_registered += 1
+        if self._quarantine(host_id) is not None:
+            self.locality.pending_quarantined += 1
+            self._release_holds(theory)
+            return
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        self.publications[theory] = publication = (token, host_id, now + PUBLICATION_CAP_SECONDS)
+        loop.call_later(PUBLICATION_CAP_SECONDS, self._expire_publication, theory, publication)
+        for head, hold in list(self.holds.items()):
+            if hold[2] == theory and now < hold[1]:
+                self._wake_holder(head[1], head[0], theory, {host_id})
+
+    def _publication_holds_builds(self, theory: str, tier: str, kept: Callable[[str], set[str]]) -> bool:
+        """Whether ``theory`` has a pending publication whose host is below the scale-in line for ``tier``, so the
+        builds of the theory left for it are held until it ends (see _held)."""
+        publication = self.publications.get(theory)
+        return publication is not None and self.last_host.get(theory) == publication[1] and publication[1] in kept(tier)
+
+    def _end_publication(self, theory: str, end: PublicationEnd, *, release: bool = True) -> None:
+        """End ``theory``'s pending publication, if it has one, counting it by ``end`` (see LocalityCounts), and with
+        it, if ``release``, the holds of the builds of the theory held for it: the best-ranked claim waiting is woken
+        for each (_wake_at_hold_end), and the builds go to the first claims coming, as when a hold ends."""
+        if self.publications.pop(theory, None) is None:
+            return
+        setattr(self.locality, f"pending_{end}", getattr(self.locality, f"pending_{end}") + 1)
+        if release:
+            self._release_holds(theory)
+
+    def _release_holds(self, theory: str) -> None:
+        """End the holds of the builds of ``theory`` lengthened for a pending publication that haven't ended (see
+        _release_hold); they stay counted as held for one once claimed."""
+        now = asyncio.get_running_loop().time()
+        for head in [
+            h for h, hold in self.holds.items() if hold[2] == theory and now < hold[1] and _lengthened(hold)
+        ]:
+            self._release_hold(head)
+
+    def _release_hold(self, head: tuple[UUID, str]) -> None:
+        """End the hold of the build of ``head`` now, as if its time had passed. The build is free earlier than claims
+        under way reckoned, so it counts as made ready: such a claim goes round again rather than wait for the hold's
+        reckoned end."""
+        start, _, theory = self.holds[head]
+        hold = self.holds[head] = (start, asyncio.get_running_loop().time(), theory)
+        self.made_ready += 1
+        self._wake_at_hold_end(head, hold)
+
+    def _expire_publication(self, theory: str, publication: Publication) -> None:
+        """End ``publication`` of ``theory`` at its deadline, if it is still the theory's."""
+        if self.publications.get(theory) == publication:
+            self._end_publication(theory, "expired")
+
+    def _end_quarantined_publications(self, host_id: str) -> None:
+        """End the pending publications of ``host_id`` if a report or result just quarantined it."""
+        if not self.publications or self._quarantine(host_id) is None:
+            return
+        for theory in [t for t, (_, host, _) in self.publications.items() if host == host_id]:
+            self._end_publication(theory, "quarantined")
+
+    def published(self, token: UUID, ok: bool) -> None:
+        """End the pending publication of attempt ``token`` as its worker reports it: the upload finished (``ok``) or
+        failed. A token that isn't a theory's pending publication (a late, repeated or replaced report, or one from
+        before a restart) ends nothing, so an older attempt's report never ends a newer one's."""
+        theory = next((t for t, (pending, _, _) in self.publications.items() if pending == token), None)
+        if theory is not None:
+            self._end_publication(theory, "finished" if ok else "failed")
 
     def _kept_hosts(self, ready: int = 0, tier: str = "standard", *, ahead: bool = False) -> set[str]:
         """The hosts below the scale-in line for work of ``tier``: in the order claims pack onto them (warm hosts,
@@ -3006,7 +3187,7 @@ class Coordinator:
         heapq.heapify(heap)
         ranking = _Ranking(
             at, forgotten, heap, {(row.batch_id, row.tier) for row in rows}, set(),
-            rows[0].running_priority if rows else 0, {(row.batch_id, row.tier): row.theory for row in rows},
+            rows[0].running_priority if rows else 0, {(row.batch_id, row.tier): self._theory_key(row.batch_id, row.theory) for row in rows},
             {(row.batch_id, row.tier): (row.critical_depth, row.descendant_count) for row in rows},
         )
         self._cap_priorities(ranking)
@@ -3276,6 +3457,7 @@ class Coordinator:
         if previous is not None and report.cpu_idle_pct is None:
             report = replace(report, cpu_idle_pct=previous[1].cpu_idle_pct)
         self.hosts[report.id] = (self.clock(), report)
+        self._end_quarantined_publications(report.id)
 
     def report_worker(
         self, host_id: str, worker: str, tiers: list[str], *, idle: bool = False, ahead: bool | None = None
@@ -3337,6 +3519,7 @@ class Coordinator:
             self.infra_streak.pop(host_id, None)
         else:
             self.probe_at[host_id] = self.clock()
+        self._end_quarantined_publications(host_id)
 
     def _quarantined_workers(self) -> tuple[int, int]:
         """The warm and burst workers on quarantined hosts that hold no lease. One running an action stays
@@ -3630,7 +3813,10 @@ class Coordinator:
             # Seen now, so its host keeps the worker's slot on the scale-in line until it claims again.
             self.report_worker(*leased)
             self._record_result(leased[0], batch_id, result)
-            self._learn_locality(leased[0], action.theory, result, build=action.action_class == "build")
+            self._learn_locality(
+                leased[0], self._theory_key(batch_id, action.theory), result, token,
+                build=action.action_class == "build",
+            )
         self._batch_changed(batch_id)
         self.request_release(batch_id)
         if unblocked:
@@ -3844,7 +4030,7 @@ class Coordinator:
             if any(row.action_class == "run" for row in made_ready):
                 self._runs_changed()
             for row in made_ready:
-                self._wake_claim(row.tier, batch_id=batch_id, theory=row.theory)
+                self._wake_claim(row.tier, batch_id=batch_id, theory=self._theory_key(batch_id, row.theory))
         requeued = False
         for parents in candidates.values():
             for parent, ac_key in parents:
@@ -4136,6 +4322,8 @@ class Coordinator:
         self.infra_streak = {host: n for host, n in self.infra_streak.items() if host in known}
         self.probe_at = {host: at for host, at in self.probe_at.items() if host in known}
         self.last_missed = {host: at for host, at in self.last_missed.items() if host in self.host_keys}
+        for theory in [t for t, (_, host, _) in self.publications.items() if host not in self.host_workers]:
+            self._end_publication(theory, "lost")
 
     async def _counts(self, conn: AsyncConnection, statement: sa.TextClause) -> QueueCounts:
         """The actions ``statement`` counts, by state and tier; see COUNT_UNFINISHED."""

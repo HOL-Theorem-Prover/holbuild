@@ -558,16 +558,20 @@ fun check_followed () =
 fun compare_outcomes () =
   if not (comparing ()) then ()
   else if !edited then ()
-  (* A build that failed with no failure to report while its batch hadn't
-     finished the action, as when it was interrupted or the batch
-     cancelled, has no answer for it: the outcome then comes of the caller
-     or the batch, the same for both paths, and an interrupt may come
-     before the full path's export. *)
-  else if not (Option.isSome (!fast_state)) andalso !HolbuildCommandSummary.exit_code = 1 andalso
-          null (!HolbuildCommandSummary.failures) then
-    detail := "outcomes: not compared, the batch didn't finish the action" :: !detail
-  else if not (!exported_once) then compare "action_bytes" false "the full path exported no action"
+  (* A build that stopped before the full path's export, as when it was
+     interrupted or failed to plan, made no choice to compare; one that
+     passed without exporting sent nothing the fast path would have. *)
+  else if not (!exported_once) then
+    if !HolbuildCommandSummary.exit_code = 0
+    then compare "action_bytes" false "the full path exported no action"
+    else detail := "outcomes: not compared, the build stopped before the full path's export" :: !detail
   else if not (List.exists (fn (field, matched) => field = "action_bytes" andalso matched) (!compared)) then ()
+  (* A batch that never finished the action, as when the build was
+     interrupted, or the batch cancelled or abandoned for a local build,
+     gave no answer for it: the build's outcome then comes of the caller or
+     of what the tail both paths share did instead. *)
+  else if not (Option.isSome (!fast_state)) then
+    detail := "outcomes: not compared, the batch didn't finish the action" :: !detail
   else
     let
       val perturbed =

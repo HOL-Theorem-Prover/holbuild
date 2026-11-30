@@ -58,6 +58,13 @@ class HeartbeatRequest(BaseModel):
     host: HostReport | None = None
 
 
+class PublishedRequest(BaseModel):
+    """A worker's report that the upload of the saved state an attempt answered before (``publication=pending``)
+    ended: ``ok`` if it finished, else it failed."""
+
+    ok: bool
+
+
 class ReportRequest(BaseModel):
     """A worker's report of its host while it doesn't claim, as while it waits for disk space."""
 
@@ -244,6 +251,8 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         action_class: Literal["build", "run"] = Query(default="build", alias="class"),
         speculative_loading: int | None = Query(default=None, ge=1, le=64),
         batch_id: UUID | None = Header(default=None, alias="Holbuild-Batch-Id"),
+        # The client checkout the batch comes from, as an opaque SHA-256: locality is kept per checkout.
+        checkout: str | None = Header(default=None, alias="Holbuild-Checkout", pattern="^[0-9a-f]{64}$"),
     ) -> dict[str, UUID]:
         started = time.monotonic()
         batch: Batch | None = None
@@ -260,7 +269,7 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
                 )
             return {"batch_id": await coordinator.submit(
                 batch, profile, action_class, max_heap_mb, fail_fast=fail_fast, priority=priority,
-                ahead_cap=speculative_loading, batch_id=batch_id,
+                ahead_cap=speculative_loading, batch_id=batch_id, checkout=checkout,
             )}
         finally:
             # Timed from before the body is read, so a slow upload or parse shows too.
@@ -430,6 +439,10 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
     @app.post("/v1/work/{attempt_token}/outlined", status_code=204, dependencies=worker)
     async def outlined(attempt_token: UUID) -> None:
         await coordinator.outlined(attempt_token)
+
+    @app.post("/v1/work/{attempt_token}/published", status_code=204, dependencies=worker)
+    async def published(attempt_token: UUID, body: PublishedRequest) -> None:
+        coordinator.published(attempt_token, body.ok)
 
     @app.post("/v1/work/{attempt_token}/complete", dependencies=worker)
     async def complete(attempt_token: UUID, request: Request) -> dict[str, bool]:

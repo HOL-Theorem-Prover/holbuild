@@ -14,6 +14,8 @@ source "$SCRIPT_DIR/../../lib.sh"
 # matched or why it declined.  Checks here are sampled unless they say not.
 export HOLBUILD_TEST_RESUBMIT_SAMPLE=1
 
+# check's own switch, never the caller's.
+unset REMOTE_ONLY
 tmpdir=$(make_temp_dir)
 cleanup() {
   rm -f "${state:-}/hang"
@@ -102,7 +104,8 @@ QED
 SML
 }
 
-# check NAME EXPECTED-EXIT [BUILD-ARGS...]: a remote check of BTheory, its
+# check NAME EXPECTED-EXIT [BUILD-ARGS...]: a remote check of BTheory
+# (--remote-only unless REMOTE_ONLY says otherwise), its
 # output in NAME.log, its command summary in NAME.json and its PID in NAME.pid;
 # it runs the binary itself, not the suite's timing wrapper, for its own
 # PID's record.
@@ -110,7 +113,7 @@ check() {
   local name=$1 code=$2 status=0
   shift 2
   (cd "$project" && echo "$BASHPID" > "$tmpdir/$name.pid" && HOLBUILD_COMMAND_RECORD="$tmpdir/$name.json" exec env HOLBUILD_COMMAND_RECORD_PID=$BASHPID \
-     "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" build --remote-exec "$coordinator" --remote-only "$@" BTheory) \
+     "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" build --remote-exec "$coordinator" ${REMOTE_ONLY---remote-only} "$@" BTheory) \
     > "$tmpdir/$name.log" 2>&1 || status=$?
   if [[ $status -ne $code ]]; then
     echo "$name exited $status, wanted $code" >&2
@@ -391,7 +394,7 @@ wait "$held_pid"
 kill "$gate_writer" 2>/dev/null || true
 wait "$gate_writer" 2>/dev/null || true
 shadow held-before state=submitted sampled=True matches=1 mismatches=0 fields.input_key=match \
-  fields.action_bytes=None "detail=outcomes: not compared, the batch didn't finish the action"
+  fields.action_bytes=None "detail=outcomes: not compared, the build stopped before the full path's export"
 held_cancelled held-before
 held_check held-after 23
 for _ in {1..600}; do
@@ -406,3 +409,36 @@ shadow held-after state=submitted sampled=True matches=2 mismatches=0 fields.inp
   fields.action_bytes=match "detail=outcomes: not compared, the batch didn't finish the action"
 held_cancelled held-after
 echo "PASS an interrupted check leaves the outcomes uncompared, before or after the export"
+
+# A batch cancelled under a check without --remote-only never finishes the
+# action, and the check builds it locally: the batch gave no answer to
+# compare.  The first check writes the record for this command line.
+write_b 24 'A bool'
+REMOTE_ONLY= check local-record 0
+touch "$state/cancelled"
+write_b 25 'A bool'
+REMOTE_ONLY= check cancelled 0
+rm "$state/cancelled"
+require_grep "building locally" "$tmpdir/cancelled.log"
+shadow cancelled state=submitted sampled=True matches=2 mismatches=0 fields.input_key=match \
+  fields.action_bytes=match "detail=outcomes: not compared, the batch didn't finish the action"
+echo "PASS a cancelled batch the check built locally leaves the outcomes uncompared"
+
+# A check interrupted while planning, held at a gate before the plan, made
+# no choice to compare; its batch is cancelled.
+plan_gate=$tmpdir/plan-gate
+mkfifo "$plan_gate"
+# The writer's open returns once the client opens the gate to read.
+( exec 3>"$plan_gate"; touch "$tmpdir/at-plan-gate"; sleep 600 ) &
+gate_writer=$!
+HOLBUILD_TEST_RESUBMIT_PLAN_GATE=$plan_gate held_check before-plan 26
+for _ in {1..600}; do [[ -e $tmpdir/at-plan-gate ]] && break; sleep 0.1; done
+[[ -e $tmpdir/at-plan-gate ]] || { echo "the check never reached the plan gate" >&2; exit 1; }
+kill -TERM "$(< "$tmpdir/before-plan.pid")"
+wait "$held_pid"
+kill "$gate_writer" 2>/dev/null || true
+wait "$gate_writer" 2>/dev/null || true
+shadow before-plan state=submitted sampled=True matches=0 mismatches=0 fields.action_bytes=None \
+  "detail=outcomes: not compared, the build stopped before the full path's export"
+held_cancelled before-plan
+echo "PASS a check stopped while planning leaves the outcomes uncompared"

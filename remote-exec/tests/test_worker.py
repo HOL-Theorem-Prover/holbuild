@@ -1588,18 +1588,22 @@ def test_ahead_wait_seconds_must_be_a_positive_whole_number(tmp_path: Path, serv
 
 
 @pytest.mark.parametrize(
-    ("field", "flag", "version", "passed"),
+    ("field", "value", "flag", "version", "passed"),
     [
-        ("pipeline", "--pipeline", "0.14.74", False),
-        ("pipeline", "--pipeline", "0.14.75", True),
-        ("last_host", "--last-host", "0.15.31", False),
-        ("last_host", "--last-host", "0.15.32", True),
+        ("pipeline", True, "--pipeline", "0.14.74", False),
+        ("pipeline", True, "--pipeline", "0.14.75", True),
+        ("last_host", True, "--last-host", "0.15.31", False),
+        ("last_host", True, "--last-host", "0.15.32", True),
+        ("checkout", "c" * 64, "--checkout", "0.15.33", False),
+        ("checkout", "c" * 64, "--checkout", "0.15.34", True),
     ],
 )
 def test_worker_passes_a_claim_s_flag_to_a_release_that_takes_it(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path], field: str, flag: str, version: str, passed: bool
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], field: str, value: object, flag: str, version: str,
+    passed: bool,
 ) -> None:
-    """A claim built pipelined, or from the theory's last host, adds its exec-action flag for a release that has it."""
+    """A claim built pipelined, from the theory's last host, or of a batch that named its checkout, adds its
+    exec-action flag (and the checkout) for a release that has it."""
     release_tarball(tmp_path / f"holbuild-{version}.tar.gz", version)
     server.specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
 
@@ -1608,12 +1612,15 @@ def test_worker_passes_a_claim_s_flag_to_a_release_that_takes_it(
         worker_args(tmp_path, server),
         releases(tmp_path, server),
         Protection(None, None),
-        {**claim(), field: True},
+        {**claim(), field: value},
         Phases(),
     )
 
     assert server.completed == [RECORD]
-    assert (flag in logs[1].read_text().split()) == passed
+    words = logs[1].read_text().split()
+    assert (flag in words) == passed
+    if passed and value is not True:
+        assert words[words.index(flag) + 1] == value
 
 
 @pytest.mark.parametrize(("version", "passed"), [("0.14.98", False), ("0.14.99", True)])

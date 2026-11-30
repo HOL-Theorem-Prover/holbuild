@@ -581,7 +581,16 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   takes nothing else ahead of them; a claim ahead of its batch that ranks
   before it (see Pipelining) still goes first. When
   the hold ends, the best-ranked waiting claim is woken for the build, and
-  no claim passes it over again. A wake
+  no claim passes it over again. A build whose theory's newest
+  checkpoints are still uploading from its last host (its result said
+  `publication=pending`) is held for that host, if kept, until the upload
+  ends, for at most 11 s from its first hold instead of 0.5 s; one held
+  when the result comes gets it from the next claim that leaves it, even
+  after its usual end; a hold that had already ended then isn't renewed. The upload ends when the worker posts
+  `published`, a later build of the theory (and checkout) saves checkpoints,
+  the host fails the theory's action for its own reasons, quarantines or goes
+  quiet, the coordinator restarts or the 11 s pass; then the builds held for
+  it go as at a hold's end. A wake
   for newly ready work goes to a waiting claim on a kept host holding the
   most of it, if more than the first in line, and a woken claim takes that
   build while it is still in the head's band and no other kept host holds
@@ -953,6 +962,15 @@ answer it never got (it timed out, or a proxy failed) under the same id makes
 no second copy. A retry that comes while the first is still being stored waits
 for it. holbuild sends one random id with every attempt of a submission.
 
+A `Holbuild-Checkout: <sha256>` header names the client checkout the batch
+comes from, as an opaque id (holbuild sends the SHA-256 of its host name and
+project root; any other value returns 422). The coordinator then keeps its theories'
+locality per checkout: the host that ran a theory's latest action that saved
+checkpoints, and the hosts that ran it, are those of this checkout's actions,
+so checkouts building the same theory at once each follow their own. A
+theory's dependency context is shared by every checkout. The coordinator
+remembers the checkouts of its latest 10,000 such batches.
+
 - 201 `{"batch_id": "<uuid>"}`
 - 400 when the batch is malformed (bad header or line, duplicate action, an
   edge to a theory outside the batch), or is a run batch with edges or
@@ -1079,7 +1097,11 @@ nested phase durations. Do not add their totals to obtain elapsed wall time.
   of it under way, waiting or woken (`last_not_waiting`), and after an ended
   hold, how often it claimed a build later (`last_reclaims`) and the
   milliseconds from the end of the first such hold until then
-  (`last_reclaim_ms_total`).
+  (`last_reclaim_ms_total`); pending uploads (`pending_registered`) by how
+  they ended (`pending_finished`, `pending_failed`, `pending_replaced`,
+  `pending_lost`, `pending_quarantined`, `pending_expired`), claims by the
+  uploading host meanwhile (`pending_hit`), and builds held for an upload,
+  once leased (`pending_held`, with `pending_held_ms_total` from the hold's start).
   The phases:
   ```json
   {"window_s": 600, "reports": 4210, "seconds": {"memory_wait": 0.0, "claim": 812.4, "idle": 0.0, "lease": 12.5, "release": 31.0, "before_hol": 40210.7, "hol": 52300.2, "after_hol": 44102.9, "exec": 0.0, "complete": 950.3, "after_result": 3020.4}}
@@ -1119,12 +1141,14 @@ the worker's report of its host, a host of `GET /v1/queue` without `age_s`, `qua
 with `cpu_idle_pct` measured since the worker's previous CPU sample, or null
 when that is under a second old)
 
-- 200 `{"attempt_token": "<uuid>", "batch_id": "<uuid>", "spec_sha256": "<sha256>", "input_key": "<sha256>", "theory": "<package>:<theory>", "lease_s": 120, "max_heap_mb": null, "ahead_parents": [{"input_key": "<sha256>", "spec_sha256": "<sha256>"}, …], "pipeline": false, "last_host": false}`:
+- 200 `{"attempt_token": "<uuid>", "batch_id": "<uuid>", "spec_sha256": "<sha256>", "input_key": "<sha256>", "theory": "<package>:<theory>", "lease_s": 120, "max_heap_mb": null, "ahead_parents": [{"input_key": "<sha256>", "spec_sha256": "<sha256>"}, …], "pipeline": false, "last_host": false, "checkout": null}`:
   `batch_id` is the batch the action belongs to, which the worker names in its log; `ahead_parents` lists the ancestors still building when the action was claimed ahead of them, each after its
   own such ancestors, and is empty for any other claim; `pipeline` asks the worker to build the action
   pipelined (see "Pipelining"); `last_host` says the claiming host ran the theory's latest action that saved
   checkpoints, so its worker passes `exec-action --last-host` (releases 0.15.32 and later) to try the failed
-  prefix it recorded before the remote cache's checkpoint index and candidate entries
+  prefix it recorded before the remote cache's checkpoint index and candidate entries; `checkout` is the
+  batch's `Holbuild-Checkout`, if any, which the worker passes as `exec-action --checkout` (releases
+  0.15.34 and later) so that the host keeps that record per checkout
 - 204 when nothing became ready for the tier within `wait_s`, with
   `Holbuild-Spilled: 1` when the claim's first tier isn't `standard` and the
   host it reported is an On-Demand burst host that claims fill after Spot
@@ -1154,7 +1178,10 @@ when the spec has one, a `checkpoint-saves=false` line when the spec says
 counts as allowed to save), a `checkpoint-target=true` line when the spec
 says `checkpoint-target=true` (a record without it counts as a non-target,
 which saves only a failed prefix), and to a `memory` failure a
-`max-heap-mb=<n>` line with the `--max-heap` it ran `exec-action` under
+`max-heap-mb=<n>` line with the `--max-heap` it ran `exec-action` under.
+A `publication=pending` line says the action answered before uploading the
+saved state it left (a record without it was uploaded first); its worker
+posts `published` (below) when the upload ends
 
 - 200 `{"accepted": true}`; for a lease its batch revoked, only the record's
   log is kept
@@ -1166,6 +1193,14 @@ which saves only a failed prefix), and to a `memory` failure a
 A worker that can't reach the coordinator or gets a 5xx, as while the
 coordinator restarts, retries a `complete` until the action's lease would run
 out.
+
+`POST /v1/work/<attempt_token>/published` with `{"ok": true|false}`, after a
+`complete` whose record said `publication=pending`, once the upload of its
+saved state finished (`true`) or failed
+
+- 204, also for a token that isn't its theory's pending publication (late,
+  repeated, replaced by a newer one, or from before a restart), which ends
+  nothing
 
 Migration `0014` adds `batches.priority`, with default 0. Before rolling back
 to a coordinator image predating it, stop the coordinator and use the new image
