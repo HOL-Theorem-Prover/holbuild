@@ -16401,14 +16401,14 @@ fun converge_modules remote {store, staging, modules, deadline} =
       in
         case (if fits publish_by then upload file else NONE) of
             SOME sha =>
-              if not remote_required then replace sha
-              else if not (fits publish_by) then NONE
+              if not (fits publish_by) then (local_fallback file; NONE)
               else
-                (* Uploading the blob can outlast another worker's repair. *)
+                (* Uploading the blob can outlast another host's repair. *)
                 (case HolbuildRemoteCache.required (fn () => lookup key) of
                      SOME current =>
-                       if current = broken then replace sha else take_existing module current (fn () => NONE)
-                   | NONE => NONE)
+                       if current = broken then replace sha
+                       else take_existing module current (fn () => (local_fallback file; NONE))
+                   | NONE => (local_fallback file; NONE))
           | NONE => (local_fallback file; NONE)
       end
     fun use_existing module text = take_existing module text (fn () => heal module text)
