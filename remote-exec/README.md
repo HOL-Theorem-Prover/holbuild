@@ -816,12 +816,17 @@ last `REMOTE_EXEC_SCALE_DOWN_HOLD_S` seconds. By default, all burst demand is
 admitted immediately.
 
 With a positive `REMOTE_EXEC_SCALE_UP_HOLD_S`, demand can raise the target
-immediately up to the greater of `REMOTE_EXEC_SCALE_UP_FREE_WORKERS` and the
-held worker count. Demand beyond that count must persist for the full
-scale-up hold before raising the target. Brief dips can keep a higher count
-while sustained waves keep renewing it. If demand stays choppy, an earlier
-qualifying wave eventually ages out of the replay window, which spans twice
-the sum of the two holds.
+immediately up to the greatest of `REMOTE_EXEC_SCALE_UP_FREE_WORKERS`, the
+held worker count and the slots of the burst hosts still live. Demand beyond
+that count, which needs new hosts, must persist for the full scale-up hold
+before raising the target. A live burst host is one not quarantined with a
+burst worker seen in the last two minutes; its slots are the most burst
+workers it ran at once (holding a lease or claiming) while live, so a host a
+dip partly drained is refilled at once when the next wave comes. A restarted
+coordinator learns them again from the workers running. Brief dips can keep a
+higher count while sustained waves keep renewing it. If demand stays choppy,
+an earlier qualifying wave eventually ages out of the replay window, which
+spans twice the sum of the two holds.
 
 Each scale check records raw demand in the database. A restarted coordinator
 replays those samples to compute the same target, and the cache pool keeps
