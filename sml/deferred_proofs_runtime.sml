@@ -471,6 +471,20 @@ struct
                  else ())
              (!queue)
 
+  (* How long a deferred proof may run after the export, in seconds. *)
+  fun deferred_proof_bound () =
+    let
+      val name = "HOLBUILD_DEFERRED_PROOF_TIMEOUT"
+      fun bad text = raise Fail (name ^ " must be a positive number of seconds, not \"" ^ text ^ "\"")
+    in
+      case OS.Process.getEnv name of
+          NONE => 600
+        | SOME text =>
+            case (CharVector.all Char.isDigit text, Int.fromString text) of
+                (true, SOME n) => if n > 0 then n else bad text
+              | _ => bad text
+    end
+
   fun prove_all threads =
     let
       val _ = check_finalised ()
@@ -485,28 +499,23 @@ struct
       val failed = ref []
       fun locked f = (Mutex.lock mutex; f () before Mutex.unlock mutex)
                      handle e => (Mutex.unlock mutex; raise e)
-      (* A proof that never ends here, though it ended in place (top-level
-         code after it changed state its tactic reads), would hold the
-         build forever: nothing raises, so the plain build never runs.
-         Past this bound, the phase ends and the theory builds plain. *)
-      val bound =
-        case OS.Process.getEnv "HOLBUILD_DEFERRED_PROOF_TIMEOUT" of
-            NONE => 600
-          | SOME text =>
-              case Int.fromString text of
-                  SOME n => if n > 0 then n else raise Fail ("HOLBUILD_DEFERRED_PROOF_TIMEOUT must be positive, not " ^ text)
-                | NONE => raise Fail ("HOLBUILD_DEFERRED_PROOF_TIMEOUT must be a positive integer, not " ^ text)
       (* The proofs being proved, by k, with their names and start times. *)
       val started = ref []
+      fun timed ({k, name, ...} : item) f =
+        let
+          fun finished () = locked (fn () => started := List.filter (fn (k', _, _) => k' <> k) (!started))
+        in
+          locked (fn () => started := (k, name, Time.now ()) :: !started);
+          (f () before finished ()) handle e => (finished (); raise e)
+        end
       fun take () =
         locked (fn () => case !items of
-                             (item as {k, name, ...} : item) :: rest =>
-                               (items := rest; started := (k, name, Time.now ()) :: !started; SOME item)
+                             item :: rest => (items := rest; SOME item)
                            | [] => NONE)
-      fun finished k = locked (fn () => started := List.filter (fn (k', _, _) => k' <> k) (!started))
       fun prove (item as {k, ...} : item) =
-        let val r = result k (prove_one types item)
-        in locked (fn () => results := r :: !results) end
+        timed item (fn () =>
+          let val r = result k (prove_one types item)
+          in locked (fn () => results := r :: !results) end)
       fun failure name msg = Fail ("deferred proof of " ^ name ^ " failed: " ^ msg)
       fun run item =
         prove item
@@ -514,29 +523,51 @@ struct
           let val msg = Feedback.exn_to_string e handle Interrupt => "interrupted"
           in locked (fn () => failed := (item, msg) :: !failed) end
       val count = Int.max (0, Int.min (threads, length (!items)))
+      fun worker () =
+        case take () of
+            SOME item => (run item; worker ())
+          | NONE => ()
       (* With several threads a proof can fail because another one raced it
          on some library's own cache (blastLib's compset, say), so each
          failed proof runs again alone before it fails the build. *)
-      fun retry (item as {name, ...} : item, msg) =
-        if count <= 1 then raise failure name msg
-        else
-          (HolbuildBoundedOutput.text (TextIO.stdErr, "deferred proof of " ^ name ^ " failed, retrying alone: " ^ msg ^ "\n");
-           prove item
-           handle e => raise failure name (Feedback.exn_to_string e ^ " (first run: " ^ msg ^ ")"))
-      val running = ref count
-      fun worker () =
-        case take () of
-            SOME (item as {k, ...} : item) => (run item; finished k; worker ())
-          | NONE => locked (fn () => (running := !running - 1; ConditionVar.broadcast cv))
-      fun overdue () =
+      val retry_failure = ref NONE
+      fun retry_alone [] = ()
+        | retry_alone ((item as {name, ...} : item, msg) :: rest) =
+            let
+              val proved =
+                (HolbuildBoundedOutput.text (TextIO.stdErr, "deferred proof of " ^ name ^ " failed, retrying alone: " ^ msg ^ "\n");
+                 prove item;
+                 true)
+                handle e =>
+                  (locked (fn () => retry_failure := SOME (failure name (Feedback.exn_to_string e ^ " (first run: " ^ msg ^ ")")));
+                   false)
+            in
+              if proved then retry_alone rest else ()
+            end
+      val running = ref 0
+      fun overdue bound =
         List.find (fn (_, _, at) => Time.now () - at >= Time.fromSeconds (Int.toLarge bound)) (!started)
-      (* Once a proof is overdue, the others aren't waited for, and its
-         thread is left to the process's exit. *)
-      fun wait () =
+      fun wait bound =
         if !running = 0 then NONE
-        else case overdue () of
+        else case overdue bound of
                  SOME (_, name, _) => SOME name
-               | NONE => (ignore (ConditionVar.waitUntil (cv, mutex, Time.now () + Time.fromSeconds 1)); wait ())
+               | NONE => (ignore (ConditionVar.waitUntil (cv, mutex, Time.now () + Time.fromSeconds 1)); wait bound)
+      (* Runs BODY on THREADS threads and waits for them.  A proof that
+         never ends here, though it ended in place (top-level code after it
+         changed state its tactic reads), would hold the build forever:
+         nothing raises, so the plain build never runs.  So one running
+         past BOUND seconds fails the phase at once, and the theory builds
+         plain; the other threads aren't waited for, and its own is left
+         to the process's exit. *)
+      fun watched bound threads body =
+        (running := threads;
+         List.app (fn _ => ignore (Thread.fork (fn () =>
+                     (body (); locked (fn () => (running := !running - 1; ConditionVar.broadcast cv))), [])))
+                  (List.tabulate (threads, fn i => i));
+         Mutex.lock mutex;
+         case wait bound before Mutex.unlock mutex of
+             SOME name => raise Fail ("deferred proof of " ^ name ^ " ran past " ^ Int.toString bound ^ " s")
+           | NONE => ())
       (* A change to the theory now would come after its export, unlike in
          a build that runs each proof in place. *)
       val change = ref NONE
@@ -548,11 +579,19 @@ struct
       Theory.register_hook (listener, record);
       if in_place then results := prove_in_place types (!items)
       else
-        (List.app (fn _ => ignore (Thread.fork (worker, []))) (List.tabulate (count, fn i => i));
-         Mutex.lock mutex;
-         case wait () before Mutex.unlock mutex of
-             SOME name => raise Fail ("deferred proof of " ^ name ^ " ran past " ^ Int.toString bound ^ " s")
-           | NONE => List.app retry (rev (!failed)));
+        let val bound = deferred_proof_bound ()
+        in
+          watched bound count worker;
+          case rev (!failed) of
+              [] => ()
+            | (all as ({name, ...} : item, msg) :: _) =>
+                if count <= 1 then raise failure name msg
+                else
+                  (watched bound 1 (fn () => retry_alone all);
+                   case !retry_failure of
+                       SOME e => raise e
+                     | NONE => ())
+        end;
       ignore (Listener.remove_listener Theory.delta_hook listener);
       (* In place, each proof's writes were checked before the next restore. *)
       case (!change, if in_place then NONE else changed_thydata live) of
