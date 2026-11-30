@@ -2993,7 +2993,9 @@ class Coordinator:
         loop.call_later(PUBLICATION_CAP_SECONDS, self._expire_publication, theory, publication)
         for head, hold in list(self.holds.items()):
             if hold[2] == theory and now < hold[1]:
-                # The claim woken goes round again, so a hold it leaves the build by is lengthened (see _held).
+                # The claim woken goes round again, so a hold it leaves the build by is lengthened (see _held); so
+                # does a claim under way that left the build already, as made_ready changed.
+                self.made_ready += 1
                 self._wake_holder(head[1], head[0], theory, {host_id})
                 self._wake_at_hold_end(head, hold)
 

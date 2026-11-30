@@ -1638,6 +1638,40 @@ async def test_a_claim_that_an_upload_s_end_overtakes_takes_the_build_without_wa
     assert claimed is not None and claimed.theory == "pkg:b"
 
 
+async def test_a_claim_under_way_when_its_theory_s_upload_becomes_pending_holds_the_build_until_it_ends(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """host-3's claim leaves ``b1`` to host-1, which runs ``b0`` of ``b``, for the usual hold; ``b0`` fails with its
+    upload pending before the claim waits: the claim holds ``b1`` until the upload ends, not the usual hold."""
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
+    ran_on(coordinator, "b", "host-1")
+    await submit_as(http, "b0", "b")
+    running = await claim_on(http, "host-1")
+    assert running is not None
+    held = await submit_as(http, "b1", "b")
+    pended = False
+
+    async def upload_pends_once_held() -> bool:
+        nonlocal pended
+        if not pended and (held, "standard") in coordinator.holds:
+            pended = True
+            cache.keys.add(ac_key("b0"))
+            record = result("b0", "failed", "proof", deps_key=D1, publication="pending")
+            assert (await complete(http, running["attempt_token"], record)).status_code == 200
+        return False
+
+    claim = asyncio.create_task(
+        coordinator.claim(["standard"], "host-3-w", 30, upload_pends_once_held, host_id="host-3")
+    )
+    await asyncio.sleep(2 * coordinator_module.LOCALITY_HOLD_SECONDS)
+    assert pended and not claim.done()
+
+    await published(http, running["attempt_token"])
+    claimed = await claim
+
+    assert claimed is not None and claimed.theory == "pkg:b"
+
+
 async def test_a_hold_that_ended_is_not_held_again_for_an_upload_registered_after(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
 ) -> None:
