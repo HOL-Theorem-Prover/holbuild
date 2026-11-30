@@ -7,7 +7,8 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+server_pid=
+trap '[[ -z $server_pid ]] || kill "$server_pid" 2>/dev/null; cleanup_temp_dir "$tmpdir"' EXIT
 use_case_cache "$tmpdir/cache"
 project=$tmpdir/project
 mkdir -p "$project/src"
@@ -127,11 +128,36 @@ require_grep 'module-cache hits=1 misses=2' "$log"
 module_cache=$HOLBUILD_CACHE/theory-modules
 test "$(find "$module_cache" -name '*.pmo' | wc -l)" -eq 3
 
+# With no remote cache, D's child loads its parents from a cold store's
+# .dat files and writes their modules itself.
 rm -rf "$module_cache"
 rebuild "$tmpdir/cold.log"
 require_grep 'module-cache hits=0 misses=3' "$log"
 rebuild "$tmpdir/warm.log"
 require_grep 'module-cache hits=3 misses=0' "$log"
+# With one, a cold store is filled before D's child starts, run after run
+# (here one module a run), which then loads every parent from its module.
+export HOLBUILD_TEST_MODULE_WRITER_LIMIT=1 HOLBUILD_TEST_MODULE_MIN_MISSING=1
+start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
+rm -rf "$module_cache"
+HOLBUILD_REMOTE_CACHE_URL=$remote_url rebuild "$tmpdir/cold-remote.log"
+require_grep 'module-cache hits=3 misses=0' "$log"
+# A deps heap on disk doesn't stop the fill before a child that preloads
+# afresh all the same, here under --skip-checkpoints.
+printf '\n' >> "$project/src/DScript.sml"
+(cd "$project" && "$HOLBUILD_BIN" --cache-dir ../cache -j1 build DTheory) > "$tmpdir/heap.log" 2>&1 ||
+  { cat "$tmpdir/heap.log" >&2; exit 1; }
+[[ -n $(find "$project/.holbuild/checkpoints" -name deps_loaded.save) ]] ||
+  { echo 'D saved no deps heap' >&2; exit 1; }
+rm -rf "$module_cache"
+HOLBUILD_REMOTE_CACHE_URL=$remote_url rebuild "$tmpdir/cold-remote-heap.log"
+require_grep 'module-cache hits=3 misses=0' "$log"
+# A run that can't share what it wrote, with the cache unreachable, is the
+# last.
+rm -rf "$module_cache"
+HOLBUILD_REMOTE_CACHE_URL=http://127.0.0.1:1 rebuild "$tmpdir/cold-dead-remote.log"
+require_grep 'module-cache hits=1 misses=2' "$log"
+unset HOLBUILD_TEST_MODULE_WRITER_LIMIT HOLBUILD_TEST_MODULE_MIN_MISSING
 
 find "$module_cache" -name '*.pmo' -delete
 rebuild "$tmpdir/missing.log"

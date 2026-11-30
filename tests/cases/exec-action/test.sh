@@ -612,30 +612,13 @@ SML
     }
   done
   # Another host with worker c's paths, and so its toolchain, fetches
-  # the modules worker c published instead of writing them...
+  # the modules worker c published before its first child, which loads A
+  # and B from them.
   mv "$tmpdir/worker-c" "$tmpdir/worker-c.first"
   worker c "$(spec_for "$tmpdir/batch-f.txt" worker:FTheory)"
   expect c 1 "status=failed" "failure=proof"
   rm "$project/src/FScript.sml"
-  require_grep 'modules_installed=0/[1-9][0-9]* modules_probed=[1-9][0-9]* modules_fetched=[1-9]' "$tmpdir/c.log"
-  # ... and its next child loads A and B from them.
-  cat > "$project/src/GScript.sml" <<'SML'
-Theory G
-Ancestors B
-
-val _ = if length (PolyML.SaveState.showLoadedModules ()) >= 2 then ()
-        else raise Fail "G's child loaded no theory modules"
-
-Theorem g_thm:
-  T
-Proof
-  ACCEPT_TAC b_thm
-QED
-SML
-  hb action-spec --upload GTheory > "$tmpdir/batch-g.txt"
-  worker c "$(spec_for "$tmpdir/batch-g.txt" worker:GTheory)"
-  expect c 0 "status=built"
-  rm "$project/src/GScript.sml"
+  require_grep 'holmodhitn=2 holmodmissn=0 holmodwriten=0' "$tmpdir/c.log"
   rm -rf "$tmpdir/worker-c"
   mv "$tmpdir/worker-c.first" "$tmpdir/worker-c"
 elif [[ ! -e "$HOLDIR/tools-poly/poly/theory_modules.ML" ]]; then

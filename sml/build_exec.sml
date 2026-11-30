@@ -5107,6 +5107,14 @@ fun set_attached_child join = Thread.setLocal (attached_child_tag, join)
 fun take_attached_child () =
   Option.join (Thread.getLocal attached_child_tag) before set_attached_child NONE
 
+(* Set by a local build (build_theory) for its theory's runs on the same
+   thread: what to do before a child that preloads the theory's
+   dependencies afresh, its first run's or a retry's. *)
+val fresh_preload_fill_tag : (unit -> unit) option Universal.tag = Universal.tag ()
+
+fun fill_before_fresh_preload () =
+  Option.app (fn fill => fill ()) (Option.join (Thread.getLocal fresh_preload_fill_tag))
+
 (* exec-action --share-heaps: whether a theory run's preload hands the deps
    heap it saves to the parent before the script runs, and the SHA-256 the
    parent took, the only deps heap of the action's own it publishes. *)
@@ -5294,7 +5302,10 @@ fun run_theory_action check_cancelled speculative_log cache_allowed policy tc ro
     val run_spec = write_theory_script capture (if speculative andalso proof_steps_enabled policy then SOME (has_suspension_pruning tc) else NONE) policy root checkpoint_root base_context action source_text
                                     theorem_checkpoints declaration_checkpoints termination_diagnostics script_start preload timeout_marker
     val fresh_preload = #files run_spec = [preload, script_start]
-    val _ = if not (Option.isSome attached) andalso fresh_preload then !before_fresh_preload () else ()
+    val _ =
+      if not (Option.isSome attached) andalso fresh_preload then
+        (!before_fresh_preload (); fill_before_fresh_preload ())
+      else ()
     (* A speculative child runs no checkpoints, so it starts from the
        preload, which then also loads the runtime its deferred proofs use. *)
     val _ =
@@ -6626,6 +6637,15 @@ fun restore_local_heap tc heap_context base_context checkpoint_root (action : th
         | NONE => NONE
   end
 
+(* Fills the toolchain's theory module store for the theories a child
+   loads (WANTED, as an action spec gives them), before a local build's
+   child that preloads them afresh (fill_module_store_before_child, set
+   once fill_module_store is defined). *)
+val fill_modules_before_child =
+  ref (fn (_ : {root : string, tc : HolbuildToolchain.t,
+                wanted : {deps : {target : string, stem : string, key : string} list,
+                          loads : theory_load list}}) => ())
+
 (* Builds a theory from its source in the project: runs its theory action with
    the project's artifact root as action root, then puts the extra outputs in
    the source tree and writes the theory's local load manifests. *)
@@ -6645,6 +6665,20 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
       Option.mapPartial
         (fn heap_context => restore_local_heap tc heap_context base_context checkpoint_root action)
         heap_context
+    (* A child that loads its dependencies afresh loads them from their
+       theory modules, not into its own heap from their .dat files. *)
+    fun fill () =
+      !fill_modules_before_child
+        {root = root, tc = tc,
+         wanted = {deps = map (fn dep => {target = package dep ^ ":" ^ logical_name dep, stem = load_stem dep,
+                                          key = HolbuildBuildPlan.input_key_for keys dep})
+                              (project_theory_deps plan node),
+                   loads = #loads action}}
+    fun run_action () =
+      (Thread.setLocal (fresh_preload_fill_tag, if cache_allowed then SOME fill else NONE);
+       build_theory_action cache_allowed policy tc root checkpoint_root base_context action
+       before Thread.setLocal (fresh_preload_fill_tag, NONE))
+      handle e => (Thread.setLocal (fresh_preload_fill_tag, NONE); raise e)
     val deps_loaded = deps_loaded_path (action_checkpoint_base checkpoint_root action) (#deps_key action)
     val prior = file_stamp deps_loaded
     (* Also after a failure: a stored heap HOL couldn't resume from was
@@ -6652,9 +6686,7 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
     fun publish_heap () =
       Option.app (fn heap_context => publish_local_heap tc heap_context action deps_loaded prior placed)
                  heap_context
-    val generated_metadata =
-      build_theory_action cache_allowed policy tc root checkpoint_root base_context action
-      handle e => (publish_heap (); raise e)
+    val generated_metadata = run_action () handle e => (publish_heap (); raise e)
     val _ = publish_heap ()
     val stage = action_stage root action
     val extra_output_paths = source_extra_output_paths plan node
@@ -16264,7 +16296,7 @@ fun install_downloaded_module store (file as {src, ...}) =
 fun fetch_published_modules remote {store, staging, wanted, deadline} =
   let
     val remote_required = !HolbuildRemoteCache.fail_closed
-    val probe_by = if remote_required then module_confirmation_reserve deadline else deadline
+    val probe_by = module_confirmation_reserve deadline
     val probes = ref 0
     val installed = ref 0
     val unpublished = ref ([] : string list)
@@ -16281,10 +16313,9 @@ fun fetch_published_modules remote {store, staging, wanted, deadline} =
       let fun get () = HolbuildRemoteCache.probe_action remote key
       in
         count (fn () => probes := !probes + 1);
-        case (if remote_required then HolbuildRemoteCache.revalidating get else get ()) of
+        case HolbuildRemoteCache.revalidating get of
             {found = NONE, missing = true} => count (fn () => unpublished := name :: !unpublished)
-          | {found = SOME text, ...} =>
-              if remote_required then count (fn () => observed := item :: !observed) else fetch name text
+          | {found = SOME _, ...} => count (fn () => observed := item :: !observed)
           | _ => ()
       end
     fun confirm (name, key) =
@@ -16306,13 +16337,16 @@ fun fetch_published_modules remote {store, staging, wanted, deadline} =
 
 datatype module_confirmation = WrittenModule | ObservedModule of {src : string, name : string}
 
-(* A worker stores only modules published in the remote cache. Its one
-   URL can be a host cache in front of a shared store, so confirm even a
-   single-node write. The standalone writer keeps its local fallback. *)
+(* Stores a module only once the remote cache's entry for it is read back:
+   its one URL can be a host cache in front of a shared store, and two
+   hosts that both found no entry can both write one (put_action_if is not
+   atomic), so even a single-node write is confirmed, and the entry read
+   back wins.  A worker stores only modules published there; a local
+   build stores its own module when it can't publish or confirm it. *)
 fun converge_modules remote {store, staging, modules, deadline} =
   let
     val remote_required = !HolbuildRemoteCache.fail_closed
-    val publish_by = if remote_required then module_confirmation_reserve deadline else deadline
+    val publish_by = module_confirmation_reserve deadline
     fun fits limit = module_transfer_fits remote_required limit
     val mutex = Mutex.mutex ()
     val installed = ref []
@@ -16336,10 +16370,6 @@ fun converge_modules remote {store, staging, modules, deadline} =
           | HolbuildCacheBackend.AlreadyPresent => SOME sha
           | _ => NONE
       end
-    fun finish_put (file, key, text) =
-      if remote_required orelse length (HolbuildRemoteCache.action_urls remote key) > 1
-      then SOME (file, key, text, WrittenModule)
-      else (published_one (); install_own file; NONE)
     fun download limit file text =
       case module_file_theory_part file of
           SOME wanted => HolbuildRemoteCache.required (fn () =>
@@ -16349,9 +16379,7 @@ fun converge_modules remote {store, staging, modules, deadline} =
       if install_downloaded_module store downloaded then count (fn () => won := file :: !won) else ()
     fun take_existing (file, key) text repair =
       case download publish_by file text of
-          DownloadedModule downloaded =>
-            if remote_required then SOME (file, key, text, ObservedModule downloaded)
-            else (install_winner file downloaded; NONE)
+          DownloadedModule downloaded => SOME (file, key, text, ObservedModule downloaded)
         | MissingModuleBlob => repair ()
         | UnusableModuleEntry => NONE
     fun heal (module as (file, key)) broken =
@@ -16362,21 +16390,20 @@ fun converge_modules remote {store, staging, modules, deadline} =
             if fits publish_by andalso
                HolbuildRemoteCache.replace_action_everywhere remote {key = key, text = text}
                = HolbuildCacheBackend.Published
-            then if remote_required then SOME (file, key, text, WrittenModule)
-                 else (published_one (); install_own file; NONE)
+            then SOME (file, key, text, WrittenModule)
             else (local_fallback file; NONE)
           end
       in
         case (if fits publish_by then upload file else NONE) of
             SOME sha =>
-              if not remote_required then replace sha
-              else if not (fits publish_by) then NONE
+              if not (fits publish_by) then (local_fallback file; NONE)
               else
-                (* Uploading the blob can outlast another worker's repair. *)
+                (* Uploading the blob can outlast another host's repair. *)
                 (case HolbuildRemoteCache.required (fn () => lookup key) of
                      SOME current =>
-                       if current = broken then replace sha else take_existing module current (fn () => NONE)
-                   | NONE => NONE)
+                       if current = broken then replace sha
+                       else take_existing module current (fn () => (local_fallback file; NONE))
+                   | NONE => (local_fallback file; NONE))
           | NONE => (local_fallback file; NONE)
       end
     fun use_existing module text = take_existing module text (fn () => heal module text)
@@ -16396,7 +16423,7 @@ fun converge_modules remote {store, staging, modules, deadline} =
                         case HolbuildRemoteCache.revalidating (fn () =>
                                HolbuildRemoteCache.put_action_if (fn () => fits publish_by)
                                  remote HolbuildCacheBackend.PutIfAbsent {key = key, text = text}) of
-                            HolbuildCacheBackend.Published => finish_put (file, key, text)
+                            HolbuildCacheBackend.Published => SOME (file, key, text, WrittenModule)
                           | HolbuildCacheBackend.Conflict at =>
                               if at <> hd (HolbuildRemoteCache.action_urls remote key)
                               then (local_fallback file; NONE)
@@ -16406,7 +16433,13 @@ fun converge_modules remote {store, staging, modules, deadline} =
                     end
     fun read_back (file, key, text, pending) =
       let
-        fun unconfirmed () = if remote_required then () else (published_one (); install_own file)
+        (* A local build keeps a module it couldn't confirm. *)
+        fun unconfirmed () =
+          if remote_required then ()
+          else
+            case pending of
+                ObservedModule downloaded => install_winner file downloaded
+              | WrittenModule => (published_one (); install_own file)
         fun confirmed () =
           case pending of
               ObservedModule downloaded => install_winner file downloaded
@@ -16854,15 +16887,15 @@ fun write_missing_modules remote root tc wanted deadline =
          (file = module_store_base_theories andalso not (isSome base_theories))
       then FS.rename {old = Path.concat (output, file), new = Path.concat (store, file)}
       else ()
-    (* Reserve time to publish the child's finished modules, when the
-       child can still get its minimum running time. *)
+    (* Reserve time to publish and confirm the child's finished modules,
+       when the child can still get its minimum running time. *)
     fun child_deadline () =
       let
         val now = Time.now ()
         fun earliest (a, b) = if Time.< (a, b) then a else b
         val limit = earliest (Time.+ (now, module_writer_time), deadline)
         val publish_by =
-          Time.- (Time.+ (deadline, module_publish_grace),
+          Time.- (module_confirmation_reserve (Time.+ (deadline, module_publish_grace)),
                   Time.fromSeconds (Int.toLarge HolbuildRemoteCache.stall_timeout_seconds + 2))
       in
         (* With fail_closed, an open breaker raises rather than says the
@@ -17041,6 +17074,39 @@ fun fill_module_store remote root tc wanted deadline =
      probed = probed, fetched = fetched, published = published, trace = trace}
   end
 
+(* Before a local build's child (build_theory), with a remote cache that
+   is on: fills the store as a worker does after an action, run after run,
+   each as long as a worker's (a deep cone takes several), while a run
+   shares what it stores: until one fetches and publishes no module, or the
+   cache goes off.  Its gates leave a store that
+   lacks fewer than module_writer_min_missing of WANTED's modules as it
+   is.  Writing the modules costs the run that writes them more than its
+   child saves by loading them; only a remote cache spreads that over later
+   runs and hosts.  Without one, the child's own loader writes a few as
+   before. *)
+fun fill_module_store_before_child {root, tc, wanted} =
+  case HolbuildRemoteCacheConfig.url () of
+      NONE => ()
+    | SOME url =>
+        let
+          val remote = HolbuildRemoteCache.remote url
+          fun cache_on () =
+            not (HolbuildRemoteCache.disabled () handle HolbuildRemoteCache.Unavailable _ => true)
+          fun fill () =
+            if not (cache_on ()) then ()
+            else
+              let
+                val {fetched, published, ...} =
+                  fill_module_store remote root tc wanted (Time.+ (Time.now (), module_writer_budget))
+              in
+                if fetched + published > 0 then fill () else ()
+              end
+        in
+          fill ()
+        end
+
+val _ = fill_modules_before_child := fill_module_store_before_child
+
 (* The modules of a store whose remote cache entries were looked up and
    found missing (prefetch_modules), one `<theory>-<.dat SHA-1>.pmo` name
    and the time it was looked up, in seconds, per line.  A line older than
@@ -17072,10 +17138,14 @@ val module_prefetch_time = Time.fromSeconds (Int.toLarge HolbuildRemoteCache.sta
    loads (WANTED, as for fill_module_store) that another host published.
    A new store (for a new toolchain, or under a new name) would otherwise
    leave the action, and the deps heap it saves, without modules, until
-   the writer ran after enough results.  Only when the store has its base
-   theories and lacks module_writer_min_missing or more modules not
-   already found unpublished; it waits a little for the store's writer
-   lock, and goes on without it. *)
+   the writer ran after enough results.  Only when the store lacks
+   module_writer_min_missing or more modules not already found
+   unpublished; before a writer has recorded the store's base theories,
+   those count as missing too, and are found unpublished once.  It waits
+   a little for the store's writer lock, so that actions starting
+   together fetch a module once, and then goes on without it: installs
+   are first-wins (install_module), and a writer can hold the lock for a
+   minute. *)
 fun prefetch_modules remote root tc wanted =
   if not (module_writer_supported tc) then ()
   else
@@ -17087,7 +17157,7 @@ fun prefetch_modules remote root tc wanted =
         if file_exists probed_file then probed_missing_lines (Time.now ()) (read_text probed_file) else []
       fun unprobed () =
         let
-          val {expected, base_theories, ...} = expected_modules root tc wanted
+          val {expected, ...} = expected_modules root tc wanted
           val known =
             Binaryset.addList
               (Binaryset.empty String.compare,
@@ -17095,7 +17165,7 @@ fun prefetch_modules remote root tc wanted =
                map (hd o String.tokens Char.isSpace) (probed ()))
           val missing = List.filter (fn (e, _) => not (Binaryset.member (known, e))) expected
         in
-          if isSome base_theories andalso length missing >= module_writer_min_missing () then missing else []
+          if length missing >= module_writer_min_missing () then missing else []
         end
       val give_up = Time.+ (Time.now (), module_prefetch_lock_wait)
       fun acquire () =
@@ -17131,7 +17201,7 @@ fun prefetch_modules remote root tc wanted =
       if null (unprobed ()) then ()
       else
         case acquire () of
-            NONE => ()
+            NONE => fetch ()
           | SOME lock =>
               ((if HolbuildFileLock.at_path lock then fetch () else ()) before HolbuildFileLock.release lock)
               handle e => (HolbuildFileLock.release lock; raise e)
