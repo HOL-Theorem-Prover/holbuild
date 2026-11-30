@@ -2405,28 +2405,39 @@ dependency facts, and the parts of its action that the script's text doesn't
 decide. The next such build first computes from the record alone the action
 it would send, checking the record's files and directories with `stat` as the
 plan record does, hashing the script, and analysing it again when its hash
-moved. This fast path runs in shadow mode: the full path still plans, sends
-and decides every build, and the summary's `resubmit_shadow` says how the
-two compared. `state` is `declined` with a `reason` when the fast path
-couldn't take the build (no record, a changed toolchain, action toolchain
+moved. When it can, this fast path uploads the action's spec, script and
+scratch inputs and sends its batch before planning; the plan is made while
+the batch runs, and the build then follows the batch, restores its outputs
+and reports a failure as any other. A plan whose input key for the theory
+differs from the fast path's has the batch cancelled and sends its own. The
+fast path's batch carries no dependencies, so when it comes back for a
+missing input the full path's export sends the next batch, publishing the
+local entries it needs, before anything is rebuilt.
+The summary's `resubmit_shadow` says how it went. `state` is `submitted`
+when the fast path's batch decided the build, and `declined` with a `reason`
+when the full path did (no record, a changed toolchain, action toolchain
 key, runtime, command line or scratch inputs, a changed file, directory or
-file mode, changed dependency facts, a batch that came back for missing inputs, an edit that
-landed while the build ran, or a full path that sent no action as the
-theory's outputs are current or a cache holds it, under the fast path's
-input key), and `compared`
-otherwise; a full path that sent no action otherwise, or one other than the
-fast path's, is an `action_bytes` mismatch. `fields` gives
-`match` or `mismatch` for `action_bytes` (the action's input key, spec and
-blobs), `verdict`, `diagnostics`, `exit_status` and `json_events`, counted in
-`matches` and `mismatches`, with `detail` saying what differed, and
-`fast_ms` is the fast path's time. Both paths share one batch, so the fast
-path's verdict and exit status are the batch's answer for its action, and
-its diagnostics and events are the build's own: those can differ from the
-full path's only when the script changed while the build ran. A build
-whose batch never finished the action, as when it was interrupted, or the
-batch was cancelled and the build went on locally, leaves the outcomes
-uncompared, and `detail` says so; so does one that failed before the full
-path's export, as when it was interrupted while planning.
+file mode, changed dependency facts, an action the local or remote cache
+already holds or whose outputs are current here, a batch that came back for
+missing inputs, a plan whose input key differs, or an edit that landed
+before the plan was made). An interrupt or a failure before the build
+follows the batch cancels it. One build in ten is `sampled`: it also runs
+the full path's export, with the theory forced, sending nothing, and
+compares; a full path that passed without exporting an action, exported one
+other than the fast path's, or whose export failed, is an `action_bytes`
+mismatch. `fields` gives `match` or
+`mismatch` for `input_key` (the plan's against the fast path's, on every
+submitted build) and, when sampled, `action_bytes` (the action's input key,
+spec and blobs), `verdict` and `exit_status`, counted in `matches` and `mismatches`, with `detail` saying what differed,
+and `fast_ms` is the fast path's time. Both paths share one batch, so the
+fast path's verdict and exit status are the batch's answer for its action,
+except where the tail both share asks for a local build (exit 75, as for a
+worker out of memory), which it would on either path. When the script changed while the batch ran,
+or the batch never finished the action (as when the build was interrupted,
+or the batch was cancelled and the build went on locally), the outcomes
+aren't compared, and `detail` says so. A build that failed before the full
+path's export, as when it was interrupted while planning, isn't compared at
+all: it has no `action_bytes` field, and `detail` says so.
 
 Supervisors can set `HOLBUILD_COMMAND_RECORD` to a destination file and
 `HOLBUILD_COMMAND_RECORD_PID` to the process ID which will exec holbuild.
