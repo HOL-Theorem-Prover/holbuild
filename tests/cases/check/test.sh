@@ -664,6 +664,7 @@ if find "$project/.holbuild" -name '*.save' -print -quit | grep -q .; then
 fi
 (cd "$project" && HOLBUILD_PROMOTE_PRELOAD_BYTES=0 "$HOLBUILD_BIN" build --skip-checkpoints PromoteBuildTheory) \
   > "$tmpdir/promote-build.log" 2>&1
+require_file "$(child_log PromoteBuildTheory)"
 require_no_grep 'holbuild preload' "$(child_log PromoteBuildTheory)"
 # A theory check builds pipelined (outline first, or ahead of a parent)
 # promotes too.
