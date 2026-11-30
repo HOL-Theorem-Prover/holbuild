@@ -184,6 +184,8 @@ expect_restore() {
   local key_prefix=$((16#${tool_key:0:12}))
   local context_prefix=$((16#${tool_context_key:0:12}))
   require_grep "^phase-ms=.*,toolcachekey:$key_prefix,toolcachefallback:0,toolcachefiles:$2,toolcachecontextkey:$context_prefix," "$result"
+  # The shared heap key's inputs: the same dependency outputs digest.
+  require_grep "^phase-ms=.*,heapdepsout:$((16#${deps_output:0:12})),heaploads:[0-9]*,heapskipn:[0-9]*,heaprest:[0-9]*," "$result"
 }
 expect_restore v1 0
 

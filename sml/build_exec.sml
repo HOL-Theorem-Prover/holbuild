@@ -13903,20 +13903,26 @@ fun place_shared_blob remote store heap {sha, dst, save} =
     if from_store () then () else (fetch (); place ())
   end
 
+(* What shared_heap_key hashes besides the deps key: the digest of the
+   action's loads, and the lines of the rest. *)
+fun shared_heap_key_parts tc root (action : theory_action) =
+  {preload = HolbuildHash.string_sha256
+               (String.concatWith "\n" (map (theory_load_line root) (#loads action)) ^ "\n"),
+   rest = ["toolchain-exact=" ^ HolbuildToolchain.toolchain_key tc,
+           "holdir=" ^ FS.fullPath (#holdir tc),
+           "action-root=" ^ FS.fullPath root,
+           "platform=" ^ String.concatWith " "
+                           (map HolbuildHolSharedCache.platform_value
+                                ["uname -s", "uname -m", "getconf GNU_LIBC_VERSION"]),
+           "runtime=" ^ heap_runtime_identity ()]}
+
 fun shared_heap_key tc root (action : theory_action) =
-  HolbuildHash.string_sha256
-    (String.concatWith "\n"
-       ["holbuild-shared-heap-v1",
-        "deps-key=" ^ #deps_key action,
-        "preload=" ^ HolbuildHash.string_sha256
-                       (String.concatWith "\n" (map (theory_load_line root) (#loads action)) ^ "\n"),
-        "toolchain-exact=" ^ HolbuildToolchain.toolchain_key tc,
-        "holdir=" ^ FS.fullPath (#holdir tc),
-        "action-root=" ^ FS.fullPath root,
-        "platform=" ^ String.concatWith " "
-                        (map HolbuildHolSharedCache.platform_value
-                             ["uname -s", "uname -m", "getconf GNU_LIBC_VERSION"]),
-        "runtime=" ^ heap_runtime_identity ()] ^ "\n")
+  let val {preload, rest} = shared_heap_key_parts tc root action
+  in
+    HolbuildHash.string_sha256
+      (String.concatWith "\n"
+         (["holbuild-shared-heap-v1", "deps-key=" ^ #deps_key action, "preload=" ^ preload] @ rest) ^ "\n")
+  end
 
 fun shared_checkpoint_key heap_key kind checkpoint_key =
   HolbuildHash.string_sha256
@@ -17530,6 +17536,20 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         dir
       end
     val tool_cache_restore = ref (NONE : {key : string, context_key : string option, files : int} option)
+    (* The inputs of the shared heap key of the action built last, for the
+       result's phases: the deps' output key (with early cutoff), the
+       loads' digest, how many of the spec's loads the cutoff skipped, and
+       a digest of the key's other lines. *)
+    val heap_key_inputs =
+      ref (NONE : {deps_output : string option, preload : string, skipped : int, rest : string} option)
+    fun note_heap_key_inputs tc (spec : action_spec) (cutoff : early_cutoff option) (action : theory_action) =
+      let val {preload, rest} = shared_heap_key_parts tc root action
+      in
+        heap_key_inputs :=
+          SOME {deps_output = Option.map #deps_output_key cutoff, preload = preload,
+                skipped = length (#loads spec) - length (#loads action),
+                rest = HolbuildHash.string_sha256 (String.concatWith "\n" rest ^ "\n")}
+      end
     fun setup_tool_cache (spec : action_spec) cutoff =
       case #tool_cache spec of
           NONE => NONE
@@ -18022,6 +18042,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                               fill_module_store remote writer_root tc {deps = #deps spec, loads = #loads spec}}
         val action =
           spec_theory_action root spec (cutoff_context spec cutoff)
+        val _ = note_heap_key_inputs tc spec cutoff action
         val _ = (cone_modules := NONE; store_missing_modules := NONE)
         (* A local entry that didn't restore must not stand in for this
            build's when the publication is checked, and, as in a local
@@ -18682,6 +18703,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                  root spec)
             val built_action =
               spec_theory_action root spec (cutoff_context spec cutoff)
+            val _ = note_heap_key_inputs tc spec cutoff built_action
             (* What a plain build would take instead of running the script:
                the action's own entry, an earlier build's, a shared heap
                (whose checkpoints may resume inside the script), or a failed
@@ -18896,7 +18918,14 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                        ("toolcachefallback", if Option.isSome context_key then 0 else 1),
                        ("toolcachefiles", LargeInt.fromInt files)] @
                       (case context_key of SOME k => [("toolcachecontextkey", key_prefix k)] | NONE => [])
-              val phases = merged @ driver @ tool_cache_fields @
+              val heap_key_fields =
+                case !heap_key_inputs of
+                    NONE => []
+                  | SOME {deps_output, preload, skipped, rest} =>
+                      (case deps_output of SOME k => [("heapdepsout", key_prefix k)] | NONE => []) @
+                      [("heaploads", key_prefix preload), ("heapskipn", LargeInt.fromInt skipped),
+                       ("heaprest", key_prefix rest)]
+              val phases = merged @ driver @ tool_cache_fields @ heap_key_fields @
                 [("started", Time.toMilliseconds start),
                  ("finished", Time.toMilliseconds (Time.now ()))] @
                 (if !theory_action then [("rebuilt", if status = "built" then 1 else 0)] else [])
