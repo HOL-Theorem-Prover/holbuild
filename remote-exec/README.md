@@ -816,16 +816,25 @@ last `REMOTE_EXEC_SCALE_DOWN_HOLD_S` seconds. By default, all burst demand is
 admitted immediately.
 
 With a positive `REMOTE_EXEC_SCALE_UP_HOLD_S`, demand can raise the target
-immediately up to the greater of `REMOTE_EXEC_SCALE_UP_FREE_WORKERS` and the
-held worker count. Demand beyond that count must persist for the full
-scale-up hold before raising the target. Brief dips can keep a higher count
-while sustained waves keep renewing it. If demand stays choppy, an earlier
-qualifying wave eventually ages out of the replay window, which spans twice
-the sum of the two holds.
+immediately up to the greatest of `REMOTE_EXEC_SCALE_UP_FREE_WORKERS`, the
+held worker count and the slots of the burst hosts still live. Demand beyond
+that count, which needs new hosts, must persist for the full scale-up hold
+before raising the target. A live burst host is one not quarantined with a
+burst worker seen in the last two minutes; its slots are the most burst
+workers it ran at once (holding a lease or claiming) while live, so a host a
+dip partly drained is refilled at once when the next wave comes. Each check
+records the slots it found, and the replay admits each sample with those of
+its time, so a host leaving or quarantined doesn't take back a target already
+admitted for it before the scale-down hold ends. Brief dips
+can keep a higher count while sustained waves keep renewing it. If demand
+stays choppy, an earlier qualifying wave eventually ages out of the replay
+window, which spans twice the sum of the two holds.
 
 Each scale check records raw demand in the database. A restarted coordinator
-replays those samples to compute the same target, and the cache pool keeps
-using raw demand over its own scale-down hold.
+replays those samples to compute the same target, except that until the
+workers running show it the live burst hosts' slots again, a target above the
+other limits waits for the scale-up hold. The cache pool keeps using raw
+demand over its own scale-down hold.
 
 Nonempty batch submissions request a background scale check immediately after
 making root actions ready. Concurrent requests are coalesced, and intake and
