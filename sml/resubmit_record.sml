@@ -490,15 +490,15 @@ fun nothing_to_send project root input_key =
    the full path's key for ROOT, ROOT_KEY, is the fast path's and its
    outputs are current or a cache holds its action, which the fast path
    declines as well. *)
-fun compare_export project root root_key (exported : BE.exported_spec list) =
+fun compare_export project root root_key ({count, lone} : {count : int, lone : BE.exported_spec option}) =
   if not (active ()) orelse !exported_once then false
   else
     let
       val _ = exported_once := true
       fun differ what = if comparing () then compare "action_bytes" false what else ()
     in
-      case exported of
-          [] =>
+      case (count, lone) of
+          (0, _) =>
             ((case ready () of
                   SOME {input_key, ...} =>
                     if root_key <> input_key
@@ -508,7 +508,7 @@ fun compare_export project root root_key (exported : BE.exported_spec list) =
                     else differ "the full path sent 0 actions"
                 | NONE => ());
              false)
-        | [spec as {node, ...}] =>
+        | (1, SOME (spec as {node, ...})) =>
             if BP.key node <> BP.key root then
               (differ ("the full path sent " ^ BP.logical_name node ^ "'s action"); false)
             else
@@ -526,7 +526,7 @@ fun compare_export project root root_key (exported : BE.exported_spec list) =
                       end
                   | _ => ());
                true)
-        | _ => (differ ("the full path sent " ^ Int.toString (length exported) ^ " actions"); false)
+        | _ => (differ ("the full path sent " ^ Int.toString count ^ " actions"); false)
     end
 
 (* The batch's state for an action; the fast path's own is kept. *)
