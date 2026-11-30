@@ -10948,6 +10948,10 @@ fun export_action_specs (options : build_options) tc project plan keys toolchain
     (* Not pipeline_enabled: --remote-only builds nothing locally (restore_only)
        but has the workers build, and pipelinable checks the rest per theory. *)
     val pipelining = pipeline_switched_on ()
+    (* Only a lone theory's spec is kept whole, for the re-submit record
+       (compare_export): a spec grows with its theory's dependencies, and
+       thousands of them kept until the upload outgrew the client's heap. *)
+    val lone = case uncached_actions of [_] => true | _ => false
     (* No deps key: nothing here reads it, and action_spec_text writes the
        spec's own.  Computing it for every theory is quadratic in the plan. *)
     fun export (node, _) =
@@ -10978,12 +10982,30 @@ fun export_action_specs (options : build_options) tc project plan keys toolchain
            spec_sha256, package node ^ ":" ^ logical_name node] ::
         map (fn parent => "edge " ^ #input_key action ^ " " ^ HolbuildBuildPlan.input_key_for keys parent)
             (uncached_parents plan uncached node),
-         exported = {node = node, input_key = #input_key action, spec_sha256 = spec_sha256, text = text,
-                     blobs = map (fn file => (file, hash_file file)) files,
-                     action_parts = action_parts, spec_parts = spec_parts} : exported_spec}
+         exported =
+           if lone then
+             SOME ({node = node, input_key = #input_key action, spec_sha256 = spec_sha256, text = text,
+                    blobs = map (fn file => (file, hash_file file)) files,
+                    action_parts = action_parts, spec_parts = spec_parts} : exported_spec)
+           else NONE}
       end
-    val exported = detail_time_phase "action_spec.export.specs" (fn () => map export uncached_actions)
-    val action_lines = List.concat (map #lines exported)
+    (* Each spec's files join the upload's, first appearance first, as the
+       spec is written, so that no spec's list outlives it. *)
+    fun add_spec (action, {seen, files, lines, specs, exported}) =
+      let
+        val {files = spec_files, spec, lines = spec_lines, exported = this} = export action
+        fun add_file (file, (seen, files)) =
+          if Binaryset.member (seen, file) then (seen, files) else (Binaryset.add (seen, file), file :: files)
+        val (seen, files) = List.foldl add_file (seen, files) spec_files
+      in
+        {seen = seen, files = files, lines = List.revAppend (spec_lines, lines), specs = spec :: specs,
+         exported = if Option.isSome this then this else exported}
+      end
+    val {files = upload_files, lines = action_lines, specs, exported, ...} =
+      detail_time_phase "action_spec.export.specs" (fn () =>
+        List.foldl add_spec {seen = Binaryset.empty String.compare, files = [], lines = [], specs = [], exported = NONE}
+          uncached_actions)
+    val (upload_files, action_lines, specs) = (rev upload_files, rev action_lines, rev specs)
     (* A worker rejects a spec it can't fetch rather than reporting it
        missing, so a spec the ledger hid would never be uploaded again: specs
        skip the ledger, and as no lookup would read them, the ledger doesn't
@@ -10991,13 +11013,13 @@ fun export_action_specs (options : build_options) tc project plan keys toolchain
     fun is_spec path = String.isPrefix (spec_dir ^ "/") path
     (* Once uploaded, workers read a spec from the remote cache alone, so
        without keep_specs nothing reads the local copy again. *)
-    fun remove_specs () = if keep_specs then () else List.app (remove_file o #spec) exported
+    fun remove_specs () = if keep_specs then () else List.app remove_file specs
     val _ =
       (if upload then
          upload_spec_files hash_file remote jobs
            {known = fn (path, hash) => not (is_spec path) andalso known ("blob " ^ hash),
             learn = fn (path, hash) => if is_spec path then () else learn ("blob " ^ hash)}
-           (List.concat (map #files exported))
+           upload_files
        else ())
       handle e => (remove_specs (); raise e)
     val _ = remove_specs ()
@@ -11010,7 +11032,7 @@ fun export_action_specs (options : build_options) tc project plan keys toolchain
   in
     {batch = String.concatWith "\n" (action_batch_header :: action_lines) ^ "\n",
      deferred = map (HolbuildBuildPlan.key o #1) deferred, record = record,
-     exported = map #exported exported,
+     exported = {count = length uncached_actions, lone = exported},
      (* The cache entries the build may restore that aren't here, for
         start_remote_exec_prefetch. *)
      prefetch = List.mapPartial (fn (node, action) =>
