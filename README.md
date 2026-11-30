@@ -1393,7 +1393,7 @@ Important paths:
 .holbuild/src/<package>               # dependency source checkouts (links into git/checkouts)
 .holbuild/packages/<package>          # package build artefacts
 .holbuild/plan/<fingerprint>          # plan records
-.holbuild/resubmit/<fingerprint>      # re-submit records
+.holbuild/resubmit/<fingerprint>-<identity>  # re-submit records
 $HOLBUILD_CACHE/hol-toolchains/       # built HOL toolchains and analysers
 $HOLBUILD_CACHE/git/checkouts/        # read-only dependency source checkouts
 $HOLBUILD_CACHE/analysis/             # sources' dependency analyses
@@ -2419,7 +2419,9 @@ A `--remote-exec` build of one named theory also keeps a re-submit record in
 `.holbuild/resubmit/` after a batch that held that theory alone: the stats
 and hashes of the files and directories its plan read, the script's
 dependency facts, and the parts of its action that the script's text doesn't
-decide. The next such build first computes from the record alone the action
+decide. Records are kept per command line and toolchain, keyed on the
+build's inputs and its identity; `--json` and `--priority` don't change
+which record a build uses. The next such build first computes from the record alone the action
 it would send, checking the record's files and directories with `stat` as the
 plan record does, hashing the script, and analysing it again when its hash
 moved. When it can, this fast path uploads the action's spec, script and

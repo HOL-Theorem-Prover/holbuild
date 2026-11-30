@@ -222,18 +222,20 @@ fun decline reason = raise Decline reason
 
 fun same_stamp (a, b) = HolbuildStatCache.same_ident (a, b)
 
-(* Under fine timing, each stage of the fast path as a phase: MARK NAME
-   times what ran since the last mark. *)
-val marked = ref (Time.now ())
-fun mark name =
+(* Under fine timing, each stage of the fast path as a phase: MARK_AT AT
+   NAME times what ran since AT's last mark.  A thread marks its own AT. *)
+fun mark_at at name =
   if HolbuildToolchain.timing_detail_at 1 then
     let val now = Time.now ()
     in
       HolbuildToolchain.append_timing
-        (HolbuildToolchain.phase_line {name = "resubmit.fast." ^ name, status = "ok", start = !marked, finish = now});
-      marked := now
+        (HolbuildToolchain.phase_line {name = "resubmit.fast." ^ name, status = "ok", start = !at, finish = now});
+      at := now
     end
   else ()
+
+val marked = ref (Time.now ())
+fun mark name = mark_at marked name
 
 (* The action the record says a check of FINGERPRINT would send now, or why
    it can't say. *)
@@ -280,87 +282,100 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint} =
       handle ListPair.UnequalLengths => decline "malformed re-submit record: identity"
     val _ = if PR.member_kinds graph = #members record then ()
             else decline "a package member appeared or vanished"
+    val _ = mark "identity"
+    val {path = script, cache_path, deps} = #script record
+    val recorded_hash = Option.map #hash (List.find (fn {path, ...} => path = script) (#files record))
+    (* The action the script makes now, worked out while the cone's stats
+       are checked: nothing is sent unless both pass. *)
+    fun action () =
+      let
+        val at = ref (Time.now ())
+        val size = case PR.stamp script of SOME {size, ...} => size | NONE => decline ("cannot stat " ^ script)
+        val hash = HolbuildHash.file_sha256 script handle _ => decline ("cannot read " ^ script)
+        val _ =
+          if SOME hash = recorded_hash then ()
+          else
+            (HolbuildDependencies.configure_analyser_for_holdir (#holdir tc);
+             case HolbuildDependencies.prefetch_cached_with_hash
+                    [{cache_path = cache_path, source_path = script, source_hash = hash}] of
+                 [SOME now] => if now = deps then () else decline "the script's dependency facts changed"
+               | _ => decline ("cannot analyse " ^ script))
+        val _ = mark_at at "script"
+        val action_text = BP.action_text_of (#action record) hash
+        val input_key = HolbuildToolchain.hash_text action_text
+        val scratch = map (fn path => (path, HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)))
+                        (#scratch record)
+        val text =
+          BE.action_spec_assemble (#spec record)
+            {input_key = input_key, action_text = action_text, source_hash = hash,
+             source_size = Position.fromInt size, scratch_hashes = map #2 scratch}
+        val _ = mark_at at "assemble"
+        (* The full path sends no action whose outputs are current here, nor
+           one a cache holds: it restores it. *)
+        val _ =
+          if (case BE.current_metadata (#metadata record) of
+                  SOME text => BE.metadata_input_key_matches input_key text
+                | NONE => false)
+          then decline "the theory's outputs are current"
+          else if (Option.isSome (HolbuildCache.get_action (HolbuildCache.cache_root ()) input_key) orelse
+             (case HolbuildRemoteCacheConfig.url () of
+                  SOME url => Option.isSome (HolbuildRemoteCache.get_action (HolbuildRemoteCache.remote url) input_key)
+                | NONE => decline "no remote cache"))
+             handle Decline reason => raise Decline reason
+                  | Thread.Interrupt => raise Thread.Interrupt
+                  | e => decline ("cannot look the action up in the caches: " ^ General.exnMessage e)
+          then decline "a cache holds the action"
+          else ()
+        val _ = mark_at at "caches"
+      in
+        {input_key = input_key, hash = hash, scratch = scratch, text = text}
+      end
+    val action = BE.start_in_background action
     (* The directories whose stat held, whose entries' modes are checked
        as the plan record's are. *)
-    val _ = mark "identity"
-    val held =
-      List.mapPartial
-        (fn {path, stamp = recorded, racy, entries} =>
-           case PR.stamp path of
-               NONE => decline ("directory vanished: " ^ path)
-             | SOME st =>
-                 if not racy andalso same_stamp (st, recorded) then SOME (path, entries)
-                 else if (SI.observed_entries path handle SI.Error _ => decline ("cannot list " ^ path)) = entries
-                 then NONE
-                 else decline ("files added, removed or renamed in " ^ path))
-        (#dirs record)
-    val _ =
-      List.app
-        (fn dir =>
-           case PR.mode_change (fn path => List.exists (fn {path = kept, ...} => kept = path) (#files record)) dir of
-               SOME reason => decline reason
-             | NONE => ())
-        held
-    val _ =
-      List.app
-        (fn {path, stamp = recorded, racy} =>
-           case PR.stamp path of
-               SOME st => if not racy andalso same_stamp (st, recorded) then ()
-                          else decline ("extra-input directory changed: " ^ path)
-             | NONE => decline ("extra-input directory vanished: " ^ path))
-        (#input_dirs record)
-    val {path = script, cache_path, deps} = #script record
-    val recorded_hash = ref NONE
-    val _ =
-      List.app
-        (fn {path, stamp = recorded, racy, hash} =>
-           if path = script then recorded_hash := SOME hash
-           else
+    fun cone () =
+      let
+        val held =
+          List.mapPartial
+            (fn {path, stamp = recorded, racy, entries} =>
+               case PR.stamp path of
+                   NONE => decline ("directory vanished: " ^ path)
+                 | SOME st =>
+                     if not racy andalso same_stamp (st, recorded) then SOME (path, entries)
+                     else if (SI.observed_entries path handle SI.Error _ => decline ("cannot list " ^ path)) = entries
+                     then NONE
+                     else decline ("files added, removed or renamed in " ^ path))
+            (#dirs record)
+      in
+        List.app
+          (fn dir =>
+             case PR.mode_change (fn path => List.exists (fn {path = kept, ...} => kept = path) (#files record)) dir of
+                 SOME reason => decline reason
+               | NONE => ())
+          held;
+        List.app
+          (fn {path, stamp = recorded, racy} =>
              case PR.stamp path of
-                 NONE => decline ("file vanished: " ^ path)
-               | SOME st =>
-                   if not racy andalso same_stamp (st, recorded) then ()
-                   else if (HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)) = hash then ()
-                   else decline ("file changed: " ^ path))
-        (#files record)
-    val _ = mark "cone"
-    val size = case PR.stamp script of SOME {size, ...} => size | NONE => decline ("cannot stat " ^ script)
-    val hash = HolbuildHash.file_sha256 script handle _ => decline ("cannot read " ^ script)
-    val _ =
-      if SOME hash = !recorded_hash then ()
-      else
-        (HolbuildDependencies.configure_analyser_for_holdir (#holdir tc);
-         case HolbuildDependencies.prefetch_cached_with_hash
-                [{cache_path = cache_path, source_path = script, source_hash = hash}] of
-             [SOME now] => if now = deps then () else decline "the script's dependency facts changed"
-           | _ => decline ("cannot analyse " ^ script))
-    val _ = mark "script"
-    val action_text = BP.action_text_of (#action record) hash
-    val input_key = HolbuildToolchain.hash_text action_text
-    val scratch = map (fn path => (path, HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)))
-                    (#scratch record)
-    val text =
-      BE.action_spec_assemble (#spec record)
-        {input_key = input_key, action_text = action_text, source_hash = hash,
-         source_size = Position.fromInt size, scratch_hashes = map #2 scratch}
-    val _ = mark "assemble"
-    (* The full path sends no action whose outputs are current here, nor
-       one a cache holds: it restores it. *)
-    val _ =
-      if (case BE.current_metadata (#metadata record) of
-              SOME text => BE.metadata_input_key_matches input_key text
-            | NONE => false)
-      then decline "the theory's outputs are current"
-      else if (Option.isSome (HolbuildCache.get_action (HolbuildCache.cache_root ()) input_key) orelse
-         (case HolbuildRemoteCacheConfig.url () of
-              SOME url => Option.isSome (HolbuildRemoteCache.get_action (HolbuildRemoteCache.remote url) input_key)
-            | NONE => decline "no remote cache"))
-         handle Decline reason => raise Decline reason
-              | Thread.Interrupt => raise Thread.Interrupt
-              | e => decline ("cannot look the action up in the caches: " ^ General.exnMessage e)
-      then decline "a cache holds the action"
-      else ()
-    val _ = mark "caches"
+                 SOME st => if not racy andalso same_stamp (st, recorded) then ()
+                            else decline ("extra-input directory changed: " ^ path)
+               | NONE => decline ("extra-input directory vanished: " ^ path))
+          (#input_dirs record);
+        List.app
+          (fn {path, stamp = recorded, racy, hash} =>
+             if path = script then ()
+             else
+               case PR.stamp path of
+                   NONE => decline ("file vanished: " ^ path)
+                 | SOME st =>
+                     if not racy andalso same_stamp (st, recorded) then ()
+                     else if (HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)) = hash then ()
+                     else decline ("file changed: " ^ path))
+          (#files record);
+        mark "cone"
+      end
+    (* A change in the cone is the reason given, as without the overlap. *)
+    val _ = cone () handle e => (#stop action (); raise e)
+    val ({input_key, hash, scratch, text}, _) = #wait action ()
   in
     Ready {input_key = input_key, spec_sha256 = HolbuildHash.string_sha256 text, text = text,
            blobs = (script, hash) :: #blobs record @ scratch,
