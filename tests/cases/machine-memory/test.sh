@@ -10,7 +10,11 @@ source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
 holbuild_pid=""
 holder_pid=""
+toucher_pid=""
 cleanup() {
+  if [[ -n "$toucher_pid" ]]; then
+    kill "$toucher_pid" 2>/dev/null || true
+  fi
   if [[ -n "$holbuild_pid" ]]; then
     kill -KILL "$holbuild_pid" 2>/dev/null || true
   fi
@@ -291,8 +295,8 @@ wait "$hold_pid" || { cat "$tmpdir/hold.out" >&2; exit 1; }
 
 # A budget above the default lowers the margin to what it leaves out of
 # MemTotal: with 7 GiB of 8, Live3's 1 GiB plus 1 GiB fits in the 4 GiB
-# available less Hold2's 2 GiB still starting (its lease touched to keep it
-# starting), where the reserve would be 2 GiB.
+# available less Hold2's 2 GiB still starting (its lease kept young while
+# Live3 runs), where the reserve would be 2 GiB.
 : > "$events"
 make_project hold2 10 Hold2
 holbuild_in "$tmpdir/hold2" --cooperate-dir "$tmpdir/high-coop" --machine-max-mem 7168 \
@@ -303,7 +307,8 @@ for _ in $(seq 1 600); do
   sleep 0.1
 done
 grep -q '^START Hold2' "$events" || { echo "Hold2 did not start" >&2; cat "$tmpdir/hold2.out" >&2; exit 1; }
-touch "$tmpdir/high-coop"/lease-*
+while :; do touch -c "$tmpdir/high-coop"/lease-*; sleep 1; done &
+toucher_pid=$!
 write_meminfo $((4096 * 1024))
 make_project live3 0 Live3
 (cd "$tmpdir/live3" && HOLBUILD_TEST_MEMINFO=$tmpdir/meminfo timeout 60 "$HOLBUILD_BIN" \
@@ -312,6 +317,8 @@ make_project live3 0 Live3
   cat "$tmpdir/live3.out" >&2
   exit 1
 }
+kill "$toucher_pid"
+toucher_pid=""
 require_grep '^START Live3' "$events"
 if grep -q 'waiting for machine memory' "$tmpdir/live3.out"; then
   echo "Live3 waited for memory under a budget above the default" >&2
