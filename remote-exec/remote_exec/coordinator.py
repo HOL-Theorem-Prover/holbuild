@@ -1899,8 +1899,12 @@ class Coordinator:
                     self._put_back_hold(*row.hold)
                 raise
             if row is not None:
-                if row.hold is not None:
+                if row.hold is not None and row.hold[0] in self.publication_holds:
                     self.publication_holds.discard(row.hold[0])
+                    if row.hold[1][2] == self._theory_key(row.batch_id, row.theory):
+                        waited = asyncio.get_running_loop().time() - row.hold[1][0]
+                        self.locality.pending_held += 1
+                        self.locality.pending_held_ms_total += round(waited * 1000)
                 self._batch_changed(row.batch_id)
                 if host_id is not None and worker_tiers is not None:
                     self._lease_host(claimed.attempt_token, host_id, worker, worker_tiers)
@@ -2458,9 +2462,6 @@ class Coordinator:
                     waited = round((asyncio.get_running_loop().time() - hold[0]) * 1000)
                     self.locality.held_waits += 1
                     self.locality.held_ms_total += waited
-                    if (batch_id, tier) in self.publication_holds:
-                        self.locality.pending_held += 1
-                        self.locality.pending_held_ms_total += waited
                 if host_id is not None:
                     self._count_claim(theory_key, tier, host_id, kept, hold)
                 contention = self._contention(
@@ -2682,7 +2683,8 @@ class Coordinator:
         A build is left for a host below the scale-in line (``kept``) that takes its tier and holds more of its
         theory than ``host_id`` (_level), for LOCALITY_HOLD_SECONDS from the first claim it was left by, or while
         the theory's last host has a pending publication (_publication_holds_builds) until that ends, for at most
-        PUBLICATION_CAP_SECONDS from that claim (see _end_publication). It is held
+        PUBLICATION_CAP_SECONDS from that claim (see _end_publication); each claim leaving it sets which, as the
+        publication and the scale-in line stand then. It is held
         for the kept hosts holding the most of it (_holds_most), as they are when a claim from one comes (_held_here):
         the scale-in line and what hosts hold move during a hold. Each claim leaving it wakes a claim waiting on one
         of them, if one waits, and its end wakes the best-ranked waiting claim (_wake_at_hold_end), after which no claim
@@ -2694,9 +2696,9 @@ class Coordinator:
         theory = ranking.theories[head]
         loop = asyncio.get_running_loop()
         now = loop.time()
+        pending = self._publication_holds_builds(theory, entry[7], kept)
         # A hold another process's claim ended leaves the batch's next build, of another theory, a hold of its own.
         if (hold := self.holds.get(head)) is None or hold[2] != theory:
-            pending = self._publication_holds_builds(theory, entry[7], kept)
             seconds = PUBLICATION_CAP_SECONDS if pending else LOCALITY_HOLD_SECONDS
             hold = self.holds[head] = (now, now + seconds, theory)
             if pending:
@@ -2707,9 +2709,12 @@ class Coordinator:
                 self.publication_holds.discard(evicted := next(iter(self.holds)))
                 del self.holds[evicted]
             loop.call_later(seconds, self._wake_at_hold_end, head, hold)
-        elif head in self.publication_holds and now < hold[1] and not self._publication_holds_builds(
-            theory, entry[7], kept
-        ):
+        elif pending and hold[1] < hold[0] + PUBLICATION_CAP_SECONDS and now < hold[0] + PUBLICATION_CAP_SECONDS:
+            # A publication registered since the hold began, or while a claim had taken the hold.
+            self.publication_holds.add(head)
+            hold = self.holds[head] = (hold[0], hold[0] + PUBLICATION_CAP_SECONDS, theory)
+            loop.call_later(hold[1] - now, self._wake_at_hold_end, head, hold)
+        elif not pending and head in self.publication_holds and now < hold[1]:
             # Its publication's host left the scale-in line (or is no longer the last host): an ordinary hold.
             self.publication_holds.discard(head)
             hold = self.holds[head] = (hold[0], min(hold[1], hold[0] + LOCALITY_HOLD_SECONDS), theory)
@@ -2969,8 +2974,9 @@ class Coordinator:
     def _register_publication(self, theory: str, host_id: str, token: UUID) -> None:
         """Note that ``host_id``, now ``theory``'s last host, answered attempt ``token`` before uploading the saved state
         it left, which a build of the theory restores fastest there until the upload ends: builds left for the host
-        (see _held), and those already held for it, are held until the publication ends (_end_publication), and a
-        claim waiting on it is woken for one. The theory's earlier one, if any, is replaced."""
+        (see _held), those already held included as the next claim leaving them finds, are held until the
+        publication ends (_end_publication), and a claim waiting on the host is woken for one held now. The theory's
+        earlier one, if any, is replaced, and the builds held for it stay held for this one."""
         self._end_publication(theory, "replaced", release=False)
         self.locality.pending_registered += 1
         if self._quarantine(host_id) is not None:
@@ -2981,17 +2987,9 @@ class Coordinator:
         now = loop.time()
         self.publications[theory] = publication = (token, host_id, now + PUBLICATION_CAP_SECONDS)
         loop.call_later(PUBLICATION_CAP_SECONDS, self._expire_publication, theory, publication)
-        for head, (start, until, held) in list(self.holds.items()):
-            if held != theory or now >= until:
-                continue
-            batch_id, tier = head
-            if host_id in self._kept_hosts(0, tier):
-                hold = self.holds[head] = (start, start + PUBLICATION_CAP_SECONDS, theory)
-                self.publication_holds.add(head)
-                loop.call_later(hold[1] - now, self._wake_at_hold_end, head, hold)
+        for (batch_id, tier), (_, until, held) in list(self.holds.items()):
+            if held == theory and now < until:
                 self._wake_holder(tier, batch_id, theory, {host_id})
-            else:
-                self._release_hold(head)
 
     def _publication_holds_builds(self, theory: str, tier: str, kept: Callable[[str], set[str]]) -> bool:
         """Whether ``theory`` has a pending publication whose host is below the scale-in line for ``tier``, so the

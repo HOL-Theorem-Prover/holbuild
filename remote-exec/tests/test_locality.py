@@ -1357,9 +1357,10 @@ async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last
     ran on claims next, every host kept and free; whichever took it, the theory ran where it ran on the fleet, which
     the coordinator learns once the check finished on the fleet. With locality, every check of a theory whose
     earlier check finished lands on that check's host; without, the fleet's own claimer takes each, so as many land
-    there as on the fleet. With every failing check's upload reported pending (``pending``), the same claims land
-    where they did, the builds left for an uploading last host held for its upload; the replay has no clock, so an
-    upload stays pending until a later check of its theory replaces it."""
+    there as on the fleet. With every failing check's upload pending (``pending``) from the check's finish on the
+    fleet, on its fleet host, the same claims land where they did, the builds left for an uploading last host held
+    for its upload; the replay has no clock, so an upload stays pending until a later check of its theory replaces
+    it."""
     coordinator.settings.locality = locality
     monkeypatch.setattr(coordinator_module, "PUBLICATION_CAP_SECONDS", 3600.0)
     # Every host stays free and kept: on a slow runner, a host idle for TURNAROUND_SECONDS would leave the line.
@@ -1368,15 +1369,18 @@ async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last
     checks = [line.split() for line in CLAIM_SEQUENCES.read_text().splitlines() if not line.startswith("#")]
     hosts = sorted({host for _, host, _, _ in checks})
     coordinator.settings.warm_workers = len(hosts)
-    finished: dict[int, list[tuple[str, str]]] = {}
-    for theory, host, _, done in checks:
-        finished.setdefault(int(done), []).append((f"pkg:{theory}", host))
+    finished: dict[int, list[tuple[str, str, str]]] = {}
+    for theory, host, outcome, done in checks:
+        finished.setdefault(int(done), []).append((f"pkg:{theory}", host, outcome))
     last: dict[str, str] = {}
     repeats = on_last = 0
     for i, (theory, host, outcome, _) in enumerate(checks):
-        for done_theory, done_host in finished.pop(i, []):
+        for done_theory, done_host, done_outcome in finished.pop(i, []):
             coordinator._ran_on(done_host, done_theory)
             last[done_theory] = done_host
+            if pending and done_outcome != "built":
+                coordinator.last_host = dict(last)
+                coordinator._register_publication(done_theory, done_host, uuid4())
         theory = f"pkg:{theory}"
         coordinator.last_host = dict(last)
         await submit_as(http, f"c{i}", theory.removeprefix("pkg:"))
@@ -1393,7 +1397,8 @@ async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last
             on_last += by == last[theory]
         cache.keys.add(ac_key(f"c{i}"))
         failure = None if outcome == "built" else outcome
-        extra = {"publication": "pending"} if pending and failure else {}
+        # With uploads planted at the fleet's finishes, the replayed result changes no last host or upload.
+        extra = {"checkpoint_saves": "false"} if pending else {}
         record = result(f"c{i}", "failed" if failure else "built", failure, **extra)
         held = {host: dict(keys) for host, keys in coordinator.host_keys.items()}
         assert (await complete(http, claimed["attempt_token"], record)).status_code == 200
@@ -1401,7 +1406,7 @@ async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last
 
     assert (repeats, on_last) == (821, 821 if locality else 260)  # the fleet's claimers: 260
     assert counts(coordinator, "held_waits", "pending_registered", "pending_replaced", "pending_held") == (
-        {"held_waits": 561, "pending_registered": 739, "pending_replaced": 672, "pending_held": 191} if pending
+        {"held_waits": 561, "pending_registered": 738, "pending_replaced": 671, "pending_held": 506} if pending
         else {"held_waits": 561 if locality else 0, "pending_registered": 0, "pending_replaced": 0, "pending_held": 0}
     )
 
@@ -1551,6 +1556,39 @@ async def test_a_hold_put_back_after_its_upload_ended_is_over(
 
     claimed = await claim_on(http, "host-3")
     assert claimed is not None and claimed["theory"] == "pkg:b"
+
+
+async def test_a_hold_put_back_by_a_claim_that_failed_while_its_theory_s_upload_became_pending_lasts_until_it_ends(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """host-3's claim leaves ``b1`` to host-1, which runs ``b0`` of ``b``; host-1's claim takes the hold, ``b0`` fails
+    with its upload pending while the claim locks ``b1``, and the claim fails: host-3's next claim finds the hold put
+    back and holds ``b1`` until the upload ends."""
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
+    ran_on(coordinator, "b", "host-1")
+    await submit_as(http, "b0", "b")
+    running = await claim_on(http, "host-1")
+    assert running is not None
+    await submit_as(http, "b1", "b")
+    assert await coordinator.claim(["standard"], "host-3-w", 0, host_id="host-3") is None
+
+    async def pend_then_fail(*_: object, **__: object) -> None:
+        cache.keys.add(ac_key("b0"))
+        record = result("b0", "failed", "proof", deps_key=D1, publication="pending")
+        assert (await complete(http, running["attempt_token"], record)).status_code == 200
+        raise RuntimeError("database gone")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(coordinator, "_lock_unleased", pend_then_fail)
+        with pytest.raises(RuntimeError):
+            await coordinator.claim(["standard"], "host-1-w", 0, host_id="host-1")
+    claim = await held_claim(coordinator)
+
+    await published(http, running["attempt_token"])
+    claimed = await claim
+
+    assert claimed is not None and claimed.theory == "pkg:b"
+    assert counts(coordinator, *PENDING) == pending_counts(coordinator, registered=1, finished=1, held=1)
 
 
 async def test_a_hold_for_an_upload_whose_host_left_the_scale_in_line_lasts_as_an_ordinary_hold(
