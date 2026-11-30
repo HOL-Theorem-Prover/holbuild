@@ -822,15 +822,16 @@ that count, which needs new hosts, must persist for the full scale-up hold
 before raising the target. A live burst host is one not quarantined with a
 burst worker seen in the last two minutes; its slots are the most burst
 workers it ran at once (holding a lease or claiming) while live, so a host a
-dip partly drained is refilled at once when the next wave comes. A restarted
-coordinator learns them again from the workers running. Brief dips can keep a
-higher count while sustained waves keep renewing it. If demand stays choppy,
-an earlier qualifying wave eventually ages out of the replay window, which
-spans twice the sum of the two holds.
+dip partly drained is refilled at once when the next wave comes. Brief dips
+can keep a higher count while sustained waves keep renewing it. If demand
+stays choppy, an earlier qualifying wave eventually ages out of the replay
+window, which spans twice the sum of the two holds.
 
 Each scale check records raw demand in the database. A restarted coordinator
-replays those samples to compute the same target, and the cache pool keeps
-using raw demand over its own scale-down hold.
+replays those samples to compute the same target, except that until the
+workers running show it the live burst hosts' slots again, a target above the
+other limits waits for the scale-up hold. The cache pool keeps using raw
+demand over its own scale-down hold.
 
 Nonempty batch submissions request a background scale check immediately after
 making root actions ready. Concurrent requests are coalesced, and intake and
