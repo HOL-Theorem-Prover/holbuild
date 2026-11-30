@@ -58,6 +58,7 @@ MIN_SHARE_DEPS_HEAP_RELEASE = (0, 14, 99)  # the first whose exec-action takes -
 MIN_SPEC_FILE_RELEASE = (0, 15, 27)  # the first whose exec-action takes --spec-file
 MIN_LAST_HOST_RELEASE = (0, 15, 32)  # the first whose exec-action takes --last-host
 MIN_CHECKOUT_RELEASE = (0, 15, 34)  # the first whose exec-action takes --checkout
+MIN_ANSWER_BEFORE_UPLOAD_RELEASE = (0, 15, 41)  # the first whose exec-action takes --answer-before-upload
 CACHE_MIN_FREE_GB = 16  # --cache-min-free-gb's default: the free space the cache cap keeps on the cache's disk for writers it doesn't count
 
 
@@ -339,6 +340,20 @@ class Coordinator:
             return
         if status not in (204, 404):
             print(f"outline report answered {status}: {body}", file=sys.stderr)
+
+    def published(self, token: str, ok: bool) -> None:
+        """Tell the coordinator the upload a result said was pending (``publication=pending``) ended, ``ok`` if the
+        failed prefix is in the remote cache. A coordinator without the endpoint (404), or one that can't be
+        reached, is no error: it ends the theory's hold at its cap."""
+        try:
+            status, body = self.post(
+                f"/v1/work/{token}/published", json.dumps({"ok": ok}).encode(), "application/json", REQUEST_TIMEOUT_S
+            )
+        except COORDINATOR_ERRORS as error:
+            print(f"could not report the upload's end: {error}", file=sys.stderr)
+            return
+        if status not in (204, 404):
+            print(f"upload report answered {status}: {body}", file=sys.stderr)
 
     def complete(self, token: str, record: str, retry_s: float) -> None:
         """Report an action's result. A coordinator that can't be reached or answers 5xx, as while it restarts, is
@@ -1405,6 +1420,9 @@ def exec_action_command(
         command.append("--last-host")
     if checkout is not None and tuple(map(int, version.split("."))) >= MIN_CHECKOUT_RELEASE:
         command += ["--checkout", checkout]
+    # A failed check answers before it uploads the failed prefix it left, unless the worker is set to upload first.
+    if not args.upload_before_result and tuple(map(int, version.split("."))) >= MIN_ANSWER_BEFORE_UPLOAD_RELEASE:
+        command.append("--answer-before-upload")
     for parent in ahead_parents:
         command += ["--ahead-parent", f"{parent['input_key']}:{parent['spec_sha256']}"]
     if ahead_parents and args.ahead_wait_seconds is not None:
@@ -1686,6 +1704,16 @@ class Reaper:
         print(f"{theory}: exit {process.returncode} after the result", file=sys.stderr, flush=True)
 
 
+def read_published(result: str) -> bool | None:
+    """How the upload after a ``publication=pending`` result ended, once exec-action says (``<result>.published``,
+    renamed into place): True if the failed prefix is in the remote cache."""
+    try:
+        with open(result + ".published") as file:
+            return file.read().strip() == "ok"
+    except FileNotFoundError:
+        return None
+
+
 def read_result(path: str) -> str | None:
     """exec-action's result record, once it has written one; it renames it into place whole."""
     try:
@@ -1855,11 +1883,35 @@ def execute(
         # exec-action --pipeline creates it once it published the action's outline.
         outline = result + ".outline"
         told_outline = False
+        # A result saying publication=pending came before the upload of the failed prefix it left, which exec-action
+        # runs while it holds the action root: the slot claims nothing meanwhile, and the reaper never takes it over.
+        # The coordinator holds the theory's next builds for this host until told how the upload ended, which
+        # exec-action writes in result + ".published", or at most its cap.
+        pending = told_published = False
+
+        def tell_published(ok: bool) -> None:
+            nonlocal told_published
+            told_published = True
+            when = f"{time.monotonic() - seen:.3f} s after it" if seen else "after exec-action exited"
+            print(f"{claim['theory']}: upload after the result {'finished' if ok else 'failed'} {when}",
+                  file=sys.stderr, flush=True)
+            # Posted here, one request bounded by its timeout, so that a worker that exits next can't drop it.
+            lease.coordinator.published(lease.token, ok)
+
+        def report_late(record: str) -> None:
+            """Reports a result first read after exec-action exited, then, if it said publication=pending, how the
+            upload ended: the coordinator ends the hold only for a publication it knows is pending."""
+            report(record)
+            if "publication=pending" in record.splitlines():
+                tell_published(read_published(result) or False)
+
         try:
             while True:
                 # Cleared before the looks below, exec-action's exit included, so that whatever happens after
                 # them ends the wait at the end.
                 drain.wake.clear()
+                if pending and not told_published and (ok := read_published(result)) is not None:
+                    tell_published(ok)
                 if process.poll() is not None or memory.detail is not None:
                     break
                 if reported is None:
@@ -1884,6 +1936,7 @@ def execute(
                             if memory.detail is not None:
                                 break
                             reported = record
+                        pending = "publication=pending" in record.splitlines()
                         after_result = time.monotonic()
                         report(record)
                         stepped = after_result = time.monotonic()
@@ -1951,6 +2004,9 @@ def execute(
                         process.wait()
                 finally:
                     memory.stop()
+            # Killed, stopped or timed out before it said: the upload didn't finish.
+            if pending and not told_published:
+                tell_published(read_published(result) or False)
             if reported is not None:
                 phases.add("after_result", time.monotonic() - after_result)
             elif cooperate_dir is None:
@@ -1976,7 +2032,7 @@ def execute(
             return failed_record(spec, "memory", memory.detail, memory_cause="worker-anon-cap")
         if lost:
             if (record := read_result(result)) is not None:
-                report(record)
+                report_late(record)
             return None
         if drained_out:
             record = failed_record(spec, "unavailable", "the worker's drain deadline passed before exec-action finished")
@@ -1993,6 +2049,10 @@ def execute(
                     spec, failure, detail, memory_cause="sigkill-unknown" if failure == "memory" else None
                 )
             raise RuntimeError(f"exec-action exited {process.returncode} without a result record")
+        if "publication=pending" in record.splitlines():
+            report_late(record)
+            print(f"{claim['theory']}: exit {process.returncode}", file=sys.stderr, flush=True)
+            return None
     print(f"{claim['theory']}: exit {process.returncode}", file=sys.stderr, flush=True)
     return record
 
@@ -2098,6 +2158,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="holbuild exec-action --share-deps-heap, for workers serving users who don't trust each other; "
         "actions of releases before 0.14.99 share nothing",
+    )
+    parser.add_argument(
+        "--upload-before-result",
+        action=argparse.BooleanOptionalAction,
+        default=os.environ.get("REMOTE_EXEC_UPLOAD_BEFORE_RESULT", "").lower() in ("1", "true", "yes"),
+        help="have a failed check upload the failed prefix it left before its result, as releases before 0.15.41 "
+        "do, rather than answer first and hold the theory's next builds for this host while it uploads "
+        "(default: $REMOTE_EXEC_UPLOAD_BEFORE_RESULT, else off)",
     )
     parser.add_argument(
         "--load-ahead",

@@ -842,6 +842,60 @@ async def test_a_new_wave_refills_the_live_burst_hosts_at_once_and_only_more_wai
     assert await fleet.desired() == 12
 
 
+async def test_a_wave_after_a_lull_refills_the_live_hosts_at_once_with_a_theory_s_upload_pending(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache
+) -> None:
+    """At the shipped timers (the 60 s scale-down and 180 s scale-up holds, LOCALITY_HOLD_SECONDS and
+    PUBLICATION_CAP_SECONDS unchanged): after a dip, h1's last worker fails ``a0`` and answers before uploading its
+    prefix. The next wave refills both hosts at once, with no claim waiting: h2 passes over the build of ``a0``'s
+    theory, held for h1, and h1's next worker takes it at once. The pending upload changes no burst target."""
+    from test_locality import D1, published, submit_as
+
+    fleet = BurstHosts(http, coordinator, cache)
+    await submit(http, [f"a{i}" for i in range(8)])
+    for host in ("h1", "h2"):
+        for i in range(4):
+            await fleet.run(host, f"{host}-w{i}")
+    assert await fleet.desired() == 8
+
+    fleet.at(30)
+    for host in ("h1", "h2"):
+        for i in range(1, 4):
+            await fleet.finish(f"{host}-w{i}")
+    fleet.at(95)
+    await fleet.heartbeat()
+    assert await fleet.desired() == 2
+    await fleet.finish("h2-w0")
+    host, token, name = fleet.leases.pop("h1-w0")
+    record = result(name, "failed", "proof", deps_key=D1, checkpoint_target="true", publication="pending")
+    assert (await complete(http, token, record)).status_code == 200
+    assert coordinator.publications[f"pkg:{name}"][1] == host
+
+    fleet.at(100)
+    await submit_as(http, "a0-edit", name)
+    await submit(http, [f"b{i}" for i in range(6)])
+    # The 7 builds fit the 8 slots the hosts' workers, still seen, hold: no host is added for them.
+    assert await fleet.desired() == 7
+    for i in range(4, 8):
+        await fleet.run("h2", f"h2-w{i}")
+    assert all(theory.startswith("b") for host, _, theory in fleet.leases.values() if host == "h2")
+    await fleet.run("h1", "h1-w4")
+    assert fleet.leases["h1-w4"][2] == name
+    for i in range(5, 7):
+        await fleet.run("h1", f"h1-w{i}")
+    assert sorted(theory for _, _, theory in fleet.leases.values()) == [name] + [f"b{i}" for i in range(6)]
+    # Held for h1's upload from h2's claims until h1's next worker took it, not to the cap.
+    assert coordinator.locality.pending_hit == 1 and coordinator.locality.pending_held == 1
+    assert coordinator.locality.pending_held_ms_total < 1000
+    assert await fleet.desired() == 7
+    for second in (150, 279):
+        fleet.at(second)
+        await fleet.heartbeat()
+        assert await fleet.desired() == 7
+    await published(http, token)
+    assert coordinator.locality.pending_finished == 1
+
+
 @pytest.mark.parametrize(("wave_second", "expected"), [(100, 8), (135, 4)])
 async def test_a_drained_burst_host_counts_its_slots_until_its_last_worker_ages_out(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, wave_second: int, expected: int

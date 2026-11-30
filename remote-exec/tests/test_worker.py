@@ -45,6 +45,7 @@ from remote_exec.worker import (
     child_charge,
     claim_reporting,
     cpu_times,
+    exec_action_command,
     failed_record,
     free_bytes,
     parse_args,
@@ -131,10 +132,16 @@ while [ "$#" -gt 0 ]; do
     printf '%s' "${{HOLBUILD_FAKE_RECORD:-{RECORD}}}" > "$2.tmp"
     [ -z "$HOLBUILD_FAKE_RENAME_AFTER" ] || sleep "$HOLBUILD_FAKE_RENAME_AFTER"
     mv "$2.tmp" "$2"
+    result_file=$2
   fi
   shift
 done
 [ -z "$HOLBUILD_FAKE_HOLD" ] || {{ sleep "$HOLBUILD_FAKE_HOLD"; : > "$HOLBUILD_FAKE_LOG.released"; }}
+# HOLBUILD_FAKE_PUBLISHED: how the upload after a publication=pending result ended, said before the lock goes
+if [ -n "$HOLBUILD_FAKE_PUBLISHED" ]; then
+  echo "$HOLBUILD_FAKE_PUBLISHED" > "$result_file.published.tmp"
+  mv "$result_file.published.tmp" "$result_file.published"
+fi
 if [ -n "$locker" ]; then
   kill "$locker"; wait "$locker"
   python3 -c 'import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT); fcntl.lockf(fd, fcntl.LOCK_EX); print(sys.argv[3], file=open(sys.argv[2], "a"), flush=True); time.sleep(600)' "$HOLBUILD_CACHE/post-result.lock" "$HOLBUILD_FAKE_LOG.post" $$ &
@@ -178,7 +185,9 @@ class Server:
     protection: list[dict[str, object]] = field(default_factory=list)
     claims: list[dict[str, object]] = field(default_factory=list)
     heartbeats: list[dict[str, object]] = field(default_factory=list)
-    lease_posts: list[str] = field(default_factory=list)  # "heartbeat", "outlined", "complete", in the order they came
+    lease_posts: list[str] = field(default_factory=list)  # "heartbeat", "outlined", "complete", "published", in order
+    # Each /published post: the attempt token, its ok, and how many claims had come by then.
+    published: list[tuple[str, bool, int]] = field(default_factory=list)
     reports: list[dict[str, object]] = field(default_factory=list)
     report_status: int = 204  # 404 from a coordinator older than /v1/work/report
     lease_lost: bool = False
@@ -253,9 +262,12 @@ def server() -> Iterator[Server]:
             if self.path == "/v1/work/report":
                 state.reports.append(json.loads(body))
                 return self.reply(state.report_status)
-            if self.path.endswith(("/heartbeat", "/complete", "/outlined")):
+            if self.path.endswith(("/heartbeat", "/complete", "/outlined", "/published")):
                 state.lease_posts.append(self.path.rsplit("/", 1)[1])
             if self.path.endswith("/outlined"):
+                return self.reply(204)
+            if self.path.endswith("/published"):
+                state.published.append((self.path.split("/")[3], json.loads(body)["ok"], len(state.claims)))
                 return self.reply(204)
             if self.path.endswith("/complete"):
                 if state.unavailable > 0:
@@ -600,6 +612,139 @@ def test_the_worker_claims_again_once_exec_action_lets_go_of_the_action_root_and
         process.send_signal(signal.SIGTERM)
         assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
     assert termed.read_text().split() == [first, second]
+
+
+PENDING_RECORD = f"holbuild-action-result-v1\nspec={SPEC}\ninput-key={'6' * 64}\nstatus=failed\nfailure=proof\n" \
+    "publication=pending\n"
+
+
+@pytest.mark.parametrize("upload", ["ok", "failed"])
+def test_a_failed_check_answering_before_its_upload_holds_the_slot_until_the_upload_ends_and_reports_how(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, upload: str,
+) -> None:
+    """A result saying publication=pending is reported at once; exec-action uploads after it while it holds the
+    action root, so the worker claims nothing meanwhile, then reports how the upload ended."""
+    release_tarball(tmp_path / "holbuild-0.15.41.tar.gz", "0.15.41")
+    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=0.15.41\n"
+    server.next_claim = claim()
+    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", PENDING_RECORD)
+    monkeypatch.setenv("HOLBUILD_FAKE_LOCK", "1")
+    monkeypatch.setenv("HOLBUILD_FAKE_HOLD", "2")
+    monkeypatch.setenv("HOLBUILD_FAKE_PUBLISHED", upload)
+    with running_worker(tmp_path, server, "0", "--share-heaps") as process:
+        deadline = time.monotonic() + 20
+        while (len(server.claims) < 2 or not server.published) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        log = (tmp_path / "worker.log").read_text()
+        assert server.completed == [PENDING_RECORD], log
+        assert "--answer-before-upload" in logs[1].read_text().split()
+        # Reported after the result.
+        assert server.published == [("t1", upload == "ok", 1)], log
+        assert server.lease_posts.index("complete") < server.lease_posts.index("published")
+        assert len(server.claims) >= 2, log
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
+    assert len(server.published) == 1
+
+
+def test_a_result_with_nothing_pending_reports_no_upload(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release_tarball(tmp_path / "holbuild-0.15.41.tar.gz", "0.15.41")
+    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=0.15.41\n"
+    run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+            Protection(None, None), {**claim(), "lease_s": 30}, Phases())
+    assert server.completed == [RECORD]
+    assert server.published == []
+
+
+def test_a_stalled_upload_is_stopped_at_the_post_result_bound_and_reported_failed(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release_tarball(tmp_path / "holbuild-0.15.41.tar.gz", "0.15.41")
+    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=0.15.41\n"
+    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", PENDING_RECORD)
+    monkeypatch.setenv("HOLBUILD_FAKE_LOCK", "1")
+    monkeypatch.setenv("HOLBUILD_FAKE_HOLD", "60")  # the upload never ends
+    (tmp_path / "cache").mkdir()
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(worker, "POST_RESULT_SECONDS", 1.0)
+    reaper = worker.Reaper(worker.Drain(), str(tmp_path / "cache" / "action.lock"))
+    started = time.monotonic()
+    run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+            Protection(None, None), {**claim(), "lease_s": 30}, Phases(), reaper=reaper)
+    assert time.monotonic() - started < 30
+    # Never handed to the reaper: it held the action root until it was stopped.
+    assert not reaper.busy()
+    deadline = time.monotonic() + 10
+    while not server.published and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert server.completed == [PENDING_RECORD]
+    assert server.published == [("t1", False, 0)]
+
+
+def test_a_pending_result_first_read_after_exec_action_exited_still_reports_its_upload_end(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """exec-action can write a publication=pending result, finish the upload and exit between two of the worker's
+    looks: the result is then read after the exit, and the upload's end is still reported, after the result."""
+    release_tarball(tmp_path / "holbuild-0.15.41.tar.gz", "0.15.41")
+    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=0.15.41\n"
+    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", PENDING_RECORD)
+    monkeypatch.setenv("HOLBUILD_FAKE_PUBLISHED", "ok")
+    read_result = worker.read_result
+
+    def after_exit(path: str) -> str | None:
+        # The worker sees no result while the fake exec-action runs.
+        try:
+            os.kill(int(Path(f"{logs[1]}.pid").read_text()), 0)
+        except (FileNotFoundError, ValueError, ProcessLookupError):
+            return read_result(path)
+        return None
+
+    monkeypatch.setattr(worker, "read_result", after_exit)
+    run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+            Protection(None, None), {**claim(), "lease_s": 30}, Phases())
+    deadline = time.monotonic() + 10
+    while not server.published and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert server.completed == [PENDING_RECORD]
+    assert server.published == [("t1", True, 0)]
+    assert server.lease_posts.index("complete") < server.lease_posts.index("published")
+
+
+def test_an_exec_action_gone_between_its_result_and_its_upload_end_reports_the_upload_failed(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release_tarball(tmp_path / "holbuild-0.15.41.tar.gz", "0.15.41")
+    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=0.15.41\n"
+    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", PENDING_RECORD)  # and it exits without saying how the upload ended
+    run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+            Protection(None, None), {**claim(), "lease_s": 30}, Phases())
+    deadline = time.monotonic() + 10
+    while not server.published and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert server.completed == [PENDING_RECORD]
+    assert server.published == [("t1", False, 0)]
+
+
+@pytest.mark.parametrize(
+    ("version", "extra", "answers_first"),
+    [("0.15.41", (), True), ("0.15.40", (), False), ("0.15.41", ("--upload-before-result",), False)],
+)
+def test_the_worker_setting_and_older_releases_keep_the_upload_before_the_result(
+    tmp_path: Path, server: Server, version: str, extra: tuple[str, ...], answers_first: bool,
+) -> None:
+    command = exec_action_command(worker_args(tmp_path, server, *extra), "holbuild", version, SPEC, "result", None, [])
+    assert ("--answer-before-upload" in command) == answers_first
+
+
+def test_the_upload_setting_comes_from_the_environment(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("REMOTE_EXEC_UPLOAD_BEFORE_RESULT", "true")
+    assert worker_args(tmp_path, server).upload_before_result
+    assert not worker_args(tmp_path, server, "--no-upload-before-result").upload_before_result
 
 
 def test_an_exec_action_that_exits_before_its_result_is_seen_still_stops_the_one_running_after_its_result(
@@ -1343,6 +1488,7 @@ def test_worker_runs_the_action_on_the_release_that_exported_it(
         "--spec-file",
         logs[1].read_text().split()[13],
         "--share-heaps",
+        "--answer-before-upload",
     ]
     held = (tmp_path / "protection").read_text().split()
     assert set(held) == {"on"}  # still on, for the next claim: the worker loop clears it
@@ -1552,8 +1698,8 @@ def test_worker_passes_an_ahead_claims_late_parents_to_exec_action(
     )
 
     assert server.completed == [RECORD]
-    assert logs[1].read_text().split()[-5:] == [
-        "--share-heaps", "--ahead-parent", f"{'7' * 64}:{'8' * 64}", "--ahead-parent", f"{'9' * 64}:{'a' * 64}",
+    assert logs[1].read_text().split()[-6:] == [
+        "--share-heaps", "--answer-before-upload", "--ahead-parent", f"{'7' * 64}:{'8' * 64}", "--ahead-parent", f"{'9' * 64}:{'a' * 64}",
     ]
 
 

@@ -353,8 +353,9 @@ workers do when they aren't running HOL:
 - `complete`: reporting the result;
 - `after_result`: `exec-action` after its result is reported, publishing
   shared checkpoints for later actions (a failed action's checkpoints and
-  tool cache go before its result, except an interrupted action's and a
-  passing action's whose required log upload failed) and emptying the
+  tool cache go before its result, except an interrupted action's, a
+  passing action's whose required log upload failed, and the checkpoints of
+  one whose result says `publication=pending`, which upload here) and emptying the
   action's directory, until it releases the action-root lock (`action.lock` in the
   worker's cache). It then refreshes the cache-cap measurement and writes
   theory modules in the background while the worker claims its next action;
@@ -1054,7 +1055,10 @@ the sum of durations.
 Publication here covers the action's result and log. A passing action's
 checkpoint uploads happen after its result. A failed action's happen between
 its log and its result, and an interrupted one's after its result. A failed
-action's are timed as `share`, which encloses their `publish` span. Parallel action spans
+action's are timed as `share`, which encloses their `publish` span, except
+when its result says `publication=pending`: then `share` times only staging
+the prefix into the host's store and the tool-cache publish, and the
+checkpoint upload runs after the result, in `after_result`. Parallel action spans
 overlap, as do
 nested phase durations. Do not add their totals to obtain elapsed wall time.
 
@@ -1193,9 +1197,13 @@ counts as allowed to save), a `checkpoint-target=true` line when the spec
 says `checkpoint-target=true` (a record without it counts as a non-target,
 which saves only a failed prefix), and to a `memory` failure a
 `max-heap-mb=<n>` line with the `--max-heap` it ran `exec-action` under.
-A `publication=pending` line says the action answered before uploading the
-saved state it left (a record without it was uploaded first); its worker
-posts `published` (below) when the upload ends
+A `publication=pending` line says a failed action answered before uploading
+the failed prefix it left (a failed record without it uploaded first; passing
+and interrupted actions publish after their result either way); its worker
+posts `published` (below) when the upload ends. Workers ask for that order
+(`exec-action --answer-before-upload`, releases 0.15.41 and later) unless
+started with `--upload-before-result` (`REMOTE_EXEC_UPLOAD_BEFORE_RESULT=1`),
+which keeps the upload before the result
 
 - 200 `{"accepted": true}`; for a lease its batch revoked, only the record's
   log is kept
