@@ -937,6 +937,28 @@ async def test_a_lease_lost_while_waiting_ahead_costs_no_attempt(
     assert await claim_ahead(http) is None  # built once "a" is done, as one whose worker gave up
 
 
+async def test_a_parent_lease_expired_first_revokes_its_child_s_expired_lease_ahead_without_an_attempt(
+    http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: AsyncEngine
+) -> None:
+    await submit(http, ["a", "b"], [("b", "a")], speculative_loading="4")
+    await claim_named(http, "a")
+    b = await claim_ahead(http)
+    assert b is not None
+    # The parent's lease expired first, so the reaper ends it first (both in the order they are stored and by
+    # expiry), and its retry revokes the child's lease, though that has expired too.
+    async with remote_exec_engine.begin() as connection:
+        for name, seconds in (("a", 2), ("b", 1)):
+            await connection.execute(
+                sa.text("UPDATE leases SET expires_at = now() - make_interval(secs => :s) WHERE input_key = :key"),
+                {"s": seconds, "key": input_key(name)},
+            )
+
+    await coordinator.expire_leases()
+    assert await ahead_state(remote_exec_engine, "b") == ("waiting", "no", 0, 1)
+    assert (await ahead_state(remote_exec_engine, "a"))[1:3] == ("no", 1)
+    assert (await http.post(f"/v1/work/{b['attempt_token']}/heartbeat", headers=WORKER)).status_code == 409
+
+
 async def test_input_missing_from_a_claim_ahead_counts_its_attempt_and_makes_it_plain(
     http: httpx.AsyncClient, cache: FakeCache, remote_exec_engine: AsyncEngine
 ) -> None:

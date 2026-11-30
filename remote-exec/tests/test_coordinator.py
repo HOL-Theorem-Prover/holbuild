@@ -602,6 +602,23 @@ async def test_a_parent_whose_blob_expired_is_built_again_once_its_child_cant_re
     assert (await batch(http, batch_id))["state"] == "done"
 
 
+async def test_a_parent_built_again_for_a_missing_input_takes_back_its_other_ready_children(
+    http: httpx.AsyncClient, cache: FakeCache
+) -> None:
+    batch_id = await submit(http, ["a", "b", "c"], [("b", "a"), ("c", "a")])
+    await build(http, cache, "a")
+    assert await states(http, batch_id) == {"a": "done", "b": "ready", "c": "ready"}
+    claimed = await claim(http)
+    assert claimed is not None
+    name = claimed["theory"].removeprefix("pkg:")
+    record = result(name, "failed", "input-missing", missing=f"theory {input_key('a')}")
+    assert (await complete(http, claimed["attempt_token"], record)).status_code == 200
+    assert await states(http, batch_id) == {"a": "ready", "b": "waiting", "c": "waiting"}
+
+    await build(http, cache, "a")
+    assert await states(http, batch_id) == {"a": "done", "b": "ready", "c": "ready"}
+
+
 async def test_a_parent_found_in_the_cache_is_not_asked_about_again_until_an_input_goes_missing(
     http: httpx.AsyncClient, cache: FakeCache
 ) -> None:
@@ -851,6 +868,23 @@ async def test_expired_lease_returns_the_action_and_drops_the_old_token(
     cache.keys.add(ac_key("a"))
     assert (await complete(http, new, result("a", "built"))).status_code == 200
     assert (await batch(http, batch_id))["state"] == "done"
+
+
+async def test_a_report_with_an_expired_lease_s_token_naming_another_running_action_is_refused(
+    http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: Any
+) -> None:
+    batch_id = await submit(http, ["a", "b"])
+    tokens = await claim_all(http, 2)
+    async with remote_exec_engine.begin() as connection:
+        await connection.execute(
+            sa.text("UPDATE leases SET expires_at = now() - interval '1 second' WHERE input_key = :key"),
+            {"key": input_key("a")},
+        )
+    await coordinator.sweep()
+
+    assert (await complete(http, tokens["a"], result("b", "built"))).status_code == 409
+    assert await states(http, batch_id) == {"a": "ready", "b": "running"}
+    assert (await http.post(f"/v1/work/{tokens['b']}/heartbeat", headers=WORKER)).status_code == 200
 
 
 async def test_lease_expiring_on_every_attempt_fails_the_batch(
@@ -4344,6 +4378,24 @@ async def test_a_batch_past_the_deadline_ends_once_its_revoked_leases_expire(
     status = await batch(http, overdue)
     assert (status["state"], status["failure"]) == ("failed", "deadline: still running after 12 h")
     assert status["actions"][0]["attempts"] == 1
+
+
+async def test_a_batch_past_the_deadline_cancelled_before_its_workers_report_ends_cancelled(
+    http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: Any
+) -> None:
+    overdue = await submit(http, ["a"])
+    token = await claim_named(http, "a")
+    async with remote_exec_engine.begin() as connection:
+        await connection.execute(
+            sa.text("UPDATE batches SET created_at = now() - interval '13 hours' WHERE id = :id"), {"id": UUID(overdue)}
+        )
+    await coordinator.sweep()
+    assert (await batch(http, overdue))["state"] == "running"
+
+    assert (await http.post(f"/v1/batches/{overdue}/cancel", headers=CLIENT)).json() == {"state": "cancelled"}
+    assert (await batch(http, overdue))["state"] == "cancelled"
+    assert await states(http, overdue) == {"a": "cancelled"}
+    assert (await http.post(f"/v1/work/{token}/heartbeat", headers=WORKER)).status_code == 409
 
 
 async def test_batch_class_defaults_to_build_and_rejects_unknown_classes(

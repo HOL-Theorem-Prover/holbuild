@@ -22,6 +22,14 @@ CLIENT_TOKEN = "client-secret"
 WORKER_TOKEN = "worker-secret"
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    # A test-only recorder of the lease protocol (lease_trace.py), off unless asked for.
+    if os.environ.get("REMOTE_EXEC_LEASE_TRACE"):
+        import lease_trace
+
+        config.pluginmanager.register(lease_trace, "lease_trace")
+
+
 @pytest.fixture(autouse=True)
 def no_ambient_cache_config(monkeypatch: pytest.MonkeyPatch) -> None:
     """A test sees only the cache and exec settings it sets itself, whatever the shell exports."""

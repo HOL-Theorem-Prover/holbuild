@@ -1310,6 +1310,16 @@ The tests need a Postgres role that may create databases:
 REMOTE_EXEC_TEST_DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost/postgres uv run pytest
 ```
 
+With `REMOTE_EXEC_LEASE_TRACE=<file>` set, `tests/lease_trace.py` records every
+committed change of the `actions`, `leases` and `batches` rows the tests make,
+one JSON line per test, each change tagged with the coordinator code that wrote
+it (a worker's request with its attempt token, the lease reaper, the rest of
+the coordinator, or the test itself). A write no coordinator method tags is
+recorded as `unclassified` with its call site. The records let runs of
+`tests/test_coordinator.py` and `tests/test_load_ahead.py` be checked against a
+formal model of the lease protocol kept outside this repository. Unset, the
+recorder isn't loaded.
+
 ## Temporary cache members
 
 The coordinator can keep a stable permanent cache ring while adding temporary
