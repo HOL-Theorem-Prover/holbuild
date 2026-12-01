@@ -1497,6 +1497,11 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
     (* Set when a check reports its fast batch's failure without a plan:
        the plan started meanwhile writes no record. *)
     val plan_dropped = ref false
+    (* Held while the plan started at submit acts on plan_dropped, and while
+       the check drops it. *)
+    val ahead_mutex = Mutex.mutex ()
+    fun with_ahead f = (Mutex.lock ahead_mutex; (f () before Mutex.unlock ahead_mutex)
+                        handle e => (Mutex.unlock ahead_mutex; raise e))
     fun write_pending_plan () =
       let val write = !pending_plan_write
       in pending_plan_write := (fn () => ()); if !plan_dropped then () else write () end
@@ -1544,10 +1549,11 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                   HolbuildPlanRecord.Written => ()
                 | HolbuildPlanRecord.NotWritten reason => say ("plan record not written: " ^ reason)
           in
-            (* Check mode compares records as it goes. *)
+            (* Check mode compares records as it goes, unless the check
+               dropped this plan. *)
             if defer_write andalso record_mode <> HolbuildPlanRecord.Check
             then pending_plan_write := write_now
-            else write_now ()
+            else with_ahead (fn () => if !plan_dropped then () else write_now ())
           end
         (* Check mode plans in full only to compare, and keeps the record
            the restored plan wrote, so the suite reads such records back. *)
@@ -1923,9 +1929,6 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
            plan sends the same action.  A check whose batch fails without a
            plan drops both. *)
         val settled_ahead = ref NONE
-        val ahead_mutex = Mutex.mutex ()
-        fun with_ahead f = (Mutex.lock ahead_mutex; (f () before Mutex.unlock ahead_mutex)
-                            handle e => (Mutex.unlock ahead_mutex; raise e))
         fun plan_ahead input_key () =
           let
             val _ = HolbuildHolSharedCache.wait_test_gate "HOLBUILD_TEST_RESUBMIT_PLAN_GATE"
@@ -2113,9 +2116,10 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                or found empty. *)
             val pending_record = ref (fn () => ())
             (* Writes the re-submit record: run once the batch's theories
-               restored, whatever it said of them, so that a later check's
-               fast path, which restores nothing after a failed proof, finds
-               the ancestors this one restored. *)
+               restored, whatever it said of them, and not when the restore
+               failed, so that a later check's fast path, which restores
+               nothing after a failed proof, finds the ancestors this one
+               restored. *)
             val pending_resubmit_record = ref (fn () => ())
             fun write_resubmit_pending () =
               (!pending_resubmit_record ()) before pending_resubmit_record := (fn () => ())
@@ -2461,14 +2465,14 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                SETTLED is what a check during that batch found up to date, and
                FAILED the input keys of the theories that failed. *)
             fun restore_after_failures settled failed =
-              (timed_phase "build.execute" (fn () =>
-                 HolbuildStatus.reporting_finished_only (fn () =>
-                   HolbuildBuildExec.build_checked settled failed (HolbuildBuildExec.remote_restore_options true build_options)
-                     tc project plan keys toolchain_key jobs))
+              ((timed_phase "build.execute" (fn () =>
+                  HolbuildStatus.reporting_finished_only (fn () =>
+                    HolbuildBuildExec.build_checked settled failed (HolbuildBuildExec.remote_restore_options true build_options)
+                      tc project plan keys toolchain_key jobs));
+                write_resubmit_pending ())
                handle HolbuildBuildExec.Error _ => ()
                     | HolbuildBuildExec.ErrorWithDebugArtifacts _ => ();
-               HolbuildHolSharedCache.local_build_needed := false;
-               write_resubmit_pending ())
+               HolbuildHolSharedCache.local_build_needed := false)
             (* A theory the remote cache holds may not fit the parents it holds,
                as when a nondeterministic theory was built twice, or the cache
                may have lost it; the workers then can't use it, and the
@@ -2818,7 +2822,13 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                       else ();
                       submitted_keys := [key];
                       following_fast := true;
-                      HolbuildRemoteExec.while_followed url batch_id (fn () => finish [] [] (SOME [key]) batch_id)
+                      (* A batch whose early follow saw it end has nothing
+                         left for an interrupt to cancel. *)
+                      case !fast_collected of
+                          SOME (_, {result, ...}) =>
+                            if live result then HolbuildRemoteExec.while_followed url batch_id (fn () => finish [] [] (SOME [key]) batch_id)
+                            else finish [] [] (SOME [key]) batch_id
+                        | NONE => HolbuildRemoteExec.while_followed url batch_id (fn () => finish [] [] (SOME [key]) batch_id)
                     end
                 | (NONE, NONE) => export_and_submit [] (not detach) NONE [] [])
              handle e => (HolbuildStatus.forget_carried_outcomes (); raise e))

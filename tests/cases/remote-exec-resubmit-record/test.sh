@@ -244,6 +244,20 @@ write_b 3w
 HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check fast-repair 0
 shadow fast-repair state=submitted sampled=False
 require_file "$a_dat"
+# So does one whose outputs are of another build of it.
+a_meta=$project/.holbuild/dep/rr/src/AScript.sml.key
+a_input_key=$(sed -n 's/^input_key=//p' "$a_meta")
+stale_key=${a_input_key//?/0}
+sed -i "s/^input_key=.*/input_key=$stale_key/" "$a_meta"
+write_b 3y A 'FAIL_TAC "edit 3y"'
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check fast-fail-stale 1
+shadow fast-fail-stale state=submitted sampled=False
+require_grep 'edit 3y' "$tmpdir/fast-fail-stale.log"
+require_grep "^input_key=$stale_key" "$a_meta"
+write_b 3z
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check fast-repair-stale 0
+shadow fast-repair-stale state=submitted sampled=False
+require_grep "^input_key=$a_input_key" "$a_meta"
 # Without the earlier plan's source observations the check plans as before.
 rm "$project/.holbuild/command-sources"
 write_b 3x A 'FAIL_TAC "edit 3x"'
@@ -348,6 +362,12 @@ write_b 17 'A bool'
 check missing 0
 shadow missing state=declined "reason=the batch came back for missing inputs" fields.action_bytes=match
 require_grep "resubmitting" "$tmpdir/missing.log"
+# Followed before planning, as unsampled, it falls back the same way.
+echo "rr:BTheory blob $(printf 'f%.0s' {1..64})" > "$state/fail-missing"
+write_b 17u 'A bool'
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check missing-unsampled 0
+shadow missing-unsampled state=declined "reason=the batch came back for missing inputs" sampled=False
+require_grep "resubmitting" "$tmpdir/missing-unsampled.log"
 # The fast batch sends no dependencies: an ancestor it finds missing goes to
 # the full path's export, which republishes it from the local cache, and
 # nothing is rebuilt or dropped from the local cache.
