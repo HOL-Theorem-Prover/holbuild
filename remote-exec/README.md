@@ -1022,7 +1022,7 @@ remembers the checkouts of its latest 10,000 such batches.
         "last_claimed_at": "<ISO 8601 timestamp>|null",
         "finished_at": "<ISO 8601 timestamp>|null",
         "worker": "<worker name>|null",
-        "timings": {"<phase>": <ms>, ..., "wall": <ms>}|null,
+        "timings": {"<phase>": <ms>, ..., "wall": <ms>, "peak-rss-mb": <MiB>, "anon-cap-mb": <MiB>, "peak-anon-mb": <MiB>}|null,
         "held_by": "<batch_id>|null",
         "held_since": "<ISO 8601 timestamp>|null"
       }
@@ -1058,6 +1058,11 @@ In `timings`, durations are milliseconds. `started` and `finished`, and
 `holstart`/`holend`, `publishstart`/`publishend`, `logstart`/`logend` are
 absolute Unix milliseconds, not durations. `rebuilt` is 1 for a successful
 source build, 0 for a cache hit or failure. Older workers omit these fields.
+The `-mb` entries are memory in MiB, not phases: `peak-rss-mb` is the HOL
+process's peak resident memory as exec-action reports it; `anon-cap-mb` is the
+worker's `RssAnon` cap on the action's process tree, and `peak-anon-mb` the
+largest of its once-a-second samples of that tree, sampled until the result,
+absent when the action ended before the first sample.
 Releases before 0.14.72 can repeat a phase name; the coordinator folds the
 repeats as exec-action does: the earliest `*start`, the latest `*end`, and
 the sum of durations.
