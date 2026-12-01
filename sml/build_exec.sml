@@ -591,12 +591,12 @@ fun module_store_v2 holdir = Path.concat (module_stores (), "v2-" ^ module_store
    (write_missing_modules); the cache cap's sweep leaves that store alone. *)
 val module_store_writer_lock = "writer.lock"
 
-(* Older HOL installations keep their source loader.  Compile [code] only
-   after checking that Meta has the optional [values]. *)
-fun if_meta_has values code =
-  "val _ = case #lookupStruct PolyML.globalNameSpace \"Meta\" of " ^
-  "NONE => () | SOME meta => " ^
-  "if List.all (Option.isSome o #lookupVal (PolyML.NameSpace.Structures.contents meta)) " ^
+(* Older HOL installations lack some of what a child uses.  Compile [code]
+   only after checking that [name] has the optional [values]. *)
+fun if_structure_has name values code =
+  "val _ = case #lookupStruct PolyML.globalNameSpace " ^ HolbuildToolchain.sml_string name ^ " of " ^
+  "NONE => () | SOME found => " ^
+  "if List.all (Option.isSome o #lookupVal (PolyML.NameSpace.Structures.contents found)) " ^
   "[" ^ String.concatWith ", " (map HolbuildToolchain.sml_string values) ^ "] then " ^
   "CompilerSpecific.quietbind " ^ HolbuildToolchain.sml_string code ^ " else ();"
 
@@ -650,9 +650,9 @@ fun module_policy {remote, store, base_state} =
       HolbuildToolchain.sml_string base_state ^ "}"
   in
     (if remote then
-       if_meta_has ["configureTheoryModuleCache", "theoryModuleWriteLimit"]
+       if_structure_has "Meta" ["configureTheoryModuleCache", "theoryModuleWriteLimit"]
          ("val _ = (Meta.theoryModuleWriteLimit := 0; " ^ configure ^ ");")
-     else if_meta_has ["configureTheoryModuleCache"] ("val _ = " ^ configure ^ ";")) ^ "\n" ^
+     else if_structure_has "Meta" ["configureTheoryModuleCache"] ("val _ = " ^ configure ^ ";")) ^ "\n" ^
     unreleased_modules_line ^ "\n" ^
     module_loader_line
       (* Tests make it fail (HOLBUILD_TEST_RELEASE_MODULE_FAILS). *)
@@ -713,7 +713,26 @@ val missing_loads_line =
     ");\n"
   end
 
-(* A speculative child (pipelined builds) configures no theory module cache,
+(* HOL with artifact layouts (HOL#2131) writes a directory's products where
+   its layout maps that directory.  The layout a child would otherwise take
+   from HOLOBJROOT, HOLSRCROOT or a project file could map the stage
+   anywhere, so the child maps it to STAGE/.hol, where HOL without layouts
+   writes them too: STAGE/.hol/objs holds the exported theory and
+   dependencies outside the stage keep their .hol/objs.  A tracing kernel's
+   child keeps HOL's legacy layout instead: under a layout, the path a proof
+   trace records for a proof exported to its own file is absolute, so the
+   theory's trace would differ with the action root.  The child configures
+   it after HOL, which configures it at startup and again after loading a
+   saved state. *)
+fun artifact_layout_line tc stage =
+  if_structure_has "HFS_NameMunge" ["configure"]
+    ("val _ = HFS_NameMunge.configure " ^
+     (if HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc) then "NONE"
+      else "(SOME {srcroot = " ^ HolbuildToolchain.sml_string stage ^
+           ", objroot = " ^ HolbuildToolchain.sml_string (Path.concat(stage, ".hol")) ^ "})") ^ ";")
+
+(* The policy file PATH of a child run in the stage holding it.  A
+   speculative child (pipelined builds) configures no theory module cache,
    so nothing it compiles is published there; a remote one only reads
    it (module_policy). *)
 fun write_child_policy_with {module_cache = use_module_cache} tc path =
@@ -730,6 +749,7 @@ fun write_child_policy_with {module_cache = use_module_cache} tc path =
       ("(* HOL discovers sibling stages at startup; they can disappear during a load. *)\n" ^
        "val _ = Meta.loadPath := List.filter (fn dir => not " ^
        "(String.isSubstring \"/.holbuild/stage/\" (dir ^ \"/\"))) (!Meta.loadPath);\n" ^
+       artifact_layout_line tc (FS.fullPath (Path.dir path)) ^ "\n" ^
        String.concat
          (map (fn trace => trace_line ("set_trace " ^ HolbuildToolchain.sml_string trace ^ " 0") ^ "\n")
               child_policy_traces) ^ (if use_module_cache then module_cache else "") ^ "\n" ^
@@ -7920,7 +7940,7 @@ fun write_ahead_preload {load_lines, dir, share, path} =
         "else (HolbuildRuntime.write_text " ^ HolbuildToolchain.sml_string (Path.concat (dir, "abandoned")) ^
         " " ^ no_loader ^ "; OS.Process.exit OS.Process.failure);" ::
       "HolbuildRuntime.use " ^ HolbuildToolchain.sml_string (ahead_runtime_path ()) ^ ";" ::
-      if_meta_has ["moduleSourceLoader"]
+      if_structure_has "Meta" ["moduleSourceLoader"]
         ("val _ = let val loader = !Meta.moduleSourceLoader in " ^
          "Meta.moduleSourceLoader := (fn use => fn file => (HolbuildAheadLoad.record file; loader use file)); " ^
          "HolbuildAheadLoad.loader := HolbuildRuntime.load; " ^
@@ -16485,7 +16505,7 @@ fun module_writer_script {output, base_state, base_theories, call} =
     fun out file = HolbuildToolchain.sml_string (Path.concat (output, file))
     (* Writes nothing, but loads the helper, through Meta. *)
     val load_helper =
-      if_meta_has ["writeTheoryModules"]
+      if_structure_has "Meta" ["writeTheoryModules"]
         ("val _ = Meta.writeTheoryModules {theories = [], directory = " ^ HolbuildToolchain.sml_string output ^
          ", base_state = " ^ HolbuildToolchain.sml_string base_state ^
          ", output = " ^ HolbuildToolchain.sml_string output ^ ", limit = 0};")
