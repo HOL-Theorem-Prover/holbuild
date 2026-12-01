@@ -290,6 +290,8 @@ shadow fast-fail-touched state=submitted sampled=False
 require_grep 'edit 3r' "$tmpdir/fast-fail-touched.log"
 require_grep "name=build.execute" "$tmpdir/fast-fail-touched.timing"
 # A failing check that plans writes the record the next failing check takes.
+# Past the racy window of the touch above, so that record holds A's stat.
+sleep 2
 rm -r "$project/.holbuild/resubmit"
 write_b 3f A 'FAIL_TAC "edit 3f"'
 HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check full-fail 1
