@@ -3,7 +3,8 @@
 
    A record lives in .holbuild/plan/<fingerprint>, where the fingerprint
    hashes every planning input that is not a scanned file.  It keeps the stat
-   and hash of each selected source and extra-input file, the stat and
+   and hash of each selected source and extra-input file and of the files of
+   each generator that is up to date, the stat and
    classified entries of each directory discovery listed for a package other
    than HOL or a pinned git checkout, every discovered source, and per
    selected node
@@ -22,7 +23,7 @@ structure SC = HolbuildStatCache
 
 exception Error of string
 
-val format = "holbuild-plan-record-v4"
+val format = "holbuild-plan-record-v5"
 val kept_records = 4
 
 datatype mode = Off | On | Check
@@ -193,6 +194,7 @@ type t =
    members : (string * string) list,
    dirs : dir list,
    files : file list,
+   generator_files : string list,
    input_dirs : stamped_dir list,
    expansions : expansion list,
    sources : source_entry list,
@@ -282,8 +284,8 @@ fun expand_edges deps declared external_codes resolved =
 
 fun default_source_path root rel = root ^ "/" ^ rel
 
-fun encode ({fingerprint, toolchain, action_toolchain_key, packages, members, dirs, files, input_dirs,
-             expansions, sources, roots, selected, targets, ids} : t) =
+fun encode ({fingerprint, toolchain, action_toolchain_key, packages, members, dirs, files, generator_files,
+             input_dirs, expansions, sources, roots, selected, targets, ids} : t) =
   let
     val roots_of = Vector.fromList (map (fn (_, root) => root) packages)
     fun source ({package, kind, logical_name, relative_path, source_path} : source_entry) =
@@ -313,6 +315,7 @@ fun encode ({fingerprint, toolchain, action_toolchain_key, packages, members, di
               line "D" [check_text path, stamp_text stamp, bool_text racy, items entries]) dirs @
        map (fn ({path, stamp, racy, hash} : file) =>
               line "f" [check_text path, stamp_text stamp, bool_text racy, hash]) files @
+       map (fn path => line "g" [check_text path]) generator_files @
        map (fn ({path, stamp, racy} : stamped_dir) =>
               line "d" [check_text path, stamp_text stamp, bool_text racy]) input_dirs @
        map (fn ({package, base, decl, files, dirs} : expansion) =>
@@ -345,7 +348,7 @@ fun decode text : t =
               | _ => bad ("format of " ^ String.substring(text, 0, Int.min(size text, 40)))
     val fingerprint = ref "" val toolchain = ref NONE val action_key = ref ""
     val ids = ref [] val targets = ref [] val roots = ref []
-    val packages = ref [] val members = ref [] val dirs = ref [] val files = ref []
+    val packages = ref [] val members = ref [] val dirs = ref [] val files = ref [] val generator_files = ref []
     val input_dirs = ref [] val expansions = ref [] val sources = ref [] val selected = ref []
     val complete = ref false
     val package_roots = ref (Vector.fromList [])
@@ -413,6 +416,7 @@ fun decode text : t =
                          entries = split_items entries} :: !dirs
             | (#"f", [path, st, racy, hash]) =>
                 files := {path = path, stamp = parse_stamp st, racy = parse_bool racy, hash = hash} :: !files
+            | (#"g", [path]) => generator_files := path :: !generator_files
             | (#"d", [path, st, racy]) =>
                 input_dirs := {path = path, stamp = parse_stamp st, racy = parse_bool racy} :: !input_dirs
             | (#"X", [package, base, decl, xfiles, xdirs]) =>
@@ -436,7 +440,7 @@ fun decode text : t =
      toolchain = (case !toolchain of SOME value => value | NONE => bad "missing toolchain"),
      action_toolchain_key = !action_key,
      packages = rev (!packages), members = rev (!members), dirs = rev (!dirs), files = rev (!files),
-     input_dirs = rev (!input_dirs), expansions = rev (!expansions), sources = rev (!sources),
+     generator_files = rev (!generator_files), input_dirs = rev (!input_dirs), expansions = rev (!expansions), sources = rev (!sources),
      roots = !roots, selected = rev (!selected), targets = !targets,
      ids = {resolution_context_id = id "resolution_context_id", selected_graph_id = id "selected_graph_id",
             selected_plan_id = id "selected_plan_id", resolved_plan_id = id "resolved_plan_id"}}
@@ -467,7 +471,8 @@ fun is_pinned_git_package package =
 (* The directories of OBSERVED, as discovery listed them, that the record
    watches: not those a scan of HOL or of a pinned checkout listed, whose
    entries change only with the pin, except those under the package's
-   artifact root, where its theories write their extra outputs. *)
+   artifact root, where its theories write their extra outputs.  A directory
+   listed twice, as a package with generators is, is watched as last listed. *)
 fun watched_dirs graph observed =
   let
     val fixed =
@@ -477,10 +482,11 @@ fun watched_dirs graph observed =
     fun is_fixed (package, path) =
       List.exists (fn (name, artifacts) => name = package andalso not (String.isPrefix artifacts path)) fixed
   in
-    List.mapPartial
-      (fn (package, path, stamp, entries) =>
-         if is_fixed (package, path) then NONE else SOME (path, stamp, entries))
-      observed
+    #2 (List.foldr
+          (fn ((package, path, stamp, entries), (seen, kept)) =>
+             if is_fixed (package, path) orelse Binaryset.member(seen, path) then (seen, kept)
+             else (Binaryset.add(seen, path), (path, stamp, entries) :: kept))
+          (Binaryset.empty String.compare, []) observed)
   end
 
 (* HOLBUILD_* variables read only to run, report or clean up a build, which
@@ -491,7 +497,8 @@ val execution_env_prefixes =
    "HOLBUILD_REMOTE_CACHE_ALLOWED_URLS=", "HOLBUILD_REMOTE_CACHE_DISCOVERY_URL=",
    "HOLBUILD_REMOTE_CACHE_DISCOVERY_CURL_CONFIG=", "HOLBUILD_REMOTE_EXEC_CURL_CONFIG=",
    "HOLBUILD_COOPERATE_DIR=", "HOLBUILD_COOPERATE_LOCK_TIMEOUT=", "HOLBUILD_AUTO_GC=",
-   "HOLBUILD_STATUS=", "HOLBUILD_CACHE_TRACE=", "HOLBUILD_ECHO_CHILD_LOGS=", "HOLBUILD_TEST_RESUBMIT_"]
+   "HOLBUILD_STATUS=", "HOLBUILD_CACHE_TRACE=", "HOLBUILD_ECHO_CHILD_LOGS=", "HOLBUILD_TEST_RESUBMIT_",
+   "HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE="]
 
 fun recorded_env_var entry =
   String.isPrefix "HOLBUILD_" entry andalso
@@ -724,14 +731,41 @@ fun build ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, membe
     val known_hashes =
       List.foldl (fn ((path, hash), map) => Binarymap.insert(map, path, hash))
         (Binarymap.mkDict String.compare) (source_files @ input_files)
-    (* The SML sources theories write, which a restore checks are unchanged. *)
+    (* The files of the generators that would not run again, which a
+       restore checks are unchanged, with the hashes they had when found so;
+       those of the others would change.  A plan that read an output of one
+       that would run, or a generator's file as it no longer is, would
+       outlive the generator's next run. *)
+    val _ = HolbuildHolSharedCache.wait_test_gate "HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE"
+    val generators = map HolbuildGenerators.settled_files packages
+    val generator_hashes = List.concat (map #settled generators)
+    val _ =
+      case List.find (fn path => Option.isSome (Binarymap.peek (known_hashes, path)))
+             (List.concat (map #unsettled_outputs generators)) of
+          SOME path => raise Unrecordable ("the plan read the output of a generator that would run: " ^ path)
+        | NONE => ()
+    val _ =
+      case List.find (fn (path, hash) =>
+                        case Binarymap.peek (known_hashes, path) of SOME known => known <> hash | NONE => false)
+             generator_hashes of
+          SOME (path, _) => raise Unrecordable ("a generator's file changed while planning: " ^ path)
+        | NONE => ()
+    val generator_files = SI.sort_unique_strings (map #1 generator_hashes)
+    (* With the SML sources theories write, which a restore checks are
+       unchanged too. *)
     val file_hashes =
       List.foldl
-        (fn (path, hashes) =>
+        (fn ((path, hash), hashes) =>
            if Option.isSome (Binarymap.peek(hashes, path)) then hashes
-           else Binarymap.insert(hashes, path, HolbuildHash.file_sha256 path
-                                              handle _ => raise Unrecordable ("cannot read " ^ path)))
-        known_hashes (List.concat (map (BP.generated_sources plan) (BP.generated_source_owner_nodes plan)))
+           else Binarymap.insert(hashes, path, hash))
+        (List.foldl
+           (fn (path, hashes) =>
+              if Option.isSome (Binarymap.peek(hashes, path)) then hashes
+              else Binarymap.insert(hashes, path, HolbuildHash.file_sha256 path
+                                                 handle _ => raise Unrecordable ("cannot read " ^ path)))
+           known_hashes
+           (List.concat (map (BP.generated_sources plan) (BP.generated_source_owner_nodes plan))))
+        generator_hashes
     val file_entries =
       map (fn (path, hash) => let val st = stamp_of path
                               in {path = path, stamp = st, racy = racy st, hash = hash} end)
@@ -754,6 +788,7 @@ fun build ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, membe
      members = members,
      dirs = dir_entries,
      files = file_entries,
+     generator_files = generator_files,
      input_dirs = input_dir_entries,
      expansions = map (fn (package, base, decl, {files, dirs}) =>
                          {package = package, base = base, decl = decl, files = files, dirs = dirs})
@@ -822,8 +857,6 @@ fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns} text
         | SOME _ => if inputs_part (#fingerprint record) = inputs_part fingerprint then ()
                     else fall "plan record names other inputs"
     val packages = HolbuildProjectGraph.packages graph
-    val _ = if List.exists (not o null o HolbuildProject.package_generators) packages
-            then fall "the project has generators" else ()
     val _ = if map (fn package => (HolbuildProject.package_name package, HolbuildProject.package_root package)) packages =
                #packages record then ()
             else fall "packages changed"
@@ -886,7 +919,10 @@ fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns} text
                 else if SI.is_dir path then fall ("sources added, removed or renamed in " ^ path)
                 else fall ("extra outputs declared in " ^ path ^ " changed")))
     val held_dirs = List.foldl check_dir [] (#dirs record)
-    (* Files: the recorded hash while the stat holds, else a fresh one. *)
+    (* Files: the recorded hash while the stat holds, else a fresh one.  A
+       generator's file must keep its content, as the plan holds what the
+       generator made of it. *)
+    val generator_files = Binaryset.addList (Binaryset.empty String.compare, #generator_files record)
     val rehashed = ref 0
     val hashes =
       List.foldl
@@ -897,10 +933,14 @@ fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns} text
                  (note_stamp path st;
                   if not racy andalso same_stamp (st, recorded) then Binarymap.insert(map, path, hash)
                   else
-                    (changed := true;
-                     rehashed := !rehashed + 1;
-                     Binarymap.insert(map, path, HolbuildHash.file_sha256 path
-                                                   handle _ => fall ("cannot read " ^ path)))))
+                    let val now = HolbuildHash.file_sha256 path handle _ => fall ("cannot read " ^ path)
+                    in
+                      if now <> hash andalso Binaryset.member(generator_files, path)
+                      then fall ("a generator's file changed: " ^ path)
+                      else (changed := true;
+                            rehashed := !rehashed + 1;
+                            Binarymap.insert(map, path, now))
+                    end))
         (Binarymap.mkDict String.compare) (#files record)
     fun hash_of path = Binarymap.peek(hashes, path)
     val _ =

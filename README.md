@@ -1473,8 +1473,11 @@ checked out at their pinned revision: there only the files planning read are
 checked, so edits to their content are still caught, but a change made by
 hand to such a checkout's directories (an added source or `holproject.toml`,
 a file replaced by a symlink) goes unnoticed. So does a build whose targets leave out a root with
-its own tactic timeout, and a project with `[[generate]]` steps, for which
-no record is kept; `--watch` always plans in full. With theories that write
+its own tactic timeout, and one during whose planning a `[[generate]]` step
+ran, which may have rewritten a file planning had read, and which keeps no
+record; `--watch` always plans in full. The record keeps the inputs, outputs
+and `.key` file of each generator that is up to date, and a build plans in
+full when any of them changed. With theories that write
 SML sources, the record keeps the plan made once they are up to date, with
 the sources they wrote, and a later build uses it only while every such
 theory is still up to date and its sources are unchanged; then it builds

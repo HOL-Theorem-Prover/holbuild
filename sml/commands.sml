@@ -1509,6 +1509,10 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
     fun plan_with_record defer_write after_owners =
       let
         val start_ns = Time.toNanoseconds (Time.now ())
+        (* A generator that runs while planning can rewrite a file planning
+           already read, so such a plan is neither restored nor recorded. *)
+        val generator_runs = !HolbuildGenerators.runs
+        fun generator_ran () = !HolbuildGenerators.runs <> generator_runs
         val record_mode = HolbuildPlanRecord.mode ()
         val _ = last_plan_record := NONE
         val graph = timed_phase "build.graph.resolve"
@@ -1541,16 +1545,18 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
           let
             val (built, written) =
               timed_phase "plan.record.build" (fn () => HolbuildPlanRecord.writer record_dir context prior plan keys)
-            val _ = last_plan_record := built
             fun write_now () =
               case timed_phase "plan.record.write" written of
                   HolbuildPlanRecord.Written => ()
                 | HolbuildPlanRecord.NotWritten reason => say ("plan record not written: " ^ reason)
           in
-            (* Check mode compares records as it goes. *)
-            if defer_write andalso (record_mode <> HolbuildPlanRecord.Check orelse !planning_ahead)
-            then pending_plan_write := write_now
-            else write_now ()
+            if generator_ran () then say "plan record not written: a generator ran"
+            else
+              (last_plan_record := built;
+               (* Check mode compares records as it goes. *)
+               if defer_write andalso (record_mode <> HolbuildPlanRecord.Check orelse !planning_ahead)
+               then pending_plan_write := write_now
+               else write_now ())
           end
         (* Check mode plans in full only to compare, and keeps the record
            the restored plan wrote, so the suite reads such records back. *)
@@ -1571,11 +1577,7 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                                   stamps = Binarymap.mkDict String.compare, index = index,
                                   targets = targets, toolchain_key = toolchain_key})
                     NONE plan (keys ())
-            val _ =
-              if not record then ()
-              else if List.exists (not o null o HolbuildProject.package_generators) (HolbuildProjectGraph.packages graph)
-              then say "plan record not written: the project has generators"
-              else record_plan ()
+            val _ = if record then record_plan () else ()
           in
             planned
           end
@@ -1605,6 +1607,7 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                     raise HolbuildPlanRecord.Fall (HolbuildBuildPlan.logical_name owner ^
                                                    " writes SML sources and is not up to date")
                 | NONE => ()
+            val _ = if generator_ran () then raise HolbuildPlanRecord.Fall "a generator ran" else ()
             val changed_keys = HolbuildPlanRecord.changed_keys record index plan keys
             val _ = say ("from record (" ^ Int.toString rehashed ^ " files rehashed, " ^
                          Int.toString changed_keys ^ " keys changed" ^

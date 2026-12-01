@@ -69,14 +69,6 @@ expect_build() {
   fi
 }
 
-require_no_grep() {
-  local pattern=$1 path=$2
-  if grep -q "$pattern" "$path"; then
-    echo "unexpected pattern '$pattern' in $path" >&2
-    exit 1
-  fi
-}
-
 cache_miss_and_force() {
   local p=$tmpdir/builds
   make_project "$p"
@@ -217,7 +209,9 @@ SML
 
 # A generator that runs for BTheory's declared input rewrites a file
 # ATheory, planned first, hashed through its directory: BTheory's key comes
-# from the new content, so the next plan gives it the same key.
+# from the new content, so the next plan gives it the same key. A build that
+# ran the generator writes no plan record; the next writes one, which the
+# build after restores with the inputs it expanded and hashed.
 generator_rewrites_input() {
   local p=$tmpdir/generator
   make_project "$p" '
@@ -241,12 +235,19 @@ SML
   echo one > "$p/in.txt"
   build "$p" "$tmpdir/generator1.log" > /dev/null
   echo two > "$p/in.txt"
-  build "$p" "$tmpdir/generator2.log" > /dev/null
+  expect_build "full (" "$p" "$tmpdir/generator2.log"
+  require_grep "plan record not written: a generator ran" "$tmpdir/generator2.log"
   require_grep two "$p/data/g.txt"
   cp "$p/.holbuild/dep/record_builds/src/BScript.sml.key" "$tmpdir/generator2.key"
   build "$p" "$tmpdir/generator3.log" > /dev/null
+  require_no_grep "plan record not written" "$tmpdir/generator3.log"
   if ! cmp -s "$tmpdir/generator2.key" "$p/.holbuild/dep/record_builds/src/BScript.sml.key"; then
     echo "a generated input got a key from its old content" >&2
+    exit 1
+  fi
+  expect_build "from record" "$p" "$tmpdir/generator4.log"
+  if ! cmp -s "$tmpdir/generator2.key" "$p/.holbuild/dep/record_builds/src/BScript.sml.key"; then
+    echo "a restored plan gave a generated input another key" >&2
     exit 1
   fi
 }

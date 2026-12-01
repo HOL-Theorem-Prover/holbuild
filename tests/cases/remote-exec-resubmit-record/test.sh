@@ -557,3 +557,55 @@ shadow before-plan state=submitted sampled=True matches=0 mismatches=0 fields.ac
   "detail=outcomes: not compared, the build stopped before the full path's export"
 held_cancelled before-plan
 echo "PASS a check stopped while planning leaves the outcomes uncompared"
+
+# With a generator whose output B loads: once the generator has run and
+# the plan settled, an edit check takes the fast path; a change to the
+# generator's input or output declines before anything is sent.
+mkdir -p "$project/data" "$project/gen"
+echo 'structure G = struct val g = 1 end' > "$project/data/G.sml"
+sed -i 's/^members = \["src"\]/members = ["src", "gen"]/' "$project/holproject.toml"
+cat >> "$project/holproject.toml" <<'TOML'
+
+[[generate]]
+name = "copy"
+command = ["cp", "data/G.sml", "gen/G.sml"]
+inputs = ["data/G.sml"]
+outputs = ["gen/G.sml"]
+TOML
+write_bg() {
+  cat > "$project/src/BScript.sml" <<SML
+Theory B
+Ancestors A
+Libs G
+
+Theorem b_thm:
+  T
+Proof
+  ACCEPT_TAC a_thm (* $1 *)
+QED
+SML
+}
+write_bg 30
+check gen-ran 0
+require_file "$project/gen/G.sml"
+write_bg 31
+check gen-settled 0
+shadow gen-settled state=declined
+write_bg 32
+check gen-fast 0
+shadow gen-fast state=submitted mismatches=0
+echo 'structure G = struct val g = 2 end' > "$project/data/G.sml"
+write_bg 33
+check gen-input 0
+shadow gen-input state=declined "reason=file changed: $project/data/G.sml"
+write_bg 34
+check gen-resettled 0
+write_bg 35
+check gen-fast-again 0
+shadow gen-fast-again state=submitted mismatches=0
+echo 'structure G = struct val g = 3 end' > "$project/gen/G.sml"
+write_bg 36
+check gen-output 0
+shadow gen-output state=declined "reason=file changed: $project/gen/G.sml"
+require_grep "val g = 2" "$project/gen/G.sml"
+echo "PASS fast path with a generator, declining on its files' changes"

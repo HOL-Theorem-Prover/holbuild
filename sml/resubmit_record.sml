@@ -197,6 +197,11 @@ fun write project (plan_record : PR.t) plan_size {runtime, action_toolchain_key}
                         #source_path (Vector.sub (sources, #source entry)) = path) (#selected plan_record) of
           SOME entry => #deps entry
         | NONE => raise PR.Unrecordable ("no plan record entry for " ^ path)
+    (* The fast path hashes the script afresh rather than checking it as a
+       generator's file, so a generated or generating script has no record. *)
+    val _ = if List.exists (fn file => file = path) (#generator_files plan_record)
+            then raise PR.Unrecordable ("the script is a generator's file: " ^ path)
+            else ()
     val {hol, state, racy, ...} = #toolchain plan_record
     val scratch = !BE.scratch_input_files
     (* The source and the scratch inputs are hashed afresh. *)

@@ -544,6 +544,11 @@ rev = \"$rev\""
   expect_plan "from record (1 files rehashed, 2 keys changed)" "$p"
 }
 
+# A plan made while a generator ran is neither restored nor recorded, as the
+# generator may have rewritten a file planning had read. The record keeps the
+# inputs, outputs and .key file of each generator that is up to date, and
+# plans in full when any of them changes; a generator that has not run
+# doesn't stop the record.
 generator_project() {
   local p=$tmpdir/generator
   make_project "$p" '
@@ -553,11 +558,60 @@ command = ["cp", "data/G.sml", "gen/G.sml"]
 inputs = ["data/G.sml"]
 outputs = ["gen/G.sml"]'
   mkdir -p "$p/data" "$p/gen"
-  echo 'structure G = struct end' > "$p/data/G.sml"
-  sed -i 's/^members = \["src"\]/members = ["src", "gen"]/' "$p/holproject.toml"
+  echo 'structure G = struct val g = 1 end' > "$p/data/G.sml"
+  sed -i 's/^members = \["src"\]/members = ["src", "gen"]\nroots = ["src\/DScript.sml"]/' "$p/holproject.toml"
+  sleep 1.1
+  # Nothing DTheory needs loads G, so its generator doesn't run.
   expect_plan "full (no plan record for these inputs)" "$p"
-  require_grep "plan record not written: the project has generators" "$tmpdir/plan.log"
+  require_no_file "$p/gen/G.sml"
+  expect_plan "from record (0 files rehashed, 0 keys changed)" "$p"
+  # Loading G runs its generator while the plan is made again from the record.
+  sed -i 's/^open CTheory;/open CTheory G;/' "$p/src/DScript.sml"
+  expect_plan "full (a generator ran)" "$p"
+  require_grep "plan record not written: a generator ran" "$tmpdir/plan.log"
+  require_file "$p/gen/G.sml"
+  sleep 1.1
+  expect_plan "full (sources added, removed or renamed in $p/gen)" "$p"
+  require_no_grep "plan record not written" "$tmpdir/plan.log"
+  expect_plan "from record (0 files rehashed, 0 keys changed)" "$p"
+  local key
+  key=$(find "$p/.holbuild" -path '*/generate/*.key')
+  [[ -f "$key" ]] || { echo "no generator .key file under $p/.holbuild" >&2; exit 1; }
+  # An input of the generator.
+  echo 'structure G = struct val g = 2 end' > "$p/data/G.sml"
+  expect_plan "full (a generator's file changed: $p/data/G.sml)" "$p"
+  require_grep "plan record not written: a generator ran" "$tmpdir/plan.log"
+  sleep 1.1
+  expect_plan "full (a generator's file changed: " "$p"
+  require_no_grep "plan record not written" "$tmpdir/plan.log"
+  expect_plan "from record (0 files rehashed, 0 keys changed)" "$p"
+  # Its output, which it makes again as it was.
+  echo 'structure G = struct val g = 3 end' > "$p/gen/G.sml"
+  expect_plan "full (a generator's file changed: $p/gen/G.sml)" "$p"
+  require_grep "plan record not written: a generator ran" "$tmpdir/plan.log"
+  require_grep "val g = 2" "$p/gen/G.sml"
+  sleep 1.1
+  expect_plan "from record (2 files rehashed, 0 keys changed)" "$p"
+  # Its .key file, which leaves it up to date.
+  echo >> "$key"
+  sleep 1.1
+  expect_plan "full (a generator's file changed: $key)" "$p"
+  require_no_grep "plan record not written" "$tmpdir/plan.log"
+  expect_plan "from record (0 files rehashed, 0 keys changed)" "$p"
+  # An input saved after planning read the output, before the record is
+  # made: the plan isn't recorded, and the next build runs the generator.
+  rm -r "$p/.holbuild/plan"
+  local gate=$tmpdir/generator-gate
+  mkfifo "$gate"
+  HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE=$gate plan "$p" > "$tmpdir/gated.plan" &
+  local planning=$!
+  # The gate opens once the planner waits there; the edit lands before it closes.
+  timeout 120 bash -c 'exec 3>"$1"; echo "structure G = struct val g = 4 end" > "$2"' _ "$gate" "$p/data/G.sml" ||
+    { echo "the plan never reached the generator gate" >&2; exit 1; }
+  wait "$planning"
+  require_grep "plan record not written: the plan read the output of a generator that would run: $p/gen/G.sml" "$tmpdir/plan.log"
   expect_plan "full (no plan record for these inputs)" "$p"
+  require_grep "val g = 4" "$p/gen/G.sml"
 }
 
 # A toolchain whose stamp moved is hashed again rather than trusted. The

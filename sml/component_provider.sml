@@ -118,15 +118,18 @@ type node_analysis =
    source_hash : string,
    symbolic_dependencies : HolbuildDependencies.t}
 
+(* RESTORED: the analysis is the plan record's. *)
 type analysis_state =
   {provider : provider,
    preparation : HolbuildPackagePrepare.t,
+   restored : bool,
    hashes : (string, string) Binarymap.dict ref,
    analyses : (string, node_analysis) Binarymap.dict ref}
 
 fun new_analysis_state components : analysis_state =
   {provider = #provider (components : project_components),
    preparation = #preparation components,
+   restored = false,
    hashes = ref (Binarymap.mkDict String.compare),
    analyses = ref (Binarymap.mkDict String.compare)}
 
@@ -152,7 +155,7 @@ fun restored_analysis_state preparation entries : analysis_state =
     val (hashes, analyses) =
       List.foldl add (Binarymap.mkDict String.compare, Binarymap.mkDict String.compare) entries
   in
-    {provider = LiveProvider, preparation = preparation,
+    {provider = LiveProvider, preparation = preparation, restored = true,
      hashes = ref hashes, analyses = ref analyses}
   end
 
@@ -161,9 +164,10 @@ fun ensure_output ({preparation, ...} : analysis_state)
   HolbuildPackagePrepare.ensure_output preparation (#package source) relative_path
 
 (* Whether planning may run generators, which can rewrite files planning
-   has already read. *)
-fun runs_generators ({preparation, ...} : analysis_state) =
-  HolbuildPackagePrepare.requires_live_preparation preparation
+   has already read.  Not from a plan record, which held only while no
+   generator's file changed: one that runs sends planning back to the start. *)
+fun runs_generators ({preparation, restored, ...} : analysis_state) =
+  not restored andalso HolbuildPackagePrepare.requires_live_preparation preparation
 
 fun ensure_extra_input ({preparation, ...} : analysis_state)
                        (source : HolbuildSourceIndex.source) base relative_path =

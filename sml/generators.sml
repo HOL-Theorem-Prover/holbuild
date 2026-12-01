@@ -49,8 +49,6 @@ fun file_hash label path =
   if readable path then HolbuildHash.file_sha256 path
   else die (label ^ " not found: " ^ path)
 
-fun output_hash path = file_hash "generator output" path
-
 fun hash_text text = HolbuildHash.string_sha256 text
 
 fun abs_under root rel = HolbuildProject.abs_under root rel
@@ -99,16 +97,17 @@ fun dependency_result deps name =
       SOME (_, result) => result
     | NONE => die ("internal missing generator dependency result: " ^ name)
 
-fun input_line root generator rel =
+(* HASH_OF LABEL PATH: the hash of file PATH, a LABEL. *)
+fun input_line hash_of root generator rel =
   let val path = abs_under root rel
-  in "input=" ^ rel ^ "@" ^ file_hash ("generator " ^ HolbuildProject.generator_name generator ^ " input") path end
+  in "input=" ^ rel ^ "@" ^ hash_of ("generator " ^ HolbuildProject.generator_name generator ^ " input") path end
 
 fun command_arg_line arg = "command_arg_sha256=" ^ hash_text arg
 
 fun dependency_line dep_results dep =
   "dep=" ^ dep ^ "@" ^ dependency_result dep_results dep
 
-fun input_key package dep_results generator =
+fun input_key_with hash_of package dep_results generator =
   let
     val root = HolbuildProject.package_root package
     val lines =
@@ -116,15 +115,19 @@ fun input_key package dep_results generator =
        "package=" ^ HolbuildProject.package_name package,
        "name=" ^ HolbuildProject.generator_name generator] @
       map command_arg_line (HolbuildProject.generator_command generator) @
-      map (input_line root generator) (HolbuildProject.generator_inputs generator) @
+      map (input_line hash_of root generator) (HolbuildProject.generator_inputs generator) @
       map (dependency_line dep_results) (HolbuildProject.generator_deps generator)
   in
     hash_text (String.concatWith "\n" lines ^ "\n")
   end
 
-fun output_line root rel =
+fun input_key package = input_key_with file_hash package
+
+fun output_line_with hash_of root rel =
   let val path = abs_under root rel
-  in "output=" ^ rel ^ "@" ^ output_hash path end
+  in "output=" ^ rel ^ "@" ^ hash_of "generator output" path end
+
+fun output_line root rel = output_line_with file_hash root rel
 
 fun metadata_text package generator key =
   let
@@ -136,24 +139,21 @@ fun metadata_text package generator key =
 
 fun line_present line lines = List.exists (fn existing => existing = line) lines
 
-fun output_metadata_matches package rel lines =
-  let val expected = output_line (HolbuildProject.package_root package) rel
-  in line_present expected lines end
-  handle Error _ => false
+(* Whether metadata LINES say the generator ran for KEY and made the outputs
+   it has now. *)
+fun metadata_lines_up_to_date hash_of package generator key lines =
+  let
+    val root = HolbuildProject.package_root package
+    fun output_matches rel = line_present (output_line_with hash_of root rel) lines handle Error _ => false
+  in
+    line_present "holbuild-generate-result-v1" lines andalso
+    line_present ("input_key=" ^ key) lines andalso
+    List.all output_matches (HolbuildProject.generator_outputs generator)
+  end
 
 fun metadata_up_to_date package generator key =
   let val path = metadata_path package generator
-  in
-    if not (readable path) then false
-    else
-      let val lines = read_lines path
-      in
-        line_present "holbuild-generate-result-v1" lines andalso
-        line_present ("input_key=" ^ key) lines andalso
-        List.all (fn rel => output_metadata_matches package rel lines)
-                 (HolbuildProject.generator_outputs generator)
-      end
-  end
+  in readable path andalso metadata_lines_up_to_date file_hash package generator key (read_lines path) end
   handle _ => false
 
 fun ensure_output_parents package generator =
@@ -196,12 +196,17 @@ fun verify_outputs package generator =
     List.app verify (HolbuildProject.generator_outputs generator)
   end
 
+(* How many generator commands this process has run: a planner that sees it
+   move knows a generator may have rewritten a file it had already read. *)
+val runs = ref 0
+
 fun run_one package dep_results generator =
   let
     val key = input_key package dep_results generator
     val _ =
       if metadata_up_to_date package generator key then ()
-      else (run_command package generator;
+      else (runs := !runs + 1;
+            run_command package generator;
             verify_outputs package generator;
             write_text (metadata_path package generator) (metadata_text package generator key))
     val result = hash_text (read_text (metadata_path package generator))
@@ -366,6 +371,44 @@ fun run_selected package requested =
       in
         ignore (List.foldl run [] ordered)
       end
+  end
+
+(* The inputs, outputs and .key file of each of PACKAGE's generators that
+   would not run again, as would none it depends on, each with its hash: the
+   hashes that found the generator up to date, so a file changed since
+   differs from them.  With them, the outputs of the generators that would
+   run. *)
+fun settled_files package =
+  let
+    val root = HolbuildProject.package_root package
+    fun settle (generator, (dep_results, settled, unsettled)) =
+      let
+        val metadata = metadata_path package generator
+        val outputs = map (abs_under root) (HolbuildProject.generator_outputs generator)
+        fun not_settled () = (dep_results, settled, outputs @ unsettled)
+      in
+        let
+          val text = read_text metadata
+          val hashes =
+            map (fn path => (path, file_hash "generator file" path))
+              (map (abs_under root) (HolbuildProject.generator_inputs generator) @ outputs)
+          fun hash_of label path =
+            case List.find (fn (p, _) => p = path) hashes of
+                SOME (_, hash) => hash
+              | NONE => file_hash label path
+          val key = input_key_with hash_of package dep_results generator
+        in
+          if metadata_lines_up_to_date hash_of package generator key (String.tokens (fn c => c = #"\n") text) then
+            ((HolbuildProject.generator_name generator, hash_text text) :: dep_results,
+             (metadata, hash_text text) :: hashes @ settled, unsettled)
+          else not_settled ()
+        end
+        handle Error _ => not_settled ()
+             | IO.Io _ => not_settled ()
+      end
+    val (_, settled, unsettled) = List.foldl settle ([], [], []) (topo_sort (HolbuildProject.package_generators package))
+  in
+    {settled = settled, unsettled_outputs = unsettled}
   end
 
 fun validate_package package = ignore (topo_sort (HolbuildProject.package_generators package))
