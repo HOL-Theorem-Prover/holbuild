@@ -280,7 +280,7 @@ class ActionStatus:
     last_claimed_at: datetime | None
     finished_at: datetime | None  # the latest accepted result's time; lease expiry and cancellation set none
     worker: str | None
-    timings: dict[str, int] | None  # the last result's, in milliseconds; see formats.Result
+    timings: dict[str, int] | None  # the last result's, in milliseconds and its *-mb peaks in MiB; see formats.Result
     # A ready build held back behind another batch's live lease of its key and spec (single-flight): that batch, and
     # when it claimed the key.
     held_by: UUID | None = None

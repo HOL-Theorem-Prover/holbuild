@@ -64,7 +64,9 @@ class Result:
     peak_rss_mb: int | None
     log_sha256: str | None
     # Durations in ms; started/finished and hol/publish/log start/end are Unix ms.
-    # rebuilt is 1 for a source build, 0 for a cache hit or failure.
+    # rebuilt is 1 for a source build, 0 for a cache hit or failure. Memory in MiB, under hyphenated names no phase
+    # has: peak-rss-mb (exec-action's HOL peak), anon-cap-mb and peak-anon-mb (the worker's process-tree RssAnon cap
+    # and its peak sample).
     timings: dict[str, int] | None = None
     detail: str | None = None  # why a failure with no log failed, as sanitize_detail leaves it
     # The spec's deps-key, which the worker adds: the dependency context whose shared heap the action loaded.
@@ -204,6 +206,13 @@ def parse_result(text: str) -> Result:
         if not (sep and PHASE.fullmatch(name) and ms.isascii() and ms.isdigit()):
             raise FormatError(f"bad phase-ms: {fields['phase-ms']!r}")
         timings[name] = _merge_phase(name, timings.get(name), int(ms))
+    for name in ("anon-cap-mb", "peak-anon-mb"):
+        if (mb := fields.get(name)) is not None and not (mb.isascii() and mb.isdigit()):
+            raise FormatError(f"bad {name}: {mb!r}")
+    # Peaks, not durations: phase-ms's repeats are summed, so these stay out of it.
+    for name in ("peak-rss-mb", "anon-cap-mb", "peak-anon-mb"):
+        if name in fields:
+            timings[name] = int(fields[name])
     wall = fields.get("wall-ms")
     if wall is not None:
         if not (wall.isascii() and wall.isdigit()) or "wall" in timings:

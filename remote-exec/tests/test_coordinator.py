@@ -4001,14 +4001,20 @@ async def test_reclaim_replaces_worker_and_clears_previous_finish_time(http: htt
     assert datetime.fromisoformat(action["finished_at"]) >= datetime.fromisoformat(action["last_claimed_at"])
 
 
-async def test_batch_status_shows_each_actions_phase_timings(http: httpx.AsyncClient) -> None:
+async def test_batch_status_shows_each_actions_phase_timings_and_memory_peaks(http: httpx.AsyncClient) -> None:
     batch_id = await submit(http, ["a", "b"])
     token = await claim_named(http, "a")
-    assert (await complete(http, token, result("a", "built", phase_ms="hydrate:812,hol:1500"))).status_code == 200
+    record = result(
+        "a", "built", phase_ms="hydrate:812,hol:1500", peak_rss_mb="900", anon_cap_mb="24288", peak_anon_mb="1100"
+    )
+    assert (await complete(http, token, record)).status_code == 200
 
     response = await http.get(f"/v1/batches/{batch_id}", headers=CLIENT)
     timings = {a["theory"].removeprefix("pkg:"): a["timings"] for a in response.json()["actions"]}
-    assert timings == {"a": {"hydrate": 812, "hol": 1500, "wall": 10}, "b": None}
+    assert timings == {
+        "a": {"hydrate": 812, "hol": 1500, "wall": 10, "peak-rss-mb": 900, "anon-cap-mb": 24288, "peak-anon-mb": 1100},
+        "b": None,
+    }
 
 
 async def test_batch_status_reads_as_the_batch_s_fields(http: httpx.AsyncClient, coordinator: Coordinator) -> None:
@@ -4051,6 +4057,10 @@ def test_a_non_ascii_digit_timing_is_refused() -> None:
         parse_result(result("a", "built", phase_ms="hol:1,hol:\u00b2"))
     with pytest.raises(FormatError):
         parse_result(result("a", "built").replace("wall-ms=10", "wall-ms=\u00b2"))
+    with pytest.raises(FormatError):
+        parse_result(result("a", "built", peak_anon_mb="\u00b2"))
+    with pytest.raises(FormatError):
+        parse_result(result("a", "built", anon_cap_mb="\u00b2"))
 
 
 async def test_events_keep_a_quiet_stream_alive_with_blank_lines(

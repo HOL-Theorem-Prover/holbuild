@@ -1231,6 +1231,7 @@ class ActionMemory:
         self.cap_mb = cap_mb
         self.theory = theory
         self.detail: str | None = None
+        self.peak_kib: int | None = None  # the largest sample, None before the first
         self.result_lock = threading.Lock()
         self.done = threading.Event()
         self.thread = threading.Thread(target=self._monitor, daemon=True)
@@ -1245,6 +1246,8 @@ class ActionMemory:
             with self.result_lock:
                 pids = process_tree_pids(self.process.pid)
                 anon_kib, largest = process_tree_anon_kib(pids, self.cap_mb * 1024)
+                if largest is not None:
+                    self.peak_kib = max(self.peak_kib or 0, anon_kib)
                 if largest is None or anon_kib <= self.cap_mb * 1024 or self.process.returncode is not None:
                     continue
                 comm, pid, process_kib = largest
@@ -1254,6 +1257,11 @@ class ActionMemory:
                 )
             self._kill(pids)
             return
+
+    def peak_mb(self) -> int | None:
+        """The largest process-tree ``RssAnon`` sampled so far, in MiB, or None if none was taken yet."""
+        with self.result_lock:
+            return None if self.peak_kib is None else self.peak_kib // 1024
 
     def _kill(self, pids: set[int]) -> None:
         pids |= process_tree_pids(self.process.pid)
@@ -1308,13 +1316,19 @@ DRAINING = "the worker is draining"
 
 
 def with_claim_fields(
-    record: str, deps_key: str | None, max_heap_mb: int, *, checkpoint_saves: bool, checkpoint_target: bool
+    record: str, deps_key: str | None, max_heap_mb: int, *, checkpoint_saves: bool, checkpoint_target: bool,
+    memory: ActionMemory | None = None,
 ) -> str:
     """``record`` with the spec's ``deps-key`` added, when the worker read one, ``checkpoint-saves=false`` when the
     spec saves no checkpoints, ``checkpoint-target=true`` when it is a checkpoint target, and, for a memory failure,
     the ``max-heap-mb`` exec-action ran under, which tells the coordinator's memory lines whether retries ran under
-    the same cap."""
+    the same cap. For an action that ran, ``memory`` adds its ``RssAnon`` cap as ``anon-cap-mb`` and, once sampled,
+    the process tree's peak as ``peak-anon-mb``."""
     added = "" if deps_key is None else f"deps-key={deps_key}\n"
+    if memory is not None:
+        added += f"anon-cap-mb={memory.cap_mb}\n"
+        if (peak := memory.peak_mb()) is not None:
+            added += f"peak-anon-mb={peak}\n"
     if not checkpoint_saves:
         added += "checkpoint-saves=false\n"
     if checkpoint_target:
@@ -1452,6 +1466,7 @@ class Lease:
         self.checking = threading.Lock()
         self.done = threading.Event()
         self.refused = False  # ECS refused to protect the task for the action: it is being scaled in or replaced
+        self.memory: ActionMemory | None = None  # exec-action's, once it started
         self.enabled = threading.Event()  # the enable at the lease's start has its answer: ``refused`` is final
         self.thread = threading.Thread(target=self._beat, daemon=True)
 
@@ -1589,7 +1604,7 @@ def run_one(
                         with_claim_fields(
                             record, claim.get("deps_key"), effective_max_heap(args, claim.get("max_heap_mb")),
                             checkpoint_saves=claim.get("checkpoint_saves", True),
-                            checkpoint_target=claim.get("checkpoint_target", False),
+                            checkpoint_target=claim.get("checkpoint_target", False), memory=lease.memory,
                         ),
                         claim["lease_s"],
                     )
@@ -1867,7 +1882,7 @@ def execute(
             start_new_session=True
         )
         try:
-            memory = ActionMemory(process, heap_mb + ANON_HEADROOM_MIB, claim["theory"])
+            memory = lease.memory = ActionMemory(process, heap_mb + ANON_HEADROOM_MIB, claim["theory"])
         except BaseException:
             stop_group(process)
             raise

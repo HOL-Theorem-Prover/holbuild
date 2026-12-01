@@ -181,7 +181,8 @@ class Server:
     url: str = ""
     specs: dict[str, str] = field(default_factory=dict)  # under /cas/
     zstd_specs: dict[str, str] = field(default_factory=dict)  # as 0.15.0 and later write them, compressed under /ac/
-    completed: list[str] = field(default_factory=list)
+    completed: list[str] = field(default_factory=list)  # without the memory lines, which go in ``memory``
+    memory: list[dict[str, int]] = field(default_factory=list)  # each completion's anon-cap-mb and peak-anon-mb
     protection: list[dict[str, object]] = field(default_factory=list)
     claims: list[dict[str, object]] = field(default_factory=list)
     heartbeats: list[dict[str, object]] = field(default_factory=list)
@@ -273,7 +274,10 @@ def server() -> Iterator[Server]:
                 if state.unavailable > 0:
                     state.unavailable -= 1
                     return self.reply(502)
-                state.completed.append(body)
+                lines = body.splitlines(keepends=True)
+                memory = [line for line in lines if line.startswith(("anon-cap-mb=", "peak-anon-mb="))]
+                state.memory.append({k: int(v) for k, _, v in (line.strip().partition("=") for line in memory)})
+                state.completed.append("".join(line for line in lines if line not in memory))
             if self.path.endswith("/heartbeat"):
                 state.heartbeats.append(json.loads(body))
                 if state.lease_lost:
@@ -3371,6 +3375,28 @@ def test_worker_stops_an_action_when_process_tree_anonymous_memory_exceeds_cap(
     assert active_log.read_text() == f"active child output\n\nholbuild: {detail}\n"
     assert current_log.read_text() == "previous child output\n"
     assert exit_state(child) in ("Z", None)
+
+
+@pytest.mark.parametrize("sample_seconds, peak", [(0.05, {"peak-anon-mb": 3000}), (60, {})])
+def test_worker_reports_the_action_s_anonymous_memory_cap_and_sampled_peak(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    sample_seconds: float, peak: dict[str, int],
+) -> None:
+    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
+    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    monkeypatch.setattr(worker, "HOL_SAMPLE_SECONDS", sample_seconds)
+    samples = iter([1000, 3000])
+
+    def sample(pids: set[int], _cap_kib: int) -> tuple[int, tuple[str, int, int] | None]:
+        mib = next(samples, 2000)
+        return mib * 1024, ("hol", min(pids), mib * 1024)
+
+    monkeypatch.setattr(worker, "process_tree_anon_kib", sample)
+    run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server, "--max-heap", "4000"),
+            releases(tmp_path, server), Protection(None, None), claim(), Phases())
+
+    assert server.completed == [RECORD]
+    assert server.memory == [{"anon-cap-mb": 4000 + worker.ANON_HEADROOM_MIB, **peak}]
 
 
 def test_worker_reports_memory_when_the_cap_trips_as_it_reads_the_child_result(
