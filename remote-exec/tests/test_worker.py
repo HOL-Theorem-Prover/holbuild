@@ -468,6 +468,23 @@ def wait_for_file(path: Path) -> None:
     assert path.exists(), f"worker did not create {path}"
 
 
+def state(pid: int) -> str:
+    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+
+
+def exit_state(pid: int) -> str | None:
+    """Wait up to 10 s for a signalled process to exit: its state then, "Z" until it is reaped, or None once gone."""
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            current = state(pid)
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        if current == "Z" or time.monotonic() >= deadline:
+            return current
+        time.sleep(0.01)
+
+
 # What the worker reports of an action it stopped at its drain deadline.
 DRAINED = failed_record(SPEC, "unavailable", "the worker's drain deadline passed before exec-action finished")
 
@@ -504,8 +521,7 @@ def test_sigterm_kills_descendants_that_ignore_term_and_repeated_signals_do_not_
             time.sleep(0.2)
             process.send_signal(signal.SIGTERM)
             assert process.wait(timeout=15) == 0, (tmp_path / "worker.log").read_text()
-            child = Path(f"/proc/{int(child_file.read_text())}/stat")
-            assert not child.exists() or child.read_text().split()[2] == "Z"
+            assert exit_state(int(child_file.read_text())) in ("Z", None)
         finally:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(group, signal.SIGKILL)
@@ -717,11 +733,7 @@ def test_exec_action_is_stopped_on_time_after_its_result_while_the_result_is_sti
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
     wait_for_file(Path(f"{logs[1]}.pid"))
-    leader = Path(f"/proc/{int(Path(f'{logs[1]}.pid').read_text())}/stat")
-    deadline = time.monotonic() + 10
-    while leader.exists() and leader.read_text().split()[2] != "Z" and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert not leader.exists() or leader.read_text().split()[2] == "Z", "exec-action outlived the bound"
+    assert exit_state(int(Path(f"{logs[1]}.pid").read_text())) in ("Z", None), "exec-action outlived the bound"
     assert not done.is_set()  # still posting the result
     server.unavailable = 0
     assert done.wait(15)
@@ -3081,10 +3093,6 @@ def memory_tree(tmp_path: Path, mode: str) -> Iterator[int]:
         process.wait()
 
 
-def state(pid: int) -> str:
-    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-
-
 @pytest.mark.parametrize(("mode", "cap_share", "over"), [
     ("vfork", 1.5, False), ("fork", 1.5, False), ("distinct", 1.5, True), ("single", 0.5, True),
 ])
@@ -3121,10 +3129,7 @@ def test_an_exited_forked_child_is_no_longer_forked_before_exec() -> None:
     if pid == 0:
         os._exit(0)
     try:
-        deadline = time.monotonic() + 10
-        while state(pid) != "Z" and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert state(pid) == "Z"
+        assert exit_state(pid) == "Z"
         assert not worker.forked_before_exec(pid)
     finally:
         os.waitpid(pid, 0)
@@ -3219,9 +3224,7 @@ def test_worker_stops_an_action_when_process_tree_anonymous_memory_exceeds_cap(
     )
     assert active_log.read_text() == f"active child output\n\nholbuild: {detail}\n"
     assert current_log.read_text() == "previous child output\n"
-    child_status = Path(f"/proc/{child}/stat")
-    with contextlib.suppress(FileNotFoundError):
-        assert child_status.read_text().split()[2] == "Z"
+    assert exit_state(child) in ("Z", None)
 
 
 def test_worker_reports_memory_when_the_cap_trips_as_it_reads_the_child_result(
