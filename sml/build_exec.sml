@@ -2328,7 +2328,16 @@ fun plain_file_name name =
   name <> "" andalso name <> "." andalso name <> ".." andalso
   CharVector.all (fn c => Char.isAlphaNum c orelse c = #"." orelse c = #"_" orelse c = #"-") name
 
-fun run_hol_files_to_log tc load_context stage workdir context files log_name current_log error_message =
+(* The oom_score_adj of theory children (HolbuildToolchain.oom_score_setup),
+   best effort: when a host runs out of memory, these bias the kernel, which
+   also weighs each process's size, to kill a child loading ahead, which holds
+   its loaded heap while it waits, before another theory child, and either
+   before exec-action or the worker, which report the kill and retry the
+   action. *)
+val theory_child_oom_score = 200
+val ahead_child_oom_score = 700
+
+fun run_hol_files_to_log tc load_context oom_score stage workdir context files log_name current_log error_message =
   let
     val log = Path.concat(stage, log_name)
     val file_args = map (hol_run_file_arg workdir) files
@@ -2359,7 +2368,7 @@ fun run_hol_files_to_log tc load_context stage workdir context files log_name cu
        else []) @
       (if !report_missing_loads then [report_missing_loads_env ^ "=1"] else [])
     val status =
-      HolbuildToolchain.run_in_dir_to_file workdir
+      HolbuildToolchain.run_scored_in_dir_to_file (SOME oom_score) workdir
         ((if null tool_env then [] else "env" :: tool_env) @
          HolbuildToolchain.theory_run_argv tc @ ["--noconfig"] @
          hol_context_args context @ file_args)
@@ -5426,7 +5435,7 @@ fun run_theory_action check_cancelled speculative_log cache_allowed policy tc ro
                  (if List.exists (fn file => file = preload) (#files run_spec) then "cold"
                   else if hol_context_path (#context run_spec) = deps_loaded then "deps"
                   else "prefix"))
-              stage stage
+              theory_child_oom_score stage stage
               (#context run_spec)
               (child_policy :: (#files run_spec @ [theory_exporter]))
               "holbuild-build.log"
@@ -8162,7 +8171,8 @@ fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in,
       child :=
         (* Only a speculative child, whose policy has no checkpoint target,
            loads ahead here. *)
-        SOME ((run_hol_files_to_log tc (source_load_context false "cold") stage stage base_context files "holbuild-build.log"
+        SOME ((run_hol_files_to_log tc (source_load_context false "cold") ahead_child_oom_score stage stage base_context
+                 files "holbuild-build.log"
                  (SOME (current_build_log log_dir))
                  "hol run failed while building theory script";
                NONE)
@@ -18543,7 +18553,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
             (fn () =>
                 outcome :=
                   SOME ((run_hol_files_to_log tc (source_load_context (not pipelined andalso #checkpoint_target spec) "cold")
-                           stage stage (toolchain_base_context tc) files "holbuild-build.log"
+                           ahead_child_oom_score stage stage (toolchain_base_context tc) files "holbuild-build.log"
                            (SOME (current_build_log (current_log_dir root package (#logical spec))))
                            "hol run failed while building theory script";
                          NONE)

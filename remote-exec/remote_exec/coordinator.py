@@ -2892,10 +2892,25 @@ class Coordinator:
 
     def _best_level(self, theory: str, tier: str, host_id: str, kept: Callable[[str], set[str]]) -> int:
         """The most of ``theory`` (_level) a host below the scale-in line other than ``host_id`` that takes ``tier``
-        holds. The line is computed only if some host holds any of it."""
+        and isn't short of memory (_memory_short) holds. The line is computed only if some host holds any of it."""
         if not any(self._level(h, theory) for h in self.host_keys if h != host_id):
             return 0
-        return max((self._level(h, theory) for h in kept(tier) if h != host_id), default=0)
+        return max(
+            (
+                level for h in kept(tier)
+                if h != host_id and (level := self._level(h, theory)) and not self._memory_short(h)
+            ),
+            default=0,
+        )
+
+    def _memory_short(self, host_id: str) -> bool:
+        """Whether the fresh report of ``host_id`` says it is short of memory: its workers wait for memory before
+        they claim, so a build left for it would wait while another host could run it now."""
+        entry = self.hosts.get(host_id)
+        return (
+            entry is not None and bool(entry[1].memory_short)
+            and (self.clock() - entry[0]).total_seconds() < HOST_REPORT_SECONDS
+        )
 
     def _holds_most(self, host_id: str, theory: str, tier: str, kept: Callable[[str], set[str]]) -> bool:
         """Whether ``host_id`` is below the scale-in line and holds some of ``theory`` and no less of it than any
@@ -2957,8 +2972,9 @@ class Coordinator:
         theory's last (see _level) if the action was a ``build`` that saved checkpoints: a checkpoint target, or one
         whose exec-action failed with a prefix to save; not a run, which only loads the theory, a cache hit, a
         passing non-target, one killed before it wrote a record (which the worker wrote, with no input key) unless a
-        target, or one under no-checkpoint-saves or skip-checkpoints. A host that failed an action for its own reasons
-        forgets the action's theory and context, so its retry isn't sent back there.
+        target, or one under no-checkpoint-saves or skip-checkpoints. A host that failed an action for its own reasons,
+        or ran out of memory for it (a memory failure other than Poly/ML's own heap running out), forgets the action's
+        theory and context, so its retry isn't sent back there, nor waits for the host whose memory is taken.
 
         The theory's pending publication (see _register_publication) is replaced by a later build making a host its
         last, with that build's own if its result has ``publication=pending`` (attempt ``token``), and ends as lost
@@ -2971,7 +2987,8 @@ class Coordinator:
             if len(self.theory_deps) > MAX_THEORY_DEPS:
                 del self.theory_deps[next(iter(self.theory_deps))]
         keys = self.host_keys.get(host_id, {})
-        if result.status == "failed" and result.failure in INFRA_FAILURES:
+        host_memory = result.failure == "memory" and result.memory_cause != "poly-out-of-store"
+        if result.status == "failed" and (result.failure in INFRA_FAILURES or host_memory):
             for key in {theory, learned, result.deps_key} - {None}:
                 keys.pop(key, None)
             if self.last_host.get(theory) == host_id:
@@ -3012,10 +3029,13 @@ class Coordinator:
                 self._wake_holder(head[1], head[0], theory, {host_id})
 
     def _publication_holds_builds(self, theory: str, tier: str, kept: Callable[[str], set[str]]) -> bool:
-        """Whether ``theory`` has a pending publication whose host is below the scale-in line for ``tier``, so the
-        builds of the theory left for it are held until it ends (see _held)."""
+        """Whether ``theory`` has a pending publication whose host is below the scale-in line for ``tier`` and not short
+        of memory (_memory_short), so the builds of the theory left for it are held until it ends (see _held)."""
         publication = self.publications.get(theory)
-        return publication is not None and self.last_host.get(theory) == publication[1] and publication[1] in kept(tier)
+        return (
+            publication is not None and self.last_host.get(theory) == publication[1] and publication[1] in kept(tier)
+            and not self._memory_short(publication[1])
+        )
 
     def _end_publication(self, theory: str, end: PublicationEnd, *, release: bool = True) -> None:
         """End ``theory``'s pending publication, if it has one, counting it by ``end`` (see LocalityCounts), and with
@@ -3460,7 +3480,9 @@ class Coordinator:
 
     def report_host(self, report: HostReport) -> None:
         """Take a worker's report of its host. A report without ``cpu_idle_pct`` keeps the host's last one, and one
-        without readings changes nothing, so the host's last readings keep their age."""
+        without readings changes nothing, so the host's last readings keep their age. One saying the host is short
+        of memory ends the holds of builds waiting for its pending publications (_release_holds), as no build is
+        left for it now (_publication_holds_builds)."""
         if report.memory_short is None:
             return
         previous = self.hosts.get(report.id)
@@ -3470,6 +3492,9 @@ class Coordinator:
             report = replace(report, cpu_idle_pct=previous[1].cpu_idle_pct)
         self.hosts[report.id] = (self.clock(), report)
         self._end_quarantined_publications(report.id)
+        if report.memory_short:
+            for theory in [t for t, (_, host, _) in self.publications.items() if host == report.id]:
+                self._release_holds(theory)
 
     def report_worker(
         self, host_id: str, worker: str, tiers: list[str], *, idle: bool = False, ahead: bool | None = None

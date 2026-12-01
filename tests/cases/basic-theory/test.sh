@@ -42,6 +42,17 @@ val _ =
      (OS.FileSys.access (".hol/docs/AScript.html", []) handle OS.SysErr _ => false) then
     raise Fail "holbuild theory child generated throwaway HTML documentation"
   else ();
+
+(* Theory children are the kernel OOM killer's first victims, before holbuild,
+   where they may set their own oom_score_adj. *)
+val _ =
+  case (if OS.FileSys.access ("/proc/self/oom_score_adj", [OS.FileSys.A_WRITE]) handle OS.SysErr _ => false
+        then SOME (TextIO.openIn "/proc/self/oom_score_adj") handle IO.Io _ => NONE
+        else NONE) of
+      NONE => ()
+    | SOME input =>
+        let val score = TextIO.inputAll input before TextIO.closeIn input
+        in if score = "200\n" then () else raise Fail ("theory child oom_score_adj is " ^ score) end;
 SML
 cat > "$project/src/ATheory.sml" <<'SML'
 this source-tree generated theory artifact must be ignored by discovery
