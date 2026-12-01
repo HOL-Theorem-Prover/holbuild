@@ -205,8 +205,14 @@ plan_at=$(grep -o 'name=[a-z_.]*' "$tmpdir/fast.timing" | grep -n -m1 -x 'name=p
 [[ -n $submit_at && -n $plan_at && $submit_at -lt $plan_at ]] ||
   { echo "the batch wasn't sent before planning: submit at ${submit_at:-none}, plan.record at ${plan_at:-none}" >&2; exit 1; }
 [[ $(ls "$state"/*.batch | wc -l) -eq $((batches_before + 1)) ]] || { echo "not one batch sent" >&2; exit 1; }
+# What the restore would find up to date was checked while the batch ran.
+require_grep "name=remote_exec.settled" "$tmpdir/fast.timing"
 write_b 3u A 'FAIL_TAC "edit 3u"'
-HOLBUILD_TEST_RESUBMIT_SAMPLE=0 HOLBUILD_TIMING_LOG="$tmpdir/fast-fail.timing" check fast-fail 1
+# The plan, made while the batch runs, is held at a gate nobody opens: the
+# failure is reported without it.
+mkfifo "$tmpdir/fail-plan-gate"
+HOLBUILD_TEST_RESUBMIT_PLAN_GATE=$tmpdir/fail-plan-gate HOLBUILD_TEST_RESUBMIT_SAMPLE=0 \
+  HOLBUILD_TIMING_LOG="$tmpdir/fast-fail.timing" check fast-fail 1
 shadow fast-fail state=submitted sampled=False matches=1 mismatches=0
 require_grep 'edit 3u' "$tmpdir/fast-fail.log"
 echo "PASS fast path's action is the one sent, on a pass and a failure"

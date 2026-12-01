@@ -1494,9 +1494,12 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
     val pending_plan_write = ref (fn () => ())
     (* The plan record of the last plan, as written or as restored unchanged. *)
     val last_plan_record = ref (NONE : HolbuildPlanRecord.t option)
+    (* Set when a check reports its fast batch's failure without a plan:
+       the plan started meanwhile writes no record. *)
+    val plan_dropped = ref false
     fun write_pending_plan () =
       let val write = !pending_plan_write
-      in pending_plan_write := (fn () => ()); write () end
+      in pending_plan_write := (fn () => ()); if !plan_dropped then () else write () end
     (* Plans from the record when it holds; AFTER_OWNERS plans again, in
        full, once the theories that write SML sources have run.  With
        DEFER_WRITE the record's write waits for write_pending_plan. *)
@@ -1911,10 +1914,46 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
         fun live (HolbuildRemoteExec.Unfollowable _, _) = true
           | live (HolbuildRemoteExec.Unreachable _, _) = true
           | live _ = false
-        (* An unsampled fast batch is followed at once, before planning (a
-           sampled one is compared with the full path's export first): what
-           its follow collected for the tail, and where the proof units are
-           in its script, worked out meanwhile. *)
+        (* An unsampled fast batch is followed at once, while the plan is
+           made (a sampled one is compared with the full path's export
+           first): what its follow collected for the tail, and where the
+           proof units are in its script, worked out meanwhile. *)
+        (* The plan, made while the fast batch is followed, and the check of
+           what the restore after it would find up to date, started once the
+           plan sends the same action.  A check whose batch fails without a
+           plan drops both. *)
+        val settled_ahead = ref NONE
+        val ahead_mutex = Mutex.mutex ()
+        fun with_ahead f = (Mutex.lock ahead_mutex; (f () before Mutex.unlock ahead_mutex)
+                            handle e => (Mutex.unlock ahead_mutex; raise e))
+        fun plan_ahead input_key () =
+          let
+            val _ = HolbuildHolSharedCache.wait_test_gate "HOLBUILD_TEST_RESUBMIT_PLAN_GATE"
+            val planned as ({plan, toolchain_key, ...}, build_options, keys) = plan_build_with true
+            fun settle () =
+              case HolbuildBuildPlan.root_nodes plan of
+                  [root] =>
+                    let val keys = keys ()
+                    in
+                      if null (HolbuildBuildPlan.generated_source_owners plan) andalso
+                         HolbuildBuildPlan.input_key_for keys root = input_key
+                      then settled_ahead :=
+                             SOME (HolbuildBuildExec.start_settled_check
+                                     (HolbuildBuildExec.remote_restore_options true build_options) tc project plan
+                                     keys toolchain_key jobs [input_key] [])
+                      else ()
+                    end
+                | _ => ()
+          in
+            with_ahead (fn () => if !plan_dropped then () else settle ());
+            planned
+          end
+        fun drop_ahead planning =
+          (with_ahead (fn () =>
+             (plan_dropped := true;
+              Option.app (fn {settled, ...} => ignore (settled ())) (!settled_ahead);
+              settled_ahead := NONE));
+           #stop planning ())
         val fast_followed =
           case (fast_batch, HolbuildResubmit.ready ()) of
               (SOME batch_id, SOME ready) =>
@@ -1925,6 +1964,7 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                     val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
                     val spans = HolbuildBuildExec.start_in_background
                                   (fn () => HolbuildBuildExec.spec_failure_spans spec (#script ready))
+                    val planning = HolbuildBuildExec.start_in_background (plan_ahead (#input_key ready))
                     val logs = ref []
                     val seen = ref []
                     val misfit = ref false
@@ -1942,9 +1982,9 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                     val result =
                       HolbuildRemoteExec.while_followed url batch_id (fn () =>
                         timed_phase "remote_exec.follow" (fn () => HolbuildRemoteExec.follow url batch_id on_change))
-                      handle e => (#stop spans (); raise e)
+                      handle e => (#stop spans (); drop_ahead planning; raise e)
                   in
-                    SOME {batch_id = batch_id, ready = ready, spec = spec, spans = spans,
+                    SOME {batch_id = batch_id, ready = ready, spec = spec, spans = spans, planning = planning,
                           collected = {result = result, logs = rev (!logs), seen = !seen, misfit = !misfit, done = !done}}
                   end
             | _ => NONE
@@ -1954,7 +1994,7 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
            check plans and its tail takes what the follow collected. *)
         val _ =
           case fast_followed of
-              SOME {batch_id, ready, spec, spans, collected = {result, ...}} =>
+              SOME {batch_id, ready, spec, spans, planning, collected = {result, ...}} =>
                 ((case result of
                       (HolbuildRemoteExec.Failed (reason, [{input_key, kind, log_sha256 = SOME sha, ...}]),
                        progress as {built = 0, ...}) =>
@@ -1980,7 +2020,8 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                                        {root_key = key, package = package, path = path, name = name, hash = #hash ready,
                                         selected = #selected (#plan_size ready), universe = #universe (#plan_size ready)}
                                   then
-                                    (ignore (HolbuildResubmit.confirm_plan input_key);
+                                    (drop_ahead planning;
+                                     ignore (HolbuildResubmit.confirm_plan input_key);
                                      HolbuildStatus.message_stderr
                                        ("holbuild: remote execution: batch " ^ batch_id ^ " " ^ reason ^ "; " ^
                                         finished progress ^ "\n");
@@ -2004,10 +2045,8 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                 if live result then (ignore (HolbuildRemoteExec.cancel url batch_id); HolbuildRemoteExec.unregister ())
                 else ()
             | NONE => (ignore (HolbuildRemoteExec.cancel url batch_id); HolbuildRemoteExec.unregister ())
-        fun plan_and_confirm () =
+        fun confirm (planned as ({plan, ...}, _, keys)) =
           let
-            val _ = HolbuildHolSharedCache.wait_test_gate "HOLBUILD_TEST_RESUBMIT_PLAN_GATE"
-            val planned as ({plan, ...}, _, keys) = plan_build_with true
             fun drop reason =
               case fast_batch of
                   SOME batch_id => (HolbuildResubmit.note_decline reason; cancel_fast batch_id; NONE)
@@ -2029,12 +2068,26 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
             (planned, confirmed)
           end
         val (({index, entry_plan, plan, toolchain_key, components, ...}, build_options, keys), fast_batch) =
-          plan_and_confirm ()
+          (case fast_followed of
+               SOME {planning, ...} => confirm (#1 (#wait planning ()))
+             | NONE => (HolbuildHolSharedCache.wait_test_gate "HOLBUILD_TEST_RESUBMIT_PLAN_GATE";
+                        confirm (plan_build_with true)))
           handle Thread.Interrupt => raise Thread.Interrupt
                | e => ((case fast_batch of
                             SOME batch_id => (HolbuildResubmit.note_decline "planning failed"; cancel_fast batch_id)
                           | NONE => ());
                        raise e)
+        (* The check started ahead serves the restore after the fast batch
+           only when the plan kept that batch. *)
+        val fast_settled =
+          let
+            val started = with_ahead (fn () => !settled_ahead before settled_ahead := NONE)
+            fun stopped () = (Option.app (fn {settled, ...} => ignore (settled ())) started; NONE)
+          in
+            case (fast_batch, fast_followed) of
+                (SOME batch_id, SOME {batch_id = followed, ...}) => if batch_id = followed then started else stopped ()
+              | _ => stopped ()
+          end
         (* Writes the re-submit record of the check whose batch held only EXPORTED. *)
         fun write_resubmit_record plan plan_record exported =
           HolbuildResubmit.write project plan_record
@@ -2242,7 +2295,8 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                                  else HolbuildBuildExec.expect_remote_entry key
                              | NONE => HolbuildBuildExec.expect_remote_entry key)
                         done;
-               (result, logs, seen, misfit, NONE,
+               (result, logs, seen, misfit,
+                Option.map (fn {settled, ...} => timed_phase "remote_exec.settled" settled) fast_settled,
                 {spans = fn _ => NONE, drain = fn () => (), stop = fn () => ()}, fn _ => NONE))
             and follow_live in_batch batch_id =
               HolbuildRemoteExec.while_followed url batch_id (fn () =>

@@ -2431,9 +2431,10 @@ scratch inputs and sends its batch before planning, and follows it at once.
 When the theory's proof fails there, and the batch built nothing else, the
 build reports the failure from the record alone, as a local build would,
 without planning or restoring anything; it plans as usual when
-`.holbuild/command-sources` doesn't know the theory yet. Otherwise it plans
-once the batch ended, then restores its outputs and reports a failure as any
-other. A plan whose input key for the theory differs from the fast path's
+`.holbuild/command-sources` doesn't know the theory yet. The plan, and the
+check of what the restore will find up to date, run while the batch does, and
+such a failure drops them. Otherwise the build takes the plan once the batch
+ended, then restores its outputs and reports a failure as any other. A plan whose input key for the theory differs from the fast path's
 sends its own batch, cancelling the fast path's if it still runs. A sampled
 build (below) plans while the batch runs and follows it after. The
 fast path's batch carries no dependencies, so when it comes back for a
