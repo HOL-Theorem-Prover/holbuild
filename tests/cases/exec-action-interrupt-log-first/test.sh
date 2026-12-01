@@ -63,41 +63,67 @@ SML
 spec=$(awk '$1 == "action" && $5 == "il:ATheory" { print $4 }' "$tmpdir/batch.txt")
 [[ -n "$spec" ]] || { cat "$tmpdir/batch.txt" >&2; exit 1; }
 
-worker=$tmpdir/worker
-link_hol_toolchain_cache "$worker"
-# The binary itself, not the suite's wrapper: the signal must reach it.
-HOLBUILD_CACHE=$worker "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" exec-action "$spec" \
-  --share-heaps --cache-limit-gb 1000 --result "$tmpdir/result" > "$tmpdir/action.log" 2>&1 &
-action_pid=$!
-for _ in $(seq 1 1200); do
-  grep -rqs --include='*.log' 'holbuild-test: running on' "$worker" && break
-  kill -0 "$action_pid" 2>/dev/null || break
-  sleep 0.1
-done
-grep -rqs --include='*.log' 'holbuild-test: running on' "$worker" || {
-  echo "A did not reach its top-level code" >&2
-  find "$worker" -name "*.log" -newer "$tmpdir/batch.txt" >&2
-  cat "$tmpdir/action.log" >&2
-  exit 1
+# Once without --answer-before-upload and once with it: the flag changes
+# only a failed check's order, so an interrupted one answers first either way
+# and says no upload is pending.
+interrupted() {
+  local name=$1
+  shift
+  worker=$tmpdir/worker-$name
+  result=$tmpdir/result-$name
+  link_hol_toolchain_cache "$worker"
+  # The binary itself, not the suite's wrapper: the signal must reach it.
+  HOLBUILD_CACHE=$worker "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" exec-action "$spec" \
+    --share-heaps --cache-limit-gb 1000 --result "$result" "$@" > "$tmpdir/action-$name.log" 2>&1 &
+  action_pid=$!
+  for _ in $(seq 1 1200); do
+    grep -rqs --include='*.log' 'holbuild-test: running on' "$worker" && break
+    kill -0 "$action_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  grep -rqs --include='*.log' 'holbuild-test: running on' "$worker" || {
+    echo "A did not reach its top-level code ($name)" >&2
+    find "$worker" -name "*.log" -newer "$tmpdir/batch.txt" >&2
+    cat "$tmpdir/action-$name.log" >&2
+    exit 1
+  }
+
+  # Checkpoint uploads stall; the log's doesn't.  The gate sees the bytes
+  # sent, compressed: a heap's are tens of KB or more, the log's a few
+  # hundred.
+  rm -f "$tmpdir/control/cas-put-count"
+  echo 16384 > "$tmpdir/control/min-bytes.tmp"
+  mv "$tmpdir/control/min-bytes.tmp" "$tmpdir/control/cas-put-enable-min-bytes"
+  kill -TERM "$action_pid"
+  for _ in $(seq 1 300); do
+    [[ -s "$result" ]] && break
+    kill -0 "$action_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  [[ -s "$result" ]] || {
+    echo "interrupted exec-action wrote no result while its checkpoint upload stalled ($name)" >&2
+    cat "$tmpdir/action-$name.log" >&2
+    exit 1
+  }
+  grep -qx 'status=failed' "$result"
+  grep -qx 'failure=unavailable' "$result"
+  if grep -q '^publication=' "$result"; then echo "the interrupted action said an upload is pending ($name)" >&2; exit 1; fi
+  log=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$result")
+  [[ -n "$log" ]] || { echo "the interrupted action's result has no log ($name)" >&2; cat "$result" >&2; exit 1; }
+  [[ -f "$tmpdir/remote/cas/$log" ]] || { echo "the result's log $log was not uploaded ($name)" >&2; exit 1; }
+  kill -0 "$action_pid" 2>/dev/null || { echo "exec-action did not wait on its checkpoint upload ($name)" >&2; exit 1; }
+  # What it waits on is the stalled upload.
+  for _ in $(seq 1 300); do
+    [[ -s "$tmpdir/control/cas-put-count" ]] && break
+    sleep 0.1
+  done
+  [[ -s "$tmpdir/control/cas-put-count" ]] || { echo "no checkpoint upload reached the server ($name)" >&2; exit 1; }
+  # Stopped here: the stalled upload goes no further.
+  kill -KILL "$action_pid" 2>/dev/null || true
+  wait "$action_pid" 2>/dev/null || true
+  action_pid=""
+  rm -f "$tmpdir/control/cas-put-enable-min-bytes"
 }
 
-# Checkpoint uploads (heaps, megabytes) stall; the log's (a few KB) doesn't.
-echo $((1024 * 1024)) > "$tmpdir/control/min-bytes.tmp"
-mv "$tmpdir/control/min-bytes.tmp" "$tmpdir/control/cas-put-enable-min-bytes"
-kill -TERM "$action_pid"
-for _ in $(seq 1 300); do
-  [[ -s "$tmpdir/result" ]] && break
-  kill -0 "$action_pid" 2>/dev/null || break
-  sleep 0.1
-done
-[[ -s "$tmpdir/result" ]] || {
-  echo "interrupted exec-action wrote no result while its checkpoint upload stalled" >&2
-  cat "$tmpdir/action.log" >&2
-  exit 1
-}
-grep -qx 'status=failed' "$tmpdir/result"
-grep -qx 'failure=unavailable' "$tmpdir/result"
-log=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/result")
-[[ -n "$log" ]] || { echo "the interrupted action's result has no log" >&2; cat "$tmpdir/result" >&2; exit 1; }
-[[ -f "$tmpdir/remote/cas/$log" ]] || { echo "the result's log $log was not uploaded" >&2; exit 1; }
-kill -0 "$action_pid" 2>/dev/null || { echo "exec-action did not wait on its checkpoint upload" >&2; exit 1; }
+interrupted plain
+interrupted flag --answer-before-upload

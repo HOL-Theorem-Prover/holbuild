@@ -1,0 +1,765 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HOLBUILD_BIN=$1
+HOLDIR=$2
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../../lib.sh
+source "$SCRIPT_DIR/../../lib.sh"
+
+# exec-action --answer-before-upload: a failed check that resumed from the
+# shared deps heap writes its result before uploading its failed prefix.
+# It first stages that prefix in its host's store and record, so a check
+# from another slot of the host resumes from it at once; another host
+# resumes from the prefix the cache holds until the upload ends, and then
+# from the new one.  Every other action, and every action without the flag,
+# uploads before its result as before.
+
+tmpdir=$(make_temp_dir)
+server_pids=()
+action_pids=()
+cleanup() {
+  for pid in ${action_pids[@]+"${action_pids[@]}"} ${server_pids[@]+"${server_pids[@]}"}; do
+    # A held action takes TERM as a cancel and still waits for its release.
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  chmod -R u+w "$tmpdir" 2>/dev/null || true
+  cleanup_temp_dir "$tmpdir"
+}
+trap cleanup EXIT
+# reaped PID: PID is waited for, so the cleanup no longer signals it.
+reaped() {
+  local kept=() pid
+  for pid in ${action_pids[@]+"${action_pids[@]}"}; do [[ "$pid" == "$1" ]] || kept+=("$pid"); done
+  action_pids=(${kept[@]+"${kept[@]}"})
+}
+
+control=$tmpdir/control
+start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$control"
+server_pids+=("$server_pid")
+url=$remote_url
+use_case_cache "$tmpdir/cache"
+# The binary itself, not the suite's wrapper: a kill must reach it.
+real_bin=${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}
+
+project=$tmpdir/project
+mkdir -p "$project/src"
+cat > "$project/holproject.toml" <<TOML
+$(write_schema2_prelude)
+[project]
+name = "abu"
+
+[build]
+members = ["src"]
+TOML
+cat > "$project/src/AScript.sml" <<'SML'
+Theory A
+Ancestors bool
+
+Theorem a_thm:
+  T
+Proof
+  simp[]
+QED
+SML
+
+# write_t N [WHAT [FIRST]]: theory T, whose t3 fails with "WHAT failure" (N
+# by default) after its step FIRST and N - 1 more, so the failed prefix of
+# version N restores N - 1 more leaf steps than version 1's.  $extra_step,
+# if set, goes just before the failing one.
+write_t() {
+  local steps="" i
+  for ((i = 1; i < $1; i++)); do steps+="ALL_TAC >> "; done
+  cat > "$project/src/TScript.sml" <<SML
+Theory T
+Ancestors A
+
+Theorem t1:
+  T
+Proof
+  simp[]
+QED
+
+Theorem t3:
+  T /\\ (1 = 1)
+Proof
+  CONJ_TAC >- ${3:-ACCEPT_TAC TRUTH} >> ${steps}${extra_step:-}FAIL_TAC "${2:-$1} failure"
+QED
+SML
+}
+
+field() { awk -v want="$2" -v col="$3" '$1 == "action" && $5 == want { print $col }' "$1"; }
+
+# slot SLOT HOST: a worker's cache root on HOST, whose checkpoint store
+# every slot of the host shares.  Each slot runs mounted at the one path
+# $root, as every fleet container sees its own at the same path: the shared
+# heap key names the action root's path.  A slot held before an upload is
+# moved out until it is released, so others run there meanwhile.
+root=$tmpdir/slot
+slot() {
+  mkdir -p "$tmpdir/slots/$1" "$tmpdir/$2-store"
+  ln -sfn "$tmpdir/$2-store" "$tmpdir/slots/$1/checkpoint-store"
+  link_hol_toolchain_cache "$tmpdir/slots/$1"
+}
+mount_slot() {
+  [[ ! -e "$root" ]] || { echo "a slot is still mounted" >&2; exit 1; }
+  mv "$tmpdir/slots/$1" "$root"
+}
+unmount_slot() { mv "$root" "$tmpdir/slots/$1"; }
+slot a1 host-a
+slot a2 host-a
+slot b1 host-b
+slot b2 host-b
+slot c1 host-c
+slot d1 host-d
+# where A is built
+slot e1 host-e
+
+# worker NAME SLOT [OPTION...]: exec-action of $spec, sharing heaps, on SLOT.
+worker() {
+  local name=$1 slot=$2
+  shift 2
+  mount_slot "$slot"
+  # $stamp, if set: where to note when the action was launched.
+  [[ -z "${stamp:-}" ]] || date +%s.%N > "$stamp"
+  set +e
+  HOLBUILD_CACHE=$root "$HOLBUILD_BIN" --remote-cache "$url" exec-action "$spec" --share-heaps \
+    --cache-limit-gb 1000 --result "$tmpdir/$name.result" "$@" > "$tmpdir/$name.log" 2>&1
+  worker_status=$?
+  set -e
+  unmount_slot "$slot"
+}
+
+# start NAME SLOT [OPTION...]: worker NAME with --answer-before-upload in the
+# background, held before an upload after its result; returns once it holds
+# there, or once it exited, as a run that uploads before its result does.
+declare -A pid_of slot_of
+start() {
+  local name=$1 slot=$2
+  shift 2
+  slot_of[$name]=$slot
+  mkdir -p "$tmpdir/$name.pause"
+  mount_slot "$slot"
+  # $pause_env, if set, names the pause instead: HOLBUILD_TEST_DEFERRED_PAUSE
+  # holds a publish after a result that isn't pending, HOLBUILD_TEST_SHARE_PAUSE
+  # a failed run before it stages or uploads.  abu_flag= runs it without the
+  # flag.
+  env "${pause_env:-HOLBUILD_TEST_PUBLISH_PAUSE}=$tmpdir/$name.pause" HOLBUILD_CACHE=$root "$real_bin" --remote-cache "$url" \
+    exec-action "$spec" --share-heaps --cache-limit-gb 1000 ${abu_flag---answer-before-upload} \
+    --result "$tmpdir/$name.result" "$@" > "$tmpdir/$name.log" 2>&1 &
+  pid_of[$name]=$!
+  action_pids+=("$!")
+  for _ in $(seq 1 30000); do
+    [[ -e "$tmpdir/$name.pause/reached" ]] && { unmount_slot "$slot"; return; }
+    if ! kill -0 "${pid_of[$name]}" 2>/dev/null; then
+      set +e
+      wait "${pid_of[$name]}"
+      worker_status=$?
+      set -e
+      reaped "${pid_of[$name]}"
+      unmount_slot "$slot"
+      return
+    fi
+    sleep 0.01
+  done
+  echo "$name neither held before its upload nor exited" >&2; cat "$tmpdir/$name.log" >&2; exit 1
+}
+
+# finish NAME: releases NAME's upload and waits for it to exit.
+finish() {
+  mount_slot "${slot_of[$1]}"
+  touch "$tmpdir/$1.pause/release"
+  set +e
+  wait "${pid_of[$1]}"
+  worker_status=$?
+  set -e
+  reaped "${pid_of[$1]}"
+  unmount_slot "${slot_of[$1]}"
+}
+
+# export_t NAME [OPTION...]: T's spec, of the version in its source, in the
+# cache as $spec, and A built there.
+export_t() {
+  local batch=$tmpdir/batch-$1.txt
+  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "${@:2}" TTheory) > "$batch"
+  spec=$(field "$batch" abu:ATheory 4)
+  if [[ -n "$spec" ]]; then
+    worker "a-$1" e1
+    expect "a-$1" 0 "status=built"
+  fi
+  spec=$(field "$batch" abu:TTheory 4)
+  [[ -n "$spec" ]] || { cat "$batch" >&2; exit 1; }
+}
+
+expect() {
+  local name=$1 code=$2
+  shift 2
+  if [[ "$worker_status" != "$code" ]]; then
+    echo "worker $name exited $worker_status, wanted $code" >&2
+    cat "$tmpdir/$name.log" "$tmpdir/$name.result" >&2 || true
+    exit 1
+  fi
+  for line in "$@"; do
+    grep -qxF -- "$line" "$tmpdir/$name.result" || {
+      echo "worker $name result lacks '$line':" >&2
+      cat "$tmpdir/$name.result" "$tmpdir/$name.log" >&2
+      exit 1
+    }
+  done
+}
+
+# failed NAME WHAT: NAME's result says it failed t3 with "WHAT failure".
+failed() {
+  [[ -s "$tmpdir/$1.result" ]] || { echo "$1 wrote no result" >&2; cat "$tmpdir/$1.log" >&2; exit 1; }
+  grep -qx "status=failed" "$tmpdir/$1.result" && grep -qx "failure=proof" "$tmpdir/$1.result" || {
+    echo "$1 did not fail a proof:" >&2; cat "$tmpdir/$1.result" "$tmpdir/$1.log" >&2; exit 1; }
+  require_grep "\"$2 failure\"" "$tmpdir/$1.log"
+}
+
+pending() {
+  grep -qx "publication=pending" "$tmpdir/$1.result" || {
+    echo "$1 did not answer before its upload:" >&2; cat "$tmpdir/$1.result" "$tmpdir/$1.log" >&2; exit 1; }
+}
+
+# not_pending NAME: NAME's result says no upload is pending.
+not_pending() {
+  if grep -q "^publication=" "$tmpdir/$1.result" || [[ -e "$tmpdir/$1.result.published" ]]; then
+    echo "$1 answered before its upload:" >&2; cat "$tmpdir/$1.result" >&2; exit 1
+  fi
+}
+
+# upload_first NAME SLOT [OPTION...]: start NAME, held at its upload before
+# its result, checks it holds there with no result written yet, and lets it
+# finish.  abu_flag= runs it without the flag.
+upload_first() {
+  pause_env=HOLBUILD_TEST_UPLOAD_PAUSE start "$@"
+  [[ -e "$tmpdir/$1.pause/reached" ]] || { echo "$1 did not upload before its result" >&2; cat "$tmpdir/$1.log" >&2; exit 1; }
+  [[ ! -s "$tmpdir/$1.result" ]] || { echo "$1 wrote its result before its upload" >&2; cat "$tmpdir/$1.result" >&2; exit 1; }
+  finish "$1"
+}
+
+# published NAME OUTCOME: NAME reported its upload's end as OUTCOME.
+published() {
+  [[ "$(cat "$tmpdir/$1.result.published" 2>/dev/null)" == "$2" ]] || {
+    echo "$1 reported its upload '$(cat "$tmpdir/$1.result.published" 2>/dev/null)', wanted $2" >&2
+    cat "$tmpdir/$1.log" >&2; exit 1; }
+}
+
+# record HOST: the failed-prefix record in HOST's store.
+record() {
+  local found
+  found=$(compgen -G "$tmpdir/$1-store/*/records/*" || true)
+  [[ $(printf '%s' "$found" | grep -c .) -le 1 ]] || { echo "more than one record: $found" >&2; exit 1; }
+  printf '%s' "$found"
+}
+
+leaf() { sed -n 's/^blob=\([0-9a-f]*\) leaf .*/\1/p' "$1"; }
+
+# steps NAME: the leaf steps of the failed prefix NAME resumed from.
+steps() {
+  sed -n 's/^  restoring proof-ir prefix with \([0-9]*\) successful leaf steps$/\1/p' "$tmpdir/$1.log"
+}
+
+# from NAME WHERE N: NAME resumed from version N's failed prefix, which it
+# found in its host's record (WHERE=record) or the cache (WHERE=cache).
+from() {
+  local want=$((base + $3 - 1))
+  if [[ "$2" == record ]]; then
+    require_grep "holbuild resume: restored local failed_prefix record" "$tmpdir/$1.log"
+  elif grep -q "holbuild resume: restored local failed_prefix record" "$tmpdir/$1.log"; then
+    echo "$1 resumed from a record, wanted the cache's prefix" >&2; cat "$tmpdir/$1.log" >&2; exit 1
+  fi
+  [[ "$(steps "$1")" == "$want" ]] || {
+    echo "$1 resumed from a prefix of $(steps "$1") leaf steps, wanted version $3's ($want)" >&2
+    cat "$tmpdir/$1.log" >&2; exit 1; }
+}
+
+# probe NAME SLOT [OPTION...]: a check of $probe_spec, which saves no
+# checkpoints (as alan's probes), resuming from the host's record.
+probe() {
+  local saved=$spec
+  spec=$probe_spec
+  worker "$@" --last-host
+  spec=$saved
+}
+
+# diagnostics NAME: the log NAME's result names, as the client gets it,
+# without the lines saying where it resumed and how long it took.
+diagnostics() {
+  local log
+  log=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/$1.result")
+  [[ -f "$tmpdir/remote/cas/$log" ]] || { echo "$1 uploaded no log" >&2; cat "$tmpdir/$1.result" >&2; exit 1; }
+  grep -v -E '^resuming |^  from: |restoring proof-ir prefix|^holbuild hol-phases |^holbuild finished in |took [0-9.]+s|[0-9.]+s elapsed' \
+    "$tmpdir/remote/cas/$log"
+}
+
+# The first check of T builds the deps heap it shares: with no heap to
+# resume from, it uploads before its result, flag or not.
+write_t 1
+export_t v1
+upload_first v1 a1
+expect v1 1
+failed v1 1
+not_pending v1
+rec=$(record host-a)
+[[ -n "$rec" ]] || { echo "v1 recorded no failed prefix" >&2; exit 1; }
+if grep -q "^attempt=" "$rec"; then echo "v1 staged its prefix" >&2; exit 1; fi
+# Without the flag, a failure that resumed from the heap uploads first.
+write_t 2
+export_t v2
+abu_flag= upload_first v2 b1
+expect v2 1
+failed v2 2
+not_pending v2
+# The leaf steps of version 1's prefix.
+base=$(steps v2)
+[[ -n "$base" ]] || { echo "v2 resumed from no failed prefix" >&2; cat "$tmpdir/v2.log" >&2; exit 1; }
+
+# With it, the failure answers first: its prefix is in the host's record,
+# naming its attempt, before the result, and not in the cache until the
+# upload ends.
+write_t 4
+export_t v4p --no-checkpoint-saves
+probe_spec=$spec
+write_t 3
+export_t v3
+start v3 a1
+# A probe from another slot, launched within 50 ms of the result, resumes
+# from the record, not from the older prefix the cache holds, and leaves the
+# record as it was.  The checks of v3 wait until it is launched.
+v3_record=$(< "$(record host-a)")
+stamp=$tmpdir/probe-a.launch probe probe-a a2
+launch_ms=$(awk -v r="$(stat -c %.9Y "$tmpdir/v3.result")" '{ printf "%d", ($1 - r) * 1000 }' "$tmpdir/probe-a.launch")
+echo "probe-a launched $launch_ms ms after v3's result"
+[[ "$launch_ms" -le 50 ]] || { echo "probe-a launched $launch_ms ms after v3's result, wanted at most 50" >&2; exit 1; }
+failed v3 3
+pending v3
+rec=$(record host-a)
+require_grep "^attempt=" "$rec"
+# Releases that predate staging refuse a staged record.
+[[ "$(head -n 1 "$rec")" == holbuild-local-staged-prefix-record-v1 ]] || { echo "v3's record has no staged header" >&2; exit 1; }
+staged_leaf=$(leaf "$rec")
+[[ -n "$staged_leaf" ]] || { echo "v3's record names no leaf" >&2; exit 1; }
+[[ ! -e "$tmpdir/v3.result.published" ]] || { echo "v3 reported its upload before it began" >&2; exit 1; }
+[[ "$(< "$rec")" == "$v3_record" ]] || { echo "probe-a changed v3's record" >&2; exit 1; }
+cp "$rec" "$tmpdir/v3.record"
+failed probe-a 4
+from probe-a record 3
+# Another host resumes from the prefix the cache holds, version 2's,
+probe probe-c c1
+failed probe-c 4
+from probe-c cache 2
+# With a newer prefix in the cache, version 4's from another host, the
+# host's slots still resume from v3's.
+write_t 4
+export_t newer
+worker newer b1
+expect newer 1
+failed newer 4
+from newer cache 2
+probe probe-a-newer a2
+failed probe-a-newer 4
+from probe-a-newer record 3
+finish v3
+expect v3 1
+published v3 ok
+# Uploaded, the record is a plain one again.
+rec=$(record host-a)
+[[ "$(head -n 1 "$rec")" == holbuild-local-prefix-record-v1 ]] && ! grep -q "^attempt=" "$rec" || {
+  echo "v3's record still says staged after its upload" >&2; cat "$rec" >&2; exit 1; }
+cp "$rec" "$tmpdir/v3.record"
+# and from version 3's once the upload ended.
+probe probe-c-after c1
+failed probe-c-after 4
+from probe-c-after cache 3
+
+# A probe the recorded prefix is none of the failed prefixes of (t3 states
+# another goal) refuses the record and leaves it; the next check of a
+# version it fits, one that saves, resumes from it.
+write_t 3 other
+sed -i 's/(1 = 1)/(2 = 2)/' "$project/src/TScript.sml"
+export_t otherp --no-checkpoint-saves
+saved_probe=$probe_spec
+probe_spec=$spec
+probe probe-other a2
+failed probe-other other
+require_grep "holbuild resume: refused local failed_prefix record" "$tmpdir/probe-other.log"
+cmp -s "$tmpdir/v3.record" "$rec" || { echo "probe-other changed or deleted v3's record" >&2; exit 1; }
+probe_spec=$saved_probe
+write_t 4
+export_t v4
+start save-a a2 --last-host
+failed save-a 4
+pending save-a
+from save-a record 3
+finish save-a
+expect save-a 1
+published save-a ok
+
+# A passing check publishes after its result, flag or not, and answers
+# with no pending publication.  Held there while a later check on another
+# slot of the host fails and stages its prefix, its publish leaves that
+# record.
+write_t 3
+sed -i 's/FAIL_TAC "3 failure"/simp[]/' "$project/src/TScript.sml"
+export_t pass
+pause_env=HOLBUILD_TEST_DEFERRED_PAUSE start pass b1
+[[ -e "$tmpdir/pass.pause/reached" ]] || { echo "pass published before its result" >&2; cat "$tmpdir/pass.log" >&2; exit 1; }
+grep -qx "status=built" "$tmpdir/pass.result" || { echo "pass held its publish with no result" >&2; exit 1; }
+if grep -q "^publication=" "$tmpdir/pass.result"; then echo "pass answered with a pending publication" >&2; exit 1; fi
+write_t 4 later
+export_t later
+start later b2
+failed later later
+pending later
+from later cache 4
+later_record=$(< "$(record host-b)")
+finish pass
+expect pass 0 "status=built"
+[[ "$(cat "$(record host-b)" 2>/dev/null)" == "$later_record" ]] || { echo "pass's publish changed the later check's record" >&2; exit 1; }
+finish later
+expect later 1
+published later ok
+
+# A check that answered first still uploads when its record goes for no
+# later attempt: a passing check on the host removes it.
+write_t 4 gone
+export_t gone
+start gone a1 --last-host
+failed gone gone
+pending gone
+from gone record 4
+write_t 4
+sed -i 's/FAIL_TAC "4 failure"/simp[]/' "$project/src/TScript.sml"
+export_t pass4
+worker pass4 a2
+expect pass4 0 "status=built"
+[[ -z "$(record host-a)" ]] || { echo "pass4 left the record" >&2; exit 1; }
+finish gone
+expect gone 1
+published gone ok
+if grep -q "a later check's failed prefix is recorded here" "$tmpdir/gone.log"; then
+  echo "gone took a removed record for a later attempt's" >&2; exit 1
+fi
+
+# The worker gone between the result and the upload: other hosts resume
+# from the older prefix in the cache, the host's slots from the record, to
+# the same verdict and diagnostics.
+write_t 6
+export_t v6p --no-checkpoint-saves
+probe_spec=$spec
+write_t 5
+export_t v5
+start v5 a1
+failed v5 5
+pending v5
+kill -KILL "${pid_of[v5]}"
+wait "${pid_of[v5]}" 2>/dev/null || true
+reaped "${pid_of[v5]}"
+[[ ! -e "$tmpdir/v5.result.published" ]] || { echo "killed v5 reported an upload" >&2; exit 1; }
+probe killed-c c1
+failed killed-c 6
+from killed-c cache 4
+probe killed-a a2
+failed killed-a 6
+from killed-a record 5
+diff -u <(diagnostics killed-c) <(diagnostics killed-a) >&2 || {
+  echo "killed-c and killed-a reported other diagnostics" >&2; exit 1; }
+
+# A check that uploads first, resumes from that record and fails where it
+# did, but can't upload: the record it leaves still names the killed
+# attempt, so the next such check uploads the prefix.
+write_t 5
+export_t v5b
+echo 500 > "$control/ac-put-status"
+worker v5b a1 --last-host
+rm "$control/ac-put-status"
+expect v5b 1
+failed v5b 5
+from v5b record 5
+require_grep "^attempt=" "$(record host-a)"
+worker v5c a2 --last-host
+expect v5c 1
+failed v5c 5
+from v5c record 5
+probe republished c1
+failed republished 6
+from republished cache 5
+
+# The next check on the host resumes from the record the killed one left,
+# whose blobs the cache never got, and holds before its own upload; a later
+# one from another slot resumes from that, and stages its own.  The earlier
+# then uploads nothing, and the later the whole chain: a host with nothing
+# in its store resumes from it.
+write_t 6
+export_t v6
+start v6 a1 --last-host
+failed v6 6
+pending v6
+from v6 record 5
+write_t 7
+export_t v7
+start v7 a2 --last-host
+failed v7 7
+pending v7
+from v7 record 6
+finish v6
+expect v6 1
+published v6 failed
+require_grep "a later check's failed prefix is recorded here" "$tmpdir/v6.log"
+finish v7
+expect v7 1
+published v7 ok
+rec=$(record host-a)
+while read -r sha; do
+  [[ -f "$tmpdir/remote/cas/$sha" ]] || { echo "the cache lacks blob $sha of v7's prefix" >&2; exit 1; }
+done < <(sed -n 's/^blob=\([0-9a-f]*\) .*/\1/p' "$rec")
+write_t 8
+export_t v8p --no-checkpoint-saves
+probe_spec=$spec
+probe cold d1
+failed cold 8
+from cold cache 7
+
+# A later check that leaves a shorter prefix than an earlier one still
+# uploading supersedes it all the same: the earlier uploads nothing, and a
+# cold host resumes from the shorter.
+write_t 8
+export_t long
+start long a1 --last-host
+failed long 8
+pending long
+from long record 7
+write_t 7 later
+export_t short
+start short a2
+failed short later
+pending short
+from short cache 7
+finish long
+expect long 1
+published long failed
+require_grep "a later check's failed prefix is recorded here" "$tmpdir/long.log"
+finish short
+expect short 1
+published short ok
+probe cold-short d1
+failed cold-short 8
+from cold-short cache 7
+
+# An earlier attempt that stages after a later one leaves the later one's
+# record: the earlier stages nothing, answers after finding that record and
+# uploads nothing, the later uploads its prefix, and a cold host resumes
+# from it.
+write_t 10
+export_t v10p --no-checkpoint-saves
+probe_spec=$spec
+write_t 9
+export_t early
+pause_env=HOLBUILD_TEST_SHARE_PAUSE start early a1
+[[ -e "$tmpdir/early.pause/reached" ]] || { echo "early did not hold before staging" >&2; cat "$tmpdir/early.log" >&2; exit 1; }
+write_t 8 later
+export_t late
+start late a2
+failed late later
+pending late
+from late cache 7
+late_record=$(< "$(record host-a)")
+finish early
+expect early 1
+failed early 9
+not_pending early
+require_grep "a later check's failed prefix is recorded here" "$tmpdir/early.log"
+[[ "$(cat "$(record host-a)" 2>/dev/null)" == "$late_record" ]] || { echo "early's staging replaced late's record" >&2; exit 1; }
+finish late
+expect late 1
+published late ok
+probe cold-late d1
+failed cold-late 10
+from cold-late cache 8
+
+# Two checkouts on the host fail T, and their uploads end in the other
+# order: each answers with its own failure and keeps its own prefix, which
+# its probes resume from.  A third checkout, on another host, keeps its own
+# record there through both.
+write_t 11
+export_t v11p --no-checkpoint-saves
+probe_spec=$spec
+write_t 8
+export_t z
+start z b1 --checkout z
+failed z 8
+pending z
+finish z
+expect z 1
+published z ok
+write_t 9
+export_t x
+start x a1 --checkout x
+failed x 9
+pending x
+write_t 10
+export_t y
+start y a2 --checkout y
+failed y 10
+pending y
+finish y
+expect y 1
+published y ok
+finish x
+expect x 1
+published x ok
+probe probe-x a2 --checkout x
+failed probe-x 11
+from probe-x record 9
+probe probe-y a1 --checkout y
+failed probe-y 11
+from probe-y record 10
+probe probe-z b1 --checkout z
+failed probe-z 11
+from probe-z record 8
+# A checkout on a host of its own resumes from the prefix uploaded last.
+probe probe-w d1 --checkout w
+failed probe-w 11
+from probe-w cache 9
+
+# A check with a tool cache publishes what it left there before its early
+# result, not after the upload.
+extra_step='(fn g => (let val out = TextIO.openOut (OS.Path.concat (valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR"), "seen")) in TextIO.output (out, "tools"); TextIO.closeOut out end; ALL_TAC g)) >> '
+write_t 12
+extra_step=
+export_t tools --tool-cache probe
+start tools c1
+failed tools 12
+pending tools
+require_grep "published tool cache (1 files)" "$tmpdir/tools.log"
+finish tools
+expect tools 1
+published tools ok
+# A host store that can't take the new prefix's files stages nothing: the
+# check uploads before its result, as without the flag.
+write_t 13
+export_t strict
+for dir in "$tmpdir"/host-a-store/*/; do chmod a-w "$dir"; done
+upload_first strict a1 --checkout x --last-host
+for dir in "$tmpdir"/host-a-store/*/; do chmod u+w "$dir"; done
+expect strict 1
+failed strict 13
+from strict record 9
+not_pending strict
+require_grep "could not stage the failed prefix this host left" "$tmpdir/strict.log"
+
+# The store lost a blob of the chain in that check's record, which a cache
+# in front of the store still answers for: the next check that restores
+# the record asks the store, and puts the blob again.
+# shellcheck disable=SC2012 # store paths have no odd characters
+rec=$(ls -t "$tmpdir"/host-a-store/*/records/* | head -n 1)
+if grep -q "^attempt=" "$rec"; then echo "strict's record names an attempt" >&2; exit 1; fi
+lost=$(awk '/^blob=/ && $2 != "leaf" { sub(/^blob=/, "", $1); print $1; exit }' "$rec")
+[[ -n "$lost" && -f "$tmpdir/remote/cas/$lost" ]] || { echo "strict's record names no spine blob in the cache" >&2; exit 1; }
+rm "$tmpdir/remote/cas/$lost"
+touch "$control/cas-cached-$lost"
+write_t 14
+export_t stale
+worker stale a1 --checkout x --last-host
+expect stale 1
+failed stale 14
+from stale record 13
+[[ -f "$tmpdir/remote/cas/$lost" ]] || { echo "stale left the lost blob $lost out of the cache" >&2; exit 1; }
+echo "probes resumed: x from version 9's prefix, y from 10's, z from its own 8, w from 9 (uploaded last)"
+
+# Checks that upload first are ordered the same way, from no record on the
+# host (the checkouts' above go).  An earlier one held before its upload
+# while a later one stages uploads nothing ...
+rm -f "$tmpdir"/host-a-store/*/records/*
+write_t 17
+export_t v17q --no-checkpoint-saves
+probe_spec=$spec
+write_t 16
+export_t first
+abu_flag= pause_env=HOLBUILD_TEST_SHARE_PAUSE start first a1
+[[ -e "$tmpdir/first.pause/reached" ]] || { echo "first did not hold before its upload" >&2; cat "$tmpdir/first.log" >&2; exit 1; }
+write_t 15 later
+export_t staged
+start staged a2
+failed staged later
+pending staged
+finish staged
+expect staged 1
+published staged ok
+finish first
+expect first 1
+failed first 16
+if grep -q "^publication=" "$tmpdir/first.result"; then echo "first answered before its upload" >&2; exit 1; fi
+require_grep "a later check's failed prefix is recorded here" "$tmpdir/first.log"
+probe cold-staged d1
+failed cold-staged 17
+from cold-staged cache 15
+# ... and one staging while a later one uploads first leaves its record
+# and uploads nothing.
+write_t 18
+export_t old
+pause_env=HOLBUILD_TEST_SHARE_PAUSE start old a1
+write_t 17 later
+export_t new
+abu_flag= upload_first new a2
+expect new 1
+failed new later
+not_pending new
+new_record=$(< "$(record host-a)")
+finish old
+expect old 1
+failed old 18
+not_pending old
+require_grep "a later check's failed prefix is recorded here" "$tmpdir/old.log"
+[[ "$(cat "$(record host-a)" 2>/dev/null)" == "$new_record" ]] || { echo "old's staging replaced new's record" >&2; exit 1; }
+write_t 19
+export_t v19q --no-checkpoint-saves
+probe_spec=$spec
+probe cold-new d1
+failed cold-new 19
+from cold-new cache 17
+# A check that can't take the host's record lock uploads nothing: a later
+# attempt could replace the theory's entry meanwhile.
+write_t 20
+export_t locked
+chmod a-w "$tmpdir"/host-a-store/*/record-locks/* "$tmpdir"/host-a-store/*/record-locks
+abu_flag= upload_first locked a1
+chmod u+w "$tmpdir"/host-a-store/*/record-locks "$tmpdir"/host-a-store/*/record-locks/*
+expect locked 1
+failed locked 20
+not_pending locked
+require_grep "could not lock this host's failed-prefix record" "$tmpdir/locked.log"
+write_t 21
+export_t v21q --no-checkpoint-saves
+probe_spec=$spec
+probe cold-locked d1
+failed cold-locked 21
+from cold-locked cache 17
+# An attempt whose build begins after a later attempt's still started
+# first: the later one's record stays, and its prefix is the one uploaded.
+write_t 23
+export_t slow
+pause_env=HOLBUILD_TEST_BUILD_PAUSE start slow a1
+write_t 22 later
+export_t quick
+start quick a2
+failed quick later
+pending quick
+finish quick
+expect quick 1
+published quick ok
+quick_record=$(< "$(record host-a)")
+finish slow
+expect slow 1
+failed slow 23
+not_pending slow
+require_grep "a later check's failed prefix is recorded here" "$tmpdir/slow.log"
+[[ "$(cat "$(record host-a)" 2>/dev/null)" == "$quick_record" ]] || { echo "slow replaced quick's record" >&2; exit 1; }
+write_t 24
+export_t v24q --no-checkpoint-saves
+probe_spec=$spec
+probe cold-slow d1
+failed cold-slow 24
+from cold-slow cache 22

@@ -46,7 +46,8 @@ comma-separated, the batch fails for resubmission naming them, as the coordinato
 final events are recorded as STATE/<id>.events for a later read.  Otherwise
 the cancel answers that it cancelled the batch.  Every request is logged to
 STATE/requests.log, with its User-Agent to STATE/agents.log, and each POST
-/v1/batches's Holbuild-Batch-Id header to STATE/submitted-ids.
+/v1/batches's Holbuild-Batch-Id header to STATE/submitted-ids, its Holbuild-Checkout header to
+STATE/submitted-checkouts.
 """
 
 import hashlib
@@ -101,6 +102,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(404, {"detail": "Not Found"})
         with open(state / "submitted-ids", "a") as ids:
             ids.write(f"{self.headers.get('Holbuild-Batch-Id', '-')}\n")
+        with open(state / "submitted-checkouts", "a") as checkouts:
+            checkouts.write(f"{self.headers.get('Holbuild-Checkout', '-')}\n")
         if (state / "refuse").exists():
             return self.answer(400, {"detail": "batch refused by the stub"})
         unavailable = state / "unavailable"

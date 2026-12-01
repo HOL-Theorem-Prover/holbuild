@@ -42,7 +42,7 @@ val _ =
              deps_loaded = tree ^ "/deps.save", requested_timeout = NONE, candidates = [], module_store = "", heap_only = false, modules = false,
              theory = "pkg:T"}
           val _ = BE.restore_steps := []
-          val {heap, ...} = BE.restore_shared_checkpoints remote ctx false false (fn _ => {other_ids = [], lost = []}) (fn _ => false)
+          val {heap, ...} = BE.restore_shared_checkpoints remote ctx false false false (fn _ => {other_ids = [], lost = []}) (fn _ => false)
           val waited = List.exists (fn (name, _) => name = "rstwait") (!BE.restore_steps)
         in
           write (getOpt (heap, "none") ^ (if waited then " waited" else ""))
