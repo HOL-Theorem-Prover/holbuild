@@ -4,8 +4,8 @@ structure Path = OS.Path
 structure FS = OS.FileSys
 exception Error of string
 datatype t = FileLock of {fd : Posix.IO.file_desc, path : string}
-fun exists path = FS.access(path, []) handle OS.SysErr _ => false
-fun ensure_dir path = if path = "" orelse path = "." orelse exists path then () else (ensure_dir (Path.dir path); FS.mkDir path handle OS.SysErr _ => ())
+val exists = HolbuildFileUtil.path_exists
+val ensure_dir = HolbuildFileUtil.ensure_dir
 fun read_text path = let val f = TextIO.openIn path fun close () = TextIO.closeIn f handle _ => () in (TextIO.inputAll f before close ()) handle e => (close (); raise e) end
 fun write_text path text = let val f = TextIO.openOut path fun close () = TextIO.closeOut f handle _ => () in (HolbuildBoundedOutput.text (f, text); close ()) handle e => (close (); raise e) end
 (* Write through an already-held descriptor. Opening and closing the path again
@@ -14,7 +14,7 @@ fun write_held (FileLock {fd, ...}) text =
   (ignore (Posix.IO.lseek (fd, Position.fromInt 0, Posix.IO.SEEK_SET));
    ignore (Posix.IO.writeVec (fd, Word8VectorSlice.full (Byte.stringToBytes text))))
 fun truncate_held (FileLock {fd, ...}) = Posix.FileSys.ftruncate (fd, Position.fromInt 0)
-fun remove_file path = FS.remove path handle OS.SysErr _ => ()
+val remove_file = HolbuildFileUtil.remove_file
 fun remove_tree path = HolbuildRemoveTree.remove path handle HolbuildRemoveTree.Error msg => raise Error msg
 fun remove_obsolete_lock_dir kind path =
   case HolbuildRemoveTree.lstat path of

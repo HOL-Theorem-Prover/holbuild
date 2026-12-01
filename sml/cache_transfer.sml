@@ -2,7 +2,6 @@ structure HolbuildCacheTransfer =
 struct
 
 structure Path = OS.Path
-structure FS = OS.FileSys
 
 exception Error of string
 
@@ -40,12 +39,8 @@ fun unique_blobs manifest_text =
     rev (List.foldl line [] (String.tokens (fn c => c = #"\n") manifest_text))
   end
 
-fun ensure_dir path =
-  if path = "" orelse path = "." then ()
-  else if FS.access(path, []) handle OS.SysErr _ => false then ()
-  else (ensure_dir (Path.dir path); FS.mkDir path handle OS.SysErr _ => ())
-
-fun remove_file path = FS.remove path handle OS.SysErr _ => ()
+val ensure_dir = HolbuildFileUtil.ensure_dir
+val remove_file = HolbuildFileUtil.remove_file
 
 (* Beside the blob it becomes, so publishing is a rename: from another
    filesystem (a fleet worker's tmp/ is in its container, blobs/ on the host)

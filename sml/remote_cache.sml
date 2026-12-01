@@ -1,7 +1,6 @@
 structure HolbuildRemoteCache =
 struct
 
-structure Path = OS.Path
 structure FS = OS.FileSys
 
 exception Error of string
@@ -71,15 +70,10 @@ fun request_urls cache kind digest =
 
 fun blob_map (RemoteCache {blobs, ...}) = blobs
 
-fun path_exists path = FS.access(path, []) handle OS.SysErr _ => false
-
-fun ensure_dir path =
-  if path = "" orelse path = "." then ()
-  else if path_exists path then ()
-  else (ensure_dir (Path.dir path); FS.mkDir path handle OS.SysErr _ => ())
-
-fun ensure_parent path = ensure_dir (Path.dir path)
-fun remove_file path = FS.remove path handle OS.SysErr _ => ()
+val path_exists = HolbuildFileUtil.path_exists
+val ensure_dir = HolbuildFileUtil.ensure_dir
+val ensure_parent = HolbuildFileUtil.ensure_parent
+val remove_file = HolbuildFileUtil.remove_file
 
 fun read_text path =
   let val input = TextIO.openIn path

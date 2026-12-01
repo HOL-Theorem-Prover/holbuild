@@ -235,12 +235,8 @@ fun run_in_dir_to_file_by dir argv output deadline =
 fun run_in_dir_to_file_until dir argv output limit =
   run_in_dir_to_file_by dir argv output (fn () => Time.+ (Time.now (), limit))
 
-fun ensure_dir path =
-  if path = "" orelse path = "." then ()
-  else if FS.access(path, []) handle OS.SysErr _ => false then ()
-  else (ensure_dir (Path.dir path); FS.mkDir path handle OS.SysErr _ => ())
-
-fun ensure_parent path = ensure_dir (Path.dir path)
+val ensure_dir = HolbuildFileUtil.ensure_dir
+val ensure_parent = HolbuildFileUtil.ensure_parent
 
 fun readable path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
 

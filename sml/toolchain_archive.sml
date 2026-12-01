@@ -17,10 +17,10 @@ val max_manifest_size = 65536
 
 fun die msg = raise Error msg
 fun reject msg = raise Rejected msg
-fun path_exists path = FS.access(path, []) handle OS.SysErr _ => false
+val path_exists = HolbuildFileUtil.path_exists
 fun is_dir path = FS.isDir path handle OS.SysErr _ => false
 
-val remove_file = HolbuildFileLock.remove_file
+val remove_file = HolbuildFileUtil.remove_file
 (* Extracted archives are untrusted: a directory may lack owner access. *)
 fun remove_tree path = HolbuildRemoveTree.remove_untrusted path handle HolbuildRemoveTree.Error msg => raise Error msg
 val read_text = HolbuildFileLock.read_text

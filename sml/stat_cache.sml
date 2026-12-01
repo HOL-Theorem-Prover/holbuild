@@ -74,7 +74,7 @@ fun read_text path =
     text
   end
 
-fun remove_file path = OS.FileSys.remove path handle OS.SysErr _ => ()
+val remove_file = HolbuildFileUtil.remove_file
 
 fun rename_replace {old, new} =
   OS.FileSys.rename {old = old, new = new}

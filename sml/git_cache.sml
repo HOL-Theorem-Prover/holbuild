@@ -10,12 +10,8 @@ fun die msg = raise Error msg
 
 fun quote s = HolbuildHash.quote s
 
-fun path_exists path = FS.access(path, []) handle OS.SysErr _ => false
-
-fun ensure_dir path =
-  if path = "" orelse path = "." then ()
-  else if path_exists path then ()
-  else (ensure_dir (Path.dir path); FS.mkDir path handle OS.SysErr _ => ())
+val path_exists = HolbuildFileUtil.path_exists
+val ensure_dir = HolbuildFileUtil.ensure_dir
 
 fun remove_tree path =
   HolbuildRemoveTree.remove_strict path handle HolbuildRemoveTree.Error msg => die msg

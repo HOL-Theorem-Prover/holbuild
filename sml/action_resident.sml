@@ -87,7 +87,7 @@ fun read_file path =
   let val input = TextIO.openIn path
   in (TextIO.inputAll input before TextIO.closeIn input) handle e => (TextIO.closeIn input; raise e) end
 
-fun remove_file path = OS.FileSys.remove path handle OS.SysErr _ => ()
+val remove_file = HolbuildFileUtil.remove_file
 
 (* No records, kept at FILE once saved. *)
 fun fresh file = new (SOME file) (Binarymap.mkDict String.compare)

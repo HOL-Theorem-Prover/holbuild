@@ -14,12 +14,8 @@ fun die_with_debug_artifacts msg artifacts =
 
 fun member x xs = List.exists (fn y => x = y) xs
 
-fun ensure_dir path =
-  if path = "" orelse path = "." then ()
-  else if FS.access(path, []) handle OS.SysErr _ => false then ()
-  else (ensure_dir (Path.dir path); FS.mkDir path handle OS.SysErr _ => ())
-
-fun ensure_parent path = ensure_dir (Path.dir path)
+val ensure_dir = HolbuildFileUtil.ensure_dir
+val ensure_parent = HolbuildFileUtil.ensure_parent
 
 fun readable path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
 
@@ -66,7 +62,7 @@ fun generator_stem package generator =
 fun metadata_path package generator = generator_stem package generator ^ ".key"
 fun log_path package generator = generator_stem package generator ^ ".log"
 
-fun remove_file path = FS.remove path handle OS.SysErr _ => ()
+val remove_file = HolbuildFileUtil.remove_file
 
 fun retain_debug_artifacts () =
   HolbuildStatus.json_mode () andalso HolbuildStatus.retain_debug_artifacts ()

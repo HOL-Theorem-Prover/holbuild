@@ -26,14 +26,9 @@ val empty_metadata : metadata =
    hol_repo = NONE,
    hol_rev = NONE}
 
-fun path_exists path = FS.access(path, []) handle OS.SysErr _ => false
-
-fun ensure_dir path =
-  if path = "" orelse path = "." then ()
-  else if path_exists path then ()
-  else (ensure_dir (Path.dir path); FS.mkDir path handle OS.SysErr _ => ())
-
-fun remove_file path = FS.remove path handle OS.SysErr _ => ()
+val path_exists = HolbuildFileUtil.path_exists
+val ensure_dir = HolbuildFileUtil.ensure_dir
+val remove_file = HolbuildFileUtil.remove_file
 
 (* Archives can hold a directory without owner access, so staging trees are
    removed as untrusted ones. *)

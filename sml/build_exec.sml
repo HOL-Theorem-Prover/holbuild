@@ -44,23 +44,14 @@ fun has_suffix suffix s =
     n >= m andalso String.substring(s, n - m, m) = suffix
   end
 
-fun ensure_dir path =
-  if path = "" orelse path = "." then ()
-  else if FS.access(path, []) handle OS.SysErr _ => false then ()
-  else (ensure_dir (Path.dir path); FS.mkDir path handle OS.SysErr _ => ())
-
-fun ensure_parent path = ensure_dir (Path.dir path)
+val ensure_dir = HolbuildFileUtil.ensure_dir
+val ensure_parent = HolbuildFileUtil.ensure_parent
 
 fun temp_near path =
   HolbuildTempPath.near path ".tmp"
 
-fun remove_file path = FS.remove path handle OS.SysErr _ => ()
-
-fun rename_replace {old, new} =
-  FS.rename {old = old, new = new}
-  handle OS.SysErr _ =>
-    (FS.remove new handle OS.SysErr _ => ();
-     FS.rename {old = old, new = new})
+val remove_file = HolbuildFileUtil.remove_file
+val rename_replace = HolbuildFileUtil.rename_replace
 
 val remove_tree = HolbuildRemoveTree.remove
 
@@ -1291,7 +1282,7 @@ fun remove_deps_checkpoint_descendants base deps_key =
   (remove_theorem_checkpoints_for_deps base deps_key;
    remove_declaration_checkpoints_for_deps base deps_key)
 
-fun path_exists path = FS.access(path, []) handle OS.SysErr _ => false
+val path_exists = HolbuildFileUtil.path_exists
 
 fun children dir =
   if not (path_exists dir) then []

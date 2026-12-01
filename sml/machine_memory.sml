@@ -373,7 +373,7 @@ fun current_budget dir budget_mb =
                   | NONE => raise Error (path ^ " appeared while holding " ^ lock_path dir)
   end
 
-fun remove_file path = OS.FileSys.remove path handle OS.SysErr _ => ()
+val remove_file = HolbuildFileUtil.remove_file
 
 fun is_starting path =
   Time.< (Time.now (), Time.+ (OS.FileSys.modTime path, Time.fromSeconds startup_seconds))

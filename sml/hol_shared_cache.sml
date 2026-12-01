@@ -34,14 +34,11 @@ val analyser_source_files =
 
 fun die msg = raise Error msg
 fun quote s = HolbuildHash.quote s
-fun path_exists path = FS.access(path, []) handle OS.SysErr _ => false
+val path_exists = HolbuildFileUtil.path_exists
 fun readable path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
 fun executable path = FS.access(path, [FS.A_READ, FS.A_EXEC]) handle OS.SysErr _ => false
 
-fun ensure_dir path =
-  if path = "" orelse path = "." then ()
-  else if path_exists path then ()
-  else (ensure_dir (Path.dir path); FS.mkDir path handle OS.SysErr _ => ())
+val ensure_dir = HolbuildFileUtil.ensure_dir
 
 (* Under exec-action a build may have left directories without owner
    access, which rm -rf cannot empty; once no command holds the mutation lease
