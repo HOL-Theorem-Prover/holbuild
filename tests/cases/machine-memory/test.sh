@@ -254,10 +254,10 @@ require_grep '^START Live' "$events"
 
 # While Hold's 2 GiB child is starting, its charge counts against
 # MemAvailable: 4 GiB available would cover Live2's 1 GiB plus 2 GiB on its
-# own, but not after the 2 GiB still to come.  Aging Hold's lease to 8 s
-# keeps it inside the 30 s starting window so Live2 waits; aging it past 30 s
-# ends the deduction without changing MemAvailable, so Live2 starts before
-# Hold finishes.
+# own, but not after the 2 GiB still to come.  Aging Hold's lease to 25 s
+# keeps it inside the 30 s starting window so Live2 stays blocked across a
+# 2 s wait; aging it to 32 s ends the deduction without changing MemAvailable,
+# so Live2 starts before Hold finishes.
 : > "$events"
 make_project hold 15 Hold
 holbuild_in "$tmpdir/hold" --cooperate-dir "$tmpdir/live-coop" --child-charge 2048 \
@@ -268,7 +268,7 @@ for _ in $(seq 1 600); do
   sleep 0.1
 done
 grep -q '^START Hold' "$events" || { echo "Hold did not start" >&2; cat "$tmpdir/hold.out" >&2; exit 1; }
-touch -d '8 seconds ago' "$tmpdir/live-coop"/lease-*
+touch "$tmpdir/live-coop"/lease-*
 write_meminfo $((4096 * 1024))
 make_project live2 0 Live2
 (cd "$tmpdir/live2" && HOLBUILD_TEST_MEMINFO=$tmpdir/meminfo exec "$HOLBUILD_BIN" \
@@ -280,12 +280,14 @@ for _ in $(seq 1 600); do
   sleep 0.1
 done
 require_grep 'waiting for machine memory: needs 1024 MiB, MemAvailable is 4096 MiB less 2048 MiB for children starting, below the charge plus 2048 MiB kept free' "$tmpdir/live.out"
+touch -d '25 seconds ago' "$tmpdir/live-coop"/lease-*
 sleep 2
-if grep -q '^START Live2' "$events"; then
-  echo "child started while MemAvailable was short" >&2
+leases=("$tmpdir/live-coop"/lease-*)
+if [[ ${#leases[@]} -ne 1 || ! -e "${leases[0]}" ]] || grep -q '^START Live2' "$events"; then
+  echo "child started while Hold's lease was still inside the 30 s window" >&2
   exit 1
 fi
-touch -d '35 seconds ago' "$tmpdir/live-coop"/lease-*
+touch -d '32 seconds ago' "$tmpdir/live-coop"/lease-*
 wait "$holbuild_pid" || { cat "$tmpdir/live.out" >&2; exit 1; }
 holbuild_pid=""
 require_grep '^START Live2' "$events"

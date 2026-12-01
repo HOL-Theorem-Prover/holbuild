@@ -2,8 +2,9 @@
 
    Independent holbuild processes that share DIR start a HOL child only while
    the reservations of all their running children, plus the new one, fit the
-   byte budget, and while MemAvailable, less the charges of children admitted
-   in the last startup_seconds (which have not allocated yet), covers the new
+   byte budget, and while MemAvailable, less the charges of held leases
+   younger than startup_seconds (by lease age, even as their children's
+   allocations begin to show in MemAvailable), covers the new
    one plus a margin kept free: the reserve that the default budget leaves
    out of MemTotal, or what the budget leaves out if that is less, but at
    least 1 GiB.  Every child is charged the same --child-charge, an
@@ -52,8 +53,8 @@ val mib = 1024 * 1024
 (* The --child-charge default caps it at this, or at --max-heap if lower. *)
 val default_charge_mb = 3072
 
-(* How long a new child counts against MemAvailable by its charge, before its
-   own allocations show there. *)
+(* How long a held lease counts against MemAvailable by its full charge, by
+   lease age (so a starting child can be counted twice once it allocates). *)
 val startup_seconds = 30
 
 local
