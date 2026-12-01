@@ -417,6 +417,32 @@ fun head_status_with revalidate url =
 
 fun head_status url = head_status_with (reads_revalidate ()) url
 
+(* A HEAD of a CAS blob with X-Bazel-Remote-Refresh: 1 asks a host cache in
+   front of a shared store to check that the store holds the blob.  Its
+   result, and whether the answer carried the same header, which marks a 404
+   for a blob the store confirmed it lacks. *)
+val refresh_header = "X-Bazel-Remote-Refresh: 1"
+
+fun head_refresh url =
+  if HolbuildRemoteCacheConfig.uses_libcurl () then
+    HolbuildHttp.head_refresh_mark {url = url, headers = [refresh_header], timeout = stall_timeout_seconds}
+  else
+    let
+      val headers_file = temp_path "head-headers"
+      val result =
+        cli_status stall_timeout_seconds
+          ["-I", "--ignore-content-length", "-o", "/dev/null", "-D", headers_file, "-H", refresh_header] url
+        handle e => (remove_file headers_file; raise e)
+      val lines = String.fields (fn c => c = #"\n") (read_text headers_file) handle _ => []
+      (* The headers of the last response, past any redirect. *)
+      fun last_response acc [] = acc
+        | last_response acc (line :: rest) =
+            last_response (if String.isPrefix "http/" (String.map Char.toLower line) then [] else line :: acc) rest
+    in
+      remove_file headers_file;
+      (result, List.exists HolbuildHttp.refresh_mark_line (last_response [] lines))
+    end
+
 (* A read's probes past its first nodes run on the caller's thread and on
    helper threads, at most probe_helpers of them in the whole process, so
    callers that run many lookups at once don't multiply threads,
@@ -1077,6 +1103,36 @@ fun blob_confirmed cache sha256 =
      | _ => false)
   handle e as Unavailable _ => raise e
        | _ => false
+
+(* What the remote cache says of a blob a shared heap will name, asking each
+   node's shared store (head_refresh).  BlobMissing only for a 404 that
+   carries the mark: the store confirmed it lacks the blob.  An unmarked 404
+   (a cache that doesn't check its store), a failed check, no answer or a
+   disabled cache say nothing.  An optional read, like blob_present: it ends
+   at the first 404, and its own node's answer says whether that 404 was
+   marked. *)
+datatype blob_probe = BlobPresent | BlobMissing | BlobUnknown
+
+fun blob_probe cache sha256 =
+  let
+    val mutex = Mutex.mutex ()
+    val marked_urls = ref []
+    fun request url =
+      let val (result, marked) = head_refresh url
+      in
+        with_mutex mutex (fn () =>
+          marked_urls := (if marked then url :: !marked_urls
+                          else List.filter (fn u => u <> url) (!marked_urls)));
+        result
+      end
+    fun marked url = with_mutex mutex (fn () => List.exists (fn u => u = url) (!marked_urls))
+  in
+    case send_urls "HEAD" (cas_urls cache sha256) "" request of
+        SOME (_, HolbuildHttp.Response 200) => BlobPresent
+      | SOME (url, HolbuildHttp.Response 404) => if marked url then BlobMissing else BlobUnknown
+      | _ => BlobUnknown
+  end
+  handle _ => BlobUnknown
 
 (* blob_present, by a GET: a node can answer HEAD for a blob its store lost. *)
 fun blob_served cache sha256 =
