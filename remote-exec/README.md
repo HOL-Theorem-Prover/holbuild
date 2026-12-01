@@ -588,9 +588,14 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   when the result comes gets it from the next claim that leaves it, even
   after its usual end; a hold that had already ended then isn't renewed. The upload ends when the worker posts
   `published`, a later build of the theory (and checkout) saves checkpoints,
-  the host fails the theory's action for its own reasons, quarantines or goes
-  quiet, the coordinator restarts or the 11 s pass; then the builds held for
-  it go as at a hold's end. A wake
+  the host fails the theory's action for its own reasons or runs out of
+  memory for it, quarantines or goes quiet, the coordinator restarts or the
+  11 s pass; then the builds held for it go as at a hold's end. A host whose
+  fresh report says `memory_short` holds no build, and its report ends the
+  holds waiting for its uploads; one that ran out of memory for a theory's
+  action (`memory`, except when Poly/ML's own heap ran out) forgets the
+  theory and its context, as for a failure of its own, so the retry doesn't
+  wait for it. A wake
   for newly ready work goes to a waiting claim on a kept host holding the
   most of it, if more than the first in line, and a woken claim takes that
   build while it is still in the head's band and no other kept host holds
@@ -1129,8 +1134,8 @@ nested phase durations. Do not add their totals to obtain elapsed wall time.
   Memory is in bytes: `MemTotal` and `MemAvailable`, the `--cooperate-dir`
   budget, the charges of the leases held there and their number;
   `memory_short` is true when admission would hold back a child of the
-  worker's `--max-heap` now, or held the worker back from claiming since its
-  previous report. `disk_free` is null from workers too old
+  worker's `--max-heap` now; a worker that starts waiting for memory before
+  claiming reports its host at once, and every 10 s while it waits. `disk_free` is null from workers too old
   to report them; `quarantined` is `"disk"` or `"failures"` while the host is
   quarantined, else null. `workers` counts the host's workers that, in the
   last 2 minutes, claimed or reported to this coordinator process, or
