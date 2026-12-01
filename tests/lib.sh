@@ -23,6 +23,14 @@ require_grep() {
   }
 }
 
+require_no_grep() {
+  local pattern=$1 path=$2
+  if grep -q "$pattern" "$path"; then
+    echo "unexpected pattern '$pattern' in $path" >&2
+    exit 1
+  fi
+}
+
 make_temp_dir() {
   mktemp -d "${TMPDIR:-/tmp}/holbuild-test.XXXXXX"
 }

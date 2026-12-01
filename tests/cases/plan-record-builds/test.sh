@@ -69,14 +69,6 @@ expect_build() {
   fi
 }
 
-require_no_grep() {
-  local pattern=$1 path=$2
-  if grep -q "$pattern" "$path"; then
-    echo "unexpected pattern '$pattern' in $path" >&2
-    exit 1
-  fi
-}
-
 cache_miss_and_force() {
   local p=$tmpdir/builds
   make_project "$p"

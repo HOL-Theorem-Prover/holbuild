@@ -544,14 +544,6 @@ rev = \"$rev\""
   expect_plan "from record (1 files rehashed, 2 keys changed)" "$p"
 }
 
-require_no_grep() {
-  local pattern=$1 path=$2
-  if grep -q "$pattern" "$path"; then
-    echo "unexpected pattern '$pattern' in $path" >&2
-    exit 1
-  fi
-}
-
 # A plan made while a generator ran is neither restored nor recorded, as the
 # generator may have rewritten a file planning had read. The record keeps the
 # inputs, outputs and .key file of each generator that is up to date, and
