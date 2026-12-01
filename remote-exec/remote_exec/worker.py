@@ -2248,11 +2248,11 @@ def main() -> None:
         def waiting_for_memory() -> None:
             """A worker that waits for memory is idle, and its host short of it: the coordinator hears so as it starts
             to wait and while it waits, rather than at the next claim, so it holds no build for this host meanwhile."""
-            unprotect()
             try:
                 coordinator.report(tiers, args.name)
             except COORDINATOR_ERRORS as error:
                 print(f"reporting the host failed: {error}", file=sys.stderr)
+            unprotect()
 
         # Set when ECS refused protection for a claim or the worker dropped it after PROTECTED_SPELL_SECONDS: the
         # worker then claims only once ECS protects it, so a task being stopped takes no action it would give back.
