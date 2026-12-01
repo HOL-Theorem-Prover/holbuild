@@ -107,6 +107,22 @@ Proof
 QED
 val _ = r := r_thm;
 SML
+# S's deferred proof runs past the tactic timeout, though it ended in place:
+# its tactic waits while a reference the script sets after the theorem holds.
+cat > "$project/src/SScript.sml" <<'SML'
+Theory S
+Ancestors bool
+
+val spin = ref false;
+fun wait_while_spin () =
+  if !spin then (OS.Process.sleep (Time.fromMilliseconds 50); wait_while_spin ()) else ();
+Theorem s_thm:
+  T
+Proof
+  (fn g => (wait_while_spin (); ACCEPT_TAC TRUTH g))
+QED
+val _ = spin := true;
+SML
 # Q loads ahead of O and R, for a cache failure once O's outline is in.
 cat > "$project/src/QScript.sml" <<'SML'
 Theory Q
@@ -136,7 +152,7 @@ SML
 # The build's target, which isn't pipelined: a target saves checkpoints.
 cat > "$project/src/ZScript.sml" <<'SML'
 Theory Z
-Ancestors B E P Q R
+Ancestors B E P Q R S
 
 Theorem z_thm:
   T
@@ -219,12 +235,12 @@ outline_ac_of() { ac_of "$(printf 'holbuild-outline-v1\n%s\n' "$1" | sha256sum |
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 hb action-spec --upload ZTheory > "$tmpdir/batch.txt"
-for theory in A B E O P Q R Z; do
+for theory in A B E O P Q R S Z; do
   declare "spec_$theory=$(spec_for "$tmpdir/batch.txt" "pipe:${theory}Theory")"
   declare "key_$theory=$(key_for "$tmpdir/batch.txt" "pipe:${theory}Theory")"
 done
 # The client lets each theory but the target pipeline.
-for spec in "$spec_A" "$spec_B" "$spec_O" "$spec_P" "$spec_Q" "$spec_R"; do
+for spec in "$spec_A" "$spec_B" "$spec_O" "$spec_P" "$spec_Q" "$spec_R" "$spec_S"; do
   require_grep '^option pipeline=true$' "$tmpdir/remote/cas/$spec"
 done
 for spec in "$spec_E" "$spec_Z"; do
@@ -295,6 +311,10 @@ require_grep '^detail=pipelined attempt failed, built plain: .*deferred proofs d
 read -r r_log _ < <(sed -n 's/^log=//p' "$tmpdir/r.result")
 require_grep '^holbuild: pipeline: building plain: ' "$tmpdir/remote/cas/$r_log"
 require_grep 'deferred proofs depend on each other' "$tmpdir/remote/cas/$r_log"
+# So does one whose deferred proof runs past the tactic timeout.
+worker s "$spec_S" --pipeline
+expect s 0 "status=built"
+require_grep 'pipeline: building plain: tactic timed out' "$tmpdir/s.log"
 
 # Plain builds against a second cache publish the same entries, and a worker
 # not asked to pipeline publishes no outline.

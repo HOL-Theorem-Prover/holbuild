@@ -18218,11 +18218,13 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         if forced orelse null ahead_parents then run_plain spec tc forced pipelined else run_ahead spec tc pipelined
       end
     (* ATTEMPT, a pipelined build with every dependency built; PLAIN if it
-       fails in a way a plain build might not. *)
+       fails in a way a plain build might not.  A deferred proof runs after
+       the script's later top-level code, which can slow its tactic past the
+       step timeout though it ran in time in place. *)
     and or_plain attempt plain =
       attempt ()
       handle ActionFailed (kind, msg) =>
-        if kind = ProofFailure orelse kind = ScriptFailure then
+        if kind = ProofFailure orelse kind = TacticTimeoutFailure orelse kind = ScriptFailure then
           (HolbuildStatus.message_stderr ("holbuild: pipeline: building plain: " ^ msg ^ "\n");
            phases := ("fallback", 1) :: !phases;
            fallback := SOME msg;
