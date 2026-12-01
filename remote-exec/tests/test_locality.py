@@ -733,10 +733,12 @@ async def test_a_build_that_waited_out_its_hold_is_not_passed_over_again(
 
 
 async def held_in_a_busier_batch(
-    http: httpx.AsyncClient, coordinator: Coordinator, *, context_only: bool = False
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, *, context_only: bool = False
 ) -> tuple[str, str]:
     """A batch of ``x`` and ``y`` with one of them leased, whose other build, returned with the batch, is held for
-    host-1, which alone ran its theory (or holds its context), after a cold claim from host-3 found it."""
+    host-1, which alone ran its theory (or holds its context), after a cold claim from host-3 found it. The hold lasts
+    30 s, so it is still on when the test's own claims come, however slow the runner."""
+    monkeypatch.setattr(coordinator_module, "LOCALITY_HOLD_SECONDS", 30)
     coordinator.settings.warm_workers = 3
     batch_id = await submit(http, ["x", "y"])
     leased = await claim_on(http, "host-2")
@@ -759,10 +761,10 @@ def wait_on_host_0(coordinator: Coordinator) -> None:
 
 
 async def test_a_holder_claiming_unwoken_finds_its_held_build_behind_a_batch_running_less(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``a1``'s batch runs nothing, so it heads the ranking, in another band than the held build's."""
-    _, theory = await held_in_a_busier_batch(http, coordinator)
+    _, theory = await held_in_a_busier_batch(http, coordinator, monkeypatch)
     await submit_as(http, "a1", "a")
     wait_on_host_0(coordinator)
 
@@ -772,11 +774,11 @@ async def test_a_holder_claiming_unwoken_finds_its_held_build_behind_a_batch_run
 
 
 async def test_a_holder_claiming_unwoken_takes_nothing_but_its_held_build_ahead_of_better_ranked_waiters(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``a1`` ranks first by its priority, so the held build is no candidate for the hint; host-1 leaves ``a1`` to
     host-0's claim, which ranks better."""
-    await held_in_a_busier_batch(http, coordinator)
+    await held_in_a_busier_batch(http, coordinator, monkeypatch)
     await submit_as(http, "a1", "a", priority=1)
     wait_on_host_0(coordinator)
 
@@ -793,11 +795,11 @@ async def learn_high(http: httpx.AsyncClient, cache: FakeCache) -> None:
 
 
 async def test_a_holder_claiming_unwoken_takes_a_ready_build_of_an_earlier_tier_before_its_held_build(
-    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``h`` peaked above the standard tier, so it is ready as high work; host-1's worker takes high work first."""
     await learn_high(http, cache)
-    await held_in_a_busier_batch(http, coordinator)
+    await held_in_a_busier_batch(http, coordinator, monkeypatch)
     await submit(http, ["h"])
     wait_on_host_0(coordinator)
     coordinator.report_worker("host-1", "host-1-h", ["high", "standard"])  # as its claim does
@@ -808,11 +810,11 @@ async def test_a_holder_claiming_unwoken_takes_a_ready_build_of_an_earlier_tier_
 
 
 async def test_a_claim_passing_over_a_held_build_holds_it_for_the_kept_hosts_holding_the_most_of_it_now(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """host-0, kept, and host-9, above the scale-in line, came to hold the theory after the hold began: the next claim
     passing the build over wakes host-0, which ranks first, and not host-9."""
-    batch_id, theory = await held_in_a_busier_batch(http, coordinator)
+    batch_id, theory = await held_in_a_busier_batch(http, coordinator, monkeypatch)
     coordinator.host_keys["host-0"] = {theory: None}
     coordinator.host_keys["host-9"] = {theory: None}
     loop = asyncio.get_running_loop()
@@ -829,11 +831,11 @@ async def test_a_claim_passing_over_a_held_build_holds_it_for_the_kept_hosts_hol
 
 
 async def test_a_claim_passing_over_a_held_build_leaves_it_to_a_host_that_has_come_to_hold_more_of_it(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """host-1 held only the context when the hold began; host-2 has run the theory since, so the build is no longer
     held for host-1, and the next claim passing it over wakes host-2."""
-    batch_id, theory = await held_in_a_busier_batch(http, coordinator, context_only=True)
+    batch_id, theory = await held_in_a_busier_batch(http, coordinator, monkeypatch, context_only=True)
     coordinator.host_keys["host-2"] = {theory: None}
     loop = asyncio.get_running_loop()
     waiters = {host: loop.create_future() for host in ["host-1", "host-2"]}
@@ -848,12 +850,12 @@ async def test_a_claim_passing_over_a_held_build_leaves_it_to_a_host_that_has_co
 
 
 async def test_a_holder_claiming_unwoken_takes_its_held_build_only_while_it_holds_the_most_of_it(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """host-1 held only the context when the hold began; host-2, kept, has run the theory since, with no claim passing
     the build over in between. ``a1``, in another band, heads the ranking. An unwoken claim from host-1 defers to the
     claim waiting on host-0; one from host-2 takes the build."""
-    _, theory = await held_in_a_busier_batch(http, coordinator, context_only=True)
+    _, theory = await held_in_a_busier_batch(http, coordinator, monkeypatch, context_only=True)
     coordinator.host_keys["host-2"] = {theory: None}
     coordinator.settings.warm_workers = 4  # host-2 below the scale-in line too
     await submit_as(http, "a1", "a")
@@ -866,11 +868,11 @@ async def test_a_holder_claiming_unwoken_takes_its_held_build_only_while_it_hold
 
 
 async def test_a_hold_of_a_theory_the_batch_no_longer_builds_next_is_replaced(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Another coordinator process leased the held build, so this one still has its hold when the ranking shows the
     batch's next build: a claim passing that over holds it anew, for its own theory."""
-    batch_id, theory = await held_in_a_busier_batch(http, coordinator)
+    batch_id, theory = await held_in_a_busier_batch(http, coordinator, monkeypatch)
     key = (UUID(batch_id), "standard")
     now = asyncio.get_running_loop().time()
     coordinator.holds[key] = (now, now + 60, "pkg:gone")
@@ -1119,7 +1121,7 @@ async def test_a_hold_of_another_theory_counts_no_held_wait(http: httpx.AsyncCli
 
 
 async def test_a_holder_claiming_unwoken_tries_each_tier_with_a_held_build(
-    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """host-1 ran ``h``, held as high work, but takes no high work, so ``h`` isn't held for it; the standard build
     held for it, whose hold began later, it takes ahead of the claim waiting on host-0, to which it defers both
@@ -1128,7 +1130,7 @@ async def test_a_holder_claiming_unwoken_tries_each_tier_with_a_held_build(
     held_high = UUID(await submit(http, ["h"]))
     now = asyncio.get_running_loop().time()
     coordinator.holds[(held_high, "high")] = (now, now + 60, "pkg:h")
-    _, theory = await held_in_a_busier_batch(http, coordinator)
+    _, theory = await held_in_a_busier_batch(http, coordinator, monkeypatch)
     coordinator.host_keys["host-1"]["pkg:h"] = None
     coordinator.claim_waiters = [
         (
@@ -1150,7 +1152,7 @@ async def test_a_holder_swapping_to_its_held_build_takes_no_other_build_of_its_b
     """Another process's claim took the held build since the ranking was read, so the lock finds the batch's next
     build, of another theory: host-1's claim, unwoken or woken for the held build, leaves it and takes ``a1``, the
     head."""
-    batch_id, theory = await held_in_a_busier_batch(http, coordinator)
+    batch_id, theory = await held_in_a_busier_batch(http, coordinator, monkeypatch)
     await submit_as(http, "a1", "a")
     lock = coordinator._lock_unleased
 
