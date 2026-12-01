@@ -54,7 +54,7 @@ val default_charge_mb = 3072
 
 (* How long a new child counts against MemAvailable by its charge, before its
    own allocations show there. *)
-val startup_seconds = 5
+val startup_seconds = 30
 
 local
   open Foreign
