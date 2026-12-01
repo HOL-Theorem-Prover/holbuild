@@ -781,8 +781,8 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   run that takes less never lowers it, since on a host without hard
   per-container memory limits a quiet run says little, with one exception: a
   high-tier build that ran the whole theory (built, not cached, and resumed
-  from no checkpoint inside it) under a heap cap of at least
-  `STANDARD_TIER_MB`, and peaked below three quarters of it, lowers the hint
+  from no checkpoint inside it) under no batch heap cap or one of at least
+  `STANDARD_TIER_MB`, and peaked below three quarters of `STANDARD_TIER_MB`, lowers the hint
   to its peak, so its next batches place it on the standard tier. A theory
   moved to the high-memory tier otherwise stays there while it is
   built at least every `HINT_TTL_DAYS`; a memory failure on the high tier is
