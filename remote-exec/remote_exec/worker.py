@@ -125,7 +125,7 @@ PROXY_ENV = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")  # in either 
 # holbuild's --cooperate-dir admission, as in sml/machine_memory.sml: the --child-charge default caps a child's charge
 # at this many MiB (default_charge_mb), and a lease this young still counts against MemAvailable (startup_seconds).
 DEFAULT_CHARGE_MIB = 3072
-STARTUP_SECONDS = 30
+STARTUP_SECONDS = 5
 MEMORY_POLL_SECONDS = 2  # between two looks at the host's memory while waiting to claim
 MEMORY_REPORT_SECONDS = 10  # between two reports of the host while waiting for memory to claim
 BOOT_ID = "/proc/sys/kernel/random/boot_id"  # one per host and boot, the same in every container on the host

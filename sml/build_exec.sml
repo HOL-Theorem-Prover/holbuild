@@ -7091,7 +7091,8 @@ fun report_up_to_date_node status project keys node =
 (* IS_SETTLED says whether a check during the batch found NODE up to date,
    as build_node would: then it is reported so, keeping its output digest.
    IS_FAILED says whether a remote worker failed it: then it fails, without
-   a lookup of an entry the remote cache can't hold. *)
+   a lookup of an entry the remote cache can't hold, and its dependents are
+   skipped; the caller reports that failure, so the build doesn't raise it. *)
 fun build_one is_settled is_failed speculated dat_hash_cache status options tc project base_context plan keys toolchain_key node =
   if is_failed node then raise Error (HolbuildBuildPlan.logical_name node ^ " failed on a remote worker")
   else if is_settled node then
@@ -8285,7 +8286,8 @@ fun build_serial is_settled is_failed dat_hash_cache status (options : build_opt
                           (build_error_message e) (build_error_debug_artifacts e);
                         if #fail_fast options then raise reported_failure e
                         else (blocked := Redblackmap.insert (!blocked, key, name);
-                              failures := (name, reported_failure e) :: !failures; NONE))
+                              if is_failed node then () else failures := (name, reported_failure e) :: !failures;
+                              NONE))
       end
     fun loop [] = ()
       | loop (node :: rest) =
@@ -9097,8 +9099,9 @@ fun build_parallel is_settled is_failed dat_hash_cache status options tc project
                   val _ = finish_priority id
                   val _ = completed := !completed + 1
                   val first = null (!failures)
-                  val name = HolbuildBuildPlan.logical_name (Vector.sub (nodes, id))
-                  val _ = failures := (name, e) :: !failures
+                  val node = Vector.sub (nodes, id)
+                  val name = HolbuildBuildPlan.logical_name node
+                  val _ = if is_failed node then () else failures := (name, e) :: !failures
                   val _ = if #fail_fast options then ()
                           else List.app (skip_descendants name) (Array.sub (dependents, id))
                 in
@@ -9719,7 +9722,8 @@ fun trace_cpu_pressure_delta start =
 
 (* Builds the plan; SETTLED, from start_settled_check, holds the nodes a
    check during the batch found up to date, and FAILED the input keys of the
-   theories the batch's workers failed. *)
+   theories the batch's workers failed: those fail and their dependents are
+   skipped, but only another node's failure is raised. *)
 fun build_checked (settled : settled option) failed (options : build_options) tc project plan keys toolchain_key jobs =
   let
     val cpu_pressure_start =
@@ -10053,11 +10057,9 @@ fun restore_remote_build_logs (options : build_options) tc project plan keys too
 type failure_spans = {source_text : string, boundaries : HolbuildTheoryCheckpoints.boundary list,
                       terminations : HolbuildTheoryCheckpoints.termination list}
 
-fun remote_failure_spans options project plan keys toolchain_key node : failure_spans =
+(* The failure_spans of theory ACTION under POLICY, from its script as read now. *)
+fun action_failure_spans policy (action : theory_action) : failure_spans =
   let
-    val policy = checkpoint_policy_for_node options project node
-    (* Where the proof units are needs no deps key. *)
-    val action = theory_action (project_artifact_root project) plan keys toolchain_key "" node
     val source_text = read_text (#source_file action)
     val {source_boundaries, termination_diagnostics} =
       source_spans_for_action policy action source_text
@@ -10071,6 +10073,11 @@ fun remote_failure_spans options project plan keys toolchain_key node : failure_
          | NONE => [],
      terminations = termination_diagnostics}
   end
+
+fun remote_failure_spans options project plan keys toolchain_key node : failure_spans =
+  (* Where the proof units are needs no deps key. *)
+  action_failure_spans (checkpoint_policy_for_node options project node)
+    (theory_action (project_artifact_root project) plan keys toolchain_key "" node)
 
 (* The batches whose theories' spans are worked out while they run: at most
    this many theories, as an edit's are. *)
@@ -10104,6 +10111,22 @@ fun start_remote_failure_spans options tc project plan keys toolchain_key batch_
     {spans = fn node => (drain (); Binarymap.peek (!spans, HolbuildBuildPlan.key node)), drain = drain, stop = stop}
   end
 
+(* The diagnostic of theory ACTION's proof that failed on a remote worker
+   (failure KIND), from its worker log LOG and its script's SPANS. *)
+fun remote_proof_error policy (action : theory_action) log ({source_text, boundaries, terminations} : failure_spans) kind =
+  let
+    val heading =
+      (if kind = "tactic-timeout" then "tactic timed out" else "proof failed") ^
+      " on a remote worker while building " ^ #logical action
+    val output = SOME (RetainedLog log)
+  in
+    error_with_captured_output
+      (heading ^ "\n" ^
+       failure_detail policy (#source_file action) source_text boundaries terminations
+         output "hol run failed while building theory script")
+      output
+  end
+
 (* The error of theory `node`, whose proof failed on a remote worker
    (failure kind `proof` or `tactic-timeout`): the diagnostic a local build
    would give, from the worker's build log, which the remote cache holds as
@@ -10112,36 +10135,16 @@ fun start_remote_failure_spans options tc project plan keys toolchain_key batch_
    Runs no HOL. *)
 fun remote_proof_failure (options : build_options) tc project plan keys toolchain_key node spans {kind, log_sha256} =
   let
-    val root = project_artifact_root project
     fun diagnose node =
-      let
-        val action = theory_action root plan keys toolchain_key "" node
-        val log = current_build_log (current_log_dir root (#package action) (#logical action))
-        val fetched =
-          detail_time_phase "build.remote_failure.log"
-            (fn () => fetch_remote_build_log project node log_sha256)
-      in
-        if not (Option.isSome fetched) then NONE
-        else
-          let
-            val policy = checkpoint_policy_for_node options project node
-            val source_file = #source_file action
-            val {source_text, boundaries, terminations} =
-              case spans of
-                  SOME spans => spans
-                | NONE => remote_failure_spans options project plan keys toolchain_key node
-            val heading =
-              (if kind = "tactic-timeout" then "tactic timed out" else "proof failed") ^
-              " on a remote worker while building " ^ #logical action
-            val output = SOME (RetainedLog log)
-          in
-            SOME (error_with_captured_output
-                    (heading ^ "\n" ^
-                     failure_detail policy source_file source_text boundaries terminations
-                       output "hol run failed while building theory script")
-                    output)
-          end
-      end
+      case detail_time_phase "build.remote_failure.log" (fn () => fetch_remote_build_log project node log_sha256) of
+          NONE => NONE
+        | SOME log =>
+            SOME (remote_proof_error (checkpoint_policy_for_node options project node)
+                    (theory_action (project_artifact_root project) plan keys toolchain_key "" node) log
+                    (case spans of
+                         SOME spans => spans
+                       | NONE => remote_failure_spans options project plan keys toolchain_key node)
+                    kind)
   in
     detail_time_phase "build.remote_failure.report" (fn () => diagnose node handle Error _ => NONE)
   end
@@ -12069,6 +12072,33 @@ fun spec_policy (spec : action_spec) =
                     trknl = false,
                     promote_preload = #promote_preload spec,
                     check_only = #check_only spec}
+  end
+
+(* SPEC's theory action, with its script at SOURCE_FILE here. *)
+fun spec_action_here (spec : action_spec) source_file : theory_action =
+  let
+    val {input_key, deps_key, inputs_key, package, logical, relative_path, source_name, script_dir, inputs,
+         loads, outputs, extra_outputs, ...} = spec_theory_action "" spec {deps_key = "", loads = []}
+  in
+    {input_key = input_key, deps_key = deps_key, inputs_key = inputs_key, package = package, logical = logical,
+     relative_path = relative_path, source_file = source_file, source_name = source_name, script_dir = script_dir,
+     inputs = inputs, loads = loads, outputs = outputs, extra_outputs = extra_outputs}
+  end
+
+(* The failure_spans of the theory of SPEC, whose script is SOURCE_FILE here. *)
+fun spec_failure_spans spec source_file = action_failure_spans (spec_policy spec) (spec_action_here spec source_file)
+
+(* As remote_proof_failure, from the theory's action SPEC alone, with no
+   plan, for its script at SOURCE_FILE here and its SPANS. *)
+fun spec_proof_failure project (spec : action_spec) source_file spans {kind, log_sha256} =
+  let
+    val log = current_build_log (current_log_dir (project_artifact_root project) (#package spec) (#logical spec))
+    fun diagnose () =
+      case detail_time_phase "build.remote_failure.log" (fn () => fetch_remote_log log log_sha256) of
+          NONE => NONE
+        | SOME log => SOME (remote_proof_error (spec_policy spec) (spec_action_here spec source_file) log (spans ()) kind)
+  in
+    detail_time_phase "build.remote_failure.report" (fn () => diagnose () handle Error _ => NONE)
   end
 
 val no_space = HolbuildCacheTransfer.no_space

@@ -10,7 +10,11 @@ source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
 holbuild_pid=""
 holder_pid=""
+toucher_pid=""
 cleanup() {
+  if [[ -n "$toucher_pid" ]]; then
+    kill "$toucher_pid" 2>/dev/null || true
+  fi
   if [[ -n "$holbuild_pid" ]]; then
     kill -KILL "$holbuild_pid" 2>/dev/null || true
   fi
@@ -254,7 +258,9 @@ require_grep '^START Live' "$events"
 
 # While Hold's 2 GiB child is starting, its charge counts against
 # MemAvailable: 4 GiB available would cover Live2's 1 GiB plus 2 GiB on its
-# own, but not after the 2 GiB still to come.
+# own, but not after the 2 GiB still to come.  Touching Hold's lease once its
+# child has started restarts that 5 s window, so Live2 waits, and then starts
+# when the window ends, before Hold does.
 : > "$events"
 make_project hold 15 Hold
 holbuild_in "$tmpdir/hold" --cooperate-dir "$tmpdir/live-coop" --child-charge 2048 \
@@ -265,6 +271,7 @@ for _ in $(seq 1 600); do
   sleep 0.1
 done
 grep -q '^START Hold' "$events" || { echo "Hold did not start" >&2; cat "$tmpdir/hold.out" >&2; exit 1; }
+touch "$tmpdir/live-coop"/lease-*
 write_meminfo $((4096 * 1024))
 make_project live2 0 Live2
 (cd "$tmpdir/live2" && HOLBUILD_TEST_MEMINFO=$tmpdir/meminfo exec "$HOLBUILD_BIN" \
@@ -276,12 +283,6 @@ for _ in $(seq 1 600); do
   sleep 0.1
 done
 require_grep 'waiting for machine memory: needs 1024 MiB, MemAvailable is 4096 MiB less 2048 MiB for children starting, below the charge plus 2048 MiB kept free' "$tmpdir/live.out"
-sleep 2
-if grep -q '^START Live2' "$events"; then
-  echo "child started while MemAvailable was short" >&2
-  exit 1
-fi
-write_meminfo $((5120 * 1024))
 wait "$holbuild_pid" || { cat "$tmpdir/live.out" >&2; exit 1; }
 holbuild_pid=""
 require_grep '^START Live2' "$events"
@@ -294,7 +295,8 @@ wait "$hold_pid" || { cat "$tmpdir/hold.out" >&2; exit 1; }
 
 # A budget above the default lowers the margin to what it leaves out of
 # MemTotal: with 7 GiB of 8, Live3's 1 GiB plus 1 GiB fits in the 4 GiB
-# available less Hold2's 2 GiB still starting, where the reserve would be 2 GiB.
+# available less Hold2's 2 GiB still starting (its lease kept young while
+# Live3 runs), where the reserve would be 2 GiB.
 : > "$events"
 make_project hold2 10 Hold2
 holbuild_in "$tmpdir/hold2" --cooperate-dir "$tmpdir/high-coop" --machine-max-mem 7168 \
@@ -305,6 +307,8 @@ for _ in $(seq 1 600); do
   sleep 0.1
 done
 grep -q '^START Hold2' "$events" || { echo "Hold2 did not start" >&2; cat "$tmpdir/hold2.out" >&2; exit 1; }
+while :; do touch -c "$tmpdir/high-coop"/lease-*; sleep 1; done &
+toucher_pid=$!
 write_meminfo $((4096 * 1024))
 make_project live3 0 Live3
 (cd "$tmpdir/live3" && HOLBUILD_TEST_MEMINFO=$tmpdir/meminfo timeout 60 "$HOLBUILD_BIN" \
@@ -313,7 +317,14 @@ make_project live3 0 Live3
   cat "$tmpdir/live3.out" >&2
   exit 1
 }
+kill "$toucher_pid"
+toucher_pid=""
 require_grep '^START Live3' "$events"
+if grep -q 'waiting for machine memory' "$tmpdir/live3.out"; then
+  echo "Live3 waited for memory under a budget above the default" >&2
+  cat "$tmpdir/live3.out" >&2
+  exit 1
+fi
 if sed -n '/^START Live3/q;p' "$events" | grep -q '^END Hold2'; then
   echo "Live3 waited for Hold2 under a budget above the default" >&2
   cat "$events" >&2

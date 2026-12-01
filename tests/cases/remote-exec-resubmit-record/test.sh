@@ -145,14 +145,13 @@ for pair in sys.argv[2:]:
 PY
 }
 
-# Rewrites one item of the re-submit record: on line TAG, in field FIELD,
-# the item starting PREFIX gets the value VALUE.
+# Rewrites one item of the newest re-submit record: on line TAG, in field
+# FIELD, the item starting PREFIX gets the value VALUE.
 spoil_record() {
   python3 - "$project/.holbuild/resubmit" "$@" <<'PY'
 import os, sys
 directory, tag, field, prefix, value = sys.argv[1:]
-[name] = os.listdir(directory)
-path = os.path.join(directory, name)
+path = max((os.path.join(directory, name) for name in os.listdir(directory)), key=os.path.getmtime)
 lines = open(path).read().split("\n")
 for i, line in enumerate(lines):
     if line.startswith(tag):
@@ -206,11 +205,101 @@ plan_at=$(grep -o 'name=[a-z_.]*' "$tmpdir/fast.timing" | grep -n -m1 -x 'name=p
 [[ -n $submit_at && -n $plan_at && $submit_at -lt $plan_at ]] ||
   { echo "the batch wasn't sent before planning: submit at ${submit_at:-none}, plan.record at ${plan_at:-none}" >&2; exit 1; }
 [[ $(ls "$state"/*.batch | wc -l) -eq $((batches_before + 1)) ]] || { echo "not one batch sent" >&2; exit 1; }
+# What the restore would find up to date was checked while the batch ran.
+require_grep "name=remote_exec.settled" "$tmpdir/fast.timing"
 write_b 3u A 'FAIL_TAC "edit 3u"'
-HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check fast-fail 1
+# The plan, made while the batch runs, is held at a gate nobody opens: the
+# failure is reported without it.
+mkfifo "$tmpdir/fail-plan-gate"
+HOLBUILD_TEST_RESUBMIT_PLAN_GATE=$tmpdir/fail-plan-gate HOLBUILD_TEST_RESUBMIT_SAMPLE=0 \
+  HOLBUILD_TIMING_LOG="$tmpdir/fast-fail.timing" check fast-fail 1
 shadow fast-fail state=submitted sampled=False matches=1 mismatches=0
 require_grep 'edit 3u' "$tmpdir/fast-fail.log"
 echo "PASS fast path's action is the one sent, on a pass and a failure"
+
+# Unsampled, a proof failure of the fast batch's action is reported from
+# the record alone: no plan, no restore.  The summary still records the
+# edited script.
+for phase in plan.record build.execute; do
+  ! grep -q "name=$phase\b" "$tmpdir/fast-fail.timing" || { echo "fast-fail ran $phase" >&2; exit 1; }
+done
+# So does a plan let reach its record's write before the batch's answer.
+write_b 3h A 'FAIL_TAC "edit 3h"'
+touch "$state/hold"
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 HOLBUILD_TIMING_LOG="$tmpdir/fast-fail-ahead.timing" check fast-fail-ahead 1 &
+held_pid=$!
+for _ in {1..600}; do
+  grep -q "name=plan.record.build" "$tmpdir/fast-fail-ahead.timing" 2>/dev/null && break
+  sleep 0.1
+done
+rm "$state/hold"
+wait "$held_pid"
+require_grep "name=plan.record.build" "$tmpdir/fast-fail-ahead.timing"
+require_grep 'edit 3h' "$tmpdir/fast-fail-ahead.log"
+for phase in plan.record.write build.execute; do
+  ! grep -q "name=$phase\b" "$tmpdir/fast-fail-ahead.timing" || { echo "fast-fail-ahead ran $phase" >&2; exit 1; }
+done
+python3 - "$tmpdir/fast-fail.json" <<'PY'
+import json, sys
+[plan] = json.load(open(sys.argv[1]))["plans"]
+changed = [source["path"] for source in plan["changed_sources"]]
+assert changed == ["src/BScript.sml"], plan
+assert plan["source_hashes_complete"] and plan["selected_sources"] == 2, plan
+PY
+# An ancestor's output lost here stays lost through such a failure, and a
+# passing check restores it.
+a_dat=$project/.holbuild/obj/src/ATheory.dat
+require_file "$a_dat"
+rm "$a_dat"
+write_b 3v A 'FAIL_TAC "edit 3v"'
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check fast-fail-lost 1
+shadow fast-fail-lost state=submitted sampled=False
+require_grep 'edit 3v' "$tmpdir/fast-fail-lost.log"
+[[ ! -e $a_dat ]] || { echo "a failed fast check restored an ancestor" >&2; exit 1; }
+write_b 3w
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check fast-repair 0
+shadow fast-repair state=submitted sampled=False
+require_file "$a_dat"
+# So does one whose outputs are of another build of it.
+a_meta=$project/.holbuild/dep/rr/src/AScript.sml.key
+a_input_key=$(sed -n 's/^input_key=//p' "$a_meta")
+stale_key=${a_input_key//?/0}
+sed -i "s/^input_key=.*/input_key=$stale_key/" "$a_meta"
+write_b 3y A 'FAIL_TAC "edit 3y"'
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check fast-fail-stale 1
+shadow fast-fail-stale state=submitted sampled=False
+require_grep 'edit 3y' "$tmpdir/fast-fail-stale.log"
+require_grep "^input_key=$stale_key" "$a_meta"
+write_b 3z
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check fast-repair-stale 0
+shadow fast-repair-stale state=submitted sampled=False
+require_grep "^input_key=$a_input_key" "$a_meta"
+# Without the earlier plan's source observations the check plans as before.
+rm "$project/.holbuild/command-sources"
+write_b 3x A 'FAIL_TAC "edit 3x"'
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 HOLBUILD_TIMING_LOG="$tmpdir/fast-fail-planned.timing" check fast-fail-planned 1
+shadow fast-fail-planned state=submitted sampled=False matches=1 mismatches=0
+require_grep 'edit 3x' "$tmpdir/fast-fail-planned.log"
+require_grep "name=plan.record" "$tmpdir/fast-fail-planned.timing"
+# So does one where a source in the cone was rewritten as it was: another
+# build may have seen it otherwise.
+touch "$project/src/AScript.sml"
+write_b 3r A 'FAIL_TAC "edit 3r"'
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 HOLBUILD_TIMING_LOG="$tmpdir/fast-fail-touched.timing" check fast-fail-touched 1
+shadow fast-fail-touched state=submitted sampled=False
+require_grep 'edit 3r' "$tmpdir/fast-fail-touched.log"
+require_grep "name=build.execute" "$tmpdir/fast-fail-touched.timing"
+# A failing check that plans writes the record the next failing check takes.
+rm -r "$project/.holbuild/resubmit"
+write_b 3f A 'FAIL_TAC "edit 3f"'
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check full-fail 1
+shadow full-fail state=declined "reason=no re-submit record"
+[[ -n $(ls "$project/.holbuild/resubmit") ]] || { echo "a failing check wrote no re-submit record" >&2; exit 1; }
+write_b 3g A 'FAIL_TAC "edit 3g"'
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 HOLBUILD_TIMING_LOG="$tmpdir/fast-after-full-fail.timing" check fast-after-full-fail 1
+shadow fast-after-full-fail state=submitted sampled=False
+! grep -q "name=build.execute" "$tmpdir/fast-after-full-fail.timing" || { echo "fast-after-full-fail restored" >&2; exit 1; }
+echo "PASS a fast proof failure is reported without planning or restoring"
 
 # Each outcome field, spoiled on the fast side, is counted as a mismatch.
 write_b 4
@@ -222,21 +311,20 @@ spoil_record p 2 '' "$(printf '0%.0s' {1..64})"
 write_b 5
 check stale-spec 0
 shadow stale-spec state=submitted matches=1 mismatches=1 fields.action_bytes=mismatch "detail~action_bytes: spec differ"
-# A fast action whose input key isn't the plan's: the batch is cancelled
-# and the full path sends its own, sampled or not.
+# A fast action whose input key isn't the plan's: the full path sends its
+# own, sampled or not.
 spoil_record a 0 kind= other
 write_b 5k
 HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check plan-key 0
-# The fast batch, sent first, is the one cancelled; the full path's,
-# which decides, carries the plan's key.
+# The fast batch, sent first and followed to its end before planning, isn't
+# cancelled; the full path's, which decides, carries the plan's key.
 mapfile -t sent < <(grep -o 'remote batch b[0-9]*' "$tmpdir/plan-key.log" | cut -d' ' -f3)
 [[ ${#sent[@]} -eq 2 ]] || { echo "wanted the fast and the full batch: ${sent[*]}" >&2; exit 1; }
 fast_key=$(awk '$1 == "action" { print $2 }' "$state/${sent[0]}.batch")
 plan_key=$(awk '$1 == "action" { print $2 }' "$state/${sent[1]}.batch")
 shadow plan-key state=declined "reason=the plan's input key differs" matches=0 mismatches=1 fields.input_key=mismatch \
   "detail=input_key: plan $plan_key, fast $fast_key"
-require_grep "POST /v1/batches/${sent[0]}/cancel" "$state/requests.log"
-! grep -q "POST /v1/batches/${sent[1]}/cancel" "$state/requests.log" || { echo "the deciding batch was cancelled" >&2; exit 1; }
+! grep -q "/cancel" "$state/requests.log" || { echo "a batch was cancelled" >&2; exit 1; }
 echo "PASS each kind of mismatch is counted"
 
 # Declines, each with its reason.
@@ -248,21 +336,23 @@ spoil_record I 0 runtime= other
 write_b 7
 check runtime 0
 shadow runtime state=declined "reason=the runtime identity changed"
+# Each set of options keeps its own record, so switching back finds the
+# old one.
 write_b 8
 check option 0 -j1
 shadow option state=declined "reason=the execution options changed"
 write_b 9
 check reset 0
-shadow reset state=declined "reason=the execution options changed"
+shadow reset state=submitted mismatches=0
 write_b 10
-check reset-done 0
-shadow reset-done state=submitted mismatches=0
+check option-again 0 -j1
+shadow option-again state=submitted mismatches=0
 write_b 11
 HOLBUILD_TIMING_SOURCE_LOADS=1 check timing 0
 shadow timing state=declined "reason=the execution options changed"
 write_b 12
 check timing-reset 0
-shadow timing-reset state=declined "reason=the execution options changed"
+shadow timing-reset state=submitted mismatches=0
 # HOLBUILD_PIPELINE, like other HOLBUILD_* settings that decide the build,
 # is in the plan record's fingerprint, which names the record.
 write_b 12p
@@ -306,6 +396,12 @@ write_b 17 'A bool'
 check missing 0
 shadow missing state=declined "reason=the batch came back for missing inputs" fields.action_bytes=match
 require_grep "resubmitting" "$tmpdir/missing.log"
+# Followed before planning, as unsampled, it falls back the same way.
+echo "rr:BTheory blob $(printf 'f%.0s' {1..64})" > "$state/fail-missing"
+write_b 17u 'A bool'
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check missing-unsampled 0
+shadow missing-unsampled state=declined "reason=the batch came back for missing inputs" sampled=False
+require_grep "resubmitting" "$tmpdir/missing-unsampled.log"
 # The fast batch sends no dependencies: an ancestor it finds missing goes to
 # the full path's export, which republishes it from the local cache, and
 # nothing is rebuilt or dropped from the local cache.
@@ -350,15 +446,16 @@ check cached 0
 shadow cached state=declined "reason=a cache holds the action" matches=0
 echo "PASS fast path declines on an action a cache holds"
 
-# With --json, as without it.
-write_b 20 'A bool'
-check json-reset 0 --json
-shadow json-reset state=declined "reason=the execution options changed"
+# With --json or a batch priority, as without them: neither changes the
+# action, so the record of a plain check serves.
 write_b 21 'A bool'
 check json 0 --json
 shadow json state=submitted matches=4 mismatches=0 "${all_fields[@]}"
 require_grep '"event"' "$tmpdir/json.log"
-echo "PASS fast path matches the full path with --json"
+write_b 21p 'A bool'
+check priority 0 --priority 3
+shadow priority state=submitted matches=4 mismatches=0 "${all_fields[@]}"
+echo "PASS fast path matches the full path with --json and --priority"
 
 # The script unchanged since a passing check: its outputs are current, and
 # the full path sends nothing.
@@ -408,10 +505,21 @@ done
 require_grep "remote rr:BTheory: running" "$tmpdir/held-after.log"
 kill -TERM "$(< "$tmpdir/held-after.pid")"
 wait "$held_pid"
+# Unsampled, the check follows the fast batch before planning; an
+# interrupt then cancels it too.
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 held_check held-fast 23u
+for _ in {1..600}; do
+  grep -q "remote rr:BTheory: running" "$tmpdir/held-fast.log" 2>/dev/null && break
+  sleep 0.1
+done
+require_grep "remote rr:BTheory: running" "$tmpdir/held-fast.log"
+kill -TERM "$(< "$tmpdir/held-fast.pid")"
+wait "$held_pid"
 rm "$state/hang"
 shadow held-after state=submitted sampled=True matches=2 mismatches=0 fields.input_key=match \
   fields.action_bytes=match "detail=outcomes: not compared, the batch didn't finish the action"
 held_cancelled held-after
+held_cancelled held-fast
 echo "PASS an interrupted check leaves the outcomes uncompared, before or after the export"
 
 # A batch cancelled under a check without --remote-only never finishes the

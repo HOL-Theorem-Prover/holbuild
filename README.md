@@ -504,7 +504,7 @@ covers the charge plus a margin kept free. The reserve is a quarter of
 `MemTotal`, at least 1 GiB and at most 30 GiB; the default budget is
 `MemTotal` less the reserve, and the margin is the reserve, or what the budget
 leaves out of `MemTotal` if that is less (at least 1 GiB), so a budget set
-above the default can be used. Children admitted in the last 30 seconds,
+above the default can be used. Children admitted in the last 5 seconds,
 which have not allocated yet, count against `MemAvailable` by their charge.
 The charge is an expected size, not a ceiling: `--max-heap` caps each child,
 and the `MemAvailable` check holds new children back when running ones, or
@@ -1393,7 +1393,7 @@ Important paths:
 .holbuild/src/<package>               # dependency source checkouts (links into git/checkouts)
 .holbuild/packages/<package>          # package build artefacts
 .holbuild/plan/<fingerprint>          # plan records
-.holbuild/resubmit/<fingerprint>      # re-submit records
+.holbuild/resubmit/<fingerprint>-<identity>  # re-submit records
 $HOLBUILD_CACHE/hol-toolchains/       # built HOL toolchains and analysers
 $HOLBUILD_CACHE/git/checkouts/        # read-only dependency source checkouts
 $HOLBUILD_CACHE/analysis/             # sources' dependency analyses
@@ -2402,8 +2402,9 @@ return their logs when attached.
 Each planned build also leaves a command record in
 `.holbuild/commands/<start>-<pid>.json`. It contains the command's timestamps
 and exit status, local build/restore counts, source changes since this
-worktree's previous attempted build, and fleet batch events with worker
-timings. Source comparisons survive changes of target; newly observed
+worktree's previous attempted build, when the coordinator accepted each
+batch (`fleet_submissions`) and when the build followed it (`fleet_follows`),
+and fleet batch events with worker timings. Source comparisons survive changes of target; newly observed
 sources are reported separately. `source_hashes_complete` reports whether the
 planner supplied every selected source hash; recording never prepares or
 generates an extra source. A changed source's affected-theory count
@@ -2419,17 +2420,26 @@ without assigning an execution identity.
 These diagnostic snapshots do not participate in build or cache keys.
 
 A `--remote-exec` build of one named theory also keeps a re-submit record in
-`.holbuild/resubmit/` after a batch that held that theory alone: the stats
+`.holbuild/resubmit/` after a batch that held that theory alone, once the
+build restored the batch's outputs: the stats
 and hashes of the files and directories its plan read, the script's
 dependency facts, and the parts of its action that the script's text doesn't
-decide. The next such build first computes from the record alone the action
+decide. Records are kept per command line and toolchain, keyed on the
+build's inputs and its identity; `--json` and `--priority` don't change
+which record a build uses. The next such build first computes from the record alone the action
 it would send, checking the record's files and directories with `stat` as the
 plan record does, hashing the script, and analysing it again when its hash
 moved. When it can, this fast path uploads the action's spec, script and
-scratch inputs and sends its batch before planning; the plan is made while
-the batch runs, and the build then follows the batch, restores its outputs
-and reports a failure as any other. A plan whose input key for the theory
-differs from the fast path's has the batch cancelled and sends its own. The
+scratch inputs and sends its batch before planning, and follows it at once.
+When the theory's proof fails there, and the batch built nothing else, the
+build reports the failure from the record alone, as a local build would,
+without planning or restoring anything; it plans as usual when
+`.holbuild/command-sources` doesn't know the theory yet. The plan, and the
+check of what the restore will find up to date, run while the batch does, and
+such a failure drops them. Otherwise the build takes the plan once the batch
+ended, then restores its outputs and reports a failure as any other. A plan whose input key for the theory differs from the fast path's
+sends its own batch, cancelling the fast path's if it still runs. A sampled
+build (below) plans while the batch runs and follows it after. The
 fast path's batch carries no dependencies, so when it comes back for a
 missing input the full path's export sends the next batch, publishing the
 local entries it needs, before anything is rebuilt.

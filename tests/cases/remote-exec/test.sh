@@ -225,6 +225,9 @@ records=[json.loads(p.read_text()) for p in (pathlib.Path(sys.argv[1])/'.holbuil
 record=next(r for r in records if r['fleet_batches']==['b1'])
 assert record['exit_code']==0
 assert len(record['fleet_follows'])==1
+[submission]=record['fleet_submissions']
+assert submission['batch_id']=='b1'
+assert record['started_at_ms'] <= submission['submitted_at_ms'] <= record['fleet_follows'][0]['started_at_ms']
 results=[a for a in record['fleet_actions'] if a['observation']=='result']
 assert len(results)==2
 assert all(a['action']['timings']['finished'] >= a['action']['timings']['started'] for a in results)

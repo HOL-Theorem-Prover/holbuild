@@ -2508,6 +2508,15 @@ def test_children_still_starting_count_against_available_memory(host: Host) -> N
     assert "less 3072 MiB for children starting" in str(host.memory().shortfall(3 * GIB))
 
 
+def test_a_child_counts_as_starting_for_5_seconds(host: Host) -> None:
+    host.available(21 * GIB)
+    host.lease(3 * GIB, age_s=6)
+    assert host.memory().shortfall(3 * GIB) is None
+
+    host.lease(3 * GIB, age_s=4)
+    assert "less 3072 MiB for children starting" in str(host.memory().shortfall(3 * GIB))
+
+
 def test_memory_is_short_while_held_leases_fill_the_budget(host: Host) -> None:
     (host.dir / "budget").write_text(f"{8 * GIB}\n")
     host.lease(3 * GIB)
