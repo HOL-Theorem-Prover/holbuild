@@ -196,12 +196,17 @@ fun verify_outputs package generator =
     List.app verify (HolbuildProject.generator_outputs generator)
   end
 
+(* How many generator commands this process has run: a planner that sees it
+   move knows a generator may have rewritten a file it had already read. *)
+val runs = ref 0
+
 fun run_one package dep_results generator =
   let
     val key = input_key package dep_results generator
     val _ =
       if metadata_up_to_date package generator key then ()
-      else (run_command package generator;
+      else (runs := !runs + 1;
+            run_command package generator;
             verify_outputs package generator;
             write_text (metadata_path package generator) (metadata_text package generator key))
     val result = hash_text (read_text (metadata_path package generator))
@@ -366,6 +371,29 @@ fun run_selected package requested =
       in
         ignore (List.foldl run [] ordered)
       end
+  end
+
+(* The inputs, outputs and .key file of each of PACKAGE's generators that
+   would not run again, as would none it depends on. *)
+fun settled_files package =
+  let
+    val root = HolbuildProject.package_root package
+    fun settle (generator, (dep_results, files)) =
+      let
+        val key = input_key package dep_results generator
+        val metadata = metadata_path package generator
+      in
+        if metadata_up_to_date package generator key then
+          ((HolbuildProject.generator_name generator, hash_text (read_text metadata)) :: dep_results,
+           metadata :: map (abs_under root)
+                         (HolbuildProject.generator_inputs generator @ HolbuildProject.generator_outputs generator) @
+           files)
+        else (dep_results, files)
+      end
+      handle Error _ => (dep_results, files)
+           | IO.Io _ => (dep_results, files)
+  in
+    #2 (List.foldl settle ([], []) (topo_sort (HolbuildProject.package_generators package)))
   end
 
 fun validate_package package = ignore (topo_sort (HolbuildProject.package_generators package))
