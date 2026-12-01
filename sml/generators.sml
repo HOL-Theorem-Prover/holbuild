@@ -374,26 +374,36 @@ fun run_selected package requested =
   end
 
 (* The inputs, outputs and .key file of each of PACKAGE's generators that
-   would not run again, as would none it depends on. *)
+   would not run again, as would none it depends on, each with its hash,
+   taken before the check that found the generator up to date: a file
+   changed since has a hash the check didn't see.  With them, the outputs
+   of the generators that would run. *)
 fun settled_files package =
   let
     val root = HolbuildProject.package_root package
-    fun settle (generator, (dep_results, files)) =
+    fun settle (generator, (dep_results, settled, unsettled)) =
       let
-        val key = input_key package dep_results generator
         val metadata = metadata_path package generator
+        val outputs = map (abs_under root) (HolbuildProject.generator_outputs generator)
+        fun not_settled () = (dep_results, settled, outputs @ unsettled)
       in
-        if metadata_up_to_date package generator key then
-          ((HolbuildProject.generator_name generator, hash_text (read_text metadata)) :: dep_results,
-           metadata :: map (abs_under root)
-                         (HolbuildProject.generator_inputs generator @ HolbuildProject.generator_outputs generator) @
-           files)
-        else (dep_results, files)
+        let
+          val hashes =
+            map (fn path => (path, file_hash "generator file" path))
+              (metadata :: map (abs_under root) (HolbuildProject.generator_inputs generator) @ outputs)
+          val key = input_key package dep_results generator
+        in
+          if metadata_up_to_date package generator key then
+            ((HolbuildProject.generator_name generator, hash_text (read_text metadata)) :: dep_results,
+             hashes @ settled, unsettled)
+          else not_settled ()
+        end
+        handle Error _ => not_settled ()
+             | IO.Io _ => not_settled ()
       end
-      handle Error _ => (dep_results, files)
-           | IO.Io _ => (dep_results, files)
+    val (_, settled, unsettled) = List.foldl settle ([], [], []) (topo_sort (HolbuildProject.package_generators package))
   in
-    #2 (List.foldl settle ([], []) (topo_sort (HolbuildProject.package_generators package)))
+    {settled = settled, unsettled_outputs = unsettled}
   end
 
 fun validate_package package = ignore (topo_sort (HolbuildProject.package_generators package))

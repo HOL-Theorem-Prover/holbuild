@@ -606,6 +606,20 @@ outputs = ["gen/G.sml"]'
   expect_plan "full (a generator's file changed: $key)" "$p"
   require_no_grep "plan record not written" "$tmpdir/plan.log"
   expect_plan "from record (0 files rehashed, 0 keys changed)" "$p"
+  # An input saved after planning read the output, before the record is
+  # made: the plan isn't recorded, and the next build runs the generator.
+  rm -r "$p/.holbuild/plan"
+  local gate=$tmpdir/generator-gate
+  mkfifo "$gate"
+  HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE=$gate plan "$p" > "$tmpdir/gated.plan" &
+  local planning=$!
+  # The gate opens once the planner waits there; the edit lands before it closes.
+  timeout 120 bash -c 'exec 3>"$1"; echo "structure G = struct val g = 4 end" > "$2"' _ "$gate" "$p/data/G.sml" ||
+    { echo "the plan never reached the generator gate" >&2; exit 1; }
+  wait "$planning"
+  require_grep "plan record not written: the plan read the output of a generator that would run: $p/gen/G.sml" "$tmpdir/plan.log"
+  expect_plan "full (no plan record for these inputs)" "$p"
+  require_grep "val g = 4" "$p/gen/G.sml"
 }
 
 # A toolchain whose stamp moved is hashed again rather than trusted. The

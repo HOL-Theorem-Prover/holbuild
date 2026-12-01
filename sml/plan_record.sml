@@ -731,19 +731,40 @@ fun build ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, membe
       List.foldl (fn ((path, hash), map) => Binarymap.insert(map, path, hash))
         (Binarymap.mkDict String.compare) (source_files @ input_files)
     (* The files of the generators that would not run again, which a
-       restore checks are unchanged; those of the others would change. *)
-    val generator_files =
-      SI.sort_unique_strings (List.concat (map HolbuildGenerators.settled_files packages))
+       restore checks are unchanged, with the hashes they had when found so;
+       those of the others would change.  A plan that read an output of one
+       that would run, or a generator's file as it no longer is, would
+       outlive the generator's next run. *)
+    val _ = HolbuildHolSharedCache.wait_test_gate "HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE"
+    val generators = map HolbuildGenerators.settled_files packages
+    val generator_hashes = List.concat (map #settled generators)
+    val _ =
+      case List.find (fn path => Option.isSome (Binarymap.peek (known_hashes, path)))
+             (List.concat (map #unsettled_outputs generators)) of
+          SOME path => raise Unrecordable ("the plan read the output of a generator that would run: " ^ path)
+        | NONE => ()
+    val _ =
+      case List.find (fn (path, hash) =>
+                        case Binarymap.peek (known_hashes, path) of SOME known => known <> hash | NONE => false)
+             generator_hashes of
+          SOME (path, _) => raise Unrecordable ("a generator's file changed while planning: " ^ path)
+        | NONE => ()
+    val generator_files = SI.sort_unique_strings (map #1 generator_hashes)
     (* With the SML sources theories write, which a restore checks are
        unchanged too. *)
     val file_hashes =
       List.foldl
-        (fn (path, hashes) =>
+        (fn ((path, hash), hashes) =>
            if Option.isSome (Binarymap.peek(hashes, path)) then hashes
-           else Binarymap.insert(hashes, path, HolbuildHash.file_sha256 path
-                                              handle _ => raise Unrecordable ("cannot read " ^ path)))
-        known_hashes
-        (List.concat (map (BP.generated_sources plan) (BP.generated_source_owner_nodes plan)) @ generator_files)
+           else Binarymap.insert(hashes, path, hash))
+        (List.foldl
+           (fn (path, hashes) =>
+              if Option.isSome (Binarymap.peek(hashes, path)) then hashes
+              else Binarymap.insert(hashes, path, HolbuildHash.file_sha256 path
+                                                 handle _ => raise Unrecordable ("cannot read " ^ path)))
+           known_hashes
+           (List.concat (map (BP.generated_sources plan) (BP.generated_source_owner_nodes plan))))
+        generator_hashes
     val file_entries =
       map (fn (path, hash) => let val st = stamp_of path
                               in {path = path, stamp = st, racy = racy st, hash = hash} end)
