@@ -7091,7 +7091,8 @@ fun report_up_to_date_node status project keys node =
 (* IS_SETTLED says whether a check during the batch found NODE up to date,
    as build_node would: then it is reported so, keeping its output digest.
    IS_FAILED says whether a remote worker failed it: then it fails, without
-   a lookup of an entry the remote cache can't hold. *)
+   a lookup of an entry the remote cache can't hold, and its dependents are
+   skipped; the caller reports that failure, so the build doesn't raise it. *)
 fun build_one is_settled is_failed speculated dat_hash_cache status options tc project base_context plan keys toolchain_key node =
   if is_failed node then raise Error (HolbuildBuildPlan.logical_name node ^ " failed on a remote worker")
   else if is_settled node then
@@ -8285,7 +8286,8 @@ fun build_serial is_settled is_failed dat_hash_cache status (options : build_opt
                           (build_error_message e) (build_error_debug_artifacts e);
                         if #fail_fast options then raise reported_failure e
                         else (blocked := Redblackmap.insert (!blocked, key, name);
-                              failures := (name, reported_failure e) :: !failures; NONE))
+                              if is_failed node then () else failures := (name, reported_failure e) :: !failures;
+                              NONE))
       end
     fun loop [] = ()
       | loop (node :: rest) =
@@ -9097,8 +9099,9 @@ fun build_parallel is_settled is_failed dat_hash_cache status options tc project
                   val _ = finish_priority id
                   val _ = completed := !completed + 1
                   val first = null (!failures)
-                  val name = HolbuildBuildPlan.logical_name (Vector.sub (nodes, id))
-                  val _ = failures := (name, e) :: !failures
+                  val node = Vector.sub (nodes, id)
+                  val name = HolbuildBuildPlan.logical_name node
+                  val _ = if is_failed node then () else failures := (name, e) :: !failures
                   val _ = if #fail_fast options then ()
                           else List.app (skip_descendants name) (Array.sub (dependents, id))
                 in
@@ -9719,7 +9722,8 @@ fun trace_cpu_pressure_delta start =
 
 (* Builds the plan; SETTLED, from start_settled_check, holds the nodes a
    check during the batch found up to date, and FAILED the input keys of the
-   theories the batch's workers failed. *)
+   theories the batch's workers failed: those fail and their dependents are
+   skipped, but only another node's failure is raised. *)
 fun build_checked (settled : settled option) failed (options : build_options) tc project plan keys toolchain_key jobs =
   let
     val cpu_pressure_start =

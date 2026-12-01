@@ -1497,11 +1497,9 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
     (* Set when a check reports its fast batch's failure without a plan:
        the plan started meanwhile writes no record. *)
     val plan_dropped = ref false
-    (* Held while the plan started at submit acts on plan_dropped, and while
-       the check drops it. *)
-    val ahead_mutex = Mutex.mutex ()
-    fun with_ahead f = (Mutex.lock ahead_mutex; (f () before Mutex.unlock ahead_mutex)
-                        handle e => (Mutex.unlock ahead_mutex; raise e))
+    (* Set while the plan started at submit is made: its record's write
+       waits for the check to keep the plan, in check mode too. *)
+    val planning_ahead = ref false
     fun write_pending_plan () =
       let val write = !pending_plan_write
       in pending_plan_write := (fn () => ()); if !plan_dropped then () else write () end
@@ -1549,11 +1547,10 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                   HolbuildPlanRecord.Written => ()
                 | HolbuildPlanRecord.NotWritten reason => say ("plan record not written: " ^ reason)
           in
-            (* Check mode compares records as it goes, unless the check
-               dropped this plan. *)
-            if defer_write andalso record_mode <> HolbuildPlanRecord.Check
+            (* Check mode compares records as it goes. *)
+            if defer_write andalso (record_mode <> HolbuildPlanRecord.Check orelse !planning_ahead)
             then pending_plan_write := write_now
-            else with_ahead (fn () => if !plan_dropped then () else write_now ())
+            else write_now ()
           end
         (* Check mode plans in full only to compare, and keeps the record
            the restored plan wrote, so the suite reads such records back. *)
@@ -1929,10 +1926,15 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
            plan sends the same action.  A check whose batch fails without a
            plan drops both. *)
         val settled_ahead = ref NONE
+        val ahead_mutex = Mutex.mutex ()
+        fun with_ahead f = (Mutex.lock ahead_mutex; (f () before Mutex.unlock ahead_mutex)
+                            handle e => (Mutex.unlock ahead_mutex; raise e))
         fun plan_ahead input_key () =
           let
             val _ = HolbuildHolSharedCache.wait_test_gate "HOLBUILD_TEST_RESUBMIT_PLAN_GATE"
-            val planned as ({plan, toolchain_key, ...}, build_options, keys) = plan_build_with true
+            val planned as ({plan, toolchain_key, ...}, build_options, keys) =
+              (planning_ahead := true; plan_build_with true before planning_ahead := false)
+              handle e => (planning_ahead := false; raise e)
             fun settle () =
               case HolbuildBuildPlan.root_nodes plan of
                   [root] =>
@@ -2001,7 +2003,12 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                 ((case result of
                       (HolbuildRemoteExec.Failed (reason, [{input_key, kind, log_sha256 = SOME sha, ...}]),
                        progress as {built = 0, ...}) =>
+                        (* A source the cone check rehashed may differ from
+                           what .holbuild/command-sources holds, as when it went
+                           back to the record's content after another build saw
+                           it changed: only a plan says what changed then. *)
                         if input_key <> #input_key ready orelse not (kind = "proof" orelse kind = "tactic-timeout") orelse
+                           not (#stamps_held ready) orelse
                            (HolbuildHash.file_sha256 (#script ready) handle _ => "") <> #hash ready
                         then ()
                         else

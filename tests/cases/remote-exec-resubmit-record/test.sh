@@ -223,6 +223,22 @@ echo "PASS fast path's action is the one sent, on a pass and a failure"
 for phase in plan.record build.execute; do
   ! grep -q "name=$phase\b" "$tmpdir/fast-fail.timing" || { echo "fast-fail ran $phase" >&2; exit 1; }
 done
+# So does a plan let reach its record's write before the batch's answer.
+write_b 3h A 'FAIL_TAC "edit 3h"'
+touch "$state/hold"
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 HOLBUILD_TIMING_LOG="$tmpdir/fast-fail-ahead.timing" check fast-fail-ahead 1 &
+held_pid=$!
+for _ in {1..600}; do
+  grep -q "name=plan.record.build" "$tmpdir/fast-fail-ahead.timing" 2>/dev/null && break
+  sleep 0.1
+done
+rm "$state/hold"
+wait "$held_pid"
+require_grep "name=plan.record.build" "$tmpdir/fast-fail-ahead.timing"
+require_grep 'edit 3h' "$tmpdir/fast-fail-ahead.log"
+for phase in plan.record.write build.execute; do
+  ! grep -q "name=$phase\b" "$tmpdir/fast-fail-ahead.timing" || { echo "fast-fail-ahead ran $phase" >&2; exit 1; }
+done
 python3 - "$tmpdir/fast-fail.json" <<'PY'
 import json, sys
 [plan] = json.load(open(sys.argv[1]))["plans"]
@@ -265,6 +281,24 @@ HOLBUILD_TEST_RESUBMIT_SAMPLE=0 HOLBUILD_TIMING_LOG="$tmpdir/fast-fail-planned.t
 shadow fast-fail-planned state=submitted sampled=False matches=1 mismatches=0
 require_grep 'edit 3x' "$tmpdir/fast-fail-planned.log"
 require_grep "name=plan.record" "$tmpdir/fast-fail-planned.timing"
+# So does one where a source in the cone was rewritten as it was: another
+# build may have seen it otherwise.
+touch "$project/src/AScript.sml"
+write_b 3r A 'FAIL_TAC "edit 3r"'
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 HOLBUILD_TIMING_LOG="$tmpdir/fast-fail-touched.timing" check fast-fail-touched 1
+shadow fast-fail-touched state=submitted sampled=False
+require_grep 'edit 3r' "$tmpdir/fast-fail-touched.log"
+require_grep "name=build.execute" "$tmpdir/fast-fail-touched.timing"
+# A failing check that plans writes the record the next failing check takes.
+rm -r "$project/.holbuild/resubmit"
+write_b 3f A 'FAIL_TAC "edit 3f"'
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check full-fail 1
+shadow full-fail state=declined "reason=no re-submit record"
+[[ -n $(ls "$project/.holbuild/resubmit") ]] || { echo "a failing check wrote no re-submit record" >&2; exit 1; }
+write_b 3g A 'FAIL_TAC "edit 3g"'
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 HOLBUILD_TIMING_LOG="$tmpdir/fast-after-full-fail.timing" check fast-after-full-fail 1
+shadow fast-after-full-fail state=submitted sampled=False
+! grep -q "name=build.execute" "$tmpdir/fast-after-full-fail.timing" || { echo "fast-after-full-fail restored" >&2; exit 1; }
 echo "PASS a fast proof failure is reported without planning or restoring"
 
 # Each outcome field, spoiled on the fast side, is counted as a mismatch.

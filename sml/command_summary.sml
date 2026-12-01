@@ -125,9 +125,10 @@ fun observe_plan project plan = best_effort (fn () =>
 (* For a check that reports its one theory's failure without planning: the
    theory ROOT_KEY (PACKAGE, PATH, NAME) of a plan that selected SELECTED of
    UNIVERSE sources, its script now HASH, as observe_plan would record it.
-   Every other source of that plan is as an earlier plan observed it, so
-   this needs the theory in .holbuild/command-sources; false, recording
-   nothing, without it. *)
+   Every other source of that plan is taken as an earlier plan observed
+   it (the caller makes sure none moved since its re-submit record was
+   written), so this needs the theory in .holbuild/command-sources; false,
+   recording nothing, without it. *)
 fun observe_resubmit_plan project {root_key, package, path, name, hash, selected, universe} = locked (fn () =>
   let
     val root = HolbuildProject.artifact_root project

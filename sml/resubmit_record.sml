@@ -222,7 +222,7 @@ fun write project (plan_record : PR.t) plan_size {runtime, action_toolchain_key}
 type ready =
   {input_key : string, spec_sha256 : string, text : string, blobs : (string * string) list,
    script : string, hash : string, name : string, scratch : (string * string) list,
-   plan_size : {selected : int, universe : int}}
+   plan_size : {selected : int, universe : int}, stamps_held : bool}
 
 datatype attempt = Ready of ready | Declined of string
 
@@ -369,26 +369,27 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint} =
                             else decline ("extra-input directory changed: " ^ path)
                | NONE => decline ("extra-input directory vanished: " ^ path))
           (#input_dirs record);
-        List.app
-          (fn {path, stamp = recorded, racy, hash} =>
-             if path = script then ()
+        List.foldl
+          (fn ({path, stamp = recorded, racy, hash}, held) =>
+             if path = script then held
              else
                case PR.stamp path of
                    NONE => decline ("file vanished: " ^ path)
                  | SOME st =>
-                     if not racy andalso same_stamp (st, recorded) then ()
-                     else if (HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)) = hash then ()
+                     if not racy andalso same_stamp (st, recorded) then held
+                     else if (HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)) = hash then false
                      else decline ("file changed: " ^ path))
-          (#files record);
-        mark "cone"
+          true (#files record)
+        before mark "cone"
       end
     (* A change in the cone is the reason given, as without the overlap. *)
-    val _ = cone () handle e => (#stop action (); raise e)
+    val stamps_held = cone () handle e => (#stop action (); raise e)
     val ({input_key, hash, scratch, text}, _) = #wait action ()
   in
     Ready {input_key = input_key, spec_sha256 = HolbuildHash.string_sha256 text, text = text,
            blobs = (script, hash) :: #blobs record @ scratch,
-           script = script, hash = hash, name = #name record, scratch = scratch, plan_size = #plan_size record}
+           script = script, hash = hash, name = #name record, scratch = scratch, plan_size = #plan_size record,
+           stamps_held = stamps_held}
   end
   handle Decline reason => Declined reason
 
