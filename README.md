@@ -504,8 +504,10 @@ covers the charge plus a margin kept free. The reserve is a quarter of
 `MemTotal`, at least 1 GiB and at most 30 GiB; the default budget is
 `MemTotal` less the reserve, and the margin is the reserve, or what the budget
 leaves out of `MemTotal` if that is less (at least 1 GiB), so a budget set
-above the default can be used. Children admitted in the last 5 seconds,
-which have not allocated yet, count against `MemAvailable` by their charge.
+above the default can be used. Any held lease younger than 30 seconds counts
+against `MemAvailable` by its full charge, even once its child's allocations
+begin to show in `MemAvailable` (so a starting child's memory can be counted
+twice during that window).
 The charge is an expected size, not a ceiling: `--max-heap` caps each child,
 and the `MemAvailable` check holds new children back when running ones, or
 anything else on the machine, grow. While no reservation is held in `DIR`, a
