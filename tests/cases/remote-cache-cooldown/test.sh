@@ -13,8 +13,9 @@ val root = valOf (OS.Process.getEnv "HOLBUILD_ROOT");
 val _ = OS.FileSys.chDir root;
 use "sml/holbuild-script.sml";
 
-(* Advance the clock without sleeping or changing the production cooldown. *)
-val clock = ref Time.zeroTime;
+(* Advance the clock without sleeping or changing the production cooldown.
+   It starts at the real time, which HolbuildHttp's own clock reads. *)
+val clock = ref (Time.now ());
 structure Time = struct open Time fun now () = !clock end;
 structure HolbuildRemoteCacheConfig = struct
   open HolbuildRemoteCacheConfig
@@ -107,6 +108,18 @@ val _ = assert "an HTTP error recovers transport" (send (HolbuildHttp.Response 5
 val _ = assert "cache reopens" (not (HolbuildRemoteCache.disabled ()));
 val _ = assert "normal requests resume" (send missing = SOME missing);
 
+(* curl may end a transfer its caller's deadline cut short just before
+   Time.now reaches that deadline; failures well before it still count. *)
+fun send_within ms result =
+  HolbuildHttp.with_deadline (SOME (Time.+ (!clock, Time.fromMilliseconds ms)))
+    (fn () => send result);
+val _ = List.tabulate (3, fn _ => send_within 5 failed);
+val _ = assert "transfers cut at their deadline do not trip the breaker" (not (HolbuildRemoteCache.disabled ()));
+val _ = List.tabulate (3, fn _ => send_within 60000 failed);
+val _ = assert "failures well before a deadline trip the breaker" (HolbuildRemoteCache.disabled ());
+val _ = advance 60;
+val _ = assert "the breaker reopens after a deadline-bounded trip" (send missing = SOME missing);
+
 (* An exception must release the probe as a failure, not wedge it forever. *)
 val _ = send failed;
 val _ = send failed;
@@ -125,6 +138,6 @@ poly --script "$tmpdir/test.sml" > "$tmpdir/test.log" 2>&1 || {
   exit 1
 }
 require_grep 'remote cache cooldown passed' "$tmpdir/test.log"
-[[ $(grep -c 'remote cache disabled for 60 seconds after 3 requests in a row failed' "$tmpdir/test.log") == 2 ]]
+[[ $(grep -c 'remote cache disabled for 60 seconds after 3 requests in a row failed' "$tmpdir/test.log") == 3 ]]
 [[ $(grep -c 'remote cache disabled for 60 seconds after a recovery probe failed' "$tmpdir/test.log") == 2 ]]
-[[ $(grep -c 'remote cache available again' "$tmpdir/test.log") == 2 ]]
+[[ $(grep -c 'remote cache available again' "$tmpdir/test.log") == 3 ]]

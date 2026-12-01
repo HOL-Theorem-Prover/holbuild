@@ -278,11 +278,19 @@ fun begin_request () =
         in SOME (!transport_generation, probe) end
   in admission before Mutex.unlock transport_mutex end
 
+(* curl times a transfer on its own clock, which can run slower than
+   Time.now's, so a transfer its caller's deadline cut short may end a few
+   milliseconds before Time.now reaches that deadline. *)
+val deadline_grace = Time.fromSeconds 1
+
 fun record_transport_outcome (generation, probe) result =
   let
     (* A transfer cut short by its caller's deadline does not tell us
        whether the cache would have answered within its stall budget. *)
-    val expired = case result of HolbuildHttp.Failed _ => HolbuildHttp.deadline_elapsed () | _ => false
+    val expired =
+      case (result, HolbuildHttp.deadline ()) of
+          (HolbuildHttp.Failed _, SOME limit) => Time.>= (Time.+ (Time.now (), deadline_grace), limit)
+        | _ => false
     val _ = Mutex.lock transport_mutex
     val current = generation = !transport_generation
     val _ =
