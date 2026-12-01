@@ -387,6 +387,11 @@ STATEMENTS = [
         cm.CLAIM_CANDIDATES, lambda f: {"tiers": ["standard"], "classes": ["build", "run"], "run_slots": 30}, 16_000
     ),
     Statement(
+        cm.CLAIM_CANDIDATES,
+        lambda f: {"tiers": ["high", "standard"], "classes": ["build", "run"], "run_slots": 30},
+        16_000,
+    ),
+    Statement(
         cm.CLAIM_ACTION, lambda f: {"batch_id": f.fresh, "class": "build", "tier": "standard", "taken": []}, 2_900
     ),
     # A batch past its roots: the build it takes has done parents, whose result times its wait is read from.
@@ -443,6 +448,11 @@ STATEMENTS = [
     Statement(cm.FINISHED_RUNNING, lambda f: {}, 27_000),
     Statement(
         cm.PEAK_COVERED, lambda f: {"package": "pkg", "theory": "t0", "profile": "default", "peak": 2000}, 100
+    ),
+    Statement(
+        cm.LOWER_PEAK,
+        lambda f: {"package": "pkg", "theory": "t0", "profile": "default", "peak": 2000, "standard_tier_mb": 1000},
+        100,
     ),
     Statement(cm.COUNT_UNFINISHED, lambda f: {"outlined": f.outlined()}, 93_000),
     Statement(cm.COUNT_UNFINISHED, lambda f: {"outlined": f.outlined_plain()}, 93_000),

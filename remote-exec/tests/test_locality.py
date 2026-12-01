@@ -881,7 +881,7 @@ async def test_a_hold_of_a_theory_the_batch_no_longer_builds_next_is_replaced(
     assert coordinator.holds[key][1] < now + 60
 
 
-def outranking(above: Callable[[str, int], list[str]]) -> Any:
+def outranking(above: Callable[[int], list[str]]) -> Any:
     """Claims ahead that rank before ready builds of other batches by ``above``, and none of a build's own."""
     return SimpleNamespace(above=above, deepest={}, deeper=lambda *_: False, read=None, kept=lambda _: True)
 
@@ -902,7 +902,7 @@ async def test_a_claim_with_a_hint_only_tier_claims_ahead_for_the_build_that_sto
     monkeypatch.setattr(coordinator, "_claim_ahead", claim_ahead)
 
     claimed, _ = await coordinator._claim(
-        ["high", "standard"], "w", outranking(lambda tier, priority: [tier] if tier == "standard" else []), "host-1",
+        ["high", "standard"], "w", outranking(lambda priority: ["standard"]), "host-1",
         None, frozenset({"high"}), frozenset({"high"}),
     )
 
@@ -913,10 +913,10 @@ async def test_a_claim_with_a_hint_only_tier_claims_ahead_for_the_build_that_sto
 async def test_a_held_build_of_a_hint_only_tier_that_a_claim_ahead_outranks_is_claimed_ahead_of(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``h``, high and held for host-1, ranks after a high action claimed ahead; ``s``, standard, after none."""
+    """``h``, high and held for host-1, heads the ranking but ranks after a high action claimed ahead."""
     await learn_high(http, cache)
     held = UUID(await submit(http, ["h"]))
-    await submit(http, ["s"], priority="2")
+    await submit(http, ["s"])
     now = asyncio.get_running_loop().time()
     coordinator.holds[(held, "high")] = (now, now + 60, "pkg:h")
     coordinator.host_keys["host-1"] = {"pkg:h": None}
@@ -929,7 +929,7 @@ async def test_a_held_build_of_a_hint_only_tier_that_a_claim_ahead_outranks_is_c
     monkeypatch.setattr(coordinator, "_claim_ahead", claim_ahead)
 
     await coordinator._claim(
-        ["high", "standard"], "w", outranking(lambda tier, priority: ["high"] if tier == "high" and priority < 1 else []),
+        ["high", "standard"], "w", outranking(lambda priority: ["high"]),
         "host-1", None, frozenset({"high"}), frozenset({"high"}),
     )
 
