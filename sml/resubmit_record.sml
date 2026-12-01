@@ -38,7 +38,7 @@ structure BP = HolbuildBuildPlan
 structure SI = HolbuildSourceIndex
 structure J = HolbuildStatus
 
-val format = "holbuild-resubmit-record-v2"
+val format = "holbuild-resubmit-record-v3"
 
 fun record_dir project =
   OS.Path.concat (OS.Path.concat (HolbuildProject.artifact_root project, ".holbuild"), "resubmit")
@@ -59,30 +59,48 @@ type record =
    action : {head : string list, tail : string list},
    spec : BE.spec_parts,
    scratch : string list,
-   blobs : (string * string) list}
+   blobs : (string * string) list,
+   (* How many sources the plan selected, of how many: for the command
+      summary of a check that doesn't plan. *)
+   plan_size : {selected : int, universe : int}}
 
 (* What, besides the plan record's inputs, decides the action and its spec:
    holbuild itself, the execution options (the command line, source-load
    timing, which the plan record's fingerprint leaves out, and the scratch
    inputs), the runtime the worker loads and the toolchain the action keys
    on. *)
+(* The command line without what doesn't change the action: --json and a
+   batch's --priority. *)
+fun action_arguments args =
+  case args of
+      [] => []
+    | "--json" :: rest => action_arguments rest
+    | "--priority" :: _ :: rest => action_arguments rest
+    | arg :: rest =>
+        if String.isPrefix "--priority=" arg then action_arguments rest else arg :: action_arguments rest
+
 fun identity {runtime, action_toolchain_key} =
   ["version=" ^ HolbuildVersion.version,
    (* A digest: the command line may name credentials, as in a remote
       cache URL's userinfo. *)
-   "argv=" ^ HolbuildHash.string_sha256 (String.concatWith "\003" (CommandLine.arguments ())),
+   "argv=" ^ HolbuildHash.string_sha256 (String.concatWith "\003" (action_arguments (CommandLine.arguments ()))),
    "source-load-timing=" ^ Bool.toString (BE.timing_source_loads ()),
    (* As resolved this run: one argument may name another file each time. *)
    "scratch-inputs=" ^ String.concatWith "\003" (!BE.scratch_input_files),
    "runtime=" ^ runtime,
    "action-toolchain=" ^ action_toolchain_key]
 
+(* A record is named for its inputs and its identity, so that checks of the
+   same inputs under other options (a timing level, -j) keep a record each. *)
+fun record_name fingerprint identity =
+  fingerprint ^ "-" ^ HolbuildHash.string_sha256 (String.concatWith "\n" identity)
+
 (* ---- Encoding, as the plan record's ---- *)
 
 fun encode ({fingerprint, identity, toolchain = {hol, state, racy}, members, dirs, files, input_dirs,
              script = {path, cache_path, deps}, name, metadata, action = {head, tail},
              spec = {runtime, toolchain_line, deps_key, target, body, options, timing, files = spec_files},
-             scratch, blobs} : record) =
+             scratch, blobs, plan_size = {selected, universe}} : record) =
   String.concat
     ([format ^ "\n",
       PR.line "F" [fingerprint],
@@ -93,7 +111,8 @@ fun encode ({fingerprint, identity, toolchain = {hol, state, racy}, members, dir
       PR.line "a" [PR.items head, PR.items tail],
       PR.line "p" [PR.check_text runtime, PR.check_text toolchain_line, PR.check_text deps_key,
                    PR.items target, PR.items body, PR.items options, PR.items timing, PR.items spec_files],
-      PR.line "x" [PR.items scratch]] @
+      PR.line "x" [PR.items scratch],
+      PR.line "z" [Int.toString selected, Int.toString universe]] @
      map (fn (path, kind) => PR.line "M" [PR.check_text path, kind]) members @
      map (fn {path, stamp, racy, entries} =>
             PR.line "D" [PR.check_text path, PR.stamp_text stamp, PR.bool_text racy, PR.items entries]) dirs @
@@ -108,6 +127,7 @@ fun decode text : record =
   let
     val fingerprint = ref NONE val identity = ref NONE val toolchain = ref NONE val script = ref NONE
     val action = ref NONE val spec = ref NONE val scratch = ref NONE val name = ref NONE val metadata = ref NONE
+    val plan_size = ref NONE
     val complete = ref false
     val members = ref [] val dirs = ref [] val files = ref [] val input_dirs = ref [] val blobs = ref []
     val split = PR.split_items
@@ -134,6 +154,8 @@ fun decode text : record =
                                 target = split target, body = split body, options = split options,
                                 timing = split timing, files = split spec_files}
               | (#"x", [values]) => scratch := SOME (split values)
+              | (#"z", [selected, universe]) =>
+                  plan_size := SOME {selected = PR.parse_int selected, universe = PR.parse_int universe}
               | (#"M", [path, kind]) => members := (path, kind) :: !members
               | (#"D", [path, st, racy, entries]) =>
                   dirs := {path = path, stamp = PR.parse_stamp st, racy = PR.parse_bool racy,
@@ -156,14 +178,15 @@ fun decode text : record =
       {fingerprint = get (!fingerprint), identity = get (!identity), toolchain = get (!toolchain),
        members = rev (!members), dirs = rev (!dirs), files = rev (!files), input_dirs = rev (!input_dirs),
        script = get (!script), name = get (!name), metadata = get (!metadata), action = get (!action), spec = get (!spec), scratch = get (!scratch),
-       blobs = rev (!blobs)}
+       blobs = rev (!blobs), plan_size = get (!plan_size)}
   end
 
 (* ---- Writing ---- *)
 
 (* The record of a check whose batch held only the action EXPORTED, of the
-   plan whose plan record is PLAN_RECORD. *)
-fun write project (plan_record : PR.t) {runtime, action_toolchain_key}
+   plan whose plan record is PLAN_RECORD and that selected PLAN_SIZE's
+   sources. *)
+fun write project (plan_record : PR.t) plan_size {runtime, action_toolchain_key}
           ({node, blobs, action_parts, spec_parts, ...} : BE.exported_spec) =
   let
     val source = BP.source_of node
@@ -178,17 +201,19 @@ fun write project (plan_record : PR.t) {runtime, action_toolchain_key}
     val scratch = !BE.scratch_input_files
     (* The source and the scratch inputs are hashed afresh. *)
     val kept = List.filter (fn (file, _) => file <> path andalso not (List.exists (fn s => s = file) scratch)) blobs
+    val identity = identity {runtime = runtime, action_toolchain_key = action_toolchain_key}
     val record =
       {fingerprint = #fingerprint plan_record,
-       identity = identity {runtime = runtime, action_toolchain_key = action_toolchain_key},
+       identity = identity,
        toolchain = {hol = hol, state = state, racy = racy},
        members = #members plan_record, dirs = #dirs plan_record, files = #files plan_record,
        input_dirs = #input_dirs plan_record,
        script = {path = path, cache_path = BP.dependency_cache_path source, deps = deps},
        name = BP.package node ^ ":" ^ BP.logical_name node, metadata = BE.metadata_path project node,
-       action = action_parts, spec = spec_parts, scratch = scratch, blobs = kept}
+       action = action_parts, spec = spec_parts, scratch = scratch, blobs = kept, plan_size = plan_size}
   in
-    PR.write_record (OS.Path.concat (record_dir project, #fingerprint plan_record)) (encode record);
+    PR.write_record (OS.Path.concat (record_dir project, record_name (#fingerprint plan_record) identity))
+      (encode record);
     PR.prune_records (record_dir project)
   end
 
@@ -196,7 +221,8 @@ fun write project (plan_record : PR.t) {runtime, action_toolchain_key}
 
 type ready =
   {input_key : string, spec_sha256 : string, text : string, blobs : (string * string) list,
-   script : string, hash : string, name : string, scratch : (string * string) list}
+   script : string, hash : string, name : string, scratch : (string * string) list,
+   plan_size : {selected : int, universe : int}, stamps_held : bool}
 
 datatype attempt = Ready of ready | Declined of string
 
@@ -205,28 +231,42 @@ fun decline reason = raise Decline reason
 
 fun same_stamp (a, b) = HolbuildStatCache.same_ident (a, b)
 
-(* Under fine timing, each stage of the fast path as a phase: MARK NAME
-   times what ran since the last mark. *)
-val marked = ref (Time.now ())
-fun mark name =
+(* Under fine timing, each stage of the fast path as a phase: MARK_AT AT
+   NAME times what ran since AT's last mark.  A thread marks its own AT. *)
+fun mark_at at name =
   if HolbuildToolchain.timing_detail_at 1 then
     let val now = Time.now ()
     in
       HolbuildToolchain.append_timing
-        (HolbuildToolchain.phase_line {name = "resubmit.fast." ^ name, status = "ok", start = !marked, finish = now});
-      marked := now
+        (HolbuildToolchain.phase_line {name = "resubmit.fast." ^ name, status = "ok", start = !at, finish = now});
+      at := now
     end
   else ()
+
+val marked = ref (Time.now ())
+fun mark name = mark_at marked name
 
 (* The action the record says a check of FINGERPRINT would send now, or why
    it can't say. *)
 fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint} =
   let
     val _ = mark "inputs"
+    val action_toolchain_key =
+      HolbuildToolchain.action_toolchain_key tc (fn _ => decline "a tracing kernel keys on the exact toolchain")
+    val runtime = BE.runtime_identity ()
+    val current = identity {runtime = runtime, action_toolchain_key = action_toolchain_key}
+    val dir = record_dir project
+    (* Without a record for this identity, the newest for these inputs says
+       which part of the identity changed. *)
     val text =
-      case PR.read_optional (OS.Path.concat (record_dir project, fingerprint)) of
+      case PR.read_optional (OS.Path.concat (dir, record_name fingerprint current)) of
           SOME text => text
-        | NONE => decline "no re-submit record"
+        | NONE =>
+            case Option.mapPartial PR.read_optional
+                   (List.find (fn path => String.isPrefix (fingerprint ^ "-") (OS.Path.file path))
+                      (PR.records_newest_first dir)) of
+                SOME text => text
+              | NONE => decline "no re-submit record"
     val record = decode text handle PR.Error msg => decline msg
     val _ = if #fingerprint record = fingerprint then () else decline "the record names other inputs"
     val _ = mark "read"
@@ -237,9 +277,6 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint} =
             if not racy andalso same_stamp (h, hol) andalso same_stamp (s, state) then ()
             else decline "the toolchain changed"
         | _ => decline "the toolchain is missing"
-    val action_toolchain_key =
-      HolbuildToolchain.action_toolchain_key tc (fn _ => decline "a tracing kernel keys on the exact toolchain")
-    val runtime = BE.runtime_identity ()
     val _ =
       ListPair.appEq
         (fn (now, recorded) =>
@@ -250,95 +287,109 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint} =
                                ["argv=", "source-load-timing=", "scratch-inputs="]
            then decline "the execution options changed"
            else decline "holbuild changed")
-        (identity {runtime = runtime, action_toolchain_key = action_toolchain_key}, #identity record)
+        (current, #identity record)
       handle ListPair.UnequalLengths => decline "malformed re-submit record: identity"
     val _ = if PR.member_kinds graph = #members record then ()
             else decline "a package member appeared or vanished"
+    val _ = mark "identity"
+    val {path = script, cache_path, deps} = #script record
+    val recorded_hash = Option.map #hash (List.find (fn {path, ...} => path = script) (#files record))
+    (* The action the script makes now, worked out while the cone's stats
+       are checked: nothing is sent unless both pass. *)
+    fun action () =
+      let
+        val at = ref (Time.now ())
+        val size = case PR.stamp script of SOME {size, ...} => size | NONE => decline ("cannot stat " ^ script)
+        val hash = HolbuildHash.file_sha256 script handle _ => decline ("cannot read " ^ script)
+        val _ =
+          if SOME hash = recorded_hash then ()
+          else
+            (HolbuildDependencies.configure_analyser_for_holdir (#holdir tc);
+             case HolbuildDependencies.prefetch_cached_with_hash
+                    [{cache_path = cache_path, source_path = script, source_hash = hash}] of
+                 [SOME now] => if now = deps then () else decline "the script's dependency facts changed"
+               | _ => decline ("cannot analyse " ^ script))
+        val _ = mark_at at "script"
+        val action_text = BP.action_text_of (#action record) hash
+        val input_key = HolbuildToolchain.hash_text action_text
+        val scratch = map (fn path => (path, HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)))
+                        (#scratch record)
+        val text =
+          BE.action_spec_assemble (#spec record)
+            {input_key = input_key, action_text = action_text, source_hash = hash,
+             source_size = Position.fromInt size, scratch_hashes = map #2 scratch}
+        val _ = mark_at at "assemble"
+        (* The full path sends no action whose outputs are current here, nor
+           one a cache holds: it restores it. *)
+        val _ =
+          if (case BE.current_metadata (#metadata record) of
+                  SOME text => BE.metadata_input_key_matches input_key text
+                | NONE => false)
+          then decline "the theory's outputs are current"
+          else if (Option.isSome (HolbuildCache.get_action (HolbuildCache.cache_root ()) input_key) orelse
+             (case HolbuildRemoteCacheConfig.url () of
+                  SOME url => Option.isSome (HolbuildRemoteCache.get_action (HolbuildRemoteCache.remote url) input_key)
+                | NONE => decline "no remote cache"))
+             handle Decline reason => raise Decline reason
+                  | Thread.Interrupt => raise Thread.Interrupt
+                  | e => decline ("cannot look the action up in the caches: " ^ General.exnMessage e)
+          then decline "a cache holds the action"
+          else ()
+        val _ = mark_at at "caches"
+      in
+        {input_key = input_key, hash = hash, scratch = scratch, text = text}
+      end
+    val action = BE.start_in_background action
     (* The directories whose stat held, whose entries' modes are checked
        as the plan record's are. *)
-    val _ = mark "identity"
-    val held =
-      List.mapPartial
-        (fn {path, stamp = recorded, racy, entries} =>
-           case PR.stamp path of
-               NONE => decline ("directory vanished: " ^ path)
-             | SOME st =>
-                 if not racy andalso same_stamp (st, recorded) then SOME (path, entries)
-                 else if (SI.observed_entries path handle SI.Error _ => decline ("cannot list " ^ path)) = entries
-                 then NONE
-                 else decline ("files added, removed or renamed in " ^ path))
-        (#dirs record)
-    val _ =
-      List.app
-        (fn dir =>
-           case PR.mode_change (fn path => List.exists (fn {path = kept, ...} => kept = path) (#files record)) dir of
-               SOME reason => decline reason
-             | NONE => ())
-        held
-    val _ =
-      List.app
-        (fn {path, stamp = recorded, racy} =>
-           case PR.stamp path of
-               SOME st => if not racy andalso same_stamp (st, recorded) then ()
-                          else decline ("extra-input directory changed: " ^ path)
-             | NONE => decline ("extra-input directory vanished: " ^ path))
-        (#input_dirs record)
-    val {path = script, cache_path, deps} = #script record
-    val recorded_hash = ref NONE
-    val _ =
-      List.app
-        (fn {path, stamp = recorded, racy, hash} =>
-           if path = script then recorded_hash := SOME hash
-           else
+    fun cone () =
+      let
+        val held =
+          List.mapPartial
+            (fn {path, stamp = recorded, racy, entries} =>
+               case PR.stamp path of
+                   NONE => decline ("directory vanished: " ^ path)
+                 | SOME st =>
+                     if not racy andalso same_stamp (st, recorded) then SOME (path, entries)
+                     else if (SI.observed_entries path handle SI.Error _ => decline ("cannot list " ^ path)) = entries
+                     then NONE
+                     else decline ("files added, removed or renamed in " ^ path))
+            (#dirs record)
+      in
+        List.app
+          (fn dir =>
+             case PR.mode_change (fn path => List.exists (fn {path = kept, ...} => kept = path) (#files record)) dir of
+                 SOME reason => decline reason
+               | NONE => ())
+          held;
+        List.app
+          (fn {path, stamp = recorded, racy} =>
              case PR.stamp path of
-                 NONE => decline ("file vanished: " ^ path)
-               | SOME st =>
-                   if not racy andalso same_stamp (st, recorded) then ()
-                   else if (HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)) = hash then ()
-                   else decline ("file changed: " ^ path))
-        (#files record)
-    val _ = mark "cone"
-    val size = case PR.stamp script of SOME {size, ...} => size | NONE => decline ("cannot stat " ^ script)
-    val hash = HolbuildHash.file_sha256 script handle _ => decline ("cannot read " ^ script)
-    val _ =
-      if SOME hash = !recorded_hash then ()
-      else
-        (HolbuildDependencies.configure_analyser_for_holdir (#holdir tc);
-         case HolbuildDependencies.prefetch_cached_with_hash
-                [{cache_path = cache_path, source_path = script, source_hash = hash}] of
-             [SOME now] => if now = deps then () else decline "the script's dependency facts changed"
-           | _ => decline ("cannot analyse " ^ script))
-    val _ = mark "script"
-    val action_text = BP.action_text_of (#action record) hash
-    val input_key = HolbuildToolchain.hash_text action_text
-    val scratch = map (fn path => (path, HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)))
-                    (#scratch record)
-    val text =
-      BE.action_spec_assemble (#spec record)
-        {input_key = input_key, action_text = action_text, source_hash = hash,
-         source_size = Position.fromInt size, scratch_hashes = map #2 scratch}
-    val _ = mark "assemble"
-    (* The full path sends no action whose outputs are current here, nor
-       one a cache holds: it restores it. *)
-    val _ =
-      if (case BE.current_metadata (#metadata record) of
-              SOME text => BE.metadata_input_key_matches input_key text
-            | NONE => false)
-      then decline "the theory's outputs are current"
-      else if (Option.isSome (HolbuildCache.get_action (HolbuildCache.cache_root ()) input_key) orelse
-         (case HolbuildRemoteCacheConfig.url () of
-              SOME url => Option.isSome (HolbuildRemoteCache.get_action (HolbuildRemoteCache.remote url) input_key)
-            | NONE => decline "no remote cache"))
-         handle Decline reason => raise Decline reason
-              | Thread.Interrupt => raise Thread.Interrupt
-              | e => decline ("cannot look the action up in the caches: " ^ General.exnMessage e)
-      then decline "a cache holds the action"
-      else ()
-    val _ = mark "caches"
+                 SOME st => if not racy andalso same_stamp (st, recorded) then ()
+                            else decline ("extra-input directory changed: " ^ path)
+               | NONE => decline ("extra-input directory vanished: " ^ path))
+          (#input_dirs record);
+        List.foldl
+          (fn ({path, stamp = recorded, racy, hash}, held) =>
+             if path = script then held
+             else
+               case PR.stamp path of
+                   NONE => decline ("file vanished: " ^ path)
+                 | SOME st =>
+                     if not racy andalso same_stamp (st, recorded) then held
+                     else if (HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)) = hash then false
+                     else decline ("file changed: " ^ path))
+          true (#files record)
+        before mark "cone"
+      end
+    (* A change in the cone is the reason given, as without the overlap. *)
+    val stamps_held = cone () handle e => (#stop action (); raise e)
+    val ({input_key, hash, scratch, text}, _) = #wait action ()
   in
     Ready {input_key = input_key, spec_sha256 = HolbuildHash.string_sha256 text, text = text,
            blobs = (script, hash) :: #blobs record @ scratch,
-           script = script, hash = hash, name = #name record, scratch = scratch}
+           script = script, hash = hash, name = #name record, scratch = scratch, plan_size = #plan_size record,
+           stamps_held = stamps_held}
   end
   handle Decline reason => Declined reason
 
