@@ -5,7 +5,7 @@ structure FS = OS.FileSys
 
 fun ok_path path = path ^ ".ok"
 
-fun remove_file path = FS.remove path handle OS.SysErr _ => ()
+val remove_file = HolbuildFileUtil.remove_file
 
 fun file_exists path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
 

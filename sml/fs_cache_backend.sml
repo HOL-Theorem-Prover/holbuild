@@ -16,25 +16,15 @@ fun default () =
 
 fun root (FSCache {root}) = root
 
-fun path_exists path = FS.access(path, []) handle OS.SysErr _ => false
-
-fun ensure_dir path =
-  if path = "" orelse path = "." then ()
-  else if path_exists path then ()
-  else (ensure_dir (Path.dir path); FS.mkDir path handle OS.SysErr _ => ())
-
-fun ensure_parent path = ensure_dir (Path.dir path)
+val path_exists = HolbuildFileUtil.path_exists
+val ensure_dir = HolbuildFileUtil.ensure_dir
+val ensure_parent = HolbuildFileUtil.ensure_parent
 
 fun temp_near path =
   HolbuildTempPath.near path ".tmp"
 
-fun remove_file path = FS.remove path handle OS.SysErr _ => ()
-
-fun rename_replace {old, new} =
-  FS.rename {old = old, new = new}
-  handle OS.SysErr _ =>
-    (FS.remove new handle OS.SysErr _ => ();
-     FS.rename {old = old, new = new})
+val remove_file = HolbuildFileUtil.remove_file
+val rename_replace = HolbuildFileUtil.rename_replace
 
 fun read_text path =
   let val input = TextIO.openIn path

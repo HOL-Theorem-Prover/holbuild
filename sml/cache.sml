@@ -11,7 +11,7 @@ val default_retention_days = 7
 fun has_prefix prefix s =
   size s >= size prefix andalso String.substring(s, 0, size prefix) = prefix
 
-fun path_exists path = FS.access(path, []) handle OS.SysErr _ => false
+val path_exists = HolbuildFileUtil.path_exists
 
 fun filesystem_cache root = HolbuildFSCacheBackend.filesystem root
 

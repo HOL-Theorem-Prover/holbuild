@@ -576,12 +576,8 @@ fun read_cache cache_path source_hash =
   end
   handle _ => NONE
 
-fun ensure_dir path =
-  if path = "" orelse path = "." then ()
-  else if OS.FileSys.access(path, []) handle OS.SysErr _ => false then ()
-  else (ensure_dir (Path.dir path); OS.FileSys.mkDir path handle OS.SysErr _ => ())
-
-fun ensure_parent path = ensure_dir (Path.dir path)
+val ensure_dir = HolbuildFileUtil.ensure_dir
+val ensure_parent = HolbuildFileUtil.ensure_parent
 
 fun cache_text source_hash ({loads, uses, extra_deps, extra_outputs, holdep_mentions} : t) =
   String.concatWith "\n"

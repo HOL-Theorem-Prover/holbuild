@@ -8,7 +8,7 @@ exception Error of string
 
 datatype project_lock = ProjectLock of HolbuildFileLock.t
 
-val remove_file = HolbuildFileLock.remove_file
+val remove_file = HolbuildFileUtil.remove_file
 val read_text = HolbuildFileLock.read_text
 val write_text = HolbuildFileLock.write_text
 val current_pid_text = HolbuildFileLock.current_pid_text
