@@ -29,7 +29,7 @@ from test_coordinator import (
 )
 
 from remote_exec import coordinator as coordinator_module
-from remote_exec.coordinator import CLAIM_RECHECK_SECONDS, Coordinator, _claim_rank, _Ranking
+from remote_exec.coordinator import CLAIM_RECHECK_SECONDS, Coordinator, RankEntry, _claim_rank, _Ranking
 
 
 async def claim_ahead(
@@ -296,18 +296,20 @@ def test_a_ranking_entry_counted_for_a_claim_ahead_is_put_back_after_a_cap_rewro
     """A claim ahead on outlines counts in its batch's entry, and a cap reached meanwhile rewrites the priorities:
     the entry put back when the claim takes nothing is found all the same, and stays capped."""
     batch, at = uuid4(), datetime.now(UTC)
-    stopped = (0, -2, 1, True, at, at, batch, "standard", None)
-    counted = (0, -2, 2, True, at, at, batch, "standard", None)
-    other = (0, -1, 0, False, at, at, uuid4(), "standard", None)
+    stopped = RankEntry(-2, 1, True, at, at, batch, 0, "standard", None)
+    counted = stopped._replace(running=2)
+    other = RankEntry(-1, 0, False, at, at, uuid4(), 0, "standard", None)
     ranking = _Ranking(0.0, 0, [stopped, other], set(), set(), 1, {}, {})
     Coordinator._replace_entry(ranking, stopped, counted)
     ranking.capped = True
-    ranking.heap[:] = [(e[0], 0, *e[2:]) for e in ranking.heap]
+    ranking.heap[:] = [e._replace(neg_priority=0) for e in ranking.heap]
     Coordinator._replace_entry(ranking, counted, stopped)
-    assert sorted(ranking.heap, key=lambda e: e[2]) == [(0, 0, *other[2:]), (0, 0, *stopped[2:])]
+    assert sorted(ranking.heap, key=lambda e: e.running) == [
+        other._replace(neg_priority=0), stopped._replace(neg_priority=0)
+    ]
 
 
-async def test_a_ready_build_waits_only_for_a_claim_ahead_of_its_tier_or_an_earlier_one(
+async def test_a_ready_build_waits_for_a_claim_ahead_of_a_higher_priority_of_any_tier(
     http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: AsyncEngine
 ) -> None:
     coordinator.settings.claim_ranking_seconds = 3600
@@ -323,13 +325,13 @@ async def test_a_ready_build_waits_only_for_a_claim_ahead_of_its_tier_or_an_earl
         )
     await coordinator._ahead_candidates()
 
-    # "h", which outranks the high-tier "r", may no longer be claimed ahead; "s", of a later tier, doesn't.
+    # "h" may no longer be claimed ahead; "s", of a later tier, outranks the high-tier "r" all the same.
     async with remote_exec_engine.begin() as conn:
         await conn.execute(
             sa.text("UPDATE actions SET ahead = 'abandoned' WHERE input_key = :key"), {"key": input_key("h")}
         )
     claimed = await claim_ahead(http, "high", also_claim=["standard"])
-    assert claimed is not None and claimed["theory"] == "pkg:r"
+    assert claimed is not None and claimed["theory"] == "pkg:s"
 
 
 async def test_a_child_another_batch_is_building_is_not_claimed_ahead_and_is_done_with_that_build(
@@ -650,7 +652,7 @@ async def test_claims_ahead_sharing_a_read_take_the_deepest_child_of_any_batch_n
     assert [c["theory"] for c in claimed if c is not None] == ["pkg:x", "pkg:z", "pkg:y"]
 
 
-async def test_a_claim_ahead_of_several_tiers_takes_the_deepest_child_of_its_first_tier_with_one(
+async def test_a_claim_ahead_of_several_tiers_takes_the_deepest_child_whatever_its_tier(
     http: httpx.AsyncClient, remote_exec_engine: AsyncEngine
 ) -> None:
     await submit(
@@ -666,7 +668,7 @@ async def test_a_claim_ahead_of_several_tiers_takes_the_deepest_child_of_its_fir
     await claim_named(http, "b")
 
     claimed = [await claim_ahead(http, "high", also_claim=["standard"]) for _ in range(3)]
-    assert [c["theory"] for c in claimed if c is not None] == ["pkg:z", "pkg:y", "pkg:x"]
+    assert [c["theory"] for c in claimed if c is not None] == ["pkg:x", "pkg:z", "pkg:y"]
 
 
 async def test_a_batch_at_its_cap_is_left_out_of_the_read_of_candidates(
@@ -1001,7 +1003,7 @@ async def test_input_missing_for_a_parent_still_building_costs_no_attempt_and_wa
     assert (await batch(http, batch_id))["state"] == "done"
 
 
-async def test_a_claim_ahead_of_several_tiers_takes_its_first_tier_before_a_lower_tier_of_a_batch_with_one(
+async def test_a_claim_ahead_of_several_tiers_takes_a_higher_priority_before_a_batch_with_one_of_its_first_tier(
     http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: AsyncEngine
 ) -> None:
     coordinator.settings.claim_ranking_seconds = 3600

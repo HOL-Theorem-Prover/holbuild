@@ -3016,15 +3016,162 @@ async def test_memory_failure_moves_to_the_high_tier_and_retries_up_to_max_attem
     assert (status["state"], status["failure"]) == ("failed", "pkg:a: memory")
 
     # The next batch places the theory on the high tier from the start, and a
-    # run that takes less memory doesn't lower the hint.
+    # run that takes less memory, but not under three quarters of the tier's bound, doesn't lower the hint.
     await submit(http, ["a"])
     assert await claim(http, "standard") is None
     token = await claim_named(http, "a", "high")
     cache.keys.add(ac_key("a"))
-    assert (await complete(http, token, result("a", "built", peak_rss_mb="100"))).status_code == 200
+    assert (await complete(http, token, result("a", "built", peak_rss_mb="750"))).status_code == 200
     await submit(http, ["a"])
     assert await claim(http, "standard") is None
     await claim_named(http, "a", "high")
+
+
+BURST = ["high", "standard"]
+
+
+async def burst_claim(http: httpx.AsyncClient) -> str:
+    """The theory a burst worker, taking high work and standard work too, claims."""
+    body = {"tier": "high", "also_claim": ["standard"], "worker": f"w-{uuid4().hex[:8]}"}
+    response = await http.post("/v1/work/claim", json=body, headers=WORKER)
+    assert response.status_code == 200, response.text
+    return response.json()["theory"].removeprefix("pkg:")
+
+
+async def set_tier(coordinator: Coordinator, names: list[str], tier: str = "high") -> None:
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(
+            sa.text("UPDATE actions SET tier = :tier WHERE theory = ANY(:theories)"),
+            {"tier": tier, "theories": [f"pkg:{name}" for name in names]},
+        )
+
+
+async def test_a_burst_worker_takes_a_standard_batch_with_none_running_before_a_busier_high_batch(
+    http: httpx.AsyncClient, coordinator: Coordinator
+) -> None:
+    await submit(http, ["h1", "h2"])
+    await set_tier(coordinator, ["h1", "h2"])
+    await claim_named(http, "h1", "high")
+    await submit(http, ["s"])
+
+    assert [await burst_claim(http) for _ in range(2)] == ["s", "h2"]
+    assert await claim(http, "standard") is None
+
+
+async def test_a_burst_worker_takes_a_mixed_batch_high_first_and_counts_the_claim_for_both_of_its_tiers(
+    http: httpx.AsyncClient, coordinator: Coordinator
+) -> None:
+    """With one shared ranking, the mixed batch's standard build ranks after the other batch's once its high build
+    is claimed, as a fresh read would rank them."""
+    coordinator.settings.claim_ranking_seconds = 3600
+    await submit(http, ["mh", "ms"])
+    await set_tier(coordinator, ["mh"])
+    await submit(http, ["o"])
+
+    assert [await burst_claim(http) for _ in range(3)] == ["mh", "o", "ms"]
+
+
+@pytest.mark.parametrize("cause", ["kernel-oom", "sigkill-unknown"])
+async def test_a_host_oom_on_a_burst_worker_keeps_the_theory_on_the_standard_tier(
+    http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: Any, cause: str
+) -> None:
+    """A packed burst host ran out of memory: the action is retried on the standard tier, and no hint is left."""
+    batch_id = await submit(http, ["a"])
+    claimed = await coordinator.claim(BURST, "burst", host_id="host-b")
+    assert claimed is not None and claimed.theory == "pkg:a"
+    record = result("a", "failed", "memory", memory_cause=cause)
+    assert (await complete(http, str(claimed.attempt_token), record)).status_code == 200
+
+    assert await states(http, batch_id) == {"a": "ready"}
+    await claim_named(http, "a")
+    async with remote_exec_engine.connect() as conn:
+        assert (await conn.execute(sa.text("SELECT count(*) FROM peak_hints"))).scalar() == 0
+
+
+@pytest.mark.parametrize(
+    ("tiers", "cause"),
+    [
+        (["standard"], "kernel-oom"),
+        (BURST, "poly-out-of-store"),
+        (BURST, "worker-anon-cap"),
+        (BURST, "both"),
+        (BURST, None),
+    ],
+)
+async def test_a_memory_failure_of_its_own_or_on_a_warm_worker_moves_the_theory_to_the_high_tier(
+    http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: Any, tiers: list[str], cause: str | None
+) -> None:
+    await submit(http, ["a"])
+    claimed = await coordinator.claim(tiers, "w", host_id="host-a")
+    assert claimed is not None and claimed.theory == "pkg:a"
+    record = result("a", "failed", "memory", **({} if cause is None else {"memory_cause": cause}))
+    assert (await complete(http, str(claimed.attempt_token), record)).status_code == 200
+
+    assert await claim(http, "standard") is None
+    await claim_named(http, "a", "high")
+    async with remote_exec_engine.connect() as conn:
+        assert (await conn.execute(sa.text("SELECT peak_rss_mb FROM peak_hints"))).scalar() == 1000
+
+
+@pytest.mark.parametrize(
+    ("status", "extra", "batch_heap", "demoted"),
+    [
+        ("built", {"peak_rss_mb": "749"}, None, True),
+        ("built", {"peak_rss_mb": "749"}, "1000", True),
+        ("built", {"peak_rss_mb": "749", "phase_ms": "resdepsn:1"}, None, True),  # loaded its dependencies' heap
+        ("built", {"peak_rss_mb": "750"}, None, False),
+        ("built", {"peak_rss_mb": "749"}, "999", False),
+        ("built", {"peak_rss_mb": "749", "phase_ms": "resctxn:1"}, None, False),
+        ("built", {"peak_rss_mb": "749", "phase_ms": "resfpn:1"}, None, False),
+        ("built", {"peak_rss_mb": "749", "phase_ms": "resboundary:3,resstepn:7"}, None, False),
+        ("cached", {"peak_rss_mb": "749"}, None, False),
+    ],
+)
+async def test_a_full_high_tier_build_well_under_the_bound_lowers_its_hint_once(
+    http: httpx.AsyncClient,
+    cache: FakeCache,
+    remote_exec_engine: Any,
+    status: str,
+    extra: dict[str, str],
+    batch_heap: str | None,
+    demoted: bool,
+) -> None:
+    """The standard tier's bound is 1000 MiB here. A high-tier build of the whole theory under no lower heap cap
+    that peaked under 750 MiB sets the hint to its peak, so the next batch places the theory on the standard tier;
+    one resumed within the theory, run under a lower cap, found in the cache or near the bound leaves it."""
+    async with remote_exec_engine.begin() as conn:
+        await conn.execute(sa.text(
+            "INSERT INTO peak_hints (package, theory, profile, peak_rss_mb) VALUES ('pkg', 'a', 'default', 1000)"
+        ))
+    await submit(http, ["a"], **({} if batch_heap is None else {"max_heap_mb": batch_heap}))
+    token = await claim_named(http, "a", "high")
+    cache.keys.add(ac_key("a"))
+    assert (await complete(http, token, result("a", status, **extra))).status_code == 200
+
+    async with remote_exec_engine.connect() as conn:
+        hint = (await conn.execute(sa.text("SELECT peak_rss_mb FROM peak_hints"))).scalar()
+    assert hint == (749 if demoted else 1000)
+    await submit(http, ["a"])
+    assert (await claim(http, "standard") is not None) == demoted
+
+
+async def test_a_hint_already_under_the_bound_is_not_lowered_again(
+    http: httpx.AsyncClient, cache: FakeCache, remote_exec_engine: Any
+) -> None:
+    """A build placed on the high tier before another lowered its theory's hint finishes after: it lowers nothing."""
+    async with remote_exec_engine.begin() as conn:
+        await conn.execute(sa.text(
+            "INSERT INTO peak_hints (package, theory, profile, peak_rss_mb) VALUES ('pkg', 'a', 'default', 1000)"
+        ))
+    await submit(http, ["a"])
+    token = await claim_named(http, "a", "high")
+    async with remote_exec_engine.begin() as conn:
+        await conn.execute(sa.text("UPDATE peak_hints SET peak_rss_mb = 600"))
+    cache.keys.add(ac_key("a"))
+    assert (await complete(http, token, result("a", "built", peak_rss_mb="300"))).status_code == 200
+
+    async with remote_exec_engine.connect() as conn:
+        assert (await conn.execute(sa.text("SELECT peak_rss_mb FROM peak_hints"))).scalar() == 600
 
 
 async def test_memory_failure_on_the_last_standard_attempt_fails_the_batch(
@@ -5161,7 +5308,7 @@ async def test_normal_build_progresses_while_priority_chain_waits_for_its_parent
     assert await claim(http) is None
 
 
-async def test_priority_does_not_override_memory_tier_or_action_class(
+async def test_priority_ranks_before_the_memory_tier_but_not_before_the_action_class(
     http: httpx.AsyncClient, remote_exec_engine: Any
 ) -> None:
     await submit(http, ["high"])
@@ -5169,13 +5316,13 @@ async def test_priority_does_not_override_memory_tier_or_action_class(
     await submit(http, ["run"], **{"class": "run", "priority": "100"})
     async with remote_exec_engine.begin() as conn:
         await conn.execute(sa.text("UPDATE actions SET tier = 'high' WHERE theory = 'pkg:high'"))
-    response = await http.post(
-        "/v1/work/claim", headers=WORKER,
-        json={"tier": "high", "also_claim": ["standard"], "worker": "w1"},
-    )
-    assert response.status_code == 200, response.text
-    assert response.json()["theory"] == "pkg:high"
-    await claim_named(http, "priority")
+    for name in ["priority", "high"]:
+        response = await http.post(
+            "/v1/work/claim", headers=WORKER,
+            json={"tier": "high", "also_claim": ["standard"], "worker": f"w-{name}"},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["theory"] == f"pkg:{name}"
     await claim_named(http, "run")
 
 
@@ -5252,7 +5399,7 @@ async def test_priority_work_takes_every_slot_when_no_priority_zero_build_is_rea
     assert await claim(http) is None
 
 
-async def test_the_priority_cap_does_not_override_the_memory_tier(
+async def test_a_capped_priority_build_of_the_high_tier_ranks_like_the_others(
     http: httpx.AsyncClient, coordinator: Coordinator
 ) -> None:
     coordinator.settings.priority_cap = 0
@@ -5261,8 +5408,8 @@ async def test_the_priority_cap_does_not_override_the_memory_tier(
     async with coordinator.engine.begin() as conn:
         await conn.execute(sa.text("UPDATE actions SET tier = 'high' WHERE theory = 'pkg:priority'"))
     body = {"tier": "high", "also_claim": ["standard"], "worker": "w1"}
-    assert (await http.post("/v1/work/claim", json=body, headers=WORKER)).json()["theory"] == "pkg:priority"
     assert (await http.post("/v1/work/claim", json=body, headers=WORKER)).json()["theory"] == "pkg:normal"
+    assert (await http.post("/v1/work/claim", json=body, headers=WORKER)).json()["theory"] == "pkg:priority"
 
 
 async def test_queue_reports_priority_subsets_without_double_counting(

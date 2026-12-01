@@ -288,8 +288,8 @@ of the builds' environment and discovery files. Action isolation, below, says
 what submitted HOL code can reach. Outside the image,
 `python3 -m remote_exec.worker` runs the worker; it uses only the standard
 library and `curl`. A batch can override the worker's `--max-heap` default
-(12000 MB); `--also-claim standard` lets them take standard-tier work when no
-high-tier action is ready. With `--cooperate-dir`, a worker claims only while
+(12000 MB); `--also-claim standard` lets them take standard-tier work too,
+ranked together with high-tier work (see Claims). With `--cooperate-dir`, a worker claims only while
 holbuild's memory admission in that directory would start one more child
 there, so an action a busy host couldn't start yet stays at the coordinator
 for a worker on another host. Likewise a worker claims only while its temp
@@ -520,8 +520,12 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   many runs are running fleet-wide, a ready run in the worker's accepted
   tiers takes priority. The floor is clamped to `REMOTE_EXEC_RUN_SLOTS`;
   above it, builds take priority and runs use idle capacity up to the cap.
-  Within the selected class, claims prefer the worker's tier over its
-  `also_claim` tiers, in order.
+  Within the selected class, a worker's tiers only say which builds it may
+  take: builds of all its tiers rank together, by the batch order below, so
+  a burst worker takes a standard edit check that heads the ranking before a
+  busier batch's high-tier builds. A batch with builds of both tiers ranks
+  once for both: each claim from it counts for both of its entries, and its
+  high builds go before its standard ones.
   Within each coordinator process, waiting claims prefer standard-primary
   workers for standard work, then hosts in ascending `--host-rank` (a burst
   host of rank 0 beyond the `REMOTE_EXEC_ON_DEMAND_BURST_HOSTS` with the most
@@ -570,7 +574,7 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   Hosts above it get no preference, so they still empty when demand falls.
   With `REMOTE_EXEC_LOCALITY` on, a claim from a kept host that holds less
   of the head batch's next build takes, of the next 8 batches with the same
-  tier, priority and running count, the first it holds the most of
+  priority and running count, of any tier it takes, the first it holds the most of
   (newest checkpoints, then checkpoints, then context) where no other kept host taking its tier
   holds more; each batch is passed over that way at most 8 times in a row. A claim from any host that holds less
   of the head's build than a kept host taking its tier leaves it to such
@@ -661,7 +665,7 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   finds the result cached.
 - **Loading ahead**, for a batch submitted with `speculative_loading=<cap>`:
   a worker that says it can (`"ahead": true`) and finds nothing ready of the
-  batch's priority or higher (in the same tier or an earlier one), or a
+  batch's priority or higher (of any of its tiers), or a
   candidate of the batch that ranks before them (see "Pipelining"), may
   claim a waiting build action of the batch whose parents that
   aren't done are all running, at most `REMOTE_EXEC_AHEAD_DEPTH` generations
@@ -674,7 +678,7 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   doesn't wait, so it doesn't count and may be claimed even when `<cap>` others
   wait; this is checked again under the batch's lock. Among the candidates of
   the batches below their cap, and those of a batch at its cap that don't
-  wait, the claim takes its first tier with one, then the highest batch priority, then the longest chain
+  wait, the claim takes the highest batch priority, then the longest chain
   of dependents. Claims share one read of the candidates: a claim takes the
   last read if it began after the claim asked, or if it is younger than
   `REMOTE_EXEC_CLAIM_RANKING_SECONDS` and no parent finished, went back to
@@ -738,7 +742,7 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
 
   | `failure` | What happens |
   |---|---|
-  | `memory` | on the standard tier, retried on the high-memory tier; on the high tier, retried there, until the action has been claimed `MAX_ATTEMPTS` times |
+  | `memory` | on the standard tier, retried on the high-memory tier, unless a worker that also takes high-tier work reported a host OOM (`memory-cause` `kernel-oom` or `sigkill-unknown`), which a neighbour may have caused: then retried on the standard tier; on the high tier, retried there; until the action has been claimed `MAX_ATTEMPTS` times |
   | `publish`, `toolchain`, `internal` | retried, until the action has been claimed `MAX_ATTEMPTS` times |
   | `disk` | retried once; a second `disk` in a row, or `MAX_ATTEMPTS` claims, is final |
   | `input-missing` naming a theory of the batch other than the action itself or one that depends on it | that theory is built again and the action waits for it, until the action has been claimed `MAX_ATTEMPTS` times |
@@ -773,9 +777,14 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   the failed run action.
 - **Placement.** Each built result's `peak-rss-mb` raises the hint for
   `(package, theory, profile)`, and a memory failure on the standard tier
-  raises it to `STANDARD_TIER_MB`; a run that takes less never lowers it,
-  since on a host without hard per-container memory limits a quiet run says
-  little. A theory moved to the high-memory tier so stays there while it is
+  that moves the action to the high tier raises it to `STANDARD_TIER_MB`; a
+  run that takes less never lowers it, since on a host without hard
+  per-container memory limits a quiet run says little, with one exception: a
+  high-tier build that ran the whole theory (built, not cached, and resumed
+  from no checkpoint inside it) under no batch heap cap or one of at least
+  `STANDARD_TIER_MB`, and peaked below three quarters of `STANDARD_TIER_MB`, lowers the hint
+  to its peak, so its next batches place it on the standard tier. A theory
+  moved to the high-memory tier otherwise stays there while it is
   built at least every `HINT_TTL_DAYS`; a memory failure on the high tier is
   retried, so one caused by a neighbour doesn't fail the batch. A theory whose hint reaches `STANDARD_TIER_MB` starts on
   the high-memory tier; with no hint it starts on the standard one. `profile`

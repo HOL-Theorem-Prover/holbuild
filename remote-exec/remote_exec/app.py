@@ -46,7 +46,7 @@ Tier = Literal["standard", "high"]
 
 class ClaimRequest(BaseModel):
     tier: Tier
-    also_claim: list[Tier] = Field(default_factory=list)  # tried in order once `tier` has nothing ready
+    also_claim: list[Tier] = Field(default_factory=list)  # more tiers it takes, ranked together with `tier`
     worker: str
     wait_s: float = Field(default=0, ge=0, le=50)  # how long to wait for an action when none is ready
     host: HostReport | None = None
