@@ -1317,8 +1317,8 @@ build's do. One difference: a proof that runs after the export can record
 other dependencies than it would in place (metis's search depends on a
 global variable counter), so a theory's data can differ from a plain build's
 in the dependencies of its theorems, though not in what its digest covers.
-Any failure costs only time. A deferred proof that fails, leaves
-an extra hypothesis, changes the theory, or writes theory data makes the
+Any failure costs only time. A deferred proof that fails (a tactic step
+timeout included), leaves an extra hypothesis, changes the theory, or writes theory data makes the
 theory build again with its proofs in place. So does one that runs past 600 s
 (`HOLBUILD_DEFERRED_PROOF_TIMEOUT` sets the bound in seconds): run after the
 script, a proof can read state that later top-level code changed in place
