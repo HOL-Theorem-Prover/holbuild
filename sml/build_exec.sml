@@ -17185,9 +17185,11 @@ fun write_missing_modules remote root tc wanted deadline =
     val output = Path.concat (store, ".writer")
     val script = in_root root ".holbuild/theory-module-writer.sml"
     val log = in_root root ".holbuild/theory-module-writer.log"
-    (* Tests put a theory whose header can't be read first
-       (HOLBUILD_TEST_WRITER_THEORY). *)
-    val test_theories = case OS.Process.getEnv "HOLBUILD_TEST_WRITER_THEORY" of SOME f => [f] | NONE => []
+    (* Tests prepend newline-separated paths to fixtures for the writer. *)
+    val test_theories =
+      case OS.Process.getEnv "HOLBUILD_TEST_WRITER_THEORY" of
+          SOME paths => String.tokens (fn c => c = #"\n") paths
+        | NONE => []
     val call =
       "val _ = Meta.writeTheoryModules {theories = [" ^
       String.concatWith ", " (map HolbuildToolchain.sml_string
