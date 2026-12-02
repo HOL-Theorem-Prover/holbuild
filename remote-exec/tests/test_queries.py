@@ -323,7 +323,6 @@ def inline_statements() -> set[str]:
     whose text isn't a literal fails, as does a module-level assignment of one that isn't a module statement: their
     statements can't be matched to a budget."""
     texts = set()
-    module = module_statements()
     for source in (coordinator_module, sql):
         path = Path(source.__file__)
         for top in ast.parse(path.read_text()).body:
@@ -333,7 +332,9 @@ def inline_statements() -> set[str]:
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "text"
             ]
             if isinstance(top, ast.Assign) and len(top.targets) == 1 and isinstance(top.targets[0], ast.Name):
-                assert not calls or top.targets[0].id in module, f"{path.name}:{top.lineno}: not a module statement"
+                assert not calls or isinstance(vars(source).get(top.targets[0].id), sa.TextClause), (
+                    f"{path.name}:{top.lineno}: not a module statement"
+                )
                 continue
             for node in calls:
                 (argument,) = node.args
@@ -379,7 +380,6 @@ def lease(fleet: Fleet) -> dict[str, object]:
     return {"batch_id": fleet.fresh, "input_key": fleet.arrival.keys("running")[0]}
 
 
-cm = coordinator_module
 STATEMENTS = [
     Statement(sql.REFRESH_KEYS, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("waiting")[:50]}, 15_000),
     Statement(sql.REFRESH_CHILDREN, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("running")[:1]}, 14_000),
@@ -441,32 +441,32 @@ STATEMENTS = [
         lambda f: {"token": f.token},
         100,
     ),
-    Statement(cm.REFRESH_AHEAD_CHILDREN, lambda f: {"batch_id": f.fresh, "key": f.parent_of_ahead()}, 1_100),
-    Statement(cm.REVOKE_AHEAD, lambda f: {"batch_id": f.fresh, "keys": [f.parent_of_ahead()]}, 12_000),
+    Statement(sql.REFRESH_AHEAD_CHILDREN, lambda f: {"batch_id": f.fresh, "key": f.parent_of_ahead()}, 1_100),
+    Statement(sql.REVOKE_AHEAD, lambda f: {"batch_id": f.fresh, "keys": [f.parent_of_ahead()]}, 12_000),
     Statement(
-        cm.PEERS,
+        sql.PEERS,
         lambda f: {"batch_id": f.fresh, "input_key": f.steady_arrival.keys("waiting")[0], "spec_sha256": "s"},
         13_000,
     ),
-    Statement(cm.FINISH_IF_DONE, lambda f: {"id": f.fresh}, 14_000),
-    Statement(cm.LOCK_BUILT, lambda f: {"batch_id": f.fresh, "key": f.arrival.keys("running")[0]}, 400),
-    Statement(cm.FIRST_UNFINISHED, lambda f: {"id": f.fresh}, 14_000),
-    Statement(cm.FINISHED_RUNNING, lambda f: {}, 27_000),
+    Statement(sql.FINISH_IF_DONE, lambda f: {"id": f.fresh}, 14_000),
+    Statement(sql.LOCK_BUILT, lambda f: {"batch_id": f.fresh, "key": f.arrival.keys("running")[0]}, 400),
+    Statement(sql.FIRST_UNFINISHED, lambda f: {"id": f.fresh}, 14_000),
+    Statement(sql.FINISHED_RUNNING, lambda f: {}, 27_000),
     Statement(
-        cm.PEAK_COVERED, lambda f: {"package": "pkg", "theory": "t0", "profile": "default", "peak": 2000}, 100
+        sql.PEAK_COVERED, lambda f: {"package": "pkg", "theory": "t0", "profile": "default", "peak": 2000}, 100
     ),
     Statement(
-        cm.LOWER_PEAK,
+        sql.LOWER_PEAK,
         lambda f: {"package": "pkg", "theory": "t0", "profile": "default", "peak": 2000, "standard_tier_mb": 1000},
         100,
     ),
-    Statement(cm.COUNT_UNFINISHED, lambda f: {"outlined": f.outlined()}, 93_000),
-    Statement(cm.COUNT_UNFINISHED, lambda f: {"outlined": f.outlined_plain()}, 93_000),
-    Statement(cm.COUNT_ACTIVE, lambda f: {"outlined": f.outlined()}, 18_000),
-    Statement(cm.COUNT_ACTIVE, lambda f: {"outlined": f.outlined_plain()}, 18_000),
+    Statement(sql.COUNT_UNFINISHED, lambda f: {"outlined": f.outlined()}, 93_000),
+    Statement(sql.COUNT_UNFINISHED, lambda f: {"outlined": f.outlined_plain()}, 93_000),
+    Statement(sql.COUNT_ACTIVE, lambda f: {"outlined": f.outlined()}, 18_000),
+    Statement(sql.COUNT_ACTIVE, lambda f: {"outlined": f.outlined_plain()}, 18_000),
     Statement(cache_pool.HELD_TARGET, lambda f: {"now": now(), "hold": 900.0, "cap": 100}, 1_800),
-    Statement(cm.BURST_DEMAND, lambda f: {"now": now(), "hold": 480.0}, 960),
-    Statement(cm.BURST_DEMAND, lambda f: {"now": now(), "hold": 1800.0}, 7_200),
+    Statement(sql.BURST_DEMAND, lambda f: {"now": now(), "hold": 480.0}, 960),
+    Statement(sql.BURST_DEMAND, lambda f: {"now": now(), "hold": 1800.0}, 7_200),
     # submit
     Statement(
         "WITH locked AS (SELECT package, theory, profile FROM peak_hints WHERE profile = :profile",
@@ -538,7 +538,7 @@ STATEMENTS = [
     ),
     Statement("SELECT ahead_cap, max_heap_mb FROM batches", lambda f: {"id": f.fresh}, 100),
     Statement(
-        cm.FINISH_PEERS,
+        sql.FINISH_PEERS,
         lambda f: {"logs": ["log"], "batch_id": f.steady, "keys": f.steady_arrival.keys("ready")[:1]},
         11_000,
     ),
@@ -654,7 +654,7 @@ STATEMENTS = [
     Statement("UPDATE actions SET state = :state", lambda f: {**lease(f), "state": "failed"}, 10_000),
     Statement("SELECT fail_fast FROM batches", lambda f: {"id": f.fresh}, 100),
     Statement(
-        cm.SKIP_DESCENDANTS,
+        sql.SKIP_DESCENDANTS,
         lambda f: {"id": f.fresh, "key": f.arrival.keys("ready")[0], "reason": "dependency-failed"},
         230_000,
     ),

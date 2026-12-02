@@ -594,87 +594,6 @@ def is_auth_failure(error: BaseException) -> bool:
 AHEAD_CLAIM_KEYS = 32
 
 
-# Recount the parents not done of the running actions claimed ahead of :key that waited for one, returning the new
-# counts. REFRESH leaves running actions alone. :key's children are read once, by key, rather than per running
-# action claimed ahead, of which a batch may have 64.
-REFRESH_AHEAD_CHILDREN = sa.text("""
-UPDATE actions c SET remaining_deps = (
-    SELECT count(*) FROM edges e
-    WHERE e.batch_id = c.batch_id AND e.input_key = c.input_key AND (
-        SELECT p.state FROM actions p WHERE p.batch_id = e.batch_id AND p.input_key = e.parent_key
-    ) <> 'done'
-)
-WHERE c.batch_id = :batch_id AND c.input_key = ANY(ARRAY(
-    SELECT input_key FROM edges WHERE batch_id = :batch_id AND parent_key = :key
-)) AND c.state = 'running' AND c.ahead = 'ahead' AND c.remaining_deps > 0
-RETURNING c.remaining_deps
-""")
-
-
-# Revoke the leases of the running actions claimed ahead of one of :keys, and of those claimed ahead of them, sending
-# them back to waiting without the attempt counting. Their parents went back to waiting, so they could only wait out
-# their limit, holding a worker and a slot of the cap; when a parent is re-queued, its outputs they may have taken are
-# gone too. They gave up nothing themselves, so they aren't abandoned: once their unfinished parents run again they
-# may be claimed ahead again, or the rest of a long chain would be built one link at a time after a single retry
-# above it. Each revoke costs the ancestor that went back to waiting an attempt or an interruption, or abandons it.
-# An action claimed ahead of :keys has one as a parent, or one any number of generations up across parents that were
-# claimed ahead too, running or since done (an action keeps ``ahead`` once done): not only ``ahead_depth`` of them,
-# since parents that finish before their own parents make their children generation 0, and the children's claims
-# ahead then reach further up. The walk keeps no distance, so it reaches each ancestor once whatever the number of
-# paths to it. The batch's few running actions claimed ahead are read first and each is tested by its edges, so the
-# statement reads no more than those whatever the planner guesses of a batch inserted since its last statistics; a
-# join here would be planned over all the batch's edges.
-REVOKE_AHEAD = sa.text("""
-WITH RECURSIVE ahead_running AS MATERIALIZED (
-    SELECT a.batch_id, a.input_key, ARRAY(
-        SELECT e.parent_key FROM edges e WHERE e.batch_id = a.batch_id AND e.input_key = a.input_key
-    ) AS parents
-    FROM actions a WHERE a.batch_id = :batch_id AND a.state = 'running' AND a.ahead = 'ahead'
-), revoked(input_key) AS (
-    SELECT c.input_key FROM ahead_running c WHERE EXISTS (
-        WITH RECURSIVE up(input_key) AS (
-            SELECT parent_key FROM unnest(c.parents) AS parent_key
-            UNION
-            SELECT e.parent_key FROM up u
-            CROSS JOIN LATERAL unnest(ARRAY(
-                SELECT e.parent_key FROM edges e WHERE e.batch_id = c.batch_id AND e.input_key = u.input_key
-            )) AS e(parent_key)
-            WHERE (
-                SELECT p.ahead FROM actions p WHERE p.batch_id = c.batch_id AND p.input_key = u.input_key
-            ) = 'ahead'
-        )
-        SELECT 1 FROM up WHERE input_key = ANY(CAST(:keys AS text[]))
-    )
-    UNION
-    SELECT c.input_key FROM revoked r CROSS JOIN ahead_running c WHERE r.input_key = ANY(c.parents)
-), unleased AS (
-    UPDATE actions SET state = 'waiting', ahead = 'no', attempts = attempts - 1
-    WHERE batch_id = :batch_id AND input_key = ANY(ARRAY(SELECT input_key FROM revoked)) RETURNING input_key
-)
-DELETE FROM leases WHERE batch_id = :batch_id AND input_key = ANY(ARRAY(SELECT input_key FROM unleased))
-RETURNING attempt_token
-""")
-# Cancel :key of batch :id and its unfinished descendants, with their leases. Each step reads one action's children
-# by key (edges_parent), and the actions and leases are matched by key: a join with edges was planned, for a batch
-# inserted since the last statistics, as a scan of all of its edges per descendant, tens of seconds under the
-# batch's lock.
-SKIP_DESCENDANTS = sa.text("""
-WITH RECURSIVE blocked(input_key) AS (
-    SELECT CAST(:key AS text)
-    UNION
-    SELECT e.input_key FROM blocked p CROSS JOIN LATERAL unnest(ARRAY(
-        SELECT e.input_key FROM edges e WHERE e.batch_id = :id AND e.parent_key = p.input_key
-    )) AS e(input_key)
-), skipped AS (
-    UPDATE actions SET state = 'cancelled', last_failure = :reason, failure_detail = NULL
-    WHERE batch_id = :id AND input_key = ANY(ARRAY(SELECT input_key FROM blocked))
-    AND state IN ('waiting', 'ready', 'running') RETURNING input_key
-)
-DELETE FROM leases WHERE batch_id = :id AND input_key = ANY(ARRAY(SELECT input_key FROM skipped))
-RETURNING attempt_token
-""")
-
-
 @dataclass
 class _AheadRead:
     """AHEAD_CANDIDATES read from ``at``, as (batch, input key, tier, priority, (critical depth, descendants), whether
@@ -719,27 +638,6 @@ class _AheadTurn:
 
     lock: asyncio.Lock
     claims: int = 0
-
-
-# The unfinished, unclaimed build actions of other running batches with the same key and spec as a build whose lease
-# just ended, which the lease held back; see CLAIM_ACTION. Copies with another spec (a forced, traced or untimed build
-# has the same keys as a plain one) weren't held. Read by primary key, a probe per running batch: no index leads with
-# input_key.
-PEERS = sa.text("""
-SELECT batch_id, tier, state,
-    (SELECT ahead_cap IS NOT NULL FROM batches WHERE id = actions.batch_id) AS ahead_batch
-FROM actions
-WHERE batch_id = ANY(ARRAY(SELECT id FROM batches WHERE state = 'running' AND id <> :batch_id))
-AND input_key = :input_key AND spec_sha256 = :spec_sha256 AND class = 'build' AND state IN ('waiting', 'ready')
-""")
-# Mark done the copies of :keys in batch :batch_id, each with its log of :logs, that no claim took; see
-# Coordinator._finish_peers.
-FINISH_PEERS = sa.text("""
-UPDATE actions SET state = 'done', log_sha256 = u.log, last_failure = NULL, failure_detail = NULL
-FROM unnest(CAST(:keys AS text[]), CAST(:logs AS text[])) AS u(input_key, log)
-WHERE actions.batch_id = :batch_id AND actions.input_key = u.input_key AND actions.state IN ('waiting', 'ready')
-RETURNING actions.input_key
-""")
 
 
 class RankEntry(NamedTuple):
@@ -795,92 +693,6 @@ class _Claimed:
     hold: "tuple[tuple[UUID, str], Hold] | None" = None
     tier: str = ""  # a build's, claimed from a shared ranking
     contention: "_Contention | None" = None  # logged once its lease commits; see Coordinator._contention
-
-
-# Lock a built action :key of batch :batch_id and its children, in key order, returning nothing. A build's result holds
-# its batch only shared (see Coordinator.complete), so builds of one batch finish at once: each takes every action
-# row it writes in this one statement and in one order, so no two wait on each other, a child claimed ahead included.
-# Its parents' recount then runs once the child's other parents that finished meanwhile committed, and sees them done.
-# Keys read by edges_parent; each row probed by primary key, the batch hidden from the planner as in
-# CLAIM_AHEAD_ACTION, since a batch inserted since the last statistics would have it read the whole batch.
-LOCK_BUILT = sa.text("""
-SELECT 1 FROM unnest(ARRAY[CAST(:key AS text)] || ARRAY(
-    SELECT input_key FROM edges WHERE batch_id = :batch_id AND parent_key = :key
-)) AS k(input_key)
-JOIN actions a ON a.batch_id = (SELECT CAST(:batch_id AS uuid)) AND a.input_key = k.input_key
-ORDER BY a.input_key FOR UPDATE OF a
-""")
-
-# A batch's first unfinished action, in the order of actions_batch_unfinished; see FINISH_IF_DONE.
-FIRST_UNFINISHED = sa.text(
-    "SELECT input_key FROM actions WHERE batch_id = :id AND state IN ('waiting', 'ready', 'running') "
-    "ORDER BY input_key LIMIT 1"
-)
-# The running batches FINISH_IF_DONE would end, which a build's result left running when the coordinator stopped
-# between the result's commit and the finish that follows it.
-FINISHED_RUNNING = sa.text(
-    "SELECT id FROM batches b WHERE state = 'running' AND failure IS NULL AND (SELECT input_key FROM actions "
-    "WHERE batch_id = b.id AND state IN ('waiting', 'ready', 'running') ORDER BY input_key LIMIT 1) IS NULL"
-)
-PEAK_COVERED = sa.text(
-    "SELECT peak_rss_mb >= :peak FROM peak_hints WHERE package = :package AND theory = :theory AND profile = :profile"
-)
-# Lower a theory's peak hint that places it on the high tier to :peak; see Coordinator._record_peak.
-LOWER_PEAK = sa.text(
-    "UPDATE peak_hints SET peak_rss_mb = :peak, updated_at = now() "
-    "WHERE package = :package AND theory = :theory AND profile = :profile AND peak_rss_mb >= :standard_tier_mb"
-)
-
-# End a running batch that has no unfinished action left: done, or failed with its failed builds. Run after every
-# completion, so the check is one entry of actions_batch_unfinished however many actions the batch finished. It looks
-# for the batch's first unfinished action in the index's order rather than for any: with no order asked for, the
-# database scans the table for one whenever unfinished actions look common, and reads every row a batch near its end
-# finished. A batch the deadline failed (``fail_overdue``) waits for its workers' logs, not for this.
-FINISH_IF_DONE = sa.text(
-    "UPDATE batches SET (state, failure) = (SELECT "
-    "CASE WHEN count(*) = 0 THEN 'done' ELSE 'failed' END, "
-    "string_agg(theory || ': ' || COALESCE(last_failure, 'internal') || "
-    "COALESCE(': ' || failure_detail, ''), '; ' ORDER BY theory, input_key) "
-    "FROM actions WHERE batch_id = :id AND class = 'build' AND state = 'failed') "
-    "WHERE id = :id AND state = 'running' AND failure IS NULL AND (SELECT input_key FROM actions "
-    "WHERE batch_id = :id AND state IN ('waiting', 'ready', 'running') ORDER BY input_key LIMIT 1) IS NULL"
-)
-
-# The unfinished actions by state, tier and class, for the queue counts, and only the ready and running ones, which
-# are all burst demand needs: the scale check runs every sweep, and waiting actions can outnumber the others many
-# times over. Literal states, so the partial index actions_unfinished serves both.
-# Both also count the running actions claimed ahead that wait for a parent (WAITING_AHEAD), as state ``ahead``, for
-# burst_demand: they hold a worker but no burst worker should start for them alone. Not those that published their
-# outline or start on their parents' outlines: they work while their parents finish.
-# Both also count, as state ``claimable``, the ready builds a claim could take, for the deferral of claims
-# (Coordinator._defers): one per key and spec, as single-flight leases those once, and none another batch's live
-# lease holds back, as CLAIM_ACTION takes none.
-COUNT_CLAIMABLE = (
-    "SELECT 'claimable', c.tier, c.class, false, count(DISTINCT (c.input_key, c.spec_sha256)) FROM actions c "
-    "WHERE c.state = 'ready' AND c.class = 'build' "
-    f"AND (c.input_key, c.spec_sha256) NOT IN {sql.LEASED_SPECS} GROUP BY c.tier, c.class"
-)
-COUNT_UNFINISHED = sa.text(
-    "SELECT a.state, a.tier, a.class, b.priority > 0, count(*) FROM actions a "
-    "JOIN batches b ON b.id = a.batch_id "
-    "WHERE a.state IN ('waiting', 'ready', 'running') "
-    "GROUP BY a.state, a.tier, a.class, b.priority > 0 "
-    "UNION ALL SELECT 'ahead', a.tier, a.class, b.priority > 0, count(*) FROM actions a "
-    f"JOIN batches b ON b.id = a.batch_id WHERE {sql.WAITING_AHEAD.format(w='a')} "
-    "GROUP BY a.tier, a.class, b.priority > 0 "
-    f"UNION ALL {COUNT_CLAIMABLE}"
-)
-COUNT_ACTIVE = sa.text(
-    "SELECT state, tier, class, false, count(*) FROM actions "
-    "WHERE state IN ('ready', 'running') GROUP BY state, tier, class "
-    "UNION ALL SELECT 'ahead', w.tier, w.class, false, count(*) FROM actions w "
-    f"WHERE {sql.WAITING_AHEAD.format(w='w')} GROUP BY w.tier, w.class "
-    f"UNION ALL {COUNT_CLAIMABLE}"
-)
-BURST_DEMAND = sa.text(
-    "SELECT at, workers FROM burst_demand "
-    "WHERE at >= CAST(:now AS timestamptz) - make_interval(secs => :hold) ORDER BY at"
-)
 
 
 class ClaimRank(NamedTuple):
@@ -3053,7 +2865,7 @@ class Coordinator:
         async with self.engine.connect() as conn:
             return list(
                 await conn.execute(
-                    PEERS,
+                    sql.PEERS,
                     {"batch_id": batch_id, "input_key": action.input_key, "spec_sha256": action.spec_sha256},
                 )
             )
@@ -3080,7 +2892,7 @@ class Coordinator:
             if await self._lock_batch(conn, batch_id) == "running":
                 done = list(
                     await conn.scalars(
-                        FINISH_PEERS,
+                        sql.FINISH_PEERS,
                         {"batch_id": batch_id, "keys": list(queued), "logs": [log for log, _ in queued.values()]},
                     )
                 )
@@ -3338,7 +3150,7 @@ class Coordinator:
                 self.outlined_tokens.pop(token, None)
                 return False
             if built:
-                await conn.execute(LOCK_BUILT, {"batch_id": batch_id, "key": lease.input_key})
+                await conn.execute(sql.LOCK_BUILT, {"batch_id": batch_id, "key": lease.input_key})
             action = (
                 await conn.execute(
                     sa.text(
@@ -3401,7 +3213,7 @@ class Coordinator:
                 await conn.execute(sql.REFRESH_CHILDREN, {"batch_id": batch_id, "keys": [action.input_key]})
                 if action.ahead_batch:
                     refreshed = (
-                        await conn.execute(REFRESH_AHEAD_CHILDREN, {"batch_id": batch_id, "key": action.input_key})
+                        await conn.execute(sql.REFRESH_AHEAD_CHILDREN, {"batch_id": batch_id, "key": action.input_key})
                     ).all()
                     unblocked = any(child.remaining_deps == 0 for child in refreshed)
                     if self.settings.ahead_depth != 1:
@@ -3829,7 +3641,7 @@ class Coordinator:
             async with self.engine.begin() as conn:
                 if await self._lock_batch(conn, batch_id) != "running":
                     continue
-                if (await conn.execute(FINISH_IF_DONE, {"id": batch_id})).rowcount:
+                if (await conn.execute(sql.FINISH_IF_DONE, {"id": batch_id})).rowcount:
                     pass  # Its last build committed but it wasn't ended yet (see _finish_when_done): done, not overdue.
                 elif not await conn.scalar(
                     sa.text("SELECT EXISTS (SELECT 1 FROM leases WHERE batch_id = :id)"), {"id": batch_id}
@@ -3882,7 +3694,7 @@ class Coordinator:
         leased = self.leased.copy()
         async with self.engine.connect() as conn:
             samples = await self._burst_samples(conn, self.clock())
-            counts = await self._counts(conn, COUNT_UNFINISHED)
+            counts = await self._counts(conn, sql.COUNT_UNFINISHED)
         self._count_ready(counts, leased)
         now = self.clock()
         self._forget_silent_hosts(now)
@@ -4025,7 +3837,7 @@ class Coordinator:
         async with self.scale_lock:
             leased = self.leased.copy()
             async with self.engine.connect() as conn:
-                counts = await self._counts(conn, COUNT_ACTIVE)
+                counts = await self._counts(conn, sql.COUNT_ACTIVE)
             self._count_ready(counts, leased)
             now = self.clock()
             self._forget_silent_hosts(now)
@@ -4058,7 +3870,7 @@ class Coordinator:
         return _burst_demand_window(self.settings.scale_down_hold_s, self.settings.scale_up_hold_s)
 
     async def _burst_samples(self, conn: AsyncConnection, now: datetime) -> list[tuple[datetime, int]]:
-        rows = await conn.execute(BURST_DEMAND, {"now": now, "hold": self._burst_demand_history_s})
+        rows = await conn.execute(sql.BURST_DEMAND, {"now": now, "hold": self._burst_demand_history_s})
         return [(at, workers) for at, workers in rows]
 
     def _held_burst_target(self, samples: list[tuple[datetime, int]], now: datetime) -> int:
@@ -4434,7 +4246,7 @@ class Coordinator:
             {"batch_id": batch_id, "input_key": input_key},
         )
         if ahead_batch and requeued.rowcount:
-            self._forget_outlined(await conn.scalars(REVOKE_AHEAD, {"batch_id": batch_id, "keys": [input_key]}))
+            self._forget_outlined(await conn.scalars(sql.REVOKE_AHEAD, {"batch_id": batch_id, "keys": [input_key]}))
         await conn.execute(sql.REFRESH_KEYS, {"batch_id": batch_id, "keys": [input_key]})
         await conn.execute(sql.REFRESH_CHILDREN, {"batch_id": batch_id, "keys": [input_key]})
 
@@ -4482,7 +4294,7 @@ class Coordinator:
         waits for a running parent, so it is revoked (REVOKE_AHEAD), and the action, if it was claimed
         ahead itself, is no longer one ahead (an abandoned one stays abandoned)."""
         if ahead_batch:
-            self._forget_outlined(await conn.scalars(REVOKE_AHEAD, {"batch_id": batch_id, "keys": [input_key]}))
+            self._forget_outlined(await conn.scalars(sql.REVOKE_AHEAD, {"batch_id": batch_id, "keys": [input_key]}))
             await conn.execute(
                 sa.text(
                     "UPDATE actions SET ahead = 'no' "
@@ -4509,14 +4321,14 @@ class Coordinator:
         )
 
     async def _finish_if_done(self, conn: AsyncConnection, batch_id: UUID) -> None:
-        await conn.execute(FINISH_IF_DONE, {"id": batch_id})
+        await conn.execute(sql.FINISH_IF_DONE, {"id": batch_id})
 
     async def _finish_when_done(self, batch_id: UUID) -> None:
         """End ``batch_id`` once a build's result committed, if nothing is left unfinished. The builds of a batch
         finish at once, each holding the batch shared and seeing the others unfinished, so the batch is ended after
         their commits, under its lock alone: the last to commit sees every other done."""
         async with self.engine.connect() as conn:
-            if await conn.scalar(FIRST_UNFINISHED, {"id": batch_id}) is not None:
+            if await conn.scalar(sql.FIRST_UNFINISHED, {"id": batch_id}) is not None:
                 return
         async with self.engine.begin() as conn:
             if await self._lock_batch(conn, batch_id) == "running":
@@ -4527,7 +4339,7 @@ class Coordinator:
         """End the running batches with nothing left unfinished: those whose last build's result committed before
         the coordinator stopped and ended it (see _finish_when_done)."""
         async with self.engine.connect() as conn:
-            finished = list(await conn.scalars(FINISHED_RUNNING))
+            finished = list(await conn.scalars(sql.FINISHED_RUNNING))
         for batch_id in finished:
             async with self.engine.begin() as conn:
                 if await self._lock_batch(conn, batch_id) == "running":
@@ -4550,7 +4362,7 @@ class Coordinator:
     async def _skip(self, conn: AsyncConnection, batch_id: UUID, input_key: str, reason: str) -> None:
         """Skip a blocked action and its descendants, revoking any leases left by a requeued parent."""
         self._forget_outlined(
-            await conn.scalars(SKIP_DESCENDANTS, {"id": batch_id, "key": input_key, "reason": reason})
+            await conn.scalars(sql.SKIP_DESCENDANTS, {"id": batch_id, "key": input_key, "reason": reason})
         )
 
     async def _fail_batch(self, conn: AsyncConnection, batch_id: UUID, input_key: str, failure: str) -> None:
@@ -4603,10 +4415,10 @@ class Coordinator:
         hint = {"package": package, "theory": theory, "profile": profile, "peak": peak}
         async with self.engine.begin() as conn:
             if lower and (
-                await conn.execute(LOWER_PEAK, hint | {"standard_tier_mb": self.settings.standard_tier_mb})
+                await conn.execute(sql.LOWER_PEAK, hint | {"standard_tier_mb": self.settings.standard_tier_mb})
             ).rowcount:
                 return
-            if await conn.scalar(PEAK_COVERED, hint):
+            if await conn.scalar(sql.PEAK_COVERED, hint):
                 return
             await conn.execute(
                 sa.text(

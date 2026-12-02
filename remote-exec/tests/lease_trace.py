@@ -53,7 +53,8 @@ from sqlalchemy.dialects.postgresql.asyncpg import AsyncAdapt_asyncpg_cursor
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from remote_exec import coordinator as coordinator_module
-from remote_exec.coordinator import REVOKE_AHEAD, Coordinator
+from remote_exec.coordinator import Coordinator
+from remote_exec.coordinator.sql import REVOKE_AHEAD
 
 OUTPUT = "REMOTE_EXEC_LEASE_TRACE"
 MARK = "lease_trace"
