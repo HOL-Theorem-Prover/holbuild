@@ -15118,7 +15118,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                   deeper checkpoint, on a short heap, resumes before the
                   decline is judged: a decline would replay the theory. *)
                val short_listed =
-                 if resumes andalso short_heap_entry false text then SOME (listed candidates) else NONE
+                 if resumes andalso short_heap_entry (#modules ctx) text then SOME (listed candidates) else NONE
                val (prefixes, others) =
                  case short_listed of
                      SOME (listed_candidates, true) => leading_prefixes listed_candidates
@@ -17169,12 +17169,18 @@ fun unstored_modules listing expected =
 val cone_modules = ref (NONE : string list option)
 val store_missing_modules = ref (NONE : int option)
 
+fun store_lists_base_theories tc =
+  file_exists (Path.concat (module_store tc, module_store_base_theories))
+
+(* NONE while the store doesn't list its base theories: the names would
+   include theories the base state has, for which no module exists. *)
 fun cone_module_names root tc wanted =
   case !cone_modules of
-      SOME names => names
+      SOME names => SOME names
     | NONE =>
-        let val names = map #1 (#expected (expected_modules root tc wanted))
-        in cone_modules := SOME names; names end
+        if store_lists_base_theories tc
+        then (cone_modules := SOME (map #1 (#expected (expected_modules root tc wanted))); !cone_modules)
+        else NONE
 
 fun count_store_missing store names =
   store_missing_modules := SOME (length (unstored_modules (map Path.file (HolbuildCache.children store)) names))
@@ -17215,27 +17221,30 @@ fun heap_decline_record tc {key, heap, entry = _} =
 (* Whether declines_short_heap may decline FOUND, judged without naming
    its cone's modules, which needs the dependencies' files: the entry is
    short, the toolchain writes modules, the host's store holds one at
-   least, and no action on the host has declined that heap before. *)
+   least and lists its base theories, and no action on the host has
+   declined that heap before. *)
 fun may_decline_short_heap tc found =
   module_writer_supported tc andalso short_heap_entry true (#entry found) andalso
   List.exists (Option.isSome o module_file_theory_part o Path.file) (HolbuildCache.children (module_store tc)) andalso
+  store_lists_base_theories tc andalso
   not (path_exists (heap_decline_record tc found))
 
 fun declines_short_heap root tc wanted found =
   may_decline_short_heap tc found andalso
-  let
-    val store = module_store tc
-    val names = cone_module_names root tc wanted
-    val _ = count_store_missing store names
-    val record = heap_decline_record tc found
-    val min = module_writer_min_missing ()
-  in
-    length names >= min andalso valOf (!store_missing_modules) < min andalso reserve_heap_decline record andalso
-    (declining_heap := SOME record;
-     add_restore_step "rstheapdeclinen" 1;
-     HolbuildStatus.message_stdout "declined the shared deps-loaded heap: it lacks theory modules this host has\n";
-     true)
-  end
+  (case cone_module_names root tc wanted of
+       NONE => false
+     | SOME names =>
+         let
+           val _ = count_store_missing (module_store tc) names
+           val record = heap_decline_record tc found
+           val min = module_writer_min_missing ()
+         in
+           length names >= min andalso valOf (!store_missing_modules) < min andalso reserve_heap_decline record andalso
+           (declining_heap := SOME record;
+            add_restore_step "rstheapdeclinen" 1;
+            HolbuildStatus.message_stdout "declined the shared deps-loaded heap: it lacks theory modules this host has\n";
+            true)
+         end)
   handle e => (warn ("kept the shared deps-loaded heap: " ^ General.exnMessage e); false)
 
 (* Gives the restore's decline, if any, back, for a run that preloaded
@@ -19022,10 +19031,10 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
             fun captured_missing () =
               case !captured_heap_modules of
                   SOME {modules, ...} =>
-                    (let val names = cone_module_names root tc {deps = #deps spec, loads = #loads spec}
-                     in SOME {missing = length (unstored_modules (map (Path.file o #2) modules) names),
-                              cone = length names}
-                     end
+                    (Option.map
+                       (fn names => {missing = length (unstored_modules (map (Path.file o #2) modules) names),
+                                     cone = length names})
+                       (cone_module_names root tc {deps = #deps spec, loads = #loads spec})
                      handle e => (warn ("theory modules not counted: " ^ General.exnMessage e); NONE))
                 | NONE => NONE
 

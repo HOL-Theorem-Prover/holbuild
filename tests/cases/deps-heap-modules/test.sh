@@ -271,11 +271,14 @@ resumed() {
   fi
 }
 worker_modules=$worker/theory-modules
-# B's first run on W, whose store is empty, publishes a heap that loads
-# none of its cone's modules, and says how many it lacks.  With a store
-# that has them, the next B on W declines that heap, preloads afresh and
-# replaces it.  (The cone is small: tests lower the threshold to 1.)
+# A's run on W, sharing no heap, leaves W's store listing its base
+# theories, without a module of B's cone.  B's first run on W then
+# publishes a heap that loads none of its cone's modules, and says how
+# many it lacks.  With a store that has them, the next B on W declines
+# that heap, preloads afresh and replaces it.  (The cone is small: tests
+# lower the threshold to 1.)
 export HOLBUILD_TEST_MODULE_MIN_MISSING=1
+deps=' ' exec_theory A prime unshared
 edit_b short
 exec_theory B short
 short_entry=$(grep -lx 'holbuild-shared-heap-v1' "$tmpdir"/remote/ac/*)
@@ -325,6 +328,34 @@ for heap in $published; do
   grep -qx "PUT /cas/$(sha256sum "$heap" | cut -d' ' -f1)" <<< "$publish_requests" ||
     { echo "B's heap publish didn't put the heap $heap" >&2; exit 1; }
 done
+
+# A store that doesn't list its base theories yet can't tell which of the
+# cone's theories the base state has.  B's heap that loads A's module from
+# it is published with no count, and W, once its store lists them, keeps
+# that heap.
+export HOLBUILD_TEST_MODULE_MIN_MISSING=1
+base_lists=$(find "$worker_modules" -name base-theories)
+for list in $base_lists; do mv "$list" "$list.unlisted"; done
+rm -f "$short_entry"
+rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
+edit_b nolist
+exec_theory B nolist
+grep -q ' module ' "$short_entry" && ! grep -q '^missing=' "$short_entry" ||
+  { echo "the heap saved before the store listed its base theories is marked short:" >&2; cat "$short_entry" >&2; exit 1; }
+if grep -qE '^phase-ms=(.*,)?depsmissn:' "$tmpdir/nolist-B.result"; then
+  echo "nolist-B counted missing modules:" >&2; cat "$tmpdir/nolist-B.result" >&2; exit 1
+fi
+for list in $base_lists; do
+  if [[ -f $list ]]; then rm "$list.unlisted"; else mv "$list.unlisted" "$list"; fi
+done
+rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
+edit_b haslist
+exec_theory B haslist
+unset HOLBUILD_TEST_MODULE_MIN_MISSING
+resumed haslist-B
+if grep -qE '^phase-ms=(.*,)?rstheapdeclinen:' "$tmpdir/haslist-B.result"; then
+  echo "haslist-B declined the heap nolist-B published:" >&2; cat "$tmpdir/haslist-B.result" >&2; exit 1
+fi
 
 # W loses its stores. The first cache node for A's module returns 404.
 # Restore must fetch the recorded module from the other cache node.
