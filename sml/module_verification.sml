@@ -16,10 +16,6 @@ local
     in if PosixFS.ST.isReg st then SOME (Stat.ident_of_stat st) else NONE end
     handle OS.SysErr _ => NONE | Overflow => NONE
 
-  fun stamp_text ({dev, ino, size, mtime_ns, ctime_ns} : Stat.ident) =
-    String.concatWith "\t"
-      [dev, ino, Int.toString size, LargeInt.toString mtime_ns, LargeInt.toString ctime_ns, ""]
-
   fun id_text NONE = "-"
     | id_text (SOME id) = String.toString id
 
@@ -31,7 +27,7 @@ local
 
   fun load record stamp =
     let val text = Stat.read_text record
-        val prefix = stamp_text stamp
+        val prefix = Stat.ident_text stamp ^ "\t"
     in
       if not (String.isPrefix prefix text) then NONE
       else case String.fields (fn c => c = #"\t") (String.extract (text, size prefix, NONE)) of
@@ -47,7 +43,7 @@ local
     (* Never recreate the module store if cache eviction removed it. *)
     ((FS.mkDir directory
       handle e as OS.SysErr (_, SOME code) => if code = Posix.Error.exist then () else raise e);
-     Stat.write_text_atomically record (stamp_text stamp ^ sha256 ^ "\t" ^ id_text id))
+     Stat.write_text_atomically record (Stat.ident_text stamp ^ "\t" ^ sha256 ^ "\t" ^ id_text id))
     handle IO.Io _ => () | OS.SysErr _ => ()
 in
   (* Read the ID from the same header the saved state's loader checks. *)

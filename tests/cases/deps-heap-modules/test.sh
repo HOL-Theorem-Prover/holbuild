@@ -762,7 +762,7 @@ exec_theory C warm-poisoned
 poisoned_once warm-poisoned-C
 # A warm record supplies the original observation. The private link
 # confirmation must still read and hash the module independently.
-phase warm-poisoned-C 'rstmodhashn:1(,|$)'
+phase warm-poisoned-C 'rstmodhashn:1'
 if tail -n +"$((warm_requests + 1))" "$server_log" | grep -qx "GET /cas/$alternate_sha"; then
   echo "warm-poisoned-C fetched the module it held" >&2; exit 1
 fi

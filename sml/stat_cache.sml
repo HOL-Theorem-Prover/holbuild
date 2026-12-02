@@ -158,10 +158,12 @@ fun load {path} =
     new_instance true (SOME path) entries
   end
 
-fun entry_line (path, ({dev, ino, size, mtime_ns, ctime_ns} : ident, hash)) =
-  String.concat
-    [String.toString path, "\t", dev, "\t", ino, "\t", Int.toString size, "\t",
-     LargeInt.toString mtime_ns, "\t", LargeInt.toString ctime_ns, "\t", hash, "\n"]
+fun ident_text ({dev, ino, size, mtime_ns, ctime_ns} : ident) =
+  String.concatWith "\t"
+    [dev, ino, Int.toString size, LargeInt.toString mtime_ns, LargeInt.toString ctime_ns]
+
+fun entry_line (path, (ident, hash)) =
+  String.toString path ^ "\t" ^ ident_text ident ^ "\t" ^ hash ^ "\n"
 
 fun prune_missing_entries (instance : instance) =
   with_lock instance
