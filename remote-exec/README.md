@@ -70,8 +70,9 @@ on a connection of their own (at most 4 at a time); nothing in the line changes 
 
 For each attempt that failed for `memory` it logs a `memory attempt` line: the batch, theory, input key, attempt of how
 many, whether it is retried, the action's tier and the worker's tiers, the record's `memory-cause` and `max-heap-mb`,
-the host (`boot8`) and worker, the age of the host's last report and its available and total memory, leases and
-`memory_short` in it, the other leases on the host, the checkpoint the attempt resumed from (its `resdepsn`, `resctxn`,
+the host (`boot8`) and worker, the age of the host's last report and its available and total memory, lease count
+(`leases`), reserved memory in MiB (`reserved_mb`) and `memory_short`, the other leases on the host, the checkpoint
+the attempt resumed from (its `resdepsn`, `resctxn`,
 `resfpn`, `resboundary` and `resstepn` phases) and the shared checkpoints it published (`pubckptn`). A retry's result,
 built or failed, memory included, logs a `memory retry outcome` line, as does a lease of it that expires and costs the
 attempt (`failure=lease-expired`); one that costs no attempt (a declined claim, a refunded interruption, an input the
