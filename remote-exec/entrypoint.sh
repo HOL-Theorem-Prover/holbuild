@@ -1,5 +1,5 @@
 #!/bin/sh
-# entrypoint.sh coordinator [uvicorn options] | migrate | worker [worker.py options] | COMMAND...
+# entrypoint.sh coordinator [uvicorn options] | migrate | worker [options] | COMMAND...
 set -eu
 
 # A remote cache credential given as the curl config's text goes to a file only this user can read.

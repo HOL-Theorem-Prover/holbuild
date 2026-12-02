@@ -488,12 +488,8 @@ fun nonnegative_real label text =
       SOME n => n
     | NONE => raise Error (label ^ " must be a non-negative number, got " ^ HolbuildHash.quote text)
 
-fun tactic_timeout_value text =
-  let val seconds = nonnegative_real "--tactic-timeout" text
-  in if seconds <= 0.0 then NONE else SOME seconds end
-
-fun heavy_tactic_timeout_value text =
-  let val seconds = nonnegative_real "--heavy-tactic-timeout" text
+fun tactic_timeout_value flag text =
+  let val seconds = nonnegative_real flag text
   in if seconds <= 0.0 then NONE else SOME seconds end
 
 fun proof_scope_value text =
@@ -548,6 +544,14 @@ fun split_options parse initial args =
     loop initial [] args
   end
 
+fun split_value flag missing read initial args =
+  let
+    fun parse state (name, _, _) =
+      if name = flag then ReadValue (missing, read) else Keep state
+  in
+    split_options parse initial args
+  end
+
 fun read_operand missing read =
   ReadValue (missing, fn value =>
     if String.isPrefix "-" value then raise Error missing else read value)
@@ -579,15 +583,12 @@ fun split_flags args =
        ("--all-checkpoints", all_checkpoints), ("--fail-fast", fail_fast),
        ("--check-only", check_only), ("--no-checkpoint-saves", no_checkpoint_saves)] args
     (* Early switches are removed even where a later scan would read a value. *)
-    fun checkpoint _ ("--checkpoint-seconds", _, _) =
-          ReadValue ("--checkpoint-seconds requires SECONDS", nonnegative_real "--checkpoint-seconds")
-      | checkpoint seconds _ = Keep seconds
     val (checkpoint_seconds, args) =
-      split_options checkpoint HolbuildBuildExec.default_checkpoint_seconds args
-    fun heavy_timeout _ ("--heavy-tactic-timeout", _, _) =
-          ReadValue ("--heavy-tactic-timeout requires SECONDS", SOME o heavy_tactic_timeout_value)
-      | heavy_timeout timeout _ = Keep timeout
-    val (heavy_tactic_timeout, args) = split_options heavy_timeout NONE args
+      split_value "--checkpoint-seconds" "--checkpoint-seconds requires SECONDS"
+        (nonnegative_real "--checkpoint-seconds") HolbuildBuildExec.default_checkpoint_seconds args
+    val (heavy_tactic_timeout, args) =
+      split_value "--heavy-tactic-timeout" "--heavy-tactic-timeout requires SECONDS"
+        (SOME o tactic_timeout_value "--heavy-tactic-timeout") NONE args
 
     val dry_run = ref false
     val watch = ref false
@@ -640,7 +641,7 @@ fun split_flags args =
             ReadValue ("--proof-scope requires root or all", fn scope => proof_scope := proof_scope_value scope)
         | ("--tactic-timeout", _) =>
             ReadValue ("--tactic-timeout requires SECONDS", fn seconds =>
-              (tactic_timeout := tactic_timeout_value seconds; tactic_timeout_set := true))
+              (tactic_timeout := tactic_timeout_value "--tactic-timeout" seconds; tactic_timeout_set := true))
         | _ =>
             if String.isPrefix "--" arg then raise Error ("unknown build option: " ^ arg)
             else Keep ()
@@ -1164,13 +1165,8 @@ fun load_project () =
   apply_project_local_remote_cache_config (HolbuildProject.discover ())
   handle HolbuildProject.Error msg => raise Error msg
 
-fun context (tc : HolbuildToolchain.t) args =
+fun context (tc : HolbuildToolchain.t) =
   let
-    val _ =
-      case args of
-          [] => ()
-        | ["--trknl"] => ()
-        | _ => raise Error "usage: holbuild context [--trknl]"
     val project = load_project ()
     val resolution = {kernel_variant = #kernel_variant tc}
     val _ = HolbuildProjectGraph.resolve
@@ -3119,11 +3115,8 @@ fun split_build_priority args =
              SOME n => if n <= 2147483647 then n else raise Error "--priority must be between 0 and 2147483647"
            | NONE => raise Error "--priority must be between 0 and 2147483647")
       else raise Error ("invalid --priority: " ^ value ^ "; expected an integer between 0 and 2147483647")
-    fun option _ ("--priority", _, _) =
-          ReadValue ("--priority requires an integer between 0 and 2147483647", SOME o parse)
-      | option priority _ = Keep priority
   in
-    split_options option NONE args
+    split_value "--priority" "--priority requires an integer between 0 and 2147483647" (SOME o parse) NONE args
   end
 
 (* --speculative-loading[=N]: how many theories of a batch may load ahead of
@@ -4450,7 +4443,6 @@ fun reject_json command =
 fun dispatch tc jobs args =
   case args of
       [] => build tc jobs []
-    | "context" :: rest => (reject_json "context"; context tc rest)
     | "execution-plan" :: rest => (reject_json "execution-plan"; execution_plan_command tc rest)
     | "check" :: rest => (reject_json "check"; check_command tc jobs rest)
     | "build" :: rest => build tc jobs rest
@@ -4571,21 +4563,15 @@ fun context_toolchain_for kernel_variant holdir maxheap =
     {holdir = "", maxheap = maxheap, kernel_variant = kernel_variant}
   end
 
-fun parse_context_args args =
+fun parse_kernel_variant command args =
   case args of
       [] => HolbuildHolToolchainConfig.StandardKernel
     | ["--trknl"] => HolbuildHolToolchainConfig.TracingKernel
-    | _ => raise Error "usage: holbuild context [--trknl]"
-
-fun parse_buildhol_args args =
-  case args of
-      [] => HolbuildHolToolchainConfig.StandardKernel
-    | ["--trknl"] => HolbuildHolToolchainConfig.TracingKernel
-    | _ => raise Error "usage: holbuild buildhol [--trknl]"
+    | _ => raise Error ("usage: holbuild " ^ command ^ " [--trknl]")
 
 fun buildhol holdir maxheap jobs args =
   let
-    val kernel_variant = parse_buildhol_args args
+    val kernel_variant = parse_kernel_variant "buildhol" args
     val project = load_project ()
     val _ = reject_holdir holdir
     val holdir = project_hol_holdir kernel_variant jobs project
@@ -4608,40 +4594,6 @@ fun exec_action_command maxheap jobs args =
     val args = split_switches
       [("--sweep-only", sweep_only), ("--pipeline", pipeline), ("--last-host", last_host),
        ("--answer-before-upload", answer_before_upload), ("--share-deps-heap", deps_heap_only)] args
-    fun parse {spec, result, spec_file, limit, reserve, floor, share} (name, value, arg) =
-      case (name, value) of
-          ("--result", NONE) =>
-            ReadValue ("--result requires FILE", fn file =>
-              {spec = spec, result = SOME file, spec_file = spec_file, limit = limit, reserve = reserve,
-               floor = floor, share = share})
-        | ("--spec-file", NONE) =>
-            ReadValue ("--spec-file requires FILE", fn file =>
-              {spec = spec, result = result, spec_file = SOME file, limit = limit, reserve = reserve,
-               floor = floor, share = share})
-        | ("--cache-limit-gb", NONE) =>
-            ReadValue ("--cache-limit-gb requires N", fn n =>
-              {spec = spec, result = result, spec_file = spec_file, limit = SOME (gb "--cache-limit-gb" n),
-               reserve = reserve, floor = floor, share = share})
-        | ("--cache-reserve-gb", NONE) =>
-            ReadValue ("--cache-reserve-gb requires N", fn n =>
-              {spec = spec, result = result, spec_file = spec_file, limit = limit,
-               reserve = SOME (gb "--cache-reserve-gb" n), floor = floor, share = share})
-        | ("--cache-min-free-gb", NONE) =>
-            ReadValue ("--cache-min-free-gb requires N", fn n =>
-              {spec = spec, result = result, spec_file = spec_file, limit = limit, reserve = reserve,
-               floor = gb "--cache-min-free-gb" n, share = share})
-        | ("--share-heaps", NONE) =>
-            Consume {spec = spec, result = result, spec_file = spec_file, limit = limit, reserve = reserve,
-                     floor = floor, share = true}
-        | _ =>
-            if String.isPrefix "-" arg then raise Error ("unknown exec-action option: " ^ arg)
-            else
-              case spec of
-                  NONE =>
-                    Consume {spec = SOME arg, result = result, spec_file = spec_file, limit = limit,
-                             reserve = reserve, floor = floor, share = share}
-                | SOME _ => raise Error "exec-action takes one SPEC-SHA256"
-
     val ahead_parents = ref []
     val checkout = ref (NONE : string option)
     fun ahead_parent text =
@@ -4662,36 +4614,53 @@ fun exec_action_command maxheap jobs args =
               end)
         | ("--ahead-wait-seconds", NONE) =>
             ReadValue ("--ahead-wait-seconds requires N", fn n =>
-              case Int.fromString n of
-                  SOME seconds =>
-                    if seconds > 0 then HolbuildBuildExec.ahead_wait_limit := Time.fromSeconds (IntInf.fromInt seconds)
-                    else raise Error "--ahead-wait-seconds must be a positive integer"
-                | NONE => raise Error "--ahead-wait-seconds must be a positive integer")
+              HolbuildBuildExec.ahead_wait_limit :=
+                Time.fromSeconds (IntInf.fromInt (positive_int "--ahead-wait-seconds" n)))
         | ("--checkout", NONE) => ReadValue ("--checkout requires ID", fn id => checkout := SOME id)
         | _ => Keep ()
-    val ((), remaining) = split_options take_ahead () args
-    val ({spec, result, spec_file, limit, reserve, floor, share}, _) =
-      split_options parse
-        {spec = NONE, result = NONE, spec_file = NONE, limit = NONE, reserve = NONE, floor = 0,
-         share = !deps_heap_only} remaining
+    val (_, remaining) = split_options take_ahead () args
+
+    val spec = ref NONE
+    val result = ref NONE
+    val spec_file = ref NONE
+    val limit = ref NONE
+    val reserve = ref NONE
+    val floor = ref 0
+    val share = ref (!deps_heap_only)
+    fun parse () (name, value, arg) =
+      case (name, value) of
+          ("--result", NONE) => ReadValue ("--result requires FILE", fn file => result := SOME file)
+        | ("--spec-file", NONE) => ReadValue ("--spec-file requires FILE", fn file => spec_file := SOME file)
+        | ("--cache-limit-gb", NONE) =>
+            ReadValue ("--cache-limit-gb requires N", fn n => limit := SOME (gb "--cache-limit-gb" n))
+        | ("--cache-reserve-gb", NONE) =>
+            ReadValue ("--cache-reserve-gb requires N", fn n => reserve := SOME (gb "--cache-reserve-gb" n))
+        | ("--cache-min-free-gb", NONE) =>
+            ReadValue ("--cache-min-free-gb requires N", fn n => floor := gb "--cache-min-free-gb" n)
+        | ("--share-heaps", NONE) => set_flag share
+        | _ =>
+            if String.isPrefix "-" arg then raise Error ("unknown exec-action option: " ^ arg)
+            else if Option.isSome (!spec) then raise Error "exec-action takes one SPEC-SHA256"
+            else (spec := SOME arg; Consume ())
+    val _ = split_options parse () remaining
 
     val _ =
       if !deps_heap_only andalso List.exists (fn arg => arg = "--share-heaps") args then
         raise Error "exec-action takes --share-heaps or --share-deps-heap, not both"
       else ()
     val cache_cap =
-      case limit of
+      case !limit of
           SOME limit =>
-            {limit_bytes = limit, reserve_bytes = Option.getOpt (reserve, limit div 10), min_free_bytes = floor}
+            {limit_bytes = limit, reserve_bytes = Option.getOpt (!reserve, limit div 10), min_free_bytes = !floor}
         | NONE => raise Error "exec-action requires --cache-limit-gb N"
     val _ =
       if not (!sweep_only) then ()
-      else if Option.isSome spec then raise Error "exec-action --sweep-only takes no SPEC-SHA256"
+      else if Option.isSome (!spec) then raise Error "exec-action --sweep-only takes no SPEC-SHA256"
       else
         (HolbuildBuildExec.sweep_worker_cache cache_cap;
          TextIO.flushOut TextIO.stdErr;
          Posix.Process.exit 0w0)
-    val spec = case spec of SOME s => s | NONE => raise Error "exec-action requires SPEC-SHA256"
+    val spec = case !spec of SOME s => s | NONE => raise Error "exec-action requires SPEC-SHA256"
     fun toolchain {git, rev, kernel = _} =
       let
         val _ = HolbuildActionSandbox.require_trusted_repository {git = git, rev = rev}
@@ -4711,7 +4680,7 @@ fun exec_action_command maxheap jobs args =
     val code =
       (HolbuildRemoteCacheConfig.setup_client ();
        HolbuildBuildExec.exec_action
-         {spec_sha256 = spec, spec_file = spec_file, result_file = result, cache_cap = cache_cap, share_heaps = share,
+         {spec_sha256 = spec, spec_file = !spec_file, result_file = !result, cache_cap = cache_cap, share_heaps = !share,
           deps_heap_only = !deps_heap_only,
           toolchain = toolchain, ahead_parents = rev (!ahead_parents), pipeline = !pipeline,
           last_host = !last_host, checkout = !checkout, answer_before_upload = !answer_before_upload})
@@ -4755,7 +4724,8 @@ fun dispatch_with_options {holdir, source_dir, cache_dir, remote_cache, jobs, ma
           exec_action_command maxheap jobs rest)
      | "goalfrag-plan" :: _ => raise Error "goalfrag-plan has been removed; use execution-plan THEORY:THEOREM"
      | "context" :: rest =>
-         dispatch (context_toolchain_for (parse_context_args rest) holdir maxheap) jobs args
+         let val tc = context_toolchain_for (parse_kernel_variant "context" rest) holdir maxheap
+         in reject_json "context"; context tc end
      | _ =>
          let
            val _ =

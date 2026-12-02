@@ -3106,7 +3106,10 @@ async def test_a_memory_attempt_is_logged_with_its_host_and_its_retry_with_how_i
 ) -> None:
     caplog.set_level(logging.INFO, logger="uvicorn.memory")
     batch_id = await submit(http, ["a", "b"])
-    host = {**asdict(make_host_report("1f2e3d4c-host")), "mem_available": 3 << 30, "mem_total": 16 << 30}
+    host = {
+        **asdict(make_host_report("1f2e3d4c-host", mem_available=3 << 30, reserved=5 << 30, leases=3)),
+        "mem_total": 16 << 30,
+    }
     claimed = []
     for worker in ("1f2e3d4c/w1", "1f2e3d4c/w2"):
         response = await post_claim(http, {"tier": "standard", "worker": worker, "host": host})
@@ -3122,8 +3125,8 @@ async def test_a_memory_attempt_is_logged_with_its_host_and_its_retry_with_how_i
     assert memory_lines(caplog) == [
         f"memory attempt batch={batch_id} theory=pkg:a input_key={input_key('a')} attempt=1/3 retry=1 tier=standard "
         "worker_tiers=standard cause=kernel-oom max_heap_mb=12000 host=1f2e3d4c worker=1f2e3d4c/w1 host_age_s=0 "
-        "mem_available_mb=3072 mem_total_mb=16384 leases_mb=0 memory_short=0 other_leases=1 resumed=0,1,0,7,0 "
-        "published=0",
+        "mem_available_mb=3072 mem_total_mb=16384 leases=3 reserved_mb=5120 memory_short=0 other_leases=1 "
+        "resumed=0,1,0,7,0 published=0",
         f"memory retry outcome batch={batch_id} theory=pkg:a attempt=2 after=1 status=built failure=-",
     ]
 

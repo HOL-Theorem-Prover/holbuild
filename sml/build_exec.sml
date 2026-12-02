@@ -3562,7 +3562,7 @@ fun nondefault_source_name (action : theory_action) =
   then NONE
   else SOME (#source_name action)
 
-fun theorem_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key source_name source proof_ir_plans (boundaries : HolbuildTheoryCheckpoints.boundary list) =
+fun theorem_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key source_name source (proof_ir_plans : (string * string) option list) (boundaries : HolbuildTheoryCheckpoints.boundary list) =
   let
     (* The hash of the source before each theorem, in one pass over it. *)
     val pre_theorem_hashes =
@@ -3679,7 +3679,7 @@ fun checkpoint_timeout_satisfies requested_timeout path =
         proof_timeout_field_satisfies false requested_timeout
           (parse_proof_timeout_field (KV.lines text) "proof_timeout")
 
-fun theorem_context_checkpoint_exists requested_timeout base checkpoint =
+fun theorem_context_checkpoint_exists requested_timeout base (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
   let val deps_loaded = deps_loaded_path base (#deps_key checkpoint)
   in
     deps_checkpoint_exists deps_loaded (#deps_key checkpoint) andalso
@@ -3691,7 +3691,7 @@ fun theorem_context_checkpoint_exists requested_timeout base checkpoint =
     checkpoint_timeout_satisfies requested_timeout (#context_path checkpoint)
   end
 
-fun declaration_context_checkpoint_exists requested_timeout base checkpoint =
+fun declaration_context_checkpoint_exists requested_timeout base (checkpoint : HolbuildTheoryCheckpoints.declaration_checkpoint) =
   let val deps_loaded = deps_loaded_path base (#deps_key checkpoint)
   in
     deps_checkpoint_exists deps_loaded (#deps_key checkpoint) andalso
@@ -4522,7 +4522,7 @@ fun source_context_resume_message logical source_file source_text kind safe_name
     ["from: " ^ kind ^ " checkpoint after " ^ safe_name,
      "continuing at: " ^ source_location_text source_file source_text boundary]
 
-fun failed_prefix_resume_message logical checkpoint step_count =
+fun failed_prefix_resume_message logical (checkpoint : HolbuildTheoryCheckpoints.checkpoint) step_count =
   checkpoint_resume_message logical
     ["from: failed-prefix checkpoint in " ^ #safe_name checkpoint,
      "restoring proof-ir prefix with " ^ Int.toString step_count ^ " successful leaf steps"]
@@ -4530,7 +4530,7 @@ fun failed_prefix_resume_message logical checkpoint step_count =
 (* CONTEXTS: whether the resumed run saves theorem and definition contexts:
    not on a failed prefix with no deps_loaded under it, since a context is
    reused only on a current deps_loaded. *)
-fun failed_prefix_resume_source policy contexts timeout_marker source_name source checkpoints declaration_checkpoints terminations checkpoint =
+fun failed_prefix_resume_source policy contexts timeout_marker source_name source checkpoints declaration_checkpoints terminations (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
   let
     val runtime_config =
       {checkpoint_enabled = theorem_saves_enabled policy,
@@ -7551,7 +7551,7 @@ fun pipelinable (options : build_options) project plan node =
 
 (* Deferred proofs run in the context their goal was stated in, which needs
    the context-taking tactics of TC's HOL. *)
-fun has_context_tactics tc =
+fun has_context_tactics (tc : HolbuildToolchain.t) =
   String.isSubstring "val TAC_PROOF_in" (read_text (Path.concat(#holdir tc, "src/1/Tactical.sig")))
   handle IO.Io _ => false
 
@@ -7601,7 +7601,7 @@ fun unoutline_path root run_dir path =
    where the real build does.  HolbuildDeferred fails any other deferred
    proof that suspends.  A `Resume` block that names `smlname` stays too
    (deferrable_proof). *)
-fun deferred_source groups source_text boundaries =
+fun deferred_source groups source_text (boundaries : HolbuildTheoryCheckpoints.boundary list) =
   let
     val deferral =
       proof_deferrals groups source_text
@@ -7949,21 +7949,14 @@ fun predicted_theory_loads {root, cwd, holdir, base = {loaded, path}, resolve, p
       {parents = map (drop_suffix "Theory") fringe, mldeps = literal_ml_dependencies source_text}
   end
 
-(* The child's report of what its base context loaded and where it looks. *)
 fun read_base_report path =
   let
-    val lines = String.tokens (fn c => c = #"\n") (read_text path)
-    fun field prefix = List.mapPartial (fn line => if String.isPrefix prefix line then SOME (String.extract (line, size prefix, NONE)) else NONE) lines
+    val lines = KV.lines (read_text path)
+    fun field prefix = List.mapPartial (KV.strip_prefix prefix) lines
   in
     {loaded = field "loaded ", path = field "path "}
   end
 
-(* The file the child evaluates first: the runtime, the recording loader and
-   LOAD_LINES under it, which pass through the stand-ins, and a last step
-   that waits for exec-action to write the files the child evaluates next. *)
-(* Writes the stand-in for late parent NAME at load stem STEM: its .uo
-   loads PREDICTED, its predicted manifest, between the runtime's enter and
-   wait steps, which keep their files in DIR. *)
 fun write_stand_in {dir, name, stem, predicted} =
   let
     fun marker file = Path.concat (dir, file)
@@ -8133,49 +8126,94 @@ fun with_outline_watch stage on_outline f =
 
 exception AheadAbandoned of string
 
-(* Starts the theory child of a pipelined build in STAGE ahead of LATE, its
-   parents still being built, as exec-action --ahead-parent does: the child
-   loads its other ancestors at once, and in each late parent's place its
-   stand-in at STAND_IN (the parent's predicted manifest between an enter and
-   a wait step), whose wait step lets the load go on once ARRIVED, polled,
-   gives the parent's load stem.  Then RUN builds the theory, joining the
-   child, which logs to LOG_DIR as RUN would.  The markers go in DIR.  Raises AheadAbandoned when ARRIVED raises
-   it or the child's load differs from what the parents' manifests name.
-   The child runs on this thread, so stopping this thread's children stops
-   it; RUN runs on another. *)
+fun prepare_ahead_child tc root loads {stage, dir, share} =
+  let
+    val preload = Path.concat (stage, "holbuild-ahead-preload.sml")
+    val _ = write_ahead_preload
+      {load_lines = map (theory_load_line root) loads, dir = dir, share = share, path = preload}
+    val files =
+      map (fn name => Path.concat (stage, name))
+        ["holbuild-child-policy.sml", "holbuild-ahead-preload.sml", "holbuild-preload.sml",
+         script_start_file, "holbuild-export-theory.sml"]
+  in
+    fn outcome => fn context =>
+      outcome :=
+        SOME ((let val {load_context, base_context, log} = context ()
+               in
+                 run_hol_files_to_log tc load_context ahead_child_oom_score stage stage base_context
+                   files "holbuild-build.log" (SOME log) "hol run failed while building theory script";
+                 NONE
+               end)
+              handle e => SOME e)
+  end
+
+fun drop_ahead_marker marker name = write_text (marker name) ""
+
+fun publish_ahead_stand_ins marker make parents =
+  let val base = read_base_report (marker "base-loaded")
+      val memo = ref (Binarymap.mkDict String.compare)
+  in
+    List.app (make base memo) parents;
+    drop_ahead_marker marker "stand-ins"
+  end
+
+fun ahead_manifests f = List.app f [".ui", ".uo"]
+
+fun deliver_ahead_parent marker stem name =
+  (ahead_manifests (fn suffix => copy_binary (stem ^ suffix) (marker (name ^ suffix)));
+   drop_ahead_marker marker ("arrived-" ^ name))
+
+fun ahead_child_done outcome = Option.isSome (!outcome)
+fun ahead_pause () = OS.Process.sleep (Time.fromMilliseconds 50)
+fun await_ahead_child outcome = while not (ahead_child_done outcome) do ahead_pause ()
+
+fun ahead_abandonment marker =
+  let val path = marker "abandoned"
+  in if file_exists path then SOME (read_text path) else NONE end
+
+fun stopped_ahead_child marker outcome what =
+  case (ahead_abandonment marker, !outcome) of
+      (SOME reason, _) => reason
+    | (NONE, SOME (SOME e)) => "the child stopped " ^ what ^ ": " ^ General.exnMessage e
+    | _ => "the child stopped " ^ what
+
+fun wait_for_ahead {ready, outcome, check, stopped, pause} =
+  let
+    fun wait () =
+      (check ();
+       if ready () then ()
+       else if ahead_child_done outcome then stopped ()
+       else (pause (); wait ()))
+  in wait () end
+
+fun finish_ahead_child marker outcome parents {replace, released, joined, abandon} =
+  (List.app (ahead_manifests o replace) parents;
+   drop_ahead_marker marker "ready";
+   released ();
+   await_ahead_child outcome;
+   joined ();
+   case (ahead_abandonment marker, !outcome) of
+       (SOME reason, _) => abandon reason
+     | (NONE, SOME (SOME e)) => raise e
+     | _ => ())
+
+(* The local scheduler cancels the caller thread's children. *)
 fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in, arrived}
                        (action : theory_action) stage log_dir run =
   let
     val _ = (prepare_theory_stage true false tc root action; remove_tree dir; ensure_dir dir)
     fun marker name = Path.concat (dir, name)
-    fun drop name = write_text (marker name) ""
-    val _ =
-      write_ahead_preload
-        {load_lines = map (theory_load_line root) (#loads action), dir = dir, share = false,
-         path = Path.concat (stage, "holbuild-ahead-preload.sml")}
-    val files =
-      map (fn name => Path.concat (stage, name))
-        ["holbuild-child-policy.sml", "holbuild-ahead-preload.sml", "holbuild-preload.sml",
-         script_start_file, "holbuild-export-theory.sml"]
+    val launch = prepare_ahead_child tc root (#loads action) {stage = stage, dir = dir, share = false}
     val child : exn option option ref = ref NONE
     val result = ref NONE
     val owner = Thread.self ()
-    fun child_done () = Option.isSome (!child)
-    fun pause () = OS.Process.sleep (Time.fromMilliseconds 50)
-    fun await_child () = if child_done () then () else (pause (); await_child ())
+    fun child_done () = ahead_child_done child
     fun stop_child () =
-      if child_done () then () else (HolbuildProcessGroup.kill_thread_children owner; pause (); stop_child ())
-    fun abandoned () = if file_exists (marker "abandoned") then SOME (read_text (marker "abandoned")) else NONE
-    fun abandon_stopped what =
-      raise AheadAbandoned
-        (case (abandoned (), !child) of
-             (SOME reason, _) => reason
-           | (NONE, SOME (SOME e)) => "the child stopped " ^ what ^ ": " ^ General.exnMessage e
-           | _ => "the child stopped " ^ what)
+      if child_done () then () else (HolbuildProcessGroup.kill_thread_children owner; ahead_pause (); stop_child ())
+    fun abandon reason = raise AheadAbandoned reason
+    fun abandon_stopped () = abandon (stopped_ahead_child marker child "before its parents arrived")
     fun wait_until ready =
-      if ready () then ()
-      else if child_done () then abandon_stopped "before its parents arrived"
-      else (pause (); wait_until ready)
+      wait_for_ahead {ready = ready, outcome = child, check = fn () => (), stopped = abandon_stopped, pause = ahead_pause}
     fun resolve name = Option.map (fn (stem, order) => (view_stem view stem, order)) (plan_load_stem plan name)
     fun load (LoadObject stem) = LoadObject (view_stem view (in_root root stem))
       | load other = other
@@ -8195,14 +8233,7 @@ fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in,
       handle e as AheadAbandoned _ => raise e
            | e => raise AheadAbandoned ("cannot predict the load manifest of " ^ logical_name parent ^ ": " ^
                                         General.exnMessage e)
-    fun arrive (parent, from) =
-      let val name = Path.file (stand_in parent)
-      in
-        copy_binary (from ^ ".ui") (marker (name ^ ".ui"));
-        copy_binary (from ^ ".uo") (marker (name ^ ".uo"));
-        drop ("arrived-" ^ name)
-      end
-    (* A late parent's child has reached its stand-in's wait step. *)
+    fun arrive (parent, from) = deliver_ahead_parent marker from (Path.file (stand_in parent))
     val seen_waiting = ref ([] : string list)
     fun note_waiting parent =
       let val name = Path.file (stand_in parent)
@@ -8219,34 +8250,23 @@ fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in,
           in
             List.app arrive came;
             if not (null came) then ()
-            else if child_done () then abandon_stopped "before its parents arrived"
-            else (List.app note_waiting pending; pause ());
+            else if child_done () then abandon_stopped ()
+            else (List.app note_waiting pending; ahead_pause ());
             poll (List.filter (not o has_come) pending)
           end
-    (* The late parents' own manifests in place of their stand-ins, for a
-       script that loads one itself. *)
-    fun replace_stand_ins () =
-      List.app
-        (fn parent =>
-            let val stem = stand_in parent and name = Path.file (stand_in parent)
-            in
-              List.app (fn suffix => write_object_manifest (stem ^ suffix) (lines_of (read_text (marker (name ^ suffix)))))
-                [".ui", ".uo"]
-            end)
-        late
+    fun replace parent =
+      let val stem = stand_in parent
+          val name = Path.file stem
+      in fn suffix => write_object_manifest (stem ^ suffix) (lines_of (read_text (marker (name ^ suffix))))
+      end
     fun join () =
       (wait_until (fn () => file_exists (marker "finishing"));
-       replace_stand_ins ();
-       drop "ready";
-       await_child ();
-       case (abandoned (), !child) of
-           (SOME reason, _) => raise AheadAbandoned reason
-         | (NONE, SOME (SOME e)) => raise e
-         | _ => ())
+       finish_ahead_child marker child late
+         {replace = replace,
+          released = fn () => (), joined = fn () => (), abandon = abandon})
     fun ahead () =
       (wait_until (fn () => file_exists (marker "base-loaded"));
-       List.app (write_parent_stand_in (read_base_report (marker "base-loaded")) (ref (Binarymap.mkDict String.compare))) late;
-       drop "stand-ins";
+       publish_ahead_stand_ins marker write_parent_stand_in late;
        poll late;
        set_attached_child (SOME join);
        run ())
@@ -8257,17 +8277,9 @@ fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in,
             in result := SOME (fn () => value) end
             handle e => (stop_child (); result := SOME (fn () => raise e)),
          [])
-    val _ =
-      child :=
-        (* Only a speculative child, whose policy has no checkpoint target,
-           loads ahead here. *)
-        SOME ((run_hol_files_to_log tc (source_load_context false "cold") ahead_child_oom_score stage stage base_context
-                 files "holbuild-build.log"
-                 (SOME (current_build_log log_dir))
-                 "hol run failed while building theory script";
-               NONE)
-              handle e => SOME e)
-    fun await_result () = case !result of SOME value => value () | NONE => (pause (); await_result ())
+    val _ = launch child (fn () =>
+      {load_context = source_load_context false "cold", base_context = base_context, log = current_build_log log_dir})
+    fun await_result () = case !result of SOME value => value () | NONE => (ahead_pause (); await_result ())
   in
     await_result ()
   end
@@ -19395,19 +19407,11 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
           List.concat
             (List.tabulate (length late, fn n => List.filter (fn parent => length (late_ancestors parent) = n) late))
         fun marker name = Path.concat (dir, name)
-        fun drop name = write_text (marker name) ""
-        val _ =
-          write_ahead_preload
-            {load_lines = map (theory_load_line root) (#loads spec), dir = dir,
-             (* As the plain preload's heap save: none unless it saves one,
-                and an action that shares no heap saves none. *)
+        val launch =
+          prepare_ahead_child tc root (#loads spec)
+            {stage = stage, dir = dir,
              share = not pipelined andalso share_heaps andalso saves_progress (spec_policy spec) andalso
-                     env_bool "HOLBUILD_SHARE_COMMON_DATA" true,
-             path = Path.concat (stage, "holbuild-ahead-preload.sml")}
-        val files =
-          map (fn name => Path.concat (stage, name))
-            ["holbuild-child-policy.sml", "holbuild-ahead-preload.sml", "holbuild-preload.sml",
-             script_start_file, "holbuild-export-theory.sml"]
+                     env_bool "HOLBUILD_SHARE_COMMON_DATA" true}
         val outcome : exn option option ref = ref NONE
         val started = Time.now ()
         val admission_before = !HolbuildMachineMemory.admission_ms
@@ -19416,20 +19420,13 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         val _ =
           Thread.fork
             (fn () =>
-                outcome :=
-                  SOME ((run_hol_files_to_log tc (source_load_context (not pipelined andalso #checkpoint_target spec) "cold")
-                           ahead_child_oom_score stage stage (toolchain_base_context tc) files "holbuild-build.log"
-                           (SOME (current_build_log (current_log_dir root package (#logical spec))))
-                           "hol run failed while building theory script";
-                         NONE)
-                        handle e => SOME e),
+                launch outcome (fn () =>
+                  {load_context = source_load_context (not pipelined andalso #checkpoint_target spec) "cold",
+                   base_context = toolchain_base_context tc,
+                   log = current_build_log (current_log_dir root package (#logical spec))}),
              [])
-        fun child_done () = Option.isSome (!outcome)
-        fun await_child () = if child_done () then () else (OS.Process.sleep (Time.fromMilliseconds 50); await_child ())
-        fun stop_child () = if child_done () then () else (HolbuildToolchain.cleanup_active_children (); await_child ())
-        fun abandoned () = if file_exists (marker "abandoned") then SOME (read_text (marker "abandoned")) else NONE
-        (* When each late parent arrived, and when the child was let past
-           the preload's barrier. *)
+        fun child_done () = ahead_child_done outcome
+        fun stop_child () = if child_done () then () else (HolbuildToolchain.cleanup_active_children (); await_ahead_child outcome)
         val arrivals = ref ([] : (string * Time.time) list)
         val released = ref (NONE : Time.time option)
         val waited_ms = ref (0 : LargeInt.int)
@@ -19457,22 +19454,18 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                       ("aheadload", LargeInt.max (0, ms (getOpt (!released, now), started) - wait - admission)) :: !phases
           end
         val deadline = Time.+ (started, !ahead_wait_limit)
-        (* Polls READY every INTERVAL while the child runs. *)
+        fun stopped what = (record_timings (); abandon (stopped_ahead_child marker outcome what))
         fun wait_until ready interval =
-          (check_cancelled ();
-           if ready () then ()
-           else if child_done () then
-             (record_timings ();
-              case (abandoned (), !outcome) of
-                  (SOME reason, _) => abandon reason
-                | (NONE, SOME (SOME e)) => abandon ("the child stopped before its parents arrived: " ^ General.exnMessage e)
-                | _ => abandon "the child stopped before its parents arrived")
-           else if Time.>= (Time.now (), deadline) then abandon "a late parent did not arrive in time"
-           else (OS.Process.sleep interval; wait_until ready interval))
+          wait_for_ahead
+            {ready = ready, outcome = outcome, check = check_cancelled,
+             stopped = fn () => stopped "before its parents arrived",
+             pause = fn () =>
+               if Time.>= (Time.now (), deadline) then abandon "a late parent did not arrive in time"
+               else OS.Process.sleep interval}
         val resolver = spec_resolver (theory_spec_deps spec)
         fun resolve name = Option.map (fn (s, order) => (in_root root s, order)) (resolver name)
         fun lib_load load = if CharVector.exists (fn c => c = #"/") load then in_root root load else load
-        fun stand_in ({stem, ...} : {target : string, stem : string, key : string}, parent : action_spec) base parents_memo =
+        fun stand_in base parents_memo ({stem, ...} : {target : string, stem : string, key : string}, parent : action_spec) =
           let
             val name = Path.file stem
             val parent_source = Path.concat (staging, name ^ ".source")
@@ -19495,28 +19488,17 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
           handle e as ActionFailed _ => raise e
                | e as HolbuildRemoteCache.Unavailable _ => raise e
                | e => abandon ("cannot predict the load manifest of " ^ Path.file stem ^ ": " ^ General.exnMessage e)
-        (* Each late parent's own manifests in place of its stand-in's, once
-           the preload is past the stand-ins, for a script that loads a late
-           parent itself. *)
-        (* The late parents loaded from their outlines, and those whose
-           outline doesn't match the parents in the root. *)
         val outlined = ref ([] : string list)
         val ignored = ref ([] : string list)
         fun is_outlined key = List.exists (fn k => k = key) (!outlined)
-        fun replace_stand_ins () =
-          List.app
-            (fn ({stem, key, ...}, _) =>
-               List.app
-                 (fn suffix =>
-                    let
-                      val staged = in_root (if is_outlined key then outline_staging else staging) stem ^ suffix
-                      val base = in_root root stem ^ suffix
-                    in copy_binary staged base; copy_binary staged (hfs_remapped_path base) end)
-                 [".ui", ".uo"])
-            late
+        fun replace ({stem, key, ...}, _) suffix =
+          let
+            val staged = in_root (if is_outlined key then outline_staging else staging) stem ^ suffix
+            val base = in_root root stem ^ suffix
+          in copy_binary staged base; copy_binary staged (hfs_remapped_path base) end
         fun await_preload () =
           if file_exists (marker "finishing") orelse child_done () then ()
-          else (check_cancelled (); OS.Process.sleep (Time.fromMilliseconds 50); await_preload ())
+          else (check_cancelled (); ahead_pause (); await_preload ())
         val arrived = ref ([] : string list)
         (* Restores the entry KEY of a late parent, its own or its outline's,
            in DIR: true if it records the parents the root has. *)
@@ -19562,14 +19544,11 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
               [".sig", ".sml", ".ui", ".uo"];
             List.app copy [".dat", ".sig", ".sml", ".tr.gz"]
           end
-        (* A late parent's entry restored in DIR, given to the child. *)
         fun arrive_from dir ({stem, key, ...} : {target : string, stem : string, key : string}) =
           let val name = Path.file stem
           in
             place dir stem;
-            copy_binary (in_root dir stem ^ ".ui") (marker (name ^ ".ui"));
-            copy_binary (in_root dir stem ^ ".uo") (marker (name ^ ".uo"));
-            drop ("arrived-" ^ name);
+            deliver_ahead_parent marker (in_root dir stem) name;
             arrived := key :: !arrived;
             arrivals := (name, Time.now ()) :: !arrivals;
             touch_scratch_blobs ()
@@ -19659,13 +19638,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
           let
             val cutoff =
               (wait_until (fn () => file_exists (marker "base-loaded")) (Time.fromMilliseconds 50);
-               let
-                 val base = read_base_report (marker "base-loaded")
-                 val parents_memo = ref (Binarymap.mkDict String.compare)
-               in
-                 List.app (fn parent => stand_in parent base parents_memo) late
-               end;
-               drop "stand-ins";
+               publish_ahead_stand_ins marker stand_in late;
                wait_until poll ahead_poll_interval;
                (* The late parents' manifests in the root are stand-ins. *)
                spec_early_cutoff_with
@@ -19719,34 +19692,20 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                empty_writable true;
                List.app ensure_dir (checkpoint_root :: writable_dirs);
                run_plain spec tc false false)
+            fun joined () =
+              (record_timings ();
+               (* holload leaves out the waits aheadwait reports. *)
+               last_child_start := Option.map (fn start => start + !waited_ms) (!last_child_start);
+               hol_children_ms := NONE)
+            fun join () =
+              (await_preload ();
+               if file_exists (marker "finishing") then () else stopped "before the end of its preload";
+               finish_ahead_child marker outcome late
+                 {replace = replace,
+                  released = fn () => released := SOME (Time.now ()), joined = joined, abandon = abandon})
             fun build_ahead pipelined =
               build spec tc false cutoff
-                (SOME {source_text = source_text,
-                       outlined = not (null (!outlined)), finals = finals,
-                       join = fn () =>
-                         (await_preload ();
-                          (* Stopping before the barrier is the load ahead
-                             failing, whatever stopped it; a plain retry
-                             reports what a plain build would. *)
-                          if file_exists (marker "finishing") then () else
-                            (record_timings ();
-                             case (abandoned (), !outcome) of
-                                 (SOME reason, _) => abandon reason
-                               | (NONE, SOME (SOME e)) =>
-                                   abandon ("the child stopped before the end of its preload: " ^ General.exnMessage e)
-                               | _ => abandon "the child stopped before the end of its preload");
-                          replace_stand_ins ();
-                          drop "ready";
-                          released := SOME (Time.now ());
-                          await_child ();
-                          record_timings ();
-                          (* holload leaves out the waits aheadwait reports. *)
-                          last_child_start := Option.map (fn start => start + !waited_ms) (!last_child_start);
-                          hol_children_ms := NONE;
-                          case (abandoned (), !outcome) of
-                              (SOME reason, _) => abandon reason
-                            | (NONE, SOME (SOME e)) => raise e
-                            | _ => ())})
+                (SOME {source_text = source_text, outlined = not (null (!outlined)), finals = finals, join = join})
                 pipelined
           in
             (* What a hit takes may not be what the parents' outlines
