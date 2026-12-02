@@ -13,15 +13,8 @@ source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
 background=()
 cleanup() {
-  # ${background[@]+...} keeps bash 3.2 (macOS) happy with an empty array under set -u.
-  for pid in ${background[@]+"${background[@]}"}; do
-    kill -KILL "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-  done
-  if [[ -n "${server_pid:-}" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
+  cleanup_pids KILL ${background[@]+"${background[@]}"}
+  cleanup_pids TERM "${server_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT

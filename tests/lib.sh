@@ -45,6 +45,16 @@ cleanup_temp_dir() {
   fi
 }
 
+# cleanup_pids SIGNAL [PID...]; pass arrays as ${pids[@]+"${pids[@]}"} under Bash 3.2 with set -u.
+cleanup_pids() {
+  local pid
+  for pid in ${2+"${@:2}"}; do
+    [[ -n "$pid" ]] || continue
+    kill "-$1" "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+}
+
 start_remote_cache_server() {
   local root=$1
   local state_dir=$2
