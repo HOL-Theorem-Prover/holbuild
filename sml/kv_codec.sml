@@ -1,7 +1,8 @@
 structure HolbuildKVCodec =
 struct
 
-fun render lines = String.concatWith "\n" lines ^ "\n"
+val join = String.concatWith "\n"
+fun render lines = join lines ^ "\n"
 fun lines text = String.tokens (fn c => c = #"\n") text
 
 fun field (key, value) = key ^ "=" ^ value
@@ -21,6 +22,12 @@ fun find key lines =
   in first lines end
 
 fun values key = List.mapPartial (value key)
+
+fun split_field text =
+  case Substring.position "=" (Substring.full text) of
+      (key, value) =>
+        if Substring.isEmpty value then NONE
+        else SOME (Substring.string key, Substring.string (Substring.triml 1 value))
 
 fun pair text =
   case String.fields (fn c => c = #"=") text of

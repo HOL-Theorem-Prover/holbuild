@@ -3,6 +3,7 @@ struct
 
 structure Path = OS.Path
 structure FS = OS.FileSys
+structure KV = HolbuildKVCodec
 
 exception Error of string
 exception ErrorWithDebugArtifacts of string * HolbuildStatus.debug_artifacts
@@ -179,7 +180,7 @@ fun script_base node =
   let val name = Path.file (source_file node)
   in HolbuildSourceIndex.drop_suffix ".sml" name end
 
-fun manifest_text lines = String.concatWith "\n" lines ^ "\n"
+val manifest_text = KV.render
 
 fun write_manifest path lines = write_text path (manifest_text lines)
 
@@ -949,13 +950,13 @@ fun extra_output_owner_fields (ExtraOutputOwner {package, source, logical}) =
   [package, source, logical]
 
 fun extra_output_claim_text owner output =
-  String.concatWith "\n"
+  KV.render
     ["holbuild-extra-output-owner-v1",
      HolbuildAnalysisProtocol.join ("owner" :: extra_output_owner_fields owner),
-     HolbuildAnalysisProtocol.join ["path", output]] ^ "\n"
+     HolbuildAnalysisProtocol.join ["path", output]]
 
 fun parse_extra_output_claim path text =
-  case String.tokens (fn c => c = #"\n") text of
+  case KV.lines text of
       [version, owner_line, path_line] =>
         (case (version, HolbuildAnalysisProtocol.split owner_line,
                 HolbuildAnalysisProtocol.split path_line) of
@@ -978,13 +979,13 @@ fun read_extra_output_claim project output =
   end
 
 fun extra_output_action_text owner outputs =
-  String.concatWith "\n"
+  KV.render
     (["holbuild-extra-output-action-v1",
       HolbuildAnalysisProtocol.join ("owner" :: extra_output_owner_fields owner)] @
-     map (fn output => HolbuildAnalysisProtocol.join ["path", output]) outputs) ^ "\n"
+     map (fn output => HolbuildAnalysisProtocol.join ["path", output]) outputs)
 
 fun parse_extra_output_action path expected_owner text =
-  case String.tokens (fn c => c = #"\n") text of
+  case KV.lines text of
       version :: owner_line :: output_lines =>
         (case (version, HolbuildAnalysisProtocol.split owner_line) of
              ("holbuild-extra-output-action-v1", ["owner", package, source, logical]) =>
@@ -1084,7 +1085,7 @@ fun record_materialized_extra_outputs project node outputs =
 fun drop_extra_output_records project packages =
   let
     fun record_package path =
-      case String.tokens (fn c => c = #"\n") (read_text path) of
+      case KV.lines (read_text path) of
           _ :: owner_line :: _ =>
             (case HolbuildAnalysisProtocol.split owner_line of
                  "owner" :: package :: _ => SOME package
@@ -1786,13 +1787,7 @@ fun merge_checkpoint_family_measurements index measurements =
     index
     measurements
 
-fun parse_index_root line =
-  let val prefix = "root="
-  in
-    if String.isPrefix prefix line then
-      String.fromString (String.extract(line, size prefix, NONE))
-    else NONE
-  end
+fun parse_index_root line = Option.mapPartial String.fromString (KV.value "root" line)
 
 fun parse_index_family_line line =
   case String.fields (fn c => c = #"\t") line of
@@ -1808,7 +1803,7 @@ fun parse_index_family_line line =
 
 fun read_checkpoint_index dir =
   let
-    val lines = String.tokens (fn c => c = #"\n") (read_text (checkpoint_index_path dir))
+    val lines = KV.lines (read_text (checkpoint_index_path dir))
     fun parse_families rows families =
       case rows of
           [] => SOME (rev families)
@@ -1850,10 +1845,10 @@ fun checkpoint_index_text ({dir, families, ...} : checkpoint_index) =
          IntInf.toString (Time.toNanoseconds mtime), "\t",
          IntInf.toString bytes]
   in
-    String.concatWith "\n"
+    KV.render
       ([checkpoint_index_header,
         "root=" ^ String.toString dir,
-        "created_by=holbuild"] @ map family_line (sorted_families_by_base families)) ^ "\n"
+        "created_by=holbuild"] @ map family_line (sorted_families_by_base families))
   end
 
 fun write_checkpoint_index_atomically (index as {dir, ...} : checkpoint_index) =
@@ -2505,7 +2500,7 @@ fun theorem_context_path_matches path
       ({context_path, ...} : HolbuildTheoryCheckpoints.checkpoint) =
   path = context_path
 
-fun theorem_failed_prefix_path path
+fun theorem_failed_prefix_path_matches path
       ({failed_prefix_path, ...} : HolbuildTheoryCheckpoints.checkpoint) =
   path = failed_prefix_path
 
@@ -2520,7 +2515,7 @@ fun remove_loaded_checkpoint_descendants base deps_key deps_loaded theorem_check
   if loaded_path = deps_loaded then
     remove_deps_checkpoint_family base deps_key deps_loaded
   else
-    case List.find (theorem_failed_prefix_path loaded_path) theorem_checkpoints of
+    case List.find (theorem_failed_prefix_path_matches loaded_path) theorem_checkpoints of
         SOME checkpoint => remove_checkpoint (#failed_prefix_path checkpoint)
       | NONE =>
           case List.find (theorem_context_path_matches loaded_path) theorem_checkpoints of
@@ -2647,23 +2642,14 @@ datatype proof_timeout_field =
   | ProofTimeoutPresent of real option
   | ProofTimeoutInvalid
 
-fun parse_present_proof_timeout_field prefix line =
-  if String.isPrefix prefix line then
-    case parse_timeout_text (String.extract(line, size prefix, NONE)) of
-        SOME timeout => ProofTimeoutPresent timeout
-      | NONE => ProofTimeoutInvalid
-  else ProofTimeoutInvalid
-
 fun parse_proof_timeout_field lines field_name =
-  let
-    val prefix = field_name ^ "="
-    val matching_lines = List.filter (String.isPrefix field_name) lines
-  in
-    case matching_lines of
-        [] => ProofTimeoutAbsent
-      | [line] => parse_present_proof_timeout_field prefix line
-      | _ => ProofTimeoutInvalid
-  end
+  case List.filter (String.isPrefix field_name) lines of
+      [] => ProofTimeoutAbsent
+    | [line] =>
+        (case Option.mapPartial parse_timeout_text (KV.value field_name line) of
+             SOME timeout => ProofTimeoutPresent timeout
+           | NONE => ProofTimeoutInvalid)
+    | _ => ProofTimeoutInvalid
 
 fun proof_timeout_field_satisfies allow_discrepancy requested field =
   case field of
@@ -2692,7 +2678,7 @@ fun extra_blob_role path = "extra:" ^ HolbuildAnalysisProtocol.escape path
 
 fun cache_manifest_text {input_key, sig_hash, sml_hash, dat_hash, trace_hash, extra_hashes,
                          parents, mldeps, proof_timeout} =
-  String.concatWith "\n"
+  KV.render
     (["holbuild-cache-action-v4",
       "input_key=" ^ input_key,
       "kind=theory",
@@ -2704,7 +2690,7 @@ fun cache_manifest_text {input_key, sig_hash, sml_hash, dat_hash, trace_hash, ex
       "blob sml " ^ sml_hash,
       "blob dat " ^ dat_hash] @
      (case trace_hash of NONE => [] | SOME hash => ["blob trace " ^ hash]) @
-     map (fn (path, hash) => "blob " ^ extra_blob_role path ^ " " ^ hash) extra_hashes) ^ "\n"
+     map (fn (path, hash) => "blob " ^ extra_blob_role path ^ " " ^ hash) extra_hashes)
 
 val cache_manifest_lines = HolbuildTheoryCacheManifest.cache_manifest_lines
 val valid_sha1_text = HolbuildTheoryCacheManifest.valid_sha1_text
@@ -3473,8 +3459,7 @@ fun runtime_files_identity header files =
     fun line rel =
       rel ^ " " ^ HolbuildHash.file_sha256 (Path.concat(HolbuildRuntimePaths.runtime_root (), rel))
   in
-    HolbuildToolchain.hash_text
-      (String.concatWith "\n" (header :: map line (sort_strings (unique_strings files))) ^ "\n")
+    HolbuildToolchain.hash_text (KV.render (header :: map line (sort_strings (unique_strings files))))
   end
 
 val runtime_identity_memo : string option ref = ref NONE
@@ -3502,7 +3487,7 @@ val termination_goal_schema = "in_tactic_v1"
 
 fun theorem_checkpoint_key {kind, name, safe_name, boundary, deps_key, proof_engine, prefix_hash} =
   HolbuildToolchain.hash_text
-    (String.concatWith "\n"
+    (KV.render
        ["holbuild-theorem-checkpoint-key-v2",
         "kind=" ^ kind,
         "name=" ^ name,
@@ -3513,11 +3498,11 @@ fun theorem_checkpoint_key {kind, name, safe_name, boundary, deps_key, proof_eng
         "prefix_key=" ^ prefix_hash,
         "theorem_locations=" ^ theorem_location_schema,
         "termination_goals=" ^ termination_goal_schema,
-        "runtime=" ^ runtime_identity ()] ^ "\n")
+        "runtime=" ^ runtime_identity ()])
 
 fun declaration_checkpoint_key {name, safe_name, boundary, deps_key, proof_engine, prefix_hash} =
   HolbuildToolchain.hash_text
-    (String.concatWith "\n"
+    (KV.render
        ["holbuild-declaration-checkpoint-key-v1",
         "name=" ^ name,
         "safe_name=" ^ safe_name,
@@ -3527,7 +3512,7 @@ fun declaration_checkpoint_key {name, safe_name, boundary, deps_key, proof_engin
         "prefix_key=" ^ prefix_hash,
         "theorem_locations=" ^ theorem_location_schema,
         "termination_goals=" ^ termination_goal_schema,
-        "runtime=" ^ runtime_identity ()] ^ "\n")
+        "runtime=" ^ runtime_identity ()])
 
 fun proof_timeout_field proof_timeout = ("proof_timeout", timeout_text proof_timeout)
 
@@ -3545,18 +3530,14 @@ fun theorem_checkpoint_ok kind deps_key proof_engine proof_timeout prefix_hash c
 fun theorem_header_hash source theorem_start tactic_start =
   HolbuildToolchain.hash_text (String.substring(source, theorem_start, tactic_start - theorem_start))
 
-(* Checkpoints save state from running the script up to a boundary.  Besides
-   the source prefix, that run may have read the node's extra inputs, so
-   their contents are part of the prefix identity, and the theorems it saved
-   carry the script's recorded path, so a path other than the package default
-   is too.  Without either the key is the plain source prefix hash. *)
+(* Saved theorem locations retain a source path that differs from the package default. *)
 fun script_prefix_key NONE NONE source_prefix_hash = source_prefix_hash
   | script_prefix_key inputs_key source_name source_prefix_hash =
       HolbuildToolchain.hash_text
-        (String.concat
-           (["holbuild-script-prefix-v1\nsource_prefix=", source_prefix_hash, "\n"] @
-            (case inputs_key of SOME key => ["extra_inputs=", key, "\n"] | NONE => []) @
-            (case source_name of SOME name => ["source_name=", name, "\n"] | NONE => [])))
+        (KV.render
+           (["holbuild-script-prefix-v1", "source_prefix=" ^ source_prefix_hash] @
+            (case inputs_key of SOME key => ["extra_inputs=" ^ key] | NONE => []) @
+            (case source_name of SOME name => ["source_name=" ^ name] | NONE => [])))
 
 fun failed_prefix_diagnostic_key proof_engine = proof_engine ^ ":finish_goal_state_v3"
 (* Failed-prefix heaps retain the proof runtime and its compiled tactic refs. *)
@@ -3663,7 +3644,7 @@ fun dependency_input_context_key toolchain_key plan keys node =
        relevant map entries in the memo discriminator, not just the toolchain:
        their hash, since the plan keeps the discriminator of every node and
        their text lists the node's whole closure. *)
-    val context_id = HolbuildToolchain.hash_text (String.concatWith "\n" (toolchain_key :: project_lines))
+    val context_id = HolbuildToolchain.hash_text (KV.join (toolchain_key :: project_lines))
   in
     case HolbuildBuildPlan.cached_dependency_context_key plan node context_id of
         SOME key => key
@@ -3671,28 +3652,16 @@ fun dependency_input_context_key toolchain_key plan keys node =
           let
             val key =
               HolbuildToolchain.hash_text
-                (String.concatWith "\n"
+                (KV.render
                    (* Deps heaps contain the heap runtime, so they are keyed
                       on it.  Artifact action keys don't depend on it. *)
                    (["holbuild-dependency-context-v4",
                      "toolchain_key=" ^ toolchain_key,
-                     "runtime=" ^ heap_runtime_identity ()] @ project_lines @ preload_order_lines plan node) ^ "\n")
+                     "runtime=" ^ heap_runtime_identity ()] @ project_lines @ preload_order_lines plan node))
           in
             HolbuildBuildPlan.remember_dependency_context_key plan node context_id key;
             key
           end
-  end
-
-fun metadata_lines text = String.tokens (fn c => c = #"\n") text
-
-fun metadata_value key lines =
-  let val prefix = key ^ "="
-  in
-    first_some (fn line =>
-                  if String.isPrefix prefix line then
-                    SOME (String.extract(line, size prefix, NONE))
-                  else NONE)
-               lines
   end
 
 fun checkpoint_ok_matches path fields = HolbuildCheckpointStore.ok_matches warn path fields
@@ -3708,7 +3677,7 @@ fun checkpoint_timeout_satisfies requested_timeout path =
       NONE => timeout_satisfies requested_timeout legacy_default_proof_timeout
     | SOME text =>
         proof_timeout_field_satisfies false requested_timeout
-          (parse_proof_timeout_field (metadata_lines text) "proof_timeout")
+          (parse_proof_timeout_field (KV.lines text) "proof_timeout")
 
 fun theorem_context_checkpoint_exists requested_timeout base checkpoint =
   let val deps_loaded = deps_loaded_path base (#deps_key checkpoint)
@@ -3775,13 +3744,8 @@ fun failed_prefix_metadata path =
   case current_metadata (path ^ ".meta") of
       NONE => NONE
     | SOME text =>
-        let val lines = String.tokens (fn c => c = #"\n") text
-            fun value key =
-              let val prefix = key ^ "="
-              in first_some (fn line =>
-                   if String.isPrefix prefix line then SOME (String.extract(line, size prefix, NONE)) else NONE)
-                   lines
-              end
+        let val lines = KV.lines text
+            fun value key = KV.find key lines
         in
           case (value "proof_ir_failed_prefix_version", value "step_count", value "prefix_end",
                 value "path", value "focus", value "prefix_signature", value "history_count") of
@@ -3797,9 +3761,9 @@ fun failed_prefix_metadata path =
         end
 
 fun without_proof_timeout text =
-  String.concatWith "\n"
+  KV.render
     (List.filter (fn line => not (String.isPrefix "proof_timeout=" line))
-                 (metadata_lines text)) ^ "\n"
+                 (KV.lines text))
 
 fun checkpoint_ok_text_matches_ordered requested_timeout path expected_text =
   checkpoint_exists path andalso
@@ -4052,8 +4016,6 @@ fun files_sha256_in_parallel paths =
     List.concat (Array.foldr op:: [] hashes)
   end
 
-(* The output digests of NODES, hashing all their files in one batch.  A node
-   with a missing output gets none. *)
 fun output_digests toolchain_key plan nodes =
   let
     val parts =
@@ -4067,7 +4029,7 @@ fun output_digests toolchain_key plan nodes =
             end
             handle _ => NONE)
         nodes
-    (* A .dat by the hash its children record (hol_dat_hash), the rest by content. *)
+    (* Use the .dat digest HOL records in its children. *)
     fun is_dat (role, _) = role = "dat" orelse role = "remapped dat"
     val hashes =
       files_sha256_in_parallel
@@ -4089,7 +4051,7 @@ fun output_digests toolchain_key plan nodes =
           in
             (node,
              HolbuildToolchain.hash_text
-               (String.concatWith "\n" ("holbuild-output-digest-v1" :: lines @ file_lines) ^ "\n")) ::
+               (KV.render ("holbuild-output-digest-v1" :: lines @ file_lines))) ::
             digest rest hashes
           end
   in
@@ -4105,7 +4067,6 @@ fun remember_output_digests toolchain_key plan nodes =
     digests
   end
 
-(* deps_output_key, with FRESH computing the digests the memo lacks. *)
 fun deps_output_key_with fresh plan node =
   let
     val deps = HolbuildBuildPlan.transitive_project_deps plan node
@@ -4125,14 +4086,11 @@ fun deps_output_key_with fresh plan node =
   in
     if List.all Option.isSome lines then
       SOME (HolbuildToolchain.hash_text
-              (String.concatWith "\n" ("holbuild-deps-output-v1" :: map valOf lines) ^ "\n"))
+              (KV.render ("holbuild-deps-output-v1" :: map valOf lines)))
     else NONE
   end
 
-(* A hash of everything NODE loads from its project dependencies: the output
-   digest of each node in its closure.  NONE when an output is missing.
-   Digests are memoized for the build; build_one forgets a node's digest when
-   it finishes, since only then are its outputs final. *)
+(* build_one invalidates the digest after the outputs become final. *)
 fun deps_output_key toolchain_key plan node =
   deps_output_key_with (remember_output_digests toolchain_key plan) plan node
 
@@ -4141,10 +4099,6 @@ fun deps_output_key toolchain_key plan node =
 fun probe_deps_output_key toolchain_key plan node =
   deps_output_key_with (output_digests toolchain_key plan) plan node
 
-(* The key of a theory's loaded dependencies (deps_loaded.save and the
-   checkpoints above it).  Keyed on what the dependencies produced, so an edit
-   that leaves their outputs unchanged keeps the dependents' checkpoints; on
-   their input keys when an output is missing. *)
 fun dependency_context_key toolchain_key plan keys node =
   case deps_output_key toolchain_key plan node of
       NONE => dependency_input_context_key toolchain_key plan keys node
@@ -4158,11 +4112,11 @@ fun dependency_context_key toolchain_key plan keys node =
                 let
                   val key =
                     HolbuildToolchain.hash_text
-                      (String.concatWith "\n"
+                      (KV.render
                          (["holbuild-dependency-context-v5",
                            "toolchain_key=" ^ toolchain_key,
                            "runtime=" ^ heap_runtime_identity (),
-                           "deps_output_key=" ^ outputs_key] @ preload_order_lines plan node) ^ "\n")
+                           "deps_output_key=" ^ outputs_key] @ preload_order_lines plan node))
                 in
                   HolbuildBuildPlan.remember_dependency_context_key plan node context_id key;
                   key
@@ -4917,11 +4871,12 @@ val published_record = ref 0
    (run=): a record written by a run that started later stays. *)
 val run_started = ref Time.zeroTime
 fun run_stamp t = StringCvt.padLeft #"0" 24 (LargeInt.toString (Time.toNanoseconds t))
-(* Whether record TEXT was written by a run that started after this one. *)
 fun later_run text =
-  List.exists (fn line => String.isPrefix "run=" line andalso
-                          String.extract (line, size "run=", NONE) > run_stamp (!run_started))
-              (String.tokens (fn c => c = #"\n") text)
+  List.exists
+    (fn line => case KV.value "run" line of
+         SOME run => run > run_stamp (!run_started)
+       | NONE => false)
+    (KV.lines text)
 
 (* The blobs a restore took from this host's record (try_record): another
    action's upload of them may have failed, so they count as in the remote
@@ -5972,23 +5927,20 @@ fun metadata_core_lines checkpoint_policy proof_timeout project plan keys input_
     checkpoint_lines checkpoint_policy project node
   end
 
-fun lines_text lines = String.concatWith "\n" lines ^ "\n"
-
 fun metadata_text emit_output_hashes checkpoint_policy proof_timeout project plan keys input_key toolchain_key node =
-  lines_text
+  KV.render
     (metadata_core_lines checkpoint_policy proof_timeout project plan keys input_key toolchain_key node @
      (if emit_output_hashes then output_hash_lines checkpoint_policy plan node else []))
 
-(* Reject installed outputs left by the removed unchecked proof-reuse mode. *)
-fun metadata_serves text = metadata_value "proofs" (metadata_lines text) <> SOME "cached"
+fun metadata_serves text = KV.find "proofs" (KV.lines text) <> SOME "cached"
 
 fun metadata_input_key_matches input_key text =
-  case metadata_value "input_key" (metadata_lines text) of
+  case KV.find "input_key" (KV.lines text) of
       SOME old_key => old_key = input_key andalso metadata_serves text
     | NONE => false
 
 fun metadata_proof_timeout text =
-  case parse_proof_timeout_field (metadata_lines text) "proof_timeout" of
+  case parse_proof_timeout_field (KV.lines text) "proof_timeout" of
       ProofTimeoutAbsent => legacy_default_proof_timeout
     | ProofTimeoutPresent timeout => timeout
     | ProofTimeoutInvalid => raise Error "metadata invalid proof_timeout"
@@ -5997,7 +5949,7 @@ fun metadata_timeout_satisfies allow_discrepancy policy node text =
   case #kind (HolbuildBuildPlan.source_of node) of
       HolbuildSourceIndex.TheoryScript =>
         proof_timeout_field_satisfies allow_discrepancy (tactic_timeout policy)
-          (parse_proof_timeout_field (metadata_lines text) "proof_timeout")
+          (parse_proof_timeout_field (KV.lines text) "proof_timeout")
     | _ => true
 
 (* Up-to-date is intentionally a cheap semantic check. The input_key already
@@ -6016,11 +5968,11 @@ fun write_metadata emit_output_hashes checkpoint_policy proof_timeout project pl
              (metadata_text emit_output_hashes checkpoint_policy proof_timeout project plan keys input_key toolchain_key node)
 
 fun metadata_has_parent_hashes lines =
-  metadata_value "parent_hashes" lines = SOME "v1"
+  KV.find "parent_hashes" lines = SOME "v1"
 
 fun theory_parent_metadata_needs_refresh node text =
   case #kind (HolbuildBuildPlan.source_of node) of
-      HolbuildSourceIndex.TheoryScript => not (metadata_has_parent_hashes (metadata_lines text))
+      HolbuildSourceIndex.TheoryScript => not (metadata_has_parent_hashes (KV.lines text))
     | _ => false
 
 fun parse_parent_dat_metadata_line line =
@@ -6089,7 +6041,7 @@ fun child_dat_parent_hashes_match dat_hash_cache plan node =
 
 fun metadata_parent_hashes_match dat_hash_cache plan node text =
   let
-    val lines = metadata_lines text
+    val lines = KV.lines text
     val child_parent_hashes = parse_dat_parent_hashes (read_dat_header (#data_path (theory_outputs node)))
     val theory_deps = project_theory_deps plan node
     val child_parent_deps = project_theory_parent_deps child_parent_hashes theory_deps
@@ -6146,7 +6098,7 @@ fun up_to_date_metadata dat_hash_cache allow_timeout_discrepancy checkpoint_poli
 fun metadata_needs_rewrite emit_output_hashes node text =
   theory_parent_metadata_needs_refresh node text orelse
   emit_output_hashes orelse
-  List.exists (String.isPrefix "output-sha256=") (metadata_lines text)
+  List.exists (String.isPrefix "output-sha256=") (KV.lines text)
 
 fun up_to_date dat_hash_cache emit_output_hashes allow_timeout_discrepancy checkpoint_policy project plan keys input_key toolchain_key node =
   detail_time_phase "build.exec.node.up_to_date"
@@ -6595,17 +6547,7 @@ fun build_theory_action cache_allowed policy tc root checkpoint_root base_contex
     generated_metadata
   end
 
-(* The host's deps heaps.  A theory's deps_loaded state is a child of the
-   toolchain's base state with its dependencies loaded: it depends on its
-   dependencies' input keys and their theories' .dat and generated .sml
-   files (a theory build need not be reproducible, and the .sml names the
-   theory's ML dependencies, which the .dat doesn't), its loads (by root-relative path), the toolchain and
-   the holbuild runtime, but not on the project root, so one copy in the host
-   store, CACHE/checkpoint-store/<key>/deps_loaded.save, serves every
-   worktree of a project, hard-linked into each.  (The deps key won't do: it
-   hashes the dependencies' load manifests, which name their files by
-   absolute path.)  Anything wrong with a stored heap falls back to loading
-   the dependencies afresh, as without the store. *)
+(* Host heap keys omit the checkout root so worktrees can share the heaps. *)
 fun local_heap_context dat_hash_cache toolchain_key plan keys node =
   let
     fun is_theory dep = #kind (HolbuildBuildPlan.source_of dep) = HolbuildSourceIndex.TheoryScript
@@ -6619,8 +6561,7 @@ fun local_heap_context dat_hash_cache toolchain_key plan keys node =
     val lines = map line (List.filter is_theory (HolbuildBuildPlan.transitive_project_deps plan node))
   in
     if List.all Option.isSome lines then
-      SOME (String.concatWith "\n"
-              (("inputs " ^ dependency_input_context_key toolchain_key plan keys node) :: map valOf lines))
+      SOME (KV.join (("inputs " ^ dependency_input_context_key toolchain_key plan keys node) :: map valOf lines))
     else NONE
   end
 
@@ -6631,13 +6572,13 @@ fun local_heap_key tc heap_context (action : theory_action) =
       | load_line (LoadObject stem) = "object " ^ stem
   in
     HolbuildHash.string_sha256
-      (String.concatWith "\n"
+      (KV.render
          ["holbuild-local-heap-v1",
           "deps=" ^ HolbuildHash.string_sha256 heap_context,
-          "loads=" ^ HolbuildHash.string_sha256 (String.concatWith "\n" (map load_line (#loads action)) ^ "\n"),
+          "loads=" ^ HolbuildHash.string_sha256 (KV.render (map load_line (#loads action))),
           "toolchain-exact=" ^ HolbuildToolchain.toolchain_key tc,
           "holdir=" ^ FS.fullPath (#holdir tc),
-          "runtime=" ^ heap_runtime_identity ()] ^ "\n")
+          "runtime=" ^ heap_runtime_identity ()])
   end
 
 fun local_heap_location tc heap_context action =
@@ -6936,7 +6877,7 @@ fun early_cutoff_own_metadata allow_timeout_discrepancy policy project plan tool
         NONE => NONE
       | SOME text =>
           if metadata_serves text andalso
-             metadata_value "self_input_key" (metadata_lines text) =
+             KV.find "self_input_key" (KV.lines text) =
                SOME (node_self_input_key policy plan toolchain_key node) andalso
              metadata_timeout_satisfies allow_timeout_discrepancy policy node text
           then SOME text
@@ -6952,7 +6893,7 @@ fun early_cutoff_metadata deps_key dat_hash_cache allow_timeout_discrepancy poli
       NONE => NONE
     | SOME text =>
         if (case deps_key toolchain_key plan node of
-                SOME key => metadata_value "deps_output_key" (metadata_lines text) = SOME key
+                SOME key => KV.find "deps_output_key" (KV.lines text) = SOME key
               | NONE => false) andalso
            theory_parent_hashes_match dat_hash_cache plan node (SOME text)
         then SOME text
@@ -7120,7 +7061,7 @@ fun build_theory_node speculated dat_hash_cache (options : build_options) tc pro
     fun reuse_outputs text =
       (remove_tree stage;
        if cache_allowed then
-         case metadata_value "input_key" (metadata_lines text) of
+         case KV.find "input_key" (KV.lines text) of
              SOME old_key => alias_cache_entry old_key input_key
            | NONE => ()
        else ();
@@ -7811,7 +7752,7 @@ fun theory_numbering data =
   end
   handle Subscript => raise BadTheoryData
 
-fun lines_of text = String.tokens (fn c => c = #"\n") text
+val lines_of = KV.lines
 
 (* The gate's comparison of a theory's real export REAL with its outline
    OUTLINE, each its files and its .uo's lines as loaded: NONE when they
@@ -10588,12 +10529,9 @@ type exported_spec =
    blobs : (string * string) list,
    action_parts : {head : string list, tail : string list}, spec_parts : spec_parts}
 
-(* The spec of the action with these PARTS whose source hashes to
-   SOURCE_HASH and has SOURCE_SIZE bytes, whose action text is ACTION_TEXT
-   and whose scratch inputs hash to SCRATCH_HASHES. *)
 fun action_spec_assemble ({runtime, toolchain_line, deps_key, target, body, options, timing, ...} : spec_parts)
                          {input_key, action_text, source_hash, source_size, scratch_hashes} =
-  String.concatWith "\n"
+  KV.render
     ([action_spec_header,
       "holbuild-version=" ^ HolbuildVersion.version,
       "holbuild-runtime=" ^ runtime,
@@ -10607,21 +10545,9 @@ fun action_spec_assemble ({runtime, toolchain_line, deps_key, target, body, opti
      options @
      map (fn hash => "option scratch-input=" ^ hash) scratch_hashes @
      timing @
-     ["action-text"]) ^ "\n" ^ action_text
+     ["action-text"]) ^ action_text
 
-(* The spec text and the files a worker fetches by content hash for it. *)
-(* A worker saves theorem checkpoints unless the spec says otherwise: a
-   spec without the line, as older clients write, means true.  Likewise a
-   spec without a checkpoint-seconds line means the default, so a default
-   build's spec is the same as before the option existed.  A spec says
-   checkpoint-target=true for a target (checkpoint_target_node), which
-   saves checkpoints as it runs; without it a theory saves only a failed
-   prefix.  PIPELINE: the client's options let the theory build pipelined
-   (pipelinable); a worker told to pipeline then does, where its HOL can.
-   check-only=true: the worker reports the verdict alone (build
-   --check-only) and publishes no outputs.  no-checkpoint-saves=true: the
-   worker restores shared checkpoints as usual but saves and publishes
-   none (build --no-checkpoint-saves). *)
+(* Omit default options to preserve specs from older clients. *)
 fun action_spec_text hash_file context policy flags (action : theory_action) node action_text =
   let
     val parts = action_spec_parts hash_file context policy flags action node
@@ -11067,10 +10993,10 @@ fun export_action_specs (options : build_options) tc project plan keys toolchain
       case early_cutoff_own_metadata (#allow_cache_timeout_discrepancy options)
              (checkpoint_policy_for_node options project node) project plan toolchain_key node of
           SOME text =>
-            let val lines = metadata_lines text
+            let val lines = KV.lines text
             in
-              Option.isSome (metadata_value "deps_output_key" lines) andalso
-              (case metadata_value "input_key" lines of
+              Option.isSome (KV.find "deps_output_key" lines) andalso
+              (case KV.find "input_key" lines of
                    SOME old_key => local_entry_satisfies options project plan node old_key
                  | NONE => false)
             end
@@ -11223,7 +11149,7 @@ fun export_action_specs (options : build_options) tc project plan keys toolchain
       if not ledger orelse Binaryset.isEmpty (!learned) then ()
       else record_remote_ledger_entries ledger_path {learned = Binaryset.listItems (!learned), used = !used}
   in
-    {batch = String.concatWith "\n" (action_batch_header :: action_lines) ^ "\n",
+    {batch = KV.render (action_batch_header :: action_lines),
      deferred = map (HolbuildBuildPlan.key o #1) deferred, record = record,
      exported = {count = length uncached_actions, lone = exported},
      (* The cache entries the build may restore that aren't here, for
@@ -11501,8 +11427,8 @@ fun plan_runs tc project planned jobs {keep_specs}
                 then ["context-input-layout=package-v1"] else []
             | ToolchainContext _ => []
         val run_text =
-          String.concatWith "\n"
-            (["holbuild-run-v1", "toolchain=" ^ action_toolchain_key, key_line] @ input_layout @ run_text_tail) ^ "\n"
+          KV.render
+            (["holbuild-run-v1", "toolchain=" ^ action_toolchain_key, key_line] @ input_layout @ run_text_tail)
         val run_key = HolbuildToolchain.hash_text run_text
         fun prepare load_closure =
           let
@@ -11607,7 +11533,7 @@ fun plan_runs tc project planned jobs {keep_specs}
                   map (fn output => "output " ^ output) outputs @
                   (case timeout of SOME seconds => ["option timeout=" ^ Int.toString seconds] | NONE => []) @
                   ["run-text"]
-                val text = String.concatWith "\n" lines ^ "\n" ^ run_text
+                val text = KV.render lines ^ run_text
                 val spec_sha256 = HolbuildHash.string_sha256 text
                 val path = Path.concat (spec_dir, spec_sha256)
                 val _ = (ensure_dir spec_dir; write_text path text)
@@ -11844,10 +11770,9 @@ fun target_name text =
     | _ => reject_spec ("malformed target " ^ text)
 
 fun spec_key_value text =
-  case Substring.position "=" (Substring.full text) of
-      (key, value) =>
-        if Substring.size value = 0 then reject_spec ("malformed spec line: " ^ text)
-        else (Substring.string key, Substring.string (Substring.triml 1 value))
+  case KV.split_field text of
+      SOME field => field
+    | NONE => reject_spec ("malformed spec line: " ^ text)
 
 fun spec_toolchain line (git, rev, kernel) =
   case (spec_key_value git, spec_key_value rev, spec_key_value kernel) of
@@ -11870,15 +11795,20 @@ fun spec_bool name text =
   case text of "true" => true | "false" => false
      | _ => reject_spec ("option " ^ name ^ " is not a boolean: " ^ text)
 
+fun spec_lines section format label text =
+  let
+    val (head, body) = split_spec_text section text
+  in
+    case KV.lines head of
+        first :: lines =>
+          if first = format then (lines, body)
+          else reject_spec ("not " ^ label ^ ": " ^ HolbuildHash.quote first)
+      | [] => reject_spec "empty spec"
+  end
+
 fun parse_action_spec text : action_spec =
   let
-    val (head, action_text) = split_spec_text "action-text" text
-    val lines = List.filter (fn line => line <> "") (String.fields (fn c => c = #"\n") head)
-    val _ =
-      case lines of
-          first :: _ => if first = action_spec_header then ()
-                        else reject_spec ("not an ActionSpec: " ^ HolbuildHash.quote first)
-        | [] => reject_spec "empty spec"
+    val (lines, action_text) = spec_lines "action-text" action_spec_header "an ActionSpec" text
     val values = ref ([] : (string * string) list)
     val toolchain = ref NONE
     val target = ref NONE
@@ -11919,7 +11849,7 @@ fun parse_action_spec text : action_spec =
             end
         | [single] => push values (key_value single)
         | _ => reject_spec ("unknown spec line: " ^ text)
-    val _ = List.app line (tl lines)
+    val _ = List.app line lines
     fun value key =
       case List.find (fn (k, _) => k = key) (!values) of
           SOME (_, v) => v
@@ -12022,11 +11952,8 @@ fun parse_action_spec text : action_spec =
      action_text = action_text}
   end
 
-(* The values of TEXT's lines that start with PREFIX. *)
 fun text_values text prefix =
-  List.mapPartial
-    (fn line => if String.isPrefix prefix line then SOME (String.extract(line, size prefix, NONE)) else NONE)
-    (String.fields (fn c => c = #"\n") text)
+  List.mapPartial (KV.strip_prefix prefix) (KV.lines text)
 
 fun action_text_values (spec : action_spec) prefix = text_values (#action_text spec) prefix
 
@@ -12134,12 +12061,12 @@ fun spec_inputs_key (spec : action_spec) =
       List.filter
         (fn line => List.exists (fn prefix => String.isPrefix prefix line)
                       ["extra_dep_decl=", "extra_dep=", "source_extra_dep_decl=", "source_extra_dep="])
-        (String.fields (fn c => c = #"\n") (#action_text spec))
+        (KV.lines (#action_text spec))
   in
     case lines of
         [] => NONE
       | _ => SOME (HolbuildToolchain.hash_text
-                     (String.concatWith "\n" ("holbuild-extra-inputs-v1" :: lines) ^ "\n"))
+                     (KV.render ("holbuild-extra-inputs-v1" :: lines)))
   end
 
 fun action_source_path package path =
@@ -13618,7 +13545,6 @@ fun worker_cache_roots cache =
    the stamp is fresh when files the cap can't evict hold the disk below it. *)
 fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes, min_free_bytes, refresh} =
   let
-    (* This worker's own: its checkpoints. *)
     fun private_bytes () = cache_root_bytes checkpoint_root
     val roots = worker_cache_roots cache
     fun root_ids () = map (fn {id, ...} => id ()) roots
@@ -13677,8 +13603,6 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
       handle IO.Io _ => false
            | OS.SysErr _ => false
     fun by_age families = sort_by_mtime_ascending (fn ({mtime, ...} : cache_family) => mtime) families
-    (* Steps a sweep or its lock wait took, logged once so a slow cap or
-       post-result refresh can be attributed. *)
     val steps : (string * LargeInt.int) list ref = ref []
     fun timed name f =
       let
@@ -13714,10 +13638,10 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
     fun publish floor_handled {measured, ids, sizes} =
       if ids <> root_ids () then remove_file state_path
       else write_text state_path
-        (state_header ^ "\n" ^ LargeInt.toString measured ^ "\n" ^
-         (if floor_handled then "floor-handled\n" else "floor-ok\n") ^
-         String.concat (ListPair.map (fn (id, bytes) => id ^ " " ^ IntInf.toString bytes ^ "\n")
-                                    (ids, sizes)))
+        (KV.render
+           (state_header :: LargeInt.toString measured ::
+            (if floor_handled then "floor-handled" else "floor-ok") ::
+            ListPair.map (fn (id, bytes) => id ^ " " ^ IntInf.toString bytes) (ids, sizes)))
     fun scan reuse =
       let val private_size = private_bytes ()
       in
@@ -13881,13 +13805,13 @@ fun hol_log_phases early log_file child_start child_end =
     val prefix = "holbuild hol-phases "
     val max_line = 4096
     fun phase item =
-      case String.fields (fn c => c = #"=") item of
-          [name, value] =>
+      case KV.pair item of
+          SOME (name, value) =>
             if List.exists (fn known => known = name) hol_log_phase_names andalso
                value <> "" andalso CharVector.all Char.isDigit value
             then Option.map (fn n => (name, n)) (LargeInt.fromString value)
             else NONE
-        | _ => NONE
+        | NONE => NONE
     fun parse line =
       if String.isPrefix prefix line andalso
          (early orelse not (String.isSuffix " failure-ready=1" line)) then
@@ -13980,16 +13904,12 @@ fun result_detail msg =
   String.map (fn c => if #" " <= c andalso c <= #"~" then c else #" ")
     (if size msg > 500 then String.substring (msg, 0, 500) else msg)
 
-(* A failure without a log says why in detail=, the client's only
-   diagnostic of it; one with a log has the message in the log.  An action
-   that succeeded says there why its log upload failed, and why its
-   pipelined attempt was given up (FALLBACK), which its log holds too. *)
 datatype pending_publication = PendingPrefix | PendingDeps
 
-(* PENDING names the saved state the action will upload after answering. *)
+(* For failures without a log, detail= is the client's only diagnostic. *)
 fun result_text (spec_sha256, input_key) {status, failure, memory_cause, wall_ms, phases, peak, log, log_error, fallback,
                                           pending} =
-  String.concatWith "\n"
+  KV.render
     ([action_result_header,
       "spec=" ^ spec_sha256,
       "input-key=" ^ input_key,
@@ -14014,7 +13934,7 @@ fun result_text (spec_sha256, input_key) {status, failure, memory_cause, wall_ms
             end
         | SOME (kind, msg) =>
             ("failure=" ^ failure_name kind) ::
-            (* The first for coordinators that know one only. *)
+            (* Keep missing= for older coordinators. *)
             (case kind of
                  InputMissing (missing :: more) =>
                    ("missing=" ^ missing) :: (if null more then [] else ["missing-more=" ^ String.concatWith "," more])
@@ -14026,7 +13946,7 @@ fun result_text (spec_sha256, input_key) {status, failure, memory_cause, wall_ms
      (case peak of SOME mb => ["peak-rss-mb=" ^ Int.toString mb] | NONE => []) @
      ["wall-ms=" ^ LargeInt.toString wall_ms] @
      (if null phases then [] else ["phase-ms=" ^ phases_text "," ":" phases]) @
-     (case log of SOME (sha, bytes) => ["log=" ^ sha ^ " " ^ bytes] | NONE => [])) ^ "\n"
+     (case log of SOME (sha, bytes) => ["log=" ^ sha ^ " " ^ bytes] | NONE => []))
 
 (* A fleet action's build.log goes to the cache whole up to this size.  A
    longer one goes as its first log_head_bytes, a line saying how much was
@@ -14160,11 +14080,8 @@ fun place_shared_blob remote store heap {sha, dst, save} =
     if from_store () then () else (fetch (); place ())
   end
 
-(* What shared_heap_key hashes besides the deps key: the digest of the
-   action's loads, and the lines of the rest. *)
 fun shared_heap_key_parts tc root (action : theory_action) =
-  {preload = HolbuildHash.string_sha256
-               (String.concatWith "\n" (map (theory_load_line root) (#loads action)) ^ "\n"),
+  {preload = HolbuildHash.string_sha256 (KV.render (map (theory_load_line root) (#loads action))),
    rest = ["toolchain-exact=" ^ exact_toolchain_key tc,
            "holdir=" ^ FS.fullPath (#holdir tc),
            "action-root=" ^ FS.fullPath root,
@@ -14177,41 +14094,36 @@ fun shared_heap_key tc root (action : theory_action) =
   let val {preload, rest} = shared_heap_key_parts tc root action
   in
     HolbuildHash.string_sha256
-      (String.concatWith "\n"
-         (["holbuild-shared-heap-v1", "deps-key=" ^ #deps_key action, "preload=" ^ preload] @ rest) ^ "\n")
+      (KV.render (["holbuild-shared-heap-v1", "deps-key=" ^ #deps_key action, "preload=" ^ preload] @ rest))
   end
 
 fun shared_checkpoint_key heap_key kind checkpoint_key =
   HolbuildHash.string_sha256
-    (String.concat ["holbuild-shared-checkpoint-v1\nheap=", heap_key, "\nkind=", kind,
-                    "\ncheckpoint-key=", checkpoint_key, "\n"])
+    (KV.render ["holbuild-shared-checkpoint-v1", "heap=" ^ heap_key, "kind=" ^ kind,
+                "checkpoint-key=" ^ checkpoint_key])
 
-(* A worker claims a cold heap before uploading it, so other workers that
-   see the claim skip their own upload. The cache has no conditional
-   write, so workers can both claim and upload. Recheck ownership before
-   publishing the heap entry and before releasing the claim. An abandoned
-   claim lapses after shared_heap_claim_seconds. *)
+val shared_heap_claim_header = "holbuild-shared-heap-claim-v1"
+
+(* The cache has no conditional write. Recheck ownership before publishing or releasing. *)
 fun shared_heap_claim_key heap_key =
-  HolbuildHash.string_sha256 ("holbuild-shared-heap-claim-v1\nheap=" ^ heap_key ^ "\n")
+  HolbuildHash.string_sha256 (KV.render [shared_heap_claim_header, "heap=" ^ heap_key])
 
 val shared_heap_claim_seconds = 300
 
 fun shared_heap_claim_text owner seconds =
-  String.concat ["holbuild-shared-heap-claim-v1\nowner=", owner,
-                 "\ntime=", LargeInt.toString seconds, "\n"]
+  KV.render [shared_heap_claim_header, "owner=" ^ owner, "time=" ^ LargeInt.toString seconds]
 
-(* Whether a claim in the cache, if under `lapse` seconds old, holds the
-   heap for a worker other than `owner` at time `now`. A time over a minute
-   ahead of ours is a broken clock or entry, so it holds nothing; nor does
-   an entry that doesn't parse. *)
+(* More than a minute of future skew makes a claim unusable. *)
 fun shared_heap_claim_holds lapse owner now text =
-  case String.tokens (fn c => c = #"\n") text of
-      ["holbuild-shared-heap-claim-v1", owner_line, time_line] =>
-        String.isPrefix "owner=" owner_line andalso
-        String.extract (owner_line, 6, NONE) <> owner andalso
-        String.isPrefix "time=" time_line andalso
-        (case LargeInt.fromString (String.extract (time_line, 5, NONE)) of
-             SOME time => time <= now + 60 andalso now - time < LargeInt.fromInt lapse
+  case KV.lines text of
+      [header, owner_line, time_line] =>
+        header = shared_heap_claim_header andalso
+        (case KV.value "owner" owner_line of
+             SOME holder =>
+               holder <> owner andalso
+               (case Option.mapPartial LargeInt.fromString (KV.value "time" time_line) of
+                    SOME time => time <= now + 60 andalso now - time < LargeInt.fromInt lapse
+                  | NONE => false)
            | NONE => false)
     | _ => false
 
@@ -14297,8 +14209,8 @@ fun shared_candidates policy base {theorem_checkpoints, declaration_checkpoints,
     fun failed (cp : HolbuildTheoryCheckpoints.checkpoint) : shared_candidate =
       {kind = "failed_prefix",
        key = HolbuildHash.string_sha256
-               (String.concatWith "\n"
-                  (List.filter (fn line => not (String.isPrefix "proof_timeout=" line))
+               (KV.join
+                  (List.filter (fn line => not (Option.isSome (KV.value "proof_timeout" line)))
                                (String.fields (fn c => c = #"\n") (#failed_prefix_ok cp)))),
        boundary = #boundary cp, path = #failed_prefix_path cp,
        sidecars = [".ok", ".meta", ".prefix"],
@@ -14316,16 +14228,12 @@ fun shared_candidates policy base {theorem_checkpoints, declaration_checkpoints,
        map theorem theorem_checkpoints @ map declaration declaration_checkpoints)
   end
 
-(* Manifest lines are `blob=<sha256> <role> [<argument>]`, which the remote
-   cache lists as the entry's blobs. *)
+(* The remote cache recognizes blob= lines as references. *)
 fun shared_manifest_blob_line (role, sha, arg) =
-  "blob=" ^ sha ^ " " ^ role ^ (if arg = "" then "" else " " ^ arg) ^ "\n"
+  "blob=" ^ sha ^ " " ^ role ^ (if arg = "" then "" else " " ^ arg)
 
 fun shared_manifest header kind entries =
-  String.concat
-    (header ^ "\n" ::
-     (case kind of SOME k => "kind=" ^ k ^ "\n" | NONE => "") ::
-     map shared_manifest_blob_line entries)
+  KV.render (header :: (case kind of SOME k => ["kind=" ^ k] | NONE => []) @ map shared_manifest_blob_line entries)
 
 (* The fewest missing modules a writer starts for once the store has its
    base theories.  A writer costs about as much to start as loading
@@ -14339,16 +14247,16 @@ fun module_writer_min_missing () =
     | NONE => 16
 
 fun shared_manifest_entries text =
-  List.mapPartial
-    (fn line =>
-        if not (String.isPrefix "blob=" line) then NONE
-        else
-          case String.fields (fn c => c = #" ") (String.extract(line, 5, NONE)) of
-              sha :: role :: arg =>
-                if sha256_text sha then SOME (role, sha, String.concatWith " " arg)
-                else raise Error ("malformed shared checkpoint manifest line: " ^ line)
-            | _ => raise Error ("malformed shared checkpoint manifest line: " ^ line))
-    (String.tokens (fn c => c = #"\n") text)
+  let
+    fun entry line blob =
+      case String.fields (fn c => c = #" ") blob of
+          sha :: role :: arg =>
+            if sha256_text sha then (role, sha, String.concatWith " " arg)
+            else raise Error ("malformed shared checkpoint manifest line: " ^ line)
+        | _ => raise Error ("malformed shared checkpoint manifest line: " ^ line)
+  in
+    List.mapPartial (fn line => Option.map (entry line) (KV.value "blob" line)) (KV.lines text)
+  end
 
 (* Files the module writer leaves in a toolchain's store beside its
    modules and its lock.  [module_store_unsupported]: the toolchain has
@@ -14369,7 +14277,7 @@ fun module_writer_supported tc =
 (* A deps heap entry's `missing=` line: how many of the modules its cone
    expects the heap doesn't load, when its publisher knew.  Readers before
    it take only `blob=` lines. *)
-fun heap_entry_missing text = Option.mapPartial Int.fromString (metadata_value "missing" (metadata_lines text))
+fun heap_entry_missing text = Option.mapPartial Int.fromString (KV.find "missing" (KV.lines text))
 
 (* A deps heap entry saved short of its cone's modules: one that lacks
    module_writer_min_missing or more, or, for a toolchain that writes
@@ -14381,42 +14289,28 @@ fun short_heap_entry modules text =
       SOME n => n >= module_writer_min_missing ()
     | NONE => modules andalso not (List.exists (fn (role, _, _) => role = "module") (shared_manifest_entries text))
 
-(* Which of a theory's checkpoints are published on a heap, most recently
-   used first, so that a restore probes those rather than every boundary
-   of the script, most of which no build saved.  Only a hint: a listed
-   checkpoint is validated as any other, and one it doesn't list isn't
-   probed.  Theories can share a heap, so the theory is in the key. *)
+(* The index is a hint. Checkpoint validation still applies. *)
 val shared_index_header = "holbuild-shared-checkpoint-index-v1"
 val shared_index_limit = 1024
 
-fun shared_index_key heap_key (action : theory_action) =
+fun shared_theory_key header heap_key (action : theory_action) =
   HolbuildHash.string_sha256
-    (String.concat [shared_index_header, "\nheap=", heap_key, "\npackage=", #package action,
-                    "\npath=", #relative_path action, "\n"])
+    (KV.render [header, "heap=" ^ heap_key, "package=" ^ #package action, "path=" ^ #relative_path action])
+
+val shared_index_key = shared_theory_key shared_index_header
 
 fun shared_index_text keys =
-  String.concat (shared_index_header ^ "\n" :: map (fn key => "checkpoint=" ^ key ^ "\n") keys)
+  KV.render (shared_index_header :: map (fn key => "checkpoint=" ^ key) keys)
 
-(* NONE for an entry of another format, which a restore treats as no index. *)
 fun shared_index_keys text =
-  case String.tokens (fn c => c = #"\n") text of
-      header :: lines =>
-        if header <> shared_index_header then NONE
-        else SOME (List.mapPartial (fn line => if String.isPrefix "checkpoint=" line
-                                               then SOME (String.extract (line, 11, NONE)) else NONE)
-                                   lines)
+  case KV.lines text of
+      header :: lines => if header = shared_index_header then SOME (KV.values "checkpoint" lines) else NONE
     | [] => NONE
 
-(* A failed prefix saved with no deps heap under it, by a theory that saves
-   none (checkpoint_policy), is a chain of states ending at the toolchain's
-   base state.  It is published once per theory, the theory's latest, and
-   looked for only when no deps heap is published: then nothing else is. *)
+(* The standalone prefix ends at the toolchain's base state. *)
 val shared_standalone_header = "holbuild-shared-failed-prefix-v1"
 
-fun shared_standalone_key heap_key (action : theory_action) =
-  HolbuildHash.string_sha256
-    (String.concat [shared_standalone_header, "\nheap=", heap_key, "\npackage=", #package action,
-                    "\npath=", #relative_path action, "\n"])
+val shared_standalone_key = shared_theory_key shared_standalone_header
 
 (* A worker's own record of the failed prefix it last left for a theory on
    a heap, in the heap's store family (so evicted with it), named by the
@@ -14517,21 +14411,29 @@ fun local_record_key index_key NONE = index_key
 fun prefix_hint_path store checkout action =
   Path.concat (Path.concat (store, ".preloads"), local_record_key (shared_index_key "" action) checkout)
 
-(* ATTEMPT: the exec-action that staged the prefix for an upload after its
-   result (StageOnly), which uploads it only while the record still names
-   it; NONE for a prefix the cache already took.  RUN: when the writing run
-   started (run_stamp). *)
 fun local_record_text {theory, deps, root, heap, key, attempt, run, proof_span} entries =
-  String.concat
-    [case attempt of SOME _ => local_staged_record_header | NONE => local_record_header,
-     "\ntheory=", theory, "\ndeps=", deps, "\nroot=", root, "\nheap=", heap,
-     "\nkind=failed_prefix\nkey=", key, "\nrun=", run, "\n",
-     case attempt of SOME a => "attempt=" ^ a ^ "\n" | NONE => "",
-     case proof_span of
-         SOME (start, tactic) => "proof_span=" ^ Int.toString start ^ " " ^ Int.toString tactic ^ "\n"
-       | NONE => "",
-     String.concat (map shared_manifest_blob_line (List.filter (fn (role, _, _) => role <> "heap") entries))]
+  KV.render
+    ([case attempt of SOME _ => local_staged_record_header | NONE => local_record_header,
+      "theory=" ^ theory, "deps=" ^ deps, "root=" ^ root, "heap=" ^ heap,
+      "kind=failed_prefix", "key=" ^ key, "run=" ^ run] @
+     (case attempt of SOME a => ["attempt=" ^ a] | NONE => []) @
+     (case proof_span of
+          SOME (start, tactic) => ["proof_span=" ^ Int.toString start ^ " " ^ Int.toString tactic]
+        | NONE => []) @
+     map shared_manifest_blob_line (List.filter (fn (role, _, _) => role <> "heap") entries))
 
+fun promoted_record_text attempt text =
+  let
+    val attempt_line = KV.field ("attempt", attempt)
+    val lines = KV.lines text
+    fun promote line =
+      if isSome (KV.value "attempt" line) then NONE
+      else SOME (if line = local_staged_record_header then local_record_header else line)
+  in
+    if List.exists (fn line => line = attempt_line) lines then
+      SOME (case List.mapPartial promote lines of [] => "" | kept => KV.render kept)
+    else NONE
+  end
 (* THEORY: the action's theory as its batch names it, package:Theory, for
    the worker's log lines (shared_heap_line). *)
 type shared_context =
@@ -14633,8 +14535,8 @@ fun prefix_preload acquire_record store checkout checkpoint_root tc (action : th
     val record =
       valOf (with_record_range acquire_record (local_record_lock_path store heap key)
                0 Posix.IO.F_RDLCK false (fn () => read_text (local_record_path store heap key)))
-    val lines = metadata_lines record
-    fun field name = valOf (metadata_value name lines)
+    val lines = KV.lines record
+    fun field name = valOf (KV.find name lines)
     val _ = if field "theory" = #package action ^ ":" ^ #logical action andalso
                field "root" = checkpoint_root andalso field "heap" = heap andalso
                field "kind" = "failed_prefix" andalso sha256_text (field "deps")
@@ -14668,13 +14570,13 @@ fun prefix_preload acquire_record store checkout checkpoint_root tc (action : th
              if heap_parent_ok (FS.fullPath (HolbuildToolchain.base_state tc)) deps
              then () else raise PreloadUnavailable)
             handle e => (discard (); raise e)
-    val prefix_ok = metadata_lines (read_text (blob ok)) handle e => (discard (); raise e)
+    val prefix_ok = KV.lines (read_text (blob ok)) handle e => (discard (); raise e)
     fun predict source =
       let val (pre, header) = HolbuildHash.file_prefix_parts_sha256 source start tactic
       in
-        if metadata_value "pre_theorem_key" prefix_ok =
+        if KV.find "pre_theorem_key" prefix_ok =
              SOME (script_prefix_key (#inputs_key action) (nondefault_source_name action) pre) andalso
-           metadata_value "header_key" prefix_ok = SOME header
+           KV.find "header_key" prefix_ok = SOME header
         then (#1 leaf, "prefix") else (deps, "deps")
       end handle Subscript => (deps, "deps")
   in
@@ -15002,7 +14904,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                 val text = #manifest action
                 val entries = shared_manifest_entries text
                 val path = tree_path checkpoint_root (#2 (single "leaf" entries))
-                val key = metadata_value "key" (metadata_lines text)
+                val key = KV.find "key" (KV.lines text)
               in
                 case List.find (fn c => #kind c = "failed_prefix" andalso #path c = path andalso key = SOME (#key c))
                                candidates of
@@ -15117,8 +15019,8 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
             NONE => (add_restore_step "rstlocalmissn" 1; NONE)
           | SOME text =>
               let
-                val lines = metadata_lines text
-                fun field name = metadata_value name lines
+                val lines = KV.lines text
+                fun field name = KV.find name lines
                 val key = getOpt (field "key", "?")
                 val fits =
                   (List.take (lines, 1) = [local_record_header] orelse
@@ -15976,27 +15878,19 @@ fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
       (verdict "superseded";
        HolbuildStatus.message_stdout
          "holbuild publish: a later check's failed prefix is recorded here: not uploading this one's\n")
-    (* Once ATTEMPT's staged prefix is in the cache, its record, if it still
-       names ATTEMPT, becomes a plain one, which any release may take. *)
     fun promote_record heap attempt =
       let
         val path = local_record_path store heap (#record_key ctx)
       in
         ignore (under_lock (local_record_write_lock_path store heap (#record_key ctx)) (fn () =>
-          let
-            val lines = String.tokens (fn c => c = #"\n") (read_text path)
-          in
-            if List.exists (fn line => line = "attempt=" ^ attempt) lines then
-              let val tmp = store_temp path
-              in
-                (write_text tmp (String.concat
-                   (map (fn line => (if line = local_staged_record_header then local_record_header else line) ^ "\n")
-                        (List.filter (not o String.isPrefix "attempt=") lines)));
-                 FS.rename {old = tmp, new = path})
-                handle e => (remove_file tmp; raise e)
-              end
-            else ()
-          end))
+          case promoted_record_text attempt (read_text path) of
+              NONE => ()
+            | SOME text =>
+                let val tmp = store_temp path
+                in
+                  (write_text tmp text; FS.rename {old = tmp, new = path})
+                  handle e => (remove_file tmp; raise e)
+                end))
       end
       handle e => warn ("could not mark the uploaded failed prefix in this host's record: " ^ General.exnMessage e)
     (* Whether this host's record was written by a run that started after
@@ -16187,20 +16081,15 @@ fun preload_dep_lines (spec : action_spec) load =
              (map (fn {target, stem, ...} => {target = target, stem = stem}) (#deps spec) @
               map (fn {target, stem, ...} => {target = target, stem = stem}) (#libs spec)))
 
-(* The pair key, and the key of the dependency context (deps_loaded.save and
-   the checkpoints above it) on the same dependency outputs, from the files
-   restored in ROOT, hashed by DAT_HASH (a .dat) and FILE_HASHES (the rest).
-   Those name ROOT, so both keys are for one action root, as the shared heap
-   key is.  The context leaves out the preloads HOL's loader skips
-   (skipped_preloads with SKIP_LOADED), so an edit that adds one keeps the
-   context; with its follow, the root's manifests must be the dependencies'
-   own.  NONE when a file can't be read. *)
+(* The context omits preloads skipped by HOL. Following manifests requires
+   the dependencies' own manifests. *)
 fun spec_early_cutoff_with {dat_hash, file_hashes, skip_loaded} root (spec : action_spec) : early_cutoff option =
   let
+    (* Empty lines and a trailing newline are part of the self key. *)
     val text_lines = String.fields (fn c => c = #"\n") (#action_text spec)
     val self_key =
       HolbuildHash.string_sha256
-        (String.concatWith "\n" ("holbuild-remote-self-input-v1" :: map unkeyed_dep_line text_lines))
+        (KV.join ("holbuild-remote-self-input-v1" :: map unkeyed_dep_line text_lines))
     (* Each .dat by the hash its children record (hol_dat_hash), the rest by content. *)
     val dat_files = map (fn {stem, ...} => in_root root stem ^ ".dat") (#deps spec)
     val other_files =
@@ -16216,8 +16105,7 @@ fun spec_early_cutoff_with {dat_hash, file_hashes, skip_loaded} root (spec : act
           (#libs spec)
     val deps_output_key =
       HolbuildHash.string_sha256
-        (String.concatWith "\n"
-           ("holbuild-remote-deps-output-v1" :: theory_lines @ library_lines @ lib_lines) ^ "\n")
+        (KV.render ("holbuild-remote-deps-output-v1" :: theory_lines @ library_lines @ lib_lines))
     val skipped = skipped_preloads skip_loaded root spec
     val skipped_lines = List.concat (map (preload_dep_lines spec) skipped)
     val dep_lines =
@@ -16226,15 +16114,14 @@ fun spec_early_cutoff_with {dat_hash, file_hashes, skip_loaded} root (spec : act
   in
     SOME {pair_key =
             HolbuildHash.string_sha256
-              (String.concatWith "\n"
-                 [early_cutoff_header, "self=" ^ self_key, "deps-output=" ^ deps_output_key] ^ "\n"),
+              (KV.render [early_cutoff_header, "self=" ^ self_key, "deps-output=" ^ deps_output_key]),
           deps_output_key = deps_output_key,
           deps_key =
             HolbuildHash.string_sha256
-              (String.concatWith "\n"
+              (KV.render
                  (["holbuild-remote-dependency-context-v2",
                    "toolchain=" ^ action_text_value spec "toolchain",
-                   "deps-output=" ^ deps_output_key] @ dep_lines) ^ "\n"),
+                   "deps-output=" ^ deps_output_key] @ dep_lines)),
           loads = List.filter (fn load => not (List.exists (fn s => s = load) skipped)) (#loads spec)}
   end
   handle e => (warn ("no early cutoff: " ^ General.exnMessage e); NONE)
@@ -16253,24 +16140,14 @@ fun resident_hashes records =
     {dat_hash = hash hol_dat_hash, file_hashes = map (hash HolbuildHash.file_sha256)}
   end
 
-(* Restores the entry of the earlier build the pair names, given by the
-   remote's ENTRY for the pair key, as this action's outputs, and copies it to
-   the action's input key in the local cache.  False on a miss, and on any
-   doubt: the entry's timeout contract, extra outputs, or recorded parents
-   don't fit. *)
-(* The input key of the earlier build an early-cutoff pair entry names. *)
 fun earlier_build_key (spec : action_spec) text =
-  let
-    val old_key =
-      case String.tokens (fn c => c = #"\n") text of
-          [header, line] =>
-            if header = early_cutoff_header andalso String.isPrefix "input-key=" line
-            then String.extract(line, size "input-key=", NONE)
-            else ""
-        | _ => ""
-  in
-    if sha256_text old_key andalso old_key <> #input_key spec then SOME old_key else NONE
-  end
+  case KV.lines text of
+      [header, line] =>
+        if header <> early_cutoff_header then NONE
+        else
+          Option.mapPartial (fn key => if sha256_text key andalso key <> #input_key spec then SOME key else NONE)
+                            (KV.value "input-key" line)
+    | _ => NONE
 
 fun reuse_earlier_build known remote root (spec : action_spec) {alias} entry =
   case Option.mapPartial (earlier_build_key spec) entry of
@@ -16312,11 +16189,9 @@ fun cutoff_context (spec : action_spec) (cutoff : early_cutoff option) =
       SOME {deps_key, loads, ...} => {deps_key = deps_key, loads = loads}
     | NONE => {deps_key = #deps_key spec, loads = #loads spec}
 
-(* After a build: the pair names this action's entry, replacing an entry
-   whose build may have left the cache. *)
 fun publish_early_cutoff remote pair_key input_key =
   case HolbuildRemoteCache.publish_action remote
-         {key = pair_key, text = early_cutoff_header ^ "\ninput-key=" ^ input_key ^ "\n"} of
+         {key = pair_key, text = KV.render [early_cutoff_header, "input-key=" ^ input_key]} of
       HolbuildCacheBackend.Published => ()
     | HolbuildCacheBackend.AlreadyPresent => ()
     | _ => warn "could not publish the early cutoff entry"
@@ -16343,13 +16218,7 @@ type run_spec =
 
 fun parse_run_spec text : run_spec =
   let
-    val (head, run_text) = split_spec_text "run-text" text
-    val lines = List.filter (fn line => line <> "") (String.fields (fn c => c = #"\n") head)
-    val _ =
-      case lines of
-          first :: _ => if first = run_spec_header then ()
-                        else reject_spec ("not a run spec: " ^ HolbuildHash.quote first)
-        | [] => reject_spec "empty spec"
+    val (lines, run_text) = spec_lines "run-text" run_spec_header "a run spec" text
     val values = ref ([] : (string * string) list)
     val toolchain = ref NONE
     val context = ref NONE
@@ -16401,7 +16270,7 @@ fun parse_run_spec text : run_spec =
                | _ => reject_spec ("unknown spec option: " ^ option))
         | [single] => push values (spec_key_value single)
         | _ => reject_spec ("unknown spec line: " ^ text)
-    val _ = List.app line (tl lines)
+    val _ = List.app line lines
     fun value key =
       case List.find (fn (k, _) => k = key) (!values) of
           SOME (_, v) => v
@@ -16867,8 +16736,8 @@ val module_remote_header = "holbuild-theory-module-v2"
 
 fun module_remote_key {toolchain, store, wanted, dat_sha256} =
   HolbuildHash.string_sha256
-    (String.concat [module_remote_header, "\ntoolchain=", toolchain, "\nstore=", store,
-                    "\nmodule=", wanted, "\ndat-sha256=", dat_sha256, "\n"])
+    (KV.render [module_remote_header, "toolchain=" ^ toolchain, "store=" ^ store,
+                "module=" ^ wanted, "dat-sha256=" ^ dat_sha256])
 
 (* Publishing may go on this long past the writer's deadline: the worker
    kills exec-action 20 s after module_writer_budget. *)
@@ -17885,8 +17754,8 @@ fun tool_cache_deps_keys spec_key (cutoff : early_cutoff option) =
 
 fun tool_cache_key (spec : action_spec) deps_key name =
   HolbuildHash.string_sha256
-    (String.concat [tool_cache_header, "\nname=", name, "\ndeps_key=", deps_key,
-                    "\ntoolchain=", action_text_value spec "toolchain"])
+    (KV.join [tool_cache_header, "name=" ^ name, "deps_key=" ^ deps_key,
+              "toolchain=" ^ action_text_value spec "toolchain"])
 
 fun tool_cache_failure (Error msg) = msg
   | tool_cache_failure e = General.exnMessage e
@@ -18059,7 +17928,7 @@ val ahead_poll_interval = Time.fromSeconds 2
    loaded; else the child is ahead-abandoned and builds again plain.  A
    pipelined build whose dependencies are all built that fails in a way a
    plain build might not builds again plain in the same action. *)
-fun outline_action_key input_key = HolbuildHash.string_sha256 ("holbuild-outline-v1\n" ^ input_key ^ "\n")
+fun outline_action_key input_key = HolbuildHash.string_sha256 (KV.render ["holbuild-outline-v1", input_key])
 
 (* Copies into SNAPSHOT the outline that the theory child in STAGE
    published, and its load metadata, while the child may still write the
@@ -18353,7 +18222,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         heap_key_inputs :=
           SOME {deps_key = #deps_key action, deps_output = Option.map #deps_output_key cutoff,
                 preload = preload, skipped = length (#loads spec) - length (#loads action),
-                rest = HolbuildHash.string_sha256 (String.concatWith "\n" rest ^ "\n")}
+                rest = HolbuildHash.string_sha256 (KV.render rest)}
       end
       handle e => (heap_key_inputs := NONE;
                    warn ("could not compute the shared heap key's inputs: " ^ General.exnMessage e))
