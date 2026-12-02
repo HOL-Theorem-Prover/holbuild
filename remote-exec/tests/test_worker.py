@@ -460,6 +460,13 @@ def claim() -> dict[str, object]:
     return {"attempt_token": "t1", "spec_sha256": SPEC, "input_key": "6" * 64, "theory": "pkg:A", "lease_s": 3}
 
 
+def run_default_action(tmp_path: Path, server: Server) -> bool:
+    return run_one(
+        Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+        Protection(None, None), claim(), Phases(),
+    )
+
+
 @contextlib.contextmanager
 def running_worker(tmp_path: Path, server: Server, drain: str, *extra: str) -> Iterator[subprocess.Popen[bytes]]:
     env = {**os.environ, "REMOTE_EXEC_WORKER_TOKEN": "w", "HOLBUILD_CACHE": str(tmp_path / "cache")}
@@ -1648,10 +1655,7 @@ def test_worker_adds_the_specs_dependency_context_to_the_result_it_reports(
     release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
     server.specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version=1.2.3\n{lines}"
 
-    run_one(
-        Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-        Protection(None, None), claim(), Phases(),
-    )
+    run_default_action(tmp_path, server)
 
     assert server.completed == [RECORD if deps_key is None else f"{RECORD}deps-key={deps_key}\n"]
 
@@ -1668,10 +1672,7 @@ def test_worker_reports_whether_the_spec_saves_checkpoints(
     release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
     server.specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version=1.2.3\n{lines}"
 
-    run_one(
-        Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-        Protection(None, None), claim(), Phases(),
-    )
+    run_default_action(tmp_path, server)
 
     assert server.completed == [RECORD + added]
 
@@ -1884,14 +1885,7 @@ def test_action_runs_without_the_worker_token(
         monkeypatch.setenv(name, f"/opt/{name}")
     monkeypatch.setenv("HOL4_YICES_EXECUTABLE", "/opt/yices")
 
-    run_one(
-        Coordinator(server.url, "w"),
-        worker_args(tmp_path, server),
-        releases(tmp_path, server),
-        Protection(None, None),
-        claim(),
-        Phases(),
-    )
+    run_default_action(tmp_path, server)
 
     sandbox_env = Path(f"{logs[1]}.sandbox-env").read_text().splitlines()
     assert "REMOTE_EXEC_WORKER_TOKEN=worker-secret" not in sandbox_env
@@ -1920,14 +1914,7 @@ def test_action_exec_action_found_the_cache_unavailable_for_is_reported_as_it_sa
     record = f"holbuild-action-result-v1\nspec={SPEC}\ninput-key={'6' * 64}\nstatus=failed\nfailure=unavailable\n"
     monkeypatch.setenv("HOLBUILD_FAKE_RECORD", record)
 
-    unavailable = run_one(
-        Coordinator(server.url, "w"),
-        worker_args(tmp_path, server),
-        releases(tmp_path, server),
-        Protection(None, None),
-        claim(),
-        Phases(),
-    )
+    unavailable = run_default_action(tmp_path, server)
 
     assert unavailable
     assert server.completed == [record]
@@ -1991,24 +1978,25 @@ def test_the_lease_runs_from_when_the_claim_was_sent(
     assert claim_sent[0] <= sent[0]
 
 
-def test_action_that_ends_without_a_record_is_reported_for_a_retry(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("disk_full", [pytest.param(False, id="roomy"), pytest.param(True, id="full")])
+def test_action_exiting_without_a_record_is_retried_or_handed_back(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, disk_full: bool,
 ) -> None:
     release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
     server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
     monkeypatch.setenv("HOLBUILD_FAKE_CRASH", "1")
+    if disk_full:
+        monkeypatch.setattr(worker, "free_bytes", lambda _path: GIB)
 
     with pytest.raises(RuntimeError, match="exited 70 without a result record"):
-        run_one(
-            Coordinator(server.url, "w"),
-            worker_args(tmp_path, server),
-            releases(tmp_path, server),
-            Protection(None, None),
-            claim(),
-            Phases(),
-        )
+        run_default_action(tmp_path, server)
 
-    assert server.completed == [failed_record(SPEC, "internal")]
+    if disk_full:
+        short = f"{tempfile.gettempdir()} has {GIB // 2**20} MiB free, below {DISK_FLOOR // 2**20} MiB"
+        detail = f"the worker's disk is full: exec-action exited 70 without a result record; {short}"
+        assert server.completed == [failed_record(SPEC, "unavailable", detail)]
+    else:
+        assert server.completed == [failed_record(SPEC, "internal")]
 
 
 @pytest.mark.parametrize(
@@ -2032,18 +2020,10 @@ def test_action_killed_by_a_signal_without_a_record_is_reported_by_the_signal(
     server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
     monkeypatch.setenv("HOLBUILD_FAKE_CRASH", crash)
 
-    unavailable = run_one(
-        Coordinator(server.url, "w"),
-        worker_args(tmp_path, server),
-        releases(tmp_path, server),
-        Protection(None, None),
-        claim(),
-        Phases(),
-    )
+    unavailable = run_default_action(tmp_path, server)
 
     assert unavailable == (failure == "unavailable")
-    # Not knowing what the kernel killed, nor why, the worker can't say more of a kill's cause; with the cap it ran
-    # under, which the coordinator logs.
+    # SIGKILL alone does not establish an OOM kill.
     assert server.completed == (
         [failed_record(SPEC, failure, detail, memory_cause="sigkill-unknown") + "max-heap-mb=12000\n"]
         if failure == "memory" else [failed_record(SPEC, failure, detail)]
@@ -2305,29 +2285,6 @@ def test_the_host_report_gives_the_disk_with_the_least_free(tmp_path: Path, monk
     assert worker.least_free_bytes() == 40
 
 
-def test_action_that_ends_without_a_record_on_a_full_disk_is_handed_back(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
-    monkeypatch.setenv("HOLBUILD_FAKE_CRASH", "1")
-    monkeypatch.setattr(worker, "free_bytes", lambda _path: GIB)
-
-    with pytest.raises(RuntimeError, match="exited 70 without a result record"):
-        run_one(
-            Coordinator(server.url, "w"),
-            worker_args(tmp_path, server),
-            releases(tmp_path, server),
-            Protection(None, None),
-            claim(),
-            Phases(),
-        )
-
-    short = f"{tempfile.gettempdir()} has {GIB // 2**20} MiB free, below {DISK_FLOOR // 2**20} MiB"
-    detail = f"the worker's disk is full: exec-action exited 70 without a result record; {short}"
-    assert server.completed == [failed_record(SPEC, "unavailable", detail)]
-
-
 @pytest.mark.parametrize("tmpdir", ["full", None])
 def test_the_disk_check_measures_exec_actions_temp_root_whatever_python_picked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tmpdir: str | None
@@ -2397,14 +2354,7 @@ def test_action_whose_spec_transfer_is_cut_short_is_reported_unavailable(
 ) -> None:
     server.cut_short = True
     with pytest.raises(CacheUnavailable, match="fetching spec"):
-        run_one(
-            Coordinator(server.url, "w"),
-            worker_args(tmp_path, server),
-            releases(tmp_path, server),
-            Protection(None, None),
-            claim(),
-            Phases(),
-        )
+        run_default_action(tmp_path, server)
 
     [record] = server.completed
     assert record.startswith(failed_record(SPEC, "unavailable") + f"detail=fetching spec {SPEC}")
@@ -2414,14 +2364,7 @@ def test_action_whose_spec_the_cache_lost_is_reported_for_a_counted_retry(
     tmp_path: Path, server: Server, logs: tuple[Path, Path]
 ) -> None:
     with pytest.raises(RuntimeError, match="404"):
-        run_one(
-            Coordinator(server.url, "w"),
-            worker_args(tmp_path, server),
-            releases(tmp_path, server),
-            Protection(None, None),
-            claim(),
-            Phases(),
-        )
+        run_default_action(tmp_path, server)
 
     assert server.completed == [failed_record(SPEC, "internal")]
     assert not logs[1].exists()
@@ -2434,14 +2377,7 @@ def test_action_whose_release_does_not_build_is_reported_for_a_retry(
     server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
 
     with pytest.raises(subprocess.CalledProcessError):
-        run_one(
-            Coordinator(server.url, "w"),
-            worker_args(tmp_path, server),
-            releases(tmp_path, server),
-            Protection(None, None),
-            claim(),
-            Phases(),
-        )
+        run_default_action(tmp_path, server)
 
     assert server.completed == [failed_record(SPEC, "internal")]
     assert not logs[1].exists()
@@ -2456,14 +2392,7 @@ def test_action_of_an_unreleased_holbuild_is_rejected_saying_why(
 ) -> None:
     server.specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
 
-    run_one(
-        Coordinator(server.url, "w"),
-        worker_args(tmp_path, server),
-        releases(tmp_path, server),
-        Protection(None, None),
-        claim(),
-        Phases(),
-    )
+    run_default_action(tmp_path, server)
 
     [record] = server.completed
     assert record.startswith(failed_record(SPEC, "spec-rejected"))
@@ -3299,8 +3228,7 @@ def test_worker_reaps_the_action_when_the_memory_sampler_cannot_start(
     monkeypatch.setattr(worker, "ActionMemory", fail_to_start)
     try:
         with pytest.raises(RuntimeError, match="can't start new thread"):
-            run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-                    Protection(None, None), claim(), Phases())
+            run_default_action(tmp_path, server)
         (process,) = started
         assert process.returncode is not None
         assert server.completed == [failed_record(SPEC, "internal")]
@@ -3433,8 +3361,7 @@ def test_worker_reports_memory_when_the_cap_trips_as_it_reads_the_child_result(
     monkeypatch.setattr(worker, "process_tree_anon_kib", sample)
     monkeypatch.setattr(worker, "kill_group", kill)
     monkeypatch.setattr(worker, "read_result", read)
-    run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-            Protection(None, None), claim(), Phases())
+    run_default_action(tmp_path, server)
 
     (record,) = server.completed
     result = parse_result(record)

@@ -44,6 +44,7 @@ from helpers import (
     post_claim,
     result,
     spec,
+    sql_listener,
     states,
     submit,
     submit_text,
@@ -2538,8 +2539,7 @@ async def test_a_disconnected_claim_after_the_ahead_batch_lock_leases_nothing(
     async with asyncio.TaskGroup() as claims, contextlib.AsyncExitStack() as listener:
         async with coordinator.engine.begin() as blocker:
             await blocker.execute(sa.text("SELECT id FROM batches WHERE id = :id FOR UPDATE"), {"id": batch_id})
-            sa.event.listen(engine, "before_cursor_execute", before_execute)
-            listener.callback(sa.event.remove, engine, "before_cursor_execute", before_execute)
+            listener.enter_context(sql_listener(engine, "before_cursor_execute", before_execute))
             waiting = claims.create_task(coordinator.claim(["standard"], "w", 30, gone, ahead=True))
             await asyncio.wait_for(acquiring.wait(), 5)
             assert not waiting.done()
@@ -4592,11 +4592,8 @@ async def test_run_floor_precheck_keeps_build_claims_off_the_admission_lock(
 
     async with coordinator.engine.begin() as blocker:
         await blocker.execute(sa.text("SELECT pg_advisory_xact_lock(1752132706, 1)"))
-        sa.event.listen(coordinator.engine.sync_engine, "before_cursor_execute", before_execute)
-        try:
+        with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", before_execute):
             await asyncio.wait_for(claim_named(http, "build"), 2)
-        finally:
-            sa.event.remove(coordinator.engine.sync_engine, "before_cursor_execute", before_execute)
 
 
 async def test_run_claims_reuse_a_recent_none_until_a_run_is_made_ready(
@@ -4611,8 +4608,7 @@ async def test_run_claims_reuse_a_recent_none_until_a_run_is_made_ready(
         asked += "WHERE state = 'ready' AND class = 'run'" in statement
 
     await submit(http, ["build-a", "build-b"])
-    sa.event.listen(coordinator.engine.sync_engine, "before_cursor_execute", before_execute)
-    try:
+    with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", before_execute):
         await claim_named(http, "build-a")
         assert asked == 1
         await claim_named(http, "build-b")
@@ -4620,8 +4616,6 @@ async def test_run_claims_reuse_a_recent_none_until_a_run_is_made_ready(
         await submit(http, ["build-c"])
         await submit(http, ["run"], **{"class": "run"})
         await claim_named(http, "run")
-    finally:
-        sa.event.remove(coordinator.engine.sync_engine, "before_cursor_execute", before_execute)
 
 
 async def test_run_claims_keep_no_none_read_across_a_run_made_ready(
@@ -4640,13 +4634,10 @@ async def test_run_claims_keep_no_none_read_across_a_run_made_ready(
                 coordinator._runs_changed()
 
     await submit(http, ["build-a", "build-b"])
-    sa.event.listen(coordinator.engine.sync_engine, "after_cursor_execute", after_execute)
-    try:
+    with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", after_execute):
         await claim_named(http, "build-a")
         await claim_named(http, "build-b")
         assert asked == 2
-    finally:
-        sa.event.remove(coordinator.engine.sync_engine, "after_cursor_execute", after_execute)
 
 
 async def test_run_claims_go_past_the_floor_to_the_cap_and_take_a_freed_slot(
@@ -4774,8 +4765,7 @@ async def test_a_disconnected_run_admission_waiter_leases_nothing(
             else:
                 await hold.enter_async_context(admission)
                 monkeypatch.setattr(admission, "acquire", queued)
-            sa.event.listen(engine, "before_cursor_execute", before_execute)
-            listener.callback(sa.event.remove, engine, "before_cursor_execute", before_execute)
+            listener.enter_context(sql_listener(engine, "before_cursor_execute", before_execute))
             waiting = claims.create_task(coordinator.claim(["standard"], "waiting", 30, gone))
             await asyncio.wait_for(acquiring.wait(), 5)
             assert not waiting.done()
@@ -4851,11 +4841,8 @@ async def test_a_full_run_cap_skips_admission_and_candidate_scans(
         assert "pg_advisory_xact_lock" not in statement
         assert "WITH run_capacity" not in statement
 
-    sa.event.listen(coordinator.engine.sync_engine, "before_cursor_execute", before_execute)
-    try:
+    with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", before_execute):
         assert await asyncio.gather(*(claim(http) for _ in range(20))) == [None] * 20
-    finally:
-        sa.event.remove(coordinator.engine.sync_engine, "before_cursor_execute", before_execute)
 
 
 async def test_zero_run_slots_pauses_runs_and_keeps_builds_claimable(
