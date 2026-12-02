@@ -132,6 +132,13 @@ require_grep 'holbuild termination condition goal for local_rec_def' "$tmpdir/st
 require_file "$(find "$tmpdir/steps/.holbuild/checkpoints" -name 'partial_left_*_context.save' -print -quit)"
 require_no_local_checkpoints "$tmpdir/steps"
 
+log="$tmpdir/local-theorem-plan.log"
+(cd "$project" && "$HOLBUILD_BIN" execution-plan ATheory:theorem:scoped) > "$log" 2>&1
+require_grep 'holbuild proof-ir plan ATheory:scoped ' "$log"
+log="$tmpdir/local-termination-plan.log"
+(cd "$project" && "$HOLBUILD_BIN" execution-plan ATheory:termination:local_rec_def) > "$log" 2>&1
+require_grep 'holbuild proof-ir plan termination ATheory:local_rec_def ' "$log"
+
 script="$tmpdir/steps/src/AScript.sml"
 sed 's/CONJ_TAC >- local_tac >- REFL_TAC/CONJ_TAC >- local_tac >- ((fn g => (OS.Process.sleep (Time.fromSeconds 4); ALL_TAC g)) >> REFL_TAC)/' \
   "$project/src/AScript.sml" > "$script"
@@ -198,10 +205,13 @@ val _ = prove (``T``, ACCEPT_TAC TRUTH);
 end
 SML
 log="$tmpdir/skipped-resume.log"
-if ! (cd "$project" && "$HOLBUILD_BIN" build --no-cache SkippedTheory) > "$log" 2>&1; then
+if ! (cd "$project" && HOLBUILD_ECHO_CHILD_LOGS=1 \
+      "$HOLBUILD_BIN" build --no-cache --trace-steps SkippedTheory) > "$log" 2>&1; then
   cat "$log" >&2
   exit 1
 fi
+require_grep 'holbuild proof-ir plan theorem=finished ' "$log"
+require_no_grep 'holbuild proof-ir plan theorem=finished\[' "$log"
 
 repeat_script="$project/src/RepeatedScript.sml"
 cat > "$repeat_script" <<'SML'

@@ -4917,6 +4917,11 @@ val rejected_heap_modules = ref 0
    on it. *)
 val discarded_deps_heap = ref false
 
+fun ensure_theorem_checkpoint_parents (checkpoints : HolbuildTheoryCheckpoints.checkpoint list) =
+  List.app (fn {in_local, context_path, failed_prefix_path, ...} =>
+    if in_local then () else (ensure_parent context_path; ensure_parent failed_prefix_path))
+    checkpoints
+
 fun write_theory_script capture defer_proofs policy root checkpoint_root base_context (action : theory_action) source_text checkpoints declaration_checkpoints terminations script_start preload timeout_marker =
   let
     val _ = resume_steps := []
@@ -4938,9 +4943,7 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
       fun ensure_source_checkpoint_parents () =
         if not (theorem_saves_enabled policy) then ()
         else
-          (List.app (fn {context_path, failed_prefix_path, ...} =>
-                       (ensure_parent context_path; ensure_parent failed_prefix_path))
-                    checkpoints;
+          (ensure_theorem_checkpoint_parents checkpoints;
            List.app (fn {context_path, ...} => ensure_parent context_path) declaration_checkpoints)
       fun run_from_deps_checkpoint () =
         (ensure_source_checkpoint_parents ();
@@ -5389,9 +5392,7 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
     val _ = if checkpoint_enabled policy andalso checkpoint_saves_enabled policy then ensure_parent deps_loaded else ()
     val _ =
       if theorem_saves_enabled policy then
-        List.app (fn {context_path, failed_prefix_path, ...} =>
-                    (ensure_parent context_path; ensure_parent failed_prefix_path))
-                 theorem_checkpoints
+        ensure_theorem_checkpoint_parents theorem_checkpoints
       else ()
     val _ = remove_file timeout_marker
     val _ = List.app (ensure_parent o #2) staged_extra_outputs
