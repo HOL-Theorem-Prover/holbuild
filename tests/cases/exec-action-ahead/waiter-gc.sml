@@ -12,6 +12,7 @@ end;
 structure HolbuildRuntime =
 struct
   open HolbuildRuntime
+  fun deps_save_shares modules = not modules
   fun write_text path text =
     let
       val marker = OS.Path.file (OS.Path.base path)
@@ -42,7 +43,7 @@ val _ =
    wait "B" 1;
    wait "C" 1;
    HolbuildAheadLoad.finish ();
-   HolbuildAheadLoad.start "." false false;
+   HolbuildAheadLoad.start "." true true;
    wait "D" 2;
    HolbuildAheadLoad.finish ();
    if OS.FileSys.access ("shared", []) then raise Fail "unexpected heap-share marker" else ());
