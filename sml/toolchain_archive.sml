@@ -91,50 +91,48 @@ fun cleanup_staging final_dir =
 
 val git_config_path = "hol/.git/config"
 
-(* Retain the checkout settings Git needs on restore. Edit a private copy
-   because the local checkout may be in use and still needs its fetch URL. *)
+(* Reconstruct the checkout config without transport settings that can hold
+   credentials in subsection names as well as values. *)
 fun stage_git_config entry_dir stage_dir =
   let
     val source = Path.concat(entry_dir, git_config_path)
     val dest = Path.concat(stage_dir, git_config_path)
-    fun config args =
+    fun config path args =
       HolbuildSpawn.run
         {program = "/usr/bin/env", stderr = HolbuildSpawn.Discard,
          args = ["-i", "PATH=" ^ Option.getOpt (OS.Process.getEnv "PATH", "/usr/bin:/bin"),
-                 "git", "config", "--no-includes", "--file", dest] @ args}
-    fun edit args =
-      if HolbuildSpawn.succeeded (config args) then ()
-      else die "could not sanitize toolchain Git config"
-    fun remote_url record =
+                 "git", "config", "--no-includes", "--file", path] @ args}
+    val config_keys = String.concatWith "|"
+      ["^core\\.(autocrlf|bare|eol|filemode|ignorecase|logallrefupdates|precomposeunicode|repositoryformatversion|symlinks)$",
+       "^extensions\\.(compatobjectformat|objectformat|refstorage|worktreeconfig)$",
+       "^remote\\..*\\.(fetch|pushurl|url)$",
+       "^include\\.path$", "^includeif\\..*\\.path$"]
+    fun setting record =
       let val (name, value) = Substring.position "\n" (Substring.full record)
       in
-        if Substring.isEmpty value then die "toolchain Git remote URL has no value"
-        else (Substring.string name, Substring.string (Substring.triml 1 value))
+        (Substring.string name,
+         if Substring.isEmpty value then "true"
+         else Substring.string (Substring.triml 1 value))
       end
-    fun sanitize_urls () =
+    fun checkout_settings () =
       let
-        val {status, output} =
-          config ["--null", "--get-regexp", "^remote\\..*\\.(url|pushurl)$"]
-        val urls =
-          case status of
-              Posix.Process.W_EXITED => map remote_url (String.tokens (fn c => c = #"\000") output)
-            | Posix.Process.W_EXITSTATUS 0w1 => []
-            | _ => die "could not read toolchain Git remote URLs"
-        val keys = List.foldl (fn ((key, _), keys) =>
-          if List.exists (fn old => old = key) keys then keys else key :: keys) [] urls
-        fun sanitize key =
-          let
-            val original = List.mapPartial (fn (name, url) =>
-              if name = key then SOME url else NONE) urls
-            val sanitized = map HolbuildRemoteCacheConfig.node_identity original
-          in
-            if sanitized = original then ()
-            else
-              (edit ["--unset-all", "--", key];
-               List.app (fn url => edit ["--add", "--", key, url]) sanitized)
-          end
+        val {status, output} = config source ["--null", "--get-regexp", config_keys]
       in
-        List.app sanitize keys
+        case status of
+            Posix.Process.W_EXITED => map setting (String.tokens (fn c => c = #"\000") output)
+          | Posix.Process.W_EXITSTATUS 0w1 => []
+          | _ => die "could not read toolchain Git config"
+      end
+    fun include_path (name, _) = name = "include.path" orelse String.isPrefix "includeif." name
+    fun write_setting (name, value) =
+      let val value =
+        if String.isPrefix "remote." name andalso
+           (String.isSuffix ".url" name orelse String.isSuffix ".pushurl" name)
+        then HolbuildRemoteCacheConfig.node_identity value
+        else value
+      in
+        if HolbuildSpawn.succeeded (config dest ["--add", "--", name, value]) then ()
+        else die "could not write toolchain archive Git config"
       end
     val stat = SOME (Posix.FileSys.lstat source)
       handle e as OS.SysErr (_, SOME code) => if code = Posix.Error.noent then NONE else raise e
@@ -146,12 +144,20 @@ fun stage_git_config entry_dir stage_dir =
       | SOME info =>
           if not (Posix.FileSys.ST.isReg info) then die "toolchain Git config is not a regular file"
           else
-            (FS.mkDir (Path.concat(stage_dir, "hol"));
-             FS.mkDir (Path.dir dest);
-             write_text dest (read_text source);
-             sanitize_urls ();
-             Posix.FileSys.chmod (dest, config_mode);
-             [(stage_dir, [git_config_path])])
+            let val settings = checkout_settings ()
+            in
+              (* The included file can itself be inside the archive tree. *)
+              if List.exists include_path settings then die "cannot archive toolchain Git config with includes"
+              else if List.exists (fn (name, _) => name = "extensions.worktreeconfig") settings then
+                die "cannot archive a toolchain with per-worktree Git config"
+              else
+                (FS.mkDir (Path.concat(stage_dir, "hol"));
+                 FS.mkDir (Path.dir dest);
+                 write_text dest "";
+                 List.app write_setting settings;
+                 Posix.FileSys.chmod (dest, config_mode);
+                 [(stage_dir, [git_config_path])])
+            end
   end
 
 fun create_archive {entry_dir, identity, archive_path} =
@@ -174,7 +180,8 @@ fun create_archive {entry_dir, identity, archive_path} =
                Reflogs and fetch state can also record the original URL. *)
             excludes = ["./build.ok", "./last-used", "./archive-blob", "./analysers",
                         "*/.hol/locks", "*/.hol/locks/*", "./" ^ git_config_path,
-                        "./hol/.git/config.lock", "./hol/.git/logs", "./hol/.git/FETCH_HEAD"],
+                        "./hol/.git/config.lock", "./hol/.git/config.worktree",
+                        "./hol/.git/config.worktree.lock", "./hol/.git/logs", "./hol/.git/FETCH_HEAD"],
             hard_dereference = true})
      end;
      remove_tree manifest_dir)
