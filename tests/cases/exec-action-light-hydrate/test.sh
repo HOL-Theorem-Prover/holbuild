@@ -141,7 +141,8 @@ run_spec() {
   fi
   set +e
   HOLBUILD_CACHE=$worker_cache "$HOLBUILD_BIN" --remote-cache "$url" exec-action "$spec" --share-heaps \
-    --cache-limit-gb 1000 --result "$tmpdir/$name.result" > "$tmpdir/$name.log" 2>&1
+    --answer-before-upload --cache-limit-gb 1000 --result "$tmpdir/$name.result" \
+    > "$tmpdir/$name.log" 2>&1
   worker_status=$?
   set -e
 }
@@ -256,7 +257,8 @@ write_t "ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH" "$(load_c 'ACCEPT_TAC (DB.fetch
 worker load-pass
 expect_worker load-pass 0 "status=built"
 reran load-pass
-write_t "ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH" "$(load_c 'FAIL_TAC "after the load"')"
+write_t 'ALL_TAC >> ALL_TAC >> ALL_TAC >>
+  (fn g => (load ("../../../obj/src/C" ^ "Theory"); FAIL_TAC "after the load" g))'
 # The full install below starts from the remote as this run finds it, and
 # reports the same log, timings aside; the light run's missing file is in
 # neither.
@@ -276,6 +278,9 @@ diff "$tmpdir/load-fail.report" <(report load-fail-full) ||
   { echo "the rerun and the full install reported different logs" >&2; exit 1; }
 ! grep -q "Cannot find file" "$tmpdir/load-fail.report" ||
   { echo "the rerun reported the light run's missing file" >&2; exit 1; }
+# The full run saved a t2 prefix with C loaded by the tactic.
+rm -rf "$tmpdir/remote"/*
+cp -a "$tmpdir/remote.before"/. "$tmpdir/remote"/
 
 # A script that catches the failed load and passes, exporting what it found,
 # is caught by its log: the worker builds T again on every dependency, and

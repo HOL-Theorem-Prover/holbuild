@@ -8,6 +8,7 @@ from collections import Counter, deque
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -2359,22 +2360,32 @@ async def test_each_claim_that_leases_a_build_wakes_the_next_waiting_claim_while
     http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, hosts: list[str]
 ) -> None:
     """Claims from host-b and host-c defer to the one from host-a; those from one host defer to none."""
-    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 1.0)
-    loop = asyncio.get_running_loop()
-    claims = []
-    for host in hosts:
-        claims.append(asyncio.create_task(coordinator.claim(["standard"], f"{host}-w{len(claims)}", 10, host_id=host)))
-        await asyncio.sleep(0.3)
-    # Made ready by another coordinator process: no wake here, and this one's count still finds nothing ready.
-    with monkeypatch.context() as patch:
-        patch.setattr(coordinator, "_wake_claim", lambda *args, **kwargs: None)
-        await submit(http, ["a", "b", "c"])
-    started = loop.time()
+    claims: list[asyncio.Task[Claim | None]] = []
+    wakes: list[asyncio.Future[Any]] = []
+
+    async def hold_rechecks(wake: asyncio.Future[Any], timeout: float) -> Any:
+        if asyncio.current_task() not in claims:
+            return await asyncio.wait_for(wake, timeout)
+        wakes.append(wake)
+        return await wake
+
+    monkeypatch.setattr(coordinator_module, "asyncio", SimpleNamespace(**{**vars(asyncio), "wait_for": hold_rechecks}))
     try:
-        for claim in claims:
-            assert (await asyncio.wait_for(claim, 5)) is not None
-        # The first claimed at its recheck, then the others in turn, not at their own rechecks 0.4 and 0.7 s on.
-        assert loop.time() - started < 0.4
+        for i, host in enumerate(hosts):
+            claims.append(asyncio.create_task(coordinator.claim(["standard"], f"{host}-w{i}", 30, host_id=host)))
+            await wait_until(lambda: len(wakes) == len(claims), timeout=5)
+
+        # Simulate another coordinator making work ready without notifying these waiters.
+        with monkeypatch.context() as patch:
+            patch.setattr(coordinator, "_wake_claim", lambda *args, **kwargs: None)
+            await submit(http, ["a", "b", "c"])
+
+        # Expire only the first shielded wait, leaving the other workers to receive real lease wakes.
+        wakes[0].set_exception(TimeoutError())
+        assert await asyncio.wait_for(claims[0], 5) is not None
+        async with asyncio.timeout(5):
+            for waiting in claims[1:]:
+                assert await waiting is not None
     finally:
         for claim in claims:
             claim.cancel()

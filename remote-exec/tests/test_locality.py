@@ -1554,6 +1554,27 @@ async def test_a_failure_with_changed_dependencies_keeps_the_old_keys_pending_he
     assert D1 in coordinator.host_keys["host-1"]
 
 
+@pytest.mark.parametrize("holder", ["equal", "better", "pending_prefix"])
+async def test_a_dependency_publication_respects_the_theory_s_holder(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, holder: str,
+) -> None:
+    coordinator.settings.warm_workers = 2
+    await run_on(http, cache, "host-2", "b0", "b", D1, failure="proof", pending=holder == "pending_prefix",
+                 target=holder == "pending_prefix")
+    await run_on(http, cache, "host-1", "a0", "a", D1, failure="proof", pending_deps=True)
+    if holder == "equal":
+        coordinator.last_host.pop("pkg:b")
+        coordinator.host_keys["host-2"].pop("pkg:b")
+    batch = await submit_as(http, "b1", "b")
+    if holder == "pending_prefix":
+        assert await claim_on(http, "host-3") is None
+        assert coordinator.holds[(batch, "standard")].publication == "pkg:b"
+
+    local = await claim_on(http, "host-2")
+    assert local is not None and local["theory"] == "pkg:b"
+    assert coordinator.publications[D1][1] == "host-1"
+
+
 async def fail_together(
     http: httpx.AsyncClient, cache: FakeCache, runs: list[tuple[str, str, str | None, bool]]
 ) -> list[str]:
@@ -1708,17 +1729,20 @@ async def test_a_hold_put_back_by_a_claim_that_failed_while_its_theory_s_upload_
     assert counts(coordinator, *PENDING) == pending_counts(coordinator, registered=1, finished=1, held=1)
 
 
+@pytest.mark.parametrize("deps", [False, True])
 async def test_a_hold_for_an_upload_whose_host_left_the_scale_in_line_lasts_as_an_ordinary_hold(
-    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+    deps: bool,
 ) -> None:
     """``b1`` is held for host-1's upload; host-1 then leaves the scale-in line while host-2, which also ran ``b``,
     is still on it: the next claim from host-3 finds the hold ordinary, so it takes ``b1`` once
     LOCALITY_HOLD_SECONDS from the hold's start passed, not at the cap; ``b1`` still counts as held for the upload."""
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
     coordinator.settings.warm_workers = 2
-    await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending=True)
+    await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending=not deps, pending_deps=deps)
     coordinator.report_worker("host-2", "host-2-w", ["standard"])
     coordinator.host_keys.setdefault("host-2", {})["pkg:b"] = None
+    coordinator.host_keys["host-2"][D1] = None
     held = await submit_as(http, "b1", "b")
     assert await coordinator.claim(["standard"], "host-3-w", 0, host_id="host-3") is None
     start = coordinator.holds[(held, "standard")][0]
@@ -1848,13 +1872,15 @@ async def test_the_uploading_host_takes_a_build_of_its_theory_at_once(
 
 
 @pytest.mark.parametrize("end", ["lost", "quarantined"])
+@pytest.mark.parametrize("deps", [False, True])
 async def test_a_pending_publication_ends_when_its_host_goes_quiet_or_is_quarantined(
-    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, end: str
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, end: str,
+    deps: bool,
 ) -> None:
     """While host-3's claim waits on ``b1``, held for host-1's upload, host-1's workers go quiet (lost) or it reports
     a full disk (quarantined): the hold ends and host-3 takes ``b1`` at once."""
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
-    await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending=True)
+    await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending=not deps, pending_deps=deps)
     await submit_as(http, "b1", "b")
     claim = await held_claim(coordinator)
     loop = asyncio.get_running_loop()
@@ -1872,10 +1898,12 @@ async def test_a_pending_publication_ends_when_its_host_goes_quiet_or_is_quarant
     assert counts(coordinator, *PENDING) == pending_counts(coordinator, registered=1, held=1, **{end: 1})
 
 
+@pytest.mark.parametrize("deps", [False, True])
 async def test_a_pending_publication_ends_when_its_host_fails_the_theory_for_its_own_reasons(
-    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator,
+    deps: bool,
 ) -> None:
-    await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending=True)
+    await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending=not deps, pending_deps=deps)
 
     await run_on(http, cache, "host-1", "b1", "b", D1, failure="internal")
 
