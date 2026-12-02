@@ -21,7 +21,6 @@ import json
 import math
 import os
 import random
-import re
 import select
 import shutil
 import signal
@@ -35,14 +34,15 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, replace
 from typing import Any, Literal
 
 from remote_exec.auth import cache_discovery_token
 from remote_exec.cache import cache_nodes
-from remote_exec.formats import DISK_FLOOR, MAX_HOST_RANK, PHASE_FIELDS, sanitize_detail
+from remote_exec.formats import DISK_FLOOR, MAX_HOST_RANK, sanitize_detail
 from remote_exec.membership import REFRESH_SECONDS, Membership, check_plain_http
 
+from . import telemetry
 from .lifecycle import Drain, DrainStopped, stop_group
 from .protection import Protection
 from .releases import (
@@ -56,6 +56,7 @@ from .releases import (
     Unreleased,
     exec_action_env,
 )
+from .telemetry import MIB, ExecSpans, HostMemory, Phases, child_charge
 
 DEFAULT_SOURCE_URL = "https://github.com/HOL-Theorem-Prover/holbuild/archive/refs/tags/v{version}.tar.gz"
 
@@ -101,17 +102,8 @@ POST_RESULT_SECONDS = 120.0
 # The roots exec-action's module writer reads its inputs from after the result, in the cache root.
 WRITER_ROOT_PREFIX = "module-writer-"
 DRAIN_CHECKPOINT_PUBLISH_SECONDS = 8
-# holbuild's --cooperate-dir admission, as in sml/machine_memory.sml: the --child-charge default caps a child's charge
-# at this many MiB (default_charge_mb), and a lease this young still counts against MemAvailable (startup_seconds).
-DEFAULT_CHARGE_MIB = 3072
-STARTUP_SECONDS = 30
-MEMORY_POLL_SECONDS = 2  # between two looks at the host's memory while waiting to claim
-MEMORY_REPORT_SECONDS = 10  # between two reports of the host while waiting for memory to claim
-BOOT_ID = "/proc/sys/kernel/random/boot_id"  # one per host and boot, the same in every container on the host
-PROC_STAT = "/proc/stat"
-CPU_SAMPLE_SECONDS = 1.0  # least time a worker measures the host's idle CPU over
-MIB = 2**20
-GIB = 1024 * MIB
+MEMORY_POLL_SECONDS = 2
+MEMORY_REPORT_SECONDS = 10
 DISK_POLL_SECONDS = 10  # between two looks at the disk while waiting to claim
 
 
@@ -149,7 +141,7 @@ class Coordinator:
     opener = urllib.request.build_opener(NoRedirect)
 
     def __init__(
-        self, url: str, token: str, host: "HostTelemetry | None" = None, drain: Drain | None = None,
+        self, url: str, token: str, host: telemetry.HostTelemetry | None = None, drain: Drain | None = None,
         *, load_ahead: bool = False,
     ) -> None:
         self.url = url.rstrip("/")
@@ -285,85 +277,6 @@ class Coordinator:
                 self.drain.stop.wait(delay)
 
 
-def reserve(total: int) -> int:
-    """What holbuild's default budget leaves out of MemTotal (``reserve`` in sml/machine_memory.sml)."""
-    return max(GIB, min(total // 4, 30 * GIB))
-
-
-@dataclass(frozen=True)
-class HostMemory:
-    """What holbuild's ``--cooperate-dir`` admission reads, in bytes: ``/proc/meminfo``, the dir's budget, and the
-    charges of the leases held in it, all and those whose child is still starting, and how many leases are held.
-    With no dir, only ``/proc/meminfo``."""
-
-    total: int | None
-    available: int | None
-    budget: int | None
-    reserved: int
-    starting: int
-    leases: int
-
-    @classmethod
-    def read(cls, directory: str | None, *, wait: bool = True) -> "HostMemory":
-        """Read it now. Without ``wait``, raises BlockingIOError if a holbuild admission holds the dir's lock."""
-        meminfo: dict[str, int] = {}
-        with open(os.environ.get("HOLBUILD_TEST_MEMINFO", "/proc/meminfo")) as file:
-            for line in file:
-                match = re.fullmatch(r"(\w+):\s+(\d+) kB", line.strip())
-                if match:
-                    meminfo[match[1]] = int(match[2]) * 1024
-        total = meminfo.get("MemTotal")
-        budget = None if total is None else total - reserve(total)
-        reserved = starting = leases = 0
-        if directory is None:
-            return cls(total, meminfo.get("MemAvailable"), budget, reserved, starting, leases)
-        # Lease files are probed under DIR/lock, as holbuild scans them: a probe's flock on a lease another
-        # process has just created, before it locks it, would make that process's admission fail.
-        with contextlib.suppress(FileNotFoundError), open(os.path.join(directory, "lock")) as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
-            with contextlib.suppress(FileNotFoundError), open(os.path.join(directory, "budget")) as file:
-                budget = int(file.read())
-            for name in os.listdir(directory):
-                if not name.startswith("lease-"):
-                    continue
-                with contextlib.suppress(FileNotFoundError), open(os.path.join(directory, name)) as lease:
-                    try:
-                        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        continue  # nobody holds it: its child is gone
-                    except BlockingIOError:
-                        pass
-                    charge = int(lease.read())
-                    reserved += charge
-                    leases += 1
-                    if time.time() - os.fstat(lease.fileno()).st_mtime < STARTUP_SECONDS:
-                        starting += charge
-        return cls(total, meminfo.get("MemAvailable"), budget, reserved, starting, leases)
-
-    def shortfall(self, charge: int) -> str | None:
-        """Why holbuild's admission (``acquire`` and ``live_shortfall`` in sml/machine_memory.sml) would hold back a
-        child charged ``charge`` bytes now, or None if it would start it."""
-        # With no lease held, holbuild starts a child that fits the budget whatever MemAvailable says, and fails one
-        # that doesn't; with no budget, it fails too. Neither is worth waiting for.
-        if self.reserved == 0 or self.budget is None:
-            return None
-        if self.reserved + charge > self.budget:
-            return f"{self.reserved // MIB} of {self.budget // MIB} MiB reserved"
-        if self.total is None or self.available is None:
-            return None
-        margin = min(reserve(self.total), max(GIB, self.total - self.budget))
-        if self.available - self.starting < charge + margin:
-            return (
-                f"MemAvailable {self.available // MIB} MiB, less {self.starting // MIB} MiB for children "
-                f"starting, is below {charge // MIB} MiB plus {margin // MIB} MiB kept free"
-            )
-        return None
-
-
-def child_charge(max_heap: int | None) -> int:
-    """The bytes holbuild charges a child by default: ``--max-heap``, at most DEFAULT_CHARGE_MIB."""
-    return min(max_heap or DEFAULT_CHARGE_MIB, DEFAULT_CHARGE_MIB) * MIB
-
-
 def wait_for_memory(
     directory: str, charge: int, drain: Drain | None = None, *, while_waiting: Callable[[], None] | None = None
 ) -> None:
@@ -389,40 +302,13 @@ def wait_for_memory(
             break
 
 
-def file_system(path: str) -> os.statvfs_result:
-    """The file system ``path`` is on, or would be created on."""
-    path = os.path.abspath(path)
-    while not os.path.exists(path):
-        path = os.path.dirname(path)
-    return os.statvfs(path)
-
-
-def free_bytes(path: str) -> int:
-    """Bytes an unprivileged writer has free on the file system ``path`` is on, or would be created on."""
-    stat = file_system(path)
-    return stat.f_bavail * stat.f_frsize
-
-
-def disk_paths() -> list[str]:
-    """Where an action needs disk: the temp dir, where the worker keeps its scratch, ``TMPDIR`` (else /tmp), where
-    exec-action keeps its own (``tempfile`` falls back from an unwritable one), and the ``HOLBUILD_CACHE`` root, where
-    exec-action's action roots and stores are."""
-    paths = (tempfile.gettempdir(), os.environ.get("TMPDIR", "/tmp"), os.environ.get("HOLBUILD_CACHE"))
-    return list(dict.fromkeys(path for path in paths if path))
-
-
 def disk_shortfall() -> str | None:
     """Why the host's disk has no room for an action now, or None if it has: one of ``disk_paths`` has less than
     DISK_FLOOR free."""
-    for path in disk_paths():
-        if (free := free_bytes(path)) < DISK_FLOOR:
+    for path in telemetry.disk_paths():
+        if (free := telemetry.free_bytes(path)) < DISK_FLOOR:
             return f"{path} has {free // MIB} MiB free, below {DISK_FLOOR // MIB} MiB"
     return None
-
-
-def least_free_bytes() -> int:
-    """Free bytes on the file system of ``disk_paths`` with the least free, the one ``disk_shortfall`` goes by."""
-    return min(map(free_bytes, disk_paths()))
 
 
 def remove_entry(entry: os.DirEntry[str]) -> None:
@@ -535,134 +421,6 @@ def full_disk(error: Exception) -> str | None:
     if why is None and not (isinstance(error, OSError) and error.errno == errno.ENOSPC):
         return None
     return f"the worker's disk is full: {error}" + ("" if why is None else f"; {why}")
-
-
-def cpu_times(stat_line: str) -> tuple[int, int]:
-    """Idle and total time of all CPUs from the first line of /proc/stat. iowait isn't idle: a host whose cores
-    wait on its disks has no room for more workers. guest and guest_nice are already counted in user and nice."""
-    name, *fields = stat_line.split()
-    if name != "cpu" or len(fields) < 8:
-        raise ValueError(f"expected the cpu line of /proc/stat, got {stat_line!r}")
-    times = [int(f) for f in fields[:8]]
-    return times[3], sum(times)
-
-
-@dataclass(frozen=True)
-class HostReport:
-    """A worker's report of its host to the coordinator; memory in bytes as in HostMemory, ``memory_short`` when
-    admission would hold a child back now, and the host's ``rank``
-    (``--host-rank``)."""
-
-    id: str
-    cpu_idle_pct: float | None  # since the CPU sample it was last measured from, None under CPU_SAMPLE_SECONDS ago
-    mem_total: int | None
-    mem_available: int | None
-    budget: int | None
-    reserved: int
-    leases: int
-    memory_short: bool
-    rank: int
-    disk_free: int  # bytes free on the disk ``disk_shortfall`` goes by
-
-
-class HostTelemetry:
-    """What a worker reports of its host with each claim and heartbeat, which come from two threads."""
-
-    def __init__(self, cooperate_dir: str | None, charge: int, rank: int = 0) -> None:
-        with open(BOOT_ID) as file:
-            self.id = file.read().strip()
-        self.rank = rank
-        self.cooperate_dir = cooperate_dir
-        self.charge = charge
-        self.lock = threading.Lock()
-        self.cpu: tuple[float, int, int] | None = None  # when, idle and total of the CPU sample measured from
-
-    def report(self) -> HostReport | None:
-        """The host now, or None when it can't be read now. It doesn't wait for the cooperate dir's lock, which
-        would hold up the heartbeat that renews a running action's lease: while an admission holds it, there is no
-        reading."""
-        try:
-            memory = HostMemory.read(self.cooperate_dir, wait=False)
-            with open(PROC_STAT) as file:
-                idle, total = cpu_times(file.readline())
-            disk_free = least_free_bytes()
-        except (OSError, ValueError) as error:
-            if not isinstance(error, BlockingIOError):
-                print(f"reading the host for the coordinator failed: {error}", file=sys.stderr)
-            return None
-        now = time.monotonic()
-        with self.lock:
-            idle_pct = None
-            if self.cpu is None or now - self.cpu[0] >= CPU_SAMPLE_SECONDS:
-                # The kernel's iowait count can go backwards (Documentation/filesystems/proc.rst), so a share
-                # outside 0-100 is no measurement.
-                if self.cpu is not None and total > self.cpu[2] and 0 <= idle - self.cpu[1] <= total - self.cpu[2]:
-                    idle_pct = round(100 * (idle - self.cpu[1]) / (total - self.cpu[2]), 1)
-                self.cpu = (now, idle, total)
-        return HostReport(
-            self.id,
-            idle_pct,
-            memory.total,
-            memory.available,
-            memory.budget,
-            memory.reserved,
-            memory.leases,
-            memory.shortfall(self.charge) is not None,
-            self.rank,
-            disk_free,
-        )
-
-
-class Phases:
-    """The seconds this worker spent in each phase since it last reported them (``PhaseReport`` in the
-    coordinator). Between them they cover its time: waiting for memory, claiming, sleeping after a claim got
-    nothing or an action failed in the worker, finding the action's release, running exec-action (before, while
-    and after it has HOL children, or all of it as ``exec`` when they can't be seen) and reporting the result."""
-
-    NAMES = PHASE_FIELDS
-
-    def __init__(self) -> None:
-        self.seconds = dict.fromkeys(self.NAMES, 0.0)
-
-    def add(self, name: str, seconds: float) -> None:
-        self.seconds[name] += seconds
-
-    @contextlib.contextmanager
-    def timed(self, name: str) -> Iterator[None]:
-        started = time.monotonic()
-        try:
-            yield
-        finally:
-            self.add(name, time.monotonic() - started)
-
-    def take(self) -> dict[str, float]:
-        """The seconds so far, rounded, starting again from none."""
-        taken = {name: round(seconds, 3) for name, seconds in self.seconds.items()}
-        self.seconds = dict.fromkeys(self.NAMES, 0.0)
-        return taken
-
-    def put_back(self, taken: dict[str, float]) -> None:
-        """Add what ``take`` returned back in, when it couldn't be reported."""
-        for name, seconds in taken.items():
-            self.add(name, seconds)
-
-
-class ExecSpans:
-    """Splits exec-action's time, given in steps of the 1 s poll, into before its first HOL child, from then to
-    the end of its last one, and after. A gap between two HOL children counts as HOL, a child seen only once gets
-    its poll step."""
-
-    def __init__(self) -> None:
-        self.before_hol = self.hol = self.after_hol = 0.0
-
-    def step(self, seconds: float, *, hol: bool) -> None:
-        if hol:
-            self.hol += self.after_hol + seconds
-            self.after_hol = 0.0
-        elif self.hol:
-            self.after_hol += seconds
-        else:
-            self.before_hol += seconds
 
 
 def child_tasks(pid: int) -> list[tuple[int, int]]:
@@ -1718,7 +1476,7 @@ def worker_name(image: str | None) -> str:
     worker names the host (``/v1/queue`` ``hosts[].id``) it ran on: containers have hostnames of their own."""
     name = f"{socket.gethostname()}:{os.getpid()}"
     try:
-        with open(BOOT_ID) as file:
+        with open(telemetry.BOOT_ID) as file:
             boot = file.read().strip()[:8]
     except OSError:
         boot = ""
@@ -1870,7 +1628,7 @@ def main() -> None:
         sys.exit("HOLBUILD_CACHE is not set; give the worker its own cache root")
     charge = child_charge(args.max_heap)
     try:
-        host: HostTelemetry | None = HostTelemetry(args.cooperate_dir, charge, args.host_rank)
+        host: telemetry.HostTelemetry | None = telemetry.HostTelemetry(args.cooperate_dir, charge, args.host_rank)
     except OSError as error:
         print(f"not reporting the host to the coordinator: {error}", file=sys.stderr)
         host = None
