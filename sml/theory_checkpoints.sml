@@ -56,7 +56,7 @@ fun skip_comment_bounded text limit i =
 
 fun skip_comment text i = skip_comment_bounded text (size text) i
 
-fun begin_theorem_line ({kind, name, in_local, tactic_text, context_path, context_ok,
+fun begin_theorem_line ({kind, name, theorem_start, in_local, tactic_text, context_path, context_ok,
                          failed_prefix_path, failed_prefix_ok,
                          proof_attrs, proof_ir_plan, ...} : checkpoint) =
   String.concat
@@ -66,6 +66,7 @@ fun begin_theorem_line ({kind, name, in_local, tactic_text, context_path, contex
      "val _ = holbuild_begin_theorem(",
      HolbuildToolchain.sml_string kind, ", ",
      HolbuildToolchain.sml_string name, ", ",
+     Int.toString theorem_start, ", ",
      HolbuildToolchain.sml_string tactic_text, ", ",
      HolbuildToolchain.sml_string (if in_local then "" else context_path), ", ",
      HolbuildToolchain.sml_string context_ok, ", ",
@@ -101,6 +102,7 @@ fun termination_tactic_prefix ({name, definition_start, tactic_text, proof_ir_pl
            String.concat
              ["(HolbuildProofRuntime.termination_tactic ",
               HolbuildToolchain.sml_string name, " ",
+              Int.toString definition_start, " ",
               HolbuildToolchain.sml_string tactic_text, " (", plan, ") (",
               "HolbuildTacticCompat.delay_tactic (fn () => ("]]
 

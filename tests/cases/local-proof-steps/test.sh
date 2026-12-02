@@ -2,8 +2,15 @@
 set -euo pipefail
 
 HOLBUILD_BIN=$1
+HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
+
+if [[ ${HOLBUILD_TEST_REQUIRE_THEORY_MODULES:-0} == 1 ]] &&
+   ! grep -q susp_uptodate "$HOLDIR/src/marker/markerLib.sml"; then
+  echo "expected the theory-modules HOL's markerLib to define susp_uptodate" >&2
+  exit 1
+fi
 
 tmpdir=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmpdir"' EXIT
@@ -121,7 +128,6 @@ done
 for proof in hidden nested scoped 'partial\[right\]' local_rec_def; do
   require_grep "holbuild proof-ir before theorem=$proof " "$tmpdir/steps.log"
 done
-require_grep 'holbuild hol-phases .*holtactics=[1-9]' "$tmpdir/steps.log"
 require_grep 'holbuild termination condition goal for local_rec_def' "$tmpdir/steps.log"
 require_no_local_checkpoints "$tmpdir/steps"
 
@@ -139,3 +145,53 @@ require_grep 'failed tactic top input goal:' "$timeout_log"
 require_grep '^T$' "$timeout_log"
 require_grep 'from: theorem-context checkpoint after partial_left_' "$timeout_log"
 require_no_local_checkpoints "$tmpdir/steps"
+
+repeat_script="$project/src/RepeatedScript.sml"
+cat > "$repeat_script" <<'SML'
+Theory Repeated
+
+local
+in
+Triviality aux:
+  T
+Proof
+  ACCEPT_TAC TRUTH
+QED
+end
+
+local
+  val slow_tac = (fn g =>
+    (OS.Process.sleep (Time.fromMilliseconds 20); ACCEPT_TAC TRUTH g));
+in
+Triviality aux:
+  T
+Proof
+  slow_tac
+QED
+end
+SML
+log="$tmpdir/local-timing.log"
+(cd "$project" && HOLBUILD_ECHO_CHILD_LOGS=1 "$HOLBUILD_BIN" build --no-cache RepeatedTheory) > "$log" 2>&1
+require_grep 'holbuild hol-phases .*holtactics=[1-9]' "$log"
+
+sed -i 's/^  slow_tac$/  FAIL_TAC "second aux failed"/' "$repeat_script"
+second_aux=$(grep -n '^Triviality aux:' "$repeat_script" | tail -n 1 | cut -d: -f1)
+log="$tmpdir/repeated-failure.log"
+if (cd "$project" && "$HOLBUILD_BIN" build --no-cache RepeatedTheory) > "$log" 2>&1; then
+  echo "expected the second local aux to fail" >&2
+  exit 1
+fi
+require_grep "theorem: aux (line $second_aux)" "$log"
+require_grep 'fragment: FAIL_TAC "second aux failed"' "$log"
+
+cat >> "$repeat_script" <<'SML'
+
+Theorem aux:
+  T
+Proof
+  exact_tac TRUTH
+QED
+SML
+log="$tmpdir/repeated-plan.log"
+(cd "$project" && "$HOLBUILD_BIN" execution-plan RepeatedTheory:aux) > "$log" 2>&1
+require_grep 'exact_tac TRUTH' "$log"

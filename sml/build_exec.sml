@@ -4409,9 +4409,10 @@ fun proof_deferrals groups source_text
       end
     val helpers = suspending_helpers source_text
     fun theorem_of {kind, name, ...} = if kind = "resume" then base name else name
-    val local_theorems =
+    val local_groups =
       Binaryset.addList (Binaryset.empty String.compare,
-        List.mapPartial (fn b => if #in_local b then SOME (theorem_of b) else NONE) blocks)
+        List.filter (fn name => List.exists (fn r => r = name) resumed)
+          (map theorem_of (List.filter #in_local blocks)))
     (* Drops the groups whose span, outside the proofs of the groups kept,
        mentions `suspend` or a helper that may suspend, or holds a theorem
        the script resumes, until none does. *)
@@ -4444,14 +4445,14 @@ fun proof_deferrals groups source_text
       if not groups then []
       else separate (List.mapPartial (fn b => if #kind b = "theorem" andalso List.exists (fn r => r = #name b) resumed then group b else NONE) blocks)
     fun deferral (b as {kind, name, tactic_text, ok, ...}) =
-      if Binaryset.member (local_theorems, theorem_of b)
+      if not ok orelse Binaryset.member (local_groups, theorem_of b)
       then HolbuildTheoryCheckpoints.Inline
       else case List.find (fn g => #name g = theorem_of b) grouped of
           SOME {name = g, labels, resumes, ...} =>
             if kind = "theorem" then HolbuildTheoryCheckpoints.DeferGroup {labels = labels, resumes = resumes}
             else HolbuildTheoryCheckpoints.DeferResume {theorem = g, label = valOf (label name)}
         | NONE =>
-            if ok andalso deferrable_proof resumed kind name (names_smlname b) tactic_text andalso
+            if deferrable_proof resumed kind name (names_smlname b) tactic_text andalso
                not (kind = "resume" andalso List.exists (mentions_identifier tactic_text) helpers)
             then HolbuildTheoryCheckpoints.Defer
             else HolbuildTheoryCheckpoints.Inline
@@ -4555,6 +4556,7 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
       String.concat
         ["HolbuildProofRuntime.finish_failed_prefix ",
          HolbuildToolchain.sml_string (#name checkpoint), " ",
+         Int.toString (#theorem_start checkpoint), " ",
          HolbuildToolchain.sml_string (#tactic_text checkpoint),
          " " ^ HolbuildToolchain.sml_string (#failed_prefix_path checkpoint) ^
          " " ^ HolbuildToolchain.sml_string (#failed_prefix_ok checkpoint)]

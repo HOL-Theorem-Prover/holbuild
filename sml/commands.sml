@@ -782,15 +782,17 @@ type execution_plan_unit = {kind : string, name : string, tactic_start : int,
 fun theorem_match kind theorem source =
   let
     val text = read_text (#source_path source)
+    fun named_units name in_local units =
+      let val matches = List.filter (fn unit => name unit = theorem) units
+      in case List.filter (not o in_local) matches of [] => matches | top_level => top_level end
     val boundaries =
       if kind = SOME "termination" then []
       else HolbuildBuildExec.discover_theorem_boundaries (#source_path source) text
-    val theorem_units =
+    val theorem_matches =
       map (fn ({name, tactic_start, tactic_end, tactic_text, ...} : HolbuildTheoryCheckpoints.boundary) =>
              {kind = "theorem", name = name, tactic_start = tactic_start,
-              tactic_end = tactic_end, tactic_text = tactic_text}) boundaries
-    val theorem_matches =
-      List.filter (fn ({name, ...} : execution_plan_unit) => name = theorem) theorem_units
+              tactic_end = tactic_end, tactic_text = tactic_text})
+          (named_units #name #in_local boundaries)
     fun termination_match () =
       let
         val terminations =
@@ -798,10 +800,10 @@ fun theorem_match kind theorem source =
         val termination_units =
           map (fn ({name, tactic_start, tactic_end, tactic_text, ...} : HolbuildTheoryCheckpoints.termination) =>
                  {kind = "termination", name = name, tactic_start = tactic_start,
-                  tactic_end = tactic_end, tactic_text = tactic_text}) terminations
+                  tactic_end = tactic_end, tactic_text = tactic_text})
+              (named_units #name #in_local terminations)
       in
-        case List.filter (fn ({name, ...} : execution_plan_unit) => name = theorem)
-                         termination_units of
+        case termination_units of
             [] => NONE
           | [unit] => SOME (source, unit)
           | _ => raise Error ("duplicate termination proof in " ^ describe_source source ^ ": " ^ theorem)
