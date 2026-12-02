@@ -555,20 +555,26 @@ fun module_stores () =
 fun module_store_id holdir =
   HolbuildHash.string_sha256 (Path.mkAbsolute {path = holdir, relativeTo = FS.getDir ()})
 
-(* The toolchain's exact key (HolbuildToolchain.toolchain_key), hashed once
-   per process for each HOL directory and kernel, as a build keys its
-   actions by the toolchain's files as they were when it started. *)
-val module_store_keys : (string * string) list ref = ref []
-
-fun module_store_key tc =
-  let val toolchain = #holdir tc ^ "\n" ^ HolbuildToolchain.kernel_variant_name (#kernel_variant tc)
-  in
-    case List.find (fn (t, _) => t = toolchain) (!module_store_keys) of
-        SOME (_, key) => key
-      | NONE =>
-          let val key = HolbuildToolchain.toolchain_key tc
-          in module_store_keys := (toolchain, key) :: !module_store_keys; key end
-  end
+(* The action uses the same exact toolchain identity for its heap key,
+   module store and base-state lookup. The toolchain is leased for use. *)
+local
+  val keys : ((string * HolbuildToolchain.kernel_variant) * string) list ref = ref []
+  val mutex = Mutex.mutex ()
+in
+  fun exact_toolchain_key (tc : HolbuildToolchain.t) =
+    let
+      val identity = (#holdir tc, #kernel_variant tc)
+      fun lookup () =
+        case List.find (fn (t, _) => t = identity) (!keys) of
+            SOME (_, key) => key
+          | NONE =>
+              let val key = HolbuildToolchain.toolchain_key tc
+              in keys := (identity, key) :: !keys; key end
+    in
+      Mutex.lock mutex;
+      (lookup () before Mutex.unlock mutex) handle e => (Mutex.unlock mutex; raise e)
+    end
+end
 
 (* The v3, v4 and v5 stores use the HOL directory and the exact toolchain
    key: rebuilding HOL in the same directory can change its base state id.
@@ -579,7 +585,7 @@ fun exact_module_store prefix tc =
   Path.concat (module_stores (),
                prefix ^ HolbuildHash.string_sha256
                           (Path.mkAbsolute {path = #holdir tc, relativeTo = FS.getDir ()} ^ "\n" ^
-                           module_store_key tc))
+                           exact_toolchain_key tc))
 
 fun module_store tc = exact_module_store "v5-" tc
 
@@ -4824,24 +4830,8 @@ fun saved_module_ids path =
 
 fun saved_modules path = map #2 (saved_module_ids path)
 
-(* The id in a module file's header, which Poly/ML compares with the id a
-   heap requires when it opens the file: bytes 36..44 of the version 4
-   header (savestate.cpp's ModuleHeader).  One module path can hold modules
-   of different ids, written on different hosts.  NONE for any other
-   header, which holbuild can't check. *)
-val module_header_prefix = "POLYMODU\004\000\000\000\104\000\000\000"
-
 fun module_file_id path =
-  let
-    val input = BinIO.openIn path
-    val header = Byte.bytesToString (BinIO.inputN (input, 44)) before BinIO.closeIn input
-                 handle e => (BinIO.closeIn input; raise e)
-  in
-    if size header = 44 andalso String.isPrefix module_header_prefix header
-    then SOME (String.substring (header, 36, 8))
-    else NONE
-  end
-  handle IO.Io _ => NONE
+  HolbuildModuleVerification.read_id path handle IO.Io _ => NONE
 
 fun module_file_has_id (id, path) =
   case module_file_id path of
@@ -14121,12 +14111,12 @@ fun place_shared_blob remote store heap {sha, dst, save} =
 fun shared_heap_key_parts tc root (action : theory_action) =
   {preload = HolbuildHash.string_sha256
                (String.concatWith "\n" (map (theory_load_line root) (#loads action)) ^ "\n"),
-   rest = ["toolchain-exact=" ^ HolbuildToolchain.toolchain_key tc,
+   rest = ["toolchain-exact=" ^ exact_toolchain_key tc,
            "holdir=" ^ FS.fullPath (#holdir tc),
            "action-root=" ^ FS.fullPath root,
-           "platform=" ^ String.concatWith " "
-                           (map HolbuildHolSharedCache.platform_value
-                                ["uname -s", "uname -m", "getconf GNU_LIBC_VERSION"]),
+           "platform=" ^
+             (let val {os, arch, libc} = HolbuildHolSharedCache.platform_identity ()
+              in String.concatWith " " [os, arch, libc] end),
            "runtime=" ^ heap_runtime_identity ()]}
 
 fun shared_heap_key tc root (action : theory_action) =
@@ -14552,69 +14542,6 @@ val nothing_restored : shared_restore =
 (* A module file, against the heap entry's digest and the heap's id. *)
 datatype heap_module_state = ModuleMatches | ModuleWrong | ModulePoisoned
 
-(* The module files of a store this host hashed, with their stat, in
-   HolbuildStatCache's format keyed by file name. *)
-val module_store_verified = ".verified-modules"
-
-(* The SHA-256 of the module files of STORE (HASH), read again only when a
-   file's stat differs from the one recorded when this host last hashed it;
-   each file read counts one rstmodhashn.  git's index scheme, as for the
-   action manifests' stats: a stat is recorded only when taken before the
-   read, equal after it, and older than this record's start by more than a
-   second, so a file replaced or rewritten since shows in its stat.  SAVE
-   writes back what HASH recorded; a damaged record only means the files
-   are hashed again. *)
-fun module_hash_record store =
-  let
-    val record = Path.concat (store, module_store_verified)
-    val start_ns = Time.toNanoseconds (Time.now ())
-    val known = ref (NONE : (string, HolbuildStatCache.entry) Binarymap.dict option)
-    val changed = ref false
-    val mutex = Mutex.mutex ()
-    fun locked f =
-      (Mutex.lock mutex;
-       (f () before Mutex.unlock mutex)
-       handle e => (Mutex.unlock mutex; raise e))
-    fun entries () =
-      case !known of
-          SOME entries => entries
-        | NONE =>
-            let val entries = !(#entries (HolbuildStatCache.load {path = record}))
-                              handle Overflow => HolbuildStatCache.empty_entries ()
-            in known := SOME entries; entries end
-    fun read path =
-      (add_restore_step "rstmodhashn" 1; HolbuildHash.file_sha256 path)
-    fun rehash path ident =
-      let val sha = read path
-      in
-        case HolbuildStatCache.stat_ident path of
-            SOME after =>
-              if HolbuildStatCache.same_ident (ident, after) andalso not (HolbuildPlanRecord.racy_at start_ns ident)
-              then locked (fn () => (known := SOME (Binarymap.insert (entries (), Path.file path, (ident, sha)));
-                                     changed := true))
-              else ()
-          | NONE => ();
-        sha
-      end
-    fun hash path =
-      case HolbuildStatCache.stat_ident path of
-          NONE => read path
-        | SOME ident =>
-            case locked (fn () => Binarymap.peek (entries (), Path.file path)) of
-                SOME (recorded, sha) => if HolbuildStatCache.same_ident (recorded, ident) then sha else rehash path ident
-              | NONE => rehash path ident
-    fun save () =
-      if not (!changed) then ()
-      else
-        (HolbuildStatCache.write_text_atomically record
-           (HolbuildStatCache.version ^ "\n" ^
-            String.concat (map HolbuildStatCache.entry_line (Binarymap.listItems (entries ()))));
-         changed := false)
-        handle OS.SysErr _ => () | IO.Io _ => ()
-  in
-    {hash = hash, save = save}
-  end
-
 (* Before the run: the latest checkpoint the cache holds for this source,
    else the heap, placed in the action's checkpoint tree, which is empty. *)
 (* With RESUMES false the run saves every boundary itself, so only the heap
@@ -14673,47 +14600,41 @@ fun restore_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
       | add_digest (_, digests) = digests
     fun digest path =
       if Path.dir path = module_store then Redblackmap.peek (!heap_modules, Path.file path) else NONE
-    val module_hashes = module_hash_record module_store
-    (* A module at the right path may have been written on another host
-       with a different ID. Match the blob recorded alongside the heap
-       before attempting to load it.  A file of the entry's digest but
-       another id proves the entry was published with a module its heap
-       doesn't load; that is checked again on a link of its own, so a file
-       replaced meanwhile never condemns the entry. *)
+    fun sha256 path = (add_restore_step "rstmodhashn" 1; HolbuildHash.file_sha256 path)
+    val inspect = HolbuildModuleVerification.inspect
+      {store = module_store, read_id = HolbuildModuleVerification.read_id, read_sha256 = sha256}
+    (* Match the manifest digest and the ID the heap needs. A matching
+       digest with another ID is checked again on a private link: a
+       replacement between those reads must not condemn the entry. *)
     fun module_state (id, path) =
       case digest path of
           NONE => ModuleWrong
         | SOME sha =>
             let
-              fun observe file =
-                if not (Posix.FileSys.ST.isReg (Posix.FileSys.lstat file)) then ModuleWrong
-                else
-                  case (module_file_id file, #hash module_hashes file = sha) of
-                      (_, false) => ModuleWrong
-                    | (NONE, true) => ModuleMatches
-                    | (SOME found, true) => if found = id then ModuleMatches else ModulePoisoned
-              (* The link changes the file's ctime, so it is hashed again
-                 and not recorded. *)
+              fun observed NONE = ModuleWrong
+                | observed (SOME {sha256, id = found}) =
+                    if sha256 <> sha then ModuleWrong
+                    else case found of SOME other => if other = id then ModuleMatches else ModulePoisoned
+                                     | NONE => ModuleMatches
               fun confirm () =
                 let val link = store_temp path
                 in
-                  (Posix.FileSys.link {old = path, new = link}; observe link before remove_file link)
+                  (Posix.FileSys.link {old = path, new = link};
+                   observed (HolbuildModuleVerification.read_uncached sha256 link) before remove_file link)
                   handle e => (remove_file link; raise e)
                 end
             in
-              case observe path of
+              case observed (inspect (Path.file path)) of
                   ModulePoisoned => confirm ()
                 | state => state
             end
             handle OS.SysErr _ => ModuleWrong | IO.Io _ => ModuleWrong
-    (* The time checking the modules the heap loads (rstmodhash); each
-       file hashed counts one rstmodhashn. *)
+    (* Includes verifying the files or using their stat-validated records. *)
     fun module_states modules =
       let val checks = map (fn module => (module, ref ModuleWrong)) modules
       in
         restore_step "rstmodhash" (fn () =>
-          (transfer_all (fn (module, state) => state := module_state module) checks;
-           #save module_hashes ()));
+          transfer_all (fn (module, state) => state := module_state module) checks);
         map (fn (module, state) => (module, !state)) checks
       end
     fun in_state state checks = List.mapPartial (fn (module, s) => if s = state then SOME module else NONE) checks
@@ -15920,7 +15841,7 @@ fun unkeyed_dep_line line =
    when the run fails. *)
 fun base_loaded_modules tc =
   let
-    val cached = Path.concat(cache_root (), "toolchain-base-loaded/" ^ HolbuildToolchain.toolchain_key tc)
+    val cached = Path.concat(cache_root (), "toolchain-base-loaded/" ^ exact_toolchain_key tc)
     fun script dir =
       let
         val sml = Path.concat(dir, "probe.sml")
@@ -16972,7 +16893,7 @@ fun converge_modules remote {store, staging, modules, deadline} =
 fun module_remote_keys tc [] = []
   | module_remote_keys tc missing =
       let
-        val toolchain = HolbuildToolchain.toolchain_key tc
+        val toolchain = exact_toolchain_key tc
         val shas = HolbuildHash.files_sha256 (map #2 missing)
       in
         ListPair.mapEq
@@ -18433,7 +18354,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                    | HolbuildActionSandbox.Error msg => raise action_failed InternalFailure msg
                    | e => raise action_failed ToolchainFailure (General.exnMessage e)
             val _ =
-              if HolbuildToolchain.action_toolchain_key tc HolbuildToolchain.toolchain_key =
+              if HolbuildToolchain.action_toolchain_key tc exact_toolchain_key =
                  run_text_value spec "toolchain" then ()
               else raise ActionFailed (ToolchainFailure, "the toolchain's identity does not match the run text")
             val log = Path.concat(root, ".holbuild/run.log")
@@ -18464,7 +18385,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                | HolbuildActionSandbox.Error msg => raise action_failed InternalFailure msg
                | e => raise action_failed ToolchainFailure (General.exnMessage e)
         val _ =
-          if HolbuildToolchain.action_toolchain_key tc HolbuildToolchain.toolchain_key =
+          if HolbuildToolchain.action_toolchain_key tc exact_toolchain_key =
              action_text_value spec "toolchain" then ()
           else raise ActionFailed (ToolchainFailure, "the toolchain's identity does not match the action text")
         (* The client marks what only it knows (targets, --all-checkpoints);

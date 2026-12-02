@@ -548,8 +548,21 @@ fun build_analyser k =
        out)
   end
 
-fun platform_value command =
-  trim (command_output command) handle Error _ => "unavailable"
+local
+  val mutex = Mutex.mutex ()
+  fun query program args =
+    let val result = HolbuildSpawn.run {program = program, args = args, stderr = HolbuildSpawn.Merge}
+    in if HolbuildSpawn.succeeded result then trim (#output result) else "unavailable" end
+    handle OS.SysErr _ => "unavailable"
+  val identify = memo_by (ref NONE) (fn () => ())
+    (fn () => {os = query "uname" ["-s"], arch = query "uname" ["-m"],
+               libc = query "getconf" ["GNU_LIBC_VERSION"]})
+in
+  (* Native heap and archive keys use the same platform strings. *)
+  fun platform_identity () =
+    (Mutex.lock mutex;
+     (identify () before Mutex.unlock mutex) handle e => (Mutex.unlock mutex; raise e))
+end
 
 (* HOL's configure records its build directory as getcwd reports it, with
    symlinks resolved, and bakes it into executables, heaps and sigobj links.
@@ -572,13 +585,16 @@ fun physical_holdir_for_key k =
    archived: it is rebuilt against the restored toolchain under its own key,
    so analyser changes do not split archives. *)
 fun archive_identity k =
-  String.concatWith "\n"
-    [HolbuildToolchainArchive.archive_format,
-     "toolchain-key=" ^ k,
-     "holdir=" ^ physical_holdir_for_key k,
-     "platform-os=" ^ platform_value "uname -s",
-     "platform-arch=" ^ platform_value "uname -m",
-     "platform-libc=" ^ platform_value "getconf GNU_LIBC_VERSION"]
+  let val {os, arch, libc} = platform_identity ()
+  in
+    String.concatWith "\n"
+      [HolbuildToolchainArchive.archive_format,
+       "toolchain-key=" ^ k,
+       "holdir=" ^ physical_holdir_for_key k,
+       "platform-os=" ^ os,
+       "platform-arch=" ^ arch,
+       "platform-libc=" ^ libc]
+  end
 
 (* Set by `build --remote-only`, which must find the toolchain in a cache
    rather than build HOL locally. *)

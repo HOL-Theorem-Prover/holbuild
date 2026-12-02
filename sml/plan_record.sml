@@ -133,11 +133,7 @@ fun parse_stamp text : stamp =
 
 fun stamp path = SC.stat_ident path
 
-(* Racy: modified so close to the run that recorded it that a later change
-   in the same timestamp tick would leave the stat unchanged. *)
-fun racy_at start_ns ({mtime_ns, ctime_ns, ...} : stamp) =
-  let val window = start_ns - 1000000000
-  in mtime_ns >= window orelse ctime_ns >= window end
+val racy_at = SC.racy_at
 
 fun kind_char SI.TheoryScript = "t"
   | kind_char SI.Sml = "m"

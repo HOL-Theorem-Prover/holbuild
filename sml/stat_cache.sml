@@ -49,15 +49,21 @@ fun stats (instance : instance) =
   with_lock instance
     (fn () => {hits = !(#hits instance), recomputes = !(#recomputes instance)})
 
+fun ident_of_stat st : ident =
+  {dev = SysWord.toString (Posix.FileSys.devToWord (Posix.FileSys.ST.dev st)),
+   ino = SysWord.toString (Posix.FileSys.inoToWord (Posix.FileSys.ST.ino st)),
+   size = Position.toInt (Posix.FileSys.ST.size st),
+   mtime_ns = Time.toNanoseconds (Posix.FileSys.ST.mtime st),
+   ctime_ns = Time.toNanoseconds (Posix.FileSys.ST.ctime st)}
+
 fun stat_ident path =
-  SOME (let val st = Posix.FileSys.stat path
-        in {dev = SysWord.toString (Posix.FileSys.devToWord (Posix.FileSys.ST.dev st)),
-            ino = SysWord.toString (Posix.FileSys.inoToWord (Posix.FileSys.ST.ino st)),
-            size = Position.toInt (Posix.FileSys.ST.size st),
-            mtime_ns = Time.toNanoseconds (Posix.FileSys.ST.mtime st),
-            ctime_ns = Time.toNanoseconds (Posix.FileSys.ST.ctime st)}
-        end)
+  SOME (ident_of_stat (Posix.FileSys.stat path))
   handle _ => NONE
+
+(* A same-size edit in the timestamp tick of a scan may keep its stamp. *)
+fun racy_at start_ns ({mtime_ns, ctime_ns, ...} : ident) =
+  let val window = start_ns - 1000000000
+  in mtime_ns >= window orelse ctime_ns >= window end
 
 fun same_ident ({dev = dev1, ino = ino1, size = size1,
                  mtime_ns = mtime1, ctime_ns = ctime1} : ident,
@@ -152,10 +158,12 @@ fun load {path} =
     new_instance true (SOME path) entries
   end
 
-fun entry_line (path, ({dev, ino, size, mtime_ns, ctime_ns} : ident, hash)) =
-  String.concat
-    [String.toString path, "\t", dev, "\t", ino, "\t", Int.toString size, "\t",
-     LargeInt.toString mtime_ns, "\t", LargeInt.toString ctime_ns, "\t", hash, "\n"]
+fun ident_text ({dev, ino, size, mtime_ns, ctime_ns} : ident) =
+  String.concatWith "\t"
+    [dev, ino, Int.toString size, LargeInt.toString mtime_ns, LargeInt.toString ctime_ns]
+
+fun entry_line (path, (ident, hash)) =
+  String.toString path ^ "\t" ^ ident_text ident ^ "\t" ^ hash ^ "\n"
 
 fun prune_missing_entries (instance : instance) =
   with_lock instance
