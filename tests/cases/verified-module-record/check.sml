@@ -59,6 +59,18 @@ val _ =
     | "B" => (check "B" NONE; count 1)
     | "hit" => (check "A" (SOME fake_id); check "B" NONE; count 0)
     | "rewrite" => (check "A" (SOME fake_id); check "B" NONE; count 1)
+    | "racy-hit" =>
+        let
+          val path = OS.Path.concat (store, "fresh")
+          val _ = HolbuildFileUtil.write_text path (HolbuildStatCache.read_text (OS.Path.concat (store, "A")))
+          val stamp = valOf (HolbuildStatCache.stat_ident path)
+          val digest = HolbuildHash.file_sha256 path
+          val record = OS.Path.concat (store, ".verified-modules-v2/fresh")
+          val _ = HolbuildFileUtil.write_text record
+                    (HolbuildStatCache.ident_text stamp ^ "\t" ^ digest ^ "\t" ^ String.toString fake_id)
+        in
+          check "fresh" (SOME fake_id); count 1
+        end
     | "racy" =>
         let
           val path = OS.Path.concat (store, "A")

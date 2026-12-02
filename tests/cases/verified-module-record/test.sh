@@ -32,6 +32,7 @@ if [[ $status != 0 ]]; then
   exit 1
 fi
 run hit
+run racy-hit
 
 # Break A's record, then rewrite its contents without changing its size,
 # mtime, inode or header. Neither should make B miss its cached NONE.

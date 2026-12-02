@@ -16755,7 +16755,7 @@ fun converge_modules remote {store, staging, modules, deadline} =
 fun module_remote_keys tc [] = []
   | module_remote_keys tc missing =
       let
-        val toolchain = HolbuildToolchain.toolchain_key tc
+        val toolchain = exact_toolchain_key tc
         val shas = HolbuildHash.files_sha256 (map #2 missing)
       in
         ListPair.mapEq
@@ -18127,7 +18127,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                    | HolbuildActionSandbox.Error msg => raise action_failed InternalFailure msg
                    | e => raise action_failed ToolchainFailure (General.exnMessage e)
             val _ =
-              if HolbuildToolchain.action_toolchain_key tc HolbuildToolchain.toolchain_key =
+              if HolbuildToolchain.action_toolchain_key tc exact_toolchain_key =
                  run_text_value spec "toolchain" then ()
               else raise ActionFailed (ToolchainFailure, "the toolchain's identity does not match the run text")
             val log = Path.concat(root, ".holbuild/run.log")
@@ -18158,7 +18158,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                | HolbuildActionSandbox.Error msg => raise action_failed InternalFailure msg
                | e => raise action_failed ToolchainFailure (General.exnMessage e)
         val _ =
-          if HolbuildToolchain.action_toolchain_key tc HolbuildToolchain.toolchain_key =
+          if HolbuildToolchain.action_toolchain_key tc exact_toolchain_key =
              action_text_value spec "toolchain" then ()
           else raise ActionFailed (ToolchainFailure, "the toolchain's identity does not match the action text")
         (* The client marks what only it knows (targets, --all-checkpoints);
