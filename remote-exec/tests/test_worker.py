@@ -639,15 +639,23 @@ PENDING_RECORD = f"holbuild-action-result-v1\nspec={SPEC}\ninput-key={'6' * 64}\
 
 
 @pytest.mark.parametrize("upload", ["ok", "failed"])
+@pytest.mark.parametrize("scope", ["prefix", "deps"])
 def test_a_failed_check_answering_before_its_upload_holds_the_slot_until_the_upload_ends_and_reports_how(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, upload: str,
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, upload: str, scope: str,
 ) -> None:
     """A result saying publication=pending is reported at once; exec-action uploads after it while it holds the
     action root, so the worker claims nothing meanwhile, then reports how the upload ended."""
     release_tarball(tmp_path / "holbuild-0.15.41.tar.gz", "0.15.41")
     server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=0.15.41\n"
     server.next_claim = claim()
-    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", PENDING_RECORD)
+    record = PENDING_RECORD
+    expected = PENDING_RECORD
+    if scope == "deps":
+        deps = "d" * 64
+        server.specs[SPEC] += f"deps-key={deps}\n"
+        record += "publication-scope=deps\n"
+        expected = record + f"deps-key={deps}\n"
+    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", record)
     monkeypatch.setenv("HOLBUILD_FAKE_LOCK", "1")
     monkeypatch.setenv("HOLBUILD_FAKE_HOLD", "2")
     monkeypatch.setenv("HOLBUILD_FAKE_PUBLISHED", upload)
@@ -656,7 +664,7 @@ def test_a_failed_check_answering_before_its_upload_holds_the_slot_until_the_upl
         while (len(server.claims) < 2 or not server.published) and time.monotonic() < deadline:
             time.sleep(0.05)
         log = (tmp_path / "worker.log").read_text()
-        assert server.completed == [PENDING_RECORD], log
+        assert server.completed == [expected], log
         assert "--answer-before-upload" in logs[1].read_text().split()
         # Reported after the result.
         assert server.published == [("t1", upload == "ok", 1)], log

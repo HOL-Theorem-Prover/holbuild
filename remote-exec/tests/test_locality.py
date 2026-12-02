@@ -29,7 +29,7 @@ from helpers import (
 )
 
 from remote_exec import coordinator as coordinator_module
-from remote_exec.coordinator import ClaimCtx, Coordinator, HostReport, _claim_rank
+from remote_exec.coordinator import ClaimCtx, Coordinator, Hold, HostReport, _claim_rank
 from remote_exec.formats import FormatError, parse_result
 
 D1 = "d" * 64
@@ -61,6 +61,7 @@ async def run_on(
     target: bool = True,
     checkout: str | None = None,
     pending: bool = False,
+    pending_deps: bool = False,
 ) -> str:
     """Build ``name`` of ``pkg:<theory>`` on ``host`` (or run a script in it: ``action_class``), from client
     checkout ``checkout`` if given, its worker reporting ``deps_key``, that it saved no checkpoints unless ``saves``,
@@ -75,8 +76,10 @@ async def run_on(
         extra["checkpoint_saves"] = "false"
     if target:
         extra["checkpoint_target"] = "true"
-    if pending:
+    if pending or pending_deps:
         extra["publication"] = "pending"
+    if pending_deps:
+        extra["publication_scope"] = "deps"
     record = result(name, "failed" if failure else "cached" if cached else "built", failure, **extra)
     assert (await complete(http, claimed["attempt_token"], record)).status_code == 200
     return claimed["attempt_token"]
@@ -144,7 +147,7 @@ async def test_a_batch_s_deeper_claim_ahead_goes_before_its_build_held_for_the_c
     x = await claim_on(http, "host-2")
     assert x is not None and x["theory"] == "pkg:x"
     now = asyncio.get_running_loop().time()
-    coordinator.holds[(UUID(batch_id), "standard")] = (now, now + 60, "pkg:b")
+    coordinator.holds[(UUID(batch_id), "standard")] = Hold(now, now + 60, "pkg:b")
 
     body = {"tier": "standard", "worker": "host-1-w", "host": {"id": "host-1", "rank": 0}, "ahead": True}
     response = await post_claim(http, body)
@@ -868,7 +871,7 @@ async def test_a_hold_of_a_theory_the_batch_no_longer_builds_next_is_replaced(
     batch_id, theory = await held_in_a_busier_batch(http, coordinator, monkeypatch)
     key = (UUID(batch_id), "standard")
     now = asyncio.get_running_loop().time()
-    coordinator.holds[key] = (now, now + 60, "pkg:gone")
+    coordinator.holds[key] = Hold(now, now + 60, "pkg:gone")
 
     assert await claim_on(http, "a") is None
 
@@ -911,7 +914,7 @@ async def test_a_held_build_of_a_hint_only_tier_that_a_claim_ahead_outranks_is_c
     held = UUID(await submit(http, ["h"]))
     await submit(http, ["s"])
     now = asyncio.get_running_loop().time()
-    coordinator.holds[(held, "high")] = (now, now + 60, "pkg:h")
+    coordinator.holds[(held, "high")] = Hold(now, now + 60, "pkg:h")
     coordinator.host_keys["host-1"] = {"pkg:h": None}
     coordinator.report_worker("host-1", "host-1-w", ["high", "standard"])
     asked: list[list[str]] = []
@@ -936,7 +939,7 @@ async def test_a_hint_only_claim_whose_held_build_a_claim_ahead_goes_before_leav
     head = UUID(await submit(http, ["h"]))
     held = UUID(await submit(http, ["h"]))
     now = asyncio.get_running_loop().time()
-    coordinator.holds[(held, "high")] = (now, now + 60, "pkg:h")
+    coordinator.holds[(held, "high")] = Hold(now, now + 60, "pkg:h")
     coordinator.host_keys["host-1"] = {"pkg:h": None}
     coordinator.report_worker("host-1", "host-1-w", ["high"])
 
@@ -970,8 +973,8 @@ async def test_a_hint_only_claim_whose_better_held_build_a_claim_ahead_goes_befo
     head = UUID(await submit(http, ["g"]))
     held = UUID(await submit(http, ["h"]))
     now = asyncio.get_running_loop().time()
-    coordinator.holds[(head, "high")] = (now, now + 60, "pkg:g")
-    coordinator.holds[(held, "high")] = (now, now + 60, "pkg:h")
+    coordinator.holds[(head, "high")] = Hold(now, now + 60, "pkg:g")
+    coordinator.holds[(held, "high")] = Hold(now, now + 60, "pkg:h")
     coordinator.theory_deps["pkg:g"] = D1
     coordinator.host_keys["host-1"] = {"pkg:h": None, D1: None}
     coordinator.report_worker("host-1", "host-1-w", ["high"])
@@ -1021,9 +1024,9 @@ async def test_a_hold_ends_only_for_the_build_it_held(http: httpx.AsyncClient, c
     ranking = await coordinator._current_ranking(("standard",))
     now = asyncio.get_running_loop().time()
 
-    coordinator.holds[key] = (now - 1, now - 0.5, "pkg:gone")
+    coordinator.holds[key] = Hold(now - 1, now - 0.5, "pkg:gone")
     assert not coordinator._hold_ended(ranking, key)
-    coordinator.holds[key] = (now - 1, now - 0.5, "pkg:b")
+    coordinator.holds[key] = Hold(now - 1, now - 0.5, "pkg:b")
     assert coordinator._hold_ended(ranking, key)
 
 
@@ -1081,7 +1084,7 @@ async def test_a_claim_swapping_within_its_band_to_a_build_held_for_its_host_tak
     held = await submit_as(http, "a1", "a")
     coordinator.settings.warm_workers = 5
     now = asyncio.get_running_loop().time()
-    coordinator.holds[(held, "standard")] = (now, now + 60, "pkg:a")
+    coordinator.holds[(held, "standard")] = Hold(now, now + 60, "pkg:a")
     lock = coordinator._lock_unleased
 
     async def next_build(*args: Any) -> Any:
@@ -1100,7 +1103,7 @@ async def test_a_hold_of_another_theory_counts_no_held_wait(http: httpx.AsyncCli
     """The hold left after another process's claim took the held build isn't the claimed build's."""
     key = (await submit_as(http, "b1", "b"), "standard")
     now = asyncio.get_running_loop().time()
-    coordinator.holds[key] = (now, now + 60, "pkg:gone")
+    coordinator.holds[key] = Hold(now, now + 60, "pkg:gone")
 
     claimed = await claim_on(http, "host-3")
 
@@ -1117,7 +1120,7 @@ async def test_a_holder_claiming_unwoken_tries_each_tier_with_a_held_build(
     await learn_high(http, cache)
     held_high = UUID(await submit(http, ["h"]))
     now = asyncio.get_running_loop().time()
-    coordinator.holds[(held_high, "high")] = (now, now + 60, "pkg:h")
+    coordinator.holds[(held_high, "high")] = Hold(now, now + 60, "pkg:h")
     _, theory = await held_in_a_busier_batch(http, coordinator, monkeypatch)
     coordinator.host_keys["host-1"]["pkg:h"] = None
     coordinator.claim_waiters = [
@@ -1484,6 +1487,14 @@ def test_a_result_says_whether_its_publication_is_pending() -> None:
         parse_result(result("b1", "failed", "proof", publication="done"))
 
 
+def test_a_pending_result_can_name_a_dependency_heap() -> None:
+    cold = result("b1", "failed", "proof", publication="pending", publication_scope="deps", deps_key=D1)
+    assert parse_result(cold).publication_pending and parse_result(cold).publication_deps
+    assert not parse_result(result("b1", "failed", "proof", publication="pending")).publication_deps
+    with pytest.raises(FormatError, match="publication-scope"):
+        parse_result(result("b1", "failed", "proof", publication_scope="deps"))
+
+
 async def held_claim(coordinator: Coordinator, host: str = "host-3") -> "asyncio.Task[Any]":
     """A claim from ``host`` for 30 s, once it has been held longer than a hold without a pending publication."""
     claim = asyncio.create_task(coordinator.claim(["standard"], f"{host}-w", 30, host_id=host))
@@ -1498,6 +1509,39 @@ PENDING = ["pending_registered", "pending_finished", "pending_failed", "pending_
 
 def pending_counts(coordinator: Coordinator, **nonzero: int) -> dict[str, int]:
     return {name: nonzero.get(name.removeprefix("pending_"), 0) for name in PENDING}
+
+
+@pytest.mark.parametrize("end", ["publisher", "finished", "failed", "expired", "memory_short"])
+async def test_a_pending_dependency_heap_holds_sibling_builds_across_checkouts(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, end: str,
+) -> None:
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
+    if end == "expired":
+        monkeypatch.setattr(coordinator_module, "DEPS_PUBLICATION_CAP_SECONDS", 2.0)
+    await run_on(http, cache, "host-1", "b0", "b", D1, target=False, checkout="1" * 64)
+    token = await run_on(http, cache, "host-1", "a0", "a", D1, failure="proof", checkout="2" * 64, pending_deps=True)
+    await submit_as(http, "b1", "b", checkout="3" * 64)
+    await submit_as(http, "x1", "x", checkout="3" * 64)
+    other = await claim_on(http, "host-3")
+    assert other is not None and other["theory"] == "pkg:x"
+    foreign = await held_claim(coordinator)
+    try:
+        if end == "publisher":
+            local = await claim_on(http, "host-1")
+            assert local is not None and local["theory"] == "pkg:b" and not local.get("last_host")
+            assert coordinator.locality.pending_hit == 1
+            return
+        if end == "memory_short":
+            coordinator.report_host(HostReport(id="host-1", memory_short=True, leases=0))
+        elif end != "expired":
+            await published(http, token, ok=end == "finished")
+        claimed = await asyncio.wait_for(foreign, 2)
+        assert claimed is not None and claimed.theory == "pkg:b"
+        if end != "memory_short":
+            assert counts(coordinator, *PENDING) == pending_counts(coordinator, registered=1, held=1, **{end: 1})
+    finally:
+        foreign.cancel()
+        await asyncio.gather(foreign, return_exceptions=True)
 
 
 async def fail_together(

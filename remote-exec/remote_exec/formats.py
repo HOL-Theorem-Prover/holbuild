@@ -91,6 +91,8 @@ class Result:
     # True when the record says publication=pending: the build answered before uploading the saved state it left,
     # and its worker posts /published when the upload ends.
     publication_pending: bool = False
+    # A pending upload of a new dependency heap, shared by more than this theory.
+    publication_deps: bool = False
 
 
 def sanitize_detail(text: str) -> str:
@@ -206,6 +208,9 @@ def parse_result(text: str) -> Result:
     publication = fields.get("publication")
     if publication not in (None, "pending"):
         raise FormatError(f"bad publication: {publication!r}")
+    publication_scope = fields.get("publication-scope")
+    if publication_scope is not None and (publication != "pending" or publication_scope != "deps"):
+        raise FormatError(f"bad publication-scope: {publication_scope!r}")
     timings: dict[str, int] = {}
     for item in fields["phase-ms"].split(",") if "phase-ms" in fields else []:
         name, sep, ms = item.partition(":")
@@ -241,4 +246,5 @@ def parse_result(text: str) -> Result:
         checkpoint_saves=saves == "true",
         checkpoint_target=target == "true",
         publication_pending=publication == "pending",
+        publication_deps=publication_scope == "deps",
     )

@@ -7,13 +7,9 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
 
-# exec-action --answer-before-upload: a failed check that resumed from the
-# shared deps heap writes its result before uploading its failed prefix.
-# It first stages that prefix in its host's store and record, so a check
-# from another slot of the host resumes from it at once; another host
-# resumes from the prefix the cache holds until the upload ends, and then
-# from the new one.  Every other action, and every action without the flag,
-# uploads before its result as before.
+# A failed check can stage its new deps heap or failed prefix on the host
+# and answer before uploading it. Another slot can restore the staged
+# state immediately. Another host needs the upload to finish.
 
 tmpdir=$(make_temp_dir)
 server_pids=()
@@ -281,17 +277,32 @@ diagnostics() {
     "$tmpdir/remote/cas/$log"
 }
 
-# The first check of T builds the deps heap it shares: with no heap to
-# resume from, it uploads before its result, flag or not.
+# The first check of T stages its new deps heap on the host before answering.
 write_t 1
+export_t v1p --no-checkpoint-saves
+cold_probe_spec=$spec
 export_t v1
-upload_first v1 a1
-expect v1 1
+start v1 a1
 failed v1 1
-not_pending v1
+pending v1
+require_grep "^publication-scope=deps$" "$tmpdir/v1.result"
+[[ ! -e "$tmpdir/v1.result.published" ]] || { echo "v1 reported its upload before it began" >&2; exit 1; }
+# A sibling's check on the same host restores the staged heap even in a
+# different checkout. The remote cache still has no heap for another host.
+saved_spec=$spec
+spec=$cold_probe_spec
+worker v1-local a2 --checkout local
+expect v1-local 1
+require_grep 'shared-heap lookup .* result=staged$' "$tmpdir/v1-local.log"
+worker v1-foreign c1 --checkout foreign
+expect v1-foreign 1
+require_grep 'shared-heap lookup .* result=miss$' "$tmpdir/v1-foreign.log"
+spec=$saved_spec
+finish v1
+expect v1 1
+published v1 ok
 rec=$(record host-a)
 [[ -n "$rec" ]] || { echo "v1 recorded no failed prefix" >&2; exit 1; }
-if grep -q "^attempt=" "$rec"; then echo "v1 staged its prefix" >&2; exit 1; fi
 # Without the flag, a failure that resumed from the heap uploads first.
 write_t 2
 export_t v2
@@ -635,6 +646,15 @@ expect strict 1
 failed strict 13
 from strict record 9
 not_pending strict
+
+# Without the flag, a fresh dependency heap still uploads before the result.
+printf '\nval cold_rollback = 0;\n' >> "$project/src/AScript.sml"
+write_t 14
+export_t cold-rollback
+abu_flag= upload_first cold-rollback b1
+expect cold-rollback 1
+failed cold-rollback 14
+not_pending cold-rollback
 require_grep "could not stage the failed prefix this host left" "$tmpdir/strict.log"
 
 # The store lost a blob of the chain in that check's record, which a cache
