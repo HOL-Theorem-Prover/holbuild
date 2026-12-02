@@ -595,7 +595,13 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   `published`, a later build of the theory (and checkout) saves checkpoints,
   the host fails the theory's action for its own reasons or runs out of
   memory for it, quarantines or goes quiet, the coordinator restarts or the
-  11 s pass; then the builds held for it go as at a hold's end. A host whose
+  11 s pass; then the builds held for it go as at a hold's end. When
+  `publication-scope=deps` marks a fresh dependency heap, the coordinator
+  can also hold known siblings with its `deps-key` across checkouts for up
+  to 28 s. It uses that hold while the uploader is a kept host with the
+  best available locality, giving an eligible theory-prefix upload
+  precedence. Each dependency upload's report ends only its own holds.
+  A host whose
   fresh report says `memory_short` holds no build, and its report ends the
   holds waiting for its uploads; one that ran out of memory for a theory's
   action (`memory`, except when Poly/ML's own heap ran out) forgets the

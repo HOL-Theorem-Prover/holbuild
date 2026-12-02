@@ -915,3 +915,17 @@ failed cold-rollback 14
 not_pending cold-rollback
 require_grep 'shared-heap lookup .* result=miss$' "$tmpdir/cold-rollback.log"
 require_grep 'shared-heap publish .* result=published ' "$tmpdir/cold-rollback.log"
+
+sed 's/^Theory A$/Theory C/' "$project/src/AScript.sml" > "$project/src/CScript.sml"
+ancestor=C
+write_t 27
+sed -i '/^Theorem t1:/i val _ = raise Fail "script failure before the first proof";' "$project/src/TScript.sml"
+export_t cold-no-prefix
+start cold-no-prefix b1
+pending cold-no-prefix
+require_grep '^publication-scope=deps$' "$tmpdir/cold-no-prefix.result"
+require_grep 'script failure before the first proof' "$tmpdir/cold-no-prefix.log"
+require_no_file "$tmpdir/cold-no-prefix.result.published"
+finish cold-no-prefix
+expect cold-no-prefix 1 "status=failed"
+published cold-no-prefix ok

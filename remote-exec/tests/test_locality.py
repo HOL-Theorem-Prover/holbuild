@@ -1393,14 +1393,14 @@ async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last
                 coordinator._register_publication(done_theory, done_host, token := uuid4())
                 if uploads == "finished":
                     coordinator.published(token, True)
-            elif pending:
-                coordinator._end_publication(done_theory, "replaced")
+            elif pending and (upload := coordinator._prefix_publication(done_theory)) is not None:
+                coordinator._end_publication(upload, "replaced")
         theory = f"pkg:{theory}"
         coordinator.last_host = dict(last)
-        upload = coordinator.publications.get(theory)
+        upload = coordinator._prefix_publication(theory)
         # Where master puts it with the same claims, but a build held for an upload, which stays with its host.
-        if uploads == "pending" and upload is not None and last.get(theory) == upload[1]:
-            expected = upload[1]
+        if uploads == "pending" and upload is not None and last.get(theory) == upload.host:
+            expected = upload.host
         else:
             expected = last.get(theory, host) if locality and not late else host
         await submit_as(http, f"c{i}", theory.removeprefix("pkg:"))
@@ -1503,13 +1503,42 @@ async def test_a_pending_dependency_heap_holds_sibling_builds_across_checkouts(
         await asyncio.gather(foreign, return_exceptions=True)
 
 
+async def test_a_second_dependency_publication_cannot_release_another_attempt_s_hold(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
+    coordinator.settings.warm_workers = 2
+    await submit_as(http, "c1", "c")
+    claim = await claim_on(http, "host-2")
+    assert claim is not None and claim["theory"] == "pkg:c"
+    cache.keys.add(ac_key("c1"))
+    second = claim["attempt_token"]
+    await run_on(http, cache, "host-1", "b0", "b", D1, target=False)
+    first = await run_on(http, cache, "host-1", "a0", "a", D1, failure="proof", pending_deps=True)
+    batch = await submit_as(http, "b1", "b")
+    foreign = await held_claim(coordinator)
+    try:
+        # Keep b1 held while an already-running sibling reports another upload for this heap.
+        record = result("c1", "failed", "proof", deps_key=D1, publication="pending", publication_scope="deps")
+        assert (await complete(http, second, record)).status_code == 200
+        await published(http, second, ok=False)
+        assert not foreign.done()
+        assert coordinator.holds[(batch, "standard")].publication == coordinator.publications[D1][UUID(first)]
+        assert await claim_on(http, "host-3") is None
+        local = await claim_on(http, "host-1")
+        assert local is not None and local["theory"] == "pkg:b"
+    finally:
+        foreign.cancel()
+        await asyncio.gather(foreign, return_exceptions=True)
+
+
 async def test_a_failure_with_changed_dependencies_keeps_the_old_keys_pending_heap(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator,
 ) -> None:
     await run_on(http, cache, "host-1", "a0", "a", D1, target=False)
     token = await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending_deps=True)
     await run_on(http, cache, "host-1", "a1", "a", D2, failure="toolchain")
-    assert coordinator.publications[D1][:2] == (UUID(token), "host-1")
+    assert coordinator.publications[D1][UUID(token)].host == "host-1"
     assert D1 in coordinator.host_keys["host-1"]
 
 
@@ -1527,11 +1556,11 @@ async def test_a_dependency_publication_respects_the_theory_s_holder(
     batch = await submit_as(http, "b1", "b")
     if holder == "pending_prefix":
         assert await claim_on(http, "host-3") is None
-        assert coordinator.holds[(batch, "standard")].publication == "pkg:b"
+        assert coordinator.holds[(batch, "standard")].publication == coordinator._prefix_publication("pkg:b")
 
     local = await claim_on(http, "host-2")
     assert local is not None and local["theory"] == "pkg:b"
-    assert coordinator.publications[D1][1] == "host-1"
+    assert next(iter(coordinator.publications[D1].values())).host == "host-1"
 
 
 async def fail_together(
@@ -1588,7 +1617,7 @@ async def test_a_build_left_for_a_host_uploading_its_theory_s_state_is_held_at_m
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
     monkeypatch.setattr(coordinator_module, "PUBLICATION_CAP_SECONDS", 2.0)
     await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending=True)
-    deadline = coordinator.publications["pkg:b"][2]
+    deadline = coordinator._prefix_publication("pkg:b").deadline
     await submit_as(http, "b1", "b")
     loop = asyncio.get_running_loop()
 
@@ -1896,7 +1925,7 @@ async def test_a_build_is_not_held_for_the_upload_of_a_host_short_of_memory(
 
     assert claimed is not None and claimed.theory == "pkg:b"
     assert loop.time() - started < coordinator_module.LOCALITY_HOLD_SECONDS + 1
-    assert coordinator.publications["pkg:b"][1] == "host-1"
+    assert coordinator._prefix_publication("pkg:b").host == "host-1"
 
 
 async def test_a_quarantined_host_s_result_registers_no_pending_publication(

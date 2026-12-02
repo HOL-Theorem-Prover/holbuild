@@ -13934,7 +13934,7 @@ fun result_detail msg =
    pipelined attempt was given up (FALLBACK), which its log holds too. *)
 datatype pending_publication = PendingPrefix | PendingDeps
 
-(* PENDING names the state staged on this host before the action answers. *)
+(* PENDING names the saved state the action will upload after answering. *)
 fun result_text (spec_sha256, input_key) {status, failure, memory_cause, wall_ms, phases, peak, log, log_error, fallback,
                                           pending} =
   String.concatWith "\n"
@@ -14518,10 +14518,10 @@ fun heap_parent_ok base_state heap =
 
 fun shared_heap_parent_ok ({deps_loaded, base_state, ...} : shared_context) = heap_parent_ok base_state deps_loaded
 
-fun staged_heap_marker store heap_key = store_path store heap_key "pending"
+fun staged_heap_dir store heap_key = store_path store heap_key "pending"
 
 fun local_heap_modules_present store heap =
-  List.all (fn (id, path) => store_module_file store path andalso module_file_has_id (id, path)) (saved_module_ids heap)
+  List.all (fn (id, path) => store_module_file store path andalso module_file_id path = SOME id) (saved_module_ids heap)
 
 (* The parent copies the child's file before trusting it in the host store.
    Keep the verified bytes leased while publishing and while any sibling
@@ -14536,19 +14536,19 @@ fun stage_deps_heap ({store, heap_key, deps_key, deps_loaded, base_state, module
             val _ = lease_store_family store sha
             val file = store_path store sha sha
             val tmp = store_temp file
-            val marker = staged_heap_marker store heap_key
+            val marker = Path.concat (staged_heap_dir store heap_key, attempt)
             fun stage () =
               (copy_binary deps_loaded tmp;
                if HolbuildHash.file_sha256 tmp = sha andalso heap_parent_ok base_state tmp andalso
                   local_heap_modules_present module_store tmp
                then
                  let
-                   val text = sha ^ " " ^ attempt ^ " " ^ LargeInt.toString (Time.toSeconds (Time.now ())) ^ "\n"
-                   fun cleanup () = ignore (under_lock (marker ^ ".lock") (fn () => remove_record_if_unchanged marker text))
+                   val text = sha ^ " " ^ LargeInt.toString (Time.toSeconds (Time.now ())) ^ "\n"
                  in
                    rename_replace {old = tmp, new = file};
-                   Option.map (fn () => ({file = file, sha = sha}, cleanup))
-                     (under_lock (marker ^ ".lock") (fn () => write_text_atomic marker text))
+                   ensure_parent marker;
+                   write_text_atomic marker text;
+                   SOME ({file = file, sha = sha}, fn () => remove_file marker)
                  end
                else NONE)
           in
@@ -15106,40 +15106,45 @@ fun restore_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
        publisher has put its manifest. Its modules must already be here. *)
     fun try_staged_heap () =
       let
-        val marker = staged_heap_marker store heap_key
-      in
-        if not (file_exists marker) then NONE
-        else (lease_store_family store heap_key;
-        case String.tokens Char.isSpace (read_text marker) of
-            [heap, _, created] =>
-              if sha256_text heap andalso
+        val dir = staged_heap_dir store heap_key
+        fun restore heap =
+          let
+            val _ = lease_store_family store heap
+            val file = store_path store heap heap
+          in
+            if not (file_exists file andalso heap_parent_ok base_state file andalso
+                    local_heap_modules_present module_store file) then NONE
+            else
+              let
+                val _ = modules_ok := SOME true
+                val restored = case try_local_record heap of
+                                   SOME restored => restored
+                                 | NONE => try_heap heap
+              in
+                if Option.isSome (#heap restored) then
+                  (lookup := "staged"; add_restore_step "rststagedn" 1; SOME restored)
+                else (modules_ok := NONE; NONE)
+              end
+          end
+        fun try_marker marker =
+          (case String.tokens Char.isSpace (read_text marker) of
+               [heap, created] =>
                  (case LargeInt.fromString created of
-                      SOME sec => Time.toSeconds (Time.now ()) - sec < LargeInt.fromInt shared_heap_upload_seconds
-                    | NONE => false)
-              then
-                let
-                  val _ = lease_store_family store heap
-                  val file = store_path store heap heap
-                in
-                  if file_exists file andalso heap_parent_ok base_state file andalso
-                     local_heap_modules_present module_store file
-                  then
-                    let
-                      val _ = modules_ok := SOME true
-                      val restored = case try_local_record heap of
-                                         SOME restored => restored
-                                       | NONE => try_heap heap
-                    in
-                      if Option.isSome (#heap restored) then
-                        (lookup := "staged"; add_restore_step "rststagedn" 1; SOME restored)
-                      else (modules_ok := NONE; NONE)
-                    end
-                  else NONE
-                end
-              else NONE
-          | _ => NONE)
+                      SOME sec =>
+                        if Time.toSeconds (Time.now ()) - sec >= LargeInt.fromInt shared_heap_upload_seconds
+                        then (remove_file marker; NONE)
+                        else if sha256_text heap then restore heap else NONE
+                    | NONE => NONE)
+             | _ => NONE)
+          handle e as ActionFailed _ => raise e
+               | _ => (modules_ok := NONE; wipe (); NONE)
+      in
+        if not (path_exists dir) then NONE
+        else (lease_store_family store heap_key;
+              first_some try_marker (List.filter (not o has_suffix ".tmp") (children dir)))
       end
-      handle _ => (modules_ok := NONE; wipe (); NONE)
+      handle e as ActionFailed _ => raise e
+           | _ => (modules_ok := NONE; wipe (); NONE)
     (* No other checkpoint is published without its heap. *)
     val initial =
       case restore_step "rstprobe" (fn () => remote_read (fn () => read_heap_entry remote heap_key)) of
@@ -15180,7 +15185,7 @@ fun restore_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
    restored takes that lock too. *)
 datatype publish_mode = PublishNow | PublishEarly
                       | StageOnly of string * string option | PublishStaged of string
-                      | PublishStagedHeap of {file : string, sha : string, attempt : string}
+                      | PublishStagedHeap of {file : string, sha : string, attempt : string, prefix : bool}
 
 (* After the run, successful or not (FAILED): the heap if this run saved
    it, then, if the heap under them is the published one, the new
@@ -15712,18 +15717,19 @@ fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
                      | NONE => NONE)
             in
               case entries of
-                  NONE => false
+                  NONE => "unstaged"
                 | SOME entries =>
                     (* Without the write lock, nothing is staged and the
                        action uploads first. *)
-                    (under_lock (local_record_write_lock_path store heap (#record_key ctx)) (fn () =>
-                         if (later_run (read_text (local_record_path store heap (#record_key ctx)))
-                             handle _ => false)
-                         then (published_record := 8; false)
-                         else (write_record heap c entries (SOME attempt) 7; true))) = SOME true
+                    if (under_lock (local_record_write_lock_path store heap (#record_key ctx)) (fn () =>
+                          if (later_run (read_text (local_record_path store heap (#record_key ctx)))
+                              handle _ => false)
+                          then (published_record := 8; false)
+                          else (write_record heap c entries (SOME attempt) 7; true))) = SOME true
+                    then "staged" else "unstaged"
             end
-            handle e => (warn ("could not stage the failed prefix this host left: " ^ General.exnMessage e); false))
-        | _ => false
+            handle e => (warn ("could not stage the failed prefix this host left: " ^ General.exnMessage e); "unstaged"))
+        | _ => "no-prefix"
     (* STAGED: the record was written before the result, and stays. *)
     fun publish_candidates heap staged =
       let
@@ -15893,24 +15899,27 @@ fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
                         restored_heap = SOME (hash deps_loaded)
                      then restored_heap else NONE
            in
-             verdict (if not (#heap_only ctx) andalso (case heap of SOME h => stage h attempt | NONE => false)
-                      then "staged" else "unstaged")
+             verdict (if #heap_only ctx then "no-prefix"
+                      else case heap of SOME h => stage h attempt | NONE => "unstaged")
            end
        | PublishStaged attempt =>
            (case restored_heap of
                 NONE => publish false
               | SOME heap => publish_staged_prefix heap attempt (fn () => publish true))
-       | PublishStagedHeap {sha, attempt, ...} =>
+       | PublishStagedHeap {sha, attempt, prefix, ...} =>
            let
              val _ = ignore (publish_deps_heap ())
              val verdict = !heap_verdict
              val ready = verdict = "published" orelse (verdict = "present" andalso current sha)
            in
-             (if ready andalso not (#heap_only ctx) then
-                publish_staged_prefix sha attempt (fn () => publish_candidates sha true)
-              else ());
-             heap_verdict := verdict;
-             pending_checkpoint_published := ready
+             (if not ready then ()
+              else if prefix then publish_staged_prefix sha attempt (fn () => publish_candidates sha true)
+              else
+                (pending_checkpoint_published := true;
+                 if #heap_only ctx then ()
+                 else ignore (with_record_lock sha (fn () =>
+                        if recorded_later sha then () else publish_candidates sha false))));
+             heap_verdict := verdict
            end)
     handle e => warn ("shared checkpoint publish failed: " ^ General.exnMessage e);
     !heap_verdict
@@ -18929,18 +18938,22 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                       let
                         fun stage_prefix fresh =
                           publish_shared_checkpoints acquire_record remote ctx restored (captured_missing ()) true
-                            (StageOnly (attempt, fresh)) = "staged"
+                            (StageOnly (attempt, fresh))
                         fun stage_heap ({file, sha}, cleanup) =
-                          if #heap_only ctx orelse stage_prefix (SOME sha) then
-                            (drop_staged_heap := cleanup;
-                             deferred := (fn () => publish_shared true (PublishStagedHeap {file = file, sha = sha, attempt = attempt}));
-                             publish_line "staged-deps"; SOME PendingDeps)
-                          else (cleanup (); NONE)
+                          let val verdict = stage_prefix (SOME sha)
+                          in
+                            if verdict = "staged" orelse verdict = "no-prefix" then
+                              (drop_staged_heap := cleanup;
+                               deferred := (fn () => publish_shared true
+                                 (PublishStagedHeap {file = file, sha = sha, attempt = attempt, prefix = verdict = "staged"}));
+                               publish_line "staged-deps"; SOME PendingDeps)
+                            else (cleanup (); NONE)
+                          end
                       in
                         if not (Option.isSome (!early_result)) andalso
                            Option.isSome (!captured_deps_heap) andalso !captured_deps_heap <> #heap restored
                         then Option.mapPartial stage_heap (stage_deps_heap ctx attempt)
-                        else if stage_prefix NONE then
+                        else if stage_prefix NONE = "staged" then
                           (deferred := (fn () => publish_shared true (PublishStaged attempt));
                            publish_line "staged"; SOME PendingPrefix)
                         else NONE
