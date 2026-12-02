@@ -1,4 +1,4 @@
-"""Parsers for the two holbuild texts the coordinator reads: the action batch and the result record."""
+"""Remote execution formats and shared wire constants."""
 
 import graphlib
 import re
@@ -9,6 +9,12 @@ THEORY = re.compile(r"[^\s:]+:\S+")
 PHASE = re.compile(r"[a-z]+")
 MEMORY_CAUSE = re.compile(r"[a-z][a-z-]{0,31}")
 DETAIL_MAX = 500
+MAX_HOST_RANK = 1000
+DISK_FLOOR = 4 * 2**30  # room for one action's scratch, checkpoints and theory modules
+PHASE_FIELDS = (
+    "memory_wait", "claim", "idle", "lease", "release",
+    "before_hol", "hol", "after_hol", "exec", "complete", "after_result",
+)
 
 FAILURES = frozenset(
     {

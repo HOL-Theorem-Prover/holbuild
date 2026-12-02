@@ -21,7 +21,7 @@ from starlette.requests import Request
 from remote_exec import app as app_module
 from remote_exec import coordinator as coordinator_module
 from remote_exec.app import CountResponses, create_app, summary_line
-from remote_exec.coordinator import Claim, Coordinator, _claim_rank
+from remote_exec.coordinator import Claim, ClaimCtx, Coordinator, _claim_rank
 from remote_exec.formats import FormatError, parse_batch, parse_result
 from helpers import (
     CLIENT,
@@ -1341,10 +1341,10 @@ async def test_an_action_made_ready_wakes_one_of_the_waiting_claims(
     attempts = 0
     claim_once = coordinator._claim
 
-    async def counted(tiers: list[str], worker: str, *rest: Any) -> Any:
+    async def counted(tiers: list[str], ctx: ClaimCtx, *rest: Any) -> Any:
         nonlocal attempts
         attempts += 1
-        return await claim_once(tiers, worker, *rest)
+        return await claim_once(tiers, ctx, *rest)
 
     monkeypatch.setattr(coordinator, "_claim", counted)
     waiting = [asyncio.create_task(coordinator.claim(["standard"], f"w{i}", 30)) for i in range(10)]
@@ -1397,10 +1397,10 @@ async def test_a_woken_claim_cancelled_hands_its_wake_to_the_next(
     claim_once = coordinator._claim
     hold = asyncio.Event()
 
-    async def held(tiers: list[str], worker: str, *rest: Any) -> Any:
-        if worker == "w1":
+    async def held(tiers: list[str], ctx: ClaimCtx, *rest: Any) -> Any:
+        if ctx.worker == "w1":
             await hold.wait()  # cancelled while trying, after its wake
-        return await claim_once(tiers, worker, *rest)
+        return await claim_once(tiers, ctx, *rest)
 
     monkeypatch.setattr(coordinator, "_claim", held)
     await submit(http, ["a"])
@@ -1812,10 +1812,10 @@ async def test_rechecking_tail_host_defers_ready_work_to_a_better_waiter(
     wake = asyncio.get_running_loop().create_future()
     waiter = (["high", "standard"], _claim_rank(["high", "standard"], "host-a"), wake, False)
 
-    async def counted(tiers: list[str], worker: str, *rest: Any) -> Any:
+    async def counted(tiers: list[str], ctx: ClaimCtx, *rest: Any) -> Any:
         nonlocal attempts, first_attempt_finished
         attempts += 1
-        claimed = await claim_once(tiers, worker, *rest)
+        claimed = await claim_once(tiers, ctx, *rest)
         first_attempt_finished = True
         return claimed
 
@@ -2089,9 +2089,9 @@ async def test_a_claim_woken_ahead_takes_nothing_ahead_once_the_line_moved_past_
     tried: list[list[str]] = []
     claim_ahead = coordinator._claim_ahead
 
-    async def spy(read: Any, tiers: list[str], worker: str, **kwargs: Any) -> Any:
+    async def spy(read: Any, tiers: list[str], ctx: ClaimCtx, **kwargs: Any) -> Any:
         tried.append(tiers)
-        return await claim_ahead(read, tiers, worker, **kwargs)
+        return await claim_ahead(read, tiers, ctx, **kwargs)
 
     monkeypatch.setattr(coordinator, "_claim_ahead", spy)
     assert await asyncio.wait_for(tail, 10) is None
@@ -2401,10 +2401,10 @@ async def test_explicitly_woken_claim_is_not_blocked_by_a_new_better_waiter(
     claim_once = coordinator._claim
     attempts = 0
 
-    async def missed(tiers: list[str], worker: str, *rest: Any) -> Any:
+    async def missed(tiers: list[str], ctx: ClaimCtx, *rest: Any) -> Any:
         nonlocal attempts
         attempts += 1
-        return (None, None) if attempts == 1 else await claim_once(tiers, worker, *rest)
+        return (None, None) if attempts == 1 else await claim_once(tiers, ctx, *rest)
 
     monkeypatch.setattr(coordinator, "_claim", missed)
     waiting = asyncio.create_task(coordinator.claim(["standard"], "tail", 10, host_id="host-b"))
@@ -5289,8 +5289,9 @@ async def test_concurrent_claims_sharing_a_ranking_take_the_last_cap_slot_once(
     ranking = await coordinator._current_ranking(("standard",))
     async with coordinator.engine.begin() as first, coordinator.engine.begin() as second:
         # The first claim awaits its lock while the second picks from the same ranking.
+        ctx = ClaimCtx("")
         claimed = await asyncio.gather(
-            coordinator._claim_build(first, ranking), coordinator._claim_build(second, ranking)
+            coordinator._claim_build(first, ranking, ctx), coordinator._claim_build(second, ranking, ctx)
         )
         assert sorted(c.theory for c, *_ in claimed if c is not None) == ["pkg:n1", "pkg:p1"]
 

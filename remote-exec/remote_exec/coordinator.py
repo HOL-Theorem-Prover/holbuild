@@ -17,7 +17,7 @@ import shlex
 import time
 from collections import Counter, defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Iterator
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, NamedTuple, Self
 from urllib.parse import urlsplit
@@ -32,7 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_en
 
 from remote_exec.cache import cache_nodes, node_identity, ranked_nodes
 from remote_exec.cache_pool import CachePool, CacheSlot, CommandAdapter
-from remote_exec.formats import Batch, Result
+from remote_exec.formats import DISK_FLOOR, MAX_HOST_RANK, PHASE_FIELDS, Batch, Result
 from remote_exec.membership import REFRESH_SECONDS, Membership
 
 logger = logging.getLogger(__name__)
@@ -65,11 +65,6 @@ HOST_REPORT_SECONDS = 120
 TURNAROUND_SECONDS = 15
 # Hosts the coordinator remembers at most; a report from another host beyond them is dropped.
 MAX_HOSTS = 1000
-# A host is quarantined (see Coordinator._quarantine) while its latest report has less disk free than this, the floor
-# under which its workers don't claim (worker.py DISK_FLOOR), or while its last QUARANTINE_FAILURES results were
-# INFRA_FAILURES of more than one batch; such a host gets one probe claim each PROBE_SECONDS, and one that ends in
-# success or in RAN_FAILURES, which say the host ran the action, ends the quarantine.
-DISK_FLOOR = 4 * 2**30
 QUARANTINE_FAILURES = 5
 INFRA_FAILURES = frozenset({"internal", "disk", "toolchain", "publish", "unavailable"})
 RAN_FAILURES = frozenset({"proof", "timeout", "tactic-timeout", "memory"})
@@ -81,8 +76,6 @@ MAX_LEASE_HOSTS = 10_000
 RESUME_PHASES = ("resdepsn", "resctxn", "resfpn", "resboundary", "resstepn")
 # Running batches whose missing inputs the coordinator remembers at most, the oldest forgotten first.
 MAX_MISSING_BATCHES = 1_000
-# The highest --host-rank a worker may report (worker.py checks the same bound at start).
-MAX_HOST_RANK = 1000
 # The queue sums the phase reports of workers' last this many seconds; at most MAX_PHASE_REPORTS are kept.
 # Placement for locality (see Coordinator._local_entry): how many theories and dependency contexts the coordinator
 # remembers per host, for how long after the host's last worker went quiet, and theories' contexts in all; how many
@@ -377,9 +370,6 @@ class PhaseReport:
     exec: PhaseSeconds = 0
     complete: PhaseSeconds = 0
     after_result: PhaseSeconds = 0
-
-
-PHASE_FIELDS = tuple(field.name for field in fields(PhaseReport))
 
 
 @dataclass(frozen=True)
@@ -1299,6 +1289,17 @@ Publication = tuple[UUID, str, float]
 PublicationEnd = Literal["finished", "failed", "replaced", "lost", "quarantined", "expired"]
 
 
+@dataclass(frozen=True)
+class ClaimCtx:
+    worker: str
+    host_id: str | None = None
+    hint: Hint | None = None
+    hint_only: frozenset[str] = frozenset()
+    held_tiers: frozenset[str] = frozenset()
+    worker_tiers: list[str] | None = None
+    disconnected: Callable[[], Awaitable[bool]] | None = None
+
+
 class Competitor(NamedTuple):
     """The best candidate of another batch a build claim left in its ranking (see Coordinator._competitor): its
     entry, and the theory and critical depth of its batch's first ready build when the claim chose."""
@@ -1692,24 +1693,10 @@ class Coordinator:
         *,
         ahead: bool = False,
     ) -> Claim | None:
-        """Lease a ready action to ``worker``, waiting up to ``wait_s`` seconds for one, or None if none became
-        ready: of any of ``tiers``, the batch with the fewest running actions, then the one
-        that least recently had one claimed, then the oldest; within it, the action with the deepest chain of
-        dependents, then the most dependents.
+        """Lease work or poll until the deadline, preferring the best-ranked compatible waiter.
 
-        A wait ends early once ``disconnected`` says the worker has gone, and a claim it has gone from by the time
-        it took an action gives that action back, so no action is leased to nobody. Each
-        action this process's ``release`` makes ready wakes one compatible claim, preferring warm workers, then
-        hosts of lower ``host_rank``, then hosts with more live workers, then hosts in canonical order, with FIFO
-        ties. Unwoken claims defer each tier to
-        better-ranked waiters, so polling workers don't spread work back onto tail hosts, but not a tier with a build
-        held for their host (_held_for), which they then prefer. Waits recheck every
-        ``CLAIM_RECHECK_SECONDS``, for actions another coordinator process made ready and for an action whose
-        woken claim took another one or lost it to another claim; a claim woken that leaves without trying wakes
-        the next. A claim that found only builds left for other hosts (see _held) waits no longer than their hold.
-
-        A claim ``ahead`` comes from a worker that can load ahead: when nothing is ready, it may get an action of a
-        batch that loads ahead whose parents still run; see _claim_ahead.
+        Polling also picks up work released by another replica. A departing waiter passes on its wake
+        and gives back any lease it took before seeing the disconnect.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait_s
@@ -1745,7 +1732,7 @@ class Coordinator:
                     probe = self.probe_at.get(host_id)
                     if quarantine == "failures" and (probe is None or (now - probe).total_seconds() >= PROBE_SECONDS):
                         self.probe_at[host_id] = now
-                        claimed, _ = await self._claim(tiers, worker, disconnected=disconnected)
+                        claimed, _ = await self._claim(tiers, ClaimCtx(worker, disconnected=disconnected))
                         if claimed is not None:
                             self._lease_host(claimed.attempt_token, host_id, worker, tiers)
                         claimed = await self._answered(claimed, disconnected)
@@ -1791,18 +1778,17 @@ class Coordinator:
                     self._outranked_by_ahead(read, ahead_tiers, kept)
                     if read is not None and ahead_tiers and claim_tiers else None
                 )
-                claimed, held_until = (
-                    await self._claim(
-                        claim_tiers, worker, outranked, host_id, hint, hint_only, held_tiers, tiers, disconnected
-                    )
-                    if claim_tiers else (None, None)
+                ctx = ClaimCtx(
+                    worker, host_id=host_id, hint=hint, hint_only=hint_only, held_tiers=held_tiers,
+                    worker_tiers=tiers, disconnected=disconnected,
                 )
+                claimed, held_until = await self._claim(claim_tiers, ctx, outranked) if claim_tiers else (None, None)
                 # Builds left for their holders still rank before claims ahead.
                 if claimed is None and read is not None and ahead_tiers and held_until is None:
                     if disconnected is not None and await disconnected():
                         self._pass_wake(woken)
                         return None
-                    claimed = await self._claim_ahead(read, ahead_tiers, worker, kept=kept, disconnected=disconnected)
+                    claimed = await self._claim_ahead(read, ahead_tiers, ctx, kept=kept)
                 if claimed is None and disconnected is not None and await disconnected():
                     self._pass_wake(woken)
                     return None
@@ -1882,35 +1868,17 @@ class Coordinator:
         return _Outranking(ahead_tiers, read, best, deepest, kept)
 
     async def _claim(
-        self,
-        tiers: list[str],
-        worker: str,
-        outranked: _Outranking | None = None,
-        host_id: str | None = None,
-        hint: Hint | None = None,
-        hint_only: frozenset[str] = frozenset(),
-        held_tiers: frozenset[str] = frozenset(),
-        worker_tiers: list[str] | None = None,
-        disconnected: Callable[[], Awaitable[bool]] | None = None,
+        self, tiers: list[str], ctx: ClaimCtx, outranked: _Outranking | None = None,
     ) -> tuple[Claim | None, float | None]:
-        """Lease a ready build of ``tiers`` from the shared ranking, else a run action. Before a ready build that
-        ranks after an action that may be claimed ahead, claim one that ``outranked`` ranks before it: of a batch
-        of a higher priority, else of its own batch and tier with a deeper chain of dependents; failing that, the
-        build is claimed after all. A claim from ``host_id``
-        may take a build its host is warm for, the batch and tier ``hint`` it was woken for, or a build of
-        ``held_tiers`` held for its host; see _claim_build.
-
-        Also returns, when the only ready builds left are held for other hosts (see _held), when the first hold
-        ends: those builds are ready, so no run is claimed, and the claim asks again then. Of tiers ``hint_only``,
-        it may lease only a build held for its host, and no run. A build's lease is recorded for ``host_id``, with
-        the claim's ``worker_tiers``, before the wake it passes on, so that wake's scale-in line counts it."""
+        """Held builds still precede runs. If none can be leased, return when the first hold ends."""
+        host_id, disconnected = ctx.host_id, ctx.disconnected
         started = asyncio.get_running_loop().time()
         key = tuple(tiers)
         ranking = await self._current_ranking(key)
-        run_tiers = [t for t in tiers if t not in hint_only]
+        run_tiers = [t for t in tiers if t not in ctx.hint_only]
         floor = min(self.settings.run_floor, self.settings.run_slots)
         if floor > 0 and run_tiers:
-            claimed, _ = await self._claim_run(run_tiers, worker, floor, disconnected=disconnected)
+            claimed, _ = await self._claim_run(run_tiers, ctx, floor)
             if claimed is not None:
                 return claimed, None
         while True:
@@ -1920,15 +1888,12 @@ class Coordinator:
             try:
                 async with self.engine.begin() as conn:
                     # Never lock a batch after an action: batch writers take those locks in the opposite order.
-                    row, held_until, stopped = await self._claim_build(
-                        conn, ranking, outranked, host_id, hint, hint_only=hint_only, held_tiers=held_tiers,
-                        worker=worker,
-                    )
+                    row, held_until, stopped = await self._claim_build(conn, ranking, ctx, outranked)
                     if row is not None:
                         last_host = (
                             host_id is not None and self._level(host_id, self._theory_key(row.batch_id, row.theory)) == 3
                         )
-                        claimed = await self._lease(conn, row, worker, last_host=last_host)
+                        claimed = await self._lease(conn, row, ctx.worker, last_host=last_host)
             except BaseException:
                 if row is not None and row.hold is not None:  # the build stays ready
                     ranking.theories.setdefault(row.hold[0], self._theory_key(row.batch_id, row.theory))
@@ -1942,8 +1907,9 @@ class Coordinator:
                         self.locality.pending_held += 1
                         self.locality.pending_held_ms_total += round(waited * 1000)
                 self._batch_changed(row.batch_id)
-                if host_id is not None and worker_tiers is not None:
-                    self._lease_host(claimed.attempt_token, host_id, worker, worker_tiers)
+                # Count the lease on the scale-in line before passing on its wake.
+                if host_id is not None and ctx.worker_tiers is not None:
+                    self._lease_host(claimed.attempt_token, host_id, ctx.worker, ctx.worker_tiers)
                 self._leased_build(ranking, row.tier)
                 if row.contention is not None:
                     self._log_contention(row.contention)
@@ -1963,9 +1929,7 @@ class Coordinator:
                     # claim's await, as _claim_build's are.
                     ranking.running_priority += 1
                     self._cap_priorities(ranking)
-                    claimed = await self._claim_ahead(
-                        outranked.read, above, worker, kept=outranked.kept, above=-priority, disconnected=disconnected
-                    )
+                    claimed = await self._claim_ahead(outranked.read, above, ctx, kept=outranked.kept, above=-priority)
                     if claimed is not None:
                         return claimed, None
                     ranking.running_priority -= 1
@@ -1989,8 +1953,7 @@ class Coordinator:
                             ranking.running_priority += 1
                             self._cap_priorities(ranking)
                         claimed = await self._claim_ahead_in(
-                            outranked.read, batch_id, tier, worker, kept=outranked.kept, deeper_than=ready,
-                            disconnected=disconnected,
+                            outranked.read, batch_id, tier, ctx, kept=outranked.kept, deeper_than=ready,
                         )
                         if claimed is not None:
                             return claimed, None
@@ -2000,12 +1963,10 @@ class Coordinator:
                 outranked = None
                 continue
             # Builds of tiers hint_only not held for this host are no candidates.
-            if not any(e.tier not in hint_only for e in ranking.heap) and (not ranking.ranked or ranking.at >= started):
+            if not any(e.tier not in ctx.hint_only for e in ranking.heap) and (not ranking.ranked or ranking.at >= started):
                 if not run_tiers:
                     return None, None
-                claimed, retry_builds = await self._claim_run(
-                    run_tiers, worker, self.settings.run_slots, builds_first=True, disconnected=disconnected
-                )
+                claimed, retry_builds = await self._claim_run(run_tiers, ctx, self.settings.run_slots, builds_first=True)
                 if not retry_builds:
                     return claimed, None
                 started = asyncio.get_running_loop().time()
@@ -2028,15 +1989,9 @@ class Coordinator:
                 return
 
     async def _claim_run(
-        self,
-        tiers: list[str],
-        worker: str,
-        slots: int,
-        *,
-        builds_first: bool = False,
-        disconnected: Callable[[], Awaitable[bool]] | None = None,
+        self, tiers: list[str], ctx: ClaimCtx, slots: int, *, builds_first: bool = False,
     ) -> tuple[Claim | None, bool]:
-        """Return a run lease or a request to retry builds, queuing before taking a pooled connection."""
+        disconnected = ctx.disconnected
         if slots == 0:
             return None, False
         if disconnected is not None and await disconnected():
@@ -2073,7 +2028,7 @@ class Coordinator:
                 row = await self._claim_first(conn, params)
                 if row is None:
                     return None, False
-                claimed = await self._lease(conn, row, worker)
+                claimed = await self._lease(conn, row, ctx.worker)
         self._batch_changed(row.batch_id)
         return claimed, False
 
@@ -2128,30 +2083,18 @@ class Coordinator:
         self,
         read: _AheadRead,
         tiers: list[str],
-        worker: str,
+        ctx: ClaimCtx,
         *,
         kept: Callable[[str], bool],
         above: int | None = None,
-        disconnected: Callable[[], Awaitable[bool]] | None = None,
     ) -> Claim | None:
-        """Lease an action of ``tiers`` ahead of its parents: of the running batches with an ``ahead_cap``, the
-        action whose chain of dependents is deepest of those whose unfinished parents all run, at most
-        ``ahead_depth`` generations ahead (CLAIM_AHEAD_ACTION); of a batch with that many actions waiting ahead
-        (WAITING_AHEAD), only one whose unfinished parents all published their outline. Its claim names its
-        unfinished ancestors, ancestors first, whose outputs its worker waits for.
-
-        Candidates come from ``read``, which the claims of ``claim_ranking_seconds`` share; each batch is then locked,
-        as every writer of it does first, so its cap and the parents' states are rechecked against concurrent claims
-        and completions. A batch and tier found with nothing to claim are skipped until the next read. With
-        ``above``, only batches of a higher priority are claimed from.
-        """
-        # In the read's order, priority first, whatever the tier, as a plain claim takes them.
+        disconnected = ctx.disconnected
         for batch_id, tier in dict.fromkeys(
             (b, t) for b, _, t, priority, *_ in read.candidates if t in tiers and (above is None or priority > above)
         ):
             if (batch_id, tier) in read.exhausted:
                 continue
-            claimed = await self._claim_ahead_in(read, batch_id, tier, worker, kept=kept, disconnected=disconnected)
+            claimed = await self._claim_ahead_in(read, batch_id, tier, ctx, kept=kept)
             if claimed is not None:
                 return claimed
             if disconnected is not None and await disconnected():
@@ -2163,22 +2106,13 @@ class Coordinator:
         read: _AheadRead,
         batch_id: UUID,
         tier: str,
-        worker: str,
+        ctx: ClaimCtx,
         *,
         kept: Callable[[str], bool],
         deeper_than: tuple[int, int] | None = None,
-        disconnected: Callable[[], Awaitable[bool]] | None = None,
     ) -> Claim | None:
-        """Lease the best action of ``tier`` of ``batch_id`` that ``read`` found may be claimed ahead, if any still
-        may, or mark the batch and tier exhausted in ``read``. With ``deeper_than``, only of those with a deeper
-        chain of dependents, as (critical depth, descendants): when none may, they leave ``read``, and the batch's
-        others stay candidates. At the batch's ``ahead_cap`` only an action whose unfinished parents all still
-        published their outline may be, which won't wait (WAITING_AHEAD); the batch's others leave ``read``.
-
-        This process's claims ahead of one batch take their turns in memory before the batch's row lock, which each
-        would otherwise wait for holding a pooled connection: one big batch's claims filled the pool. A claim whose
-        turn comes finds in ``read`` what the claims before it took, and leases nothing if the scale-in line for claims
-        ahead moved past its host meanwhile (``kept``)."""
+        disconnected = ctx.disconnected
+        # Serialize per batch before checking out a connection so one batch's claims can't fill the pool.
         async with self._ahead_turn(batch_id):
             if disconnected is not None and await disconnected():
                 return None
@@ -2245,7 +2179,7 @@ class Coordinator:
                 claimed = await self._lease(
                     conn,
                     _Claimed(batch_id, row.input_key, row.spec_sha256, row.theory, batch.max_heap_mb),
-                    worker,
+                    ctx.worker,
                     ahead_parents,
                 )
             # Out of the shared read, so the next claim of this read orders the batches by what remains.
@@ -2354,40 +2288,15 @@ class Coordinator:
         return None
 
     async def _claim_build(
-        self,
-        conn: AsyncConnection,
-        ranking: "_Ranking",
-        outranked: _Outranking | None = None,
-        host_id: str | None = None,
-        hint: Hint | None = None,
-        *,
-        hint_only: frozenset[str] = frozenset(),
-        held_tiers: frozenset[str] = frozenset(),
-        worker: str = "",
+        self, conn: AsyncConnection, ranking: "_Ranking", ctx: ClaimCtx, outranked: _Outranking | None = None,
     ) -> tuple[_Claimed | None, float | None, RankEntry | None]:
         """Lock a ready build from the shared ranking, without refreshing it inside the transaction.
 
-        Put each candidate back with one more running action before trying it, and its batch's entry of another tier
-        if the ranking has one, so concurrent claims spread over batches as fresh rankings would. Exhausted batch/tier
-        pairs are skipped until the next shared read. Stop at a candidate ``outranked`` says ranks after a claim ahead,
-        leaving it in the ranking, and return it.
-
-        Once batches of a positive priority run ``priority_cap`` builds, the ranking is capped (_cap_priorities):
-        their builds rank like priority-0 ones, and claims ahead no longer outrank them, so priority work loses its
-        precedence. Their claims count towards the cap before they await their lock, so concurrent claims sharing
-        the ranking don't all take its last slot. Rankings of other tier lists count only their own claims until
-        their next read, so together they may pass the cap by a few builds for up to ``claim_ranking_seconds``.
-
-        A claim from ``host_id`` may then take, instead of the chosen candidate, the batch and tier ``hint`` it was
-        woken for (_hinted_entry), a build of ``held_tiers`` held for its host (_held_entry) or another candidate
-        of its band its host holds (_local_entry); else it passes over a candidate held for another host (_held) for
-        the next one, as a swap passes over the chosen one, waking a claim on a host it is held for (_wake_holders).
-        When only such candidates are left, it returns no build and when the first of their holds ends. Of tiers
-        ``hint_only``, it takes only a build held for ``host_id``: the claim defers them to better-ranked claims.
-
-        A build ``worker`` locks may carry a contention line, with its best competitor left in the ranking
-        (_contention), for _claim to log once the lease commits.
+        Charge the candidate before awaiting its lock so concurrent claims see the updated running count and cap.
+        Separate rankings for different tier lists can briefly overshoot the cap.
         """
+        host_id, hint = ctx.host_id, ctx.hint
+        hint_only, held_tiers = ctx.hint_only, ctx.held_tiers
         def kept_lines(tier: str) -> set[str]:
             return self._kept_hosts(
                 (len(ranking.heap) if tier != "high" else sum(e.tier == "high" for e in ranking.heap)) + 1, tier
@@ -2509,7 +2418,7 @@ class Coordinator:
                 if host_id is not None:
                     self._count_claim(theory_key, tier, host_id, kept, hold)
                 contention = self._contention(
-                    kept, worker, host_id, (priority, running, batch_id, tier), row, competitor, chosen
+                    kept, ctx.worker, host_id, (priority, running, batch_id, tier), row, competitor, chosen
                 )
                 taken = None if hold is None else ((batch_id, tier), hold)
                 claimed = _Claimed(
@@ -3836,32 +3745,15 @@ class Coordinator:
                         # came frees its slot of the cap.
                         unblocked = bool(refreshed) or (action.ahead == "ahead" and action.remaining_deps > 0)
             elif result.failure == "ahead-abandoned" and action.ahead == "ahead":
-                # Loading ahead gave up; the action is built once its parents are done, and the try costs no attempt.
-                await conn.execute(
-                    sa.text(
-                        "UPDATE actions SET attempts = attempts - 1, ahead = 'abandoned' "
-                        "WHERE batch_id = :batch_id AND input_key = :input_key"
-                    ),
-                    {"batch_id": batch_id, "input_key": action.input_key},
+                await self._retry(
+                    conn, batch_id, action.input_key, ahead_batch=action.ahead_batch, refund="ahead-abandoned"
                 )
-                await self._retry(conn, batch_id, action.input_key, ahead_batch=action.ahead_batch)
             elif result.failure == "declined":
-                # A worker being scaled in gave the claim back unstarted: it costs no attempt and interrupted nothing.
-                await conn.execute(
-                    sa.text("UPDATE actions SET attempts = attempts - 1 WHERE batch_id = :batch_id AND input_key = :input_key"),
-                    {"batch_id": batch_id, "input_key": action.input_key},
-                )
-                await self._retry(conn, batch_id, action.input_key, ahead_batch=action.ahead_batch)
+                await self._retry(conn, batch_id, action.input_key, ahead_batch=action.ahead_batch, refund="attempt")
             elif result.failure == "unavailable" and action.interruptions < self.settings.max_interruptions:
-                # The worker couldn't start or finish it, so it doesn't count as an attempt.
-                await conn.execute(
-                    sa.text(
-                        "UPDATE actions SET attempts = attempts - 1, interruptions = interruptions + 1 "
-                        "WHERE batch_id = :batch_id AND input_key = :input_key"
-                    ),
-                    {"batch_id": batch_id, "input_key": action.input_key},
+                await self._retry(
+                    conn, batch_id, action.input_key, ahead_batch=action.ahead_batch, refund="unavailable"
                 )
-                await self._retry(conn, batch_id, action.input_key, ahead_batch=action.ahead_batch)
             elif action.attempts < self.settings.max_attempts and (
                 # ``ahead-abandoned`` from an action not claimed ahead is an error in the worker.
                 result.failure in ("publish", "toolchain", "internal", "memory", "unavailable", "ahead-abandoned")
@@ -4168,10 +4060,7 @@ class Coordinator:
     async def _end_lease(
         self, token: UUID, batch_id: UUID, *, unheld: bool = False, given_back: bool = False
     ) -> None:
-        """End lease ``token`` of ``batch_id`` without its worker's result: one that expired, or with ``unheld`` a
-        live one its worker never got (``release_unheld``), or with ``given_back`` one whose claim response was never
-        sent."""
-        ahead_freed = False
+        """Only an unheld or unanswered claim can end a lease that is still live."""
         async with self.engine.begin() as conn:
             await self._lock_batch(conn, batch_id)
             lease = (
@@ -4205,39 +4094,17 @@ class Coordinator:
             ).one()
             if action.state != "running":
                 return
+            ahead_freed = action.ahead_batch
             if given_back:
-                await conn.execute(
-                    sa.text(
-                        "UPDATE actions SET attempts = attempts - 1 "
-                        "WHERE batch_id = :batch_id AND input_key = :input_key"
-                    ),
-                    {"batch_id": batch_id, "input_key": lease.input_key},
-                )
-                await self._retry(conn, batch_id, lease.input_key, ahead_batch=action.ahead_batch)
-                ahead_freed = action.ahead_batch
+                await self._retry(conn, batch_id, lease.input_key, ahead_batch=action.ahead_batch, refund="attempt")
             elif unheld and action.interruptions < self.settings.max_interruptions:
-                await conn.execute(
-                    sa.text(
-                        "UPDATE actions SET attempts = attempts - 1, interruptions = interruptions + 1, "
-                        "last_failure = 'unavailable', failure_detail = :detail "
-                        "WHERE batch_id = :batch_id AND input_key = :input_key"
-                    ),
-                    {"batch_id": batch_id, "input_key": lease.input_key,
-                     "detail": f"{lease.worker} went on without this lease: its claim's answer or its result was lost"},
+                await self._retry(
+                    conn, batch_id, lease.input_key, ahead_batch=action.ahead_batch, refund="unavailable",
+                    unheld_detail=f"{lease.worker} went on without this lease: its claim's answer or its result was lost",
                 )
-                await self._retry(conn, batch_id, lease.input_key, ahead_batch=action.ahead_batch)
-                ahead_freed = action.ahead_batch  # the retry revokes what was claimed ahead of it
             elif action.ahead == "ahead" and action.remaining_deps > 0:
-                # Lost while waiting ahead (a reclaimed burst host, say): given up as loading ahead is, without
-                # the attempt counting.
-                await conn.execute(
-                    sa.text(
-                        "UPDATE actions SET attempts = attempts - 1, ahead = 'abandoned' "
-                        "WHERE batch_id = :batch_id AND input_key = :input_key"
-                    ),
-                    {"batch_id": batch_id, "input_key": lease.input_key},
-                )
-                await self._retry(conn, batch_id, lease.input_key, ahead_batch=True)
+                # Only a lease lost while still waiting on parents abandons loading ahead.
+                await self._retry(conn, batch_id, lease.input_key, ahead_batch=True, refund="ahead-abandoned")
                 ahead_freed = True
             else:
                 # The worker never reported, so all there is to go on is which workers lost it: the detail lists
@@ -4267,7 +4134,6 @@ class Coordinator:
                     )
                 else:
                     await self._retry(conn, batch_id, lease.input_key, ahead_batch=action.ahead_batch)
-                ahead_freed = action.ahead_batch  # the retry revokes what was claimed ahead of it
         # After the commit, so the claims woken see the slots of the cap this freed.
         if action.action_class == "run":
             self._runs_changed()
@@ -4905,12 +4771,42 @@ class Coordinator:
         await conn.execute(REFRESH_KEYS, {"batch_id": batch_id, "keys": [input_key]})
         await conn.execute(REFRESH_CHILDREN, {"batch_id": batch_id, "keys": [input_key]})
 
-    async def _retry(self, conn: AsyncConnection, batch_id: UUID, input_key: str, *, ahead_batch: bool) -> None:
-        """Send a failed or expired action back to waiting, so ``release`` checks its parents' keys again, or
-        trusts what it found within ``IN_CACHE_TRUST_SECONDS``.
-
-        A parent may have been re-queued while the action ran; going straight to ready would skip that check.
-        """
+    async def _retry(
+        self,
+        conn: AsyncConnection,
+        batch_id: UUID,
+        input_key: str,
+        *,
+        ahead_batch: bool,
+        refund: Literal["attempt", "ahead-abandoned", "unavailable"] | None = None,
+        unheld_detail: str | None = None,
+    ) -> None:
+        """Retry through waiting so release rechecks parents that may have been requeued during the attempt."""
+        if refund is not None:
+            params: dict[str, UUID | str] = {"batch_id": batch_id, "input_key": input_key}
+            match refund:
+                case "attempt":
+                    statement = sa.text(
+                        "UPDATE actions SET attempts = attempts - 1 WHERE batch_id = :batch_id AND input_key = :input_key"
+                    )
+                case "ahead-abandoned":
+                    statement = sa.text(
+                        "UPDATE actions SET attempts = attempts - 1, ahead = 'abandoned' "
+                        "WHERE batch_id = :batch_id AND input_key = :input_key"
+                    )
+                case "unavailable" if unheld_detail is not None:
+                    statement = sa.text(
+                        "UPDATE actions SET attempts = attempts - 1, interruptions = interruptions + 1, "
+                        "last_failure = 'unavailable', failure_detail = :detail "
+                        "WHERE batch_id = :batch_id AND input_key = :input_key"
+                    )
+                    params["detail"] = unheld_detail
+                case "unavailable":
+                    statement = sa.text(
+                        "UPDATE actions SET attempts = attempts - 1, interruptions = interruptions + 1 "
+                        "WHERE batch_id = :batch_id AND input_key = :input_key"
+                    )
+            await conn.execute(statement, params)
         await self._back_to_waiting(conn, batch_id, input_key, ahead_batch=ahead_batch)
         await conn.execute(REFRESH_KEYS, {"batch_id": batch_id, "keys": [input_key]})
 
