@@ -41,12 +41,12 @@ from remote_exec.worker import (
     parse_args,
     recordless_failure,
     run_one,
-    runs_hol,
     wait_for_memory,
 )
+from remote_exec.worker import lifecycle
 from remote_exec.worker import telemetry as telemetry_module
-from remote_exec.worker.telemetry import HostTelemetry, Phases, free_bytes
-from worker_host import GIB, Host
+from remote_exec.worker.telemetry import HostTelemetry, Phases, free_bytes, runs_hol
+from worker_host import GIB, Host, exit_state, wait_for_file
 from worker_server import Server
 
 SPEC = "5" * 64
@@ -347,30 +347,6 @@ def running_worker(tmp_path: Path, server: Server, drain: str, *extra: str) -> I
                 worker.stop_group(process)
 
 
-def wait_for_file(path: Path) -> None:
-    deadline = time.monotonic() + 10
-    while not path.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert path.exists(), f"worker did not create {path}"
-
-
-def state(pid: int) -> str:
-    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-
-
-def exit_state(pid: int) -> str | None:
-    """Wait up to 10 s for a signalled process to exit: its state then, "Z" until it is reaped, or None once gone."""
-    deadline = time.monotonic() + 10
-    while True:
-        try:
-            current = state(pid)
-        except (FileNotFoundError, ProcessLookupError):
-            return None
-        if current == "Z" or time.monotonic() >= deadline:
-            return current
-        time.sleep(0.01)
-
-
 # What the worker reports of an action it stopped at its drain deadline.
 DRAINED = failed_record(SPEC, "unavailable", "the worker's drain deadline passed before exec-action finished")
 
@@ -653,11 +629,11 @@ def test_an_exec_action_that_exits_before_its_result_is_seen_still_stops_the_one
 def test_the_reaper_stops_its_exec_action_at_the_deadline_and_holds_one_at_a_time() -> None:
     reaper = worker.Reaper(worker.Drain(), "/nonexistent/action.lock")
     first = subprocess.Popen(["sleep", "60"], start_new_session=True)
-    reaper.hand(first, time.monotonic() + 60, "pkg:A", worker.ActionMemory(first, 16096, "pkg:A"))
+    reaper.hand(first, time.monotonic() + 60, "pkg:A", telemetry_module.ActionMemory(first, 16096, "pkg:A"))
     # One that ignores SIGTERM is killed at its deadline, not 2 s after it
     second = subprocess.Popen(["sh", "-c", "trap '' TERM; while :; do sleep 0.1; done"], start_new_session=True)
     stop_at = time.monotonic() + 0.5
-    reaper.hand(second, stop_at, "pkg:B", worker.ActionMemory(second, 16096, "pkg:B"))
+    reaper.hand(second, stop_at, "pkg:B", telemetry_module.ActionMemory(second, 16096, "pkg:B"))
     assert first.returncode is not None
     while second.poll() is None and time.monotonic() < stop_at + 5:
         time.sleep(0.05)
@@ -2497,39 +2473,6 @@ def test_taking_a_lease_counts_as_lease(tmp_path: Path, server: Server) -> None:
     assert phases.take()["lease"] >= 0.5
 
 
-@contextlib.contextmanager
-def process_tree(tmp_path: Path, holder: str) -> Iterator[int]:
-    """A shell whose child holds the file ``holder`` open, as holbuild's HOL child holds its lease."""
-    ready = tmp_path / "ready"
-    process = subprocess.Popen(
-        ["sh", "-c", f'(exec 3>"{holder}"; touch "{ready}"; sleep 30) & wait'], start_new_session=True
-    )
-    try:
-        deadline = time.monotonic() + 10
-        while not ready.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        yield process.pid
-    finally:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
-
-
-def test_a_descendant_holding_a_lease_runs_hol(tmp_path: Path) -> None:
-    cooperate = tmp_path / "cooperate"
-    cooperate.mkdir()
-    with process_tree(tmp_path, str(cooperate / "lease-1")) as pid:
-        assert runs_hol(pid, str(cooperate))
-    with process_tree(tmp_path, str(cooperate / "lock")) as pid:
-        assert not runs_hol(pid, str(cooperate))
-
-
-def test_a_lease_the_process_itself_holds_is_not_a_hol_child(tmp_path: Path) -> None:
-    cooperate = tmp_path / "cooperate"
-    cooperate.mkdir()
-    with open(cooperate / "lease-1", "w"):
-        assert not runs_hol(os.getpid(), str(cooperate))
-
-
 def test_an_action_s_time_is_split_around_its_hol_child(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2548,7 +2491,7 @@ def test_an_action_s_time_is_split_around_its_hol_child(
             expected = next(samples, None)
         return hol
 
-    monkeypatch.setattr(worker, "runs_hol", sample)
+    monkeypatch.setattr(telemetry_module, "runs_hol", sample)
     phases = Phases()
     timed_phases: list[str] = []
     original_timed = phases.timed
@@ -2598,105 +2541,6 @@ def test_without_a_cooperate_dir_an_action_s_time_is_all_exec(
     assert seconds["exec"] >= 2 and seconds["before_hol"] == seconds["hol"] == seconds["after_hol"] == 0
 
 
-def test_process_tree_sums_only_anonymous_rss(monkeypatch: pytest.MonkeyPatch) -> None:
-    children = {1: [2], 2: [3, 4], 3: [], 4: []}
-    monkeypatch.setattr(worker, "child_pids", children.__getitem__)
-
-    def status(path: str, **_: object) -> io.StringIO:
-        pid = int(path.split("/")[2])
-        if pid == 4:
-            raise FileNotFoundError(path)
-        return io.StringIO(f"Name:\tproc-{pid}\nVmRSS:\t9000 kB\nRssAnon:\t{pid * 1200} kB\nRssFile:\t5000 kB\n")
-
-    monkeypatch.setattr(worker, "open", status, raising=False)
-    assert worker.process_tree_anon_kib(worker.process_tree_pids(1), 7200) == (7200, ("proc-3", 3, 3600))
-
-
-# A Python process holding 64 MiB of its own memory, in a tree shaped by its first argument: "single"; "fork", with a
-# forked child sharing the buffer copy-on-write; "distinct", with a forked child holding its own 64 MiB; "vfork", with
-# a posix_spawn (CLONE_VFORK) child held before execve, in the parent's memory, by opening a FIFO nobody writes.
-MEMORY_TREE = """
-import os, sys, time
-mode, fifo = sys.argv[1:]
-if mode == "distinct" and os.fork() == 0:
-    buffer = b"1" * (64 << 20)
-    print(flush=True)
-    time.sleep(60)
-buffer = b"1" * (64 << 20)
-if mode == "fork" and os.fork() == 0:
-    time.sleep(60)
-print(flush=True)
-if mode == "vfork":
-    os.posix_spawn("/bin/true", ["true"], os.environ, file_actions=[(os.POSIX_SPAWN_OPEN, 3, fifo, os.O_RDONLY, 0)])
-time.sleep(60)
-"""
-
-
-@contextlib.contextmanager
-def memory_tree(tmp_path: Path, mode: str) -> Iterator[int]:
-    fifo = tmp_path / "fifo"
-    os.mkfifo(fifo)
-    process = subprocess.Popen([sys.executable, "-I", "-c", MEMORY_TREE, mode, str(fifo)],
-                               stdout=subprocess.PIPE, start_new_session=True)
-    try:
-        assert process.stdout is not None
-        # Each process holding a buffer prints a line once it's written.
-        for _ in range(2 if mode == "distinct" else 1):
-            assert process.stdout.readline() == b"\n"
-        deadline = time.monotonic() + 10
-        # The spawned child waits in open(), and the thread that spawned it waits for its execve.
-        while mode == "vfork" and not (
-            [state(child) for child in worker.child_pids(process.pid)] == ["S"] and state(process.pid) == "D"
-        ) and time.monotonic() < deadline:
-            time.sleep(0.01)
-        yield process.pid
-    finally:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
-
-
-@pytest.mark.parametrize(("mode", "cap_share", "over"), [
-    ("vfork", 1.5, False), ("fork", 1.5, False), ("distinct", 1.5, True), ("single", 0.5, True),
-])
-def test_process_tree_counts_memory_a_child_shares_with_its_parent_once(
-    tmp_path: Path, mode: str, cap_share: float, over: bool,
-) -> None:
-    with memory_tree(tmp_path, mode) as pid:
-        pids = worker.process_tree_pids(pid)
-        _, parent_kib = worker.process_anon_kib(pid) or ("", 0)
-        cap_kib = int(parent_kib * cap_share)
-        rss_kib, _ = worker.process_tree_anon_kib(pids, 1 << 40)
-        total_kib, largest = worker.process_tree_anon_kib(pids, cap_kib)
-    assert len(pids) == (1 if mode == "single" else 2)
-    assert rss_kib > cap_kib
-    assert (total_kib > cap_kib) == over, (rss_kib, total_kib, cap_kib)
-    assert largest is not None and largest[2] > 64 << 9
-
-
-def test_process_tree_leaves_out_a_forked_child_that_execs_during_the_recount(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Child 2 is read before it execs, holding half the heap it shares with parent 1; the parent, read after the
-    # child exec'd, holds all of it.
-    child_state = iter([True, False])
-    monkeypatch.setattr(worker, "child_tasks", {1: [(1, 2)], 2: []}.__getitem__)
-    monkeypatch.setattr(worker, "process_anon_kib", lambda pid: (f"proc-{pid}", 100))
-    monkeypatch.setattr(worker, "process_pss_anon_kib", {1: 100, 2: 50}.__getitem__)
-    monkeypatch.setattr(worker, "forked_before_exec", lambda pid: pid == 2 and next(child_state))
-    monkeypatch.setattr(worker, "waits_uninterruptibly", lambda _pid, _thread: False)
-    assert worker.process_tree_anon_kib({1, 2}, 140) == (100, ("proc-1", 1, 100))
-
-
-def test_an_exited_forked_child_is_no_longer_forked_before_exec() -> None:
-    # A zombie keeps PF_FORKNOEXEC, but its memory went back to its parent.
-    pid = os.fork()
-    if pid == 0:
-        os._exit(0)
-    try:
-        assert exit_state(pid) == "Z"
-        assert not worker.forked_before_exec(pid)
-    finally:
-        os.waitpid(pid, 0)
-
-
 def test_worker_reaps_the_action_when_the_memory_sampler_cannot_start(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2707,7 +2551,7 @@ def test_worker_reaps_the_action_when_the_memory_sampler_cannot_start(
         started.append(process)
         raise RuntimeError("can't start new thread")
 
-    monkeypatch.setattr(worker, "ActionMemory", fail_to_start)
+    monkeypatch.setattr(telemetry_module, "ActionMemory", fail_to_start)
     try:
         with pytest.raises(RuntimeError, match="can't start new thread"):
             run_default_action(tmp_path, server)
@@ -2743,7 +2587,7 @@ def test_worker_stops_an_action_when_process_tree_anonymous_memory_exceeds_cap(
     active_log.parent.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HOLBUILD_CACHE", str(cache))
     monkeypatch.setenv("HOLBUILD_FAKE_CHILD_LOG", str(active_log))
-    monkeypatch.setattr(worker, "HOL_SAMPLE_SECONDS", 0.2)
+    monkeypatch.setattr(telemetry_module, "HOL_SAMPLE_SECONDS", 0.2)
 
     child_file = Path(f"{logs[1]}.child")
     samples: list[int] = []
@@ -2761,7 +2605,7 @@ def test_worker_stops_an_action_when_process_tree_anonymous_memory_exceeds_cap(
         # Equality is allowed. On the next sample, two processes together exceed the cap.
         return cap * 1024 + (512 if len(samples) > 1 else 0), ("z3", child, (cap - 100) * 1024)
 
-    monkeypatch.setattr(worker, "process_tree_anon_kib", sample)
+    monkeypatch.setattr(telemetry_module, "process_tree_anon_kib", sample)
     run_one(
         Coordinator(server.url, "w"),
         worker_args(tmp_path, server, "--max-heap", str(worker_heap)),
@@ -2793,14 +2637,14 @@ def test_worker_reports_the_action_s_anonymous_memory_cap_and_sampled_peak(
     sample_seconds: float, peak: dict[str, int],
 ) -> None:
     stage_release(tmp_path, server, "1.2.3")
-    monkeypatch.setattr(worker, "HOL_SAMPLE_SECONDS", sample_seconds)
+    monkeypatch.setattr(telemetry_module, "HOL_SAMPLE_SECONDS", sample_seconds)
     samples = iter([1000, 3000])
 
     def sample(pids: set[int], _cap_kib: int) -> tuple[int, tuple[str, int, int] | None]:
         mib = next(samples, 2000)
         return mib * 1024, ("hol", min(pids), mib * 1024)
 
-    monkeypatch.setattr(worker, "process_tree_anon_kib", sample)
+    monkeypatch.setattr(telemetry_module, "process_tree_anon_kib", sample)
     run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server, "--max-heap", "4000"),
             releases(tmp_path, server), Protection(None, None), claim(), Phases())
 
@@ -2813,7 +2657,7 @@ def test_worker_reports_memory_when_the_cap_trips_as_it_reads_the_child_result(
 ) -> None:
     stage_release(tmp_path, server, "1.2.3")
     monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "60")
-    monkeypatch.setattr(worker, "HOL_SAMPLE_SECONDS", 0.05)
+    monkeypatch.setattr(telemetry_module, "HOL_SAMPLE_SECONDS", 0.05)
     result_read = threading.Event()
     action_killed = threading.Event()
 
@@ -2824,7 +2668,7 @@ def test_worker_reports_memory_when_the_cap_trips_as_it_reads_the_child_result(
         assert pid in pids
         return 30000 * 1024, ("holbuild", pid, 30000 * 1024)
 
-    kill_group = worker.kill_group
+    kill_group = lifecycle.kill_group
     read_result = worker.read_result
 
     def kill(process: subprocess.Popen) -> None:
@@ -2838,8 +2682,8 @@ def test_worker_reports_memory_when_the_cap_trips_as_it_reads_the_child_result(
             assert action_killed.wait(10), "worker did not kill the action during result selection"
         return record
 
-    monkeypatch.setattr(worker, "process_tree_anon_kib", sample)
-    monkeypatch.setattr(worker, "kill_group", kill)
+    monkeypatch.setattr(telemetry_module, "process_tree_anon_kib", sample)
+    monkeypatch.setattr(lifecycle, "kill_group", kill)
     monkeypatch.setattr(worker, "read_result", read)
     run_default_action(tmp_path, server)
 
@@ -2856,7 +2700,7 @@ def test_worker_caps_memory_after_the_result_and_reaper_handoff(
     monkeypatch.setenv("HOLBUILD_CACHE", str(cache))
     monkeypatch.setenv("HOLBUILD_FAKE_LOCK", "1")
     monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "60")
-    monkeypatch.setattr(worker, "HOL_SAMPLE_SECONDS", 0.2)
+    monkeypatch.setattr(telemetry_module, "HOL_SAMPLE_SECONDS", 0.2)
     over_cap = threading.Event()
 
     def sample(pids: set[int], _cap_kib: int) -> tuple[int, tuple[str, int, int] | None]:
@@ -2866,7 +2710,7 @@ def test_worker_caps_memory_after_the_result_and_reaper_handoff(
         assert pid in pids
         return 30000 * 1024, ("holbuild", pid, 30000 * 1024)
 
-    monkeypatch.setattr(worker, "process_tree_anon_kib", sample)
+    monkeypatch.setattr(telemetry_module, "process_tree_anon_kib", sample)
     coordinator = Coordinator(server.url, "w")
     reaper = worker.Reaper(coordinator.drain, str(cache / "action.lock"))
     log = cache / "action-memory/build.log"

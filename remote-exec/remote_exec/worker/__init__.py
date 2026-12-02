@@ -25,7 +25,6 @@ import select
 import shutil
 import signal
 import socket
-import stat
 import subprocess
 import sys
 import tempfile
@@ -42,7 +41,7 @@ from remote_exec.cache import cache_nodes
 from remote_exec.formats import DISK_FLOOR, MAX_HOST_RANK, sanitize_detail
 from remote_exec.membership import REFRESH_SECONDS, Membership, check_plain_http
 
-from . import telemetry
+from . import lifecycle, telemetry
 from .lifecycle import Drain, DrainStopped, stop_group
 from .protection import Protection
 from .releases import (
@@ -89,7 +88,6 @@ CHECKPOINT_PUBLISH_SECONDS = 15
 # How often a running exec-action is checked for exit and for its result where the worker can't wait for them
 # (ResultWake), and for letting go of the action root after its result.
 POLL_SECONDS = 0.1
-HOL_SAMPLE_SECONDS = 1.0
 DEFAULT_MAX_HEAP_MB = 12000
 # What an action's process tree may hold above its HOL heap cap: Poly/ML's permanent space, where holbuild moves
 # preloaded ancestors and which --maxheap doesn't bound (several GiB on large projects), exec-action itself and
@@ -115,12 +113,6 @@ COORDINATOR_ERRORS = (OSError, RuntimeError, http.client.HTTPException, ValueErr
 HEARTBEAT_RETRY_SECONDS = 5.0
 # Waits before each retry of a result report the coordinator couldn't take, as while it restarts; then 8 s apart.
 COMPLETE_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
-
-
-def kill_group(process: subprocess.Popen[Any]) -> None:
-    """Kill our session at once, from another thread; the worker reaps it with ``stop_group``."""
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGKILL)
 
 
 class ClaimRefused(RuntimeError):
@@ -423,274 +415,13 @@ def full_disk(error: Exception) -> str | None:
     return f"the worker's disk is full: {error}" + ("" if why is None else f"; {why}")
 
 
-def child_tasks(pid: int) -> list[tuple[int, int]]:
-    """``(thread, child)`` for each child of process ``pid`` and the thread that created it, none once it's gone."""
-    children: list[tuple[int, int]] = []
-    with contextlib.suppress(OSError):
-        for task in os.listdir(f"/proc/{pid}/task"):
-            with contextlib.suppress(OSError), open(f"/proc/{pid}/task/{task}/children") as file:
-                children += [(int(task), int(child)) for child in file.read().split()]
-    return children
-
-
-def child_pids(pid: int) -> list[int]:
-    """The children of process ``pid``, none once it's gone."""
-    return [child for _, child in child_tasks(pid)]
-
-
-def process_anon_kib(pid: int) -> tuple[str, int] | None:
-    """Return ``(comm, RssAnon KiB)`` for a process, or None if it exited."""
-    comm = "unknown"
-    with contextlib.suppress(OSError), open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as status:
-        for line in status:
-            if line.startswith("Name:"):
-                comm = line.removeprefix("Name:").strip()
-            elif line.startswith("RssAnon:"):
-                return comm, int(line.split()[1])
-    return None
-
-
-def process_tree_pids(pid: int) -> set[int]:
-    """Return the process IDs reachable from ``pid`` through its threads' children."""
-    pending = [pid]
-    seen: set[int] = set()
-    while pending:
-        current = pending.pop()
-        if current in seen:
-            continue
-        seen.add(current)
-        pending += child_pids(current)
-    return seen
-
-
-def process_pss_anon_kib(pid: int) -> int | None:
-    """Return a process's ``Pss_Anon`` KiB, which splits pages it shares with others, or None if unreadable."""
-    with contextlib.suppress(OSError), open(f"/proc/{pid}/smaps_rollup") as rollup:
-        for line in rollup:
-            if line.startswith("Pss_Anon:"):
-                return int(line.split()[1])
-    return None
-
-
-def proc_stat_fields(path: str) -> list[bytes]:
-    """The fields of a ``/proc/.../stat`` file from the state on; the command name before it may hold anything."""
-    with open(path, "rb") as file:
-        data = file.read()
-    return data[data.rindex(b")") + 2:].split()
-
-
-# The kernel's task flags: PF_EXITING, set before an exiting process gives up its memory, and PF_FORKNOEXEC, the
-# process was forked and hasn't called execve (which a zombie keeps).
-PF_EXITING = 0x4
-PF_FORKNOEXEC = 0x40
-
-
-def forked_before_exec(pid: int) -> bool:
-    """Whether process ``pid`` was forked and hasn't exec'd yet, nor started to exit; False once it's gone."""
-    with contextlib.suppress(OSError, ValueError, IndexError):
-        return int(proc_stat_fields(f"/proc/{pid}/stat")[6]) & (PF_FORKNOEXEC | PF_EXITING) == PF_FORKNOEXEC
-    return False
-
-
-def waits_uninterruptibly(pid: int, thread: int) -> bool:
-    """Whether ``thread`` of process ``pid`` is in state D, as a ``vfork()`` caller is until its child execs."""
-    with contextlib.suppress(OSError, IndexError):
-        return proc_stat_fields(f"/proc/{pid}/task/{thread}/stat")[0] == b"D"
-    return False
-
-
-def process_tree_anon_kib(pids: set[int], cap_kib: int) -> tuple[int, tuple[str, int, int] | None]:
-    """Return total anonymous KiB and the largest ``(comm, pid, anon_kib)`` in a process tree.
-
-    The sum of ``RssAnon`` is cheap but counts memory a ``fork()`` or ``vfork()`` child shares with its parent once
-    for each. Only when it exceeds ``cap_kib`` is the tree recounted, and any error there only undercounts:
-
-    - ``Pss_Anon`` splits pages a forked child shares copy-on-write with its parent.
-    - A child that hasn't exec'd while the thread that created it waits in state D is a ``vfork()`` child running in
-      its parent's memory (``OS.Process.system``), and counts nothing. So does a forked child while its creator
-      stays in D for another reason.
-    - A forked child that execs or exits during the recount can leave its parent read with the whole heap they
-      shared, so it is left out of that recount."""
-    total, largest = sum_anon_kib(pids, process_anon_kib)
-    if total <= cap_kib:
-        return total, largest
-    creators = {child: (pid, thread) for pid in pids for thread, child in child_tasks(pid)}
-    forked: set[int] = set()
-
-    def unshared_anon_kib(pid: int) -> tuple[str, int] | None:
-        # Flags, then the creator's state, then the memory: a child that execs in between is read with its own.
-        if forked_before_exec(pid):
-            if pid in creators and waits_uninterruptibly(*creators[pid]):
-                return None
-            forked.add(pid)
-        if (sample := process_anon_kib(pid)) is None:
-            return None
-        comm, anon_kib = sample
-        pss_kib = process_pss_anon_kib(pid)
-        return comm, anon_kib if pss_kib is None else pss_kib
-
-    samples = {pid: sample for pid in pids if (sample := unshared_anon_kib(pid)) is not None}
-    for pid in forked:
-        if not forked_before_exec(pid):
-            samples.pop(pid, None)
-    return sum_anon_kib(set(samples), samples.get)
-
-
-def sum_anon_kib(
-    pids: set[int], sample: Callable[[int], tuple[str, int] | None],
-) -> tuple[int, tuple[str, int, int] | None]:
-    """Sum ``sample``'s KiB over ``pids`` and find the largest ``(comm, pid, anon_kib)``."""
-    total = 0
-    largest: tuple[str, int, int] | None = None
-    for pid in pids:
-        if (result := sample(pid)) is None:
-            continue
-        comm, anon_kib = result
-        total += anon_kib
-        if largest is None or anon_kib > largest[2]:
-            largest = (comm, pid, anon_kib)
-    return total, largest
-
-
-def open_active_action_log(cache: str, pids: set[int]) -> int | None:
-    """Open the live child's log before killing it. A theory's current-log copy may be from an earlier action."""
-    state = os.path.join(os.path.realpath(cache), "action", ".holbuild")
-    for pid in pids:
-        stdout = f"/proc/{pid}/fd/1"
-        with contextlib.suppress(OSError):
-            path = os.readlink(stdout)
-            if path != f"{state}/run.log" and not (
-                path.startswith(f"{state}/stage/") and path.endswith("/holbuild-build.log")
-            ):
-                continue
-            # Reopen the actual output file even if the child has since renamed it. Reject a different FD target.
-            before = os.stat(stdout)
-            fd = os.open(stdout, os.O_WRONLY | os.O_APPEND | os.O_NONBLOCK)
-            try:
-                info = os.fstat(fd)
-                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and os.path.samestat(before, info):
-                    return fd
-            except OSError:
-                os.close(fd)
-                raise
-            os.close(fd)
-    return None
-
-
-def append_worker_memory_log(cache: str, line: bytes) -> None:
-    """Keep worker diagnostics when an action has no open child log, such as during post-result work."""
-    directory = os.path.join(cache, "action-memory")
-    with contextlib.suppress(FileExistsError):
-        os.mkdir(directory)
-    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fd = os.open("build.log", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-                     0o644, dir_fd=dir_fd)
-        try:
-            info = os.fstat(fd)
-            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                os.write(fd, line)
-        finally:
-            os.close(fd)
-    finally:
-        os.close(dir_fd)
-
-
-class ActionMemory:
-    """Sample until exec-action exits, including during result reporting and after handoff to Reaper."""
-
-    def __init__(self, process: subprocess.Popen[Any], cap_mb: int, theory: str) -> None:
-        self.process = process
-        self.cap_mb = cap_mb
-        self.theory = theory
-        self.detail: str | None = None
-        self.peak_kib: int | None = None  # the largest sample, None before the first
-        self.result_lock = threading.Lock()
-        self.done = threading.Event()
-        self.thread = threading.Thread(target=self._monitor, daemon=True)
-        self.thread.start()
-
-    def stop(self) -> None:
-        self.done.set()
-        self.thread.join()
-
-    def _monitor(self) -> None:
-        while not self.done.wait(HOL_SAMPLE_SECONDS) and self.process.returncode is None:
-            with self.result_lock:
-                pids = process_tree_pids(self.process.pid)
-                anon_kib, largest = process_tree_anon_kib(pids, self.cap_mb * 1024)
-                if largest is not None:
-                    self.peak_kib = max(self.peak_kib or 0, anon_kib)
-                if largest is None or anon_kib <= self.cap_mb * 1024 or self.process.returncode is not None:
-                    continue
-                comm, pid, process_kib = largest
-                self.detail = sanitize_detail(
-                    f"worker RssAnon cap exceeded: process_tree_anon_peak_mb={anon_kib / 1024:.2f} "
-                    f"largest_process comm={comm!r} pid={pid} anon_mb={process_kib / 1024:.2f} cap_mb={self.cap_mb}"
-                )
-            self._kill(pids)
-            return
-
-    def peak_mb(self) -> int | None:
-        """The largest process-tree ``RssAnon`` sampled so far, in MiB, or None if none was taken yet."""
-        with self.result_lock:
-            return None if self.peak_kib is None else self.peak_kib // 1024
-
-    def _kill(self, pids: set[int]) -> None:
-        pids |= process_tree_pids(self.process.pid)
-        cache = os.environ.get("HOLBUILD_CACHE")
-        log = open_active_action_log(cache, pids) if cache else None
-        try:
-            # HOL starts its own sessions. Collect their groups while the tree is still attached.
-            groups: set[int] = set()
-            for member in pids - {self.process.pid}:
-                with contextlib.suppress(ProcessLookupError):
-                    groups.add(os.getpgid(member))
-            kill_group(self.process)
-            for group in groups - {self.process.pid, os.getpgrp()}:
-                try:
-                    os.killpg(group, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except OSError as error:
-                    print(f"could not kill action process group {group}: {error}", file=sys.stderr, flush=True)
-            print(f"{self.theory}: {self.detail}", file=sys.stderr, flush=True)
-            if log is not None:
-                os.write(log, f"\nholbuild: {self.detail}\n".encode())
-            elif cache:
-                append_worker_memory_log(cache, f"holbuild: {self.theory}: {self.detail}\n".encode())
-        except OSError as error:
-            print(f"could not append the action memory diagnostic: {error}", file=sys.stderr, flush=True)
-        finally:
-            if log is not None:
-                os.close(log)
-
-
-def runs_hol(pid: int, cooperate_dir: str) -> bool:
-    """Whether a descendant of process ``pid`` holds a lease of ``cooperate_dir`` (canonical) open: a HOL child,
-    which inherits the lease holbuild's admission took for it. Process ``pid`` itself also opens other workers'
-    leases while it reads them, so it isn't looked at."""
-    prefix = os.path.join(cooperate_dir, "lease-")
-    pending = child_pids(pid)
-    while pending:
-        descendant = pending.pop()
-        with contextlib.suppress(OSError):
-            fds = f"/proc/{descendant}/fd"
-            for fd in os.listdir(fds):
-                with contextlib.suppress(OSError):
-                    if os.readlink(os.path.join(fds, fd)).startswith(prefix):
-                        return True
-        pending += child_pids(descendant)
-    return False
-
-
 # The detail of an action the worker gives back unstarted because it is draining.
 DRAINING = "the worker is draining"
 
 
 def with_claim_fields(
     record: str, deps_key: str | None, max_heap_mb: int, *, checkpoint_saves: bool, checkpoint_target: bool,
-    memory: ActionMemory | None = None,
+    memory: telemetry.ActionMemory | None = None,
 ) -> str:
     """``record`` with the spec's ``deps-key`` added, when the worker read one, ``checkpoint-saves=false`` when the
     spec saves no checkpoints, ``checkpoint-target=true`` when it is a checkpoint target, and, for a memory failure,
@@ -816,7 +547,7 @@ class Lease:
         self.checking = threading.Lock()
         self.done = threading.Event()
         self.refused = False  # ECS refused to protect the task for the action: it is being scaled in or replaced
-        self.memory: ActionMemory | None = None  # exec-action's, once it started
+        self.memory: telemetry.ActionMemory | None = None  # exec-action's, once it started
         self.enabled = threading.Event()  # the enable at the lease's start has its answer: ``refused`` is final
         self.thread = threading.Thread(target=self._beat, daemon=True)
 
@@ -1021,7 +752,7 @@ class Reaper:
         self.lock = lock  # exec-action's action-root lock, $HOLBUILD_CACHE/action.lock
         self.running: tuple[threading.Thread, threading.Event] | None = None
 
-    def hand(self, process: subprocess.Popen[Any], deadline: float, theory: str, memory: ActionMemory) -> None:
+    def hand(self, process: subprocess.Popen[Any], deadline: float, theory: str, memory: telemetry.ActionMemory) -> None:
         """Takes over ``process`` and its memory sampler, stopping them at ``deadline`` at the latest."""
         self.stop()
         stop = threading.Event()
@@ -1048,9 +779,9 @@ class Reaper:
         self.running = None
 
     def _reap(self, process: subprocess.Popen[Any], deadline: float, theory: str, stop: threading.Event,
-              memory: ActionMemory) -> None:
+              memory: telemetry.ActionMemory) -> None:
         # As in execute: killed at the deadline, also while stop_group gives it time to exit.
-        hard_stop = threading.Timer(max(0.0, deadline - time.monotonic()), kill_group, (process,))
+        hard_stop = threading.Timer(max(0.0, deadline - time.monotonic()), lifecycle.kill_group, (process,))
         hard_stop.daemon = True
         hard_stop.start()
         try:
@@ -1232,7 +963,7 @@ def execute(
             start_new_session=True
         )
         try:
-            memory = lease.memory = ActionMemory(process, heap_mb + ANON_HEADROOM_MIB, claim["theory"])
+            memory = lease.memory = telemetry.ActionMemory(process, heap_mb + ANON_HEADROOM_MIB, claim["theory"])
         except BaseException:
             stop_group(process)
             raise
@@ -1293,7 +1024,7 @@ def execute(
                         else:
                             spans.step(now - stepped, hol=False)
                         stepped = seen = now
-                        hard_stop = threading.Timer(POST_RESULT_SECONDS, kill_group, (process,))
+                        hard_stop = threading.Timer(POST_RESULT_SECONDS, lifecycle.kill_group, (process,))
                         hard_stop.daemon = True
                         hard_stop.start()
                         # Choose the result between samples. Keep enforcing the cap while the network call runs.
@@ -1323,11 +1054,11 @@ def execute(
                 now = time.monotonic()
                 until_sample = POLL_SECONDS
                 if reported is None and cooperate_dir is not None:
-                    until_sample = HOL_SAMPLE_SECONDS - (now - stepped)
+                    until_sample = telemetry.HOL_SAMPLE_SECONDS - (now - stepped)
                     if until_sample <= 0:
-                        spans.step(now - stepped, hol=runs_hol(process.pid, cooperate_dir))
+                        spans.step(now - stepped, hol=telemetry.runs_hol(process.pid, cooperate_dir))
                         stepped = now
-                        until_sample = HOL_SAMPLE_SECONDS
+                        until_sample = telemetry.HOL_SAMPLE_SECONDS
                 if reported is None and waker is not None:
                     # Woken by the result, the outline, exec-action's exit, a drain or a lost lease; the lease's
                     # expiry and the next HOL sample are looked at on time.
