@@ -809,7 +809,8 @@ fun save_failed_prefix_checkpoint () = timed_hol_phase "holsave" (fn () =>
       NONE => ()
     | SOME (kind, _, _, _, _, failed_prefix_path, failed_prefix_ok, proof_attrs, depth) =>
         if not (kind = "theorem" orelse kind = "resume") orelse
-           not (!checkpoint_enabled_ref) orelse not (null proof_attrs) then ()
+           not (!checkpoint_enabled_ref) orelse failed_prefix_path = "" orelse
+           not (null proof_attrs) then ()
         else if !failed_prefix_resume_active_ref then
           (case !failed_prefix_resumed_step_count_ref of
                SOME resumed =>
@@ -852,7 +853,7 @@ fun begin_theorem (kind, name, tactic_text, context_path, context_ok,
   in
     theorem_info_ref := SOME (kind, name, tactic_text, context_path, context_ok,
                               failed_prefix_path, failed_prefix_ok, proof_attrs, depth);
-    context_info_ref := SOME (context_path, context_ok, depth)
+    context_info_ref := (if context_path = "" then NONE else SOME (context_path, context_ok, depth))
   end
 
 fun save_theorem_context () =
@@ -1134,9 +1135,9 @@ fun early_failure_path e =
     | OS.SysErr _ => NONE
     | _ =>
         case !theorem_info_ref of
-            SOME (kind, _, _, _, _, _, _, attrs, _) =>
+            SOME (kind, _, _, _, _, failed_prefix_path, _, attrs, _) =>
               if (kind = "theorem" orelse kind = "resume") andalso !checkpoint_enabled_ref andalso
-                 null attrs andalso not (QUse.hadError ()) andalso
+                 failed_prefix_path <> "" andalso null attrs andalso not (QUse.hadError ()) andalso
                  (not (!failed_prefix_resume_active_ref) orelse
                   (case !failed_prefix_resumed_step_count_ref of
                        SOME resumed => !successful_step_count_ref > resumed
@@ -2248,6 +2249,16 @@ fun with_proof_ir_execution ctxt f =
     case result of TraceOk value => value | TraceError e => raise e
   end
 
+fun with_proof_factories factories f =
+  let
+    val old = !proof_factories_ref
+    val _ = proof_factories_ref := factories
+    val result = TraceOk (f ()) handle e => TraceError e
+    val _ = proof_factories_ref := old
+  in
+    case result of TraceOk value => value | TraceError e => raise e
+  end
+
 fun proof_ir_prove name g original_tac tactic_text =
   let
     val _ = active_tactic_text_ref := tactic_text
@@ -2255,17 +2266,10 @@ fun proof_ir_prove name g original_tac tactic_text =
     val _ = trace_plan name plan
     val _ = stop_after_plan_if_requested ()
     fun run factories ctxt goal =
-      let
-        val old_factories = !proof_factories_ref
-        val _ = proof_factories_ref := factories
-        val result = TraceOk (with_proof_ir_execution ctxt (fn () =>
+      with_proof_factories factories (fn () =>
+        with_proof_ir_execution ctxt (fn () =>
           (init_history goal (HolbuildProofIr.display_step_count plan + 1);
            finish_proof name (fn () => run_steps plan) (fn () => history_top_thm goal))))
-          handle e => TraceError e
-        val _ = proof_factories_ref := old_factories
-      in
-        case result of TraceOk th => th | TraceError e => raise e
-      end
     (* HOL's supplied tactic owns the native modifier and its lexical scope.
        The injected entry consumes this hook before running any nested proof. *)
     val _ = plan_runner_ref := SOME run
@@ -2277,7 +2281,7 @@ fun proof_ir_prove name g original_tac tactic_text =
     th
   end
 
-fun termination_tactic name tactic_text plan original_tac =
+fun termination_tactic name tactic_text plan original_tac factories =
   HolbuildTacticCompat.lift_context_tactic (fn ctxt => fn g =>
   let
     val depth = length (PolyML.SaveState.showHierarchy())
@@ -2301,7 +2305,8 @@ fun termination_tactic name tactic_text plan original_tac =
         ([], fn [] => th | _ => raise Fail "termination tactic validation received theorems")
       end
   in
-    with_proof_ir_execution ctxt (fn () => with_theorem_trace name execute)
+    with_proof_factories factories (fn () =>
+      with_proof_ir_execution ctxt (fn () => with_theorem_trace name execute))
   end)
 
 fun metadata_value key lines =

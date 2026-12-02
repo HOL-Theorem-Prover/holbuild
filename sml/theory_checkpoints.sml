@@ -3,11 +3,11 @@ struct
 
 exception Error of string
 
-type boundary = {kind : string, name : string, safe_name : string, theorem_start : int,
+type boundary = {kind : string, name : string, safe_name : string, in_local : bool, theorem_start : int,
                  theorem_stop : int, boundary : int, tactic_start : int,
                  tactic_end : int, tactic_text : string,
                  proof_attrs : (string * string list) list, prefix_hash : string}
-type checkpoint = {kind : string, name : string, safe_name : string, theorem_start : int,
+type checkpoint = {kind : string, name : string, safe_name : string, in_local : bool, theorem_start : int,
                    theorem_stop : int, boundary : int, tactic_start : int,
                    tactic_end : int, tactic_text : string,
                    proof_attrs : (string * string list) list, prefix_hash : string,
@@ -17,18 +17,18 @@ type checkpoint = {kind : string, name : string, safe_name : string, theorem_sta
                    proof_ir_plan : string option, proof_ir_factories : string option}
 
 (* Where a checkpoint's proof unit is in the script. *)
-fun checkpoint_boundary ({kind, name, safe_name, theorem_start, theorem_stop, boundary, tactic_start,
+fun checkpoint_boundary ({kind, name, safe_name, in_local, theorem_start, theorem_stop, boundary, tactic_start,
                           tactic_end, tactic_text, proof_attrs, prefix_hash, ...} : checkpoint) : boundary =
-  {kind = kind, name = name, safe_name = safe_name, theorem_start = theorem_start,
+  {kind = kind, name = name, safe_name = safe_name, in_local = in_local, theorem_start = theorem_start,
    theorem_stop = theorem_stop, boundary = boundary, tactic_start = tactic_start,
    tactic_end = tactic_end, tactic_text = tactic_text, proof_attrs = proof_attrs,
    prefix_hash = prefix_hash}
 
-type termination = {name : string, safe_name : string, definition_start : int,
+type termination = {name : string, safe_name : string, in_local : bool, definition_start : int,
                     definition_stop : int, boundary : int,
                     quote_start : int, quote_end : int, quote_text : string,
                     tactic_start : int, tactic_end : int, tactic_text : string,
-                    proof_ir_plan : string option}
+                    proof_ir_plan : (string * string) option}
 
 type declaration_checkpoint = {name : string, safe_name : string,
                                definition_start : int, boundary : int,
@@ -56,7 +56,7 @@ fun skip_comment_bounded text limit i =
 
 fun skip_comment text i = skip_comment_bounded text (size text) i
 
-fun begin_theorem_line ({kind, name, tactic_text, context_path, context_ok,
+fun begin_theorem_line ({kind, name, in_local, tactic_text, context_path, context_ok,
                          failed_prefix_path, failed_prefix_ok,
                          proof_attrs, proof_ir_plan, ...} : checkpoint) =
   String.concat
@@ -67,9 +67,9 @@ fun begin_theorem_line ({kind, name, tactic_text, context_path, context_ok,
      HolbuildToolchain.sml_string kind, ", ",
      HolbuildToolchain.sml_string name, ", ",
      HolbuildToolchain.sml_string tactic_text, ", ",
-     HolbuildToolchain.sml_string context_path, ", ",
+     HolbuildToolchain.sml_string (if in_local then "" else context_path), ", ",
      HolbuildToolchain.sml_string context_ok, ", ",
-     HolbuildToolchain.sml_string failed_prefix_path, ", ",
+     HolbuildToolchain.sml_string (if in_local then "" else failed_prefix_path), ", ",
      HolbuildToolchain.sml_string failed_prefix_ok, ", ",
      "[" ^ String.concatWith ", "
        (map (fn (key, values) => "(" ^ HolbuildToolchain.sml_string key ^ ", [" ^
@@ -97,15 +97,15 @@ fun termination_tactic_prefix ({name, definition_start, tactic_text, proof_ir_pl
      Int.toString definition_start, " (",
      case proof_ir_plan of
          NONE => ""
-       | SOME plan =>
+       | SOME (plan, _) =>
            String.concat
              ["(HolbuildProofRuntime.termination_tactic ",
               HolbuildToolchain.sml_string name, " ",
               HolbuildToolchain.sml_string tactic_text, " (", plan, ") (",
               "HolbuildTacticCompat.delay_tactic (fn () => ("]]
 
-fun termination_tactic_suffix ({proof_ir_plan, ...} : termination) =
-  case proof_ir_plan of NONE => "))" | SOME _ => "))))))"
+fun factories_sml NONE = "NONE"
+  | factories_sml (SOME code) = "SOME (" ^ code ^ ")"
 
 (* With the proof runtime installed, the save is timed as its holsave. *)
 fun save_declaration_context_line timed ({safe_name, context_path, context_ok, ...} : declaration_checkpoint) =
@@ -356,6 +356,12 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
     fun resume_at offset =
       (position := advance_position source (!position) offset;
        line_pragma (!position))
+    fun factories_arg factories = " (let\n" ^ code_pragma ^ "in " ^ factories_sml factories ^ " end)"
+    fun termination_tactic_suffix ({in_local, proof_ir_plan, ...} : termination) =
+      case proof_ir_plan of
+          NONE => "))"
+        | SOME (_, factories) =>
+            ")))" ^ factories_arg (if in_local then SOME factories else NONE) ^ ")))"
     fun loop pos events acc =
       case events of
           [] => String.concat (rev (source_slice pos n :: acc))
@@ -365,8 +371,6 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
               let
                 val theorem_pragma = resume_at theorem_start
                 val boundary_pragma = resume_at boundary
-                fun factories_suffix factories =
-                  ")) (let\n" ^ code_pragma ^ "in " ^ factories ^ " end)"
                 fun emit setup opening closing after =
                   loop boundary rest
                     (boundary_pragma ::
@@ -384,16 +388,15 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                 fun next () = let val k = !deferred in deferred := k + 1; Int.toString k end
                 fun inline () =
                   let
+                    val in_local = #in_local checkpoint
                     val factories =
-                      if null (#proof_attrs checkpoint) then "NONE"
-                      else case #proof_ir_factories checkpoint of
-                               NONE => "NONE"
-                             | SOME code => "SOME (" ^ code ^ ")"
+                      if in_local orelse not (null (#proof_attrs checkpoint))
+                      then #proof_ir_factories checkpoint else NONE
                   in
                     emit (begin_theorem_line checkpoint)
                          "HolbuildProofRuntime.proof_ir_tactic (fn () => ("
-                         (factories_suffix factories)
-                         "val _ = holbuild_save_theorem_context();\n"
+                         ("))" ^ factories_arg factories)
+                         (if in_local then "" else "val _ = holbuild_save_theorem_context();\n")
                   end
               in
                 case (defer checkpoint, #proof_ir_factories checkpoint) of
@@ -422,7 +425,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                                         HolbuildToolchain.sml_string (#name checkpoint)],
                                " (fn () => let ", one_line (begin_theorem_line checkpoint),
                                "in () end) (fn () => HolbuildProofRuntime.proof_ir_tactic (fn () => ("])
-                           (factories_suffix ("SOME (" ^ code ^ ")") ^ ")")
+                           ("))" ^ factories_arg (SOME code) ^ ")")
                            ""
               end
         | DeclarationCheckpointEvent (declaration_checkpoint as {boundary, ...}) :: rest =>

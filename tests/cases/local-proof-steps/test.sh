@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HOLBUILD_BIN=$1
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+source "$SCRIPT_DIR/../../lib.sh"
+
+tmpdir=$(make_temp_dir)
+trap 'cleanup_temp_dir "$tmpdir"' EXIT
+use_case_cache "$tmpdir/cache"
+project="$tmpdir/project"
+mkdir -p "$project/src"
+{ write_schema2_prelude; cat <<'TOML'
+[project]
+name = "local-proof-steps"
+[build]
+members = ["src"]
+TOML
+} > "$project/holproject.toml"
+
+cat > "$project/src/AScript.sml" <<'SML'
+Theory A
+Ancestors arithmetic
+Libs markerLib
+
+fun event text = TextIO.output (TextIO.stdErr, text ^ "\n");
+
+Theorem partial:
+  T /\ T
+Proof
+  CONJ_TAC >- suspend "left" >- suspend "right"
+QED
+Resume partial[left]:
+  (event "LOCAL_LEFT"; ACCEPT_TAC TRUTH)
+QED
+
+local
+Triviality hidden:
+  T
+Proof
+  ACCEPT_TAC TRUTH
+QED
+  val local_tac = (fn g =>
+    (OS.Process.sleep (Time.fromMilliseconds 20); ACCEPT_TAC hidden g));
+  val local_measure = qexists_tac `measure I`;
+  local
+    val nested_tac = local_tac;
+  in
+Triviality nested:
+  T
+Proof
+  nested_tac
+QED
+  end
+in
+Theorem scoped:
+  T /\ T
+Proof
+  CONJ_TAC >- local_tac >- ACCEPT_TAC hidden
+QED
+Resume partial[right]:
+  (event "LOCAL_RIGHT"; local_tac)
+QED
+Definition local_rec_def:
+  local_rec n = if n = 0 then 0 else local_rec (n - 1)
+Termination
+  local_measure >> simp []
+End
+end
+Finalise partial
+val _ = event "LOCAL_AFTER";
+val _ = export_theory ();
+SML
+cat > "$project/src/BScript.sml" <<'SML'
+Theory B
+Ancestors A
+
+Theorem downstream:
+  T /\ T
+Proof
+  ACCEPT_TAC partial
+QED
+SML
+
+require_no_local_checkpoints() {
+  if find "$1/.holbuild/checkpoints" -type f \
+      | grep -E '/(hidden|nested|scoped|partial_right_|local_rec_def)_.*\.save'; then
+    echo "saved a checkpoint inside local" >&2
+    exit 1
+  fi
+}
+
+for mode in native steps pipeline-native pipeline-steps; do
+  cp -r "$project" "$tmpdir/$mode"
+  flags=(--no-cache)
+  target=ATheory
+  [[ "$mode" != native && "$mode" != pipeline-native ]] || flags+=(--skip-proof-steps)
+  [[ "$mode" != steps ]] || flags+=(--trace-steps)
+  [[ "$mode" != pipeline-* ]] || target=BTheory
+  log="$tmpdir/$mode.log"
+  if ! (cd "$tmpdir/$mode" && HOLBUILD_CACHE_TRACE=1 HOLBUILD_ECHO_CHILD_LOGS=1 \
+        "$HOLBUILD_BIN" -j4 build "${flags[@]}" "$target") > "$log" 2>&1; then
+    cat "$log" >&2
+    exit 1
+  fi
+  if [[ "$mode" == pipeline-* ]]; then
+    require_grep 'dispatch pipelined: .*ATheory' "$log"
+    require_grep 'gate passed: ATheory' "$log"
+    expected=$(printf '%s\n' LOCAL_LEFT LOCAL_RIGHT LOCAL_AFTER)
+    if [[ $(grep '^LOCAL_\(LEFT\|RIGHT\|AFTER\)$' "$log") != "$expected" ]]; then
+      echo "the suspend/Resume group did not run inline ($mode)" >&2
+      cat "$log" >&2
+      exit 1
+    fi
+  fi
+done
+
+for ext in sml sig dat; do
+  cmp "$tmpdir/native/.holbuild/obj/src/ATheory.$ext" "$tmpdir/steps/.holbuild/obj/src/ATheory.$ext"
+done
+for proof in hidden nested scoped 'partial\[right\]' local_rec_def; do
+  require_grep "holbuild proof-ir before theorem=$proof " "$tmpdir/steps.log"
+done
+require_grep 'holbuild hol-phases .*holtactics=[1-9]' "$tmpdir/steps.log"
+require_grep 'holbuild termination condition goal for local_rec_def' "$tmpdir/steps.log"
+require_no_local_checkpoints "$tmpdir/steps"
+
+script="$tmpdir/steps/src/AScript.sml"
+sed 's/CONJ_TAC >- local_tac >- ACCEPT_TAC hidden/CONJ_TAC >- local_tac >- ((fn g => (OS.Process.sleep (Time.fromSeconds 4); ALL_TAC g)) >> ACCEPT_TAC hidden)/' \
+  "$project/src/AScript.sml" > "$script"
+timeout_log="$tmpdir/timeout.log"
+if (cd "$tmpdir/steps" && "$HOLBUILD_BIN" build --no-cache ATheory) > "$timeout_log" 2>&1; then
+  echo "local proof escaped the default step timeout" >&2
+  exit 1
+fi
+require_grep 'tactic timed out.*2\.5' "$timeout_log"
+require_grep 'fragment:.*OS.Process.sleep' "$timeout_log"
+require_grep 'failed tactic top input goal:' "$timeout_log"
+require_grep '^T$' "$timeout_log"
+require_grep 'from: theorem-context checkpoint after partial_left_' "$timeout_log"
+require_no_local_checkpoints "$tmpdir/steps"
