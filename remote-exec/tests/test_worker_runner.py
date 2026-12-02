@@ -1,5 +1,6 @@
 import itertools
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -7,13 +8,14 @@ from pathlib import Path
 
 import pytest
 
+from remote_exec.formats import parse_result
 from remote_exec.worker import runner
 from remote_exec.worker.client import Coordinator
 from remote_exec.worker.lifecycle import Drain
 from remote_exec.worker.protection import Protection
 from remote_exec.worker.runner import Lease, Reaper, ResultWake
 from remote_exec.worker.telemetry import ActionMemory, Phases
-from worker_server import Server
+from worker_server import SPEC, Server
 
 
 def test_the_reaper_stops_its_exec_action_at_the_deadline_and_holds_one_at_a_time() -> None:
@@ -165,3 +167,34 @@ def test_taking_a_lease_counts_as_lease(tmp_path: Path, server: Server) -> None:
         pass
 
     assert phases.take()["lease"] >= 0.5
+
+
+@pytest.mark.parametrize(
+    ("returncode", "draining", "failure", "cause"),
+    [
+        (-signal.SIGKILL, False, "memory", "SIGKILL"),
+        (128 + signal.SIGKILL, False, "memory", "SIGKILL"),
+        (-signal.SIGTERM, False, "unavailable", "SIGTERM"),
+        (128 + signal.SIGTERM, False, "unavailable", "SIGTERM"),
+        (-signal.SIGINT, False, "unavailable", "SIGINT"),
+        (128 + signal.SIGINT, False, "unavailable", "SIGINT"),
+        (-signal.SIGKILL, True, "unavailable", "drained"),
+        (70, True, "unavailable", "drained"),
+        (70, False, None, None),
+        (1, False, None, None),
+    ],
+)
+def test_recordless_failure_names_interruptions_and_kills(
+    returncode: int, draining: bool, failure: str | None, cause: str | None
+) -> None:
+    recordless = runner.recordless_failure(returncode, draining)
+    if failure is None:
+        assert recordless is None
+    else:
+        assert recordless is not None and recordless[0] == failure and cause in recordless[1]
+
+
+def test_a_failure_detail_is_one_line_of_printable_ascii() -> None:
+    record = runner.failed_record(SPEC, "spec-rejected", "bad\nspec=\x00\u00e9" + "x" * 600)
+    assert record.endswith(f"\nfailure=spec-rejected\ndetail=bad spec=  {'x' * 489}\n")
+    assert parse_result(record).detail == f"bad spec=  {'x' * 489}"
