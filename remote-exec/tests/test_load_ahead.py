@@ -542,7 +542,7 @@ async def test_an_action_waiting_ahead_holds_one_burst_worker_of_the_demand_unti
     queue = (await http.get("/v1/queue", headers=CLIENT)).json()
     assert (queue["running_standard"], queue["waiting_ahead_standard"]) == (2, 1)
     async with coordinator.engine.connect() as conn:
-        active = await coordinator._counts(conn, coordinator_module.COUNT_ACTIVE)
+        active = await coordinator._counts(conn, sql.COUNT_ACTIVE)
     assert (active.running_standard, active.waiting_ahead_standard) == (2, 1)
     assert coordinator_module.burst_demand(active, warm_workers=1, max_burst_workers=16) == 1
 
@@ -550,7 +550,7 @@ async def test_an_action_waiting_ahead_holds_one_burst_worker_of_the_demand_unti
     queue = (await http.get("/v1/queue", headers=CLIENT)).json()
     assert (queue["running_standard"], queue["waiting_ahead_standard"]) == (2, 0)
     async with coordinator.engine.connect() as conn:
-        active = await coordinator._counts(conn, coordinator_module.COUNT_ACTIVE)
+        active = await coordinator._counts(conn, sql.COUNT_ACTIVE)
     assert active.waiting_ahead_standard == 0
 
     await complete_built(http, cache, a, "a")
@@ -682,7 +682,7 @@ async def test_at_its_cap_a_batch_claims_ahead_only_a_child_whose_parents_all_pu
     queue = (await http.get("/v1/queue", headers=CLIENT)).json()
     assert (queue["running_standard"], queue["waiting_ahead_standard"]) == (35, 16)
     async with coordinator.engine.connect() as conn:
-        active = await coordinator._counts(conn, coordinator_module.COUNT_ACTIVE)
+        active = await coordinator._counts(conn, sql.COUNT_ACTIVE)
         waiting = await conn.scalar(
             sql.COUNT_WAITING_AHEAD,
             {"batch_id": batch_id, "outlined": list(coordinator.outlined_tokens)},
@@ -1066,8 +1066,8 @@ async def test_claiming_and_revoking_ahead_read_each_actions_edges_by_key(
                 {**walk, "tier": "standard", "taken": [], "outlined_only": False},
             ),
             await pages(connection, sql.AHEAD_PARENTS, {**walk, "keys": children[:1]}),
-            await pages(connection, coordinator_module.REFRESH_AHEAD_CHILDREN, {"batch_id": batch_id, "key": "k0"}),
-            await pages(connection, coordinator_module.REVOKE_AHEAD, {"batch_id": batch_id, "keys": ["k0"]}),
+            await pages(connection, sql.REFRESH_AHEAD_CHILDREN, {"batch_id": batch_id, "key": "k0"}),
+            await pages(connection, sql.REVOKE_AHEAD, {"batch_id": batch_id, "keys": ["k0"]}),
         ]
 
     async with remote_exec_engine.begin() as connection:  # autovacuum can't see this transaction
@@ -1139,7 +1139,7 @@ async def test_with_no_depth_limit_revoking_reads_each_ancestor_claimed_ahead_on
         await connection.execute(sa.text("ANALYZE"))
         await connection.execute(sa.text("SET LOCAL statement_timeout = '10s'"))
         plan = await connection.scalar(
-            sa.text(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {coordinator_module.REVOKE_AHEAD.text}"),
+            sa.text(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql.REVOKE_AHEAD.text}"),
             {"batch_id": batch_id, "keys": ["t0"]},
         )
         assert plan[0]["Plan"]["Shared Hit Blocks"] + plan[0]["Plan"]["Shared Read Blocks"] < 20 * n

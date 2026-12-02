@@ -2607,7 +2607,7 @@ async def test_the_finished_check_reads_no_finished_actions(
         async with remote_exec_engine.begin() as connection:
             await connection.execute(sa.text("ANALYZE"))
             plan = await connection.scalar(
-                sa.text(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {coordinator_module.FINISH_IF_DONE.text}"),
+                sa.text(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql.FINISH_IF_DONE.text}"),
                 {"id": batch_id},
             )
             await connection.rollback()
@@ -3400,7 +3400,7 @@ async def test_skipping_reads_each_descendants_children_by_key(remote_exec_engin
         # Model the nested-loop plan chosen when the planner undercounts edges.
         await connection.execute(sa.text("SET LOCAL enable_hashjoin = off"))
         await connection.execute(sa.text("SET LOCAL enable_mergejoin = off"))
-        query = coordinator_module.SKIP_DESCENDANTS
+        query = sql.SKIP_DESCENDANTS
         plan = await connection.scalar(
             sa.text(f"EXPLAIN (ANALYZE, FORMAT JSON) {query.text}"), {"id": new, "key": "k0", "reason": "r"}
         )
