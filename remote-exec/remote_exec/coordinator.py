@@ -3000,7 +3000,8 @@ class Coordinator:
     def _register_publication(self, key: str, host_id: str, token: UUID) -> None:
         """Track an upload by theory or dependency context, and wake its host for any matching hold."""
         quarantined = self._quarantine(host_id) is not None
-        if ":" in key and (old := self._prefix_publication(key)) is not None:
+        old = self._prefix_publication(key) if ":" in key else None
+        if old is not None:
             self._end_publication(old, "replaced", release=quarantined)
         self.locality.pending_registered += 1
         if quarantined:
@@ -3008,12 +3009,28 @@ class Coordinator:
             return
         loop = asyncio.get_running_loop()
         now = loop.time()
-        publication = Publication(key, token, host_id, now + _publication_cap(key))
+        cap = _publication_cap(key)
+        publication = Publication(key, token, host_id, now + cap)
         self.publications.setdefault(key, {})[token] = publication
         loop.call_at(publication.deadline, self._end_publication, publication, "expired")
-        for head, hold in list(self.holds.items()):
-            if now < hold.until and (hold.theory == key or self.theory_deps.get(_plain_theory(hold.theory)) == key):
-                self._wake_holder(head[1], head[0], hold.theory, {host_id})
+
+        @functools.cache
+        def kept(tier: str) -> set[str]:
+            return self._kept_hosts(1, tier)
+
+        for head, hold in self.holds.items():
+            batch_id, tier = head
+            if now >= hold.until:
+                continue
+            if old is not None and hold.publication == old:
+                if self._pending_for(hold.theory, tier, kept) != publication:
+                    self._release_hold(head)
+                    continue
+                hold = self.holds[head] = Hold(hold.start, min(hold.start + cap, publication.deadline),
+                                               hold.theory, publication)
+                loop.call_at(hold.until, self._wake_at_hold_end, head, hold)
+            if hold.theory == key or self.theory_deps.get(_plain_theory(hold.theory)) == key:
+                self._wake_holder(tier, batch_id, hold.theory, {host_id})
 
     def _pending_for(self, theory: str, tier: str, kept: Callable[[str], set[str]]) -> Publication | None:
         """Prefer the theory's newest prefix, then the oldest eligible upload of the dependency heap."""

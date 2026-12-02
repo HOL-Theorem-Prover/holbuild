@@ -929,3 +929,21 @@ require_no_file "$tmpdir/cold-no-prefix.result.published"
 finish cold-no-prefix
 expect cold-no-prefix 1 "status=failed"
 published cold-no-prefix ok
+
+sed 's/^Theory A$/Theory D/' "$project/src/AScript.sml" > "$project/src/DScript.sml"
+ancestor=D
+write_t 28
+export_t cold-upload-fails
+start cold-upload-fails b1
+failed cold-upload-fails 28
+pending cold-upload-fails
+require_grep '^publication-scope=deps$' "$tmpdir/cold-upload-fails.result"
+marker=$(find "$tmpdir/host-b-store" -type f -path '*/pending/*')
+[[ -f "$marker" ]]
+printf '500\n' > "$control/cas-put-status"
+finish cold-upload-fails
+rm "$control/cas-put-status"
+expect cold-upload-fails 1 "status=failed" "failure=proof"
+published cold-upload-fails failed
+require_grep 'shared-heap publish .* result=failed checkpoints=0$' "$tmpdir/cold-upload-fails.log"
+require_no_file "$marker"

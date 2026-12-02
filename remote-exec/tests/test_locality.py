@@ -1963,13 +1963,29 @@ async def test_a_newer_attempt_s_pending_publication_replaces_the_older_one_s(
     report ends nothing, and a build of ``b`` stays held for host-2 until B's does."""
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
     coordinator.settings.warm_workers = 3
-    first, second = await fail_together(http, cache, [("host-1", "b0", None, True), ("host-2", "b1", None, True)])
-    await published(http, first)
-    await submit_as(http, "b2", "b")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(coordinator_module, "LOCALITY_HOLD_SECONDS", 0)
+        await submit_as(http, "b1", "b")
+        running = await claim_on(http, "host-2")
+        assert running is not None and running["theory"] == "pkg:b"
+        first = await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending=True)
+    batch = await submit_as(http, "b2", "b")
     claim = await held_claim(coordinator)
+    try:
+        assert coordinator.holds[(batch, "standard")].publication.token == UUID(first)
+        cache.keys.add(ac_key("b1"))
+        second = running["attempt_token"]
+        record = result("b1", "failed", "proof", deps_key=D1, publication="pending", checkpoint_target="true")
+        assert (await complete(http, second, record)).status_code == 200
+        assert coordinator.holds[(batch, "standard")].publication.token == UUID(second)
+        await published(http, first)
+        assert not claim.done()
 
-    await published(http, second)
-    claimed = await claim
+        await published(http, second)
+        claimed = await asyncio.wait_for(claim, 1)
+    finally:
+        claim.cancel()
+        await asyncio.gather(claim, return_exceptions=True)
 
     assert claimed is not None and claimed.theory == "pkg:b"
     assert counts(coordinator, *PENDING) == pending_counts(
