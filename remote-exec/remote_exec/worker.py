@@ -42,7 +42,7 @@ from typing import Any, Literal
 
 from remote_exec.auth import cache_discovery_token
 from remote_exec.cache import blob_key, cache_nodes, preferred_identities, ranked_nodes
-from remote_exec.formats import SHA256, sanitize_detail
+from remote_exec.formats import DISK_FLOOR, MAX_HOST_RANK, PHASE_FIELDS, SHA256, sanitize_detail
 from remote_exec.membership import REFRESH_SECONDS, Membership, check_plain_http
 
 DEFAULT_SOURCE_URL = "https://github.com/HOL-Theorem-Prover/holbuild/archive/refs/tags/v{version}.tar.gz"
@@ -130,14 +130,10 @@ STARTUP_SECONDS = 30
 MEMORY_POLL_SECONDS = 2  # between two looks at the host's memory while waiting to claim
 MEMORY_REPORT_SECONDS = 10  # between two reports of the host while waiting for memory to claim
 BOOT_ID = "/proc/sys/kernel/random/boot_id"  # one per host and boot, the same in every container on the host
-MAX_HOST_RANK = 1000  # the coordinator's bound on a host's rank
 PROC_STAT = "/proc/stat"
 CPU_SAMPLE_SECONDS = 1.0  # least time a worker measures the host's idle CPU over
 MIB = 2**20
 GIB = 1024 * MIB
-# Free space below which a worker doesn't claim, and puts an action that failed in it down to the full disk: room
-# for one action's scratch, restored checkpoints and theory modules.
-DISK_FLOOR = 4 * GIB
 DISK_POLL_SECONDS = 10  # between two looks at the disk while waiting to claim
 
 
@@ -1004,7 +1000,7 @@ class Phases:
     nothing or an action failed in the worker, finding the action's release, running exec-action (before, while
     and after it has HOL children, or all of it as ``exec`` when they can't be seen) and reporting the result."""
 
-    NAMES = ("memory_wait", "claim", "idle", "lease", "release", "before_hol", "hol", "after_hol", "exec", "complete", "after_result")
+    NAMES = PHASE_FIELDS
 
     def __init__(self) -> None:
         self.seconds = dict.fromkeys(self.NAMES, 0.0)
