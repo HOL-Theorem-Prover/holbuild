@@ -36,7 +36,7 @@ run racy-hit
 
 # Break A's record, then rewrite its contents without changing its size,
 # mtime, inode or header. Neither should make B miss its cached NONE.
-printf 'truncated' > "$store/.verified-modules-v2/A"
+printf 'truncated' > "$store/.verified-modules-v2/A.stamp"
 run rewrite
 run hit
 cp -p "$store/A" "$tmpdir/old"
@@ -45,8 +45,8 @@ sleep 2
 run rewrite
 run hit
 
-# Replacement at the same path, then eviction during a miss.
+# Replacement at the same path, then eviction just before the record write.
 mv "$tmpdir/old" "$store/A"
 run rewrite
-rm "$store/.verified-modules-v2/A"
+rm "$store/.verified-modules-v2/A.stamp"
 run evict

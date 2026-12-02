@@ -74,7 +74,7 @@ in
       val started = Time.toNanoseconds (Time.now ())
       fun observe file =
         let val path = Path.concat (store, file)
-            val record = Path.concat (directory, file)
+            val record = Path.concat (directory, file ^ ".stamp")
         in
           case stat_regular path of
               NONE => NONE

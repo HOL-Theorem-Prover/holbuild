@@ -8,10 +8,18 @@ use "sml/temp_path.sml";
 use "sml/hash.sml";
 use "sml/file_util.sml";
 use "sml/stat_cache.sml";
-use "sml/module_verification.sml";
 
 val store = valOf (OS.Process.getEnv "VERIFY_STORE");
 val mode = valOf (OS.Process.getEnv "VERIFY_MODE");
+structure HolbuildStatCache =
+struct
+  open HolbuildStatCache
+  fun same_ident stamps =
+    (if mode = "evict" then OS.FileSys.rename {old = store, new = store ^ ".evicted"} else ();
+     HolbuildStatCache.same_ident stamps)
+end;
+use "sml/module_verification.sml";
+
 val reads = ref 0;
 val hashes = ref 0;
 val fake_id = "\000\t\n\\abc\255";
@@ -33,13 +41,7 @@ fun read_id path =
    if mode = "A" orelse mode = "B" then wait_for_peer path else ();
    HolbuildModuleVerification.read_id path);
 
-fun hash path =
-  let val digest = HolbuildHash.file_sha256 path
-  in
-    hashes := !hashes + 1;
-    if mode = "evict" then OS.FileSys.rename {old = store, new = store ^ ".evicted"} else ();
-    digest
-  end;
+fun hash path = (hashes := !hashes + 1; HolbuildHash.file_sha256 path);
 
 val verify = HolbuildModuleVerification.inspect {store = store, read_id = read_id, read_sha256 = hash};
 fun check name id =
@@ -65,7 +67,7 @@ val _ =
           val _ = HolbuildFileUtil.write_text path (HolbuildStatCache.read_text (OS.Path.concat (store, "A")))
           val stamp = valOf (HolbuildStatCache.stat_ident path)
           val digest = HolbuildHash.file_sha256 path
-          val record = OS.Path.concat (store, ".verified-modules-v2/fresh")
+          val record = OS.Path.concat (store, ".verified-modules-v2/fresh.stamp")
           val _ = HolbuildFileUtil.write_text record
                     (HolbuildStatCache.ident_text stamp ^ "\t" ^ digest ^ "\t" ^ String.toString fake_id)
         in
@@ -75,7 +77,7 @@ val _ =
         let
           val path = OS.Path.concat (store, "A")
           val stamp = OS.FileSys.modTime path
-          val record = OS.Path.concat (store, ".verified-modules-v2/A")
+          val record = OS.Path.concat (store, ".verified-modules-v2/A.stamp")
           val previous = HolbuildStatCache.read_text record
           val data = HolbuildStatCache.read_text path
           val output = BinIO.openOut path
@@ -88,8 +90,8 @@ val _ =
           else raise Fail "recorded a racy rewrite"
         end
     | "evict" =>
-        (if verify "A" = NONE andalso not (present store) then count 1
-         else raise Fail "verification survived eviction or recreated the store")
+        (check "A" (SOME fake_id); count 1;
+         if present store then raise Fail "verification recreated the evicted store" else ())
     | "seed" =>
         (case verify (valOf (OS.Process.getEnv "VERIFY_MODULE")) of
              SOME {id = SOME _, ...} => count 1
