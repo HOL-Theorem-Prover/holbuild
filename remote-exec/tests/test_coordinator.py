@@ -21,10 +21,11 @@ from starlette.requests import Request
 
 from remote_exec import app as app_module
 from remote_exec import coordinator as coordinator_module
+from remote_exec.coordinator import hosts as hosts_module
 from remote_exec.app import CountResponses, create_app, summary_line
-from remote_exec.coordinator import sql
+from remote_exec.coordinator import models, sql
 from remote_exec.coordinator import Claim, ClaimCtx, Coordinator, _claim_rank
-from remote_exec.formats import FormatError, parse_batch, parse_result
+from remote_exec.formats import DISK_FLOOR, FormatError, parse_batch, parse_result
 from helpers import (
     CLIENT,
     WORKER,
@@ -880,8 +881,8 @@ async def test_a_claim_whose_worker_has_gone_gives_its_action_back(
     """A worker stopped while its claim waited gets no answer: the action goes back at once, not when the lease
     expires, and its host isn't taken to run it. A quarantined host's probe claim gives it back too."""
     if quarantined:
-        coordinator.infra_streak["host-a"] = (coordinator_module.QUARANTINE_FAILURES, None)
-        coordinator.probe_at["host-a"] = coordinator.clock() - timedelta(seconds=coordinator_module.PROBE_SECONDS)
+        coordinator.hosts.infra_streak["host-a"] = (hosts_module.QUARANTINE_FAILURES, None)
+        coordinator.hosts.probe_at["host-a"] = coordinator.clock() - timedelta(seconds=hosts_module.PROBE_SECONDS)
     batch_id = await submit(http, ["a"])
     async with coordinator.engine.begin() as conn:
         await conn.execute(
@@ -913,7 +914,7 @@ async def test_a_claim_whose_worker_has_gone_gives_its_action_back(
     ) == (
         "ready", 0, 2, "memory", "earlier"
     )
-    assert not coordinator.lease_hosts and not coordinator.host_keys.get("host-a")
+    assert not coordinator.hosts.leases and not coordinator.host_keys.get("host-a")
     claimed = await coordinator.claim(["standard"], "w10")
     assert claimed is not None and claimed.theory == "pkg:a"
 
@@ -1545,41 +1546,41 @@ async def test_a_host_whose_last_five_results_were_infrastructure_failures_gets_
     # A failure of the action's own breaks the streak; only five infrastructure failures in a row quarantine.
     for failure in ["internal", "disk", "toolchain", "publish", "memory", "unavailable", "internal", "disk", "toolchain"]:
         await fail_on(http, coordinator, "host-a", failure)
-        assert coordinator._quarantine("host-a") is None
+        assert coordinator.hosts.quarantine("host-a", coordinator.clock) is None
     await fail_on(http, coordinator, "host-a", "publish")
-    assert coordinator._quarantine("host-a") == "failures"
+    assert coordinator.hosts.quarantine("host-a", coordinator.clock) == "failures"
 
     await submit(http, ["a"])
     assert await coordinator.claim(["high", "standard"], "w", host_id="host-a") is None
     assert await coordinator.claim(["high", "standard"], "w", host_id="host-b") is not None
-    now += timedelta(seconds=coordinator_module.PROBE_SECONDS - 1)
+    now += timedelta(seconds=hosts_module.PROBE_SECONDS - 1)
     assert await coordinator.claim(["high", "standard"], "w", host_id="host-a") is None
     # A probe failing in a way that says nothing of the host keeps the quarantine and the next probe a minute off.
     now += timedelta(seconds=1)
     await fail_on(http, coordinator, "host-a", "script")
     assert await coordinator.claim(["high", "standard"], "w", host_id="host-a") is None
-    now += timedelta(seconds=coordinator_module.PROBE_SECONDS)
+    now += timedelta(seconds=hosts_module.PROBE_SECONDS)
     await fail_on(http, coordinator, "host-a", "internal")
-    assert coordinator._quarantine("host-a") == "failures"
-    now += timedelta(seconds=coordinator_module.PROBE_SECONDS)
+    assert coordinator.hosts.quarantine("host-a", coordinator.clock) == "failures"
+    now += timedelta(seconds=hosts_module.PROBE_SECONDS)
     await fail_on(http, coordinator, "host-a", None)
-    assert coordinator._quarantine("host-a") is None
+    assert coordinator.hosts.quarantine("host-a", coordinator.clock) is None
 
 
 async def test_infrastructure_failures_of_one_batch_alone_quarantine_no_host(
     http: httpx.AsyncClient, coordinator: Coordinator
 ) -> None:
     # A batch whose actions all fail, as on a toolchain that doesn't build, fails them on healthy hosts too.
-    await submit(http, [f"b{i}" for i in range(coordinator_module.QUARANTINE_FAILURES + 1)])
-    for _ in range(coordinator_module.QUARANTINE_FAILURES + 1):
+    await submit(http, [f"b{i}" for i in range(hosts_module.QUARANTINE_FAILURES + 1)])
+    for _ in range(hosts_module.QUARANTINE_FAILURES + 1):
         claimed = await coordinator.claim(["standard"], "w", host_id="host-a")
         assert claimed is not None
         record = result(claimed.theory.removeprefix("pkg:"), "failed", "toolchain")
         assert (await complete(http, str(claimed.attempt_token), record)).status_code == 200
-        assert coordinator._quarantine("host-a") is None
+        assert coordinator.hosts.quarantine("host-a", coordinator.clock) is None
     # Once its failures span batches, the host is to blame.
     await fail_on(http, coordinator, "host-a", "internal")
-    assert coordinator._quarantine("host-a") == "failures"
+    assert coordinator.hosts.quarantine("host-a", coordinator.clock) == "failures"
 
 
 @pytest.mark.parametrize("failure", ["proof", "timeout", "tactic-timeout", "memory"])
@@ -1588,20 +1589,20 @@ async def test_a_probe_that_ran_its_action_to_a_failure_of_its_own_ends_the_quar
 ) -> None:
     now = coordinator.clock()
     coordinator.clock = lambda: now
-    for _ in range(coordinator_module.QUARANTINE_FAILURES):
+    for _ in range(hosts_module.QUARANTINE_FAILURES):
         await fail_on(http, coordinator, "host-a", "internal")
-    assert coordinator._quarantine("host-a") == "failures"
-    now += timedelta(seconds=coordinator_module.PROBE_SECONDS)
+    assert coordinator.hosts.quarantine("host-a", coordinator.clock) == "failures"
+    now += timedelta(seconds=hosts_module.PROBE_SECONDS)
     await fail_on(http, coordinator, "host-a", failure)
-    assert coordinator._quarantine("host-a") is None
+    assert coordinator.hosts.quarantine("host-a", coordinator.clock) is None
 
 
 async def test_a_completion_retried_after_a_failed_attempt_still_counts_for_its_host(
     http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    coordinator.infra_streak["host-a"] = (coordinator_module.QUARANTINE_FAILURES, None)
+    coordinator.hosts.infra_streak["host-a"] = (hosts_module.QUARANTINE_FAILURES, None)
     await submit(http, ["a"])
-    coordinator.probe_at["host-a"] = coordinator.clock() - timedelta(seconds=coordinator_module.PROBE_SECONDS)
+    coordinator.hosts.probe_at["host-a"] = coordinator.clock() - timedelta(seconds=hosts_module.PROBE_SECONDS)
     claimed = await coordinator.claim(["standard"], "w", host_id="host-a")
     assert claimed is not None
     lock_batch = coordinator._lock_batch
@@ -1618,18 +1619,18 @@ async def test_a_completion_retried_after_a_failed_attempt_still_counts_for_its_
     with pytest.raises(TimeoutError):
         await coordinator.complete(claimed.attempt_token, parse_result(result("a", "built")))
     assert await coordinator.complete(claimed.attempt_token, parse_result(result("a", "built")))
-    assert coordinator._quarantine("host-a") is None and coordinator.lease_hosts == {}
+    assert coordinator.hosts.quarantine("host-a", coordinator.clock) is None and coordinator.hosts.leases == {}
 
 
 async def test_a_host_reporting_too_little_disk_gets_no_work_until_it_reports_room(
     http: httpx.AsyncClient, coordinator: Coordinator
 ) -> None:
     await submit(http, ["a"])
-    coordinator.report_host(make_host_report("host-a", disk_free=coordinator_module.DISK_FLOOR - 1))
-    assert coordinator._quarantine("host-a") == "disk"
+    coordinator.report_host(make_host_report("host-a", disk_free=DISK_FLOOR - 1))
+    assert coordinator.hosts.quarantine("host-a", coordinator.clock) == "disk"
     assert await coordinator.claim(["standard"], "w", host_id="host-a") is None
 
-    coordinator.report_host(make_host_report("host-a", disk_free=coordinator_module.DISK_FLOOR))
+    coordinator.report_host(make_host_report("host-a", disk_free=DISK_FLOOR))
     assert await coordinator.claim(["standard"], "w", host_id="host-a") is not None
 
 
@@ -1638,12 +1639,12 @@ async def test_a_claim_reporting_only_its_host_id_is_quarantined_and_freshens_no
 ) -> None:
     await submit(http, ["a"])
     coordinator.report_host(make_host_report("host-a", disk_free=1 << 30))
-    reported = coordinator.hosts["host-a"]
+    reported = coordinator.hosts.reports["host-a"]
     # A worker that can't read its host, as while an admission holds the cooperate dir's lock, sends only its id.
     body = {"tier": "standard", "worker": "w", "host": {"id": "host-a", "rank": 0}}
     response = await post_claim(http, body)
     assert response.status_code == 204, response.text
-    assert coordinator.hosts["host-a"] == reported
+    assert coordinator.hosts.reports["host-a"] == reported
 
 
 @pytest.mark.parametrize("read_before", [True, False])
@@ -1654,24 +1655,24 @@ async def test_a_failing_host_whose_workers_send_only_its_id_stays_quarantined(
     coordinator.clock = lambda: now
     if read_before:
         coordinator.report_host(make_host_report("host-a"))
-    for _ in range(coordinator_module.QUARANTINE_FAILURES):
+    for _ in range(hosts_module.QUARANTINE_FAILURES):
         await fail_on(http, coordinator, "host-a", "internal")
     await submit(http, ["a"])
     body = {"tier": "standard", "worker": "w", "host": {"id": "host-a", "rank": 0}}
     for _ in range(3):
-        now += timedelta(seconds=coordinator_module.HOST_REPORT_SECONDS / 2)
-        coordinator.probe_at["host-a"] = now  # no probe due: only the quarantine decides
+        now += timedelta(seconds=hosts_module.HOST_REPORT_SECONDS / 2)
+        coordinator.hosts.probe_at["host-a"] = now  # no probe due: only the quarantine decides
         response = await post_claim(http, body)
         assert response.status_code == 204, response.text
         await coordinator.queue()
-    assert coordinator._quarantine("host-a") == "failures"
+    assert coordinator.hosts.quarantine("host-a", coordinator.clock) == "failures"
 
 
 async def test_a_disk_report_too_old_to_trust_quarantines_nothing(coordinator: Coordinator) -> None:
     coordinator.report_host(make_host_report("host-a", disk_free=1 << 30))
     reported = coordinator.clock()
-    coordinator.clock = lambda: reported + timedelta(seconds=coordinator_module.HOST_REPORT_SECONDS)
-    assert coordinator._quarantine("host-a") is None
+    coordinator.clock = lambda: reported + timedelta(seconds=hosts_module.HOST_REPORT_SECONDS)
+    assert coordinator.hosts.quarantine("host-a", coordinator.clock) is None
 
 
 async def test_a_quarantined_hosts_claim_waits_apart_and_defers_nobody(
@@ -1699,15 +1700,15 @@ async def test_a_worker_heartbeating_a_long_action_stays_counted_on_its_quaranti
     response = await post_claim(http, body)
     assert response.status_code == 200, response.text
     claimed = coordinator.clock()
-    coordinator.clock = lambda: claimed + timedelta(seconds=coordinator_module.HOST_REPORT_SECONDS)
+    coordinator.clock = lambda: claimed + timedelta(seconds=hosts_module.HOST_REPORT_SECONDS)
     heartbeat = {"host": asdict(make_host_report("host-a", disk_free=1 << 30))}
     token = response.json()["attempt_token"]
     assert (await http.post(f"/v1/work/{token}/heartbeat", json=heartbeat, headers=WORKER)).status_code == 200
     await coordinator.queue()
     # Busy with its action, it leaves no capacity yet; once the action ends, it does.
-    assert coordinator._quarantined_workers() == (0, 0)
+    assert coordinator.hosts.quarantined_workers(coordinator.clock) == (0, 0)
     assert (await complete(http, token, result("a", "built"))).status_code == 200
-    assert coordinator._quarantined_workers() == (1, 0)
+    assert coordinator.hosts.quarantined_workers(coordinator.clock) == (1, 0)
 
 
 async def test_quarantined_hosts_workers_do_not_count_as_capacity(
@@ -2165,7 +2166,7 @@ async def test_the_line_for_claims_ahead_keeps_no_slot_of_idle_warm_workers(coor
         for i in range(32):
             coordinator.report_worker(host, f"{host}-w{i}", burst, ahead=True)
         for i in range(leases):
-            coordinator.lease_hosts[uuid4()] = (host, f"{host}-w{i}", burst)
+            coordinator.hosts.leases[uuid4()] = (host, f"{host}-w{i}", burst)
 
     assert "host-2" not in coordinator._kept_hosts(1)
     assert coordinator._kept_hosts(1, ahead=True) == {"host-1", "host-2"}
@@ -2180,7 +2181,7 @@ def report_burst_hosts(coordinator: Coordinator, hosts: dict[str, tuple[int, int
         for i in range(workers):
             coordinator.report_worker(host, f"{host}-w{i}", burst, ahead=True)
         for i in range(leases):
-            coordinator.lease_hosts[uuid4()] = (host, f"{host}-w{i}", burst)
+            coordinator.hosts.leases[uuid4()] = (host, f"{host}-w{i}", burst)
 
 
 async def test_on_demand_burst_hosts_past_the_fullest_rank_behind_spot(coordinator: Coordinator) -> None:
@@ -2228,7 +2229,7 @@ async def test_a_claim_that_finds_nothing_counts_its_worker_free_until_it_claims
     release_unheld = coordinator.release_unheld
 
     async def releasing(*args: Any) -> None:
-        seen_at_release.append(coordinator.host_workers["spot"]["w"][0])
+        seen_at_release.append(coordinator.hosts.workers["spot"]["w"][0])
         await release_unheld(*args)
 
     coordinator.release_unheld = releasing  # type: ignore[method-assign]
@@ -2236,7 +2237,7 @@ async def test_a_claim_that_finds_nothing_counts_its_worker_free_until_it_claims
     await wait_until(lambda: bool(coordinator.claim_waiters), timeout=5)
     now += timedelta(seconds=coordinator_module.TURNAROUND_SECONDS + 10)
     assert (await waiting).status_code == 204
-    assert seen_at_release == [now] and coordinator.host_workers["spot"]["w"][0] == now
+    assert seen_at_release == [now] and coordinator.hosts.workers["spot"]["w"][0] == now
 
 
 async def test_a_claim_that_finds_nothing_after_its_worker_gave_up_on_it_keeps_the_workers_new_lease(
@@ -2247,9 +2248,9 @@ async def test_a_claim_that_finds_nothing_after_its_worker_gave_up_on_it_keeps_t
     waiting = asyncio.create_task(post_claim(http, body))
     await wait_until(lambda: bool(coordinator.claim_waiters), timeout=5)
     token = uuid4()
-    coordinator.lease_hosts[token] = ("spot", "w", ["high", "standard"])
+    coordinator.hosts.leases[token] = ("spot", "w", ["high", "standard"])
     assert (await waiting).status_code == 204
-    assert token in coordinator.lease_hosts
+    assert token in coordinator.hosts.leases
 
 
 async def test_a_burst_host_with_no_report_takes_no_on_demand_hosts_rank(coordinator: Coordinator) -> None:
@@ -3281,9 +3282,9 @@ async def test_declined_claims_count_nothing_towards_a_hosts_quarantine(
     http: httpx.AsyncClient, coordinator: Coordinator
 ) -> None:
     coordinator.report_host(make_host_report("host-a"))
-    for _ in range(coordinator_module.QUARANTINE_FAILURES + 1):
+    for _ in range(hosts_module.QUARANTINE_FAILURES + 1):
         await fail_on(http, coordinator, "host-a", "declined")
-    assert coordinator._quarantine("host-a") is None
+    assert coordinator.hosts.quarantine("host-a", coordinator.clock) is None
 
 
 async def test_disk_failure_retries_once(http: httpx.AsyncClient) -> None:
@@ -5026,6 +5027,11 @@ async def test_cache_ring_does_not_retry_authorization_errors(coordinator: Coord
     assert len(asked) == 1
 
 
+def test_coordinator_reexports_phase_report_types() -> None:
+    assert coordinator_module.Amount is models.Amount
+    assert coordinator_module.PhaseSeconds is models.PhaseSeconds
+
+
 def test_cache_ring_settings_accept_both_environment_names(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CACHE_URL", "http://stray.test")
     monkeypatch.delenv("REMOTE_EXEC_CACHE_URL", raising=False)
@@ -5286,8 +5292,8 @@ async def test_a_deeper_build_of_another_batch_passed_over_is_logged_once_with_t
     host = asdict(make_host_report("1f2e3d4c-host", disk_free=100 << 30))
     body = {"tier": "standard", "worker": "1f2e3d4c/w1", "host": host}
     # A worker of the host not seen lately, which the line doesn't count.
-    coordinator.host_workers.setdefault("1f2e3d4c-host", {})["1f2e3d4c/gone"] = (
-        coordinator.clock() - timedelta(seconds=coordinator_module.HOST_REPORT_SECONDS), ("standard",)
+    coordinator.hosts.workers.setdefault("1f2e3d4c-host", {})["1f2e3d4c/gone"] = (
+        coordinator.clock() - timedelta(seconds=hosts_module.HOST_REPORT_SECONDS), ("standard",)
     )
     for name in ["a1", "a2"]:
         response = await post_claim(http, body)

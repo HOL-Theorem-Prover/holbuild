@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from remote_exec import app as app_module
 from remote_exec import coordinator as coordinator_module
+from remote_exec.coordinator import hosts as hosts_module
 from remote_exec.cache_pool import CacheSlot
 from remote_exec.coordinator import (
     Coordinator,
@@ -25,6 +26,7 @@ from remote_exec.coordinator import (
     held_target,
     is_auth_failure,
 )
+from remote_exec.formats import DISK_FLOOR
 from helpers import (
     CLIENT,
     WORKER,
@@ -542,7 +544,7 @@ async def test_queue_lists_the_hosts_workers_reported(http: httpx.AsyncClient, c
 
     now += timedelta(seconds=120)
     assert (await http.get("/v1/queue", headers=CLIENT)).json()["hosts"] == []
-    assert coordinator.hosts == {}
+    assert coordinator.hosts.reports == {}
 
 
 async def test_queue_counts_each_hosts_workers_seen_in_the_last_two_minutes(
@@ -559,10 +561,10 @@ async def test_queue_counts_each_hosts_workers_seen_in_the_last_two_minutes(
         await report(worker)
     assert [h["workers"] for h in (await http.get("/v1/queue", headers=CLIENT)).json()["hosts"]] == [3]
 
-    now += timedelta(seconds=coordinator_module.HOST_REPORT_SECONDS / 2)
+    now += timedelta(seconds=hosts_module.HOST_REPORT_SECONDS / 2)
     for worker in ("w1", "w2"):
         await report(worker)
-    now += timedelta(seconds=coordinator_module.HOST_REPORT_SECONDS / 2)
+    now += timedelta(seconds=hosts_module.HOST_REPORT_SECONDS / 2)
     # w3 has been silent for HOST_REPORT_SECONDS.
     assert [h["workers"] for h in (await http.get("/v1/queue", headers=CLIENT)).json()["hosts"]] == [2]
 
@@ -634,13 +636,13 @@ async def test_a_malformed_host_report_is_refused(http: httpx.AsyncClient) -> No
 async def test_reports_from_more_hosts_than_it_remembers_are_dropped(
     coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(coordinator_module, "MAX_HOSTS", 2)
+    monkeypatch.setattr(hosts_module, "MAX_HOSTS", 2)
     for host_id in ("h1", "h2", "h3"):
         coordinator.report_host(HostReport(**host_report(host_id, 50.0)))
     coordinator.report_host(HostReport(**host_report("h1", 10.0)))
 
     assert [host.report.cpu_idle_pct for host in (await coordinator.queue()).hosts] == [10.0, 50.0]
-    assert sorted(coordinator.hosts) == ["h1", "h2"]
+    assert sorted(coordinator.hosts.reports) == ["h1", "h2"]
 
 
 @pytest.mark.parametrize(
@@ -754,7 +756,7 @@ def test_quarantined_burst_workers_are_replaced_only_for_demand_beyond_the_actio
     coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     coordinator.settings = coordinator.settings.model_copy(update={"warm_workers": 7, "max_burst_workers": 20})
-    monkeypatch.setattr(coordinator, "_quarantined_workers", lambda: (0, 4))
+    monkeypatch.setattr(coordinator.hosts, "quarantined_workers", lambda _: (0, 4))
     # The burst worker holding the action claimed ahead meets it: nothing to replace a quarantined worker for.
     ahead = QueueCounts(0, 0, 0, 1, 0, waiting_ahead_standard=1)
     assert coordinator._burst_demand(ahead) == 1
@@ -935,7 +937,7 @@ async def test_warm_and_quarantined_hosts_add_no_burst_slots(
     for i in range(4):
         await fleet.run("burst", f"burst-w{i}")
     if quarantined:
-        await fleet.heartbeat("burst", disk_free=coordinator_module.DISK_FLOOR - 1)
+        await fleet.heartbeat("burst", disk_free=DISK_FLOOR - 1)
     # Demand is 8; only the burst host's 4 slots, if not quarantined, raise the 2 free workers.
     assert await fleet.desired() == expected
 
@@ -951,5 +953,5 @@ async def test_a_target_admitted_for_live_burst_slots_holds_when_the_host_is_qua
     # Its slots no longer count, but the target admitted for them holds while the demand does.
     for second in (5, 60, 120):
         fleet.at(second)
-        await fleet.heartbeat(disk_free=coordinator_module.DISK_FLOOR - 1)
+        await fleet.heartbeat(disk_free=DISK_FLOOR - 1)
         assert await fleet.desired() == 4
