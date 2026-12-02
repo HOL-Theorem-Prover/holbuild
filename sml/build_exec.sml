@@ -3562,7 +3562,7 @@ fun nondefault_source_name (action : theory_action) =
   then NONE
   else SOME (#source_name action)
 
-fun theorem_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key source_name source proof_ir_plans (boundaries : HolbuildTheoryCheckpoints.boundary list) =
+fun theorem_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key source_name source (proof_ir_plans : (string * string) option list) (boundaries : HolbuildTheoryCheckpoints.boundary list) =
   let
     (* The hash of the source before each theorem, in one pass over it. *)
     val pre_theorem_hashes =
@@ -3679,7 +3679,7 @@ fun checkpoint_timeout_satisfies requested_timeout path =
         proof_timeout_field_satisfies false requested_timeout
           (parse_proof_timeout_field (KV.lines text) "proof_timeout")
 
-fun theorem_context_checkpoint_exists requested_timeout base checkpoint =
+fun theorem_context_checkpoint_exists requested_timeout base (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
   let val deps_loaded = deps_loaded_path base (#deps_key checkpoint)
   in
     deps_checkpoint_exists deps_loaded (#deps_key checkpoint) andalso
@@ -3691,7 +3691,7 @@ fun theorem_context_checkpoint_exists requested_timeout base checkpoint =
     checkpoint_timeout_satisfies requested_timeout (#context_path checkpoint)
   end
 
-fun declaration_context_checkpoint_exists requested_timeout base checkpoint =
+fun declaration_context_checkpoint_exists requested_timeout base (checkpoint : HolbuildTheoryCheckpoints.declaration_checkpoint) =
   let val deps_loaded = deps_loaded_path base (#deps_key checkpoint)
   in
     deps_checkpoint_exists deps_loaded (#deps_key checkpoint) andalso
@@ -4522,7 +4522,7 @@ fun source_context_resume_message logical source_file source_text kind safe_name
     ["from: " ^ kind ^ " checkpoint after " ^ safe_name,
      "continuing at: " ^ source_location_text source_file source_text boundary]
 
-fun failed_prefix_resume_message logical checkpoint step_count =
+fun failed_prefix_resume_message logical (checkpoint : HolbuildTheoryCheckpoints.checkpoint) step_count =
   checkpoint_resume_message logical
     ["from: failed-prefix checkpoint in " ^ #safe_name checkpoint,
      "restoring proof-ir prefix with " ^ Int.toString step_count ^ " successful leaf steps"]
@@ -4530,7 +4530,7 @@ fun failed_prefix_resume_message logical checkpoint step_count =
 (* CONTEXTS: whether the resumed run saves theorem and definition contexts:
    not on a failed prefix with no deps_loaded under it, since a context is
    reused only on a current deps_loaded. *)
-fun failed_prefix_resume_source policy contexts timeout_marker source_name source checkpoints declaration_checkpoints terminations checkpoint =
+fun failed_prefix_resume_source policy contexts timeout_marker source_name source checkpoints declaration_checkpoints terminations (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
   let
     val runtime_config =
       {checkpoint_enabled = theorem_saves_enabled policy,
@@ -7551,7 +7551,7 @@ fun pipelinable (options : build_options) project plan node =
 
 (* Deferred proofs run in the context their goal was stated in, which needs
    the context-taking tactics of TC's HOL. *)
-fun has_context_tactics tc =
+fun has_context_tactics (tc : HolbuildToolchain.t) =
   String.isSubstring "val TAC_PROOF_in" (read_text (Path.concat(#holdir tc, "src/1/Tactical.sig")))
   handle IO.Io _ => false
 
@@ -7601,7 +7601,7 @@ fun unoutline_path root run_dir path =
    where the real build does.  HolbuildDeferred fails any other deferred
    proof that suspends.  A `Resume` block that names `smlname` stays too
    (deferrable_proof). *)
-fun deferred_source groups source_text boundaries =
+fun deferred_source groups source_text (boundaries : HolbuildTheoryCheckpoints.boundary list) =
   let
     val deferral =
       proof_deferrals groups source_text
