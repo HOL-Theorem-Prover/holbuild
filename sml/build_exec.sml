@@ -2374,7 +2374,12 @@ fun run_hol_files_to_log_with_failure ready tc load_context oom_score stage work
         hol_children_admitted := !hol_children_admitted + count;
         hol_children_admission_ms := !hol_children_admission_ms + ms
       end
+    val failure_env = "HOLBUILD_EARLY_FAILURE"
+    val clear_failure =
+      if isSome ready orelse not (isSome (OS.Process.getEnv failure_env)) then []
+      else ["-u", failure_env]
     val tool_env =
+      clear_failure @
       (case !tool_cache_dir of SOME dir => ["HOLBUILD_TOOL_CACHE_DIR=" ^ dir] | NONE => []) @
       (case !scratch_input_paths of
            [] => []
@@ -2383,7 +2388,7 @@ fun run_hol_files_to_log_with_failure ready tc load_context oom_score stage work
        then ["HOLBUILD_TIMING_SOURCE_LOADS=1", "HOLBUILD_SOURCE_LOAD_CONTEXT=" ^ load_context]
        else []) @
       (if !report_missing_loads then [report_missing_loads_env ^ "=1"] else []) @
-      (case ready of SOME path => ["HOLBUILD_EARLY_FAILURE=" ^ path] | NONE => [])
+      (case ready of SOME path => [failure_env ^ "=" ^ path] | NONE => [])
     val status =
       HolbuildToolchain.run_scored_in_dir_to_file (SOME oom_score) workdir
         ((if null tool_env then [] else "env" :: tool_env) @
@@ -5528,14 +5533,13 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
               not (HolbuildTheoryDiagnostics.has_child_parse_error source_file msg)
       then Error msg
       else checkpoint_failure_error msg
-    val ready = Path.concat (stage, "holbuild-failure-ready")
     (* Only a normal child on a checkpoint is eligible. A cold child can
        be waiting for the deps-heap capture during the same run. *)
     val on_ready =
       if fresh_preload orelse speculative orelse repl_on_failure policy orelse not (checkpoint_saves_enabled policy)
       then NONE
       else early_failure
-    fun observe_failure report run =
+    fun observe_failure ready report run =
       let
         val _ = (remove_file ready; remove_file (ready ^ ".reported"))
         val before_run = admission_totals ()
@@ -5596,7 +5600,9 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
               failure_message
           in
             case on_ready of
-                SOME report => observe_failure report (fn () => run (SOME ready))
+                SOME report =>
+                  let val ready = temp_near (Path.concat (stage, "holbuild-failure-ready"))
+                  in observe_failure ready report (fn () => run (SOME ready)) end
               | NONE => run NONE
           end
     (* Only a fresh preload saves the deps heap, and waits to hand it over. *)
@@ -18928,20 +18934,25 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                         val _ = append_to_log snapshot ("holbuild: exec-action failed: " ^ msg)
                         (* The diagnostic is stable and the host will wait
                            for the new prefix. Let HOL start saving now. *)
-                        val _ = resume ()
-                        val uploaded = phase "log" (fn () => upload_log_from capped snapshot)
                       in
-                        if Option.isSome uploaded andalso not (!cancelled) then
-                          (if checks_only policy orelse not (Option.isSome tool_cache) then ()
-                           else (tools_first := (fn () => publish_tools true); publish_tools_now ());
-                           check_cancelled ();
-                           report_result {status = "failed", failure = SOME failure, log = uploaded,
-                                          pending = true, early = true, log_path = snapshot,
-                                          child_start = child_start, elapsed = ready_at, admission = admission,
-                                          extra_phases = deps_heap_phases ()};
-                           early_result := SOME failure;
-                           write_text (ready ^ ".reported") "")
-                        else ()
+                        if not (file_exists ready) then ()
+                        else
+                          let
+                            val _ = resume ()
+                            val uploaded = phase "log" (fn () => upload_log_from capped snapshot)
+                          in
+                            if Option.isSome uploaded andalso not (!cancelled) then
+                              (if checks_only policy orelse not (Option.isSome tool_cache) then ()
+                               else (tools_first := (fn () => publish_tools true); publish_tools_now ());
+                               check_cancelled ();
+                               report_result {status = "failed", failure = SOME failure, log = uploaded,
+                                              pending = true, early = true, log_path = snapshot,
+                                              child_start = child_start, elapsed = ready_at, admission = admission,
+                                              extra_phases = deps_heap_phases ()};
+                               early_result := SOME failure;
+                               write_text (ready ^ ".reported") "")
+                            else ()
+                          end
                       end
                   in
                     (publish () before remove_file snapshot)

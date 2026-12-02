@@ -333,10 +333,14 @@ if grep -q "^attempt=" "$rec"; then echo "v1 staged its prefix" >&2; exit 1; fi
 # Without the flag, a failure that resumed from the heap uploads first.
 write_t 2
 export_t v2
-abu_flag= upload_first v2 b1
+HOLBUILD_EARLY_FAILURE=$tmpdir/inherited-ready abu_flag= upload_first v2 b1
 expect v2 1
 failed v2 2
 not_pending v2
+if diagnostics v2 | grep '^holbuild failure-ready:'; then
+  echo "an unarmed child inherited early reporting" >&2
+  exit 1
+fi
 # The leaf steps of version 1's prefix.
 base=$(steps v2)
 [[ -n "$base" ]] || { echo "v2 resumed from no failed prefix" >&2; cat "$tmpdir/v2.log" >&2; exit 1; }
