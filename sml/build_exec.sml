@@ -8186,8 +8186,8 @@ fun wait_for_ahead {ready, outcome, check, stopped, pause} =
        else (pause (); wait ()))
   in wait () end
 
-fun finish_ahead_child marker outcome {replace, released, joined, abandon} =
-  (replace ();
+fun finish_ahead_child marker outcome parents {replace, released, joined, abandon} =
+  (List.app (ahead_manifests o replace) parents;
    drop_ahead_marker marker "ready";
    released ();
    await_ahead_child outcome;
@@ -8261,8 +8261,8 @@ fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in,
       end
     fun join () =
       (wait_until (fn () => file_exists (marker "finishing"));
-       finish_ahead_child marker child
-         {replace = fn () => List.app (ahead_manifests o replace) late,
+       finish_ahead_child marker child late
+         {replace = replace,
           released = fn () => (), joined = fn () => (), abandon = abandon})
     fun ahead () =
       (wait_until (fn () => file_exists (marker "base-loaded"));
@@ -19700,8 +19700,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
             fun join () =
               (await_preload ();
                if file_exists (marker "finishing") then () else stopped "before the end of its preload";
-               finish_ahead_child marker outcome
-                 {replace = fn () => List.app (ahead_manifests o replace) late,
+               finish_ahead_child marker outcome late
+                 {replace = replace,
                   released = fn () => released := SOME (Time.now ()), joined = joined, abandon = abandon})
             fun build_ahead pipelined =
               build spec tc false cutoff
