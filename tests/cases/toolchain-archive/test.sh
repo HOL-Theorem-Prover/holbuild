@@ -757,6 +757,29 @@ wait_for_file() {
   return 1
 }
 
+handshake_failed() {
+  local step=$1 log=$2 root proc
+  root=$(cd "$tmpdir" && pwd -P)
+  {
+    printf '%s: FIFO peer missing; processes in the test directory:\n' "$step"
+    for proc in /proc/[0-9]*; do
+      [[ $(readlink "$proc/cwd" 2>/dev/null) == "$root"/* ]] &&
+        ps -o pid=,ppid=,pgid=,stat=,etime=,wchan:24=,args= -p "${proc#/proc/}" | cut -c1-200 || true
+    done
+    tail -n 20 "$log"
+  } >&2
+  exit 1
+}
+
+# Opened read-write, a FIFO never waits for its peer, so a peer that never
+# comes is a read timeout instead of a hang.
+await_event() {
+  local fifo=$1 step=$2 log=$3 fd
+  exec {fd}<>"$fifo"
+  IFS= read -r -t 60 -u "$fd" _ || handshake_failed "$step" "$log"
+  exec {fd}<&-
+}
+
 restore_after_interruption() {
   local label=$1
   local before_builds=$2
@@ -802,7 +825,7 @@ puts_before_meanwhile=$(grep -c '^PUT ' "$request_log")
     "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol
 ) > "$tmpdir/published-meanwhile.log" 2>&1 &
 meanwhile_pid=$!
-IFS= read -r _ < "$fallback_event"
+await_event "$fallback_event" published-meanwhile "$tmpdir/published-meanwhile.log"
 mv "$tmpdir/action-held" "${action_files[0]}"
 printf 'continue\n' > "$fallback_gate"
 wait "$meanwhile_pid"
@@ -823,7 +846,7 @@ download_log=$tmpdir/interrupted-download.log
   exec "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol
 ) > "$download_log" 2>&1 &
 download_pid=$!
-IFS= read -r _ < "$server_control/download-event"
+await_event "$server_control/download-event" download "$download_log"
 kill_toolchain_owner
 wait "$download_pid" 2>/dev/null || true
 mapfile -t download_scratch < <(restore_scratch_paths)
@@ -886,7 +909,7 @@ interrupt_extraction() {
       "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol
   ) > "$log" 2>&1 &
   local pid=$!
-  IFS= read -r _ < "$event"
+  await_event "$event" extraction "$log"
   local path staging_dir=
   while IFS= read -r path; do
     if [[ -e "$path/.holbuild-toolchain-archive-manifest" ]]; then
@@ -920,7 +943,7 @@ rename_log=$tmpdir/interrupted-rename.log
     "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol
 ) > "$rename_log" 2>&1 &
 rename_pid=$!
-IFS= read -r _ < "$renamed_event"
+await_event "$renamed_event" rename "$rename_log"
 kill_toolchain_owner
 wait "$rename_pid" 2>/dev/null || true
 [[ -d "$(dirname "$published_holdir")" ]]
@@ -949,14 +972,14 @@ cas_gets_before=$(grep -c '^GET /cas/' "$request_log")
     "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol
 ) > "$tmpdir/concurrent-first.log" 2>&1 &
 first_pid=$!
-IFS= read -r _ < "$concurrent_event"
+await_event "$concurrent_event" concurrent-first "$tmpdir/concurrent-first.log"
 (
   cd "$project"
   exec env HOLBUILD_TEST_TOOLCHAIN_LOCK_WAITING="$lock_wait_event" \
     "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol
 ) > "$tmpdir/concurrent-second.log" 2>&1 &
 second_pid=$!
-IFS= read -r _ < "$lock_wait_event"
+await_event "$lock_wait_event" concurrent-second "$tmpdir/concurrent-second.log"
 touch "$concurrent_release"
 wait "$first_pid"
 wait "$second_pid"
@@ -982,11 +1005,16 @@ fallback_log=$tmpdir/interrupted-local-fallback.log
     "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol
 ) > "$fallback_log" 2>&1 &
 fallback_pid=$!
-IFS= read -r _ < "$build_event"
+await_event "$build_event" local-fallback "$fallback_log"
+# The killed owner's process-group watcher stops the build within ~0.1 s, so
+# the gate is filled first and closed right after the kill.
+exec {build_gate_fd}<>"$build_gate"
+printf 'continue\n' >&"$build_gate_fd"
 kill_toolchain_owner
+exec {build_gate_fd}>&-
 wait "$fallback_pid" 2>/dev/null || true
-printf 'continue\n' > "$build_gate"
-wait_for_file "$published_holdir/built" "orphaned local build completion"
+wait_for_file "$published_holdir/built" "orphaned local build completion" ||
+  handshake_failed local-fallback "$fallback_log"
 [[ ! -e "$(dirname "$published_holdir")/build.ok" ]]
 rm -f "$build_event" "$build_gate"
 mv "$tmpdir/action-disabled" "${action_files[0]}"
