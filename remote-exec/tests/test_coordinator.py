@@ -23,7 +23,7 @@ from remote_exec import app as app_module
 from remote_exec import coordinator as coordinator_module
 from remote_exec.coordinator import hosts as hosts_module
 from remote_exec.app import CountResponses, create_app, summary_line
-from remote_exec.coordinator import sql
+from remote_exec.coordinator import models, sql
 from remote_exec.coordinator import Claim, ClaimCtx, Coordinator, _claim_rank
 from remote_exec.formats import DISK_FLOOR, FormatError, parse_batch, parse_result
 from helpers import (
@@ -5025,6 +5025,11 @@ async def test_cache_ring_does_not_retry_authorization_errors(coordinator: Coord
         ring.cache_nodes = ["http://one.test", "http://two.test"]
         assert await ring._check_cache(input_key("secret"), asyncio.Semaphore(1)) is None
     assert len(asked) == 1
+
+
+def test_coordinator_reexports_phase_report_types() -> None:
+    assert coordinator_module.Amount is models.Amount
+    assert coordinator_module.PhaseSeconds is models.PhaseSeconds
 
 
 def test_cache_ring_settings_accept_both_environment_names(monkeypatch: pytest.MonkeyPatch) -> None:
