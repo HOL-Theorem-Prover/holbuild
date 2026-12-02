@@ -481,3 +481,11 @@ worker share-y "$spec_Y"
 expect share-y 0 "status=built"
 worker_wait share
 expect share 0 "status=built"
+
+mkdir "$tmpdir/waiter-gc"
+if ! (cd "$tmpdir/waiter-gc" &&
+  "$HOLDIR/bin/hol" run --noconfig --holstate "$HOLDIR/bin/hol.state" "$SCRIPT_DIR/waiter-gc.sml"
+) > "$tmpdir/waiter-gc.log" 2>&1; then
+  cat "$tmpdir/waiter-gc.log" >&2
+  exit 1
+fi
