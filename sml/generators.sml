@@ -103,6 +103,7 @@ fun command_arg_line arg = "command_arg_sha256=" ^ hash_text arg
 fun dependency_line dep_results dep =
   "dep=" ^ dep ^ "@" ^ dependency_result dep_results dep
 
+(* The generator key hashes the lines in order, including the final newline. *)
 fun input_key_with hash_of package dep_results generator =
   let
     val root = HolbuildProject.package_root package
