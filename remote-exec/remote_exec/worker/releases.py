@@ -1,0 +1,259 @@
+import fcntl
+import functools
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+
+from remote_exec.cache import blob_key, cache_nodes, preferred_identities, ranked_nodes
+from remote_exec.formats import SHA256
+
+from .lifecycle import Drain, DrainStopped, stop_group
+
+
+RELEASE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+COMPLETE = ".complete"
+MIN_SANDBOX_RELEASE = (0, 13, 58)
+MIN_TOOLCHAIN_SANDBOX_RELEASE = (0, 14, 0)
+SOLVER_ENV = (
+    "HOL4_Z3_EXECUTABLE", "HOL4_CVC_EXECUTABLE", "HOL4_CSDP_EXECUTABLE", "HOL4_EPROVER_EXECUTABLE",
+    "HOL4_VAMPIRE_EXECUTABLE", "HOL4_ZIPPERPOSITION_EXECUTABLE", "HOL4_JAVA_EXECUTABLE", "HOL4_KODKODI",
+    "MINISAT_HOME",
+)
+EXEC_ACTION_ENV = (
+    "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR", *SOLVER_ENV
+)
+PROXY_ENV = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")  # in either case
+ONE_NODE_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 15.0, 15.0, 15.0, 15.0, 15.0)
+
+
+class Unreleased(Exception):
+    """The action was exported by a holbuild version that has no release to build."""
+
+
+class CacheUnavailable(RuntimeError):
+    """The remote cache gave no answer, 429, 5xx or a transfer cut short, as while it restarts."""
+
+
+def exec_action_env(*, version: str, discovery_config: str | None = None) -> dict[str, str]:
+    # Keep the worker's coordinator token out of build environments.
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if (name in EXEC_ACTION_ENV or name.lower() in PROXY_ENV or name.startswith("HOLBUILD_"))
+        and name not in ("HOLBUILD_REMOTE_CACHE_DISCOVERY_TOKEN", "HOLBUILD_REMOTE_CACHE_DISCOVERY_CURL_CONFIG")
+        and not name.startswith("HOLBUILD_REMOTE_EXEC_")
+    }
+    if discovery_config is not None:
+        env["HOLBUILD_REMOTE_CACHE_DISCOVERY_CURL_CONFIG"] = discovery_config
+    if tuple(map(int, version.split("."))) < MIN_TOOLCHAIN_SANDBOX_RELEASE:
+        name = "HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES"
+        entries = env.get(name, "").split()
+        if "*" in entries:
+            remaining = [entry for entry in entries if entry != "*"]
+            if remaining:
+                env[name] = " ".join(remaining)
+            else:
+                # Older clients lack toolchain confinement; retain their canonical HOL default.
+                del env[name]
+    return env
+
+
+@functools.cache
+def check_sandbox(executable: str, version: str) -> None:
+    subprocess.run(
+        [executable, "sandbox-check"],
+        check=True,
+        stdin=subprocess.DEVNULL,
+        timeout=30,
+        env=exec_action_env(version=version),
+    )
+
+
+@dataclass(frozen=True)
+class SpecHead:
+    version: str
+    deps_key: str | None
+    checkpoint_saves: bool
+    checkpoint_target: bool
+    text: bytes = field(repr=False)
+
+
+@dataclass(frozen=True)
+class Releases:
+    """Workers sharing the release root wait for one build per version."""
+
+    root: str
+    source_url: str
+    remote_cache: str
+    curl_config: str | None
+    baked_root: str = field(default="/opt/holbuild-baked", kw_only=True)
+    discovery_config: str | None = field(default=None, kw_only=True)
+    drain: Drain = field(default_factory=Drain, kw_only=True, compare=False)
+    min_release: tuple[int, int, int] = field(default=MIN_SANDBOX_RELEASE, kw_only=True)
+
+    def read_spec(self, spec_sha256: str) -> SpecHead:
+        # Older clients write to /cas/; since 0.15.0 they write compressed specs to /ac/.
+        spec = self._fetch_spec(spec_sha256, f"cas/{spec_sha256}", spec_sha256)
+        if spec is None:
+            compressed = self._fetch_spec(spec_sha256, f"ac/{blob_key(spec_sha256)}", blob_key(spec_sha256))
+            if compressed is None:
+                raise RuntimeError(f"spec {spec_sha256} is missing from the remote cache: HTTP 404")
+            # zstd checks the frame's checksum; exec-action checks the spec's digest.
+            decoded = subprocess.run(["zstd", "-dcq"], input=compressed, check=False, capture_output=True)
+            if decoded.returncode != 0:
+                raise RuntimeError(f"spec {spec_sha256} in the remote cache is corrupt: {decoded.stderr.decode().strip()}")
+            spec = decoded.stdout
+        lines = spec.decode(errors="replace").splitlines()
+        versions = [line.removeprefix("holbuild-version=") for line in lines if line.startswith("holbuild-version=")]
+        if len(versions) != 1:
+            raise RuntimeError(f"spec {spec_sha256} has {len(versions)} holbuild-version lines, expected 1")
+        # exec-action checks the spec itself; a deps-key that isn't one line of a SHA-256 is only left unreported.
+        deps_keys = [line.removeprefix("deps-key=") for line in lines if line.startswith("deps-key=")]
+        deps_key = deps_keys[0] if len(deps_keys) == 1 and SHA256.fullmatch(deps_keys[0]) else None
+        head = lines[: lines.index("action-text")] if "action-text" in lines else lines
+        saves = not {"option no-checkpoint-saves=true", "option skip-checkpoints=true"} & set(head)
+        return SpecHead(versions[0], deps_key, saves, "option checkpoint-target=true" in head, spec)
+
+    def _fetch_spec(self, spec_sha256: str, path: str, digest: str) -> bytes | None:
+        # A ring can fail over. Retry a lone node within the deadline, or until the worker drains.
+        nodes = cache_nodes(self.remote_cache)
+        delays = iter(ONE_NODE_RETRY_DELAYS if len(nodes) == 1 else ())
+        deadline = time.monotonic() + sum(ONE_NODE_RETRY_DELAYS)
+        while True:
+            try:
+                return self._fetch_spec_once(nodes, spec_sha256, path, digest)
+            except CacheUnavailable as error:
+                delay = next(delays, None)
+                if delay is None or time.monotonic() + delay > deadline:
+                    raise
+                print(f"{error}; retrying in {delay:g} s", file=sys.stderr, flush=True)
+                if self.drain.stop.wait(delay):
+                    raise DrainStopped from error
+
+    def _fetch_spec_once(self, nodes: list[str], spec_sha256: str, path: str, digest: str) -> bytes | None:
+        # -g: no URL globbing, whose errors print the URL with any credentials in it.
+        # The status follows the body on its own line: 000 when there was no answer.
+        # A stalled node is given up on within the retry window, so a cache of one node is asked again.
+        command = ["curl", "-fsSLg", "-w", "\n%{http_code}", "--connect-timeout", "5", "--speed-limit", "1",
+                   "--speed-time", "30"]
+        if self.curl_config is not None:
+            command += ["-K", self.curl_config]
+        unavailable: str | None = None
+        preferred = preferred_identities(os.environ.get("HOLBUILD_REMOTE_CACHE_PREFERRED_URLS"))
+        # Every node is asked before a miss: until a node has written a new spec through to the shared store, only
+        # that node holds it.  A spec the client sent must be there, so a node that failed leaves it unavailable even
+        # when another answered 404.
+        for node in ranked_nodes(nodes, digest, preferred):
+            # Not check=True: its error would print credentials in the command line.
+            try:
+                with self.drain.interruptible():
+                    fetched = subprocess.run(
+                        [*command, f"{node}/{path}"], check=False, capture_output=True, timeout=120
+                    )
+            except subprocess.TimeoutExpired:
+                unavailable = f"fetching spec {spec_sha256} from the remote cache timed out"
+                continue
+            body, _, status = fetched.stdout.rpartition(b"\n")
+            if fetched.returncode == 0:
+                return body
+            failure = f"fetching spec {spec_sha256} from the remote cache failed: {fetched.stderr.decode(errors='replace').strip()}"
+            if fetched.returncode == 22 and status.startswith(b"4") and status != b"429":
+                if status == b"404":
+                    continue
+                raise RuntimeError(failure)
+            unavailable = failure
+        if unavailable is not None:
+            raise CacheUnavailable(unavailable)
+        return None
+
+    def holbuild(self, version: str) -> str:
+        """Raise Unreleased for versions the worker cannot obtain or run."""
+        if not RELEASE.fullmatch(version):
+            raise Unreleased(f"holbuild {version!r} is not a release version")
+        if tuple(map(int, version.split("."))) < MIN_SANDBOX_RELEASE:
+            raise Unreleased(f"holbuild {version} predates mandatory action isolation")
+        if tuple(map(int, version.split("."))) < self.min_release:
+            floor = ".".join(map(str, self.min_release))
+            raise Unreleased(f"holbuild {version} is older than this worker's minimum release {floor}")
+        baked = os.path.join(self.baked_root, f"v{version}", "bin", "holbuild")
+        if os.path.isfile(baked) and os.access(baked, os.X_OK):
+            check_sandbox(baked, version)
+            return baked
+        directory = os.path.join(self.root, f"v{version}")
+        executable = os.path.join(directory, "bin", "holbuild")
+        if os.path.exists(os.path.join(directory, COMPLETE)):
+            check_sandbox(executable, version)
+            return executable
+        os.makedirs(self.root, exist_ok=True)
+        with open(os.path.join(self.root, f"v{version}.lock"), "a") as lock:
+            with self.drain.interruptible():
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            if not os.path.exists(os.path.join(directory, COMPLETE)):
+                self._build(version, directory)
+        check_sandbox(executable, version)
+        return executable
+
+    def newest(self, minimum: tuple[int, int, int]) -> tuple[str, str] | None:
+        """Find the newest usable release without downloading or building it."""
+        found: dict[tuple[int, ...], tuple[str, str]] = {}
+        for root, done in ((self.baked_root, os.path.join("bin", "holbuild")), (self.root, COMPLETE)):
+            try:
+                names = os.listdir(root)
+            except OSError:
+                continue
+            for name in names:
+                version = name.removeprefix("v")
+                executable = os.path.join(root, name, "bin", "holbuild")
+                if (
+                    name.startswith("v") and RELEASE.fullmatch(version)
+                    and tuple(map(int, version.split("."))) >= minimum
+                    and os.path.exists(os.path.join(root, name, done)) and os.access(executable, os.X_OK)
+                ):
+                    found.setdefault(tuple(map(int, version.split("."))), (version, executable))
+        return found[max(found)] if found else None
+
+    def _build(self, version: str, directory: str) -> None:
+        # holbuild finds its runtime sources where it was compiled, so it's built in the directory it runs from.
+        shutil.rmtree(directory, ignore_errors=True)
+        url = self.source_url.format(version=version)
+        print(f"building holbuild {version} from {url}", file=sys.stderr, flush=True)
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            archive = os.path.join(scratch, "source.tar.gz")
+            try:
+                with (
+                    self.drain.interruptible(),
+                    urllib.request.urlopen(url, timeout=300) as response,
+                    open(archive, "wb") as file,
+                ):
+                    shutil.copyfileobj(response, file)
+            except urllib.error.HTTPError as error:
+                if error.code == 404:
+                    raise Unreleased(f"holbuild {version} has no release at {url}") from error
+                raise
+            except urllib.error.URLError as error:
+                if isinstance(error.reason, FileNotFoundError):
+                    raise Unreleased(f"holbuild {version} has no release at {url}") from error
+                raise
+            with self.drain.interruptible(), tarfile.open(archive) as tar:
+                tar.extractall(scratch, filter="data")
+            (top,) = [entry for entry in os.listdir(scratch) if entry != "source.tar.gz"]
+            os.rename(os.path.join(scratch, top), directory)
+        if self.drain.stop.is_set():
+            raise DrainStopped
+        process = subprocess.Popen(["make", "bin/holbuild"], cwd=directory, stdout=2, start_new_session=True)
+        try:
+            with self.drain.interruptible():
+                if process.wait() != 0:
+                    raise subprocess.CalledProcessError(process.returncode, process.args)
+        finally:
+            stop_group(process)
+        with open(os.path.join(directory, COMPLETE), "w"):
+            pass
