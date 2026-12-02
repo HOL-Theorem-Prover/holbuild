@@ -162,7 +162,7 @@ def held_target(
     live_slots: Iterable[tuple[datetime, int]] = (),
 ) -> int:
     """Replay time-ordered demand. Only sustained demand can raise the target beyond the free or held workers, or
-    the burst slots the time-ordered ``live_slots`` gave from each time on (see Coordinator._live_burst_slots): each
+    the burst slots the time-ordered ``live_slots`` gave from each time on (see HostTracker.live_burst_slots): each
     sample is admitted with the slots of its own time, so slots that shrink later don't take back a target admitted
     within the scale-down hold."""
     down_hold = timedelta(seconds=down_hold_s)
@@ -1755,7 +1755,7 @@ class Coordinator:
 
     def _best_level(self, theory: str, tier: str, host_id: str, kept: Callable[[str], set[str]]) -> int:
         """The most of ``theory`` (_level) a host below the scale-in line other than ``host_id`` that takes ``tier``
-        and isn't short of memory (_memory_short) holds. The line is computed only if some host holds any of it."""
+        and has memory (HostTracker.memory_short) holds. Compute the line only if another host has locality."""
         if not any(self._level(h, theory) for h in self.host_keys if h != host_id):
             return 0
         return max(
@@ -2408,7 +2408,7 @@ class Coordinator:
         """Record that the action of a live lease published its outline. An action claimed ahead stops counting
         against its batch's ``ahead_cap`` then, as does a child claimed ahead whose unfinished parents all published
         theirs, so that its children may be claimed ahead too. Kept in memory, as
-        ``lease_hosts`` is: a restart forgets it, and the action counts against the cap again until it ends. A stale
+        ``HostTracker.leases`` is: a restart forgets it, and the action counts against the cap again until it ends. A stale
         token records nothing: its heartbeat stops the action."""
         async with self.engine.connect() as conn:
             live = await conn.scalar(
