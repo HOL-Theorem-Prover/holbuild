@@ -23,7 +23,6 @@ import os
 import random
 import re
 import select
-import shlex
 import shutil
 import signal
 import socket
@@ -45,6 +44,7 @@ from remote_exec.formats import DISK_FLOOR, MAX_HOST_RANK, PHASE_FIELDS, sanitiz
 from remote_exec.membership import REFRESH_SECONDS, Membership, check_plain_http
 
 from .lifecycle import Drain, DrainStopped, stop_group
+from .protection import Protection
 from .releases import (
     COMPLETE as COMPLETE,
     MIN_SANDBOX_RELEASE,
@@ -70,11 +70,6 @@ MIN_CHECKOUT_RELEASE = (0, 15, 34)  # the first whose exec-action takes --checko
 MIN_ANSWER_BEFORE_UPLOAD_RELEASE = (0, 15, 41)  # the first whose exec-action takes --answer-before-upload
 CACHE_MIN_FREE_GB = 16  # --cache-min-free-gb's default: the free space the cache cap keeps on the cache's disk for writers it doesn't count
 
-# How long each ECS scale-in protection call protects the task. ECS refuses renewals with DEPLOYMENT_BLOCKED once a
-# service has more protected tasks than it wants (a scale-in or a rolling deployment), so the window set when the
-# action was claimed must outlast the longest action. A dead worker still loses it: its container is the task's
-# essential one, so the task stops with it, and the worker clears protection once it finds no work (Protection).
-PROTECTION_MINUTES = 180
 # Longest a worker going from action to action keeps protection without a break. At an action's end past it, the
 # worker drops protection, waits SPELL_GAP_SECONDS and claims again only once ECS protects it anew, so a scale-in or
 # a rolling deployment that wants the task gone takes it between actions instead of waiting for a queue to run dry.
@@ -288,87 +283,6 @@ class Coordinator:
                 time.sleep(delay)
             else:
                 self.drain.stop.wait(delay)
-
-
-class ProtectionRefused(Exception):
-    """The ECS agent answered a protection request with a failure: it wasn't applied."""
-
-
-class Protection:
-    """Scale-in protection while the worker has work: ``--protection-cmd on|off``, or the ECS agent's
-    task-protection endpoint when ``ECS_AGENT_URI`` is set, or nothing. It stays on from an action into the next
-    claim (with ECS, for up to PROTECTED_SPELL_SECONDS), so a worker going straight from one action to the next is
-    never open to a scale-in, and goes off once the worker finds no work, waits before claiming or exits. Failures
-    are logged, never raised."""
-
-    def __init__(self, command: str | None, ecs_agent_uri: str | None) -> None:
-        self.command = command
-        self.ecs_agent_uri = ecs_agent_uri
-        # Whether it is on: the last call that worked turned it on; None after a clear that failed, or an enable of
-        # an unprotected task that got no answer, either of which may have been applied all the same, so the worker
-        # tries the clear again but takes a refusal for an unprotected task's.
-        self.on: bool | None = False
-        # When it was turned on (time.monotonic()); a clear that failed keeps it, so a spell that ended is still over.
-        self.since = 0.0
-        # When the last ECS window set expires: ECS drops protection then, renewed or not.
-        self.until = math.inf
-        # Whether the worker drops it now and then (PROTECTED_SPELL_SECONDS): a rolling ECS deployment stops a
-        # protected old task only once its protection is gone. An external scaler's command needs no such gap.
-        self.spells = command is None and ecs_agent_uri is not None
-
-    def set(self, *, enabled: bool, timeout: float = 30) -> bool:
-        """Turn protection on or off. False when ECS refused to protect the unprotected task with DEPLOYMENT_BLOCKED:
-        the service has more protected tasks than it wants, as in a scale-in or a rolling deployment, so the task
-        may be stopped at any moment. A refused renewal keeps the window set earlier, and other failures leave the
-        action to the drain, so both give True."""
-        if self.command is None and self.ecs_agent_uri is None:
-            return True  # nothing to protect: ``on`` stays False
-        if self.on and time.monotonic() >= self.until:
-            self.on = False  # ECS let the window lapse while renewals were refused
-        sent = time.monotonic()  # a window ECS applies runs from no earlier than this
-        try:
-            if self.command is not None:
-                subprocess.run([*shlex.split(self.command), "on" if enabled else "off"], check=True, timeout=timeout)
-            elif self.ecs_agent_uri is not None:
-                body: dict[str, Any] = {"ProtectionEnabled": enabled}
-                if enabled:
-                    body["ExpiresInMinutes"] = PROTECTION_MINUTES
-                request = urllib.request.Request(
-                    self.ecs_agent_uri + "/task-protection/v1/state",
-                    data=json.dumps(body).encode(),
-                    method="PUT",
-                    headers={"Content-Type": "application/json"},
-                )
-                try:
-                    with urllib.request.urlopen(request, timeout=timeout) as response:
-                        payload = json.load(response)
-                except urllib.error.HTTPError as error:
-                    payload = json.load(error)  # the agent's failure or error object
-                    payload.setdefault("error", str(error))
-                if failure := payload.get("failure") or payload.get("error"):
-                    blocked = isinstance(failure, dict) and failure.get("Reason") == "DEPLOYMENT_BLOCKED"
-                    if self.on and time.monotonic() >= self.until:
-                        self.on = False  # the window lapsed while this renewal was in flight
-                    if blocked and enabled and not self.on:
-                        print(f"ECS refused scale-in protection: {failure}", file=sys.stderr)
-                        self.on = False  # the refusal says the task is unprotected
-                        return False
-                    raise ProtectionRefused(str(failure))
-        except Exception as error:  # noqa: BLE001  # protection is best effort and must never stop an action
-            print(f"setting scale-in protection to {enabled} failed: {error}", file=sys.stderr)
-            if not enabled or (not self.on and not isinstance(error, ProtectionRefused)):
-                if enabled:  # it may have been applied: its window starts now, and its spell unless one is over
-                    if self.on is False:
-                        self.since = sent
-                    self.until = sent + PROTECTION_MINUTES * 60 if self.command is None else math.inf
-                self.on = None
-            return True
-        if enabled and self.on is False:
-            self.since = sent
-        if enabled and self.command is None:
-            self.until = sent + PROTECTION_MINUTES * 60
-        self.on = enabled
-        return True
 
 
 def reserve(total: int) -> int:

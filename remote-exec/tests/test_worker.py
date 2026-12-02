@@ -5,7 +5,6 @@ import fcntl
 import hashlib
 import io
 import itertools
-import json
 import os
 import signal
 import socket
@@ -15,10 +14,8 @@ import tarfile
 import tempfile
 import threading
 import time
-import types
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field, replace
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -54,6 +51,7 @@ from remote_exec.worker import (
     runs_hol,
     wait_for_memory,
 )
+from worker_server import Server
 
 SPEC = "5" * 64
 RECORD = f"holbuild-action-result-v1\nspec={SPEC}\ninput-key={'6' * 64}\nstatus=built\n"
@@ -174,138 +172,9 @@ def release_tarball(path: Path, version: str, makefile: str = FAKE_MAKEFILE) -> 
             tar.addfile(info, io.BytesIO(data))
 
 
-@dataclass
-class Server:
-    """The coordinator's worker endpoints, the remote cache's ``/cas/``, and the ECS agent's task protection."""
-
-    url: str = ""
-    specs: dict[str, str] = field(default_factory=dict)  # under /cas/
-    zstd_specs: dict[str, str] = field(default_factory=dict)  # as 0.15.0 and later write them, compressed under /ac/
-    completed: list[str] = field(default_factory=list)  # without the memory lines, which go in ``memory``
-    memory: list[dict[str, int]] = field(default_factory=list)  # each completion's anon-cap-mb and peak-anon-mb
-    protection: list[dict[str, object]] = field(default_factory=list)
-    claims: list[dict[str, object]] = field(default_factory=list)
-    heartbeats: list[dict[str, object]] = field(default_factory=list)
-    lease_posts: list[str] = field(default_factory=list)  # "heartbeat", "outlined", "complete", "published", in order
-    # Each /published post: the attempt token, its ok, and how many claims had come by then.
-    published: list[tuple[str, bool, int]] = field(default_factory=list)
-    reports: list[dict[str, object]] = field(default_factory=list)
-    report_status: int = 204  # 404 from a coordinator older than /v1/work/report
-    lease_lost: bool = False
-    unavailable: int = 0  # how many more completes answer 502, as a proxy does while the coordinator restarts
-    cut_short: bool = False  # whether /cas/ answers close the connection before the body they announce is sent
-    next_claim: dict[str, object] | None = None
-    queued_claims: list[dict[str, object]] = field(default_factory=list)  # next_claim's successors, in order
-    claim_started: threading.Event = field(default_factory=threading.Event)
-    hold_claim: threading.Event | None = None
-    spilled: bool = False  # whether a claim finding no work says the host is one claims fill after Spot
-    protection_reply: dict[str, object] = field(default_factory=dict)
-    protection_status: int = 200
-    protection_answering: Callable[[], None] | None = None  # runs before each protection answer, as a slow agent
-    spec_reads: int = 0  # /cas/ requests
-
-
 def stage_release(tmp_path: Path, server: Server, version: str) -> None:
     release_tarball(tmp_path / f"holbuild-{version}.tar.gz", version)
     server.specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
-
-
-@pytest.fixture
-def server() -> Iterator[Server]:
-    state = Server()
-
-    class Handler(BaseHTTPRequestHandler):
-        def body(self) -> str:
-            return self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
-
-        def reply(self, status: int, body: str = "", headers: dict[str, str] | None = None) -> None:
-            self.send_response(status)
-            for name, value in (headers or {}).items():
-                self.send_header(name, value)
-            self.send_header("Content-Length", str(len(body)))
-            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                self.end_headers()
-                self.wfile.write(body.encode())
-
-        def do_GET(self) -> None:
-            if state.cut_short:
-                self.send_response(200)
-                self.send_header("Content-Length", "1000")
-                self.end_headers()
-                self.wfile.write(b"holbuild-action-spec-v1\n")
-                self.close_connection = True
-                return
-            compressed = {f"/ac/{blob_key(digest)}": spec for digest, spec in state.zstd_specs.items()}
-            if self.path in compressed:
-                body = subprocess.run(["zstd", "-qc"], input=compressed[self.path].encode(), capture_output=True,
-                                      check=True).stdout
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            state.spec_reads += self.path.startswith("/cas/")
-            spec = state.specs.get(self.path.removeprefix("/cas/"))
-            self.reply(404) if spec is None else self.reply(200, spec)
-
-        def do_POST(self) -> None:
-            body = self.body()
-            if self.path.startswith("/moved/"):
-                self.send_response(303)
-                self.send_header("Location", self.path.removeprefix("/moved"))
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            if self.path == "/v1/work/claim":
-                state.claims.append(json.loads(body))
-                state.claim_started.set()
-                if state.hold_claim is not None:
-                    state.hold_claim.wait(15)
-                claimed, state.next_claim = state.next_claim, state.queued_claims.pop(0) if state.queued_claims else None
-                if claimed is None:
-                    return self.reply(204, headers={"Holbuild-Spilled": "1"} if state.spilled else None)
-                return self.reply(200, json.dumps(claimed))
-            if self.path == "/v1/work/report":
-                state.reports.append(json.loads(body))
-                return self.reply(state.report_status)
-            if self.path.endswith(("/heartbeat", "/complete", "/outlined", "/published")):
-                state.lease_posts.append(self.path.rsplit("/", 1)[1])
-            if self.path.endswith("/outlined"):
-                return self.reply(204)
-            if self.path.endswith("/published"):
-                state.published.append((self.path.split("/")[3], json.loads(body)["ok"], len(state.claims)))
-                return self.reply(204)
-            if self.path.endswith("/complete"):
-                if state.unavailable > 0:
-                    state.unavailable -= 1
-                    return self.reply(502)
-                lines = body.splitlines(keepends=True)
-                memory = [line for line in lines if line.startswith(("anon-cap-mb=", "peak-anon-mb="))]
-                state.memory.append({k: int(v) for k, _, v in (line.strip().partition("=") for line in memory)})
-                state.completed.append("".join(line for line in lines if line not in memory))
-            if self.path.endswith("/heartbeat"):
-                state.heartbeats.append(json.loads(body))
-                if state.lease_lost:
-                    return self.reply(409)
-            self.reply(200, json.dumps({"accepted": True}) if self.path.endswith("/complete") else '{"lease_s": 3}')
-
-        def do_PUT(self) -> None:
-            state.protection.append(json.loads(self.body()))
-            if state.protection_answering is not None:
-                state.protection_answering()
-            self.reply(state.protection_status, json.dumps(state.protection_reply))
-
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    state.url = f"http://127.0.0.1:{httpd.server_address[1]}"
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield state
-    finally:
-        httpd.shutdown()
 
 
 @pytest.fixture
@@ -912,67 +781,6 @@ def test_sigterm_interrupts_release_make_and_releases_the_lease(
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-@pytest.mark.parametrize("status", [200, 400])
-def test_ecs_refusing_to_protect_an_unprotected_task_with_deployment_blocked_is_reported(
-    server: Server, capsys: pytest.CaptureFixture[str], status: int,
-) -> None:
-    server.protection_status = status
-    server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
-    protection = Protection(None, server.url)
-    assert not protection.set(enabled=True)
-    assert not protection.on
-    assert "DEPLOYMENT_BLOCKED" in capsys.readouterr().err
-
-
-def test_a_refused_renewal_of_protection_keeps_the_window_set_earlier(server: Server) -> None:
-    protection = Protection(None, server.url)
-    assert protection.set(enabled=True)
-    server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
-    assert protection.set(enabled=True)
-    assert protection.on
-
-
-@pytest.mark.parametrize("reply", [{"error": {"Code": "AccessDeniedException"}}, {"failure": {"Reason": "TASK_NOT_VALID"}}])
-def test_ecs_protection_failures_other_than_deployment_blocked_are_only_logged(
-    server: Server, capsys: pytest.CaptureFixture[str], reply: dict[str, object],
-) -> None:
-    server.protection_reply = reply
-    assert Protection(None, server.url).set(enabled=True)
-    assert str(next(iter(reply.values()))) in capsys.readouterr().err
-
-
-def test_a_refusal_after_a_clear_that_failed_is_taken_for_an_unprotected_tasks(server: Server) -> None:
-    protection = Protection(None, server.url)
-    assert protection.set(enabled=True)
-    server.protection_status = 500  # ECS may have cleared it all the same
-    assert protection.set(enabled=False)
-    server.protection_status = 200
-    server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
-    assert not protection.set(enabled=True)
-    assert protection.on is False  # so the worker claims again only once ECS protects it
-
-
-def test_an_enable_that_got_no_answer_leaves_protection_unknown_but_one_the_agent_refused_leaves_it_off(
-    server: Server,
-) -> None:
-    unanswered = Protection("false", None)  # the command fails: it may have protected the task all the same
-    assert unanswered.set(enabled=True)
-    assert unanswered.on is None
-    assert unanswered.since > 0
-    server.protection_reply = {"failure": {"Reason": "TASK_NOT_VALID"}}
-    refused = Protection(None, server.url)
-    assert refused.set(enabled=True)
-    assert refused.on is False
-
-
-def test_ecs_protection_refused_with_an_http_error_is_logged(
-    server: Server, capsys: pytest.CaptureFixture[str]
-) -> None:
-    server.protection_status = 400
-    assert Protection(None, server.url).set(enabled=True)
-    assert "HTTP Error 400" in capsys.readouterr().err
-
-
 @pytest.mark.parametrize(
     ("reply", "slow", "declined"),
     [({}, False, False), ({}, True, False), ({"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}, True, True)],
@@ -1317,56 +1125,12 @@ def test_a_clear_that_failed_is_tried_again_while_the_worker_is_idle_and_as_it_e
     assert events == ["claim", "run", "on:True", "claim", "off:failed", "claim", "off:failed", "claim", "off"]
 
 
-def test_without_a_protection_backend_protection_is_never_on(server: Server) -> None:
-    protection = Protection(None, None)
-    assert protection.set(enabled=True)
-    assert protection.on is False
-
-
 @pytest.mark.parametrize("unknown", [False, True], ids=["confirmed", "unknown"])
 def test_a_worker_drops_protection_before_waiting_out_an_unavailable_cache(
     tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, unknown: bool
 ) -> None:
     events = scripted_main(tmp_path, server, monkeypatch, [], 1, unavailable=True, unknown=unknown)
     assert events == ["claim", "run", "on:True", "off", "claim"]
-
-
-def test_a_failed_clear_keeps_the_spell_it_ended_over_so_the_next_actions_end_clears_again(server: Server) -> None:
-    protection = Protection(None, server.url)
-    assert protection.set(enabled=True)
-    since = protection.since
-    server.protection_status = 500
-    protection.set(enabled=False)
-    assert protection.on is None
-    server.protection_status = 200
-    assert protection.set(enabled=True)
-    assert protection.on and protection.since == since
-
-
-def test_a_failed_clear_then_an_unanswered_enable_keeps_the_spell_it_ended_over(server: Server) -> None:
-    protection = Protection(None, server.url)
-    assert protection.set(enabled=True)
-    since = protection.since
-    server.protection_status = 500
-    protection.set(enabled=False)
-    protection.ecs_agent_uri = "http://127.0.0.1:1"  # no answer
-    assert protection.set(enabled=True)
-    assert protection.on is None
-    protection.ecs_agent_uri = server.url
-    server.protection_status = 200
-    assert protection.set(enabled=True)
-    assert protection.on and protection.since == since
-
-
-def test_an_ecs_enable_sets_a_window_from_its_request_that_refused_renewals_keep(server: Server) -> None:
-    protection = Protection(None, server.url)
-    before = time.monotonic()
-    assert protection.set(enabled=True)
-    until = protection.until
-    assert before + 180 * 60 <= until <= time.monotonic() + 180 * 60
-    server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
-    assert protection.set(enabled=True)
-    assert protection.on and protection.until == until
 
 
 def test_a_refusal_while_protection_is_unknown_gates_the_next_claim_on_protection(
@@ -1383,28 +1147,6 @@ def test_an_over_spell_is_cleared_at_an_actions_end_while_protection_is_unknown(
     monkeypatch.setattr(worker, "SPELL_GAP_SECONDS", 0.01)
     events = scripted_main(tmp_path, server, monkeypatch, [], 1, unknown=True)
     assert events == ["claim", "run", "on:True", "off", "on:True", "claim", "off"]
-
-
-def test_a_renewal_refused_after_its_window_lapsed_in_flight_counts_as_lapsed(
-    server: Server, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    protection = Protection(None, server.url)
-    assert protection.set(enabled=True)
-    protection.until = 5.0
-    clock = iter([0.0, 0.0, 10.0])  # the lapse check, the send, the refusal
-    monkeypatch.setattr(worker, "time", types.SimpleNamespace(monotonic=lambda: next(clock)))
-    server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
-    assert not protection.set(enabled=True)
-    assert protection.on is False
-
-
-def test_protection_ecs_held_past_its_window_counts_as_lapsed(server: Server) -> None:
-    protection = Protection(None, server.url)
-    assert protection.set(enabled=True)
-    protection.until = time.monotonic() - 1  # renewals refused for the whole window
-    server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
-    assert not protection.set(enabled=True)
-    assert protection.on is False
 
 
 def test_a_draining_worker_clears_protection_within_the_time_left_before_its_container_is_stopped(
@@ -2447,15 +2189,6 @@ def test_a_result_the_coordinator_turns_down_is_not_reported_again(
         Coordinator("http://127.0.0.1:9", "w").complete("t1", RECORD, 60)
 
     assert len(attempts) == 1
-
-
-def test_ecs_task_protection_is_set_and_cleared(server: Server) -> None:
-    protection = Protection(None, server.url)
-
-    protection.set(enabled=True)
-    protection.set(enabled=False)
-
-    assert server.protection == [{"ProtectionEnabled": True, "ExpiresInMinutes": 180}, {"ProtectionEnabled": False}]
 
 
 def test_also_claim_accepts_repeats_and_commas(tmp_path: Path, server: Server) -> None:
