@@ -23,8 +23,7 @@ from remote_exec import app as app_module
 from remote_exec import coordinator as coordinator_module
 from remote_exec.app import CountResponses, create_app, summary_line
 from remote_exec.coordinator import sql
-from remote_exec.coordinator import Claim, Coordinator, _claim_rank
-from remote_exec.coordinator.models import ClaimCtx
+from remote_exec.coordinator import Claim, ClaimCtx, Coordinator, _claim_rank
 from remote_exec.formats import FormatError, parse_batch, parse_result
 from helpers import (
     CLIENT,

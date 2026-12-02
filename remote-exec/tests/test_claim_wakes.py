@@ -6,8 +6,7 @@ import httpx
 import pytest
 
 from remote_exec import coordinator as coordinator_module
-from remote_exec.coordinator import Coordinator, _claim_rank
-from remote_exec.coordinator.models import ClaimCtx
+from remote_exec.coordinator import ClaimCtx, Coordinator, _claim_rank
 from helpers import (
     FakeCache, ac_key, backdate_leases, claim_named, complete, complete_built, input_key, result, submit, wait_until,
 )

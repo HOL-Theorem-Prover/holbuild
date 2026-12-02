@@ -37,8 +37,7 @@ from helpers import (
 
 from remote_exec import coordinator as coordinator_module
 from remote_exec.coordinator import sql
-from remote_exec.coordinator import CLAIM_RECHECK_SECONDS, Coordinator, _claim_rank
-from remote_exec.coordinator.models import RankEntry, Ranking
+from remote_exec.coordinator import CLAIM_RECHECK_SECONDS, Coordinator, RankEntry, Ranking, _claim_rank
 
 
 async def claim_ahead(

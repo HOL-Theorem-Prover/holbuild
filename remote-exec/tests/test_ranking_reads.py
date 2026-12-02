@@ -13,8 +13,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from remote_exec.coordinator import Coordinator
-from remote_exec.coordinator.models import Ranking
+from remote_exec.coordinator import Coordinator, Ranking
 from helpers import make_settings
 
 
