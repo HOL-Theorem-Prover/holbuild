@@ -89,6 +89,71 @@ fun cleanup_staging final_dir =
     if is_dir parent then List.app remove_tree (List.filter stale (children parent)) else ()
   end
 
+val git_config_path = "hol/.git/config"
+
+(* Retain the checkout settings Git needs on restore. Edit a private copy
+   because the local checkout may be in use and still needs its fetch URL. *)
+fun stage_git_config entry_dir stage_dir =
+  let
+    val source = Path.concat(entry_dir, git_config_path)
+    val dest = Path.concat(stage_dir, git_config_path)
+    fun config args =
+      HolbuildSpawn.run
+        {program = "/usr/bin/env", stderr = HolbuildSpawn.Discard,
+         args = ["-i", "PATH=" ^ Option.getOpt (OS.Process.getEnv "PATH", "/usr/bin:/bin"),
+                 "git", "config", "--no-includes", "--file", dest] @ args}
+    fun edit args =
+      if HolbuildSpawn.succeeded (config args) then ()
+      else die "could not sanitize toolchain Git config"
+    fun remote_url record =
+      let val (name, value) = Substring.position "\n" (Substring.full record)
+      in
+        if Substring.isEmpty value then die "toolchain Git remote URL has no value"
+        else (Substring.string name, Substring.string (Substring.triml 1 value))
+      end
+    fun sanitize_urls () =
+      let
+        val {status, output} =
+          config ["--null", "--get-regexp", "^remote\\..*\\.(url|pushurl)$"]
+        val urls =
+          case status of
+              Posix.Process.W_EXITED => map remote_url (String.tokens (fn c => c = #"\000") output)
+            | Posix.Process.W_EXITSTATUS 0w1 => []
+            | _ => die "could not read toolchain Git remote URLs"
+        val keys = List.foldl (fn ((key, _), keys) =>
+          if List.exists (fn old => old = key) keys then keys else key :: keys) [] urls
+        fun sanitize key =
+          let
+            val original = List.mapPartial (fn (name, url) =>
+              if name = key then SOME url else NONE) urls
+            val sanitized = map HolbuildRemoteCacheConfig.node_identity original
+          in
+            if sanitized = original then ()
+            else
+              (edit ["--unset-all", "--", key];
+               List.app (fn url => edit ["--add", "--", key, url]) sanitized)
+          end
+      in
+        List.app sanitize keys
+      end
+    val stat = SOME (Posix.FileSys.lstat source)
+      handle e as OS.SysErr (_, SOME code) => if code = Posix.Error.noent then NONE else raise e
+    val config_mode = Posix.FileSys.S.flags
+      [Posix.FileSys.S.irusr, Posix.FileSys.S.iwusr, Posix.FileSys.S.irgrp, Posix.FileSys.S.iroth]
+  in
+    case stat of
+        NONE => []
+      | SOME info =>
+          if not (Posix.FileSys.ST.isReg info) then die "toolchain Git config is not a regular file"
+          else
+            (FS.mkDir (Path.concat(stage_dir, "hol"));
+             FS.mkDir (Path.dir dest);
+             write_text dest (read_text source);
+             sanitize_urls ();
+             Posix.FileSys.chmod (dest, config_mode);
+             [(stage_dir, [git_config_path])])
+  end
+
 fun create_archive {entry_dir, identity, archive_path} =
   let
     val manifest_dir = temp_path "manifest"
@@ -99,14 +164,19 @@ fun create_archive {entry_dir, identity, archive_path} =
   in
     (FS.mkDir manifest_dir;
      write_text manifest_path (manifest_text identity);
-     tar_operation
-       (fn () => HolbuildTar.create
-         {archive_path = archive_path,
-          sources =
-            [(manifest_dir, [internal_manifest_path]),
-             (entry_dir, ["."])],
-          excludes = ["./build.ok", "./last-used", "./archive-blob", "./analysers", "*/.hol/locks", "*/.hol/locks/*"],
-          hard_dereference = true});
+     let val git_sources = stage_git_config entry_dir manifest_dir
+     in
+       tar_operation
+         (fn () => HolbuildTar.create
+           {archive_path = archive_path,
+            sources = [(manifest_dir, [internal_manifest_path]), (entry_dir, ["."])] @ git_sources,
+            (* The staged config is added by its name without the "./" prefix.
+               Reflogs and fetch state can also record the original URL. *)
+            excludes = ["./build.ok", "./last-used", "./archive-blob", "./analysers",
+                        "*/.hol/locks", "*/.hol/locks/*", "./" ^ git_config_path,
+                        "./hol/.git/config.lock", "./hol/.git/logs", "./hol/.git/FETCH_HEAD"],
+            hard_dereference = true})
+     end;
      remove_tree manifest_dir)
     handle e => (cleanup (); raise e)
   end
