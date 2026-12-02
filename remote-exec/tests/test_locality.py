@@ -1544,6 +1544,16 @@ async def test_a_pending_dependency_heap_holds_sibling_builds_across_checkouts(
         await asyncio.gather(foreign, return_exceptions=True)
 
 
+async def test_a_failure_with_changed_dependencies_keeps_the_old_keys_pending_heap(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator,
+) -> None:
+    await run_on(http, cache, "host-1", "a0", "a", D1, target=False)
+    token = await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending_deps=True)
+    await run_on(http, cache, "host-1", "a1", "a", D2, failure="toolchain")
+    assert coordinator.publications[D1][:2] == (UUID(token), "host-1")
+    assert D1 in coordinator.host_keys["host-1"]
+
+
 async def fail_together(
     http: httpx.AsyncClient, cache: FakeCache, runs: list[tuple[str, str, str | None, bool]]
 ) -> list[str]:

@@ -161,17 +161,17 @@ finish() {
   unmount_slot "${slot_of[$1]}"
 }
 
-# export_t NAME [OPTION...]: T's spec, of the version in its source, in the
-# cache as $spec, and A built there.
+# export_t NAME [OPTION...]: export the target (T by default) and build its ancestor.
 export_t() {
   local batch=$tmpdir/batch-$1.txt
-  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "${@:2}" TTheory) > "$batch"
+  local target=${theory:-T}Theory
+  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "${@:2}" "$target") > "$batch"
   spec=$(action_field "$batch" "abu:${ancestor:-A}Theory" 4)
   if [[ -n "$spec" ]]; then
     worker "a-$1" e1
     expect "a-$1" 0 "status=built"
   fi
-  spec=$(action_field "$batch" abu:TTheory 4)
+  spec=$(action_field "$batch" "abu:$target" 4)
   [[ -n "$spec" ]] || { cat "$batch" >&2; exit 1; }
 }
 
@@ -281,6 +281,9 @@ diagnostics() {
 write_t 1
 export_t v1p --no-checkpoint-saves
 cold_probe_spec=$spec
+sed 's/^Theory T$/Theory U/' "$project/src/TScript.sml" > "$project/src/UScript.sml"
+theory=U export_t v1-sibling
+sibling_spec=$spec
 export_t v1
 start v1 a1
 failed v1 1
@@ -289,18 +292,24 @@ require_grep "^publication-scope=deps$" "$tmpdir/v1.result"
 [[ ! -e "$tmpdir/v1.result.published" ]] || { echo "v1 reported its upload before it began" >&2; exit 1; }
 # A sibling's check on the same host restores the staged heap even in a
 # different checkout. The remote cache still has no heap for another host.
-saved_spec=$spec
-spec=$cold_probe_spec
+spec=$sibling_spec
 worker v1-local a2 --checkout local
 expect v1-local 1
+failed v1-local 1
 require_grep 'shared-heap lookup .* result=staged$' "$tmpdir/v1-local.log"
+require_grep 'shared-heap publish .* result=awaiting-heap checkpoints=0$' "$tmpdir/v1-local.log"
+spec=$cold_probe_spec
 worker v1-foreign c1 --checkout foreign
 expect v1-foreign 1
 require_grep 'shared-heap lookup .* result=miss$' "$tmpdir/v1-foreign.log"
-spec=$saved_spec
 finish v1
 expect v1 1
 published v1 ok
+spec=$sibling_spec
+worker v1-local-after e1 --checkout local
+expect v1-local-after 1
+failed v1-local-after 1
+require_grep 'shared-heap publish .* result=restored checkpoints=[1-9]' "$tmpdir/v1-local-after.log"
 rec=$(record host-a)
 [[ -n "$rec" ]] || { echo "v1 recorded no failed prefix" >&2; exit 1; }
 # Without the flag, a failure that resumed from the heap uploads first.

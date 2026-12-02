@@ -2961,9 +2961,11 @@ class Coordinator:
         host_memory = result.failure == "memory" and result.memory_cause != "poly-out-of-store"
         if result.status == "failed" and (result.failure in INFRA_FAILURES or host_memory):
             for key in {theory, learned, result.deps_key} - {None}:
-                keys.pop(key, None)
                 if (publication := self.publications.get(key)) is not None and publication[1] == host_id:
+                    if key != theory and key != result.deps_key:
+                        continue
                     self._end_publication(key, "lost")
+                keys.pop(key, None)
             if self.last_host.get(theory) == host_id:
                 del self.last_host[theory]
         elif result.status != "failed" or result.failure in RAN_FAILURES:

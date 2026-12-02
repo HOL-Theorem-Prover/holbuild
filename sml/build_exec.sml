@@ -14404,12 +14404,15 @@ fun shared_heap_parent_ok ({deps_loaded, base_state, ...} : shared_context) = he
 
 fun staged_heap_marker store heap_key = store_path store heap_key "pending"
 
+fun local_heap_modules_present store heap =
+  List.all (fn (id, path) => store_module_file store path andalso module_file_has_id (id, path)) (saved_module_ids heap)
+
 (* The parent copies the child's file before trusting it in the host store.
    Keep the verified bytes leased while publishing and while any sibling
    uses them, including a sibling that links across mounts. *)
-fun stage_deps_heap ({store, heap_key, deps_key, deps_loaded, base_state, ...} : shared_context) attempt =
+fun stage_deps_heap ({store, heap_key, deps_key, deps_loaded, base_state, module_store, ...} : shared_context) attempt =
   case (!captured_deps_heap, !captured_heap_modules) of
-      (SOME sha, SOME {modules, ...}) =>
+      (SOME sha, SOME _) =>
         if not (deps_checkpoint_exists deps_loaded deps_key) then NONE
         else
           let
@@ -14420,7 +14423,7 @@ fun stage_deps_heap ({store, heap_key, deps_key, deps_loaded, base_state, ...} :
             fun stage () =
               (copy_binary deps_loaded tmp;
                if HolbuildHash.file_sha256 tmp = sha andalso heap_parent_ok base_state tmp andalso
-                  List.all module_file_has_id modules
+                  local_heap_modules_present module_store tmp
                then
                  let
                    val text = sha ^ " " ^ attempt ^ " " ^ LargeInt.toString (Time.toSeconds (Time.now ())) ^ "\n"
@@ -15058,10 +15061,9 @@ fun restore_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
               then
                 let
                   val file = store_path store heap_key heap
-                  fun local_module (id, path) = store_module_file module_store path andalso module_file_has_id (id, path)
                 in
                   if file_exists file andalso heap_parent_ok base_state file andalso
-                     List.all local_module (saved_module_ids file)
+                     local_heap_modules_present module_store file
                   then
                     (ensure_parent deps_loaded;
                      place_state file deps_loaded;
@@ -15830,14 +15832,15 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                           else (publish true; if !staged_checkpoints_published then promote_record heap attempt else ())) of
                        SOME () => ()
                      | NONE => skip_unlocked ()))
-       | PublishStagedHeap _ =>
+       | PublishStagedHeap staged =>
            (case publish_deps_heap () of
                 SOME heap =>
                   if #heap_only ctx then ()
                   else ignore (with_record_lock heap (fn () =>
                          if recorded_later heap then () else publish_candidates heap false))
               | NONE => ();
-            staged_checkpoints_published := (!heap_verdict = "published" orelse !heap_verdict = "present")))
+            staged_checkpoints_published :=
+              (!heap_verdict = "published" orelse (!heap_verdict = "present" andalso current (#sha staged)))))
     handle e => warn ("shared checkpoint publish failed: " ^ General.exnMessage e);
     !heap_verdict
   end
