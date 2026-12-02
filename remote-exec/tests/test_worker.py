@@ -30,12 +30,10 @@ from remote_exec.worker import (
     DISK_FLOOR,
     DRAINING,
     CacheUnavailable,
-    Coordinator,
     Lease,
     Protection,
     Releases,
     Unreleased,
-    claim_reporting,
     exec_action_command,
     failed_record,
     parse_args,
@@ -43,14 +41,14 @@ from remote_exec.worker import (
     run_one,
     wait_for_memory,
 )
-from remote_exec.worker import lifecycle
+from remote_exec.worker import client, lifecycle
+from remote_exec.worker.client import Coordinator
 from remote_exec.worker import telemetry as telemetry_module
 from remote_exec.worker.telemetry import HostTelemetry, Phases, free_bytes, runs_hol
 from worker_host import GIB, Host, exit_state, wait_for_file
-from worker_server import Server
+from worker_server import RECORD, SPEC, Server
 
-SPEC = "5" * 64
-RECORD = f"holbuild-action-result-v1\nspec={SPEC}\ninput-key={'6' * 64}\nstatus=built\n"
+
 # What exec-action writes once it has stopped an interrupted action: the log it uploaded so far.
 LOG = f"log={'7' * 64} 12"
 INTERRUPTED = f"holbuild-action-result-v1\nspec={SPEC}\ninput-key={'6' * 64}\nstatus=failed\nfailure=unavailable\n{LOG}\n"
@@ -937,7 +935,7 @@ def scripted_main(
     if reaper_busy is not None:
         busy = list(reaper_busy)
         monkeypatch.setattr(worker.Reaper, "busy", lambda _self: bool(busy) and busy.pop(0))
-    monkeypatch.setattr(worker, "claim_reporting", take)
+    monkeypatch.setattr(client, "claim_reporting", take)
     monkeypatch.setattr(worker, "run_one", run)
     with pytest.raises(KeyboardInterrupt) if not drain and not exits else contextlib.nullcontext():
         worker.main()
@@ -1013,14 +1011,6 @@ def test_a_burst_worker_on_a_host_claims_fill_after_spot_exits_at_its_first_clai
         spilled=True,
     )
     assert events == ["claim", "run", "on:True", "claim", "off"]
-
-
-def test_a_claim_that_finds_nothing_tells_whether_the_host_is_one_claims_fill_after_spot(server: Server) -> None:
-    coordinator = Coordinator(server.url, "w")
-    server.spilled = True
-    assert coordinator.claim(["high", "standard"], "w", 0, {}) is None and coordinator.spilled
-    server.spilled = False
-    assert coordinator.claim(["high", "standard"], "w", 0, {}) is None and not coordinator.spilled
 
 
 def test_a_burst_worker_that_ran_no_action_keeps_claiming(
@@ -1599,7 +1589,7 @@ def test_worker_waits_before_claiming_again_after_the_cache_was_unavailable(
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr(worker, "parse_args", lambda: worker_args(tmp_path, server))
     events: list[str] = []
-    monkeypatch.setattr(worker, "claim_reporting", lambda *_: events.append("claim") or claim())
+    monkeypatch.setattr(client, "claim_reporting", lambda *_: events.append("claim") or claim())
     outcomes = iter([True, False, False])
 
     def run(*_: object, **__: object) -> bool:
@@ -1635,7 +1625,7 @@ def test_the_lease_runs_from_when_the_claim_was_sent(
         time.sleep(0.3)
         return claim()
 
-    monkeypatch.setattr(worker, "claim_reporting", slow_claim)
+    monkeypatch.setattr(client, "claim_reporting", slow_claim)
     claim_sent: list[float] = []
 
     def run(*_: object, claimed: float, **__: object) -> bool:
@@ -1740,7 +1730,7 @@ def test_a_worker_on_a_full_disk_hands_the_action_back_and_claims_again_only_onc
             raise KeyboardInterrupt
         return claim()
 
-    monkeypatch.setattr(worker, "claim_reporting", claim_ready)
+    monkeypatch.setattr(client, "claim_reporting", claim_ready)
     drain = worker.Drain()
 
     def wait(seconds: float) -> bool:
@@ -2096,74 +2086,10 @@ def test_a_failure_detail_is_one_line_of_printable_ascii() -> None:
     assert parse_result(record).detail == f"bad spec=  {'x' * 489}"
 
 
-def test_a_result_is_reported_again_while_the_coordinator_restarts(
-    server: Server, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(worker, "COMPLETE_RETRY_DELAYS", (0.01,))
-    server.unavailable = 3
-
-    Coordinator(server.url, "w").complete("t1", RECORD, 3)
-
-    assert server.completed == [RECORD]
-    assert server.unavailable == 0
-
-
-def test_a_result_is_given_up_on_when_the_lease_would_run_out(server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(worker, "COMPLETE_RETRY_DELAYS", (0.01,))
-    server.unavailable = 1000
-
-    with pytest.raises(RuntimeError, match="complete answered 502"):
-        Coordinator(server.url, "w").complete("t1", RECORD, 0.2)
-
-    assert server.completed == []
-    assert server.unavailable > 900
-
-
-def test_a_result_is_reported_again_while_the_coordinator_is_unreachable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(worker, "COMPLETE_RETRY_DELAYS", (0.01,))
-    attempts = []
-
-    def unreachable(*args: object) -> tuple[int, object]:
-        attempts.append(args)
-        raise OSError("connection refused")
-
-    monkeypatch.setattr(Coordinator, "post", unreachable)
-
-    with pytest.raises(RuntimeError, match="complete failed"):
-        Coordinator("http://127.0.0.1:9", "w").complete("t1", RECORD, 0.2)
-
-    assert len(attempts) > 1
-
-
-@pytest.mark.parametrize(("status", "raised"), [(409, False), (400, True)])
-def test_a_result_the_coordinator_turns_down_is_not_reported_again(
-    monkeypatch: pytest.MonkeyPatch, status: int, raised: bool
-) -> None:
-    attempts = []
-    monkeypatch.setattr(Coordinator, "post", lambda *args: attempts.append(args) or (status, "no"))
-
-    with pytest.raises(RuntimeError) if raised else contextlib.nullcontext():
-        Coordinator("http://127.0.0.1:9", "w").complete("t1", RECORD, 60)
-
-    assert len(attempts) == 1
-
-
 def test_also_claim_accepts_repeats_and_commas(tmp_path: Path, server: Server) -> None:
     args = worker_args(tmp_path, server, "--tier", "high", "--also-claim", "standard,high", "--also-claim", "standard")
 
     assert args.also_claim == ["standard", "high", "standard"]
-
-
-def test_claim_asks_the_coordinator_to_wait(server: Server) -> None:
-    assert Coordinator(server.url, "w").claim(["standard", "high"], "w", 20, {"hol": 1.5}) is None
-    assert server.claims == [
-        {
-            "tier": "standard", "also_claim": ["high"], "worker": "w", "wait_s": 20, "phases": {"hol": 1.5},
-            "host": None,
-        }
-    ]
 
 
 def test_only_a_worker_that_loads_ahead_claims_ahead(tmp_path: Path, server: Server) -> None:
@@ -2177,11 +2103,6 @@ def test_claim_wait_is_at_most_50_seconds(tmp_path: Path, server: Server) -> Non
     assert worker_args(tmp_path, server, "--claim-wait-seconds", "50").claim_wait_seconds == 50
     with pytest.raises(SystemExit):
         worker_args(tmp_path, server, "--claim-wait-seconds", "51")
-
-
-def test_coordinator_redirects_are_not_followed(server: Server) -> None:
-    with pytest.raises(RuntimeError, match="claim answered 303"):
-        Coordinator(server.url + "/moved", "w").claim(["standard"], "w", 0, {})
 
 
 def test_worker_waits_for_memory_and_says_so_once(
@@ -2225,16 +2146,6 @@ def test_a_worker_waiting_for_memory_reports_as_it_starts_and_while_it_waits(
     assert all(b - a >= 0.3 for a, b in itertools.pairwise(calls))
 
 
-def test_claims_and_heartbeats_carry_the_host_report(telemetry: tuple[HostTelemetry, Path], server: Server) -> None:
-    reporter, _ = telemetry
-    coordinator = Coordinator(server.url, "w", reporter)
-    assert coordinator.claim(["standard"], "w", 0, {}) is None
-    assert coordinator.heartbeat("t")
-    claimed, beat = server.claims[0]["host"], server.heartbeats[0]["host"]
-    assert isinstance(claimed, dict) and isinstance(beat, dict)
-    assert (claimed["id"], claimed["mem_total"], beat["id"]) == ("b0a7", 64 * GIB, "b0a7")
-
-
 def test_host_rank_is_bounded_and_reported(telemetry: tuple[HostTelemetry, Path]) -> None:
     args = ["--coordinator", "http://coordinator.test", "--remote-cache", "http://cache.test", "--cache-limit-gb", "1"]
     assert parse_args(args).host_rank == 0
@@ -2245,27 +2156,6 @@ def test_host_rank_is_bounded_and_reported(telemetry: tuple[HostTelemetry, Path]
     reporter, _ = telemetry
     reporter.rank = 1
     assert (report := reporter.report()) is not None and report.rank == 1
-
-
-def test_only_the_host_id_and_rank_while_an_admission_holds_the_lock_or_the_host_cannot_be_read(
-    host: Host, telemetry: tuple[HostTelemetry, Path], server: Server
-) -> None:
-    reporter, stat = telemetry
-    reporter.rank = 1
-    host.lease(3 * GIB)
-    coordinator = Coordinator(server.url, "w", reporter)
-    with open(host.dir / "lock") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        assert coordinator.heartbeat("t")
-        fcntl.flock(lock, fcntl.LOCK_UN)
-        assert coordinator.heartbeat("t")
-    stat.write_text("intr 1\n")
-    assert coordinator.heartbeat("t")
-
-    reports = [beat["host"] for beat in server.heartbeats]
-    # The coordinator quarantines and packs hosts by id and rank, which need no reading.
-    assert reports[0] == reports[2] == {"id": "b0a7", "rank": 1}
-    assert isinstance(reports[1], dict) and reports[1]["leases"] == 1
 
 
 def test_a_worker_reports_its_host_short_of_memory_as_it_starts_waiting_and_not_once_memory_is_back(
@@ -2294,36 +2184,12 @@ def test_a_worker_reports_its_host_short_of_memory_as_it_starts_waiting_and_not_
         raise KeyboardInterrupt
 
     monkeypatch.setattr(worker, "wait_for_memory", wait)
-    monkeypatch.setattr(worker, "claim_reporting", claim_reporting)
+    monkeypatch.setattr(client, "claim_reporting", claim_reporting)
     with pytest.raises(KeyboardInterrupt):
         worker.main()
 
     assert [report["host"]["memory_short"] for report in server.reports] == [True]
     assert claiming == [False]
-
-
-def test_a_worker_without_telemetry_sends_no_host(server: Server) -> None:
-    coordinator = Coordinator(server.url, "w")
-    assert coordinator.claim(["standard"], "w", 0, {}) is None
-    assert coordinator.heartbeat("t")
-    assert server.claims[0]["host"] is None and server.heartbeats[0]["host"] is None
-
-
-@pytest.mark.parametrize(("answer", "kept"), [((500, "busy"), 0.0), (OSError("refused"), 2.0)])
-def test_reported_phases_start_again_once_the_coordinator_answered_the_claim(
-    monkeypatch: pytest.MonkeyPatch, answer: tuple[int, str] | OSError, kept: float
-) -> None:
-    def post(*args: object) -> tuple[int, str]:
-        if isinstance(answer, OSError):
-            raise answer
-        return answer
-
-    monkeypatch.setattr(Coordinator, "post", post)
-    phases = Phases()
-    phases.add("hol", 2.0)
-
-    assert claim_reporting(Coordinator("http://127.0.0.1:9", "w"), ["standard"], "w", 0, phases) is False
-    assert phases.take()["hol"] == kept
 
 
 def test_heartbeats_go_on_while_the_result_is_posted(
@@ -2844,7 +2710,7 @@ def test_worker_discovery_exposes_only_a_scoped_token_to_the_action_and_cleans_i
     monkeypatch.setattr(worker, "parse_args", lambda: worker_args(
         tmp_path, server, "--holbuild-source-url", f"file://{tmp_path}/holbuild-{{version}}.tar.gz",
     ))
-    monkeypatch.setattr(worker, "refresh_cache_members", lambda _c, membership, _url, now: membership.current(now))
+    monkeypatch.setattr(client, "refresh_cache_members", lambda _c, membership, _url, now: membership.current(now))
     paths: list[Path] = []
     claims = iter([claim()])
 
@@ -2870,7 +2736,7 @@ def test_worker_discovery_exposes_only_a_scoped_token_to_the_action_and_cleans_i
         assert config.read_text() == f'header = "Authorization: Bearer {cache_discovery_token(token)}"\n'
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(worker, "claim_reporting", claim_then_exit)
+    monkeypatch.setattr(client, "claim_reporting", claim_then_exit)
     with pytest.raises(KeyboardInterrupt):
         worker.main()
     assert server.completed == [RECORD]
@@ -2901,7 +2767,7 @@ def test_worker_refuses_plain_http_discovery_with_a_cache_curl_config(
     monkeypatch.setenv("HOLBUILD_REMOTE_CACHE_CURL_CONFIG", str(tmp_path / "cache.curl"))
     monkeypatch.setenv("HOLBUILD_REMOTE_CACHE_ALLOWED_URLS", "http://burst.example")
     monkeypatch.setattr(worker, "parse_args", lambda: worker_args(tmp_path, server))
-    monkeypatch.setattr(worker, "claim_reporting", lambda *_: pytest.fail("claimed with an unsafe cache allowlist"))
+    monkeypatch.setattr(client, "claim_reporting", lambda *_: pytest.fail("claimed with an unsafe cache allowlist"))
     with pytest.raises(SystemExit, match="plain-HTTP endpoint"):
         worker.main()
 
@@ -2918,7 +2784,7 @@ def test_worker_refreshes_bootstrap_membership_after_memory_and_claim_waits(
     monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_: None)
     events: list[str] = []
     monkeypatch.setattr(worker, "wait_for_memory", lambda *_, **_kwargs: events.append("memory") or False)
-    monkeypatch.setattr(worker, "claim_reporting", lambda *_: events.append("claim") or claim())
+    monkeypatch.setattr(client, "claim_reporting", lambda *_: events.append("claim") or claim())
 
     def refresh(_coordinator, membership, _url, now):
         events.append("refresh")
@@ -2931,7 +2797,7 @@ def test_worker_refreshes_bootstrap_membership_after_memory_and_claim_waits(
         events.append("run")
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(worker, "refresh_cache_members", refresh)
+    monkeypatch.setattr(client, "refresh_cache_members", refresh)
     monkeypatch.setattr(worker, "run_one", run)
     with pytest.raises(KeyboardInterrupt):
         worker.main()

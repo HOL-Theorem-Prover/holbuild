@@ -15,9 +15,6 @@ import errno
 import fcntl
 import functools
 import hashlib
-import http.client
-import itertools
-import json
 import math
 import os
 import random
@@ -30,18 +27,17 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Iterator
-from dataclasses import asdict, replace
-from typing import Any, Literal
+from dataclasses import replace
+from typing import Any
 
 from remote_exec.auth import cache_discovery_token
 from remote_exec.cache import cache_nodes
 from remote_exec.formats import DISK_FLOOR, MAX_HOST_RANK, sanitize_detail
-from remote_exec.membership import REFRESH_SECONDS, Membership, check_plain_http
+from remote_exec.membership import Membership, check_plain_http
 
-from . import lifecycle, telemetry
+from . import client, lifecycle, telemetry
+from .client import COORDINATOR_ERRORS, Coordinator
 from .lifecycle import Drain, DrainStopped, stop_group
 from .protection import Protection
 from .releases import (
@@ -81,9 +77,6 @@ CLAIM_RETRY_SECONDS = 5  # least time between two claims that found nothing
 # How long a burst worker finds no work after its last action before it exits (below). A pause between waves is
 # shorter, so a task that would serve the next wave stays; an empty host left that long is one ECS scales in.
 IDLE_EXIT_SECONDS = 600
-# Longest wait for a heartbeat or completion answer: above the coordinator's database pool timeout plus the work, so
-# a request it accepted is answered rather than given up on and repeated.
-REQUEST_TIMEOUT_S = 15.0
 CHECKPOINT_PUBLISH_SECONDS = 15
 # How often a running exec-action is checked for exit and for its result where the worker can't wait for them
 # (ResultWake), and for letting go of the action root after its result.
@@ -103,170 +96,10 @@ DRAIN_CHECKPOINT_PUBLISH_SECONDS = 8
 MEMORY_POLL_SECONDS = 2
 MEMORY_REPORT_SECONDS = 10
 DISK_POLL_SECONDS = 10  # between two looks at the disk while waiting to claim
-
-
-# What a request to the coordinator raises when it or the network fails; ValueError covers a reply that isn't JSON.
-COORDINATOR_ERRORS = (OSError, RuntimeError, http.client.HTTPException, ValueError)
 # Wait before retrying a heartbeat that failed, while the lease still holds; it doubles with each failure in a row, up
 # to the heartbeat interval, and each wait is jittered, so a fleet facing an overloaded coordinator doesn't add to its
 # load with retries in step.
 HEARTBEAT_RETRY_SECONDS = 5.0
-# Waits before each retry of a result report the coordinator couldn't take, as while it restarts; then 8 s apart.
-COMPLETE_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
-
-
-class ClaimRefused(RuntimeError):
-    """The coordinator answered a claim with an error status."""
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Refuses redirects, which would send the worker token to wherever they point."""
-
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-
-class Coordinator:
-    """The worker endpoints of the coordinator. Claims and heartbeats carry ``host``'s report, when given; with
-    ``load_ahead``, claims also take actions whose parents still build (exec-action --ahead-parent)."""
-
-    opener = urllib.request.build_opener(NoRedirect)
-
-    def __init__(
-        self, url: str, token: str, host: telemetry.HostTelemetry | None = None, drain: Drain | None = None,
-        *, load_ahead: bool = False,
-    ) -> None:
-        self.url = url.rstrip("/")
-        self.token = token
-        self.host = host
-        self.drain = drain or Drain()
-        self.load_ahead = load_ahead
-        # Whether the last claim, finding no work, said the worker's host is an On-Demand burst host that claims
-        # fill after Spot, which is to empty.
-        self.spilled = False
-
-    def post(self, path: str, body: bytes, content_type: str, timeout: float = 30) -> tuple[int, Any]:
-        request = urllib.request.Request(
-            self.url + path,
-            data=body,
-            method="POST",
-            headers={"Authorization": f"Bearer {self.token}", "Content-Type": content_type},
-        )
-        try:
-            if path == "/v1/work/claim":
-                with self.drain.interruptible():
-                    response = self.opener.open(request, timeout=timeout)
-            else:
-                response = self.opener.open(request, timeout=timeout)
-        except urllib.error.HTTPError as error:
-            response = error
-        with response:
-            # Long-poll timeout applies to headers only; a partially sent claim must not strand shutdown.
-            http_response = response.fp if isinstance(response, urllib.error.HTTPError) else response
-            http_response.fp.raw._sock.settimeout(min(timeout, 5))
-            payload = response.read()
-            if isinstance(response, urllib.error.HTTPError):
-                return response.code, payload.decode(errors="replace")
-            if path == "/v1/work/claim":
-                self.spilled = response.headers.get("Holbuild-Spilled") == "1"
-            return response.status, json.loads(payload) if payload else None
-
-    def post_reporting(self, path: str, body: dict[str, Any], timeout: float = 30) -> tuple[int, Any]:
-        """``post`` a JSON body with the host's report in it, or only the host's id and rank when it can't be read
-        now, since the coordinator quarantines and packs by them; or no host when the worker reports none."""
-        host = None
-        if self.host is not None:
-            report = self.host.report()
-            host = {"id": self.host.id, "rank": self.host.rank} if report is None else asdict(report)
-        return self.post(path, json.dumps({**body, "host": host}).encode(), "application/json", timeout)
-
-    def claim(self, tiers: list[str], worker: str, wait_s: float, phases: dict[str, float]) -> dict[str, Any] | None:
-        """An action, waiting up to ``wait_s`` seconds for one, or None. ``phases`` reports where the worker's time
-        went since its last claim."""
-        body = {
-            "tier": tiers[0], "also_claim": tiers[1:], "worker": worker, "wait_s": wait_s, "phases": phases,
-        } | ({"ahead": True} if self.load_ahead else {})
-        self.spilled = False
-        status, response = self.post_reporting("/v1/work/claim", body, 30 + wait_s)
-        if status == 204:
-            return None
-        if status != 200:
-            raise ClaimRefused(f"claim answered {status}: {response}")
-        return response
-
-    def report(self, tiers: list[str], worker: str) -> None:
-        """Report the host while the worker isn't claiming, so the coordinator keeps knowing it and its workers. A
-        coordinator without the endpoint (404) is no error."""
-        body = {"tier": tiers[0], "also_claim": tiers[1:], "worker": worker}
-        status, response = self.post_reporting("/v1/work/report", body, timeout=REQUEST_TIMEOUT_S)
-        if status not in (204, 404):
-            raise RuntimeError(f"host report answered {status}: {response}")
-
-    def heartbeat(self, token: str) -> bool:
-        status, body = self.post_reporting(f"/v1/work/{token}/heartbeat", {}, timeout=REQUEST_TIMEOUT_S)
-        if status not in (200, 409):
-            raise RuntimeError(f"heartbeat answered {status}: {body}")
-        return status == 200
-
-    def outlined(self, token: str) -> None:
-        """Tell the coordinator the action published its outline, so that its children may be claimed ahead. A
-        coordinator without the endpoint (404) is no error, nor one that can't be reached: the outline is only a
-        head start."""
-        try:
-            status, body = self.post_reporting(f"/v1/work/{token}/outlined", {}, timeout=REQUEST_TIMEOUT_S)
-        except COORDINATOR_ERRORS as error:
-            print(f"could not report the outline: {error}", file=sys.stderr)
-            return
-        if status not in (204, 404):
-            print(f"outline report answered {status}: {body}", file=sys.stderr)
-
-    def published(self, token: str, ok: bool) -> None:
-        """Tell the coordinator the upload a result said was pending (``publication=pending``) ended, ``ok`` if the
-        failed prefix is in the remote cache. A coordinator without the endpoint (404), or one that can't be
-        reached, is no error: it ends the theory's hold at its cap."""
-        try:
-            status, body = self.post(
-                f"/v1/work/{token}/published", json.dumps({"ok": ok}).encode(), "application/json", REQUEST_TIMEOUT_S
-            )
-        except COORDINATOR_ERRORS as error:
-            print(f"could not report the upload's end: {error}", file=sys.stderr)
-            return
-        if status not in (204, 404):
-            print(f"upload report answered {status}: {body}", file=sys.stderr)
-
-    def complete(self, token: str, record: str, retry_s: float) -> None:
-        """Report an action's result. A coordinator that can't be reached or answers 5xx, as while it restarts, is
-        asked again for up to ``retry_s`` seconds, so the result isn't lost while the action's lease still holds."""
-        deadline = time.monotonic() + retry_s
-        delays = itertools.chain(COMPLETE_RETRY_DELAYS, itertools.repeat(COMPLETE_RETRY_DELAYS[-1]))
-        while True:
-            effective = deadline if self.drain.deadline is None else min(
-                deadline, self.drain.deadline + self.drain.publish_seconds + 7
-            )
-            try:
-                status, body = self.post(
-                    f"/v1/work/{token}/complete", record.encode(), "text/plain",
-                    min(REQUEST_TIMEOUT_S, max(0.1, effective - time.monotonic())),
-                )
-            except COORDINATOR_ERRORS as error:
-                status, body = None, error
-            if status == 200:
-                return
-            if status == 409:
-                print(f"result dropped as stale: {body}", file=sys.stderr)
-                return
-            failure = f"complete failed: {body}" if status is None else f"complete answered {status}: {body}"
-            delay = next(delays)
-            effective = deadline if self.drain.deadline is None else min(
-                deadline, self.drain.deadline + self.drain.publish_seconds + 7
-            )
-            if (status is not None and status < 500) or time.monotonic() + delay > effective:
-                raise RuntimeError(failure)
-            print(f"{failure}; retrying in {delay:g} s", file=sys.stderr)
-            if self.drain.stop.is_set():
-                time.sleep(delay)
-            else:
-                self.drain.stop.wait(delay)
 
 
 def wait_for_memory(
@@ -622,25 +455,6 @@ class Lease:
     def _lose(self) -> None:
         self.lost.set()
         self.coordinator.drain.wake.set()
-
-
-def claim_reporting(
-    coordinator: Coordinator, tiers: list[str], worker: str, wait_s: float, phases: Phases
-) -> dict[str, Any] | Literal[False] | None:
-    """``Coordinator.claim``, reporting ``phases`` with it: the action, None when the coordinator had none, or False
-    when the claim failed or the drain stopped it. The phases reported start again once the coordinator answered,
-    even with an error, since it has them then."""
-    report = phases.take()
-    try:
-        with phases.timed("claim"):
-            return coordinator.claim(tiers, worker, wait_s, report)
-    except COORDINATOR_ERRORS as error:
-        print(f"claim failed: {error}", file=sys.stderr)
-        if not isinstance(error, ClaimRefused):
-            phases.put_back(report)
-        return False
-    except DrainStopped:
-        return False
 
 
 def run_one(
@@ -1329,22 +1143,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def refresh_cache_members(coordinator: Coordinator, membership: Membership, url: str, now: float) -> list[str]:
-    """Fetch one bounded, nonredirecting snapshot, retaining static cache access when discovery fails."""
-    if now - membership.attempted >= REFRESH_SECONDS:
-        membership.attempted = now
-        request = urllib.request.Request(url, headers={"Authorization": f"Bearer {coordinator.token}"})
-        try:
-            with coordinator.opener.open(request, timeout=5) as response:
-                data = response.read(16385)
-                if response.status != 200 or len(data) > 16384:
-                    raise ValueError("invalid cache membership response")
-                membership.update(data.decode(), now, resolve=True)
-        except (OSError, ValueError, http.client.HTTPException):
-            pass
-    return membership.current(now)
-
-
 def main() -> None:
     if ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) != 0:
         sys.exit("cannot protect worker process")
@@ -1449,7 +1247,7 @@ def main() -> None:
                         drain.stop.wait(CLAIM_RETRY_SECONDS)
                     continue
             started = time.monotonic()
-            claim = claim_reporting(coordinator, tiers, args.name, args.claim_wait_seconds, phases)
+            claim = client.claim_reporting(coordinator, tiers, args.name, args.claim_wait_seconds, phases)
             if not isinstance(claim, dict):
                 waited_out = claim is None and time.monotonic() - started >= args.claim_wait_seconds
                 protect_first = False
@@ -1467,7 +1265,7 @@ def main() -> None:
                 continue
             if not drain.stop.is_set() and membership is not None and discovery_url is not None:
                 now = time.monotonic()
-                nodes = refresh_cache_members(coordinator, membership, discovery_url, now)
+                nodes = client.refresh_cache_members(coordinator, membership, discovery_url, now)
                 releases = replace(releases, remote_cache=",".join(nodes))
             try:
                 unavailable = run_one(
