@@ -18,6 +18,11 @@ from remote_exec.formats import MAX_HOST_RANK
 from remote_exec.membership import REFRESH_SECONDS
 
 
+INFRA_FAILURES = frozenset({"internal", "disk", "toolchain", "publish", "unavailable"})
+RAN_FAILURES = frozenset({"proof", "timeout", "tactic-timeout", "memory"})
+MAX_LEASE_HOSTS = 10_000
+
+
 class Settings(BaseSettings):
     """The coordinator's configuration, from ``REMOTE_EXEC_*`` environment variables."""
 

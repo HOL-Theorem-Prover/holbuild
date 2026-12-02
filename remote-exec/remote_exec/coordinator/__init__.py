@@ -28,11 +28,13 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_en
 
 from remote_exec.cache import cache_nodes, node_identity, ranked_nodes
 from remote_exec.cache_pool import CachePool, CommandAdapter
-from remote_exec.formats import DISK_FLOOR, PHASE_FIELDS, Batch, Result
+from remote_exec.formats import PHASE_FIELDS, Batch, Result
 from remote_exec.membership import REFRESH_SECONDS, Membership
 
 from . import sql
+from .hosts import HOST_REPORT_SECONDS, HostTracker
 from .models import (
+    INFRA_FAILURES, MAX_LEASE_HOSTS, RAN_FAILURES,
     Settings, Amount as Amount, PhaseSeconds as PhaseSeconds,
     ActionStatus, BatchStatus, LocalityCounts, QueueCounts, QueueStatus, ScaleRun,
     Hint, Hold, HostReport, HostStatus, MemoryAttempt, Quarantine,
@@ -65,19 +67,9 @@ DATABASE_STATEMENT_TIMEOUT = "60s"
 # A scale command that runs longer than this is killed, so it can't stall the sweep.
 SCALE_CMD_TIMEOUT_S = 60
 
-# A host none of whose workers reported for this long is left out of the queue's hosts, and forgotten.
-HOST_REPORT_SECONDS = 120
 # A worker with no lease that isn't claiming counts as a free slot of its host on the scale-in line (see
 # Coordinator._kept_hosts) for this long after it was last seen, as one does between a result and its next claim.
 TURNAROUND_SECONDS = 15
-# Hosts the coordinator remembers at most; a report from another host beyond them is dropped.
-MAX_HOSTS = 1000
-QUARANTINE_FAILURES = 5
-INFRA_FAILURES = frozenset({"internal", "disk", "toolchain", "publish", "unavailable"})
-RAN_FAILURES = frozenset({"proof", "timeout", "tactic-timeout", "memory"})
-PROBE_SECONDS = 60
-# Leases whose host the coordinator remembers at most, the oldest forgotten first.
-MAX_LEASE_HOSTS = 10_000
 # The exec-action phases that say which checkpoint an attempt resumed from: none, the deps heap, a context
 # checkpoint or a failed prefix, at which boundary and step.
 RESUME_PHASES = ("resdepsn", "resctxn", "resfpn", "resboundary", "resstepn")
@@ -331,14 +323,7 @@ class Coordinator:
         # The copies other batches' workers built that releases are to mark done, by batch and key, with the
         # builder's log and whether the copy's batch loads ahead; see complete. Claims here pass over them meanwhile.
         self.peers_done: dict[UUID, dict[str, tuple[str | None, bool]]] = {}
-        # What workers reported of their hosts, by host id, and when. Kept in memory: each coordinator process
-        # knows the hosts whose workers' requests reached it.
-        self.hosts: dict[str, tuple[datetime, HostReport]] = {}
-        # For the quarantine, also in memory: the host, worker and tiers of each lease, oldest first; each host's
-        # infrastructure failures in a row, with their batch (None once they span more than one), and its last probe
-        # claim; and the workers that last claimed, reported or heartbeat from each host, when, and whether they are
-        # burst workers. See _quarantine.
-        self.lease_hosts: dict[UUID, tuple[str, str, list[str]]] = {}
+        self.hosts = HostTracker()
         # Also in memory, oldest first: each action's latest attempt that failed for memory, while it is retried, and
         # how many retries the shadow rule would have withheld (see _log_memory). Only logged: no retry depends on them.
         self.memory_attempts: dict[tuple[UUID, str], tuple[int, MemoryAttempt]] = {}
@@ -349,12 +334,7 @@ class Coordinator:
         # rebuild itself, for a resubmission to name those of its unfinished ones (see _also_missing). Ones lost to a
         # restart or another replica only leave that resubmission naming fewer.
         self.missing_inputs: dict[UUID, dict[str, list[str]]] = {}
-        self.infra_streak: dict[str, tuple[int, UUID | None]] = {}
-        self.probe_at: dict[str, datetime] = {}
-        self.host_workers: dict[str, dict[str, tuple[datetime, tuple[str, ...]]]] = {}  # when seen, and its tiers
-        # The most burst workers seen running at once on each burst host while it is live, and the live burst hosts'
-        # slots each target check found over the demand replay window, in time order (see _held_burst_target).
-        self.burst_host_peaks: dict[str, int] = {}
+        # Live burst slots sampled over the demand replay window, oldest first.
         self.live_slots: deque[tuple[datetime, int]] = deque()
         # For locality, also in memory: the dependency context (deps-key) workers last reported for each theory; the
         # theories each host last ran and their contexts, least recent first, and when the host last had a worker
@@ -643,18 +623,16 @@ class Coordinator:
         self.claiming[claiming] += 1
         try:
             while True:
-                if host_id is not None and (quarantine := self._quarantine(host_id)) is not None:
+                if host_id is not None and (quarantine := self.hosts.quarantine(host_id, self.clock)) is not None:
                     # A quarantined host waits apart from the other claims, so it neither gets their wakes nor
                     # holds them back, and claims once each PROBE_SECONDS while failures quarantine it.
                     self._pass_wake(woken)
                     woken = loop.create_future()
                     now = self.clock()
-                    probe = self.probe_at.get(host_id)
-                    if quarantine == "failures" and (probe is None or (now - probe).total_seconds() >= PROBE_SECONDS):
-                        self.probe_at[host_id] = now
+                    if quarantine == "failures" and self.hosts.probe_due(host_id, now):
                         claimed, _ = await self._claim(tiers, ClaimCtx(worker, disconnected=disconnected))
                         if claimed is not None:
-                            self._lease_host(claimed.attempt_token, host_id, worker, tiers)
+                            self.hosts.lease(claimed.attempt_token, host_id, worker, tiers)
                         claimed = await self._answered(claimed, disconnected)
                         if claimed is not None:
                             self._ran_on(host_id, self._theory_key(claimed.batch_id, claimed.theory))
@@ -717,7 +695,7 @@ class Coordinator:
                     # Recorded before the answer, so the scale-in line counts a lease while it waits (as _claim
                     # records a build's); a lease given back drops it.
                     if claimed is not None and host_id is not None:
-                        self._lease_host(claimed.attempt_token, host_id, worker, tiers)
+                        self.hosts.lease(claimed.attempt_token, host_id, worker, tiers)
                     claimed = await self._answered(claimed, disconnected)
                     if claimed is not None and host_id is not None:
                         self._ran_on(host_id, self._theory_key(claimed.batch_id, claimed.theory))
@@ -833,7 +811,7 @@ class Coordinator:
                 self._batch_changed(row.batch_id)
                 # Count the lease on the scale-in line before passing on its wake.
                 if host_id is not None and ctx.worker_tiers is not None:
-                    self._lease_host(claimed.attempt_token, host_id, ctx.worker, ctx.worker_tiers)
+                    self.hosts.lease(claimed.attempt_token, host_id, ctx.worker, ctx.worker_tiers)
                 self._leased_build(ranking, row.tier)
                 if row.contention is not None:
                     self._log_contention(row.contention)
@@ -1432,13 +1410,13 @@ class Coordinator:
         hosts = []
         at = self.clock()
         for kept_id in sorted(kept(tier)):
-            report = self.hosts.get(kept_id)
+            report = self.hosts.reports.get(kept_id)
             short = "?" if report is None else int(report[1].memory_short)
             idle = "?" if report is None or report[1].cpu_idle_pct is None else report[1].cpu_idle_pct
             # Its workers seen lately, as _kept_hosts counts them: the others may have gone.
             live = sum(
                 (at - seen).total_seconds() < HOST_REPORT_SECONDS
-                for seen, _ in self.host_workers.get(kept_id, {}).values()
+                for seen, _ in self.hosts.workers.get(kept_id, {}).values()
             )
             hosts.append(f"{kept_id[:8]}:{short}:{idle}:{live}")
         other = None
@@ -1701,7 +1679,8 @@ class Coordinator:
             return
         batch_id, tier = head
         compatible = [
-            w for w in self.claim_waiters if tier in w[0] and not w[2].done() and self._quarantine(w[1].host_id) is None
+            w for w in self.claim_waiters
+            if tier in w[0] and not w[2].done() and self.hosts.quarantine(w[1].host_id, self.clock) is None
         ]
         if any(self._known_burst(w[1]) for w in compatible):
             kept = self._kept_hosts(1, tier)
@@ -1718,7 +1697,8 @@ class Coordinator:
         now = asyncio.get_running_loop().time()
         if hold.publication is not None:
             publication = hold.publication
-            if publication.token not in self.publications.get(publication.key, {}) or self._memory_short(publication.host):
+            if (publication.token not in self.publications.get(publication.key, {})
+                    or self.hosts.memory_short(publication.host, self.clock)):
                 hold = hold._replace(until=min(hold.until, now))
         self.holds.setdefault(key, hold)
         if now >= hold[1]:
@@ -1782,18 +1762,9 @@ class Coordinator:
         return max(
             (
                 level for h in kept(tier)
-                if h != host_id and (level := self._level(h, theory)) and not self._memory_short(h)
+                if h != host_id and (level := self._level(h, theory)) and not self.hosts.memory_short(h, self.clock)
             ),
             default=0,
-        )
-
-    def _memory_short(self, host_id: str) -> bool:
-        """Whether the fresh report of ``host_id`` says it is short of memory: its workers wait for memory before
-        they claim, so a build left for it would wait while another host could run it now."""
-        entry = self.hosts.get(host_id)
-        return (
-            entry is not None and bool(entry[1].memory_short)
-            and (self.clock() - entry[0]).total_seconds() < HOST_REPORT_SECONDS
         )
 
     def _holds_most(self, host_id: str, theory: str, tier: str, kept: Callable[[str], set[str]]) -> bool:
@@ -1830,7 +1801,7 @@ class Coordinator:
             else:
                 self.locality.last_unheld += 1
             # Claims under way count from entry to return, so also a waiting claim woken for this build.
-            workers = self.host_workers.get(last, {})
+            workers = self.hosts.workers.get(last, {})
             if not any(h == last and tier in workers.get(w, (None, ()))[1] for h, w in self.claiming):
                 self.locality.last_not_waiting += 1
         if mine >= 2:
@@ -1909,7 +1880,7 @@ class Coordinator:
 
     def _register_publication(self, key: str, host_id: str, token: UUID) -> None:
         """Track an upload by theory or dependency context, and wake its host for any matching hold."""
-        quarantined = self._quarantine(host_id) is not None
+        quarantined = self.hosts.quarantine(host_id, self.clock) is not None
         old = self._prefix_publication(key) if ":" in key else None
         if old is not None:
             self._end_publication(old, "replaced", release=quarantined)
@@ -1947,11 +1918,12 @@ class Coordinator:
         now = asyncio.get_running_loop().time()
         if (prefix := self._prefix_publication(theory)) is not None:
             if (self.last_host.get(theory) == prefix.host and prefix.host in kept(tier)
-                    and prefix.deadline > now and not self._memory_short(prefix.host)):
+                    and prefix.deadline > now and not self.hosts.memory_short(prefix.host, self.clock)):
                 return prefix
         if (deps := self.theory_deps.get(_plain_theory(theory))) is not None:
             for upload in self.publications.get(deps, {}).values():
-                if upload.deadline > now and not self._memory_short(upload.host) and self._holds_most(upload.host, theory, tier, kept):
+                if (upload.deadline > now and not self.hosts.memory_short(upload.host, self.clock)
+                        and self._holds_most(upload.host, theory, tier, kept)):
                     return upload
         return None
 
@@ -1982,7 +1954,7 @@ class Coordinator:
 
     def _end_quarantined_publications(self, host_id: str) -> None:
         """End the pending publications of ``host_id`` if a report or result just quarantined it."""
-        if not self.publications or self._quarantine(host_id) is None:
+        if not self.publications or self.hosts.quarantine(host_id, self.clock) is None:
             return
         for upload in [p for p in self._publication_attempts() if p.host == host_id]:
             self._end_publication(upload, "quarantined")
@@ -2009,8 +1981,8 @@ class Coordinator:
         now = self.clock()
         high = tier == "high"
         burst_only = high or ahead
-        leases = Counter(host for host, _, tiers in self.lease_hosts.values() if not burst_only or "high" in tiers)
-        leased = {(host, worker) for host, worker, _ in self.lease_hosts.values()}
+        leases = Counter(host for host, _, tiers in self.hosts.leases.values() if not burst_only or "high" in tiers)
+        leased = {(host, worker) for host, worker, _ in self.hosts.leases.values()}
         waiting = Counter(
             w_rank.host_id for w_tiers, w_rank, w_woken, w_ahead in self.claim_waiters
             if not w_woken.done() and tier in w_tiers and (not burst_only or "high" in w_tiers)
@@ -2018,14 +1990,14 @@ class Coordinator:
         )
         hosts: list[tuple[tuple[bool, int, int, str], int]] = []
         ranks = self._burst_ranks(now)
-        for host_id, workers in self.host_workers.items():
+        for host_id, workers in self.hosts.workers.items():
             fresh = [
                 "high" in w_tiers for seen, w_tiers in workers.values()
                 if (now - seen).total_seconds() < HOST_REPORT_SECONDS and (not burst_only or "high" in w_tiers)
             ]
-            if not fresh or self._quarantine(host_id) is not None:
+            if not fresh or self.hosts.quarantine(host_id, self.clock) is not None:
                 continue
-            report = self.hosts.get(host_id)
+            report = self.hosts.reports.get(host_id)
             rank = ranks.get(host_id, 0 if report is None else report[1].rank)
             # A host reports its leases of all tiers.
             reported = report[1].leases if report is not None and report[1].leases is not None and not burst_only else 0
@@ -2058,7 +2030,7 @@ class Coordinator:
                 demand += self._ahead_ready(tier)
             budget = sum(leases[host_id] for (*_, host_id), _ in hosts) + max(ready, demand)
         else:
-            budget = max(self.settings.warm_workers, len(self.lease_hosts) + max(ready, self.ready_builds))
+            budget = max(self.settings.warm_workers, len(self.hosts.leases) + max(ready, self.ready_builds))
         kept: set[str] = set()
         before = 0
         for (*_, host_id), slots in sorted(hosts):
@@ -2176,7 +2148,8 @@ class Coordinator:
             self.made_ready += 1
         compatible = [
             w for w in self.claim_waiters
-            if tier in w[0] and not w[2].done() and (w[3] or not ahead) and self._quarantine(w[1].host_id) is None
+            if tier in w[0] and not w[2].done() and (w[3] or not ahead)
+            and self.hosts.quarantine(w[1].host_id, self.clock) is None
         ]
         kept: set[str] | None = None  # the line with the build made ready, computed once needed
         # An ahead wake for a change since the last read of claims ahead (see _ahead_changed) can't count the actions
@@ -2217,7 +2190,7 @@ class Coordinator:
         for w_tiers, w_rank, w_woken, w_ahead in self.claim_waiters:
             if (
                 tier in w_tiers and not w_woken.done() and w_rank < rank and (w_ahead or not ahead_only)
-                and self._quarantine(w_rank.host_id) is None
+                and self.hosts.quarantine(w_rank.host_id, self.clock) is None
             ):
                 better += 1
                 if better >= enough:
@@ -2226,7 +2199,7 @@ class Coordinator:
 
     def _known_burst(self, rank: ClaimRank) -> bool:
         """Whether the claim ranked ``rank`` comes from a burst host whose workers the scale-in line counts."""
-        return rank.burst and rank.host_id in self.host_workers
+        return rank.burst and rank.host_id in self.hosts.workers
 
     def _tail_host(self, rank: ClaimRank, kept: set[str]) -> bool:
         """Whether the claim ranked ``rank`` comes from a burst host above the scale-in line ``kept`` (see _kept_hosts),
@@ -2256,7 +2229,7 @@ class Coordinator:
         as _burst_ranks has it; see _claim_rank."""
         if host_rank == 0 and host_id is not None and tiers[0] != "standard":
             host_rank = self._burst_ranks(self.clock()).get(host_id, 0)
-        return _claim_rank(tiers, host_id, host_rank, len(self.host_workers.get(host_id or "", ())))
+        return _claim_rank(tiers, host_id, host_rank, len(self.hosts.workers.get(host_id or "", ())))
 
     def spilled(self, host_id: str) -> bool:
         """Whether burst host ``host_id`` is an On-Demand host claims fill after Spot (rank 2, see _burst_ranks)."""
@@ -2269,15 +2242,15 @@ class Coordinator:
         back. Hosts not quarantined whose workers seen lately all take high work, and with a stored report: one with
         none (its telemetry failed) keeps the rank its claims carry."""
         on_demand: list[tuple[int, str]] = []
-        for host_id, workers in self.host_workers.items():
+        for host_id, workers in self.hosts.workers.items():
             fresh = [
                 "high" in w_tiers for seen, w_tiers in workers.values()
                 if (now - seen).total_seconds() < HOST_REPORT_SECONDS
             ]
-            report = self.hosts.get(host_id)
+            report = self.hosts.reports.get(host_id)
             if (
                 fresh and all(fresh) and report is not None and report[1].rank == 0
-                and self._quarantine(host_id) is None
+                and self.hosts.quarantine(host_id, self.clock) is None
             ):
                 on_demand.append((-len(fresh), host_id))
         return {
@@ -2391,14 +2364,8 @@ class Coordinator:
         without readings changes nothing, so the host's last readings keep their age. One saying the host is short
         of memory ends the holds of builds waiting for its pending publications (_release_holds), as no build is
         left for it now (_pending_for)."""
-        if report.memory_short is None:
+        if not self.hosts.report(report, self.clock):
             return
-        previous = self.hosts.get(report.id)
-        if previous is None and len(self.hosts) >= MAX_HOSTS:
-            return
-        if previous is not None and report.cpu_idle_pct is None:
-            report = replace(report, cpu_idle_pct=previous[1].cpu_idle_pct)
-        self.hosts[report.id] = (self.clock(), report)
         self._end_quarantined_publications(report.id)
         if report.memory_short:
             for upload in self._publication_attempts():
@@ -2414,77 +2381,20 @@ class Coordinator:
         was cancelled, and are forgotten. A worker whose claim says whether it may claim ``ahead`` counts on the
         scale-in line for claims ahead only if it may (see _kept_hosts)."""
         if idle:
-            for token in [t for t, (h, w, _) in self.lease_hosts.items() if h == host_id and w == worker]:
-                del self.lease_hosts[token]
+            for token in [t for t, (h, w, _) in self.hosts.leases.items() if h == host_id and w == worker]:
+                del self.hosts.leases[token]
                 self.outlined_tokens.pop(token, None)
-        if host_id in self.host_workers or len(self.host_workers) < MAX_HOSTS:
-            self.host_workers.setdefault(host_id, {})[worker] = (self.clock(), tuple(tiers))
+        if self.hosts.seen(host_id, worker, tiers, self.clock):
             if ahead:
                 self.ahead_workers.add((host_id, worker))
             elif ahead is not None:
                 self.ahead_workers.discard((host_id, worker))
 
-    def _lease_host(self, token: UUID, host_id: str, worker: str, tiers: list[str]) -> None:
-        self.lease_hosts[token] = (host_id, worker, tiers)
-        if len(self.lease_hosts) > MAX_LEASE_HOSTS:
-            del self.lease_hosts[next(iter(self.lease_hosts))]
-
-    def _quarantine(self, host_id: str) -> Quarantine | None:
-        """Why host ``host_id`` gets no work, or None if it gets its share: its latest report, if fresh, has less
-        than DISK_FLOOR free, or its last QUARANTINE_FAILURES results were infrastructure failures. A host short
-        on disk gets out by reporting room; one that only fails, by a probe claim that succeeds."""
-        entry = self.hosts.get(host_id)
-        if entry is not None and (self.clock() - entry[0]).total_seconds() < HOST_REPORT_SECONDS:
-            free = entry[1].disk_free
-            if free is not None and free < DISK_FLOOR:
-                return "disk"
-        if self._failing(host_id):
-            return "failures"
-        return None
-
-    def _failing(self, host_id: str) -> bool:
-        count, batch = self.infra_streak.get(host_id, (0, None))
-        return count >= QUARANTINE_FAILURES and batch is None
-
-    def _record_result(self, host_id: str, batch_id: UUID, result: Result) -> None:
-        """Count ``result`` of batch ``batch_id`` from host ``host_id`` towards its quarantine. Only a result showing
-        the host ran the action ends a quarantine for failures, so another failed probe restarts its PROBE_SECONDS;
-        a failure that says nothing about the host, as loading ahead given up, leaves the count as it is."""
-        failing = self._failing(host_id)
-        if result.status != "failed" or result.failure in RAN_FAILURES:
-            self.infra_streak.pop(host_id, None)
-            self.probe_at.pop(host_id, None)
-        elif result.failure in INFRA_FAILURES:
-            count, batch = self.infra_streak.get(host_id, (0, batch_id))
-            self.infra_streak[host_id] = (count + 1, batch if batch == batch_id else None)
-            if self._failing(host_id):
-                self.probe_at[host_id] = self.clock()
-        elif result.failure in ("ahead-abandoned", "declined"):
-            pass
-        elif not failing:
-            self.infra_streak.pop(host_id, None)
-        else:
-            self.probe_at[host_id] = self.clock()
-        self._end_quarantined_publications(host_id)
-
-    def _quarantined_workers(self) -> tuple[int, int]:
-        """The warm and burst workers on quarantined hosts that hold no lease. One running an action stays
-        capacity for that action, which the queue counts as running, until it ends."""
-        busy = {(host_id, worker) for host_id, worker, _ in self.lease_hosts.values()}
-        warm = burst = 0
-        for host_id, workers in self.host_workers.items():
-            if self._quarantine(host_id) is not None:
-                for worker, (_, tiers) in workers.items():
-                    if (host_id, worker) not in busy:
-                        burst += "high" in tiers
-                        warm += "high" not in tiers
-        return warm, burst
-
     def _burst_demand(self, counts: QueueCounts) -> int:
         """``burst_demand`` with the workers of quarantined hosts left out of the capacity: their warm workers
         don't count as warm, and while there is demand beyond the actions waiting ahead, which the burst workers
         holding them meet, burst workers replace theirs."""
-        warm, burst = self._quarantined_workers()
+        warm, burst = self.hosts.quarantined_workers(self.clock)
         demand = burst_demand(
             counts, max(0, self.settings.warm_workers - warm), self.settings.max_burst_workers, self.settings.run_slots
         )
@@ -2533,7 +2443,7 @@ class Coordinator:
         await self._end_unheld(unheld)
         live = worker is not None
         # A worker running one long action claims nothing meanwhile: its heartbeats keep it counted on its host.
-        if live and (lease := self.lease_hosts.get(token)) is not None:
+        if live and (lease := self.hosts.leases.get(token)) is not None:
             self.report_worker(*lease)
         return live
 
@@ -2566,7 +2476,7 @@ class Coordinator:
         Raises ResultMismatch when the record is for another action than the lease's.
         """
         # Forgotten only once the result is applied or dropped: a worker retries a completion that failed.
-        leased = self.lease_hosts.get(token)
+        leased = self.hosts.leases.get(token)
         # A build holds its batch shared, so the builds of a batch finish at once, while a cancel, the deadline or
         # the batch's end waits for them; a failure, which may retry, skip descendants or end the batch, holds it
         # alone. Peak hints are raised once the result committed, outside its locks: many copies of one theory
@@ -2579,7 +2489,7 @@ class Coordinator:
                 sa.text("SELECT batch_id FROM leases WHERE attempt_token = :token"), {"token": token}
             )
             if batch_id is None:
-                self.lease_hosts.pop(token, None)
+                self.hosts.leases.pop(token, None)
                 self.outlined_tokens.pop(token, None)
                 return False
             if await self._lock_batch(conn, batch_id, shared=built) != "running" or await conn.scalar(
@@ -2594,7 +2504,7 @@ class Coordinator:
                     )
                 ).first()
                 if revoked is None:
-                    self.lease_hosts.pop(token, None)
+                    self.hosts.leases.pop(token, None)
                     self.outlined_tokens.pop(token, None)
                     return False
                 # A record for another action rolls the lease's deletion back, as on a live lease.
@@ -2611,7 +2521,7 @@ class Coordinator:
                         f"result for {result.input_key} (spec {result.spec_sha256}) does not match the lease's "
                         f"action {revoked.input_key}"
                     )
-                self.lease_hosts.pop(token, None)
+                self.hosts.leases.pop(token, None)
                 self.outlined_tokens.pop(token, None)
                 return True
             lease = (
@@ -2623,7 +2533,7 @@ class Coordinator:
                 )
             ).first()
             if lease is None:
-                self.lease_hosts.pop(token, None)
+                self.hosts.leases.pop(token, None)
                 self.outlined_tokens.pop(token, None)
                 return False
             if built:
@@ -2742,12 +2652,13 @@ class Coordinator:
             await self._record_peak(*peak, lower=lower)
         if built:
             await self._finish_when_done(batch_id)
-        self.lease_hosts.pop(token, None)
+        self.hosts.leases.pop(token, None)
         self.outlined_tokens.pop(token, None)
         if leased is not None:
             # Seen now, so its host keeps the worker's slot on the scale-in line until it claims again.
             self.report_worker(*leased)
-            self._record_result(leased[0], batch_id, result)
+            self.hosts.record_result(leased[0], batch_id, result, self.clock)
+            self._end_quarantined_publications(leased[0])
             self._learn_locality(
                 leased[0], self._theory_key(batch_id, action.theory), result, token,
                 build=action.action_class == "build",
@@ -2800,14 +2711,14 @@ class Coordinator:
         )
         retried = attempt < self.settings.max_attempts
         host_id, worker, tiers = leased if leased is not None else ("-", "-", [])
-        report = self.hosts.get(host_id)
+        report = self.hosts.reports.get(host_id)
         host = report[1] if report is not None else None
 
         def mb(amount: int | None) -> str:
             return "-" if amount is None else str(amount // (1 << 20))
 
         leases = host.leases if host else None
-        others = sum(1 for other, (h, _, _) in self.lease_hosts.items() if h == host_id and other != token)
+        others = sum(1 for other, (h, _, _) in self.hosts.leases.items() if h == host_id and other != token)
         memory_logger.info(
             "memory attempt batch=%s theory=%s input_key=%s attempt=%d/%d retry=%s tier=%s worker_tiers=%s cause=%s "
             "max_heap_mb=%s host=%s worker=%s host_age_s=%s mem_available_mb=%s mem_total_mb=%s "
@@ -3035,7 +2946,7 @@ class Coordinator:
             ).first()
             if lease is None:
                 return
-            self.lease_hosts.pop(token, None)
+            self.hosts.leases.pop(token, None)
             self.outlined_tokens.pop(token, None)
             action = (
                 await conn.execute(
@@ -3181,10 +3092,10 @@ class Coordinator:
             HostStatus(
                 report,
                 round((now - at).total_seconds(), 1),
-                self._quarantine(host_id),
-                len(self.host_workers.get(host_id, ())),
+                self.hosts.quarantine(host_id, self.clock),
+                len(self.hosts.workers.get(host_id, ())),
             )
-            for host_id, (at, report) in self.hosts.items()
+            for host_id, (at, report) in self.hosts.reports.items()
         ]
         return QueueStatus(
             counts,
@@ -3199,23 +3110,11 @@ class Coordinator:
         """Drop the workers that didn't claim, report or heartbeat in the last ``HOST_REPORT_SECONDS``, and the hosts
         with neither a report of readings nor such a worker in that time, making room for new ones, with what the
         quarantine knows of them. A host whose workers can't read it stays known, its readings ageing."""
-        self.host_workers = {
-            host: fresh
-            for host, workers in self.host_workers.items()
-            if (fresh := {
-                worker: seen for worker, seen in workers.items() if (now - seen[0]).total_seconds() < HOST_REPORT_SECONDS
-            })
-        }
-        self.hosts = {
-            host: (at, report)
-            for host, (at, report) in self.hosts.items()
-            if (now - at).total_seconds() < HOST_REPORT_SECONDS or host in self.host_workers
-        }
-        self.ahead_workers = {(h, w) for h, w in self.ahead_workers if w in self.host_workers.get(h, ())}
-        known = self.hosts.keys() | self.host_workers.keys()
+        self.hosts.forget_silent(now)
+        self.ahead_workers = {(h, w) for h, w in self.ahead_workers if w in self.hosts.workers.get(h, ())}
         # A host's theories and contexts outlast a quiet spell of its workers, as when they are replaced on the same
         # host, for HOST_KEYS_SECONDS; meanwhile it isn't below the scale-in line, so no work is left for it.
-        for host in self.host_workers:
+        for host in self.hosts.workers:
             self.keys_seen[host] = now
         if gone := [
             host for host in self.host_keys
@@ -3230,10 +3129,9 @@ class Coordinator:
                 self.locality.keys_left += len(keys)
                 self.locality.keys_lost += sum(key not in kept for key in keys)
         self.keys_seen = {host: at for host, at in self.keys_seen.items() if host in self.host_keys}
-        self.infra_streak = {host: n for host, n in self.infra_streak.items() if host in known}
-        self.probe_at = {host: at for host, at in self.probe_at.items() if host in known}
+        self.hosts.forget_quarantines()
         self.last_missed = {host: at for host, at in self.last_missed.items() if host in self.host_keys}
-        for upload in [p for p in self._publication_attempts() if p.host not in self.host_workers]:
+        for upload in [p for p in self._publication_attempts() if p.host not in self.hosts.workers]:
             self._end_publication(upload, "lost")
 
     async def _counts(self, conn: AsyncConnection, statement: sa.TextClause) -> QueueCounts:
@@ -3356,7 +3254,7 @@ class Coordinator:
         each check, so the replay admits each sample with those of its time; it has none from before a restart."""
         while self.live_slots and self.live_slots[-1][0] >= now:
             self.live_slots.pop()
-        self.live_slots.append((now, self._live_burst_slots(now)))
+        self.live_slots.append((now, self.hosts.live_burst_slots(now, self.claiming.keys(), self.clock)))
         since = now - timedelta(seconds=self._burst_demand_history_s)
         while self.live_slots[0][0] < since:
             self.live_slots.popleft()
@@ -3369,26 +3267,6 @@ class Coordinator:
             cap=self.settings.max_burst_workers,
             live_slots=self.live_slots,
         )
-
-    def _live_burst_slots(self, now: datetime) -> int:
-        """The burst worker slots of the live burst hosts: those not quarantined with a burst worker seen in the last
-        ``HOST_REPORT_SECONDS``. Each counts the most burst workers it ran at once while live, so one a dip partly
-        drained still counts its full slots for a new wave. Running means holding a lease or claiming: a stopped
-        worker stays seen for a while and its replacement comes under a new name, so the workers seen would count
-        both."""
-        running = {(host, worker) for host, worker, _ in self.lease_hosts.values()} | self.claiming.keys()
-        peaks: dict[str, int] = {}
-        for host_id, workers in self.host_workers.items():
-            burst = [
-                worker for worker, (seen, tiers) in workers.items()
-                if "high" in tiers and (now - seen).total_seconds() < HOST_REPORT_SECONDS
-            ]
-            if burst and self._quarantine(host_id) is None:
-                peaks[host_id] = max(
-                    self.burst_host_peaks.get(host_id, 0), sum((host_id, worker) in running for worker in burst)
-                )
-        self.burst_host_peaks = peaks
-        return sum(peaks.values())
 
     async def _scale(self, scale_cmd: str, workers: int) -> None:
         process = await asyncio.create_subprocess_exec(*shlex.split(scale_cmd), str(workers))
