@@ -309,13 +309,12 @@ async def fleet() -> AsyncIterator[Fleet]:
 
 
 def module_statements() -> dict[str, sa.TextClause]:
-    statements = {
-        name: value
-        for source in (coordinator_module, sql)
-        for name, value in vars(source).items()
-        if isinstance(value, sa.TextClause)
-    }
-    statements["HELD_TARGET"] = cache_pool.HELD_TARGET
+    statements = {"HELD_TARGET": cache_pool.HELD_TARGET}
+    for source in (coordinator_module, sql):
+        for name, value in vars(source).items():
+            if isinstance(value, sa.TextClause):
+                assert name not in statements, f"duplicate module statement {source.__name__}.{name}"
+                statements[name] = value
     return statements
 
 
