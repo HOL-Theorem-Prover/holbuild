@@ -135,16 +135,19 @@ fun fmt_ms t = Real.fmt (StringCvt.FIX (SOME 3)) (1000.0 * t)
    exec-action times the rest (hol_log_phases). *)
 val hol_phases_ref = ref ([] : (string * LargeInt.int) list)
 val hol_phase_nested_ms_ref = ref (0 : LargeInt.int)
+val hol_active_phases_ref = ref ([] : (string * Time.time * LargeInt.int) list)
+val hol_failure_ready_ref = ref false
 (* When the latest top-level part ended, or else the install, in ms since
    the epoch, and how many parts are running now. *)
 val hol_part_end_ref = ref (0 : LargeInt.int)
 val hol_part_depth_ref = ref 0
 
-fun add_hol_phase name n =
-  hol_phases_ref :=
-    (case List.find (fn (m, _) => m = name) (!hol_phases_ref) of
-         SOME (_, earlier) => (name, earlier + n) :: List.filter (fn (m, _) => m <> name) (!hol_phases_ref)
-       | NONE => (name, n) :: !hol_phases_ref)
+fun add_phase name n phases =
+  case List.find (fn (m, _) => m = name) phases of
+      SOME (_, earlier) => (name, earlier + n) :: List.filter (fn (m, _) => m <> name) phases
+    | NONE => (name, n) :: phases
+
+fun add_hol_phase name n = hol_phases_ref := add_phase name n (!hol_phases_ref)
 
 (* Counts the time since the last top-level part, or the install, as part
    NAME, outside any part; inside one it is that part's. *)
@@ -162,6 +165,7 @@ fun timed_hol_phase name f =
     val _ = hol_phase_nested_ms_ref := 0
     val t0 = Time.now ()
     val _ = gap_until "holgap" t0
+    val _ = hol_active_phases_ref := (name, t0, outer_nested) :: !hol_active_phases_ref
     val _ = hol_part_depth_ref := !hol_part_depth_ref + 1
     fun record () =
       (* The wall clock can step back: a part never takes less than 0 ms. *)
@@ -173,6 +177,7 @@ fun timed_hol_phase name f =
       in
         add_hol_phase name (LargeInt.max (0, elapsed - !hol_phase_nested_ms_ref));
         hol_phase_nested_ms_ref := outer_nested + elapsed;
+        hol_active_phases_ref := tl (!hol_active_phases_ref);
         hol_part_depth_ref := !hol_part_depth_ref - 1;
         if !hol_part_depth_ref = 0 then hol_part_end_ref := Time.toMilliseconds now else ()
       end
@@ -180,12 +185,25 @@ fun timed_hol_phase name f =
     (f () before record ()) handle e => (record (); raise e)
   end
 
-fun print_hol_phases () =
-  let val marks = [("holpartend", !hol_part_end_ref), ("holexitmark", Time.toMilliseconds (Time.now ()))]
+fun print_hol_phases early =
+  let
+    val now = Time.toMilliseconds (Time.now ())
+    (* An early report can run inside holtactics or holresume. Include the
+       elapsed part of each active timer without changing its final tally. *)
+    fun include_active nested [] phases = phases
+      | include_active nested ((name, began, parent_nested) :: rest) phases =
+          let val took = LargeInt.max (0, now - Time.toMilliseconds began)
+          in include_active (parent_nested + took) rest
+               (add_phase name (LargeInt.max (0, took - nested)) phases)
+          end
+    val phases = include_active (!hol_phase_nested_ms_ref) (!hol_active_phases_ref) (!hol_phases_ref)
+    val part_end = if null (!hol_active_phases_ref) then !hol_part_end_ref else now
+    val marks = [("holpartend", part_end), ("holexitmark", now)]
   in
     HolbuildBoundedOutput.text (TextIO.stdErr,
       String.concat ("holbuild hol-phases" ::
-                     map (fn (name, n) => " " ^ name ^ "=" ^ LargeInt.toString n) (rev (!hol_phases_ref) @ marks)) ^ "\n")
+                     map (fn (name, n) => " " ^ name ^ "=" ^ LargeInt.toString n) (rev phases @ marks)) ^
+      (if early then " failure-ready=1\n" else "\n"))
   end
 
 fun write_timeout_marker label seconds =
@@ -1105,9 +1123,70 @@ fun print_step_failure_goal_state label goals =
     HolbuildBoundedOutput.text (TextIO.stdErr,
       String.concat ["holbuild failed to print goal state: ", General.exnMessage print_e, "\n"])
 
-fun emit_step_failure_diagnostic label goals =
-  (save_failed_prefix_checkpoint ();
-   print_step_failure_goal_state label goals)
+(* A warm worker can answer once the diagnostic is complete. It claims the
+   host's prefix-save lock before acknowledging the request. An ordinary
+   run, or a failure that leaves no new prefix, uses the usual save path. *)
+fun early_failure_path e =
+  case e of
+      TacticInterrupted _ => NONE
+    | Portable.Interrupt => NONE
+    | IO.Io _ => NONE
+    | OS.SysErr _ => NONE
+    | _ =>
+        case !theorem_info_ref of
+            SOME (kind, _, _, _, _, _, _, attrs, _) =>
+              if (kind = "theorem" orelse kind = "resume") andalso !checkpoint_enabled_ref andalso
+                 null attrs andalso not (QUse.hadError ()) andalso
+                 (not (!failed_prefix_resume_active_ref) orelse
+                  (case !failed_prefix_resumed_step_count_ref of
+                       SOME resumed => !successful_step_count_ref > resumed
+                     | NONE => false))
+              then OS.Process.getEnv "HOLBUILD_EARLY_FAILURE"
+              else NONE
+          | NONE => NONE
+
+fun failure_marker_exists file =
+  OS.FileSys.access (file, []) handle OS.SysErr _ => false
+
+fun signal_failure_ready path e =
+  let
+    val deadline = Time.+ (Time.now (), Time.fromSeconds 5)
+    fun await () =
+      if not (failure_marker_exists path) then ()
+      else if Time.>= (Time.now (), deadline) then OS.FileSys.remove path
+      else (ignore (Posix.Process.sleep (Time.fromMilliseconds 1)); await ())
+    fun pause_save () =
+      case OS.Process.getEnv "HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE" of
+          NONE => ()
+        | SOME dir =>
+            let
+              val release = OS.Path.concat (dir, "release")
+              fun wait () =
+                if failure_marker_exists release then ()
+                else (ignore (Posix.Process.sleep (Time.fromMilliseconds 10)); wait ())
+            in
+              HolbuildCheckpointSaveRuntime.write_text_atomically (OS.Path.concat (dir, "reached")) "";
+              wait ()
+            end
+  in
+    HolbuildBoundedOutput.text (TextIO.stdErr, "\nUncaught exception: " ^ General.exnMessage e ^ "\n");
+    print_hol_phases true;
+    TextIO.flushOut TextIO.stdOut;
+    TextIO.flushOut TextIO.stdErr;
+    HolbuildCheckpointSaveRuntime.write_text_atomically path "";
+    hol_failure_ready_ref := true;
+    await ();
+    pause_save ()
+  end
+  handle OS.SysErr _ => () | IO.Io _ => ()
+
+fun save_with_failure_diagnostic e diagnostic =
+  case early_failure_path e of
+      NONE => (save_failed_prefix_checkpoint (); diagnostic ())
+    | SOME path => (diagnostic (); signal_failure_ready path e; save_failed_prefix_checkpoint ())
+
+fun emit_step_failure_diagnostic label goals e =
+  save_with_failure_diagnostic e (fn () => print_step_failure_goal_state label goals)
 
 (* A timeout inside a TRY, ORELSE or repeat body is reported at once, since no
    combinator recovers from it.  It saves no failed-prefix checkpoint inside
@@ -1123,10 +1202,10 @@ fun report_step_failure_with_goals label goals e =
         (print_step_failure_goal_state label goals;
          raise e)
     | (_, true) =>
-        (suppressed_failure_diagnostic_ref := SOME (fn () => emit_step_failure_diagnostic label goals);
+        (suppressed_failure_diagnostic_ref := SOME (fn () => emit_step_failure_diagnostic label goals e);
          raise e)
     | (_, false) =>
-        (emit_step_failure_diagnostic label goals;
+        (emit_step_failure_diagnostic label goals e;
          raise e)
 
 (* A proof that fails outside a step (goals left at its end, say) saves a
@@ -1134,13 +1213,13 @@ fun report_step_failure_with_goals label goals e =
    after the last one that ran. *)
 fun report_finish_failure name e =
   let
-    val _ = save_failed_prefix_checkpoint ()
-    val _ =
+    fun diagnostic () =
       (ignore (print_finish_goal_state name)
        handle print_e =>
          HolbuildBoundedOutput.text (TextIO.stdErr,
            String.concat ["holbuild failed to print goal state: ", General.exnMessage print_e, "\n"]))
   in
+    save_with_failure_diagnostic e diagnostic;
     raise e
   end
 
@@ -1605,7 +1684,7 @@ fun discard_suppressed_failure_diagnostic () = suppressed_failure_diagnostic_ref
    depends on. *)
 fun raise_body_timeout saved e =
   (if !suppress_expected_failure_diagnostics_ref then ()
-   else (restore_runtime_state saved; save_failed_prefix_checkpoint ());
+   else (restore_runtime_state saved; save_with_failure_diagnostic e (fn () => ()));
    raise e)
 
 fun raise_choice_failure (e, diagnostic) =
@@ -2661,7 +2740,14 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
    hol_phase_nested_ms_ref := 0;
    hol_part_end_ref := Time.toMilliseconds (Time.now ());
    hol_part_depth_ref := 0;
-   OS.Process.atExit print_hol_phases;
+   hol_active_phases_ref := [];
+   hol_failure_ready_ref := false;
+   OS.Process.atExit (fn () =>
+     if !hol_failure_ready_ref andalso
+        (case OS.Process.getEnv "HOLBUILD_EARLY_FAILURE" of
+             SOME path => failure_marker_exists (path ^ ".reported")
+           | NONE => false)
+     then () else print_hol_phases false);
    checkpoint_enabled_ref := checkpoint_enabled;
    context_checkpoints_ref := context_checkpoints;
    share_failed_prefix_ref := share_failed_prefix;

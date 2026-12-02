@@ -9,8 +9,9 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 # exec-action --answer-before-upload: a failed check that resumed from the
 # shared deps heap writes its result before uploading its failed prefix.
-# It first stages that prefix in its host's store and record, so a check
-# from another slot of the host resumes from it at once; another host
+# A warm save can still be in progress when the result appears. A check
+# from another slot of the host waits until the prefix is in the host's
+# store and record; another host
 # resumes from the prefix the cache holds until the upload ends, and then
 # from the new one.  Every other action, and every action without the flag,
 # uploads before its result as before.
@@ -121,8 +122,6 @@ worker() {
   local name=$1 slot=$2
   shift 2
   mount_slot "$slot"
-  # $stamp, if set: where to note when the action was launched.
-  [[ -z "${stamp:-}" ]] || date +%s.%N > "$stamp"
   set +e
   HOLBUILD_CACHE=$root "$HOLBUILD_BIN" --remote-cache "$url" exec-action "$spec" --share-heaps \
     --cache-limit-gb 1000 --result "$tmpdir/$name.result" "$@" > "$tmpdir/$name.log" 2>&1
@@ -151,7 +150,21 @@ start() {
   pid_of[$name]=$!
   action_pids+=("$!")
   for _ in $(seq 1 30000); do
-    [[ -e "$tmpdir/$name.pause/reached" ]] && { unmount_slot "$slot"; return; }
+    if [[ -e "$tmpdir/$name.pause/reached" ]]; then
+      if [[ ${pause_env:-} == HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE ]]; then
+        for _ in $(seq 1 500); do
+          [[ -s "$tmpdir/$name.result" ]] && break
+          sleep 0.01
+        done
+        if [[ ! -s "$tmpdir/$name.result" ]]; then
+          echo "$name reached the save but did not answer" >&2
+          cat "$tmpdir/$name.log" >&2
+          exit 1
+        fi
+      fi
+      unmount_slot "$slot"
+      return
+    fi
     if ! kill -0 "${pid_of[$name]}" 2>/dev/null; then
       set +e
       wait "${pid_of[$name]}"
@@ -316,23 +329,19 @@ not_pending v2
 base=$(steps v2)
 [[ -n "$base" ]] || { echo "v2 resumed from no failed prefix" >&2; cat "$tmpdir/v2.log" >&2; exit 1; }
 
-# With it, the failure answers first: its prefix is in the host's record,
-# naming its attempt, before the result, and not in the cache until the
-# upload ends.
+# With it, the failure answers before uploading its prefix. Once staged,
+# the prefix is in the host's record, naming its attempt, while the cache
+# still has the older prefix.
 write_t 4
 export_t v4p --no-checkpoint-saves
 probe_spec=$spec
 write_t 3
 export_t v3
 start v3 a1
-# A probe from another slot, launched within 50 ms of the result, resumes
-# from the record, not from the older prefix the cache holds, and leaves the
-# record as it was.  The checks of v3 wait until it is launched.
+# A probe from another slot resumes from the record while the upload is
+# paused and leaves the record as it was.
 v3_record=$(< "$(record host-a)")
-stamp=$tmpdir/probe-a.launch probe probe-a a2
-launch_ms=$(awk -v r="$(stat -c %.9Y "$tmpdir/v3.result")" '{ printf "%d", ($1 - r) * 1000 }' "$tmpdir/probe-a.launch")
-echo "probe-a launched $launch_ms ms after v3's result"
-[[ "$launch_ms" -le 50 ]] || { echo "probe-a launched $launch_ms ms after v3's result, wanted at most 50" >&2; exit 1; }
+probe probe-a a2
 failed v3 3
 pending v3
 rec=$(record host-a)
@@ -763,3 +772,51 @@ probe_spec=$spec
 probe cold-slow d1
 failed cold-slow 24
 from cold-slow cache 22
+
+# The previous check's diagnostic is ready even when its save hasn't run.
+# Replacing the slot mount leaves the paused process in place but gives the
+# next action its own root, with the same store paths as on a fleet host.
+write_t 26
+export_t after-save --no-checkpoint-saves
+probe_spec=$spec
+write_t 25
+export_t saving
+pause_env=HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE start saving a1 --last-host
+[[ -e "$tmpdir/saving.pause/reached" ]] || { cat "$tmpdir/saving.log" >&2; exit 1; }
+pending saving
+saving_log=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/saving.result")
+require_grep 'holbuild failed tactic top input goal:' "$tmpdir/remote/cas/$saving_log"
+require_grep '^Uncaught exception:.*25 failure' "$tmpdir/remote/cas/$saving_log"
+require_grep '^holbuild hol-phases .*failure-ready=1' "$tmpdir/remote/cas/$saving_log"
+
+mount_slot a2
+HOLBUILD_CACHE=$root "$real_bin" --remote-cache "$url" exec-action "$probe_spec" --share-heaps \
+  --cache-limit-gb 1000 --result "$tmpdir/cancelled.result" --last-host > "$tmpdir/cancelled.log" 2>&1 &
+follower_pid=$!
+action_pids+=("$follower_pid")
+for _ in $(seq 1 500); do
+  grep -q "waiting for this host's failed prefix" "$tmpdir/cancelled.log" && break
+  sleep 0.01
+done
+require_grep "waiting for this host's failed prefix" "$tmpdir/cancelled.log"
+[[ ! -e "$tmpdir/cancelled.result" ]]
+kill -TERM "$follower_pid"
+for _ in $(seq 1 200); do
+  kill -0 "$follower_pid" 2>/dev/null || break
+  sleep 0.01
+done
+if kill -0 "$follower_pid" 2>/dev/null; then
+  echo "cancelling the next edit did not release it while the prefix was saving" >&2
+  cat "$tmpdir/cancelled.log" >&2
+  exit 1
+fi
+wait "$follower_pid" || true
+reaped "$follower_pid"
+require_grep '^failure=unavailable$' "$tmpdir/cancelled.result"
+unmount_slot a2
+finish saving
+expect saving 1
+published saving ok
+probe after-save a2
+failed after-save 26
+from after-save record 25
