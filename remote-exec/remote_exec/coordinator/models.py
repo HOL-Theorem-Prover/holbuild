@@ -153,8 +153,8 @@ class Claim:
     max_heap_mb: int | None
     ahead_parents: tuple[AheadParent, ...] = ()  # empty unless the action was claimed ahead of these parents
     pipeline: bool = False  # build pipelined where the spec allows it; see Settings.pipeline
-    last_host: bool = False  # the claiming host ran the theory's latest action that saved checkpoints (_level 3)
-    checkout: str | None = None  # the checkout its batch named, if any; see Coordinator._theory_key
+    last_host: bool = False  # the claiming host ran the theory's latest action that saved checkpoints (level 3)
+    checkout: str | None = None  # the checkout its batch named, if any; see LocalityIndex.theory_key
 
 
 @dataclass(frozen=True)
@@ -326,7 +326,7 @@ class LocalityCounts:
     held_waits: int = 0
     held_ms_total: int = 0
     # Each build claim from a known host, with locality off too, counts once by the host of its theory's latest
-    # action that saved state (see Coordinator._level): claimed by it; none known; known but above the
+    # action that saved state (see LocalityIndex.level): claimed by it; none known; known but above the
     # scale-in line for the tier; claimed elsewhere after its hold ended; claimed elsewhere with no hold. Claims
     # elsewhere while it was kept also count when no claim of its for the tier was under way then (waiting, or
     # woken and trying); and from the end of the first hold left to another host, the milliseconds until it next

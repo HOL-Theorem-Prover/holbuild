@@ -33,6 +33,7 @@ from remote_exec.membership import REFRESH_SECONDS, Membership
 
 from . import sql
 from .hosts import HOST_REPORT_SECONDS, HostTracker
+from .locality import LocalityIndex
 from .models import (
     INFRA_FAILURES, MAX_LEASE_HOSTS, RAN_FAILURES,
     Settings, Amount as Amount, PhaseSeconds as PhaseSeconds,
@@ -76,14 +77,9 @@ RESUME_PHASES = ("resdepsn", "resctxn", "resfpn", "resboundary", "resstepn")
 # Running batches whose missing inputs the coordinator remembers at most, the oldest forgotten first.
 MAX_MISSING_BATCHES = 1_000
 # The queue sums the phase reports of workers' last this many seconds; at most MAX_PHASE_REPORTS are kept.
-# Placement for locality (see Coordinator._local_entry): how many theories and dependency contexts the coordinator
-# remembers per host, for how long after the host's last worker went quiet, and theories' contexts in all; how many
-# entries of a claim's band it looks past the head, which is also how many times a batch may be passed over; and how
-# long a build is left for a kept host holding it once a claim from a host holding less first found it (see _held).
-HOST_LOCALITY_KEYS = 2048
-HOST_KEYS_SECONDS = 1800
-MAX_THEORY_DEPS = 10_000
+# How many entries of a claim's band locality looks past the head, also the most times a batch may be passed over.
 LOCALITY_WINDOW = 8
+# How long a build is left for a kept holder after a claim from a host holding less first found it (see _held).
 LOCALITY_HOLD_SECONDS = 0.5
 # How long at most a build is left for the host whose upload of its theory's newest saved state is pending (see
 # Coordinator._held): the p99 of the `share` phase of failing builds measured on a fleet, 9.3 s over 3,070 of them
@@ -119,11 +115,6 @@ class ResultMismatch(ValueError):
 def _publication_cap(key: str) -> float:
     # A theory key contains its package separator. A dependency key is a SHA-256.
     return PUBLICATION_CAP_SECONDS if ":" in key else DEPS_PUBLICATION_CAP_SECONDS
-
-
-def _plain_theory(key: str) -> str:
-    """The theory of a locality key (see Coordinator._theory_key); a theory has no whitespace (formats.THEORY)."""
-    return key.split(" ", 1)[0]
 
 
 def burst_demand(counts: QueueCounts, warm_workers: int, max_burst_workers: int, run_slots: int = 30) -> int:
@@ -336,25 +327,13 @@ class Coordinator:
         self.missing_inputs: dict[UUID, dict[str, list[str]]] = {}
         # Live burst slots sampled over the demand replay window, oldest first.
         self.live_slots: deque[tuple[datetime, int]] = deque()
-        # For locality, also in memory: the dependency context (deps-key) workers last reported for each theory; the
-        # theories each host last ran and their contexts, least recent first, and when the host last had a worker
-        # seen lately; the times a batch and tier was passed over for them; each batch and tier a claim left for its
-        # holders, with when, until when and for which hosts (see _held); the ready builds the last count found; and
-        # what locality did. See _local_entry.
-        self.theory_deps: dict[str, str] = {}
-        self.host_keys: dict[str, dict[str, None]] = {}
-        # The host of each theory's latest finished action that saved state (not a cache hit), least recent first;
-        # and since when each such host has had a build of its left to another host after the build's hold ended:
-        # the end of the first such hold, until it next claims one (see _count_claim).
-        self.last_host: dict[str, str] = {}
+        self.locality_index = LocalityIndex()
         # A pending publication by theory/checkout or by dependency context (see _learn_locality).
         self.publications: dict[str, dict[UUID, Publication]] = {}
         # The builds held for a pending publication during their current hold, counted once leased (see _held).
         self.publication_holds: set[tuple[UUID, str]] = set()
-        # The checkout each batch that named one came from, least recent first; see _theory_key.
-        self.batch_checkout: dict[UUID, str] = {}
+        # First expired hold for each last host, until the host next claims a build.
         self.last_missed: dict[str, float] = {}
-        self.keys_seen: dict[str, datetime] = {}
         self.passed_over: dict[tuple[UUID, str], int] = {}
         # When the claim contention line last logged a batch and tier passed over; see _contention.
         self.contention_logged: dict[tuple[UUID, str], float] = {}
@@ -421,13 +400,10 @@ class Coordinator:
         The batch is stored under ``batch_id``, a new id if None. A batch already stored under it is kept as it is,
         and its id returned: that is a client's retry of a submission whose answer it never got. A retry that comes
         while the first submission is still storing waits for it. ``checkout`` names the client checkout the batch
-        came from, which its theories' locality is kept per (see _theory_key)."""
+        came from, which its theories' locality is kept per (see LocalityIndex.theory_key)."""
         batch_id = batch_id or uuid4()
         if checkout is not None:
-            self.batch_checkout.pop(batch_id, None)
-            self.batch_checkout[batch_id] = checkout
-            if len(self.batch_checkout) > MAX_THEORY_DEPS:
-                del self.batch_checkout[next(iter(self.batch_checkout))]
+            self.locality_index.remember_checkout(batch_id, checkout)
         parents: defaultdict[str, int] = defaultdict(int)
         for child, _ in batch.edges:
             parents[child] += 1
@@ -634,7 +610,8 @@ class Coordinator:
                             self.hosts.lease(claimed.attempt_token, host_id, worker, tiers)
                         claimed = await self._answered(claimed, disconnected)
                         if claimed is not None:
-                            self._ran_on(host_id, self._theory_key(claimed.batch_id, claimed.theory))
+                            theory = self.locality_index.theory_key(claimed.batch_id, claimed.theory)
+                            self.locality_index.ran_on(host_id, theory)
                         return claimed
                     remaining = deadline - loop.time()
                     if remaining <= 0:
@@ -697,7 +674,8 @@ class Coordinator:
                         self.hosts.lease(claimed.attempt_token, host_id, worker, tiers)
                     claimed = await self._answered(claimed, disconnected)
                     if claimed is not None and host_id is not None:
-                        self._ran_on(host_id, self._theory_key(claimed.batch_id, claimed.theory))
+                        theory = self.locality_index.theory_key(claimed.batch_id, claimed.theory)
+                        self.locality_index.ran_on(host_id, theory)
                     return claimed
                 woken = loop.create_future()
                 if (self.made_ready, self.ahead_changes if ahead else 0) == seen:
@@ -792,18 +770,21 @@ class Coordinator:
                     row, held_until, stopped = await self._claim_build(conn, ranking, ctx, outranked)
                     if row is not None:
                         last_host = (
-                            host_id is not None and self._level(host_id, self._theory_key(row.batch_id, row.theory)) == 3
+                            host_id is not None
+                            and self.locality_index.level(
+                                host_id, self.locality_index.theory_key(row.batch_id, row.theory)
+                            ) == 3
                         )
                         claimed = await self._lease(conn, row, ctx.worker, last_host=last_host)
             except BaseException:
                 if row is not None and row.hold is not None:  # the build stays ready
-                    ranking.theories.setdefault(row.hold[0], self._theory_key(row.batch_id, row.theory))
+                    ranking.theories.setdefault(row.hold[0], self.locality_index.theory_key(row.batch_id, row.theory))
                     self._put_back_hold(*row.hold)
                 raise
             if row is not None:
                 if row.hold is not None and row.hold[0] in self.publication_holds:
                     self.publication_holds.discard(row.hold[0])
-                    if row.hold[1][2] == self._theory_key(row.batch_id, row.theory):
+                    if row.hold[1][2] == self.locality_index.theory_key(row.batch_id, row.theory):
                         waited = asyncio.get_running_loop().time() - row.hold[1][0]
                         self.locality.pending_held += 1
                         self.locality.pending_held_ms_total += round(waited * 1000)
@@ -978,7 +959,8 @@ class Coordinator:
         )
         return Claim(
             token, row.batch_id, row.spec_sha256, row.input_key, row.theory, self.settings.lease_seconds, row.max_heap_mb,
-            ahead_parents, self.settings.pipeline and bool(pipelined), last_host, self.batch_checkout.get(row.batch_id),
+            ahead_parents, self.settings.pipeline and bool(pipelined), last_host,
+            self.locality_index.batch_checkout.get(row.batch_id),
         )
 
     async def _claim_ahead(
@@ -1310,7 +1292,7 @@ class Coordinator:
                 if hold is not None:
                     self._put_back_hold((batch_id, tier), hold)
                 raise
-            theory_key = None if row is None else self._theory_key(batch_id, row.theory)
+            theory_key = None if row is None else self.locality_index.theory_key(batch_id, row.theory)
             if row is not None and only_held and (hold is None or theory_key != hold[2]):
                 row = None  # another build of the batch; the lock ends with the transaction
             self.passed_over.pop((batch_id, tier), None)
@@ -1498,7 +1480,7 @@ class Coordinator:
         hold = self.holds.get(key)
         if hold is not None and asyncio.get_running_loop().time() < hold[1] and hold[2] == theory:
             return hinted if self._held_here(ranking, key, host_id, kept) else None
-        if self._best_level(theory, key[1], host_id, kept) > self._level(host_id, theory):
+        if self._best_level(theory, key[1], host_id, kept) > self.locality_index.level(host_id, theory):
             return None
         return hinted if hinted[:2] == entry[:2] else None
 
@@ -1521,11 +1503,12 @@ class Coordinator:
         than it holds of ``entry``'s and no other kept host holds more of it (_holds_most). Each candidate may be
         passed over LOCALITY_WINDOW times, so no batch waits for long. Only a host below the scale-in line (``kept``)
         does: the others are to empty when demand falls."""
-        if not self.settings.locality or host_id is None or not self.host_keys.get(host_id):
+        index = self.locality_index
+        if not self.settings.locality or host_id is None or not index.host_keys.get(host_id):
             return None
         head = entry.key
         theory = ranking.theories.get(head)
-        mine = 0 if theory is None else self._level(host_id, theory)
+        mine = 0 if theory is None else index.level(host_id, theory)
         if mine == 3 or self.passed_over.get(head, 0) >= LOCALITY_WINDOW or self._hold_ended(ranking, head):
             return None
         band = heapq.nsmallest(
@@ -1538,7 +1521,8 @@ class Coordinator:
         local = None
         for e in band:
             t = ranking.theories.get(e.key)
-            if t is not None and (level := self._level(host_id, t)) > mine and self._holds_most(host_id, t, e.tier, kept):
+            if (t is not None and (level := index.level(host_id, t)) > mine
+                    and self._holds_most(host_id, t, e.tier, kept)):
                 local, mine = e, level
                 if level == 3:
                     break
@@ -1604,7 +1588,7 @@ class Coordinator:
         theory = ranking.theories.get(entry.key)
         if not self.settings.locality or host_id is None or theory is None:
             return False
-        mine = self._level(host_id, theory)
+        mine = self.locality_index.level(host_id, theory)
         return mine != 3 and self._best_level(theory, entry.tier, host_id, kept) > mine
 
     def _hold_ended(self, ranking: "Ranking", head: tuple[UUID, str]) -> bool:
@@ -1630,12 +1614,12 @@ class Coordinator:
         """The tiers of ``tiers`` of builds held (see _held) whose holds haven't ended and whose theories ``host_id``
         holds some of, for a claim from ``host_id`` that wasn't woken: it looks for a build of each held for its host
         (_held_entry), by the scale-in line of the ranking it claims from."""
-        if not self.settings.locality or host_id is None or not self.host_keys.get(host_id):
+        if not self.settings.locality or host_id is None or not self.locality_index.host_keys.get(host_id):
             return frozenset()
         now = asyncio.get_running_loop().time()
         return frozenset(
             tier for (_, tier), hold in self.holds.items()
-            if now < hold.until and tier in tiers and self._level(host_id, hold.theory) > 0
+            if now < hold.until and tier in tiers and self.locality_index.level(host_id, hold.theory) > 0
         )
 
     def _held_entry(
@@ -1658,7 +1642,7 @@ class Coordinator:
             key = e.key
             if key in ranking.exhausted or not self._held_here(ranking, key, host_id, kept):
                 return 0
-            return self._level(host_id, ranking.theories[key])
+            return self.locality_index.level(host_id, ranking.theories[key])
 
         best, most = None, level(entry)
         for e in ranking.heap:
@@ -1714,7 +1698,7 @@ class Coordinator:
             return
         # The most any kept host holds, this one's included: a build held for this host is held for no other.
         if (best := self._best_level(theory, entry.tier, "", kept)) > 0:
-            holders = {h for h in kept(entry.tier) if h != host_id and self._level(h, theory) == best}
+            holders = {h for h in kept(entry.tier) if h != host_id and self.locality_index.level(h, theory) == best}
             self._wake_holder(entry.tier, head[0], theory, holders)
 
     def _wake_holder(self, tier: str, batch_id: UUID, theory: str, holders: set[str]) -> None:
@@ -1733,35 +1717,18 @@ class Coordinator:
             self.claim_waiters.remove(waiter)
             self.locality.wakes += 1
 
-    def _theory_key(self, batch_id: UUID, theory: str) -> str:
-        """The key ``theory`` of batch ``batch_id`` has in locality (host_keys, last_host, holds, wakes, the ranking's
-        theories): the theory and, when the batch named one, its checkout, so that a checkout's checks of a theory
-        follow its own last host rather than that of any checkout of the theory. Its dependency context (theory_deps)
-        is the theory's, whatever the checkout (_plain_theory)."""
-        checkout = self.batch_checkout.get(batch_id)
-        return theory if checkout is None else f"{theory} {checkout}"
-
-    def _level(self, host_id: str, theory: str) -> int:
-        """What ``host_id`` holds of ``theory``: 3 its newest checkpoints, as the theory's latest finished action that
-        saved them ran there; 2 its checkpoints, as the theory ran there; 1 only its dependency context, as a
-        theory sharing it ran there; 0 neither (or the context isn't known yet)."""
-        keys = self.host_keys.get(host_id)
-        if not keys:
-            return 0
-        if theory in keys:
-            return 3 if self.last_host.get(theory) == host_id else 2
-        deps = self.theory_deps.get(_plain_theory(theory))
-        return 1 if deps is not None and deps in keys else 0
-
     def _best_level(self, theory: str, tier: str, host_id: str, kept: Callable[[str], set[str]]) -> int:
-        """The most of ``theory`` (_level) a host below the scale-in line other than ``host_id`` that takes ``tier``
-        and has memory (HostTracker.memory_short) holds. Compute the line only if another host has locality."""
-        if not any(self._level(h, theory) for h in self.host_keys if h != host_id):
+        """Best locality among other kept hosts that take ``tier`` and have memory (HostTracker.memory_short).
+
+        Compute the scale-in line only if another host has locality.
+        """
+        index = self.locality_index
+        if not any(index.level(h, theory) for h in index.host_keys if h != host_id):
             return 0
         return max(
             (
                 level for h in kept(tier)
-                if h != host_id and (level := self._level(h, theory)) and not self.hosts.memory_short(h, self.clock)
+                if h != host_id and (level := index.level(h, theory)) and not self.hosts.memory_short(h, self.clock)
             ),
             default=0,
         )
@@ -1769,7 +1736,7 @@ class Coordinator:
     def _holds_most(self, host_id: str, theory: str, tier: str, kept: Callable[[str], set[str]]) -> bool:
         """Whether ``host_id`` is below the scale-in line and holds some of ``theory`` and no less of it than any
         other kept host that takes ``tier``, so a build of it isn't left for another host."""
-        mine = self._level(host_id, theory)
+        mine = self.locality_index.level(host_id, theory)
         return mine > 0 and host_id in kept(tier) and mine >= self._best_level(theory, tier, host_id, kept)
 
     def _count_claim(
@@ -1781,15 +1748,15 @@ class Coordinator:
         if (missed := self.last_missed.pop(host_id, None)) is not None:
             self.locality.last_reclaims += 1
             self.locality.last_reclaim_ms_total += round((now - missed) * 1000)
-        mine = self._level(host_id, theory)
-        last = self.last_host.get(theory)
-        deps = self.theory_deps.get(_plain_theory(theory))
+        mine = self.locality_index.level(host_id, theory)
+        last = self.locality_index.last_host.get(theory)
+        deps = self.locality_index.deps_key(theory)
         if any(upload.host == host_id for key in (theory, deps) if key is not None
                for upload in self.publications.get(key, {}).values()):
             self.locality.pending_hit += 1
         if mine == 3:
             self.locality.last_hit += 1
-        elif last is None or self._level(last, theory) != 3:
+        elif last is None or self.locality_index.level(last, theory) != 3:
             self.locality.last_unknown += 1
         elif last not in kept(tier):
             self.locality.last_above_line += 1
@@ -1812,37 +1779,20 @@ class Coordinator:
         else:
             self.locality.unheld += 1
 
-    def _ran_on(self, host_id: str, theory: str) -> None:
-        """Note that ``host_id`` runs an action of ``theory``, so holds its checkpoints and its dependency context, if
-        known, from now on."""
-        keys = self.host_keys.setdefault(host_id, {})
-        for key in (self.theory_deps.get(_plain_theory(theory)), theory):
-            if key is not None:
-                keys.pop(key, None)
-                keys[key] = None
-        while len(keys) > HOST_LOCALITY_KEYS:
-            del keys[next(iter(keys))]
-
     def _learn_locality(self, host_id: str, theory: str, result: Result, token: UUID, *, build: bool) -> None:
         """Take the dependency context ``result`` reports for ``theory``, which ran on ``host_id``, and the host as the
-        theory's last (see _level) if the action was a ``build`` that saved checkpoints: a checkpoint target, or one
-        whose exec-action failed with a prefix to save; not a run, which only loads the theory, a cache hit, a
-        passing non-target, one killed before it wrote a record (which the worker wrote, with no input key) unless a
-        target, or one under no-checkpoint-saves or skip-checkpoints. A host that failed an action for its own reasons,
+        theory's last (see LocalityIndex.level) if the action was a ``build`` that saved checkpoints: a checkpoint
+        target, or one whose exec-action failed with a prefix to save; not a run, which only loads the theory, a
+        cache hit, a passing non-target, one killed before it wrote a record (which the worker wrote, with no
+        input key) unless a target, or one under no-checkpoint-saves or skip-checkpoints. A host that failed an action for its own reasons,
         or ran out of memory for it (a memory failure other than Poly/ML's own heap running out), forgets the action's
         theory and context, so its retry isn't sent back there, nor waits for the host whose memory is taken.
 
         The theory's pending publication (see _register_publication) is replaced by a later build making a host its
         last, with that build's own if its result has ``publication=pending`` (attempt ``token``), and ends as lost
         when a failure of the host's own clears it as the theory's last host."""
-        plain = _plain_theory(theory)
-        learned = self.theory_deps.get(plain)
-        if result.deps_key is not None:
-            self.theory_deps.pop(plain, None)
-            self.theory_deps[plain] = result.deps_key
-            if len(self.theory_deps) > MAX_THEORY_DEPS:
-                del self.theory_deps[next(iter(self.theory_deps))]
-        keys = self.host_keys.get(host_id, {})
+        learned = self.locality_index.remember_deps(theory, result.deps_key)
+        keys = self.locality_index.host_keys.get(host_id, {})
         host_memory = result.failure == "memory" and result.memory_cause != "poly-out-of-store"
         if result.status == "failed" and (result.failure in INFRA_FAILURES or host_memory):
             for key in {theory, learned, result.deps_key} - {None}:
@@ -1852,17 +1802,13 @@ class Coordinator:
                 for upload in local_uploads:
                     self._end_publication(upload, "lost")
                 keys.pop(key, None)
-            if self.last_host.get(theory) == host_id:
-                del self.last_host[theory]
+            self.locality_index.forget_saver(host_id, theory)
         elif result.status != "failed" or result.failure in RAN_FAILURES:
-            self._ran_on(host_id, theory)
+            self.locality_index.ran_on(host_id, theory)
             prefix = result.status == "failed" and result.input_key is not None
             saved = prefix or (result.checkpoint_target and result.status != "cached")
             if build and saved and result.checkpoint_saves:
-                self.last_host.pop(theory, None)
-                self.last_host[theory] = host_id
-                if len(self.last_host) > MAX_THEORY_DEPS:
-                    del self.last_host[next(iter(self.last_host))]
+                self.locality_index.remember_saver(host_id, theory)
                 if result.publication_pending and not result.publication_deps:
                     self._register_publication(theory, host_id, token)
                 elif (prefix_upload := self._prefix_publication(theory)) is not None:
@@ -1909,17 +1855,17 @@ class Coordinator:
                 hold = self.holds[head] = Hold(hold.start, min(hold.start + cap, publication.deadline),
                                                hold.theory, publication)
                 loop.call_at(hold.until, self._wake_at_hold_end, head, hold)
-            if hold.theory == key or self.theory_deps.get(_plain_theory(hold.theory)) == key:
+            if hold.theory == key or self.locality_index.deps_key(hold.theory) == key:
                 self._wake_holder(tier, batch_id, hold.theory, {host_id})
 
     def _pending_for(self, theory: str, tier: str, kept: Callable[[str], set[str]]) -> Publication | None:
         """Prefer the theory's newest prefix, then the oldest eligible upload of the dependency heap."""
         now = asyncio.get_running_loop().time()
         if (prefix := self._prefix_publication(theory)) is not None:
-            if (self.last_host.get(theory) == prefix.host and prefix.host in kept(tier)
+            if (self.locality_index.last_host.get(theory) == prefix.host and prefix.host in kept(tier)
                     and prefix.deadline > now and not self.hosts.memory_short(prefix.host, self.clock)):
                 return prefix
-        if (deps := self.theory_deps.get(_plain_theory(theory))) is not None:
+        if (deps := self.locality_index.deps_key(theory)) is not None:
             for upload in self.publications.get(deps, {}).values():
                 if (upload.deadline > now and not self.hosts.memory_short(upload.host, self.clock)
                         and self._holds_most(upload.host, theory, tier, kept)):
@@ -2084,9 +2030,11 @@ class Coordinator:
             for row in rows
         ]
         heapq.heapify(heap)
+        theory_key = self.locality_index.theory_key
         ranking = Ranking(
             at, forgotten, heap, {(row.batch_id, row.tier) for row in rows}, set(),
-            rows[0].running_priority if rows else 0, {(row.batch_id, row.tier): self._theory_key(row.batch_id, row.theory) for row in rows},
+            rows[0].running_priority if rows else 0,
+            {(row.batch_id, row.tier): theory_key(row.batch_id, row.theory) for row in rows},
             {(row.batch_id, row.tier): (row.critical_depth, row.descendant_count) for row in rows},
         )
         self._cap_priorities(ranking)
@@ -2141,13 +2089,16 @@ class Coordinator:
             compatible = [w for w in compatible if not self._tail_host(w[1], kept)]
         waiter = min(compatible, key=lambda w: w[1], default=None)
         if waiter is not None and theory is not None and self.settings.locality:
-            level = self._level(waiter[1].host_id, theory)
-            holders = [w for w in compatible if self._level(w[1].host_id, theory) > level]
+            holder_level = self.locality_index.level
+            level = holder_level(waiter[1].host_id, theory)
+            holders = [w for w in compatible if holder_level(w[1].host_id, theory) > level]
             if holders and kept is None:
                 kept = self._kept_hosts(1, tier, ahead=ahead)
             holders = [w for w in holders if kept is not None and w[1].host_id in kept]
-            best = max((self._level(w[1].host_id, theory) for w in holders), default=0)
-            local = min((w for w in holders if self._level(w[1].host_id, theory) == best), key=lambda w: w[1], default=None)
+            best = max((holder_level(w[1].host_id, theory) for w in holders), default=0)
+            local = min(
+                (w for w in holders if holder_level(w[1].host_id, theory) == best), key=lambda w: w[1], default=None
+            )
             if local is not None:
                 waiter = local
                 self.locality.wakes += 1
@@ -2615,7 +2566,7 @@ class Coordinator:
             self.hosts.record_result(leased[0], batch_id, result, self.clock)
             self._end_quarantined_publications(leased[0])
             self._learn_locality(
-                leased[0], self._theory_key(batch_id, action.theory), result, token,
+                leased[0], self.locality_index.theory_key(batch_id, action.theory), result, token,
                 build=action.action_class == "build",
             )
         self._batch_changed(batch_id)
@@ -2833,7 +2784,8 @@ class Coordinator:
             if any(row.action_class == "run" for row in made_ready):
                 self._runs_changed()
             for row in made_ready:
-                self._wake_claim(row.tier, batch_id=batch_id, theory=self._theory_key(batch_id, row.theory))
+                theory = self.locality_index.theory_key(batch_id, row.theory)
+                self._wake_claim(row.tier, batch_id=batch_id, theory=theory)
         requeued = False
         for parents in candidates.values():
             for parent, ac_key in parents:
@@ -3064,25 +3016,9 @@ class Coordinator:
     def _forget_silent_hosts(self, now: datetime) -> None:
         self.hosts.forget_silent(now)
         self.ahead_workers = {(h, w) for h, w in self.ahead_workers if w in self.hosts.workers.get(h, ())}
-        # A host's theories and contexts outlast a quiet spell of its workers, as when they are replaced on the same
-        # host, for HOST_KEYS_SECONDS; meanwhile it isn't below the scale-in line, so no work is left for it.
-        for host in self.hosts.workers:
-            self.keys_seen[host] = now
-        if gone := [
-            host for host in self.host_keys
-            if (now - self.keys_seen.setdefault(host, now)).total_seconds() >= HOST_KEYS_SECONDS
-        ]:
-            # Counted for the drain handoff's case: contexts that leave with their host while no host below the
-            # scale-in line holds them.
-            kept = set().union(*(self.host_keys.get(host, {}).keys() for host in self._kept_hosts()))
-            for host in gone:
-                keys = self.host_keys.pop(host)
-                self.locality.hosts_left += 1
-                self.locality.keys_left += len(keys)
-                self.locality.keys_lost += sum(key not in kept for key in keys)
-        self.keys_seen = {host: at for host, at in self.keys_seen.items() if host in self.host_keys}
+        self.locality_index.forget_silent(now, self.hosts.workers, self._kept_hosts, self.locality)
         self.hosts.forget_quarantines()
-        self.last_missed = {host: at for host, at in self.last_missed.items() if host in self.host_keys}
+        self.last_missed = {host: at for host, at in self.last_missed.items() if host in self.locality_index.host_keys}
         for upload in [p for p in self._publication_attempts() if p.host not in self.hosts.workers]:
             self._end_publication(upload, "lost")
 
