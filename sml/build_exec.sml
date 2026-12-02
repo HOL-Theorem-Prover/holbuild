@@ -14378,6 +14378,48 @@ fun record_lock_range fd byte ltype =
   ignore (Posix.IO.setlk (fd, Posix.IO.FLock.flock
     {ltype = ltype, whence = Posix.IO.SEEK_SET, start = byte, len = 1, pid = NONE}))
 
+(* Closing any descriptor of an fcntl lock file drops every range this
+   process holds on it. Reuse its descriptor through selection and upload. *)
+fun record_locks cancelled =
+  let
+    fun check_cancelled () =
+      if !cancelled then raise ActionFailed (UnavailableFailure, "interrupted") else ()
+    val record_fds = ref []
+    fun acquire_record path byte ltype wait =
+      let
+        val fd =
+          case List.find (fn (name, _) => name = path) (!record_fds) of
+              SOME (_, fd) => fd
+            | NONE =>
+                let
+                  val _ = ensure_parent path
+                  val fd = HolbuildFileLock.open_lock_file path
+                in
+                  HolbuildFileLock.set_close_on_exec fd;
+                  record_fds := (path, fd) :: !record_fds;
+                  fd
+                end
+        val follower = byte = 0 andalso ltype = Posix.IO.F_RDLCK
+        fun lock warned =
+          (if follower then check_cancelled () else ();
+           record_lock_range fd byte ltype;
+           SOME (fn () => record_lock_range fd byte Posix.IO.F_UNLCK))
+          handle OS.SysErr (_, SOME err) =>
+            if wait andalso not (!cancelled) andalso
+               (err = Posix.Error.acces orelse err = Posix.Error.again orelse err = Posix.Error.intr)
+            then
+              (if follower andalso not warned then
+                 HolbuildStatus.message_stdout "holbuild resume: waiting for this host's failed prefix\n"
+               else ();
+               ignore (Posix.Process.sleep (Time.fromMilliseconds 1));
+               lock true)
+            else (if follower then check_cancelled () else (); NONE)
+      in lock false end
+      handle OS.SysErr _ => NONE
+  in
+    {acquire = acquire_record, close = fn () => List.app (HolbuildFileLock.close_fd o #2) (!record_fds)}
+  end
+
 fun with_record_range acquire path byte ltype wait f =
   case acquire path byte ltype wait of
       NONE => NONE
@@ -17882,40 +17924,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
     val _ = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE cancel)
     fun check_cancelled () =
       if !cancelled then raise ActionFailed (UnavailableFailure, "interrupted") else ()
-    (* Closing any descriptor of an fcntl lock file drops every range this
-       process holds on it. Reuse its descriptor through selection and upload. *)
-    val record_fds = ref []
-    fun acquire_record path byte ltype wait =
-      let
-        val fd =
-          case List.find (fn (name, _) => name = path) (!record_fds) of
-              SOME (_, fd) => fd
-            | NONE =>
-                let
-                  val _ = ensure_parent path
-                  val fd = HolbuildFileLock.open_lock_file path
-                in
-                  HolbuildFileLock.set_close_on_exec fd;
-                  record_fds := (path, fd) :: !record_fds;
-                  fd
-                end
-        val follower = byte = 0 andalso ltype = Posix.IO.F_RDLCK
-        fun lock warned =
-          (if follower then check_cancelled () else ();
-           record_lock_range fd byte ltype;
-           SOME (fn () => record_lock_range fd byte Posix.IO.F_UNLCK))
-          handle OS.SysErr (_, SOME err) =>
-            if wait andalso not (!cancelled) andalso
-               (err = Posix.Error.acces orelse err = Posix.Error.again orelse err = Posix.Error.intr)
-            then
-              (if follower andalso not warned then
-                 HolbuildStatus.message_stdout "holbuild resume: waiting for this host's failed prefix\n"
-               else ();
-               ignore (Posix.Process.sleep (Time.fromMilliseconds 1));
-               lock true)
-            else (if follower then check_cancelled () else (); NONE)
-      in lock false end
-      handle OS.SysErr _ => NONE
+    val {acquire = acquire_record, close = close_record_locks} = record_locks cancelled
     val _ = HolbuildOffline.require_online "execute a remote action"
     val _ = HolbuildRemoteCache.fail_closed := true
     val start = Time.now ()
@@ -19665,7 +19674,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                 (failure, t0, writer)
               end
             end)
-    val _ = List.app (HolbuildFileLock.close_fd o #2) (!record_fds)
+    val _ = close_record_locks ()
     (* Past the action-root lock, the worker's next action can start in the
        root.  A worker draining after the result has a few seconds left for
        the publish, not for a cache scan or the writer.  The writer goes

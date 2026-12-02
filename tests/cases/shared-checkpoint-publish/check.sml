@@ -3,6 +3,7 @@ val _ = OS.FileSys.chDir root;
 use "sml/holbuild-script.sml";
 structure BE = HolbuildBuildExec;
 structure RC = HolbuildRemoteCache;
+val {acquire = acquire_record, ...} = BE.record_locks (ref false);
 fun env name = valOf (OS.Process.getEnv name);
 fun assert message ok = if ok then () else raise Fail message;
 val dir = env "PUBLISH_DIR";
@@ -52,7 +53,7 @@ fun checkpoint name =
                   else (OS.Process.sleep (Time.fromMilliseconds 10); wait ());
   in BE.write_text (dir ^ "/" ^ name ^ ".ready") "ready"; wait () end;
 val _ = checkpoint "publish";
-val _ = BE.publish_shared_checkpoints cache ctx
+val _ = BE.publish_shared_checkpoints acquire_record cache ctx
   {heap = SOME heap, files = [], stale = [], missing = if failing then [bad] else [], poisoned = NONE, entry = NONE, prefix = NONE} NONE false BE.PublishNow;
 (* An edit can request the next action immediately after publication. Do
    this before repeat publication or repair, with no local files or store. *)
@@ -60,7 +61,7 @@ fun restore_latest () =
   let
     val _ = BE.remove_tree tree
     val _ = BE.remove_tree store
-    val restored = BE.restore_shared_checkpoints (RC.remote url) ctx true false false (fn _ => {other_ids = [], lost = []}) (fn _ => false)
+    val restored = BE.restore_shared_checkpoints acquire_record (RC.remote url) ctx true false false (fn _ => {other_ids = [], lost = []}) (fn _ => false)
     val latest = if failing then 11 else count - 1
   in
     assert "restored latest complete candidate"
@@ -70,7 +71,7 @@ fun restore_latest () =
 val _ = restore_latest ();
 val _ = checkpoint "published";
 (* Existing manifests skip all uploads. *)
-val _ = if failing then () else ignore (BE.publish_shared_checkpoints cache ctx
+val _ = if failing then () else ignore (BE.publish_shared_checkpoints acquire_record cache ctx
   {heap = SOME heap, files = [], stale = [], missing = [], poisoned = NONE, entry = NONE, prefix = NONE} NONE false BE.PublishNow);
 val _ = checkpoint "repeated";
 val _ = if failing then () else
@@ -83,7 +84,7 @@ val _ = if failing then () else
     val _ = BE.remove_file (dir ^ "/remote/ac/" ^ RC.remote_action_key key)
     val fresh = RC.remote url
     val _ = RC.remember_blob fresh {sha256 = heap, size = Position.toString (OS.FileSys.fileSize deps)}
-    val _ = BE.publish_shared_checkpoints fresh ctx {heap = SOME heap, files = [], stale = [], missing = [], poisoned = NONE, entry = NONE, prefix = NONE} NONE false BE.PublishNow
+    val _ = BE.publish_shared_checkpoints acquire_record fresh ctx {heap = SOME heap, files = [], stale = [], missing = [], poisoned = NONE, entry = NONE, prefix = NONE} NONE false BE.PublishNow
   in assert "un-restored manifests must not hide a missing blob" (BE.file_exists (dir ^ "/remote/cas/" ^ sha)) end;
 val _ = checkpoint "repaired";
 val _ = restore_latest ();
