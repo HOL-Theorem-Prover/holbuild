@@ -38,7 +38,7 @@ fun assert message condition = if condition then () else fail message
 
 val empty_tactic_boundary =
   ["boundary", "theorem", "marker", "marker", "29", "64", "64", "64", "64",
-   P.encode_proof_attrs [], "prefix", "false", ""]
+   P.encode_proof_attrs [], "prefix", ""]
 val _ = assert "recovered boundary retains its empty tactic field"
   (P.split (P.join empty_tactic_boundary) = empty_tactic_boundary)
 val _ = assert "empty recovered tactic can be read"
