@@ -37,7 +37,7 @@ from .models import (
     INFRA_FAILURES, MAX_LEASE_HOSTS, RAN_FAILURES,
     Settings, Amount as Amount, PhaseSeconds as PhaseSeconds,
     ActionStatus, BatchStatus, LocalityCounts, QueueCounts, QueueStatus, ScaleRun,
-    Hint, Hold, HostReport, HostStatus, MemoryAttempt, Quarantine,
+    Hint, Hold, HostReport, HostStatus, MemoryAttempt, Quarantine as Quarantine,
     PhaseReport, PhaseTotals, Publication, PublicationEnd,
     Claim, ClaimCtx, Claimed, Priority, RankEntry, Ranking,
     AheadParent, AheadRead, AheadTurn, Outranking,
@@ -624,8 +624,7 @@ class Coordinator:
         try:
             while True:
                 if host_id is not None and (quarantine := self.hosts.quarantine(host_id, self.clock)) is not None:
-                    # A quarantined host waits apart from the other claims, so it neither gets their wakes nor
-                    # holds them back, and claims once each PROBE_SECONDS while failures quarantine it.
+                    # Quarantined hosts wait outside the claim queue so they cannot delay other waiters.
                     self._pass_wake(woken)
                     woken = loop.create_future()
                     now = self.clock()
@@ -1966,18 +1965,10 @@ class Coordinator:
             self._end_publication(upload, "finished" if ok else "failed")
 
     def _kept_hosts(self, ready: int = 0, tier: str = "standard", *, ahead: bool = False) -> set[str]:
-        """The hosts below the scale-in line for work of ``tier``: in the order claims pack onto them (warm hosts,
-        then by rank, fullest burst hosts first, and id), the hosts not quarantined whose workers seen lately could
-        run the live leases and the ready builds (the last count's, or ``ready`` if more), and at least the warm
-        workers. High work, which only burst workers take, has a line of its own counting only burst workers: their
-        leases and the ready high builds. So do claims ``ahead``, which warm workers don't make: their line counts the
-        burst workers' leases, the ready builds of ``tier``'s line and the actions that may be claimed ahead (see
-        _ahead_ready), as a line with warm workers in it would keep their idle slots for work they never take, and
-        send no burst host claims ahead. A host's workers with no lease count only while they claim, or for
-        ``TURNAROUND_SECONDS`` after they were last seen, as between a result and the next claim, so one that doesn't
-        come back leaves no slot to wait for. A host short of memory counts only the workers it runs or that wait for
-        a claim, as the others wait for memory. A host above the line is to empty, so locality never sends it work and
-        its burst workers take no build a host below it could (see _defers, _wake_claim)."""
+        """Pack enough hosts for the tier's live leases and ready work, leaving other burst hosts to drain.
+
+        High and ahead claims exclude warm capacity because warm workers cannot take them.
+        """
         now = self.clock()
         high = tier == "high"
         burst_only = high or ahead
@@ -2003,7 +1994,6 @@ class Coordinator:
             reported = report[1].leases if report is not None and report[1].leases is not None and not burst_only else 0
             busy = leases[host_id] + waiting[host_id]
             short = report is not None and bool(report[1].memory_short)
-            # Its workers that take the work and claim now, and those back from a result lately.
             free, claiming = 0, 0
             for worker, (seen, w_tiers) in workers.items():
                 if (
@@ -2012,10 +2002,7 @@ class Coordinator:
                 ):
                     claiming += (host_id, worker) in self.claiming
                     free += (host_id, worker) in self.claiming or (now - seen).total_seconds() < TURNAROUND_SECONDS
-            # No floor of one, nor the host's last report, which no result updates: a host whose workers all stay
-            # away leaves no slot to wait for, and isn't kept. For claims ahead, a host short of memory counts the
-            # workers claiming ahead, which are past their wait for memory, rather than a floor of one, which its
-            # workers that don't claim ahead could hold.
+            # Only workers already past the memory wait can reserve a slot for ahead work.
             if short:
                 slots = max(reported, busy, leases[host_id] + claiming if ahead else 1)
             else:
@@ -2138,12 +2125,7 @@ class Coordinator:
     def _wake_claim(
         self, tier: str, *, ahead: bool = False, batch_id: UUID | None = None, theory: str | None = None
     ) -> None:
-        """Wake the best-ranked compatible claim, with FIFO ties, for an action of ``batch_id`` and ``theory`` made
-        ready, if it is for one: of those on hosts below the scale-in line that take ``tier``, the best-ranked that
-        hold the most of ``theory`` (see _local_entry), if more than the best-ranked claim's host. A build wake goes
-        to no burst host above the line (see _tail_host): the workers below it come back for the build; an ahead wake
-        to none above the line for claims ahead, unless the read of claims ahead is outdated. Only normal wakes count newly ready work; changes for capable claims
-        are recorded by _ahead_changed."""
+        """Wake the best compatible waiter, using locality only inside the scale-in line."""
         if not ahead:
             self.made_ready += 1
         compatible = [
@@ -2152,9 +2134,7 @@ class Coordinator:
             and self.hosts.quarantine(w[1].host_id, self.clock) is None
         ]
         kept: set[str] | None = None  # the line with the build made ready, computed once needed
-        # An ahead wake for a change since the last read of claims ahead (see _ahead_changed) can't count the actions
-        # the change made claimable ahead, so it goes to the best-ranked waiter, whose claim reads them and checks
-        # the line for claims ahead before it claims (see claim).
+        # With stale ahead counts, let the woken claim refresh the scale-in line.
         outdated = ahead and (self.ahead_read is None or self.ahead_read.changes != self.ahead_changes)
         if not outdated and any(self._known_burst(w[1]) for w in compatible):
             kept = self._kept_hosts(1, tier, ahead=ahead)
@@ -2176,13 +2156,7 @@ class Coordinator:
             self.claim_waiters.remove(waiter)
 
     def _defers(self, tier: str, rank: ClaimRank, *, ahead_only: bool) -> bool:
-        """Whether a claim ranked ``rank`` leaves ``tier`` to the better-ranked unwoken waiters that take it (those
-        that may claim ahead if ``ahead_only``), so polling workers don't spread work onto tail hosts: once one waits,
-        unless, for builds, fewer wait than there are builds of the tier a claim could take (see _count_ready), as
-        they can't take them all and a deferred claim sleeps until its recheck. A burst host above the scale-in line
-        (see _tail_host) leaves builds to the hosts below it whether or not their workers wait now: one that just
-        reported a result comes back for the next build, and the line takes in this host once there are more builds
-        than those hosts' workers can take, or they stay away. Claims ahead defer likewise to the line for them."""
+        """A burst host past the scale-in line defers even if kept workers are between claims."""
         if self._above_line(rank, tier, ahead=ahead_only):
             return True
         enough = 1 if ahead_only else max(1, self.claimable.get(tier, 0))
@@ -2198,7 +2172,6 @@ class Coordinator:
         return False
 
     def _known_burst(self, rank: ClaimRank) -> bool:
-        """Whether the claim ranked ``rank`` comes from a burst host whose workers the scale-in line counts."""
         return rank.burst and rank.host_id in self.hosts.workers
 
     def _tail_host(self, rank: ClaimRank, kept: set[str]) -> bool:
@@ -2225,8 +2198,6 @@ class Coordinator:
         return self._known_burst(rank) and self._tail_host(rank, self._kept_hosts(1, tier, ahead=ahead))
 
     def _waiter_rank(self, tiers: list[str], host_id: str | None, host_rank: int) -> ClaimRank:
-        """The rank of a claim of ``tiers`` from ``host_id`` as its host's workers are now, a burst host's of rank 0
-        as _burst_ranks has it; see _claim_rank."""
         if host_rank == 0 and host_id is not None and tiers[0] != "standard":
             host_rank = self._burst_ranks(self.clock()).get(host_id, 0)
         return _claim_rank(tiers, host_id, host_rank, len(self.hosts.workers.get(host_id or "", ())))
@@ -2236,11 +2207,7 @@ class Coordinator:
         return self._burst_ranks(self.clock()).get(host_id) == 2
 
     def _burst_ranks(self, now: datetime) -> dict[str, int]:
-        """The rank each burst host of rank 0 (On-Demand) packs at: the ``on_demand_burst_hosts`` with the most
-        workers seen lately (then by id) keep 0, ahead of Spot's 1; the others, On-Demand hosts started for workers
-        Spot couldn't launch hosts for, get 2, so claims fill Spot first and they empty and scale in once Spot is
-        back. Hosts not quarantined whose workers seen lately all take high work, and with a stored report: one with
-        none (its telemetry failed) keeps the rank its claims carry."""
+        """Keep baseline On-Demand hosts ahead of Spot and spillover hosts behind it."""
         on_demand: list[tuple[int, str]] = []
         for host_id, workers in self.hosts.workers.items():
             fresh = [
@@ -2360,10 +2327,6 @@ class Coordinator:
                 self._ahead_changed()  # their children may now be claimed ahead
 
     def report_host(self, report: HostReport) -> None:
-        """Take a worker's report of its host. A report without ``cpu_idle_pct`` keeps the host's last one, and one
-        without readings changes nothing, so the host's last readings keep their age. One saying the host is short
-        of memory ends the holds of builds waiting for its pending publications (_release_holds), as no build is
-        left for it now (_pending_for)."""
         if not self.hosts.report(report, self.clock):
             return
         self._end_quarantined_publications(report.id)
@@ -2375,11 +2338,7 @@ class Coordinator:
     def report_worker(
         self, host_id: str, worker: str, tiers: list[str], *, idle: bool = False, ahead: bool | None = None
     ) -> None:
-        """Note that ``worker``, claiming ``tiers``, runs on reported host ``host_id``, for the autoscaler's count of
-        the workers quarantined hosts hold, also before the host sent readings. An ``idle`` worker, claiming or
-        waiting to claim, runs no action: the leases still noted for it ended without its result, as when their batch
-        was cancelled, and are forgotten. A worker whose claim says whether it may claim ``ahead`` counts on the
-        scale-in line for claims ahead only if it may (see _kept_hosts)."""
+        """An idle worker's recorded leases ended without a result, for example on cancellation."""
         if idle:
             for token in [t for t, (h, w, _) in self.hosts.leases.items() if h == host_id and w == worker]:
                 del self.hosts.leases[token]
@@ -2391,9 +2350,7 @@ class Coordinator:
                 self.ahead_workers.discard((host_id, worker))
 
     def _burst_demand(self, counts: QueueCounts) -> int:
-        """``burst_demand`` with the workers of quarantined hosts left out of the capacity: their warm workers
-        don't count as warm, and while there is demand beyond the actions waiting ahead, which the burst workers
-        holding them meet, burst workers replace theirs."""
+        """Exclude quarantined capacity while keeping the burst slots for running ahead work."""
         warm, burst = self.hosts.quarantined_workers(self.clock)
         demand = burst_demand(
             counts, max(0, self.settings.warm_workers - warm), self.settings.max_burst_workers, self.settings.run_slots
@@ -2477,10 +2434,8 @@ class Coordinator:
         """
         # Forgotten only once the result is applied or dropped: a worker retries a completion that failed.
         leased = self.hosts.leases.get(token)
-        # A build holds its batch shared, so the builds of a batch finish at once, while a cancel, the deadline or
-        # the batch's end waits for them; a failure, which may retry, skip descendants or end the batch, holds it
-        # alone. Peak hints are raised once the result committed, outside its locks: many copies of one theory
-        # finishing together raise the same hint.
+        # Builds can finish concurrently. A failure, cancel, deadline or batch end takes its batch lock alone.
+        # Raise peak hints outside the batch locks: concurrent builds of the same theory raise the same hint.
         built = result.status != "failed"
         refunded = False  # an ``input-missing`` result that cost no attempt
         peaks: list[tuple[str, str, str, int, bool]] = []  # and whether each may lower the hint; see _record_peak
@@ -3107,9 +3062,6 @@ class Coordinator:
         )
 
     def _forget_silent_hosts(self, now: datetime) -> None:
-        """Drop the workers that didn't claim, report or heartbeat in the last ``HOST_REPORT_SECONDS``, and the hosts
-        with neither a report of readings nor such a worker in that time, making room for new ones, with what the
-        quarantine knows of them. A host whose workers can't read it stays known, its readings ageing."""
         self.hosts.forget_silent(now)
         self.ahead_workers = {(h, w) for h, w in self.ahead_workers if w in self.hosts.workers.get(h, ())}
         # A host's theories and contexts outlast a quiet spell of its workers, as when they are replaced on the same

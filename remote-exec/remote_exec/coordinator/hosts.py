@@ -9,9 +9,7 @@ from remote_exec.formats import DISK_FLOOR, Result
 
 from .models import INFRA_FAILURES, MAX_LEASE_HOSTS, RAN_FAILURES, HostReport, Quarantine
 
-# A host none of whose workers reported for this long is left out of the queue's hosts, and forgotten.
 HOST_REPORT_SECONDS = 120
-# Hosts the coordinator remembers at most; a report from another host beyond them is dropped.
 MAX_HOSTS = 1000
 QUARANTINE_FAILURES = 5
 PROBE_SECONDS = 60
@@ -19,18 +17,15 @@ PROBE_SECONDS = 60
 
 class HostTracker:
     def __init__(self) -> None:
-        # Only reports this coordinator process received.
         self.reports: dict[str, tuple[datetime, HostReport]] = {}
-        self.workers: dict[str, dict[str, tuple[datetime, tuple[str, ...]]]] = {}  # when seen, and its tiers
-        # The host, worker and tiers of each lease seen by this process, oldest first.
+        self.workers: dict[str, dict[str, tuple[datetime, tuple[str, ...]]]] = {}
         self.leases: dict[UUID, tuple[str, str, list[str]]] = {}
-        # Consecutive infrastructure failures and their batch (None if they span several), and the last probe.
+        # A streak's batch becomes None once failures span multiple batches.
         self.infra_streak: dict[str, tuple[int, UUID | None]] = {}
         self.probe_at: dict[str, datetime] = {}
         self._burst_host_peaks: dict[str, int] = {}
 
     def report(self, report: HostReport, clock: Callable[[], datetime]) -> bool:
-        """Keep fresh readings, retaining the previous CPU reading if this report omits it."""
         if report.memory_short is None:
             return False
         previous = self.reports.get(report.id)
@@ -60,9 +55,6 @@ class HostTracker:
             del self.leases[next(iter(self.leases))]
 
     def quarantine(self, host_id: str, clock: Callable[[], datetime]) -> Quarantine | None:
-        """Why host ``host_id`` gets no work, or None if it gets its share: its latest report, if fresh, has less
-        than DISK_FLOOR free, or its last QUARANTINE_FAILURES results were infrastructure failures. A host short
-        on disk gets out by reporting room; one that only fails, by a probe claim that succeeds."""
         entry = self.reports.get(host_id)
         if entry is not None and (clock() - entry[0]).total_seconds() < HOST_REPORT_SECONDS:
             free = entry[1].disk_free
@@ -77,9 +69,7 @@ class HostTracker:
         return count >= QUARANTINE_FAILURES and batch is None
 
     def record_result(self, host_id: str, batch_id: UUID, result: Result, clock: Callable[[], datetime]) -> None:
-        """Count ``result`` of batch ``batch_id`` from host ``host_id`` towards its quarantine. Only a result showing
-        the host ran the action ends a quarantine for failures, so another failed probe restarts its PROBE_SECONDS;
-        a failure that says nothing about the host, as loading ahead given up, leaves the count as it is."""
+        """Only evidence the action ran clears a failure quarantine."""
         failing = self._failing(host_id)
         if result.status != "failed" or result.failure in RAN_FAILURES:
             self.infra_streak.pop(host_id, None)
@@ -97,8 +87,7 @@ class HostTracker:
             self.probe_at[host_id] = clock()
 
     def quarantined_workers(self, clock: Callable[[], datetime]) -> tuple[int, int]:
-        """The warm and burst workers on quarantined hosts that hold no lease. One running an action stays
-        capacity for that action, which the queue counts as running, until it ends."""
+        """Leased workers still count toward capacity for their running actions."""
         busy = {(host_id, worker) for host_id, worker, _ in self.leases.values()}
         warm = burst = 0
         for host_id, workers in self.workers.items():
@@ -110,8 +99,6 @@ class HostTracker:
         return warm, burst
 
     def memory_short(self, host_id: str, clock: Callable[[], datetime]) -> bool:
-        """Whether the fresh report of ``host_id`` says it is short of memory: its workers wait for memory before
-        they claim, so a build left for it would wait while another host could run it now."""
         entry = self.reports.get(host_id)
         return (
             entry is not None and bool(entry[1].memory_short)
@@ -119,7 +106,6 @@ class HostTracker:
         )
 
     def forget_silent(self, now: datetime) -> None:
-        """Forget silent workers and hosts that have neither a fresh report nor a live worker."""
         self.workers = {
             host: fresh
             for host, workers in self.workers.items()
@@ -142,11 +128,10 @@ class HostTracker:
     def live_burst_slots(
         self, now: datetime, claiming: Set[tuple[str, str]], clock: Callable[[], datetime]
     ) -> int:
-        """The burst worker slots of the live burst hosts: those not quarantined with a burst worker seen in the last
-        ``HOST_REPORT_SECONDS``. Each counts the most burst workers it ran at once while live, so one a dip partly
-        drained still counts its full slots for a new wave. Running means holding a lease or claiming: a stopped
-        worker stays seen for a while and its replacement comes under a new name, so the workers seen would count
-        both."""
+        """Use peak concurrency on each live host so a partly drained host retains its slots.
+
+        Counting recent sightings would double-count restarted workers with new names.
+        """
         running = {(host, worker) for host, worker, _ in self.leases.values()} | claiming
         peaks: dict[str, int] = {}
         for host_id, workers in self.workers.items():
