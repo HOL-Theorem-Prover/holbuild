@@ -83,7 +83,7 @@ fun manifest_value text =
 
 fun optional_manifest_line name value =
   case value of
-      SOME text => [name ^ "=" ^ manifest_value text]
+      SOME text => [HolbuildKVCodec.field (name, manifest_value text)]
     | NONE => []
 
 fun metadata_manifest_lines ({created_at, source_repo, source_rev, hol_repo, hol_rev} : metadata) =

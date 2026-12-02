@@ -367,11 +367,7 @@ fun run_selected package requested =
       end
   end
 
-(* The inputs, outputs and .key file of each of PACKAGE's generators that
-   would not run again, as would none it depends on, each with its hash: the
-   hashes that found the generator up to date, so a file changed since
-   differs from them.  With them, the outputs of the generators that would
-   run. *)
+(* Keep the hashes that established freshness so later changes are visible. *)
 fun settled_files package =
   let
     val root = HolbuildProject.package_root package
