@@ -75,9 +75,7 @@ val ensure_dir = HolbuildFileUtil.ensure_dir
 val ensure_parent = HolbuildFileUtil.ensure_parent
 val remove_file = HolbuildFileUtil.remove_file
 
-fun read_text path =
-  let val input = TextIO.openIn path
-  in TextIO.inputAll input before TextIO.closeIn input end
+val read_text = HolbuildFileUtil.read_text
 
 fun write_text path text =
   let

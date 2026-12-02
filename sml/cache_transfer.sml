@@ -20,13 +20,6 @@ type destination =
     publish_blob : {hash : HolbuildCacheBackend.blob_hash,
                     src : HolbuildCacheBackend.local_path} -> HolbuildCacheBackend.publish_result }
 
-type entry_result =
-  { key : HolbuildCacheBackend.action_key,
-    blobs : int,
-    uploaded_blobs : int,
-    reused_blobs : int,
-    action : HolbuildCacheBackend.publish_result }
-
 fun unique_blobs manifest_text =
   let
     fun add (hash, hashes) =

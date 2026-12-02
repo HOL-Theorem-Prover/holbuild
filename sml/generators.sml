@@ -17,7 +17,7 @@ fun member x xs = List.exists (fn y => x = y) xs
 val ensure_dir = HolbuildFileUtil.ensure_dir
 val ensure_parent = HolbuildFileUtil.ensure_parent
 
-fun readable path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
+val readable = HolbuildFileUtil.readable
 
 fun read_text path =
   let

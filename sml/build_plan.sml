@@ -20,8 +20,6 @@ type node =
     extra_output_dir : string,
     key : string }
 
-type keyed_node = {node : node, input_key : string}
-
 datatype dependency_reason =
     ExtractedLoad
   | ExtractedHoldepMention
@@ -84,9 +82,7 @@ fun unique_strings values = rev (List.foldl add_unique [] values)
 fun normalize_path path = Path.mkCanonical path handle Path.InvalidArc => path
 
 fun path_components path = String.tokens (fn c => c = #"/" orelse c = #"\\") path
-fun path_has_suffix suffix path =
-  size path >= size suffix andalso
-  String.substring(path, size path - size suffix, size suffix) = suffix
+val path_has_suffix = HolbuildFileUtil.has_suffix
 
 fun validate_extra_output_decl node path =
   let
@@ -371,7 +367,7 @@ fun bootstrap_holdep_project_deps analysis lookup node =
     unique_nodes (List.filter not_self (List.concat (map lookup mentions)))
   end
 
-fun readable_path path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
+val readable_path = HolbuildFileUtil.readable
 
 fun external_load_available node name =
   List.exists
@@ -1106,13 +1102,13 @@ fun target_positions sources targets =
 
 fun kind_name source = HolbuildSourceIndex.kind_string (#kind source)
 
-fun readable path = OS.FileSys.access(path, [OS.FileSys.A_READ]) handle OS.SysErr _ => false
+val readable = HolbuildFileUtil.readable
 
 fun file_hash path =
   if readable path then HolbuildHash.file_sha256 path
   else raise Error ("extra dependency not found: " ^ path)
 
-fun is_dir path = FS.isDir path handle OS.SysErr _ => false
+val is_dir = HolbuildFileUtil.is_dir
 
 fun list_dir path =
   let

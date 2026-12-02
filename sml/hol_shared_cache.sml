@@ -35,7 +35,7 @@ val analyser_source_files =
 fun die msg = raise Error msg
 fun quote s = HolbuildHash.quote s
 val path_exists = HolbuildFileUtil.path_exists
-fun readable path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
+val readable = HolbuildFileUtil.readable
 fun executable path = FS.access(path, [FS.A_READ, FS.A_EXEC]) handle OS.SysErr _ => false
 
 val ensure_dir = HolbuildFileUtil.ensure_dir
@@ -455,9 +455,7 @@ fun release_lock (ToolchainLock lock) =
   (HolbuildFileLock.remove_file (lock_owner_path (HolbuildFileLock.path lock));
    HolbuildFileLock.release lock)
 
-fun write_file path text =
-  let val out = TextIO.openOut path
-  in HolbuildBoundedOutput.text (out, text); TextIO.closeOut out end
+val write_file = HolbuildFileUtil.write_text
 
 (* Every command that uses a toolchain holds a shared usage lease on it until
    the process exits, so toolchain GC never removes an entry in use. fcntl
