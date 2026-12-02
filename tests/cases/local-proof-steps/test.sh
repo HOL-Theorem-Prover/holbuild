@@ -149,6 +149,60 @@ require_grep '^[[:space:]]*1 = 1[[:space:]]*$' "$tmpdir/timeout-goal.log"
 require_grep 'from: theorem-context checkpoint after partial_left_' "$timeout_log"
 require_no_local_checkpoints "$tmpdir/steps"
 
+for kind in resume termination; do
+  case "$kind" in
+    resume)
+      decl='^Resume partial\[right\]:'
+      name='partial\[right\]'
+      tac='(event "LOCAL_RIGHT"; local_tac)'
+      ;;
+    termination)
+      decl='^Definition local_rec_def:'
+      name=local_rec_def
+      tac='local_measure >> simp \[\]'
+      ;;
+  esac
+  sed "s/$tac/ALL_TAC >> FAIL_TAC \"$kind failed\"/" \
+    "$project/src/AScript.sml" > "$script"
+  line=$(grep -n "$decl" "$script" | cut -d: -f1)
+  log="$tmpdir/$kind-failure.log"
+  if (cd "$tmpdir/steps" && "$HOLBUILD_BIN" build --no-cache ATheory) > "$log" 2>&1; then
+    echo "expected the local $kind to fail" >&2
+    exit 1
+  fi
+  require_grep "$kind: $name (line $line)" "$log"
+  require_grep "fragment: FAIL_TAC \"$kind failed\"" "$log"
+done
+
+cat > "$project/src/SkippedScript.sml" <<'SML'
+Theory Skipped
+Libs markerLib
+
+Theorem finished:
+  T
+Proof
+  ACCEPT_TAC TRUTH
+QED
+
+Resume finished[outer]:
+  FAIL_TAC "no outer goal"
+QED
+val _ = prove (``T``, ACCEPT_TAC TRUTH);
+
+local
+in
+Resume finished[inner]:
+  FAIL_TAC "no local goal"
+QED
+val _ = prove (``T``, ACCEPT_TAC TRUTH);
+end
+SML
+log="$tmpdir/skipped-resume.log"
+if ! (cd "$project" && "$HOLBUILD_BIN" build --no-cache SkippedTheory) > "$log" 2>&1; then
+  cat "$log" >&2
+  exit 1
+fi
+
 repeat_script="$project/src/RepeatedScript.sml"
 cat > "$repeat_script" <<'SML'
 Theory Repeated

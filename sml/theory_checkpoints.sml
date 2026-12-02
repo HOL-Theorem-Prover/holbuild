@@ -187,8 +187,7 @@ fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed
      ", plan_theorem = NONE : string option" ^
      ", trace_all = " ^ (if trace_all then "true" else "false") ^
      ", plan_only_marker = NONE : string option};",
-   "val holbuild_begin_theorem = HolbuildProofRuntime.begin_theorem;",
-   "val holbuild_save_theorem_context = HolbuildProofRuntime.save_theorem_context;"]
+   "val holbuild_begin_theorem = HolbuildProofRuntime.begin_theorem;"]
 
 (* A process resuming from a heap that holds the save runtime starts its
    share of the theory's CPU time here, as loading checkpoint_save_runtime.sml
@@ -398,7 +397,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                     emit (begin_theorem_line checkpoint)
                          "HolbuildProofRuntime.proof_ir_tactic (fn () => ("
                          ("))" ^ factories_arg factories)
-                         (if in_local then "" else "val _ = holbuild_save_theorem_context();\n")
+                         "val _ = HolbuildProofRuntime.finish_theorem_declaration();\n"
                   end
               in
                 case (defer checkpoint, #proof_ir_factories checkpoint) of

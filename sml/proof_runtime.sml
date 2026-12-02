@@ -856,17 +856,19 @@ fun begin_theorem (kind, name, start, tactic_text, context_path, context_ok,
     context_info_ref := (if context_path = "" then NONE else SOME (context_path, context_ok, depth))
   end
 
-fun save_theorem_context () =
-  case !context_info_ref of
-      NONE => ()
-    | SOME (context_path, context_ok, depth) =>
-        (context_info_ref := NONE;
-         if not (!checkpoint_enabled_ref andalso !context_checkpoints_ref) then ()
-         else
-           timed_hol_phase "holsave" (fn () =>
-             HolbuildCheckpointSaveRuntime.save_context_checkpoint
-               {label = "theorem_context", default_share = false, path = context_path,
-                ok_text = context_ok, depth = depth}))
+fun finish_theorem_declaration () =
+  (theorem_info_ref := NONE;
+   active_plan_ref := NONE;
+   case !context_info_ref of
+       NONE => ()
+     | SOME (context_path, context_ok, depth) =>
+         (context_info_ref := NONE;
+          if not (!checkpoint_enabled_ref andalso !context_checkpoints_ref) then ()
+          else
+            timed_hol_phase "holsave" (fn () =>
+              HolbuildCheckpointSaveRuntime.save_context_checkpoint
+                {label = "theorem_context", default_share = false, path = context_path,
+                 ok_text = context_ok, depth = depth})))
 
 (* Parse.pp_term rebuilds the printer's token splitter from the whole grammar
    for every term (about 17 ms each with vyper-hol's grammar), so a goal with
