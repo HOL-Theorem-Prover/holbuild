@@ -332,12 +332,7 @@ class LocalityCounts:
     last_not_waiting: int = 0
     last_reclaims: int = 0
     last_reclaim_ms_total: int = 0
-    # Publications a failing build reported pending (``publication=pending``: its result came before the upload of
-    # the saved state it left), by how each ended (see Coordinator._end_publication): the worker reported the upload
-    # finished or failed, a later saving build of the theory replaced it, its host was lost or quarantined, or
-    # PUBLICATION_CAP_SECONDS passed. Every end but finished leaves a follower an older saved state. Claims by the host
-    # of a live one; and builds left for it (see Coordinator._held), once claimed, and the milliseconds from their
-    # first hold to the claim.
+    # A worker may report the result before its saved state finishes uploading.
     pending_registered: int = 0
     pending_finished: int = 0
     pending_failed: int = 0
@@ -478,15 +473,12 @@ class Publication(NamedTuple):
 
 
 class Hold(NamedTuple):
-    """A build left for a holder, optionally extended for a pending upload."""
-
     start: float
     until: float
     theory: str
     publication: Publication | None = None
 
 
-# How a pending publication ended, each counted in LocalityCounts as ``pending_<end>``.
 PublicationEnd = Literal["finished", "failed", "replaced", "lost", "quarantined", "expired"]
 
 

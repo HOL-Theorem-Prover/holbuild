@@ -1182,8 +1182,7 @@ class Coordinator:
             if entry.key in ranking.exhausted:
                 continue
             priority, running, batch_id, tier = entry.neg_priority, entry.running, entry.batch_id, entry.tier
-            # A hint is for the first candidate of its build's priority only, of any tier, as a woken claim's; a
-            # build held for this host for the first candidate of ``held_tiers``.
+            # Try the wake hint or held tiers only on their first matching candidate.
             hinted, fits = None, False
             if hint is not None and priority == hint_priority:
                 hinted, hint = self._hinted_entry(ranking, entry, host_id, hint, kept), None
@@ -1211,7 +1210,6 @@ class Coordinator:
                 and outranked.deeper(local.batch_id, local.tier, ranking.depths.get(local.key))
             ):
                 local = None
-                # The claim takes only a held build of this tier: the head, if it is held here too, else none.
                 if tier in hint_only and not self._held_here(ranking, (batch_id, tier), host_id, kept):
                     held.append(entry)
                     continue
@@ -1491,19 +1489,7 @@ class Coordinator:
     def _held(
         self, ranking: "Ranking", entry: RankEntry, host_id: str | None, kept: Callable[[str], set[str]]
     ) -> float | None:
-        """When the hold of candidate ``entry`` for a host other than ``host_id`` ends, or None if a claim from
-        ``host_id`` may take it now.
-
-        A build is left for a host below the scale-in line (``kept``) that takes its tier and holds more of its
-        theory than ``host_id`` (LocalityIndex.level), for LOCALITY_HOLD_SECONDS from the first claim it was left by, or while
-        that host uploads a failed prefix or a fresh dependency heap (_pending_for), up to that publication's
-        cap from the first claim (see _end_publication). Each claim leaving it sets which, as the
-        publication and the scale-in line stand then, a hold live when the publication registered included. It is held
-        for the kept hosts holding the most of it (_holds_most), as they are when a claim from one comes (_held_here):
-        the scale-in line and what hosts hold move during a hold. Each claim leaving it wakes a claim waiting on one
-        of them, if one waits, and its end wakes the best-ranked waiting claim (_wake_at_hold_end), after which no claim
-        passes it over (_hold_ended). The hold ends with that time only, so no build waits longer, and needs a known
-        theory: a batch's next build after a claim from it has none until the next ranking read."""
+        """Reevaluate eligible hosts as their locality and the scale-in line change."""
         head = entry.key
         if not self._leaves(ranking, entry, host_id, kept):
             return None
@@ -1522,8 +1508,6 @@ class Coordinator:
     def _leaves(
         self, ranking: "Ranking", entry: RankEntry, host_id: str | None, kept: Callable[[str], set[str]]
     ) -> bool:
-        """Whether a claim from ``host_id`` leaves candidate ``entry`` to a kept host holding more of its theory,
-        while the hold that starts or has started (see _held) lasts."""
         theory = ranking.theories.get(entry.key)
         if not self.settings.locality or host_id is None or theory is None:
             return False
@@ -1531,8 +1515,7 @@ class Coordinator:
         return mine != 3 and self._best_level(theory, entry.tier, host_id, kept) > mine
 
     def _hold_ended(self, ranking: "Ranking", head: tuple[UUID, str]) -> bool:
-        """Whether the build of ``head`` that ``ranking`` knows was held for a holder (see _held) and its hold has
-        ended: it has waited its hold out, so no claim passes it over again."""
+        """An expired hold prevents further bypasses of the same theory."""
         hold = self.holds.builds.get(head)
         return (
             hold is not None and asyncio.get_running_loop().time() >= hold[1] and ranking.theories.get(head) == hold[2]
@@ -1541,8 +1524,6 @@ class Coordinator:
     def _held_here(
         self, ranking: "Ranking", key: tuple[UUID, str], host_id: str | None, kept: Callable[[str], set[str]]
     ) -> bool:
-        """Whether the build of ``key`` that ``ranking`` knows is held (see _held) for ``host_id``, a kept host
-        holding the most of its theory now, and its hold hasn't ended."""
         hold = self.holds.builds.get(key)
         return (
             hold is not None and asyncio.get_running_loop().time() < hold[1] and host_id is not None
@@ -1550,9 +1531,6 @@ class Coordinator:
         )
 
     def _held_for(self, tiers: list[str], host_id: str | None) -> frozenset[str]:
-        """The tiers of ``tiers`` of builds held (see _held) whose holds haven't ended and whose theories ``host_id``
-        holds some of, for a claim from ``host_id`` that wasn't woken: it looks for a build of each held for its host
-        (_held_entry), by the scale-in line of the ranking it claims from."""
         if not self.settings.locality or host_id is None or not self.locality_index.host_keys.get(host_id):
             return frozenset()
         now = asyncio.get_running_loop().time()
@@ -1569,10 +1547,7 @@ class Coordinator:
         held_tiers: frozenset[str],
         kept: Callable[[str], set[str]],
     ) -> RankEntry | None:
-        """The candidate of ``held_tiers`` and ``entry``'s priority held for ``host_id`` (_held_here) to take instead
-        of ``entry``, of a theory it holds the most of if several are, or None: when ``entry`` is such a build at
-        least as good, or none is. As in _hinted_entry, not past an ``entry`` whose hold ended or that was passed
-        over LOCALITY_WINDOW times in a row."""
+        """Prefer the warmest held build at the current priority."""
         head = entry.key
         if host_id is None or self.passed_over.get(head, 0) >= LOCALITY_WINDOW or self._hold_ended(ranking, head):
             return None
@@ -1593,10 +1568,7 @@ class Coordinator:
         return best
 
     def _wake_at_hold_end(self, head: tuple[UUID, str], hold: Hold) -> None:
-        """Wake the best-ranked compatible claim waiting, if one is, for the build of ``head`` whose hold just ended,
-        unless a claim took it: the claim that left it may have taken another build, and nothing else would come
-        for it until work is next made ready. A burst host above the scale-in line isn't woken (see _wake_claim). It
-        makes no new work ready, so made_ready stays."""
+        """Wake a waiter only if the timer still refers to the current hold."""
         if self.holds.builds.get(head) != hold:
             return
         batch_id, tier = head
@@ -1613,9 +1585,7 @@ class Coordinator:
             self.claim_waiters.remove(waiter)
 
     def _put_back_hold(self, key: tuple[UUID, str], hold: Hold) -> None:
-        """Put back the hold a claim took for the build of ``key`` it didn't lease, for a concurrent claim leasing
-        it; if the hold ended meanwhile, its end's wake found none, so wake a claim now. A hold for a pending
-        publication that ended meanwhile, which ending it couldn't see, ends now."""
+        """A hold can expire during the lease attempt. Replay its wake once restored."""
         now = asyncio.get_running_loop().time()
         if hold.publication is not None:
             publication = hold.publication
@@ -1629,8 +1599,6 @@ class Coordinator:
     def _wake_holders(
         self, ranking: "Ranking", entry: RankEntry, host_id: str | None, kept: Callable[[str], set[str]]
     ) -> None:
-        """Wake a claim waiting on a host candidate ``entry`` is held for, if its hold hasn't ended, as a claim from
-        ``host_id`` passes it over: a holder may have started waiting since the hold began."""
         head = entry.key
         hold, theory = self.holds.builds.get(head), ranking.theories.get(head)
         if hold is None or asyncio.get_running_loop().time() >= hold[1] or theory != hold[2]:
@@ -1641,8 +1609,6 @@ class Coordinator:
             self._wake_holder(entry.tier, head[0], theory, holders)
 
     def _wake_holder(self, tier: str, batch_id: UUID, theory: str, holders: set[str]) -> None:
-        """Wake the best-ranked claim waiting on one of ``holders``, the hosts the build of ``batch_id`` and ``tier``,
-        of ``theory``, is held for, if one waits. It makes no new work ready, so made_ready stays."""
         waiter = min(
             (
                 w for w in self.claim_waiters
@@ -1741,7 +1707,6 @@ class Coordinator:
                     self._register_publication(result.deps_key, host_id, token)
 
     def _register_publication(self, key: str, host_id: str, token: UUID) -> None:
-        """Track an upload by theory or dependency context, and wake its host for any matching hold."""
         quarantined = self.hosts.quarantine(host_id, self.clock) is not None
         old = self.holds.prefix_publication(key) if ":" in key else None
         if old is not None:
@@ -1790,7 +1755,6 @@ class Coordinator:
         return None
 
     def _end_publication(self, publication: Publication, end: PublicationEnd, *, release: bool = True) -> None:
-        """End this publication and wake any builds still held for it."""
         if not self.holds.finish(publication):
             return
         setattr(self.locality, f"pending_{end}", getattr(self.locality, f"pending_{end}") + 1)
@@ -1798,28 +1762,22 @@ class Coordinator:
             self._release_holds(publication)
 
     def _release_holds(self, publication: Publication) -> None:
-        """Release the builds waiting for this publication, retaining their hold metrics."""
-        now = asyncio.get_running_loop().time()
-        for head in self.holds.awaiting(publication, now):
+        for head in self.holds.awaiting(publication, asyncio.get_running_loop().time()):
             self._release_hold(head)
 
     def _release_hold(self, head: tuple[UUID, str]) -> None:
-        """End the hold of the build of ``head`` now, as if its time had passed. The build is free earlier than claims
-        under way reckoned, so it counts as made ready: such a claim goes round again rather than wait for the hold's
-        reckoned end."""
+        """Count early release as ready so in-flight claims revisit the build."""
         hold = self.holds.builds[head] = self.holds.builds[head]._replace(until=asyncio.get_running_loop().time())
         self.made_ready += 1
         self._wake_at_hold_end(head, hold)
 
     def _end_quarantined_publications(self, host_id: str) -> None:
-        """End the pending publications of ``host_id`` if a report or result just quarantined it."""
         if not self.holds.publications or self.hosts.quarantine(host_id, self.clock) is None:
             return
         for upload in [p for p in self.holds.publication_attempts() if p.host == host_id]:
             self._end_publication(upload, "quarantined")
 
     def published(self, token: UUID, ok: bool) -> None:
-        """End the pending publication of attempt ``token`` as its worker reports it."""
         upload = next((p for p in self.holds.publication_attempts() if p.token == token), None)
         if upload is not None:
             self._end_publication(upload, "finished" if ok else "failed")
