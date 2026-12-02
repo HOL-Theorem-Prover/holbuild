@@ -762,7 +762,10 @@ from cold-locked cache 17
 # first: the later one's record stays, and its prefix is the one uploaded.
 write_t 23
 export_t slow
-pause_env=HOLBUILD_TEST_BUILD_PAUSE start slow a1
+mkdir "$tmpdir/slow-save.pause"
+touch "$tmpdir/slow-save.pause/release"
+HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE=$tmpdir/slow-save.pause \
+  pause_env=HOLBUILD_TEST_BUILD_PAUSE start slow a1
 write_t 22 later
 export_t quick
 start quick a2
@@ -776,6 +779,7 @@ finish slow
 expect slow 1
 failed slow 23
 not_pending slow
+require_file "$tmpdir/slow-save.pause/reached"
 require_grep "a later check's failed prefix is recorded here" "$tmpdir/slow.log"
 [[ "$(cat "$(record host-a)" 2>/dev/null)" == "$quick_record" ]] || { echo "slow replaced quick's record" >&2; exit 1; }
 write_t 24
@@ -800,12 +804,13 @@ HOLBUILD_COOPERATE_DIR=$tmpdir/coop HOLBUILD_TEST_MEMINFO=$tmpdir/meminfo HOLBUI
   pause_env=HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE start saving a1 --last-host
 [[ -e "$tmpdir/saving.pause/reached" ]] || { cat "$tmpdir/saving.log" >&2; exit 1; }
 pending saving
+failed saving 25
 require_grep '^phase-ms=.*holadmit:[0-9][0-9]*' "$tmpdir/saving.result"
 require_grep '^phase-ms=.*rstdepskb:[1-9][0-9]*' "$tmpdir/saving.result"
 require_no_grep '^phase-ms=.*[,=]share:' "$tmpdir/saving.result"
 saving_log=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/saving.result")
 require_grep 'holbuild failed tactic top input goal:' "$tmpdir/remote/cas/$saving_log"
-require_grep '^Uncaught exception:.*25 failure' "$tmpdir/remote/cas/$saving_log"
+require_grep '^holbuild failure-ready: Uncaught exception.*25 failure' "$tmpdir/remote/cas/$saving_log"
 require_grep '^holbuild hol-phases .*failure-ready=1' "$tmpdir/remote/cas/$saving_log"
 
 waits_for_save() {
@@ -867,5 +872,5 @@ wait "$follower_pid" || [[ $? == 1 ]]
 reaped "$follower_pid"
 unmount_slot a2
 finish saving saving-publish.pause
-expect saving 1
+expect saving 1 "status=failed" "failure=proof"
 published saving ok

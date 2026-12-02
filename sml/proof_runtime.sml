@@ -1168,8 +1168,15 @@ fun signal_failure_ready path e =
               HolbuildCheckpointSaveRuntime.write_text_atomically (OS.Path.concat (dir, "reached")) "";
               wait ()
             end
+    val location =
+      case PolyML.Exception.exceptionLocation e of
+          NONE => ""
+        | SOME {file, startLine, ...} => " at " ^ file ^ ":" ^ FixedInt.toString startLine
+    val message = General.exnMessage e
+      handle Match => (Feedback.exn_to_string e handle Match => General.exnName e)
   in
-    HolbuildBoundedOutput.text (TextIO.stdErr, "\nUncaught exception: " ^ General.exnMessage e ^ "\n");
+    HolbuildBoundedOutput.text (TextIO.stdErr, "\nholbuild failure-ready: Uncaught exception" ^ location ^
+      ": " ^ message ^ "\n");
     print_hol_phases true;
     TextIO.flushOut TextIO.stdOut;
     TextIO.flushOut TextIO.stdErr;

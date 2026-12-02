@@ -5539,6 +5539,8 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
       let
         val _ = (remove_file ready; remove_file (ready ^ ".reported"))
         val before_run = admission_totals ()
+        val admitted_before = !hol_children_admitted
+        val admitted_ms_before = !hol_children_admission_ms
         val child = start_in_background run
         fun observe () =
           if #done child () then ()
@@ -5552,9 +5554,13 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
                      Option.isSome (failed_prefix_to_discard msg) then ()
                   else
                     case describe_failure msg of
-                        Error detail => report {ready = ready, log = build_log, resume = resume,
-                                                detail = detail, timed_out = file_exists timeout_marker,
-                                                admission = admission_since before_run}
+                        Error detail =>
+                          let val (count, ms) = admission_since before_run
+                          in
+                            report {ready = ready, log = build_log, resume = resume, detail = detail,
+                                    timed_out = file_exists timeout_marker, admission_ms = ms,
+                                    admission = (admitted_before + count, admitted_ms_before + ms)}
+                          end
                       | _ => ()
                 end
               val _ = report_if_final () handle e =>
@@ -18269,7 +18275,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
       (names_missing_file (dependency_file spec) msg orelse
        (log_names_missing_file (dependency_file spec) log handle _ => false))
     fun report_result {status, failure, log, pending, early, log_path, child_start, elapsed,
-                       admission = (active_count, active_ms), extra_phases} =
+                       admission = (admitted, admission_ms), extra_phases} =
       let
         val wall_ms = Time.toMilliseconds (Time.- (Time.now (), start))
         val hol_phases =
@@ -18280,9 +18286,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         val drops = count ("rstdropn", dropped_checkpoints) @ count ("rstmodrejn", rejected_heap_modules) @
                     count ("pubckptn", published_checkpoints) @ count ("pubgetn", publish_remote_reads) @
                     count ("pubrecwhy", published_record)
-        val admission =
-          if !hol_children_admitted + active_count = 0 then []
-          else [("holadmit", !hol_children_admission_ms + active_ms)]
+        val admission = if admitted = 0 then [] else [("holadmit", admission_ms)]
         val active =
           case if early then !hol_phase_start else NONE of
               SOME t0 => [("holstart", Time.toMilliseconds t0), ("holend", Time.toMilliseconds elapsed),
@@ -18902,8 +18906,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                     phase "toolpublish" (fn () => publish_tool_cache (fn () => !cancelled) remote (share_store cache) key dir restored)
                 | NONE => ()
             val _ = set_attached_child (Option.map #join ahead)
-            fun early_report lock_path record_path {ready, log, resume, detail, timed_out,
-                                                    admission as (_, admission_ms)} =
+            fun early_report lock_path record_path {ready, log, resume, detail, timed_out, admission_ms, admission} =
               let
                 val ready_at = Time.now ()
                 val child_start = Option.map (fn began => began + admission_ms) (!last_child_start)
@@ -19650,7 +19653,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                 if Option.isSome (!early_result) then ()
                 else (report_result {status = status, failure = failure, log = log, pending = pending,
                                      early = false, log_path = build_log (), child_start = !last_child_start,
-                                     elapsed = Time.now (), admission = (0, 0), extra_phases = []}
+                                     elapsed = Time.now (), extra_phases = [],
+                                     admission = (!hol_children_admitted, !hol_children_admission_ms)}
                       handle e => (drop_heap_snapshot () handle _ => (); raise e))
             in
               let
