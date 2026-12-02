@@ -19,11 +19,8 @@ tmpdir=$(make_temp_dir)
 server_pids=()
 action_pids=()
 cleanup() {
-  for pid in ${action_pids[@]+"${action_pids[@]}"} ${server_pids[@]+"${server_pids[@]}"}; do
-    # A held action takes TERM as a cancel and still waits for its release.
-    kill -KILL "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-  done
+  # A held action takes TERM as a cancel and still waits for its release.
+  cleanup_pids KILL ${action_pids[@]+"${action_pids[@]}"} ${server_pids[@]+"${server_pids[@]}"}
   chmod -R u+w "$tmpdir" 2>/dev/null || true
   cleanup_temp_dir "$tmpdir"
 }
@@ -44,15 +41,7 @@ use_case_cache "$tmpdir/cache"
 real_bin=${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "abu"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" abu
 cat > "$project/src/AScript.sml" <<'SML'
 Theory A
 Ancestors bool
@@ -88,8 +77,6 @@ Proof
 QED
 SML
 }
-
-field() { awk -v want="$2" -v col="$3" '$1 == "action" && $5 == want { print $col }' "$1"; }
 
 # slot SLOT HOST: a worker's cache root on HOST, whose checkpoint store
 # every slot of the host shares.  Each slot runs mounted at the one path
@@ -183,12 +170,12 @@ finish() {
 export_t() {
   local batch=$tmpdir/batch-$1.txt
   (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "${@:2}" TTheory) > "$batch"
-  spec=$(field "$batch" abu:ATheory 4)
+  spec=$(action_field "$batch" abu:ATheory 4)
   if [[ -n "$spec" ]]; then
     worker "a-$1" e1
     expect "a-$1" 0 "status=built"
   fi
-  spec=$(field "$batch" abu:TTheory 4)
+  spec=$(action_field "$batch" abu:TTheory 4)
   [[ -n "$spec" ]] || { cat "$batch" >&2; exit 1; }
 }
 
@@ -288,7 +275,7 @@ probe() {
 # without the lines saying where it resumed and how long it took.
 diagnostics() {
   local log
-  log=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/$1.result")
+  log=$(result_log_hash "$tmpdir/$1.result")
   [[ -f "$tmpdir/remote/cas/$log" ]] || { echo "$1 uploaded no log" >&2; cat "$tmpdir/$1.result" >&2; exit 1; }
   grep -v -E '^resuming |^  from: |restoring proof-ir prefix|^holbuild hol-phases |^holbuild finished in |took [0-9.]+s|[0-9.]+s elapsed' \
     "$tmpdir/remote/cas/$log"

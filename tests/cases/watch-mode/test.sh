@@ -12,8 +12,7 @@ watch_status=""
 
 cleanup() {
   if [[ -n "$watch_pid" ]] && kill -0 "$watch_pid" 2>/dev/null; then
-    kill -TERM "$watch_pid" 2>/dev/null || true
-    wait "$watch_pid" 2>/dev/null || true
+    cleanup_pids TERM "$watch_pid"
   fi
   rm -rf "$tmpdir"
 }
@@ -86,30 +85,6 @@ val broken =
 SML
 }
 
-wait_for_count() {
-  local pattern=$1
-  local path=$2
-  local expected=$3
-  local timeout=$4
-  local deadline=$((SECONDS + timeout))
-  local count
-  while (( SECONDS < deadline )); do
-    count=$(grep -c -- "$pattern" "$path" 2>/dev/null || true)
-    if (( count >= expected )); then
-      return 0
-    fi
-    if [[ -n "$watch_pid" ]] && ! kill -0 "$watch_pid" 2>/dev/null; then
-      echo "watch process exited while waiting for '$pattern' count $expected" >&2
-      cat "$path" >&2 || true
-      exit 1
-    fi
-    sleep 0.25
-  done
-  echo "timed out waiting for '$pattern' count $expected in $path" >&2
-  cat "$path" >&2 || true
-  exit 1
-}
-
 wait_for_exit() {
   local pid=$1
   local timeout=$2
@@ -153,7 +128,7 @@ watch_log=$tmpdir/watch.log
 (trap - INT; cd "$project" && exec "$WATCH_HOLBUILD_BIN" build --watch ATheory) >"$watch_log" 2>&1 &
 watch_pid=$!
 
-wait_for_count "waiting for changes" "$watch_log" 1 90
+wait_for_log_count "waiting for changes" "$watch_log" 1 90 "$watch_pid"
 sleep 2
 stable_count=$(grep -c -- "waiting for changes" "$watch_log" 2>/dev/null || true)
 if [[ "$stable_count" -ne 1 ]]; then
@@ -173,46 +148,46 @@ if [[ "$skipped_count" -ne 1 ]]; then
 fi
 
 echo "(* edit one *)" >> "$project/src/AScript.sml"
-wait_for_count "waiting for changes" "$watch_log" 2 45
+wait_for_log_count "waiting for changes" "$watch_log" 2 45 "$watch_pid"
 sleep 1
 
 write_bad_project_file
-wait_for_count "waiting for changes" "$watch_log" 3 45
+wait_for_log_count "waiting for changes" "$watch_log" 3 45 "$watch_pid"
 require_grep "build failed:" "$watch_log"
 sleep 1
 
 write_project_file
-wait_for_count "waiting for changes" "$watch_log" 4 45
+wait_for_log_count "waiting for changes" "$watch_log" 4 45 "$watch_pid"
 sleep 1
 
 write_bad_source
-wait_for_count "waiting for changes" "$watch_log" 5 45
+wait_for_log_count "waiting for changes" "$watch_log" 5 45 "$watch_pid"
 sleep 1
 
 write_good_source
-wait_for_count "waiting for changes" "$watch_log" 6 45
+wait_for_log_count "waiting for changes" "$watch_log" 6 45 "$watch_pid"
 sleep 1
 
 # A holbuild.toml appearing beside the manifest in use takes precedence and is
 # noticed without any watched path changing; so are fixing and removing it.
 write_bad_holbuild_file
-wait_for_count "waiting for changes" "$watch_log" 7 45
+wait_for_log_count "waiting for changes" "$watch_log" 7 45 "$watch_pid"
 require_grep "holbuild.toml: unknown field in project: unknown" "$watch_log"
 sleep 1
 
 write_good_holbuild_file
-wait_for_count "waiting for changes" "$watch_log" 8 45
+wait_for_log_count "waiting for changes" "$watch_log" 8 45 "$watch_pid"
 sleep 1
 
 rm "$project/holbuild.toml"
-wait_for_count "waiting for changes" "$watch_log" 9 45
+wait_for_log_count "waiting for changes" "$watch_log" 9 45 "$watch_pid"
 sleep 1
 
 cat > "$project/lib/.hidden/BScript.sml" <<'SML'
 Theory B
 Ancestors bool
 SML
-wait_for_count "waiting for changes" "$watch_log" 10 45
+wait_for_log_count "waiting for changes" "$watch_log" 10 45 "$watch_pid"
 
 kill -INT "$watch_pid"
 wait_for_exit "$watch_pid" 10

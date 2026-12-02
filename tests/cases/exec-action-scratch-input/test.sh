@@ -33,15 +33,7 @@ start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "scratch"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" scratch
 cat > "$project/src/AScript.sml" <<'SML'
 Theory A
 Ancestors bool
@@ -101,7 +93,6 @@ worker_cache=$tmpdir/worker
 write_u 'simp[]'
 
 hb() { (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" "$@"); }
-field() { awk -v want="$2" -v col="$3" '$1 == "action" && $5 == want { print $col }' "$1"; }
 specs=$project/.holbuild/action-specs
 
 # The option adds one line to each exported spec, naming FILE by its SHA-256,
@@ -111,10 +102,10 @@ for file in one two; do
   hb action-spec --upload --scratch-input "$tmpdir/$file.txt" UTheory > "$tmpdir/batch-$file.txt"
   sha=$(sha256sum "$tmpdir/$file.txt" | cut -d' ' -f1)
   for theory in ATheory UTheory; do
-    [[ "$(field "$tmpdir/batch-plain.txt" "scratch:$theory" 2)" == "$(field "$tmpdir/batch-$file.txt" "scratch:$theory" 2)" ]] || {
+    [[ "$(action_field "$tmpdir/batch-plain.txt" "scratch:$theory" 2)" == "$(action_field "$tmpdir/batch-$file.txt" "scratch:$theory" 2)" ]] || {
       echo "--scratch-input changed $theory's input key" >&2; exit 1; }
-    diff "$specs/$(field "$tmpdir/batch-plain.txt" "scratch:$theory" 4)" \
-         "$specs/$(field "$tmpdir/batch-$file.txt" "scratch:$theory" 4)" > "$tmpdir/spec.diff" && {
+    diff "$specs/$(action_field "$tmpdir/batch-plain.txt" "scratch:$theory" 4)" \
+         "$specs/$(action_field "$tmpdir/batch-$file.txt" "scratch:$theory" 4)" > "$tmpdir/spec.diff" && {
       echo "$theory's spec does not name the scratch input" >&2; exit 1; }
     [[ "$(grep -c '^[<>]' "$tmpdir/spec.diff")" == 1 ]] && grep -qx "> option scratch-input=$sha" "$tmpdir/spec.diff" || {
       echo "--scratch-input changed more of $theory's spec than its option:" >&2; cat "$tmpdir/spec.diff" >&2; exit 1; }
@@ -134,7 +125,7 @@ require_grep "\-\-scratch-input takes a regular file" "$tmpdir/fifo.log"
 # Given twice, each file gets its own line, in order, and is uploaded.
 hb action-spec --upload --scratch-input "$tmpdir/two.txt" --scratch-input "$tmpdir/one.txt" UTheory \
   > "$tmpdir/batch-both.txt"
-[[ "$(sed -n 's/^option scratch-input=//p' "$specs/$(field "$tmpdir/batch-both.txt" scratch:UTheory 4)")" == \
+[[ "$(sed -n 's/^option scratch-input=//p' "$specs/$(action_field "$tmpdir/batch-both.txt" scratch:UTheory 4)")" == \
    "$(sha256sum "$tmpdir/two.txt" "$tmpdir/one.txt" | cut -d' ' -f1)" ]] || {
   echo "two scratch inputs are not named in order" >&2; exit 1; }
 mkdir "$tmpdir/a:b"
@@ -153,7 +144,7 @@ sha_one=$(sha256sum "$tmpdir/one.txt" | cut -d' ' -f1)
 sha_two=$(sha256sum "$tmpdir/two.txt" | cut -d' ' -f1)
 scratch_option() {
   hb action-spec --scratch-input "$tmpdir/one.txt" UTheory > "$tmpdir/batch-$1.txt"
-  sed -n 's/^option scratch-input=//p' "$specs/$(field "$tmpdir/batch-$1.txt" scratch:UTheory 4)"
+  sed -n 's/^option scratch-input=//p' "$specs/$(action_field "$tmpdir/batch-$1.txt" scratch:UTheory 4)"
 }
 # Only a file changed over a second before the export is recorded.
 while (( $(date +%s) - $(stat -c %Z "$tmpdir/two.txt") < 2 )); do sleep 0.2; done
@@ -184,7 +175,7 @@ built() {
   grep -qx "status=built" "$tmpdir/$1.result" || {
     echo "worker $1 did not build:" >&2; cat "$tmpdir/$1.log" "$tmpdir/$1.result" >&2; exit 1; }
   local log_sha
-  log_sha=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/$1.result")
+  log_sha=$(result_log_hash "$tmpdir/$1.result")
   curl -fsS "$remote_url/cas/$log_sha" > "$tmpdir/$1.hol"
   grep -qx "scratch input: $2" "$tmpdir/$1.hol" || {
     echo "worker $1: U did not read '$2'" >&2; cat "$tmpdir/$1.hol" "$tmpdir/$1.log" >&2; exit 1; }
@@ -207,8 +198,8 @@ in_place() {
 # child it starts: the input, which the worker's cache lacks, is fetched into
 # it read-only, and the child reads a hard link to it.
 waiting=$worker_cache/action/.holbuild/ahead/waiting-ATheory
-worker_command u-one "$(field "$tmpdir/batch-one.txt" scratch:UTheory 4)" \
-  --ahead-parent "$(field "$tmpdir/batch-one.txt" scratch:ATheory 2):$(field "$tmpdir/batch-one.txt" scratch:ATheory 4)" &
+worker_command u-one "$(action_field "$tmpdir/batch-one.txt" scratch:UTheory 4)" \
+  --ahead-parent "$(action_field "$tmpdir/batch-one.txt" scratch:ATheory 2):$(action_field "$tmpdir/batch-one.txt" scratch:ATheory 4)" &
 u_pid=$!
 background+=("$u_pid")
 for _ in {1..1200}; do
@@ -219,7 +210,7 @@ done
 [[ -e "$waiting" ]] || { echo "U never waited for A" >&2; cat "$tmpdir/u-one.log" >&2; exit 1; }
 link_hol_toolchain_cache "$tmpdir/worker-a"
 HOLBUILD_CACHE=$tmpdir/worker-a "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action \
-  "$(field "$tmpdir/batch-one.txt" scratch:ATheory 4)" --cache-limit-gb 1000 \
+  "$(action_field "$tmpdir/batch-one.txt" scratch:ATheory 4)" --cache-limit-gb 1000 \
   --result "$tmpdir/a.result" > "$tmpdir/a.log" 2>&1 || {
   echo "worker a failed" >&2; cat "$tmpdir/a.log" >&2; exit 1; }
 wait "$u_pid" || true
@@ -236,11 +227,11 @@ in_place u-one "$sha_one" 2 none
 write_u 'ACCEPT_TAC TRUTH'
 hb action-spec --upload --scratch-input "$tmpdir/two.txt" UTheory > "$tmpdir/batch-u2.txt"
 # A is built, so only the first batch exports it.
-key_A=$(field "$tmpdir/batch-one.txt" scratch:ATheory 2)
+key_A=$(action_field "$tmpdir/batch-one.txt" scratch:ATheory 2)
 ac_A=$(printf 'holbuild-remote-ac-v1\n%s\n' "$key_A" | sha256sum | cut -d' ' -f1)
 mv "$tmpdir/remote/ac/$ac_A" "$tmpdir/ac-A"
-worker_command u-two "$(field "$tmpdir/batch-u2.txt" scratch:UTheory 4)" \
-  --ahead-parent "$key_A:$(field "$tmpdir/batch-one.txt" scratch:ATheory 4)" &
+worker_command u-two "$(action_field "$tmpdir/batch-u2.txt" scratch:UTheory 4)" \
+  --ahead-parent "$key_A:$(action_field "$tmpdir/batch-one.txt" scratch:ATheory 4)" &
 u_pid=$!
 background+=("$u_pid")
 for _ in {1..1200}; do
@@ -260,7 +251,7 @@ require_grep "from: theorem-context checkpoint after u1" "$tmpdir/u-two.log"
 write_u 'ACCEPT_TAC TRUTH ORELSE simp[]'
 hb action-spec --upload --scratch-input "$tmpdir/one.txt" --scratch-input "$tmpdir/two.txt" UTheory \
   > "$tmpdir/batch-both.txt"
-worker_command u-both "$(field "$tmpdir/batch-both.txt" scratch:UTheory 4)"
+worker_command u-both "$(action_field "$tmpdir/batch-both.txt" scratch:UTheory 4)"
 built u-both one
 grep -A5 -x "scratch input: one" "$tmpdir/u-both.hol" | grep -qx "scratch input: two" || {
   echo "worker u-both: U did not read both inputs in order" >&2; cat "$tmpdir/u-both.hol" >&2; exit 1; }
@@ -277,7 +268,7 @@ if [[ -d /dev/shm && -w /dev/shm && "$(stat -c %d /dev/shm)" != "$(stat -c %d "$
   ln -s "$xdev" "$worker_cache/blobs"
   write_u 'ALL_TAC >> simp[]'
   hb action-spec --upload --scratch-input "$tmpdir/two.txt" UTheory > "$tmpdir/batch-xdev.txt"
-  worker_command u-xdev "$(field "$tmpdir/batch-xdev.txt" scratch:UTheory 4)"
+  worker_command u-xdev "$(action_field "$tmpdir/batch-xdev.txt" scratch:UTheory 4)"
   built u-xdev two
   in_place u-xdev "$sha_two" 1 "$(realpath "$xdev")/$sha_two"
   [[ "$(copies u-xdev)" == 0 ]] || { echo "u-xdev fetched an input the cache holds" >&2; cat "$tmpdir/u-xdev.result" >&2; exit 1; }
@@ -286,8 +277,8 @@ if [[ -d /dev/shm && -w /dev/shm && "$(stat -c %d /dev/shm)" != "$(stat -c %d "$
   # fault, to be retried, and the retry fetches the input again.
   printf '\nTheorem a2:\n  T\nProof\n  simp[]\nQED\n' >> "$project/src/AScript.sml"
   hb action-spec --upload --scratch-input "$tmpdir/two.txt" UTheory > "$tmpdir/batch-evict.txt"
-  worker_command u-evict "$(field "$tmpdir/batch-evict.txt" scratch:UTheory 4)" \
-    --ahead-parent "$(field "$tmpdir/batch-evict.txt" scratch:ATheory 2):$(field "$tmpdir/batch-evict.txt" scratch:ATheory 4)" &
+  worker_command u-evict "$(action_field "$tmpdir/batch-evict.txt" scratch:UTheory 4)" \
+    --ahead-parent "$(action_field "$tmpdir/batch-evict.txt" scratch:ATheory 2):$(action_field "$tmpdir/batch-evict.txt" scratch:ATheory 4)" &
   u_pid=$!
   background+=("$u_pid")
   for _ in {1..1200}; do
@@ -298,14 +289,14 @@ if [[ -d /dev/shm && -w /dev/shm && "$(stat -c %d /dev/shm)" != "$(stat -c %d "$
   [[ -e "$waiting" ]] || { echo "U never waited for A" >&2; cat "$tmpdir/u-evict.log" >&2; exit 1; }
   rm "$xdev/$sha_two"
   HOLBUILD_CACHE=$tmpdir/worker-a "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action \
-    "$(field "$tmpdir/batch-evict.txt" scratch:ATheory 4)" --cache-limit-gb 1000 \
+    "$(action_field "$tmpdir/batch-evict.txt" scratch:ATheory 4)" --cache-limit-gb 1000 \
     --result "$tmpdir/a-evict.result" > "$tmpdir/a-evict.log" 2>&1 || {
     echo "worker a failed" >&2; cat "$tmpdir/a-evict.log" >&2; exit 1; }
   wait "$u_pid" || true
   grep -qx "failure=internal" "$tmpdir/u-evict.result" && require_grep "a scratch input left the worker's cache" "$tmpdir/u-evict.log" || {
     echo "a child that lost its scratch input did not fail as the worker's fault" >&2
     cat "$tmpdir/u-evict.result" "$tmpdir/u-evict.log" >&2; exit 1; }
-  worker_command u-evict "$(field "$tmpdir/batch-evict.txt" scratch:UTheory 4)"
+  worker_command u-evict "$(action_field "$tmpdir/batch-evict.txt" scratch:UTheory 4)"
   built u-evict two
   in_place u-evict "$sha_two" 1 "$(realpath "$xdev")/$sha_two"
   [[ "$(copies u-evict)" == 1 ]] || { echo "the retry did not fetch the input again" >&2; cat "$tmpdir/u-evict.result" >&2; exit 1; }
@@ -317,9 +308,9 @@ if [[ -d /dev/shm && -w /dev/shm && "$(stat -c %d /dev/shm)" != "$(stat -c %d "$
   write_u 'ALL_TAC >> ALL_TAC >> simp[]'
   hb action-spec --upload --scratch-input "$tmpdir/three.txt" UTheory > "$tmpdir/batch-full.txt"
   chmod a-w "$xdev"
-  worker_command u-full "$(field "$tmpdir/batch-full.txt" scratch:UTheory 4)" || true
+  worker_command u-full "$(action_field "$tmpdir/batch-full.txt" scratch:UTheory 4)" || true
   chmod u+w "$xdev"
-  curl -fsS "$remote_url/cas/$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/u-full.result")" > "$tmpdir/u-full.hol"
+  curl -fsS "$remote_url/cas/$(result_log_hash "$tmpdir/u-full.result")" > "$tmpdir/u-full.hol"
   grep -qx "scratch input: three" "$tmpdir/u-full.hol" || {
     echo "worker u-full: U did not read 'three'" >&2; cat "$tmpdir/u-full.hol" "$tmpdir/u-full.log" >&2; exit 1; }
   in_place u-full "$sha_three" 1 none

@@ -11,8 +11,7 @@ watch_pid=""
 
 cleanup() {
   if [[ -n "$watch_pid" ]] && kill -0 "$watch_pid" 2>/dev/null; then
-    kill -TERM "$watch_pid" 2>/dev/null || true
-    wait "$watch_pid" 2>/dev/null || true
+    cleanup_pids TERM "$watch_pid"
   fi
   rm -rf "$tmpdir"
 }
@@ -78,30 +77,6 @@ SML
   fi
 }
 
-wait_for_count() {
-  local pattern=$1
-  local path=$2
-  local expected=$3
-  local timeout=$4
-  local deadline=$((SECONDS + timeout))
-  local count
-  while (( SECONDS < deadline )); do
-    count=$(grep -c -- "$pattern" "$path" 2>/dev/null || true)
-    if (( count >= expected )); then
-      return 0
-    fi
-    if ! kill -0 "$watch_pid" 2>/dev/null; then
-      echo "watch process exited while waiting for '$pattern' count $expected" >&2
-      cat "$path" >&2 || true
-      exit 1
-    fi
-    sleep 0.25
-  done
-  echo "timed out waiting for '$pattern' count $expected in $path" >&2
-  cat "$path" >&2 || true
-  exit 1
-}
-
 run_variant() {
   local project=$1
   local mixed=${2:-}
@@ -114,7 +89,7 @@ run_variant() {
   (cd "$project" && exec "$WATCH_HOLBUILD_BIN" build --watch ATheory) >"$watch_log" 2>&1 &
   watch_pid=$!
 
-  wait_for_count "waiting for changes" "$watch_log" 1 90
+  wait_for_log_count "waiting for changes" "$watch_log" 1 90 "$watch_pid"
   sleep 1
 
   echo noise > "$project/src/.holbuild/noise"
@@ -127,16 +102,16 @@ run_variant() {
   fi
 
   echo v2 > "$project/data/$pad-0001.txt"
-  wait_for_count "waiting for changes" "$watch_log" 2 45
+  wait_for_log_count "waiting for changes" "$watch_log" 2 45 "$watch_pid"
   sleep 1
 
   echo v2 > "$project/data/$pad-1000.txt"
-  wait_for_count "waiting for changes" "$watch_log" 3 45
+  wait_for_log_count "waiting for changes" "$watch_log" 3 45 "$watch_pid"
   sleep 1
 
   if [[ -n $mixed ]]; then
     echo v2 > "$project/vendor/_build/pkg/file"
-    wait_for_count "waiting for changes" "$watch_log" 4 45
+    wait_for_log_count "waiting for changes" "$watch_log" 4 45 "$watch_pid"
   fi
 
   ! grep -q "inotifywait failed" "$watch_log" || { cat "$watch_log" >&2; exit 1; }
