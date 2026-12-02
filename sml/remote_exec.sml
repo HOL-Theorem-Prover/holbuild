@@ -303,18 +303,15 @@ fun resubmit_missing_blob reason =
           scan (String.extract (reason, start, NONE))
         end
 
-fun report_action line =
+fun report_action line (theory, raw_state, failure, detail, attempts, log) =
   let
-    val field = fn name => json_string_field name line
-    val theory = Option.getOpt (field "theory", "?")
-    val raw_state = Option.getOpt (field "state", "?")
-    val state = if raw_state = "cancelled" andalso
-                   String.isPrefix "skipped because of " (Option.getOpt (field "last_failure", ""))
-                then "skipped" else raw_state
+    val state = if raw_state = SOME "cancelled" andalso
+                   String.isPrefix "skipped because of " (Option.getOpt (failure, ""))
+                then "skipped" else Option.getOpt (raw_state, "?")
     (* A done action's detail says why it has no log, or why its pipelined
        attempt was given up. *)
-    val failure =
-      case (field "last_failure", field "failure_detail") of
+    val failure_text =
+      case (failure, detail) of
           (SOME f, SOME detail) => " (" ^ f ^ ": " ^ detail ^ ")"
         | (SOME f, NONE) => " (" ^ f ^ ")"
         | (NONE, SOME detail) => " (" ^ detail ^ ")"
@@ -322,23 +319,22 @@ fun report_action line =
     (* An action back to waiting, ready or running after a failure is
        being retried: the attempts it has used, its tier, and the log a
        failed attempt left tell a retry loop from a slow proof. *)
-    val retried = Option.isSome (field "last_failure") andalso
-                  List.exists (fn s => s = state) ["waiting", "ready", "running"]
+    val retried = Option.isSome failure andalso (state = "waiting" orelse state = "ready" orelse state = "running")
     val attempt =
       if not retried then ""
       else
-        (case json_int_field "attempts" line of
+        (case attempts of
              SOME n => ", attempts " ^ LargeInt.toString n
            | NONE => "") ^
-        (case field "tier" of SOME tier => ", tier " ^ tier | NONE => "")
+        (case json_string_field "tier" line of SOME tier => ", tier " ^ tier | NONE => "")
     (* A cancelled action's log is the one its worker uploaded as it
        stopped it, as at the batch deadline. *)
-    val log = case field "log_sha256" of
-                  SOME sha => if List.exists (fn s => s = state) ["failed", "cancelled"] orelse retried
-                              then ", log /cas/" ^ sha else ""
-                | NONE => ""
+    val log_text = case log of
+                       SOME sha => if state = "failed" orelse state = "cancelled" orelse retried
+                                   then ", log /cas/" ^ sha else ""
+                     | NONE => ""
   in
-    HolbuildStatus.message_stderr ("holbuild: remote " ^ theory ^ ": " ^ state ^ failure ^ attempt ^ log ^ "\n")
+    HolbuildStatus.message_stderr ("holbuild: remote " ^ Option.getOpt (theory, "?") ^ ": " ^ state ^ failure_text ^ attempt ^ log_text ^ "\n")
   end
 
 (* Follows a batch's event stream until the batch finishes, printing each
@@ -368,38 +364,31 @@ fun follow url batch_id (on_change : string * string * string option * string op
        same key and spec holds it back, and when that batch claimed it. *)
     val holds : (string * (string * string option)) list ref = ref []
     fun name key = Option.getOpt (Option.map #2 (List.find (fn (k, _) => k = key) (!names)), key)
+    fun report key suffix = HolbuildStatus.message_stderr ("holbuild: remote " ^ name key ^ ": " ^ suffix ^ "\n")
     (* An action the deadline stopped failed with its batch. *)
-    fun failures () =
+    fun failed_actions include_deadline =
       List.mapPartial (fn (key, (state, kind, log)) =>
-        if state = "failed" orelse (state = "cancelled" andalso kind = SOME "deadline") then
-          SOME {input_key = key, theory = name key, kind = Option.getOpt (kind, "internal"), log_sha256 = log}
-        else NONE) (rev (!states))
-    (* Actions that failed, which a batch cancelled afterwards still holds. *)
-    fun failed () =
-      List.mapPartial (fn (key, (state, kind, log)) =>
-        if state = "failed" then
+        if state = "failed" orelse (include_deadline andalso state = "cancelled" andalso kind = SOME "deadline") then
           SOME {input_key = key, theory = name key, kind = Option.getOpt (kind, "internal"), log_sha256 = log}
         else NONE) (rev (!states))
     (* An action stopped by a cancel, or by the batch deadline before a cancel
        ended the batch, with the log its worker uploaded as it stopped it:
        what it printed up to then.  After an earlier attempt failed, the log
        may be that attempt's, if the stopped one uploaded none. *)
-    fun stopped () =
-      List.mapPartial (fn (key, (state, kind, log)) =>
-        case (state, kind, log) of
-            ("cancelled", NONE, SOME _) => SOME {input_key = key, theory = name key, kind = "cancelled", log_sha256 = log}
-          | ("cancelled", SOME "deadline", SOME _) =>
-              SOME {input_key = key, theory = name key,
-                    kind = if List.exists (fn k => k = key) (!retried)
-                           then "stopped at the batch deadline after an earlier attempt failed; the log below may be that attempt's"
-                           else "stopped at the batch deadline",
-                    log_sha256 = log}
-          | ("cancelled", SOME earlier, SOME _) =>
-              if String.isPrefix "skipped because of " earlier then NONE
-              else SOME {input_key = key, theory = name key,
-                         kind = "cancelled after an attempt that failed (" ^ earlier ^ "); the log below may be that attempt's",
-                         log_sha256 = log}
-          | _ => NONE) (rev (!states))
+    fun stopped_action (key, ("cancelled", kind, log as SOME _)) =
+          let fun action kind = SOME {input_key = key, theory = name key, kind = kind, log_sha256 = log}
+          in
+            case kind of
+                NONE => action "cancelled"
+              | SOME "deadline" =>
+                  action (if List.exists (fn k => k = key) (!retried)
+                          then "stopped at the batch deadline after an earlier attempt failed; the log below may be that attempt's"
+                          else "stopped at the batch deadline")
+              | SOME earlier =>
+                  if String.isPrefix "skipped because of " earlier then NONE
+                  else action ("cancelled after an attempt that failed (" ^ earlier ^ "); the log below may be that attempt's")
+          end
+      | stopped_action _ = NONE
     (* Actions a worker ran, whose log may arrive after their cancellation. *)
     val ran : string list ref = ref []
     (* A line cut off by a dropped connection, perhaps with curl's error
@@ -411,20 +400,22 @@ fun follow url batch_id (on_change : string * string * string option * string op
             let
               val _ = !command_action (batch_id, line)
               val key = Option.getOpt (json_string_field "input_key" line, "")
-              val state = Option.getOpt (json_string_field "state" line, "")
+              val raw_state = json_string_field "state" line
+              val state = Option.getOpt (raw_state, "")
               val failure = json_string_field "last_failure" line
               val log = json_string_field "log_sha256" line
               val previous = List.find (fn (k, _) => k = key) (!states)
               val status = (state, failure, log)
               val detail = json_string_field "failure_detail" line
               val previous_detail = Option.map #2 (List.find (fn (k, _) => k = key) (!details))
-              val _ = if state = "running" orelse Option.getOpt (json_int_field "attempts" line, 0) > 0
+              val attempts = json_int_field "attempts" line
+              val _ = if state = "running" orelse Option.getOpt (attempts, 0) > 0
                       then ran := key :: List.filter (fn k => k <> key) (!ran) else ()
-              val _ = if Option.getOpt (json_int_field "attempts" line, 0) > 1
+              val _ = if Option.getOpt (attempts, 0) > 1
                       then retried := key :: List.filter (fn k => k <> key) (!retried) else ()
+              val theory = json_string_field "theory" line
             in
-              names := (key, Option.getOpt (json_string_field "theory" line, key)) ::
-                       List.filter (fn (k, _) => k <> key) (!names);
+              names := (key, Option.getOpt (theory, key)) :: List.filter (fn (k, _) => k <> key) (!names);
               if previous = SOME (key, status) andalso previous_detail = SOME detail then ()
               else
                 (states := (key, status) :: List.filter (fn (k, _) => k <> key) (!states);
@@ -432,7 +423,7 @@ fun follow url batch_id (on_change : string * string * string option * string op
                  (* A new log can arrive in a repeated done snapshot after a
                     missed requeue. Only state progress resets stream retries. *)
                  if Option.map (fn (_, (s, _, _)) => s) previous = SOME state then ()
-                 else (changed := true; report_action line);
+                 else (changed := true; report_action line (theory, raw_state, failure, detail, attempts, log));
                  on_change (key, state, failure, log, detail));
               (* A hold starts or its holder claims again without a state
                  change, so it isn't one for the stream retries. *)
@@ -443,9 +434,8 @@ fun follow url batch_id (on_change : string * string * string option * string op
                       if List.exists (fn h => h = (key, hold)) (!holds) then ()
                       else
                         (holds := (key, hold) :: List.filter (fn (k, _) => k <> key) (!holds);
-                         HolbuildStatus.message_stderr
-                           ("holbuild: remote " ^ name key ^ ": held by batch " ^ holder ^
-                            (case #2 hold of SOME since => " since " ^ since | NONE => "") ^ "\n"))
+                         report key ("held by batch " ^ holder ^
+                           (case #2 hold of SOME since => " since " ^ since | NONE => "")))
                     end
                 | _ => ()
             end
@@ -453,13 +443,13 @@ fun follow url batch_id (on_change : string * string * string option * string op
             outcome :=
               SOME (case json_string_field "state" line of
                         SOME "done" => Done
-                      | SOME "cancelled" => Cancelled (stopped (), failed ())
+                      | SOME "cancelled" => Cancelled (List.mapPartial stopped_action (rev (!states)), failed_actions false)
                       | SOME state =>
                           Failed (state ^ (case json_string_field "failure" line of
                                                SOME failure => ": " ^ failure
                                              | NONE => ""),
-                                  failures ())
-                      | NONE => Failed ("finished in an unknown state", failures ()))
+                                  failed_actions true)
+                      | NONE => Failed ("finished in an unknown state", failed_actions true))
         | _ => others := line :: !others
     fun attach delays =
       let
@@ -511,24 +501,23 @@ fun follow url batch_id (on_change : string * string * string option * string op
       case outcome of
           Cancelled _ =>
             List.app (fn (key, _) =>
-              HolbuildStatus.message_stderr ("holbuild: remote " ^ name key ^ ": stopped with no worker log yet; " ^
-                "if its worker uploads one, holbuild build --attach " ^ batch_id ^ " shows it\n"))
+              report key ("stopped with no worker log yet; if its worker uploads one, holbuild build --attach " ^
+                batch_id ^ " shows it"))
               (List.filter (fn (key, (state, kind, log)) =>
                  state = "cancelled" andalso log = NONE andalso List.exists (fn k => k = key) (!ran) andalso
                  (* A skipped action's lease is gone, so no log can follow. *)
                  not (String.isPrefix "skipped because of " (Option.getOpt (kind, "")))) (rev (!states)))
         | _ => ()
+    val failures = failed_actions true
     val _ =
-      if null (failures ()) andalso null skipped then ()
+      if null failures andalso null skipped then ()
       else
         (HolbuildStatus.message_stderr ("holbuild: remote failure summary: " ^
-           Int.toString (length (failures ())) ^ " failed, " ^ Int.toString (length skipped) ^ " skipped\n");
+           Int.toString (length failures) ^ " failed, " ^ Int.toString (length skipped) ^ " skipped\n");
          List.app (fn {input_key, kind, log_sha256, ...} : action_failure =>
-           HolbuildStatus.message_stderr ("holbuild: remote " ^ name input_key ^ ": failed (" ^ kind ^ ")" ^
-             (case log_sha256 of SOME sha => ", log /cas/" ^ sha | NONE => ", no worker log") ^ "\n")) (failures ());
-         List.app (fn (key, (_, reason, _)) =>
-           HolbuildStatus.message_stderr ("holbuild: remote " ^ name key ^ ": " ^ Option.getOpt (reason, "skipped") ^ "\n"))
-           (rev skipped))
+           report input_key ("failed (" ^ kind ^ ")" ^
+             (case log_sha256 of SOME sha => ", log /cas/" ^ sha | NONE => ", no worker log"))) failures;
+         List.app (fn (key, (_, reason, _)) => report key (Option.getOpt (reason, "skipped"))) (rev skipped))
   in
     (outcome,
      {built = length (List.filter (fn (_, (state, _, _)) => state = "done") (!states)),
