@@ -577,14 +577,10 @@ fun extra_output_root_identity package =
 
 fun extra_output_root_marker root = root ^ ".source"
 
-(* Whether ROOT, the package's extra-output root, holds outputs from its
-   current source.  Commands holding the project lock empty one that doesn't
-   (HolbuildBuildExec.reset_extra_output_roots); readers outside the lock take
-   it as empty. *)
+(* Only holders of the project lock can empty a stale extra-output root. *)
 fun extra_output_root_current package root =
   is_dir root andalso
-  (SOME (let val input = TextIO.openIn (extra_output_root_marker root)
-         in TextIO.inputAll input before TextIO.closeIn input end)
+  (SOME (HolbuildFileUtil.read_text (extra_output_root_marker root))
    handle IO.Io _ => NONE) = SOME (extra_output_root_identity package)
 
 fun prevalidate_package package =

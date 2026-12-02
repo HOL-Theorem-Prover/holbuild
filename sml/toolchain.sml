@@ -366,7 +366,7 @@ fun run_context_nonce () =
   let
     val temporary = FS.tmpName ()
     val nonce = Path.file temporary
-    val _ = FS.remove temporary handle OS.SysErr _ => ()
+    val _ = HolbuildFileUtil.remove_file temporary
   in
     nonce
   end
@@ -406,7 +406,7 @@ fun write_run_context (project : HolbuildProject.t) packages prelude_lines from_
     context
   end
 
-fun remove_run_context context = FS.remove context handle OS.SysErr _ => ()
+val remove_run_context = HolbuildFileUtil.remove_file
 
 fun with_run_context project packages prelude_lines from_loads body =
   let

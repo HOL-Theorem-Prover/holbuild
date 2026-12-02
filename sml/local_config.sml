@@ -112,7 +112,7 @@ fun gc_config table =
 fun parse root =
   let val path = Path.concat(root, ".holconfig.toml")
   in
-    if not (OS.FileSys.access(path, [OS.FileSys.A_READ]) handle OS.SysErr _ => false) then empty
+    if not (HolbuildFileUtil.readable path) then empty
     else
       let
         val table = TOML.fromFile path

@@ -33,12 +33,7 @@ fun read_text path =
 fun read_lines path = String.tokens (fn c => c = #"\n") (read_text path)
 
 fun write_text path text =
-  let val _ = ensure_parent path
-      val output = TextIO.openOut path
-  in
-    HolbuildBoundedOutput.text (output, text);
-    TextIO.closeOut output
-  end
+  (ensure_parent path; HolbuildFileUtil.write_text path text)
   handle e => die ("could not write " ^ path ^ ": " ^ General.exnMessage e)
 
 fun file_hash label path =
