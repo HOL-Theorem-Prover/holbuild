@@ -17,8 +17,10 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 server_pid=""
+preload_pid=""
 cleanup() {
-  cleanup_pids TERM "$server_pid"
+  if [[ -d "$tmpdir/preload.pause" ]]; then touch "$tmpdir/preload.pause/release"; fi
+  cleanup_pids TERM "$preload_pid" "$server_pid"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -122,14 +124,18 @@ worker_cache=$tmpdir/worker
 # (the last one with keep), exported with T named as the build's target
 # (with unnamed, none: every root theory is one).
 worker() {
+  export_spec "$1" "${3:-}"
+  run_spec "$1" "${2:-}"
+}
+export_spec() {
   local name=$1 targets=(TTheory)
-  [[ ${3:-} == unnamed ]] && targets=()
-  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "${targets[@]}") \
+  [[ $2 == unnamed ]] && targets=()
+  shift 2
+  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "$@" "${targets[@]}") \
     > "$tmpdir/$name.batch"
   spec=$(action_field "$tmpdir/$name.batch" light:TTheory 4)
   remote_key=$(action_field "$tmpdir/$name.batch" light:TTheory 3)
   [[ -n "$spec" ]] || { cat "$tmpdir/$name.batch" >&2; exit 1; }
-  run_spec "$name" "${2:-}"
 }
 # run_spec NAME [keep]: runs the last worker's spec again, on a fresh worker
 # cache (the last one with keep).
@@ -225,6 +231,39 @@ worker resume-fail
 expect_worker resume-fail 1 "status=failed" "failure=proof"
 require_grep "resumed failure" "$tmpdir/resume-fail.log"
 hydrated resume-fail 2 0
+
+write_t 'ALL_TAC >> (fn g => (load ("../../../obj/src/C" ^ "Theory"); FAIL_TAC "after preload rerun" g))'
+export_spec preload-rerun "" --no-checkpoint-saves
+mkdir "$tmpdir/preload.pause"
+printf 'MemTotal: 67108864 kB\nMemAvailable: 67108864 kB\n' > "$tmpdir/preload-meminfo"
+HOLBUILD_TEST_BUILD_PAUSE=$tmpdir/preload.pause HOLBUILD_CACHE=$worker_cache \
+  HOLBUILD_COOPERATE_DIR=$tmpdir/preload-coop HOLBUILD_TEST_MEMINFO=$tmpdir/preload-meminfo HOLBUILD_TEST_CGROUP= \
+  "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --machine-max-mem 3072 --remote-cache "$url" exec-action "$spec" \
+  --share-heaps --last-host --answer-before-upload --cache-limit-gb 1000 \
+  --result "$tmpdir/preload-rerun.result" > "$tmpdir/preload-rerun.log" 2>&1 &
+preload_pid=$!
+for _ in $(seq 1 1000); do
+  [[ -e "$tmpdir/preload.pause/reached" ]] && compgen -G "$worker_cache/checkpoints/.holbuild-preload.*.loaded" >/dev/null && break
+  sleep 0.01
+done
+require_file "$tmpdir/preload.pause/reached"
+compgen -G "$worker_cache/checkpoints/.holbuild-preload.*.loaded" >/dev/null
+leases=("$tmpdir/preload-coop"/lease-*)
+[[ ${#leases[@]} == 1 && -f "${leases[0]}" ]]
+touch "$tmpdir/preload.pause/release"
+for _ in $(seq 1 1000); do
+  [[ -s "$tmpdir/preload-rerun.result" ]] && break
+  sleep 0.01
+done
+require_file "$tmpdir/preload-rerun.result"
+worker_status=0
+wait "$preload_pid" || worker_status=$?
+preload_pid=""
+expect_worker preload-rerun 1 "status=failed" "failure=proof"
+reran preload-rerun
+phases preload-rerun | grep -qx 'preloaded:1'
+require_grep 'after preload rerun' "$tmpdir/preload-rerun.log"
+require_no_file "${leases[0]}"
 
 # A passing one installs its dependencies after HOL, and publishes the
 # outputs a full install gives.

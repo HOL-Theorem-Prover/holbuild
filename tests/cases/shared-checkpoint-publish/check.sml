@@ -31,10 +31,11 @@ val _ = BE.write_text (path count ^ ".ok.tmp") "not committed";
 val _ = BE.write_text (path count) partial;
 fun candidate i : BE.shared_candidate =
   {kind = "theorem_context", key = Int.toString i, boundary = i,
-   path = path i, sidecars = [".ok"], accepts = fn () => true};
+   path = path i, sidecars = [".ok"], proof_span = NONE, accepts = fn () => true};
 val candidates = rev (List.tabulate (count, fn i => candidate (i + 1)));
 val ctx : BE.shared_context =
-  {store = store, checkpoint_root = tree, heap_key = "heap", index_key = "index", record_key = "index", standalone_key = "standalone", base_state = base,
+  {store = store, checkpoint_root = tree, heap_key = "heap", index_key = "index", record_key = "index", standalone_key = "standalone",
+   prefix_hint = "", base_state = base,
    deps_key = "deps", deps_loaded = deps, requested_timeout = NONE,
    candidates = candidates @ [candidate 1], module_store = "", heap_only = false, modules = false, theory = "pkg:T"};
 val heap = HolbuildHash.file_sha256 deps;

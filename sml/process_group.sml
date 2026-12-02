@@ -281,9 +281,11 @@ fun reap_with_output (process, reap) =
 
 (* inherit is a descriptor the child keeps open for its whole life, such as
    a machine memory lease. *)
-fun run_shell_inheriting inherit script =
-  run_shell_process NONE inherit script
+fun run_shell_inheriting_checked token inherit script =
+  run_shell_process_checked token NONE inherit script
     (fn (process, reap) => (copy_child_stdout process; reap ()))
+
+val run_shell_inheriting = run_shell_inheriting_checked NONE
 
 fun run_shell script = run_shell_inheriting NONE script
 

@@ -68,7 +68,7 @@ in
   (* Checks a store's regular module file, given its basename. Each record
      is independent so workers verifying disjoint modules never overwrite
      one another. Only a stable, non-racy observation is reusable. *)
-  fun inspect {store, read_id, read_sha256} =
+  fun inspect_with_stamp {store, read_id, read_sha256} =
     let
       val directory = Path.concat (store, ".verified-modules-v2")
       val started = Time.toNanoseconds (Time.now ())
@@ -89,19 +89,23 @@ in
                           SOME after_read =>
                             if Stat.same_ident (before_read, after_read) then
                               (if racy then () else save directory record after_read value;
-                               SOME value)
+                               SOME (after_read, value))
                             else NONE
                         | NONE => NONE
                     end
                 in
                   if racy then read ()
-                  else case load record before_read of SOME value => SOME value | NONE => read ()
+                  else case load record before_read of SOME value => SOME (before_read, value) | NONE => read ()
                 end
         end
         handle IO.Io _ => NONE | OS.SysErr _ => NONE
     in
       observe
     end
+
+  fun inspect args =
+    let val observe = inspect_with_stamp args
+    in Option.map #2 o observe end
 end
 
 end

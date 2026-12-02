@@ -156,7 +156,9 @@ fun child_argv argv =
           fun mkdir path =
             if HolbuildFileUtil.is_dir path then ()
             else OS.FileSys.mkDir path
-                 handle OS.SysErr (msg, _) => raise Error ("cannot create " ^ path ^ ": " ^ msg)
+                 handle OS.SysErr (msg, err) =>
+                   if err = SOME Posix.Error.exist andalso HolbuildFileUtil.is_dir path then ()
+                   else raise Error ("cannot create " ^ path ^ ": " ^ msg)
           val _ = List.app mkdir [OS.Path.concat (root, ".holbuild"), home, tmp]
           val scrubbed =
             List.filter (fn name => String.isPrefix "HOLBUILD_REMOTE_" name orelse String.isPrefix "REMOTE_EXEC_" name)
