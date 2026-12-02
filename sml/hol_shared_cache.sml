@@ -317,21 +317,20 @@ fun hol_source_identity holdir rels =
 fun theory_toolchain_text kernel_variant hol_source =
   let val config = toolchain_config kernel_variant
       val material =
-        String.concatWith "\n"
+        HolbuildKVCodec.render
           [theory_toolchain_format,
            "hol_source=" ^ hol_source,
            "build_args=" ^ HolbuildHolToolchainConfig.build_args_text config,
            "kernel_variant=" ^ HolbuildHolToolchainConfig.kernel_variant_name kernel_variant,
-           "poly=" ^ #release (poly_version_parts (poly_version ()))] ^ "\n"
+           "poly=" ^ #release (poly_version_parts (poly_version ()))]
   in
     material ^ "key=" ^ HolbuildHash.string_sha256 material ^ "\n"
   end
 
 fun parse_theory_toolchain_key path text =
-  case List.find (String.isPrefix "key=") (String.tokens (fn c => c = #"\n") text) of
-      SOME line =>
-        let val key = String.extract(line, size "key=", NONE)
-        in if HolbuildHash.valid_sha256 key then key else die ("malformed theory toolchain key in " ^ path) end
+  case HolbuildKVCodec.find "key" (HolbuildKVCodec.lines text) of
+      SOME key =>
+        if HolbuildHash.valid_sha256 key then key else die ("malformed theory toolchain key in " ^ path)
     | NONE => die ("missing theory toolchain key in " ^ path)
 
 fun theory_toolchain_built k =
@@ -376,22 +375,22 @@ fun current_lock_owner lock =
   SOME (HolbuildFileLock.read_text (lock_owner_path lock)) handle _ => NONE
 
 fun lock_owner_for command =
-  String.concatWith "\n"
+  HolbuildKVCodec.render
     ["holbuild-hol-toolchain-lock-v1",
      "command=" ^ command,
      "pid=" ^ HolbuildFileLock.current_pid_text (),
      "cwd=" ^ FS.getDir (),
      "host=" ^ HolbuildFileLock.current_host (),
-     "started=" ^ Time.toString (Time.now ())] ^ "\n"
+     "started=" ^ Time.toString (Time.now ())]
 
 fun lock_owner () = lock_owner_for "bootstrap HOL toolchain"
 
 fun unavailable_lock_owner () =
-  String.concatWith "\n"
+  HolbuildKVCodec.render
     ["holbuild-hol-toolchain-lock-v1",
      "command=unknown",
      "pid=unknown",
-     "cwd=unknown"] ^ "\n"
+     "cwd=unknown"]
 
 fun try_acquire_lock_path lock =
   HolbuildFileLock.try_acquire_path {path = lock, obsolete_kind = SOME "HOL toolchain"}
@@ -508,8 +507,8 @@ fun analyser_identity_for_holdir holdir =
       val text = HolbuildFileLock.read_text path
                  handle IO.Io _ => die ("HOL toolchain has no theory toolchain identity: " ^ path)
   in
-    case List.find (String.isPrefix "hol_source=") (String.tokens (fn c => c = #"\n") text) of
-        SOME line => HolbuildHash.string_sha256 (line ^ "\nanalyser=" ^ analyser_key ())
+    case HolbuildKVCodec.find "hol_source" (HolbuildKVCodec.lines text) of
+        SOME source => HolbuildHash.string_sha256 ("hol_source=" ^ source ^ "\nanalyser=" ^ analyser_key ())
       | NONE => die ("missing HOL source identity in " ^ path)
   end
 

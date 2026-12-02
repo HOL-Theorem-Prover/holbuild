@@ -1436,7 +1436,7 @@ fun remember_extra_inputs_key (plan as {extra_inputs_key_cache, ...} : t) node l
     val value =
       case lines of
           [] => NONE
-        | _ => SOME (hash_text (String.concatWith "\n" ("holbuild-extra-inputs-v1" :: lines) ^ "\n"))
+        | _ => SOME (hash_text (HolbuildKVCodec.render ("holbuild-extra-inputs-v1" :: lines)))
   in
     Array.update(extra_inputs_key_cache, plan_node_id plan node, SOME value)
   end
@@ -1571,8 +1571,7 @@ fun action_lines_around plan config_lines_for_node toolchain_key dep_text input_
 (* The lines of an action whose source hashes to SOURCE_HASH. *)
 fun action_lines_of {head, tail} source_hash = head @ ["source-sha256=" ^ source_hash] @ tail
 
-(* The text of those lines, which the action's input key hashes. *)
-fun action_text_of parts source_hash = String.concatWith "\n" (action_lines_of parts source_hash) ^ "\n"
+fun action_text_of parts source_hash = HolbuildKVCodec.render (action_lines_of parts source_hash)
 
 fun action_lines_with plan config_lines_for_node toolchain_key dep_text input_lines node =
   action_lines_of (action_lines_around plan config_lines_for_node toolchain_key dep_text input_lines node)
@@ -1605,9 +1604,9 @@ fun self_input_key plan config_lines_for_node toolchain_key node =
     fun dep_text dep = package dep ^ ":" ^ logical_name dep
   in
     hash_text
-      (String.concatWith "\n"
+      (HolbuildKVCodec.render
          ("holbuild-self-input-v1" ::
-          action_lines_with plan config_lines_for_node toolchain_key dep_text input_lines node) ^ "\n")
+          action_lines_with plan config_lines_for_node toolchain_key dep_text input_lines node))
   end
 
 (* A node keeps a known input key while what it was computed from is the

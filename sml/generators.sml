@@ -30,7 +30,7 @@ fun read_text path =
     loop [] handle e => (TextIO.closeIn input; raise e)
   end
 
-fun read_lines path = String.tokens (fn c => c = #"\n") (read_text path)
+fun read_lines path = HolbuildKVCodec.lines (read_text path)
 
 fun write_text path text =
   let val _ = ensure_parent path
@@ -114,7 +114,7 @@ fun input_key_with hash_of package dep_results generator =
       map (input_line hash_of root generator) (HolbuildProject.generator_inputs generator) @
       map (dependency_line dep_results) (HolbuildProject.generator_deps generator)
   in
-    hash_text (String.concatWith "\n" lines ^ "\n")
+    hash_text (HolbuildKVCodec.render lines)
   end
 
 fun input_key package = input_key_with file_hash package
@@ -130,13 +130,11 @@ fun metadata_text package generator key =
     val root = HolbuildProject.package_root package
     val output_lines = map (output_line root) (HolbuildProject.generator_outputs generator)
   in
-    String.concatWith "\n" (["holbuild-generate-result-v1", "input_key=" ^ key] @ output_lines) ^ "\n"
+    HolbuildKVCodec.render (["holbuild-generate-result-v1", "input_key=" ^ key] @ output_lines)
   end
 
 fun line_present line lines = List.exists (fn existing => existing = line) lines
 
-(* Whether metadata LINES say the generator ran for KEY and made the outputs
-   it has now. *)
 fun metadata_lines_up_to_date hash_of package generator key lines =
   let
     val root = HolbuildProject.package_root package
