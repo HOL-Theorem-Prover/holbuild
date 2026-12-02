@@ -31,7 +31,7 @@ from conftest import upgrade
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from remote_exec import cache_pool, coordinator as coordinator_module
+from remote_exec import cache_pool, coordinator as coordinator_module, sql as coordinator_sql
 
 # The shape of a gate batch: its actions, the first ROOTS of which have no parents, and each later one up to FAN
 # parents among those before it (about 85,000 edges).
@@ -314,27 +314,31 @@ def module_statements() -> dict[str, sa.TextClause]:
 
 
 def inline_statements() -> set[str]:
-    """The text of every ``sa.text`` call in coordinator.py but the module statements', whitespace collapsed. A call
-    whose text isn't a literal fails, as does a module-level assignment of one that isn't a module statement: their
-    statements can't be matched to a budget."""
-    tree = ast.parse(Path(coordinator_module.__file__).read_text())
+    """The text of the coordinator's inline ``sa.text`` calls, whitespace collapsed. Every module-level statement
+    must be available on the coordinator module, and every inline statement must use a string literal, so each
+    can be matched to a budget."""
     texts = set()
     module = module_statements()
-    for top in tree.body:
-        calls = [
-            node
-            for node in ast.walk(top)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "text"
-        ]
-        if isinstance(top, ast.Assign) and len(top.targets) == 1 and isinstance(top.targets[0], ast.Name):
-            assert not calls or top.targets[0].id in module, f"coordinator.py:{top.lineno}: not a module statement"
-            continue
-        for node in calls:
-            (argument,) = node.args
-            assert isinstance(argument, ast.Constant), (
-                f"coordinator.py:{node.lineno}: sa.text of a computed string; make it a module-level statement"
-            )
-            texts.add(" ".join(argument.value.split()))
+    for source in (coordinator_module, coordinator_sql):
+        path = Path(source.__file__)
+        for top in ast.parse(path.read_text()).body:
+            calls = [
+                node
+                for node in ast.walk(top)
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "text"
+            ]
+            if isinstance(top, ast.Assign) and len(top.targets) == 1 and isinstance(top.targets[0], ast.Name):
+                name = top.targets[0].id
+                assert not calls or module.get(name) is getattr(source, name), (
+                    f"{path.name}:{top.lineno}: not a coordinator module statement"
+                )
+                continue
+            for node in calls:
+                (argument,) = node.args
+                assert isinstance(argument, ast.Constant), (
+                    f"{path.name}:{node.lineno}: sa.text of a computed string; make it a module-level statement"
+                )
+                texts.add(" ".join(argument.value.split()))
     return texts
 
 
