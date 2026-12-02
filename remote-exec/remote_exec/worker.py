@@ -1894,9 +1894,9 @@ def execute(
         # exec-action --pipeline creates it once it published the action's outline.
         outline = result + ".outline"
         told_outline = False
-        # A result saying publication=pending came before the upload of the failed prefix it left, which exec-action
-        # runs while it holds the action root: the slot claims nothing meanwhile, and the reaper never takes it over.
-        # The coordinator holds the theory's next builds for this host until told how the upload ended, which
+        # A pending result came before the upload of its failed prefix or fresh dependency heap. Exec-action
+        # still holds the action root: the slot claims nothing meanwhile, and the reaper never takes it over.
+        # The coordinator holds matching builds for this host until told how the upload ended, which
         # exec-action writes in result + ".published", or at most its cap.
         pending = told_published = False
 

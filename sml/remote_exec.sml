@@ -206,8 +206,7 @@ fun submit_with_query wait_unreachable url query maxheap checkout batch_text : a
       (case checkout of SOME c => ["Holbuild-Checkout: " ^ c] | NONE => [])
     val body = HolbuildTempPath.temporary "remote-exec-batch"
     val _ = write_text body batch_text
-    (* The HTTP status, 0 when no answer came, and the answer's lines.  Each
-       attempt reads the curl config afresh, as the curl command does. *)
+    (* Read curl configuration again on every attempt. *)
     fun send () =
       case libcurl_headers () of
           SOME headers =>
@@ -252,9 +251,9 @@ fun submit_with_query wait_unreachable url query maxheap checkout batch_text : a
         else Refused refusal
       end
     val outcome = post (retry_delays_seconds ())
-                  handle e => (OS.FileSys.remove body handle OS.SysErr _ => (); raise e)
+                  handle e => (HolbuildFileUtil.remove_file body; raise e)
   in
-    OS.FileSys.remove body handle OS.SysErr _ => ();
+    HolbuildFileUtil.remove_file body;
     outcome
   end
 

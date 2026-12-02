@@ -8,7 +8,6 @@ structure HolbuildPackageSnapshot =
 struct
 
 structure Path = OS.Path
-structure FS = OS.FileSys
 
 exception Error of string
 
@@ -116,7 +115,7 @@ fun declared (context : context) base decl =
         if ignored rel orelse is_output context rel then []
         else
           (reject_symlinks root rel;
-           if FS.access(abs, []) handle OS.SysErr _ => false then walk ()
+           if HolbuildFileUtil.path_exists abs then walk ()
            else if generated_under context abs then []
            else die ("extra dependency not found: " ^ rel))
       end

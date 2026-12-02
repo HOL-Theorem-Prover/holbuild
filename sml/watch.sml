@@ -248,8 +248,6 @@ fun absolute path =
   if Path.isAbsolute path then path
   else Path.mkAbsolute {path = path, relativeTo = FS.getDir ()}
 
-(* Makes the links directory and a file listing the links to PATHS, and
-   another for DIRS, runs F on their names, and removes them. *)
 fun with_watch_files paths dirs f =
   let
     val links = HolbuildTempPath.temporary "watch-links"
@@ -274,10 +272,10 @@ fun with_watch_files paths dirs f =
         handle e => (TextIO.closeOut out handle IO.Io _ => (); raise e)
       end
     fun cleanup () =
-      (List.app (fn link => FS.remove link handle OS.SysErr _ => ()) (!made);
+      (List.app HolbuildFileUtil.remove_file (!made);
        FS.rmDir links handle OS.SysErr _ => ();
-       FS.remove paths_file handle OS.SysErr _ => ();
-       FS.remove dirs_file handle OS.SysErr _ => ())
+       HolbuildFileUtil.remove_file paths_file;
+       HolbuildFileUtil.remove_file dirs_file)
     fun run () =
       (Posix.FileSys.mkdir (links, Posix.FileSys.S.irwxu);
        write_list paths_file paths;

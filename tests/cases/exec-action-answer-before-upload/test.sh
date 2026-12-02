@@ -7,14 +7,9 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
 
-# exec-action --answer-before-upload: a failed check that resumed from the
-# shared deps heap writes its result before uploading its failed prefix.
-# A warm save can still be in progress when the result appears. A check
-# from another slot of the host waits until the prefix is in the host's
-# store and record; another host
-# resumes from the prefix the cache holds until the upload ends, and then
-# from the new one.  Every other action, and every action without the flag,
-# uploads before its result as before.
+# A failed check can stage its new deps heap or failed prefix on the host
+# and answer before uploading it. Another slot can restore the staged
+# state immediately. Another host needs the upload to finish.
 
 tmpdir=$(make_temp_dir)
 server_pids=()
@@ -75,7 +70,7 @@ write_t() {
   for ((i = 1; i < $1; i++)); do steps+="ALL_TAC >> "; done
   cat > "$project/src/TScript.sml" <<SML
 Theory T
-Ancestors A
+Ancestors ${ancestor:-A}
 
 Theorem t1:
   T
@@ -190,17 +185,17 @@ finish() {
   unmount_slot "${slot_of[$1]}"
 }
 
-# export_t NAME [OPTION...]: T's spec, of the version in its source, in the
-# cache as $spec, and A built there.
+# export_t NAME [OPTION...]: export the target (T by default) and build its ancestor.
 export_t() {
   local batch=$tmpdir/batch-$1.txt
-  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "${@:2}" TTheory) > "$batch"
-  spec=$(action_field "$batch" abu:ATheory 4)
+  local target=${theory:-T}Theory
+  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "${@:2}" "$target") > "$batch"
+  spec=$(action_field "$batch" "abu:${ancestor:-A}Theory" 4)
   if [[ -n "$spec" ]]; then
     worker "a-$1" e1
     expect "a-$1" 0 "status=built"
   fi
-  spec=$(action_field "$batch" abu:TTheory 4)
+  spec=$(action_field "$batch" "abu:$target" 4)
   [[ -n "$spec" ]] || { cat "$batch" >&2; exit 1; }
 }
 
@@ -306,17 +301,47 @@ diagnostics() {
     "$tmpdir/remote/cas/$log"
 }
 
-# The first check of T builds the deps heap it shares: with no heap to
-# resume from, it uploads before its result, flag or not.
+# The first check of T stages its new deps heap on the host before answering.
 write_t 1
+export_t v1p --no-checkpoint-saves
+cold_probe_spec=$spec
+sed 's/^Theory T$/Theory U/' "$project/src/TScript.sml" > "$project/src/UScript.sml"
+theory=U export_t v1-sibling
+sibling_spec=$spec
 export_t v1
-upload_first v1 a1
-expect v1 1
+start v1 a1
 failed v1 1
-not_pending v1
+pending v1
+require_grep "^publication-scope=deps$" "$tmpdir/v1.result"
+[[ ! -e "$tmpdir/v1.result.published" ]] || { echo "v1 reported its upload before it began" >&2; exit 1; }
+# A sibling's check on the same host restores the staged heap even in a
+# different checkout. The remote cache still has no heap for another host.
+spec=$sibling_spec
+worker v1-local a2 --checkout local
+expect v1-local 1
+failed v1-local 1
+require_grep 'shared-heap lookup .* result=staged$' "$tmpdir/v1-local.log"
+require_grep 'shared-heap publish .* result=awaiting-heap checkpoints=0$' "$tmpdir/v1-local.log"
+spec=$cold_probe_spec
+worker v1-retry a2 --last-host
+expect v1-retry 1
+failed v1-retry 1
+require_grep 'shared-heap lookup .* result=staged$' "$tmpdir/v1-retry.log"
+require_grep 'restored local failed_prefix record' "$tmpdir/v1-retry.log"
+[[ $(steps v1-retry) =~ ^[1-9][0-9]*$ ]]
+worker v1-foreign c1 --checkout foreign
+expect v1-foreign 1
+require_grep 'shared-heap lookup .* result=miss$' "$tmpdir/v1-foreign.log"
+finish v1
+expect v1 1
+published v1 ok
+spec=$sibling_spec
+worker v1-local-after e1 --checkout local
+expect v1-local-after 1
+failed v1-local-after 1
+require_grep 'shared-heap publish .* result=restored checkpoints=[1-9]' "$tmpdir/v1-local-after.log"
 rec=$(record host-a)
 [[ -n "$rec" ]] || { echo "v1 recorded no failed prefix" >&2; exit 1; }
-if grep -q "^attempt=" "$rec"; then echo "v1 staged its prefix" >&2; exit 1; fi
 # Without the flag, a failure that resumed from the heap uploads first.
 write_t 2
 export_t v2
@@ -757,6 +782,7 @@ mkdir "$tmpdir/slow-save.pause"
 touch "$tmpdir/slow-save.pause/release"
 HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE=$tmpdir/slow-save.pause \
   pause_env=HOLBUILD_TEST_BUILD_PAUSE start slow a1
+require_file "$tmpdir/slow.pause/reached"
 write_t 22 later
 export_t quick
 start quick a2
@@ -879,3 +905,46 @@ diff <(failure_text saving) <(failure_text ordinary)
 finish saving saving-publish.pause
 expect saving 1 "status=failed" "failure=proof"
 published saving ok
+
+sed 's/^Theory A$/Theory B/' "$project/src/AScript.sml" > "$project/src/BScript.sml"
+ancestor=B
+write_t 14
+export_t cold-rollback
+abu_flag= upload_first cold-rollback b1
+expect cold-rollback 1
+failed cold-rollback 14
+not_pending cold-rollback
+require_grep 'shared-heap lookup .* result=miss$' "$tmpdir/cold-rollback.log"
+require_grep 'shared-heap publish .* result=published ' "$tmpdir/cold-rollback.log"
+
+sed 's/^Theory A$/Theory C/' "$project/src/AScript.sml" > "$project/src/CScript.sml"
+ancestor=C
+write_t 27
+sed -i '/^Theorem t1:/i val _ = raise Fail "script failure before the first proof";' "$project/src/TScript.sml"
+export_t cold-no-prefix
+start cold-no-prefix b1
+pending cold-no-prefix
+require_grep '^publication-scope=deps$' "$tmpdir/cold-no-prefix.result"
+require_grep 'script failure before the first proof' "$tmpdir/cold-no-prefix.log"
+require_no_file "$tmpdir/cold-no-prefix.result.published"
+finish cold-no-prefix
+expect cold-no-prefix 1 "status=failed"
+published cold-no-prefix ok
+
+sed 's/^Theory A$/Theory D/' "$project/src/AScript.sml" > "$project/src/DScript.sml"
+ancestor=D
+write_t 28
+export_t cold-upload-fails
+start cold-upload-fails b1
+failed cold-upload-fails 28
+pending cold-upload-fails
+require_grep '^publication-scope=deps$' "$tmpdir/cold-upload-fails.result"
+marker=$(find "$tmpdir/host-b-store" -type f -path '*/pending/*')
+[[ -f "$marker" ]]
+printf '500\n' > "$control/cas-put-status"
+finish cold-upload-fails
+rm "$control/cas-put-status"
+expect cold-upload-fails 1 "status=failed" "failure=proof"
+published cold-upload-fails failed
+require_grep 'shared-heap publish .* result=failed checkpoints=0$' "$tmpdir/cold-upload-fails.log"
+require_no_file "$marker"

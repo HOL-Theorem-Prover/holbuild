@@ -184,11 +184,7 @@ fun get_status_with_headers headers {url, dst, timeout} =
 
 fun get_status request = get_status_with_headers [] request
 
-(* Blob downloads take the body still zstd-encoded and decode it here on
-   several threads (HolbuildZstd), since libcurl decodes on the one thread
-   running its transfers.  Without libcurl or libzstd, or with a body
-   HolbuildZstd can't decode, the blob is fetched as get_status does.  Under
-   HOLBUILD_CACHE_TRACE, a line says which way each blob was decoded. *)
+(* libcurl decodes on one thread. Decode separately to use several. *)
 val decode_threads = 4
 
 fun trace_decode url how =
@@ -200,7 +196,7 @@ fun get_status_parallel_decode (request as {url, dst, timeout}) =
   else
     let
       val encoded = HolbuildTempPath.near dst ".zstd-get"
-      fun remove () = FS.remove encoded handle OS.SysErr _ => ()
+      fun remove () = remove_file encoded
       val (result, encoding) =
         HolbuildHttp.get_zstd {url = url, dst = encoded, timeout = timeout}
         handle e => (remove (); raise e)
