@@ -5,7 +5,6 @@ structure FS = OS.FileSys
 exception Error of string
 datatype t = FileLock of {fd : Posix.IO.file_desc, path : string}
 val exists = HolbuildFileUtil.path_exists
-val ensure_dir = HolbuildFileUtil.ensure_dir
 fun read_text path = let val f = TextIO.openIn path fun close () = TextIO.closeIn f handle _ => () in (TextIO.inputAll f before close ()) handle e => (close (); raise e) end
 fun write_text path text = let val f = TextIO.openOut path fun close () = TextIO.closeOut f handle _ => () in (HolbuildBoundedOutput.text (f, text); close ()) handle e => (close (); raise e) end
 (* Write through an already-held descriptor. Opening and closing the path again
@@ -46,12 +45,7 @@ fun proc_starttime pid =
     fun after_comm [] = NONE | after_comm (#")" :: #" " :: rest) = SOME (String.implode rest) | after_comm (_ :: rest) = after_comm rest
     val rest = Option.valOf (after_comm (String.explode (read_text (Path.concat(Path.concat("/proc", pid), "stat")))))
   in List.nth(String.tokens Char.isSpace rest, 19) end handle _ => "unknown"
-fun owner_value key owner =
-  let
-    val prefix = key ^ "="
-    fun value line = if String.isPrefix prefix line then SOME (String.extract(line, size prefix, NONE)) else NONE
-    fun first [] = NONE | first (line :: rest) = (case value line of SOME v => SOME v | NONE => first rest)
-  in first (String.tokens (fn c => c = #"\n") owner) end
+fun owner_value key owner = HolbuildKVCodec.find key (HolbuildKVCodec.lines owner)
 fun owner_summary owner =
   let fun field name = case owner_value name owner of SOME value => name ^ "=" ^ value | NONE => name ^ "=unknown"
   in String.concatWith " " [field "command", field "pid", field "cwd"] end
@@ -78,7 +72,11 @@ fun lock_holder_pid {path} =
   let val fd = open_lock_file path in blocking_lock_owner fd before close_fd fd end
   handle OS.SysErr _ => NONE
 fun try_acquire_path_as ltype {path, obsolete_kind} =
-  let val _ = ensure_dir (Path.dir path) val _ = Option.app (fn kind => remove_obsolete_lock_dir kind path) obsolete_kind val fd = open_lock_file path val _ = set_close_on_exec fd
+  let
+    val _ = HolbuildFileUtil.ensure_parent path
+    val _ = Option.app (fn kind => remove_obsolete_lock_dir kind path) obsolete_kind
+    val fd = open_lock_file path
+    val _ = set_close_on_exec fd
   in if try_lock_type ltype fd then SOME (FileLock {fd = fd, path = path}) else (close_fd fd; NONE) end
   handle OS.SysErr (msg, _) => raise Error ("could not acquire lock: " ^ path ^ ": " ^ msg)
 val try_acquire_path = try_acquire_path_as Posix.IO.F_WRLCK
@@ -87,7 +85,10 @@ fun try_acquire_shared_path {path} =
 (* fcntl locks belong to the process and are dropped when it closes any
    descriptor for the file, so callers must not acquire the same path twice. *)
 fun acquire_path_wait ltype path =
-  let val _ = ensure_dir (Path.dir path) val fd = open_lock_file path val _ = set_close_on_exec fd
+  let
+    val _ = HolbuildFileUtil.ensure_parent path
+    val fd = open_lock_file path
+    val _ = set_close_on_exec fd
   in (wait_lock_fd ltype fd; FileLock {fd = fd, path = path}) handle e => (close_fd fd; raise e) end
   handle OS.SysErr (msg, _) => raise Error ("could not acquire lock: " ^ path ^ ": " ^ msg)
 (* Blocks until no other process holds an exclusive lock on the path. *)

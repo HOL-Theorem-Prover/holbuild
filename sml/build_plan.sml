@@ -109,7 +109,7 @@ fun validate_extra_output_ownership analysis selected =
         fun output declaration =
           let val path = extra_output_path node declaration
           in
-            if (FS.isDir path handle OS.SysErr _ => false) then
+            if HolbuildFileUtil.is_dir path then
               raise Error ("holbuild_extra_outputs path is a directory: " ^ path)
             else (path, node)
           end
@@ -1385,14 +1385,10 @@ fun expand_input plan node (label, base, decl) : input_expansion =
                       fun existing_dir path =
                         if is_dir path orelse Path.dir path = path then path else existing_dir (Path.dir path)
                     in
-                      if (OS.FileSys.access (tree_path, []) handle OS.SysErr _ => false)
-                      then expand_extra_dep_walk base decl
+                      if HolbuildFileUtil.path_exists tree_path then expand_extra_dep_walk base decl
                       else {files = [], dirs = [existing_dir tree_path]}
                     end
-                (* A declared output in the source tree is a stray copy, such
-                   as one 0.14.63 or 0.14.64 wrote there, unless the
-                   declaration names a directory under the root, which a
-                   build of its theory rejects. *)
+                (* Keep declared output directories for validation to reject. *)
                 val strays =
                   List.filter (fn output => not (is_dir (normalize_path (Path.concat(root, output)))))
                     (declared_outputs_among plan node (map (fn (rel, _) => package_path dir rel) (#files tree)))
@@ -1436,7 +1432,7 @@ fun remember_extra_inputs_key (plan as {extra_inputs_key_cache, ...} : t) node l
     val value =
       case lines of
           [] => NONE
-        | _ => SOME (hash_text (String.concatWith "\n" ("holbuild-extra-inputs-v1" :: lines) ^ "\n"))
+        | _ => SOME (hash_text (HolbuildKVCodec.render ("holbuild-extra-inputs-v1" :: lines)))
   in
     Array.update(extra_inputs_key_cache, plan_node_id plan node, SOME value)
   end
@@ -1571,8 +1567,7 @@ fun action_lines_around plan config_lines_for_node toolchain_key dep_text input_
 (* The lines of an action whose source hashes to SOURCE_HASH. *)
 fun action_lines_of {head, tail} source_hash = head @ ["source-sha256=" ^ source_hash] @ tail
 
-(* The text of those lines, which the action's input key hashes. *)
-fun action_text_of parts source_hash = String.concatWith "\n" (action_lines_of parts source_hash) ^ "\n"
+fun action_text_of parts source_hash = HolbuildKVCodec.render (action_lines_of parts source_hash)
 
 fun action_lines_with plan config_lines_for_node toolchain_key dep_text input_lines node =
   action_lines_of (action_lines_around plan config_lines_for_node toolchain_key dep_text input_lines node)
@@ -1605,9 +1600,9 @@ fun self_input_key plan config_lines_for_node toolchain_key node =
     fun dep_text dep = package dep ^ ":" ^ logical_name dep
   in
     hash_text
-      (String.concatWith "\n"
+      (HolbuildKVCodec.render
          ("holbuild-self-input-v1" ::
-          action_lines_with plan config_lines_for_node toolchain_key dep_text input_lines node) ^ "\n")
+          action_lines_with plan config_lines_for_node toolchain_key dep_text input_lines node))
   end
 
 (* A node keeps a known input key while what it was computed from is the

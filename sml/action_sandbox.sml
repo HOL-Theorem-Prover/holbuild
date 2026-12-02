@@ -144,10 +144,7 @@ fun require_trusted_repository {git, rev = revision} =
     if any_https_trusted git then () else require_trusted_branches {git = git, rev = revision}
   end
 
-(* ARGV as an exec-action child runs it: with a private HOME and TMPDIR
-   under the action root, HOLBUILD_ACTION_ROOT naming the root, and none of
-   the worker's HOLBUILD_REMOTE_* or REMOTE_EXEC_* settings.  Elsewhere ARGV
-   as it is. *)
+(* Action children must not inherit the worker's remote configuration. *)
 fun child_argv argv =
   case !private_roots of
       NONE => argv

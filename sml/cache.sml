@@ -398,7 +398,7 @@ fun clear_flat_action_locks_drained (GcLock lock) =
   HolbuildFileLock.truncate_held lock
 
 fun gc_lock_owner () =
-  String.concatWith "\n"
+  HolbuildKVCodec.render
     ["holbuild-cache-gc-lock-v1",
      "command=cache gc",
      "pid=" ^ HolbuildFileLock.current_pid_text (),
@@ -407,17 +407,17 @@ fun gc_lock_owner () =
      "boot_id=" ^ HolbuildFileLock.current_boot_id (),
      "cwd=" ^ FS.getDir (),
      "host=" ^ HolbuildFileLock.current_host (),
-     "started=" ^ Time.toString (Time.now ())] ^ "\n"
+     "started=" ^ Time.toString (Time.now ())]
 
 fun current_gc_lock_owner lock =
   SOME (HolbuildFileLock.read_text (gc_lock_owner_path lock)) handle _ => NONE
 
 fun unavailable_gc_lock_owner () =
-  String.concatWith "\n"
+  HolbuildKVCodec.render
     ["holbuild-cache-gc-lock-v1",
      "command=cache gc",
      "pid=unknown",
-     "cwd=unknown"] ^ "\n"
+     "cwd=unknown"]
 
 fun cache_gc_lock_error lock owner =
   Error ("cache gc already running\n" ^

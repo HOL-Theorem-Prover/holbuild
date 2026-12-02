@@ -476,10 +476,7 @@ fun stop () = fast := Off
 
 fun active () = case !fast of Off => false | Fast _ => true
 
-(* Uploads what the fast path's action brings that the remote cache may
-   lack (its spec, the script and the scratch inputs) to SPEC_DIR's remote
-   cache, and sends its batch with SUBMIT.  The batch's id, or NONE with
-   the decline noted, for the full path to take over. *)
+(* NONE lets the full planning path take over. *)
 fun send {spec_dir, jobs} submit =
   case ready () of
       NONE => NONE
@@ -495,7 +492,7 @@ fun send {spec_dir, jobs} submit =
              case List.find (fn (file, _) => file = path) hashes of
                  SOME (_, hash) => hash
                | NONE => raise Fail ("no hash for " ^ path)
-           fun remove () = OS.FileSys.remove spec handle OS.SysErr _ => ()
+           fun remove () = HolbuildFileUtil.remove_file spec
            val _ = (BE.ensure_dir spec_dir; BE.write_text spec text)
            val _ = BE.upload_spec_files hash_of remote jobs {known = fn _ => false, learn = fn _ => ()} (map #1 hashes)
                    handle e => (remove (); raise e)

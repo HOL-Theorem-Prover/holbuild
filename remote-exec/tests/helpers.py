@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 import httpx
 from pydantic import SecretStr
-from sqlalchemy import event
+from sqlalchemy import event, text
 
 from remote_exec.cache_pool import AdapterError, AdapterRequest, AdapterResponse, CommandAdapter, Instance
 from remote_exec.coordinator import Coordinator, HostReport, Settings
@@ -18,6 +18,7 @@ from remote_exec.coordinator import Coordinator, HostReport, Settings
 if TYPE_CHECKING:
     import pytest
     from sqlalchemy.engine import Engine
+    from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 CLIENT_TOKEN = "client-secret"
 WORKER_TOKEN = "worker-secret"
@@ -40,6 +41,46 @@ def input_key(name: str) -> str:
 
 def ac_key(name: str) -> str:
     return hashlib.sha256(f"holbuild-remote-ac-v1\n{input_key(name)}\n".encode()).hexdigest()
+
+
+async def backdate_leases(engine: AsyncEngine, name: str | None = None) -> None:
+    sql = "UPDATE leases SET expires_at = now() - interval '1 second'"
+    async with engine.begin() as conn:
+        if name is None:
+            await conn.execute(text(sql))
+        else:
+            await conn.execute(text(sql + " WHERE input_key = :key"), {"key": input_key(name)})
+
+
+async def seed_layered_batch(
+    connection: AsyncConnection, batch_id: UUID, *, width: int, layers: int, parents: int,
+    ahead_cap: int | None = None, roots_running: bool = False,
+) -> None:
+    values = {
+        "id": batch_id, "width": width, "parents": parents, "n": width * layers,
+        "ahead_cap": ahead_cap, "roots_running": roots_running,
+    }
+    await connection.execute(
+        text("INSERT INTO batches (id, state, profile, ahead_cap) VALUES (:id, 'running', 'default', :ahead_cap)"),
+        values,
+    )
+    await connection.execute(
+        text(
+            "INSERT INTO actions (batch_id, input_key, ac_key, spec_sha256, theory, remaining_deps, state, tier) "
+            "SELECT :id, 'k' || g, 'ac' || g, 's', 'pkg:t' || g, CASE WHEN g < :width THEN 0 ELSE :parents END, "
+            "CASE WHEN g < :width AND :roots_running THEN 'running' ELSE 'waiting' END, "
+            "'standard' FROM generate_series(0, :n - 1) g"
+        ),
+        values,
+    )
+    await connection.execute(
+        text(
+            "INSERT INTO edges (batch_id, input_key, parent_key) "
+            "SELECT :id, 'k' || g, 'k' || ((g / :width - 1) * :width + (g + p) % :width) "
+            "FROM generate_series(:width, :n - 1) g, generate_series(0, :parents - 1) p"
+        ),
+        values,
+    )
 
 
 def spec(name: str) -> str:
@@ -128,6 +169,11 @@ async def claim_all(http: httpx.AsyncClient, count: int) -> dict[str, str]:
 
 async def complete(http: httpx.AsyncClient, token: str, record: str) -> httpx.Response:
     return await http.post(f"/v1/work/{token}/complete", content=record, headers=WORKER)
+
+
+async def complete_built(http: httpx.AsyncClient, cache: FakeCache, token: str, name: str) -> None:
+    cache.keys.add(ac_key(name))
+    assert (await complete(http, token, result(name, "built"))).status_code == 200
 
 
 async def build(http: httpx.AsyncClient, cache: FakeCache, name: str) -> None:

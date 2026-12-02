@@ -40,7 +40,7 @@ fun extra_path_from_blob_role role =
     SOME (HolbuildAnalysisProtocol.unescape (String.extract(role, size "extra:", NONE)))
   else NONE
 
-fun cache_manifest_lines text = String.tokens (fn c => c = #"\n") text
+val cache_manifest_lines = HolbuildKVCodec.lines
 
 fun is_hex_digit c =
   (#"0" <= c andalso c <= #"9") orelse
@@ -158,18 +158,15 @@ fun cache_manifest_blobs_from_lines input_key lines =
     end
   end
 
-(* A run's entry (kind=run): its declared outputs, as blob output:<name>
-   lines, and the context theory's input key as its parent, if it has one.
-   Theory consumers read only kind=theory, so they reject it. *)
+(* Theory cache lookups reject run entries. *)
 fun is_run_manifest text = List.exists (fn line => line = "kind=run") (cache_manifest_lines text)
 
 fun run_manifest_text {input_key, parent, outputs} =
-  String.concatWith "\n"
+  HolbuildKVCodec.render
     (["holbuild-cache-action-v4", "input_key=" ^ input_key, "kind=run"] @
      (case parent of SOME key => ["parent " ^ key] | NONE => []) @
-     map (fn (name, hash) => "blob output:" ^ name ^ " " ^ hash) outputs) ^ "\n"
+     map (fn (name, hash) => "blob output:" ^ name ^ " " ^ hash) outputs)
 
-(* The (name, sha256) outputs of a run's entry, in its order. *)
 fun run_manifest_outputs input_key text =
   let
     fun line (text, (saw_header, saw_input, saw_kind, parents, outputs)) =
@@ -210,14 +207,11 @@ fun run_manifest_outputs input_key text =
   end
 
 fun explicit_cache_manifest_proof_timeouts lines =
-  List.mapPartial
-    (fn line =>
-        if String.isPrefix "proof-timeout=" line then
-          case parse_timeout_text (String.extract(line, size "proof-timeout=", NONE)) of
-              SOME timeout => SOME timeout
-            | NONE => raise Error "cache manifest invalid proof-timeout"
-        else NONE)
-    lines
+  map (fn text =>
+         case parse_timeout_text text of
+             SOME timeout => timeout
+           | NONE => raise Error "cache manifest invalid proof-timeout")
+      (HolbuildKVCodec.values "proof-timeout" lines)
 
 fun cache_manifest_proof_timeout lines =
   case explicit_cache_manifest_proof_timeouts lines of

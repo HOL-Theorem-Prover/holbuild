@@ -23,7 +23,7 @@ fun project_lock_path (project : HolbuildProject.t) =
 fun project_lock_owner_path lock = lock ^ ".owner"
 
 fun project_lock_owner command =
-  String.concatWith "\n"
+  HolbuildKVCodec.render
     ["holbuild-project-lock-v2",
      "command=" ^ command,
      "pid=" ^ current_pid_text (),
@@ -32,7 +32,7 @@ fun project_lock_owner command =
      "boot_id=" ^ current_boot_id (),
      "cwd=" ^ FS.getDir (),
      "host=" ^ current_host (),
-     "started=" ^ Time.toString (Time.now ())] ^ "\n"
+     "started=" ^ Time.toString (Time.now ())]
 
 fun current_lock_owner lock =
   SOME (read_text (project_lock_owner_path lock)) handle _ => NONE
@@ -43,11 +43,11 @@ fun project_lock_error lock owner =
          "owner: " ^ owner_summary owner)
 
 fun unavailable_owner () =
-  String.concatWith "\n"
+  HolbuildKVCodec.render
     ["holbuild-project-lock-v2",
      "command=unknown",
      "pid=unknown",
-     "cwd=unknown"] ^ "\n"
+     "cwd=unknown"]
 
 fun try_acquire project command =
   let
