@@ -8,8 +8,8 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from conftest import REMOTE_EXEC_DIR, FakeCache
-from test_coordinator import batch, build, submit
+from conftest import REMOTE_EXEC_DIR
+from helpers import FakeCache, batch, build, submit
 
 NEW_COLUMNS = {"finished_at", "worker"}
 

@@ -1,7 +1,7 @@
 """Cache lifecycle invariants through the real registry and a deployment-adapter fixture."""
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
 import pytest
 import pytest_asyncio
@@ -9,48 +9,14 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from remote_exec.cache_pool import (
-    AdapterError,
     AdapterRequest,
     AdapterResponse,
     CachePool,
     CacheSlot,
-    CommandAdapter,
     Instance,
     cache_target,
 )
-
-
-class Provider(CommandAdapter):
-    def __init__(self) -> None:
-        self.instances: list[Instance] = []
-        self.calls: list[AdapterRequest] = []
-        self.durable = False
-        self.ready = True
-        self.now = datetime(2026, 1, 1, tzinfo=UTC)
-        self.block: asyncio.Event | None = None
-        self.entered = asyncio.Event()
-        self.cpu_target = 0
-        self.fail_owner: str | None = None
-        self.fail_capacity = False
-
-    async def call(self, request: AdapterRequest) -> AdapterResponse:
-        self.calls.append(request)
-        if request.op == "inventory":
-            self.entered.set()
-            if self.block is not None:
-                await self.block.wait()
-            return AdapterResponse(instances=self.instances, cpu_target=self.cpu_target)
-        if request.op == "capacity" and self.fail_capacity:
-            raise AdapterError("fixture capacity error")
-        if request.instance == self.fail_owner and self.fail_owner is not None:
-            raise AdapterError("fixture provider error")
-        if request.op == "drain":
-            return AdapterResponse(done=True, ingress_stopped_at=self.now)
-        if request.op == "flush":
-            return AdapterResponse(done=True, durable=self.durable)
-        if request.op == "ready":
-            return AdapterResponse(done=self.ready)
-        return AdapterResponse(done=True)
+from helpers import Provider
 
 
 @pytest_asyncio.fixture
