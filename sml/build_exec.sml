@@ -3427,8 +3427,7 @@ fun runtime_files_identity header files =
     fun line rel =
       rel ^ " " ^ HolbuildHash.file_sha256 (Path.concat(HolbuildRuntimePaths.runtime_root (), rel))
   in
-    HolbuildToolchain.hash_text
-      (String.concatWith "\n" (header :: map line (sort_strings (unique_strings files))) ^ "\n")
+    HolbuildToolchain.hash_text (KV.render (header :: map line (sort_strings (unique_strings files))))
   end
 
 val runtime_identity_memo : string option ref = ref NONE
@@ -3613,7 +3612,7 @@ fun dependency_input_context_key toolchain_key plan keys node =
        relevant map entries in the memo discriminator, not just the toolchain:
        their hash, since the plan keeps the discriminator of every node and
        their text lists the node's whole closure. *)
-    val context_id = HolbuildToolchain.hash_text (String.concatWith "\n" (toolchain_key :: project_lines))
+    val context_id = HolbuildToolchain.hash_text (KV.join (toolchain_key :: project_lines))
   in
     case HolbuildBuildPlan.cached_dependency_context_key plan node context_id of
         SOME key => key
@@ -3621,12 +3620,12 @@ fun dependency_input_context_key toolchain_key plan keys node =
           let
             val key =
               HolbuildToolchain.hash_text
-                (String.concatWith "\n"
+                (KV.render
                    (* Deps heaps contain the heap runtime, so they are keyed
                       on it.  Artifact action keys don't depend on it. *)
                    (["holbuild-dependency-context-v4",
                      "toolchain_key=" ^ toolchain_key,
-                     "runtime=" ^ heap_runtime_identity ()] @ project_lines @ preload_order_lines plan node) ^ "\n")
+                     "runtime=" ^ heap_runtime_identity ()] @ project_lines @ preload_order_lines plan node))
           in
             HolbuildBuildPlan.remember_dependency_context_key plan node context_id key;
             key
@@ -3985,8 +3984,6 @@ fun files_sha256_in_parallel paths =
     List.concat (Array.foldr op:: [] hashes)
   end
 
-(* The output digests of NODES, hashing all their files in one batch.  A node
-   with a missing output gets none. *)
 fun output_digests toolchain_key plan nodes =
   let
     val parts =
@@ -4000,7 +3997,7 @@ fun output_digests toolchain_key plan nodes =
             end
             handle _ => NONE)
         nodes
-    (* A .dat by the hash its children record (hol_dat_hash), the rest by content. *)
+    (* Use the .dat digest HOL records in its children. *)
     fun is_dat (role, _) = role = "dat" orelse role = "remapped dat"
     val hashes =
       files_sha256_in_parallel
@@ -4022,7 +4019,7 @@ fun output_digests toolchain_key plan nodes =
           in
             (node,
              HolbuildToolchain.hash_text
-               (String.concatWith "\n" ("holbuild-output-digest-v1" :: lines @ file_lines) ^ "\n")) ::
+               (KV.render ("holbuild-output-digest-v1" :: lines @ file_lines))) ::
             digest rest hashes
           end
   in
@@ -4038,7 +4035,6 @@ fun remember_output_digests toolchain_key plan nodes =
     digests
   end
 
-(* deps_output_key, with FRESH computing the digests the memo lacks. *)
 fun deps_output_key_with fresh plan node =
   let
     val deps = HolbuildBuildPlan.transitive_project_deps plan node
@@ -4058,14 +4054,11 @@ fun deps_output_key_with fresh plan node =
   in
     if List.all Option.isSome lines then
       SOME (HolbuildToolchain.hash_text
-              (String.concatWith "\n" ("holbuild-deps-output-v1" :: map valOf lines) ^ "\n"))
+              (KV.render ("holbuild-deps-output-v1" :: map valOf lines)))
     else NONE
   end
 
-(* A hash of everything NODE loads from its project dependencies: the output
-   digest of each node in its closure.  NONE when an output is missing.
-   Digests are memoized for the build; build_one forgets a node's digest when
-   it finishes, since only then are its outputs final. *)
+(* build_one invalidates the digest after the outputs become final. *)
 fun deps_output_key toolchain_key plan node =
   deps_output_key_with (remember_output_digests toolchain_key plan) plan node
 
@@ -4074,10 +4067,6 @@ fun deps_output_key toolchain_key plan node =
 fun probe_deps_output_key toolchain_key plan node =
   deps_output_key_with (output_digests toolchain_key plan) plan node
 
-(* The key of a theory's loaded dependencies (deps_loaded.save and the
-   checkpoints above it).  Keyed on what the dependencies produced, so an edit
-   that leaves their outputs unchanged keeps the dependents' checkpoints; on
-   their input keys when an output is missing. *)
 fun dependency_context_key toolchain_key plan keys node =
   case deps_output_key toolchain_key plan node of
       NONE => dependency_input_context_key toolchain_key plan keys node
@@ -4091,11 +4080,11 @@ fun dependency_context_key toolchain_key plan keys node =
                 let
                   val key =
                     HolbuildToolchain.hash_text
-                      (String.concatWith "\n"
+                      (KV.render
                          (["holbuild-dependency-context-v5",
                            "toolchain_key=" ^ toolchain_key,
                            "runtime=" ^ heap_runtime_identity (),
-                           "deps_output_key=" ^ outputs_key] @ preload_order_lines plan node) ^ "\n")
+                           "deps_output_key=" ^ outputs_key] @ preload_order_lines plan node))
                 in
                   HolbuildBuildPlan.remember_dependency_context_key plan node context_id key;
                   key
@@ -4866,11 +4855,12 @@ val published_record = ref 0
    (run=): a record written by a run that started later stays. *)
 val run_started = ref Time.zeroTime
 fun run_stamp t = StringCvt.padLeft #"0" 24 (LargeInt.toString (Time.toNanoseconds t))
-(* Whether record TEXT was written by a run that started after this one. *)
 fun later_run text =
-  List.exists (fn line => String.isPrefix "run=" line andalso
-                          String.extract (line, size "run=", NONE) > run_stamp (!run_started))
-              (String.tokens (fn c => c = #"\n") text)
+  List.exists
+    (fn line => case KV.value "run" line of
+         SOME run => run > run_stamp (!run_started)
+       | NONE => false)
+    (KV.lines text)
 
 (* The blobs a restore took from this host's record (try_record): another
    action's upload of them may have failed, so they count as in the remote
@@ -6457,17 +6447,7 @@ fun build_theory_action cache_allowed policy tc root checkpoint_root base_contex
     generated_metadata
   end
 
-(* The host's deps heaps.  A theory's deps_loaded state is a child of the
-   toolchain's base state with its dependencies loaded: it depends on its
-   dependencies' input keys and their theories' .dat and generated .sml
-   files (a theory build need not be reproducible, and the .sml names the
-   theory's ML dependencies, which the .dat doesn't), its loads (by root-relative path), the toolchain and
-   the holbuild runtime, but not on the project root, so one copy in the host
-   store, CACHE/checkpoint-store/<key>/deps_loaded.save, serves every
-   worktree of a project, hard-linked into each.  (The deps key won't do: it
-   hashes the dependencies' load manifests, which name their files by
-   absolute path.)  Anything wrong with a stored heap falls back to loading
-   the dependencies afresh, as without the store. *)
+(* Host heap keys omit the checkout root so worktrees can share the heaps. *)
 fun local_heap_context dat_hash_cache toolchain_key plan keys node =
   let
     fun is_theory dep = #kind (HolbuildBuildPlan.source_of dep) = HolbuildSourceIndex.TheoryScript
@@ -6481,8 +6461,7 @@ fun local_heap_context dat_hash_cache toolchain_key plan keys node =
     val lines = map line (List.filter is_theory (HolbuildBuildPlan.transitive_project_deps plan node))
   in
     if List.all Option.isSome lines then
-      SOME (String.concatWith "\n"
-              (("inputs " ^ dependency_input_context_key toolchain_key plan keys node) :: map valOf lines))
+      SOME (KV.join (("inputs " ^ dependency_input_context_key toolchain_key plan keys node) :: map valOf lines))
     else NONE
   end
 
@@ -6496,7 +6475,7 @@ fun local_heap_key tc heap_context (action : theory_action) =
       (KV.render
          ["holbuild-local-heap-v1",
           "deps=" ^ HolbuildHash.string_sha256 heap_context,
-          "loads=" ^ HolbuildHash.string_sha256 (String.concatWith "\n" (map load_line (#loads action)) ^ "\n"),
+          "loads=" ^ HolbuildHash.string_sha256 (KV.render (map load_line (#loads action))),
           "toolchain-exact=" ^ HolbuildToolchain.toolchain_key tc,
           "holdir=" ^ FS.fullPath (#holdir tc),
           "runtime=" ^ heap_runtime_identity ()])
@@ -11874,9 +11853,7 @@ fun parse_action_spec text : action_spec =
   end
 
 fun text_values text prefix =
-  List.mapPartial
-    (KV.strip_prefix prefix)
-    (String.fields (fn c => c = #"\n") text)
+  List.mapPartial (KV.strip_prefix prefix) (KV.lines text)
 
 fun action_text_values (spec : action_spec) prefix = text_values (#action_text spec) prefix
 
@@ -11984,7 +11961,7 @@ fun spec_inputs_key (spec : action_spec) =
       List.filter
         (fn line => List.exists (fn prefix => String.isPrefix prefix line)
                       ["extra_dep_decl=", "extra_dep=", "source_extra_dep_decl=", "source_extra_dep="])
-        (String.fields (fn c => c = #"\n") (#action_text spec))
+        (KV.lines (#action_text spec))
   in
     case lines of
         [] => NONE
@@ -13991,11 +13968,8 @@ fun place_shared_blob remote store heap {sha, dst, save} =
     if from_store () then () else (fetch (); place ())
   end
 
-(* What shared_heap_key hashes besides the deps key: the digest of the
-   action's loads, and the lines of the rest. *)
 fun shared_heap_key_parts tc root (action : theory_action) =
-  {preload = HolbuildHash.string_sha256
-               (String.concatWith "\n" (map (theory_load_line root) (#loads action)) ^ "\n"),
+  {preload = HolbuildHash.string_sha256 (KV.render (map (theory_load_line root) (#loads action))),
    rest = ["toolchain-exact=" ^ HolbuildToolchain.toolchain_key tc,
            "holdir=" ^ FS.fullPath (#holdir tc),
            "action-root=" ^ FS.fullPath root,
@@ -14123,8 +14097,8 @@ fun shared_candidates policy base {theorem_checkpoints, declaration_checkpoints,
     fun failed (cp : HolbuildTheoryCheckpoints.checkpoint) : shared_candidate =
       {kind = "failed_prefix",
        key = HolbuildHash.string_sha256
-               (String.concatWith "\n"
-                  (List.filter (fn line => not (String.isPrefix "proof_timeout=" line))
+               (KV.join
+                  (List.filter (fn line => not (Option.isSome (KV.value "proof_timeout" line)))
                                (String.fields (fn c => c = #"\n") (#failed_prefix_ok cp)))),
        boundary = #boundary cp, path = #failed_prefix_path cp,
        sidecars = [".ok", ".meta", ".prefix"],
@@ -15810,20 +15784,15 @@ fun preload_dep_lines (spec : action_spec) load =
              (map (fn {target, stem, ...} => {target = target, stem = stem}) (#deps spec) @
               map (fn {target, stem, ...} => {target = target, stem = stem}) (#libs spec)))
 
-(* The pair key, and the key of the dependency context (deps_loaded.save and
-   the checkpoints above it) on the same dependency outputs, from the files
-   restored in ROOT, hashed by DAT_HASH (a .dat) and FILE_HASHES (the rest).
-   Those name ROOT, so both keys are for one action root, as the shared heap
-   key is.  The context leaves out the preloads HOL's loader skips
-   (skipped_preloads with SKIP_LOADED), so an edit that adds one keeps the
-   context; with its follow, the root's manifests must be the dependencies'
-   own.  NONE when a file can't be read. *)
+(* The context omits preloads skipped by HOL. Following manifests requires
+   the dependencies' own manifests. *)
 fun spec_early_cutoff_with {dat_hash, file_hashes, skip_loaded} root (spec : action_spec) : early_cutoff option =
   let
+    (* Empty lines and a trailing newline are part of the self key. *)
     val text_lines = String.fields (fn c => c = #"\n") (#action_text spec)
     val self_key =
       HolbuildHash.string_sha256
-        (String.concatWith "\n" ("holbuild-remote-self-input-v1" :: map unkeyed_dep_line text_lines))
+        (KV.join ("holbuild-remote-self-input-v1" :: map unkeyed_dep_line text_lines))
     (* Each .dat by the hash its children record (hol_dat_hash), the rest by content. *)
     val dat_files = map (fn {stem, ...} => in_root root stem ^ ".dat") (#deps spec)
     val other_files =
@@ -15839,8 +15808,7 @@ fun spec_early_cutoff_with {dat_hash, file_hashes, skip_loaded} root (spec : act
           (#libs spec)
     val deps_output_key =
       HolbuildHash.string_sha256
-        (String.concatWith "\n"
-           ("holbuild-remote-deps-output-v1" :: theory_lines @ library_lines @ lib_lines) ^ "\n")
+        (KV.render ("holbuild-remote-deps-output-v1" :: theory_lines @ library_lines @ lib_lines))
     val skipped = skipped_preloads skip_loaded root spec
     val skipped_lines = List.concat (map (preload_dep_lines spec) skipped)
     val dep_lines =
@@ -15849,15 +15817,14 @@ fun spec_early_cutoff_with {dat_hash, file_hashes, skip_loaded} root (spec : act
   in
     SOME {pair_key =
             HolbuildHash.string_sha256
-              (String.concatWith "\n"
-                 [early_cutoff_header, "self=" ^ self_key, "deps-output=" ^ deps_output_key] ^ "\n"),
+              (KV.render [early_cutoff_header, "self=" ^ self_key, "deps-output=" ^ deps_output_key]),
           deps_output_key = deps_output_key,
           deps_key =
             HolbuildHash.string_sha256
-              (String.concatWith "\n"
+              (KV.render
                  (["holbuild-remote-dependency-context-v2",
                    "toolchain=" ^ action_text_value spec "toolchain",
-                   "deps-output=" ^ deps_output_key] @ dep_lines) ^ "\n"),
+                   "deps-output=" ^ deps_output_key] @ dep_lines)),
           loads = List.filter (fn load => not (List.exists (fn s => s = load) skipped)) (#loads spec)}
   end
   handle e => (warn ("no early cutoff: " ^ General.exnMessage e); NONE)
@@ -16472,8 +16439,8 @@ val module_remote_header = "holbuild-theory-module-v2"
 
 fun module_remote_key {toolchain, store, wanted, dat_sha256} =
   HolbuildHash.string_sha256
-    (String.concat [module_remote_header, "\ntoolchain=", toolchain, "\nstore=", store,
-                    "\nmodule=", wanted, "\ndat-sha256=", dat_sha256, "\n"])
+    (KV.render [module_remote_header, "toolchain=" ^ toolchain, "store=" ^ store,
+                "module=" ^ wanted, "dat-sha256=" ^ dat_sha256])
 
 (* Publishing may go on this long past the writer's deadline: the worker
    kills exec-action 20 s after module_writer_budget. *)
@@ -17664,7 +17631,7 @@ val ahead_poll_interval = Time.fromSeconds 2
    loaded; else the child is ahead-abandoned and builds again plain.  A
    pipelined build whose dependencies are all built that fails in a way a
    plain build might not builds again plain in the same action. *)
-fun outline_action_key input_key = HolbuildHash.string_sha256 ("holbuild-outline-v1\n" ^ input_key ^ "\n")
+fun outline_action_key input_key = HolbuildHash.string_sha256 (KV.render ["holbuild-outline-v1", input_key])
 
 (* Copies into SNAPSHOT the outline that the theory child in STAGE
    published, and its load metadata, while the child may still write the
@@ -17910,7 +17877,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         heap_key_inputs :=
           SOME {deps_key = #deps_key action, deps_output = Option.map #deps_output_key cutoff,
                 preload = preload, skipped = length (#loads spec) - length (#loads action),
-                rest = HolbuildHash.string_sha256 (String.concatWith "\n" rest ^ "\n")}
+                rest = HolbuildHash.string_sha256 (KV.render rest)}
       end
       handle e => (heap_key_inputs := NONE;
                    warn ("could not compute the shared heap key's inputs: " ^ General.exnMessage e))
