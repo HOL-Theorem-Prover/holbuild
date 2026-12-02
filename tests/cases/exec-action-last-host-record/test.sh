@@ -66,6 +66,7 @@ QED
 SML
 }
 
+# Use the most recently exported spec and capture only this run's cache requests.
 worker() {
   local name=$1 cache=$2 before
   shift 2

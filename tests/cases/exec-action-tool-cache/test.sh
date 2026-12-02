@@ -409,13 +409,11 @@ SML
 }
 shared=$tmpdir/worker-shared
 share_worker() {
-  local name=$1 spec=$2
+  local name=$1 spec=$2 worker_status
   link_hol_toolchain_cache "$shared"
   rm -rf "$shared/checkpoints" "$shared/checkpoint-store"
-  HOLBUILD_CACHE=$shared "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$spec" \
-    --cache-limit-gb 1000 --share-heaps --result "$tmpdir/$name.result" > "$tmpdir/$name.log" 2>&1 || {
-    echo "worker $name failed" >&2; cat "$tmpdir/$name.log" "$tmpdir/$name.result" >&2; exit 1; }
-  grep -qx "status=built" "$tmpdir/$name.result" || { cat "$tmpdir/$name.result" >&2; exit 1; }
+  run_exec_action_worker "$name" "$shared" "$spec" "$PWD" --share-heaps
+  expect_exec_action "$name" 0 status=built
 }
 write_u 'simp[]'
 exec_action_client action-spec --upload UTheory > "$tmpdir/batch-u1.txt"

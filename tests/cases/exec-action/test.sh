@@ -87,6 +87,7 @@ structure TextIO = struct
 end
 SML
 
+# Each worker has its own cwd to model a separate container.
 worker() {
   local name=$1 spec=$2
   shift 2
