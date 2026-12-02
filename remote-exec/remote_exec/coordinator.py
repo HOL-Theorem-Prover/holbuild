@@ -1870,7 +1870,11 @@ class Coordinator:
     async def _claim(
         self, tiers: list[str], ctx: ClaimCtx, outranked: _Outranking | None = None,
     ) -> tuple[Claim | None, float | None]:
-        """Held builds still precede runs. If none can be leased, return when the first hold ends."""
+        """Try the reserved run floor first. Held builds take precedence over idle run slots.
+
+        Hint-only tiers exclude runs and restrict ready builds to this host's holds.
+        If the remaining builds are held for other hosts, return when the first hold ends.
+        """
         host_id, disconnected = ctx.host_id, ctx.disconnected
         started = asyncio.get_running_loop().time()
         key = tuple(tiers)
@@ -1962,7 +1966,6 @@ class Coordinator:
                             ranking.running_priority -= 1
                 outranked = None
                 continue
-            # Builds of tiers hint_only not held for this host are no candidates.
             if not any(e.tier not in ctx.hint_only for e in ranking.heap) and (not ranking.ranked or ranking.at >= started):
                 if not run_tiers:
                     return None, None
