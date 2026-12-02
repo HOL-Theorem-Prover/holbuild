@@ -757,6 +757,7 @@ mkdir "$tmpdir/slow-save.pause"
 touch "$tmpdir/slow-save.pause/release"
 HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE=$tmpdir/slow-save.pause \
   pause_env=HOLBUILD_TEST_BUILD_PAUSE start slow a1
+require_file "$tmpdir/slow.pause/reached"
 write_t 22 later
 export_t quick
 start quick a2
