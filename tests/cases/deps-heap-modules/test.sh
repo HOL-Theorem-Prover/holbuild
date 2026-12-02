@@ -21,6 +21,7 @@ cleanup() {
   if [[ -n "$worker_pid" ]]; then
     touch "$tmpdir/control/action-get-release"
     [[ ! -d "$tmpdir/capture" ]] || touch "$tmpdir/capture/release"
+    [[ ! -d "$tmpdir/preload.pause" ]] || touch "$tmpdir/preload.pause/release"
     wait "$worker_pid" 2>/dev/null || true
   fi
   for pid in ${server_pids[@]+"${server_pids[@]}"}; do
@@ -433,6 +434,54 @@ phase rewritten-B 'rstmodhashn:[1-9][0-9]*'
 phase rewritten-B 'rstmodn:1'
 resumed rewritten-B
 cmp "$tmpdir/A-trusted.pmo" "$modules"
+
+cp -a "$tmpdir/remote/ac" "$tmpdir/ac-before-preload"
+break_b
+proof_fails=1 exec_theory B module-preload-seed
+replace_loaded_module() {
+  local name=$1 preload_spec rc=0
+  break_b
+  sed -i "s/b_second broken/b_second $name/" "$project/src/BScript.sml"
+  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload \
+    --no-checkpoint-saves BTheory) > "$tmpdir/$name.batch"
+  preload_spec=$(action_field "$tmpdir/$name.batch" deps-modules:BTheory 4)
+  mkdir "$tmpdir/preload.pause"
+  HOLBUILD_CACHE=$worker HOLBUILD_TEST_BUILD_PAUSE=$tmpdir/preload.pause \
+    "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" exec-action "$preload_spec" \
+    --share-heaps --last-host --cache-limit-gb 1000 --result "$tmpdir/$name.result" \
+    > "$tmpdir/$name.log" 2>&1 &
+  worker_pid=$!
+  for _ in $(seq 1 1000); do
+    [[ -f "$tmpdir/preload.pause/reached" ]] && compgen -G "$worker/checkpoints/.holbuild-preload.*.loaded" >/dev/null && break
+    sleep 0.01
+  done
+  require_file "$tmpdir/preload.pause/reached"
+  compgen -G "$worker/checkpoints/.holbuild-preload.*.loaded" >/dev/null
+  cp -p "$modules" "$tmpdir/replacement.pmo"
+  if [[ $name == module-repair ]]; then
+    chmod u+w "$tmpdir/replacement.pmo"
+    printf x >> "$tmpdir/replacement.pmo"
+  fi
+  mv "$tmpdir/replacement.pmo" "$modules"
+  touch "$tmpdir/preload.pause/release"
+  wait "$worker_pid" || rc=$?
+  worker_pid=
+  rm "$tmpdir/preload.pause/"{reached,release}
+  rmdir "$tmpdir/preload.pause"
+  [[ $rc == 1 ]]
+  require_grep '^failure=proof$' "$tmpdir/$name.result"
+  require_grep "b_second $name" "$tmpdir/$name.log"
+  phase "$name" 'preloadmiss:1'
+  require_no_grep '^phase-ms=.*preloaded:' "$tmpdir/$name.result"
+  cmp "$tmpdir/A-trusted.pmo" "$modules"
+}
+replace_loaded_module module-repair
+phase module-repair 'rstmodn:1'
+replace_loaded_module module-replaced
+require_no_grep '^phase-ms=.*rstmodn:' "$tmpdir/module-replaced.result"
+mv "$tmpdir/remote/ac" "$tmpdir/ac-after-preload"
+mv "$tmpdir/ac-before-preload" "$tmpdir/remote/ac"
+edit_b rewritten
 
 # A heap needs its own manifest to identify A's module even if the file is
 # already present. Reject missing or conflicting entries without changing it.

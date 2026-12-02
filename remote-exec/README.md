@@ -1058,6 +1058,9 @@ In `timings`, durations are milliseconds. `started` and `finished`, and
 `holstart`/`holend`, `publishstart`/`publishend`, `logstart`/`logend` are
 absolute Unix milliseconds, not durations. `rebuilt` is 1 for a successful
 source build, 0 for a cache hit or failure. Older workers omit these fields.
+A same-host preload that runs the selected checkpoint reports `preloaded=1`
+and `preloadoverlap`, the milliseconds of HOL startup before the driver's HOL
+phase. An abandoned prediction reports `preloadmiss=1`.
 The `-mb` entries are memory in MiB, not phases: `peak-rss-mb` is the HOL
 process's peak resident memory as exec-action reports it; `anon-cap-mb` is the
 worker's `RssAnon` cap on the action's process tree, and `peak-anon-mb` the

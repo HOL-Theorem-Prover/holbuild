@@ -879,3 +879,135 @@ diff <(failure_text saving) <(failure_text ordinary)
 finish saving saving-publish.pause
 expect saving 1 "status=failed" "failure=proof"
 published saving ok
+
+# A saved-state child reaches its barrier while the driver still has to
+# analyse and restore. A stale prediction must give back the only memory
+# lease before the ordinary selector can launch a child for prefix 25.
+spec=$probe_spec
+start_preload_worker() {
+  local name=$1
+  shift
+  mount_slot a2
+  env "$@" HOLBUILD_CACHE="$root" HOLBUILD_COOPERATE_DIR="$tmpdir/$name-coop" \
+    HOLBUILD_TEST_MEMINFO="$tmpdir/meminfo" HOLBUILD_TEST_CGROUP= \
+    "$real_bin" --machine-max-mem 3072 --remote-cache "$url" exec-action "$spec" --share-heaps --last-host \
+    --cache-limit-gb 1000 --result "$tmpdir/$name.result" > "$tmpdir/$name.log" 2>&1 &
+  preload_pid=$!
+  action_pids+=("$preload_pid")
+}
+start_preload() {
+  local name=$1 event=$2 loaded="$root/checkpoints/.holbuild-preload.*.loaded"
+  shift 2
+  start_preload_worker "$name" "$@"
+  for _ in $(seq 1 1000); do
+    [[ -e "$event" ]] && compgen -G "$loaded" >/dev/null && break
+    sleep 0.01
+  done
+  if [[ ! -e "$event" ]] || ! compgen -G "$loaded" >/dev/null; then
+    echo "$name: speculative HOL did not reach its barrier" >&2
+    cat "$tmpdir/$name.log" >&2
+    exit 1
+  fi
+  local leases=("$tmpdir/$name-coop"/lease-*)
+  [[ ${#leases[@]} == 1 && -f "${leases[0]}" ]]
+  preload_lease=${leases[0]}
+  require_no_file "$tmpdir/$name.result"
+}
+finish_preload() {
+  local name=$1
+  for _ in $(seq 1 1000); do
+    [[ -s "$tmpdir/$name.result" ]] && break
+    sleep 0.01
+  done
+  require_file "$tmpdir/$name.result"
+  worker_status=0
+  wait "$preload_pid" || worker_status=$?
+  reaped "$preload_pid"
+  shift
+  expect "$name" "$@"
+  unmount_slot a2
+}
+start_preload_at_build() {
+  local pause="$tmpdir/$1.pause"
+  mkdir "$pause"
+  start_preload "$1" "$pause/reached" "HOLBUILD_TEST_BUILD_PAUSE=$pause"
+}
+repeat_prefix() {
+  local name=$1
+  start_preload_at_build "$name"
+  touch "$tmpdir/$name.pause/release"
+  finish_preload "$name" 1 "status=failed" "failure=proof"
+  failed "$name" 26
+  from "$name" record 25
+}
+repeat_prefix matching
+require_grep '^phase-ms=.*preloaded:1' "$tmpdir/matching.result"
+# Offsets guide the prediction. The authoritative selector validates the
+# unchanged prefix metadata and chooses the failed prefix regardless.
+rec=$(record host-a)
+require_grep '^proof_span=' "$rec"
+cp "$rec" "$tmpdir/prefix-record"
+sed 's/^proof_span=.*/proof_span=0 0/' "$rec" > "$rec.new"
+mv "$rec.new" "$rec"
+repeat_prefix mismatch
+require_no_file "$preload_lease"
+require_no_grep '^phase-ms=.*preloaded:' "$tmpdir/mismatch.result"
+require_grep '^phase-ms=.*preloadmiss:1' "$tmpdir/mismatch.result"
+cp "$tmpdir/prefix-record" "$rec"
+
+lease_pause=$tmpdir/family-lease.pause
+mkdir "$lease_pause" "$tmpdir/preload-busy.pause"
+python3 - "${rec%/records/*}.lease" "$lease_pause" <<'PY' &
+import fcntl
+from pathlib import Path
+import sys
+import time
+
+pause = Path(sys.argv[2])
+with open(sys.argv[1], "r+") as lease:
+    fcntl.lockf(lease, fcntl.LOCK_EX)
+    (pause / "reached").touch()
+    while not (pause / "release").exists():
+        time.sleep(0.01)
+PY
+lease_pid=$!
+action_pids+=("$lease_pid")
+for _ in $(seq 1 500); do [[ -e "$lease_pause/reached" ]] && break; sleep 0.01; done
+require_file "$lease_pause/reached"
+start_preload_worker preload-busy "HOLBUILD_TEST_BUILD_PAUSE=$tmpdir/preload-busy.pause"
+for _ in $(seq 1 500); do [[ -e "$tmpdir/preload-busy.pause/reached" ]] && break; sleep 0.01; done
+require_file "$tmpdir/preload-busy.pause/reached"
+touch "$lease_pause/release"
+wait "$lease_pid"
+reaped "$lease_pid"
+touch "$tmpdir/preload-busy.pause/release"
+finish_preload preload-busy 1 "status=failed" "failure=proof"
+from preload-busy record 25
+require_no_grep '^phase-ms=.*preload\(ed\|miss\):' "$tmpdir/preload-busy.result"
+
+start_preload_at_build preload-cancel
+kill -TERM "$preload_pid"
+touch "$tmpdir/preload-cancel.pause/release"
+finish_preload preload-cancel 3 "status=failed" "failure=unavailable"
+require_no_file "$preload_lease"
+require_no_grep '^phase-ms=.*preloaded:' "$tmpdir/preload-cancel.result"
+
+write_t 27
+sed -i '1i (* All theorem prefixes change. *)' "$project/src/TScript.sml"
+export_t preload-deps --no-checkpoint-saves
+start_preload_at_build preload-deps
+touch "$tmpdir/preload-deps.pause/release"
+finish_preload preload-deps 1 "status=failed" "failure=proof"
+failed preload-deps 27
+require_grep 'from: deps-loaded checkpoint' "$tmpdir/preload-deps.log"
+require_grep '^phase-ms=.*preloaded:1' "$tmpdir/preload-deps.result"
+
+spec=$(action_field "$tmpdir/batch-pass.txt" abu:TTheory 4)
+action_field "$tmpdir/batch-pass.txt" abu:TTheory 3 > "$control/action-get-key"
+touch "$control/action-get-enable"
+start_preload preload-cached "$control/action-get-count"
+touch "$control/action-get-release"
+finish_preload preload-cached 0 "status=cached"
+require_no_file "$preload_lease"
+require_no_grep '^phase-ms=.*preloaded:' "$tmpdir/preload-cached.result"
+require_grep '^phase-ms=.*preloadmiss:1' "$tmpdir/preload-cached.result"

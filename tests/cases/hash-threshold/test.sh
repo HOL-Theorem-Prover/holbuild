@@ -79,7 +79,8 @@ val _ = List.app check_size sizes
 (* Prefix hashes, as checkpoint keys use them, equal hashing each prefix
    whole: ascending (padding boundaries, chunk boundaries, repeats) and
    out of order. *)
-val prefix_text = HolbuildHash.read_binary_all (join(tmp, "blob-3145731.bin"))
+val prefix_path = join(tmp, "blob-3145731.bin")
+val prefix_text = HolbuildHash.read_binary_all prefix_path
 fun prefix_hash position = HolbuildHash.string_sha256 (String.substring (prefix_text, 0, position))
 fun check_prefixes positions =
   assert ("prefix sha256 mismatch at " ^ String.concatWith "," (map Int.toString positions))
@@ -88,6 +89,14 @@ val _ = check_prefixes []
 val _ = check_prefixes [0, 1, 55, 56, 63, 64, 64, 65, 119, 120, 128, 1048575, 1048576,
                         1048577, 2097215, 3145730, 3145731]
 val _ = check_prefixes [3145731, 70, 64, 63, 0, 2000000, 1999999, 2000064]
+
+fun check_file_parts (split, stop) =
+  assert ("file range sha256 mismatch at " ^ Int.toString split ^ "," ^ Int.toString stop)
+    (HolbuildHash.file_prefix_parts_sha256 prefix_path split stop =
+     (prefix_hash split, HolbuildHash.string_sha256 (String.substring (prefix_text, split, stop - split))))
+val _ = List.app check_file_parts [(0, 0), (0, 64), (64, 64), (1048577, 2097154), (1048576, 3145731)]
+val _ = assert "short file range should fail"
+  ((ignore (HolbuildHash.file_prefix_parts_sha256 prefix_path 1048576 3145732); false) handle Subscript => true)
 
 val small_path = join(tmp, "blob-5120.bin")
 val threshold_minus_one = join(tmp, "blob-65535.bin")

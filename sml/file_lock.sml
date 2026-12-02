@@ -60,7 +60,8 @@ fun open_lock_file path = Posix.FileSys.createf(path, Posix.FileSys.O_RDWR, Posi
 fun close_fd fd = Posix.IO.close fd handle OS.SysErr _ => ()
 fun set_close_on_exec fd = (Posix.IO.setfd(fd, Posix.IO.FD.flags [Posix.IO.getfd fd, Posix.IO.FD.cloexec]) handle OS.SysErr _ => ())
 fun whole_file_lock ltype = Posix.IO.FLock.flock {ltype = ltype, whence = Posix.IO.SEEK_SET, start = 0, len = 0, pid = NONE}
-fun try_lock_fd fd = (ignore (Posix.IO.setlk(fd, whole_file_lock Posix.IO.F_WRLCK)); true) handle OS.SysErr _ => false
+fun try_lock_type ltype fd = (ignore (Posix.IO.setlk(fd, whole_file_lock ltype)); true) handle OS.SysErr _ => false
+val try_lock_fd = try_lock_type Posix.IO.F_WRLCK
 fun wait_lock_fd ltype fd =
   ignore (Posix.IO.setlk(fd, whole_file_lock ltype))
   handle e as OS.SysErr (_, SOME err) =>
@@ -76,10 +77,13 @@ fun blocking_lock_owner fd =
 fun lock_holder_pid {path} =
   let val fd = open_lock_file path in blocking_lock_owner fd before close_fd fd end
   handle OS.SysErr _ => NONE
-fun try_acquire_path {path, obsolete_kind} =
+fun try_acquire_path_as ltype {path, obsolete_kind} =
   let val _ = ensure_dir (Path.dir path) val _ = Option.app (fn kind => remove_obsolete_lock_dir kind path) obsolete_kind val fd = open_lock_file path val _ = set_close_on_exec fd
-  in if try_lock_fd fd then SOME (FileLock {fd = fd, path = path}) else (close_fd fd; NONE) end
+  in if try_lock_type ltype fd then SOME (FileLock {fd = fd, path = path}) else (close_fd fd; NONE) end
   handle OS.SysErr (msg, _) => raise Error ("could not acquire lock: " ^ path ^ ": " ^ msg)
+val try_acquire_path = try_acquire_path_as Posix.IO.F_WRLCK
+fun try_acquire_shared_path {path} =
+  try_acquire_path_as Posix.IO.F_RDLCK {path = path, obsolete_kind = NONE}
 (* fcntl locks belong to the process and are dropped when it closes any
    descriptor for the file, so callers must not acquire the same path twice. *)
 fun acquire_path_wait ltype path =
