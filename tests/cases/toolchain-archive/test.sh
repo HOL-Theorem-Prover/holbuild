@@ -757,17 +757,22 @@ wait_for_file() {
   return 1
 }
 
+# Lists and kills the processes working in the test directory, which a
+# missing peer leaves blocked.
 handshake_failed() {
-  local step=$1 log=$2 root proc
+  local step=$1 log=$2 root proc pids=()
   root=$(cd "$tmpdir" && pwd -P)
+  for proc in /proc/[0-9]*; do
+    [[ $(readlink "$proc/cwd" 2>/dev/null) == "$root"/* ]] && pids+=("${proc#/proc/}")
+  done
   {
     printf '%s: FIFO peer missing; processes in the test directory:\n' "$step"
-    for proc in /proc/[0-9]*; do
-      [[ $(readlink "$proc/cwd" 2>/dev/null) == "$root"/* ]] &&
-        ps -o pid=,ppid=,pgid=,stat=,etime=,wchan:24=,args= -p "${proc#/proc/}" | cut -c1-200 || true
-    done
+    if (( ${#pids[@]} )); then
+      ps -o pid,ppid,pgid,stat,etime,wchan:24,args -p "$(IFS=,; echo "${pids[*]}")" | cut -c1-200
+    fi
     tail -n 20 "$log"
   } >&2
+  (( ${#pids[@]} )) && kill -KILL "${pids[@]}" 2>/dev/null
   exit 1
 }
 
@@ -1006,12 +1011,10 @@ fallback_log=$tmpdir/interrupted-local-fallback.log
 ) > "$fallback_log" 2>&1 &
 fallback_pid=$!
 await_event "$build_event" local-fallback "$fallback_log"
-# The killed owner's process-group watcher stops the build within ~0.1 s, so
-# the gate is filled first and closed right after the kill.
-exec {build_gate_fd}<>"$build_gate"
-printf 'continue\n' >&"$build_gate_fd"
 kill_toolchain_owner
-exec {build_gate_fd}>&-
+# Read-write, so the release never waits for a build the killed owner's
+# process-group watcher has already stopped.
+printf 'continue\n' 1<>"$build_gate"
 wait "$fallback_pid" 2>/dev/null || true
 wait_for_file "$published_holdir/built" "orphaned local build completion" ||
   handshake_failed local-fallback "$fallback_log"
