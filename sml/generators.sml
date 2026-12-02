@@ -392,7 +392,7 @@ fun settled_files package =
               | NONE => file_hash label path
           val key = input_key_with hash_of package dep_results generator
         in
-          if metadata_lines_up_to_date hash_of package generator key (String.tokens (fn c => c = #"\n") text) then
+          if metadata_lines_up_to_date hash_of package generator key (HolbuildKVCodec.lines text) then
             ((HolbuildProject.generator_name generator, hash_text text) :: dep_results,
              (metadata, hash_text text) :: hashes @ settled, unsettled)
           else not_settled ()

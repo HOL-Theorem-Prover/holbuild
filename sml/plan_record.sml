@@ -42,9 +42,8 @@ fun mode () =
 fun record_dir project =
   OS.Path.concat (OS.Path.concat (HolbuildProject.artifact_root project, ".holbuild"), "plan")
 
-(* Fields use \001, list items use \002 and
-   the parts of an item by \003.  A record is not written when any text it
-   would hold contains one of these characters or a newline. *)
+(* Records reject the field, list and item separators (\001, \002, \003)
+   and newlines in their values. *)
 
 val sep_field = #"\001"
 val sep_item = #"\002"
