@@ -986,10 +986,15 @@ d_put_modules() {
 
 # A node that checked its store and marks the 404 says the store lost the
 # module: the worker doesn't publish a heap others couldn't load, and puts
-# none of its modules.
+# none of its modules.  The node still holds its own copies, which answer a
+# HEAD without the check.
 touch "$tmpdir/control/refresh-checks"
+for sha in $d_module_shas; do touch "$tmpdir/control/cas-cached-$sha"; done
 d_publish d-marked
 rm "$tmpdir/control/refresh-checks"
+for sha in $d_module_shas; do
+  [[ ! -e $tmpdir/control/cas-cached-$sha ]] || { echo "d-marked's probe didn't check the store for $sha" >&2; exit 1; }
+done
 require_grep "not publishing the shared deps-loaded heap: the remote cache's store lost its theory module" \
   "$tmpdir/d-marked-D.log"
 for sha in $d_module_shas; do
@@ -1005,9 +1010,21 @@ d_put_modules d-unmarked
 
 # A ring with a node that refuses connections: a probe that passes it on the
 # way to a 404 is a miss, not a failure, so the cache stays enabled and the
-# modules and the heap are put.
+# modules and the heap are put.  The dead node is one that ranks first for
+# each module, so every probe passes it.
+dead_first() {
+  local sha other
+  for sha in $d_module_shas; do
+    for other in "$primary_url" "$mirror_url"; do
+      [[ $(printf '%s:%s' "$1" "$sha" | sha256sum | cut -d' ' -f1) > \
+         $(printf '%s:%s' "$other" "$sha" | sha256sum | cut -d' ' -f1) ]] || return 1
+    done
+  done
+}
+dead=0
+until dead_first "http://127.0.0.1:1/dead$dead"; do dead=$((dead + 1)); done
 rm -f $(d_heap_entries)
-remote_url=$primary_url,$mirror_url,http://127.0.0.1:1
+remote_url=$primary_url,$mirror_url,http://127.0.0.1:1/dead$dead
 d_publish d-ring
 remote_url=$primary_url
 d_put_modules d-ring

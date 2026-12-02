@@ -75,6 +75,9 @@ val _ = assert "HEAD 404 handoff"
 (* blob_probe asks each node to check its store: only a 404 the answering
    node marks says the store lost the blob. *)
 val _ = assert "a probe's unmarked 404" (RC.blob_probe cache digest = RC.BlobUnknown);
+val _ = put primary ("cas-head-redirect-" ^ digest) "";
+val _ = assert "a redirect's mark doesn't mark the 404 after it" (RC.blob_probe cache digest = RC.BlobUnknown);
+val _ = clear primary ("cas-head-redirect-" ^ digest);
 val _ = put primary "refresh-checks" "";
 val _ = assert "a probe's marked 404" (RC.blob_probe cache digest = RC.BlobMissing);
 val _ = put primary ("cas-head-status-" ^ digest) "503";

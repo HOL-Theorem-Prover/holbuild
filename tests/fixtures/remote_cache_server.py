@@ -277,6 +277,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if status.exists():
                 self.send_head_status(int(status.read_text()))
                 return
+            # control/cas-head-redirect-<digest>: a marked redirect to the
+            # same blob, whose own answer the mark must not carry over to.
+            redirect = control / f"cas-head-redirect-{digest}"
+            if redirect.exists() and not urllib.parse.urlparse(self.path).query:
+                self.send_response(302)
+                self.send_header("Location", self.path + "?redirected")
+                self.send_header("X-Bazel-Remote-Refresh", "1")
+                self.end_headers()
+                return
             # control/cas-cached-<digest>: a cache in front of the store
             # still answers for a blob the store may have lost, until a HEAD
             # with Cache-Control: no-cache (or a refresh check) has it ask
