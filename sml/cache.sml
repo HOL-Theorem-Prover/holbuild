@@ -69,7 +69,7 @@ fun children dir =
     end
 
 fun is_link path = FS.isLink path handle OS.SysErr _ => false
-fun is_dir path = FS.isDir path handle OS.SysErr _ => false
+val is_dir = HolbuildFileUtil.is_dir
 
 fun missing_entry (OS.SysErr (_, SOME err)) = err = Posix.Error.noent
   | missing_entry _ = false

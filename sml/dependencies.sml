@@ -336,9 +336,7 @@ fun parse_analyser_response response id_paths =
                          raise Error "analyser response missing ok header")
   end
 
-fun write_file path text =
-  let val out = TextIO.openOut path
-  in HolbuildBoundedOutput.text (out, text); TextIO.closeOut out end
+val write_file = HolbuildFileUtil.write_text
 
 (* Keep shell exit 137 distinct from an observed signal: a program can also
    exit with that code itself. Both permit bounded retry of this parser. *)

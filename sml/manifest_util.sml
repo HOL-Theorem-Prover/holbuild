@@ -186,9 +186,7 @@ fun canonical_package_relative_path field path =
     else canonical
   end
 
-fun has_suffix suffix s =
-  let val n = size s val m = size suffix
-  in n >= m andalso String.substring(s, n - m, m) = suffix end
+val has_suffix = HolbuildFileUtil.has_suffix
 
 fun concrete_package_relative_path field path =
   let val components = path_components path val path = package_relative_path field path

@@ -53,13 +53,7 @@ type discovery =
   { inventories : package_inventory list,
     sources : t }
 
-fun has_suffix suffix s =
-  let
-    val n = size s
-    val m = size suffix
-  in
-    n >= m andalso String.substring(s, n - m, m) = suffix
-  end
+val has_suffix = HolbuildFileUtil.has_suffix
 
 fun drop_suffix suffix s =
   if has_suffix suffix s then String.substring(s, 0, size s - size suffix)
@@ -277,9 +271,9 @@ fun classify package package_id source_root artifact_root policies generated_pat
     else NONE
   end
 
-fun is_dir path = FS.isDir path handle OS.SysErr _ => false
+val is_dir = HolbuildFileUtil.is_dir
 fun is_link path = FS.isLink path handle OS.SysErr _ => false
-fun is_readable path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
+val is_readable = HolbuildFileUtil.readable
 
 fun glob_match pattern text =
   let
