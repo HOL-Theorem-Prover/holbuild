@@ -18220,16 +18220,16 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
           | HolbuildCacheBackend.Skipped => log_failed "the cache skipped it"
       end
     fun upload_log_from path =
-        if not (file_exists path) then NONE
-        else if FS.fileSize path <= Position.fromInt log_upload_limit then publish_log path
-        else
-          (* Staged outside the root, where the child could have put a
-             link in its place. *)
-          let val upload = temp_near (Path.concat (cache, "action-log"))
-          in
-            (write_truncated_log path upload; publish_log upload) before remove_file upload
-            handle e => (remove_file upload; raise e)
-          end
+      (if not (file_exists path) then NONE
+       else if FS.fileSize path <= Position.fromInt log_upload_limit then publish_log path
+       else
+         (* Staged outside the root, where the child could have put a
+            link in its place. *)
+         let val upload = temp_near (Path.concat (cache, "action-log"))
+         in
+           (write_truncated_log path upload; publish_log upload) before remove_file upload
+           handle e => (remove_file upload; raise e)
+         end)
       handle HolbuildRemoteCache.Unavailable msg => (log_unavailable := SOME msg; log_failed msg)
            | e => log_failed (General.exnMessage e)
     fun upload_log () =
