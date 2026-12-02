@@ -203,7 +203,7 @@ jobs:
           tests/run.sh theory-modules basic-theory checkpoint-extra-inputs
           checkpoint-recovery exec-action exec-action-share-heaps exec-action-share-heaps-forged exec-action-last-host-record exec-action-answer-before-upload
           deps-heap-modules
-          preload-large-theory-sharing source-load-timing pipeline-suspend-groups check-promote-modules theory-module-refusal
+          preload-large-theory-sharing source-load-timing pipeline-suspend-groups local-proof-steps check-promote-modules theory-module-refusal
           check-only theory-module-headers exec-action-light-hydrate hol-artifact-layout
 
       - name: Save theory-module HOL toolchain cache
