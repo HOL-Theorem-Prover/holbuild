@@ -47,6 +47,8 @@ run hit
 
 # Replacement at the same path, then eviction just before the record write.
 mv "$tmpdir/old" "$store/A"
+sleep 2
 run rewrite
+run hit
 rm "$store/.verified-modules-v2/A.stamp"
 run evict
