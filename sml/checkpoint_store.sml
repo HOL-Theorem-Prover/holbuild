@@ -31,29 +31,10 @@ fun remove_checkpoint path =
        ["", ".ok", ".meta", ".prefix"];
    remove_file path)
 
+val ok_header = "holbuild-checkpoint-ok-v2"
+
 fun ok_text kind fields =
-  String.concatWith "\n" (["holbuild-checkpoint-ok-v2", "kind=" ^ kind] @
-                          map (fn (key, value) => key ^ "=" ^ value) fields) ^ "\n"
-
-fun metadata_lines text = String.tokens (fn c => c = #"\n") text
-
-fun first_some f values =
-  case values of
-      [] => NONE
-    | x :: xs =>
-        case f x of
-            SOME y => SOME y
-          | NONE => first_some f xs
-
-fun metadata_value key lines =
-  let val prefix = key ^ "="
-  in
-    first_some (fn line =>
-                  if String.isPrefix prefix line then
-                    SOME (String.extract(line, size prefix, NONE))
-                  else NONE)
-               lines
-  end
+  HolbuildKVCodec.render (ok_header :: map HolbuildKVCodec.field (("kind", kind) :: fields))
 
 fun remove_incomplete_residue warn path =
   if file_exists (ok_path path) andalso not (file_exists path) then
@@ -64,10 +45,10 @@ fun remove_incomplete_residue warn path =
   else ()
 
 fun metadata_matches_fields fields text =
-  let val lines = metadata_lines text
+  let val lines = HolbuildKVCodec.lines text
   in
-    List.exists (fn line => line = "holbuild-checkpoint-ok-v2") lines andalso
-    List.all (fn (key, value) => metadata_value key lines = SOME value) fields
+    List.exists (fn line => line = ok_header) lines andalso
+    List.all (fn (key, value) => HolbuildKVCodec.find key lines = SOME value) fields
   end
 
 fun current_matches path metadata_matches =
@@ -83,8 +64,7 @@ fun checkpoint_matches warn path metadata_matches =
 fun ok_matches warn path fields =
   checkpoint_matches warn path (metadata_matches_fields fields)
 
-(* Read-only counterparts for callers that hold no project lock: incomplete
-   residue belongs to a build that may still be running, so leave it alone. *)
+(* Without the project lock, residue may belong to a running build. *)
 fun ok_current path fields =
   current_matches path (metadata_matches_fields fields)
 

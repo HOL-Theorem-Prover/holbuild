@@ -547,16 +547,10 @@ fun extract_uncached path =
       SOME analyser => extract_with_analyser analyser path
     | NONE => extract_textual path
 
-fun line_value prefix line =
-  if String.isPrefix prefix line then SOME (String.extract(line, size prefix, NONE))
-  else NONE
-
-fun values prefix lines = List.mapPartial (line_value prefix) lines
-
 fun read_cache cache_path source_hash =
   let
     val text = read_all cache_path
-    val lines = String.tokens (fn c => c = #"\n") text
+    val lines = HolbuildKVCodec.lines text
   in
     case lines of
         version :: extractor :: analyser_line :: hash_line :: rest =>
@@ -564,11 +558,11 @@ fun read_cache cache_path source_hash =
              extractor = "extractor=" ^ extractor_version andalso
              analyser_line = "analyser=" ^ analyser_identity () andalso
              hash_line = "source_sha256=" ^ source_hash then
-            SOME {loads = values "load=" rest,
-                  uses = values "use=" rest,
-                  extra_deps = values "extra_dep=" rest,
-                  extra_outputs = values "extra_output=" rest,
-                  holdep_mentions = values "mention=" rest}
+            SOME {loads = HolbuildKVCodec.values "load" rest,
+                  uses = HolbuildKVCodec.values "use" rest,
+                  extra_deps = HolbuildKVCodec.values "extra_dep" rest,
+                  extra_outputs = HolbuildKVCodec.values "extra_output" rest,
+                  holdep_mentions = HolbuildKVCodec.values "mention" rest}
           else NONE
       | _ => NONE
   end
@@ -578,7 +572,7 @@ val ensure_dir = HolbuildFileUtil.ensure_dir
 val ensure_parent = HolbuildFileUtil.ensure_parent
 
 fun cache_text source_hash ({loads, uses, extra_deps, extra_outputs, holdep_mentions} : t) =
-  String.concatWith "\n"
+  HolbuildKVCodec.render
     ([cache_version,
       "extractor=" ^ extractor_version,
       "analyser=" ^ analyser_identity (),
@@ -587,7 +581,7 @@ fun cache_text source_hash ({loads, uses, extra_deps, extra_outputs, holdep_ment
      map (fn value => "use=" ^ value) uses @
      map (fn value => "extra_dep=" ^ value) extra_deps @
      map (fn value => "extra_output=" ^ value) extra_outputs @
-     map (fn value => "mention=" ^ value) holdep_mentions) ^ "\n"
+     map (fn value => "mention=" ^ value) holdep_mentions)
 
 fun write_cache cache_path source_hash deps =
   (ensure_parent cache_path;

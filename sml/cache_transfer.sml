@@ -29,7 +29,7 @@ fun unique_blobs manifest_text =
           SOME hash => add (hash, hashes)
         | NONE => hashes
   in
-    rev (List.foldl line [] (String.tokens (fn c => c = #"\n") manifest_text))
+    rev (List.foldl line [] (HolbuildKVCodec.lines manifest_text))
   end
 
 val ensure_dir = HolbuildFileUtil.ensure_dir

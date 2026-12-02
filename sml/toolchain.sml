@@ -249,11 +249,11 @@ fun file_hash path = (require_readable path; HolbuildHash.file_sha256 path)
 
 fun toolchain_key tc =
   hash_text
-    (String.concatWith "\n"
+    (HolbuildKVCodec.render
        ["holbuild-toolchain-v1",
         "kernel_variant=" ^ kernel_variant_name (#kernel_variant tc),
         "hol=" ^ file_hash (hol tc),
-        "base_state=" ^ file_hash (base_state tc)] ^ "\n")
+        "base_state=" ^ file_hash (base_state tc)])
 
 (* Theory and library action keys use the toolchain's semantic identity,
    recorded when the toolchain was built; see HolbuildHolSharedCache.  A

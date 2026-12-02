@@ -42,10 +42,8 @@ fun mode () =
 fun record_dir project =
   OS.Path.concat (OS.Path.concat (HolbuildProject.artifact_root project, ".holbuild"), "plan")
 
-(* ---- Encoding ----
-   One entry per line; fields are separated by \001, list items by \002 and
-   the parts of an item by \003.  A record is not written when any text it
-   would hold contains one of these characters or a newline. *)
+(* Records reject the field, list and item separators (\001, \002, \003)
+   and newlines in their values. *)
 
 val sep_field = #"\001"
 val sep_item = #"\002"
@@ -298,7 +296,7 @@ fun encode ({fingerprint, toolchain, action_toolchain_key, packages, members, di
         line "F" [fingerprint],
         line "T" [stamp_text (#hol toolchain), stamp_text (#state toolchain), bool_text (#racy toolchain), #key toolchain],
         line "A" [action_toolchain_key],
-        line "I" (map (fn (name, value) => check_text name ^ "=" ^ check_text value)
+        line "I" (map (fn (name, value) => HolbuildKVCodec.field (check_text name, check_text value))
                    [("resolution_context_id", #resolution_context_id ids),
                     ("selected_graph_id", #selected_graph_id ids),
                     ("selected_plan_id", #selected_plan_id ids),
@@ -386,9 +384,9 @@ fun decode text : t =
              | _ => bad "node")
       | node_line _ = bad "node"
     fun id_field text =
-      case String.fields (fn c => c = #"=") text of
-          [name, value] => (name, value)
-        | _ => bad "plan identity"
+      case HolbuildKVCodec.pair text of
+          SOME field => field
+        | NONE => bad "plan identity"
     fun entry [""] = ()
       | entry [] = bad "empty entry"
       | entry (first :: rest) =

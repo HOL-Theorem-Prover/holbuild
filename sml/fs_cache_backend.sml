@@ -170,15 +170,13 @@ fun take_token s =
 fun blob_ref line =
   case String.tokens Char.isSpace line of
       ["blob", _, hash] => SOME hash
-    | _ =>
-        if String.isPrefix "blob=" line then SOME (take_token (String.extract(line, 5, NONE)))
-        else NONE
+    | _ => Option.map take_token (HolbuildKVCodec.value "blob" line)
 
 fun touch path = FS.setTime(path, NONE) handle OS.SysErr _ => ()
 
 fun touch_manifest_blobs cache text =
   List.app (fn line => Option.app (touch o blob_path cache) (blob_ref line))
-           (String.tokens (fn c => c = #"\n") text)
+           (HolbuildKVCodec.lines text)
 
 (* GC snapshots the blobs live manifests reference, then sweeps unreferenced
    blobs older than its cutoff. A build that reuses an old blob does not

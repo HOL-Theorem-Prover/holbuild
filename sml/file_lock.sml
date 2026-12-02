@@ -46,12 +46,7 @@ fun proc_starttime pid =
     fun after_comm [] = NONE | after_comm (#")" :: #" " :: rest) = SOME (String.implode rest) | after_comm (_ :: rest) = after_comm rest
     val rest = Option.valOf (after_comm (String.explode (read_text (Path.concat(Path.concat("/proc", pid), "stat")))))
   in List.nth(String.tokens Char.isSpace rest, 19) end handle _ => "unknown"
-fun owner_value key owner =
-  let
-    val prefix = key ^ "="
-    fun value line = if String.isPrefix prefix line then SOME (String.extract(line, size prefix, NONE)) else NONE
-    fun first [] = NONE | first (line :: rest) = (case value line of SOME v => SOME v | NONE => first rest)
-  in first (String.tokens (fn c => c = #"\n") owner) end
+fun owner_value key owner = HolbuildKVCodec.find key (HolbuildKVCodec.lines owner)
 fun owner_summary owner =
   let fun field name = case owner_value name owner of SOME value => name ^ "=" ^ value | NONE => name ^ "=unknown"
   in String.concatWith " " [field "command", field "pid", field "cwd"] end

@@ -83,7 +83,7 @@ fun manifest_value text =
 
 fun optional_manifest_line name value =
   case value of
-      SOME text => [name ^ "=" ^ manifest_value text]
+      SOME text => [HolbuildKVCodec.field (name, manifest_value text)]
     | NONE => []
 
 fun metadata_manifest_lines ({created_at, source_repo, source_rev, hol_repo, hol_rev} : metadata) =
@@ -95,14 +95,14 @@ fun metadata_manifest_lines ({created_at, source_repo, source_rev, hol_repo, hol
   optional_manifest_line "hol_rev" hol_rev
 
 fun manifest_text {keys, targets, metadata} =
-  String.concatWith "\n"
+  HolbuildKVCodec.render
     ([format,
       "created_by=holbuild " ^ HolbuildVersion.version] @
      metadata_manifest_lines metadata @
      ["target_count=" ^ Int.toString (length targets),
       "action_count=" ^ Int.toString (length keys)] @
      map (fn target => "target " ^ target) targets @
-     map (fn key => "action " ^ key) keys) ^ "\n"
+     map (fn key => "action " ^ key) keys)
 
 fun action_key_line line =
   case String.tokens Char.isSpace line of
@@ -110,7 +110,7 @@ fun action_key_line line =
     | _ => NONE
 
 fun action_keys_from_manifest text =
-  List.mapPartial action_key_line (String.tokens (fn c => c = #"\n") text)
+  List.mapPartial action_key_line (HolbuildKVCodec.lines text)
 
 type export_entry =
   {key : string,
@@ -168,7 +168,7 @@ fun group_entries entries =
   end
 
 fun package_manifest_text representative entries =
-  String.concatWith "\n"
+  HolbuildKVCodec.render
     (["holbuild-hbx-package-v1",
       "role=" ^ (if entry_root representative then "project" else "dependency"),
       "package=" ^ entry_package representative,
@@ -178,7 +178,7 @@ fun package_manifest_text representative entries =
                ["action " ^ key,
                 "logical " ^ key ^ " " ^ logical,
                 "source " ^ key ^ " " ^ source_path])
-            entries)) ^ "\n"
+            entries))
 
 fun write_package_action_ref payload package_path key =
   let
@@ -243,12 +243,12 @@ type capsule_package =
    files : string list}
 
 fun capsule_manifest_text ({name, version, toolchain_key, ...} : capsule_package) =
-  String.concatWith "\n"
+  HolbuildKVCodec.render
     ([capsule_format,
-      "name=" ^ manifest_value name] @
+      HolbuildKVCodec.field ("name", manifest_value name)] @
      optional_manifest_line "version" version @
-     ["toolchain_key=" ^ manifest_value toolchain_key,
-      "holbuild_version=" ^ HolbuildVersion.version]) ^ "\n"
+     [HolbuildKVCodec.field ("toolchain_key", manifest_value toolchain_key),
+      "holbuild_version=" ^ HolbuildVersion.version])
 
 (* The staged tree, not the publisher's umask or file modes, decides the
    archive's bytes: directories are 755, files 755 when executable and 644
@@ -401,24 +401,14 @@ type capsule_identity =
    version : string option,
    toolchain_key : string}
 
-fun manifest_field lines key =
-  let
-    val prefix = key ^ "="
-    fun value line =
-      if String.isPrefix prefix line then SOME (String.extract (line, size prefix, NONE)) else NONE
-  in
-    List.mapPartial value lines
-  end
-
 fun nonempty_manifest_field lines key =
-  case manifest_field lines key of
-      value :: _ => if value = "" then NONE else SOME value
-    | [] => NONE
+  case HolbuildKVCodec.find key lines of
+      SOME "" => NONE
+    | value => value
 
-(* The identity a capsule's manifest names; anything else is not a capsule. *)
 fun capsule_identity archive_path text =
   let
-    val lines = String.tokens (fn c => c = #"\n") text
+    val lines = HolbuildKVCodec.lines text
     fun required key =
       case nonempty_manifest_field lines key of
           SOME value => value

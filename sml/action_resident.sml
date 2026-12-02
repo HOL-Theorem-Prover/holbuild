@@ -1,13 +1,4 @@
-(* What a remote-exec worker's action root holds between actions (DESIGN.md,
-   "Persistent action root on workers"): each dependency theory, file and
-   library manifest exec-action installed there, by its absolute path, with
-   what it was installed from and the hashes the parent checks and the early
-   cutoff read.  exec-action alone writes the dependency tree, under the
-   worker's action.lock; theory children may only read it.
-
-   A hydrate deletes the record file before it changes the tree and writes
-   it back once it has passed, so a worker that stops part way finds none and
-   starts from an empty root. *)
+(* Only exec-action writes the dependency tree, under action.lock. *)
 structure HolbuildActionResident =
 struct
 
@@ -59,10 +50,10 @@ fun line (path, entry) =
     (case entry of
          Theory {target, key, source, parents, mldeps, dat_hash, dat_parents, hashes} =>
            ["theory", path, target, key, source, commas parents, commas mldeps, dat_hash,
-            commas (map (fn (name, hash) => name ^ "=" ^ hash) dat_parents), commas hashes]
+            commas (map HolbuildKVCodec.field dat_parents), commas hashes]
        | File sha => ["file", path, sha]
        | Manifest sha => ["manifest", path, sha]
-       | Scratch key => ["scratch", path, key]) ^ "\n"
+       | Scratch key => ["scratch", path, key])
 
 exception Malformed
 
@@ -73,9 +64,9 @@ fun parse_line text =
          Theory {target = target, key = key, source = source, parents = uncommas parents, mldeps = uncommas mldeps,
                  dat_hash = dat_hash,
                  dat_parents =
-                   map (fn pair => case String.fields (fn c => c = #"=") pair of
-                                       [name, hash] => (name, hash)
-                                     | _ => raise Malformed)
+                   map (fn pair => case HolbuildKVCodec.pair pair of
+                                       SOME field => field
+                                     | NONE => raise Malformed)
                        (uncommas dat_parents),
                  hashes = uncommas hashes})
     | ["file", path, sha] => (path, File sha)
@@ -92,12 +83,11 @@ val remove_file = HolbuildFileUtil.remove_file
 (* No records, kept at FILE once saved. *)
 fun fresh file = new (SOME file) (Binarymap.mkDict String.compare)
 
-(* The records kept at FILE; NONE when there are none or they can't be read. *)
 fun read file =
   let
     val text = SOME (read_file file) handle _ => NONE
   in
-    case Option.map (String.tokens (fn c => c = #"\n")) text of
+    case Option.map HolbuildKVCodec.lines text of
         SOME (first :: lines) =>
           if first <> header then NONE
           else
@@ -117,7 +107,7 @@ fun save ({file, entries, ...} : t) =
       NONE => ()
     | SOME path =>
         let
-          val text = String.concat (header ^ "\n" :: map line (Binarymap.listItems (!entries)))
+          val text = HolbuildKVCodec.render (header :: map line (Binarymap.listItems (!entries)))
           val tmp = path ^ ".tmp"
           val output = TextIO.openOut tmp
         in
