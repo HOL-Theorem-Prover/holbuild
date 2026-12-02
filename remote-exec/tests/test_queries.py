@@ -32,6 +32,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from remote_exec import cache_pool, coordinator as coordinator_module
+from remote_exec.coordinator import sql
 
 # The shape of a gate batch: its actions, the first ROOTS of which have no parents, and each later one up to FAN
 # parents among those before it (about 85,000 edges).
@@ -308,33 +309,38 @@ async def fleet() -> AsyncIterator[Fleet]:
 
 
 def module_statements() -> dict[str, sa.TextClause]:
-    statements = {name: value for name, value in vars(coordinator_module).items() if isinstance(value, sa.TextClause)}
-    statements["HELD_TARGET"] = cache_pool.HELD_TARGET
+    statements = {"HELD_TARGET": cache_pool.HELD_TARGET}
+    for source in (coordinator_module, sql):
+        for name, value in vars(source).items():
+            if isinstance(value, sa.TextClause):
+                assert name not in statements, f"duplicate module statement {source.__name__}.{name}"
+                statements[name] = value
     return statements
 
 
 def inline_statements() -> set[str]:
-    """The text of every ``sa.text`` call in coordinator.py but the module statements', whitespace collapsed. A call
+    """The text of every ``sa.text`` call in the coordinator but the module statements', whitespace collapsed. A call
     whose text isn't a literal fails, as does a module-level assignment of one that isn't a module statement: their
     statements can't be matched to a budget."""
-    tree = ast.parse(Path(coordinator_module.__file__).read_text())
     texts = set()
     module = module_statements()
-    for top in tree.body:
-        calls = [
-            node
-            for node in ast.walk(top)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "text"
-        ]
-        if isinstance(top, ast.Assign) and len(top.targets) == 1 and isinstance(top.targets[0], ast.Name):
-            assert not calls or top.targets[0].id in module, f"coordinator.py:{top.lineno}: not a module statement"
-            continue
-        for node in calls:
-            (argument,) = node.args
-            assert isinstance(argument, ast.Constant), (
-                f"coordinator.py:{node.lineno}: sa.text of a computed string; make it a module-level statement"
-            )
-            texts.add(" ".join(argument.value.split()))
+    for source in (coordinator_module, sql):
+        path = Path(source.__file__)
+        for top in ast.parse(path.read_text()).body:
+            calls = [
+                node
+                for node in ast.walk(top)
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "text"
+            ]
+            if isinstance(top, ast.Assign) and len(top.targets) == 1 and isinstance(top.targets[0], ast.Name):
+                assert not calls or top.targets[0].id in module, f"{path.name}:{top.lineno}: not a module statement"
+                continue
+            for node in calls:
+                (argument,) = node.args
+                assert isinstance(argument, ast.Constant), (
+                    f"{path.name}:{node.lineno}: sa.text of a computed string; make it a module-level statement"
+                )
+                texts.add(" ".join(argument.value.split()))
     return texts
 
 
@@ -375,38 +381,38 @@ def lease(fleet: Fleet) -> dict[str, object]:
 
 cm = coordinator_module
 STATEMENTS = [
-    Statement(cm.REFRESH_KEYS, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("waiting")[:50]}, 15_000),
-    Statement(cm.REFRESH_CHILDREN, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("running")[:1]}, 14_000),
-    Statement(cm.RELEASABLE_ALL, lambda f: {}, 13_000),
-    Statement(cm.RELEASABLE_BATCH, lambda f: {"batch_id": f.fresh}, 13_000),
-    Statement(cm.CHANGED_ACTIONS, lambda f: {"batch_id": f.fresh, "since": str(f.since)}, 100),
+    Statement(sql.REFRESH_KEYS, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("waiting")[:50]}, 15_000),
+    Statement(sql.REFRESH_CHILDREN, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("running")[:1]}, 14_000),
+    Statement(sql.RELEASABLE_ALL, lambda f: {}, 13_000),
+    Statement(sql.RELEASABLE_BATCH, lambda f: {"batch_id": f.fresh}, 13_000),
+    Statement(sql.CHANGED_ACTIONS, lambda f: {"batch_id": f.fresh, "since": str(f.since)}, 100),
     # A follower held behind every plain lease of the fresh batch, which an event stream rereads on each poll.
-    Statement(cm.ACTIONS_OF_KEYS, lambda f: {"batch_id": f.follower, "keys": f.arrival.keys("running")}, 3_200),
-    Statement(cm.HELD_READY_ACTIONS, lambda f: {"batch_id": f.follower}, 4_400),
+    Statement(sql.ACTIONS_OF_KEYS, lambda f: {"batch_id": f.follower, "keys": f.arrival.keys("running")}, 3_200),
+    Statement(sql.HELD_READY_ACTIONS, lambda f: {"batch_id": f.follower}, 4_400),
     Statement(
-        cm.CLAIM_CANDIDATES, lambda f: {"tiers": ["standard"], "classes": ["build", "run"], "run_slots": 30}, 16_000
+        sql.CLAIM_CANDIDATES, lambda f: {"tiers": ["standard"], "classes": ["build", "run"], "run_slots": 30}, 16_000
     ),
     Statement(
-        cm.CLAIM_CANDIDATES,
+        sql.CLAIM_CANDIDATES,
         lambda f: {"tiers": ["high", "standard"], "classes": ["build", "run"], "run_slots": 30},
         16_000,
     ),
     Statement(
-        cm.CLAIM_ACTION, lambda f: {"batch_id": f.fresh, "class": "build", "tier": "standard", "taken": []}, 2_900
+        sql.CLAIM_ACTION, lambda f: {"batch_id": f.fresh, "class": "build", "tier": "standard", "taken": []}, 2_900
     ),
     # A batch past its roots: the build it takes has done parents, whose result times its wait is read from.
     Statement(
-        cm.CLAIM_ACTION, lambda f: {"batch_id": f.steady, "class": "build", "tier": "standard", "taken": []}, 2_900
+        sql.CLAIM_ACTION, lambda f: {"batch_id": f.steady, "class": "build", "tier": "standard", "taken": []}, 2_900
     ),
-    Statement(cm.FIRST_READY_PLACE, lambda f: {"batch_id": f.fresh, "tier": "standard"}, 2_900),
-    Statement(cm.LOCK_KEY, lambda f: {"key": f.arrival.keys("ready")[0], "spec": "s"}, 100),
-    Statement(cm.KEY_LEASED, lambda f: {"key": f.arrival.keys("ready")[0], "spec": "s"}, 2_100),
+    Statement(sql.FIRST_READY_PLACE, lambda f: {"batch_id": f.fresh, "tier": "standard"}, 2_900),
+    Statement(sql.LOCK_KEY, lambda f: {"key": f.arrival.keys("ready")[0], "spec": "s"}, 100),
+    Statement(sql.KEY_LEASED, lambda f: {"key": f.arrival.keys("ready")[0], "spec": "s"}, 2_100),
     # A leased key, whose lease's action is read for its spec.
-    Statement(cm.KEY_LEASED, lambda f: {"key": f.arrival.keys("running")[0], "spec": "s"}, 2_100),
-    Statement(cm.AHEAD_CANDIDATES, lambda f: {"depth": 2, "outlined": f.outlined()}, 120_000),
-    Statement(cm.AHEAD_CANDIDATES, lambda f: {"depth": 2, "outlined": f.outlined_plain()}, 120_000),
+    Statement(sql.KEY_LEASED, lambda f: {"key": f.arrival.keys("running")[0], "spec": "s"}, 2_100),
+    Statement(sql.AHEAD_CANDIDATES, lambda f: {"depth": 2, "outlined": f.outlined()}, 120_000),
+    Statement(sql.AHEAD_CANDIDATES, lambda f: {"depth": 2, "outlined": f.outlined_plain()}, 120_000),
     Statement(
-        cm.CLAIM_AHEAD_ACTION,
+        sql.CLAIM_AHEAD_ACTION,
         lambda f: {
             "batch_id": f.fresh, "keys": f.ahead_candidates(), "tier": "standard", "depth": 2, "taken": [],
             "outlined": f.outlined(), "outlined_only": False,
@@ -414,7 +420,7 @@ STATEMENTS = [
         1_400,
     ),
     Statement(
-        cm.CLAIM_AHEAD_ACTION,
+        sql.CLAIM_AHEAD_ACTION,
         lambda f: {
             "batch_id": f.fresh, "keys": f.ahead_candidates(), "tier": "standard", "depth": 2, "taken": [],
             "outlined": f.outlined_plain(), "outlined_only": True,
@@ -422,14 +428,14 @@ STATEMENTS = [
         1_400,
     ),
     Statement(
-        cm.AHEAD_PARENTS,
+        sql.AHEAD_PARENTS,
         lambda f: {
             "batch_id": f.fresh, "keys": f.arrival.keys("running", "ahead")[-1:], "depth": 2, "outlined": f.outlined(),
         },
         100,
     ),
-    Statement(cm.COUNT_WAITING_AHEAD, lambda f: {"batch_id": f.fresh, "outlined": f.outlined()}, 1_100),
-    Statement(cm.COUNT_WAITING_AHEAD, lambda f: {"batch_id": f.fresh, "outlined": f.outlined_plain()}, 1_300),
+    Statement(sql.COUNT_WAITING_AHEAD, lambda f: {"batch_id": f.fresh, "outlined": f.outlined()}, 1_100),
+    Statement(sql.COUNT_WAITING_AHEAD, lambda f: {"batch_id": f.fresh, "outlined": f.outlined_plain()}, 1_300),
     Statement(
         "SELECT true FROM leases WHERE attempt_token = :token AND expires_at > now()",
         lambda f: {"token": f.token},
@@ -512,7 +518,7 @@ STATEMENTS = [
     Statement("SELECT pg_advisory_xact_lock(1752132706, 1)", lambda f: {}, 100),
     # It may pass the follower's 400 held copies before an unleased ready action, depending on the order the scan
     # finds rows in: 1,020 rows handled when it doesn't, 1,412 when it does.
-    Statement(cm.READY_BUILD, lambda f: {"tiers": ["standard"]}, 2_900),
+    Statement(sql.READY_BUILD, lambda f: {"tiers": ["standard"]}, 2_900),
     # leases
     Statement(
         "UPDATE actions SET state = 'running', attempts = attempts + 1",
@@ -566,7 +572,7 @@ STATEMENTS = [
     Statement("UPDATE actions SET attempts = attempts - 1 WHERE", lease, 10_000),
     # leases a worker never got
     # No index on the worker: it reads the leases, one per running action.
-    Statement(cm.UNHELD_LEASES, lambda f: {"worker": "w9", "held": None, "before": datetime.now(UTC)}, 1_200),
+    Statement(sql.UNHELD_LEASES, lambda f: {"worker": "w9", "held": None, "before": datetime.now(UTC)}, 1_200),
     Statement(
         "DELETE FROM leases WHERE attempt_token = :token AND expires_at > now() RETURNING input_key, worker",
         lambda f: {"token": f.token},
@@ -702,10 +708,10 @@ async def test_with_only_its_plain_claims_outlined_the_fresh_batch_is_at_its_cap
     waits, and fills the cap, and the children of outlined actions alone may still be claimed ahead."""
     async with fleet.engine.connect() as connection:
         waiting = await connection.scalar(
-            cm.COUNT_WAITING_AHEAD, {"batch_id": fleet.fresh, "outlined": fleet.outlined_plain()}
+            sql.COUNT_WAITING_AHEAD, {"batch_id": fleet.fresh, "outlined": fleet.outlined_plain()}
         )
         rows = (await connection.execute(
-            cm.AHEAD_CANDIDATES, {"depth": 2, "outlined": fleet.outlined_plain()}
+            sql.AHEAD_CANDIDATES, {"depth": 2, "outlined": fleet.outlined_plain()}
         )).all()
     assert waiting == 1
     candidates = [row for row in rows if row.batch_id == fleet.fresh]
@@ -726,10 +732,10 @@ async def test_below_its_cap_with_no_outlines_the_fresh_batch_s_candidates_handl
             await connection.execute(sa.text("SET LOCAL enable_mergejoin = off"))
         await connection.execute(sa.text("UPDATE batches SET ahead_cap = 64 WHERE id = :id"), {"id": fleet.fresh})
         parameters = {"depth": 2, "outlined": []}
-        waiting = await connection.scalar(cm.COUNT_WAITING_AHEAD, {"batch_id": fleet.fresh, "outlined": []})
-        rows = (await connection.execute(cm.AHEAD_CANDIDATES, parameters)).all()
+        waiting = await connection.scalar(sql.COUNT_WAITING_AHEAD, {"batch_id": fleet.fresh, "outlined": []})
+        rows = (await connection.execute(sql.AHEAD_CANDIDATES, parameters)).all()
         plan = await connection.scalar(
-            sa.text(f"EXPLAIN (ANALYZE, FORMAT JSON) {cm.AHEAD_CANDIDATES.text}"), parameters
+            sa.text(f"EXPLAIN (ANALYZE, FORMAT JSON) {sql.AHEAD_CANDIDATES.text}"), parameters
         )
         await connection.rollback()
     assert 0 < waiting < 64
