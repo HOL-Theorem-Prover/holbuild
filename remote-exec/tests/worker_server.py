@@ -10,6 +10,9 @@ import pytest
 
 from remote_exec.cache import blob_key
 
+SPEC = "5" * 64
+RECORD = f"holbuild-action-result-v1\nspec={SPEC}\ninput-key={'6' * 64}\nstatus=built\n"
+
 
 @dataclass
 class Server:
