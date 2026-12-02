@@ -18,10 +18,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
 server_pid=""
 cleanup() {
-  if [[ -n "$server_pid" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
+  cleanup_pids TERM "$server_pid"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -121,7 +118,6 @@ load_c() {
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 url=$remote_url
 worker_cache=$tmpdir/worker
-field() { awk -v want="$2" -v col="$3" '$1 == "action" && $5 == want { print $col }' "$1"; }
 # worker NAME [keep|fresh] [unnamed]: runs T's action on a fresh worker cache
 # (the last one with keep), exported with T named as the build's target
 # (with unnamed, none: every root theory is one).
@@ -130,8 +126,8 @@ worker() {
   [[ ${3:-} == unnamed ]] && targets=()
   (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "${targets[@]}") \
     > "$tmpdir/$name.batch"
-  spec=$(field "$tmpdir/$name.batch" light:TTheory 4)
-  remote_key=$(field "$tmpdir/$name.batch" light:TTheory 3)
+  spec=$(action_field "$tmpdir/$name.batch" light:TTheory 4)
+  remote_key=$(action_field "$tmpdir/$name.batch" light:TTheory 3)
   [[ -n "$spec" ]] || { cat "$tmpdir/$name.batch" >&2; exit 1; }
   run_spec "$name" "${2:-}"
 }
@@ -204,7 +200,7 @@ forget_t() { rm -f "$tmpdir/remote/ac/$remote_key"; }
 # report NAME: the log the worker reported, timings aside.
 report() {
   local log
-  log=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/$1.result")
+  log=$(result_log_hash "$tmpdir/$1.result")
   require_file "$tmpdir/remote/cas/$log"
   grep -v '^holbuild hol-phases ' "$tmpdir/remote/cas/$log"
 }

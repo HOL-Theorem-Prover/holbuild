@@ -17,10 +17,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
 server_pids=()
 cleanup() {
-  for pid in ${server_pids[@]+"${server_pids[@]}"}; do
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-  done
+  cleanup_pids TERM ${server_pids[@]+"${server_pids[@]}"}
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -32,15 +29,7 @@ requests=$tmpdir/server/requests.log
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rec"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" rec
 cat > "$project/src/AScript.sml" <<'SML'
 Theory A
 Ancestors bool
@@ -118,8 +107,6 @@ expect() {
   done
 }
 
-field() { awk -v want="$2" -v col="$3" '$1 == "action" && $5 == want { print $col }' "$1"; }
-
 host_a=$tmpdir/host-a
 host_b=$tmpdir/host-b
 
@@ -128,12 +115,12 @@ host_b=$tmpdir/host-b
 export_t() {
   local batch=$tmpdir/batch-$1.txt
   (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "${@:2}" TTheory) > "$batch"
-  spec=$(field "$batch" rec:ATheory 4)
+  spec=$(action_field "$batch" rec:ATheory 4)
   if [[ -n "$spec" ]]; then
     worker "a-$1" "$host_a"
     expect "a-$1" 0 "status=built"
   fi
-  spec=$(field "$batch" rec:TTheory 4)
+  spec=$(action_field "$batch" rec:TTheory 4)
   [[ -n "$spec" ]] || { cat "$batch" >&2; exit 1; }
 }
 
@@ -205,7 +192,7 @@ refused() {
 # without the lines saying where it resumed and how long it took.
 diagnostics() {
   local log
-  log=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/$1.result")
+  log=$(result_log_hash "$tmpdir/$1.result")
   [[ -f "$tmpdir/remote/cas/$log" ]] || { echo "$1 uploaded no log" >&2; cat "$tmpdir/$1.result" >&2; exit 1; }
   grep -v -E '^resuming |^  from: |restoring proof-ir prefix|^holbuild hol-phases |^holbuild finished in |took [0-9.]+s|[0-9.]+s elapsed' \
     "$tmpdir/remote/cas/$log"

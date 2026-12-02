@@ -45,6 +45,48 @@ cleanup_temp_dir() {
   fi
 }
 
+# cleanup_pids SIGNAL [PID...]; pass arrays as ${pids[@]+"${pids[@]}"} under Bash 3.2 with set -u.
+cleanup_pids() {
+  local pid
+  for pid in ${2+"${@:2}"}; do
+    [[ -n "$pid" ]] || continue
+    kill "-$1" "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+}
+
+# Wait for EXPECTED matching lines while PID is alive, printing the log on failure.
+wait_for_log_count() {
+  local pattern=$1 path=$2 expected=$3 timeout=$4 pid=$5
+  local deadline=$((SECONDS + timeout))
+  local count
+  while (( SECONDS < deadline )); do
+    count=$(grep -c -- "$pattern" "$path" 2>/dev/null || true)
+    if (( count >= expected )); then
+      return 0
+    fi
+    if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
+      echo "watch process exited while waiting for '$pattern' count $expected" >&2
+      cat "$path" >&2 || true
+      exit 1
+    fi
+    sleep 0.25
+  done
+  echo "timed out waiting for '$pattern' count $expected in $path" >&2
+  cat "$path" >&2 || true
+  exit 1
+}
+
+# Read COLUMN of FILE's action row for THEORY.
+action_field() {
+  awk -v want="$2" -v col="$3" '$1 == "action" && $5 == want { print $col }' "$1"
+}
+
+# Read the log blob hash from an exec-action result.
+result_log_hash() {
+  sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$1"
+}
+
 start_remote_cache_server() {
   local root=$1
   local state_dir=$2
@@ -89,6 +131,20 @@ minimum_version = "0.10.0"
 git = "${HOLBUILD_TEST_HOL_GIT:-https://github.com/HOL-Theorem-Prover/HOL.git}"
 rev = "$(holbuild_pinned_hol_rev)"
 
+TOML
+}
+
+# Create a schema-2 project with one src member and the pinned HOL dependency.
+write_simple_project() {
+  local project=$1 name=$2
+  mkdir -p "$project/src"
+  cat > "$project/holproject.toml" <<TOML
+$(write_schema2_prelude)
+[project]
+name = "$name"
+
+[build]
+members = ["src"]
 TOML
 }
 
