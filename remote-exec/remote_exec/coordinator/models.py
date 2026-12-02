@@ -305,14 +305,7 @@ class ScaleRun:
 
 @dataclass
 class LocalityCounts:
-    """What locality did in this process: claims that took another batch of the band than its head, and wakes sent
-    to another waiter than the best-ranked, for the claiming host's dependency contexts; and the hosts forgotten
-    holding contexts, those contexts, and how many of them no host below the scale-in line held then.
-
-    Each build claim from a known host, with locality off too, counts once by what its host held of the leased
-    action's theory: the theory, only its dependency context, nothing while a kept host held either, or nothing any
-    kept host held. Builds left for a holder (see Coordinator._held) count, once claimed, how many and the
-    milliseconds from their first hold to the claim."""
+    """Locality outcomes for each known host's build claim, even with locality disabled."""
 
     claims: int = 0
     wakes: int = 0
@@ -325,12 +318,7 @@ class LocalityCounts:
     unheld: int = 0
     held_waits: int = 0
     held_ms_total: int = 0
-    # Each build claim from a known host, with locality off too, counts once by the host of its theory's latest
-    # action that saved state (see LocalityIndex.level): claimed by it; none known; known but above the
-    # scale-in line for the tier; claimed elsewhere after its hold ended; claimed elsewhere with no hold. Claims
-    # elsewhere while it was kept also count when no claim of its for the tier was under way then (waiting, or
-    # woken and trying); and from the end of the first hold left to another host, the milliseconds until it next
-    # claimed a build, once it did.
+    # Last refers to the host that most recently saved checkpoint state.
     last_hit: int = 0
     last_unknown: int = 0
     last_above_line: int = 0

@@ -748,8 +748,7 @@ class Coordinator:
         """Try the reserved run floor first. Held builds take precedence over idle run slots.
 
         Hint-only tiers exclude runs and restrict ready builds to this host's holds.
-        If the remaining builds are held for other hosts, return when the first hold ends.
-        """
+        The first hold expiry sets the next claim time if other hosts hold the remaining builds."""
         host_id, disconnected = ctx.host_id, ctx.disconnected
         started = asyncio.get_running_loop().time()
         key = tuple(tiers)
@@ -769,12 +768,9 @@ class Coordinator:
                     # Never lock a batch after an action: batch writers take those locks in the opposite order.
                     row, held_until, stopped = await self._claim_build(conn, ranking, ctx, outranked)
                     if row is not None:
-                        last_host = (
-                            host_id is not None
-                            and self.locality_index.level(
-                                host_id, self.locality_index.theory_key(row.batch_id, row.theory)
-                            ) == 3
-                        )
+                        last_host = host_id is not None and self.locality_index.level(
+                            host_id, self.locality_index.theory_key(row.batch_id, row.theory)
+                        ) == 3
                         claimed = await self._lease(conn, row, ctx.worker, last_host=last_host)
             except BaseException:
                 if row is not None and row.hold is not None:  # the build stays ready
@@ -1460,11 +1456,7 @@ class Coordinator:
         hint: Hint | None,
         kept: Callable[[str], set[str]],
     ) -> RankEntry | None:
-        """The candidate of the build ``hint`` a claim from ``host_id`` was woken for, to take instead of ``entry``,
-        popped from ``ranking``, or None: while it is held for this host (see _held) and of ``entry``'s priority,
-        or else while it is in ``entry``'s band and no other kept host holds more of its theory, which
-        _held would leave it to. Not once another claim took that build, nor past an ``entry`` whose hold ended
-        (_hold_ended). As in _local_entry, ``entry`` is passed over at most LOCALITY_WINDOW times in a row."""
+        """A hold lets the hinted build bypass the band check while its priority matches."""
         head = entry.key
         if not self.settings.locality or host_id is None or hint is None:
             return None
@@ -1492,17 +1484,7 @@ class Coordinator:
         hint_only: frozenset[str],
         kept: Callable[[str], set[str]],
     ) -> RankEntry | None:
-        """The candidate a claim from ``host_id`` takes instead of ``entry``, popped from ``ranking``, or None.
-
-        A host keeps the checkpoints of each theory it ran, and the shared heap of each dependency context
-        (deps-key), which a cold host fetches from the cache: most of what restoring a checkpoint moves, and the
-        newest checkpoints of each theory whose latest saving action ran there. So a claim from a host that didn't
-        run ``entry``'s theory last takes, of the next LOCALITY_WINDOW candidates of the same
-        band (priority and running actions, of any of its tiers but those ``hint_only``, which it takes only held for
-        it), the first of those it holds most of (_level), if that is more
-        than it holds of ``entry``'s and no other kept host holds more of it (_holds_most). Each candidate may be
-        passed over LOCALITY_WINDOW times, so no batch waits for long. Only a host below the scale-in line (``kept``)
-        does: the others are to empty when demand falls."""
+        """Prefer a warmer candidate in the same band. Limit bypasses to prevent starvation."""
         index = self.locality_index
         if not self.settings.locality or host_id is None or not index.host_keys.get(host_id):
             return None
@@ -1718,10 +1700,7 @@ class Coordinator:
             self.locality.wakes += 1
 
     def _best_level(self, theory: str, tier: str, host_id: str, kept: Callable[[str], set[str]]) -> int:
-        """Best locality among other kept hosts that take ``tier`` and have memory (HostTracker.memory_short).
-
-        Compute the scale-in line only if another host has locality.
-        """
+        """Compute the scale-in line only if another host has locality for the theory."""
         index = self.locality_index
         if not any(index.level(h, theory) for h in index.host_keys if h != host_id):
             return 0
@@ -1734,16 +1713,12 @@ class Coordinator:
         )
 
     def _holds_most(self, host_id: str, theory: str, tier: str, kept: Callable[[str], set[str]]) -> bool:
-        """Whether ``host_id`` is below the scale-in line and holds some of ``theory`` and no less of it than any
-        other kept host that takes ``tier``, so a build of it isn't left for another host."""
         mine = self.locality_index.level(host_id, theory)
         return mine > 0 and host_id in kept(tier) and mine >= self._best_level(theory, tier, host_id, kept)
 
     def _count_claim(
         self, theory: str, tier: str, host_id: str, kept: Callable[[str], set[str]], hold: Hold | None
     ) -> None:
-        """Count a build of ``theory`` and ``tier`` claimed from ``host_id`` by what its host held of it, and by the
-        theory's last host (see LocalityCounts); ``hold`` is the build's hold the claim took, if any."""
         now = asyncio.get_running_loop().time()
         if (missed := self.last_missed.pop(host_id, None)) is not None:
             self.locality.last_reclaims += 1
@@ -1766,7 +1741,6 @@ class Coordinator:
                 self.last_missed.setdefault(last, hold[1])
             else:
                 self.locality.last_unheld += 1
-            # Claims under way count from entry to return, so also a waiting claim woken for this build.
             workers = self.hosts.workers.get(last, {})
             if not any(h == last and tier in workers.get(w, (None, ()))[1] for h, w in self.claiming):
                 self.locality.last_not_waiting += 1
@@ -1780,23 +1754,14 @@ class Coordinator:
             self.locality.unheld += 1
 
     def _learn_locality(self, host_id: str, theory: str, result: Result, token: UUID, *, build: bool) -> None:
-        """Take the dependency context ``result`` reports for ``theory``, which ran on ``host_id``, and the host as the
-        theory's last (see LocalityIndex.level) if the action was a ``build`` that saved checkpoints: a checkpoint
-        target, or one whose exec-action failed with a prefix to save; not a run, which only loads the theory, a
-        cache hit, a passing non-target, one killed before it wrote a record (which the worker wrote, with no
-        input key) unless a target, or one under no-checkpoint-saves or skip-checkpoints. A host that failed an action for its own reasons,
-        or ran out of memory for it (a memory failure other than Poly/ML's own heap running out), forgets the action's
-        theory and context, so its retry isn't sent back there, nor waits for the host whose memory is taken.
-
-        The theory's pending publication (see _register_publication) is replaced by a later build making a host its
-        last, with that build's own if its result has ``publication=pending`` (attempt ``token``), and ends as lost
-        when a failure of the host's own clears it as the theory's last host."""
+        """Forget locality on host failure so retries avoid it. A saved prefix or checkpoint updates the last saver."""
         learned = self.locality_index.remember_deps(theory, result.deps_key)
         keys = self.locality_index.host_keys.get(host_id, {})
         host_memory = result.failure == "memory" and result.memory_cause != "poly-out-of-store"
         if result.status == "failed" and (result.failure in INFRA_FAILURES or host_memory):
             for key in {theory, learned, result.deps_key} - {None}:
                 local_uploads = [upload for upload in self.publications.get(key, {}).values() if upload.host == host_id]
+                # Keep the older dependency context while its upload is pending.
                 if key != theory and key != result.deps_key and local_uploads:
                     continue
                 for upload in local_uploads:
