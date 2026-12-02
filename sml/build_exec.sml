@@ -18674,8 +18674,6 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         val _ = published_record := 0
         val _ = record_blobs := []
         val _ = record_attempt := NONE
-        (* Tests hold an attempt here, its build not yet begun. *)
-        val _ = test_pause "HOLBUILD_TEST_BUILD_PAUSE"
         val _ = publish_remote_reads := 0
         val _ = discarded_deps_heap := false
         val _ = preloaded_deps_heap := false
@@ -18704,6 +18702,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
             val early = take_early_scan policy (#source_file action) source_text
             val checkpoints =
               phase "analyse" (fn () => action_checkpoints_with early policy checkpoint_root action source_text)
+            val _ = test_pause "HOLBUILD_TEST_BUILD_PAUSE"
             val shared =
               if not share_heaps orelse not (checkpoint_enabled policy) then NONE
               else
