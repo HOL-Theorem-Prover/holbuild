@@ -3,6 +3,7 @@ val _ = OS.FileSys.chDir root;
 use "sml/holbuild-script.sml";
 structure BE = HolbuildBuildExec;
 structure RC = HolbuildRemoteCache;
+val {acquire = acquire_record, ...} = BE.record_locks (ref false);
 fun env name = valOf (OS.Process.getEnv name);
 fun assert message ok = if ok then () else raise Fail message;
 val claim = BE.shared_heap_claim_text "other";
@@ -42,6 +43,6 @@ val _ = BE.write_text (dir ^ "/heap.sha") (HolbuildHash.file_sha256 deps);
 val _ = BE.captured_deps_heap := SOME (HolbuildHash.file_sha256 deps);
 val _ = BE.ensure_dir (tree ^ "/modules");
 val _ = BE.captured_heap_modules := SOME {dir = tree ^ "/modules", modules = []};
-val verdict = BE.publish_shared_checkpoints (RC.remote url) ctx
+val verdict = BE.publish_shared_checkpoints acquire_record (RC.remote url) ctx
   {heap = NONE, files = [], stale = [], missing = [], poisoned = NONE, entry = NONE, prefix = NONE} NONE false BE.PublishNow;
 val _ = BE.shared_heap_line "publish" (#theory ctx) (#heap_key ctx) verdict;

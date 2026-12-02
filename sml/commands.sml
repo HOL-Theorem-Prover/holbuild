@@ -554,6 +554,17 @@ fun read_operand missing read =
 
 fun set_flag flag = (flag := true; Consume ())
 
+fun split_switches switches args =
+  let
+    fun parse () (name, NONE, _) =
+          (case List.find (fn (flag, _) => flag = name) switches of
+               SOME (_, flag) => set_flag flag
+             | NONE => Keep ())
+      | parse () _ = Keep ()
+  in
+    #2 (split_options parse () args)
+  end
+
 fun split_flags args =
   let
     val emit_output_hashes = ref false
@@ -562,17 +573,12 @@ fun split_flags args =
     val fail_fast = ref false
     val check_only = ref false
     val no_checkpoint_saves = ref false
-    fun early_switch () (name, value, _) =
-      case (name, value) of
-          ("--emit-output-hashes", NONE) => set_flag emit_output_hashes
-        | ("--allow-cache-timeout-discrepancy", NONE) => set_flag allow_cache_timeout_discrepancy
-        | ("--all-checkpoints", NONE) => set_flag all_checkpoints
-        | ("--fail-fast", NONE) => set_flag fail_fast
-        | ("--check-only", NONE) => set_flag check_only
-        | ("--no-checkpoint-saves", NONE) => set_flag no_checkpoint_saves
-        | _ => Keep ()
-    val ((), args) = split_options early_switch () args
-    (* These scans precede the remaining build options, in this order. *)
+    val args = split_switches
+      [("--emit-output-hashes", emit_output_hashes),
+       ("--allow-cache-timeout-discrepancy", allow_cache_timeout_discrepancy),
+       ("--all-checkpoints", all_checkpoints), ("--fail-fast", fail_fast),
+       ("--check-only", check_only), ("--no-checkpoint-saves", no_checkpoint_saves)] args
+    (* Early switches are removed even where a later scan would read a value. *)
     fun checkpoint _ ("--checkpoint-seconds", _, _) =
           ReadValue ("--checkpoint-seconds requires SECONDS", nonnegative_real "--checkpoint-seconds")
       | checkpoint seconds _ = Keep seconds
@@ -1271,6 +1277,20 @@ fun checkout_root (project : HolbuildProject.t) =
         if root = "" then #root project else (OS.FileSys.fullPath root handle OS.SysErr _ => root)
     | NONE => #root project
 
+fun default_node_timeouts proof_scope (project : HolbuildProject.t) index entry_plan plan =
+  let
+    val timeout = Option.getOpt (#build_tactic_timeout project, SOME 2.5)
+    val selected =
+      HolbuildTacticTimeoutPolicy.combine_timeouts
+        (HolbuildTacticTimeoutPolicy.plan_timeouts proof_scope project plan timeout)
+        (HolbuildTacticTimeoutPolicy.entry_timeouts project index plan)
+  in
+    HolbuildTacticTimeoutPolicy.combine_timeouts selected
+      (case entry_plan of
+           NONE => HolbuildTacticTimeoutPolicy.no_timeouts
+         | SOME explicit => HolbuildTacticTimeoutPolicy.entry_timeouts project index explicit)
+  end
+
 fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, force, use_cache, verify_cache, no_stat_cache, skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, fail_fast, all_checkpoints, proof_steps, new_ir, proof_scope, tactic_timeout, tactic_timeout_set, heavy_tactic_timeout, trace_steps, repl_on_failure, retain_debug_artifacts, warn_unreachable, emit_output_hashes, allow_cache_timeout_discrepancy, promote_preload, check_only}, targets) =
   let
     val project =
@@ -1279,9 +1299,6 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
         | NONE => timed_phase "project.discover" load_project
     val resolution = resolution_for_toolchain tc
     val trknl = HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc)
-    (* Tracing builds collect proof traces, so by default they skip the proof
-       development artifacts, as --skip-checkpoints --skip-proof-steps would.
-       An explicit debugging flag turns back on what it needs. *)
     val debug_proof_steps = trace_steps orelse tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse repl_on_failure orelse
                             proof_scope = HolbuildTacticTimeoutPolicy.ProofAll
     val (skip_checkpoints, proof_steps, new_ir) =
@@ -1333,14 +1350,6 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
         warn "proof-scope=all only checks actions that execute; up-to-date and cache-restored actions are not checked; use --force=full --no-cache for a full audit"
       else ()
     val stat_cache = begin_stat_cache project no_stat_cache
-    fun default_tactic_timeout () =
-      case #build_tactic_timeout project of
-          NONE => SOME 2.5
-        | SOME timeout => timeout
-    (* CHECKPOINT_TARGETS: the theories that save checkpoints as they run
-       (checkpoint_targets_for), whatever FORCE_TARGETS this pass forces.
-       CHECK_ONLY_TARGETS: the theories built for their verdict alone
-       (check_only_targets_for). *)
     fun build_options_for index entry_plan plan force_targets checkpoint_targets check_only_targets =
       {use_cache = use_cache,
        verify_cache = verify_cache,
@@ -1359,30 +1368,14 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
        heavy_tactic_timeout = heavy_tactic_timeout,
        node_tactic_timeouts =
          let
-           (* Resolve all manifest entries even when CLI policy wins, so invalid
-              configuration is never hidden by an invocation override. *)
+           (* CLI overrides still validate manifest timeout entries. *)
            val node_local = HolbuildTacticTimeoutPolicy.theory_timeouts project index plan
          in
            if not proof_steps then HolbuildTacticTimeoutPolicy.no_timeouts
            else if tactic_timeout_set then
              HolbuildTacticTimeoutPolicy.plan_timeouts proof_scope project plan tactic_timeout
-           else
-             let
-               val selected =
-                 HolbuildTacticTimeoutPolicy.combine_timeouts
-                   (HolbuildTacticTimeoutPolicy.plan_timeouts proof_scope project plan
-                      (default_tactic_timeout ()))
-                   (HolbuildTacticTimeoutPolicy.entry_timeouts project index plan)
-               val explicit =
-                 case entry_plan of
-                     NONE => HolbuildTacticTimeoutPolicy.no_timeouts
-                   | SOME explicit_plan =>
-                       HolbuildTacticTimeoutPolicy.entry_timeouts project index explicit_plan
-             in
-               HolbuildTacticTimeoutPolicy.replace_timeouts
-                 (HolbuildTacticTimeoutPolicy.combine_timeouts selected explicit)
-                 node_local
-             end
+           else HolbuildTacticTimeoutPolicy.replace_timeouts
+                  (default_node_timeouts proof_scope project index entry_plan plan) node_local
          end,
        trace_steps = trace_steps,
        repl_on_failure = repl_on_failure,
@@ -1391,13 +1384,13 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
        trknl = trknl,
        restore_only = (case mode of RemoteExec {remote_only, ...} => remote_only | _ => false),
        promote_preload = promote_preload}
-    (* Whether the locked reset emptied an extra-output root that PREPARED,
-       made outside the lock, had read. *)
     val prepared_stale = ref false
-    fun with_lock label f =
+    fun with_locked_stat_cache label f =
       HolbuildBuildExec.with_project_lock project label
-        (fn () => (if reset_extra_output_roots resolution project then prepared_stale := true else ();
-                   f ()))
+        (fn () =>
+          (if reset_extra_output_roots resolution project then prepared_stale := true else ();
+           ((f () before finish_stat_cache stat_cache)
+            handle e => (finish_stat_cache stat_cache; raise e))))
     fun prepared_sources () =
       case (prepared, !prepared_stale) of
           (SOME {index, components, ...}, false) => {index = index, components = components}
@@ -1426,7 +1419,6 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
          toolchain_key = toolchain_key, components = SOME components}
       end
     fun action_toolchain_key toolchain_key = HolbuildToolchain.action_toolchain_key tc (fn _ => toolchain_key)
-    (* The build's targets, or every root-package theory when it has none. *)
     fun checkpoint_targets_for index targets =
       if null targets then HolbuildSourceIndex.root_package_targets index project else targets
     (* Under --check-only, the targets no other target depends on: the
@@ -1444,14 +1436,10 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
           List.filter (fn target => not (List.exists (fn dep => HolbuildBuildPlan.logical_name dep = target) needed))
             targets
         end
-    (* The input keys of a plan, which the plan keeps for execution.  Only
-       for plans whose theories that write SML sources are up to date: until
-       those run, an extra input naming such a source may not exist. *)
     fun input_keys ({plan, toolchain_key, ...} : planned) options =
       HolbuildBuildPlan.input_keys (HolbuildBuildExec.build_config_lines_for_node options project)
         (action_toolchain_key toolchain_key) plan
-    (* The plan, its build options, and its input keys, computed once on
-       first use: every pass over the plan takes the same keys. *)
+    (* Generated extra inputs may be missing until their owners build. *)
     fun with_options (planned as {index, targets, entry_plan, plan, ...}) =
       let
         val options =
@@ -1470,10 +1458,6 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
       if warn_unreachable andalso null targets then
         warn_unreachable_root_scripts resolution project index plan
       else ()
-    (* The first theory that writes SML sources and is not up to date, whose
-       sources a plan cannot yet hold as they will be.  KEYS are computed
-       only once every such theory's outputs exist, since an extra input
-       may name one. *)
     fun stale_source_owner ({plan, toolchain_key, ...} : planned, options, keys) =
       let
         val owners = HolbuildBuildPlan.generated_source_owner_nodes plan
@@ -1487,23 +1471,13 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
               List.find (not o HolbuildBuildExec.node_is_up_to_date options project plan (keys ()) toolchain_key)
                 owners
       end
-    (* The plan record's write when its planner deferred it: remote_build
-       runs it once its batch is submitted, off the path to the POST. *)
     val pending_plan_write = ref (fn () => ())
-    (* The plan record of the last plan, as written or as restored unchanged. *)
     val last_plan_record = ref (NONE : HolbuildPlanRecord.t option)
-    (* Set when a check reports its fast batch's failure without a plan:
-       the plan started meanwhile writes no record. *)
     val plan_dropped = ref false
-    (* Set while the plan started at submit is made: its record's write
-       waits for the check to keep the plan, in check mode too. *)
     val planning_ahead = ref false
     fun write_pending_plan () =
       let val write = !pending_plan_write
       in pending_plan_write := (fn () => ()); if !plan_dropped then () else write () end
-    (* Plans from the record when it holds; AFTER_OWNERS plans again, in
-       full, once the theories that write SML sources have run.  With
-       DEFER_WRITE the record's write waits for write_pending_plan. *)
     fun plan_with_record defer_write after_owners =
       let
         val start_ns = Time.toNanoseconds (Time.now ())
@@ -1551,13 +1525,10 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
             if generator_ran () then say "plan record not written: a generator ran"
             else
               (last_plan_record := built;
-               (* Check mode compares records as it goes. *)
                if defer_write andalso (record_mode <> HolbuildPlanRecord.Check orelse !planning_ahead)
                then pending_plan_write := write_now
                else write_now ())
           end
-        (* Check mode plans in full only to compare, and keeps the record
-           the restored plan wrote, so the suite reads such records back. *)
         fun full {reason, record} =
           let
             val _ = say ("full (" ^ reason ^ ")")
@@ -1581,9 +1552,6 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
           end
         fun restored {index, targets, plan, toolchain_key, changed, reresolved, sliced, record, stamps, rehashed} =
           let
-            (* With every root that has its own tactic timeout selected, the
-               plan holds each such root's closure, which is all the entry
-               plan would add. *)
             val entry_plan =
               case entry_targets index of
                   [] => NONE
@@ -1597,8 +1565,6 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
               with_options {index = index, targets = targets, entry_plan = entry_plan, plan = plan,
                             toolchain_key = toolchain_key, components = NONE}
             val keys = #3 planned ()
-            (* The record's generated sources hold only while their writers
-               would not run again. *)
             val _ =
               case stale_source_owner planned of
                   SOME owner =>
@@ -1621,7 +1587,6 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                   (if reresolved orelse sliced then NONE else SOME record) plan keys
               else last_plan_record := SOME record
           in
-            (* Check mode builds from the record too, once full planning agrees. *)
             case record_mode of
                 HolbuildPlanRecord.Check =>
                   let val from_full = full {reason = "checking the plan record", record = false}
@@ -1636,8 +1601,6 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
               restored restored_plan
               handle HolbuildPlanRecord.Fall reason => full {reason = reason, record = true}
       end
-    (* Plans the build, from the plan record when it applies; with
-       DEFER_WRITE the record's write waits for write_pending_plan. *)
     fun plan_build_with defer_write =
       let
         val planned as (sources, _, _) =
@@ -1649,6 +1612,19 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
         planned
       end
     fun plan_build () = plan_build_with false
+    fun plan_after_source_owners defer_write build_owners
+          (initial as ({index, plan, components, ...} : planned, _, _)) =
+      case components of
+          NONE => (initial, false)
+        | SOME components =>
+            if build_generated_source_owners build_owners components (#holdir tc) index plan then
+              let
+                val replanned as (planned, _, _) =
+                  if Option.isSome prepared orelse watch
+                  then with_options (prepare_plan (prepare_source_index "build" resolution project))
+                  else plan_with_record defer_write true
+              in warn_unreachable_for planned; (replanned, true) end
+            else (initial, false)
     fun describe_dry_run () =
       let val ({plan, toolchain_key, ...}, build_options, _) = plan_build ()
       in
@@ -1661,24 +1637,12 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
         fun execute (options, plan, toolchain_key) =
           timed_phase "build.execute"
             (fn () => HolbuildBuildExec.build options tc project plan toolchain_key jobs)
-        val initial as ({index, entry_plan, plan, toolchain_key, components, ...}, initial_options, _) = plan_build ()
+        val initial as ({index, entry_plan, plan, toolchain_key, ...}, initial_options, _) = plan_build ()
         fun build_owners owner_plan =
           execute (build_options_for index entry_plan owner_plan [] (#checkpoint_targets initial_options) [], owner_plan, toolchain_key)
-        fun replan () =
-          if Option.isSome prepared orelse watch
-          then with_options (prepare_plan (prepare_source_index "build" resolution project))
-          else plan_with_record false true
-        fun prepare_requested () =
-          case components of
-              (* A restored plan already holds the writers' current sources. *)
-              NONE => initial
-            | SOME components =>
-                if build_generated_source_owners build_owners components (#holdir tc) index plan then
-                  let val replanned as (planned, _, _) = replan ()
-                  in warn_unreachable_for planned; replanned end
-                else initial
-        val ({plan = actual, toolchain_key = actual_key, ...}, actual_options, _) =
-          prepare_requested () handle e => (HolbuildCommandSummary.observe_plan project plan; raise e)
+        val (({plan = actual, toolchain_key = actual_key, ...}, actual_options, _), _) =
+          plan_after_source_owners false build_owners initial
+          handle e => (HolbuildCommandSummary.observe_plan project plan; raise e)
         val _ = HolbuildCommandSummary.observe_plan project actual
       in
         execute (actual_options, actual, actual_key)
@@ -1691,10 +1655,6 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                              {upload = upload, keep_specs = true, local_resumable = false, forced = [], skip = [], defer = false,
                               publish = [], ledger = false, named_targets = not (null targets)})))
       end
-    fun run_with_stat_cache f =
-      let val result = f ()
-      in finish_stat_cache stat_cache; result end
-      handle e => (finish_stat_cache stat_cache; raise e)
     fun planned_runs () =
       if null targets then NONE
       else
@@ -1709,9 +1669,6 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
         List.app (fn line => print (line ^ "\n")) lines;
         if refused then raise Error "run-action: some targets aren't built; see above" else ()
       end
-    (* Runs the request's runs the remote cache lacks on remote workers, as
-       one batch, then fetches every run's outputs into outputs_dir and
-       prints a line per run.  A run never runs here. *)
     fun remote_run {request, url, fetch_only, outputs_dir, profile, held} () =
       let
         val outputs = #outputs request
@@ -1719,11 +1676,10 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                                                map (fn ({run_key, ...} : HolbuildBuildExec.run) => run_key) runs)
         fun has keys ({run_key, ...} : HolbuildBuildExec.run) = Binaryset.member (keys, run_key)
         val held_keys = Binaryset.addList (Binaryset.empty String.compare, held)
-        (* Why the runs didn't all end, and whether a later try may succeed. *)
         val stopped : (string * bool) option ref = ref NONE
         val (remote, runs, uncached, {exported, refused}) =
-          with_lock "run-action"
-            (fn () => run_with_stat_cache (fn () =>
+          with_locked_stat_cache "run-action"
+            (fn () =>
               let
                 val {remote, runs, export} =
                   timed_phase "run_action.plan"
@@ -1743,8 +1699,7 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                         timed_phase "run_action.export" (fn () => export uncached)
                         handle HolbuildBuildExec.Error reason =>
                           (stopped := SOME (reason, true); {exported = [], refused = []})
-              in (remote, runs, uncached, exported) end))
-        (* The latest state, failure and log of each run in the batch. *)
+              in (remote, runs, uncached, exported) end)
         val uncached_keys = run_keys uncached
         val refused_keys = run_keys refused
         val states = ref (Redblackmap.mkDict String.compare)
@@ -1960,6 +1915,29 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
               Option.app (fn {settled, ...} => ignore (settled ())) (!settled_ahead);
               settled_ahead := NONE));
            #stop planning ())
+        fun collect_follow batch_id {on_done, note_failure, on_failure} =
+          let
+            val logs = ref []
+            (* Cancellation can omit the log from an earlier attempt. *)
+            val seen = ref []
+            val misfit = ref false
+            fun on_change (key, state, failure, log, detail) =
+              (HolbuildResubmit.observe_action (key, state);
+               logs := List.filter (fn (k, _) => k <> key) (!logs);
+               if state = "cancelled" then ()
+               else seen := (key, log) :: List.filter (fn (k, _) => k <> key) (!seen);
+               if state = "done" then (on_done key; logs := (key, log) :: !logs)
+               else if state = "failed" then note_failure () else ();
+               Option.app (fn text =>
+                 if Option.isSome (HolbuildStatus.find_substring "does not match its parents" text)
+                 then misfit := true else ()) detail;
+               case (state, failure, log) of
+                   ("failed", SOME kind, SOME sha) => on_failure (key, kind, sha)
+                 | _ => ())
+            val result = timed_phase "remote_exec.follow" (fn () => HolbuildRemoteExec.follow url batch_id on_change)
+          in
+            {result = result, logs = rev (!logs), seen = !seen, misfit = !misfit}
+          end
         val fast_followed =
           case (fast_batch, HolbuildResubmit.ready ()) of
               (SOME batch_id, SOME ready) =>
@@ -1971,27 +1949,15 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                     val spans = HolbuildBuildExec.start_in_background
                                   (fn () => HolbuildBuildExec.spec_failure_spans spec (#script ready))
                     val planning = HolbuildBuildExec.start_in_background (plan_ahead (#input_key ready))
-                    val logs = ref []
-                    val seen = ref []
-                    val misfit = ref false
                     val done = ref []
-                    fun on_change (key, state, _, log, detail) =
-                      (HolbuildResubmit.observe_action (key, state);
-                       logs := List.filter (fn (k, _) => k <> key) (!logs);
-                       if state = "cancelled" then () else seen := (key, log) :: List.filter (fn (k, _) => k <> key) (!seen);
-                       if state = "done" then (done := key :: !done; logs := (key, log) :: !logs) else ();
-                       case detail of
-                           SOME text =>
-                             if Option.isSome (HolbuildStatus.find_substring "does not match its parents" text)
-                             then misfit := true else ()
-                         | NONE => ())
-                    val result =
+                    val {result, logs, seen, misfit} =
                       HolbuildRemoteExec.while_followed url batch_id (fn () =>
-                        timed_phase "remote_exec.follow" (fn () => HolbuildRemoteExec.follow url batch_id on_change))
+                        collect_follow batch_id
+                          {on_done = fn key => done := key :: !done, note_failure = ignore, on_failure = ignore})
                       handle e => (#stop spans (); drop_ahead planning; raise e)
                   in
                     SOME {batch_id = batch_id, ready = ready, spec = spec, spans = spans, planning = planning,
-                          collected = {result = result, logs = rev (!logs), seen = !seen, misfit = !misfit, done = !done}}
+                          collected = {result = result, logs = logs, seen = seen, misfit = misfit, done = !done}}
                   end
             | _ => NONE
         (* A proof failure of the fast batch's action, the batch's only one,
@@ -2078,7 +2044,7 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
           in
             (planned, confirmed)
           end
-        val (({index, entry_plan, plan, toolchain_key, components, ...}, build_options, keys), fast_batch) =
+        val (initial as ({index, entry_plan, plan, toolchain_key, ...}, build_options, _), fast_batch) =
           (case fast_followed of
                SOME {planning, ...} => confirm (#1 (#wait planning ()))
              | NONE => (HolbuildHolSharedCache.wait_test_gate "HOLBUILD_TEST_RESUBMIT_PLAN_GATE";
@@ -2280,33 +2246,22 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                   (!needs_local orelse !HolbuildHolSharedCache.local_build_needed);
                 HolbuildBuildExec.raise_build_failures (map final_error diagnosed @ later_errors)
               end
-            (* A batch that abandon would cancel is cancelled on an interrupt too.
-               While it runs, the entries of the theories it finishes, and of a
-               submitted batch the theories outside it that the remote cache
-               already holds, are copied into the local cache, for the build
-               that follows to restore, and where the proof units are in the
-               scripts of a small batch's theories is worked out, for the
-               diagnostic of a proof that fails.  An attached batch's theories
-               are unknown, so none of the others are copied before it ends. *)
+            fun note_done add key =
+              case node_with_input_key key of
+                  SOME node =>
+                    if HolbuildBuildExec.check_only_node build_options node
+                    then HolbuildBuildExec.note_checked_verdict key
+                    else (HolbuildBuildExec.expect_remote_entry key; add key)
+                | NONE => (HolbuildBuildExec.expect_remote_entry key; add key)
             fun follow in_batch batch_id =
               case !fast_collected of
                   SOME (followed, collected) =>
                     if followed = batch_id then (fast_collected := NONE; followed_already collected)
                     else follow_live in_batch batch_id
                 | NONE => follow_live in_batch batch_id
-            (* The tail of a fast batch followed before planning, from what
-               that follow collected: the ledger and plan record writes, and
-               the theories it finished noted for the restore. *)
             and followed_already {result, logs, seen, misfit, done} =
               (record_pending ();
-               List.app (fn key =>
-                           case node_with_input_key key of
-                               SOME node =>
-                                 if HolbuildBuildExec.check_only_node build_options node
-                                 then HolbuildBuildExec.note_checked_verdict key
-                                 else HolbuildBuildExec.expect_remote_entry key
-                             | NONE => HolbuildBuildExec.expect_remote_entry key)
-                        done;
+               List.app (note_done ignore) done;
                (result, logs, seen, misfit,
                 Option.map (fn {settled, ...} => timed_phase "remote_exec.settled" settled) fast_settled,
                 {spans = fn _ => NONE, drain = fn () => (), stop = fn () => ()}, fn _ => NONE))
@@ -2322,8 +2277,6 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                 val {add, drain, stop} =
                   HolbuildBuildExec.start_remote_exec_prefetch build_options project node_with_input_key jobs
                     outside_batch
-                (* What the restore after the batch would find up to date is
-                   checked while it runs: on a busy host those reads are slow. *)
                 val settled =
                   (case in_batch of
                        SOME batch_keys =>
@@ -2336,10 +2289,6 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                   HolbuildBuildExec.start_remote_failure_spans build_options tc project plan keys toolchain_key
                     (Option.getOpt (in_batch, []))
                   handle e => (stop (); Option.app (fn {settled, ...} => ignore (settled ())) settled; raise e)
-                (* A proof that fails is diagnosed as soon as the batch says so,
-                   while the rest of it runs: printed at once in text mode, so
-                   that whoever watches the build can start on it, and recorded
-                   for the command summary.  proof_failed reuses it. *)
                 val early_diagnoses = ref (Redblackmap.mkDict String.compare)
                 val early_mutex = Mutex.mutex ()
                 fun diagnose_early (key, kind, sha) =
@@ -2366,26 +2315,15 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                       SOME (diagnosed_sha, e) => if diagnosed_sha = sha then SOME e else NONE
                     | NONE => NONE
                 val following = ref true
-                (* Planning, export and early cutoff leave garbage that a
-                   major collection would only reclaim once the heap grows
-                   again; following waits on the coordinator for as long as
-                   the batch runs, so collect it once the work started above
-                   has finished. *)
+                (* The heap may not grow again during follow, so reclaim the
+                   planning and export garbage once the background reads finish. *)
                 val _ = Thread.fork (fn () =>
                   (drain (); Option.app (fn {drain, ...} => drain ()) settled; #drain failure_spans ();
                    if !following then PolyML.fullGC () else ()), [])
                 fun stop_all () =
                   (following := false; stop (); Option.map (fn {settled, ...} => settled ()) settled)
-                (* The ledger and plan record writes wait for the work above
-                   to start: none of it reads what they write. *)
+                (* These writes can overlap the background reads. *)
                 val _ = record_pending () handle e => (ignore (stop_all ()); #stop early_pool (); #stop failure_spans (); raise e)
-                val logs = ref []
-                (* Each action's last log on the stream before it was
-                   cancelled: an earlier attempt's, if any. *)
-                val seen = ref []
-                (* Whether a worker found a theory not to fit its parents in
-                   the remote cache, rather than missing from it. *)
-                val misfit = ref false
                 val follow_start = Time.now ()
                 val failure_seen = ref false
                 fun note_first_failure () =
@@ -2396,39 +2334,20 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                        (HolbuildToolchain.phase_line_milliseconds
                           {name = "remote_exec.first_failure", status = "ok",
                            ms = Time.toMilliseconds (Time.- (Time.now (), follow_start)), fields = []}))
-                fun on_change (key, state, failure, log, detail) =
-                  (HolbuildResubmit.observe_action (key, state);
-                   logs := List.filter (fn (k, _) => k <> key) (!logs);
-                   if state = "cancelled" then () else seen := (key, log) :: List.filter (fn (k, _) => k <> key) (!seen);
-                   if state = "done" then
-                     ((case node_with_input_key key of
-                           SOME node =>
-                             if HolbuildBuildExec.check_only_node build_options node
-                             then HolbuildBuildExec.note_checked_verdict key
-                             else (HolbuildBuildExec.expect_remote_entry key; add key)
-                         | NONE => (HolbuildBuildExec.expect_remote_entry key; add key));
-                      logs := (key, log) :: !logs)
-                   else if state = "failed" then note_first_failure ()
-                   else ();
-                   case detail of
-                       SOME text =>
-                         if Option.isSome (HolbuildStatus.find_substring "does not match its parents" text)
-                         then misfit := true else ()
-                     | NONE => ();
-                   case (state, failure, log) of
-                       ("failed", SOME kind, SOME sha) =>
-                         if (kind = "proof" orelse kind = "tactic-timeout") andalso
-                            not (Redblackset.member (!early_queued, key))
-                         then (early_queued := Redblackset.add (!early_queued, key); #add early_pool (key, kind, sha))
-                         else ()
-                     | _ => ())
+                fun queue_failure (key, kind, sha) =
+                  if (kind = "proof" orelse kind = "tactic-timeout") andalso
+                     not (Redblackset.member (!early_queued, key))
+                  then (early_queued := Redblackset.add (!early_queued, key); #add early_pool (key, kind, sha))
+                  else ()
                 fun follow_batch () =
                   let
-                    val result = timed_phase "remote_exec.follow" (fn () => HolbuildRemoteExec.follow url batch_id on_change)
+                    val {result, logs, seen, misfit} =
+                      collect_follow batch_id
+                        {on_done = note_done add, note_failure = note_first_failure, on_failure = queue_failure}
                     val settled = timed_phase "remote_exec.settled" stop_all
                     val _ = #drain early_pool ()
                   in
-                    (result, rev (!logs), !seen, !misfit, settled, failure_spans, early)
+                    (result, logs, seen, misfit, settled, failure_spans, early)
                   end
                   handle e => (stop_all (); #stop early_pool (); #stop failure_spans (); raise e)
               in
@@ -2842,8 +2761,7 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
              handle e => (HolbuildStatus.forget_carried_outcomes (); raise e))
             before HolbuildStatus.forget_carried_outcomes ()
           end
-        (* The owners' batch leaves the requested plan's record write for the
-           requested batch: a replan, if the owners rebuilt, queues its own. *)
+        (* The owner's batch must not publish the requested plan's record. *)
         fun build_owners owner_plan =
           let
             val owner_options = build_options_for index entry_plan owner_plan [] (#checkpoint_targets build_options) []
@@ -2859,19 +2777,9 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                NONE NONE
              handle e => (restore (); raise e)) before restore ()
           end
-        fun replan () =
-          if Option.isSome prepared orelse watch
-          then with_options (prepare_plan (prepare_source_index "build" resolution project))
-          else plan_with_record true true
         val writes_sources = not (null (HolbuildBuildPlan.generated_source_owners plan))
         val reason = "theories that write SML sources build before the rest is planned"
-        (* A batch this plan can't take over, since its keys wait on the
-           generated sources, is followed to its end without cancelling it: its
-           failed or stopped theories' worker logs are printed, under their
-           hashes, as their input keys can't be matched to the plan's yet.  A
-           failed or cancelled one then fails a --remote-only build, which
-           could only restore what it didn't build; otherwise the build goes on
-           as one without --attach would. *)
+        (* The batch's keys cannot be matched until the generated sources exist. *)
         fun follow_then_build batch_id =
           let
             val (outcome, _) =
@@ -2902,16 +2810,12 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
         else if writes_sources andalso Option.isSome attach then follow_then_build (valOf attach)
         else
           let
-            fun prepare_requested () =
-              case components of
-                  NONE => ((build_options, plan, keys (), toolchain_key), attach)
-                | SOME components =>
-                    if build_generated_source_owners build_owners components (#holdir tc) index plan then
-                      let val (planned as {plan, toolchain_key, ...}, options, keys) = replan ()
-                      in warn_unreachable_for planned; ((options, plan, keys (), toolchain_key), NONE) end
-                    else ((build_options, plan, keys (), toolchain_key), attach)
             val (arguments as (_, actual, _, _), attached) =
-              prepare_requested () handle e => (HolbuildCommandSummary.observe_plan project plan; raise e)
+              (let
+                 val (({plan, toolchain_key, ...}, options, keys), rebuilt) =
+                   plan_after_source_owners true build_owners initial
+               in ((options, plan, keys (), toolchain_key), if rebuilt then NONE else attach) end)
+              handle e => (HolbuildCommandSummary.observe_plan project plan; raise e)
             val _ = HolbuildCommandSummary.observe_plan project actual
           in remote_build_plan arguments attached fast_batch end
       end
@@ -2922,20 +2826,16 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
   in
     case mode of
         ExportActionSpecs {upload} =>
-          with_lock "action-spec"
-            (fn () => run_with_stat_cache (export_action_specs upload))
+          with_locked_stat_cache "action-spec" (export_action_specs upload)
       | ExportRunSpecs request =>
-          with_lock "run-action"
-            (fn () => run_with_stat_cache (export_run_specs request))
+          with_locked_stat_cache "run-action" (export_run_specs request)
       | RemoteRun run => remote_run run ()
       | BuildTargets =>
-          with_lock (if dry_run then "dry-run" else "build")
-            (fn () => run_with_stat_cache (if dry_run then describe_dry_run else execute_build))
+          with_locked_stat_cache (if dry_run then "dry-run" else "build")
+            (if dry_run then describe_dry_run else execute_build)
       | RemoteExec remote =>
-          with_lock "build"
-            (fn () => run_with_stat_cache (fn () =>
-                        (remote_build remote handle e => (write_pending_plan (); raise e))
-                        before write_pending_plan ()))
+          with_locked_stat_cache "build" (fn () =>
+            (remote_build remote handle e => (write_pending_plan (); raise e)) before write_pending_plan ())
   end
 
 fun build_once_with_prepared tc = build_once_with_prepared_mode BuildTargets tc
@@ -2992,10 +2892,12 @@ fun split_scratch_input_flag args =
 
 fun action_spec_command tc cli_jobs args =
   let
-    val upload = List.exists (fn arg => arg = "--upload") args
+    fun parse _ ("--upload", NONE, _) = Consume true
+      | parse upload ("--remote-only", NONE, _) = Consume upload
+      | parse upload _ = Keep upload
+    val (upload, args) = split_options parse false args
     val parsed as ({dry_run, watch, repl_on_failure, ...}, _) =
-      split_flags (split_scratch_input_flag (split_tool_cache_flag
-        (List.filter (fn arg => arg <> "--upload" andalso arg <> "--remote-only") args)))
+      split_flags (split_scratch_input_flag (split_tool_cache_flag args))
     val _ =
       if dry_run orelse watch orelse repl_on_failure then
         raise Error "action-spec does not run builds: remove --dry-run, --watch and --repl-on-failure"
@@ -3403,12 +3305,6 @@ fun root_package_name project =
   HolbuildProject.package_name (HolbuildProject.project_package project)
 
 fun default_build_options trknl project index entry_plan plan =
-  let
-    fun default_tactic_timeout () =
-      case #build_tactic_timeout project of
-          NONE => SOME 2.5
-        | SOME timeout => timeout
-  in
     {use_cache = true,
      verify_cache = true,
      force = HolbuildBuildExec.ForceNone,
@@ -3420,15 +3316,7 @@ fun default_build_options trknl project index entry_plan plan =
      heavy_tactic_timeout = NONE,
      node_tactic_timeouts =
        HolbuildTacticTimeoutPolicy.replace_timeouts
-         (HolbuildTacticTimeoutPolicy.combine_timeouts
-            (HolbuildTacticTimeoutPolicy.combine_timeouts
-               (HolbuildTacticTimeoutPolicy.plan_timeouts HolbuildTacticTimeoutPolicy.ProofRoot project plan
-                  (default_tactic_timeout ()))
-               (HolbuildTacticTimeoutPolicy.entry_timeouts project index plan))
-            (case entry_plan of
-                 NONE => HolbuildTacticTimeoutPolicy.no_timeouts
-               | SOME explicit_plan =>
-                   HolbuildTacticTimeoutPolicy.entry_timeouts project index explicit_plan))
+         (default_node_timeouts HolbuildTacticTimeoutPolicy.ProofRoot project index entry_plan plan)
          (HolbuildTacticTimeoutPolicy.theory_timeouts project index plan),
      trace_steps = false,
      repl_on_failure = false,
@@ -3436,7 +3324,6 @@ fun default_build_options trknl project index entry_plan plan =
      allow_cache_timeout_discrepancy = false,
      trknl = trknl,
      restore_only = false, fail_fast = false, all_checkpoints = false, promote_preload = false}
-  end
 
 (* Input keys a plain `holbuild build` uses for PLAN's nodes; they name the
    cache entries and checkpoints that build leaves behind. *)
@@ -4551,9 +4438,6 @@ fun check_command tc cli_jobs args =
       | selectors => check_selectors tc cli_jobs build_mode {with_fingerprints = false} selectors
   end
 
-fun removed_legacy_plan_command _ _ =
-  raise Error "goalfrag-plan has been removed; use execution-plan THEORY:THEOREM"
-
 fun execution_plan_command tc args =
   (configure_analyser_for_toolchain tc;
    case args of
@@ -4571,7 +4455,6 @@ fun dispatch tc jobs args =
     | "context" :: rest => (reject_json "context"; context tc rest)
     | "execution-plan" :: rest => (reject_json "execution-plan"; execution_plan_command tc rest)
     | "check" :: rest => (reject_json "check"; check_command tc jobs rest)
-    | "goalfrag-plan" :: rest => removed_legacy_plan_command tc rest
     | "build" :: rest => build tc jobs rest
     | "clean" :: rest => (reject_json "clean"; clean_targets rest)
     | "heap" :: rest => (reject_json "heap"; build_heap tc jobs rest)
@@ -4581,7 +4464,6 @@ fun dispatch tc jobs args =
     | "export" :: rest => (reject_json "export"; export_archive tc jobs rest)
     | "action-spec" :: rest => (reject_json "action-spec"; action_spec_command tc jobs rest)
     | "run-action" :: rest => (reject_json "run-action"; run_action_command tc jobs rest)
-    | "import" :: rest => (reject_json "import"; import_archive rest)
     | cmd :: _ =>
         if known_command cmd then raise Error ("unknown command: " ^ cmd)
         else
@@ -4720,14 +4602,14 @@ fun exec_action_command maxheap jobs args =
           SOME n => if n >= 0 then IntInf.fromInt n * 1073741824
                     else raise Error (label ^ " must be a non-negative integer")
         | NONE => raise Error (label ^ " must be a non-negative integer")
-    val sweep_only = List.exists (fn arg => arg = "--sweep-only") args
-    val pipeline = List.exists (fn arg => arg = "--pipeline") args
-    val last_host = List.exists (fn arg => arg = "--last-host") args
-    val answer_before_upload = List.exists (fn arg => arg = "--answer-before-upload") args
-    val deps_heap_only = List.exists (fn arg => arg = "--share-deps-heap") args
-    val args = List.filter (fn arg => arg <> "--sweep-only" andalso arg <> "--pipeline" andalso
-                                      arg <> "--last-host" andalso arg <> "--share-deps-heap" andalso
-                                      arg <> "--answer-before-upload") args
+    val sweep_only = ref false
+    val pipeline = ref false
+    val last_host = ref false
+    val answer_before_upload = ref false
+    val deps_heap_only = ref false
+    val args = split_switches
+      [("--sweep-only", sweep_only), ("--pipeline", pipeline), ("--last-host", last_host),
+       ("--answer-before-upload", answer_before_upload), ("--share-deps-heap", deps_heap_only)] args
     fun parse {spec, result, spec_file, limit, reserve, floor, share} (name, value, arg) =
       case (name, value) of
           ("--result", NONE) =>
@@ -4793,10 +4675,10 @@ fun exec_action_command maxheap jobs args =
     val ({spec, result, spec_file, limit, reserve, floor, share}, _) =
       split_options parse
         {spec = NONE, result = NONE, spec_file = NONE, limit = NONE, reserve = NONE, floor = 0,
-         share = deps_heap_only} remaining
+         share = !deps_heap_only} remaining
 
     val _ =
-      if deps_heap_only andalso List.exists (fn arg => arg = "--share-heaps") args then
+      if !deps_heap_only andalso List.exists (fn arg => arg = "--share-heaps") args then
         raise Error "exec-action takes --share-heaps or --share-deps-heap, not both"
       else ()
     val cache_cap =
@@ -4805,7 +4687,7 @@ fun exec_action_command maxheap jobs args =
             {limit_bytes = limit, reserve_bytes = Option.getOpt (reserve, limit div 10), min_free_bytes = floor}
         | NONE => raise Error "exec-action requires --cache-limit-gb N"
     val _ =
-      if not sweep_only then ()
+      if not (!sweep_only) then ()
       else if Option.isSome spec then raise Error "exec-action --sweep-only takes no SPEC-SHA256"
       else
         (HolbuildBuildExec.sweep_worker_cache cache_cap;
@@ -4827,15 +4709,14 @@ fun exec_action_command maxheap jobs args =
       in
         configure_analyser_for_toolchain tc; tc
       end
-    (* An error outside the action itself (no remote cache, the action lock,
-       writing the record) is an infrastructure failure, never a final one. *)
+    (* Errors outside the action must remain retryable. *)
     val code =
       (HolbuildRemoteCacheConfig.setup_client ();
        HolbuildBuildExec.exec_action
          {spec_sha256 = spec, spec_file = spec_file, result_file = result, cache_cap = cache_cap, share_heaps = share,
-          deps_heap_only = deps_heap_only,
-          toolchain = toolchain, ahead_parents = rev (!ahead_parents), pipeline = pipeline,
-          last_host = last_host, checkout = !checkout, answer_before_upload = answer_before_upload})
+          deps_heap_only = !deps_heap_only,
+          toolchain = toolchain, ahead_parents = rev (!ahead_parents), pipeline = !pipeline,
+          last_host = !last_host, checkout = !checkout, answer_before_upload = !answer_before_upload})
       handle e =>
         (HolbuildStatus.message_stderr
            ("holbuild: exec-action failed: " ^
@@ -4863,11 +4744,9 @@ fun dispatch_with_options {holdir, source_dir, cache_dir, remote_cache, jobs, ma
    if args = ["--version"] then print ("holbuild " ^ HolbuildVersion.version ^ "\n")
    else if args = ["--help"] orelse args = ["-h"] then global_help ()
    else if maybe_handle_command_help args then () else
-   (* A build, explicit or implicit, under --remote-only must not build HOL. *)
    (HolbuildHolSharedCache.restore_only := List.exists (fn arg => arg = "--remote-only") args;
    case args of
-       (* Workers run it before a release's first action; exec-action has no
-          sandbox left to check, only its trust configuration. *)
+       (* Workers use this to check trust before a release's first action. *)
        ["sandbox-check"] => ignore (HolbuildActionSandbox.trusted_repositories ())
      | "gc" :: rest => (reject_json "gc"; gc rest)
      | "cache" :: rest => (reject_json "cache"; HolbuildCache.dispatch rest)
@@ -4877,24 +4756,24 @@ fun dispatch_with_options {holdir, source_dir, cache_dir, remote_cache, jobs, ma
          (reject_json "exec-action"; reject_holdir holdir;
           exec_action_command maxheap jobs rest)
      | "goalfrag-plan" :: _ => raise Error "goalfrag-plan has been removed; use execution-plan THEORY:THEOREM"
-     | [] => dispatch (effective_toolchain holdir maxheap jobs) jobs args
-     | "build" :: rest =>
-         if List.exists removed_legacy_proof_step_build_arg rest then
-           (case List.find removed_legacy_proof_step_build_arg rest of
-                SOME "--goalfrag" => raise Error "--goalfrag has been removed; proof steps are enabled by default"
-              | SOME _ => raise Error "--goalfrag-plan has been removed; use execution-plan THEORY:THEOREM"
-              | NONE => dispatch (effective_toolchain holdir maxheap jobs) jobs args)
-         else if json andalso List.exists trace_steps_build_arg rest then
-           raise Error "--json does not support --trace-steps until structured proof-step trace events exist"
-         else if List.exists (fn arg => arg = "--trknl") rest then
-           dispatch (tracing_toolchain holdir maxheap jobs) jobs args
-         else dispatch (effective_toolchain holdir maxheap jobs) jobs args
      | "context" :: rest =>
          dispatch (context_toolchain_for (parse_context_args rest) holdir maxheap) jobs args
      | _ =>
-         if List.exists (fn arg => arg = "--trknl") args then
-           dispatch (tracing_toolchain holdir maxheap jobs) jobs args
-         else dispatch (effective_toolchain holdir maxheap jobs) jobs args))
+         let
+           val _ =
+             case args of
+                 "build" :: rest =>
+                   (case List.find removed_legacy_proof_step_build_arg rest of
+                        SOME "--goalfrag" => raise Error "--goalfrag has been removed; proof steps are enabled by default"
+                      | SOME _ => raise Error "--goalfrag-plan has been removed; use execution-plan THEORY:THEOREM"
+                      | NONE =>
+                          if json andalso List.exists trace_steps_build_arg rest then
+                            raise Error "--json does not support --trace-steps until structured proof-step trace events exist"
+                          else ())
+               | _ => ()
+           val toolchain = if List.exists (fn arg => arg = "--trknl") args then tracing_toolchain
+                           else effective_toolchain
+         in dispatch (toolchain holdir maxheap jobs) jobs args end))
 
 fun is_broken_pipe (IO.Io {cause = OS.SysErr (msg, _), ...}) = msg = "Broken pipe"
   | is_broken_pipe _ = false

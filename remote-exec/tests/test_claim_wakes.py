@@ -4,11 +4,12 @@ import asyncio
 
 import httpx
 import pytest
-import sqlalchemy as sa
 
 from remote_exec import coordinator as coordinator_module
 from remote_exec.coordinator import ClaimCtx, Coordinator, _claim_rank
-from helpers import FakeCache, ac_key, claim_named, complete, input_key, result, submit, wait_until
+from helpers import (
+    FakeCache, ac_key, backdate_leases, claim_named, complete, complete_built, input_key, result, submit, wait_until,
+)
 
 
 @pytest.mark.parametrize("ahead", [False, True])
@@ -77,8 +78,7 @@ async def test_plain_peer_lease_end_does_not_invalidate_ahead_candidates(
     await submit(http, ["a"])
     changes = coordinator.ahead_changes
     if ended == "expired":
-        async with coordinator.engine.begin() as conn:
-            await conn.execute(sa.text("UPDATE leases SET expires_at = now() - interval '1 second'"))
+        await backdate_leases(coordinator.engine)
         await coordinator.expire_leases()
         await coordinator.released()
     else:
@@ -102,8 +102,7 @@ async def test_finishing_an_opted_in_peer_wakes_its_newly_eligible_child_ahead(
     waiting = asyncio.create_task(coordinator.claim(["standard"], "capable", 30, ahead=True))
     try:
         await asyncio.wait_for(wait_until(lambda: bool(coordinator.claim_waiters)), 2)
-        cache.keys.add(ac_key("p"))
-        assert (await complete(http, parent, result("p", "built"))).status_code == 200
+        await complete_built(http, cache, parent, "p")
         claimed = await asyncio.wait_for(waiting, 2)
         assert claimed is not None and claimed.theory == "pkg:c"
         assert [parent.input_key for parent in claimed.ahead_parents] == [input_key("q")]

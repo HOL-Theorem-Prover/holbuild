@@ -205,6 +205,11 @@ class Server:
     spec_reads: int = 0  # /cas/ requests
 
 
+def stage_release(tmp_path: Path, server: Server, version: str) -> None:
+    release_tarball(tmp_path / f"holbuild-{version}.tar.gz", version)
+    server.specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
+
+
 @pytest.fixture
 def server() -> Iterator[Server]:
     state = Server()
@@ -460,6 +465,13 @@ def claim() -> dict[str, object]:
     return {"attempt_token": "t1", "spec_sha256": SPEC, "input_key": "6" * 64, "theory": "pkg:A", "lease_s": 3}
 
 
+def run_default_action(tmp_path: Path, server: Server) -> bool:
+    return run_one(
+        Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+        Protection(None, None), claim(), Phases(),
+    )
+
+
 @contextlib.contextmanager
 def running_worker(tmp_path: Path, server: Server, drain: str, *extra: str) -> Iterator[subprocess.Popen[bytes]]:
     env = {**os.environ, "REMOTE_EXEC_WORKER_TOKEN": "w", "HOLBUILD_CACHE": str(tmp_path / "cache")}
@@ -509,8 +521,7 @@ DRAINED = failed_record(SPEC, "unavailable", "the worker's drain deadline passed
 def test_sigterm_finishes_or_releases_the_action_without_claiming_again(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], drain: str, expected: str,
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     server.next_claim = claim()
     with running_worker(tmp_path, server, drain) as process:
         wait_for_file(logs[1])
@@ -524,8 +535,7 @@ def test_sigterm_finishes_or_releases_the_action_without_claiming_again(
 def test_sigterm_kills_descendants_that_ignore_term_and_repeated_signals_do_not_reset_the_drain(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, share_heaps: bool,
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     server.next_claim = claim()
     monkeypatch.setenv("HOLBUILD_FAKE_HANG", "1")
     child_file = Path(f"{logs[1]}.child")
@@ -551,8 +561,7 @@ def test_an_interrupted_action_publishes_its_checkpoints_and_reports_its_log(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, stop: str,
     share_heaps: bool,
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     server.next_claim = claim()
     monkeypatch.setenv("HOLBUILD_FAKE_PUBLISH", "1")
     with running_worker(tmp_path, server, "0", *(["--share-heaps"] if share_heaps else [])) as process:
@@ -565,15 +574,13 @@ def test_an_interrupted_action_publishes_its_checkpoints_and_reports_its_log(
         if stop == "lease-loss":
             process.send_signal(signal.SIGTERM)
         assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
-    # A drained action is retried at once, keeping the log; a lost lease's report gives the coordinator the log.
     assert server.completed == ([f"{DRAINED}{LOG}\n"] if stop == "drain" else [INTERRUPTED])
 
 
 def test_the_result_is_reported_before_exec_action_exits_and_a_lost_lease_then_stops_nothing(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     server.next_claim = claim()
     monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "4")
     with running_worker(tmp_path, server, "0", "--share-heaps") as process:
@@ -594,10 +601,7 @@ def test_the_result_is_reported_before_exec_action_exits_and_a_lost_lease_then_s
 def test_the_worker_claims_again_once_exec_action_lets_go_of_the_action_root_and_stops_its_rest_at_the_next_result(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """exec-action's cache sweep and module writer run on after it releases the action-root lock, while the
-    worker claims its next action; the next action's result stops them, and a drain stops the next one's."""
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     server.next_claim = claim()
     monkeypatch.setenv("HOLBUILD_FAKE_LOCK", "1")
     monkeypatch.setenv("HOLBUILD_FAKE_HOLD", "2")
@@ -628,7 +632,7 @@ def test_the_worker_claims_again_once_exec_action_lets_go_of_the_action_root_and
         assert second != first and Path(f"/proc/{second}").exists()
         assert not Path(f"{logs[1]}.after").exists()
         claims = len(server.claims)
-        until(lambda: len(server.claims) > claims)  # the second is in the background too
+        until(lambda: len(server.claims) > claims)
         process.send_signal(signal.SIGTERM)
         assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
     assert termed.read_text().split() == [first, second]
@@ -642,10 +646,7 @@ PENDING_RECORD = f"holbuild-action-result-v1\nspec={SPEC}\ninput-key={'6' * 64}\
 def test_a_failed_check_answering_before_its_upload_holds_the_slot_until_the_upload_ends_and_reports_how(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, upload: str,
 ) -> None:
-    """A result saying publication=pending is reported at once; exec-action uploads after it while it holds the
-    action root, so the worker claims nothing meanwhile, then reports how the upload ended."""
-    release_tarball(tmp_path / "holbuild-0.15.41.tar.gz", "0.15.41")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=0.15.41\n"
+    stage_release(tmp_path, server, "0.15.41")
     server.next_claim = claim()
     monkeypatch.setenv("HOLBUILD_FAKE_RECORD", PENDING_RECORD)
     monkeypatch.setenv("HOLBUILD_FAKE_LOCK", "1")
@@ -658,7 +659,6 @@ def test_a_failed_check_answering_before_its_upload_holds_the_slot_until_the_upl
         log = (tmp_path / "worker.log").read_text()
         assert server.completed == [PENDING_RECORD], log
         assert "--answer-before-upload" in logs[1].read_text().split()
-        # Reported after the result.
         assert server.published == [("t1", upload == "ok", 1)], log
         assert server.lease_posts.index("complete") < server.lease_posts.index("published")
         assert len(server.claims) >= 2, log
@@ -670,8 +670,7 @@ def test_a_failed_check_answering_before_its_upload_holds_the_slot_until_the_upl
 def test_a_result_with_nothing_pending_reports_no_upload(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    release_tarball(tmp_path / "holbuild-0.15.41.tar.gz", "0.15.41")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=0.15.41\n"
+    stage_release(tmp_path, server, "0.15.41")
     run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
             Protection(None, None), {**claim(), "lease_s": 30}, Phases())
     assert server.completed == [RECORD]
@@ -681,11 +680,10 @@ def test_a_result_with_nothing_pending_reports_no_upload(
 def test_a_stalled_upload_is_stopped_at_the_post_result_bound_and_reported_failed(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    release_tarball(tmp_path / "holbuild-0.15.41.tar.gz", "0.15.41")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=0.15.41\n"
+    stage_release(tmp_path, server, "0.15.41")
     monkeypatch.setenv("HOLBUILD_FAKE_RECORD", PENDING_RECORD)
     monkeypatch.setenv("HOLBUILD_FAKE_LOCK", "1")
-    monkeypatch.setenv("HOLBUILD_FAKE_HOLD", "60")  # the upload never ends
+    monkeypatch.setenv("HOLBUILD_FAKE_HOLD", "60")
     (tmp_path / "cache").mkdir()
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr(worker, "POST_RESULT_SECONDS", 1.0)
@@ -706,10 +704,7 @@ def test_a_stalled_upload_is_stopped_at_the_post_result_bound_and_reported_faile
 def test_a_pending_result_first_read_after_exec_action_exited_still_reports_its_upload_end(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """exec-action can write a publication=pending result, finish the upload and exit between two of the worker's
-    looks: the result is then read after the exit, and the upload's end is still reported, after the result."""
-    release_tarball(tmp_path / "holbuild-0.15.41.tar.gz", "0.15.41")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=0.15.41\n"
+    stage_release(tmp_path, server, "0.15.41")
     monkeypatch.setenv("HOLBUILD_FAKE_RECORD", PENDING_RECORD)
     monkeypatch.setenv("HOLBUILD_FAKE_PUBLISHED", "ok")
     read_result = worker.read_result
@@ -736,9 +731,8 @@ def test_a_pending_result_first_read_after_exec_action_exited_still_reports_its_
 def test_an_exec_action_gone_between_its_result_and_its_upload_end_reports_the_upload_failed(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    release_tarball(tmp_path / "holbuild-0.15.41.tar.gz", "0.15.41")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=0.15.41\n"
-    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", PENDING_RECORD)  # and it exits without saying how the upload ended
+    stage_release(tmp_path, server, "0.15.41")
+    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", PENDING_RECORD)
     run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
             Protection(None, None), {**claim(), "lease_s": 30}, Phases())
     deadline = time.monotonic() + 10
@@ -770,10 +764,9 @@ def test_the_upload_setting_comes_from_the_environment(
 def test_an_exec_action_that_exits_before_its_result_is_seen_still_stops_the_one_running_after_its_result(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     server.next_claim = claim()
-    monkeypatch.setenv("HOLBUILD_FAKE_ONCE", "1")  # the second writes its result and exits at once
+    monkeypatch.setenv("HOLBUILD_FAKE_ONCE", "1")
     monkeypatch.setenv("HOLBUILD_FAKE_LOCK", "1")
     monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "60")
     termed = Path(f"{logs[1]}.termed")
@@ -810,8 +803,7 @@ def test_the_reaper_stops_its_exec_action_at_the_deadline_and_holds_one_at_a_tim
 def test_an_outline_exec_action_published_is_reported_once_before_the_result(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     server.next_claim = {**claim(), "pipeline": True}
     monkeypatch.setenv("HOLBUILD_FAKE_OUTLINE", "1")
     with running_worker(tmp_path, server, "0") as process:
@@ -829,8 +821,7 @@ def test_an_outline_exec_action_published_is_reported_once_before_the_result(
 def test_a_drain_after_the_result_completes_the_action_once(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     server.next_claim = claim()
     monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "60")
     with running_worker(tmp_path, server, "0", "--share-heaps") as process:
@@ -846,16 +837,12 @@ def test_a_drain_after_the_result_completes_the_action_once(
 def test_a_result_that_cannot_be_posted_is_not_completed_again_as_an_internal_failure(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Posting the result retries for the lease's length, then gives up; the coordinator retries the action once
-    the lease expires, so the worker doesn't post a second, different result."""
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     server.next_claim = claim()
     server.unavailable = 1_000_000
     monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "60")
     with running_worker(tmp_path, server, "0", "--share-heaps") as process:
         log = tmp_path / "worker.log"
-        # Once posting gives up, the worker stops exec-action.
         wait_for_file(Path(f"{logs[1]}.termed"))
         server.unavailable = 0
         time.sleep(1)
@@ -867,8 +854,7 @@ def test_a_result_that_cannot_be_posted_is_not_completed_again_as_an_internal_fa
 def test_exec_action_is_stopped_on_time_after_its_result_while_the_result_is_still_being_posted(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     server.unavailable = 1_000_000
     monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "60")
     monkeypatch.setattr(worker, "POST_RESULT_SECONDS", 1.0)
@@ -883,7 +869,7 @@ def test_exec_action_is_stopped_on_time_after_its_result_while_the_result_is_sti
     thread.start()
     wait_for_file(Path(f"{logs[1]}.pid"))
     assert exit_state(int(Path(f"{logs[1]}.pid").read_text())) in ("Z", None), "exec-action outlived the bound"
-    assert not done.is_set()  # still posting the result
+    assert not done.is_set()
     server.unavailable = 0
     assert done.wait(15)
     assert server.completed == [RECORD]
@@ -1064,8 +1050,7 @@ def test_a_claim_ecs_refuses_to_protect_is_declined_when_the_worker_gives_it_up_
 def test_protection_stays_on_between_back_to_back_actions_and_goes_off_once_a_claim_finds_nothing(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     server.next_claim = claim()
     server.queued_claims = [{**claim(), "attempt_token": "t2"}]
     monkeypatch.setenv("ECS_AGENT_URI", server.url)
@@ -1336,17 +1321,11 @@ def test_without_a_protection_backend_protection_is_never_on(server: Server) -> 
     assert protection.on is False
 
 
+@pytest.mark.parametrize("unknown", [False, True], ids=["confirmed", "unknown"])
 def test_a_worker_drops_protection_before_waiting_out_an_unavailable_cache(
-    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, unknown: bool
 ) -> None:
-    events = scripted_main(tmp_path, server, monkeypatch, [], 1, unavailable=True)
-    assert events == ["claim", "run", "on:True", "off", "claim"]
-
-
-def test_a_worker_clears_protection_it_may_hold_before_waiting_out_an_unavailable_cache(
-    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    events = scripted_main(tmp_path, server, monkeypatch, [], 1, unavailable=True, unknown=True)
+    events = scripted_main(tmp_path, server, monkeypatch, [], 1, unavailable=True, unknown=unknown)
     assert events == ["claim", "run", "on:True", "off", "claim"]
 
 
@@ -1515,8 +1494,7 @@ def test_worker_runs_the_action_on_the_release_that_exported_it(
 def test_worker_passes_the_free_space_floor_only_to_releases_that_take_it(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], version: str, floor: bool
 ) -> None:
-    release_tarball(tmp_path / f"holbuild-{version}.tar.gz", version)
-    server.specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
+    stage_release(tmp_path, server, version)
 
     run_one(
         Coordinator(server.url, "w"), worker_args(tmp_path, server, "--cache-min-free-gb", "30"),
@@ -1565,10 +1543,7 @@ def run_in_background(target: Callable[[], object]) -> threading.Thread:
 def test_the_result_is_reported_when_it_is_written_without_polling(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, registered: str,
 ) -> None:
-    """With polls 30 s apart and a lease far from running out, only a wake reports the result before exec-action
-    exits. ``after``: the wake starts watching only once the result is there, which the look after it sees."""
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     monkeypatch.setattr(worker, "POLL_SECONDS", 30.0)
     monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "20")
     # The temporary file's creation wakes the worker too early: only the rename can report the result.
@@ -1593,7 +1568,6 @@ def test_the_result_is_reported_when_it_is_written_without_polling(
         assert server.completed == [RECORD]
         assert not Path(f"{logs[1]}.after").exists()
     finally:
-        # The fake exits on TERM after its result, which ends run_one.
         with contextlib.suppress(ProcessLookupError, FileNotFoundError):
             os.kill(int(Path(f"{logs[1]}.pid").read_text()), signal.SIGTERM)
         thread.join(30)
@@ -1603,8 +1577,7 @@ def test_the_result_is_reported_when_it_is_written_without_polling(
 def test_an_exec_action_that_exits_without_a_result_is_seen_at_once(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     monkeypatch.setattr(worker, "POLL_SECONDS", 30.0)
     monkeypatch.setenv("HOLBUILD_FAKE_CRASH", "KILL")
     started = time.monotonic()
@@ -1648,10 +1621,7 @@ def test_worker_adds_the_specs_dependency_context_to_the_result_it_reports(
     release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
     server.specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version=1.2.3\n{lines}"
 
-    run_one(
-        Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-        Protection(None, None), claim(), Phases(),
-    )
+    run_default_action(tmp_path, server)
 
     assert server.completed == [RECORD if deps_key is None else f"{RECORD}deps-key={deps_key}\n"]
 
@@ -1668,10 +1638,7 @@ def test_worker_reports_whether_the_spec_saves_checkpoints(
     release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
     server.specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version=1.2.3\n{lines}"
 
-    run_one(
-        Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-        Protection(None, None), claim(), Phases(),
-    )
+    run_default_action(tmp_path, server)
 
     assert server.completed == [RECORD + added]
 
@@ -1684,8 +1651,7 @@ def test_worker_logs_the_action_it_runs_with_its_batch(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], capsys: pytest.CaptureFixture[str],
     extra: dict[str, str], line: str,
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
 
     run_one(
         Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
@@ -1701,8 +1667,7 @@ AHEAD_PARENTS = [{"input_key": "7" * 64, "spec_sha256": "8" * 64}, {"input_key":
 def test_worker_passes_an_ahead_claims_late_parents_to_exec_action(
     tmp_path: Path, server: Server, logs: tuple[Path, Path]
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
 
     run_one(
         Coordinator(server.url, "w"),
@@ -1723,8 +1688,7 @@ def test_worker_passes_an_ahead_claims_late_parents_to_exec_action(
 def test_worker_limits_only_an_ahead_claims_wait_for_its_parents(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], ahead: bool
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
 
     run_one(
         Coordinator(server.url, "w"),
@@ -1764,10 +1728,7 @@ def test_worker_passes_a_claim_s_flag_to_a_release_that_takes_it(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], field: str, value: object, flag: str, version: str,
     passed: bool,
 ) -> None:
-    """A claim built pipelined, from the theory's last host, or of a batch that named its checkout, adds its
-    exec-action flag (and the checkout) for a release that has it."""
-    release_tarball(tmp_path / f"holbuild-{version}.tar.gz", version)
-    server.specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
+    stage_release(tmp_path, server, version)
 
     run_one(
         Coordinator(server.url, "w"),
@@ -1789,8 +1750,7 @@ def test_worker_passes_a_claim_s_flag_to_a_release_that_takes_it(
 def test_a_deps_heap_only_worker_shares_nothing_with_a_release_without_that_mode(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], version: str, passed: bool
 ) -> None:
-    release_tarball(tmp_path / f"holbuild-{version}.tar.gz", version)
-    server.specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
+    stage_release(tmp_path, server, version)
     args = worker_args(tmp_path, server)
     args.share_heaps, args.share_deps_heap = False, True
 
@@ -1870,8 +1830,7 @@ def test_action_runs_without_the_worker_token(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
     version: str, trusted: str | None,
 ) -> None:
-    release_tarball(tmp_path / f"holbuild-{version}.tar.gz", version)
-    server.specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
+    stage_release(tmp_path, server, version)
     monkeypatch.setenv("HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES", "*")
     monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "worker-secret")
     monkeypatch.setenv("HOLBUILD_REMOTE_CACHE_DISCOVERY_TOKEN", "worker-secret")
@@ -1884,14 +1843,7 @@ def test_action_runs_without_the_worker_token(
         monkeypatch.setenv(name, f"/opt/{name}")
     monkeypatch.setenv("HOL4_YICES_EXECUTABLE", "/opt/yices")
 
-    run_one(
-        Coordinator(server.url, "w"),
-        worker_args(tmp_path, server),
-        releases(tmp_path, server),
-        Protection(None, None),
-        claim(),
-        Phases(),
-    )
+    run_default_action(tmp_path, server)
 
     sandbox_env = Path(f"{logs[1]}.sandbox-env").read_text().splitlines()
     assert "REMOTE_EXEC_WORKER_TOKEN=worker-secret" not in sandbox_env
@@ -1915,19 +1867,11 @@ def test_action_runs_without_the_worker_token(
 def test_action_exec_action_found_the_cache_unavailable_for_is_reported_as_it_said(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     record = f"holbuild-action-result-v1\nspec={SPEC}\ninput-key={'6' * 64}\nstatus=failed\nfailure=unavailable\n"
     monkeypatch.setenv("HOLBUILD_FAKE_RECORD", record)
 
-    unavailable = run_one(
-        Coordinator(server.url, "w"),
-        worker_args(tmp_path, server),
-        releases(tmp_path, server),
-        Protection(None, None),
-        claim(),
-        Phases(),
-    )
+    unavailable = run_default_action(tmp_path, server)
 
     assert unavailable
     assert server.completed == [record]
@@ -1991,24 +1935,24 @@ def test_the_lease_runs_from_when_the_claim_was_sent(
     assert claim_sent[0] <= sent[0]
 
 
-def test_action_that_ends_without_a_record_is_reported_for_a_retry(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("disk_full", [pytest.param(False, id="roomy"), pytest.param(True, id="full")])
+def test_action_exiting_without_a_record_is_retried_or_handed_back(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, disk_full: bool,
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     monkeypatch.setenv("HOLBUILD_FAKE_CRASH", "1")
+    if disk_full:
+        monkeypatch.setattr(worker, "free_bytes", lambda _path: GIB)
 
     with pytest.raises(RuntimeError, match="exited 70 without a result record"):
-        run_one(
-            Coordinator(server.url, "w"),
-            worker_args(tmp_path, server),
-            releases(tmp_path, server),
-            Protection(None, None),
-            claim(),
-            Phases(),
-        )
+        run_default_action(tmp_path, server)
 
-    assert server.completed == [failed_record(SPEC, "internal")]
+    if disk_full:
+        short = f"{tempfile.gettempdir()} has {GIB // 2**20} MiB free, below {DISK_FLOOR // 2**20} MiB"
+        detail = f"the worker's disk is full: exec-action exited 70 without a result record; {short}"
+        assert server.completed == [failed_record(SPEC, "unavailable", detail)]
+    else:
+        assert server.completed == [failed_record(SPEC, "internal")]
 
 
 @pytest.mark.parametrize(
@@ -2028,22 +1972,13 @@ def test_action_killed_by_a_signal_without_a_record_is_reported_by_the_signal(
     failure: str,
     detail: str,
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     monkeypatch.setenv("HOLBUILD_FAKE_CRASH", crash)
 
-    unavailable = run_one(
-        Coordinator(server.url, "w"),
-        worker_args(tmp_path, server),
-        releases(tmp_path, server),
-        Protection(None, None),
-        claim(),
-        Phases(),
-    )
+    unavailable = run_default_action(tmp_path, server)
 
     assert unavailable == (failure == "unavailable")
-    # Not knowing what the kernel killed, nor why, the worker can't say more of a kill's cause; with the cap it ran
-    # under, which the coordinator logs.
+    # SIGKILL alone does not establish an OOM kill.
     assert server.completed == (
         [failed_record(SPEC, failure, detail, memory_cause="sigkill-unknown") + "max-heap-mb=12000\n"]
         if failure == "memory" else [failed_record(SPEC, failure, detail)]
@@ -2053,8 +1988,7 @@ def test_action_killed_by_a_signal_without_a_record_is_reported_by_the_signal(
 def test_a_worker_on_a_full_disk_hands_the_action_back_and_claims_again_only_once_there_is_room(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "w")
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))  # not made yet: the disk it would be on is read
     source = f"file://{tmp_path}/holbuild-{{version}}.tar.gz"
@@ -2072,7 +2006,7 @@ def test_a_worker_on_a_full_disk_hands_the_action_back_and_claims_again_only_onc
     temporary_directory = tempfile.TemporaryDirectory
 
     def scratch(*args: object, **kwargs: object) -> tempfile.TemporaryDirectory[str]:
-        # What the worker makes in the temp dir fails as on 2026-11-16's full hosts; the release build's own does not.
+        # Inject ENOSPC for worker staging, not for the fake release build.
         if full and kwargs.get("dir") is None:
             raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), "/var/tmp/tmpfull")
         return temporary_directory(*args, **kwargs)  # type: ignore[call-overload]
@@ -2098,7 +2032,7 @@ def test_a_worker_on_a_full_disk_hands_the_action_back_and_claims_again_only_onc
         nonlocal full
         events.append(f"wait {seconds}")
         if seconds == worker.DISK_POLL_SECONDS:
-            full = False  # space comes back while the worker waits for it
+            full = False
         return False
 
     monkeypatch.setattr(drain.stop, "wait", wait)
@@ -2107,7 +2041,6 @@ def test_a_worker_on_a_full_disk_hands_the_action_back_and_claims_again_only_onc
     with pytest.raises(KeyboardInterrupt):
         worker.main()
 
-    # The action costs no attempt, and the worker claims no other while its disk is full.
     short = f"{tempfile.gettempdir()} has {GIB // 2**20} MiB free, below {DISK_FLOOR // 2**20} MiB"
     assert server.completed == [
         failed_record(
@@ -2116,8 +2049,7 @@ def test_a_worker_on_a_full_disk_hands_the_action_back_and_claims_again_only_onc
         RECORD,
     ]
     assert events == ["claim", f"wait {worker.CLAIM_RETRY_SECONDS}", f"wait {worker.DISK_POLL_SECONDS}", "claim", "claim"]
-    assert str(tmp_path) in read  # the cache root's nearest existing ancestor
-    # While it waits, the worker reports its host with the disk it waits for.
+    assert str(tmp_path) in read
     [report] = server.reports
     assert report["host"]["disk_free"] == GIB  # type: ignore[index]
 
@@ -2305,29 +2237,6 @@ def test_the_host_report_gives_the_disk_with_the_least_free(tmp_path: Path, monk
     assert worker.least_free_bytes() == 40
 
 
-def test_action_that_ends_without_a_record_on_a_full_disk_is_handed_back(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
-    monkeypatch.setenv("HOLBUILD_FAKE_CRASH", "1")
-    monkeypatch.setattr(worker, "free_bytes", lambda _path: GIB)
-
-    with pytest.raises(RuntimeError, match="exited 70 without a result record"):
-        run_one(
-            Coordinator(server.url, "w"),
-            worker_args(tmp_path, server),
-            releases(tmp_path, server),
-            Protection(None, None),
-            claim(),
-            Phases(),
-        )
-
-    short = f"{tempfile.gettempdir()} has {GIB // 2**20} MiB free, below {DISK_FLOOR // 2**20} MiB"
-    detail = f"the worker's disk is full: exec-action exited 70 without a result record; {short}"
-    assert server.completed == [failed_record(SPEC, "unavailable", detail)]
-
-
 @pytest.mark.parametrize("tmpdir", ["full", None])
 def test_the_disk_check_measures_exec_actions_temp_root_whatever_python_picked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tmpdir: str | None
@@ -2397,14 +2306,7 @@ def test_action_whose_spec_transfer_is_cut_short_is_reported_unavailable(
 ) -> None:
     server.cut_short = True
     with pytest.raises(CacheUnavailable, match="fetching spec"):
-        run_one(
-            Coordinator(server.url, "w"),
-            worker_args(tmp_path, server),
-            releases(tmp_path, server),
-            Protection(None, None),
-            claim(),
-            Phases(),
-        )
+        run_default_action(tmp_path, server)
 
     [record] = server.completed
     assert record.startswith(failed_record(SPEC, "unavailable") + f"detail=fetching spec {SPEC}")
@@ -2414,14 +2316,7 @@ def test_action_whose_spec_the_cache_lost_is_reported_for_a_counted_retry(
     tmp_path: Path, server: Server, logs: tuple[Path, Path]
 ) -> None:
     with pytest.raises(RuntimeError, match="404"):
-        run_one(
-            Coordinator(server.url, "w"),
-            worker_args(tmp_path, server),
-            releases(tmp_path, server),
-            Protection(None, None),
-            claim(),
-            Phases(),
-        )
+        run_default_action(tmp_path, server)
 
     assert server.completed == [failed_record(SPEC, "internal")]
     assert not logs[1].exists()
@@ -2434,14 +2329,7 @@ def test_action_whose_release_does_not_build_is_reported_for_a_retry(
     server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
 
     with pytest.raises(subprocess.CalledProcessError):
-        run_one(
-            Coordinator(server.url, "w"),
-            worker_args(tmp_path, server),
-            releases(tmp_path, server),
-            Protection(None, None),
-            claim(),
-            Phases(),
-        )
+        run_default_action(tmp_path, server)
 
     assert server.completed == [failed_record(SPEC, "internal")]
     assert not logs[1].exists()
@@ -2456,14 +2344,7 @@ def test_action_of_an_unreleased_holbuild_is_rejected_saying_why(
 ) -> None:
     server.specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
 
-    run_one(
-        Coordinator(server.url, "w"),
-        worker_args(tmp_path, server),
-        releases(tmp_path, server),
-        Protection(None, None),
-        claim(),
-        Phases(),
-    )
+    run_default_action(tmp_path, server)
 
     [record] = server.completed
     assert record.startswith(failed_record(SPEC, "spec-rejected"))
@@ -2936,10 +2817,7 @@ def test_reported_phases_start_again_once_the_coordinator_answered_the_claim(
 def test_heartbeats_go_on_while_the_result_is_posted(
     tmp_path: Path, server: Server, logs: tuple[Path, Path],
 ) -> None:
-    """Posting the result retries while the coordinator restarts; the lease is renewed meanwhile, so it doesn't
-    expire and hand the action to another worker before the result gets in."""
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     server.unavailable = 2  # retried after 1 s and 2 s more, while the lease is renewed every 2 s
 
     run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
@@ -3119,8 +2997,7 @@ def test_a_lease_the_process_itself_holds_is_not_a_hol_child(tmp_path: Path) -> 
 def test_an_action_s_time_is_split_around_its_hol_child(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     cooperate = tmp_path / "cooperate"
     cooperate.mkdir()
     monkeypatch.setenv("HOLBUILD_FAKE_LEASE", str(cooperate / "lease-1"))
@@ -3161,7 +3038,7 @@ def test_an_action_s_time_is_split_around_its_hol_child(
     seconds = phases.take()
     assert server.completed == [RECORD]
     assert seconds["before_hol"] >= 0.5 and seconds["hol"] >= 1 and seconds["after_hol"] >= 0.5
-    assert timed_phases == ["lease", "release", "lease", "complete", "lease"]  # the wait for protection before exec-action
+    assert timed_phases == ["lease", "release", "lease", "complete", "lease"]
     assert seconds["exec"] == 0
     assert sum(seconds.values()) == pytest.approx(time.monotonic() - started, abs=0.5)
 
@@ -3169,8 +3046,7 @@ def test_an_action_s_time_is_split_around_its_hol_child(
 def test_without_a_cooperate_dir_an_action_s_time_is_all_exec(
     tmp_path: Path, server: Server, logs: tuple[Path, Path]
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     phases = Phases()
 
     run_one(
@@ -3288,8 +3164,7 @@ def test_an_exited_forked_child_is_no_longer_forked_before_exec() -> None:
 def test_worker_reaps_the_action_when_the_memory_sampler_cannot_start(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     started: list[subprocess.Popen] = []
 
     def fail_to_start(process: subprocess.Popen, _cap_mb: int, _theory: str) -> None:
@@ -3299,8 +3174,7 @@ def test_worker_reaps_the_action_when_the_memory_sampler_cannot_start(
     monkeypatch.setattr(worker, "ActionMemory", fail_to_start)
     try:
         with pytest.raises(RuntimeError, match="can't start new thread"):
-            run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-                    Protection(None, None), claim(), Phases())
+            run_default_action(tmp_path, server)
         (process,) = started
         assert process.returncode is not None
         assert server.completed == [failed_record(SPEC, "internal")]
@@ -3382,8 +3256,7 @@ def test_worker_reports_the_action_s_anonymous_memory_cap_and_sampled_peak(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
     sample_seconds: float, peak: dict[str, int],
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     monkeypatch.setattr(worker, "HOL_SAMPLE_SECONDS", sample_seconds)
     samples = iter([1000, 3000])
 
@@ -3402,8 +3275,7 @@ def test_worker_reports_the_action_s_anonymous_memory_cap_and_sampled_peak(
 def test_worker_reports_memory_when_the_cap_trips_as_it_reads_the_child_result(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "60")
     monkeypatch.setattr(worker, "HOL_SAMPLE_SECONDS", 0.05)
     result_read = threading.Event()
@@ -3433,8 +3305,7 @@ def test_worker_reports_memory_when_the_cap_trips_as_it_reads_the_child_result(
     monkeypatch.setattr(worker, "process_tree_anon_kib", sample)
     monkeypatch.setattr(worker, "kill_group", kill)
     monkeypatch.setattr(worker, "read_result", read)
-    run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-            Protection(None, None), claim(), Phases())
+    run_default_action(tmp_path, server)
 
     (record,) = server.completed
     result = parse_result(record)
@@ -3444,8 +3315,7 @@ def test_worker_reports_memory_when_the_cap_trips_as_it_reads_the_child_result(
 def test_worker_caps_memory_after_the_result_and_reaper_handoff(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     cache = tmp_path / "cache"
     monkeypatch.setenv("HOLBUILD_CACHE", str(cache))
     monkeypatch.setenv("HOLBUILD_FAKE_LOCK", "1")
@@ -3650,8 +3520,7 @@ def test_worker_discovery_exposes_only_a_scoped_token_to_the_action_and_cleans_i
         "HOLBUILD_REMOTE_EXEC_CURL_CONFIG": str(inherited_config),
         "HOLBUILD_REMOTE_EXEC_TOKEN": token,
     })
-    release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    stage_release(tmp_path, server, "1.2.3")
     monkeypatch.setattr(worker, "parse_args", lambda: worker_args(
         tmp_path, server, "--holbuild-source-url", f"file://{tmp_path}/holbuild-{{version}}.tar.gz",
     ))

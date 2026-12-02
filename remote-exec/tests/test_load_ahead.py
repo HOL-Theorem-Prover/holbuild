@@ -1,6 +1,7 @@
 """Claims ahead of running parents, for batches submitted with ``speculative_loading``."""
 
 import asyncio
+from contextlib import ExitStack
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -16,6 +17,7 @@ from helpers import (
     WORKER,
     FakeCache,
     ac_key,
+    backdate_leases,
     batch,
     batch_text,
     build,
@@ -23,9 +25,12 @@ from helpers import (
     claim_all,
     claim_named,
     complete,
+    complete_built,
     input_key,
     result,
+    seed_layered_batch,
     spec,
+    sql_listener,
     states,
     submit,
 )
@@ -107,27 +112,21 @@ async def test_an_action_that_published_its_outline_frees_its_slot_of_the_cap_fo
     a = await claim_named(http, "a")
     b = await claim_ahead(http)
     assert b is not None and b["theory"] == "pkg:b"
-    assert await claim_ahead(http) is None  # the cap is full
+    assert await claim_ahead(http) is None
 
-    # A stale token marks nothing.
     response = await http.post(f"/v1/work/{uuid4()}/outlined", headers=WORKER)
     assert response.status_code == 204
     assert await claim_ahead(http) is None
 
-    # Nor does "b", once out, count as a generation: "c" is one generation ahead of it, and waits for both.
     response = await http.post(f"/v1/work/{b['attempt_token']}/outlined", headers=WORKER)
     assert response.status_code == 204
     c = await claim_ahead(http)
     assert c is not None and (c["theory"], c["ahead_parents"]) == ("pkg:c", parents("a") + parents("b"))
     assert list(coordinator.outlined_tokens) == [UUID(b["attempt_token"])]
 
-    # Its result forgets it.
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, a, result("a", "built"))).status_code == 200
-    cache.keys.add(ac_key("b"))
-    assert (await complete(http, b["attempt_token"], result("b", "built"))).status_code == 200
+    await complete_built(http, cache, a, "a")
+    await complete_built(http, cache, b["attempt_token"], "b")
     assert coordinator.outlined_tokens == {}
-    # A report arriving after the result marks nothing.
     assert (await http.post(f"/v1/work/{b['attempt_token']}/outlined", headers=WORKER)).status_code == 204
     assert coordinator.outlined_tokens == {}
 
@@ -339,8 +338,7 @@ async def test_a_child_another_batch_is_building_is_not_claimed_ahead_and_is_don
     await claim_named(http, "a")
     assert await claim_ahead(http) is None
 
-    cache.keys.add(ac_key("b"))
-    assert (await complete(http, token, result("b", "built"))).status_code == 200
+    await complete_built(http, cache, token, "b")
     assert (await states(http, leader), await states(http, ahead)) == ({"b": "done"}, {"a": "running", "b": "done"})
 
 
@@ -387,7 +385,6 @@ async def test_a_claim_ahead_given_up_frees_its_key_for_another_batch_s_ready_co
     a = await claim_named(http, "a")
     b = await claim_ahead(http)
     assert b is not None and b["theory"] == "pkg:b"
-    # Another batch whose parent of "b" is already built: its copy is ready, and held by the claim ahead.
     ready = await submit(http, ["b"])
     assert await claim(http) is None
 
@@ -403,10 +400,8 @@ async def test_a_claim_ahead_given_up_frees_its_key_for_another_batch_s_ready_co
     assert await states(http, ahead) == {"a": "running", "b": "waiting"}
     assert [x["attempts"] for x in (await batch(http, ahead))["actions"] if x["theory"] == "pkg:b"] == [0]
 
-    cache.keys.add(ac_key("b"))
-    assert (await complete(http, claimed["attempt_token"], result("b", "built"))).status_code == 200
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, a, result("a", "built"))).status_code == 200
+    await complete_built(http, cache, claimed["attempt_token"], "b")
+    await complete_built(http, cache, a, "a")
     assert (await states(http, ready), await states(http, ahead)) == ({"b": "done"}, {"a": "done", "b": "done"})
 
 
@@ -427,8 +422,6 @@ async def test_claims_ahead_take_the_deepest_child_first_and_stop_at_the_cap(
 async def test_concurrent_claims_ahead_of_one_batch_wait_for_its_lock_one_connection_at_a_time(
     http: httpx.AsyncClient, cache: FakeCache, remote_exec_engine: AsyncEngine
 ) -> None:
-    """Each claim ahead locks its batch's row; those waiting for it would each hold a pooled connection, which one big
-    batch's claims filled. They take turns in memory instead, and the turns after the cap filled skip the batch."""
     children = [f"c{i}" for i in range(12)]
     await submit(http, ["p", *children], [(c, "p") for c in children], speculative_loading="2")
     await claim_named(http, "p")
@@ -445,17 +438,13 @@ async def test_concurrent_claims_ahead_of_one_batch_wait_for_its_lock_one_connec
     def end(conn: Any) -> None:
         holding.discard(id(conn))
 
-    events = [("before_cursor_execute", lock), ("commit", end), ("rollback", end)]
-    for name, listener in events:
-        sa.event.listen(remote_exec_engine.sync_engine, name, listener)
-    try:
+    with ExitStack() as listeners:
+        for name, callback in (("before_cursor_execute", lock), ("commit", end), ("rollback", end)):
+            listeners.enter_context(sql_listener(remote_exec_engine.sync_engine, name, callback))
         claims = await asyncio.gather(*(claim_ahead(http) for _ in range(12)))
-    finally:
-        for name, listener in events:
-            sa.event.remove(remote_exec_engine.sync_engine, name, listener)
     assert len([c for c in claims if c is not None]) == 2
     assert most == 1
-    assert locks == 2  # the claims after the second skip the full batch without a connection
+    assert locks == 2
 
 
 async def test_claims_ahead_go_one_generation_deep_and_follow_a_parent_finishing(
@@ -465,41 +454,42 @@ async def test_claims_ahead_go_one_generation_deep_and_follow_a_parent_finishing
     a = await claim_named(http, "a")
     b = await claim_ahead(http)
     assert b is not None and b["theory"] == "pkg:b"
-    # "c"'s parent waits for a parent of its own.
     assert await claim_ahead(http) is None
 
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, a, result("a", "built"))).status_code == 200
-    # The child claimed ahead keeps running; it now waits for no parent, so its own child may go ahead.
+    await complete_built(http, cache, a, "a")
     assert await ahead_state(remote_exec_engine, "b") == ("running", "ahead", 1, 0)
     c = await claim_ahead(http)
     assert c is not None and (c["theory"], c["ahead_parents"]) == ("pkg:c", parents("b"))
 
-    cache.keys.add(ac_key("b"))
-    assert (await complete(http, b["attempt_token"], result("b", "built"))).status_code == 200
-    cache.keys.add(ac_key("c"))
-    assert (await complete(http, c["attempt_token"], result("c", "built"))).status_code == 200
+    await complete_built(http, cache, b["attempt_token"], "b")
+    await complete_built(http, cache, c["attempt_token"], "c")
     assert (await batch(http, batch_id))["state"] == "done"
 
 
-async def test_an_abandoned_claim_ahead_costs_no_attempt_and_is_built_plainly_after_its_parents(
-    http: httpx.AsyncClient, cache: FakeCache, remote_exec_engine: AsyncEngine
+@pytest.mark.parametrize("failure", ["ahead-abandoned", "input-missing"])
+async def test_a_claim_ahead_gives_up_without_an_attempt_and_retries_plain(
+    http: httpx.AsyncClient, cache: FakeCache, remote_exec_engine: AsyncEngine, failure: str,
 ) -> None:
     batch_id = await submit(http, ["a", "b"], [("b", "a")], speculative_loading="4")
     a = await claim_named(http, "a")
     b = await claim_ahead(http)
-    assert b is not None
-    assert (await complete(http, b["attempt_token"], result("b", "failed", "ahead-abandoned"))).status_code == 200
+    if failure == "input-missing":
+        assert b is not None and b["ahead_parents"] == parents("a")
+        # A stale cache entry for an unfinished parent must not burn attempts.
+        record = result("b", "failed", failure, missing=f"theory {input_key('a')}")
+    else:
+        assert b is not None
+        record = result("b", "failed", failure)
+    assert (await complete(http, b["attempt_token"], record)).status_code == 200
     assert await ahead_state(remote_exec_engine, "b") == ("waiting", "abandoned", 0, 1)
     assert await claim_ahead(http) is None
 
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, a, result("a", "built"))).status_code == 200
+    await complete_built(http, cache, a, "a")
     plain = await claim_ahead(http)
     assert plain is not None and (plain["theory"], plain["ahead_parents"]) == ("pkg:b", [])
-    assert await ahead_state(remote_exec_engine, "b") == ("running", "abandoned", 1, 0)
-    cache.keys.add(ac_key("b"))
-    assert (await complete(http, plain["attempt_token"], result("b", "built"))).status_code == 200
+    if failure == "ahead-abandoned":
+        assert await ahead_state(remote_exec_engine, "b") == ("running", "abandoned", 1, 0)
+    await complete_built(http, cache, plain["attempt_token"], "b")
     assert (await batch(http, batch_id))["state"] == "done"
 
 
@@ -553,10 +543,8 @@ async def test_an_action_waiting_ahead_holds_one_burst_worker_of_the_demand_unti
     async with coordinator.engine.connect() as conn:
         active = await coordinator._counts(conn, coordinator_module.COUNT_ACTIVE)
     assert (active.running_standard, active.waiting_ahead_standard) == (2, 1)
-    # a on the warm worker, b on the burst worker that claimed it ahead
     assert coordinator_module.burst_demand(active, warm_workers=1, max_burst_workers=16) == 1
 
-    # One that published its outline proves while its parent finishes: it waits no more.
     assert (await http.post(f"/v1/work/{b['attempt_token']}/outlined", headers=WORKER)).status_code == 204
     queue = (await http.get("/v1/queue", headers=CLIENT)).json()
     assert (queue["running_standard"], queue["waiting_ahead_standard"]) == (2, 0)
@@ -564,8 +552,7 @@ async def test_an_action_waiting_ahead_holds_one_burst_worker_of_the_demand_unti
         active = await coordinator._counts(conn, coordinator_module.COUNT_ACTIVE)
     assert active.waiting_ahead_standard == 0
 
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, a, result("a", "built"))).status_code == 200
+    await complete_built(http, cache, a, "a")
     queue = (await http.get("/v1/queue", headers=CLIENT)).json()
     assert (queue["running_standard"], queue["waiting_ahead_standard"]) == (1, 0)
 
@@ -591,29 +578,21 @@ async def test_claims_of_workers_that_load_ahead_share_reads_of_the_candidates(
     http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: AsyncEngine,
     together: bool, ranking_seconds: float, most_reads: int,
 ) -> None:
-    """A worker that loads ahead looks for a candidate of a higher priority before each ready build it claims.
-    Claims arriving together take one read of the candidates, even when every read is too old for a later claim;
-    and plain claims don't outdate the read, so claims one after another keep it for ``claim_ranking_seconds``.
-    A large batch arriving, its builds claimed by hundreds of such workers at once, reads the candidates a few
-    times, not once per claim."""
     coordinator.settings.claim_ranking_seconds = ranking_seconds
     names = [f"b{i}" for i in range(200)]
     await submit(http, ["p", "c", *names], [("c", "p")], speculative_loading="4")
-    await claim_named(http, "p")  # c may now be claimed ahead, after the ready builds of its priority
+    await claim_named(http, "p")
     reads = 0
 
     def count(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
         nonlocal reads
         reads += "WITH RECURSIVE outlined AS" in statement  # AHEAD_CANDIDATES
 
-    sa.event.listen(remote_exec_engine.sync_engine, "before_cursor_execute", count)
-    try:
+    with sql_listener(remote_exec_engine.sync_engine, "before_cursor_execute", count):
         if together:
             claimed = await asyncio.gather(*(claim_ahead(http) for _ in names))
         else:
             claimed = [await claim_ahead(http) for _ in names]
-    finally:
-        sa.event.remove(remote_exec_engine.sync_engine, "before_cursor_execute", count)
     assert sorted(c["theory"] for c in claimed if c is not None) == sorted(f"pkg:{n}" for n in names)
     assert 1 <= reads <= most_reads
 
@@ -723,11 +702,7 @@ async def test_at_its_cap_a_batch_claims_no_child_ahead_whose_parent_s_outlined_
     assert [(c[1], c[5]) for c in read.candidates] == [(input_key("x"), True)]
 
     # The shared read still has "x" whose parent's lease ended, unswept: the claim checks the outline itself.
-    async with remote_exec_engine.begin() as connection:
-        await connection.execute(
-            sa.text("UPDATE leases SET expires_at = now() - interval '1 second' WHERE input_key = :key"),
-            {"key": input_key("o")},
-        )
+    await backdate_leases(remote_exec_engine, "o")
     assert await claim_ahead(http) is None
     assert (await ahead_state(remote_exec_engine, "x"))[0] == "waiting"
 
@@ -788,11 +763,7 @@ async def test_a_lease_lost_while_waiting_ahead_frees_its_slot_of_the_cap(
     await claim_named(http, "a")
     assert await claim_ahead(http) is not None
     assert await claim_ahead(http) is None
-    async with remote_exec_engine.begin() as connection:
-        await connection.execute(
-            sa.text("UPDATE leases SET expires_at = now() - interval '1 second' WHERE input_key = :key"),
-            {"key": input_key("b")},
-        )
+    await backdate_leases(remote_exec_engine, "b")
 
     await coordinator.expire_leases()
     c = await claim_ahead(http)
@@ -811,11 +782,7 @@ async def test_a_parent_lease_expired_wakes_a_claim_waiting_for_the_slot_its_rev
     started = time.monotonic()
     waiting = asyncio.create_task(claim_ahead(http, wait_s=CLAIM_RECHECK_SECONDS * 2))
     await asyncio.sleep(0.2)
-    async with remote_exec_engine.begin() as connection:
-        await connection.execute(
-            sa.text("UPDATE leases SET expires_at = now() - interval '1 second' WHERE input_key = :key"),
-            {"key": input_key("a")},
-        )
+    await backdate_leases(remote_exec_engine, "a")
     await coordinator.expire_leases()
     claimed = await waiting
     assert claimed is not None and claimed["theory"] == "pkg:c"
@@ -829,17 +796,14 @@ async def test_a_parent_back_to_waiting_revokes_what_was_claimed_ahead_of_it_and
     a = await claim_named(http, "a")
     b = await claim_ahead(http)
     assert b is not None
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, a, result("a", "built"))).status_code == 200
+    await complete_built(http, cache, a, "a")
     c = await claim_ahead(http)
     assert c is not None and c["theory"] == "pkg:c"
     assert (await http.post(f"/v1/work/{c['attempt_token']}/outlined", headers=WORKER)).status_code == 204
 
-    # "b" gives up loading ahead; "c" can't get its parent's outputs before "b" is claimed again.
     assert (await complete(http, b["attempt_token"], result("b", "failed", "ahead-abandoned"))).status_code == 200
     assert await ahead_state(remote_exec_engine, "c") == ("waiting", "no", 0, 1)
     assert (await http.post(f"/v1/work/{c['attempt_token']}/heartbeat", headers=WORKER)).status_code == 409
-    # Nor does its outline count any more.
     assert coordinator.outlined_tokens == {}
 
 
@@ -877,7 +841,7 @@ async def test_a_chain_two_batches_share_is_claimed_ahead_again_after_a_revoke_u
     for name in names[1:]:
         assert (await claim_ahead(http) or {}).get("theory") == f"pkg:{name}"
     second = await submit(http, names, edges, speculative_loading="16", priority="2")
-    assert await claim_ahead(http) is None  # every key is leased by the first batch
+    assert await claim_ahead(http) is None
 
     assert (await complete(http, root, result("t0", "failed", "publish"))).status_code == 200
     tokens = {"t0": await claim_named(http, "t0")}
@@ -887,8 +851,7 @@ async def test_a_chain_two_batches_share_is_claimed_ahead_again_after_a_revoke_u
         assert claimed is not None and claimed["theory"] == f"pkg:{name}"
         tokens[name] = claimed["attempt_token"]
     for name in names:
-        cache.keys.add(ac_key(name))
-        assert (await complete(http, tokens[name], result(name, "built"))).status_code == 200
+        await complete_built(http, cache, tokens[name], name)
     assert await states(http, first) == await states(http, second) == dict.fromkeys(names, "done")
 
 
@@ -911,8 +874,7 @@ async def test_a_chain_two_batches_share_is_claimed_ahead_by_the_other_once_the_
         assert claimed is not None and claimed["theory"] == f"pkg:{name}"
         tokens[name] = claimed["attempt_token"]
     for name in names:
-        cache.keys.add(ac_key(name))
-        assert (await complete(http, tokens[name], result(name, "built"))).status_code == 200
+        await complete_built(http, cache, tokens[name], name)
     assert await states(http, second) == dict.fromkeys(names, "done")
 
 
@@ -923,16 +885,12 @@ async def test_a_lease_lost_while_waiting_ahead_costs_no_attempt(
     await claim_named(http, "a")
     b = await claim_ahead(http)
     assert b is not None
-    async with remote_exec_engine.begin() as connection:
-        await connection.execute(
-            sa.text("UPDATE leases SET expires_at = now() - interval '1 second' WHERE input_key = :key"),
-            {"key": input_key("b")},
-        )
+    await backdate_leases(remote_exec_engine, "b")
 
     await coordinator.expire_leases()
     assert await ahead_state(remote_exec_engine, "b") == ("waiting", "abandoned", 0, 1)
     assert await ahead_state(remote_exec_engine, "a") == ("running", "no", 1, 0)
-    assert await claim_ahead(http) is None  # built once "a" is done, as one whose worker gave up
+    assert await claim_ahead(http) is None
 
 
 async def test_a_parent_lease_expired_first_revokes_its_child_s_expired_lease_ahead_without_an_attempt(
@@ -974,29 +932,6 @@ async def test_input_missing_from_a_claim_ahead_counts_its_attempt_and_makes_it_
     missing = result("b", "failed", "input-missing", missing=f"theory {input_key('p')}")
     assert (await complete(http, b["attempt_token"], missing)).status_code == 200
     assert await ahead_state(remote_exec_engine, "b") == ("waiting", "no", 1, 2)
-
-
-async def test_input_missing_for_a_parent_still_building_costs_no_attempt_and_waits_for_its_build(
-    http: httpx.AsyncClient, cache: FakeCache, remote_exec_engine: AsyncEngine
-) -> None:
-    # The claim ahead finds an entry of an earlier build of the running parent, whose blobs the cache lost. Claimed
-    # ahead again at once, it used up its attempts on the same entry and failed the batch.
-    batch_id = await submit(http, ["a", "b"], [("b", "a")], speculative_loading="4")
-    a = await claim_named(http, "a")
-    b = await claim_ahead(http)
-    assert b is not None and b["ahead_parents"] == parents("a")
-    missing = result("b", "failed", "input-missing", missing=f"theory {input_key('a')}")
-    assert (await complete(http, b["attempt_token"], missing)).status_code == 200
-    assert await ahead_state(remote_exec_engine, "b") == ("waiting", "abandoned", 0, 1)
-    assert await claim_ahead(http) is None
-
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, a, result("a", "built"))).status_code == 200
-    plain = await claim_ahead(http)
-    assert plain is not None and (plain["theory"], plain["ahead_parents"]) == ("pkg:b", [])
-    cache.keys.add(ac_key("b"))
-    assert (await complete(http, plain["attempt_token"], result("b", "built"))).status_code == 200
-    assert (await batch(http, batch_id))["state"] == "done"
 
 
 async def test_a_claim_ahead_of_several_tiers_takes_a_higher_priority_before_a_batch_with_one_of_its_first_tier(
@@ -1057,10 +992,8 @@ async def test_a_parent_evicted_before_a_release_revokes_the_child_claimed_ahead
     c = await claim_ahead(http)
     assert c is not None and c["theory"] == "pkg:c"
 
-    # "d" is released once "q" is done, and finds "p1" evicted.
     cache.keys.discard(ac_key("p1"))
-    cache.keys.add(ac_key("q"))
-    assert (await complete(http, q, result("q", "built"))).status_code == 200
+    await complete_built(http, cache, q, "q")
     await coordinator.released()
     assert await ahead_state(remote_exec_engine, "p1") == ("ready", "no", 1, 0)
     assert await ahead_state(remote_exec_engine, "c") == ("waiting", "no", 0, 2)
@@ -1074,19 +1007,17 @@ async def test_requeueing_a_parent_of_a_batch_that_does_not_load_ahead_looks_for
     def executed(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
         statements.append(statement)
 
-    sa.event.listen(remote_exec_engine.sync_engine, "before_cursor_execute", executed)
-    batch_id = await submit(http, ["a", "b", "p", "q", "d"], [("b", "a"), ("d", "p"), ("d", "q")])
-    await build(http, cache, "a")
-    await build(http, cache, "p")
-    tokens = await claim_all(http, 2)
+    with sql_listener(remote_exec_engine.sync_engine, "before_cursor_execute", executed):
+        batch_id = await submit(http, ["a", "b", "p", "q", "d"], [("b", "a"), ("d", "p"), ("d", "q")])
+        await build(http, cache, "a")
+        await build(http, cache, "p")
+        tokens = await claim_all(http, 2)
 
-    cache.keys -= {ac_key("a"), ac_key("p")}
-    missing = result("b", "failed", "input-missing", missing=f"theory {input_key('a')}")
-    assert (await complete(http, tokens["b"], missing)).status_code == 200
-    cache.keys.add(ac_key("q"))
-    assert (await complete(http, tokens["q"], result("q", "built"))).status_code == 200
-    await coordinator.released()
-    sa.event.remove(remote_exec_engine.sync_engine, "before_cursor_execute", executed)
+        cache.keys -= {ac_key("a"), ac_key("p")}
+        missing = result("b", "failed", "input-missing", missing=f"theory {input_key('a')}")
+        assert (await complete(http, tokens["b"], missing)).status_code == 200
+        await complete_built(http, cache, tokens["q"], "q")
+        await coordinator.released()
     assert await states(http, batch_id) == {"a": "ready", "b": "waiting", "p": "ready", "q": "done", "d": "waiting"}
     assert not [statement for statement in statements if "revoked" in statement]
 
@@ -1095,10 +1026,6 @@ async def test_requeueing_a_parent_of_a_batch_that_does_not_load_ahead_looks_for
 async def test_claiming_and_revoking_ahead_read_each_actions_edges_by_key(
     coordinator: Coordinator, remote_exec_engine: AsyncEngine, depth: int
 ) -> None:
-    """Claiming ahead, recounting a parent's children claimed ahead and revoking them read the actions near those
-    claimed ahead, by key, however large the batch, even one the database's statistics don't know yet, as after
-    every submit (a batch four times as large, read no more than half again as much); at depth 1, a few pages per
-    action. Up to 64 actions run claimed ahead, over ``depth`` generations, 8 with no limit."""
     old, small, large = uuid4(), uuid4(), uuid4()
     width, parents = 16, 5
     limit, depth = depth or None, depth or 8
@@ -1109,31 +1036,7 @@ async def test_claiming_and_revoking_ahead_read_each_actions_edges_by_key(
     running_ahead = [key for n in range(1, depth) for key in layer(n)[: 64 // (depth - 1)]] or ["k16"]
     children = layer(depth)
 
-    async def add(connection: Any, batch_id: UUID, layers: int) -> None:
-        values = {"id": batch_id, "width": width, "parents": parents, "n": width * layers}
-        await connection.execute(
-            sa.text("INSERT INTO batches (id, state, profile, ahead_cap) VALUES (:id, 'running', 'default', 64)"),
-            values,
-        )
-        await connection.execute(
-            sa.text(
-                "INSERT INTO actions (batch_id, input_key, ac_key, spec_sha256, theory, remaining_deps, state, tier) "
-                "SELECT :id, 'k' || g, 'ac' || g, 's', 'pkg:t' || g, CASE WHEN g < :width THEN 0 ELSE :parents END, "
-                "'waiting', 'standard' FROM generate_series(0, :n - 1) g"
-            ),
-            values,
-        )
-        await connection.execute(  # each action after the first layer has parents in the layer before it
-            sa.text(
-                "INSERT INTO edges (batch_id, input_key, parent_key) "
-                "SELECT :id, 'k' || g, 'k' || ((g / :width - 1) * :width + (g + p) % :width) "
-                "FROM generate_series(:width, :n - 1) g, generate_series(0, :parents - 1) p"
-            ),
-            values,
-        )
-
     async def run_ahead(connection: Any, batch_id: UUID) -> None:
-        """The roots run, and generations below them run claimed ahead."""
         await connection.execute(
             sa.text("UPDATE actions SET state = 'running' WHERE batch_id = :id AND input_key = ANY(:keys)"),
             {"id": batch_id, "keys": layer(0)},
@@ -1168,10 +1071,10 @@ async def test_claiming_and_revoking_ahead_read_each_actions_edges_by_key(
 
     async with remote_exec_engine.begin() as connection:  # autovacuum can't see this transaction
         await connection.execute(sa.text("SET LOCAL statement_timeout = '10s'"))
-        await add(connection, old, 20)
+        await seed_layered_batch(connection, old, width=width, layers=20, parents=parents, ahead_cap=64)
         await connection.execute(sa.text("ANALYZE"))
-        await add(connection, small, 20)
-        await add(connection, large, 80)
+        await seed_layered_batch(connection, small, width=width, layers=20, parents=parents, ahead_cap=64)
+        await seed_layered_batch(connection, large, width=width, layers=80, parents=parents, ahead_cap=64)
         await run_ahead(connection, small)
         await run_ahead(connection, large)
         small_reads, large_reads = await reads(connection, small), await reads(connection, large)
@@ -1279,7 +1182,6 @@ async def test_claims_ahead_go_ahead_depth_generations_deep_naming_every_unfinis
     batch_id = await submit(http, names, edges, speculative_loading="16")
     tokens = {"t0": await claim_named(http, "t0")}
 
-    # Each claim ahead below the last generation lets the next one in at once, without waiting for the shared read.
     for generation in range(1, depth + 1):
         claimed = await claim_ahead(http)
         assert claimed is not None and claimed["theory"] == f"pkg:t{generation}"
@@ -1287,16 +1189,13 @@ async def test_claims_ahead_go_ahead_depth_generations_deep_naming_every_unfinis
         tokens[names[generation]] = claimed["attempt_token"]
     assert await claim_ahead(http) is None
 
-    # Its first ancestor done, the generation after the last may go too.
-    cache.keys.add(ac_key("t0"))
-    assert (await complete(http, tokens["t0"], result("t0", "built"))).status_code == 200
+    await complete_built(http, cache, tokens["t0"], "t0")
     claimed = await claim_ahead(http)
     assert claimed is not None and claimed["ahead_parents"] == ancestors_first(*names[1 : depth + 1])
     tokens[names[depth + 1]] = claimed["attempt_token"]
 
     for name in names[1:]:
-        cache.keys.add(ac_key(name))
-        assert (await complete(http, tokens[name], result(name, "built"))).status_code == 200
+        await complete_built(http, cache, tokens[name], name)
     assert (await batch(http, batch_id))["state"] == "done"
 
 
@@ -1331,11 +1230,8 @@ async def test_an_ancestor_back_to_waiting_revokes_a_claim_ahead_across_parents_
         claims[name] = claimed["attempt_token"]
     assert claimed["ahead_parents"] == ancestors_first(*ancestors)
 
-    # The parents between finish before the root's result comes, which then fails to publish: the last may hold
-    # the root's outputs, which are no one's now, though it has no edge to the root and its parents are done.
     for name in ancestors[1:]:
-        cache.keys.add(ac_key(name))
-        assert (await complete(http, claims[name], result(name, "built"))).status_code == 200
+        await complete_built(http, cache, claims[name], name)
     assert await ahead_state(remote_exec_engine, last) == ("running", "ahead", 1, 0)
     assert (await complete(http, root, result("t0", "failed", "publish"))).status_code == 200
     assert (await ahead_state(remote_exec_engine, last))[1:3] == ("no", 0)
@@ -1362,15 +1258,11 @@ async def test_an_ancestor_back_to_waiting_revokes_a_claim_ahead_made_after_pare
         claims[name] = claimed["attempt_token"]
     assert await claim_ahead(http) is None
 
-    # The first claim ahead finishing before the root's result comes makes the next one generation 0, so the last
-    # is claimed ahead, more than the depth below the root, whose outputs it may hold through its done ancestors.
-    cache.keys.add(ac_key(first))
-    assert (await complete(http, claims[first], result(first, "built"))).status_code == 200
+    await complete_built(http, cache, claims[first], first)
     claimed = await claim_ahead(http)
     assert claimed is not None and claimed["theory"] == f"pkg:{last}"
     for name in between:
-        cache.keys.add(ac_key(name))
-        assert (await complete(http, claims[name], result(name, "built"))).status_code == 200
+        await complete_built(http, cache, claims[name], name)
     assert (await complete(http, root, result("t0", "failed", "publish"))).status_code == 200
     assert (await ahead_state(remote_exec_engine, last))[1:3] == ("no", 0)
     assert (await http.post(f"/v1/work/{claimed['attempt_token']}/heartbeat", headers=WORKER)).status_code == 409
@@ -1387,7 +1279,7 @@ async def test_a_claim_ahead_finishing_before_its_parents_frees_its_slot_of_the_
     await submit(http, [*names, "x"], [*edges, ("x", "t0")], speculative_loading=str(depth))
     await claim_named(http, "t0")
     claims = {}
-    for name in names[1:]:  # the chain leads; "x" then waits for the cap
+    for name in names[1:]:
         claimed = await claim_ahead(http)
         assert claimed is not None and claimed["theory"] == f"pkg:{name}"
         claims[name] = claimed
@@ -1397,8 +1289,7 @@ async def test_a_claim_ahead_finishing_before_its_parents_frees_its_slot_of_the_
     waiting = asyncio.create_task(claim_ahead(http, wait_s=CLAIM_RECHECK_SECONDS * 2))
     await asyncio.sleep(0.2)
     assert not waiting.done()
-    cache.keys.add(ac_key(last))
-    assert (await complete(http, claims[last]["attempt_token"], result(last, "built"))).status_code == 200
+    await complete_built(http, cache, claims[last]["attempt_token"], last)
     assert await ahead_state(remote_exec_engine, last) == ("done", "ahead", 1, 1)
     x = await waiting
     assert x is not None and (x["theory"], x["ahead_parents"]) == ("pkg:x", ancestors_first("t0"))
@@ -1409,7 +1300,6 @@ async def test_a_child_nearer_its_running_ancestors_wakes_a_waiting_claim_ahead_
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(coordinator.settings, "ahead_depth", 2)
-    # "c" waits ahead of "a" and "b"; "d" is a generation too far until "a" finishes.
     await submit(
         http, ["a", "b", "c", "d"], [("b", "a"), ("c", "a"), ("c", "b"), ("d", "c")], speculative_loading="16"
     )
@@ -1421,8 +1311,7 @@ async def test_a_child_nearer_its_running_ancestors_wakes_a_waiting_claim_ahead_
     await asyncio.sleep(0.2)
     assert not waiting.done()
 
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, a, result("a", "built"))).status_code == 200
+    await complete_built(http, cache, a, "a")
     d = await waiting
     assert d is not None and (d["theory"], d["ahead_parents"]) == ("pkg:d", ancestors_first("b", "c"))
     assert time.monotonic() - started < CLAIM_RECHECK_SECONDS
@@ -1431,49 +1320,25 @@ async def test_a_child_nearer_its_running_ancestors_wakes_a_waiting_claim_ahead_
 async def test_claiming_ahead_reads_each_ancestors_action_by_key(
     coordinator: Coordinator, remote_exec_engine: AsyncEngine
 ) -> None:
-    """Claiming ahead and naming the parents of what was claimed read each action, the candidates and their
-    ancestors, by key, whatever join the database would pick for a batch of 5,000 actions its statistics don't know
-    yet: not a scan of every unfinished action of every batch, as when the ancestors were joined with the actions,
-    nor of every action of the batch, as when the candidates were read by their batch with their keys as a filter."""
     old, new = uuid4(), uuid4()
     width, parents = 32, 5
 
-    async def add(connection: Any, batch_id: UUID, layers: int) -> None:
-        values = {"id": batch_id, "width": width, "parents": parents, "n": width * layers}
-        await connection.execute(
-            sa.text("INSERT INTO batches (id, state, profile, ahead_cap) VALUES (:id, 'running', 'default', 64)"),
-            values,
-        )
-        await connection.execute(
-            sa.text(
-                "INSERT INTO actions (batch_id, input_key, ac_key, spec_sha256, theory, remaining_deps, state, tier) "
-                "SELECT :id, 'k' || g, 'ac' || g, 's', 'pkg:t' || g, CASE WHEN g < :width THEN 0 ELSE :parents END, "
-                "CASE WHEN g < :width THEN 'running' ELSE 'waiting' END, 'standard' FROM generate_series(0, :n - 1) g"
-            ),
-            values,
-        )
-        await connection.execute(  # each action after the first layer has parents in the layer before it
-            sa.text(
-                "INSERT INTO edges (batch_id, input_key, parent_key) "
-                "SELECT :id, 'k' || g, 'k' || ((g / :width - 1) * :width + (g + p) % :width) "
-                "FROM generate_series(:width, :n - 1) g, generate_series(0, :parents - 1) p"
-            ),
-            values,
-        )
-
     def actions_read(plan: dict[str, Any]) -> list[str]:
-        """How each node of ``plan`` reads actions."""
         here = [f"{plan['Node Type']} {plan.get('Index Cond', '')}"] if plan.get("Relation Name") == "actions" else []
         return here + [read for p in plan.get("Plans", []) for read in actions_read(p)]
 
     async with remote_exec_engine.begin() as connection:  # autovacuum can't see this transaction
         await connection.execute(sa.text("SET LOCAL statement_timeout = '10s'"))
-        await add(connection, old, 40)  # analyzed while it runs, then built
+        await seed_layered_batch(
+            connection, old, width=width, layers=40, parents=parents, ahead_cap=64, roots_running=True,
+        )
         await connection.execute(sa.text("ANALYZE"))
         await connection.execute(sa.text("UPDATE batches SET state = 'done' WHERE id = :id"), {"id": old})
         await connection.execute(sa.text("UPDATE actions SET state = 'done' WHERE batch_id = :id"), {"id": old})
-        await add(connection, new, 157)  # 5,024 actions
-        await connection.execute(  # the second layer runs claimed ahead of the first
+        await seed_layered_batch(
+            connection, new, width=width, layers=157, parents=parents, ahead_cap=64, roots_running=True,
+        )
+        await connection.execute(
             sa.text(
                 "UPDATE actions SET state = 'running', ahead = 'ahead' "
                 "WHERE batch_id = :id AND input_key = ANY(CAST(:keys AS text[]))"
@@ -1485,9 +1350,7 @@ async def test_claiming_ahead_reads_each_ancestors_action_by_key(
             coordinator_module.CLAIM_AHEAD_ACTION, {**walk, "tier": "standard", "taken": [], "outlined_only": False}
         )
         naming = (coordinator_module.AHEAD_PARENTS, {**walk, "keys": walk["keys"][:1]})
-        # The planner's own choice; nested loops alone; and the join a large history's statistics led to: all the
-        # unfinished actions hashed, for a few ancestors. Claiming locks its candidate's row through a join, which
-        # only a nested loop reads by key, but which no statistics make cheaper than a probe per candidate.
+        # Exercise the hash join chosen with a large batch history.
         for settings, statements in (
             ([], (claiming, naming)),
             (["enable_hashjoin = off", "enable_mergejoin = off"], (claiming, naming)),
@@ -1560,46 +1423,24 @@ async def test_claiming_ahead_passes_over_a_locked_candidate_and_locks_the_one_i
 async def test_reading_the_candidates_reads_each_childs_action_by_key(
     coordinator: Coordinator, remote_exec_engine: AsyncEngine
 ) -> None:
-    """Reading the candidates handles about as many rows as the running parents have edges, even in a batch the
-    database's statistics don't know yet, as after every submit: not as many as the waiting actions times the
-    children, as when each waiting action was joined with every child."""
     old, new = uuid4(), uuid4()
     width, layers, parents = 32, 40, 5
-
-    async def add(connection: Any, batch_id: UUID) -> None:
-        values = {"id": batch_id, "width": width, "parents": parents, "n": width * layers}
-        await connection.execute(
-            sa.text("INSERT INTO batches (id, state, profile, ahead_cap) VALUES (:id, 'running', 'default', 64)"),
-            values,
-        )
-        await connection.execute(
-            sa.text(
-                "INSERT INTO actions (batch_id, input_key, ac_key, spec_sha256, theory, remaining_deps, state, tier) "
-                "SELECT :id, 'k' || g, 'ac' || g, 's', 'pkg:t' || g, CASE WHEN g < :width THEN 0 ELSE :parents END, "
-                "CASE WHEN g < :width THEN 'running' ELSE 'waiting' END, 'standard' FROM generate_series(0, :n - 1) g"
-            ),
-            values,
-        )
-        await connection.execute(  # each action after the first layer has parents in the layer before it
-            sa.text(
-                "INSERT INTO edges (batch_id, input_key, parent_key) "
-                "SELECT :id, 'k' || g, 'k' || ((g / :width - 1) * :width + (g + p) % :width) "
-                "FROM generate_series(:width, :n - 1) g, generate_series(0, :parents - 1) p"
-            ),
-            values,
-        )
 
     def handled(plan: dict[str, Any]) -> int:
         return plan["Actual Rows"] * plan["Actual Loops"] + sum(handled(p) for p in plan.get("Plans", []))
 
     async with remote_exec_engine.begin() as connection:  # autovacuum can't see this transaction
         await connection.execute(sa.text("SET LOCAL statement_timeout = '10s'"))
-        await add(connection, old)  # analyzed while it runs, then built
+        await seed_layered_batch(
+            connection, old, width=width, layers=layers, parents=parents, ahead_cap=64, roots_running=True,
+        )
         await connection.execute(sa.text("UPDATE actions SET state = 'running' WHERE batch_id = :id"), {"id": old})
         await connection.execute(sa.text("ANALYZE"))
         await connection.execute(sa.text("UPDATE batches SET state = 'done' WHERE id = :id"), {"id": old})
         await connection.execute(sa.text("UPDATE actions SET state = 'done' WHERE batch_id = :id"), {"id": old})
-        await add(connection, new)
+        await seed_layered_batch(
+            connection, new, width=width, layers=layers, parents=parents, ahead_cap=64, roots_running=True,
+        )
         for depth in (1, None):
             query = coordinator_module.AHEAD_CANDIDATES
             plan = await connection.scalar(

@@ -42,6 +42,15 @@ def fresh_rankings(coordinator: Coordinator) -> None:
     coordinator.settings.claim_ranking_seconds = 0
 
 
+def standard_waiters(coordinator: Coordinator, *hosts: str) -> dict[str, asyncio.Future[Any]]:
+    loop = asyncio.get_running_loop()
+    waiters = {host: loop.create_future() for host in hosts}
+    coordinator.claim_waiters = [
+        (["standard"], _claim_rank(["standard"], host), wake, False) for host, wake in waiters.items()
+    ]
+    return waiters
+
+
 async def claim_on(http: httpx.AsyncClient, host: str, rank: int = 0) -> dict[str, Any] | None:
     return await claim(http, worker=f"{host}-{uuid4().hex[:6]}", host={"id": host, "rank": rank})
 
@@ -421,26 +430,27 @@ async def test_a_claim_finding_only_held_builds_takes_one_once_its_hold_ends(
     assert coordinator.locality.held_ms_total >= 1000 * coordinator_module.LOCALITY_HOLD_SECONDS
 
 
-async def test_a_hold_wakes_a_claim_waiting_on_the_holder(
-    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
+@pytest.mark.parametrize("holder_waiting", [pytest.param(True, id="holder"), pytest.param(False, id="context-only")])
+async def test_a_hold_wakes_only_a_waiter_that_holds_the_theory(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, holder_waiting: bool,
 ) -> None:
-    """A claim from cold host ``a`` leaves ``b1`` to host ``c``, which ran ``b``, and wakes the claim waiting there
-    for it, not the better-ranked one on cold host ``b``; nothing new was made ready."""
     coordinator.settings.warm_workers = 3
     await run_on(http, cache, "c", "b0", "b", D1)
     batch_id = await submit_as(http, "b1", "b")
-    loop = asyncio.get_running_loop()
-    waiters = {host: loop.create_future() for host in ["b", "c"]}
-    coordinator.claim_waiters = [
-        (["standard"], _claim_rank(["standard"], host), wake, False) for host, wake in waiters.items()
-    ]
+    if not holder_waiting:
+        coordinator.host_keys["b"] = {D1: None}
+    hosts = ("b", "c") if holder_waiting else ("b",)
+    waiters = standard_waiters(coordinator, *hosts)
     coordinator.report_worker("b", "b-w", ["standard"])
     made_ready = coordinator.made_ready
 
     assert await claim_on(http, "a") is None
 
-    assert waiters["c"].result() == ("standard", False, batch_id, "pkg:b")
-    assert not waiters["b"].done() and coordinator.made_ready == made_ready
+    if holder_waiting:
+        assert waiters["c"].result() == ("standard", False, batch_id, "pkg:b")
+        assert not waiters["b"].done() and coordinator.made_ready == made_ready
+    else:
+        assert not waiters["b"].done()
 
 
 @pytest.mark.parametrize(
@@ -495,11 +505,7 @@ async def test_a_wake_prefers_a_waiter_that_ran_the_theory_to_one_holding_only_i
     coordinator: Coordinator,
 ) -> None:
     coordinator.settings.warm_workers = 3
-    loop = asyncio.get_running_loop()
-    waiters = {host: loop.create_future() for host in ["host-0", "host-1", "host-2"]}
-    coordinator.claim_waiters = [
-        (["standard"], _claim_rank(["standard"], host), wake, False) for host, wake in waiters.items()
-    ]
+    waiters = standard_waiters(coordinator, "host-0", "host-1", "host-2")
     for host in waiters:
         coordinator.report_worker(host, f"{host}-w", ["standard"])
     coordinator.theory_deps["pkg:b"] = D1
@@ -547,32 +553,8 @@ async def test_a_build_held_for_another_host_still_comes_before_claims_ahead(
     assert claimed is not None and claimed.theory == "pkg:b"
 
 
-async def test_a_hold_wakes_no_waiter_holding_less_of_the_theory_than_the_host_it_is_left_for(
-    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
-) -> None:
-    """``b1`` is left for host ``c``, which ran ``b``; the claim waiting on ``b``, which holds only its context,
-    would only find it held again."""
-    coordinator.settings.warm_workers = 3
-    await run_on(http, cache, "c", "b0", "b", D1)
-    await submit_as(http, "b1", "b")
-    coordinator.host_keys["b"] = {D1: None}
-    wake = asyncio.get_running_loop().create_future()
-    coordinator.claim_waiters = [(["standard"], _claim_rank(["standard"], "b"), wake, False)]
-    coordinator.report_worker("b", "b-w", ["standard"])
-
-    assert await claim_on(http, "a") is None
-
-    assert not wake.done()
-
-
 async def test_a_release_wake_counts_the_build_it_made_ready_in_the_scale_in_line(coordinator: Coordinator) -> None:
-    """host-1 runs the only lease and holds ``b``: with the build just made ready, the line keeps it after cold
-    host-0, though no sweep has counted that build yet."""
-    loop = asyncio.get_running_loop()
-    waiters = {host: loop.create_future() for host in ["host-0", "host-1"]}
-    coordinator.claim_waiters = [
-        (["standard"], _claim_rank(["standard"], host), wake, False) for host, wake in waiters.items()
-    ]
+    waiters = standard_waiters(coordinator, "host-0", "host-1")
     for host in waiters:
         coordinator.report_worker(host, f"{host}-w", ["standard"])
     coordinator.lease_hosts[uuid4()] = ("host-1", "host-1-w9", ["standard"])
@@ -643,14 +625,11 @@ def test_the_high_line_counts_high_work_and_burst_workers_only(coordinator: Coor
 async def test_a_holder_claiming_unwoken_during_a_hold_takes_its_build_before_better_ranked_waiters(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
 ) -> None:
-    """``b1`` is held for host-1, which ran ``b``; a claim from host-1 that wasn't woken for it isn't deferred to the
-    claim waiting on better-ranked cold host-0, which would take it cold once the hold ends."""
     coordinator.settings.warm_workers = 3
     await run_on(http, cache, "host-1", "b0", "b", D1, rank=1)
     await submit_as(http, "b1", "b")
     assert await claim_on(http, "host-3", rank=1) is None
-    wake = asyncio.get_running_loop().create_future()
-    coordinator.claim_waiters = [(["standard"], _claim_rank(["standard"], "host-0"), wake, False)]
+    standard_waiters(coordinator, "host-0")
     coordinator.report_worker("host-0", "host-0-w", ["standard"])
 
     claimed = await claim_on(http, "host-1", rank=1)
@@ -666,8 +645,7 @@ async def test_a_claim_passing_over_a_held_build_wakes_a_holder_that_began_waiti
     await run_on(http, cache, "c", "b0", "b", D1)
     batch_id = await submit_as(http, "b1", "b")
     assert await claim_on(http, "a") is None  # the hold begins; nobody waits on c yet
-    wake = asyncio.get_running_loop().create_future()
-    coordinator.claim_waiters = [(["standard"], _claim_rank(["standard"], "c"), wake, False)]
+    wake = standard_waiters(coordinator, "c")["c"]
 
     assert await claim_on(http, "a") is None
 
@@ -802,44 +780,28 @@ async def test_a_holder_claiming_unwoken_takes_a_ready_build_of_an_earlier_tier_
     assert claimed is not None and claimed.theory == "pkg:h"
 
 
-async def test_a_claim_passing_over_a_held_build_holds_it_for_the_kept_hosts_holding_the_most_of_it_now(
-    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("context_only", "new_holders", "hosts", "expected"),
+    [
+        pytest.param(False, ("host-0", "host-9"), ("host-0", "host-1", "host-9"), "host-0", id="kept-new-holder"),
+        pytest.param(True, ("host-2",), ("host-1", "host-2"), "host-2", id="stronger-holder"),
+    ],
+)
+async def test_a_claim_passing_a_held_build_wakes_its_best_current_holder(
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+    context_only: bool, new_holders: tuple[str, ...], hosts: tuple[str, ...], expected: str,
 ) -> None:
-    """host-0, kept, and host-9, above the scale-in line, came to hold the theory after the hold began: the next claim
-    passing the build over wakes host-0, which ranks first, and not host-9."""
-    batch_id, theory = await held_in_a_busier_batch(http, coordinator, monkeypatch)
-    coordinator.host_keys["host-0"] = {theory: None}
-    coordinator.host_keys["host-9"] = {theory: None}
-    loop = asyncio.get_running_loop()
-    waiters = {host: loop.create_future() for host in ["host-0", "host-1", "host-9"]}
-    coordinator.claim_waiters = [
-        (["standard"], _claim_rank(["standard"], host), wake, False) for host, wake in waiters.items()
-    ]
-    coordinator.report_worker("host-0", "host-0-w", ["standard"])
+    batch_id, theory = await held_in_a_busier_batch(http, coordinator, monkeypatch, context_only=context_only)
+    for host in new_holders:
+        coordinator.host_keys[host] = {theory: None}
+    waiters = standard_waiters(coordinator, *hosts)
+    if not context_only:
+        coordinator.report_worker("host-0", "host-0-w", ["standard"])
 
     assert await claim_on(http, "a") is None
 
-    assert waiters["host-0"].result() == ("standard", False, UUID(batch_id), theory)
-    assert not waiters["host-1"].done() and not waiters["host-9"].done()
-
-
-async def test_a_claim_passing_over_a_held_build_leaves_it_to_a_host_that_has_come_to_hold_more_of_it(
-    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """host-1 held only the context when the hold began; host-2 has run the theory since, so the build is no longer
-    held for host-1, and the next claim passing it over wakes host-2."""
-    batch_id, theory = await held_in_a_busier_batch(http, coordinator, monkeypatch, context_only=True)
-    coordinator.host_keys["host-2"] = {theory: None}
-    loop = asyncio.get_running_loop()
-    waiters = {host: loop.create_future() for host in ["host-1", "host-2"]}
-    coordinator.claim_waiters = [
-        (["standard"], _claim_rank(["standard"], host), wake, False) for host, wake in waiters.items()
-    ]
-
-    assert await claim_on(http, "a") is None
-
-    assert waiters["host-2"].result() == ("standard", False, UUID(batch_id), theory)
-    assert not waiters["host-1"].done()
+    assert waiters.pop(expected).result() == ("standard", False, UUID(batch_id), theory)
+    assert all(not wake.done() for wake in waiters.values())
 
 
 async def test_a_holder_claiming_unwoken_takes_its_held_build_only_while_it_holds_the_most_of_it(
@@ -1052,8 +1014,6 @@ async def test_a_holder_claiming_unwoken_finds_the_build_held_for_it_among_sever
 async def test_a_claim_swapping_past_a_held_build_wakes_a_holder_that_began_waiting_after_the_hold(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
 ) -> None:
-    """``b1``, the head, is held for host-1 and ``a1`` for host-4, which takes ``a1`` from behind ``b1``, waking the
-    claim host-1 started waiting after the hold began."""
     await run_on(http, cache, "host-1", "b0", "b", D1)
     await run_on(http, cache, "host-4", "a0", "a", D2)
     held = await submit_as(http, "b1", "b")
@@ -1061,8 +1021,7 @@ async def test_a_claim_swapping_past_a_held_build_wakes_a_holder_that_began_wait
     coordinator.settings.warm_workers = 5
     assert await claim_on(http, "host-3") is None
     assert (held, "standard") in coordinator.holds
-    wake = asyncio.get_running_loop().create_future()
-    coordinator.claim_waiters = [(["standard"], _claim_rank(["standard"], "host-1"), wake, False)]
+    wake = standard_waiters(coordinator, "host-1")["host-1"]
 
     claimed = await claim_on(http, "host-4")
 
@@ -1793,12 +1752,11 @@ async def test_the_uploading_host_takes_a_build_of_its_theory_at_once(
     }
 
 
-@pytest.mark.parametrize("end", ["lost", "quarantined"])
-async def test_a_pending_publication_ends_when_its_host_goes_quiet_or_is_quarantined(
-    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, end: str
+@pytest.mark.parametrize("end", ["lost", "quarantined", "memory-short"])
+async def test_a_hold_for_a_pending_publication_ends_when_its_host_stops_claiming(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, end: str,
 ) -> None:
-    """While host-3's claim waits on ``b1``, held for host-1's upload, host-1's workers go quiet (lost) or it reports
-    a full disk (quarantined): the hold ends and host-3 takes ``b1`` at once."""
+    # Only the hold waking the claim, not a periodic recheck, can pass.
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
     await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending=True)
     await submit_as(http, "b1", "b")
@@ -1809,13 +1767,16 @@ async def test_a_pending_publication_ends_when_its_host_goes_quiet_or_is_quarant
     if end == "lost":
         coordinator.host_workers.pop("host-1")
         coordinator._forget_silent_hosts(coordinator.clock())
-    else:
+    elif end == "quarantined":
         coordinator.report_host(HostReport(id="host-1", disk_free=0, memory_short=False))
+    else:
+        coordinator.report_host(HostReport(id="host-1", memory_short=True, leases=0))
     claimed = await claim
 
     assert claimed is not None and claimed.theory == "pkg:b"
     assert loop.time() - ended < 1
-    assert counts(coordinator, *PENDING) == pending_counts(coordinator, registered=1, held=1, **{end: 1})
+    if end != "memory-short":
+        assert counts(coordinator, *PENDING) == pending_counts(coordinator, registered=1, held=1, **{end: 1})
 
 
 async def test_a_pending_publication_ends_when_its_host_fails_the_theory_for_its_own_reasons(
@@ -1827,25 +1788,6 @@ async def test_a_pending_publication_ends_when_its_host_fails_the_theory_for_its
 
     assert coordinator.publications == {} and coordinator.last_host == {}
     assert counts(coordinator, *PENDING) == pending_counts(coordinator, registered=1, lost=1)
-
-
-async def test_a_build_held_for_an_uploading_host_is_released_when_the_host_reports_itself_short_of_memory(
-    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """host-3's claim leaves ``b1`` to host-1, uploading ``b``'s state, until host-1 reports itself short of memory,
-    its workers waiting before they claim: then host-3 takes it at once."""
-    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)  # only the hold's end ends the wait in time
-    await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending=True)
-    await submit_as(http, "b1", "b")
-    claim = await held_claim(coordinator)
-    loop = asyncio.get_running_loop()
-    ended = loop.time()
-
-    coordinator.report_host(HostReport(id="host-1", memory_short=True, leases=0))
-    claimed = await claim
-
-    assert claimed is not None and claimed.theory == "pkg:b"
-    assert loop.time() - ended < 1
 
 
 async def test_a_build_is_not_held_for_the_upload_of_a_host_short_of_memory(

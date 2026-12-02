@@ -904,9 +904,12 @@ fun child_failure_excerpt lines =
        Leave out holbuild's own runtime marker lines (`holbuild hol-phases
        ...`): they carry per-run values, not HOL output. *)
     fun runtime_marker line = String.isPrefix "holbuild " line
+    val early_prefix = "holbuild failure-ready: "
     fun scan [] _ failure terminal = (failure, terminal)
       | scan (remaining as line :: rest) preceding failure terminal =
           if worker_report line then (failure, terminal)
+          else if String.isPrefix early_prefix line then
+            scan rest preceding failure (SOME (String.extract (line, size early_prefix, NONE), rev preceding))
           else if runtime_marker line then scan rest preceding failure terminal
           else
             scan rest (take_n 10 (line :: preceding) [])
