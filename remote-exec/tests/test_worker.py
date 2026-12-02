@@ -30,7 +30,6 @@ from remote_exec.worker import (
     DISK_FLOOR,
     DRAINING,
     CacheUnavailable,
-    Lease,
     Protection,
     Releases,
     Unreleased,
@@ -41,7 +40,7 @@ from remote_exec.worker import (
     run_one,
     wait_for_memory,
 )
-from remote_exec.worker import client, lifecycle
+from remote_exec.worker import client, lifecycle, runner
 from remote_exec.worker.client import Coordinator
 from remote_exec.worker import telemetry as telemetry_module
 from remote_exec.worker.telemetry import HostTelemetry, Phases, free_bytes, runs_hol
@@ -527,7 +526,7 @@ def test_a_stalled_upload_is_stopped_at_the_post_result_bound_and_reported_faile
     (tmp_path / "cache").mkdir()
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr(worker, "POST_RESULT_SECONDS", 1.0)
-    reaper = worker.Reaper(worker.Drain(), str(tmp_path / "cache" / "action.lock"))
+    reaper = runner.Reaper(worker.Drain(), str(tmp_path / "cache" / "action.lock"))
     started = time.monotonic()
     run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
             Protection(None, None), {**claim(), "lease_s": 30}, Phases(), reaper=reaper)
@@ -622,22 +621,6 @@ def test_an_exec_action_that_exits_before_its_result_is_seen_still_stops_the_one
         assert termed.read_text().split() == [first], (tmp_path / "worker.log").read_text()
         process.send_signal(signal.SIGTERM)
         assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
-
-
-def test_the_reaper_stops_its_exec_action_at_the_deadline_and_holds_one_at_a_time() -> None:
-    reaper = worker.Reaper(worker.Drain(), "/nonexistent/action.lock")
-    first = subprocess.Popen(["sleep", "60"], start_new_session=True)
-    reaper.hand(first, time.monotonic() + 60, "pkg:A", telemetry_module.ActionMemory(first, 16096, "pkg:A"))
-    # One that ignores SIGTERM is killed at its deadline, not 2 s after it
-    second = subprocess.Popen(["sh", "-c", "trap '' TERM; while :; do sleep 0.1; done"], start_new_session=True)
-    stop_at = time.monotonic() + 0.5
-    reaper.hand(second, stop_at, "pkg:B", telemetry_module.ActionMemory(second, 16096, "pkg:B"))
-    assert first.returncode is not None
-    while second.poll() is None and time.monotonic() < stop_at + 5:
-        time.sleep(0.05)
-    assert second.returncode is not None
-    assert time.monotonic() < stop_at + 1.5
-    reaper.stop()
 
 
 def test_an_outline_exec_action_published_is_reported_once_before_the_result(
@@ -934,7 +917,7 @@ def scripted_main(
 
     if reaper_busy is not None:
         busy = list(reaper_busy)
-        monkeypatch.setattr(worker.Reaper, "busy", lambda _self: bool(busy) and busy.pop(0))
+        monkeypatch.setattr(runner.Reaper, "busy", lambda _self: bool(busy) and busy.pop(0))
     monkeypatch.setattr(client, "claim_reporting", take)
     monkeypatch.setattr(worker, "run_one", run)
     with pytest.raises(KeyboardInterrupt) if not drain and not exits else contextlib.nullcontext():
@@ -1249,18 +1232,18 @@ def test_the_result_is_reported_when_it_is_written_without_polling(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, registered: str,
 ) -> None:
     stage_release(tmp_path, server, "1.2.3")
-    monkeypatch.setattr(worker, "POLL_SECONDS", 30.0)
+    monkeypatch.setattr(runner, "POLL_SECONDS", 30.0)
     monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "20")
     # The temporary file's creation wakes the worker too early: only the rename can report the result.
     monkeypatch.setenv("HOLBUILD_FAKE_RENAME_AFTER", "1")
     if registered == "after":
-        start = worker.ResultWake.start
+        start = runner.ResultWake.start
 
-        def late(directory: str, process: subprocess.Popen[Any], wake: threading.Event) -> worker.ResultWake | None:
+        def late(directory: str, process: subprocess.Popen[Any], wake: threading.Event) -> runner.ResultWake | None:
             wait_for_file(Path(directory) / "result")
             return start(directory, process, wake)
 
-        monkeypatch.setattr(worker.ResultWake, "start", late)
+        monkeypatch.setattr(runner.ResultWake, "start", late)
     coordinator = Coordinator(server.url, "w")
     thread = run_in_background(lambda: run_one(
         coordinator, worker_args(tmp_path, server), releases(tmp_path, server), Protection(None, None),
@@ -1283,7 +1266,7 @@ def test_an_exec_action_that_exits_without_a_result_is_seen_at_once(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     stage_release(tmp_path, server, "1.2.3")
-    monkeypatch.setattr(worker, "POLL_SECONDS", 30.0)
+    monkeypatch.setattr(runner, "POLL_SECONDS", 30.0)
     monkeypatch.setenv("HOLBUILD_FAKE_CRASH", "KILL")
     started = time.monotonic()
 
@@ -1296,24 +1279,6 @@ def test_an_exec_action_that_exits_without_a_result_is_seen_at_once(
     assert time.monotonic() - started < 15
     assert len(server.completed) == 1
     assert "failure=memory" in server.completed[0].splitlines()
-
-
-def test_a_result_wake_whose_thread_cannot_start_closes_what_it_opened(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def refuse(self: threading.Thread) -> None:
-        raise RuntimeError("can't start new thread")
-
-    process = subprocess.Popen(["sleep", "30"])
-    try:
-        before = set(os.listdir("/proc/self/fd"))
-        monkeypatch.setattr(threading.Thread, "start", refuse)
-        # The worker then polls, as where inotify or pidfd is unavailable.
-        assert worker.ResultWake.start(str(tmp_path), process, threading.Event()) is None
-        assert set(os.listdir("/proc/self/fd")) == before
-    finally:
-        process.kill()
-        process.wait()
 
 
 @pytest.mark.parametrize(
@@ -2207,138 +2172,6 @@ def test_heartbeats_go_on_while_the_result_is_posted(
     assert "heartbeat" in server.lease_posts[first:last], server.lease_posts
 
 
-class FlakyCoordinator:
-    """A coordinator whose heartbeats fail with ``errors`` first, then answer ``alive``."""
-
-    def __init__(self, errors: int, alive: bool = True) -> None:
-        self.drain = worker.Drain()
-        self.errors = errors
-        self.alive = alive
-        self.beats: list[float] = []
-
-    def heartbeat(self, token: str) -> bool:
-        self.beats.append(time.monotonic())
-        if len(self.beats) <= self.errors:
-            raise OSError("unreachable")
-        return self.alive
-
-
-def test_a_failed_heartbeat_is_retried_soon(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(worker, "HEARTBEAT_RETRY_SECONDS", 0.2, raising=False)
-    coordinator = FlakyCoordinator(errors=1)
-    # Renewed every second.
-    with Lease(coordinator, "t1", 3, Protection(None, None)).held(Phases()) as lease:  # type: ignore[arg-type]
-        deadline = time.monotonic() + 5
-        while len(coordinator.beats) < 2 and time.monotonic() < deadline:
-            time.sleep(0.05)
-    assert len(coordinator.beats) >= 2
-    assert coordinator.beats[1] - coordinator.beats[0] < 0.45
-    assert not lease.lost.is_set()
-
-
-def test_a_lease_that_cannot_be_renewed_is_lost_when_it_expires(monkeypatch: pytest.MonkeyPatch) -> None:
-    """While the coordinator can't be reached the action stops once its lease has run out, rather than running
-    on beside the worker the coordinator handed it to."""
-    monkeypatch.setattr(worker, "HEARTBEAT_RETRY_SECONDS", 0.2, raising=False)
-    coordinator = FlakyCoordinator(errors=1_000_000)
-    started = time.monotonic()
-    with Lease(coordinator, "t1", 3, Protection(None, None)).held(Phases()) as lease:  # type: ignore[arg-type]
-        lost = lease.lost.wait(6)
-        lost_after = time.monotonic() - started
-    assert lost and coordinator.drain.wake.is_set()
-    assert 2.9 <= lost_after < 4, lost_after
-    assert len(coordinator.beats) >= 3  # retried before the lease ran out
-
-
-class ScriptedCoordinator(FlakyCoordinator):
-    """A coordinator whose heartbeats fail where ``failures`` says, in order, and then succeed."""
-
-    def __init__(self, failures: list[bool]) -> None:
-        super().__init__(errors=0)
-        self.failures = failures
-
-    def heartbeat(self, token: str) -> bool:
-        self.beats.append(time.monotonic())
-        if len(self.beats) <= len(self.failures) and self.failures[len(self.beats) - 1]:
-            raise OSError("unreachable")
-        return True
-
-
-def test_failed_heartbeats_back_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Each failure in a row doubles the wait before the next heartbeat, up to the heartbeat interval, so workers
-    facing an overloaded coordinator don't keep adding to its load; each wait is jittered down to half, and a renewal
-    starts the waits over."""
-    monkeypatch.setattr(worker, "HEARTBEAT_RETRY_SECONDS", 0.6, raising=False)
-    monkeypatch.setattr(worker.random, "uniform", lambda low, high: low)
-    coordinator = ScriptedCoordinator([True, True, True, False, True, False])
-    # Renewed every 2 s.
-    with Lease(coordinator, "t1", 6, Protection(None, None)).held(Phases()) as lease:  # type: ignore[arg-type]
-        deadline = time.monotonic() + 12
-        while len(coordinator.beats) < 6 and time.monotonic() < deadline:
-            time.sleep(0.05)
-    gaps = [later - earlier for earlier, later in itertools.pairwise(coordinator.beats)]
-    assert not lease.lost.is_set()
-    # Half of 0.6, 1.2, then 2.4 capped at the 2 s interval; a renewal, then a failure waits half the base again.
-    expected = [0.3, 0.6, 1.0, 2.0, 0.3]
-    assert len(gaps) == len(expected) and all(abs(gap - want) < 0.1 for gap, want in zip(gaps, expected)), gaps
-
-
-class StuckCoordinator:
-    """A coordinator whose heartbeats block until ``release`` is set, as on a connection that stopped answering."""
-
-    def __init__(self) -> None:
-        self.drain = worker.Drain()
-        self.release = threading.Event()
-
-    def heartbeat(self, token: str) -> bool:
-        self.release.wait()
-        return True
-
-
-def lost_after(lease: Lease) -> float:
-    """Seconds until ``lease.check()``, polled as the action's loop polls it, finds the lease lost."""
-    started = time.monotonic()
-    while not lease.check() and time.monotonic() - started < 10:
-        time.sleep(0.05)
-    return time.monotonic() - started
-
-
-def test_a_blocked_heartbeat_does_not_hold_the_action_past_its_lease() -> None:
-    coordinator = StuckCoordinator()
-    try:
-        with Lease(coordinator, "t1", 3, Protection(None, None)).held(Phases()) as lease:  # type: ignore[arg-type]
-            elapsed = lost_after(lease)
-            assert 2.9 <= elapsed < 3.5, elapsed
-            assert coordinator.drain.wake.is_set()
-            coordinator.release.set()
-    finally:
-        coordinator.release.set()
-
-
-def test_a_lease_runs_from_the_claim_time_it_is_given() -> None:
-    coordinator = StuckCoordinator()
-    try:
-        claimed = time.monotonic() - 2
-        with Lease(coordinator, "t1", 3, Protection(None, None), claimed=claimed).held(Phases()) as lease:  # type: ignore[arg-type]
-            elapsed = lost_after(lease)
-            assert elapsed < 1.5, elapsed
-            coordinator.release.set()
-    finally:
-        coordinator.release.set()
-
-
-def test_taking_a_lease_counts_as_lease(tmp_path: Path, server: Server) -> None:
-    switch = tmp_path / "protect"
-    switch.write_text("#!/bin/sh\nsleep 0.5\n")
-    switch.chmod(0o755)
-    phases = Phases()
-
-    with Lease(Coordinator(server.url, "w"), "t1", 60, Protection(str(switch), None)).held(phases):
-        pass
-
-    assert phases.take()["lease"] >= 0.5
-
-
 def test_an_action_s_time_is_split_around_its_hol_child(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2578,7 +2411,7 @@ def test_worker_caps_memory_after_the_result_and_reaper_handoff(
 
     monkeypatch.setattr(telemetry_module, "process_tree_anon_kib", sample)
     coordinator = Coordinator(server.url, "w")
-    reaper = worker.Reaper(coordinator.drain, str(cache / "action.lock"))
+    reaper = runner.Reaper(coordinator.drain, str(cache / "action.lock"))
     log = cache / "action-memory/build.log"
     try:
         run_one(coordinator, worker_args(tmp_path, server), releases(tmp_path, server),
