@@ -6,10 +6,9 @@ import httpx
 import pytest
 import sqlalchemy as sa
 
-from conftest import FakeCache
 from remote_exec import coordinator as coordinator_module
-from remote_exec.coordinator import Coordinator, _claim_rank
-from test_coordinator import ac_key, claim_named, complete, input_key, result, submit, wait_until
+from remote_exec.coordinator import ClaimCtx, Coordinator, _claim_rank
+from helpers import FakeCache, ac_key, claim_named, complete, input_key, result, submit, wait_until
 
 
 @pytest.mark.parametrize("ahead", [False, True])
@@ -19,7 +18,7 @@ async def test_ahead_changes_retry_only_capable_inflight_claims(
     entered, go, retried = asyncio.Event(), asyncio.Event(), asyncio.Event()
     attempts = 0
 
-    async def empty(tiers: list[str], worker: str, *_: object) -> tuple[None, None]:
+    async def empty(tiers: list[str], ctx: ClaimCtx, *_: object) -> tuple[None, None]:
         nonlocal attempts
         attempts += 1
         if attempts == 1:
@@ -29,7 +28,7 @@ async def test_ahead_changes_retry_only_capable_inflight_claims(
             retried.set()
         return None, None
 
-    async def no_ahead(read: object, tiers: list[str], worker: str, **_: object) -> None:
+    async def no_ahead(read: object, tiers: list[str], ctx: ClaimCtx, **_: object) -> None:
         return None
 
     monkeypatch.setattr(coordinator, "_claim", empty)

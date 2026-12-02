@@ -18,7 +18,7 @@ val max_manifest_size = 65536
 fun die msg = raise Error msg
 fun reject msg = raise Rejected msg
 val path_exists = HolbuildFileUtil.path_exists
-fun is_dir path = FS.isDir path handle OS.SysErr _ => false
+val is_dir = HolbuildFileUtil.is_dir
 
 val remove_file = HolbuildFileUtil.remove_file
 (* Extracted archives are untrusted: a directory may lack owner access. *)
@@ -89,6 +89,77 @@ fun cleanup_staging final_dir =
     if is_dir parent then List.app remove_tree (List.filter stale (children parent)) else ()
   end
 
+val git_config_path = "hol/.git/config"
+
+(* Reconstruct the checkout config without transport settings that can hold
+   credentials in subsection names as well as values. *)
+fun stage_git_config entry_dir stage_dir =
+  let
+    val source = Path.concat(entry_dir, git_config_path)
+    val dest = Path.concat(stage_dir, git_config_path)
+    fun config path args =
+      HolbuildSpawn.run
+        {program = "/usr/bin/env", stderr = HolbuildSpawn.Discard,
+         args = ["-i", "PATH=" ^ Option.getOpt (OS.Process.getEnv "PATH", "/usr/bin:/bin"),
+                 "git", "config", "--no-includes", "--file", path] @ args}
+    val config_keys = String.concatWith "|"
+      ["^core\\.(autocrlf|bare|eol|filemode|ignorecase|logallrefupdates|precomposeunicode|repositoryformatversion|symlinks)$",
+       "^extensions\\.(compatobjectformat|objectformat|refstorage|worktreeconfig)$",
+       "^remote\\..*\\.(fetch|pushurl|url)$",
+       "^include\\.path$", "^includeif\\..*\\.path$"]
+    fun setting record =
+      let val (name, value) = Substring.position "\n" (Substring.full record)
+      in
+        (Substring.string name,
+         if Substring.isEmpty value then "true"
+         else Substring.string (Substring.triml 1 value))
+      end
+    fun checkout_settings () =
+      let
+        val {status, output} = config source ["--null", "--get-regexp", config_keys]
+      in
+        case status of
+            Posix.Process.W_EXITED => map setting (String.tokens (fn c => c = #"\000") output)
+          | Posix.Process.W_EXITSTATUS 0w1 => []
+          | _ => die "could not read toolchain Git config"
+      end
+    fun include_path (name, _) = name = "include.path" orelse String.isPrefix "includeif." name
+    fun write_setting (name, value) =
+      let val value =
+        if String.isPrefix "remote." name andalso
+           (String.isSuffix ".url" name orelse String.isSuffix ".pushurl" name)
+        then HolbuildRemoteCacheConfig.node_identity value
+        else value
+      in
+        if HolbuildSpawn.succeeded (config dest ["--add", "--", name, value]) then ()
+        else die "could not write toolchain archive Git config"
+      end
+    val stat = SOME (Posix.FileSys.lstat source)
+      handle e as OS.SysErr (_, SOME code) => if code = Posix.Error.noent then NONE else raise e
+    val config_mode = Posix.FileSys.S.flags
+      [Posix.FileSys.S.irusr, Posix.FileSys.S.iwusr, Posix.FileSys.S.irgrp, Posix.FileSys.S.iroth]
+  in
+    case stat of
+        NONE => []
+      | SOME info =>
+          if not (Posix.FileSys.ST.isReg info) then die "toolchain Git config is not a regular file"
+          else
+            let val settings = checkout_settings ()
+            in
+              (* The included file can itself be inside the archive tree. *)
+              if List.exists include_path settings then die "cannot archive toolchain Git config with includes"
+              else if List.exists (fn (name, _) => name = "extensions.worktreeconfig") settings then
+                die "cannot archive a toolchain with per-worktree Git config"
+              else
+                (FS.mkDir (Path.concat(stage_dir, "hol"));
+                 FS.mkDir (Path.dir dest);
+                 write_text dest "";
+                 List.app write_setting settings;
+                 Posix.FileSys.chmod (dest, config_mode);
+                 [(stage_dir, [git_config_path])])
+            end
+  end
+
 fun create_archive {entry_dir, identity, archive_path} =
   let
     val manifest_dir = temp_path "manifest"
@@ -99,14 +170,20 @@ fun create_archive {entry_dir, identity, archive_path} =
   in
     (FS.mkDir manifest_dir;
      write_text manifest_path (manifest_text identity);
-     tar_operation
-       (fn () => HolbuildTar.create
-         {archive_path = archive_path,
-          sources =
-            [(manifest_dir, [internal_manifest_path]),
-             (entry_dir, ["."])],
-          excludes = ["./build.ok", "./last-used", "./archive-blob", "./analysers", "*/.hol/locks", "*/.hol/locks/*"],
-          hard_dereference = true});
+     let val git_sources = stage_git_config entry_dir manifest_dir
+     in
+       tar_operation
+         (fn () => HolbuildTar.create
+           {archive_path = archive_path,
+            sources = [(manifest_dir, [internal_manifest_path]), (entry_dir, ["."])] @ git_sources,
+            (* The staged config is added by its name without the "./" prefix.
+               Reflogs and fetch state can also record the original URL. *)
+            excludes = ["./build.ok", "./last-used", "./archive-blob", "./analysers",
+                        "*/.hol/locks", "*/.hol/locks/*", "./" ^ git_config_path,
+                        "./hol/.git/config.lock", "./hol/.git/config.worktree",
+                        "./hol/.git/config.worktree.lock", "./hol/.git/logs", "./hol/.git/FETCH_HEAD"],
+            hard_dereference = true})
+     end;
      remove_tree manifest_dir)
     handle e => (cleanup (); raise e)
   end

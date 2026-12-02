@@ -10,9 +10,9 @@ type watch_set = {paths : string list, manifest_dirs : string list, input_files 
 
 fun quote s = HolbuildToolchain.quote s
 
-fun readable path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
+val readable = HolbuildFileUtil.readable
 val exists = HolbuildFileUtil.path_exists
-fun is_dir path = FS.isDir path handle OS.SysErr _ => false
+val is_dir = HolbuildFileUtil.is_dir
 
 fun add_unique path paths =
   if path = "" orelse List.exists (fn existing => existing = path) paths then paths

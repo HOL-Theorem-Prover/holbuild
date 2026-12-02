@@ -7,21 +7,11 @@ fun ok_path path = path ^ ".ok"
 
 val remove_file = HolbuildFileUtil.remove_file
 
-fun file_exists path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
+val file_exists = HolbuildFileUtil.readable
 
 fun rename_file old new = FS.rename {old = old, new = new}
 
-fun read_text path =
-  let
-    val input = TextIO.openIn path
-    fun close () = TextIO.closeIn input handle _ => ()
-    fun loop acc =
-      case TextIO.inputLine input of
-          NONE => String.concat (rev acc)
-        | SOME line => loop (line :: acc)
-  in
-    (loop [] before close ()) handle e => (close (); raise e)
-  end
+val read_text = HolbuildFileUtil.read_text_by_line
 
 fun current_metadata path = SOME (read_text path) handle IO.Io _ => NONE
 

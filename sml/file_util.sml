@@ -8,6 +8,33 @@ structure FS = OS.FileSys
 
 fun path_exists path = FS.access(path, []) handle OS.SysErr _ => false
 
+fun readable path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
+
+fun is_dir path = FS.isDir path handle OS.SysErr _ => false
+
+val has_suffix = String.isSuffix
+
+fun read_text path =
+  let val input = TextIO.openIn path
+  in TextIO.inputAll input before TextIO.closeIn input end
+
+(* Read linewise and keep close failures from masking read failures. *)
+fun read_text_by_line path =
+  let
+    val input = TextIO.openIn path
+    fun close () = TextIO.closeIn input handle _ => ()
+    fun loop acc =
+      case TextIO.inputLine input of
+          NONE => String.concat (rev acc)
+        | SOME line => loop (line :: acc)
+  in
+    (loop [] before close ()) handle e => (close (); raise e)
+  end
+
+fun write_text path text =
+  let val out = TextIO.openOut path
+  in HolbuildBoundedOutput.text (out, text); TextIO.closeOut out end
+
 fun ensure_dir path =
   if path = "" orelse path = "." then ()
   else if path_exists path then ()

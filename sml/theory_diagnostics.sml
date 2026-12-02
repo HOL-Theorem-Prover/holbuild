@@ -1,17 +1,7 @@
 structure HolbuildTheoryDiagnostics =
 struct
 
-fun read_text path =
-  let
-    val input = TextIO.openIn path
-    fun close () = TextIO.closeIn input handle _ => ()
-    fun loop acc =
-      case TextIO.inputLine input of
-          NONE => String.concat (rev acc)
-        | SOME line => loop (line :: acc)
-  in
-    (loop [] before close ()) handle e => (close (); raise e)
-  end
+val read_text = HolbuildFileUtil.read_text_by_line
 
 fun first_some f values =
   case values of
@@ -515,10 +505,7 @@ val termination_goal_end = "holbuild termination condition goal end"
 val termination_definition_start_prefix = "holbuild termination definition start for "
 val termination_definition_end_prefix = "holbuild termination definition end for "
 
-fun has_suffix suffix text =
-  let val n = size text
-      val m = size suffix
-  in n >= m andalso String.substring(text, n - m, m) = suffix end
+val has_suffix = HolbuildFileUtil.has_suffix
 
 fun drop_suffix suffix text =
   if has_suffix suffix text then String.substring(text, 0, size text - size suffix) else text

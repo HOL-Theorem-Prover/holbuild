@@ -96,7 +96,7 @@ fun require_trusted_branches {git, rev = revision} =
     val _ = HolbuildGitCache.ensure_dir cache
     val graphs = OS.Path.concat(OS.FileSys.fullPath cache, "toolchain-trust")
     val graph = OS.Path.concat(graphs, HolbuildHash.string_sha256 git)
-    fun exists path = OS.FileSys.access(path, []) handle OS.SysErr _ => false
+    val exists = HolbuildFileUtil.path_exists
     fun run protocol args = hardened_git {home = OS.Path.concat(graph, "home"), protocol = protocol} args
     fun success (result : HolbuildSpawn.result) = #status result = Posix.Process.W_EXITED
     fun trusted () =

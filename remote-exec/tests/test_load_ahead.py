@@ -9,13 +9,15 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 import sqlalchemy as sa
-from conftest import FakeCache
 from sqlalchemy.ext.asyncio import AsyncEngine
-from test_coordinator import (
+
+from helpers import (
     CLIENT,
     WORKER,
+    FakeCache,
     ac_key,
     batch,
+    batch_text,
     build,
     claim,
     claim_all,
@@ -35,13 +37,7 @@ from remote_exec.coordinator import CLAIM_RECHECK_SECONDS, Coordinator, RankEntr
 async def claim_ahead(
     http: httpx.AsyncClient, tier: str = "standard", wait_s: float = 0, also_claim: list[str] | None = None
 ) -> dict[str, Any] | None:
-    # A worker not seen before: one that claims again holds none of its leases.
-    body = {"tier": tier, "also_claim": also_claim or [], "worker": f"w-{uuid4().hex[:8]}", "ahead": True, "wait_s": wait_s}
-    response = await http.post("/v1/work/claim", json=body, headers=WORKER)
-    if response.status_code == 204:
-        return None
-    assert response.status_code == 200, response.text
-    return response.json()
+    return await claim(http, tier, also_claim=also_claim or [], ahead=True, wait_s=wait_s)
 
 
 def parents(*names: str) -> list[dict[str, str]]:
@@ -62,11 +58,11 @@ async def ahead_state(engine: AsyncEngine, name: str) -> tuple[str, str, int, in
 async def test_speculative_loading_is_checked_at_submit(http: httpx.AsyncClient) -> None:
     for value in ["0", "65", "x"]:
         response = await http.post(
-            "/v1/batches", content="holbuild-action-batch-v1\n", headers=CLIENT, params={"speculative_loading": value}
+            "/v1/batches", content=batch_text([]), headers=CLIENT, params={"speculative_loading": value}
         )
         assert response.status_code == 422, value
     response = await http.post(
-        "/v1/batches", content="holbuild-action-batch-v1\n", headers=CLIENT,
+        "/v1/batches", content=batch_text([]), headers=CLIENT,
         params={"speculative_loading": "4", "class": "run"},
     )
     assert response.status_code == 400 and "speculative_loading" in response.text

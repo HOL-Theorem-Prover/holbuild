@@ -250,6 +250,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if then.exists():
                 os.replace(then, path)
 
+    def refresh_check(self):
+        """control/refresh-checks: the server stands for a host cache that, on a HEAD of a CAS blob with
+        X-Bazel-Remote-Refresh: 1, asks its store, and marks a 404 with the same header: the store confirmed it
+        lacks the blob."""
+        return (control is not None and (control / "refresh-checks").exists() and self.path.startswith("/cas/")
+                and self.headers.get("X-Bazel-Remote-Refresh") == "1")
+
+    def send_head_status(self, status):
+        self.send_response(status)
+        if status == 404 and self.refresh_check():
+            self.send_header("X-Bazel-Remote-Refresh", "1")
+        self.end_headers()
+
     def do_HEAD(self):
         self.record_request()
         if not self.authorized():
@@ -262,14 +275,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             digest = urllib.parse.urlparse(self.path).path.rsplit("/", 1)[-1]
             status = control / f"cas-head-status-{digest}"
             if status.exists():
-                self.send_response(int(status.read_text()))
+                self.send_head_status(int(status.read_text()))
+                return
+            # control/cas-head-redirect-<digest>: a marked redirect to the
+            # same blob, whose own answer the mark must not carry over to.
+            redirect = control / f"cas-head-redirect-{digest}"
+            if redirect.exists() and not urllib.parse.urlparse(self.path).query:
+                self.send_response(302)
+                self.send_header("Location", self.path + "?redirected")
+                self.send_header("X-Bazel-Remote-Refresh", "1")
                 self.end_headers()
                 return
             # control/cas-cached-<digest>: a cache in front of the store
             # still answers for a blob the store may have lost, until a HEAD
-            # with Cache-Control: no-cache has it ask the store, and drop
-            # its copy (the control file) if the store lacks the blob.
-            no_cache = "no-cache" in self.headers.get("Cache-Control", "").lower()
+            # with Cache-Control: no-cache (or a refresh check) has it ask
+            # the store, and drop its copy (the control file) if the store
+            # lacks the blob.
+            no_cache = "no-cache" in self.headers.get("Cache-Control", "").lower() or self.refresh_check()
             cached = control / f"cas-cached-{digest}"
             if cached.exists() and not no_cache:
                 self.send_response(200)
@@ -280,8 +302,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = self.object_path()
         if path is None:
             return
-        self.send_response(200 if path.is_file() else 404)
-        self.end_headers()
+        self.send_head_status(200 if path.is_file() else 404)
 
     def note_watched_put(self):
         """control/put-watch-<key>: a path; each PUT of /ac/<key> then appends to control/put-seen-<key> whether

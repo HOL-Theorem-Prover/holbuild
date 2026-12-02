@@ -12,11 +12,24 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from conftest import FakeCache
-from test_coordinator import CLIENT, WORKER, ac_key, complete, contention_lines, input_key, result, spec, submit
+from helpers import (
+    CLIENT,
+    FakeCache,
+    ac_key,
+    batch_text,
+    claim,
+    complete,
+    contention_lines,
+    post_claim,
+    published,
+    result,
+    spec,
+    submit,
+    submit_as,
+)
 
 from remote_exec import coordinator as coordinator_module
-from remote_exec.coordinator import Coordinator, HostReport, _claim_rank
+from remote_exec.coordinator import ClaimCtx, Coordinator, HostReport, _claim_rank
 from remote_exec.formats import FormatError, parse_result
 
 D1 = "d" * 64
@@ -29,28 +42,8 @@ def fresh_rankings(coordinator: Coordinator) -> None:
     coordinator.settings.claim_ranking_seconds = 0
 
 
-async def submit_as(
-    http: httpx.AsyncClient, name: str, theory: str, priority: int = 0, action_class: str = "build",
-    checkout: str | None = None,
-) -> UUID:
-    """A batch of one action, ``name``, building ``pkg:<theory>`` (or running a script in it: ``action_class``), from
-    client checkout ``checkout`` if given."""
-    text = f"holbuild-action-batch-v1\naction {input_key(name)} {ac_key(name)} {spec(name)} pkg:{theory}\n"
-    params = {"priority": priority, "class": action_class}
-    headers = CLIENT if checkout is None else {**CLIENT, "Holbuild-Checkout": checkout}
-    response = await http.post("/v1/batches", content=text, headers=headers, params=params)
-    assert response.status_code == 201, response.text
-    return UUID(response.json()["batch_id"])
-
-
 async def claim_on(http: httpx.AsyncClient, host: str, rank: int = 0) -> dict[str, Any] | None:
-    """A claim by a new worker on ``host``, as workers send it."""
-    body = {"tier": "standard", "worker": f"{host}-{uuid4().hex[:6]}", "host": {"id": host, "rank": rank}}
-    response = await http.post("/v1/work/claim", json=body, headers=WORKER)
-    if response.status_code == 204:
-        return None
-    assert response.status_code == 200, response.text
-    return response.json()
+    return await claim(http, worker=f"{host}-{uuid4().hex[:6]}", host={"id": host, "rank": rank})
 
 
 async def run_on(
@@ -120,7 +113,7 @@ async def test_a_claim_doesn_t_swap_to_a_warm_batch_whose_deeper_claim_ahead_on_
     deep = await submit_as(http, "b1", "b")
     outranked = SimpleNamespace(above=lambda *_: [], deepest={}, deeper=lambda batch, *_: batch == deep)
 
-    claimed, _ = await coordinator._claim(["standard"], "w", outranked, "host-1", None, frozenset(), frozenset())
+    claimed, _ = await coordinator._claim(["standard"], ClaimCtx("w", host_id="host-1"), outranked)
 
     assert claimed is not None and claimed.theory == "pkg:a"
 
@@ -135,7 +128,7 @@ async def test_a_woken_claim_doesn_t_take_the_build_it_was_woken_for_before_its_
     outranked = SimpleNamespace(above=lambda *_: [], deepest={}, deeper=lambda batch, *_: batch == woken_for)
 
     claimed, _ = await coordinator._claim(
-        ["standard"], "w", outranked, "host-5", (woken_for, "standard", "pkg:b"), frozenset(), frozenset()
+        ["standard"], ClaimCtx("w", host_id="host-5", hint=(woken_for, "standard", "pkg:b")), outranked
     )
 
     assert claimed is not None and claimed.theory == "pkg:a"
@@ -154,7 +147,7 @@ async def test_a_batch_s_deeper_claim_ahead_goes_before_its_build_held_for_the_c
     coordinator.holds[(UUID(batch_id), "standard")] = (now, now + 60, "pkg:b")
 
     body = {"tier": "standard", "worker": "host-1-w", "host": {"id": "host-1", "rank": 0}, "ahead": True}
-    response = await http.post("/v1/work/claim", json=body, headers=WORKER)
+    response = await post_claim(http, body)
 
     assert response.status_code == 200 and response.json()["theory"] == "pkg:y"
 
@@ -461,7 +454,8 @@ async def test_a_woken_claim_takes_the_build_it_was_woken_for_unless_another_cla
     await submit_as(http, "a1", "a")
     woken_for = await submit_as(http, "b1", "b")
 
-    claimed, _ = await coordinator._claim(["standard"], "w", host_id="host-5", hint=(woken_for, "standard", theory))
+    ctx = ClaimCtx("w", host_id="host-5", hint=(woken_for, "standard", theory))
+    claimed, _ = await coordinator._claim(["standard"], ctx)
 
     assert claimed is not None and claimed.theory == expected
 
@@ -473,7 +467,8 @@ async def test_a_woken_claim_leaves_the_build_it_was_woken_for_to_a_kept_host_ho
     await submit_as(http, "a1", "a")
     woken_for = await submit_as(http, "b1", "b")
 
-    claimed, _ = await coordinator._claim(["standard"], "w", host_id="host-5", hint=(woken_for, "standard", "pkg:b"))
+    ctx = ClaimCtx("w", host_id="host-5", hint=(woken_for, "standard", "pkg:b"))
+    claimed, _ = await coordinator._claim(["standard"], ctx)
 
     assert claimed is not None and claimed.theory == "pkg:a"
 
@@ -594,12 +589,9 @@ async def test_a_release_hands_the_claim_it_wakes_the_batch_it_made_ready(
     hints: list[tuple[UUID, str, str] | None] = []
     claim = coordinator._claim
 
-    async def recording(
-        tiers: list[str], worker: str, outranked: Any = None, host_id: str | None = None,
-        hint: tuple[UUID, str, str] | None = None, *rest: Any,
-    ) -> Any:
-        hints.append(hint)
-        return await claim(tiers, worker, outranked, host_id, hint, *rest)
+    async def recording(tiers: list[str], ctx: ClaimCtx, outranked: Any = None) -> Any:
+        hints.append(ctx.hint)
+        return await claim(tiers, ctx, outranked)
 
     monkeypatch.setattr(coordinator, "_claim", recording)
     waiting = asyncio.create_task(coordinator.claim(["standard"], "w", 10, host_id="host-5"))
@@ -724,7 +716,8 @@ async def test_a_build_that_waited_out_its_hold_is_not_passed_over_again(
     a_batch = await submit_as(http, "a1", "a")
 
     if hinted:
-        claimed, _ = await coordinator._claim(["standard"], "w", host_id="host-2", hint=(a_batch, "standard", "pkg:a"))
+        ctx = ClaimCtx("w", host_id="host-2", hint=(a_batch, "standard", "pkg:a"))
+        claimed, _ = await coordinator._claim(["standard"], ctx)
         theory = claimed.theory if claimed is not None else None
     else:
         theory = (await claim_on(http, "host-2") or {}).get("theory")
@@ -898,15 +891,13 @@ async def test_a_claim_with_a_hint_only_tier_claims_ahead_for_the_build_that_sto
     await submit(http, ["s"])
     asked: list[list[str]] = []
 
-    async def claim_ahead(read: object, tiers: list[str], worker: str, **_: object) -> None:
+    async def claim_ahead(read: object, tiers: list[str], ctx: ClaimCtx, **_: object) -> None:
         asked.append(tiers)
 
     monkeypatch.setattr(coordinator, "_claim_ahead", claim_ahead)
 
-    claimed, _ = await coordinator._claim(
-        ["high", "standard"], "w", outranking(lambda priority: ["standard"]), "host-1",
-        None, frozenset({"high"}), frozenset({"high"}),
-    )
+    ctx = ClaimCtx("w", host_id="host-1", hint_only=frozenset({"high"}), held_tiers=frozenset({"high"}))
+    claimed, _ = await coordinator._claim(["high", "standard"], ctx, outranking(lambda priority: ["standard"]))
 
     assert asked == [["standard"]]
     assert claimed is not None and claimed.theory == "pkg:s"
@@ -925,15 +916,13 @@ async def test_a_held_build_of_a_hint_only_tier_that_a_claim_ahead_outranks_is_c
     coordinator.report_worker("host-1", "host-1-w", ["high", "standard"])
     asked: list[list[str]] = []
 
-    async def claim_ahead(read: object, tiers: list[str], worker: str, **_: object) -> None:
+    async def claim_ahead(read: object, tiers: list[str], ctx: ClaimCtx, **_: object) -> None:
         asked.append(tiers)
 
     monkeypatch.setattr(coordinator, "_claim_ahead", claim_ahead)
 
-    await coordinator._claim(
-        ["high", "standard"], "w", outranking(lambda priority: ["high"]),
-        "host-1", None, frozenset({"high"}), frozenset({"high"}),
-    )
+    ctx = ClaimCtx("w", host_id="host-1", hint_only=frozenset({"high"}), held_tiers=frozenset({"high"}))
+    await coordinator._claim(["high", "standard"], ctx, outranking(lambda priority: ["high"]))
 
     assert asked == [["high"]]
 
@@ -959,9 +948,8 @@ async def test_a_hint_only_claim_whose_held_build_a_claim_ahead_goes_before_leav
     coordinator.settings.claim_ranking_seconds = 3600
     ranking = await coordinator._current_ranking(("high",))
 
-    claimed, _ = await coordinator._claim(
-        ["high"], "w", outranked, "host-1", None, frozenset({"high"}), frozenset({"high"})
-    )
+    ctx = ClaimCtx("w", host_id="host-1", hint_only=frozenset({"high"}), held_tiers=frozenset({"high"}))
+    claimed, _ = await coordinator._claim(["high"], ctx, outranked)
 
     assert claimed is None
     assert (head, "high") not in ranking.exhausted
@@ -989,9 +977,8 @@ async def test_a_hint_only_claim_whose_better_held_build_a_claim_ahead_goes_befo
     coordinator.report_worker("host-1", "host-1-w", ["high"])
     outranked = SimpleNamespace(above=lambda *_: [], deepest={}, deeper=lambda batch, *_: batch == held)
 
-    claimed, _ = await coordinator._claim(
-        ["high"], "w", outranked, "host-1", None, frozenset({"high"}), frozenset({"high"})
-    )
+    ctx = ClaimCtx("w", host_id="host-1", hint_only=frozenset({"high"}), held_tiers=frozenset({"high"}))
+    claimed, _ = await coordinator._claim(["high"], ctx, outranked)
 
     assert claimed is not None and (claimed.batch_id, claimed.theory) == (head, "pkg:g")
 
@@ -1103,7 +1090,8 @@ async def test_a_claim_swapping_within_its_band_to_a_build_held_for_its_host_tak
 
     monkeypatch.setattr(coordinator, "_lock_unleased", next_build)
 
-    claimed, _ = await coordinator._claim(["standard"], "host-4-w", host_id="host-4", hint=(uuid4(), "high", "pkg:h"))
+    ctx = ClaimCtx("host-4-w", host_id="host-4", hint=(uuid4(), "high", "pkg:h"))
+    claimed, _ = await coordinator._claim(["standard"], ctx)
 
     assert claimed is not None and claimed.theory == "pkg:b"
 
@@ -1164,7 +1152,7 @@ async def test_a_holder_swapping_to_its_held_build_takes_no_other_build_of_its_b
 
     if woken:
         hint = (UUID(batch_id), "standard", theory)
-        claimed, _ = await coordinator._claim(["standard"], "host-1-w", host_id="host-1", hint=hint)
+        claimed, _ = await coordinator._claim(["standard"], ClaimCtx("host-1-w", host_id="host-1", hint=hint))
     else:
         claimed = await coordinator.claim(["standard"], "host-1-w", 0, host_id="host-1")
 
@@ -1253,7 +1241,7 @@ async def test_each_checkout_of_a_theory_follows_its_own_last_host(
 
 
 async def test_a_batch_naming_a_malformed_checkout_is_refused(http: httpx.AsyncClient) -> None:
-    text = f"holbuild-action-batch-v1\naction {input_key('b1')} {ac_key('b1')} {spec('b1')} pkg:b\n"
+    text = batch_text(["b1"], theories={"b1": "b"})
     response = await http.post("/v1/batches", content=text, headers={**CLIENT, "Holbuild-Checkout": "/home/x"})
     assert response.status_code == 422, response.text
 
@@ -1459,7 +1447,7 @@ async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last
             if late and n == 1:
                 await asyncio.sleep(3 * coordinator_module.LOCALITY_HOLD_SECONDS)
             body = {"tier": "standard", "worker": f"{by}-w", "host": {"id": by, "rank": 0}}
-            response = await http.post("/v1/work/claim", json=body, headers=WORKER)
+            response = await post_claim(http, body)
             if response.status_code == 200:
                 claimed = response.json()
                 break
@@ -1494,11 +1482,6 @@ def test_a_result_says_whether_its_publication_is_pending() -> None:
     assert not parse_result(result("b1", "failed", "proof")).publication_pending
     with pytest.raises(FormatError, match="publication"):
         parse_result(result("b1", "failed", "proof", publication="done"))
-
-
-async def published(http: httpx.AsyncClient, token: str, ok: bool = True) -> None:
-    response = await http.post(f"/v1/work/{token}/published", json={"ok": ok}, headers=WORKER)
-    assert response.status_code == 204, response.text
 
 
 async def held_claim(coordinator: Coordinator, host: str = "host-3") -> "asyncio.Task[Any]":

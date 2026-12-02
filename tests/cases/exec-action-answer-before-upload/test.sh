@@ -24,19 +24,16 @@ cleanup() {
   for pause in "$tmpdir"/*.pause; do
     [[ ! -d "$pause" ]] || touch "$pause/release"
   done
-  for pid in "${action_pids[@]}"; do
+  for pid in ${action_pids[@]+"${action_pids[@]}"}; do
     kill -TERM "$pid" 2>/dev/null || true
   done
-  for pid in "${action_pids[@]}"; do
+  for pid in ${action_pids[@]+"${action_pids[@]}"}; do
     for _ in $(seq 1 200); do
       kill -0 "$pid" 2>/dev/null || break
       sleep 0.01
     done
   done
-  for pid in "${action_pids[@]}" "${server_pids[@]}"; do
-    kill -KILL "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-  done
+  cleanup_pids KILL ${action_pids[@]+"${action_pids[@]}"} ${server_pids[@]+"${server_pids[@]}"}
   chmod -R u+w "$tmpdir" 2>/dev/null || true
   cleanup_temp_dir "$tmpdir"
 }
@@ -57,15 +54,7 @@ use_case_cache "$tmpdir/cache"
 real_bin=${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "abu"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" abu
 cat > "$project/src/AScript.sml" <<'SML'
 Theory A
 Ancestors bool
@@ -101,8 +90,6 @@ Proof
 QED
 SML
 }
-
-field() { awk -v want="$2" -v col="$3" '$1 == "action" && $5 == want { print $col }' "$1"; }
 
 # slot SLOT HOST: a worker's cache root on HOST, whose checkpoint store
 # every slot of the host shares.  Each slot runs mounted at the one path
@@ -208,12 +195,12 @@ finish() {
 export_t() {
   local batch=$tmpdir/batch-$1.txt
   (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "${@:2}" TTheory) > "$batch"
-  spec=$(field "$batch" abu:ATheory 4)
+  spec=$(action_field "$batch" abu:ATheory 4)
   if [[ -n "$spec" ]]; then
     worker "a-$1" e1
     expect "a-$1" 0 "status=built"
   fi
-  spec=$(field "$batch" abu:TTheory 4)
+  spec=$(action_field "$batch" abu:TTheory 4)
   [[ -n "$spec" ]] || { cat "$batch" >&2; exit 1; }
 }
 
@@ -313,7 +300,7 @@ probe() {
 # without the lines saying where it resumed and how long it took.
 diagnostics() {
   local log
-  log=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/$1.result")
+  log=$(result_log_hash "$tmpdir/$1.result")
   [[ -f "$tmpdir/remote/cas/$log" ]] || { echo "$1 uploaded no log" >&2; cat "$tmpdir/$1.result" >&2; exit 1; }
   grep -v -E '^resuming |^  from: |restoring proof-ir prefix|^holbuild hol-phases |^holbuild finished in |took [0-9.]+s|[0-9.]+s elapsed' \
     "$tmpdir/remote/cas/$log"
@@ -804,15 +791,15 @@ export_t saving
 printf 'MemTotal: 67108864 kB\nMemAvailable: 67108864 kB\n' > "$tmpdir/meminfo"
 mkdir "$tmpdir/saving-publish.pause"
 HOLBUILD_COOPERATE_DIR=$tmpdir/coop HOLBUILD_TEST_MEMINFO=$tmpdir/meminfo HOLBUILD_TEST_CGROUP= \
-  HOLBUILD_TEST_PUBLISH_PAUSE=$tmpdir/saving-publish.pause \
+  HOLBUILD_TEST_PUBLISH_LOCK_PAUSE=$tmpdir/saving-publish.pause \
   pause_env=HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE start saving a1 --last-host
 [[ -e "$tmpdir/saving.pause/reached" ]] || { cat "$tmpdir/saving.log" >&2; exit 1; }
 pending saving
 failed saving 25
 require_grep '^phase-ms=.*holadmit:[0-9][0-9]*' "$tmpdir/saving.result"
 require_grep '^phase-ms=.*rstdepskb:[1-9][0-9]*' "$tmpdir/saving.result"
-require_no_grep '^phase-ms=.*[,=]share:' "$tmpdir/saving.result"
-saving_log=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/saving.result")
+require_no_grep '^phase-ms=\(.*,\)\{0,1\}share:' "$tmpdir/saving.result"
+saving_log=$(result_log_hash "$tmpdir/saving.result")
 require_grep 'holbuild failed tactic top input goal:' "$tmpdir/remote/cas/$saving_log"
 require_grep '^holbuild failure-ready: Uncaught exception.*25 failure' "$tmpdir/remote/cas/$saving_log"
 require_grep '^holbuild hol-phases .*failure-ready=1' "$tmpdir/remote/cas/$saving_log"
@@ -847,8 +834,8 @@ wait "$follower_pid" || true
 reaped "$follower_pid"
 require_grep '^failure=unavailable$' "$tmpdir/cancelled.result"
 
-# Let the same waiting action finish before the producer can upload. Hold it
-# after reading the record so the two slots can switch their mounts.
+# Hold the follower's read lock and the producer's publication lock
+# together, then let the follower finish while the producer still holds.
 mkdir "$tmpdir/following.pause"
 HOLBUILD_TEST_PREFIX_SELECTED_PAUSE=$tmpdir/following.pause waits_for_save following
 unmount_slot a2
@@ -871,10 +858,24 @@ for _ in $(seq 1 1000); do
 done
 failed following 26
 from following record 25
-[[ ! -e "$tmpdir/saving.result.published" ]]
-wait "$follower_pid" || [[ $? == 1 ]]
+require_no_file "$tmpdir/saving.result.published"
+worker_status=0
+wait "$follower_pid" || worker_status=$?
 reaped "$follower_pid"
+expect following 1
 unmount_slot a2
+
+export_t ordinary --no-checkpoint-saves
+worker ordinary d1
+expect ordinary 1 "status=failed" "failure=proof"
+failure_text() {
+  awk '/^holbuild: exec-action failed:/ { failure=1 }
+       /^holbuild: exec-action phases/ && failure { exit }
+       failure && NF { print }' "$tmpdir/$1.log" |
+    sed -E 's#^(Uncaught exception at .*/proof_runtime[.]sml:)[0-9]+:#\1<generated>:#'
+}
+diff <(failure_text saving) <(failure_text ordinary)
+
 finish saving saving-publish.pause
 expect saving 1 "status=failed" "failure=proof"
 published saving ok

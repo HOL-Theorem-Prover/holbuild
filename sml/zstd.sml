@@ -19,7 +19,7 @@ local
   fun is_darwin () =
     List.exists (fn field => field = ("sysname", "Darwin")) (Posix.ProcEnv.uname ())
 
-  fun file_exists path = OS.FileSys.access (path, []) handle OS.SysErr _ => false
+  val file_exists = HolbuildFileUtil.path_exists
 
   fun library_name () =
     case OS.Process.getEnv "HOLBUILD_TEST_LIBZSTD" of
