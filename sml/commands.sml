@@ -166,11 +166,12 @@ fun context_help () = print
   \context. This command resolves metadata but does not build the toolchain.\n\n\
   \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
 
-fun repl_help () = print
-  "Usage:\n\
-  \  holbuild [GLOBAL OPTIONS] repl [--from THEORY] [--remote-exec URL [--remote-only]]\n\
-  \         [ARG ...]\n\n\
-  \Start HOL REPL with project context. Extra arguments are passed to HOL,\n\
+fun hol_session_help command intro = print
+  ("Usage:\n\
+  \  holbuild [GLOBAL OPTIONS] " ^ command ^
+   " [--from THEORY] [--remote-exec URL [--remote-only]]\n\
+  \         [ARG ...]\n\n" ^
+   intro ^ " with project context. Extra arguments are passed to HOL,\n\
   \except two kinds, wherever they appear: holbuild's global options and\n\
   \-h/--help, which holbuild takes itself, and Poly/ML runtime options\n\
   \(--gcthreads, --maxheap, -H, ...), which holbuild's own runtime consumes;\n\
@@ -189,32 +190,7 @@ fun repl_help () = print
   \                 of building locally.\n\n\
   \Targets are built without proof steps, as heap targets are: no step timeout\n\
   \applies, and theories built by `build --skip-proof-steps` are reused.\n\n\
-  \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
-
-fun run_help () = print
-  "Usage:\n\
-  \  holbuild [GLOBAL OPTIONS] run [--from THEORY] [--remote-exec URL [--remote-only]]\n\
-  \         [ARG ...]\n\n\
-  \Run HOL with project context. Extra arguments are passed to HOL,\n\
-  \except two kinds, wherever they appear: holbuild's global options and\n\
-  \-h/--help, which holbuild takes itself, and Poly/ML runtime options\n\
-  \(--gcthreads, --maxheap, -H, ...), which holbuild's own runtime consumes;\n\
-  \holbuild rejects those where it can detect them (Linux).\n\n\
-  \Options:\n\
-  \  --from THEORY  Start from THEORY's deps_loaded build checkpoint (its\n\
-  \                 ancestors loaded) and load THEORY on top when it is built\n\
-  \                 for its current sources; without a current checkpoint,\n\
-  \                 from [run].heap or the HOL base state. Does not build THEORY.\n\
-  \                 Without --from, given .sml scripts, THEORY is inferred:\n\
-  \                 of the project theories the scripts depend on, the one\n\
-  \                 with the most ancestors.\n\
-  \  --remote-exec URL  Build [run].loads and any --from or inferred theory as\n\
-  \                 `build --remote-exec` does, on the coordinator's workers,\n\
-  \                 then start HOL locally. With --remote-only, fails instead\n\
-  \                 of building locally.\n\n\
-  \Targets are built without proof steps, as heap targets are: no step timeout\n\
-  \applies, and theories built by `build --skip-proof-steps` are reused.\n\n\
-  \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  \Global options: see `holbuild --help`. Full reference: man holbuild.\n")
 
 fun execution_plan_help () = print
   "Usage:\n\
@@ -456,8 +432,8 @@ fun command_help command =
   case command of
       "build" => build_help ()
     | "context" => context_help ()
-    | "repl" => repl_help ()
-    | "run" => run_help ()
+    | "repl" => hol_session_help "repl" "Start HOL REPL"
+    | "run" => hol_session_help "run" "Run HOL"
     | "execution-plan" => execution_plan_help ()
     | "check" => check_help ()
     | "buildhol" => buildhol_help ()
