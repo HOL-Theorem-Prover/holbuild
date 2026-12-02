@@ -1,0 +1,1156 @@
+structure HolbuildBuildExecBase =
+struct
+
+structure Path = OS.Path
+structure FS = OS.FileSys
+
+exception Error of string
+exception ErrorWithDebugArtifacts of string * HolbuildStatus.debug_artifacts
+exception RetryInvalidCheckpoint
+
+(* Run before a theory child starts from a fresh preload, not from a
+   checkpoint: a worker's light action installs its dependencies then
+   (exec_action, build_light). *)
+val before_fresh_preload = ref (fn () => ())
+(* Run with the child's build log once it passed, before its outputs are
+   checked or installed in the root: a worker's light action reruns if HOL
+   found no file it asked for, and installs its dependencies otherwise,
+   which empties the action's own output stem (exec_action, build_light). *)
+val after_child_passed = ref (fn (_ : string) => ())
+(* Whether a theory child writes, on a line of its own, each load that found
+   no file, a quiet one too: a worker's light action reruns on what its log
+   names (exec_action, build_light; missing_loads_line). *)
+val report_missing_loads = ref false
+(* The environment variable that has such a child write them. *)
+val report_missing_loads_env = "HOLBUILD_REPORT_MISSING_LOADS"
+
+(* How HOL says a load or use found no file (tools-poly/poly/poly-init2.ML),
+   before the path it was given. *)
+val missing_file_messages = ["Cannot find file ", "Use: non-existent file "]
+
+fun normalize_path path = Path.mkCanonical path handle Path.InvalidArc => path
+
+fun warn msg = HolbuildStatus.message_stderr ("holbuild: warning: " ^ msg ^ "\n")
+
+fun detail_time_phase name f =
+  if HolbuildToolchain.timing_detail_at 1 then HolbuildToolchain.time_phase name f
+  else f ()
+
+fun has_suffix suffix s =
+  let
+    val n = size s
+    val m = size suffix
+  in
+    n >= m andalso String.substring(s, n - m, m) = suffix
+  end
+
+val ensure_dir = HolbuildFileUtil.ensure_dir
+val ensure_parent = HolbuildFileUtil.ensure_parent
+
+fun temp_near path =
+  HolbuildTempPath.near path ".tmp"
+
+val remove_file = HolbuildFileUtil.remove_file
+val rename_replace = HolbuildFileUtil.rename_replace
+
+val remove_tree = HolbuildRemoveTree.remove
+
+fun remove_trees paths = List.app remove_tree paths
+
+fun copy_binary src dst =
+  let
+    val input = BinIO.openIn src
+      handle e => raise Error ("could not read " ^ src ^ ": " ^ General.exnMessage e)
+    val _ = ensure_parent dst
+    val tmp = temp_near dst
+    val output = BinIO.openOut tmp
+      handle e => (BinIO.closeIn input; raise Error ("could not write " ^ dst ^ ": " ^ General.exnMessage e))
+    fun close_input () = BinIO.closeIn input handle _ => ()
+    fun close_output () = BinIO.closeOut output handle _ => ()
+    fun loop () =
+      let val chunk = BinIO.inputN(input, 65536)
+      in
+        if Word8Vector.length chunk = 0 then ()
+        else (BinIO.output(output, chunk); loop ())
+      end
+  in
+    (loop ();
+     BinIO.closeIn input;
+     BinIO.closeOut output;
+     rename_replace {old = tmp, new = dst})
+    handle e => (close_input (); close_output (); remove_file tmp; raise e)
+  end
+
+(* Shared cache blobs still cross the filesystem backend's copying boundary. *)
+fun link_or_copy_file src dst =
+  (ensure_parent dst;
+   remove_file dst;
+   if HolbuildActionSandbox.active () then copy_binary src dst
+   else Posix.FileSys.link {old = src, new = dst}
+   handle OS.SysErr _ => copy_binary src dst)
+
+fun read_text path =
+  let
+    val input = TextIO.openIn path
+    (* inputAll can exhaust Poly/ML 5.9.2's small initial heap on a
+       multi-megabyte artifact; use the plan-record reader's chunk size. *)
+    fun loop pieces =
+      case TextIO.inputN (input, 65536) of
+          "" => String.concat (rev pieces)
+        | piece => loop (piece :: pieces)
+  in loop [] before TextIO.closeIn input
+     handle e => (TextIO.closeIn input; raise e)
+  end
+
+(* The start of the file at PATH: the shortest run of reads for which
+   ENOUGH holds of the text, or the whole file.  Each read doubles the
+   text, so a file read whole is copied a bounded number of times. *)
+fun read_prefix enough path =
+  let
+    val input = TextIO.openIn path
+    fun loop text =
+      case TextIO.inputN (input, Int.max (65536, size text)) of
+          "" => text
+        | chunk =>
+            let val text = text ^ chunk
+            in if enough text then text else loop text end
+  in loop "" before TextIO.closeIn input
+     handle e => (TextIO.closeIn input; raise e)
+  end
+
+fun write_text path text =
+  let
+    val _ = ensure_parent path
+    val tmp = temp_near path
+    val output = TextIO.openOut tmp
+      handle e => raise Error ("could not write " ^ path ^ ": " ^ General.exnMessage e)
+    fun close_output () = TextIO.closeOut output handle _ => ()
+  in
+    (HolbuildBoundedOutput.text (output, text);
+     TextIO.closeOut output;
+     rename_replace {old = tmp, new = path})
+    handle e => (close_output (); remove_file tmp; raise e)
+  end
+
+fun replace_all needle replacement text =
+  let
+    val needle_len = size needle
+    fun loop rest pieces =
+      let val (prefix, suffix) = Substring.position needle rest
+      in
+        if Substring.isEmpty suffix then
+          if null pieces then text else Substring.concat (rev (rest :: pieces))
+        else
+          loop (Substring.triml needle_len suffix)
+               (Substring.full replacement :: prefix :: pieces)
+      end
+  in
+    if needle = "" then text else loop (Substring.full text) []
+  end
+
+fun rewrite_all replacements text =
+  List.foldl (fn ((old_text, new_text), current) => replace_all old_text new_text current)
+             text replacements
+
+fun copy_rewriting_path {src, dst, replacements} =
+  write_text dst (rewrite_all replacements (read_text src))
+
+fun source_file node = #source_path (HolbuildBuildPlan.source_of node)
+fun source_artifacts node = #artifacts (HolbuildBuildPlan.source_of node)
+fun source_policy node = #policy (HolbuildBuildPlan.source_of node)
+fun source_deps plan node = HolbuildBuildPlan.dependencies plan node
+fun source_extra_output_declarations plan node = #extra_outputs (source_deps plan node)
+fun source_extra_output_paths plan node =
+  map (HolbuildBuildPlan.extra_output_path node) (source_extra_output_declarations plan node)
+fun staged_extra_output_path stage declaration = normalize_path (Path.concat(stage, declaration))
+fun logical_name node = HolbuildBuildPlan.logical_name node
+fun package node = HolbuildBuildPlan.package node
+fun cache_enabled node = HolbuildProject.action_cache_enabled (source_policy node)
+fun always_reexecute node = HolbuildProject.action_always_reexecute (source_policy node)
+fun impure node = HolbuildProject.action_impure (source_policy node)
+
+fun one_with_suffix suffix paths =
+  case List.filter (has_suffix suffix) paths of
+      [path] => path
+    | [] => raise Error ("missing expected " ^ suffix ^ " output")
+    | _ => raise Error ("multiple " ^ suffix ^ " outputs")
+
+fun script_base node =
+  let val name = Path.file (source_file node)
+  in HolbuildSourceIndex.drop_suffix ".sml" name end
+
+fun manifest_text lines = String.concatWith "\n" lines ^ "\n"
+
+fun write_manifest path lines = write_text path (manifest_text lines)
+
+fun hfs_remapped_path path = Path.concat(Path.concat(Path.dir path, ".hol/objs"), Path.file path)
+
+fun write_object_manifest path lines =
+  (write_manifest path lines;
+   write_manifest (hfs_remapped_path path) lines)
+
+(* The .hol/objs copy of PATH, a file a hydrate installs in the action root.
+   A theory action's child writes only its write dirs, so the copy can be a
+   link; a run action's child may write the whole root, so it gets a copy. *)
+fun place_root_object path =
+  let val dst = hfs_remapped_path path
+  in
+    if Option.isSome (!HolbuildActionSandbox.action_write_dirs) then
+      (ensure_parent dst;
+       remove_file dst;
+       Posix.FileSys.link {old = path, new = dst}
+       handle OS.SysErr _ => copy_binary path dst)
+    else link_or_copy_file path dst
+  end
+
+fun write_root_object_manifest path lines =
+  (write_manifest path lines;
+   place_root_object path)
+
+val runtime_line = HolbuildToolchain.runtime_line
+
+fun load_theory_line name = "HolbuildRuntime.load " ^ HolbuildToolchain.sml_string name ^ ";"
+
+fun drop_suffix suffix path =
+  if has_suffix suffix path then String.substring(path, 0, size path - size suffix)
+  else raise Error ("expected suffix " ^ suffix ^ " in " ^ path)
+
+fun object_stem_with_suffix suffix dep =
+  drop_suffix suffix (one_with_suffix suffix (#objects (source_artifacts dep)))
+
+fun loadable_project_dep dep =
+  case #kind (HolbuildBuildPlan.source_of dep) of
+      HolbuildSourceIndex.Sig => false
+    | _ => true
+
+fun load_stem dep =
+  case #kind (HolbuildBuildPlan.source_of dep) of
+      HolbuildSourceIndex.TheoryScript =>
+        drop_suffix ".uo" (one_with_suffix (HolbuildBuildPlan.logical_name dep ^ ".uo")
+                                          (#objects (source_artifacts dep)))
+    | HolbuildSourceIndex.Sml => object_stem_with_suffix ".uo" dep
+    | HolbuildSourceIndex.Sig => object_stem_with_suffix ".ui" dep
+
+(* Preserve first appearance while testing membership by a string key. *)
+fun unique_by key values =
+  let
+    fun add (value, (seen, acc)) =
+      let val k = key value
+      in
+        if Binaryset.member (seen, k) then (seen, acc)
+        else (Binaryset.add (seen, k), value :: acc)
+      end
+  in
+    rev (#2 (List.foldl add (Binaryset.empty String.compare, []) values))
+  end
+
+fun unique_strings values = unique_by (fn value => value) values
+
+fun load_project_line dep = "HolbuildRuntime.load " ^ HolbuildToolchain.sml_string dep ^ ";"
+
+(* What a theory's preload loads, in order. *)
+datatype theory_load =
+    LoadTheory of string   (* a HOL theory, by name *)
+  | LoadLibrary of string  (* a HOL library, by name *)
+  | LoadObject of string   (* a project theory or library: its object stem in the action root *)
+
+(* A theory action: everything building one theory needs, without the build
+   plan.  Paths in the action root, the directory that holds `.holbuild/`,
+   are relative to it and made absolute only when the action runs: the
+   preload's objects and `outputs`.  `inputs` are staged under
+   the stage root, which mirrors the package layout; each `path` is relative
+   to it, and `from` says where the file's bytes are read.  `script_dir` is
+   the script's directory in the stage ("" when the script lies outside its
+   package root), `extra_outputs` are declared relative to it, and
+   `source_file` is where the script is read from and what diagnostics name.
+   `inputs_key` hashes the extra inputs, for the checkpoint keys. *)
+type theory_action =
+  {input_key : string,
+   deps_key : string,
+   inputs_key : string option,
+   package : string,
+   logical : string,
+   relative_path : string,
+   source_file : string,
+   source_name : string,
+   script_dir : string,
+   inputs : {path : string, from : string} list,
+   loads : theory_load list,
+   outputs : {sig_path : string, sml_path : string, data_path : string},
+   extra_outputs : string list}
+
+fun in_root root path = if Path.isAbsolute path then path else Path.concat(root, path)
+
+fun root_relative root path =
+  let
+    val prefix = if has_suffix "/" root then root else root ^ "/"
+    val rel = if String.isPrefix prefix path then String.extract(path, size prefix, NONE) else ""
+  in
+    if rel <> "" andalso in_root root rel = path then rel
+    else raise Error ("internal error: " ^ path ^ " is not under the action root " ^ root)
+  end
+
+fun theory_load_line _ (LoadTheory name) = load_theory_line name
+  | theory_load_line _ (LoadLibrary name) = load_project_line name
+  | theory_load_line root (LoadObject stem) = load_project_line (in_root root stem)
+
+fun checkpoint_ok_path path = HolbuildCheckpointStore.ok_path path
+
+fun remove_checkpoint path = HolbuildCheckpointStore.remove_checkpoint path
+
+fun checkpoint_ok_text kind fields = HolbuildCheckpointStore.ok_text kind fields
+
+fun checkpoint_save_runtime_helper_path () =
+  Path.concat(HolbuildRuntimePaths.runtime_root (), "sml/checkpoint_save_runtime.sml")
+
+fun checkpoint_save_runtime_line () =
+  "HolbuildRuntime.use " ^ HolbuildToolchain.sml_string (checkpoint_save_runtime_helper_path ()) ^ ";"
+
+(* PolyML.SaveState.showModuleDependencies, where holbuild's own Poly/ML
+   has it, looked up by name so that holbuild builds on any Poly/ML.  A
+   Poly/ML without it can't read a state saved with modules, not even its
+   parent, so then the toolchain's, which may have it, saves none
+   (save_deps_heap_expr). *)
+val show_module_dependencies : (string -> (string * string) list) option =
+  let
+    fun contents s = PolyML.NameSpace.Structures.contents s
+    val save_state =
+      Option.mapPartial (fn polyml => #lookupStruct (contents polyml) "SaveState")
+                        (#lookupStruct PolyML.globalNameSpace "PolyML")
+  in
+    Option.map RunCall.unsafeCast
+      (Option.mapPartial (PolyML.CodeTree.evalue o PolyML.NameSpace.Values.code)
+         (Option.mapPartial (fn s => #lookupVal (contents s) "showModuleDependencies") save_state))
+  end
+
+(* Whether holbuild reads deps heaps saved with modules. *)
+val module_heaps_read = Option.isSome show_module_dependencies
+
+(* PolyML child heaps remember their parent-chain filenames. The shared runtime
+   helper saves checkpoints directly to the final .save path and publishes .ok
+   metadata last via an atomic .ok.tmp rename. *)
+fun save_deps_heap_expr {label, output, ok_text} =
+  String.concat
+    ["HolbuildCheckpointSaveRuntime.save_deps_checkpoint {label = ",
+     HolbuildToolchain.sml_string label,
+     ", path = ", HolbuildToolchain.sml_string output,
+     ", ok_text = ", HolbuildToolchain.sml_string ok_text,
+     ", depth = HolbuildRuntime.save_hierarchy_depth ()",
+     ", modules = ", Bool.toString module_heaps_read, "}"]
+
+fun direct_external_loads plan node =
+  unique_strings
+    (HolbuildBuildPlan.direct_external_theories plan node @
+     HolbuildBuildPlan.direct_external_libs plan node)
+
+(* An action `deps` entry orders builds but must not itself be loaded into the
+   HOL session: loading it causes HOL to export the dependency as a theory
+   parent.  Only source-discovered loads/mentions and explicit action `loads`
+   belong in the preload heap. *)
+fun project_preload_deps plan node =
+  let
+    val source = HolbuildBuildPlan.source_of node
+    val deps = source_deps plan node
+    val load_names =
+      unique_strings
+        (#loads deps @ #holdep_mentions deps @
+         HolbuildProject.action_loads (#policy source))
+    fun signature_companion dep =
+      #kind source = HolbuildSourceIndex.Sml andalso
+      #kind (HolbuildBuildPlan.source_of dep) = HolbuildSourceIndex.Sig andalso
+      HolbuildBuildPlan.package dep = HolbuildBuildPlan.package node andalso
+      HolbuildBuildPlan.logical_name dep = HolbuildBuildPlan.logical_name node
+    fun needed dep = List.exists (fn name => name = HolbuildBuildPlan.logical_name dep) load_names orelse
+                     signature_companion dep
+  in
+    List.filter needed (HolbuildBuildPlan.direct_project_deps plan node)
+  end
+
+(* A node's HOL loads and those of DEPS, in Holmake's load order, each
+   project object named by OBJECT. *)
+fun ordered_loads plan node object deps =
+  map #2
+    (HolbuildBuildPlan.sort_by_load_order #1
+       (map (fn name => (HolbuildBuildPlan.external_load_order name, LoadTheory name))
+            (HolbuildBuildPlan.direct_external_theories plan node) @
+        map (fn name => (HolbuildBuildPlan.external_load_order name, LoadLibrary name))
+            (HolbuildBuildPlan.direct_external_libs plan node) @
+        map (fn dep => (HolbuildBuildPlan.load_order plan dep, LoadObject (object dep)))
+            (List.filter loadable_project_dep deps)))
+
+fun preload_loads root plan node =
+  ordered_loads plan node (fn dep => root_relative root (load_stem dep)) (project_preload_deps plan node)
+
+fun load_name (LoadTheory name) = name
+  | load_name (LoadLibrary name) = name
+  | load_name (LoadObject stem) = stem
+
+(* What an object manifest loads before the node's own source. *)
+fun manifest_loads plan node =
+  map load_name (ordered_loads plan node load_stem (HolbuildBuildPlan.direct_project_deps plan node))
+
+(* Where a preload asks the parent to take the deps heap it saved, and waits
+   until the parent removes the request (with_deps_heap_capture). *)
+fun deps_heap_capture_request deps_loaded = deps_loaded ^ ".capture"
+
+(* Where that preload lists, before it asks, the modules HOL refused that
+   the deps heap may require (module_loader_line). *)
+fun deps_heap_refused_modules deps_loaded = deps_loaded ^ ".refused"
+
+(* Compiles [code] when HOL's module helper, once loaded, has the [values].
+   It restates some of the helper's functions; a helper they don't match
+   fails to compile them and keeps its own. *)
+fun if_theory_modules_has values code =
+  "val _ = case #lookupStruct PolyML.globalNameSpace \"TheoryModules\" of " ^
+  "NONE => () | SOME modules => " ^
+  "if List.all (Option.isSome o #lookupVal (PolyML.NameSpace.Structures.contents modules)) " ^
+  HolbuildToolchain.sml_list values ^ " then " ^
+  "(CompilerSpecific.quietbind " ^ HolbuildToolchain.sml_string code ^ " handle _ => ()) else ();"
+
+(* A preload's line after its loads (and after the deps heap's save, so
+   that the heap holds what it did without it): how many theories its
+   process loaded from their modules (hits), from their .dat files
+   (misses) and how many modules it wrote, as HOL's theory module cache
+   counts them, printed as holmodhitn, holmodmissn and holmodwriten phases
+   (hol_log_phases).  Without HOL's module cache it prints nothing. *)
+val module_statistics_line =
+  if_theory_modules_has ["statistics"]
+    ("val _ = let val {hits, misses, writes} = TheoryModules.statistics () in " ^
+     "TextIO.output (TextIO.stdErr, \"holbuild hol-phases holmodhitn=\" ^ Int.toString hits ^ " ^
+     "\" holmodmissn=\" ^ Int.toString misses ^ \" holmodwriten=\" ^ Int.toString writes ^ \"\\n\") end;")
+
+(* The deps heap keeps only the toolchain's load path, not the project's
+   directories HOL put there: other trees of the project resume from it.
+   The save's time is printed as a holsave phase (hol_log_phases); the
+   timing binds nothing, so the heap holds what it did without it.  With
+   CAPTURE, the child then waits for the parent to hash the heap before it
+   runs any script code.  The wait comes after the save, so it isn't in the
+   heap and needs no key of its own. *)
+fun write_preload capture load_lines deps_loaded deps_ok path =
+  let
+    val save = save_deps_heap_expr {label = "deps_loaded", output = deps_loaded, ok_text = deps_ok}
+    val request = HolbuildToolchain.sml_string (deps_heap_capture_request deps_loaded)
+    val refused = HolbuildToolchain.sml_string (deps_heap_refused_modules deps_loaded)
+    (* A list left by an earlier run goes, even where the loader's lines
+       didn't compile. *)
+    val list_refused =
+      "val _ = OS.FileSys.remove " ^ refused ^ " handle OS.SysErr _ => ();\n" ^
+      "val _ = if Option.isSome (#lookupVal PolyML.globalNameSpace \"holbuild_unreleased_modules\") then " ^
+      "CompilerSpecific.quietbind " ^
+      HolbuildToolchain.sml_string
+        ("val _ = case !holbuild_unreleased_modules of [] => () | ids => " ^
+         "let val out = TextIO.openOut " ^ refused ^ " in " ^
+         "List.app (fn id => TextIO.output (out, id ^ \"\\n\")) ids; TextIO.closeOut out end;") ^
+      " else ();"
+    val wait =
+      "val _ = (TextIO.closeOut (TextIO.openOut " ^ request ^ "); " ^
+      "while OS.FileSys.access (" ^ request ^ ", []) do OS.Process.sleep (Time.fromMilliseconds 5));"
+    val lines = runtime_line () ::
+                (load_lines @
+                 [checkpoint_save_runtime_line (),
+                  "val _ = let val start = Time.now () in " ^
+                  "HolbuildCheckpointSaveRuntime.with_toolchain_load_path (fn () => " ^ save ^ "); " ^
+                  "TextIO.output (TextIO.stdErr, \"holbuild hol-phases holsave=\" ^ " ^
+                  "LargeInt.toString (LargeInt.max (0, Time.toMilliseconds (Time.- (Time.now (), start)))) ^ \"\\n\") end;",
+                  module_statistics_line] @
+                 (if capture then [list_refused, wait] else []))
+  in
+    write_text path (String.concatWith "\n" lines ^ "\n")
+  end
+
+fun write_plain_preload load_lines path =
+  write_text path (String.concatWith "\n" (runtime_line () :: load_lines @ [module_statistics_line]) ^ "\n")
+
+(* Where a promoting preload saves its transient heap: in the stage, which
+   the parent clears of it once the child has ended (run_theory_action). *)
+fun promote_scratch_path preload = preload ^ ".promote.save"
+
+(* The local heap in use from which a preload is promoted: 1 GiB, or
+   HOLBUILD_PROMOTE_PRELOAD_BYTES for tests. *)
+fun promote_preload_threshold () =
+  case Option.mapPartial Int.fromString (OS.Process.getEnv "HOLBUILD_PROMOTE_PRELOAD_BYTES") of
+      SOME bytes => bytes
+    | NONE => 1073741824
+
+(* A theory without checkpoints keeps its preloaded ancestors in Poly/ML's
+   local heap, which --maxheap limits, and which a large preload can leave
+   too little of for the script: a build's deps heap save moves them out of
+   it (save_deps_checkpoint), as any saveChild promotes what it saves to
+   permanent space.  So once the loads hold the threshold or more, this
+   preload saves a transient child heap the same way, with or without
+   modules, and removes it at once: the promoted data stays in memory,
+   nothing reads the file.  Poly/ML promotes once it has opened the file,
+   before writing it, so a failed write leaves the data promoted if the
+   file exists, and a failed open leaves the preload as it was.  The
+   child's log says what was in use, whether it was promoted, and which
+   step (write, fileSize, remove) failed.  A later saveChild here would
+   name the removed file as its parent, so only a theory that saves no
+   checkpoint promotes. *)
+fun write_promoting_preload load_lines path =
+  let
+    val scratch = HolbuildToolchain.sml_string (promote_scratch_path path)
+    val promote =
+      String.concat
+        ["val _ = let\n",
+         "  val {sizeHeap, sizeHeapFreeLastGC, ...} = PolyML.Statistics.getLocalStats ()\n",
+         "  val in_use = sizeHeap - sizeHeapFreeLastGC\n",
+         "  val threshold : LargeInt.int = ", Int.toString (promote_preload_threshold ()), "\n",
+         "  fun report text = TextIO.output (TextIO.stdErr, \"holbuild preload in_use=\" ^ LargeInt.toString in_use ^ \" threshold=\" ^ LargeInt.toString threshold ^ \" \" ^ text ^ \"\\n\")\n",
+         "  fun seconds (a, b) = Real.fmt (StringCvt.FIX (SOME 3)) (Time.toReal (Time.- (b, a)))\n",
+         "  val step = ref \"write\"\n",
+         "  fun promote () =\n",
+         "    let\n",
+         "      val share = HolbuildRuntime.deps_save_shares true\n",
+         "      val save = case HolbuildRuntime.save_child_with_modules of\n",
+         "                     SOME save => if share then PolyML.SaveState.saveChild else save\n",
+         "                   | NONE => PolyML.SaveState.saveChild\n",
+         "      val t0 = Time.now ()\n",
+         "      val _ = if share then PolyML.shareCommonData PolyML.rootFunction else ()\n",
+         "      val t1 = Time.now ()\n",
+         "      val _ = OS.FileSys.remove ", scratch, " handle OS.SysErr _ => ()\n",
+         "      val _ = save (", scratch, ", HolbuildRuntime.save_hierarchy_depth ())\n",
+         "      val _ = step := \"fileSize\"\n",
+         "      val size = OS.FileSys.fileSize ", scratch, "\n",
+         "      val _ = step := \"remove\"\n",
+         "      val _ = OS.FileSys.remove ", scratch, "\n",
+         "    in\n",
+         "      report (\"promoted share=\" ^ Bool.toString share ^ \" share_s=\" ^ seconds (t0, t1) ^\n",
+         "              \" save_s=\" ^ seconds (t1, Time.now ()) ^ \" size=\" ^ Position.toString size)\n",
+         "    end\n",
+         "    handle OS.SysErr (msg, SOME err) =>\n",
+         "      if List.exists (fn e => e = err)\n",
+         "           ([Posix.Error.nospc, Posix.Error.fbig, Posix.Error.acces, Posix.Error.perm, Posix.Error.rofs, Posix.Error.io] @\n",
+         "            List.mapPartial Posix.Error.syserror [\"EDQUOT\"])\n",
+         "      then let\n",
+         "             val promoted = !step <> \"write\" orelse (OS.FileSys.access (", scratch, ", []) handle OS.SysErr _ => false)\n",
+         "           in\n",
+         "             OS.FileSys.remove ", scratch, " handle OS.SysErr _ => ();\n",
+         "             report ((if promoted then \"promoted, then \" else \"not promoted: \") ^ !step ^ \" failed: \" ^ msg)\n",
+         "           end\n",
+         "      else raise OS.SysErr (msg, SOME err)\n",
+         "in\n",
+         "  if in_use < threshold then report \"not promoted\" else promote ()\n",
+         "end;"]
+  in
+    write_text path (String.concatWith "\n" (runtime_line () :: load_lines @ [module_statistics_line, promote]) ^ "\n")
+  end
+
+(* HOL's theory exporter enables generated HTML documentation by default.  A
+   holbuild child runs in a disposable stage and these files are not build
+   artifacts, so generating them only adds pretty-printing and I/O to the
+   critical export path.  Keep this policy in its own first-loaded file: unlike
+   the regular preload, it must also run when a child resumes from any saved
+   checkpoint.  The trace was renamed in HOL, so tolerate either spelling. *)
+val child_policy_traces = ["TheoryPP.include_docs", "TheoryPP.include_html_docs"]
+
+fun module_stores () =
+  HolbuildCache.theory_modules_dir
+    (Path.mkAbsolute {path = HolbuildCacheConfig.cache_root (), relativeTo = FS.getDir ()})
+
+(* Each HOL toolchain keeps its modules in its own directory, named by its
+   HOL directory.  A worker may trust any HOL repository, and a toolchain's
+   module writer runs that toolchain's code, so it must not be able to put
+   a module where another toolchain loads from.  On a worker the HOL
+   directory is named by the toolchain's repository, commit and kernel. *)
+fun module_store_id holdir =
+  HolbuildHash.string_sha256 (Path.mkAbsolute {path = holdir, relativeTo = FS.getDir ()})
+
+(* The toolchain's exact key (HolbuildToolchain.toolchain_key), hashed once
+   per process for each HOL directory and kernel, as a build keys its
+   actions by the toolchain's files as they were when it started. *)
+val module_store_keys : (string * string) list ref = ref []
+
+fun module_store_key tc =
+  let val toolchain = #holdir tc ^ "\n" ^ HolbuildToolchain.kernel_variant_name (#kernel_variant tc)
+  in
+    case List.find (fn (t, _) => t = toolchain) (!module_store_keys) of
+        SOME (_, key) => key
+      | NONE =>
+          let val key = HolbuildToolchain.toolchain_key tc
+          in module_store_keys := (toolchain, key) :: !module_store_keys; key end
+  end
+
+(* The v3, v4 and v5 stores use the HOL directory and the exact toolchain
+   key: rebuilding HOL in the same directory can change its base state id.
+   Each new prefix isolates the store from older workers that can still
+   replace modules in the previous ones.  Remote lookups keep using
+   module_remote_key. *)
+fun exact_module_store prefix tc =
+  Path.concat (module_stores (),
+               prefix ^ HolbuildHash.string_sha256
+                          (Path.mkAbsolute {path = #holdir tc, relativeTo = FS.getDir ()} ^ "\n" ^
+                           module_store_key tc))
+
+fun module_store tc = exact_module_store "v5-" tc
+
+(* Older exact stores' prefixes, newest first. *)
+val legacy_exact_module_store_prefixes = ["v4-", "v3-"]
+fun module_store_v2 holdir = Path.concat (module_stores (), "v2-" ^ module_store_id holdir)
+
+(* Held by the worker process whose writer is filling a store
+   (write_missing_modules); the cache cap's sweep leaves that store alone. *)
+val module_store_writer_lock = "writer.lock"
+
+(* Older HOL installations lack some of what a child uses.  Compile [code]
+   only after checking that [name] has the optional [values]. *)
+fun if_structure_has name values code =
+  "val _ = case #lookupStruct PolyML.globalNameSpace " ^ HolbuildToolchain.sml_string name ^ " of " ^
+  "NONE => () | SOME found => " ^
+  "if List.all (Option.isSome o #lookupVal (PolyML.NameSpace.Structures.contents found)) " ^
+  "[" ^ String.concatWith ", " (map HolbuildToolchain.sml_string values) ^ "] then " ^
+  "CompilerSpecific.quietbind " ^ HolbuildToolchain.sml_string code ^ " else ();"
+
+(* The ids, in hex, of the modules HOL refused that the loader below
+   couldn't release (unreleased_modules_line), which a deps heap saved
+   with modules would require. *)
+val unreleased_modules_line = "val holbuild_unreleased_modules = ref ([] : string list);"
+
+(* HOL's theory loader, except for a module HOL refuses (one whose
+   theory's .dat file, hence its file name, is unchanged, but whose
+   parents' kernel entries differ here).  HOL keeps such a module loaded,
+   so a deps heap saved with modules would require it, though nothing
+   uses it; and it writes the theory's module again, under the same name,
+   with another id, over the file other heaps require.  Here the module is
+   released before HOL loads the theory (its data stays, copied into the
+   process's heap), and HOL is told it found no module, so it loads the
+   theory from its .dat and leaves the file alone.  A module Poly/ML can't
+   release is recorded in holbuild_unreleased_modules.  RELEASE is the
+   function releasing it. *)
+fun module_loader_line release =
+  if_theory_modules_has ["found", "usable", "report_refused"]
+    ("val _ = let " ^
+     "val loader = !Meta.moduleSourceLoader " ^
+     "fun hex id = String.concat (map (fn b => StringCvt.padLeft #\"0\" 2 (Word8.toString b)) " ^
+     "(Word8Vector.foldr op:: [] id)) " ^
+     "fun release base = case List.find (fn (b, _) => b = base) (!TheoryModules.found) of " ^
+     "SOME (_, f as {module = SOME m, ...}) => " ^
+     "if TheoryModules.usable m then () " ^
+     "else ((" ^ release ^ " (#id m) " ^
+     "handle e as Interrupt => PolyML.Exception.reraise e " ^
+     "| _ => holbuild_unreleased_modules := hex (#id m) :: !holbuild_unreleased_modules); " ^
+     "TheoryModules.report_refused (#1 (#header f)); " ^
+     "TheoryModules.found := map (fn (b, g) => if b = base then " ^
+     "(b, {module = NONE, refused = false, header = #header f, dat_digest = #dat_digest f}) " ^
+     "else (b, g)) (!TheoryModules.found)) " ^
+     "| _ => () " ^
+     "in Meta.moduleSourceLoader := (fn use => fn file => " ^
+     "((if OS.Path.ext file <> SOME \"sig\" andalso String.isSuffix \"Theory.sml\" file " ^
+     "then release (OS.Path.base file) else ()); loader use file)) end;")
+
+(* The child policy's theory-module lines.  A remote action only reads the
+   host's modules: the worker writes them (fill_module_store).  quietbind
+   runs only the first declaration of its code, so each policy is one
+   declaration; the loader's runs once the configuration has loaded HOL's
+   module helper. *)
+fun module_policy {remote, store, base_state} =
+  let
+    val configure =
+      "Meta.configureTheoryModuleCache {directory = " ^
+      HolbuildToolchain.sml_string store ^ ", base_state = " ^
+      HolbuildToolchain.sml_string base_state ^ "}"
+  in
+    (if remote then
+       if_structure_has "Meta" ["configureTheoryModuleCache", "theoryModuleWriteLimit"]
+         ("val _ = (Meta.theoryModuleWriteLimit := 0; " ^ configure ^ ");")
+     else if_structure_has "Meta" ["configureTheoryModuleCache"] ("val _ = " ^ configure ^ ";")) ^ "\n" ^
+    unreleased_modules_line ^ "\n" ^
+    module_loader_line
+      (* Tests make it fail (HOLBUILD_TEST_RELEASE_MODULE_FAILS). *)
+      (if OS.Process.getEnv "HOLBUILD_TEST_RELEASE_MODULE_FAILS" = SOME "1"
+       then "(fn _ => raise Fail \"releaseModule\")"
+       else "PolyML.SaveState.releaseModule")
+  end
+
+(* Runs [call] on HOL's trace structure, ignoring an unknown trace.  The
+   traces moved from Feedback to HOLFlags; naming the structure at run time
+   keeps either HOL from compiling a name it lacks. *)
+fun trace_line call =
+  "val _ = CompilerSpecific.quietbind (\"val _ = (\" ^ " ^
+  "(if Option.isSome (#lookupStruct PolyML.globalNameSpace \"HOLFlags\") then \"HOLFlags\" else \"Feedback\") ^ " ^
+  HolbuildToolchain.sml_string ("." ^ call ^ " handle _ => ());") ^ ");"
+
+(* Whether theory children time their source loads (holbuild_runtime.sml's
+   source-load timing): set by HOLBUILD_TIMING_SOURCE_LOADS=1 on the client,
+   whose exported specs carry it as option source-load-timing, and by that
+   option in exec-action. *)
+val source_load_timing_option = ref false
+fun timing_source_loads () =
+  !source_load_timing_option orelse OS.Process.getEnv "HOLBUILD_TIMING_SOURCE_LOADS" = SOME "1"
+
+(* A timed child whose heap already holds the runtime (a resume) starts its
+   source-load report here: it may compile no runtime and load nothing.  A
+   fresh child has no runtime yet, and starts it when it compiles one. *)
+val start_source_load_report_line =
+  "val _ = if Option.isSome (#lookupStruct PolyML.globalNameSpace \"HolbuildRuntime\") " ^
+  "then CompilerSpecific.quietbind \"val _ = HolbuildRuntime.timing_source_loads ();\" else ();\n"
+
+(* Wraps load and qload, top-level and Meta's, so that one finding no file
+   writes HOL's message on a line of its own, when the child's environment
+   asks for it (report_missing_loads): HOL writes none for a quiet load, and
+   a message after output left unterminated starts no line.  A heap the
+   wrapped names were saved in keeps them, so they are wrapped once, and a
+   child whose environment doesn't ask writes nothing more than HOL. *)
+val missing_loads_line =
+  let
+    val messages = HolbuildToolchain.sml_list missing_file_messages
+    val env = HolbuildToolchain.sml_string report_missing_loads_env
+    val code =
+      ["structure HolbuildMissingLoads = struct " ^
+       "val load = Meta.load val qload = Meta.qload " ^
+       "fun reporting f name = f name handle e as Fail msg => " ^
+       "((if OS.Process.getEnv " ^ env ^ " = SOME \"1\" andalso " ^
+       "List.exists (fn m => String.isPrefix m msg) " ^ messages ^ " " ^
+       "then (TextIO.flushOut TextIO.stdOut; TextIO.output (TextIO.stdErr, \"\\n\" ^ msg ^ \"\\n\"); " ^
+       "TextIO.flushOut TextIO.stdErr) else ()); PolyML.Exception.reraise e) end",
+       "structure Meta = struct open Meta " ^
+       "val load = HolbuildMissingLoads.reporting HolbuildMissingLoads.load " ^
+       "val qload = HolbuildMissingLoads.reporting HolbuildMissingLoads.qload end",
+       "val load = Meta.load",
+       "val qload = Meta.qload"]
+  in
+    "val _ = if Option.isSome (#lookupStruct PolyML.globalNameSpace \"HolbuildMissingLoads\") then () else (" ^
+    String.concatWith "; " (map (fn c => "CompilerSpecific.quietbind " ^ HolbuildToolchain.sml_string c) code) ^
+    ");\n"
+  end
+
+(* HOL with artifact layouts (HOL#2131) writes a directory's products where
+   its layout maps that directory.  The layout a child would otherwise take
+   from HOLOBJROOT, HOLSRCROOT or a project file could map the stage
+   anywhere, so the child maps it to STAGE/.hol, where HOL without layouts
+   writes them too: STAGE/.hol/objs holds the exported theory and
+   dependencies outside the stage keep their .hol/objs.  A tracing kernel's
+   child keeps HOL's legacy layout instead: under a layout, the path a proof
+   trace records for a proof exported to its own file is absolute, so the
+   theory's trace would differ with the action root.  The child configures
+   it after HOL, which configures it at startup and again after loading a
+   saved state. *)
+fun artifact_layout_line tc stage =
+  if_structure_has "HFS_NameMunge" ["configure"]
+    ("val _ = HFS_NameMunge.configure " ^
+     (if HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc) then "NONE"
+      else "(SOME {srcroot = " ^ HolbuildToolchain.sml_string stage ^
+           ", objroot = " ^ HolbuildToolchain.sml_string (Path.concat(stage, ".hol")) ^ "})") ^ ";")
+
+(* The policy file PATH of a child run in the stage holding it.  A
+   speculative child (pipelined builds) configures no theory module cache,
+   so nothing it compiles is published there; a remote one only reads
+   it (module_policy). *)
+fun write_child_policy_with {module_cache = use_module_cache} tc path =
+  let
+    val store = module_store tc
+    val module_cache =
+      module_policy {remote = HolbuildActionSandbox.active (), store = store,
+                     base_state = HolbuildToolchain.base_state tc}
+  in
+    (* The cache sweeps evict the stores used least recently, and reading
+       modules leaves a store's time alone. *)
+    if use_module_cache then HolbuildCache.touch store else ();
+    write_text path
+      ("(* HOL discovers sibling stages at startup; they can disappear during a load. *)\n" ^
+       "val _ = Meta.loadPath := List.filter (fn dir => not " ^
+       "(String.isSubstring \"/.holbuild/stage/\" (dir ^ \"/\"))) (!Meta.loadPath);\n" ^
+       artifact_layout_line tc (FS.fullPath (Path.dir path)) ^ "\n" ^
+       String.concat
+         (map (fn trace => trace_line ("set_trace " ^ HolbuildToolchain.sml_string trace ^ " 0") ^ "\n")
+              child_policy_traces) ^ (if use_module_cache then module_cache else "") ^ "\n" ^
+       (if !report_missing_loads then missing_loads_line else "") ^
+       (if timing_source_loads () then start_source_load_report_line else ""))
+  end
+
+fun write_child_policy tc path = write_child_policy_with {module_cache = true} tc path
+
+(* Checkpoints are saved with the child policy in effect.  A `run --from`
+   session loads these lines so it exports theories as a plain run does. *)
+val child_policy_reset_lines =
+  map (fn trace => trace_line ("reset_trace " ^ HolbuildToolchain.sml_string trace))
+      child_policy_traces
+
+fun generated_metadata_report_lines {parents_report, mldeps_report} =
+  let
+    val parent_lines =
+      case parents_report of
+          NONE => []
+        | SOME report_path =>
+            ["val _ = HolbuildRuntime.write_parent_report " ^ HolbuildToolchain.sml_string report_path ^ ";"]
+    val mldep_lines =
+      case mldeps_report of
+          NONE => []
+        | SOME report_path =>
+            ["val _ = HolbuildRuntime.write_mldeps_report " ^ HolbuildToolchain.sml_string report_path ^ ";"]
+  in
+    parent_lines @ mldep_lines
+  end
+
+fun export_theory_if_needed_line sig_path =
+  "val _ = HolbuildRuntime.export_theory_if_needed " ^ HolbuildToolchain.sml_string sig_path ^ ";"
+
+(* Export now seals a theory in current HOL versions, so the source child
+   captures metadata and exports, but never loads the generated theory module. *)
+(* The exporter is the child's last file, so the child's peak resident set
+   size is known there: it records /proc/self/status's VmHWM line beside
+   itself, where it can, for a remote worker's result record. *)
+val peak_rss_report_name = "holbuild-peak-rss.txt"
+
+fun peak_rss_report_line path =
+  String.concat
+    ["val _ = let fun find s = case TextIO.inputLine s of NONE => \"\" ",
+     "| SOME l => if String.isPrefix \"VmHWM:\" l then l else find s; ",
+     "val s = TextIO.openIn \"/proc/self/status\"; val l = find s before TextIO.closeIn s; ",
+     "val out = TextIO.openOut ", HolbuildToolchain.sml_string path, " ",
+     "in TextIO.output (out, l); TextIO.closeOut out end handle _ => ();"]
+
+(* Where a pipelined theory child in STAGE copies its outline, ending with
+   the file `ready` (HolbuildDeferred.publish_outline). *)
+fun stage_outline_dir stage = Path.concat(stage, "holbuild-outline")
+
+(* The file a pipelined theory child in STAGE writes once it has rewritten
+   its theory data with its deferred proofs' dependencies
+   (HolbuildDeferred.finalize).  Until then the stage holds the outline's
+   data, which no commit may take. *)
+fun stage_finalized_marker stage = Path.concat(stage_outline_dir stage, "finalized")
+
+(* Why the pipelined theory child in STAGE published no outline, if it
+   withheld it (an oracle in scope). *)
+fun withheld_outline stage =
+  let val path = Path.concat(stage_outline_dir stage, "withheld")
+  in
+    if FS.access (path, []) handle OS.SysErr _ => false
+    then SOME (String.translate (fn #"\n" => "" | c => String.str c) (read_text path))
+    else NONE
+  end
+
+(* How many threads a pipelined theory child proves its deferred proofs
+   on: HOLBUILD_PROOF_THREADS, or else up to 4 of the build's jobs. *)
+val pipeline_proof_threads = ref 1
+
+(* A line of SML printing the time now, in milliseconds since the epoch, as
+   phase NAME of a "holbuild hol-phases" line (hol_log_phases).  It binds
+   nothing.  The mark starts a line of its own even after output the
+   script left unterminated. *)
+fun phase_mark_line name =
+  "val _ = (TextIO.output (TextIO.stdErr, \"\\nholbuild hol-phases " ^ name ^ "=\" ^ " ^
+  "LargeInt.toString (Time.toMilliseconds (Time.now ())) ^ \"\\n\"); TextIO.flushOut TextIO.stdErr);"
+
+(* This stage file runs after the preload, including on checkpoint resume. *)
+val script_start_file = "holbuild-script-start.sml"
+val generated_script_file = ".hol/holbuild-script.sml"
+
+fun write_theory_script_start path source_file =
+  (* QUse checks for parse errors after evaluating the translated declaration.
+     A recovered proof can run indefinitely before that check. *)
+  write_text path (String.concatWith "\n"
+    [phase_mark_line "holscriptstart",
+     "val _ = let",
+     "  val file = " ^ HolbuildToolchain.sml_string (Path.file source_file),
+     "  fun parse_error msg = (TextIO.print msg; OS.Process.exit OS.Process.failure)",
+     "  val input = HOLFileSys.openIn " ^ HolbuildToolchain.sml_string generated_script_file,
+     "  val {read, fileline, eof} = HOLSource.streamToReader {quietOpen = false, print = parse_error} file input",
+     "  fun line () = #line (fileline ()) + 1",
+     "in",
+     "  while not (eof ()) do (",
+     "    PolyML.compiler (read, [PolyML.Compiler.CPFileName file, PolyML.Compiler.CPLineNo line]) ();",
+     "    if !QUse.failOnError andalso QUse.hadError () then OS.Process.exit OS.Process.failure else ());",
+     "  HOLFileSys.closeIn input",
+     "end;", ""])
+
+(* The exporter marks when the script ended (holscriptend) and, unless
+   CHECK_ONLY, when the theory was exported (holexportend).
+   PIPELINED: whether the child defers its proofs (deferred_source), so it
+   publishes its outline after the export and then proves them.  CHECK_ONLY:
+   the child exports nothing, and only reports its peak memory. *)
+fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipelined, check_only} =
+  let
+    val peak_rss = peak_rss_report_line (Path.concat(Path.dir path, peak_rss_report_name))
+    val lines =
+      phase_mark_line "holscriptend" ::
+      (if check_only then [peak_rss] else
+      generated_metadata_report_lines {parents_report = parents_report,
+                                       mldeps_report = mldeps_report} @
+      [export_theory_if_needed_line sig_path] @
+      (if pipelined then
+         [phase_mark_line "holexportend",
+          "val _ = HolbuildDeferred.publish_outline {sig_path = " ^ HolbuildToolchain.sml_string sig_path ^
+          ", outline_dir = " ^ HolbuildToolchain.sml_string (stage_outline_dir (Path.dir path)) ^ "};",
+          "val _ = HolbuildDeferred.prove_all " ^ Int.toString (!pipeline_proof_threads) ^ ";",
+          "val _ = HolbuildDeferred.finalize " ^ HolbuildToolchain.sml_string sig_path ^ ";",
+          "val _ = HolbuildRuntime.write_text " ^
+            HolbuildToolchain.sml_string (stage_finalized_marker (Path.dir path)) ^ " \"\";"]
+       else
+         ["val _ = HolbuildRuntime.normalize_theory_export " ^ HolbuildToolchain.sml_string sig_path ^ ";",
+          phase_mark_line "holexportend"]) @
+      [peak_rss])
+  in
+    write_text path (String.concatWith "\n" lines ^ "\n")
+  end
+
+fun generated_outputs node =
+  let val generated = #generated (source_artifacts node)
+  in {sig_path = one_with_suffix ".sig" generated,
+      sml_path = one_with_suffix ".sml" generated}
+  end
+
+fun theory_outputs node =
+  let
+    val {sig_path, sml_path, ...} = generated_outputs node
+    val data_path = one_with_suffix ".dat" (#theory_data (source_artifacts node))
+    val objects = #objects (source_artifacts node)
+  in
+    {sig_path = sig_path, sml_path = sml_path, data_path = data_path,
+     script_uo = one_with_suffix (script_base node ^ ".uo") objects,
+     theory_ui = one_with_suffix ".ui" objects,
+     theory_uo = one_with_suffix (logical_name node ^ ".uo") objects}
+  end
+
+fun project_artifact_root project = HolbuildProject.artifact_root project
+
+datatype extra_output_owner = ExtraOutputOwner of
+  {package : string, source : string, logical : string}
+
+fun extra_output_owner node =
+  ExtraOutputOwner
+    {package = package node,
+     source = HolbuildBuildPlan.relative_path node,
+     logical = logical_name node}
+
+fun same_extra_output_owner
+      (ExtraOutputOwner {package = left_package, source = left_source, ...},
+       ExtraOutputOwner {package = right_package, source = right_source, ...}) =
+  left_package = right_package andalso left_source = right_source
+
+fun extra_output_owner_text (ExtraOutputOwner {package, source, logical}) =
+  package ^ ":" ^ logical ^ " (" ^ source ^ ")"
+
+fun extra_output_registry_path_exists path =
+  FS.access(path, []) handle OS.SysErr _ => false
+
+fun extra_output_registry_root project =
+  Path.concat(project_artifact_root project, ".holbuild/extra-outputs")
+
+fun extra_output_claim_path project output =
+  Path.concat(Path.concat(extra_output_registry_root project, "owners"),
+              HolbuildHash.string_sha256 output ^ ".owner")
+
+fun extra_output_action_path project node =
+  let
+    val ExtraOutputOwner {package, source, ...} = extra_output_owner node
+    val identity = package ^ "\000" ^ source
+  in
+    Path.concat(Path.concat(extra_output_registry_root project, "actions"),
+                HolbuildHash.string_sha256 identity ^ ".outputs")
+  end
+
+fun extra_output_owner_fields (ExtraOutputOwner {package, source, logical}) =
+  [package, source, logical]
+
+fun extra_output_claim_text owner output =
+  String.concatWith "\n"
+    ["holbuild-extra-output-owner-v1",
+     HolbuildAnalysisProtocol.join ("owner" :: extra_output_owner_fields owner),
+     HolbuildAnalysisProtocol.join ["path", output]] ^ "\n"
+
+fun parse_extra_output_claim path text =
+  case String.tokens (fn c => c = #"\n") text of
+      [version, owner_line, path_line] =>
+        (case (version, HolbuildAnalysisProtocol.split owner_line,
+                HolbuildAnalysisProtocol.split path_line) of
+             ("holbuild-extra-output-owner-v1", ["owner", package, source, logical],
+              ["path", output]) =>
+               (ExtraOutputOwner {package = package, source = source, logical = logical}, output)
+           | _ => raise Error ("invalid extra-output ownership record: " ^ path))
+    | _ => raise Error ("invalid extra-output ownership record: " ^ path)
+
+fun read_extra_output_claim project output =
+  let val path = extra_output_claim_path project output
+  in
+    if extra_output_registry_path_exists path then
+      let val (owner, recorded_output) = parse_extra_output_claim path (read_text path)
+      in
+        if recorded_output = output then SOME owner
+        else raise Error ("extra-output ownership record path mismatch: " ^ path)
+      end
+    else NONE
+  end
+
+fun extra_output_action_text owner outputs =
+  String.concatWith "\n"
+    (["holbuild-extra-output-action-v1",
+      HolbuildAnalysisProtocol.join ("owner" :: extra_output_owner_fields owner)] @
+     map (fn output => HolbuildAnalysisProtocol.join ["path", output]) outputs) ^ "\n"
+
+fun parse_extra_output_action path expected_owner text =
+  case String.tokens (fn c => c = #"\n") text of
+      version :: owner_line :: output_lines =>
+        (case (version, HolbuildAnalysisProtocol.split owner_line) of
+             ("holbuild-extra-output-action-v1", ["owner", package, source, logical]) =>
+               let
+                 val owner = ExtraOutputOwner {package = package, source = source, logical = logical}
+                 fun output line =
+                   case HolbuildAnalysisProtocol.split line of
+                       ["path", value] => value
+                     | _ => raise Error ("invalid extra-output action record: " ^ path)
+               in
+                 if same_extra_output_owner (owner, expected_owner) then map output output_lines
+                 else raise Error ("extra-output action record owner mismatch: " ^ path)
+               end
+           | _ => raise Error ("invalid extra-output action record: " ^ path))
+    | _ => raise Error ("invalid extra-output action record: " ^ path)
+
+fun recorded_extra_outputs project node =
+  let val path = extra_output_action_path project node
+  in
+    if extra_output_registry_path_exists path then
+      parse_extra_output_action path (extra_output_owner node) (read_text path)
+    else []
+  end
+
+fun member_string value values = List.exists (fn existing => existing = value) values
+
+(* A declared output with no claim is taken over, even if the file exists:
+   only this theory declares the path (validate_extra_output_ownership), and
+   a file there with no record is one the project's .holbuild no longer
+   knows, as after deleting .holbuild or copying the project. *)
+fun claim_extra_outputs project node outputs =
+  let
+    val owner = extra_output_owner node
+    val created = ref ([] : string list)
+    fun claim output =
+      let val path = extra_output_claim_path project output
+      in
+        case read_extra_output_claim project output of
+            NONE => (write_text path (extra_output_claim_text owner output);
+                     created := path :: !created)
+          | SOME existing =>
+              if same_extra_output_owner (owner, existing) then ()
+              else raise Error ("extra output is already owned: " ^ output ^ " by " ^
+                                extra_output_owner_text existing)
+      end
+  in
+    (List.app claim outputs)
+    handle e => (List.app remove_file (!created); raise e)
+  end
+
+(* Whether OWNER is a dependency's theory and OUTPUT is outside the project's
+   .holbuild/packages, so in the dependency's own sources (a checkout other
+   projects may share, an override path, HOL's tree), where 0.14.63 and
+   0.14.64 put its extra outputs.  Such a file is not this project's to
+   remove: the tree there may since track a file at that path. *)
+fun legacy_dependency_output project (ExtraOutputOwner {package, ...}) output =
+  package <> HolbuildProject.package_name (HolbuildProject.project_package project) andalso
+  not (String.isPrefix
+         (Path.concat(Path.concat(project_artifact_root project, ".holbuild/packages"), package ^ "/extra-outputs") ^ "/")
+         output)
+
+fun release_extra_output project owner strict output =
+  let val claim_path = extra_output_claim_path project output
+  in
+    case read_extra_output_claim project output of
+        SOME existing =>
+          if same_extra_output_owner (owner, existing) then
+            ((if legacy_dependency_output project owner output then () else remove_file output);
+             remove_file claim_path)
+          else if strict then
+            raise Error ("refusing to remove extra output owned by " ^
+                         extra_output_owner_text existing ^ ": " ^ output)
+          else ()
+      | NONE =>
+          if strict andalso not (legacy_dependency_output project owner output) andalso
+             extra_output_registry_path_exists output then
+            raise Error ("extra output has no ownership record; refusing to remove: " ^ output)
+          else ()
+  end
+
+fun record_materialized_extra_outputs project node outputs =
+  let
+    val owner = extra_output_owner node
+    val previous = recorded_extra_outputs project node
+    val obsolete = List.filter (fn output => not (member_string output outputs)) previous
+    val _ = List.app (release_extra_output project owner true) obsolete
+    val action_path = extra_output_action_path project node
+  in
+    if null outputs then remove_file action_path
+    else write_text action_path (extra_output_action_text owner outputs)
+  end
+
+(* Drops the ownership claims and action records of the theories of
+   PACKAGES, whose extra-output roots were just emptied
+   (reset_extra_output_roots): they are about files from another source of
+   the package. *)
+fun drop_extra_output_records project packages =
+  let
+    fun record_package path =
+      case String.tokens (fn c => c = #"\n") (read_text path) of
+          _ :: owner_line :: _ =>
+            (case HolbuildAnalysisProtocol.split owner_line of
+                 "owner" :: package :: _ => SOME package
+               | _ => NONE)
+        | _ => NONE
+    (* A directory that can't be read, or a record, fails the reset, which
+       the next locked command then redoes. *)
+    fun drop_in dir =
+      if not (extra_output_registry_path_exists dir) then ()
+      else
+        let
+          val stream = FS.openDir dir
+          fun names acc =
+            case FS.readDir stream of
+                NONE => acc
+              | SOME name => names (Path.concat(dir, name) :: acc)
+          val paths = (names [] before FS.closeDir stream)
+                      handle e => (FS.closeDir stream handle _ => (); raise e)
+          fun drop path =
+            case record_package path of
+                SOME package =>
+                  if member_string package packages then FS.remove path else ()
+              | NONE => ()
+        in
+          List.app drop paths
+        end
+        handle OS.SysErr (msg, _) => raise Error ("could not drop the extra-output records in " ^ dir ^ ": " ^ msg)
+             | IO.Io {name, cause, ...} =>
+                 raise Error ("could not read " ^ name ^ ": " ^ General.exnMessage cause)
+    val root = extra_output_registry_root project
+  in
+    drop_in (Path.concat(root, "owners"));
+    drop_in (Path.concat(root, "actions"))
+  end
+
+(* Under the project lock, before planning: empties each dependency's
+   extra-output root that isn't current (HolbuildSourceIndex.extra_output_root_current)
+   and drops its theories' ownership records, then records the identity of
+   its source, last, so a reset cut short is redone.  The names of the
+   packages whose roots it emptied. *)
+fun reset_extra_output_roots project graph =
+  List.mapPartial
+    (fn package =>
+       case HolbuildProject.package_extra_output_root package of
+           NONE => NONE
+         | SOME root =>
+             if HolbuildSourceIndex.extra_output_root_current package root then NONE
+             else
+               let val name = HolbuildProject.package_name package
+               in
+                 HolbuildRemoveTree.remove root;
+                 if extra_output_registry_path_exists root then
+                   raise Error ("could not empty the extra-output directory " ^ root)
+                 else ();
+                 drop_extra_output_records project [name];
+                 HolbuildGenerators.ensure_dir root;
+                 write_text (HolbuildSourceIndex.extra_output_root_marker root)
+                   (HolbuildSourceIndex.extra_output_root_identity package);
+                 SOME name
+               end)
+    (HolbuildProjectGraph.packages graph)
+
+fun clean_registered_extra_outputs project plan node =
+  let
+    val owner = extra_output_owner node
+    val recorded = recorded_extra_outputs project node
+    val current = source_extra_output_paths plan node
+    val unrecorded = List.filter (fn output => not (member_string output recorded)) current
+    val _ = List.app (release_extra_output project owner true) recorded
+    val _ = List.app (release_extra_output project owner false) unrecorded
+  in
+    remove_file (extra_output_action_path project node)
+  end
+
+end

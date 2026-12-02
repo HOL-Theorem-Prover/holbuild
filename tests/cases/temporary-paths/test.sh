@@ -57,6 +57,7 @@ use "sml/stat_cache.sml";
 use "sml/fs_cache_backend.sml";
 use "sml/remote_cache.sml";
 use "sml/cache_archive.sml";
+use "sml/build_exec_base.sml";
 use "sml/build_exec.sml";
 
 val failures = ref ([] : string list);

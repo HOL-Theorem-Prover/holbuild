@@ -1,0 +1,1315 @@
+structure HolbuildBuildExecWorkerInputs =
+struct
+local
+  open HolbuildBuildExecBase
+       HolbuildBuildExecCheckpointStorage
+       HolbuildBuildExecTheoryCache
+       HolbuildBuildExecProofSetup
+       HolbuildBuildExecTheoryActions
+       HolbuildBuildExecLocalBuild
+       HolbuildBuildExecScheduling
+       HolbuildBuildExecRemoteClient
+in
+datatype action_failure =
+    ProofFailure
+  | TacticTimeoutFailure
+  | MemoryFailure
+  | InputMissing of string list  (* "theory <input_key>" or "blob <sha256>", each missing; one at least *)
+  | PublishFailure
+  | ToolchainFailure
+  | DiskFailure
+  | SpecRejected
+  | InternalFailure
+  | UnavailableFailure  (* the remote cache didn't answer; not the action's fault *)
+  | ScriptFailure  (* a run's script failed or left a declared output unwritten *)
+  | TimeoutFailure  (* a run outlasted its option timeout *)
+  | AheadAbandoned  (* a load ahead of late parents stopped; built plain later *)
+
+exception ActionFailed of action_failure * string
+
+fun failure_name ProofFailure = "proof"
+  | failure_name TacticTimeoutFailure = "tactic-timeout"
+  | failure_name MemoryFailure = "memory"
+  | failure_name (InputMissing _) = "input-missing"
+  | failure_name PublishFailure = "publish"
+  | failure_name ToolchainFailure = "toolchain"
+  | failure_name DiskFailure = "disk"
+  | failure_name SpecRejected = "spec-rejected"
+  | failure_name InternalFailure = "internal"
+  | failure_name UnavailableFailure = "unavailable"
+  | failure_name ScriptFailure = "script"
+  | failure_name TimeoutFailure = "timeout"
+  | failure_name AheadAbandoned = "ahead-abandoned"
+
+(* 1 is final, 2 retries on more memory, 3 retries or resubmits, 4 rejects. *)
+fun failure_exit_code ProofFailure = 1
+  | failure_exit_code TacticTimeoutFailure = 1
+  | failure_exit_code ScriptFailure = 1
+  | failure_exit_code TimeoutFailure = 1
+  | failure_exit_code MemoryFailure = 2
+  | failure_exit_code SpecRejected = 4
+  | failure_exit_code _ = 3
+
+fun reject_spec msg = raise ActionFailed (SpecRejected, msg)
+
+type spec_file = {path : string, sha256 : string, size : string}
+
+type action_spec =
+  {version : string, runtime : string,
+   toolchain : {git : string, rev : string, kernel : string},
+   input_key : string, action_text_sha256 : string, deps_key : string,
+   package : string, logical : string,
+   source : spec_file,
+   inputs : spec_file list, libraries : spec_file list,
+   deps : {target : string, stem : string, key : string} list,
+   libs : {target : string, stem : string, suffix : string, loads : string list} list,
+   orders : {target : string, order : HolbuildBuildPlan.load_order} list,
+   loads : theory_load list,
+   outputs : {sig_path : string, sml_path : string, data_path : string},
+   extra_outputs : string list,
+   proof_steps : bool, tactic_timeout : real option,
+   heavy_tactic_timeout : real option option, new_ir : bool,
+   theorem_checkpoints : bool, checkpoint_target : bool, skip_checkpoints : bool, promote_preload : bool,
+   check_only : bool, no_checkpoint_saves : bool,
+   checkpoint_seconds : real, force : bool, trace_steps : bool,
+   pipeline : bool, tool_cache : string option, scratch_inputs : string list, source_load_timing : bool,
+   install_dependencies_first : bool, action_text : string}
+
+(* A spec's lines, and the text after its SECTION line. *)
+fun split_spec_text section text =
+  let val marker = "\n" ^ section ^ "\n"
+      val (head, rest) = Substring.position marker (Substring.full text)
+  in
+    if Substring.size rest = 0 then reject_spec ("spec has no " ^ section ^ " section")
+    else (Substring.string head, Substring.string (Substring.triml (size marker) rest))
+  end
+
+fun target_name text =
+  case String.fields (fn c => c = #":") text of
+      [package, logical] =>
+        if package <> "" andalso logical <> "" then (package, logical)
+        else reject_spec ("malformed target " ^ text)
+    | _ => reject_spec ("malformed target " ^ text)
+
+fun spec_key_value text =
+  case Substring.position "=" (Substring.full text) of
+      (key, value) =>
+        if Substring.size value = 0 then reject_spec ("malformed spec line: " ^ text)
+        else (Substring.string key, Substring.string (Substring.triml 1 value))
+
+fun spec_toolchain line (git, rev, kernel) =
+  case (spec_key_value git, spec_key_value rev, spec_key_value kernel) of
+      (("git", g), ("rev", r), ("kernel", k)) => {git = g, rev = r, kernel = k}
+    | _ => reject_spec ("malformed toolchain line: " ^ line)
+
+fun spec_load_order text (tier, package, dir) =
+  let fun field "." = "" | field value = value
+  in
+    case Int.fromString tier of
+        SOME n =>
+          if n >= 0 andalso Int.toString n = tier then
+            {target = text, order = {tier = n, package = field package, dir = field dir,
+                                     file = #2 (target_name text)}}
+          else reject_spec ("malformed load order tier: " ^ tier)
+      | NONE => reject_spec ("malformed load order tier: " ^ tier)
+  end
+
+fun spec_bool name text =
+  case text of "true" => true | "false" => false
+     | _ => reject_spec ("option " ^ name ^ " is not a boolean: " ^ text)
+
+fun parse_action_spec text : action_spec =
+  let
+    val (head, action_text) = split_spec_text "action-text" text
+    val lines = List.filter (fn line => line <> "") (String.fields (fn c => c = #"\n") head)
+    val _ =
+      case lines of
+          first :: _ => if first = action_spec_header then ()
+                        else reject_spec ("not an ActionSpec: " ^ HolbuildHash.quote first)
+        | [] => reject_spec "empty spec"
+    val values = ref ([] : (string * string) list)
+    val toolchain = ref NONE
+    val target = ref NONE
+    val source = ref NONE
+    val inputs = ref []
+    val libraries = ref []
+    val deps = ref []
+    val libs = ref []
+    val orders = ref []
+    val loads = ref []
+    val outputs = ref ([] : (string * string) list)
+    val extra_outputs = ref []
+    fun push r x = r := x :: !r
+    val key_value = spec_key_value
+    fun line text =
+      case String.tokens (fn c => c = #" ") text of
+          ["toolchain", git, rev, kernel] => toolchain := SOME (spec_toolchain text (git, rev, kernel))
+        | ["target", t] => target := SOME t
+        | ["source", package, path, sha256, size] =>
+            source := SOME (package, {path = path, sha256 = sha256, size = size})
+        | ["file", "input", path, sha256, size] => push inputs {path = path, sha256 = sha256, size = size}
+        | ["file", "library", path, sha256, size] => push libraries {path = path, sha256 = sha256, size = size}
+        | ["dep", "theory", t, stem, key] => push deps {target = t, stem = stem, key = key}
+        | "lib" :: t :: stem :: suffix :: lib_loads =>
+            push libs {target = t, stem = stem, suffix = suffix, loads = lib_loads}
+        | ["order", t, tier, package, dir] => push orders (spec_load_order t (tier, package, dir))
+        | ["load", "theory", name] => push loads (LoadTheory name)
+        | ["load", "library", name] => push loads (LoadLibrary name)
+        | ["load", "object", stem] => push loads (LoadObject stem)
+        | ["output", "extra", decl] => push extra_outputs decl
+        | ["output", role, path] => push outputs (role, path)
+        | ["option", option] =>
+            let val (key, value) = key_value ("option " ^ option)
+            in
+              if key = "option cached-proofs" then
+                reject_spec "cached-proofs was removed; proofs must run through the kernel"
+              else push values (key, value)
+            end
+        | [single] => push values (key_value single)
+        | _ => reject_spec ("unknown spec line: " ^ text)
+    val _ = List.app line (tl lines)
+    fun value key =
+      case List.find (fn (k, _) => k = key) (!values) of
+          SOME (_, v) => v
+        | NONE => reject_spec ("spec has no " ^ key)
+    fun output role =
+      case List.find (fn (r, _) => r = role) (!outputs) of
+          SOME (_, path) => path
+        | NONE => reject_spec ("spec has no output " ^ role)
+    val (package, logical) =
+      target_name (case !target of SOME t => t | NONE => reject_spec "spec has no target")
+    val (source_package, source_file) =
+      case !source of SOME s => s | NONE => reject_spec "spec has no source"
+    val _ = if source_package = package then ()
+            else reject_spec "the source's package is not the target's"
+    val tactic_timeout =
+      case parse_timeout_text (value "option tactic-timeout") of
+          SOME timeout => timeout
+        | NONE => reject_spec "malformed option tactic-timeout"
+    (* A spec without the line, as default builds and older clients write,
+       means the default heavy budget (heavy_budget). *)
+    val heavy_tactic_timeout =
+      case List.find (fn (k, _) => k = "option heavy-tactic-timeout") (!values) of
+          NONE => NONE
+        | SOME (_, v) =>
+            (case parse_timeout_text v of
+                 SOME timeout => SOME timeout
+               | NONE => reject_spec "malformed option heavy-tactic-timeout")
+  in
+    {version = value "holbuild-version", runtime = value "holbuild-runtime",
+     toolchain = (case !toolchain of SOME t => t | NONE => reject_spec "spec has no toolchain"),
+     input_key = value "input-key", action_text_sha256 = value "action-text-sha256",
+     deps_key = value "deps-key", package = package, logical = logical,
+     source = source_file, inputs = rev (!inputs), libraries = rev (!libraries),
+     deps = rev (!deps), libs = rev (!libs), orders = rev (!orders), loads = rev (!loads),
+     outputs = {sig_path = output "sig", sml_path = output "sml", data_path = output "dat"},
+     extra_outputs = rev (!extra_outputs),
+     proof_steps = spec_bool "proof-steps" (value "option proof-steps"),
+     tactic_timeout = tactic_timeout,
+     heavy_tactic_timeout = heavy_tactic_timeout,
+     new_ir = spec_bool "new-ir" (value "option new-ir"),
+     theorem_checkpoints =
+       (case List.find (fn (k, _) => k = "option theorem-checkpoints") (!values) of
+            SOME (_, v) => spec_bool "theorem-checkpoints" v
+          | NONE => true),
+     checkpoint_target =
+       (case List.find (fn (k, _) => k = "option checkpoint-target") (!values) of
+            SOME (_, v) => spec_bool "checkpoint-target" v
+          | NONE => false),
+     skip_checkpoints =
+       (case List.find (fn (k, _) => k = "option skip-checkpoints") (!values) of
+            SOME (_, v) => spec_bool "skip-checkpoints" v
+          | NONE => false),
+     promote_preload =
+       (case List.find (fn (k, _) => k = "option promote-preload") (!values) of
+            SOME (_, v) => spec_bool "promote-preload" v
+          | NONE => false),
+     check_only =
+       (case List.find (fn (k, _) => k = "option check-only") (!values) of
+            SOME (_, v) => spec_bool "check-only" v
+          | NONE => false),
+     no_checkpoint_saves =
+       (case List.find (fn (k, _) => k = "option no-checkpoint-saves") (!values) of
+            SOME (_, v) => spec_bool "no-checkpoint-saves" v
+          | NONE => false),
+     checkpoint_seconds =
+       (case List.find (fn (k, _) => k = "option checkpoint-seconds") (!values) of
+            SOME (_, v) =>
+              (case HolbuildTheoryCacheManifest.parse_nonnegative_finite_real_text v of
+                   SOME seconds => seconds
+                 | NONE => reject_spec ("malformed option checkpoint-seconds: " ^ v))
+          | NONE => default_checkpoint_seconds),
+     force =
+       (case List.find (fn (k, _) => k = "option force") (!values) of
+            SOME (_, v) => spec_bool "force" v
+          | NONE => false),
+     trace_steps =
+       (case List.find (fn (k, _) => k = "option trace-steps") (!values) of
+            SOME (_, v) => spec_bool "trace-steps" v
+          | NONE => false),
+     pipeline =
+       (case List.find (fn (k, _) => k = "option pipeline") (!values) of
+            SOME (_, v) => spec_bool "pipeline" v
+          | NONE => false),
+     tool_cache =
+       (case List.find (fn (k, _) => k = "option tool-cache") (!values) of
+            SOME (_, name) =>
+              if plain_file_name name then SOME name
+              else reject_spec ("malformed option tool-cache: " ^ HolbuildHash.quote name)
+          | NONE => NONE),
+     (* In the order the client gave them: values holds the lines reversed. *)
+     scratch_inputs = rev (List.mapPartial (fn (k, v) => if k = "option scratch-input" then SOME v else NONE) (!values)),
+     source_load_timing =
+       (case List.find (fn (k, _) => k = "option source-load-timing") (!values) of
+            SOME (_, v) => spec_bool "source-load-timing" v
+          | NONE => false),
+     install_dependencies_first =
+       (case List.find (fn (k, _) => k = "option install-dependencies-first") (!values) of
+            SOME (_, v) => spec_bool "install-dependencies-first" v
+          | NONE => false),
+     action_text = action_text}
+  end
+
+(* The values of TEXT's lines that start with PREFIX. *)
+fun text_values text prefix =
+  List.mapPartial
+    (fn line => if String.isPrefix prefix line then SOME (String.extract(line, size prefix, NONE)) else NONE)
+    (String.fields (fn c => c = #"\n") text)
+
+fun action_text_values (spec : action_spec) prefix = text_values (#action_text spec) prefix
+
+fun action_text_value spec key =
+  case action_text_values spec (key ^ "=") of
+      [value] => value
+    | _ => reject_spec ("the action text has no single " ^ key ^ " line")
+
+(* Step 1: the spec is for this holbuild, intact, and of an action a worker
+   may run. *)
+fun escapes path =
+  Path.isAbsolute path orelse List.exists (fn c => c = "..") (String.fields (fn c => c = #"/") path)
+
+fun sha256_text text =
+  size text = 64 andalso CharVector.all (fn c => Char.isDigit c orelse (c >= #"a" andalso c <= #"f")) text
+
+fun verify_action_spec (spec : action_spec) =
+  let
+    val text_hash = HolbuildToolchain.hash_text (#action_text spec)
+    fun check ok msg = if ok then () else reject_spec msg
+    (* The extra inputs are the files the action text names with their
+       hashes: a manifest input by its path in the package, a script's by its
+       path from the script's directory. *)
+    val script_dir = Path.dir (#path (#source spec))
+    fun named prefix base =
+      map (fn value =>
+             case rev (String.fields (fn c => c = #"@") value) of
+                 hash :: (rel as _ :: _) =>
+                   let val rel = String.concatWith "@" (rev rel)
+                   in (normalize_path (if base = "" then rel else Path.concat(base, rel)), hash) end
+               | _ => reject_spec ("malformed action text line " ^ prefix ^ value))
+          (action_text_values spec prefix)
+    val text_inputs = named "extra_dep=" "" @ named "source_extra_dep=" script_dir
+    val spec_inputs = map (fn {path, sha256, ...} => (normalize_path path, sha256)) (#inputs spec)
+    fun contains xs x = List.exists (fn y => y = x) xs
+    fun same_files (xs, ys) = List.all (contains ys) xs andalso List.all (contains xs) ys
+    (* A direct project dependency is a theory with this key or a library;
+       a HOL dependency has no key. *)
+    fun direct_dep_ok dep_line =
+      case String.fields (fn c => c = #"@") dep_line of
+          [target, key] =>
+            (case List.find (fn {target = t, ...} => t = target) (#deps spec) of
+                 SOME {key = spec_key, ...} => spec_key = key
+               | NONE => List.exists (fn {target = t, ...} => t = target) (#libs spec))
+        | _ => true
+  in
+    check (#version spec = HolbuildVersion.version)
+      ("spec is for holbuild " ^ #version spec ^ ", this is " ^ HolbuildVersion.version);
+    check (#runtime spec = runtime_identity ()) "spec is for different holbuild runtime sources";
+    check (#kernel (#toolchain spec) = "stdknl") "spec is for a tracing kernel";
+    check (not (#trace_steps spec) orelse #proof_steps spec) "trace-steps requires proof-steps";
+    check (sha256_text (#deps_key spec)) "deps-key is not a SHA-256";
+    check (List.all (sha256_text o #key) (#deps spec)) "a dependency's key is not a SHA-256";
+    (* File hashes name blobs in the cache, so they must not be paths. *)
+    check (List.all (sha256_text o #sha256) (#source spec :: #inputs spec @ #libraries spec))
+      "a file's SHA-256 is malformed";
+    check (List.all sha256_text (#scratch_inputs spec))
+      "the scratch input's SHA-256 is malformed";
+    check (text_hash = #input_key spec) "the action text does not hash to input-key";
+    check (#action_text_sha256 spec = text_hash) "action-text-sha256 does not match the action text";
+    check (action_text_value spec "package" = #package spec) "the action text names another package";
+    check (action_text_value spec "logical" = #logical spec) "the action text names another theory";
+    check (action_text_value spec "source" = #path (#source spec)) "the action text names another source";
+    check (action_text_value spec "source-sha256" = #sha256 (#source spec))
+      "the source's SHA-256 does not match the action text";
+    check (action_text_value spec "cache" = "true") "the action sets cache = false";
+    check (action_text_value spec "always_reexecute" = "false") "the action sets always_reexecute";
+    check (List.all direct_dep_ok (action_text_values spec "dep="))
+      "a dependency's key does not match the action text";
+    check (same_files (text_inputs, spec_inputs)) "the extra inputs do not match the action text";
+    check (same_files (action_text_values spec "source_extra_output=", #extra_outputs spec))
+      "the extra outputs do not match the action text";
+    check (List.all (fn {suffix, ...} => suffix = ".ui" orelse suffix = ".uo") (#libs spec))
+      "a library manifest is neither .ui nor .uo";
+    List.app (fn path => check (not (escapes path)) ("path " ^ path ^ " leaves the action root"))
+      (#package spec :: #logical spec :: map (#1 o target_name o #target) (#deps spec) @
+       map (#1 o target_name o #target) (#libs spec) @
+       #path (#source spec) :: #extra_outputs spec @ map #path (#inputs spec @ #libraries spec) @
+       map #stem (#deps spec) @ map #stem (#libs spec) @
+       List.filter (CharVector.exists (fn c => c = #"/")) (List.concat (map #loads (#libs spec))) @
+       [#sig_path (#outputs spec), #sml_path (#outputs spec), #data_path (#outputs spec)]);
+    (* The worker keeps what a spec writes between actions, by path: each
+       lies where clients put it, under one spelling, outside the rest of
+       .holbuild, which is the worker's. *)
+    let
+      fun under dirs path =
+        path = normalize_path path andalso List.exists (fn dir => String.isPrefix (".holbuild/" ^ dir ^ "/") path) dirs
+      val {sig_path, sml_path, data_path} = #outputs spec
+      val stem = drop_suffix ".dat" data_path
+    in
+      check (List.all (under ["action-src"] o #path) (#libraries spec))
+        "a library file is not a canonical action-src path";
+      check (List.all (under ["obj", "packages"]) (data_path :: map #stem (#deps spec) @ map #stem (#libs spec)))
+        "an object is not a canonical path under .holbuild/obj or .holbuild/packages";
+      check (String.isSuffix ".dat" data_path andalso sig_path = stem ^ ".sig" andalso sml_path = stem ^ ".sml")
+        "the outputs are not one theory's"
+    end
+  end
+
+(* The extra-inputs key the build plan records for checkpoint keys, from the
+   extra-input lines of the action text, which name the same bytes. *)
+fun spec_inputs_key (spec : action_spec) =
+  let
+    val lines =
+      List.filter
+        (fn line => List.exists (fn prefix => String.isPrefix prefix line)
+                      ["extra_dep_decl=", "extra_dep=", "source_extra_dep_decl=", "source_extra_dep="])
+        (String.fields (fn c => c = #"\n") (#action_text spec))
+  in
+    case lines of
+        [] => NONE
+      | _ => SOME (HolbuildToolchain.hash_text
+                     (String.concatWith "\n" ("holbuild-extra-inputs-v1" :: lines) ^ "\n"))
+  end
+
+fun action_source_path package path =
+  normalize_path (String.concatWith "/" [".holbuild/action-src", package, path])
+
+(* What a worker restores for a spec: library sources and load manifests,
+   and the theories it needs from the cache. *)
+type spec_deps =
+  {libraries : spec_file list,
+   deps : {target : string, stem : string, key : string} list,
+   libs : {target : string, stem : string, suffix : string, loads : string list} list,
+   orders : {target : string, order : HolbuildBuildPlan.load_order} list}
+
+fun theory_spec_deps (spec : action_spec) : spec_deps =
+  {libraries = #libraries spec, deps = #deps spec, libs = #libs spec, orders = #orders spec}
+
+(* The stem and load order of a theory or library the spec names, the first
+   stem given for a name winning.  Built once per spec: a hydrate resolves
+   every dependency's parents in it. *)
+fun spec_resolver (spec : spec_deps) =
+  let
+    fun lookup pairs =
+      List.foldl (fn ((name, value), dict) => insert_first_string_dict (dict, name, value))
+        (Binarymap.mkDict String.compare) pairs
+    val stems =
+      lookup (map (fn {target, stem, ...} => (#2 (target_name target), stem)) (#deps spec) @
+              map (fn {target, stem, ...} => (#2 (target_name target), stem)) (#libs spec))
+    val orders = lookup (map (fn {target, order} => (#2 (target_name target), order)) (#orders spec))
+    fun order name =
+      case Binarymap.peek (orders, name) of
+          SOME order => order
+        | NONE => reject_spec ("spec has no load order for " ^ name)
+  in
+    fn name => Option.map (fn stem => (stem, order name)) (Binarymap.peek (stems, name))
+  end
+
+(* The spec's theory action, its checkpoints keyed on DEPS_KEY, preloading
+   LOADS. *)
+fun spec_theory_action root (spec : action_spec) {deps_key, loads} : theory_action =
+  let
+    val package = #package spec
+    val path = #path (#source spec)
+    val script_dir = case Path.dir path of "" => "" | dir => normalize_path dir
+  in
+    {input_key = #input_key spec,
+     deps_key = deps_key,
+     inputs_key = spec_inputs_key spec,
+     package = package,
+     logical = #logical spec,
+     relative_path = path,
+     source_file = in_root root (action_source_path package path),
+     source_name =
+       (case action_text_values spec "source-name=" of
+            [] => HolbuildBuildPlan.default_source_name package path
+          | [name] => name
+          | _ => reject_spec "the action text has more than one source-name line"),
+     script_dir = script_dir,
+     inputs = map (fn {path, ...} => {path = path, from = in_root root (action_source_path package path)}) (#inputs spec),
+     loads = loads,
+     outputs = #outputs spec,
+     extra_outputs = #extra_outputs spec}
+  end
+
+fun spec_policy (spec : action_spec) =
+  let val timeout = effective_tactic_timeout (#proof_steps spec) (#tactic_timeout spec)
+  in
+  CheckpointPolicy {checkpoint = not (#skip_checkpoints spec),
+                    theorem_checkpoints = not (#skip_checkpoints spec) andalso #theorem_checkpoints spec,
+                    checkpoint_saves = not (#no_checkpoint_saves spec),
+                    checkpoint_target = #checkpoint_target spec andalso not (#check_only spec),
+                    checkpoint_seconds = #checkpoint_seconds spec,
+                    proof_steps = #proof_steps spec,
+                    new_ir = #new_ir spec,
+                    tactic_timeout = timeout,
+                    heavy_tactic_timeout = heavy_budget (#heavy_tactic_timeout spec) timeout,
+                    trace_steps = #trace_steps spec,
+                    repl_on_failure = false,
+                    trknl = false,
+                    promote_preload = #promote_preload spec,
+                    check_only = #check_only spec}
+  end
+
+(* SPEC's theory action, with its script at SOURCE_FILE here. *)
+fun spec_action_here (spec : action_spec) source_file : theory_action =
+  let
+    val {input_key, deps_key, inputs_key, package, logical, relative_path, source_name, script_dir, inputs,
+         loads, outputs, extra_outputs, ...} = spec_theory_action "" spec {deps_key = "", loads = []}
+  in
+    {input_key = input_key, deps_key = deps_key, inputs_key = inputs_key, package = package, logical = logical,
+     relative_path = relative_path, source_file = source_file, source_name = source_name, script_dir = script_dir,
+     inputs = inputs, loads = loads, outputs = outputs, extra_outputs = extra_outputs}
+  end
+
+(* The failure_spans of the theory of SPEC, whose script is SOURCE_FILE here. *)
+fun spec_failure_spans spec source_file = action_failure_spans (spec_policy spec) (spec_action_here spec source_file)
+
+(* As remote_proof_failure, from the theory's action SPEC alone, with no
+   plan, for its script at SOURCE_FILE here and its SPANS. *)
+fun spec_proof_failure project (spec : action_spec) source_file spans {kind, log_sha256} =
+  let
+    val log = current_build_log (current_log_dir (project_artifact_root project) (#package spec) (#logical spec))
+    fun diagnose () =
+      case detail_time_phase "build.remote_failure.log" (fn () => fetch_remote_log log log_sha256) of
+          NONE => NONE
+        | SOME log => SOME (remote_proof_error (spec_policy spec) (spec_action_here spec source_file) log (spans ()) kind)
+  in
+    detail_time_phase "build.remote_failure.report" (fn () => diagnose () handle Error _ => NONE)
+  end
+
+val no_space = HolbuildCacheTransfer.no_space
+(* A failed child's log is no evidence of a full disk either way: it is on
+   that filesystem, and a handled checkpoint write failure warns into it. *)
+val out_of_space = HolbuildCacheTransfer.out_of_space
+
+(* Whether a worker's disk counts as full: below the floor, or unable to
+   take a small write.  The write alone can miss a full disk that another
+   process has just freed a little of. *)
+fun disk_full dir = HolbuildCacheTransfer.below_disk_floor dir orelse out_of_space dir
+
+(* A full disk is a disk failure, whichever step hit it.  A failed download
+   need not say so (curl reports only a failed write, or leaves a short
+   file), so the cache root is probed too. *)
+fun classify_failure failure msg =
+  (if String.isSubstring no_space msg orelse disk_full (cache_root ()) then DiskFailure
+   else failure, msg)
+
+fun action_failed failure msg = ActionFailed (classify_failure failure msg)
+
+(* A worker keeps the spec's sources and libraries in its local blob store,
+   so it fetches each once rather than once per action.  One no cache entry
+   names is evicted on its own when least recently used
+   (local_cache_families).  The spec names each blob, so its read is
+   required (HolbuildRemoteCache.required). *)
+fun fetch_spec_blob remote {hash, dst} =
+  let
+    val cache = cache_root ()
+    fun fetch_remote () =
+      case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.fetch_unlisted_blob remote {hash = hash, dst = dst}) of
+          HolbuildCacheBackend.Hit =>
+            (case HolbuildCache.publish_blob cache {hash = hash, src = dst} of
+                 HolbuildCacheBackend.Conflict msg => warn ("could not keep blob " ^ hash ^ ": " ^ msg)
+               | HolbuildCacheBackend.AlreadyPresent => HolbuildCache.touch (HolbuildCache.blob_path cache hash)
+               | _ => ())
+        | HolbuildCacheBackend.Miss => raise ActionFailed (InputMissing ["blob " ^ hash], "blob " ^ hash ^ " is not in the cache")
+        | HolbuildCacheBackend.Corrupt msg => raise action_failed InternalFailure ("cannot fetch blob " ^ hash ^ ": " ^ msg)
+  in
+    ensure_parent dst;
+    case HolbuildCache.fetch_blob cache {hash = hash, dst = dst} of
+        HolbuildCacheBackend.Hit => HolbuildCache.touch (HolbuildCache.blob_path cache hash)
+      | _ => fetch_remote ()
+  end
+
+(* The text of blob HASH, as fetch_spec_blob would leave it at DST: read
+   once from the local cache when it holds it intact, without writing DST. *)
+fun fetch_spec_text remote {hash, dst} =
+  let
+    val blob = HolbuildCache.blob_path (cache_root ()) hash
+    fun fetched () = (fetch_spec_blob remote {hash = hash, dst = dst}; read_text dst)
+  in
+    case SOME (read_text blob) handle IO.Io _ => NONE of
+        SOME text =>
+          if HolbuildHash.string_sha256 text = hash then (HolbuildCache.touch blob; text)
+          else fetched ()
+      | NONE => fetched ()
+  end
+
+(* Restores a theory the action depends on, or the action's own entry, into
+   the directory FILES, writing its load manifests with the spec's stems in
+   the action root NAMED, where its files are loaded from.  Returns the
+   local cache manifest it restored, what its .uo was generated from, its
+   .sig blob's hash and the .sml text written. *)
+fun restore_spec_theory_in remote {files, named} resolver {key, subject, stem, extra_outputs, requested_timeout} =
+  let
+    val cache = cache_root ()
+    val entry =
+      checked_cache_entry false
+        {root = cache, input_key = key, subject = subject,
+         expected_extra_outputs = extra_outputs,
+         requested_timeout = requested_timeout, require_trace = false}
+    val manifest_text = #manifest_text entry
+    fun resolve name = Option.map (fn (s, order) => (in_root named s, order)) (resolver name)
+    val stem_path = in_root files stem
+    val written = ref {parents = [] : string list, mldeps = [] : string list}
+    fun write_manifests metadata =
+      (written := metadata;
+       write_root_object_manifest (stem_path ^ ".ui") [in_root named stem ^ ".sig"];
+       write_root_object_manifest (stem_path ^ ".uo")
+         (generated_theory_loads resolve metadata @ [in_root named stem ^ ".sml"]))
+    val {sml_text, ...} =
+      install_cache_entry
+        {copy = fn hash => fn dst => fetch_spec_blob remote {hash = hash, dst = dst},
+         sml_text = fn hash => fn dst => fetch_spec_text remote {hash = hash, dst = dst},
+         object = place_root_object,
+         (* The fetches refreshed every blob the entry names. *)
+         refresh = fn () => HolbuildCache.touch (HolbuildCache.action_manifest cache key)}
+        key subject entry
+        {outputs = {sig_path = stem_path ^ ".sig", sml_path = stem_path ^ ".sml", data_path = stem_path ^ ".dat"},
+         (* Apart from the sources, so a restored output never replaces an
+            input the action fetched by its hash; the build reads none. *)
+         extra_destination = fn decl =>
+           if escapes decl then raise Error ("cache entry " ^ key ^ " has an extra output outside the action root: " ^ decl)
+           else in_root files (normalize_path (String.concatWith "/" [".holbuild/action-extra", key, decl])),
+         write_manifests = write_manifests}
+      handle e as ActionFailed (InputMissing _, _) =>
+        (ignore (drop_cache_manifest_if_unchanged cache key manifest_text);
+         raise e)
+  in
+    {manifest_text = manifest_text, metadata = !written,
+     sig_hash = #sig_hash (#blobs entry), sml_text = sml_text}
+  end
+
+fun restore_spec_theory remote root = restore_spec_theory_in remote {files = root, named = root}
+
+(* Whether a theory's .dat, given by the parent hashes it records, records
+   the dependency as a parent. *)
+fun records_parent recorded ({target, ...} : {target : string, stem : string, key : string}) =
+  Option.isSome (Binarymap.peek (recorded, theory_name_from_logical (#2 (target_name target))))
+
+(* A worker's local copy of an entry goes out of date when the remote's entry
+   for its key changes.  This drops the local copies of the spec's
+   dependencies selected by wanted whose outputs differ from the remote's,
+   so that the next restore takes the remote's; true when it dropped one.
+   With revalidate, the remote cache checks each entry with its origin
+   first (HolbuildRemoteCache.revalidating). *)
+fun drop_stale_dep_copies revalidate remote (spec : spec_deps) wanted =
+  let
+    val checks = map (fn dep => (dep, ref false)) (List.filter wanted (#deps spec))
+    fun read f = if revalidate then HolbuildRemoteCache.revalidating f else f ()
+  in
+    parallel_all remote_probe_width
+      (fn (dep, dropped) =>
+          dropped := HolbuildRemoteCache.required (fn () => read (fn () => drop_local_copy_if_stale remote (#key dep))))
+      checks;
+    List.exists (fn (_, dropped) => !dropped) checks
+  end
+
+(* The dependencies a restored or built .dat records as parents. *)
+fun dat_records_parent path = records_parent (parse_dat_parent_hashes (read_dat_header path))
+
+(* The spec's dependencies by the name a .dat records its parents under. *)
+fun deps_by_parent_name (spec : spec_deps) =
+  List.foldl
+    (fn (dep as {target, ...}, dict) =>
+        let val name = theory_name_from_logical (#2 (target_name target))
+        in Binarymap.insert (dict, name, dep :: getOpt (Binarymap.peek (dict, name), [])) end)
+    (Binarymap.mkDict String.compare) (#deps spec)
+
+(* Each restored theory's .dat records the hashes of its parents' .dat
+   files, RECORDED; every parent the spec places must match, as DAT_HASH
+   gives a stem's .dat hash. *)
+fun parent_hashes_match by_name dat_hash recorded =
+  List.all (fn (name, hash) =>
+               List.all (fn {stem, ...} => dat_hash stem = SOME hash) (getOpt (Binarymap.peek (by_name, name), [])))
+           recorded
+
+(* KNOWN gives the hash of a .dat the root lacks, by its path. *)
+fun spec_parent_hashes_match known root (spec : spec_deps) data_path =
+  let val dat_hashes = new_file_hash_cache ()
+  in
+    parent_hashes_match (deps_by_parent_name spec)
+      (fn stem =>
+          let val path = in_root root (stem ^ ".dat")
+          in case known path of SOME hash => SOME hash | NONE => cached_file_hash dat_hashes path end)
+      (Binarymap.listItems (parse_dat_parent_hashes (read_dat_header data_path)))
+  end
+
+(* The time each step of a hydrate took, summed over repeats; exec-action
+   reports them beside its hydrate phase. *)
+val hydrate_steps = ref ([] : (string * LargeInt.int) list)
+
+fun hydrate_step name f =
+  let
+    val t0 = Time.now ()
+    fun record () =
+      let
+        val ms = Time.toMilliseconds (Time.-(Time.now (), t0))
+        val earlier = case List.find (fn (n, _) => n = name) (!hydrate_steps) of SOME (_, e) => e | NONE => 0
+      in
+        hydrate_steps := (name, earlier + ms) :: List.filter (fn (n, _) => n <> name) (!hydrate_steps)
+      end
+  in
+    (f () before record ()) handle e => (record (); raise e)
+  end
+
+(* Adds N to the count NAME among the hydrate's steps. *)
+fun hydrate_count name n =
+  let val earlier = case List.find (fn (m, _) => m = name) (!hydrate_steps) of SOME (_, e) => e | NONE => 0
+  in hydrate_steps := (name, earlier + LargeInt.fromInt n) :: List.filter (fn (m, _) => m <> name) (!hydrate_steps) end
+
+structure Resident = HolbuildActionResident
+
+val theory_suffixes = [".sig", ".sml", ".dat", ".tr.gz", ".ui", ".uo"]
+
+(* Removes what an entry of the action root's records stands for, and the
+   directories that leaves empty, which a cold root wouldn't have. *)
+(* The files an entry of the action root's records stands for, its extra
+   outputs aside. *)
+fun resident_files (path, entry) =
+  let
+    fun objects path = [path, hfs_remapped_path path]
+  in
+    case entry of
+        Resident.File _ => [path]
+      | Resident.Manifest _ => objects path
+      | _ => List.concat (map (fn suffix => objects (path ^ suffix)) theory_suffixes)
+  end
+
+fun remove_resident root (entry as (_, kind)) =
+  let
+    fun remove_empty dir =
+      if dir = root orelse not (String.isPrefix (root ^ "/") dir) then ()
+      else (FS.rmDir dir; remove_empty (Path.dir dir)) handle OS.SysErr _ => ()
+    fun remove path = (remove_file path; remove_empty (Path.dir path))
+    fun remove_extra key = remove_tree (in_root root (Path.concat (".holbuild/action-extra", key)))
+  in
+    List.app remove (resident_files entry);
+    case kind of
+        Resident.Theory {key, ...} => remove_extra key
+      | Resident.Scratch key => remove_extra key
+      | _ => ()
+  end
+
+(* Step 3: the caller's files, given as {hash, dst}, the spec's libraries
+   and library manifests from the spec, dependency theories from the cache;
+   the transfers run in parallel.  A worker's local copy of an entry goes
+   out of date when the remote's entry for its key changes; the remote's
+   replaces it for the dependencies selected by direct, which a build
+   records as parents even when their copies fit the rest, and for all of
+   them when one doesn't fit the others.
+
+   RESIDENT records what ROOT holds already (DESIGN.md, "Persistent action
+   root on workers"): an item installed from what the spec names is kept,
+   and an item the spec doesn't name is removed, so the root ends as an
+   empty one would; with LIGHT, that waits for the full install, but for
+   what stands in the way of a path the spec writes.  SCRATCH names the
+   stems, with their keys, the action writes besides its dependencies; they
+   are emptied for it.
+
+   With LIGHT, for an action that reads no dependency file when it resumes
+   from a heap that loaded them: the dependencies not kept are removed and
+   not installed, kept ones are not checked against the remote, and their
+   records, as an install would write
+   them, are returned with their load manifests' lines, for the early
+   cutoff and the parent checks; or, when one's .dat hash isn't known
+   without its .dat, all are installed and NONE returned, as it is without
+   LIGHT. *)
+fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) direct light =
+  let
+    val cache = cache_root ()
+    fun library {path, sha256, ...} = {hash = sha256, dst = in_root root path}
+    (* A path listed twice gets its last hash, as fetching in order would
+       leave it; fetch_unlisted_blob writes dst in place. *)
+    fun last_per_dst items =
+      #2 (List.foldr (fn (item as {dst, ...} : {hash : string, dst : string}, (seen, kept)) =>
+                         if Binaryset.member (seen, dst) then (seen, kept)
+                         else (Binaryset.add (seen, dst), item :: kept))
+                     (Binaryset.empty String.compare, []) items)
+    val files = last_per_dst (files @ map library (#libraries spec))
+    (* Whether the files an entry stands for are all there.  The records
+       alone can't tell: a file they keep may have gone since. *)
+    fun present paths =
+      case List.find (not o path_exists) paths of
+          NONE => true
+        | SOME path => (warn ("the action root lost " ^ path ^ ", which its records keep; restoring it"); false)
+    fun objects path = [path, hfs_remapped_path path]
+    fun fetch_file (file as {hash, dst}) =
+      if Resident.find resident dst = SOME (Resident.File hash) andalso present [dst] then Resident.want resident dst
+      else (fetch_spec_blob remote file; Resident.put resident dst (Resident.File hash))
+    fun lib_load load = if CharVector.exists (fn c => c = #"/") load then in_root root load else load
+    fun write_lib {stem, suffix, loads, ...} =
+      let
+        val path = in_root root (stem ^ suffix)
+        val lines = map lib_load loads
+        val sha = HolbuildHash.string_sha256 (manifest_text lines)
+      in
+        if Resident.find resident path = SOME (Resident.Manifest sha) andalso present (objects path)
+        then Resident.want resident path
+        else (ensure_parent path; write_root_object_manifest path lines; Resident.put resident path (Resident.Manifest sha))
+      end
+    val resolver = spec_resolver spec
+    fun resolve name = Option.map (fn (s, order) => (in_root root s, order)) (resolver name)
+    fun uo_lines stem metadata = generated_theory_loads resolve metadata @ [in_root root stem ^ ".sml"]
+    (* The hashes of the cache manifests the kept dependencies came from, by
+       the manifests' stat: holbuild's stat cache never returns a source's
+       hash from its stat, as a same-size write in one timestamp tick can
+       keep it; git's index scheme makes it safe for these files, which only
+       exec-action writes in its own cache: a stat is kept only when taken
+       before the read, equal after it, and older than the scan by more than
+       a second, so any later replacement shows in the stat. *)
+    val manifest_stats_file = Path.concat (cache, "action-manifest-stats")
+    val scan_ns = Time.toNanoseconds (Time.now ())
+    val known = ref NONE
+    (* Read when the first check starts; a damaged record only means the
+       manifests are hashed again. *)
+    fun load_known () =
+      if Option.isSome (!known) then ()
+      else known := SOME (!(#entries (HolbuildStatCache.load {path = manifest_stats_file}))
+                          handle _ => HolbuildStatCache.empty_entries ())
+    val seen = HolbuildStatCache.new_instance true (SOME manifest_stats_file) (HolbuildStatCache.empty_entries ())
+    fun see path entry =
+      HolbuildStatCache.with_lock seen (fn () => #entries seen := Binarymap.insert (!(#entries seen), path, entry))
+    fun trusted path entry =
+      HolbuildStatCache.with_lock seen (fn () =>
+        (#entries seen := Binarymap.insert (!(#entries seen), path, entry);
+         #hits seen := !(#hits seen) + 1))
+    fun source_sha key =
+      let val path = HolbuildCache.action_manifest cache key
+      in
+        case HolbuildStatCache.stat_ident path of
+            NONE => NONE
+          | SOME ident =>
+              case Option.mapPartial (fn entries => Binarymap.peek (entries, path)) (!known) of
+                  SOME (entry as (recorded, hash)) =>
+                    if HolbuildStatCache.same_ident (recorded, ident) then (trusted path entry; SOME hash)
+                    else hash_manifest key path ident
+                | NONE => hash_manifest key path ident
+      end
+    and hash_manifest key path ident =
+      Option.map
+        (fn text =>
+            let val hash = HolbuildHash.string_sha256 text
+            in
+              case HolbuildStatCache.stat_ident path of
+                  SOME after =>
+                    if HolbuildStatCache.same_ident (ident, after) andalso not (HolbuildPlanRecord.racy_at scan_ns ident)
+                    then see path (ident, hash)
+                    else ()
+                | NONE => ();
+              hash
+            end)
+        (HolbuildCache.get_action cache key)
+    (* A dependency installed from the local cache's current entry for its
+       key, with the .uo this spec would write, stays. *)
+    fun kept {target, stem, key} =
+      let val path = in_root root stem
+      in
+        case Resident.theory resident path of
+            SOME {target = t, key = k, source, parents, mldeps, ...} =>
+              t = target andalso k = key andalso source_sha key = SOME source andalso
+              Resident.file_hash resident (path ^ ".uo") =
+                SOME (HolbuildHash.string_sha256 (manifest_text (uo_lines stem {parents = parents, mldeps = mldeps}))) andalso
+              present (List.concat (map (fn suffix => objects (path ^ suffix)) [".sig", ".sml", ".dat", ".ui", ".uo"])) andalso
+              (Resident.want resident path; true)
+          | NONE => false
+      end
+    fun remove_old {stem, ...} =
+      let val path = in_root root stem
+      in Option.app (fn entry => remove_resident root (path, entry)) (Resident.find resident path) end
+    fun install {target, stem, key} =
+      let
+        val path = in_root root stem
+        val _ = ensure_parent path
+        val {manifest_text = source_text, metadata = metadata as {parents, mldeps}, sig_hash, sml_text} =
+          restore_spec_theory remote root resolver
+            {key = key, subject = target, stem = stem, extra_outputs = NONE, requested_timeout = NONE}
+        (* Those of Resident.hashed_suffixes: the .sml has its .dat path
+           written in, and the .ui and .uo are the manifests just written. *)
+        val hashes =
+          [sig_hash, HolbuildHash.string_sha256 sml_text,
+           HolbuildHash.string_sha256 (manifest_text [path ^ ".sig"]),
+           HolbuildHash.string_sha256 (manifest_text (uo_lines stem metadata))]
+      in
+        Resident.put resident path
+          (Resident.Theory {target = target, key = key, source = HolbuildHash.string_sha256 source_text,
+                            parents = parents, mldeps = mldeps, dat_hash = written_dat_hash (path ^ ".dat") sml_text,
+                            dat_parents = Binarymap.listItems (parse_dat_parent_hashes (read_dat_header (path ^ ".dat"))),
+                            hashes = hashes})
+      end
+    fun restorable f (dep as {target, key, ...}) =
+      HolbuildRemoteCache.required (fn () => f dep)
+      handle e as HolbuildRemoteCache.Unavailable _ => raise e
+           | e as ActionFailed (DiskFailure, _) => raise e
+           | e as ActionFailed (InternalFailure, _) => raise e
+           | e => raise action_failed (InputMissing ["theory " ^ key])
+                          ("dependency " ^ target ^ " (" ^ key ^ ") is not restorable from the cache: " ^
+                           General.exnMessage e)
+    (* Every dependency is tried, so a failure names each one missing, not
+       just the first: the batch is then resubmitted once for all of them. *)
+    fun restorable_all f deps =
+      let
+        val missing = Array.array (length deps, NONE)
+        fun restore (i, dep) =
+          restorable f dep handle ActionFailed (InputMissing items, msg) => Array.update (missing, i, SOME (items, msg))
+      in
+        transfer_all restore (ListPair.zip (List.tabulate (length deps, fn i => i), deps));
+        case List.mapPartial (fn x => x) (Array.foldr op:: [] missing) of
+            [] => ()
+          | found as (_, msg) :: rest =>
+              raise ActionFailed (InputMissing (List.concat (map #1 found)),
+                                  if null rest then msg else msg ^ " (and " ^ Int.toString (length rest) ^ " more)")
+      end
+    (* Removing a dependency's old copy removes the directories it leaves
+       empty, which may be the directory another install has just made; so
+       the old copies all go before the installs run in parallel. *)
+    fun restore_deps_now () =
+      let
+        val checks = map (fn dep => (dep, ref false)) (#deps spec)
+        val _ = hydrate_step "hydcheck" (fn () =>
+                  (load_known ();
+                   transfer_all (fn (dep, stale) => stale := not (restorable kept dep)) checks))
+        val stale = map #1 (List.filter (! o #2) checks)
+      in
+        hydrate_count "hydstatn" (HolbuildStatCache.with_lock seen (fn () => !(#hits seen) before #hits seen := 0));
+        hydrate_count "hydinstn" (length stale);
+        hydrate_step "hydinst" (fn () =>
+          (List.app (restorable remove_old) stale;
+           restorable_all install stale))
+      end
+    (* The dependencies whose .dat doesn't fit their parents', from the records. *)
+    fun misfits () =
+      hydrate_step "hydmisfit" (fn () =>
+        let
+          val by_name = deps_by_parent_name spec
+          fun dat_hash stem = Option.map #dat_hash (Resident.theory resident (in_root root stem))
+        in
+          List.filter
+            (fn {stem, ...} =>
+                not (parent_hashes_match by_name dat_hash
+                       (case Resident.theory resident (in_root root stem) of
+                            SOME {dat_parents, ...} => dat_parents
+                          | NONE => raise Error ("no record of dependency " ^ stem))))
+            (#deps spec)
+        end)
+    fun restore_deps () = hydrate_step "hyddeps" restore_deps_now
+    (* Kept local copies are trusted by their records here: the install
+       (install_light) checks them against the remote's entries, and its
+       records against these. *)
+    fun light_deps_now () =
+      let
+        val checks = map (fn dep => (dep, ref false)) (#deps spec)
+        val _ = hydrate_step "hydcheck" (fn () =>
+                  (load_known ();
+                   transfer_all (fn (dep, stale) => stale := not (restorable kept dep)) checks))
+        val stale = map #1 (List.filter (! o #2) checks)
+        val records = Resident.empty ()
+        val unknown = ref false
+        val manifests = ref (Binarymap.mkDict String.compare)
+        val manifests_lock = Mutex.mutex ()
+        fun add_manifest (file, lines) =
+          (Mutex.lock manifests_lock;
+           manifests := Binarymap.insert (!manifests, file, lines);
+           Mutex.unlock manifests_lock)
+        fun record {target, stem, key} =
+          let
+            val path = in_root root stem
+            (* The remote's manifest is read, not copied with its blobs, as
+               checked_cache_entry would copy them. *)
+            val source_text =
+              case HolbuildCache.get_action cache key of
+                  SOME text => text
+                | NONE =>
+                    case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key) of
+                        SOME text => text
+                      | NONE => raise Error ("cache entry " ^ key ^ " not found")
+            (* As checked_cache_entry does, a manifest with a transient stage
+               mldep is dropped, so a retry finds the remote's entry. *)
+            val _ =
+              case transient_stage_mldep_in_manifest source_text of
+                  SOME dep => transient_cache_manifest_error cache key (HolbuildCache.action_manifest cache key)
+                                source_text dep
+                | NONE => ()
+            val {sig_hash, sml_hash, parents, mldeps, ...} =
+              cache_manifest_blobs_from_lines key (cache_manifest_lines source_text)
+            val fetched = in_root root (".holbuild/light-" ^ sml_hash)
+            (* A local manifest whose blob is gone is dropped, as the full
+               restore drops it, so a retry finds the remote's entry. *)
+            val sml_text =
+              replace_all cache_sml_token (path ^ ".dat")
+                (fetch_spec_text remote {hash = sml_hash, dst = fetched} before remove_file fetched)
+              handle e as ActionFailed (InputMissing _, _) =>
+                (ignore (drop_cache_manifest_if_unchanged cache key source_text); raise e)
+            val ui = [path ^ ".sig"]
+            val uo = uo_lines stem {parents = parents, mldeps = mldeps}
+          in
+            case theory_sml_hash_literal sml_text of
+                NONE => unknown := true
+              | SOME dat_hash =>
+                  (Resident.put records path
+                     (Resident.Theory {target = target, key = key, source = HolbuildHash.string_sha256 source_text,
+                                       parents = parents, mldeps = mldeps, dat_hash = dat_hash, dat_parents = [],
+                                       hashes = [sig_hash, HolbuildHash.string_sha256 sml_text,
+                                                 HolbuildHash.string_sha256 (manifest_text ui),
+                                                 HolbuildHash.string_sha256 (manifest_text uo)]});
+                   add_manifest (path ^ ".ui", ui);
+                   add_manifest (path ^ ".uo", uo))
+          end
+        fun manifest file = Binarymap.peek (!manifests, file)
+      in
+        hydrate_count "hydlightn" (length stale);
+        List.app (fn dep as {stem, ...} =>
+                    (restorable remove_old dep; Resident.forget resident (in_root root stem)))
+                 stale;
+        hydrate_step "hydlight" (fn () => restorable_all record stale);
+        if !unknown then NONE else SOME {records = records, manifest = manifest}
+      end
+    fun refresh revalidate wanted =
+      hydrate_step "hydstale" (fn () => drop_stale_dep_copies revalidate remote spec wanted) andalso (restore_deps (); true)
+    (* A light hydrate leaves what earlier actions installed in place: the
+       resumed HOL reads none of it, and install_light prunes. *)
+    fun prune () =
+      let
+        val pruned = ref 0
+      in
+        hydrate_step "hydprune" (fn () =>
+          (Resident.prune resident (fn entry => (pruned := !pruned + 1; remove_resident root entry));
+           (* Extra outputs lie under their theory's key, so a directory there
+              for no recorded key (an early cutoff restores the action's own
+              under its earlier key) is nobody's. *)
+           let
+             val extras = in_root root ".holbuild/action-extra"
+             val keys = Resident.keys resident
+           in
+             List.app (fn key => if List.exists (fn k => k = key) keys then () else remove_tree (Path.concat (extras, key)))
+                      (HolbuildBuildPlan.list_dir extras handle HolbuildBuildPlan.Error _ => [])
+           end));
+        hydrate_count "hydprunen" (!pruned)
+      end
+    fun write_files () =
+      hydrate_step "hydfiles" (fn () =>
+        (transfer_all fetch_file files;
+         List.app write_lib (#libs spec)))
+    (* Every path an item writes: two items sharing one would let a kept
+       item stand for files another replaced or removed. *)
+    fun theory_files stem = List.concat (map (fn suffix => objects (in_root root stem ^ suffix)) theory_suffixes)
+    val claims =
+      map #dst files @
+      List.concat (map (fn {stem, suffix, ...} => objects (in_root root (stem ^ suffix))) (#libs spec)) @
+      List.concat (map (theory_files o #stem) (#deps spec) @ map (theory_files o #1) scratch)
+    val _ =
+      List.foldl (fn (path, seen) =>
+                    if Binaryset.member (seen, path) then reject_spec ("two items of the spec write " ^ path)
+                    else Binaryset.add (seen, path))
+                 (Binaryset.empty String.compare) claims
+    (* A light hydrate keeps what it doesn't want, but not where it would
+       stand in the way of a file it writes before HOL: at it, at a
+       directory above it, or under it.  Dependencies are written only by
+       the full install, which prunes first. *)
+    fun clear_conflicts () =
+      let
+        fun dirs path =
+          let val dir = Path.dir path
+          in if dir = root orelse not (String.isPrefix (root ^ "/") dir) then [] else dir :: dirs dir end
+        val written =
+          map #dst files @ List.concat (map (fn {stem, suffix, ...} => objects (in_root root (stem ^ suffix))) (#libs spec))
+        val claimed = Binaryset.addList (Binaryset.empty String.compare, written)
+        val above = Binaryset.addList (Binaryset.empty String.compare, List.concat (map dirs written))
+        fun conflicts path =
+          Binaryset.member (claimed, path) orelse Binaryset.member (above, path) orelse
+          List.exists (fn dir => Binaryset.member (claimed, dir)) (dirs path)
+      in
+        Resident.prune_where resident (List.exists conflicts o resident_files) (remove_resident root)
+      end
+  in
+    Resident.discard resident;
+    Resident.start resident;
+    List.app (fn {dst, ...} => Resident.want resident dst) files;
+    List.app (fn {stem, suffix, ...} => Resident.want resident (in_root root (stem ^ suffix))) (#libs spec);
+    List.app (fn {stem, ...} => Resident.want resident (in_root root stem)) (#deps spec);
+    List.app (fn (stem, key) =>
+                let val path = in_root root stem
+                in remove_resident root (path, getOpt (Resident.find resident path, Resident.Scratch key));
+                   Resident.put resident path (Resident.Scratch key)
+                end)
+             scratch;
+    if light then clear_conflicts () else prune ();
+    write_files ();
+    let
+      val light_records = if light then hydrate_step "hyddeps" light_deps_now else NONE
+    in
+    if Option.isSome light_records then () else
+    (* The prune may remove an earlier entry that shared a path the files
+       were just written to. *)
+    ((if light then (prune (); write_files ()) else ());
+    restore_deps ();
+    ignore (refresh false direct);
+    case misfits () of
+        [] => ()
+      | first =>
+          (* The files change only if the refresh drops a copy.  The remote
+             cache may hold a copy its origin has since replaced, which the
+             local one matches: ask it to check. *)
+          case (if refresh true (fn _ => true) then misfits () else first) of
+              [] => ()
+            | found as {target, ...} :: rest =>
+                raise ActionFailed (InputMissing (map (fn {key, ...} => "theory " ^ key) found),
+                                    "dependency " ^ target ^ " does not match its parents in the cache" ^
+                                    (if null rest then "" else " (and " ^ Int.toString (length rest) ^ " more)")));
+    Resident.save resident;
+    (* A stale or missing record only means a manifest is hashed again. *)
+    hydrate_step "hydcheck" (fn () => HolbuildStatCache.flush seen handle _ => ());
+    light_records
+    end
+  end
+
+(* The stems of the project objects the build loads: the ones its preload
+   names and, through the libraries among them (a library with a signature
+   has a manifest for each), the ones those load. *)
+fun spec_loaded_stems (spec : action_spec) =
+  let
+    fun visit (stem, seen) =
+      if List.exists (fn s => s = stem) seen then seen
+      else
+        List.foldl visit (stem :: seen)
+          (List.concat (map (fn {loads, ...} => List.filter (CharVector.exists (fn c => c = #"/")) loads)
+                            (List.filter (fn lib => #stem lib = stem) (#libs spec))))
+  in
+    List.foldl visit [] (List.mapPartial (fn LoadObject stem => SOME stem | _ => NONE) (#loads spec))
+  end
+
+(* The stem of the action's own outputs, with its key, for hydrate_spec_deps. *)
+fun own_scratch (spec : action_spec) = (drop_suffix ".dat" (#data_path (#outputs spec)), #input_key spec)
+
+fun hydrate_action_root remote root resident (spec : action_spec) light =
+  let
+    val package = #package spec
+    fun file {path, sha256, ...} = {hash = sha256, dst = in_root root (action_source_path package path)}
+  in
+    hydrate_spec_deps remote root resident [own_scratch spec]
+      (map file (#source spec :: #inputs spec)) (theory_spec_deps spec)
+      (fn {stem, ...} => List.exists (fn loaded => loaded = stem) (spec_loaded_stems spec))
+      light
+  end
+
+(* Whether the remote holds an entry for the action that its restore would
+   take: one meeting its timeout contract.  A weaker one, which a build
+   with other proof options left, is replaced by building. *)
+fun action_built remote (spec : action_spec) =
+  Option.isSome (HolbuildRemoteCache.get_action_using
+                   (manifest_timeout_satisfies false (#tactic_timeout spec)) remote (#input_key spec))
+
+(* Step 4: the action's own entry restores with full validation, the
+   remote's when the local copy doesn't fit the restored parents and differs
+   from it. *)
+fun action_already_done known remote root (spec : action_spec) =
+  let
+    val {sig_path, sml_path, data_path} = #outputs spec
+    val stem = drop_suffix ".dat" data_path
+    (* SOME fits once restored, NONE when the restore fails. *)
+    fun restored () =
+      (restore_spec_theory remote root (spec_resolver (theory_spec_deps spec))
+         {key = #input_key spec, subject = #package spec ^ ":" ^ #logical spec, stem = stem,
+          extra_outputs = SOME (#extra_outputs spec), requested_timeout = #tactic_timeout spec};
+       SOME (spec_parent_hashes_match known root (theory_spec_deps spec) (in_root root data_path)))
+      handle e as HolbuildRemoteCache.Unavailable _ => raise e
+           | _ => NONE
+    (* The remote cache may hold a copy its origin has since replaced, which
+       the local one matches: on a parent misfit, ask it to check. *)
+    fun drop_stale misfit =
+      (if misfit then HolbuildRemoteCache.revalidating (fn () => drop_local_copy_if_stale remote (#input_key spec))
+       else drop_local_copy_if_stale remote (#input_key spec))
+      handle e as HolbuildRemoteCache.Unavailable _ => raise e
+           | _ => false
+  in
+    case restored () of
+        SOME true => true
+      | first => drop_stale (first = SOME false) andalso restored () = SOME true
+  end
+
+(* The remote's .dat for the action, given by its manifest, fetched into the
+   action root; NONE when the remote doesn't serve it. *)
+fun fetch_resident_dat remote root (spec : action_spec) resident =
+  let
+    val {dat_hash, ...} = cache_manifest_blobs_from_lines (#input_key spec) (cache_manifest_lines resident)
+    val path = in_root root ".holbuild/resident.dat"
+  in
+    ensure_parent path;
+    case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.fetch_blob remote {hash = dat_hash, dst = path}) of
+        HolbuildCacheBackend.Hit => SOME path
+      | _ => NONE
+  end
+
+(* Whether the remote's entry for the action, given by its manifest, records
+   parents other than the remote's own, as restored in the action root: no
+   build that restores them can use it.  Each parent it records must have
+   been restored from an entry with the remote's outputs, since one from the
+   worker's local cache may be out of date. *)
+fun resident_misfits_parents remote root (spec : action_spec) resident =
+  let
+    fun as_remote key =
+      (* The worker restored the parent, so its entry exists, maybe on another
+         node only. *)
+      case (HolbuildCache.get_action (cache_root ()) key,
+            HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key)) of
+          (SOME mine, SOME theirs) => cache_manifest_outputs_equal key mine theirs
+        | _ => false
+  in
+    case fetch_resident_dat remote root spec resident of
+        SOME path =>
+          let val recorded = dat_records_parent path
+          in
+            not (spec_parent_hashes_match (fn _ => NONE) root (theory_spec_deps spec) path) andalso
+            List.all (fn dep => not (recorded dep) orelse as_remote (#key dep)) (#deps spec)
+          end
+      | NONE => false
+  end
+  handle e as HolbuildRemoteCache.Unavailable _ => raise e
+       | _ => false
+
+(* Whether the remote's entry for the action differs from the worker's, MINE,
+   only in a .dat that records the restored parents.  The two .dat files then
+   differ only in what the digest in the .sml leaves out, such as the
+   dependency records of two builds whose proofs took different paths, and
+   either serves the action's dependents. *)
+fun resident_differs_only_in_dat remote root (spec : action_spec) mine resident =
+  cache_manifest_outputs_equal_but_dat (#input_key spec) mine resident andalso
+  (case fetch_resident_dat remote root spec resident of
+       SOME path => spec_parent_hashes_match (fn _ => NONE) root (theory_spec_deps spec) path
+     | NONE => false)
+  handle e as HolbuildRemoteCache.Unavailable _ => raise e
+       | _ => false
+
+(* Whether the remote cache lost a blob ENTRY names, so that no build can
+   restore it.  It GETs each blob, since a node can answer HEAD for one its
+   store lost, which is how remote_entry_satisfies took the entry for a hit. *)
+fun remote_entry_lost_blob remote entry =
+  not (List.all (fn sha => HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.blob_served remote sha))
+                (HolbuildCacheTransfer.unique_blobs entry))
+
+(* Uploads every blob of the local entry for the action, raising if one fails
+   (the build's own publish only warns), then puts the action.  A different
+   entry already there is replaced, on each node holding one, when the cache
+   lost one of its blobs; and replaced when it records parents other than the
+   restored ones; and, on each node holding one, when only its .dat differs
+   and its timeout contract is weaker (publish_theory_action); and otherwise
+   left for check_remote_publication to judge.  Returns the entry
+   read after putting a new one, which saves that check a read. *)
+(* Uploads every blob of the local cache entry KEY, raising if one fails,
+   and returns the entry. *)
+fun upload_entry_blobs remote key =
+  let
+    val local_cache = HolbuildFSCacheBackend.filesystem (cache_root ())
+    val source = fs_cache_source local_cache
+    val destination = remote_cache_destination remote
+    val stage_dir = HolbuildFSCacheBackend.blobs_dir local_cache
+    val manifest =
+      case #get_action source key of
+          SOME text => text
+        | NONE => raise ActionFailed (PublishFailure, "the build published no local cache entry")
+  in
+    ensure_dir stage_dir;
+    (transfer_all (fn hash => ignore (HolbuildCacheTransfer.copy_blob source destination stage_dir hash (0, 0)))
+       (HolbuildCacheTransfer.unique_blobs manifest)
+     handle e as HolbuildRemoteCache.Unavailable _ => raise e
+          | e => raise action_failed PublishFailure ("could not publish the entry: " ^ General.exnMessage e));
+    manifest
+  end
+
+fun publish_action_entry remote root (spec : action_spec) =
+  let
+    val key = #input_key spec
+    val manifest = upload_entry_blobs remote key
+  in
+    #2 (publish_theory_action true remote
+          (case HolbuildRemoteCache.get_action remote key of
+               SOME resident =>
+                 let
+                   fun replace why =
+                     (warn ("replacing remote cache entry " ^ key ^ ": " ^ why);
+                      ignore (HolbuildRemoteCache.replace_action_unconditionally remote {key = key, text = manifest});
+                      HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key))
+                   fun lost_blob text =
+                     remote_entry_lost_blob remote text handle HolbuildRemoteCache.Unavailable _ => false
+                 in
+                   if (cache_manifest_outputs_equal key resident manifest handle _ => false) then SOME resident
+                   else if remote_entry_lost_blob remote resident then
+                     (* Written only to the nodes whose entry lost a blob: another
+                        may hold a restorable entry, which must stay.  The
+                        writes are best effort, so one still there is reported
+                        as the cache being unavailable, not as a conflict. *)
+                     (warn ("replacing remote cache entry " ^ key ^ ": the cache no longer holds all of its blobs");
+                      HolbuildRemoteCache.repair_action_replicas remote
+                        {key = key, text = manifest, attempts = remote_theory_publish_attempts,
+                         should_replace = lost_blob};
+                      case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key) of
+                          SOME text =>
+                            if remote_entry_lost_blob remote text then
+                              raise HolbuildRemoteCache.Unavailable
+                                ("could not replace remote cache entry " ^ key ^ ", whose blobs the cache lost")
+                            else SOME text
+                        | NONE => NONE)
+                   else if resident_misfits_parents remote root spec resident then
+                     replace "its recorded parents differ from the cache's"
+                   else SOME resident
+                 end
+             | NONE => NONE)
+          {key = key, text = manifest})
+  end
+
+(* Step 6: publish the entry, then check that the remote holds an entry for
+   the action with this build's outputs and a timeout contract at least as
+   strict as the spec's. *)
+fun check_remote_publication remote root (spec : action_spec) =
+  let
+    val key = #input_key spec
+    val published = publish_action_entry remote root spec
+    val local_manifest = HolbuildCache.get_action (cache_root ()) key
+    val remote_manifest =
+      case published of
+          NONE => HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key)
+        | SOME _ => published
+    fun fail msg = raise ActionFailed (PublishFailure, msg)
+  in
+    case (local_manifest, remote_manifest) of
+        (NONE, _) => fail "the build published no local cache entry"
+      | (_, NONE) => fail "the remote cache holds no entry for the action after publishing"
+      | (SOME mine, SOME theirs) =>
+          if not (cache_manifest_outputs_equal key mine theirs) andalso
+             not (resident_differs_only_in_dat remote root spec mine theirs) then
+            (* The retry then restores the remote's entry, not this one. *)
+            (ignore (drop_cache_manifest_if_unchanged (cache_root ()) key mine);
+             fail ("the remote cache holds different outputs for the action" ^
+                   "\n  existing outputs: " ^
+                   cache_manifest_output_summary (cache_manifest_blobs_from_lines key (cache_manifest_lines theirs)) ^
+                   "\n  new outputs: " ^
+                   cache_manifest_output_summary (cache_manifest_blobs_from_lines key (cache_manifest_lines mine)) ^
+                   "\nThe same inputs must produce identical outputs, including declared extra outputs; " ^
+                   "put timings in the build log instead."))
+          else if not (timeout_satisfies (#tactic_timeout spec)
+                         (cache_manifest_proof_timeout (cache_manifest_lines theirs))) then
+            fail "the remote cache's entry has a weaker timeout contract than requested"
+          else ()
+  end
+
+end
+end
