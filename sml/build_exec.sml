@@ -13722,13 +13722,13 @@ fun hol_log_phases log_file child_start child_end =
     val prefix = "holbuild hol-phases "
     val max_line = 4096
     fun phase item =
-      case String.fields (fn c => c = #"=") item of
-          [name, value] =>
+      case KV.pair item of
+          SOME (name, value) =>
             if List.exists (fn known => known = name) hol_log_phase_names andalso
                value <> "" andalso CharVector.all Char.isDigit value
             then Option.map (fn n => (name, n)) (LargeInt.fromString value)
             else NONE
-        | _ => NONE
+        | NONE => NONE
     fun parse line =
       if String.isPrefix prefix line then
         SOME (List.mapPartial phase (String.tokens Char.isSpace (String.extract (line, size prefix, NONE))))
@@ -14276,6 +14276,19 @@ fun local_record_text {theory, deps, root, heap, key, attempt, run} entries =
       "kind=failed_prefix", "key=" ^ key, "run=" ^ run] @
      (case attempt of SOME a => ["attempt=" ^ a] | NONE => []) @
      map shared_manifest_blob_line (List.filter (fn (role, _, _) => role <> "heap") entries))
+
+fun promoted_record_text attempt text =
+  let
+    val attempt_line = KV.field ("attempt", attempt)
+    val lines = KV.lines text
+    fun promote line =
+      if isSome (KV.value "attempt" line) then NONE
+      else SOME (if line = local_staged_record_header then local_record_header else line)
+  in
+    if List.exists (fn line => line = attempt_line) lines then
+      SOME (case List.mapPartial promote lines of [] => "" | kept => KV.render kept)
+    else NONE
+  end
 
 (* THEORY: the action's theory as its batch names it, package:Theory, for
    the worker's log lines (shared_heap_line). *)
@@ -15609,27 +15622,19 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
       (verdict "superseded";
        HolbuildStatus.message_stdout
          "holbuild publish: a later check's failed prefix is recorded here: not uploading this one's\n")
-    (* Once ATTEMPT's staged prefix is in the cache, its record, if it still
-       names ATTEMPT, becomes a plain one, which any release may take. *)
     fun promote_record heap attempt =
       let
         val path = local_record_path store heap (#record_key ctx)
       in
         ignore (under_lock (local_record_write_lock_path store heap (#record_key ctx)) (fn () =>
-          let
-            val lines = String.tokens (fn c => c = #"\n") (read_text path)
-          in
-            if List.exists (fn line => line = "attempt=" ^ attempt) lines then
-              let val tmp = store_temp path
-              in
-                (write_text tmp (String.concat
-                   (map (fn line => (if line = local_staged_record_header then local_record_header else line) ^ "\n")
-                        (List.filter (not o String.isPrefix "attempt=") lines)));
-                 FS.rename {old = tmp, new = path})
-                handle e => (remove_file tmp; raise e)
-              end
-            else ()
-          end))
+          case promoted_record_text attempt (read_text path) of
+              NONE => ()
+            | SOME text =>
+                let val tmp = store_temp path
+                in
+                  (write_text tmp text; FS.rename {old = tmp, new = path})
+                  handle e => (remove_file tmp; raise e)
+                end))
       end
       handle e => warn ("could not mark the uploaded failed prefix in this host's record: " ^ General.exnMessage e)
     (* Whether this host's record was written by a run that started after
