@@ -6,6 +6,8 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 # exec-action --share-heaps records, in the store family of its deps heap,
 # the failed prefix a failed action left; with --last-host it resumes from
@@ -24,22 +26,12 @@ trap cleanup EXIT
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 server_pids+=("$server_pid")
-url=$remote_url
 requests=$tmpdir/server/requests.log
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
 write_simple_project "$project" rec
-cat > "$project/src/AScript.sml" <<'SML'
-Theory A
-Ancestors bool
-
-Theorem a_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+write_action_theorem "$project" A bool a_thm 'simp[]'
 
 # write_t THIRD [FOURTH]: theory T, its third theorem's proof varied after
 # a first step every version keeps, and its fourth's.
@@ -74,37 +66,14 @@ QED
 SML
 }
 
-# worker NAME CACHE [OPTION...]: exec-action of $spec, sharing heaps, on the
-# cache root CACHE (a host); the record goes to $tmpdir/NAME.result, the
-# requests it made of the cache to $tmpdir/NAME.requests.
+# Use the most recently exported spec and capture only this run's cache requests.
 worker() {
   local name=$1 cache=$2 before
   shift 2
   link_hol_toolchain_cache "$cache"
   before=$(wc -l < "$requests")
-  set +e
-  HOLBUILD_CACHE=$cache "$HOLBUILD_BIN" --remote-cache "$url" exec-action "$spec" --share-heaps \
-    --cache-limit-gb 1000 --result "$tmpdir/$name.result" "$@" > "$tmpdir/$name.log" 2>&1
-  worker_status=$?
-  set -e
+  run_exec_action_worker "$name" "$cache" "$spec" "$PWD" --share-heaps "$@"
   tail -n +"$((before + 1))" "$requests" > "$tmpdir/$name.requests"
-}
-
-expect() {
-  local name=$1 code=$2
-  shift 2
-  if [[ "$worker_status" != "$code" ]]; then
-    echo "worker $name exited $worker_status, wanted $code" >&2
-    cat "$tmpdir/$name.log" "$tmpdir/$name.result" >&2 || true
-    exit 1
-  fi
-  for line in "$@"; do
-    grep -qxF -- "$line" "$tmpdir/$name.result" || {
-      echo "worker $name result lacks '$line':" >&2
-      cat "$tmpdir/$name.result" "$tmpdir/$name.log" >&2
-      exit 1
-    }
-  done
 }
 
 host_a=$tmpdir/host-a
@@ -114,11 +83,11 @@ host_b=$tmpdir/host-b
 # there.
 export_t() {
   local batch=$tmpdir/batch-$1.txt
-  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "${@:2}" TTheory) > "$batch"
+  exec_action_client action-spec --upload "${@:2}" TTheory > "$batch"
   spec=$(action_field "$batch" rec:ATheory 4)
   if [[ -n "$spec" ]]; then
     worker "a-$1" "$host_a"
-    expect "a-$1" 0 "status=built"
+    expect_exec_action "a-$1" 0 "status=built"
   fi
   spec=$(action_field "$batch" rec:TTheory 4)
   [[ -n "$spec" ]] || { cat "$batch" >&2; exit 1; }
@@ -202,7 +171,7 @@ diagnostics() {
 # default) did: same verdict, input and diagnostics.
 same_failure() {
   local clean=${2:-v2}
-  expect "$1" 1 "status=failed" "failure=proof" "$(grep '^input-key=' "$tmpdir/$clean.result")"
+  expect_exec_action "$1" 1 "status=failed" "failure=proof" "$(grep '^input-key=' "$tmpdir/$clean.result")"
   require_grep "second failure" "$tmpdir/$1.log"
   diff -u <(diagnostics "$clean") <(diagnostics "$1") >&2 || {
     echo "$1 reported other diagnostics than $clean" >&2; exit 1; }
@@ -219,7 +188,7 @@ recorded() {
 write_t "FAIL_TAC \"first failure\""
 export_t v1
 worker v1 "$host_a"
-expect v1 1 "status=failed" "failure=proof"
+expect_exec_action v1 1 "status=failed" "failure=proof"
 recorded v1 1
 rec=$(record "$host_a")
 [[ -n "$rec" ]] || { echo "v1 recorded no failed prefix" >&2; cat "$tmpdir/v1.log" >&2; exit 1; }
@@ -238,7 +207,7 @@ index_key=$(basename "$rec")
 write_t "ALL_TAC >> FAIL_TAC \"second failure\""
 export_t v2
 worker v2 "$host_a"
-expect v2 1 "status=failed" "failure=proof"
+expect_exec_action v2 1 "status=failed" "failure=proof"
 require_grep "second failure" "$tmpdir/v2.log"
 require_grep "shared checkpoint index lists" "$tmpdir/v2.log"
 read_selected v2 || { echo "v2 read no entry of the prefix it resumed from" >&2; exit 1; }
@@ -326,27 +295,26 @@ require_grep "shared checkpoint index lists" "$tmpdir/family-gone.log"
 write_t "ALL_TAC >> ALL_TAC >> FAIL_TAC \"second failure\""
 export_t v3
 worker v3-b "$host_b"
-expect v3-b 1 "status=failed" "failure=proof"
+expect_exec_action v3-b 1 "status=failed" "failure=proof"
 worker v3-clean "$host_a"
-expect v3-clean 1 "status=failed" "failure=proof"
+expect_exec_action v3-clean 1 "status=failed" "failure=proof"
 rec=$(record "$host_a")
 [[ -n "$rec" ]] || { echo "v3-clean left no record" >&2; exit 1; }
 cp "$tmpdir/v1.record" "$rec"
 worker v3-stale "$host_a" --last-host
 same_failure v3-stale v3-clean
 from_record v3-stale
-# and the record now names the newer prefix it left.
 cmp -s "$tmpdir/v1.record" "$(record "$host_a")" && { echo "v3-stale kept the stale record" >&2; exit 1; }
 
 # A host that restored the cache's failed prefix and failed at the same step
 # records that prefix, and resumes from it next.
 rm -rf "$host_b/checkpoint-store"
 worker v3-b-again "$host_b"
-expect v3-b-again 1 "status=failed" "failure=proof"
+expect_exec_action v3-b-again 1 "status=failed" "failure=proof"
 [[ -n "$(record "$host_b")" ]] || { echo "v3-b-again recorded no failed prefix" >&2; exit 1; }
 recorded v3-b-again 2
 worker v3-b-last "$host_b" --last-host
-expect v3-b-last 1 "status=failed" "failure=proof"
+expect_exec_action v3-b-last 1 "status=failed" "failure=proof"
 from_record v3-b-last
 
 # Once the proof passes, the newest checkpoint is no failed prefix, and the
@@ -354,7 +322,7 @@ from_record v3-b-last
 write_t "simp[]"
 export_t v4
 worker v4 "$host_a" --last-host
-expect v4 0 "status=built"
+expect_exec_action v4 0 "status=built"
 from_record v4
 [[ -z "$(record "$host_a")" ]] || { echo "v4 kept its record after the proof passed" >&2; exit 1; }
 # A later theorem's failure then resumes as without a record, from the
@@ -363,7 +331,7 @@ from_record v4
 write_t "simp[]" "FAIL_TAC \"fourth failure\""
 export_t v5
 worker v5 "$host_a" --last-host
-expect v5 1 "status=failed" "failure=proof"
+expect_exec_action v5 1 "status=failed" "failure=proof"
 require_grep "fourth failure" "$tmpdir/v5.log"
 require_grep "shared checkpoint index lists" "$tmpdir/v5.log"
 if grep -q "local failed_prefix record" "$tmpdir/v5.log"; then
@@ -374,7 +342,7 @@ recorded v5 1
 write_t "simp[]" "ALL_TAC >> FAIL_TAC \"fourth failure\""
 export_t v6
 worker v6 "$host_a" --last-host
-expect v6 1 "status=failed" "failure=proof"
+expect_exec_action v6 1 "status=failed" "failure=proof"
 require_grep "fourth failure" "$tmpdir/v6.log"
 from_record v6 t4
 
@@ -385,13 +353,13 @@ rec=$(record "$host_a")
 cp "$rec" "$tmpdir/v6.record"
 export_t v7 --no-checkpoint-saves
 worker v7 "$host_a" --last-host
-expect v7 1 "status=failed" "failure=proof"
+expect_exec_action v7 1 "status=failed" "failure=proof"
 from_record v7 t4
 cmp -s "$tmpdir/v6.record" "$rec" || { echo "v7 changed the record" >&2; exit 1; }
 sed -i '1s/.*/holbuild-local-prefix-record-v0/' "$rec"
 cp "$rec" "$tmpdir/planted.record"
 worker v7-refused "$host_a" --last-host
-expect v7-refused 1 "status=failed" "failure=proof"
+expect_exec_action v7-refused 1 "status=failed" "failure=proof"
 require_grep "holbuild resume: refused local failed_prefix record .*: not this action's" "$tmpdir/v7-refused.log"
 [[ "$(phase_ms v7-refused rstlocalrorejn)" == 1 && -z "$(phase_ms v7-refused rstlocalrejn)" ]] || {
   echo "v7-refused did not count one read-only refusal:" >&2; cat "$tmpdir/v7-refused.result" >&2; exit 1; }
@@ -404,7 +372,7 @@ rm -rf "$host_a/checkpoint-store"
 write_t "simp[]" "FAIL_TAC \"fourth failure\""
 export_t x1
 worker x1 "$host_a" --checkout x
-expect x1 1 "status=failed" "failure=proof"
+expect_exec_action x1 1 "status=failed" "failure=proof"
 rec_x=$(record "$host_a")
 [[ "$(basename "$rec_x")" == "$(printf '%s\ncheckout=x\n' "$index_key" | sha256sum | cut -d' ' -f1)" ]] || {
   echo "x1's record isn't named by the index key and its checkout: $rec_x" >&2; exit 1; }
@@ -412,13 +380,13 @@ cp "$rec_x" "$tmpdir/x1.record"
 write_t "FAIL_TAC \"third failure\""
 export_t y1
 worker y1 "$host_a" --checkout y --last-host
-expect y1 1 "status=failed" "failure=proof"
+expect_exec_action y1 1 "status=failed" "failure=proof"
 cmp -s "$tmpdir/x1.record" "$rec_x" || { echo "y1 changed or deleted x's record" >&2; exit 1; }
 [[ $(compgen -G "$host_a/checkpoint-store/*/records/*" | grep -c .) == 2 ]] || {
   echo "y1 left no record of its own beside x's" >&2; exit 1; }
 write_t "simp[]" "ALL_TAC >> FAIL_TAC \"fourth failure\""
 export_t x2
 worker x2 "$host_a" --checkout x --last-host
-expect x2 1 "status=failed" "failure=proof"
+expect_exec_action x2 1 "status=failed" "failure=proof"
 require_grep "fourth failure" "$tmpdir/x2.log"
 from_record x2 t4
