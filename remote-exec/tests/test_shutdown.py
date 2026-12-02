@@ -9,9 +9,9 @@ from pathlib import Path
 
 import httpx
 
-from conftest import CLIENT_TOKEN, REMOTE_EXEC_DIR, WORKER_TOKEN
 from remote_exec.coordinator import Coordinator
-from test_coordinator import CLIENT, WORKER, submit
+from conftest import REMOTE_EXEC_DIR
+from helpers import CLIENT, CLIENT_TOKEN, WORKER_TOKEN, post_claim, submit
 
 
 async def test_sigterm_exits_promptly_with_open_events_stream_and_claim(coordinator: Coordinator) -> None:
@@ -41,11 +41,10 @@ async def test_sigterm_exits_promptly_with_open_events_stream_and_claim(coordina
                         pass
                     await asyncio.sleep(0.1)
             batch_id = await submit(http, ["a"])
-            taken = await http.post("/v1/work/claim", headers=WORKER, json={"tier": "standard", "worker": "w1"})
+            taken = await post_claim(http, {"tier": "standard", "worker": "w1"})
             assert taken.status_code == 200, taken.text
             # The batch stays running, so its events stream stays open; with nothing left to claim, so does this claim.
-            claim = asyncio.create_task(http.post("/v1/work/claim", headers=WORKER,
-                                                  json={"tier": "standard", "worker": "w2", "wait_s": 50}))
+            claim = asyncio.create_task(post_claim(http, {"tier": "standard", "worker": "w2", "wait_s": 50}))
             try:
                 async with http.stream("GET", f"/v1/batches/{batch_id}/events", headers=CLIENT) as events:
                     assert events.status_code == 200

@@ -238,7 +238,7 @@ fun run_in_dir_to_file_until dir argv output limit =
 val ensure_dir = HolbuildFileUtil.ensure_dir
 val ensure_parent = HolbuildFileUtil.ensure_parent
 
-fun readable path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
+val readable = HolbuildFileUtil.readable
 
 fun require_readable path =
   if readable path then () else raise Error ("required toolchain file not readable: " ^ path)
@@ -275,15 +275,9 @@ fun sml_string s =
 
 fun sml_list values = "[" ^ String.concatWith ", " (map sml_string values) ^ "]"
 
-fun has_suffix suffix text =
-  let
-    val n = size text
-    val m = size suffix
-  in
-    n >= m andalso String.substring(text, n - m, m) = suffix
-  end
+val has_suffix = HolbuildFileUtil.has_suffix
 
-fun is_directory path = FS.isDir path handle OS.SysErr _ => false
+val is_directory = HolbuildFileUtil.is_dir
 
 fun directory_entries path =
   let

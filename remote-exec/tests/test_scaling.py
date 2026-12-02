@@ -11,7 +11,6 @@ from pydantic import ValidationError
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from conftest import CLIENT_TOKEN, WORKER_TOKEN, FakeCache, Settled
 from remote_exec import app as app_module
 from remote_exec import coordinator as coordinator_module
 from remote_exec.cache_pool import CacheSlot
@@ -26,11 +25,23 @@ from remote_exec.coordinator import (
     held_target,
     is_auth_failure,
 )
-from test_cache_pool import Provider
-from test_coordinator import ac_key, claim, complete, input_key, result, submit
-
-CLIENT = {"Authorization": f"Bearer {CLIENT_TOKEN}"}
-WORKER = {"Authorization": f"Bearer {WORKER_TOKEN}"}
+from helpers import (
+    CLIENT,
+    WORKER,
+    FakeCache,
+    Provider,
+    Settled,
+    ac_key,
+    claim,
+    complete,
+    input_key,
+    make_host_report,
+    post_claim,
+    published,
+    result,
+    submit,
+    submit_as,
+)
 
 
 def counts(
@@ -364,8 +375,8 @@ async def test_also_claim_takes_the_other_tier_only_when_its_own_has_nothing(
     def body(tier: str, also: list[str]) -> dict[str, Any]:
         return {"tier": tier, "also_claim": also, "worker": "w"}
 
-    first = await http.post("/v1/work/claim", json=body("high", ["standard"]), headers=WORKER)
-    second = await http.post("/v1/work/claim", json=body("high", ["standard"]), headers=WORKER)
+    first = await post_claim(http, body("high", ["standard"]))
+    second = await post_claim(http, body("high", ["standard"]))
     assert (first.json()["theory"], second.json()["theory"]) == ("pkg:b", "pkg:a")
 
     await submit(http, ["c"])
@@ -373,7 +384,7 @@ async def test_also_claim_takes_the_other_tier_only_when_its_own_has_nothing(
         await connection.execute(
             sa.text("UPDATE actions SET tier = 'high' WHERE input_key = :key"), {"key": input_key("c")}
         )
-    assert (await http.post("/v1/work/claim", json=body("standard", []), headers=WORKER)).status_code == 204
+    assert (await post_claim(http, body("standard", []))).status_code == 204
 
 
 async def test_database_refusing_the_credentials_is_recognized(remote_exec_engine: AsyncEngine) -> None:
@@ -478,17 +489,19 @@ def test_settings_errors_do_not_print_credentials(monkeypatch: pytest.MonkeyPatc
 
 
 def host_report(host_id: str, cpu_idle_pct: float | None, rank: int = 0) -> dict[str, Any]:
+    report = make_host_report(host_id, cpu_idle_pct=cpu_idle_pct, rank=rank, leases=2, disk_free=100 << 30)
+    # Pin the wire fields independently of the coordinator's dataclass.
     return {
-        "id": host_id,
-        "cpu_idle_pct": cpu_idle_pct,
-        "mem_total": 64 << 30,
-        "mem_available": 40 << 30,
-        "budget": 52 << 30,
-        "reserved": 6 << 30,
-        "leases": 2,
-        "memory_short": False,
-        "rank": rank,
-        "disk_free": 100 << 30,
+        "id": report.id,
+        "cpu_idle_pct": report.cpu_idle_pct,
+        "mem_total": report.mem_total,
+        "mem_available": report.mem_available,
+        "budget": report.budget,
+        "reserved": report.reserved,
+        "leases": report.leases,
+        "memory_short": report.memory_short,
+        "rank": report.rank,
+        "disk_free": report.disk_free,
     }
 
 
@@ -502,7 +515,7 @@ async def test_claim_forwards_optional_host_id_and_rank(
     body: dict[str, Any] = {"tier": "high", "also_claim": ["standard"], "worker": "w1"}
     if host_id is not None:
         body["host"] = host_report(host_id, 30.0, host_rank)
-    response = await http.post("/v1/work/claim", json=body, headers=WORKER)
+    response = await post_claim(http, body)
     assert response.status_code == 204
     assert claim.await_args is not None
     assert claim.await_args.args[:3] == (["high", "standard"], "w1", 0)
@@ -513,20 +526,12 @@ async def test_queue_lists_the_hosts_workers_reported(http: httpx.AsyncClient, c
     now = datetime(2026, 1, 1, tzinfo=UTC)
     coordinator.clock = lambda: now
     await submit(http, ["a"])
-    response = await http.post(
-        "/v1/work/claim",
-        json={"tier": "standard", "worker": "w1", "host": host_report("h1", 30.0)},
-        headers=WORKER,
-    )
+    response = await post_claim(http, {"tier": "standard", "worker": "w1", "host": host_report("h1", 30.0)})
     token = response.json()["attempt_token"]
     now += timedelta(seconds=10)
     heartbeat = {"host": host_report("h1", None)}
     assert (await http.post(f"/v1/work/{token}/heartbeat", json=heartbeat, headers=WORKER)).status_code == 200
-    await http.post(
-        "/v1/work/claim",
-        json={"tier": "high", "worker": "w2", "host": host_report("h2", 80.0)},
-        headers=WORKER,
-    )
+    await post_claim(http, {"tier": "high", "worker": "w2", "host": host_report("h2", 80.0)})
     now += timedelta(seconds=5)
 
     hosts = (await http.get("/v1/queue", headers=CLIENT)).json()["hosts"]
@@ -568,9 +573,7 @@ async def test_queue_sums_the_phases_workers_reported_in_the_last_ten_minutes(
     now = datetime(2026, 1, 1, tzinfo=UTC)
     coordinator.clock = lambda: now
     for phases in ({"claim": 0.5, "hol": 30.0}, {"after_hol": 12.0, "hol": 10.0}):
-        response = await http.post(
-            "/v1/work/claim", json={"tier": "standard", "worker": "w1", "phases": phases}, headers=WORKER
-        )
+        response = await post_claim(http, {"tier": "standard", "worker": "w1", "phases": phases})
         assert response.status_code == 204
         now += timedelta(seconds=300)
 
@@ -780,8 +783,10 @@ class BurstHosts:
         self.now = START + timedelta(seconds=second)
 
     async def run(self, host: str, worker: str, *, tier: str = "high") -> None:
-        body = {"tier": tier, "also_claim": ["standard"], "worker": worker, "host": host_report(host, 50.0)}
-        response = await self.http.post("/v1/work/claim", json=body, headers=WORKER)
+        body = {
+            "tier": tier, "also_claim": ["standard"], "worker": worker, "host": host_report(host, 50.0),
+        }
+        response = await post_claim(self.http, body)
         assert response.status_code == 200, response.text
         claimed = response.json()
         self.leases[worker] = (host, claimed["attempt_token"], claimed["theory"].removeprefix("pkg:"))
@@ -849,8 +854,6 @@ async def test_a_wave_after_a_lull_refills_the_live_hosts_at_once_with_a_theory_
     PUBLICATION_CAP_SECONDS unchanged): after a dip, h1's last worker fails ``a0`` and answers before uploading its
     prefix. The next wave refills both hosts at once, with no claim waiting: h2 passes over the build of ``a0``'s
     theory, held for h1, and h1's next worker takes it at once. The pending upload changes no burst target."""
-    from test_locality import D1, published, submit_as
-
     fleet = BurstHosts(http, coordinator, cache)
     await submit(http, [f"a{i}" for i in range(8)])
     for host in ("h1", "h2"):
@@ -867,7 +870,7 @@ async def test_a_wave_after_a_lull_refills_the_live_hosts_at_once_with_a_theory_
     assert await fleet.desired() == 2
     await fleet.finish("h2-w0")
     host, token, name = fleet.leases.pop("h1-w0")
-    record = result(name, "failed", "proof", deps_key=D1, checkpoint_target="true", publication="pending")
+    record = result(name, "failed", "proof", deps_key="d" * 64, checkpoint_target="true", publication="pending")
     assert (await complete(http, token, record)).status_code == 200
     assert coordinator.publications[f"pkg:{name}"][1] == host
 

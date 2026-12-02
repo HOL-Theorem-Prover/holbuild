@@ -115,7 +115,7 @@ fun source_dir_selection () =
 
 fun source_dir () = #search_root (source_dir_selection ())
 
-fun readable path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
+val readable = HolbuildFileUtil.readable
 
 fun parent dir =
   let val p = Path.dir dir

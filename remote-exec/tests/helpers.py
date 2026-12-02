@@ -1,0 +1,268 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+from uuid import UUID, uuid4
+
+import httpx
+from pydantic import SecretStr
+
+from remote_exec.cache_pool import AdapterError, AdapterRequest, AdapterResponse, CommandAdapter, Instance
+from remote_exec.coordinator import Coordinator, HostReport, Settings
+
+if TYPE_CHECKING:
+    import pytest
+
+CLIENT_TOKEN = "client-secret"
+WORKER_TOKEN = "worker-secret"
+CLIENT = {"Authorization": f"Bearer {CLIENT_TOKEN}"}
+WORKER = {"Authorization": f"Bearer {WORKER_TOKEN}"}
+
+
+def input_key(name: str) -> str:
+    return hashlib.sha256(name.encode()).hexdigest()
+
+
+def ac_key(name: str) -> str:
+    return hashlib.sha256(f"holbuild-remote-ac-v1\n{input_key(name)}\n".encode()).hexdigest()
+
+
+def spec(name: str) -> str:
+    return hashlib.sha256(f"spec {name}".encode()).hexdigest()
+
+
+def batch_text(
+    names: list[str], edges: list[tuple[str, str]] | None = None, *, theories: dict[str, str] | None = None
+) -> str:
+    theories = theories or {}
+    lines = ["holbuild-action-batch-v1"]
+    lines += [f"action {input_key(n)} {ac_key(n)} {spec(n)} pkg:{theories.get(n, n)}" for n in names]
+    lines += [f"edge {input_key(child)} {input_key(parent)}" for child, parent in edges or []]
+    return "\n".join(lines) + "\n"
+
+
+def result(name: str, status: str, failure: str | None = None, **extra: str) -> str:
+    lines = ["holbuild-action-result-v1", f"spec={spec(name)}", f"input-key={input_key(name)}", f"status={status}"]
+    if failure:
+        lines.append(f"failure={failure}")
+    lines += [f"{k.replace('_', '-')}={v}" for k, v in extra.items()]
+    lines += ["wall-ms=10"] + ([] if "detail" in extra else [f"log={'a' * 64} 12"])
+    return "\n".join(lines) + "\n"
+
+
+async def submit(
+    http: httpx.AsyncClient, names: list[str], edges: list[tuple[str, str]] | None = None, **params: str | int
+) -> str:
+    return await submit_text(http, batch_text(names, edges), params=params)
+
+
+async def submit_text(
+    http: httpx.AsyncClient, text: str, *, params: dict[str, str | int] | None = None, checkout: str | None = None
+) -> str:
+    headers = CLIENT if checkout is None else {**CLIENT, "Holbuild-Checkout": checkout}
+    response = await http.post("/v1/batches", content=text, headers=headers, params=params)
+    assert response.status_code == 201, response.text
+    return response.json()["batch_id"]
+
+
+async def states(http: httpx.AsyncClient, batch_id: str) -> dict[str, str]:
+    response = await http.get(f"/v1/batches/{batch_id}", headers=CLIENT)
+    assert response.status_code == 200
+    return {a["theory"].removeprefix("pkg:"): a["state"] for a in response.json()["actions"]}
+
+
+async def batch(http: httpx.AsyncClient, batch_id: str) -> dict[str, Any]:
+    return (await http.get(f"/v1/batches/{batch_id}", headers=CLIENT)).json()
+
+
+async def post_claim(
+    http: httpx.AsyncClient, body: dict[str, Any], *, timeout: float | None = None
+) -> httpx.Response:
+    return await http.post(
+        "/v1/work/claim", json=body, headers=WORKER, timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout
+    )
+
+
+async def claim(
+    http: httpx.AsyncClient, tier: str = "standard", worker: str | None = None, **fields: Any
+) -> dict[str, Any] | None:
+    """A claim by ``worker``, by default one not seen before: a worker that claims again holds none of its leases."""
+    worker = f"w-{uuid4().hex[:8]}" if worker is None else worker
+    response = await post_claim(http, {"tier": tier, "worker": worker, **fields})
+    if response.status_code == 204:
+        return None
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+async def claim_named(http: httpx.AsyncClient, name: str, tier: str = "standard", worker: str | None = None) -> str:
+    claimed = await claim(http, tier, worker)
+    assert claimed is not None and claimed["theory"] == f"pkg:{name}", claimed
+    return claimed["attempt_token"]
+
+
+async def claim_all(http: httpx.AsyncClient, count: int) -> dict[str, str]:
+    """Claim ``count`` actions, in whatever order the coordinator hands them out; their tokens by name."""
+    tokens: dict[str, str] = {}
+    for _ in range(count):
+        claimed = await claim(http)
+        assert claimed is not None
+        tokens[claimed["theory"].removeprefix("pkg:")] = claimed["attempt_token"]
+    return tokens
+
+
+async def complete(http: httpx.AsyncClient, token: str, record: str) -> httpx.Response:
+    return await http.post(f"/v1/work/{token}/complete", content=record, headers=WORKER)
+
+
+async def build(http: httpx.AsyncClient, cache: FakeCache, name: str) -> None:
+    """Claim ``name``, publish it to the fake cache and complete it as built."""
+    token = await claim_named(http, name)
+    cache.keys.add(ac_key(name))
+    assert (await complete(http, token, result(name, "built", peak_rss_mb="100"))).status_code == 200
+
+
+async def wait_until(condition: Callable[[], bool], timeout: float | None = None) -> None:
+    """Wait for ``condition``; with ``timeout``, fail if it doesn't hold within that many seconds."""
+    async with asyncio.timeout(timeout):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+async def contention_lines(coordinator: Coordinator, caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The claim contention lines logged, once those still reading their counts are."""
+    await asyncio.gather(*coordinator.contention_logs)
+    return [r.getMessage() for r in caplog.records if r.name == "uvicorn.claims"]
+
+
+async def submit_as(
+    http: httpx.AsyncClient, name: str, theory: str, priority: int = 0, action_class: str = "build",
+    checkout: str | None = None,
+) -> UUID:
+    """A batch of one action, ``name``, building ``pkg:<theory>`` (or running a script in it: ``action_class``), from
+    client checkout ``checkout`` if given."""
+    text = batch_text([name], theories={name: theory})
+    params = {"priority": priority, "class": action_class}
+    return UUID(await submit_text(http, text, params=params, checkout=checkout))
+
+
+def make_host_report(
+    host_id: str,
+    *,
+    cpu_idle_pct: float | None = 50.0,
+    mem_available: int = 40 << 30,
+    reserved: int = 6 << 30,
+    leases: int = 0,
+    memory_short: bool = False,
+    rank: int = 0,
+    disk_free: int | None = None,
+) -> HostReport:
+    return HostReport(
+        id=host_id, cpu_idle_pct=cpu_idle_pct, mem_total=64 << 30, mem_available=mem_available,
+        budget=52 << 30, reserved=reserved, leases=leases, memory_short=memory_short, rank=rank, disk_free=disk_free,
+    )
+
+
+def make_settings(
+    database_url: str = "unused", *, client_token: str = CLIENT_TOKEN, worker_token: str = WORKER_TOKEN,
+    **overrides: Any,
+) -> Settings:
+    return Settings(
+        database_url=database_url, client_token=SecretStr(client_token), worker_token=SecretStr(worker_token),
+        **overrides,
+    )
+
+
+async def published(http: httpx.AsyncClient, token: str, ok: bool = True) -> None:
+    response = await http.post(f"/v1/work/{token}/published", json={"ok": ok}, headers=WORKER)
+    assert response.status_code == 204, response.text
+
+
+class FakeCache:
+    """bazel-remote holding holbuild entries: ``GET /ac/<key>`` answers 503 for ``broken``, an entry listing the
+    blob for ``keys``, and 404 otherwise. It takes no other request."""
+
+    def __init__(self) -> None:
+        self.keys: set[str] = set()
+        self.broken: set[str] = set()
+        self.asked: list[str] = []
+        self.hold: asyncio.Event | None = None  # while set to an unset event, entry requests wait for it
+        self.hold_only: set[str] | None = None  # if set, only the requests for these entries wait
+        self.held = 0
+
+    async def handle_async(self, request: httpx.Request) -> httpx.Response:
+        key = request.url.path.removeprefix("/ac/")
+        if self.hold is not None and request.url.path.startswith("/ac/") and key in (self.hold_only or {key}):
+            self.held += 1
+            try:
+                await self.hold.wait()
+            finally:
+                self.held -= 1
+        return self.handle(request)
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        assert request.method == "GET" and path.startswith("/ac/")
+        key = path.removeprefix("/ac/")
+        self.asked.append(key)
+        if key in self.broken:
+            return httpx.Response(503)
+        if key not in self.keys:
+            return httpx.Response(404)
+        blob = hashlib.sha256(key.encode()).hexdigest()
+        return httpx.Response(
+            200,
+            text=f"holbuild-remote-cache-action-v2\nmanifest-sha256 0\nmanifest-size 0\nblob {blob} 3\n"
+            f"manifest-text-v1\nblob dat {blob}\n",
+        )
+
+
+class Settled(httpx.ASGITransport):
+    """Handles each request once the releases already asked for have run, and answers it once the ones it asked
+    for have too, so a test sees the effect of every release before its next request."""
+
+    def __init__(self, app: object, coordinator: Coordinator) -> None:
+        super().__init__(app=app)
+        self.coordinator = coordinator
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        await self.coordinator.released()
+        response = await super().handle_async_request(request)
+        await self.coordinator.released()
+        return response
+
+
+class Provider(CommandAdapter):
+    def __init__(self) -> None:
+        self.instances: list[Instance] = []
+        self.calls: list[AdapterRequest] = []
+        self.durable = False
+        self.ready = True
+        self.now = datetime(2026, 1, 1, tzinfo=UTC)
+        self.block: asyncio.Event | None = None
+        self.entered = asyncio.Event()
+        self.cpu_target = 0
+        self.fail_owner: str | None = None
+        self.fail_capacity = False
+
+    async def call(self, request: AdapterRequest) -> AdapterResponse:
+        self.calls.append(request)
+        if request.op == "inventory":
+            self.entered.set()
+            if self.block is not None:
+                await self.block.wait()
+            return AdapterResponse(instances=self.instances, cpu_target=self.cpu_target)
+        if request.op == "capacity" and self.fail_capacity:
+            raise AdapterError("fixture capacity error")
+        if request.instance == self.fail_owner and self.fail_owner is not None:
+            raise AdapterError("fixture provider error")
+        if request.op == "drain":
+            return AdapterResponse(done=True, ingress_stopped_at=self.now)
+        if request.op == "flush":
+            return AdapterResponse(done=True, durable=self.durable)
+        if request.op == "ready":
+            return AdapterResponse(done=self.ready)
+        return AdapterResponse(done=True)
