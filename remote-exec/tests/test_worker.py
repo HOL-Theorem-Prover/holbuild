@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -31,26 +31,22 @@ from remote_exec.worker import (
     DRAINING,
     CacheUnavailable,
     Coordinator,
-    ExecSpans,
-    HostMemory,
-    HostTelemetry,
     Lease,
-    Phases,
     Protection,
     Releases,
     Unreleased,
-    child_charge,
     claim_reporting,
-    cpu_times,
     exec_action_command,
     failed_record,
-    free_bytes,
     parse_args,
     recordless_failure,
     run_one,
     runs_hol,
     wait_for_memory,
 )
+from remote_exec.worker import telemetry as telemetry_module
+from remote_exec.worker.telemetry import HostTelemetry, Phases, free_bytes
+from worker_host import GIB, Host
 from worker_server import Server
 
 SPEC = "5" * 64
@@ -187,8 +183,7 @@ def logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
 
 @pytest.fixture(autouse=True)
 def roomy_disk(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Whatever the test machine's disk has free, the worker sees room for actions, unless a test says otherwise."""
-    monkeypatch.setattr(worker, "free_bytes", lambda _path: 100 * GIB)
+    monkeypatch.setattr(telemetry_module, "free_bytes", lambda _path: 100 * GIB)
 
 
 def releases(tmp_path: Path, server: Server) -> Releases:
@@ -929,7 +924,7 @@ def scripted_main(
     monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "w")
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr(worker, "parse_args", lambda: worker_args(tmp_path, server, *args))
-    monkeypatch.setattr(worker, "HostTelemetry", lambda *_: None)
+    monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_: None)
     monkeypatch.setattr(worker, "wait_for_disk", lambda *_, **_kwargs: None)
     monkeypatch.setattr(worker, "CLAIM_RETRY_SECONDS", 0.01)
     monkeypatch.setattr(worker, "IDLE_EXIT_SECONDS", idle_exit)
@@ -1686,7 +1681,7 @@ def test_action_exiting_without_a_record_is_retried_or_handed_back(
     stage_release(tmp_path, server, "1.2.3")
     monkeypatch.setenv("HOLBUILD_FAKE_CRASH", "1")
     if disk_full:
-        monkeypatch.setattr(worker, "free_bytes", lambda _path: GIB)
+        monkeypatch.setattr(telemetry_module, "free_bytes", lambda _path: GIB)
 
     with pytest.raises(RuntimeError, match="exited 70 without a result record"):
         run_default_action(tmp_path, server)
@@ -1755,7 +1750,7 @@ def test_a_worker_on_a_full_disk_hands_the_action_back_and_claims_again_only_onc
             raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), "/var/tmp/tmpfull")
         return temporary_directory(*args, **kwargs)  # type: ignore[call-overload]
 
-    monkeypatch.setattr(worker, "free_bytes", free_bytes)
+    monkeypatch.setattr(telemetry_module, "free_bytes", free_bytes)
     monkeypatch.setattr(worker.os, "statvfs", disk)
     monkeypatch.setattr(worker.tempfile, "TemporaryDirectory", scratch)
     events: list[str] = []
@@ -1969,18 +1964,6 @@ def test_a_drain_stops_the_cache_sweep_at_once(tmp_path: Path, monkeypatch: pyte
         os.kill(int((tmp_path / "pid").read_text()), 0)
 
 
-def test_the_host_report_gives_the_disk_with_the_least_free(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
-    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "python"))
-    free = {str(tmp_path / "python"): 50, str(tmp_path / "tmp"): 20, str(tmp_path): 30}
-    monkeypatch.setattr(worker.os.path, "exists", lambda path: path in free)
-    monkeypatch.setattr(worker.os, "statvfs", lambda path: SimpleNamespace(f_bavail=free[path], f_frsize=2))
-    monkeypatch.setattr(worker, "free_bytes", free_bytes)
-
-    assert worker.least_free_bytes() == 40
-
-
 @pytest.mark.parametrize("tmpdir", ["full", None])
 def test_the_disk_check_measures_exec_actions_temp_root_whatever_python_picked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tmpdir: str | None
@@ -1993,7 +1976,7 @@ def test_the_disk_check_measures_exec_actions_temp_root_whatever_python_picked(
         monkeypatch.delenv("TMPDIR", raising=False)
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "python"))
     monkeypatch.delenv("HOLBUILD_CACHE", raising=False)
-    monkeypatch.setattr(worker, "free_bytes", lambda path: GIB if path == full else 100 * GIB)
+    monkeypatch.setattr(telemetry_module, "free_bytes", lambda path: GIB if path == full else 100 * GIB)
 
     assert worker.disk_shortfall() == f"{full} has 1024 MiB free, below {DISK_FLOOR // 2**20} MiB"
 
@@ -2225,100 +2208,6 @@ def test_coordinator_redirects_are_not_followed(server: Server) -> None:
         Coordinator(server.url + "/moved", "w").claim(["standard"], "w", 0, {})
 
 
-GIB = 1024**3
-
-
-@dataclass
-class Host:
-    """A cooperate dir as holbuild leaves it, on a 64 GiB host (default budget 48 GiB, margin 16 GiB)."""
-
-    dir: Path
-    meminfo: Path
-    held: contextlib.ExitStack
-
-    def available(self, available: int) -> None:
-        self.meminfo.write_text(f"MemTotal: {64 * GIB // 1024} kB\nMemAvailable: {available // 1024} kB\n")
-
-    def lease(self, charge: int, *, held: bool = True, age_s: float = 60) -> None:
-        """A lease of ``charge`` bytes, locked until the test ends when ``held``, created ``age_s`` ago."""
-        path = self.dir / f"lease-{len(os.listdir(self.dir))}"
-        path.write_text(f"{charge}\n")
-        os.utime(path, (time.time() - age_s,) * 2)
-        if held:
-            fd = os.open(path, os.O_RDONLY)
-            self.held.callback(os.close, fd)
-            fcntl.flock(fd, fcntl.LOCK_EX)
-
-    def memory(self) -> HostMemory:
-        return HostMemory.read(str(self.dir))
-
-
-@pytest.fixture
-def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Host]:
-    directory = tmp_path / "cooperate"
-    directory.mkdir()
-    (directory / "lock").touch()
-    monkeypatch.setenv("HOLBUILD_TEST_MEMINFO", str(tmp_path / "meminfo"))
-    with contextlib.ExitStack() as held:
-        state = Host(directory, tmp_path / "meminfo", held)
-        state.available(40 * GIB)
-        yield state
-
-
-def test_a_child_charge_is_the_max_heap_up_to_3072_mib() -> None:
-    assert [child_charge(m) for m in (None, 2048, 8192)] == [3072 * 2**20, 2048 * 2**20, 3072 * 2**20]
-
-
-def test_memory_is_short_while_held_leases_leave_too_little_available(host: Host) -> None:
-    host.lease(3 * GIB)
-    assert host.memory().shortfall(3 * GIB) is None
-
-    host.available(18 * GIB)
-    assert "below 3072 MiB plus 16384 MiB kept free" in str(host.memory().shortfall(3 * GIB))
-
-
-def test_children_still_starting_count_against_available_memory(host: Host) -> None:
-    host.available(21 * GIB)
-    host.lease(3 * GIB)
-    assert host.memory().shortfall(3 * GIB) is None
-
-    host.lease(3 * GIB, age_s=0)
-    assert "less 3072 MiB for children starting" in str(host.memory().shortfall(3 * GIB))
-
-
-def test_a_child_counts_as_starting_for_30_seconds(host: Host) -> None:
-    host.available(21 * GIB)
-    host.lease(3 * GIB, age_s=31)
-    assert host.memory().shortfall(3 * GIB) is None
-
-    host.lease(3 * GIB, age_s=29)
-    assert "less 3072 MiB for children starting" in str(host.memory().shortfall(3 * GIB))
-
-
-def test_memory_is_short_while_held_leases_fill_the_budget(host: Host) -> None:
-    (host.dir / "budget").write_text(f"{8 * GIB}\n")
-    host.lease(3 * GIB)
-    assert host.memory().shortfall(3 * GIB) is None
-
-    host.lease(3 * GIB)
-    assert host.memory().shortfall(3 * GIB) == "6144 of 8192 MiB reserved"
-
-
-def test_leases_nobody_holds_do_not_count(host: Host) -> None:
-    host.available(GIB)
-    host.lease(60 * GIB, held=False)
-
-    assert host.memory().reserved == 0
-    assert host.memory().shortfall(3 * GIB) is None
-
-
-def test_with_no_lease_held_a_child_starts_whatever_is_available(host: Host) -> None:
-    host.available(GIB)
-    assert host.memory().shortfall(3 * GIB) is None
-    (host.dir / "lock").unlink()
-    assert host.memory().shortfall(3 * GIB) is None
-
-
 def test_worker_waits_for_memory_and_says_so_once(
     host: Host, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2360,56 +2249,6 @@ def test_a_worker_waiting_for_memory_reports_as_it_starts_and_while_it_waits(
     assert all(b - a >= 0.3 for a, b in itertools.pairwise(calls))
 
 
-def test_iowait_is_not_idle_cpu_time() -> None:
-    # user nice system idle iowait irq softirq steal guest guest_nice
-    assert cpu_times("cpu  10 1 5 100 20 0 2 0 7 0") == (100, 138)
-    with pytest.raises(ValueError, match="cpu line"):
-        cpu_times("cpu0 1 2 3 4 5 6 7 8")
-
-
-@pytest.fixture
-def telemetry(host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[HostTelemetry, Path]]:
-    """A HostTelemetry over ``host``'s dir and a /proc/stat the test writes, with no least CPU sample time."""
-    (tmp_path / "boot_id").write_text("b0a7\n")
-    stat = tmp_path / "stat"
-    stat.write_text("cpu  0 0 0 0 0 0 0 0 0 0\n")
-    monkeypatch.setattr(worker, "BOOT_ID", str(tmp_path / "boot_id"))
-    monkeypatch.setattr(worker, "PROC_STAT", str(stat))
-    monkeypatch.setattr(worker, "CPU_SAMPLE_SECONDS", 0)
-    yield HostTelemetry(str(host.dir), 3 * GIB), stat
-
-
-def test_host_report_has_idle_cpu_since_the_last_report_and_admissions_view(
-    host: Host, telemetry: tuple[HostTelemetry, Path]
-) -> None:
-    reporter, stat = telemetry
-    host.lease(3 * GIB)
-    host.lease(3 * GIB)
-    first = reporter.report()
-    assert first is not None
-    assert (first.id, first.cpu_idle_pct, first.leases, first.reserved) == ("b0a7", None, 2, 6 * GIB)
-    assert (first.mem_total, first.mem_available, first.memory_short) == (64 * GIB, 40 * GIB, False)
-
-    stat.write_text("cpu  300 0 0 100 0 0 0 0 0 0\n")
-    assert (report := reporter.report()) is not None and report.cpu_idle_pct == 25.0
-    host.available(10 * GIB)
-    stat.write_text("cpu  350 0 0 400 50 0 0 0 0 0\n")
-    second = reporter.report()
-    assert second is not None
-    assert (second.cpu_idle_pct, second.memory_short) == (75.0, True)
-
-
-def test_cpu_is_measured_over_at_least_the_least_sample_time(
-    telemetry: tuple[HostTelemetry, Path], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    reporter, stat = telemetry
-    monkeypatch.setattr(worker, "CPU_SAMPLE_SECONDS", 3600)
-    reporter.report()
-    stat.write_text("cpu  300 0 0 100 0 0 0 0 0 0\n")
-    assert reporter.report().cpu_idle_pct is None
-    assert reporter.cpu is not None and reporter.cpu[2] == 0  # still measuring from the first sample
-
-
 def test_claims_and_heartbeats_carry_the_host_report(telemetry: tuple[HostTelemetry, Path], server: Server) -> None:
     reporter, _ = telemetry
     coordinator = Coordinator(server.url, "w", reporter)
@@ -2430,14 +2269,6 @@ def test_host_rank_is_bounded_and_reported(telemetry: tuple[HostTelemetry, Path]
     reporter, _ = telemetry
     reporter.rank = 1
     assert (report := reporter.report()) is not None and report.rank == 1
-
-
-def test_cpu_counters_going_backwards_give_no_idle_share(telemetry: tuple[HostTelemetry, Path]) -> None:
-    reporter, stat = telemetry
-    stat.write_text("cpu  100 0 0 100 50 0 0 0 0 0\n")
-    reporter.report()
-    stat.write_text("cpu  100 0 0 200 40 0 0 0 0 0\n")  # iowait fell by 10 while idle rose by 100
-    assert reporter.report().cpu_idle_pct is None
 
 
 def test_only_the_host_id_and_rank_while_an_admission_holds_the_lock_or_the_host_cannot_be_read(
@@ -2470,7 +2301,7 @@ def test_a_worker_reports_its_host_short_of_memory_as_it_starts_waiting_and_not_
     args = worker_args(tmp_path, server)
     args.cooperate_dir = str(host.dir)
     monkeypatch.setattr(worker, "parse_args", lambda: args)
-    monkeypatch.setattr(worker, "HostTelemetry", lambda *_: reporter)
+    monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_: reporter)
     host.available(10 * GIB)
     host.lease(3 * GIB)
 
@@ -2500,36 +2331,6 @@ def test_a_worker_without_telemetry_sends_no_host(server: Server) -> None:
     assert coordinator.claim(["standard"], "w", 0, {}) is None
     assert coordinator.heartbeat("t")
     assert server.claims[0]["host"] is None and server.heartbeats[0]["host"] is None
-
-
-def test_exec_time_splits_at_the_first_and_last_hol_child() -> None:
-    spans = ExecSpans()
-    for seconds, hol in [(2, False), (1, False), (1, True), (3, False), (1, True), (2, False), (0.5, False)]:
-        spans.step(seconds, hol=hol)
-
-    # The gap between the two HOL children counts as HOL.
-    assert (spans.before_hol, spans.hol, spans.after_hol) == (3, 5, 2.5)
-
-
-def test_exec_time_without_a_hol_child_is_all_before_hol() -> None:
-    spans = ExecSpans()
-    spans.step(2, hol=False)
-    spans.step(1, hol=False)
-
-    assert (spans.before_hol, spans.hol, spans.after_hol) == (3, 0, 0)
-
-
-def test_phases_taken_start_again_and_can_be_put_back() -> None:
-    phases = Phases()
-    phases.add("hol", 2.0)
-    phases.add("claim", 0.25)
-
-    taken = phases.take()
-    assert taken == {**dict.fromkeys(Phases.NAMES, 0.0), "hol": 2.0, "claim": 0.25}
-    assert phases.take() == dict.fromkeys(Phases.NAMES, 0.0)
-    phases.add("hol", 1.0)
-    phases.put_back(taken)
-    assert phases.take()["hol"] == 3.0
 
 
 @pytest.mark.parametrize(("answer", "kept"), [((500, "busy"), 0.0), (OSError("refused"), 2.0)])
@@ -3270,7 +3071,7 @@ def test_worker_refreshes_bootstrap_membership_after_memory_and_claim_waits(
     args = worker_args(tmp_path, server)
     args.cooperate_dir = str(tmp_path / "cooperate")
     monkeypatch.setattr(worker, "parse_args", lambda: args)
-    monkeypatch.setattr(worker, "HostTelemetry", lambda *_: None)
+    monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_: None)
     events: list[str] = []
     monkeypatch.setattr(worker, "wait_for_memory", lambda *_, **_kwargs: events.append("memory") or False)
     monkeypatch.setattr(worker, "claim_reporting", lambda *_: events.append("claim") or claim())
@@ -3297,7 +3098,7 @@ def test_the_default_worker_name_carries_the_image_digest_the_task_runs(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     args = ["--coordinator", "http://coordinator.test", "--remote-cache", "http://cache.test", "--cache-limit-gb", "1"]
-    monkeypatch.setattr(worker, "BOOT_ID", str(tmp_path / "boot_id"))
+    monkeypatch.setattr(telemetry_module, "BOOT_ID", str(tmp_path / "boot_id"))
     plain = f"{socket.gethostname()}:{os.getpid()}"
     monkeypatch.delenv("REMOTE_EXEC_IMAGE", raising=False)
     assert parse_args(args).name == plain
@@ -3313,7 +3114,7 @@ def test_the_default_worker_name_starts_with_its_host_s_boot_id(
 ) -> None:
     args = ["--coordinator", "http://coordinator.test", "--remote-cache", "http://cache.test", "--cache-limit-gb", "1"]
     (tmp_path / "boot_id").write_text("1f2e3d4c-5b6a-4978-8695-a4b3c2d1e0f9\n")
-    monkeypatch.setattr(worker, "BOOT_ID", str(tmp_path / "boot_id"))
+    monkeypatch.setattr(telemetry_module, "BOOT_ID", str(tmp_path / "boot_id"))
     monkeypatch.setenv("REMOTE_EXEC_IMAGE", "holbuild-remote-exec@sha256:" + "ab12" * 16)
     name = parse_args(args).name
     assert name == f"1f2e3d4c/{socket.gethostname()}:{os.getpid()}@ab12ab12ab12"
