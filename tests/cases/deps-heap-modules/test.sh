@@ -402,7 +402,8 @@ sleep 1
 edit_b recorded
 exec_theory B recorded
 resumed recorded-B
-grep -q -- '-A-' "$(dirname "$modules")/.verified-modules" ||
+module_record=$(dirname "$modules")/.verified-modules-v2/${modules##*/}.stamp
+[[ -f "$module_record" ]] ||
   { echo "W didn't record A's module as hashed" >&2; exit 1; }
 edit_b trusted
 exec_theory B trusted
@@ -410,6 +411,15 @@ resumed trusted-B
 if grep -qE '^phase-ms=(.*,)?rstmodhashn:' "$tmpdir/trusted-B.result"; then
   echo 'W hashed a module whose stat it recorded' >&2; cat "$tmpdir/trusted-B.result" >&2; exit 1
 fi
+# A wrong cached ID with the right stat and digest must not condemn the heap.
+record=$(< "$module_record")
+wrong_id=12345678
+[[ ${record##*$'\t'} != "$wrong_id" ]] || wrong_id=87654321
+printf '%s\t%s' "${record%$'\t'*}" "$wrong_id" > "$module_record"
+edit_b trusted-id-mismatch
+exec_theory B trusted-id-mismatch
+phase trusted-id-mismatch-B 'rstmodhashn:1'
+resumed trusted-id-mismatch-B
 cp -p "$modules" "$tmpdir/A-trusted.pmo"
 last=$(tail -c 1 "$modules" | od -An -tu1 | tr -d ' ')
 chmod u+w "$modules"
@@ -750,6 +760,11 @@ cmp "$tmpdir/C-poisoned.entry" "$c_heap_entry" || { echo "capture-unwritten-C pu
   { echo "capture-unwritten-C left a snapshot of the heap modules" >&2; exit 1; }
 rm -f "$modules"
 cp "$tmpdir/alternate-A.pmo" "$modules"
+sleep 2
+(cd "$HOLBUILD_ROOT" &&
+  VERIFY_STORE=$(dirname "$modules") VERIFY_MODE=seed VERIFY_MODULE=${modules##*/} \
+  "${HOLBUILD_POLY:-poly}" --script "$SCRIPT_DIR/../verified-module-record/check.sml")
+[[ -f "$module_record" ]]
 
 # Warm: W already holds the copy the entry names, so it fetches nothing,
 # but gives the heap up all the same.  C's own heap loads that copy.
@@ -758,6 +773,9 @@ edit_c warm-poisoned
 warm_requests=$(wc -l < "$server_log")
 exec_theory C warm-poisoned
 poisoned_once warm-poisoned-C
+# A warm record supplies the original observation. The private link
+# confirmation must still read and hash the module independently.
+phase warm-poisoned-C 'rstmodhashn:1'
 if tail -n +"$((warm_requests + 1))" "$server_log" | grep -qx "GET /cas/$alternate_sha"; then
   echo "warm-poisoned-C fetched the module it held" >&2; exit 1
 fi

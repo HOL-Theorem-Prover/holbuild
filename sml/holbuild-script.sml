@@ -85,6 +85,7 @@ use "sml/process_group.sml";
 use "sml/remove_tree.sml";
 use "sml/file_util.sml";
 use "sml/stat_cache.sml";
+use "sml/module_verification.sml";
 use "sml/version.sml";
 use "sml/diagnostic_limits.sml";
 use "sml/suggest.sml";
