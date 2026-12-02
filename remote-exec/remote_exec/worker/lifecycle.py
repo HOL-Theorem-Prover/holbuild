@@ -74,3 +74,9 @@ def stop_group(process: subprocess.Popen[Any]) -> None:
     with contextlib.suppress(ProcessLookupError):
         os.killpg(process.pid, signal.SIGKILL)
     process.wait()
+
+
+def kill_group(process: subprocess.Popen[Any]) -> None:
+    """Kill our session at once, from another thread; the worker reaps it with ``stop_group``."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)

@@ -1,5 +1,12 @@
+import contextlib
+import io
 import os
+import signal
+import subprocess
+import sys
 import tempfile
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -7,7 +14,7 @@ import pytest
 
 from remote_exec.worker import telemetry as telemetry_module
 from remote_exec.worker.telemetry import ExecSpans, HostTelemetry, Phases, child_charge, cpu_times, least_free_bytes
-from worker_host import GIB, Host
+from worker_host import GIB, Host, exit_state, state, wait_for_file
 
 
 def test_the_host_report_gives_the_disk_with_the_least_free(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -136,3 +143,128 @@ def test_phases_taken_start_again_and_can_be_put_back() -> None:
     phases.add("hol", 1.0)
     phases.put_back(taken)
     assert phases.take()["hol"] == 3.0
+
+
+@contextlib.contextmanager
+def process_tree(tmp_path: Path, holder: str) -> Iterator[int]:
+    ready = tmp_path / f"{Path(holder).name}.ready"
+    process = subprocess.Popen(
+        ["sh", "-c", f'(exec 3>"{holder}"; touch "{ready}"; sleep 30) & wait'], start_new_session=True
+    )
+    try:
+        wait_for_file(ready)
+        yield process.pid
+    finally:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
+def test_a_descendant_holding_a_lease_runs_hol(tmp_path: Path) -> None:
+    cooperate = tmp_path / "cooperate"
+    cooperate.mkdir()
+    with process_tree(tmp_path, str(cooperate / "lease-1")) as pid:
+        assert telemetry_module.runs_hol(pid, str(cooperate))
+    with process_tree(tmp_path, str(cooperate / "lock")) as pid:
+        assert not telemetry_module.runs_hol(pid, str(cooperate))
+
+
+def test_a_lease_the_process_itself_holds_is_not_a_hol_child(tmp_path: Path) -> None:
+    cooperate = tmp_path / "cooperate"
+    cooperate.mkdir()
+    with open(cooperate / "lease-1", "w"):
+        assert not telemetry_module.runs_hol(os.getpid(), str(cooperate))
+
+
+def test_process_tree_sums_only_anonymous_rss(monkeypatch: pytest.MonkeyPatch) -> None:
+    children = {1: [2], 2: [3, 4], 3: [], 4: []}
+    monkeypatch.setattr(telemetry_module, "child_pids", children.__getitem__)
+
+    def status(path: str, **_: object) -> io.StringIO:
+        pid = int(path.split("/")[2])
+        if pid == 4:
+            raise FileNotFoundError(path)
+        return io.StringIO(f"Name:\tproc-{pid}\nVmRSS:\t9000 kB\nRssAnon:\t{pid * 1200} kB\nRssFile:\t5000 kB\n")
+
+    monkeypatch.setattr(telemetry_module, "open", status, raising=False)
+    assert telemetry_module.process_tree_anon_kib(telemetry_module.process_tree_pids(1), 7200) == (7200, ("proc-3", 3, 3600))
+
+
+# In vfork mode, the FIFO blocks the child before execve in its parent's memory.
+MEMORY_TREE = """
+import os, sys, time
+mode, fifo = sys.argv[1:]
+if mode == "distinct" and os.fork() == 0:
+    buffer = b"1" * (64 << 20)
+    print(flush=True)
+    time.sleep(60)
+buffer = b"1" * (64 << 20)
+if mode == "fork" and os.fork() == 0:
+    time.sleep(60)
+print(flush=True)
+if mode == "vfork":
+    os.posix_spawn("/bin/true", ["true"], os.environ, file_actions=[(os.POSIX_SPAWN_OPEN, 3, fifo, os.O_RDONLY, 0)])
+time.sleep(60)
+"""
+
+
+@contextlib.contextmanager
+def memory_tree(tmp_path: Path, mode: str) -> Iterator[int]:
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    process = subprocess.Popen([sys.executable, "-I", "-c", MEMORY_TREE, mode, str(fifo)],
+                               stdout=subprocess.PIPE, start_new_session=True)
+    try:
+        assert process.stdout is not None
+        for _ in range(2 if mode == "distinct" else 1):
+            assert process.stdout.readline() == b"\n"
+        deadline = time.monotonic() + 10
+        # The spawned child waits in open(), and the thread that spawned it waits for its execve.
+        while mode == "vfork" and not (
+            [state(child) for child in telemetry_module.child_pids(process.pid)] == ["S"] and state(process.pid) == "D"
+        ) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        yield process.pid
+    finally:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
+@pytest.mark.parametrize(("mode", "cap_share", "over"), [
+    ("vfork", 1.5, False), ("fork", 1.5, False), ("distinct", 1.5, True), ("single", 0.5, True),
+])
+def test_process_tree_counts_memory_a_child_shares_with_its_parent_once(
+    tmp_path: Path, mode: str, cap_share: float, over: bool,
+) -> None:
+    with memory_tree(tmp_path, mode) as pid:
+        pids = telemetry_module.process_tree_pids(pid)
+        _, parent_kib = telemetry_module.process_anon_kib(pid) or ("", 0)
+        cap_kib = int(parent_kib * cap_share)
+        rss_kib, _ = telemetry_module.process_tree_anon_kib(pids, 1 << 40)
+        total_kib, largest = telemetry_module.process_tree_anon_kib(pids, cap_kib)
+    assert len(pids) == (1 if mode == "single" else 2)
+    assert rss_kib > cap_kib
+    assert (total_kib > cap_kib) == over, (rss_kib, total_kib, cap_kib)
+    assert largest is not None and largest[2] > 64 << 9
+
+
+def test_process_tree_leaves_out_a_forked_child_that_execs_during_the_recount(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The child sample precedes exec; the parent sample includes the pages exec frees.
+    child_state = iter([True, False])
+    monkeypatch.setattr(telemetry_module, "child_tasks", {1: [(1, 2)], 2: []}.__getitem__)
+    monkeypatch.setattr(telemetry_module, "process_anon_kib", lambda pid: (f"proc-{pid}", 100))
+    monkeypatch.setattr(telemetry_module, "process_pss_anon_kib", {1: 100, 2: 50}.__getitem__)
+    monkeypatch.setattr(telemetry_module, "forked_before_exec", lambda pid: pid == 2 and next(child_state))
+    monkeypatch.setattr(telemetry_module, "waits_uninterruptibly", lambda _pid, _thread: False)
+    assert telemetry_module.process_tree_anon_kib({1, 2}, 140) == (100, ("proc-1", 1, 100))
+
+
+def test_an_exited_forked_child_is_no_longer_forked_before_exec() -> None:
+    # A zombie keeps PF_FORKNOEXEC, but its memory went back to its parent.
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    try:
+        assert exit_state(pid) == "Z"
+        assert not telemetry_module.forked_before_exec(pid)
+    finally:
+        os.waitpid(pid, 0)
