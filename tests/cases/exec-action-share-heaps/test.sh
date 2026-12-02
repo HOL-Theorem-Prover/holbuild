@@ -735,7 +735,8 @@ grep -qs "t5_failed_prefix\.save" "$tmpdir"/remote/ac/* || {
 
 # The cache loses the heap's blob but keeps the entries naming it: the
 # worker loads cold, replaces the entries, and the next edit resumes again.
-heap_blob=$(find "$shared/checkpoint-store" -mindepth 1 -maxdepth 1 -type d -printf '%f\n')
+heap_blob=$(find "$shared/checkpoint-store" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' |
+  grep -Ex '[0-9a-f]{64}')
 [[ -f "$tmpdir/remote/cas/$heap_blob" ]] || { echo "no heap blob $heap_blob in the cache" >&2; exit 1; }
 rm "$tmpdir/remote/cas/$heap_blob"
 write_t "T \\/ F" "rw[]" "ACCEPT_TAC TRUTH" "rw[]"

@@ -472,15 +472,23 @@ fun cgroup_shortfall dir charge starting =
                    ", below the charge")
     | _ => NONE
 
-fun acquire {dir, budget_mb, charge_mb} =
+fun acquire wait {dir, budget_mb, charge_mb} =
   let
     val charge = charge_mb * mib
     val cleanups = HolbuildProcessGroup.cleanup_count ()
     fun check_not_stopped () =
       if HolbuildProcessGroup.cleanup_count () = cleanups then ()
       else raise Error "build stopped while waiting for machine memory"
+    fun lock f =
+      if wait then with_coordinator dir check_not_stopped f
+      else
+        let val fd = open_lock dir
+        in
+          ((if try_lock (lock_path dir) fd then f () else Wait "machine-memory lock")
+           before close fd) handle e => (close fd; raise e)
+        end
     fun try () =
-      with_coordinator dir check_not_stopped (fn () =>
+      lock (fn () =>
         let
           val budget = current_budget dir budget_mb
           val _ = settings := SOME {dir = dir, budget_mb = NONE, charge_mb = charge_mb}
@@ -509,8 +517,10 @@ fun acquire {dir, budget_mb, charge_mb} =
           Admitted lease =>
             ((check_not_stopped () handle e => (release lease; raise e));
              if waiting then HolbuildStatus.set_waiting_for_memory NONE else ();
-             lease)
+             SOME lease)
         | Wait why =>
+            if not wait then NONE
+            else
             (check_not_stopped ();
              (if waiting then ()
               else HolbuildStatus.set_waiting_for_memory
@@ -528,18 +538,27 @@ val admission_ms = ref (0 : LargeInt.int)
 
 (* Runs launch with a reserved lease descriptor that the child must inherit,
    or with NONE when cooperation is off. *)
-fun with_reservation launch =
+fun reserve wait on_lease launch =
   case !settings of
-      NONE => launch NONE
+      NONE => SOME (launch NONE)
     | SOME s =>
-        let
-          val start = Time.now ()
-          val lease = acquire s
-          val _ = admissions := !admissions + 1
-          val _ = admission_ms := !admission_ms + LargeInt.max (0, Time.toMilliseconds (Time.- (Time.now (), start)))
+        let val start = Time.now ()
         in
-          (launch (SOME (#fd lease)) before release lease)
-          handle e => (release lease; raise e)
+          case acquire wait s of
+              NONE => NONE
+            | SOME lease =>
+                (admissions := !admissions + 1;
+                 admission_ms := !admission_ms + LargeInt.max (0, Time.toMilliseconds (Time.- (Time.now (), start)));
+                 (on_lease (fn () =>
+                    let
+                      fun await () =
+                        if #charge (lease_charge (#dir s) (Path.file (#path lease))) = 0 then ()
+                        else (ignore (Posix.Process.sleep (Time.fromMilliseconds 1)); await ())
+                    in await () end);
+                  SOME (launch (SOME (#fd lease))) before release lease)
+                 handle e => (release lease; raise e))
         end
+
+fun with_reservation launch = valOf (reserve true (fn _ => ()) launch)
 
 end

@@ -39,6 +39,7 @@ val _ =
           val _ = BE.ensure_dir tree
           val ctx : BE.shared_context =
             {store = dir ^ "/store", checkpoint_root = tree, heap_key = heap_key, index_key = "index", record_key = "index", standalone_key = "standalone",
+             prefix_hint = "",
              base_state = OS.FileSys.fullPath (env "BASE_STATE"), deps_key = "deps",
              deps_loaded = tree ^ "/deps.save", requested_timeout = NONE, candidates = [], module_store = "", heap_only = false, modules = false,
              theory = "pkg:T"}

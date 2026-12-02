@@ -169,27 +169,28 @@ local
       end)
 
   (* The file is read into C memory a chunk at a time, never into the heap. *)
-  fun file_digest md path =
+  fun file_digests md path lengths =
     let
       val fd = Posix.FileSys.openf (path, Posix.FileSys.O_RDONLY, Posix.FileSys.O.flags [])
                handle OS.SysErr _ => raise Native
       val fd_number = SysWord.toInt (Posix.FileSys.fdToWord fd)
-      fun hash ctx buffer =
+      fun hash ctx buffer length =
         let
-          fun loop () =
-            let val n = read (fd_number, buffer, chunk_size)
-            in
-              if n > 0 then (check (digest_update (ctx, buffer, n)); loop ())
-              else if n = 0 then ()
-              else raise Native
-            end
+          fun loop (SOME 0) = ()
+            | loop left =
+                let val n = read (fd_number, buffer, Int.min (chunk_size, getOpt (left, chunk_size)))
+                in
+                  if n > 0 then (check (digest_update (ctx, buffer, n)); loop (Option.map (fn m => m - n) left))
+                  else if n = 0 andalso not (isSome left) then ()
+                  else raise Native
+                end
         in
           check (digest_init (ctx, md, Memory.null));
-          loop ();
+          loop length;
           finish (fn out => check (digest_final (ctx, out, Memory.null)))
         end
     in
-      with_ctx (fn ctx => with_memory (Word.fromInt chunk_size) (hash ctx))
+      with_ctx (fn ctx => with_memory (Word.fromInt chunk_size) (fn buffer => map (hash ctx buffer) lengths))
         before Posix.IO.close fd
       handle e => (Posix.IO.close fd; raise e)
     end
@@ -204,7 +205,8 @@ local
       val abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     in
       if md <> Memory.null andalso string_digest md "abc" = abc
-      then SOME {string = string_digest md, file = file_digest md, prefixes = prefix_digests md}
+      then SOME {string = string_digest md, file = fn path => hd (file_digests md path [NONE]),
+                 slices = fn path => file_digests md path o map SOME, prefixes = prefix_digests md}
       else NONE
     end
     handle Foreign _ => NONE
@@ -212,6 +214,7 @@ local
 
   val lock = Mutex.mutex ()
   val state : {string : string -> string, file : string -> string,
+               slices : string -> int list -> string list,
                prefixes : string -> int list -> string list} option option ref = ref NONE
 in
   (* The libcrypto hash functions, or NONE without libcrypto.  The lock also
@@ -293,6 +296,23 @@ fun prefix_sha256s text positions =
       SOME {prefixes, ...} =>
         (prefixes text positions handle Native => sml_prefix_sha256s text positions)
     | NONE => sml_prefix_sha256s text positions
+
+(* Hash the two adjoining ranges of a file before and after SPLIT, through STOP. *)
+fun file_prefix_parts_sha256 path split stop =
+  if split < 0 orelse stop < split then raise Subscript else
+  let
+    val rest = stop - split
+    fun from_text () =
+      let val source = read_binary_all path
+      in (string_sha256 (String.substring (source, 0, split)),
+          string_sha256 (String.substring (source, split, rest))) end
+  in
+    case native () of
+        NONE => from_text ()
+      | SOME {slices, ...} =>
+          (case slices path [split, rest] of [pre, head] => (pre, head) | _ => raise Native)
+          handle Native => from_text ()
+  end
 
 fun string_sha256_large text =
   if size text < small_file_limit orelse uses_libcrypto () then string_sha256 text

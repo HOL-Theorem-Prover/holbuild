@@ -1370,15 +1370,22 @@ fun with_store_leases f =
 
 fun find_store_lease path = List.find (fn (held, _, _) => held = path) (!store_leases)
 
-fun lease_store_family store heap =
+fun lease_store_family_using acquire store heap =
   let val path = store_lease_path (Path.concat(store, heap))
   in
     with_store_leases (fn () =>
       case find_store_lease path of
-          SOME (_, _, holders) => holders := !holders + 1
+          SOME (_, _, holders) => (holders := !holders + 1; true)
         | NONE =>
-            store_leases := (path, HolbuildFileLock.acquire_shared_path_wait {path = path}, ref 1) :: !store_leases)
+            case acquire {path = path} of
+                SOME lock => (store_leases := (path, lock, ref 1) :: !store_leases; true)
+              | NONE => false)
   end
+
+fun lease_store_family store heap =
+  ignore (lease_store_family_using (SOME o HolbuildFileLock.acquire_shared_path_wait) store heap)
+
+val try_lease_store_family = lease_store_family_using HolbuildFileLock.try_acquire_shared_path
 
 fun release_store_family store heap =
   let val path = store_lease_path (Path.concat(store, heap))
@@ -2355,10 +2362,12 @@ fun admission_since (count_before, ms_before) =
   let val (count, ms) = admission_totals ()
   in (count - count_before, ms - ms_before) end
 
-fun run_hol_files_to_log_with_failure ready tc load_context oom_score stage workdir context files log_name current_log error_message =
+exception PreloadUnavailable
+
+fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, ready, missing_loads}
+                                     tc oom_score stage workdir prepare log_name current_log error_message =
   let
     val log = Path.concat(stage, log_name)
-    val file_args = map (hol_run_file_arg workdir) files
     val _ = ensure_parent log
     val _ = create_current_log_link log current_log
     val _ = last_child_status := NONE
@@ -2375,27 +2384,33 @@ fun run_hol_files_to_log_with_failure ready tc load_context oom_score stage work
         hol_children_admitted := !hol_children_admitted + count;
         hol_children_admission_ms := !hol_children_admission_ms + ms
       end
-    val failure_env = "HOLBUILD_EARLY_FAILURE"
-    val clear_failure =
-      if isSome ready orelse not (isSome (OS.Process.getEnv failure_env)) then []
-      else ["-u", failure_env]
-    val tool_env =
-      clear_failure @
-      (case !tool_cache_dir of SOME dir => ["HOLBUILD_TOOL_CACHE_DIR=" ^ dir] | NONE => []) @
-      (case !scratch_input_paths of
-           [] => []
-         | paths => ["HOLBUILD_SCRATCH_INPUT=" ^ String.concatWith ":" paths]) @
-      (if timing_source_loads ()
-       then ["HOLBUILD_TIMING_SOURCE_LOADS=1", "HOLBUILD_SOURCE_LOAD_CONTEXT=" ^ load_context]
-       else []) @
-      (if !report_missing_loads then [report_missing_loads_env ^ "=1"] else []) @
-      (case ready of SOME path => [failure_env ^ "=" ^ path] | NONE => [])
+    fun argv () =
+      let
+        val (load_context, context, files) = prepare ()
+        val failure_env = "HOLBUILD_EARLY_FAILURE"
+        val clear_failure =
+          if isSome ready orelse not (isSome (OS.Process.getEnv failure_env)) then []
+          else ["-u", failure_env]
+        val tool_env =
+          clear_failure @
+          (case tools of SOME dir => ["HOLBUILD_TOOL_CACHE_DIR=" ^ dir] | NONE => []) @
+          (case scratch of
+               [] => []
+             | paths => ["HOLBUILD_SCRATCH_INPUT=" ^ String.concatWith ":" paths]) @
+          (if timing_source_loads ()
+           then ["HOLBUILD_TIMING_SOURCE_LOADS=1", "HOLBUILD_SOURCE_LOAD_CONTEXT=" ^ load_context]
+           else []) @
+          (if missing_loads then [report_missing_loads_env ^ "=1"] else []) @
+          (case ready of SOME path => [failure_env ^ "=" ^ path] | NONE => [])
+      in
+        (if null tool_env then [] else "env" :: tool_env) @
+        HolbuildToolchain.theory_run_argv tc @ ["--noconfig"] @
+        hol_context_args context @ map (hol_run_file_arg workdir) files
+      end
     val status =
-      HolbuildToolchain.run_scored_in_dir_to_file (SOME oom_score) workdir
-        ((if null tool_env then [] else "env" :: tool_env) @
-         HolbuildToolchain.theory_run_argv tc @ ["--noconfig"] @
-         hol_context_args context @ file_args)
-        log
+      (case HolbuildToolchain.run_scored_in_dir_to_file_prepared token on_lease (SOME oom_score) workdir argv log of
+           SOME status => status
+         | NONE => raise PreloadUnavailable)
       before start_at_admission ()
       handle HolbuildToolchain.Error msg =>
         (start_at_admission ();
@@ -2405,7 +2420,7 @@ fun run_hol_files_to_log_with_failure ready tc load_context oom_score stage work
     val _ = last_child_status := SOME status
     val ended = Time.toMilliseconds (Time.now ())
     val _ = last_child_end := SOME ended
-    val _ = hol_children_ms := Option.map (fn ms => ms + (ended - started)) (!hol_children_ms)
+    val _ = hol_children_ms := Option.map (fn ms => ms + child_time (started, ended)) (!hol_children_ms)
     val detail_log = finalize_current_log log current_log
   in
     if HolbuildToolchain.success status then
@@ -2414,6 +2429,13 @@ fun run_hol_files_to_log_with_failure ready tc load_context oom_score stage work
       raise Error (String.concatWith "\n"
         ([error_message] @ exit_detail status log @ [child_log_detail detail_log]))
   end
+
+fun run_hol_files_to_log_with_failure ready tc load_context oom_score stage workdir context files log_name current_log error_message =
+  run_hol_files_to_log_prepared
+    {token = NONE, on_lease = fn _ => (), child_time = fn (started, ended) => ended - started,
+     tools = !tool_cache_dir, scratch = !scratch_input_paths, ready = ready,
+     missing_loads = !report_missing_loads}
+    tc oom_score stage workdir (fn () => (load_context, context, files)) log_name current_log error_message
 
 val run_hol_files_to_log = run_hol_files_to_log_with_failure NONE
 
@@ -5110,6 +5132,17 @@ fun set_attached_child join = Thread.setLocal (attached_child_tag, join)
 fun take_attached_child () =
   Option.join (Thread.getLocal attached_child_tag) before set_attached_child NONE
 
+type preloaded_child =
+  {context : unit -> string option, ready : string option, release : unit -> unit,
+   active : unit -> bool, stop : unit -> unit,
+   child : {wait : unit -> unit * Time.time, done : unit -> bool, stop : unit -> unit},
+   admission : (int * LargeInt.int) * (int * LargeInt.int)}
+
+val preloaded_child_tag : preloaded_child option Universal.tag = Universal.tag ()
+fun set_preloaded_child child = Thread.setLocal (preloaded_child_tag, child)
+fun take_preloaded_child () =
+  Option.join (Thread.getLocal preloaded_child_tag) before set_preloaded_child NONE
+
 (* Set by a local build (build_theory) for its theory's runs on the same
    thread: what to do before a child that preloads the theory's
    dependencies afresh, its first run's or a retry's. *)
@@ -5339,7 +5372,9 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
           (#extra_outputs action)
     (* A child started ahead of its parents runs in the stage already. *)
     val attached = take_attached_child ()
-    val _ = if Option.isSome attached then () else prepare_theory_stage speculative (checks_only policy) tc root action
+    val preloaded = take_preloaded_child ()
+    val _ = if Option.isSome attached orelse Option.isSome preloaded then ()
+            else prepare_theory_stage speculative (checks_only policy) tc root action
     (* A script can read its own source even when the child runs only a suffix. *)
     val _ = write_text staged_source original_source
     val _ = if checkpoint_enabled policy andalso checkpoint_saves_enabled policy then ensure_parent deps_loaded else ()
@@ -5355,6 +5390,14 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
     val run_spec = write_theory_script capture (if speculative andalso proof_steps_enabled policy then SOME (has_suspension_pruning tc) else NONE) policy root checkpoint_root base_context action source_text
                                     theorem_checkpoints declaration_checkpoints termination_diagnostics script_start preload timeout_marker
     val fresh_preload = #files run_spec = [preload, script_start]
+    val preloaded =
+      Option.mapPartial
+        (fn preloaded =>
+            if #active preloaded () andalso not fresh_preload andalso
+               #context preloaded () = SOME (hol_context_path (#context run_spec))
+            then SOME preloaded
+            else (#stop preloaded (); NONE))
+        preloaded
     val _ =
       if not (Option.isSome attached) andalso fresh_preload then
         (!before_fresh_preload (); fill_before_fresh_preload ())
@@ -5481,13 +5524,10 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
       if fresh_preload orelse speculative orelse repl_on_failure policy orelse not (checkpoint_saves_enabled policy)
       then NONE
       else early_failure
-    fun observe_failure ready report run =
+    fun observed_admission () = (admission_totals (), (!hol_children_admitted, !hol_children_admission_ms))
+    fun observe_failure ready report (before_run, (admitted_before, admitted_ms_before))
+                        (child : {wait : unit -> unit * Time.time, done : unit -> bool, stop : unit -> unit}) =
       let
-        val _ = (remove_file ready; remove_file (ready ^ ".reported"))
-        val before_run = admission_totals ()
-        val admitted_before = !hol_children_admitted
-        val admitted_ms_before = !hol_children_admission_ms
-        val child = start_in_background run
         fun observe () =
           if #done child () then ()
           else if file_exists ready then
@@ -5503,14 +5543,15 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
                         Error detail =>
                           let val (count, ms) = admission_since before_run
                           in
-                            report {ready = ready, log = build_log, resume = resume, detail = detail,
+                            valOf report {ready = ready, log = build_log, resume = resume, detail = detail,
                                     timed_out = file_exists timeout_marker, admission_ms = ms,
                                     admission = (admitted_before + count, admitted_ms_before + ms)}
                           end
                       | _ => ()
                 end
-              val _ = report_if_final () handle e =>
-                warn ("could not report the proof failure early: " ^ General.exnMessage e)
+              val _ = if isSome report then report_if_final () handle e =>
+                        warn ("could not report the proof failure early: " ^ General.exnMessage e)
+                      else ()
             in resume () end
           else (ignore (Posix.Process.sleep (Time.fromMilliseconds 1)); observe ())
       in
@@ -5527,6 +5568,13 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
             if fresh_preload then join ()
             else raise Error "a child loading ahead needs a fresh preload"
         | NONE =>
+          (case preloaded of
+               SOME {ready, release, admission, child, ...} =>
+                 (release ();
+                  case ready of
+                      SOME ready => observe_failure ready on_ready admission child
+                    | NONE => ignore (#wait child ()))
+             | NONE =>
           let
             fun run ready =
               run_hol_files_to_log_with_failure ready tc
@@ -5543,10 +5591,13 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
           in
             case on_ready of
                 SOME report =>
-                  let val ready = temp_near (Path.concat (stage, "holbuild-failure-ready"))
-                  in observe_failure ready report (fn () => run (SOME ready)) end
+                  let
+                    val ready = temp_near (Path.concat (stage, "holbuild-failure-ready"))
+                    val admission = observed_admission ()
+                    val child = start_in_background (fn () => run (SOME ready))
+                  in observe_failure ready (SOME report) admission child end
               | NONE => run NONE
-          end
+          end)
     (* Only a fresh preload saves the deps heap, and waits to hand it over. *)
     val captures = capture andalso fresh_preload
     val _ =
@@ -6466,7 +6517,7 @@ fun action_checkpoints policy checkpoint_root action source_text =
    `run_theory_action`, and the failed-prefix checkpoints a successful run
    made obsolete too: checkpoints saved after resuming from one are its
    children. *)
-fun run_theory_action_checkpoints check_cancelled early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context (action : theory_action) sources
+fun run_theory_action_checkpoints check_cancelled retrying early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context (action : theory_action) sources
       {theorem_checkpoints, declaration_checkpoints, termination_diagnostics} =
   let
     fun run retries_left =
@@ -6474,11 +6525,12 @@ fun run_theory_action_checkpoints check_cancelled early_failure speculative_log 
                         theorem_checkpoints declaration_checkpoints termination_diagnostics
       handle RetryInvalidCheckpoint =>
         if not (checkpoint_saves_enabled policy) then
-          run_theory_action check_cancelled NONE speculative_log cache_allowed (without_checkpoints policy) tc root
+          (retrying ();
+           run_theory_action check_cancelled NONE speculative_log cache_allowed (without_checkpoints policy) tc root
                             checkpoint_root base_context action sources
-                            theorem_checkpoints declaration_checkpoints termination_diagnostics
+                            theorem_checkpoints declaration_checkpoints termination_diagnostics)
         else if retries_left <= 0 then raise RetryInvalidCheckpoint
-        else run (retries_left - 1)
+        else (retrying (); run (retries_left - 1))
   in
     run (length theorem_checkpoints + length declaration_checkpoints + 1)
   end
@@ -6488,7 +6540,7 @@ fun build_theory_action cache_allowed policy tc root checkpoint_root base_contex
     val source_text = read_text (#source_file action)
     val checkpoints = action_checkpoints policy checkpoint_root action source_text
     val generated_metadata =
-      run_theory_action_checkpoints (fn () => ()) NONE NONE cache_allowed policy tc root checkpoint_root base_context action
+      run_theory_action_checkpoints (fn () => ()) (fn () => ()) NONE NONE cache_allowed policy tc root checkpoint_root base_context action
         {original_source = source_text, script_source = source_text} checkpoints
   in
     if checkpoint_saves_enabled policy then remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ();
@@ -8246,7 +8298,7 @@ fun build_speculative options tc project base_context plan keys toolchain_key ru
         val generated_metadata =
           with_outline_watch stage (fn () => on_outline stage)
             (fn () =>
-                run_theory_action_checkpoints (fn () => ()) NONE (SOME log_dir) false policy tc root checkpoint_root base_context
+                run_theory_action_checkpoints (fn () => ()) (fn () => ()) NONE (SOME log_dir) false policy tc root checkpoint_root base_context
                   action {original_source = source_text, script_source = deferred}
                   (action_checkpoints policy checkpoint_root action deferred))
         val _ =
@@ -14134,7 +14186,7 @@ fun await_shared_heap counted remote heap_key deadline =
 (* A checkpoint a build can resume from, under its key in the shared cache. *)
 type shared_candidate =
   {kind : string, key : string, boundary : int, path : string, sidecars : string list,
-   accepts : unit -> bool}
+   proof_span : (int * int) option, accepts : unit -> bool}
 
 (* The records a checkpoint's state may have beside it. *)
 val shared_sidecar_suffixes = [".ok", ".meta", ".prefix"]
@@ -14146,11 +14198,11 @@ fun shared_candidates policy base {theorem_checkpoints, declaration_checkpoints,
     val timeout = tactic_timeout policy
     fun theorem (cp : HolbuildTheoryCheckpoints.checkpoint) : shared_candidate =
       {kind = "theorem_context", key = #checkpoint_key cp, boundary = #boundary cp,
-       path = #context_path cp, sidecars = [".ok"],
+       path = #context_path cp, sidecars = [".ok"], proof_span = NONE,
        accepts = fn () => theorem_context_checkpoint_exists timeout base cp}
     fun declaration (cp : HolbuildTheoryCheckpoints.declaration_checkpoint) : shared_candidate =
       {kind = "definition_context", key = #checkpoint_key cp, boundary = #boundary cp,
-       path = #context_path cp, sidecars = [".ok"],
+       path = #context_path cp, sidecars = [".ok"], proof_span = NONE,
        accepts = fn () => declaration_context_checkpoint_exists timeout base cp}
     (* A failed prefix's local identity is its .ok fields; the recorded
        timeout is checked on restore, as for contexts. *)
@@ -14162,6 +14214,7 @@ fun shared_candidates policy base {theorem_checkpoints, declaration_checkpoints,
                                (String.fields (fn c => c = #"\n") (#failed_prefix_ok cp)))),
        boundary = #boundary cp, path = #failed_prefix_path cp,
        sidecars = [".ok", ".meta", ".prefix"],
+       proof_span = SOME (#theorem_start cp, #tactic_start cp),
        accepts = fn () => Option.isSome (failed_prefix_checkpoint timeout cp)}
     fun before_ (a : shared_candidate) (b : shared_candidate) =
       #boundary a > #boundary b orelse
@@ -14355,12 +14408,18 @@ fun local_record_key index_key NONE = index_key
   | local_record_key index_key (SOME checkout) =
       HolbuildHash.string_sha256 (index_key ^ "\ncheckout=" ^ checkout ^ "\n")
 
-fun local_record_text {theory, deps, root, heap, key, attempt, run} entries =
+fun prefix_hint_path store checkout action =
+  Path.concat (Path.concat (store, ".preloads"), local_record_key (shared_index_key "" action) checkout)
+
+fun local_record_text {theory, deps, root, heap, key, attempt, run, proof_span} entries =
   KV.render
     ([case attempt of SOME _ => local_staged_record_header | NONE => local_record_header,
       "theory=" ^ theory, "deps=" ^ deps, "root=" ^ root, "heap=" ^ heap,
       "kind=failed_prefix", "key=" ^ key, "run=" ^ run] @
      (case attempt of SOME a => ["attempt=" ^ a] | NONE => []) @
+     (case proof_span of
+          SOME (start, tactic) => ["proof_span=" ^ Int.toString start ^ " " ^ Int.toString tactic]
+        | NONE => []) @
      map shared_manifest_blob_line (List.filter (fn (role, _, _) => role <> "heap") entries))
 
 fun promoted_record_text attempt text =
@@ -14375,12 +14434,11 @@ fun promoted_record_text attempt text =
       SOME (case List.mapPartial promote lines of [] => "" | kept => KV.render kept)
     else NONE
   end
-
 (* THEORY: the action's theory as its batch names it, package:Theory, for
    the worker's log lines (shared_heap_line). *)
 type shared_context =
   {store : string, checkpoint_root : string, heap_key : string, index_key : string, record_key : string,
-   standalone_key : string,
+   standalone_key : string, prefix_hint : string,
    base_state : string, deps_key : string, deps_loaded : string, requested_timeout : real option,
    candidates : shared_candidate list, module_store : string, modules : bool, heap_only : bool,
    theory : string}
@@ -14405,6 +14463,7 @@ fun shared_context heap_only checkout cache checkpoint_root tc root policy (acti
     {store = share_store cache, checkpoint_root = checkpoint_root,
      heap_key = heap_key, index_key = index_key, record_key = local_record_key index_key checkout,
      standalone_key = shared_standalone_key heap_key action,
+     prefix_hint = prefix_hint_path (share_store cache) checkout action,
      base_state = FS.fullPath (HolbuildToolchain.base_state tc),
      deps_key = #deps_key action,
      deps_loaded = deps_loaded_path base (#deps_key action),
@@ -14466,6 +14525,65 @@ fun tree_path root rel =
   if rel = "" orelse escapes rel then raise Error ("shared checkpoint path leaves the checkpoint tree: " ^ rel)
   else Path.concat(root, rel)
 
+fun prefix_preload acquire_record store checkout checkpoint_root tc (action : theory_action) =
+  let
+    fun pair [a, b] = (a, b) | pair _ = raise PreloadUnavailable
+    fun only [a] = a | only _ = raise PreloadUnavailable
+    val (heap, key) = pair (String.tokens Char.isSpace (read_text (prefix_hint_path store checkout action)))
+    val _ = if sha256_text heap andalso sha256_text key then () else raise PreloadUnavailable
+    val _ = if try_lease_store_family store heap then () else raise PreloadUnavailable
+    val record =
+      valOf (with_record_range acquire_record (local_record_lock_path store heap key)
+               0 Posix.IO.F_RDLCK false (fn () => read_text (local_record_path store heap key)))
+    val lines = KV.lines record
+    fun field name = valOf (KV.find name lines)
+    val _ = if field "theory" = #package action ^ ":" ^ #logical action andalso
+               field "root" = checkpoint_root andalso field "heap" = heap andalso
+               field "kind" = "failed_prefix" andalso sha256_text (field "deps")
+            then () else raise PreloadUnavailable
+    val (start, tactic) = pair (String.tokens Char.isSpace (field "proof_span"))
+    val (start, tactic) = (valOf (strict_nonnegative_int start), valOf (strict_nonnegative_int tactic))
+    val entries = shared_manifest_entries record
+    val ok = only (List.mapPartial (fn ("sidecar", sha, ".ok") => SOME sha | _ => NONE) entries)
+    val base = action_checkpoint_base checkpoint_root action
+    val deps_key = field "deps"
+    val deps = deps_loaded_path base deps_key
+    val theory_root = theorem_checkpoints_for_deps_root base deps_key
+    fun state_path rel =
+      let val path = tree_path checkpoint_root rel
+      in if String.isPrefix (theory_root ^ "/") path andalso String.isSuffix ".save" path
+         then path else raise PreloadUnavailable end
+    val leaf = only (List.mapPartial (fn ("leaf", sha, rel) => SOME (state_path rel, sha) | _ => NONE) entries)
+    val spine = List.mapPartial (fn ("spine", sha, rel) => SOME (state_path rel, sha) | _ => NONE) entries
+    val states = (deps, heap) :: spine @ [leaf]
+    fun blob sha = store_path store heap sha
+    fun place (path, sha) =
+      let val saved = blob sha
+      in
+        if not (file_exists saved) orelse path_exists path then raise PreloadUnavailable
+        else (ensure_parent path; place_state saved path)
+             handle e => (remove_file path; raise e)
+      end
+    val placed = ref []
+    fun discard () = List.app (remove_file o #1) (!placed)
+    val _ = (List.app (fn state => (place state; placed := state :: !placed)) states;
+             if heap_parent_ok (FS.fullPath (HolbuildToolchain.base_state tc)) deps
+             then () else raise PreloadUnavailable)
+            handle e => (discard (); raise e)
+    val prefix_ok = KV.lines (read_text (blob ok)) handle e => (discard (); raise e)
+    fun predict source =
+      let val (pre, header) = HolbuildHash.file_prefix_parts_sha256 source start tactic
+      in
+        if KV.find "pre_theorem_key" prefix_ok =
+             SOME (script_prefix_key (#inputs_key action) (nondefault_source_name action) pre) andalso
+           KV.find "header_key" prefix_ok = SOME header
+        then (#1 leaf, "prefix") else (deps, "deps")
+      end handle Subscript => (deps, "deps")
+  in
+    SOME {states = states, predict = predict}
+  end
+  handle _ => NONE
+
 (* The files restored, with their SHA-256s, and the heap they are on; and
    the entries found naming blobs the cache no longer holds, with those
    blobs, which the publish replaces. *)
@@ -14500,7 +14618,7 @@ datatype heap_module_state = ModuleMatches | ModuleWrong | ModulePoisoned
    action that saved checkpoints, so its own record of the failed prefix
    it left (local_record_path) is tried first; only read with
    RECORD_READ_ONLY. *)
-fun restore_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_root, heap_key, index_key, standalone_key, base_state,
+fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_record remote (ctx as {store, checkpoint_root, heap_key, index_key, standalone_key, base_state,
                                               deps_key, deps_loaded, module_store,
                                               requested_timeout, candidates, theory, ...} : shared_context) resumes
                                last_host record_read_only fetch_modules declines =
@@ -14520,8 +14638,10 @@ fun restore_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
       (warn ("the cache lost blob " ^ sha ^ " of shared entry " ^ key);
        stale := key :: !stale; missing := sha :: !missing)
     val no_files = {heap = NONE, files = []}
-    fun wipe () = remove_tree checkpoint_root
-    fun place heap (sha, dst) = place_shared_blob remote store heap {sha = sha, dst = dst, save = true}
+    fun wipe () = (stop (); remove_tree checkpoint_root)
+    fun place heap (sha, dst) =
+      if keep (dst, sha) then add_restore_step "rsthitn" 1
+      else place_shared_blob remote store heap {sha = sha, dst = dst, save = true}
     (* States, failed prefixes' too, are linked: the run removes or renames
        over a state before saving its own (begin_replacement,
        advance_failed_prefix_checkpoint), never writing into it.  Sidecars
@@ -14544,8 +14664,9 @@ fun restore_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
     fun digest path =
       if Path.dir path = module_store then Redblackmap.peek (!heap_modules, Path.file path) else NONE
     fun sha256 path = (add_restore_step "rstmodhashn" 1; HolbuildHash.file_sha256 path)
-    val inspect = HolbuildModuleVerification.inspect
+    val inspect = HolbuildModuleVerification.inspect_with_stamp
       {store = module_store, read_id = HolbuildModuleVerification.read_id, read_sha256 = sha256}
+    val changed_since_preload = ref false
     (* Match the manifest digest and the ID the heap needs. A matching
        digest with another ID is checked again on a private link: a
        replacement between those reads must not condemn the entry. *)
@@ -14567,9 +14688,12 @@ fun restore_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
                   handle e => (remove_file link; raise e)
                 end
             in
-              case observed (inspect (Path.file path)) of
-                  ModulePoisoned => confirm ()
-                | state => state
+              case inspect (Path.file path) of
+                  NONE => ModuleWrong
+                | SOME (stamp, value) =>
+                    (Option.app (fn start =>
+                       if HolbuildStatCache.racy_at start stamp then changed_since_preload := true else ()) preload_start;
+                     case observed (SOME value) of ModulePoisoned => confirm () | state => state)
             end
             handle OS.SysErr _ => ModuleWrong | IO.Io _ => ModuleWrong
     (* Includes verifying the files or using their stat-validated records. *)
@@ -14604,6 +14728,8 @@ fun restore_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
         | NONE =>
             let
               val checks = module_states (saved_module_ids deps_loaded)
+              val _ = if !changed_since_preload orelse List.exists (fn (_, state) => state <> ModuleMatches) checks
+                      then stop () else ()
               val _ = refresh_heap_on_mismatch checks
               val ok =
                 case (in_state ModulePoisoned checks, in_state ModuleWrong checks) of
@@ -14882,8 +15008,7 @@ fun restore_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
            another theory, deps, root or heap, or doesn't parse; 2 its key
            is none of this action's failed prefixes; 3 it didn't restore. *)
         fun refuse key code why =
-          (wipe ();
-           if record_read_only then add_restore_step "rstlocalrorejn" 1
+          (if record_read_only then add_restore_step "rstlocalrorejn" 1
            else (Option.app (remove_refused heap) text; add_restore_step "rstlocalrejn" 1);
            add_restore_step "rstlocalrejwhy" code;
            HolbuildStatus.message_stdout
@@ -14923,7 +15048,7 @@ fun restore_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
                         if modules_given_up () then NONE
                         else
                           case restored of
-                              NONE => refuse key 3 "failed validation"
+                              NONE => (wipe (); refuse key 3 "failed validation")
                             | SOME found =>
                                 (record_blobs := map #2 (List.filter (fn (_, sha) => sha <> heap) (#files found));
                                  record_attempt := field "attempt";
@@ -15074,7 +15199,9 @@ fun restore_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
        | e => (warn ("shared checkpoint restore failed: " ^ General.exnMessage e);
                shared_heap_line "lookup" (#theory ctx) (#heap_key ctx)
                  (case e of HolbuildRemoteCache.Unavailable _ => "unavailable" | _ => "error");
-               remove_tree (#checkpoint_root ctx); nothing_restored)
+               stop (); remove_tree (#checkpoint_root ctx); nothing_restored)
+
+val restore_shared_checkpoints = restore_shared_checkpoints_with_preload (fn _ => false) (fn () => ()) NONE
 
 (* When a failed action's checkpoints go out (exec-action
    --answer-before-upload).  PublishNow: all at once, as for any other
@@ -15544,9 +15671,18 @@ fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
         ensure_parent tmp;
         (write_text tmp (local_record_text {theory = #theory ctx, deps = deps_key, root = checkpoint_root,
                                             heap = heap, key = #key c, attempt = attempt,
-                                            run = run_stamp (!run_started)} entries);
+                                            run = run_stamp (!run_started), proof_span = #proof_span c} entries);
          FS.rename {old = tmp, new = path};
-         published_record := why)
+         published_record := why;
+         let
+           val hint = #prefix_hint ctx
+           val tmp = store_temp hint
+         in
+           (ensure_parent hint;
+            write_text tmp (heap ^ " " ^ #record_key ctx ^ "\n");
+            FS.rename {old = tmp, new = hint})
+           handle _ => remove_file tmp
+         end)
         handle e => (remove_file tmp; raise e)
       end
     fun record_prefix heap accepted_entries =
@@ -17888,6 +18024,17 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
        span. *)
     val hol_hydrate_ms = ref (0 : LargeInt.int)
     val hol_phase_start = ref NONE
+    val preload_timing = ref NONE
+    fun preload_window () =
+      Option.map
+        (fn (loaded, released) =>
+            let
+              val at = modified_time loaded
+              val release_ms = Time.toMilliseconds released
+              val end_load = if at = Time.zeroTime then release_ms
+                             else LargeInt.min (release_ms, Time.toMilliseconds at)
+            in (end_load, release_ms) end)
+        (!preload_timing)
     fun phase name f =
       let
         val _ = if name = "publish" orelse name = "log" then () else check_cancelled ()
@@ -17918,6 +18065,39 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
        cache lookups (run_plain) for the build to take (take_early_scan):
        the source it scans, WAIT and STOP as start_in_background gives. *)
     val early_scan = ref NONE
+    val saved_preload = ref (NONE : {states : (string * string) list, deps : string, started : LargeInt.int, run : preloaded_child} option)
+    fun stop_preloaded () = Option.app (fn {run, ...} => #stop run ()) (!saved_preload)
+    fun discard_unselected states restored =
+      List.app (fn (path, _) =>
+        if List.exists (fn (kept, _) => kept = path) restored then () else remove_file path) states
+    fun discard_preloaded restored =
+      Option.app (fn {states, ...} => (stop_preloaded (); discard_unselected states restored;
+                                       saved_preload := NONE)) (!saved_preload)
+    fun keep_preloaded (path, sha) =
+      case !saved_preload of
+          NONE => false
+        | SOME {states, run, ...} =>
+            case List.find (fn (dst, _) => dst = path) states of
+                SOME (_, expected) =>
+                  if #active run () andalso expected = sha andalso file_exists path then true
+                  else (stop_preloaded (); false)
+              | NONE => false
+    fun validate_preloaded restored =
+      case !saved_preload of
+          NONE => ()
+        | SOME {states, deps, run, ...} =>
+            let
+              val required =
+                case #context run () of
+                    NONE => NONE
+                  | SOME path => SOME (if path = deps then List.take (states, 1) else states)
+              val keep = #active run () andalso
+                         (case required of NONE => false
+                           | SOME needed => List.all (fn state => List.exists (fn got => got = state) restored) needed)
+            in
+              if keep then (discard_unselected states restored; set_preloaded_child (SOME run))
+              else discard_preloaded restored
+            end
     fun stop_early_scan () =
       case !early_scan of
           SOME {stop, ...} =>
@@ -18018,8 +18198,10 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
     (* The hydrate's steps, after it in the report, also when it fails. *)
     fun add_hydrate_steps () = phases := !hydrate_steps @ !phases
     fun add_restore_steps () = phases := !restore_steps @ !phases
+    fun tool_path name = FS.fullPath root ^ "/.holbuild/tool-cache/" ^ name
+    fun scratch_path sha = FS.fullPath root ^ "/.holbuild/scratch/" ^ sha
     fun prepare_tool_cache_dir name =
-      let val dir = FS.fullPath root ^ "/.holbuild/tool-cache/" ^ name
+      let val dir = tool_path name
       in
         ensure_dir dir;
         tool_cache_dir := SOME dir;
@@ -18099,7 +18281,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
           end
         fun stage sha =
           let
-            val path = FS.fullPath root ^ "/.holbuild/scratch/" ^ sha
+            val path = scratch_path sha
             val blob = HolbuildCache.blob_path cache sha
             (* Set when this input is fetched, counted once. *)
             val fetched = ref false
@@ -18202,7 +18384,14 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         val wall_ms = Time.toMilliseconds (Time.- (Time.now (), start))
         val hol_phases =
           if early orelse !HolbuildActionSandbox.child_completed
-          then hol_log_phases early log_path child_start (if early then NONE else !last_child_end)
+          then
+            let
+              val wait =
+                case preload_window () of
+                    NONE => 0
+                  | SOME (loaded, released) => released - loaded
+              val load_start = Option.map (fn t => t + wait) child_start
+            in hol_log_phases early log_path load_start (if early then NONE else !last_child_end) end
           else []
         fun count (name, n) = if !n > 0 then [(name, LargeInt.fromInt (!n))] else []
         val drops = count ("rstdropn", dropped_checkpoints) @ count ("rstmodrejn", rejected_heap_modules) @
@@ -18214,8 +18403,13 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
               SOME t0 => [("holstart", Time.toMilliseconds t0), ("holend", Time.toMilliseconds elapsed),
                           ("hol", Time.toMilliseconds (Time.- (elapsed, t0)) - !hol_hydrate_ms)]
             | NONE => []
+        val overlap =
+          case (preload_window (), child_start, !hol_phase_start) of
+              (SOME (loaded, _), SOME began, SOME hol) =>
+                [("preloadoverlap", LargeInt.max (0, LargeInt.min (loaded, Time.toMilliseconds hol) - began))]
+            | _ => []
         val merged =
-          merge_phases (rev (!phases) @ extra_phases @ active @ admission @ hol_phases @ !resume_steps @ drops)
+          merge_phases (rev (!phases) @ extra_phases @ active @ admission @ overlap @ hol_phases @ !resume_steps @ drops)
         (* The hol phases' time outside their HOL children: the
            driver's own, around and between the children. *)
         val driver =
@@ -18388,8 +18582,12 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
            plain ())
         else raise ActionFailed (kind, msg)
     and run_plain spec tc forced pipelined =
-      (run_plain_scanning spec tc forced pipelined before stop_early_scan ())
-      handle e => (stop_early_scan (); raise e)
+      let
+        fun stop () = (stop_early_scan (); stop_preloaded (); set_preloaded_child NONE; saved_preload := NONE)
+      in
+        (run_plain_scanning spec tc forced pipelined before stop ())
+        handle e => (stop (); raise e)
+      end
     and run_plain_scanning spec tc forced pipelined =
       let
         val _ = hydrate_steps := []
@@ -18404,6 +18602,82 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
            before add_hydrate_steps ())
           handle e => (add_hydrate_steps (); raise e)
         val _ = light_records := Option.map #records light
+        val _ =
+          if not last_host orelse not share_heaps orelse deps_heap_only orelse not (isSome light) orelse
+             #skip_checkpoints spec
+          then ()
+          else
+            let val action = spec_theory_action root spec (cutoff_context spec NONE)
+            in
+              case prefix_preload acquire_record (share_store cache) checkout checkpoint_root tc action of
+                  NONE => ()
+                | SOME {states, predict} =>
+                    (let
+                      val stage = action_stage root action
+                      val _ = prepare_theory_stage false (#check_only spec) tc root action
+                      val state = temp_near (Path.concat (checkpoint_root, "holbuild-preload"))
+                      val path = state ^ ".sml"
+                      val gate = state ^ ".release"
+                      val loaded = state ^ ".loaded"
+                      val _ = write_text path
+                        ("val _ = let fun wait () = if OS.FileSys.access (" ^ HolbuildToolchain.sml_string gate ^
+                         ", []) then () else (OS.Process.sleep (Time.fromMilliseconds 1); wait ()) in " ^
+                         "TextIO.closeOut (TextIO.openOut " ^ HolbuildToolchain.sml_string loaded ^ "); wait () end;\n")
+                      val files = path :: map (fn name => Path.concat (stage, name))
+                                         ["holbuild-child-policy.sml", script_start_file, "holbuild-export-theory.sml"]
+                      val choice = ref NONE
+                      val ready = if answer_before_upload andalso not (#no_checkpoint_saves spec) then
+                                    SOME (temp_near (Path.concat (stage, "holbuild-failure-ready"))) else NONE
+                      val stopped = ref false
+                      val released = ref false
+                      val mutex = Mutex.mutex ()
+                      val await_lease = ref (fn () => ())
+                      val admission = (admission_totals (), (!hol_children_admitted, !hol_children_admission_ms))
+                      fun prepare () =
+                        let val (chosen, start) = predict (#source_file action)
+                        in
+                          choice := SOME chosen;
+                          (source_load_context (checkpoint_target_enabled (spec_policy spec)) start, HolState chosen, files)
+                        end
+                      fun child_time (started, ended) =
+                        case preload_window () of
+                            NONE => 0
+                          | SOME (loaded, released) =>
+                              let val began = getOpt (Option.map Time.toMilliseconds (!hol_phase_start), started)
+                              in LargeInt.max (0, loaded - LargeInt.max (started, began)) + ended - released end
+                      val started = Time.toNanoseconds (Time.now ())
+                      val child = start_in_background
+                        (fn () => HolbuildProcessGroup.with_cancellation_token
+                          (fn token => run_hol_files_to_log_prepared
+                             {token = SOME token, on_lease = fn await => await_lease := await,
+                              child_time = child_time, tools = Option.map tool_path (#tool_cache spec),
+                              scratch = map scratch_path (#scratch_inputs spec), ready = ready, missing_loads = true}
+                             tc theory_child_oom_score stage stage prepare "holbuild-build.log"
+                             (SOME (current_build_log (current_log_dir root (#package spec) (#logical spec))))
+                             "hol run failed while building theory script"))
+                      fun stop () =
+                        (Mutex.lock mutex;
+                         (if !stopped orelse !released andalso #done child () then ()
+                          else
+                            (stopped := true; #stop child (); ignore (#wait child ()) handle _ => ();
+                             if !released then () else
+                               (last_child_start := NONE; last_child_end := NONE; last_child_status := NONE;
+                                HolbuildActionSandbox.child_completed := false;
+                                if isSome (!choice) then phases := ("preloadmiss", 1) :: !phases else ();
+                                !await_lease ())))
+                         before Mutex.unlock mutex)
+                        handle e => (Mutex.unlock mutex; raise e)
+                      fun release () =
+                        (check_cancelled (); preload_timing := SOME (loaded, Time.now ()); released := true;
+                         (write_text gate "" handle e => (released := false; preload_timing := NONE; raise e));
+                         phases := ("preloaded", 1) :: !phases)
+                      val run = {context = fn () => !choice, ready = ready, release = release, stop = stop,
+                                 active = fn () => not (!stopped) andalso not (#done child ()),
+                                 child = child, admission = admission}
+                      val _ = saved_preload := SOME {states = states, deps = #1 (hd states), started = started, run = run}
+                    in () end
+                    handle _ => (discard_unselected states []; saved_preload := NONE))
+            end
         (* The script's analysis with proof steps, which the build needs
            before it restores, runs while the lookups below do; one nobody
            takes is stopped.  Without proof steps the boundary scan runs
@@ -18469,7 +18743,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
              sure the remote, where the result counts, holds it too.  A
              light hydrate's dependencies are installed first, which checks
              that each fits its parents, as no heap vouches for them here. *)
-          (install_light spec tc cutoff;
+          (discard_preloaded [];
+           install_light spec tc cutoff;
            if #check_only spec then "cached"
            else if restored_again () then
              (phase "check" (fn () => phase "publish" (fn () => check_remote_publication remote root spec));
@@ -18517,7 +18792,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         (* Nothing of the light run is kept: its failure, checkpoints and
            publications were of a script that lacked a file. *)
         fun rerun () =
-          (deferred := (fn () => ());
+          (stop_preloaded (); saved_preload := NONE; set_preloaded_child NONE; preload_timing := NONE;
+           deferred := (fn () => ());
            stage_failed := (fn _ => NONE);
            tools_first := (fn () => ());
            write_modules := NONE;
@@ -18631,7 +18907,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
               SOME _ =>
                 ((if forced andalso #check_only spec then () else HolbuildCache.remove_action cache (#input_key spec));
                  if forced orelse not (checkpoint_saves_enabled (spec_policy spec)) then ()
-                 else remove_checkpoint_family (action_checkpoint_base checkpoint_root action))
+                 else (discard_preloaded []; remove_checkpoint_family (action_checkpoint_base checkpoint_root action)))
             | NONE => ()
         val stage = action_stage root action
         val policy =
@@ -18643,7 +18919,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         val oom_before = cgroup_oom_kills ()
         val _ = last_child_status := NONE
         (* A load ahead's child is already running: it set the start. *)
-        val _ = if isSome ahead then () else (last_child_start := NONE; last_child_end := NONE)
+        val _ = if isSome ahead orelse isSome (!saved_preload) then ()
+                else (last_child_start := NONE; last_child_end := NONE)
         val _ = dropped_checkpoints := 0
         val _ = rejected_heap_modules := 0
         val _ = published_checkpoints := 0
@@ -18694,13 +18971,15 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                          preload; a failed install fails the action. *)
                       val install_failure = ref (NONE : exn option)
                       fun install () =
-                        (install_light spec tc cutoff; true)
+                        (stop_preloaded (); install_light spec tc cutoff; true)
                         handle e => (install_failure := SOME e; raise e)
                       val restored =
                         (restore_steps := [];
                          declining_heap := NONE;
                          (phase "restore" (fn () =>
-                            restore_shared_checkpoints acquire_record remote ctx (resumes_from_checkpoints policy action)
+                            restore_shared_checkpoints_with_preload keep_preloaded stop_preloaded
+                              (Option.map #started (!saved_preload))
+                              acquire_record remote ctx (resumes_from_checkpoints policy action)
                               (* A throwaway run only reads the host's records. *)
                               last_host (not (checkpoint_saves_enabled policy))
                               (fetch_heap_modules remote tc)
@@ -18725,6 +19004,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                         | NONE => restored
                     end
                 | _ => nothing_restored
+            val _ = validate_preloaded (#files restored)
             (* How many of its cone's expected modules the heap this run's
                preload saved doesn't load, and how many the cone expects. *)
             fun captured_missing () =
@@ -18913,7 +19193,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                 | _ => NONE
             (* A pipelined run leaves its outputs in the stage. *)
             fun run_hol () =
-              run_theory_action_checkpoints check_cancelled early_failure (if pipelined then SOME log_dir else NONE) true policy tc
+              run_theory_action_checkpoints check_cancelled (fn () => preload_timing := NONE)
+                early_failure (if pipelined then SOME log_dir else NONE) true policy tc
                 root checkpoint_root (toolchain_base_context tc) action
                 {original_source = original_source, script_source = source_text} checkpoints
             val metadata =
