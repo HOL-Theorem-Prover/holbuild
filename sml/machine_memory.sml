@@ -144,7 +144,7 @@ fun read_number path fd =
   end
 
 fun ensure_dir path =
-  if path = "" orelse (OS.FileSys.isDir path handle OS.SysErr _ => false) then ()
+  if path = "" orelse HolbuildFileUtil.is_dir path then ()
   else (ensure_dir (Path.dir path); OS.FileSys.mkDir path handle OS.SysErr _ => ())
 
 fun open_lock dir =
@@ -213,13 +213,10 @@ fun with_coordinator dir check_not_stopped f =
     handle e => (close fd; raise e)
   end
 
-(* MemTotal and MemAvailable in bytes, NONE where /proc/meminfo or the field
-   is missing.  Tests point HOLBUILD_TEST_MEMINFO at a stand-in file. *)
 fun meminfo () =
   let
     val path = Option.getOpt (OS.Process.getEnv "HOLBUILD_TEST_MEMINFO", "/proc/meminfo")
-    val ins = TextIO.openIn path
-    val lines = String.tokens (fn c => c = #"\n") (TextIO.inputAll ins before TextIO.closeIn ins)
+    val lines = String.tokens (fn c => c = #"\n") (HolbuildFileUtil.read_text path)
     fun field name =
       List.foldl (fn (line, NONE) =>
                      (case String.tokens Char.isSpace line of
@@ -232,19 +229,8 @@ fun meminfo () =
   end
   handle IO.Io _ => {total = NONE, available = NONE}
 
-(* The least headroom, in bytes, over the cgroup v2 groups this process is
-   in that have a memory limit: its own and each ancestor, since a limit set
-   on an enclosing group (a Slurm or systemd scope, say) binds every process
-   below it.  A group's headroom is memory.max less memory.current, plus its
-   inactive_file pages from memory.stat: page cache counts in memory.current,
-   and the kernel reclaims those pages before it kills anything in the group;
-   active file pages may be the working set, so they are left out.  Also the
-   least limit itself, which no child larger than it can ever fit.  NONE
-   where no group has a limit or there is no cgroup v2.  Tests point
-   HOLBUILD_TEST_CGROUP at a stand-in group directory, or set it empty for
-   none. *)
 fun read_text path =
-  SOME (let val ins = TextIO.openIn path in TextIO.inputAll ins before TextIO.closeIn ins end)
+  SOME (HolbuildFileUtil.read_text path)
   handle IO.Io _ => NONE
 
 fun decimal text =
@@ -292,6 +278,7 @@ fun cgroup_memory_events () =
     case cgroup_dir () of NONE => [] | SOME dir => walk dir
   end
 
+(* Count reclaimable inactive file pages as headroom. Active pages may be in use. *)
 fun cgroup_limits () =
   let
     fun inactive_file dir =

@@ -109,7 +109,7 @@ fun validate_extra_output_ownership analysis selected =
         fun output declaration =
           let val path = extra_output_path node declaration
           in
-            if (FS.isDir path handle OS.SysErr _ => false) then
+            if HolbuildFileUtil.is_dir path then
               raise Error ("holbuild_extra_outputs path is a directory: " ^ path)
             else (path, node)
           end
@@ -1385,14 +1385,10 @@ fun expand_input plan node (label, base, decl) : input_expansion =
                       fun existing_dir path =
                         if is_dir path orelse Path.dir path = path then path else existing_dir (Path.dir path)
                     in
-                      if (OS.FileSys.access (tree_path, []) handle OS.SysErr _ => false)
-                      then expand_extra_dep_walk base decl
+                      if HolbuildFileUtil.path_exists tree_path then expand_extra_dep_walk base decl
                       else {files = [], dirs = [existing_dir tree_path]}
                     end
-                (* A declared output in the source tree is a stray copy, such
-                   as one 0.14.63 or 0.14.64 wrote there, unless the
-                   declaration names a directory under the root, which a
-                   build of its theory rejects. *)
+                (* Keep declared output directories for validation to reject. *)
                 val strays =
                   List.filter (fn output => not (is_dir (normalize_path (Path.concat(root, output)))))
                     (declared_outputs_among plan node (map (fn (rel, _) => package_path dir rel) (#files tree)))

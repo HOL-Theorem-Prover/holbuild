@@ -235,7 +235,6 @@ fun run_in_dir_to_file_by dir argv output deadline =
 fun run_in_dir_to_file_until dir argv output limit =
   run_in_dir_to_file_by dir argv output (fn () => Time.+ (Time.now (), limit))
 
-val ensure_dir = HolbuildFileUtil.ensure_dir
 val ensure_parent = HolbuildFileUtil.ensure_parent
 
 val readable = HolbuildFileUtil.readable
@@ -366,7 +365,7 @@ fun run_context_nonce () =
   let
     val temporary = FS.tmpName ()
     val nonce = Path.file temporary
-    val _ = FS.remove temporary handle OS.SysErr _ => ()
+    val _ = HolbuildFileUtil.remove_file temporary
   in
     nonce
   end
@@ -378,11 +377,9 @@ fun invocation_sml_file (project : HolbuildProject.t) prefix =
      prefix ^ "-" ^ HolbuildFileLock.current_pid_text () ^ "-" ^
      run_context_nonce () ^ ".sml")
 
-(* The run context prelude at PATH: LOAD_DIRS on the loadPath, the holbuild
-   runtime, then FROM_LOADS (stems whose failure only warns) and LOADS. *)
 fun write_run_prelude path {prelude_lines, load_dirs, from_loads, loads} =
   let
-    val _ = ensure_dir (Path.dir path)
+    val _ = ensure_parent path
     val out = TextIO.openOut path
       handle e => raise Error ("could not write " ^ path ^ ": " ^ General.exnMessage e)
     fun line s = HolbuildBoundedOutput.text (out, s ^ "\n")
@@ -406,7 +403,7 @@ fun write_run_context (project : HolbuildProject.t) packages prelude_lines from_
     context
   end
 
-fun remove_run_context context = FS.remove context handle OS.SysErr _ => ()
+val remove_run_context = HolbuildFileUtil.remove_file
 
 fun with_run_context project packages prelude_lines from_loads body =
   let

@@ -117,8 +117,6 @@ fun scan words =
     loop NONE NONE NONE words
   end
 
-(* The dependencies whose sources are already on disk, and theirs in turn;
-   the HOL toolchain and packages taken from it are left out. *)
 fun dependency_packages (project : HolbuildProject.t) =
   let
     val artifact_parent = #graph_artifact_root project
@@ -131,7 +129,7 @@ fun dependency_packages (project : HolbuildProject.t) =
     fun on_disk parent dep =
       not (HolbuildProject.hol_toolchain_dependency dep orelse from_hol parent dep) andalso
       (case HolbuildProject.dependency_local_path parent dep of
-           SOME path => (OS.FileSys.isDir path handle OS.SysErr _ => false)
+           SOME path => HolbuildFileUtil.is_dir path
          | NONE => false)
     fun add parent (dep as HolbuildProject.Dependency {name, ...}, (seen, packages)) =
       if List.exists (fn n => n = name) seen orelse not (on_disk parent dep) then (seen, packages)

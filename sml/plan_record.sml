@@ -544,13 +544,11 @@ fun inputs_part fingerprint =
 
 (* ---- Members ---- *)
 
-(* Whether each member of each package is a directory, a file or missing,
-   taken before discovery reads them. *)
 fun member_kinds graph =
   let
     fun kind path =
-      if (OS.FileSys.isDir path handle OS.SysErr _ => false) then "d"
-      else if (OS.FileSys.access(path, [OS.FileSys.A_READ]) handle OS.SysErr _ => false) then "f"
+      if HolbuildFileUtil.is_dir path then "d"
+      else if HolbuildFileUtil.readable path then "f"
       else "n"
     fun members package =
       map (fn member => let val path = HolbuildProject.abs_under (HolbuildProject.package_root package) member
@@ -578,7 +576,7 @@ type context =
    targets : string list}
 
 fun write_record path text =
-  (HolbuildDependencies.ensure_dir (OS.Path.dir path);
+  (HolbuildFileUtil.ensure_parent path;
    SC.write_text_atomically path text)
 
 (* The records in DIR, newest first. *)
@@ -620,7 +618,7 @@ fun prune_records dir =
   let
     fun drop (n, entries) = if n <= 0 then entries else case entries of [] => [] | _ :: rest => drop (n - 1, rest)
   in
-    List.app (fn path => OS.FileSys.remove path handle OS.SysErr _ => ()) (drop (kept_records, records_newest_first dir))
+    List.app HolbuildFileUtil.remove_file (drop (kept_records, records_newest_first dir))
   end
 
 datatype write_outcome = Written | NotWritten of string

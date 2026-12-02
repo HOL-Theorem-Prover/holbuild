@@ -35,9 +35,8 @@ fun command_output command =
   let
     val tmp = HolbuildTempPath.temporary "git-output"
     val status = OS.Process.system (command ^ " > " ^ quote tmp ^ " 2>&1")
-    val input = TextIO.openIn tmp
-    val text = TextIO.inputAll input before TextIO.closeIn input
-    val _ = FS.remove tmp handle OS.SysErr _ => ()
+    val text = HolbuildFileUtil.read_text tmp
+    val _ = HolbuildFileUtil.remove_file tmp
   in
     if OS.Process.isSuccess status then text
     else die ("command failed: " ^ command ^ "\n" ^ text)
@@ -210,7 +209,7 @@ fun hold_usage_lease k =
 
 (* GC retention is measured from the last-used marker's mtime. *)
 fun touch_last_used k =
-  TextIO.closeOut (TextIO.openOut (last_used_path k)) handle IO.Io _ => ()
+  HolbuildFileUtil.write_text (last_used_path k) "" handle IO.Io _ => ()
 
 (* Runs under the key's lock. *)
 fun create_checkout git rev k =
@@ -221,7 +220,7 @@ fun create_checkout git rev k =
     val index = HolbuildTempPath.temporary "checkout-index"
     val git_tree = "GIT_INDEX_FILE=" ^ quote index ^ " " ^ HolbuildOffline.git_command () ^
                    " --git-dir=" ^ quote remote ^ " --work-tree=" ^ quote tmp
-    fun remove_index () = FS.remove index handle OS.SysErr _ => ()
+    fun remove_index () = HolbuildFileUtil.remove_file index
   in
     remove_temp_dirs {dir = checkouts_dir (), prefix = k ^ ".tmp-"};
     (FS.mkDir tmp;

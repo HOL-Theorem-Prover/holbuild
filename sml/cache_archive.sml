@@ -39,7 +39,7 @@ val read_text = HolbuildFileUtil.read_text
 
 fun write_text path text =
   let
-    val _ = ensure_dir (Path.dir path)
+    val _ = HolbuildFileUtil.ensure_parent path
     val output = TextIO.openOut path
       handle e => raise Error ("could not write " ^ path ^ ": " ^ General.exnMessage e)
     fun close () = TextIO.closeOut output handle _ => ()
@@ -439,11 +439,8 @@ fun require_free_destination destination =
   then ()
   else raise Error ("capsule source destination is not empty: " ^ destination)
 
-(* Unpacks the source snapshot of a capsule into `destination`, which must be
-   absent or an empty directory, and returns the identity its manifest names.
-   Every member is checked before anything is written, and only the manifest
-   and `source/` are unpacked, into a sibling directory that is renamed into
-   place, so a failure leaves nothing at `destination`. *)
+(* Validate all members first and stage beside the destination so a failed
+   extraction leaves the destination alone. *)
 fun extract_sources {archive_path, destination} =
   let
     val names = checked_names archive_path
@@ -457,7 +454,7 @@ fun extract_sources {archive_path, destination} =
     val stage_dir = temp_dir_near destination
     fun cleanup () = remove_tree stage_dir handle _ => ()
   in
-    (ensure_dir (Path.dir destination);
+    (HolbuildFileUtil.ensure_parent destination;
      ensure_dir stage_dir;
      tar_operation (fn () => HolbuildTar.extract_members
        {archive_path = archive_path, destination = stage_dir,
