@@ -30,26 +30,35 @@ import socket
 import stat
 import subprocess
 import sys
-import tarfile
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 
 from remote_exec.auth import cache_discovery_token
-from remote_exec.cache import blob_key, cache_nodes, preferred_identities, ranked_nodes
-from remote_exec.formats import DISK_FLOOR, MAX_HOST_RANK, PHASE_FIELDS, SHA256, sanitize_detail
+from remote_exec.cache import cache_nodes
+from remote_exec.formats import DISK_FLOOR, MAX_HOST_RANK, PHASE_FIELDS, sanitize_detail
 from remote_exec.membership import REFRESH_SECONDS, Membership, check_plain_http
 
+from .lifecycle import Drain, DrainStopped, stop_group
+from .releases import (
+    COMPLETE as COMPLETE,
+    MIN_SANDBOX_RELEASE,
+    RELEASE,
+    SOLVER_ENV as SOLVER_ENV,
+    CacheUnavailable,
+    Releases,
+    SpecHead as SpecHead,
+    Unreleased,
+    exec_action_env,
+)
+
 DEFAULT_SOURCE_URL = "https://github.com/HOL-Theorem-Prover/holbuild/archive/refs/tags/v{version}.tar.gz"
-RELEASE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
-COMPLETE = ".complete"  # stamp file of a finished release build
-MIN_SANDBOX_RELEASE = (0, 13, 58)
-MIN_TOOLCHAIN_SANDBOX_RELEASE = (0, 14, 0)
+
 MIN_AHEAD_RELEASE = (0, 14, 26)  # the first whose exec-action takes --ahead-parent
 MIN_FREE_FLOOR_RELEASE = (0, 14, 57)  # the first whose exec-action takes --cache-min-free-gb
 MIN_SWEEP_ONLY_RELEASE = (0, 14, 60)  # the first whose exec-action takes --sweep-only
@@ -60,20 +69,6 @@ MIN_LAST_HOST_RELEASE = (0, 15, 32)  # the first whose exec-action takes --last-
 MIN_CHECKOUT_RELEASE = (0, 15, 34)  # the first whose exec-action takes --checkout
 MIN_ANSWER_BEFORE_UPLOAD_RELEASE = (0, 15, 41)  # the first whose exec-action takes --answer-before-upload
 CACHE_MIN_FREE_GB = 16  # --cache-min-free-gb's default: the free space the cache cap keeps on the cache's disk for writers it doesn't count
-
-
-@functools.cache
-def check_sandbox(executable: str, version: str) -> None:
-    """Fail closed before a release can execute submitted code. Runs with the environment its actions get, which
-    release ``version`` validates."""
-    subprocess.run(
-        [executable, "sandbox-check"],
-        check=True,
-        stdin=subprocess.DEVNULL,
-        timeout=30,
-        env=exec_action_env(version=version),
-    )
-
 
 # How long each ECS scale-in protection call protects the task. ECS refuses renewals with DEPLOYMENT_BLOCKED once a
 # service has more protected tasks than it wants (a scale-in or a rolling deployment), so the window set when the
@@ -111,18 +106,6 @@ POST_RESULT_SECONDS = 120.0
 # The roots exec-action's module writer reads its inputs from after the result, in the cache root.
 WRITER_ROOT_PREFIX = "module-writer-"
 DRAIN_CHECKPOINT_PUBLISH_SECONDS = 8
-# What exec-action runs with besides holbuild's own HOLBUILD_* settings: what curl, git and the locale read, and where
-# HOL's libraries find external solvers (exec-action passes the same SOLVER_ENV on to HOL). The rest of the
-# worker's environment, its coordinator token above all, stays out of the builds' environment.
-SOLVER_ENV = (
-    "HOL4_Z3_EXECUTABLE", "HOL4_CVC_EXECUTABLE", "HOL4_CSDP_EXECUTABLE", "HOL4_EPROVER_EXECUTABLE",
-    "HOL4_VAMPIRE_EXECUTABLE", "HOL4_ZIPPERPOSITION_EXECUTABLE", "HOL4_JAVA_EXECUTABLE", "HOL4_KODKODI",
-    "MINISAT_HOME",
-)
-EXEC_ACTION_ENV = (
-    "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR", *SOLVER_ENV
-)
-PROXY_ENV = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")  # in either case
 # holbuild's --cooperate-dir admission, as in sml/machine_memory.sml: the --child-charge default caps a child's charge
 # at this many MiB (default_charge_mb), and a lease this young still counts against MemAvailable (startup_seconds).
 DEFAULT_CHARGE_MIB = 3072
@@ -145,77 +128,6 @@ COORDINATOR_ERRORS = (OSError, RuntimeError, http.client.HTTPException, ValueErr
 HEARTBEAT_RETRY_SECONDS = 5.0
 # Waits before each retry of a result report the coordinator couldn't take, as while it restarts; then 8 s apart.
 COMPLETE_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
-# Waits before each retry of a spec fetch a cache of one node left unavailable, as while its daemon restarts: 90 s in
-# all, counted from the first request. A ring's other nodes stand in instead.
-ONE_NODE_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 15.0, 15.0, 15.0, 15.0, 15.0)
-
-
-class DrainStopped(BaseException):
-    """Stop an idle wait or preparation without treating shutdown as an action failure."""
-
-
-class Drain:
-    """One SIGTERM stops claims and gives the running action a fixed grace period."""
-
-    def __init__(self, seconds: float = 20) -> None:
-        self.seconds = seconds
-        self.stop = threading.Event()
-        self.wake = threading.Event()
-        self.deadline: float | None = None
-        self.interrupt = False
-        self.publish_seconds = 0.0
-
-    def request(self, *_: object) -> None:
-        if self.deadline is not None:
-            return
-        self.deadline = time.monotonic() + self.seconds
-        self.stop.set()
-        self.wake.set()
-        if self.interrupt:
-            self.interrupt = False
-            raise DrainStopped
-
-    def remaining(self) -> float:
-        return float("inf") if self.deadline is None else max(0.0, self.deadline - time.monotonic())
-
-    @contextlib.contextmanager
-    def interruptible(self) -> Iterator[None]:
-        """Interrupt a blocking leaf call; cleanup outside this scope cannot be interrupted."""
-        try:
-            self.interrupt = True
-            if self.stop.is_set():
-                raise DrainStopped
-            yield
-        finally:
-            self.interrupt = False
-
-    @contextlib.contextmanager
-    def installed(self) -> Iterator[None]:
-        previous = signal.signal(signal.SIGTERM, self.request)
-        try:
-            yield
-        finally:
-            signal.signal(signal.SIGTERM, previous)
-
-
-def stop_group(process: subprocess.Popen[Any]) -> None:
-    """Terminate and reap our session, including descendants that outlive its leader."""
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        process.wait()
-        return
-    deadline = time.monotonic() + 2
-    while time.monotonic() < deadline:
-        process.poll()
-        try:
-            os.killpg(process.pid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGKILL)
-    process.wait()
 
 
 def kill_group(process: subprocess.Popen[Any]) -> None:
@@ -226,14 +138,6 @@ def kill_group(process: subprocess.Popen[Any]) -> None:
 
 class ClaimRefused(RuntimeError):
     """The coordinator answered a claim with an error status."""
-
-
-class Unreleased(Exception):
-    """The action was exported by a holbuild version that has no release to build."""
-
-
-class CacheUnavailable(RuntimeError):
-    """The remote cache gave no answer, 429, 5xx or a transfer cut short, as while it restarts."""
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -465,205 +369,6 @@ class Protection:
             self.until = sent + PROTECTION_MINUTES * 60
         self.on = enabled
         return True
-
-
-@dataclass(frozen=True)
-class SpecHead:
-    """What the worker reads of an action spec: the holbuild release that runs it, and its dependency context's key,
-    whether it may save checkpoints and whether it is a checkpoint target (which saves them as it runs; any other
-    build saves only a failed prefix), which the worker reports with the result for the coordinator's placement
-    (Coordinator._learn_locality); and the spec itself, which it hands to exec-action rather than have it fetched
-    again."""
-
-    version: str
-    deps_key: str | None
-    checkpoint_saves: bool
-    checkpoint_target: bool
-    text: bytes = field(repr=False)
-
-
-@dataclass(frozen=True)
-class Releases:
-    """Preinstalled releases from ``baked_root``, falling back to builds in ``<root>/v<version>`` from
-    ``source_url`` with ``{version}`` filled in. Workers sharing ``root`` wait for one build per release."""
-
-    root: str
-    source_url: str
-    remote_cache: str
-    curl_config: str | None
-    baked_root: str = field(default="/opt/holbuild-baked", kw_only=True)
-    discovery_config: str | None = field(default=None, kw_only=True)
-    drain: Drain = field(default_factory=Drain, kw_only=True, compare=False)
-    # The oldest release this worker runs actions of; never below MIN_SANDBOX_RELEASE.
-    min_release: tuple[int, int, int] = field(default=MIN_SANDBOX_RELEASE, kw_only=True)
-
-    def read_spec(self, spec_sha256: str) -> SpecHead:
-        """The ``holbuild-version`` and ``deps-key`` of the action spec stored in the remote cache: under ``/cas/``,
-        or as releases from 0.15.0 write it, zstd-compressed under ``/ac/``."""
-        # Until clients move to 0.15.0, nearly every spec is under /cas/: asking /ac/ first would cost a miss on
-        # every node.
-        spec = self._fetch_spec(spec_sha256, f"cas/{spec_sha256}", spec_sha256)
-        if spec is None:
-            compressed = self._fetch_spec(spec_sha256, f"ac/{blob_key(spec_sha256)}", blob_key(spec_sha256))
-            if compressed is None:
-                raise RuntimeError(f"spec {spec_sha256} is missing from the remote cache: HTTP 404")
-            # zstd checks the frame's checksum; exec-action checks the spec's digest when it fetches it.
-            decoded = subprocess.run(["zstd", "-dcq"], input=compressed, check=False, capture_output=True)
-            if decoded.returncode != 0:
-                raise RuntimeError(f"spec {spec_sha256} in the remote cache is corrupt: {decoded.stderr.decode().strip()}")
-            spec = decoded.stdout
-        lines = spec.decode(errors="replace").splitlines()
-        versions = [line.removeprefix("holbuild-version=") for line in lines if line.startswith("holbuild-version=")]
-        if len(versions) != 1:
-            raise RuntimeError(f"spec {spec_sha256} has {len(versions)} holbuild-version lines, expected 1")
-        # exec-action checks the spec itself; a deps-key that isn't one line of a SHA-256 is only left unreported.
-        deps_keys = [line.removeprefix("deps-key=") for line in lines if line.startswith("deps-key=")]
-        deps_key = deps_keys[0] if len(deps_keys) == 1 and SHA256.fullmatch(deps_keys[0]) else None
-        head = lines[: lines.index("action-text")] if "action-text" in lines else lines
-        saves = not {"option no-checkpoint-saves=true", "option skip-checkpoints=true"} & set(head)
-        return SpecHead(versions[0], deps_key, saves, "option checkpoint-target=true" in head, spec)
-
-    def _fetch_spec(self, spec_sha256: str, path: str, digest: str) -> bytes | None:
-        """The body at ``path`` on the first node ranked by ``digest`` that has it; None when every node answers
-        404. A cache of one node that leaves it unavailable is asked again after each of ``ONE_NODE_RETRY_DELAYS``
-        that still ends within their sum of the first request; a drain ends the wait at once."""
-        nodes = cache_nodes(self.remote_cache)
-        delays = iter(ONE_NODE_RETRY_DELAYS if len(nodes) == 1 else ())
-        deadline = time.monotonic() + sum(ONE_NODE_RETRY_DELAYS)
-        while True:
-            try:
-                return self._fetch_spec_once(nodes, spec_sha256, path, digest)
-            except CacheUnavailable as error:
-                delay = next(delays, None)
-                if delay is None or time.monotonic() + delay > deadline:
-                    raise
-                print(f"{error}; retrying in {delay:g} s", file=sys.stderr, flush=True)
-                if self.drain.stop.wait(delay):
-                    raise DrainStopped from error
-
-    def _fetch_spec_once(self, nodes: list[str], spec_sha256: str, path: str, digest: str) -> bytes | None:
-        # -g: no URL globbing, whose errors print the URL with any credentials in it.
-        # The status follows the body on its own line: 000 when there was no answer.
-        # A stalled node is given up on within the retry window, so a cache of one node is asked again.
-        command = ["curl", "-fsSLg", "-w", "\n%{http_code}", "--connect-timeout", "5", "--speed-limit", "1",
-                   "--speed-time", "30"]
-        if self.curl_config is not None:
-            command += ["-K", self.curl_config]
-        unavailable: str | None = None
-        preferred = preferred_identities(os.environ.get("HOLBUILD_REMOTE_CACHE_PREFERRED_URLS"))
-        # Every node is asked before a miss: until a node has written a new spec through to the shared store, only
-        # that node holds it.  A spec the client sent must be there, so a node that failed leaves it unavailable even
-        # when another answered 404.
-        for node in ranked_nodes(nodes, digest, preferred):
-            # Not check=True: its error would print credentials in the command line.
-            try:
-                with self.drain.interruptible():
-                    fetched = subprocess.run(
-                        [*command, f"{node}/{path}"], check=False, capture_output=True, timeout=120
-                    )
-            except subprocess.TimeoutExpired:
-                unavailable = f"fetching spec {spec_sha256} from the remote cache timed out"
-                continue
-            body, _, status = fetched.stdout.rpartition(b"\n")
-            if fetched.returncode == 0:
-                return body
-            failure = f"fetching spec {spec_sha256} from the remote cache failed: {fetched.stderr.decode(errors='replace').strip()}"
-            if fetched.returncode == 22 and status.startswith(b"4") and status != b"429":
-                if status == b"404":
-                    continue
-                raise RuntimeError(failure)
-            unavailable = failure
-        if unavailable is not None:
-            raise CacheUnavailable(unavailable)
-        return None
-
-    def holbuild(self, version: str) -> str:
-        """The holbuild executable of release ``version``, built first if this host doesn't have it yet.
-
-        Raises Unreleased when the version isn't a release or its source can't be found.
-        """
-        if not RELEASE.fullmatch(version):
-            raise Unreleased(f"holbuild {version!r} is not a release version")
-        if tuple(map(int, version.split("."))) < MIN_SANDBOX_RELEASE:
-            raise Unreleased(f"holbuild {version} predates mandatory action isolation")
-        if tuple(map(int, version.split("."))) < self.min_release:
-            floor = ".".join(map(str, self.min_release))
-            raise Unreleased(f"holbuild {version} is older than this worker's minimum release {floor}")
-        baked = os.path.join(self.baked_root, f"v{version}", "bin", "holbuild")
-        if os.path.isfile(baked) and os.access(baked, os.X_OK):
-            check_sandbox(baked, version)
-            return baked
-        directory = os.path.join(self.root, f"v{version}")
-        executable = os.path.join(directory, "bin", "holbuild")
-        if os.path.exists(os.path.join(directory, COMPLETE)):
-            check_sandbox(executable, version)
-            return executable
-        os.makedirs(self.root, exist_ok=True)
-        with open(os.path.join(self.root, f"v{version}.lock"), "a") as lock:
-            with self.drain.interruptible():
-                fcntl.flock(lock, fcntl.LOCK_EX)
-            if not os.path.exists(os.path.join(directory, COMPLETE)):
-                self._build(version, directory)
-        check_sandbox(executable, version)
-        return executable
-
-    def newest(self, minimum: tuple[int, int, int]) -> tuple[str, str] | None:
-        """The version and executable of the newest release at or above ``minimum`` this host has, preinstalled or
-        built, without building one; None if it has none."""
-        found: dict[tuple[int, ...], tuple[str, str]] = {}
-        for root, done in ((self.baked_root, os.path.join("bin", "holbuild")), (self.root, COMPLETE)):
-            try:
-                names = os.listdir(root)
-            except OSError:
-                continue
-            for name in names:
-                version = name.removeprefix("v")
-                executable = os.path.join(root, name, "bin", "holbuild")
-                if (
-                    name.startswith("v") and RELEASE.fullmatch(version)
-                    and tuple(map(int, version.split("."))) >= minimum
-                    and os.path.exists(os.path.join(root, name, done)) and os.access(executable, os.X_OK)
-                ):
-                    found.setdefault(tuple(map(int, version.split("."))), (version, executable))
-        return found[max(found)] if found else None
-
-    def _build(self, version: str, directory: str) -> None:
-        # holbuild finds its runtime sources where it was compiled, so it's built in the directory it runs from.
-        shutil.rmtree(directory, ignore_errors=True)
-        url = self.source_url.format(version=version)
-        print(f"building holbuild {version} from {url}", file=sys.stderr, flush=True)
-        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
-            archive = os.path.join(scratch, "source.tar.gz")
-            try:
-                with (
-                    self.drain.interruptible(),
-                    urllib.request.urlopen(url, timeout=300) as response,
-                    open(archive, "wb") as file,
-                ):
-                    shutil.copyfileobj(response, file)
-            except urllib.error.HTTPError as error:
-                if error.code == 404:
-                    raise Unreleased(f"holbuild {version} has no release at {url}") from error
-                raise
-            except urllib.error.URLError as error:
-                if isinstance(error.reason, FileNotFoundError):
-                    raise Unreleased(f"holbuild {version} has no release at {url}") from error
-                raise
-            with self.drain.interruptible(), tarfile.open(archive) as tar:
-                tar.extractall(scratch, filter="data")
-            (top,) = [entry for entry in os.listdir(scratch) if entry != "source.tar.gz"]
-            os.rename(os.path.join(scratch, top), directory)
-        if self.drain.stop.is_set():
-            raise DrainStopped
-        process = subprocess.Popen(["make", "bin/holbuild"], cwd=directory, stdout=2, start_new_session=True)
-        try:
-            with self.drain.interruptible():
-                if process.wait() != 0:
-                    raise subprocess.CalledProcessError(process.returncode, process.args)
-        finally:
-            stop_group(process)
-        with open(os.path.join(directory, COMPLETE), "w"):
-            pass
 
 
 def reserve(total: int) -> int:
@@ -1378,29 +1083,6 @@ def recordless_failure(returncode: int, draining: bool) -> tuple[str, str] | Non
     if by(signal.SIGKILL):
         return "memory", "exec-action was killed by SIGKILL without a result, as by the kernel's OOM killer"
     return None
-
-
-def exec_action_env(*, version: str, discovery_config: str | None = None) -> dict[str, str]:
-    env = {
-        name: value
-        for name, value in os.environ.items()
-        if (name in EXEC_ACTION_ENV or name.lower() in PROXY_ENV or name.startswith("HOLBUILD_"))
-        and name not in ("HOLBUILD_REMOTE_CACHE_DISCOVERY_TOKEN", "HOLBUILD_REMOTE_CACHE_DISCOVERY_CURL_CONFIG")
-        and not name.startswith("HOLBUILD_REMOTE_EXEC_")
-    }
-    if discovery_config is not None:
-        env["HOLBUILD_REMOTE_CACHE_DISCOVERY_CURL_CONFIG"] = discovery_config
-    if tuple(map(int, version.split("."))) < MIN_TOOLCHAIN_SANDBOX_RELEASE:
-        name = "HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES"
-        entries = env.get(name, "").split()
-        if "*" in entries:
-            remaining = [entry for entry in entries if entry != "*"]
-            if remaining:
-                env[name] = " ".join(remaining)
-            else:
-                # Older clients lack toolchain confinement; retain their canonical HOL default.
-                del env[name]
-    return env
 
 
 def exec_action_command(
@@ -2412,7 +2094,3 @@ def main() -> None:
                 # lease and the coordinator retries, and a rerun finds a published result cached.
                 with phases.timed("idle"):
                     drain.stop.wait(CLAIM_RETRY_SECONDS)
-
-
-if __name__ == "__main__":
-    main()

@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from alembic import command
 from remote_exec.app import create_app
 from remote_exec.coordinator import Coordinator
+from remote_exec.worker import releases
 from helpers import FakeCache, Settled, make_settings
 
 REMOTE_EXEC_DIR = Path(__file__).resolve().parents[1]
@@ -33,6 +34,11 @@ def no_ambient_cache_config(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in list(os.environ):
         if name.startswith(("HOLBUILD_REMOTE_CACHE_", "HOLBUILD_REMOTE_EXEC_")):
             monkeypatch.delenv(name)
+
+
+@pytest.fixture(autouse=True)
+def no_cache_retry_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(releases, "ONE_NODE_RETRY_DELAYS", ())
 
 
 def upgrade(url: URL) -> None:

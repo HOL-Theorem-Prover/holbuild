@@ -23,7 +23,7 @@ a container image with both.
   hints and recent worker demand. It never holds a pointer to a result. An
   action is done when its key is in the cache's `/ac/`, so losing the database
   loses batch status and costs rebuilds, never a wrong build.
-- **Worker loop** (`remote_exec/worker.py`): claims an action, runs `holbuild
+- **Worker loop** (`remote_exec/worker/`): claims an action, runs `holbuild
   exec-action` on it with the holbuild release that exported it, heartbeats
   while it runs, and reports the result record. It hands `exec-action` the
   spec it fetched, once it has checked its digest (`--spec-file`, from
