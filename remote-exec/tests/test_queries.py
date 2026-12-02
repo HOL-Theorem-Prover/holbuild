@@ -323,7 +323,6 @@ def inline_statements() -> set[str]:
     whose text isn't a literal fails, as does a module-level assignment of one that isn't a module statement: their
     statements can't be matched to a budget."""
     texts = set()
-    module = module_statements()
     for source in (coordinator_module, sql):
         path = Path(source.__file__)
         for top in ast.parse(path.read_text()).body:
@@ -333,7 +332,9 @@ def inline_statements() -> set[str]:
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "text"
             ]
             if isinstance(top, ast.Assign) and len(top.targets) == 1 and isinstance(top.targets[0], ast.Name):
-                assert not calls or top.targets[0].id in module, f"{path.name}:{top.lineno}: not a module statement"
+                assert not calls or isinstance(vars(source).get(top.targets[0].id), sa.TextClause), (
+                    f"{path.name}:{top.lineno}: not a module statement"
+                )
                 continue
             for node in calls:
                 (argument,) = node.args
