@@ -213,11 +213,17 @@ fi
 if [ "${HOLBUILD_TEST_FAIL_LOCAL_BUILD:-}" = 1 ]; then
   exit 71
 fi
+# The gate is opened before the event, so a release written after the event
+# reaches this build even if the writer closes before it reads.
+if [ -n "${HOLBUILD_TEST_BUILD_GATE:-}" ]; then
+  exec 3<>"$HOLBUILD_TEST_BUILD_GATE"
+fi
 if [ -n "${HOLBUILD_TEST_BUILD_EVENT:-}" ]; then
   printf 'observed\n' > "$HOLBUILD_TEST_BUILD_EVENT"
 fi
 if [ -n "${HOLBUILD_TEST_BUILD_GATE:-}" ]; then
-  cat "$HOLBUILD_TEST_BUILD_GATE" >/dev/null
+  read -r _ <&3
+  exec 3<&-
 fi
 # Not touch: a confined build cannot set file times.
 : > built

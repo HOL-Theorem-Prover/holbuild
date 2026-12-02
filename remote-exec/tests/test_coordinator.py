@@ -22,6 +22,7 @@ from starlette.requests import Request
 from remote_exec import app as app_module
 from remote_exec import coordinator as coordinator_module
 from remote_exec.app import CountResponses, create_app, summary_line
+from remote_exec.coordinator import sql
 from remote_exec.coordinator import Claim, ClaimCtx, Coordinator, _claim_rank
 from remote_exec.formats import FormatError, parse_batch, parse_result
 from helpers import (
@@ -1246,7 +1247,7 @@ async def test_a_key_another_batch_s_claim_is_leasing_is_passed_over_for_the_nex
 
     async with remote_exec_engine.connect() as other, other.begin():
         # Another batch's claim of "a", between its lock of the key and its commit.
-        await other.execute(coordinator_module.LOCK_KEY, {"key": input_key("a"), "spec": spec("a")})
+        await other.execute(sql.LOCK_KEY, {"key": input_key("a"), "spec": spec("a")})
         await claim_named(http, "b")
         assert await claim(http) is None
 
@@ -1262,7 +1263,7 @@ async def test_a_key_another_batch_leased_since_the_claim_read_the_leases_is_pas
     scalar = AsyncConnection.scalar
 
     async def lease_first(self: AsyncConnection, statement: Any, *args: Any, **kwargs: Any) -> Any:
-        if statement is coordinator_module.LOCK_KEY:
+        if statement is sql.LOCK_KEY:
             monkeypatch.setattr(AsyncConnection, "scalar", scalar)
             # The leader's claim of "a" commits after this claim's read of the leases, before its lock of the key.
             async with remote_exec_engine.begin() as connection:
@@ -2555,11 +2556,11 @@ async def test_a_claim_reads_no_finished_actions(
 
         async with remote_exec_engine.begin() as connection:
             await connection.execute(sa.text("ANALYZE"))
-            pages = await explained(coordinator_module.CLAIM_CANDIDATES, params)
-            first = (await connection.execute(coordinator_module.CLAIM_CANDIDATES, params)).first()
+            pages = await explained(sql.CLAIM_CANDIDATES, params)
+            first = (await connection.execute(sql.CLAIM_CANDIDATES, params)).first()
             if first is not None:
                 pages += await explained(
-                    coordinator_module.CLAIM_ACTION,
+                    sql.CLAIM_ACTION,
                     {"batch_id": first.batch_id, "class": first.action_class, "tier": first.tier, "taken": []},
                 )
             await connection.rollback()
@@ -2606,7 +2607,7 @@ async def test_the_finished_check_reads_no_finished_actions(
         async with remote_exec_engine.begin() as connection:
             await connection.execute(sa.text("ANALYZE"))
             plan = await connection.scalar(
-                sa.text(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {coordinator_module.FINISH_IF_DONE.text}"),
+                sa.text(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql.FINISH_IF_DONE.text}"),
                 {"id": batch_id},
             )
             await connection.rollback()
@@ -2821,13 +2822,13 @@ async def test_releasing_reads_each_selected_actions_edges_by_key(
             {"id": new, "keys": roots},
         )
         for query, parameters in [
-            (coordinator_module.REFRESH_CHILDREN, {"batch_id": new, "keys": roots}),
-            (coordinator_module.RELEASABLE_BATCH, {"batch_id": new}),
+            (sql.REFRESH_CHILDREN, {"batch_id": new, "keys": roots}),
+            (sql.RELEASABLE_BATCH, {"batch_id": new}),
         ]:
             plan = await connection.scalar(sa.text(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {query.text}"), parameters)
             pages = plan[0]["Plan"]["Shared Hit Blocks"] + plan[0]["Plan"]["Shared Read Blocks"]
             assert pages < 50 * width, query.text
-        releasable = await connection.execute(coordinator_module.RELEASABLE_BATCH, {"batch_id": new})
+        releasable = await connection.execute(sql.RELEASABLE_BATCH, {"batch_id": new})
         children = {f"k{i}": parents for i in range(width, 2 * width)}
         assert {row.input_key: len(row.parents) for row in releasable} == children
         await connection.rollback()
@@ -3402,7 +3403,7 @@ async def test_skipping_reads_each_descendants_children_by_key(remote_exec_engin
         # Model the nested-loop plan chosen when the planner undercounts edges.
         await connection.execute(sa.text("SET LOCAL enable_hashjoin = off"))
         await connection.execute(sa.text("SET LOCAL enable_mergejoin = off"))
-        query = coordinator_module.SKIP_DESCENDANTS
+        query = sql.SKIP_DESCENDANTS
         plan = await connection.scalar(
             sa.text(f"EXPLAIN (ANALYZE, FORMAT JSON) {query.text}"), {"id": new, "key": "k0", "reason": "r"}
         )
@@ -3966,7 +3967,7 @@ async def test_changes_reads_only_the_actions_written_since_the_last_read(
     assert settled is not None
     async with remote_exec_engine.begin() as connection:
         plan = await connection.scalar(
-            sa.text(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {coordinator_module.CHANGED_ACTIONS.text}"),
+            sa.text(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql.CHANGED_ACTIONS.text}"),
             {"batch_id": batch_id, "since": str(settled[1])},
         )
     assert plan[0]["Plan"]["Actual Rows"] == 0
@@ -5380,7 +5381,7 @@ async def test_a_contention_line_whose_counts_fail_leaves_its_claim_leased(
 ) -> None:
     caplog.set_level(logging.INFO, logger="uvicorn.claims")
     monkeypatch.setattr(coordinator_module, "CONTENTION_SAMPLE", 1.0)
-    monkeypatch.setattr(coordinator_module, "COUNT_WAITING_AHEAD", sa.text("SELECT no_such_column FROM actions"))
+    monkeypatch.setattr(sql, "COUNT_WAITING_AHEAD", sa.text("SELECT no_such_column FROM actions"))
     await submit(http, ["a"])
     await submit(http, ["b"])
     assert await claim(http) is not None

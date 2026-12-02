@@ -3570,7 +3570,7 @@ fun theorem_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key
         (map (fn ({theorem_start, ...} : HolbuildTheoryCheckpoints.boundary) => theorem_start) boundaries)
     fun pair ((boundary, proof_ir_plan), pre_theorem_hash) =
       let
-        val {kind, name, safe_name, theorem_start, theorem_stop, boundary = boundary_pos, tactic_start,
+        val {kind, name, safe_name, in_local, theorem_start, theorem_stop, boundary = boundary_pos, tactic_start,
              tactic_end, tactic_text, proof_attrs, prefix_hash = source_prefix_hash} = boundary
         val prefix_hash = script_prefix_key inputs_key source_name source_prefix_hash
         val checkpoint_key = theorem_checkpoint_key {kind = kind, name = name, safe_name = safe_name,
@@ -3580,7 +3580,7 @@ fun theorem_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key
         val header_hash = theorem_header_hash source theorem_start tactic_start
         val pre_hash = script_prefix_key inputs_key source_name pre_theorem_hash
       in
-        {kind = kind, name = name, safe_name = safe_name, theorem_start = theorem_start,
+        {kind = kind, name = name, safe_name = safe_name, in_local = in_local, theorem_start = theorem_start,
          theorem_stop = theorem_stop, boundary = boundary_pos,
          tactic_start = tactic_start, tactic_end = tactic_end,
          tactic_text = tactic_text, proof_attrs = proof_attrs,
@@ -3682,6 +3682,7 @@ fun checkpoint_timeout_satisfies requested_timeout path =
 fun theorem_context_checkpoint_exists requested_timeout base (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
   let val deps_loaded = deps_loaded_path base (#deps_key checkpoint)
   in
+    not (#in_local checkpoint) andalso
     deps_checkpoint_exists deps_loaded (#deps_key checkpoint) andalso
     checkpoint_ok_matches (#context_path checkpoint)
       [("kind", "theorem_context"),
@@ -3773,15 +3774,15 @@ fun checkpoint_ok_text_matches_ordered requested_timeout path expected_text =
      | NONE => false)
 
 fun failed_prefix_checkpoint requested_timeout (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
-  if not (null (#proof_attrs checkpoint)) then NONE
+  if #in_local checkpoint orelse not (null (#proof_attrs checkpoint)) then NONE
   else if checkpoint_ok_text_matches_ordered requested_timeout (#failed_prefix_path checkpoint) (#failed_prefix_ok checkpoint) then
     case failed_prefix_metadata (#failed_prefix_path checkpoint) of
         SOME step_count => SOME {checkpoint = checkpoint, step_count = step_count}
       | NONE => NONE
   else NONE
 
-fun remove_failed_prefix_checkpoint ({failed_prefix_path, ...} : HolbuildTheoryCheckpoints.checkpoint) =
-  remove_checkpoint failed_prefix_path
+fun remove_failed_prefix_checkpoint ({in_local, failed_prefix_path, ...} : HolbuildTheoryCheckpoints.checkpoint) =
+  if in_local then () else remove_checkpoint failed_prefix_path
 
 fun remove_failed_prefix_checkpoints checkpoints =
   List.app remove_failed_prefix_checkpoint checkpoints
@@ -4352,7 +4353,7 @@ fun has_suspension_pruning (tc : HolbuildToolchain.t) =
    block would lose. *)
 fun proof_deferrals groups source_text
       (blocks : {kind : string, name : string, theorem_start : int, tactic_start : int,
-                 tactic_text : string, ok : bool} list) =
+                 tactic_text : string, in_local : bool, ok : bool} list) =
   let
     val resumed = resumed_theorems (map (fn {kind, name, ...} => (kind, name)) blocks)
     fun names_smlname {kind, theorem_start, tactic_start, ...} =
@@ -4408,6 +4409,10 @@ fun proof_deferrals groups source_text
       end
     val helpers = suspending_helpers source_text
     fun theorem_of {kind, name, ...} = if kind = "resume" then base name else name
+    val local_groups =
+      Binaryset.addList (Binaryset.empty String.compare,
+        List.filter (fn name => List.exists (fn r => r = name) resumed)
+          (map theorem_of (List.filter #in_local blocks)))
     (* Drops the groups whose span, outside the proofs of the groups kept,
        mentions `suspend` or a helper that may suspend, or holds a theorem
        the script resumes, until none does. *)
@@ -4440,12 +4445,14 @@ fun proof_deferrals groups source_text
       if not groups then []
       else separate (List.mapPartial (fn b => if #kind b = "theorem" andalso List.exists (fn r => r = #name b) resumed then group b else NONE) blocks)
     fun deferral (b as {kind, name, tactic_text, ok, ...}) =
-      case List.find (fn g => #name g = theorem_of b) grouped of
+      if not ok orelse Binaryset.member (local_groups, theorem_of b)
+      then HolbuildTheoryCheckpoints.Inline
+      else case List.find (fn g => #name g = theorem_of b) grouped of
           SOME {name = g, labels, resumes, ...} =>
             if kind = "theorem" then HolbuildTheoryCheckpoints.DeferGroup {labels = labels, resumes = resumes}
             else HolbuildTheoryCheckpoints.DeferResume {theorem = g, label = valOf (label name)}
         | NONE =>
-            if ok andalso deferrable_proof resumed kind name (names_smlname b) tactic_text andalso
+            if deferrable_proof resumed kind name (names_smlname b) tactic_text andalso
                not (kind = "resume" andalso List.exists (mentions_identifier tactic_text) helpers)
             then HolbuildTheoryCheckpoints.Defer
             else HolbuildTheoryCheckpoints.Inline
@@ -4465,9 +4472,10 @@ fun checkpoint_deferral groups source_text (checkpoints : HolbuildTheoryCheckpoi
   let
     val deferral =
       proof_deferrals groups source_text
-        (map (fn {kind, name, theorem_start, tactic_start, tactic_text, proof_ir_factories, ...} =>
+        (map (fn {kind, name, theorem_start, tactic_start, tactic_text, in_local, proof_ir_factories, ...} =>
                  {kind = kind, name = name, theorem_start = theorem_start, tactic_start = tactic_start,
-                  tactic_text = tactic_text, ok = Option.isSome proof_ir_factories})
+                  tactic_text = tactic_text, in_local = in_local,
+                  ok = not in_local andalso Option.isSome proof_ir_factories})
              checkpoints)
   in
     fn ({theorem_start, ...} : HolbuildTheoryCheckpoints.checkpoint) => deferral theorem_start
@@ -4548,6 +4556,7 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
       String.concat
         ["HolbuildProofRuntime.finish_failed_prefix ",
          HolbuildToolchain.sml_string (#name checkpoint), " ",
+         Int.toString (#theorem_start checkpoint), " ",
          HolbuildToolchain.sml_string (#tactic_text checkpoint),
          " " ^ HolbuildToolchain.sml_string (#failed_prefix_path checkpoint) ^
          " " ^ HolbuildToolchain.sml_string (#failed_prefix_ok checkpoint)]
@@ -4908,6 +4917,11 @@ val rejected_heap_modules = ref 0
    on it. *)
 val discarded_deps_heap = ref false
 
+fun ensure_theorem_checkpoint_parents (checkpoints : HolbuildTheoryCheckpoints.checkpoint list) =
+  List.app (fn {in_local, context_path, failed_prefix_path, ...} =>
+    if in_local then () else (ensure_parent context_path; ensure_parent failed_prefix_path))
+    checkpoints
+
 fun write_theory_script capture defer_proofs policy root checkpoint_root base_context (action : theory_action) source_text checkpoints declaration_checkpoints terminations script_start preload timeout_marker =
   let
     val _ = resume_steps := []
@@ -4929,9 +4943,7 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
       fun ensure_source_checkpoint_parents () =
         if not (theorem_saves_enabled policy) then ()
         else
-          (List.app (fn {context_path, failed_prefix_path, ...} =>
-                       (ensure_parent context_path; ensure_parent failed_prefix_path))
-                    checkpoints;
+          (ensure_theorem_checkpoint_parents checkpoints;
            List.app (fn {context_path, ...} => ensure_parent context_path) declaration_checkpoints)
       fun run_from_deps_checkpoint () =
         (ensure_source_checkpoint_parents ();
@@ -5380,9 +5392,7 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
     val _ = if checkpoint_enabled policy andalso checkpoint_saves_enabled policy then ensure_parent deps_loaded else ()
     val _ =
       if theorem_saves_enabled policy then
-        List.app (fn {context_path, failed_prefix_path, ...} =>
-                    (ensure_parent context_path; ensure_parent failed_prefix_path))
-                 theorem_checkpoints
+        ensure_theorem_checkpoint_parents theorem_checkpoints
       else ()
     val _ = remove_file timeout_marker
     val _ = List.app (ensure_parent o #2) staged_extra_outputs
@@ -6391,16 +6401,16 @@ fun termination_proof_plans_for_action policy (action : theory_action) plans ter
                        terminations))
       fun attach (termination, plan) =
         let
-          val {name, safe_name, definition_start, definition_stop, boundary,
+          val {name, safe_name, in_local, definition_start, definition_stop, boundary,
                quote_start, quote_end, quote_text, tactic_start, tactic_end,
                tactic_text, ...} = termination
         in
-          {name = name, safe_name = safe_name,
+          {name = name, safe_name = safe_name, in_local = in_local,
            definition_start = definition_start, definition_stop = definition_stop,
            boundary = boundary, quote_start = quote_start, quote_end = quote_end,
            quote_text = quote_text, tactic_start = tactic_start,
            tactic_end = tactic_end, tactic_text = tactic_text,
-           proof_ir_plan = Option.map #1 plan}
+           proof_ir_plan = plan}
         end
     in
       if length plans = length terminations then ListPair.map attach (terminations, plans)
@@ -6449,7 +6459,8 @@ fun declaration_checkpoints_for_action policy checkpoint_root (action : theory_a
   else
     declaration_checkpoint_specs (proof_engine policy) (tactic_timeout policy)
       (action_checkpoint_base checkpoint_root action) (#deps_key action)
-      (#inputs_key action) (nondefault_source_name action) source_text terminations
+      (#inputs_key action) (nondefault_source_name action) source_text
+      (List.filter (not o #in_local) terminations)
     handle Error msg =>
       (warn ("could not safely create termination-definition checkpoints for " ^ #logical action ^
              "; building without termination-definition checkpoints for this theory\n" ^ msg);
@@ -7605,9 +7616,9 @@ fun deferred_source groups source_text (boundaries : HolbuildTheoryCheckpoints.b
   let
     val deferral =
       proof_deferrals groups source_text
-        (map (fn {kind, name, theorem_start, tactic_start, tactic_text, ...} =>
+        (map (fn {kind, name, theorem_start, tactic_start, tactic_text, in_local, ...} =>
                  {kind = kind, name = name, theorem_start = theorem_start, tactic_start = tactic_start,
-                  tactic_text = tactic_text, ok = true})
+                  tactic_text = tactic_text, in_local = in_local, ok = not in_local})
              boundaries)
     fun str s = HolbuildToolchain.sml_string s
     fun splice [] _ pos acc = String.concat (rev (String.extract (source_text, pos, NONE) :: acc))
@@ -14208,6 +14219,7 @@ val shared_sidecar_suffixes = [".ok", ".meta", ".prefix"]
 fun shared_candidates policy base {theorem_checkpoints, declaration_checkpoints, termination_diagnostics = _} =
   let
     val timeout = tactic_timeout policy
+    val theorem_checkpoints = List.filter (not o #in_local) theorem_checkpoints
     fun theorem (cp : HolbuildTheoryCheckpoints.checkpoint) : shared_candidate =
       {kind = "theorem_context", key = #checkpoint_key cp, boundary = #boundary cp,
        path = #context_path cp, sidecars = [".ok"], proof_span = NONE,
@@ -15118,7 +15130,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                   deeper checkpoint, on a short heap, resumes before the
                   decline is judged: a decline would replay the theory. *)
                val short_listed =
-                 if resumes andalso short_heap_entry false text then SOME (listed candidates) else NONE
+                 if resumes andalso short_heap_entry (#modules ctx) text then SOME (listed candidates) else NONE
                val (prefixes, others) =
                  case short_listed of
                      SOME (listed_candidates, true) => leading_prefixes listed_candidates
@@ -17169,12 +17181,18 @@ fun unstored_modules listing expected =
 val cone_modules = ref (NONE : string list option)
 val store_missing_modules = ref (NONE : int option)
 
+fun store_lists_base_theories tc =
+  file_exists (Path.concat (module_store tc, module_store_base_theories))
+
+(* NONE while the store doesn't list its base theories: the names would
+   include theories the base state has, for which no module exists. *)
 fun cone_module_names root tc wanted =
   case !cone_modules of
-      SOME names => names
+      SOME names => SOME names
     | NONE =>
-        let val names = map #1 (#expected (expected_modules root tc wanted))
-        in cone_modules := SOME names; names end
+        if store_lists_base_theories tc
+        then (cone_modules := SOME (map #1 (#expected (expected_modules root tc wanted))); !cone_modules)
+        else NONE
 
 fun count_store_missing store names =
   store_missing_modules := SOME (length (unstored_modules (map Path.file (HolbuildCache.children store)) names))
@@ -17215,27 +17233,30 @@ fun heap_decline_record tc {key, heap, entry = _} =
 (* Whether declines_short_heap may decline FOUND, judged without naming
    its cone's modules, which needs the dependencies' files: the entry is
    short, the toolchain writes modules, the host's store holds one at
-   least, and no action on the host has declined that heap before. *)
+   least and lists its base theories, and no action on the host has
+   declined that heap before. *)
 fun may_decline_short_heap tc found =
   module_writer_supported tc andalso short_heap_entry true (#entry found) andalso
   List.exists (Option.isSome o module_file_theory_part o Path.file) (HolbuildCache.children (module_store tc)) andalso
+  store_lists_base_theories tc andalso
   not (path_exists (heap_decline_record tc found))
 
 fun declines_short_heap root tc wanted found =
   may_decline_short_heap tc found andalso
-  let
-    val store = module_store tc
-    val names = cone_module_names root tc wanted
-    val _ = count_store_missing store names
-    val record = heap_decline_record tc found
-    val min = module_writer_min_missing ()
-  in
-    length names >= min andalso valOf (!store_missing_modules) < min andalso reserve_heap_decline record andalso
-    (declining_heap := SOME record;
-     add_restore_step "rstheapdeclinen" 1;
-     HolbuildStatus.message_stdout "declined the shared deps-loaded heap: it lacks theory modules this host has\n";
-     true)
-  end
+  (case cone_module_names root tc wanted of
+       NONE => false
+     | SOME names =>
+         let
+           val _ = count_store_missing (module_store tc) names
+           val record = heap_decline_record tc found
+           val min = module_writer_min_missing ()
+         in
+           length names >= min andalso valOf (!store_missing_modules) < min andalso reserve_heap_decline record andalso
+           (declining_heap := SOME record;
+            add_restore_step "rstheapdeclinen" 1;
+            HolbuildStatus.message_stdout "declined the shared deps-loaded heap: it lacks theory modules this host has\n";
+            true)
+         end)
   handle e => (warn ("kept the shared deps-loaded heap: " ^ General.exnMessage e); false)
 
 (* Gives the restore's decline, if any, back, for a run that preloaded
@@ -19022,10 +19043,10 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
             fun captured_missing () =
               case !captured_heap_modules of
                   SOME {modules, ...} =>
-                    (let val names = cone_module_names root tc {deps = #deps spec, loads = #loads spec}
-                     in SOME {missing = length (unstored_modules (map (Path.file o #2) modules) names),
-                              cone = length names}
-                     end
+                    (Option.map
+                       (fn names => {missing = length (unstored_modules (map (Path.file o #2) modules) names),
+                                     cone = length names})
+                       (cone_module_names root tc {deps = #deps spec, loads = #loads spec})
                      handle e => (warn ("theory modules not counted: " ^ General.exnMessage e); NONE))
                 | NONE => NONE
 

@@ -5,7 +5,6 @@ import fcntl
 import hashlib
 import io
 import itertools
-import json
 import os
 import signal
 import socket
@@ -15,10 +14,8 @@ import tarfile
 import tempfile
 import threading
 import time
-import types
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field, replace
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -33,30 +30,25 @@ from remote_exec.worker import (
     DISK_FLOOR,
     DRAINING,
     CacheUnavailable,
-    Coordinator,
-    ExecSpans,
-    HostMemory,
-    HostTelemetry,
     Lease,
-    Phases,
     Protection,
     Releases,
     Unreleased,
-    child_charge,
-    claim_reporting,
-    cpu_times,
     exec_action_command,
     failed_record,
-    free_bytes,
     parse_args,
     recordless_failure,
     run_one,
-    runs_hol,
     wait_for_memory,
 )
+from remote_exec.worker import client, lifecycle
+from remote_exec.worker.client import Coordinator
+from remote_exec.worker import telemetry as telemetry_module
+from remote_exec.worker.telemetry import HostTelemetry, Phases, free_bytes, runs_hol
+from worker_host import GIB, Host, exit_state, wait_for_file
+from worker_server import RECORD, SPEC, Server
 
-SPEC = "5" * 64
-RECORD = f"holbuild-action-result-v1\nspec={SPEC}\ninput-key={'6' * 64}\nstatus=built\n"
+
 # What exec-action writes once it has stopped an interrupted action: the log it uploaded so far.
 LOG = f"log={'7' * 64} 12"
 INTERRUPTED = f"holbuild-action-result-v1\nspec={SPEC}\ninput-key={'6' * 64}\nstatus=failed\nfailure=unavailable\n{LOG}\n"
@@ -174,138 +166,9 @@ def release_tarball(path: Path, version: str, makefile: str = FAKE_MAKEFILE) -> 
             tar.addfile(info, io.BytesIO(data))
 
 
-@dataclass
-class Server:
-    """The coordinator's worker endpoints, the remote cache's ``/cas/``, and the ECS agent's task protection."""
-
-    url: str = ""
-    specs: dict[str, str] = field(default_factory=dict)  # under /cas/
-    zstd_specs: dict[str, str] = field(default_factory=dict)  # as 0.15.0 and later write them, compressed under /ac/
-    completed: list[str] = field(default_factory=list)  # without the memory lines, which go in ``memory``
-    memory: list[dict[str, int]] = field(default_factory=list)  # each completion's anon-cap-mb and peak-anon-mb
-    protection: list[dict[str, object]] = field(default_factory=list)
-    claims: list[dict[str, object]] = field(default_factory=list)
-    heartbeats: list[dict[str, object]] = field(default_factory=list)
-    lease_posts: list[str] = field(default_factory=list)  # "heartbeat", "outlined", "complete", "published", in order
-    # Each /published post: the attempt token, its ok, and how many claims had come by then.
-    published: list[tuple[str, bool, int]] = field(default_factory=list)
-    reports: list[dict[str, object]] = field(default_factory=list)
-    report_status: int = 204  # 404 from a coordinator older than /v1/work/report
-    lease_lost: bool = False
-    unavailable: int = 0  # how many more completes answer 502, as a proxy does while the coordinator restarts
-    cut_short: bool = False  # whether /cas/ answers close the connection before the body they announce is sent
-    next_claim: dict[str, object] | None = None
-    queued_claims: list[dict[str, object]] = field(default_factory=list)  # next_claim's successors, in order
-    claim_started: threading.Event = field(default_factory=threading.Event)
-    hold_claim: threading.Event | None = None
-    spilled: bool = False  # whether a claim finding no work says the host is one claims fill after Spot
-    protection_reply: dict[str, object] = field(default_factory=dict)
-    protection_status: int = 200
-    protection_answering: Callable[[], None] | None = None  # runs before each protection answer, as a slow agent
-    spec_reads: int = 0  # /cas/ requests
-
-
 def stage_release(tmp_path: Path, server: Server, version: str) -> None:
     release_tarball(tmp_path / f"holbuild-{version}.tar.gz", version)
     server.specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
-
-
-@pytest.fixture
-def server() -> Iterator[Server]:
-    state = Server()
-
-    class Handler(BaseHTTPRequestHandler):
-        def body(self) -> str:
-            return self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
-
-        def reply(self, status: int, body: str = "", headers: dict[str, str] | None = None) -> None:
-            self.send_response(status)
-            for name, value in (headers or {}).items():
-                self.send_header(name, value)
-            self.send_header("Content-Length", str(len(body)))
-            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                self.end_headers()
-                self.wfile.write(body.encode())
-
-        def do_GET(self) -> None:
-            if state.cut_short:
-                self.send_response(200)
-                self.send_header("Content-Length", "1000")
-                self.end_headers()
-                self.wfile.write(b"holbuild-action-spec-v1\n")
-                self.close_connection = True
-                return
-            compressed = {f"/ac/{blob_key(digest)}": spec for digest, spec in state.zstd_specs.items()}
-            if self.path in compressed:
-                body = subprocess.run(["zstd", "-qc"], input=compressed[self.path].encode(), capture_output=True,
-                                      check=True).stdout
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            state.spec_reads += self.path.startswith("/cas/")
-            spec = state.specs.get(self.path.removeprefix("/cas/"))
-            self.reply(404) if spec is None else self.reply(200, spec)
-
-        def do_POST(self) -> None:
-            body = self.body()
-            if self.path.startswith("/moved/"):
-                self.send_response(303)
-                self.send_header("Location", self.path.removeprefix("/moved"))
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            if self.path == "/v1/work/claim":
-                state.claims.append(json.loads(body))
-                state.claim_started.set()
-                if state.hold_claim is not None:
-                    state.hold_claim.wait(15)
-                claimed, state.next_claim = state.next_claim, state.queued_claims.pop(0) if state.queued_claims else None
-                if claimed is None:
-                    return self.reply(204, headers={"Holbuild-Spilled": "1"} if state.spilled else None)
-                return self.reply(200, json.dumps(claimed))
-            if self.path == "/v1/work/report":
-                state.reports.append(json.loads(body))
-                return self.reply(state.report_status)
-            if self.path.endswith(("/heartbeat", "/complete", "/outlined", "/published")):
-                state.lease_posts.append(self.path.rsplit("/", 1)[1])
-            if self.path.endswith("/outlined"):
-                return self.reply(204)
-            if self.path.endswith("/published"):
-                state.published.append((self.path.split("/")[3], json.loads(body)["ok"], len(state.claims)))
-                return self.reply(204)
-            if self.path.endswith("/complete"):
-                if state.unavailable > 0:
-                    state.unavailable -= 1
-                    return self.reply(502)
-                lines = body.splitlines(keepends=True)
-                memory = [line for line in lines if line.startswith(("anon-cap-mb=", "peak-anon-mb="))]
-                state.memory.append({k: int(v) for k, _, v in (line.strip().partition("=") for line in memory)})
-                state.completed.append("".join(line for line in lines if line not in memory))
-            if self.path.endswith("/heartbeat"):
-                state.heartbeats.append(json.loads(body))
-                if state.lease_lost:
-                    return self.reply(409)
-            self.reply(200, json.dumps({"accepted": True}) if self.path.endswith("/complete") else '{"lease_s": 3}')
-
-        def do_PUT(self) -> None:
-            state.protection.append(json.loads(self.body()))
-            if state.protection_answering is not None:
-                state.protection_answering()
-            self.reply(state.protection_status, json.dumps(state.protection_reply))
-
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    state.url = f"http://127.0.0.1:{httpd.server_address[1]}"
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield state
-    finally:
-        httpd.shutdown()
 
 
 @pytest.fixture
@@ -318,8 +181,7 @@ def logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
 
 @pytest.fixture(autouse=True)
 def roomy_disk(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Whatever the test machine's disk has free, the worker sees room for actions, unless a test says otherwise."""
-    monkeypatch.setattr(worker, "free_bytes", lambda _path: 100 * GIB)
+    monkeypatch.setattr(telemetry_module, "free_bytes", lambda _path: 100 * GIB)
 
 
 def releases(tmp_path: Path, server: Server) -> Releases:
@@ -481,30 +343,6 @@ def running_worker(tmp_path: Path, server: Server, drain: str, *extra: str) -> I
         finally:
             if process.poll() is None:
                 worker.stop_group(process)
-
-
-def wait_for_file(path: Path) -> None:
-    deadline = time.monotonic() + 10
-    while not path.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert path.exists(), f"worker did not create {path}"
-
-
-def state(pid: int) -> str:
-    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-
-
-def exit_state(pid: int) -> str | None:
-    """Wait up to 10 s for a signalled process to exit: its state then, "Z" until it is reaped, or None once gone."""
-    deadline = time.monotonic() + 10
-    while True:
-        try:
-            current = state(pid)
-        except (FileNotFoundError, ProcessLookupError):
-            return None
-        if current == "Z" or time.monotonic() >= deadline:
-            return current
-        time.sleep(0.01)
 
 
 # What the worker reports of an action it stopped at its drain deadline.
@@ -789,11 +627,11 @@ def test_an_exec_action_that_exits_before_its_result_is_seen_still_stops_the_one
 def test_the_reaper_stops_its_exec_action_at_the_deadline_and_holds_one_at_a_time() -> None:
     reaper = worker.Reaper(worker.Drain(), "/nonexistent/action.lock")
     first = subprocess.Popen(["sleep", "60"], start_new_session=True)
-    reaper.hand(first, time.monotonic() + 60, "pkg:A", worker.ActionMemory(first, 16096, "pkg:A"))
+    reaper.hand(first, time.monotonic() + 60, "pkg:A", telemetry_module.ActionMemory(first, 16096, "pkg:A"))
     # One that ignores SIGTERM is killed at its deadline, not 2 s after it
     second = subprocess.Popen(["sh", "-c", "trap '' TERM; while :; do sleep 0.1; done"], start_new_session=True)
     stop_at = time.monotonic() + 0.5
-    reaper.hand(second, stop_at, "pkg:B", worker.ActionMemory(second, 16096, "pkg:B"))
+    reaper.hand(second, stop_at, "pkg:B", telemetry_module.ActionMemory(second, 16096, "pkg:B"))
     assert first.returncode is not None
     while second.poll() is None and time.monotonic() < stop_at + 5:
         time.sleep(0.05)
@@ -910,67 +748,6 @@ def test_sigterm_interrupts_release_make_and_releases_the_lease(
     assert not logs[1].exists()
     with (tmp_path / "releases/v1.2.3.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
-@pytest.mark.parametrize("status", [200, 400])
-def test_ecs_refusing_to_protect_an_unprotected_task_with_deployment_blocked_is_reported(
-    server: Server, capsys: pytest.CaptureFixture[str], status: int,
-) -> None:
-    server.protection_status = status
-    server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
-    protection = Protection(None, server.url)
-    assert not protection.set(enabled=True)
-    assert not protection.on
-    assert "DEPLOYMENT_BLOCKED" in capsys.readouterr().err
-
-
-def test_a_refused_renewal_of_protection_keeps_the_window_set_earlier(server: Server) -> None:
-    protection = Protection(None, server.url)
-    assert protection.set(enabled=True)
-    server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
-    assert protection.set(enabled=True)
-    assert protection.on
-
-
-@pytest.mark.parametrize("reply", [{"error": {"Code": "AccessDeniedException"}}, {"failure": {"Reason": "TASK_NOT_VALID"}}])
-def test_ecs_protection_failures_other_than_deployment_blocked_are_only_logged(
-    server: Server, capsys: pytest.CaptureFixture[str], reply: dict[str, object],
-) -> None:
-    server.protection_reply = reply
-    assert Protection(None, server.url).set(enabled=True)
-    assert str(next(iter(reply.values()))) in capsys.readouterr().err
-
-
-def test_a_refusal_after_a_clear_that_failed_is_taken_for_an_unprotected_tasks(server: Server) -> None:
-    protection = Protection(None, server.url)
-    assert protection.set(enabled=True)
-    server.protection_status = 500  # ECS may have cleared it all the same
-    assert protection.set(enabled=False)
-    server.protection_status = 200
-    server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
-    assert not protection.set(enabled=True)
-    assert protection.on is False  # so the worker claims again only once ECS protects it
-
-
-def test_an_enable_that_got_no_answer_leaves_protection_unknown_but_one_the_agent_refused_leaves_it_off(
-    server: Server,
-) -> None:
-    unanswered = Protection("false", None)  # the command fails: it may have protected the task all the same
-    assert unanswered.set(enabled=True)
-    assert unanswered.on is None
-    assert unanswered.since > 0
-    server.protection_reply = {"failure": {"Reason": "TASK_NOT_VALID"}}
-    refused = Protection(None, server.url)
-    assert refused.set(enabled=True)
-    assert refused.on is False
-
-
-def test_ecs_protection_refused_with_an_http_error_is_logged(
-    server: Server, capsys: pytest.CaptureFixture[str]
-) -> None:
-    server.protection_status = 400
-    assert Protection(None, server.url).set(enabled=True)
-    assert "HTTP Error 400" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -1121,7 +898,7 @@ def scripted_main(
     monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "w")
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr(worker, "parse_args", lambda: worker_args(tmp_path, server, *args))
-    monkeypatch.setattr(worker, "HostTelemetry", lambda *_: None)
+    monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_: None)
     monkeypatch.setattr(worker, "wait_for_disk", lambda *_, **_kwargs: None)
     monkeypatch.setattr(worker, "CLAIM_RETRY_SECONDS", 0.01)
     monkeypatch.setattr(worker, "IDLE_EXIT_SECONDS", idle_exit)
@@ -1158,7 +935,7 @@ def scripted_main(
     if reaper_busy is not None:
         busy = list(reaper_busy)
         monkeypatch.setattr(worker.Reaper, "busy", lambda _self: bool(busy) and busy.pop(0))
-    monkeypatch.setattr(worker, "claim_reporting", take)
+    monkeypatch.setattr(client, "claim_reporting", take)
     monkeypatch.setattr(worker, "run_one", run)
     with pytest.raises(KeyboardInterrupt) if not drain and not exits else contextlib.nullcontext():
         worker.main()
@@ -1236,14 +1013,6 @@ def test_a_burst_worker_on_a_host_claims_fill_after_spot_exits_at_its_first_clai
     assert events == ["claim", "run", "on:True", "claim", "off"]
 
 
-def test_a_claim_that_finds_nothing_tells_whether_the_host_is_one_claims_fill_after_spot(server: Server) -> None:
-    coordinator = Coordinator(server.url, "w")
-    server.spilled = True
-    assert coordinator.claim(["high", "standard"], "w", 0, {}) is None and coordinator.spilled
-    server.spilled = False
-    assert coordinator.claim(["high", "standard"], "w", 0, {}) is None and not coordinator.spilled
-
-
 def test_a_burst_worker_that_ran_no_action_keeps_claiming(
     tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1317,56 +1086,12 @@ def test_a_clear_that_failed_is_tried_again_while_the_worker_is_idle_and_as_it_e
     assert events == ["claim", "run", "on:True", "claim", "off:failed", "claim", "off:failed", "claim", "off"]
 
 
-def test_without_a_protection_backend_protection_is_never_on(server: Server) -> None:
-    protection = Protection(None, None)
-    assert protection.set(enabled=True)
-    assert protection.on is False
-
-
 @pytest.mark.parametrize("unknown", [False, True], ids=["confirmed", "unknown"])
 def test_a_worker_drops_protection_before_waiting_out_an_unavailable_cache(
     tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, unknown: bool
 ) -> None:
     events = scripted_main(tmp_path, server, monkeypatch, [], 1, unavailable=True, unknown=unknown)
     assert events == ["claim", "run", "on:True", "off", "claim"]
-
-
-def test_a_failed_clear_keeps_the_spell_it_ended_over_so_the_next_actions_end_clears_again(server: Server) -> None:
-    protection = Protection(None, server.url)
-    assert protection.set(enabled=True)
-    since = protection.since
-    server.protection_status = 500
-    protection.set(enabled=False)
-    assert protection.on is None
-    server.protection_status = 200
-    assert protection.set(enabled=True)
-    assert protection.on and protection.since == since
-
-
-def test_a_failed_clear_then_an_unanswered_enable_keeps_the_spell_it_ended_over(server: Server) -> None:
-    protection = Protection(None, server.url)
-    assert protection.set(enabled=True)
-    since = protection.since
-    server.protection_status = 500
-    protection.set(enabled=False)
-    protection.ecs_agent_uri = "http://127.0.0.1:1"  # no answer
-    assert protection.set(enabled=True)
-    assert protection.on is None
-    protection.ecs_agent_uri = server.url
-    server.protection_status = 200
-    assert protection.set(enabled=True)
-    assert protection.on and protection.since == since
-
-
-def test_an_ecs_enable_sets_a_window_from_its_request_that_refused_renewals_keep(server: Server) -> None:
-    protection = Protection(None, server.url)
-    before = time.monotonic()
-    assert protection.set(enabled=True)
-    until = protection.until
-    assert before + 180 * 60 <= until <= time.monotonic() + 180 * 60
-    server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
-    assert protection.set(enabled=True)
-    assert protection.on and protection.until == until
 
 
 def test_a_refusal_while_protection_is_unknown_gates_the_next_claim_on_protection(
@@ -1383,28 +1108,6 @@ def test_an_over_spell_is_cleared_at_an_actions_end_while_protection_is_unknown(
     monkeypatch.setattr(worker, "SPELL_GAP_SECONDS", 0.01)
     events = scripted_main(tmp_path, server, monkeypatch, [], 1, unknown=True)
     assert events == ["claim", "run", "on:True", "off", "on:True", "claim", "off"]
-
-
-def test_a_renewal_refused_after_its_window_lapsed_in_flight_counts_as_lapsed(
-    server: Server, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    protection = Protection(None, server.url)
-    assert protection.set(enabled=True)
-    protection.until = 5.0
-    clock = iter([0.0, 0.0, 10.0])  # the lapse check, the send, the refusal
-    monkeypatch.setattr(worker, "time", types.SimpleNamespace(monotonic=lambda: next(clock)))
-    server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
-    assert not protection.set(enabled=True)
-    assert protection.on is False
-
-
-def test_protection_ecs_held_past_its_window_counts_as_lapsed(server: Server) -> None:
-    protection = Protection(None, server.url)
-    assert protection.set(enabled=True)
-    protection.until = time.monotonic() - 1  # renewals refused for the whole window
-    server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
-    assert not protection.set(enabled=True)
-    assert protection.on is False
 
 
 def test_a_draining_worker_clears_protection_within_the_time_left_before_its_container_is_stopped(
@@ -1886,7 +1589,7 @@ def test_worker_waits_before_claiming_again_after_the_cache_was_unavailable(
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr(worker, "parse_args", lambda: worker_args(tmp_path, server))
     events: list[str] = []
-    monkeypatch.setattr(worker, "claim_reporting", lambda *_: events.append("claim") or claim())
+    monkeypatch.setattr(client, "claim_reporting", lambda *_: events.append("claim") or claim())
     outcomes = iter([True, False, False])
 
     def run(*_: object, **__: object) -> bool:
@@ -1922,7 +1625,7 @@ def test_the_lease_runs_from_when_the_claim_was_sent(
         time.sleep(0.3)
         return claim()
 
-    monkeypatch.setattr(worker, "claim_reporting", slow_claim)
+    monkeypatch.setattr(client, "claim_reporting", slow_claim)
     claim_sent: list[float] = []
 
     def run(*_: object, claimed: float, **__: object) -> bool:
@@ -1944,7 +1647,7 @@ def test_action_exiting_without_a_record_is_retried_or_handed_back(
     stage_release(tmp_path, server, "1.2.3")
     monkeypatch.setenv("HOLBUILD_FAKE_CRASH", "1")
     if disk_full:
-        monkeypatch.setattr(worker, "free_bytes", lambda _path: GIB)
+        monkeypatch.setattr(telemetry_module, "free_bytes", lambda _path: GIB)
 
     with pytest.raises(RuntimeError, match="exited 70 without a result record"):
         run_default_action(tmp_path, server)
@@ -2013,7 +1716,7 @@ def test_a_worker_on_a_full_disk_hands_the_action_back_and_claims_again_only_onc
             raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), "/var/tmp/tmpfull")
         return temporary_directory(*args, **kwargs)  # type: ignore[call-overload]
 
-    monkeypatch.setattr(worker, "free_bytes", free_bytes)
+    monkeypatch.setattr(telemetry_module, "free_bytes", free_bytes)
     monkeypatch.setattr(worker.os, "statvfs", disk)
     monkeypatch.setattr(worker.tempfile, "TemporaryDirectory", scratch)
     events: list[str] = []
@@ -2027,7 +1730,7 @@ def test_a_worker_on_a_full_disk_hands_the_action_back_and_claims_again_only_onc
             raise KeyboardInterrupt
         return claim()
 
-    monkeypatch.setattr(worker, "claim_reporting", claim_ready)
+    monkeypatch.setattr(client, "claim_reporting", claim_ready)
     drain = worker.Drain()
 
     def wait(seconds: float) -> bool:
@@ -2227,18 +1930,6 @@ def test_a_drain_stops_the_cache_sweep_at_once(tmp_path: Path, monkeypatch: pyte
         os.kill(int((tmp_path / "pid").read_text()), 0)
 
 
-def test_the_host_report_gives_the_disk_with_the_least_free(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
-    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "python"))
-    free = {str(tmp_path / "python"): 50, str(tmp_path / "tmp"): 20, str(tmp_path): 30}
-    monkeypatch.setattr(worker.os.path, "exists", lambda path: path in free)
-    monkeypatch.setattr(worker.os, "statvfs", lambda path: SimpleNamespace(f_bavail=free[path], f_frsize=2))
-    monkeypatch.setattr(worker, "free_bytes", free_bytes)
-
-    assert worker.least_free_bytes() == 40
-
-
 @pytest.mark.parametrize("tmpdir", ["full", None])
 def test_the_disk_check_measures_exec_actions_temp_root_whatever_python_picked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tmpdir: str | None
@@ -2251,7 +1942,7 @@ def test_the_disk_check_measures_exec_actions_temp_root_whatever_python_picked(
         monkeypatch.delenv("TMPDIR", raising=False)
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "python"))
     monkeypatch.delenv("HOLBUILD_CACHE", raising=False)
-    monkeypatch.setattr(worker, "free_bytes", lambda path: GIB if path == full else 100 * GIB)
+    monkeypatch.setattr(telemetry_module, "free_bytes", lambda path: GIB if path == full else 100 * GIB)
 
     assert worker.disk_shortfall() == f"{full} has 1024 MiB free, below {DISK_FLOOR // 2**20} MiB"
 
@@ -2395,83 +2086,10 @@ def test_a_failure_detail_is_one_line_of_printable_ascii() -> None:
     assert parse_result(record).detail == f"bad spec=  {'x' * 489}"
 
 
-def test_a_result_is_reported_again_while_the_coordinator_restarts(
-    server: Server, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(worker, "COMPLETE_RETRY_DELAYS", (0.01,))
-    server.unavailable = 3
-
-    Coordinator(server.url, "w").complete("t1", RECORD, 3)
-
-    assert server.completed == [RECORD]
-    assert server.unavailable == 0
-
-
-def test_a_result_is_given_up_on_when_the_lease_would_run_out(server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(worker, "COMPLETE_RETRY_DELAYS", (0.01,))
-    server.unavailable = 1000
-
-    with pytest.raises(RuntimeError, match="complete answered 502"):
-        Coordinator(server.url, "w").complete("t1", RECORD, 0.2)
-
-    assert server.completed == []
-    assert server.unavailable > 900
-
-
-def test_a_result_is_reported_again_while_the_coordinator_is_unreachable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(worker, "COMPLETE_RETRY_DELAYS", (0.01,))
-    attempts = []
-
-    def unreachable(*args: object) -> tuple[int, object]:
-        attempts.append(args)
-        raise OSError("connection refused")
-
-    monkeypatch.setattr(Coordinator, "post", unreachable)
-
-    with pytest.raises(RuntimeError, match="complete failed"):
-        Coordinator("http://127.0.0.1:9", "w").complete("t1", RECORD, 0.2)
-
-    assert len(attempts) > 1
-
-
-@pytest.mark.parametrize(("status", "raised"), [(409, False), (400, True)])
-def test_a_result_the_coordinator_turns_down_is_not_reported_again(
-    monkeypatch: pytest.MonkeyPatch, status: int, raised: bool
-) -> None:
-    attempts = []
-    monkeypatch.setattr(Coordinator, "post", lambda *args: attempts.append(args) or (status, "no"))
-
-    with pytest.raises(RuntimeError) if raised else contextlib.nullcontext():
-        Coordinator("http://127.0.0.1:9", "w").complete("t1", RECORD, 60)
-
-    assert len(attempts) == 1
-
-
-def test_ecs_task_protection_is_set_and_cleared(server: Server) -> None:
-    protection = Protection(None, server.url)
-
-    protection.set(enabled=True)
-    protection.set(enabled=False)
-
-    assert server.protection == [{"ProtectionEnabled": True, "ExpiresInMinutes": 180}, {"ProtectionEnabled": False}]
-
-
 def test_also_claim_accepts_repeats_and_commas(tmp_path: Path, server: Server) -> None:
     args = worker_args(tmp_path, server, "--tier", "high", "--also-claim", "standard,high", "--also-claim", "standard")
 
     assert args.also_claim == ["standard", "high", "standard"]
-
-
-def test_claim_asks_the_coordinator_to_wait(server: Server) -> None:
-    assert Coordinator(server.url, "w").claim(["standard", "high"], "w", 20, {"hol": 1.5}) is None
-    assert server.claims == [
-        {
-            "tier": "standard", "also_claim": ["high"], "worker": "w", "wait_s": 20, "phases": {"hol": 1.5},
-            "host": None,
-        }
-    ]
 
 
 def test_only_a_worker_that_loads_ahead_claims_ahead(tmp_path: Path, server: Server) -> None:
@@ -2485,105 +2103,6 @@ def test_claim_wait_is_at_most_50_seconds(tmp_path: Path, server: Server) -> Non
     assert worker_args(tmp_path, server, "--claim-wait-seconds", "50").claim_wait_seconds == 50
     with pytest.raises(SystemExit):
         worker_args(tmp_path, server, "--claim-wait-seconds", "51")
-
-
-def test_coordinator_redirects_are_not_followed(server: Server) -> None:
-    with pytest.raises(RuntimeError, match="claim answered 303"):
-        Coordinator(server.url + "/moved", "w").claim(["standard"], "w", 0, {})
-
-
-GIB = 1024**3
-
-
-@dataclass
-class Host:
-    """A cooperate dir as holbuild leaves it, on a 64 GiB host (default budget 48 GiB, margin 16 GiB)."""
-
-    dir: Path
-    meminfo: Path
-    held: contextlib.ExitStack
-
-    def available(self, available: int) -> None:
-        self.meminfo.write_text(f"MemTotal: {64 * GIB // 1024} kB\nMemAvailable: {available // 1024} kB\n")
-
-    def lease(self, charge: int, *, held: bool = True, age_s: float = 60) -> None:
-        """A lease of ``charge`` bytes, locked until the test ends when ``held``, created ``age_s`` ago."""
-        path = self.dir / f"lease-{len(os.listdir(self.dir))}"
-        path.write_text(f"{charge}\n")
-        os.utime(path, (time.time() - age_s,) * 2)
-        if held:
-            fd = os.open(path, os.O_RDONLY)
-            self.held.callback(os.close, fd)
-            fcntl.flock(fd, fcntl.LOCK_EX)
-
-    def memory(self) -> HostMemory:
-        return HostMemory.read(str(self.dir))
-
-
-@pytest.fixture
-def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Host]:
-    directory = tmp_path / "cooperate"
-    directory.mkdir()
-    (directory / "lock").touch()
-    monkeypatch.setenv("HOLBUILD_TEST_MEMINFO", str(tmp_path / "meminfo"))
-    with contextlib.ExitStack() as held:
-        state = Host(directory, tmp_path / "meminfo", held)
-        state.available(40 * GIB)
-        yield state
-
-
-def test_a_child_charge_is_the_max_heap_up_to_3072_mib() -> None:
-    assert [child_charge(m) for m in (None, 2048, 8192)] == [3072 * 2**20, 2048 * 2**20, 3072 * 2**20]
-
-
-def test_memory_is_short_while_held_leases_leave_too_little_available(host: Host) -> None:
-    host.lease(3 * GIB)
-    assert host.memory().shortfall(3 * GIB) is None
-
-    host.available(18 * GIB)
-    assert "below 3072 MiB plus 16384 MiB kept free" in str(host.memory().shortfall(3 * GIB))
-
-
-def test_children_still_starting_count_against_available_memory(host: Host) -> None:
-    host.available(21 * GIB)
-    host.lease(3 * GIB)
-    assert host.memory().shortfall(3 * GIB) is None
-
-    host.lease(3 * GIB, age_s=0)
-    assert "less 3072 MiB for children starting" in str(host.memory().shortfall(3 * GIB))
-
-
-def test_a_child_counts_as_starting_for_30_seconds(host: Host) -> None:
-    host.available(21 * GIB)
-    host.lease(3 * GIB, age_s=31)
-    assert host.memory().shortfall(3 * GIB) is None
-
-    host.lease(3 * GIB, age_s=29)
-    assert "less 3072 MiB for children starting" in str(host.memory().shortfall(3 * GIB))
-
-
-def test_memory_is_short_while_held_leases_fill_the_budget(host: Host) -> None:
-    (host.dir / "budget").write_text(f"{8 * GIB}\n")
-    host.lease(3 * GIB)
-    assert host.memory().shortfall(3 * GIB) is None
-
-    host.lease(3 * GIB)
-    assert host.memory().shortfall(3 * GIB) == "6144 of 8192 MiB reserved"
-
-
-def test_leases_nobody_holds_do_not_count(host: Host) -> None:
-    host.available(GIB)
-    host.lease(60 * GIB, held=False)
-
-    assert host.memory().reserved == 0
-    assert host.memory().shortfall(3 * GIB) is None
-
-
-def test_with_no_lease_held_a_child_starts_whatever_is_available(host: Host) -> None:
-    host.available(GIB)
-    assert host.memory().shortfall(3 * GIB) is None
-    (host.dir / "lock").unlink()
-    assert host.memory().shortfall(3 * GIB) is None
 
 
 def test_worker_waits_for_memory_and_says_so_once(
@@ -2627,66 +2146,6 @@ def test_a_worker_waiting_for_memory_reports_as_it_starts_and_while_it_waits(
     assert all(b - a >= 0.3 for a, b in itertools.pairwise(calls))
 
 
-def test_iowait_is_not_idle_cpu_time() -> None:
-    # user nice system idle iowait irq softirq steal guest guest_nice
-    assert cpu_times("cpu  10 1 5 100 20 0 2 0 7 0") == (100, 138)
-    with pytest.raises(ValueError, match="cpu line"):
-        cpu_times("cpu0 1 2 3 4 5 6 7 8")
-
-
-@pytest.fixture
-def telemetry(host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[HostTelemetry, Path]]:
-    """A HostTelemetry over ``host``'s dir and a /proc/stat the test writes, with no least CPU sample time."""
-    (tmp_path / "boot_id").write_text("b0a7\n")
-    stat = tmp_path / "stat"
-    stat.write_text("cpu  0 0 0 0 0 0 0 0 0 0\n")
-    monkeypatch.setattr(worker, "BOOT_ID", str(tmp_path / "boot_id"))
-    monkeypatch.setattr(worker, "PROC_STAT", str(stat))
-    monkeypatch.setattr(worker, "CPU_SAMPLE_SECONDS", 0)
-    yield HostTelemetry(str(host.dir), 3 * GIB), stat
-
-
-def test_host_report_has_idle_cpu_since_the_last_report_and_admissions_view(
-    host: Host, telemetry: tuple[HostTelemetry, Path]
-) -> None:
-    reporter, stat = telemetry
-    host.lease(3 * GIB)
-    host.lease(3 * GIB)
-    first = reporter.report()
-    assert first is not None
-    assert (first.id, first.cpu_idle_pct, first.leases, first.reserved) == ("b0a7", None, 2, 6 * GIB)
-    assert (first.mem_total, first.mem_available, first.memory_short) == (64 * GIB, 40 * GIB, False)
-
-    stat.write_text("cpu  300 0 0 100 0 0 0 0 0 0\n")
-    assert (report := reporter.report()) is not None and report.cpu_idle_pct == 25.0
-    host.available(10 * GIB)
-    stat.write_text("cpu  350 0 0 400 50 0 0 0 0 0\n")
-    second = reporter.report()
-    assert second is not None
-    assert (second.cpu_idle_pct, second.memory_short) == (75.0, True)
-
-
-def test_cpu_is_measured_over_at_least_the_least_sample_time(
-    telemetry: tuple[HostTelemetry, Path], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    reporter, stat = telemetry
-    monkeypatch.setattr(worker, "CPU_SAMPLE_SECONDS", 3600)
-    reporter.report()
-    stat.write_text("cpu  300 0 0 100 0 0 0 0 0 0\n")
-    assert reporter.report().cpu_idle_pct is None
-    assert reporter.cpu is not None and reporter.cpu[2] == 0  # still measuring from the first sample
-
-
-def test_claims_and_heartbeats_carry_the_host_report(telemetry: tuple[HostTelemetry, Path], server: Server) -> None:
-    reporter, _ = telemetry
-    coordinator = Coordinator(server.url, "w", reporter)
-    assert coordinator.claim(["standard"], "w", 0, {}) is None
-    assert coordinator.heartbeat("t")
-    claimed, beat = server.claims[0]["host"], server.heartbeats[0]["host"]
-    assert isinstance(claimed, dict) and isinstance(beat, dict)
-    assert (claimed["id"], claimed["mem_total"], beat["id"]) == ("b0a7", 64 * GIB, "b0a7")
-
-
 def test_host_rank_is_bounded_and_reported(telemetry: tuple[HostTelemetry, Path]) -> None:
     args = ["--coordinator", "http://coordinator.test", "--remote-cache", "http://cache.test", "--cache-limit-gb", "1"]
     assert parse_args(args).host_rank == 0
@@ -2699,35 +2158,6 @@ def test_host_rank_is_bounded_and_reported(telemetry: tuple[HostTelemetry, Path]
     assert (report := reporter.report()) is not None and report.rank == 1
 
 
-def test_cpu_counters_going_backwards_give_no_idle_share(telemetry: tuple[HostTelemetry, Path]) -> None:
-    reporter, stat = telemetry
-    stat.write_text("cpu  100 0 0 100 50 0 0 0 0 0\n")
-    reporter.report()
-    stat.write_text("cpu  100 0 0 200 40 0 0 0 0 0\n")  # iowait fell by 10 while idle rose by 100
-    assert reporter.report().cpu_idle_pct is None
-
-
-def test_only_the_host_id_and_rank_while_an_admission_holds_the_lock_or_the_host_cannot_be_read(
-    host: Host, telemetry: tuple[HostTelemetry, Path], server: Server
-) -> None:
-    reporter, stat = telemetry
-    reporter.rank = 1
-    host.lease(3 * GIB)
-    coordinator = Coordinator(server.url, "w", reporter)
-    with open(host.dir / "lock") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        assert coordinator.heartbeat("t")
-        fcntl.flock(lock, fcntl.LOCK_UN)
-        assert coordinator.heartbeat("t")
-    stat.write_text("intr 1\n")
-    assert coordinator.heartbeat("t")
-
-    reports = [beat["host"] for beat in server.heartbeats]
-    # The coordinator quarantines and packs hosts by id and rank, which need no reading.
-    assert reports[0] == reports[2] == {"id": "b0a7", "rank": 1}
-    assert isinstance(reports[1], dict) and reports[1]["leases"] == 1
-
-
 def test_a_worker_reports_its_host_short_of_memory_as_it_starts_waiting_and_not_once_memory_is_back(
     host: Host, telemetry: tuple[HostTelemetry, Path], tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2737,7 +2167,7 @@ def test_a_worker_reports_its_host_short_of_memory_as_it_starts_waiting_and_not_
     args = worker_args(tmp_path, server)
     args.cooperate_dir = str(host.dir)
     monkeypatch.setattr(worker, "parse_args", lambda: args)
-    monkeypatch.setattr(worker, "HostTelemetry", lambda *_: reporter)
+    monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_: reporter)
     host.available(10 * GIB)
     host.lease(3 * GIB)
 
@@ -2754,66 +2184,12 @@ def test_a_worker_reports_its_host_short_of_memory_as_it_starts_waiting_and_not_
         raise KeyboardInterrupt
 
     monkeypatch.setattr(worker, "wait_for_memory", wait)
-    monkeypatch.setattr(worker, "claim_reporting", claim_reporting)
+    monkeypatch.setattr(client, "claim_reporting", claim_reporting)
     with pytest.raises(KeyboardInterrupt):
         worker.main()
 
     assert [report["host"]["memory_short"] for report in server.reports] == [True]
     assert claiming == [False]
-
-
-def test_a_worker_without_telemetry_sends_no_host(server: Server) -> None:
-    coordinator = Coordinator(server.url, "w")
-    assert coordinator.claim(["standard"], "w", 0, {}) is None
-    assert coordinator.heartbeat("t")
-    assert server.claims[0]["host"] is None and server.heartbeats[0]["host"] is None
-
-
-def test_exec_time_splits_at_the_first_and_last_hol_child() -> None:
-    spans = ExecSpans()
-    for seconds, hol in [(2, False), (1, False), (1, True), (3, False), (1, True), (2, False), (0.5, False)]:
-        spans.step(seconds, hol=hol)
-
-    # The gap between the two HOL children counts as HOL.
-    assert (spans.before_hol, spans.hol, spans.after_hol) == (3, 5, 2.5)
-
-
-def test_exec_time_without_a_hol_child_is_all_before_hol() -> None:
-    spans = ExecSpans()
-    spans.step(2, hol=False)
-    spans.step(1, hol=False)
-
-    assert (spans.before_hol, spans.hol, spans.after_hol) == (3, 0, 0)
-
-
-def test_phases_taken_start_again_and_can_be_put_back() -> None:
-    phases = Phases()
-    phases.add("hol", 2.0)
-    phases.add("claim", 0.25)
-
-    taken = phases.take()
-    assert taken == {**dict.fromkeys(Phases.NAMES, 0.0), "hol": 2.0, "claim": 0.25}
-    assert phases.take() == dict.fromkeys(Phases.NAMES, 0.0)
-    phases.add("hol", 1.0)
-    phases.put_back(taken)
-    assert phases.take()["hol"] == 3.0
-
-
-@pytest.mark.parametrize(("answer", "kept"), [((500, "busy"), 0.0), (OSError("refused"), 2.0)])
-def test_reported_phases_start_again_once_the_coordinator_answered_the_claim(
-    monkeypatch: pytest.MonkeyPatch, answer: tuple[int, str] | OSError, kept: float
-) -> None:
-    def post(*args: object) -> tuple[int, str]:
-        if isinstance(answer, OSError):
-            raise answer
-        return answer
-
-    monkeypatch.setattr(Coordinator, "post", post)
-    phases = Phases()
-    phases.add("hol", 2.0)
-
-    assert claim_reporting(Coordinator("http://127.0.0.1:9", "w"), ["standard"], "w", 0, phases) is False
-    assert phases.take()["hol"] == kept
 
 
 def test_heartbeats_go_on_while_the_result_is_posted(
@@ -2963,39 +2339,6 @@ def test_taking_a_lease_counts_as_lease(tmp_path: Path, server: Server) -> None:
     assert phases.take()["lease"] >= 0.5
 
 
-@contextlib.contextmanager
-def process_tree(tmp_path: Path, holder: str) -> Iterator[int]:
-    """A shell whose child holds the file ``holder`` open, as holbuild's HOL child holds its lease."""
-    ready = tmp_path / "ready"
-    process = subprocess.Popen(
-        ["sh", "-c", f'(exec 3>"{holder}"; touch "{ready}"; sleep 30) & wait'], start_new_session=True
-    )
-    try:
-        deadline = time.monotonic() + 10
-        while not ready.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        yield process.pid
-    finally:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
-
-
-def test_a_descendant_holding_a_lease_runs_hol(tmp_path: Path) -> None:
-    cooperate = tmp_path / "cooperate"
-    cooperate.mkdir()
-    with process_tree(tmp_path, str(cooperate / "lease-1")) as pid:
-        assert runs_hol(pid, str(cooperate))
-    with process_tree(tmp_path, str(cooperate / "lock")) as pid:
-        assert not runs_hol(pid, str(cooperate))
-
-
-def test_a_lease_the_process_itself_holds_is_not_a_hol_child(tmp_path: Path) -> None:
-    cooperate = tmp_path / "cooperate"
-    cooperate.mkdir()
-    with open(cooperate / "lease-1", "w"):
-        assert not runs_hol(os.getpid(), str(cooperate))
-
-
 def test_an_action_s_time_is_split_around_its_hol_child(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3014,7 +2357,7 @@ def test_an_action_s_time_is_split_around_its_hol_child(
             expected = next(samples, None)
         return hol
 
-    monkeypatch.setattr(worker, "runs_hol", sample)
+    monkeypatch.setattr(telemetry_module, "runs_hol", sample)
     phases = Phases()
     timed_phases: list[str] = []
     original_timed = phases.timed
@@ -3064,105 +2407,6 @@ def test_without_a_cooperate_dir_an_action_s_time_is_all_exec(
     assert seconds["exec"] >= 2 and seconds["before_hol"] == seconds["hol"] == seconds["after_hol"] == 0
 
 
-def test_process_tree_sums_only_anonymous_rss(monkeypatch: pytest.MonkeyPatch) -> None:
-    children = {1: [2], 2: [3, 4], 3: [], 4: []}
-    monkeypatch.setattr(worker, "child_pids", children.__getitem__)
-
-    def status(path: str, **_: object) -> io.StringIO:
-        pid = int(path.split("/")[2])
-        if pid == 4:
-            raise FileNotFoundError(path)
-        return io.StringIO(f"Name:\tproc-{pid}\nVmRSS:\t9000 kB\nRssAnon:\t{pid * 1200} kB\nRssFile:\t5000 kB\n")
-
-    monkeypatch.setattr(worker, "open", status, raising=False)
-    assert worker.process_tree_anon_kib(worker.process_tree_pids(1), 7200) == (7200, ("proc-3", 3, 3600))
-
-
-# A Python process holding 64 MiB of its own memory, in a tree shaped by its first argument: "single"; "fork", with a
-# forked child sharing the buffer copy-on-write; "distinct", with a forked child holding its own 64 MiB; "vfork", with
-# a posix_spawn (CLONE_VFORK) child held before execve, in the parent's memory, by opening a FIFO nobody writes.
-MEMORY_TREE = """
-import os, sys, time
-mode, fifo = sys.argv[1:]
-if mode == "distinct" and os.fork() == 0:
-    buffer = b"1" * (64 << 20)
-    print(flush=True)
-    time.sleep(60)
-buffer = b"1" * (64 << 20)
-if mode == "fork" and os.fork() == 0:
-    time.sleep(60)
-print(flush=True)
-if mode == "vfork":
-    os.posix_spawn("/bin/true", ["true"], os.environ, file_actions=[(os.POSIX_SPAWN_OPEN, 3, fifo, os.O_RDONLY, 0)])
-time.sleep(60)
-"""
-
-
-@contextlib.contextmanager
-def memory_tree(tmp_path: Path, mode: str) -> Iterator[int]:
-    fifo = tmp_path / "fifo"
-    os.mkfifo(fifo)
-    process = subprocess.Popen([sys.executable, "-I", "-c", MEMORY_TREE, mode, str(fifo)],
-                               stdout=subprocess.PIPE, start_new_session=True)
-    try:
-        assert process.stdout is not None
-        # Each process holding a buffer prints a line once it's written.
-        for _ in range(2 if mode == "distinct" else 1):
-            assert process.stdout.readline() == b"\n"
-        deadline = time.monotonic() + 10
-        # The spawned child waits in open(), and the thread that spawned it waits for its execve.
-        while mode == "vfork" and not (
-            [state(child) for child in worker.child_pids(process.pid)] == ["S"] and state(process.pid) == "D"
-        ) and time.monotonic() < deadline:
-            time.sleep(0.01)
-        yield process.pid
-    finally:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
-
-
-@pytest.mark.parametrize(("mode", "cap_share", "over"), [
-    ("vfork", 1.5, False), ("fork", 1.5, False), ("distinct", 1.5, True), ("single", 0.5, True),
-])
-def test_process_tree_counts_memory_a_child_shares_with_its_parent_once(
-    tmp_path: Path, mode: str, cap_share: float, over: bool,
-) -> None:
-    with memory_tree(tmp_path, mode) as pid:
-        pids = worker.process_tree_pids(pid)
-        _, parent_kib = worker.process_anon_kib(pid) or ("", 0)
-        cap_kib = int(parent_kib * cap_share)
-        rss_kib, _ = worker.process_tree_anon_kib(pids, 1 << 40)
-        total_kib, largest = worker.process_tree_anon_kib(pids, cap_kib)
-    assert len(pids) == (1 if mode == "single" else 2)
-    assert rss_kib > cap_kib
-    assert (total_kib > cap_kib) == over, (rss_kib, total_kib, cap_kib)
-    assert largest is not None and largest[2] > 64 << 9
-
-
-def test_process_tree_leaves_out_a_forked_child_that_execs_during_the_recount(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Child 2 is read before it execs, holding half the heap it shares with parent 1; the parent, read after the
-    # child exec'd, holds all of it.
-    child_state = iter([True, False])
-    monkeypatch.setattr(worker, "child_tasks", {1: [(1, 2)], 2: []}.__getitem__)
-    monkeypatch.setattr(worker, "process_anon_kib", lambda pid: (f"proc-{pid}", 100))
-    monkeypatch.setattr(worker, "process_pss_anon_kib", {1: 100, 2: 50}.__getitem__)
-    monkeypatch.setattr(worker, "forked_before_exec", lambda pid: pid == 2 and next(child_state))
-    monkeypatch.setattr(worker, "waits_uninterruptibly", lambda _pid, _thread: False)
-    assert worker.process_tree_anon_kib({1, 2}, 140) == (100, ("proc-1", 1, 100))
-
-
-def test_an_exited_forked_child_is_no_longer_forked_before_exec() -> None:
-    # A zombie keeps PF_FORKNOEXEC, but its memory went back to its parent.
-    pid = os.fork()
-    if pid == 0:
-        os._exit(0)
-    try:
-        assert exit_state(pid) == "Z"
-        assert not worker.forked_before_exec(pid)
-    finally:
-        os.waitpid(pid, 0)
-
-
 def test_worker_reaps_the_action_when_the_memory_sampler_cannot_start(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3173,7 +2417,7 @@ def test_worker_reaps_the_action_when_the_memory_sampler_cannot_start(
         started.append(process)
         raise RuntimeError("can't start new thread")
 
-    monkeypatch.setattr(worker, "ActionMemory", fail_to_start)
+    monkeypatch.setattr(telemetry_module, "ActionMemory", fail_to_start)
     try:
         with pytest.raises(RuntimeError, match="can't start new thread"):
             run_default_action(tmp_path, server)
@@ -3209,7 +2453,7 @@ def test_worker_stops_an_action_when_process_tree_anonymous_memory_exceeds_cap(
     active_log.parent.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HOLBUILD_CACHE", str(cache))
     monkeypatch.setenv("HOLBUILD_FAKE_CHILD_LOG", str(active_log))
-    monkeypatch.setattr(worker, "HOL_SAMPLE_SECONDS", 0.2)
+    monkeypatch.setattr(telemetry_module, "HOL_SAMPLE_SECONDS", 0.2)
 
     child_file = Path(f"{logs[1]}.child")
     samples: list[int] = []
@@ -3227,7 +2471,7 @@ def test_worker_stops_an_action_when_process_tree_anonymous_memory_exceeds_cap(
         # Equality is allowed. On the next sample, two processes together exceed the cap.
         return cap * 1024 + (512 if len(samples) > 1 else 0), ("z3", child, (cap - 100) * 1024)
 
-    monkeypatch.setattr(worker, "process_tree_anon_kib", sample)
+    monkeypatch.setattr(telemetry_module, "process_tree_anon_kib", sample)
     run_one(
         Coordinator(server.url, "w"),
         worker_args(tmp_path, server, "--max-heap", str(worker_heap)),
@@ -3259,14 +2503,14 @@ def test_worker_reports_the_action_s_anonymous_memory_cap_and_sampled_peak(
     sample_seconds: float, peak: dict[str, int],
 ) -> None:
     stage_release(tmp_path, server, "1.2.3")
-    monkeypatch.setattr(worker, "HOL_SAMPLE_SECONDS", sample_seconds)
+    monkeypatch.setattr(telemetry_module, "HOL_SAMPLE_SECONDS", sample_seconds)
     samples = iter([1000, 3000])
 
     def sample(pids: set[int], _cap_kib: int) -> tuple[int, tuple[str, int, int] | None]:
         mib = next(samples, 2000)
         return mib * 1024, ("hol", min(pids), mib * 1024)
 
-    monkeypatch.setattr(worker, "process_tree_anon_kib", sample)
+    monkeypatch.setattr(telemetry_module, "process_tree_anon_kib", sample)
     run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server, "--max-heap", "4000"),
             releases(tmp_path, server), Protection(None, None), claim(), Phases())
 
@@ -3279,7 +2523,7 @@ def test_worker_reports_memory_when_the_cap_trips_as_it_reads_the_child_result(
 ) -> None:
     stage_release(tmp_path, server, "1.2.3")
     monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "60")
-    monkeypatch.setattr(worker, "HOL_SAMPLE_SECONDS", 0.05)
+    monkeypatch.setattr(telemetry_module, "HOL_SAMPLE_SECONDS", 0.05)
     result_read = threading.Event()
     action_killed = threading.Event()
 
@@ -3290,7 +2534,7 @@ def test_worker_reports_memory_when_the_cap_trips_as_it_reads_the_child_result(
         assert pid in pids
         return 30000 * 1024, ("holbuild", pid, 30000 * 1024)
 
-    kill_group = worker.kill_group
+    kill_group = lifecycle.kill_group
     read_result = worker.read_result
 
     def kill(process: subprocess.Popen) -> None:
@@ -3304,8 +2548,8 @@ def test_worker_reports_memory_when_the_cap_trips_as_it_reads_the_child_result(
             assert action_killed.wait(10), "worker did not kill the action during result selection"
         return record
 
-    monkeypatch.setattr(worker, "process_tree_anon_kib", sample)
-    monkeypatch.setattr(worker, "kill_group", kill)
+    monkeypatch.setattr(telemetry_module, "process_tree_anon_kib", sample)
+    monkeypatch.setattr(lifecycle, "kill_group", kill)
     monkeypatch.setattr(worker, "read_result", read)
     run_default_action(tmp_path, server)
 
@@ -3322,7 +2566,7 @@ def test_worker_caps_memory_after_the_result_and_reaper_handoff(
     monkeypatch.setenv("HOLBUILD_CACHE", str(cache))
     monkeypatch.setenv("HOLBUILD_FAKE_LOCK", "1")
     monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "60")
-    monkeypatch.setattr(worker, "HOL_SAMPLE_SECONDS", 0.2)
+    monkeypatch.setattr(telemetry_module, "HOL_SAMPLE_SECONDS", 0.2)
     over_cap = threading.Event()
 
     def sample(pids: set[int], _cap_kib: int) -> tuple[int, tuple[str, int, int] | None]:
@@ -3332,7 +2576,7 @@ def test_worker_caps_memory_after_the_result_and_reaper_handoff(
         assert pid in pids
         return 30000 * 1024, ("holbuild", pid, 30000 * 1024)
 
-    monkeypatch.setattr(worker, "process_tree_anon_kib", sample)
+    monkeypatch.setattr(telemetry_module, "process_tree_anon_kib", sample)
     coordinator = Coordinator(server.url, "w")
     reaper = worker.Reaper(coordinator.drain, str(cache / "action.lock"))
     log = cache / "action-memory/build.log"
@@ -3466,7 +2710,7 @@ def test_worker_discovery_exposes_only_a_scoped_token_to_the_action_and_cleans_i
     monkeypatch.setattr(worker, "parse_args", lambda: worker_args(
         tmp_path, server, "--holbuild-source-url", f"file://{tmp_path}/holbuild-{{version}}.tar.gz",
     ))
-    monkeypatch.setattr(worker, "refresh_cache_members", lambda _c, membership, _url, now: membership.current(now))
+    monkeypatch.setattr(client, "refresh_cache_members", lambda _c, membership, _url, now: membership.current(now))
     paths: list[Path] = []
     claims = iter([claim()])
 
@@ -3492,7 +2736,7 @@ def test_worker_discovery_exposes_only_a_scoped_token_to_the_action_and_cleans_i
         assert config.read_text() == f'header = "Authorization: Bearer {cache_discovery_token(token)}"\n'
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(worker, "claim_reporting", claim_then_exit)
+    monkeypatch.setattr(client, "claim_reporting", claim_then_exit)
     with pytest.raises(KeyboardInterrupt):
         worker.main()
     assert server.completed == [RECORD]
@@ -3523,7 +2767,7 @@ def test_worker_refuses_plain_http_discovery_with_a_cache_curl_config(
     monkeypatch.setenv("HOLBUILD_REMOTE_CACHE_CURL_CONFIG", str(tmp_path / "cache.curl"))
     monkeypatch.setenv("HOLBUILD_REMOTE_CACHE_ALLOWED_URLS", "http://burst.example")
     monkeypatch.setattr(worker, "parse_args", lambda: worker_args(tmp_path, server))
-    monkeypatch.setattr(worker, "claim_reporting", lambda *_: pytest.fail("claimed with an unsafe cache allowlist"))
+    monkeypatch.setattr(client, "claim_reporting", lambda *_: pytest.fail("claimed with an unsafe cache allowlist"))
     with pytest.raises(SystemExit, match="plain-HTTP endpoint"):
         worker.main()
 
@@ -3537,10 +2781,10 @@ def test_worker_refreshes_bootstrap_membership_after_memory_and_claim_waits(
     args = worker_args(tmp_path, server)
     args.cooperate_dir = str(tmp_path / "cooperate")
     monkeypatch.setattr(worker, "parse_args", lambda: args)
-    monkeypatch.setattr(worker, "HostTelemetry", lambda *_: None)
+    monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_: None)
     events: list[str] = []
     monkeypatch.setattr(worker, "wait_for_memory", lambda *_, **_kwargs: events.append("memory") or False)
-    monkeypatch.setattr(worker, "claim_reporting", lambda *_: events.append("claim") or claim())
+    monkeypatch.setattr(client, "claim_reporting", lambda *_: events.append("claim") or claim())
 
     def refresh(_coordinator, membership, _url, now):
         events.append("refresh")
@@ -3553,7 +2797,7 @@ def test_worker_refreshes_bootstrap_membership_after_memory_and_claim_waits(
         events.append("run")
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(worker, "refresh_cache_members", refresh)
+    monkeypatch.setattr(client, "refresh_cache_members", refresh)
     monkeypatch.setattr(worker, "run_one", run)
     with pytest.raises(KeyboardInterrupt):
         worker.main()
@@ -3564,7 +2808,7 @@ def test_the_default_worker_name_carries_the_image_digest_the_task_runs(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     args = ["--coordinator", "http://coordinator.test", "--remote-cache", "http://cache.test", "--cache-limit-gb", "1"]
-    monkeypatch.setattr(worker, "BOOT_ID", str(tmp_path / "boot_id"))
+    monkeypatch.setattr(telemetry_module, "BOOT_ID", str(tmp_path / "boot_id"))
     plain = f"{socket.gethostname()}:{os.getpid()}"
     monkeypatch.delenv("REMOTE_EXEC_IMAGE", raising=False)
     assert parse_args(args).name == plain
@@ -3580,7 +2824,7 @@ def test_the_default_worker_name_starts_with_its_host_s_boot_id(
 ) -> None:
     args = ["--coordinator", "http://coordinator.test", "--remote-cache", "http://cache.test", "--cache-limit-gb", "1"]
     (tmp_path / "boot_id").write_text("1f2e3d4c-5b6a-4978-8695-a4b3c2d1e0f9\n")
-    monkeypatch.setattr(worker, "BOOT_ID", str(tmp_path / "boot_id"))
+    monkeypatch.setattr(telemetry_module, "BOOT_ID", str(tmp_path / "boot_id"))
     monkeypatch.setenv("REMOTE_EXEC_IMAGE", "holbuild-remote-exec@sha256:" + "ab12" * 16)
     name = parse_args(args).name
     assert name == f"1f2e3d4c/{socket.gethostname()}:{os.getpid()}@ab12ab12ab12"

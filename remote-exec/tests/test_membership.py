@@ -12,7 +12,7 @@ from remote_exec import membership as membership_module
 from remote_exec.auth import cache_discovery_token
 from remote_exec.cache_pool import CachePool, CacheSlot
 from remote_exec.membership import Membership, check_plain_http, parse_members, resolves
-from remote_exec.worker import Coordinator, refresh_cache_members
+from remote_exec.worker.client import Coordinator, refresh_cache_members
 from helpers import CLIENT_TOKEN, WORKER_TOKEN, Provider, make_settings
 
 DEFAULTS = ['https://ci:password@cache-a.example', 'https://ci:password@cache-b.example']

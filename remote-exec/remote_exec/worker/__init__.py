@@ -15,36 +15,31 @@ import errno
 import fcntl
 import functools
 import hashlib
-import http.client
-import itertools
-import json
 import math
 import os
 import random
-import re
 import select
-import shlex
 import shutil
 import signal
 import socket
-import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Iterator
-from dataclasses import asdict, dataclass, replace
-from typing import Any, Literal
+from dataclasses import replace
+from typing import Any
 
 from remote_exec.auth import cache_discovery_token
 from remote_exec.cache import cache_nodes
-from remote_exec.formats import DISK_FLOOR, MAX_HOST_RANK, PHASE_FIELDS, sanitize_detail
-from remote_exec.membership import REFRESH_SECONDS, Membership, check_plain_http
+from remote_exec.formats import DISK_FLOOR, MAX_HOST_RANK, sanitize_detail
+from remote_exec.membership import Membership, check_plain_http
 
+from . import client, lifecycle, telemetry
+from .client import COORDINATOR_ERRORS, Coordinator
 from .lifecycle import Drain, DrainStopped, stop_group
+from .protection import Protection
 from .releases import (
     COMPLETE as COMPLETE,
     MIN_SANDBOX_RELEASE,
@@ -56,6 +51,7 @@ from .releases import (
     Unreleased,
     exec_action_env,
 )
+from .telemetry import MIB, ExecSpans, HostMemory, Phases, child_charge
 
 DEFAULT_SOURCE_URL = "https://github.com/HOL-Theorem-Prover/holbuild/archive/refs/tags/v{version}.tar.gz"
 
@@ -70,11 +66,6 @@ MIN_CHECKOUT_RELEASE = (0, 15, 34)  # the first whose exec-action takes --checko
 MIN_ANSWER_BEFORE_UPLOAD_RELEASE = (0, 15, 41)  # the first whose exec-action takes --answer-before-upload
 CACHE_MIN_FREE_GB = 16  # --cache-min-free-gb's default: the free space the cache cap keeps on the cache's disk for writers it doesn't count
 
-# How long each ECS scale-in protection call protects the task. ECS refuses renewals with DEPLOYMENT_BLOCKED once a
-# service has more protected tasks than it wants (a scale-in or a rolling deployment), so the window set when the
-# action was claimed must outlast the longest action. A dead worker still loses it: its container is the task's
-# essential one, so the task stops with it, and the worker clears protection once it finds no work (Protection).
-PROTECTION_MINUTES = 180
 # Longest a worker going from action to action keeps protection without a break. At an action's end past it, the
 # worker drops protection, waits SPELL_GAP_SECONDS and claims again only once ECS protects it anew, so a scale-in or
 # a rolling deployment that wants the task gone takes it between actions instead of waiting for a queue to run dry.
@@ -86,14 +77,10 @@ CLAIM_RETRY_SECONDS = 5  # least time between two claims that found nothing
 # How long a burst worker finds no work after its last action before it exits (below). A pause between waves is
 # shorter, so a task that would serve the next wave stays; an empty host left that long is one ECS scales in.
 IDLE_EXIT_SECONDS = 600
-# Longest wait for a heartbeat or completion answer: above the coordinator's database pool timeout plus the work, so
-# a request it accepted is answered rather than given up on and repeated.
-REQUEST_TIMEOUT_S = 15.0
 CHECKPOINT_PUBLISH_SECONDS = 15
 # How often a running exec-action is checked for exit and for its result where the worker can't wait for them
 # (ResultWake), and for letting go of the action root after its result.
 POLL_SECONDS = 0.1
-HOL_SAMPLE_SECONDS = 1.0
 DEFAULT_MAX_HEAP_MB = 12000
 # What an action's process tree may hold above its HOL heap cap: Poly/ML's permanent space, where holbuild moves
 # preloaded ancestors and which --maxheap doesn't bound (several GiB on large projects), exec-action itself and
@@ -106,348 +93,13 @@ POST_RESULT_SECONDS = 120.0
 # The roots exec-action's module writer reads its inputs from after the result, in the cache root.
 WRITER_ROOT_PREFIX = "module-writer-"
 DRAIN_CHECKPOINT_PUBLISH_SECONDS = 8
-# holbuild's --cooperate-dir admission, as in sml/machine_memory.sml: the --child-charge default caps a child's charge
-# at this many MiB (default_charge_mb), and a lease this young still counts against MemAvailable (startup_seconds).
-DEFAULT_CHARGE_MIB = 3072
-STARTUP_SECONDS = 30
-MEMORY_POLL_SECONDS = 2  # between two looks at the host's memory while waiting to claim
-MEMORY_REPORT_SECONDS = 10  # between two reports of the host while waiting for memory to claim
-BOOT_ID = "/proc/sys/kernel/random/boot_id"  # one per host and boot, the same in every container on the host
-PROC_STAT = "/proc/stat"
-CPU_SAMPLE_SECONDS = 1.0  # least time a worker measures the host's idle CPU over
-MIB = 2**20
-GIB = 1024 * MIB
+MEMORY_POLL_SECONDS = 2
+MEMORY_REPORT_SECONDS = 10
 DISK_POLL_SECONDS = 10  # between two looks at the disk while waiting to claim
-
-
-# What a request to the coordinator raises when it or the network fails; ValueError covers a reply that isn't JSON.
-COORDINATOR_ERRORS = (OSError, RuntimeError, http.client.HTTPException, ValueError)
 # Wait before retrying a heartbeat that failed, while the lease still holds; it doubles with each failure in a row, up
 # to the heartbeat interval, and each wait is jittered, so a fleet facing an overloaded coordinator doesn't add to its
 # load with retries in step.
 HEARTBEAT_RETRY_SECONDS = 5.0
-# Waits before each retry of a result report the coordinator couldn't take, as while it restarts; then 8 s apart.
-COMPLETE_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
-
-
-def kill_group(process: subprocess.Popen[Any]) -> None:
-    """Kill our session at once, from another thread; the worker reaps it with ``stop_group``."""
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGKILL)
-
-
-class ClaimRefused(RuntimeError):
-    """The coordinator answered a claim with an error status."""
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Refuses redirects, which would send the worker token to wherever they point."""
-
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-
-class Coordinator:
-    """The worker endpoints of the coordinator. Claims and heartbeats carry ``host``'s report, when given; with
-    ``load_ahead``, claims also take actions whose parents still build (exec-action --ahead-parent)."""
-
-    opener = urllib.request.build_opener(NoRedirect)
-
-    def __init__(
-        self, url: str, token: str, host: "HostTelemetry | None" = None, drain: Drain | None = None,
-        *, load_ahead: bool = False,
-    ) -> None:
-        self.url = url.rstrip("/")
-        self.token = token
-        self.host = host
-        self.drain = drain or Drain()
-        self.load_ahead = load_ahead
-        # Whether the last claim, finding no work, said the worker's host is an On-Demand burst host that claims
-        # fill after Spot, which is to empty.
-        self.spilled = False
-
-    def post(self, path: str, body: bytes, content_type: str, timeout: float = 30) -> tuple[int, Any]:
-        request = urllib.request.Request(
-            self.url + path,
-            data=body,
-            method="POST",
-            headers={"Authorization": f"Bearer {self.token}", "Content-Type": content_type},
-        )
-        try:
-            if path == "/v1/work/claim":
-                with self.drain.interruptible():
-                    response = self.opener.open(request, timeout=timeout)
-            else:
-                response = self.opener.open(request, timeout=timeout)
-        except urllib.error.HTTPError as error:
-            response = error
-        with response:
-            # Long-poll timeout applies to headers only; a partially sent claim must not strand shutdown.
-            http_response = response.fp if isinstance(response, urllib.error.HTTPError) else response
-            http_response.fp.raw._sock.settimeout(min(timeout, 5))
-            payload = response.read()
-            if isinstance(response, urllib.error.HTTPError):
-                return response.code, payload.decode(errors="replace")
-            if path == "/v1/work/claim":
-                self.spilled = response.headers.get("Holbuild-Spilled") == "1"
-            return response.status, json.loads(payload) if payload else None
-
-    def post_reporting(self, path: str, body: dict[str, Any], timeout: float = 30) -> tuple[int, Any]:
-        """``post`` a JSON body with the host's report in it, or only the host's id and rank when it can't be read
-        now, since the coordinator quarantines and packs by them; or no host when the worker reports none."""
-        host = None
-        if self.host is not None:
-            report = self.host.report()
-            host = {"id": self.host.id, "rank": self.host.rank} if report is None else asdict(report)
-        return self.post(path, json.dumps({**body, "host": host}).encode(), "application/json", timeout)
-
-    def claim(self, tiers: list[str], worker: str, wait_s: float, phases: dict[str, float]) -> dict[str, Any] | None:
-        """An action, waiting up to ``wait_s`` seconds for one, or None. ``phases`` reports where the worker's time
-        went since its last claim."""
-        body = {
-            "tier": tiers[0], "also_claim": tiers[1:], "worker": worker, "wait_s": wait_s, "phases": phases,
-        } | ({"ahead": True} if self.load_ahead else {})
-        self.spilled = False
-        status, response = self.post_reporting("/v1/work/claim", body, 30 + wait_s)
-        if status == 204:
-            return None
-        if status != 200:
-            raise ClaimRefused(f"claim answered {status}: {response}")
-        return response
-
-    def report(self, tiers: list[str], worker: str) -> None:
-        """Report the host while the worker isn't claiming, so the coordinator keeps knowing it and its workers. A
-        coordinator without the endpoint (404) is no error."""
-        body = {"tier": tiers[0], "also_claim": tiers[1:], "worker": worker}
-        status, response = self.post_reporting("/v1/work/report", body, timeout=REQUEST_TIMEOUT_S)
-        if status not in (204, 404):
-            raise RuntimeError(f"host report answered {status}: {response}")
-
-    def heartbeat(self, token: str) -> bool:
-        status, body = self.post_reporting(f"/v1/work/{token}/heartbeat", {}, timeout=REQUEST_TIMEOUT_S)
-        if status not in (200, 409):
-            raise RuntimeError(f"heartbeat answered {status}: {body}")
-        return status == 200
-
-    def outlined(self, token: str) -> None:
-        """Tell the coordinator the action published its outline, so that its children may be claimed ahead. A
-        coordinator without the endpoint (404) is no error, nor one that can't be reached: the outline is only a
-        head start."""
-        try:
-            status, body = self.post_reporting(f"/v1/work/{token}/outlined", {}, timeout=REQUEST_TIMEOUT_S)
-        except COORDINATOR_ERRORS as error:
-            print(f"could not report the outline: {error}", file=sys.stderr)
-            return
-        if status not in (204, 404):
-            print(f"outline report answered {status}: {body}", file=sys.stderr)
-
-    def published(self, token: str, ok: bool) -> None:
-        """Tell the coordinator the upload a result said was pending (``publication=pending``) ended, ``ok`` if the
-        failed prefix is in the remote cache. A coordinator without the endpoint (404), or one that can't be
-        reached, is no error: it ends the theory's hold at its cap."""
-        try:
-            status, body = self.post(
-                f"/v1/work/{token}/published", json.dumps({"ok": ok}).encode(), "application/json", REQUEST_TIMEOUT_S
-            )
-        except COORDINATOR_ERRORS as error:
-            print(f"could not report the upload's end: {error}", file=sys.stderr)
-            return
-        if status not in (204, 404):
-            print(f"upload report answered {status}: {body}", file=sys.stderr)
-
-    def complete(self, token: str, record: str, retry_s: float) -> None:
-        """Report an action's result. A coordinator that can't be reached or answers 5xx, as while it restarts, is
-        asked again for up to ``retry_s`` seconds, so the result isn't lost while the action's lease still holds."""
-        deadline = time.monotonic() + retry_s
-        delays = itertools.chain(COMPLETE_RETRY_DELAYS, itertools.repeat(COMPLETE_RETRY_DELAYS[-1]))
-        while True:
-            effective = deadline if self.drain.deadline is None else min(
-                deadline, self.drain.deadline + self.drain.publish_seconds + 7
-            )
-            try:
-                status, body = self.post(
-                    f"/v1/work/{token}/complete", record.encode(), "text/plain",
-                    min(REQUEST_TIMEOUT_S, max(0.1, effective - time.monotonic())),
-                )
-            except COORDINATOR_ERRORS as error:
-                status, body = None, error
-            if status == 200:
-                return
-            if status == 409:
-                print(f"result dropped as stale: {body}", file=sys.stderr)
-                return
-            failure = f"complete failed: {body}" if status is None else f"complete answered {status}: {body}"
-            delay = next(delays)
-            effective = deadline if self.drain.deadline is None else min(
-                deadline, self.drain.deadline + self.drain.publish_seconds + 7
-            )
-            if (status is not None and status < 500) or time.monotonic() + delay > effective:
-                raise RuntimeError(failure)
-            print(f"{failure}; retrying in {delay:g} s", file=sys.stderr)
-            if self.drain.stop.is_set():
-                time.sleep(delay)
-            else:
-                self.drain.stop.wait(delay)
-
-
-class ProtectionRefused(Exception):
-    """The ECS agent answered a protection request with a failure: it wasn't applied."""
-
-
-class Protection:
-    """Scale-in protection while the worker has work: ``--protection-cmd on|off``, or the ECS agent's
-    task-protection endpoint when ``ECS_AGENT_URI`` is set, or nothing. It stays on from an action into the next
-    claim (with ECS, for up to PROTECTED_SPELL_SECONDS), so a worker going straight from one action to the next is
-    never open to a scale-in, and goes off once the worker finds no work, waits before claiming or exits. Failures
-    are logged, never raised."""
-
-    def __init__(self, command: str | None, ecs_agent_uri: str | None) -> None:
-        self.command = command
-        self.ecs_agent_uri = ecs_agent_uri
-        # Whether it is on: the last call that worked turned it on; None after a clear that failed, or an enable of
-        # an unprotected task that got no answer, either of which may have been applied all the same, so the worker
-        # tries the clear again but takes a refusal for an unprotected task's.
-        self.on: bool | None = False
-        # When it was turned on (time.monotonic()); a clear that failed keeps it, so a spell that ended is still over.
-        self.since = 0.0
-        # When the last ECS window set expires: ECS drops protection then, renewed or not.
-        self.until = math.inf
-        # Whether the worker drops it now and then (PROTECTED_SPELL_SECONDS): a rolling ECS deployment stops a
-        # protected old task only once its protection is gone. An external scaler's command needs no such gap.
-        self.spells = command is None and ecs_agent_uri is not None
-
-    def set(self, *, enabled: bool, timeout: float = 30) -> bool:
-        """Turn protection on or off. False when ECS refused to protect the unprotected task with DEPLOYMENT_BLOCKED:
-        the service has more protected tasks than it wants, as in a scale-in or a rolling deployment, so the task
-        may be stopped at any moment. A refused renewal keeps the window set earlier, and other failures leave the
-        action to the drain, so both give True."""
-        if self.command is None and self.ecs_agent_uri is None:
-            return True  # nothing to protect: ``on`` stays False
-        if self.on and time.monotonic() >= self.until:
-            self.on = False  # ECS let the window lapse while renewals were refused
-        sent = time.monotonic()  # a window ECS applies runs from no earlier than this
-        try:
-            if self.command is not None:
-                subprocess.run([*shlex.split(self.command), "on" if enabled else "off"], check=True, timeout=timeout)
-            elif self.ecs_agent_uri is not None:
-                body: dict[str, Any] = {"ProtectionEnabled": enabled}
-                if enabled:
-                    body["ExpiresInMinutes"] = PROTECTION_MINUTES
-                request = urllib.request.Request(
-                    self.ecs_agent_uri + "/task-protection/v1/state",
-                    data=json.dumps(body).encode(),
-                    method="PUT",
-                    headers={"Content-Type": "application/json"},
-                )
-                try:
-                    with urllib.request.urlopen(request, timeout=timeout) as response:
-                        payload = json.load(response)
-                except urllib.error.HTTPError as error:
-                    payload = json.load(error)  # the agent's failure or error object
-                    payload.setdefault("error", str(error))
-                if failure := payload.get("failure") or payload.get("error"):
-                    blocked = isinstance(failure, dict) and failure.get("Reason") == "DEPLOYMENT_BLOCKED"
-                    if self.on and time.monotonic() >= self.until:
-                        self.on = False  # the window lapsed while this renewal was in flight
-                    if blocked and enabled and not self.on:
-                        print(f"ECS refused scale-in protection: {failure}", file=sys.stderr)
-                        self.on = False  # the refusal says the task is unprotected
-                        return False
-                    raise ProtectionRefused(str(failure))
-        except Exception as error:  # noqa: BLE001  # protection is best effort and must never stop an action
-            print(f"setting scale-in protection to {enabled} failed: {error}", file=sys.stderr)
-            if not enabled or (not self.on and not isinstance(error, ProtectionRefused)):
-                if enabled:  # it may have been applied: its window starts now, and its spell unless one is over
-                    if self.on is False:
-                        self.since = sent
-                    self.until = sent + PROTECTION_MINUTES * 60 if self.command is None else math.inf
-                self.on = None
-            return True
-        if enabled and self.on is False:
-            self.since = sent
-        if enabled and self.command is None:
-            self.until = sent + PROTECTION_MINUTES * 60
-        self.on = enabled
-        return True
-
-
-def reserve(total: int) -> int:
-    """What holbuild's default budget leaves out of MemTotal (``reserve`` in sml/machine_memory.sml)."""
-    return max(GIB, min(total // 4, 30 * GIB))
-
-
-@dataclass(frozen=True)
-class HostMemory:
-    """What holbuild's ``--cooperate-dir`` admission reads, in bytes: ``/proc/meminfo``, the dir's budget, and the
-    charges of the leases held in it, all and those whose child is still starting, and how many leases are held.
-    With no dir, only ``/proc/meminfo``."""
-
-    total: int | None
-    available: int | None
-    budget: int | None
-    reserved: int
-    starting: int
-    leases: int
-
-    @classmethod
-    def read(cls, directory: str | None, *, wait: bool = True) -> "HostMemory":
-        """Read it now. Without ``wait``, raises BlockingIOError if a holbuild admission holds the dir's lock."""
-        meminfo: dict[str, int] = {}
-        with open(os.environ.get("HOLBUILD_TEST_MEMINFO", "/proc/meminfo")) as file:
-            for line in file:
-                match = re.fullmatch(r"(\w+):\s+(\d+) kB", line.strip())
-                if match:
-                    meminfo[match[1]] = int(match[2]) * 1024
-        total = meminfo.get("MemTotal")
-        budget = None if total is None else total - reserve(total)
-        reserved = starting = leases = 0
-        if directory is None:
-            return cls(total, meminfo.get("MemAvailable"), budget, reserved, starting, leases)
-        # Lease files are probed under DIR/lock, as holbuild scans them: a probe's flock on a lease another
-        # process has just created, before it locks it, would make that process's admission fail.
-        with contextlib.suppress(FileNotFoundError), open(os.path.join(directory, "lock")) as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
-            with contextlib.suppress(FileNotFoundError), open(os.path.join(directory, "budget")) as file:
-                budget = int(file.read())
-            for name in os.listdir(directory):
-                if not name.startswith("lease-"):
-                    continue
-                with contextlib.suppress(FileNotFoundError), open(os.path.join(directory, name)) as lease:
-                    try:
-                        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        continue  # nobody holds it: its child is gone
-                    except BlockingIOError:
-                        pass
-                    charge = int(lease.read())
-                    reserved += charge
-                    leases += 1
-                    if time.time() - os.fstat(lease.fileno()).st_mtime < STARTUP_SECONDS:
-                        starting += charge
-        return cls(total, meminfo.get("MemAvailable"), budget, reserved, starting, leases)
-
-    def shortfall(self, charge: int) -> str | None:
-        """Why holbuild's admission (``acquire`` and ``live_shortfall`` in sml/machine_memory.sml) would hold back a
-        child charged ``charge`` bytes now, or None if it would start it."""
-        # With no lease held, holbuild starts a child that fits the budget whatever MemAvailable says, and fails one
-        # that doesn't; with no budget, it fails too. Neither is worth waiting for.
-        if self.reserved == 0 or self.budget is None:
-            return None
-        if self.reserved + charge > self.budget:
-            return f"{self.reserved // MIB} of {self.budget // MIB} MiB reserved"
-        if self.total is None or self.available is None:
-            return None
-        margin = min(reserve(self.total), max(GIB, self.total - self.budget))
-        if self.available - self.starting < charge + margin:
-            return (
-                f"MemAvailable {self.available // MIB} MiB, less {self.starting // MIB} MiB for children "
-                f"starting, is below {charge // MIB} MiB plus {margin // MIB} MiB kept free"
-            )
-        return None
-
-
-def child_charge(max_heap: int | None) -> int:
-    """The bytes holbuild charges a child by default: ``--max-heap``, at most DEFAULT_CHARGE_MIB."""
-    return min(max_heap or DEFAULT_CHARGE_MIB, DEFAULT_CHARGE_MIB) * MIB
 
 
 def wait_for_memory(
@@ -475,40 +127,13 @@ def wait_for_memory(
             break
 
 
-def file_system(path: str) -> os.statvfs_result:
-    """The file system ``path`` is on, or would be created on."""
-    path = os.path.abspath(path)
-    while not os.path.exists(path):
-        path = os.path.dirname(path)
-    return os.statvfs(path)
-
-
-def free_bytes(path: str) -> int:
-    """Bytes an unprivileged writer has free on the file system ``path`` is on, or would be created on."""
-    stat = file_system(path)
-    return stat.f_bavail * stat.f_frsize
-
-
-def disk_paths() -> list[str]:
-    """Where an action needs disk: the temp dir, where the worker keeps its scratch, ``TMPDIR`` (else /tmp), where
-    exec-action keeps its own (``tempfile`` falls back from an unwritable one), and the ``HOLBUILD_CACHE`` root, where
-    exec-action's action roots and stores are."""
-    paths = (tempfile.gettempdir(), os.environ.get("TMPDIR", "/tmp"), os.environ.get("HOLBUILD_CACHE"))
-    return list(dict.fromkeys(path for path in paths if path))
-
-
 def disk_shortfall() -> str | None:
     """Why the host's disk has no room for an action now, or None if it has: one of ``disk_paths`` has less than
     DISK_FLOOR free."""
-    for path in disk_paths():
-        if (free := free_bytes(path)) < DISK_FLOOR:
+    for path in telemetry.disk_paths():
+        if (free := telemetry.free_bytes(path)) < DISK_FLOOR:
             return f"{path} has {free // MIB} MiB free, below {DISK_FLOOR // MIB} MiB"
     return None
-
-
-def least_free_bytes() -> int:
-    """Free bytes on the file system of ``disk_paths`` with the least free, the one ``disk_shortfall`` goes by."""
-    return min(map(free_bytes, disk_paths()))
 
 
 def remove_entry(entry: os.DirEntry[str]) -> None:
@@ -623,402 +248,13 @@ def full_disk(error: Exception) -> str | None:
     return f"the worker's disk is full: {error}" + ("" if why is None else f"; {why}")
 
 
-def cpu_times(stat_line: str) -> tuple[int, int]:
-    """Idle and total time of all CPUs from the first line of /proc/stat. iowait isn't idle: a host whose cores
-    wait on its disks has no room for more workers. guest and guest_nice are already counted in user and nice."""
-    name, *fields = stat_line.split()
-    if name != "cpu" or len(fields) < 8:
-        raise ValueError(f"expected the cpu line of /proc/stat, got {stat_line!r}")
-    times = [int(f) for f in fields[:8]]
-    return times[3], sum(times)
-
-
-@dataclass(frozen=True)
-class HostReport:
-    """A worker's report of its host to the coordinator; memory in bytes as in HostMemory, ``memory_short`` when
-    admission would hold a child back now, and the host's ``rank``
-    (``--host-rank``)."""
-
-    id: str
-    cpu_idle_pct: float | None  # since the CPU sample it was last measured from, None under CPU_SAMPLE_SECONDS ago
-    mem_total: int | None
-    mem_available: int | None
-    budget: int | None
-    reserved: int
-    leases: int
-    memory_short: bool
-    rank: int
-    disk_free: int  # bytes free on the disk ``disk_shortfall`` goes by
-
-
-class HostTelemetry:
-    """What a worker reports of its host with each claim and heartbeat, which come from two threads."""
-
-    def __init__(self, cooperate_dir: str | None, charge: int, rank: int = 0) -> None:
-        with open(BOOT_ID) as file:
-            self.id = file.read().strip()
-        self.rank = rank
-        self.cooperate_dir = cooperate_dir
-        self.charge = charge
-        self.lock = threading.Lock()
-        self.cpu: tuple[float, int, int] | None = None  # when, idle and total of the CPU sample measured from
-
-    def report(self) -> HostReport | None:
-        """The host now, or None when it can't be read now. It doesn't wait for the cooperate dir's lock, which
-        would hold up the heartbeat that renews a running action's lease: while an admission holds it, there is no
-        reading."""
-        try:
-            memory = HostMemory.read(self.cooperate_dir, wait=False)
-            with open(PROC_STAT) as file:
-                idle, total = cpu_times(file.readline())
-            disk_free = least_free_bytes()
-        except (OSError, ValueError) as error:
-            if not isinstance(error, BlockingIOError):
-                print(f"reading the host for the coordinator failed: {error}", file=sys.stderr)
-            return None
-        now = time.monotonic()
-        with self.lock:
-            idle_pct = None
-            if self.cpu is None or now - self.cpu[0] >= CPU_SAMPLE_SECONDS:
-                # The kernel's iowait count can go backwards (Documentation/filesystems/proc.rst), so a share
-                # outside 0-100 is no measurement.
-                if self.cpu is not None and total > self.cpu[2] and 0 <= idle - self.cpu[1] <= total - self.cpu[2]:
-                    idle_pct = round(100 * (idle - self.cpu[1]) / (total - self.cpu[2]), 1)
-                self.cpu = (now, idle, total)
-        return HostReport(
-            self.id,
-            idle_pct,
-            memory.total,
-            memory.available,
-            memory.budget,
-            memory.reserved,
-            memory.leases,
-            memory.shortfall(self.charge) is not None,
-            self.rank,
-            disk_free,
-        )
-
-
-class Phases:
-    """The seconds this worker spent in each phase since it last reported them (``PhaseReport`` in the
-    coordinator). Between them they cover its time: waiting for memory, claiming, sleeping after a claim got
-    nothing or an action failed in the worker, finding the action's release, running exec-action (before, while
-    and after it has HOL children, or all of it as ``exec`` when they can't be seen) and reporting the result."""
-
-    NAMES = PHASE_FIELDS
-
-    def __init__(self) -> None:
-        self.seconds = dict.fromkeys(self.NAMES, 0.0)
-
-    def add(self, name: str, seconds: float) -> None:
-        self.seconds[name] += seconds
-
-    @contextlib.contextmanager
-    def timed(self, name: str) -> Iterator[None]:
-        started = time.monotonic()
-        try:
-            yield
-        finally:
-            self.add(name, time.monotonic() - started)
-
-    def take(self) -> dict[str, float]:
-        """The seconds so far, rounded, starting again from none."""
-        taken = {name: round(seconds, 3) for name, seconds in self.seconds.items()}
-        self.seconds = dict.fromkeys(self.NAMES, 0.0)
-        return taken
-
-    def put_back(self, taken: dict[str, float]) -> None:
-        """Add what ``take`` returned back in, when it couldn't be reported."""
-        for name, seconds in taken.items():
-            self.add(name, seconds)
-
-
-class ExecSpans:
-    """Splits exec-action's time, given in steps of the 1 s poll, into before its first HOL child, from then to
-    the end of its last one, and after. A gap between two HOL children counts as HOL, a child seen only once gets
-    its poll step."""
-
-    def __init__(self) -> None:
-        self.before_hol = self.hol = self.after_hol = 0.0
-
-    def step(self, seconds: float, *, hol: bool) -> None:
-        if hol:
-            self.hol += self.after_hol + seconds
-            self.after_hol = 0.0
-        elif self.hol:
-            self.after_hol += seconds
-        else:
-            self.before_hol += seconds
-
-
-def child_tasks(pid: int) -> list[tuple[int, int]]:
-    """``(thread, child)`` for each child of process ``pid`` and the thread that created it, none once it's gone."""
-    children: list[tuple[int, int]] = []
-    with contextlib.suppress(OSError):
-        for task in os.listdir(f"/proc/{pid}/task"):
-            with contextlib.suppress(OSError), open(f"/proc/{pid}/task/{task}/children") as file:
-                children += [(int(task), int(child)) for child in file.read().split()]
-    return children
-
-
-def child_pids(pid: int) -> list[int]:
-    """The children of process ``pid``, none once it's gone."""
-    return [child for _, child in child_tasks(pid)]
-
-
-def process_anon_kib(pid: int) -> tuple[str, int] | None:
-    """Return ``(comm, RssAnon KiB)`` for a process, or None if it exited."""
-    comm = "unknown"
-    with contextlib.suppress(OSError), open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as status:
-        for line in status:
-            if line.startswith("Name:"):
-                comm = line.removeprefix("Name:").strip()
-            elif line.startswith("RssAnon:"):
-                return comm, int(line.split()[1])
-    return None
-
-
-def process_tree_pids(pid: int) -> set[int]:
-    """Return the process IDs reachable from ``pid`` through its threads' children."""
-    pending = [pid]
-    seen: set[int] = set()
-    while pending:
-        current = pending.pop()
-        if current in seen:
-            continue
-        seen.add(current)
-        pending += child_pids(current)
-    return seen
-
-
-def process_pss_anon_kib(pid: int) -> int | None:
-    """Return a process's ``Pss_Anon`` KiB, which splits pages it shares with others, or None if unreadable."""
-    with contextlib.suppress(OSError), open(f"/proc/{pid}/smaps_rollup") as rollup:
-        for line in rollup:
-            if line.startswith("Pss_Anon:"):
-                return int(line.split()[1])
-    return None
-
-
-def proc_stat_fields(path: str) -> list[bytes]:
-    """The fields of a ``/proc/.../stat`` file from the state on; the command name before it may hold anything."""
-    with open(path, "rb") as file:
-        data = file.read()
-    return data[data.rindex(b")") + 2:].split()
-
-
-# The kernel's task flags: PF_EXITING, set before an exiting process gives up its memory, and PF_FORKNOEXEC, the
-# process was forked and hasn't called execve (which a zombie keeps).
-PF_EXITING = 0x4
-PF_FORKNOEXEC = 0x40
-
-
-def forked_before_exec(pid: int) -> bool:
-    """Whether process ``pid`` was forked and hasn't exec'd yet, nor started to exit; False once it's gone."""
-    with contextlib.suppress(OSError, ValueError, IndexError):
-        return int(proc_stat_fields(f"/proc/{pid}/stat")[6]) & (PF_FORKNOEXEC | PF_EXITING) == PF_FORKNOEXEC
-    return False
-
-
-def waits_uninterruptibly(pid: int, thread: int) -> bool:
-    """Whether ``thread`` of process ``pid`` is in state D, as a ``vfork()`` caller is until its child execs."""
-    with contextlib.suppress(OSError, IndexError):
-        return proc_stat_fields(f"/proc/{pid}/task/{thread}/stat")[0] == b"D"
-    return False
-
-
-def process_tree_anon_kib(pids: set[int], cap_kib: int) -> tuple[int, tuple[str, int, int] | None]:
-    """Return total anonymous KiB and the largest ``(comm, pid, anon_kib)`` in a process tree.
-
-    The sum of ``RssAnon`` is cheap but counts memory a ``fork()`` or ``vfork()`` child shares with its parent once
-    for each. Only when it exceeds ``cap_kib`` is the tree recounted, and any error there only undercounts:
-
-    - ``Pss_Anon`` splits pages a forked child shares copy-on-write with its parent.
-    - A child that hasn't exec'd while the thread that created it waits in state D is a ``vfork()`` child running in
-      its parent's memory (``OS.Process.system``), and counts nothing. So does a forked child while its creator
-      stays in D for another reason.
-    - A forked child that execs or exits during the recount can leave its parent read with the whole heap they
-      shared, so it is left out of that recount."""
-    total, largest = sum_anon_kib(pids, process_anon_kib)
-    if total <= cap_kib:
-        return total, largest
-    creators = {child: (pid, thread) for pid in pids for thread, child in child_tasks(pid)}
-    forked: set[int] = set()
-
-    def unshared_anon_kib(pid: int) -> tuple[str, int] | None:
-        # Flags, then the creator's state, then the memory: a child that execs in between is read with its own.
-        if forked_before_exec(pid):
-            if pid in creators and waits_uninterruptibly(*creators[pid]):
-                return None
-            forked.add(pid)
-        if (sample := process_anon_kib(pid)) is None:
-            return None
-        comm, anon_kib = sample
-        pss_kib = process_pss_anon_kib(pid)
-        return comm, anon_kib if pss_kib is None else pss_kib
-
-    samples = {pid: sample for pid in pids if (sample := unshared_anon_kib(pid)) is not None}
-    for pid in forked:
-        if not forked_before_exec(pid):
-            samples.pop(pid, None)
-    return sum_anon_kib(set(samples), samples.get)
-
-
-def sum_anon_kib(
-    pids: set[int], sample: Callable[[int], tuple[str, int] | None],
-) -> tuple[int, tuple[str, int, int] | None]:
-    """Sum ``sample``'s KiB over ``pids`` and find the largest ``(comm, pid, anon_kib)``."""
-    total = 0
-    largest: tuple[str, int, int] | None = None
-    for pid in pids:
-        if (result := sample(pid)) is None:
-            continue
-        comm, anon_kib = result
-        total += anon_kib
-        if largest is None or anon_kib > largest[2]:
-            largest = (comm, pid, anon_kib)
-    return total, largest
-
-
-def open_active_action_log(cache: str, pids: set[int]) -> int | None:
-    """Open the live child's log before killing it. A theory's current-log copy may be from an earlier action."""
-    state = os.path.join(os.path.realpath(cache), "action", ".holbuild")
-    for pid in pids:
-        stdout = f"/proc/{pid}/fd/1"
-        with contextlib.suppress(OSError):
-            path = os.readlink(stdout)
-            if path != f"{state}/run.log" and not (
-                path.startswith(f"{state}/stage/") and path.endswith("/holbuild-build.log")
-            ):
-                continue
-            # Reopen the actual output file even if the child has since renamed it. Reject a different FD target.
-            before = os.stat(stdout)
-            fd = os.open(stdout, os.O_WRONLY | os.O_APPEND | os.O_NONBLOCK)
-            try:
-                info = os.fstat(fd)
-                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and os.path.samestat(before, info):
-                    return fd
-            except OSError:
-                os.close(fd)
-                raise
-            os.close(fd)
-    return None
-
-
-def append_worker_memory_log(cache: str, line: bytes) -> None:
-    """Keep worker diagnostics when an action has no open child log, such as during post-result work."""
-    directory = os.path.join(cache, "action-memory")
-    with contextlib.suppress(FileExistsError):
-        os.mkdir(directory)
-    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fd = os.open("build.log", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-                     0o644, dir_fd=dir_fd)
-        try:
-            info = os.fstat(fd)
-            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                os.write(fd, line)
-        finally:
-            os.close(fd)
-    finally:
-        os.close(dir_fd)
-
-
-class ActionMemory:
-    """Sample until exec-action exits, including during result reporting and after handoff to Reaper."""
-
-    def __init__(self, process: subprocess.Popen[Any], cap_mb: int, theory: str) -> None:
-        self.process = process
-        self.cap_mb = cap_mb
-        self.theory = theory
-        self.detail: str | None = None
-        self.peak_kib: int | None = None  # the largest sample, None before the first
-        self.result_lock = threading.Lock()
-        self.done = threading.Event()
-        self.thread = threading.Thread(target=self._monitor, daemon=True)
-        self.thread.start()
-
-    def stop(self) -> None:
-        self.done.set()
-        self.thread.join()
-
-    def _monitor(self) -> None:
-        while not self.done.wait(HOL_SAMPLE_SECONDS) and self.process.returncode is None:
-            with self.result_lock:
-                pids = process_tree_pids(self.process.pid)
-                anon_kib, largest = process_tree_anon_kib(pids, self.cap_mb * 1024)
-                if largest is not None:
-                    self.peak_kib = max(self.peak_kib or 0, anon_kib)
-                if largest is None or anon_kib <= self.cap_mb * 1024 or self.process.returncode is not None:
-                    continue
-                comm, pid, process_kib = largest
-                self.detail = sanitize_detail(
-                    f"worker RssAnon cap exceeded: process_tree_anon_peak_mb={anon_kib / 1024:.2f} "
-                    f"largest_process comm={comm!r} pid={pid} anon_mb={process_kib / 1024:.2f} cap_mb={self.cap_mb}"
-                )
-            self._kill(pids)
-            return
-
-    def peak_mb(self) -> int | None:
-        """The largest process-tree ``RssAnon`` sampled so far, in MiB, or None if none was taken yet."""
-        with self.result_lock:
-            return None if self.peak_kib is None else self.peak_kib // 1024
-
-    def _kill(self, pids: set[int]) -> None:
-        pids |= process_tree_pids(self.process.pid)
-        cache = os.environ.get("HOLBUILD_CACHE")
-        log = open_active_action_log(cache, pids) if cache else None
-        try:
-            # HOL starts its own sessions. Collect their groups while the tree is still attached.
-            groups: set[int] = set()
-            for member in pids - {self.process.pid}:
-                with contextlib.suppress(ProcessLookupError):
-                    groups.add(os.getpgid(member))
-            kill_group(self.process)
-            for group in groups - {self.process.pid, os.getpgrp()}:
-                try:
-                    os.killpg(group, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except OSError as error:
-                    print(f"could not kill action process group {group}: {error}", file=sys.stderr, flush=True)
-            print(f"{self.theory}: {self.detail}", file=sys.stderr, flush=True)
-            if log is not None:
-                os.write(log, f"\nholbuild: {self.detail}\n".encode())
-            elif cache:
-                append_worker_memory_log(cache, f"holbuild: {self.theory}: {self.detail}\n".encode())
-        except OSError as error:
-            print(f"could not append the action memory diagnostic: {error}", file=sys.stderr, flush=True)
-        finally:
-            if log is not None:
-                os.close(log)
-
-
-def runs_hol(pid: int, cooperate_dir: str) -> bool:
-    """Whether a descendant of process ``pid`` holds a lease of ``cooperate_dir`` (canonical) open: a HOL child,
-    which inherits the lease holbuild's admission took for it. Process ``pid`` itself also opens other workers'
-    leases while it reads them, so it isn't looked at."""
-    prefix = os.path.join(cooperate_dir, "lease-")
-    pending = child_pids(pid)
-    while pending:
-        descendant = pending.pop()
-        with contextlib.suppress(OSError):
-            fds = f"/proc/{descendant}/fd"
-            for fd in os.listdir(fds):
-                with contextlib.suppress(OSError):
-                    if os.readlink(os.path.join(fds, fd)).startswith(prefix):
-                        return True
-        pending += child_pids(descendant)
-    return False
-
-
 # The detail of an action the worker gives back unstarted because it is draining.
 DRAINING = "the worker is draining"
 
 
 def with_claim_fields(
     record: str, deps_key: str | None, max_heap_mb: int, *, checkpoint_saves: bool, checkpoint_target: bool,
-    memory: ActionMemory | None = None,
+    memory: telemetry.ActionMemory | None = None,
 ) -> str:
     """``record`` with the spec's ``deps-key`` added, when the worker read one, ``checkpoint-saves=false`` when the
     spec saves no checkpoints, ``checkpoint-target=true`` when it is a checkpoint target, and, for a memory failure,
@@ -1144,7 +380,7 @@ class Lease:
         self.checking = threading.Lock()
         self.done = threading.Event()
         self.refused = False  # ECS refused to protect the task for the action: it is being scaled in or replaced
-        self.memory: ActionMemory | None = None  # exec-action's, once it started
+        self.memory: telemetry.ActionMemory | None = None  # exec-action's, once it started
         self.enabled = threading.Event()  # the enable at the lease's start has its answer: ``refused`` is final
         self.thread = threading.Thread(target=self._beat, daemon=True)
 
@@ -1219,25 +455,6 @@ class Lease:
     def _lose(self) -> None:
         self.lost.set()
         self.coordinator.drain.wake.set()
-
-
-def claim_reporting(
-    coordinator: Coordinator, tiers: list[str], worker: str, wait_s: float, phases: Phases
-) -> dict[str, Any] | Literal[False] | None:
-    """``Coordinator.claim``, reporting ``phases`` with it: the action, None when the coordinator had none, or False
-    when the claim failed or the drain stopped it. The phases reported start again once the coordinator answered,
-    even with an error, since it has them then."""
-    report = phases.take()
-    try:
-        with phases.timed("claim"):
-            return coordinator.claim(tiers, worker, wait_s, report)
-    except COORDINATOR_ERRORS as error:
-        print(f"claim failed: {error}", file=sys.stderr)
-        if not isinstance(error, ClaimRefused):
-            phases.put_back(report)
-        return False
-    except DrainStopped:
-        return False
 
 
 def run_one(
@@ -1349,7 +566,7 @@ class Reaper:
         self.lock = lock  # exec-action's action-root lock, $HOLBUILD_CACHE/action.lock
         self.running: tuple[threading.Thread, threading.Event] | None = None
 
-    def hand(self, process: subprocess.Popen[Any], deadline: float, theory: str, memory: ActionMemory) -> None:
+    def hand(self, process: subprocess.Popen[Any], deadline: float, theory: str, memory: telemetry.ActionMemory) -> None:
         """Takes over ``process`` and its memory sampler, stopping them at ``deadline`` at the latest."""
         self.stop()
         stop = threading.Event()
@@ -1376,9 +593,9 @@ class Reaper:
         self.running = None
 
     def _reap(self, process: subprocess.Popen[Any], deadline: float, theory: str, stop: threading.Event,
-              memory: ActionMemory) -> None:
+              memory: telemetry.ActionMemory) -> None:
         # As in execute: killed at the deadline, also while stop_group gives it time to exit.
-        hard_stop = threading.Timer(max(0.0, deadline - time.monotonic()), kill_group, (process,))
+        hard_stop = threading.Timer(max(0.0, deadline - time.monotonic()), lifecycle.kill_group, (process,))
         hard_stop.daemon = True
         hard_stop.start()
         try:
@@ -1560,7 +777,7 @@ def execute(
             start_new_session=True
         )
         try:
-            memory = lease.memory = ActionMemory(process, heap_mb + ANON_HEADROOM_MIB, claim["theory"])
+            memory = lease.memory = telemetry.ActionMemory(process, heap_mb + ANON_HEADROOM_MIB, claim["theory"])
         except BaseException:
             stop_group(process)
             raise
@@ -1621,7 +838,7 @@ def execute(
                         else:
                             spans.step(now - stepped, hol=False)
                         stepped = seen = now
-                        hard_stop = threading.Timer(POST_RESULT_SECONDS, kill_group, (process,))
+                        hard_stop = threading.Timer(POST_RESULT_SECONDS, lifecycle.kill_group, (process,))
                         hard_stop.daemon = True
                         hard_stop.start()
                         # Choose the result between samples. Keep enforcing the cap while the network call runs.
@@ -1651,11 +868,11 @@ def execute(
                 now = time.monotonic()
                 until_sample = POLL_SECONDS
                 if reported is None and cooperate_dir is not None:
-                    until_sample = HOL_SAMPLE_SECONDS - (now - stepped)
+                    until_sample = telemetry.HOL_SAMPLE_SECONDS - (now - stepped)
                     if until_sample <= 0:
-                        spans.step(now - stepped, hol=runs_hol(process.pid, cooperate_dir))
+                        spans.step(now - stepped, hol=telemetry.runs_hol(process.pid, cooperate_dir))
                         stepped = now
-                        until_sample = HOL_SAMPLE_SECONDS
+                        until_sample = telemetry.HOL_SAMPLE_SECONDS
                 if reported is None and waker is not None:
                     # Woken by the result, the outline, exec-action's exit, a drain or a lost lease; the lease's
                     # expiry and the next HOL sample are looked at on time.
@@ -1804,7 +1021,7 @@ def worker_name(image: str | None) -> str:
     worker names the host (``/v1/queue`` ``hosts[].id``) it ran on: containers have hostnames of their own."""
     name = f"{socket.gethostname()}:{os.getpid()}"
     try:
-        with open(BOOT_ID) as file:
+        with open(telemetry.BOOT_ID) as file:
             boot = file.read().strip()[:8]
     except OSError:
         boot = ""
@@ -1926,22 +1143,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def refresh_cache_members(coordinator: Coordinator, membership: Membership, url: str, now: float) -> list[str]:
-    """Fetch one bounded, nonredirecting snapshot, retaining static cache access when discovery fails."""
-    if now - membership.attempted >= REFRESH_SECONDS:
-        membership.attempted = now
-        request = urllib.request.Request(url, headers={"Authorization": f"Bearer {coordinator.token}"})
-        try:
-            with coordinator.opener.open(request, timeout=5) as response:
-                data = response.read(16385)
-                if response.status != 200 or len(data) > 16384:
-                    raise ValueError("invalid cache membership response")
-                membership.update(data.decode(), now, resolve=True)
-        except (OSError, ValueError, http.client.HTTPException):
-            pass
-    return membership.current(now)
-
-
 def main() -> None:
     if ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) != 0:
         sys.exit("cannot protect worker process")
@@ -1956,7 +1157,7 @@ def main() -> None:
         sys.exit("HOLBUILD_CACHE is not set; give the worker its own cache root")
     charge = child_charge(args.max_heap)
     try:
-        host: HostTelemetry | None = HostTelemetry(args.cooperate_dir, charge, args.host_rank)
+        host: telemetry.HostTelemetry | None = telemetry.HostTelemetry(args.cooperate_dir, charge, args.host_rank)
     except OSError as error:
         print(f"not reporting the host to the coordinator: {error}", file=sys.stderr)
         host = None
@@ -2046,7 +1247,7 @@ def main() -> None:
                         drain.stop.wait(CLAIM_RETRY_SECONDS)
                     continue
             started = time.monotonic()
-            claim = claim_reporting(coordinator, tiers, args.name, args.claim_wait_seconds, phases)
+            claim = client.claim_reporting(coordinator, tiers, args.name, args.claim_wait_seconds, phases)
             if not isinstance(claim, dict):
                 waited_out = claim is None and time.monotonic() - started >= args.claim_wait_seconds
                 protect_first = False
@@ -2064,7 +1265,7 @@ def main() -> None:
                 continue
             if not drain.stop.is_set() and membership is not None and discovery_url is not None:
                 now = time.monotonic()
-                nodes = refresh_cache_members(coordinator, membership, discovery_url, now)
+                nodes = client.refresh_cache_members(coordinator, membership, discovery_url, now)
                 releases = replace(releases, remote_cache=",".join(nodes))
             try:
                 unavailable = run_one(

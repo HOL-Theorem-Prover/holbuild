@@ -10,9 +10,9 @@ val _ = HolbuildBuildExec.write_text (path ^ ".ok") ok_text;
 val _ = HolbuildBuildExec.write_text (path ^ ".meta")
   "proof_ir_failed_prefix_version=5\nstep_count=0\nprefix_end=0\npath=\nfocus=\nhistory_count=0\n";
 
-fun checkpoint attrs : HolbuildTheoryCheckpoints.checkpoint =
+fun checkpoint in_local attrs : HolbuildTheoryCheckpoints.checkpoint =
   {kind = "theorem", name = "candidate", safe_name = "candidate",
-   theorem_start = 0, theorem_stop = 0, boundary = 0,
+   in_local = in_local, theorem_start = 0, theorem_stop = 0, boundary = 0,
    tactic_start = 0, tactic_end = 0, tactic_text = "",
    proof_attrs = attrs, prefix_hash = "",
    context_path = "", context_ok = "", failed_prefix_path = path,
@@ -20,12 +20,15 @@ fun checkpoint attrs : HolbuildTheoryCheckpoints.checkpoint =
    proof_ir_plan = NONE, proof_ir_factories = NONE};
 
 val _ =
-  if Option.isSome (HolbuildBuildExec.failed_prefix_checkpoint (SOME 2.5) (checkpoint []))
+  if Option.isSome (HolbuildBuildExec.failed_prefix_checkpoint (SOME 2.5) (checkpoint false []))
   then () else raise Fail "control candidate was not accepted";
 val _ =
   if Option.isSome (HolbuildBuildExec.failed_prefix_checkpoint (SOME 2.5)
-       (checkpoint [("exclude_simps", ["attr_a_def"])]))
+       (checkpoint false [("exclude_simps", ["attr_a_def"])]))
   then raise Fail "attributed failed-prefix candidate was accepted" else ();
+val _ =
+  if Option.isSome (HolbuildBuildExec.failed_prefix_checkpoint (SOME 2.5) (checkpoint true []))
+  then raise Fail "failed-prefix candidate inside local was accepted" else ();
 
 (* Duplicate keys, valueless keys and escaped values survive both protocol
    layers in their original order. *)

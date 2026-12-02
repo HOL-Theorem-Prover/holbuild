@@ -36,7 +36,8 @@ from helpers import (
 )
 
 from remote_exec import coordinator as coordinator_module
-from remote_exec.coordinator import CLAIM_RECHECK_SECONDS, Coordinator, RankEntry, _claim_rank, _Ranking
+from remote_exec.coordinator import sql
+from remote_exec.coordinator import CLAIM_RECHECK_SECONDS, Coordinator, RankEntry, Ranking, _claim_rank
 
 
 async def claim_ahead(
@@ -172,7 +173,7 @@ async def test_a_locked_claim_ahead_counts_a_parent_s_outline_only_while_it_is_r
     async def claimed(outlined: list[str]) -> str | None:
         async with remote_exec_engine.begin() as connection:
             row = (
-                await connection.execute(coordinator_module.CLAIM_AHEAD_ACTION, {**claiming, "outlined": outlined})
+                await connection.execute(sql.CLAIM_AHEAD_ACTION, {**claiming, "outlined": outlined})
             ).first()
             await connection.rollback()
         return None if row is None else row.theory
@@ -260,7 +261,7 @@ async def test_of_claims_ahead_as_deep_the_one_on_outlines_alone_is_taken_first(
 
     # The shared read ranks it first too: a claim sees only a batch's first AHEAD_CLAIM_KEYS candidates.
     async with remote_exec_engine.connect() as connection:
-        rows = await connection.execute(coordinator_module.AHEAD_CANDIDATES, {"depth": 1, "outlined": [q]})
+        rows = await connection.execute(sql.AHEAD_CANDIDATES, {"depth": 1, "outlined": [q]})
         assert [row.input_key for row in rows] == [input_key("y"), input_key("x")]
 
     # "x" and "y" rank alike and "x" sorts first, but only "y" can start at once.
@@ -294,7 +295,7 @@ def test_a_ranking_entry_counted_for_a_claim_ahead_is_put_back_after_a_cap_rewro
     stopped = RankEntry(-2, 1, True, at, at, batch, 0, "standard", None)
     counted = stopped._replace(running=2)
     other = RankEntry(-1, 0, False, at, at, uuid4(), 0, "standard", None)
-    ranking = _Ranking(0.0, 0, [stopped, other], set(), set(), 1, {}, {})
+    ranking = Ranking(0.0, 0, [stopped, other], set(), set(), 1, {}, {})
     Coordinator._replace_entry(ranking, stopped, counted)
     ranking.capped = True
     ranking.heap[:] = [e._replace(neg_priority=0) for e in ranking.heap]
@@ -351,7 +352,7 @@ async def test_a_child_another_batch_s_claim_is_leasing_is_passed_over_for_the_n
 
     async with remote_exec_engine.connect() as other, other.begin():
         # Another batch's claim of "b", between its lock of the key and its commit.
-        await other.execute(coordinator_module.LOCK_KEY, {"key": input_key("b"), "spec": spec("b")})
+        await other.execute(sql.LOCK_KEY, {"key": input_key("b"), "spec": spec("b")})
         claimed = await claim_ahead(http)
         assert claimed is not None and claimed["theory"] == "pkg:c"
         assert await claim_ahead(http) is None
@@ -541,7 +542,7 @@ async def test_an_action_waiting_ahead_holds_one_burst_worker_of_the_demand_unti
     queue = (await http.get("/v1/queue", headers=CLIENT)).json()
     assert (queue["running_standard"], queue["waiting_ahead_standard"]) == (2, 1)
     async with coordinator.engine.connect() as conn:
-        active = await coordinator._counts(conn, coordinator_module.COUNT_ACTIVE)
+        active = await coordinator._counts(conn, sql.COUNT_ACTIVE)
     assert (active.running_standard, active.waiting_ahead_standard) == (2, 1)
     assert coordinator_module.burst_demand(active, warm_workers=1, max_burst_workers=16) == 1
 
@@ -549,7 +550,7 @@ async def test_an_action_waiting_ahead_holds_one_burst_worker_of_the_demand_unti
     queue = (await http.get("/v1/queue", headers=CLIENT)).json()
     assert (queue["running_standard"], queue["waiting_ahead_standard"]) == (2, 0)
     async with coordinator.engine.connect() as conn:
-        active = await coordinator._counts(conn, coordinator_module.COUNT_ACTIVE)
+        active = await coordinator._counts(conn, sql.COUNT_ACTIVE)
     assert active.waiting_ahead_standard == 0
 
     await complete_built(http, cache, a, "a")
@@ -681,9 +682,9 @@ async def test_at_its_cap_a_batch_claims_ahead_only_a_child_whose_parents_all_pu
     queue = (await http.get("/v1/queue", headers=CLIENT)).json()
     assert (queue["running_standard"], queue["waiting_ahead_standard"]) == (35, 16)
     async with coordinator.engine.connect() as conn:
-        active = await coordinator._counts(conn, coordinator_module.COUNT_ACTIVE)
+        active = await coordinator._counts(conn, sql.COUNT_ACTIVE)
         waiting = await conn.scalar(
-            coordinator_module.COUNT_WAITING_AHEAD,
+            sql.COUNT_WAITING_AHEAD,
             {"batch_id": batch_id, "outlined": list(coordinator.outlined_tokens)},
         )
     assert (active.waiting_ahead_standard, waiting) == (16, 16)
@@ -1061,12 +1062,12 @@ async def test_claiming_and_revoking_ahead_read_each_actions_edges_by_key(
         walk = {"batch_id": batch_id, "keys": children, "depth": limit, "outlined": []}
         return [  # REVOKE_AHEAD last: EXPLAIN ANALYZE runs it
             await pages(
-                connection, coordinator_module.CLAIM_AHEAD_ACTION,
+                connection, sql.CLAIM_AHEAD_ACTION,
                 {**walk, "tier": "standard", "taken": [], "outlined_only": False},
             ),
-            await pages(connection, coordinator_module.AHEAD_PARENTS, {**walk, "keys": children[:1]}),
-            await pages(connection, coordinator_module.REFRESH_AHEAD_CHILDREN, {"batch_id": batch_id, "key": "k0"}),
-            await pages(connection, coordinator_module.REVOKE_AHEAD, {"batch_id": batch_id, "keys": ["k0"]}),
+            await pages(connection, sql.AHEAD_PARENTS, {**walk, "keys": children[:1]}),
+            await pages(connection, sql.REFRESH_AHEAD_CHILDREN, {"batch_id": batch_id, "key": "k0"}),
+            await pages(connection, sql.REVOKE_AHEAD, {"batch_id": batch_id, "keys": ["k0"]}),
         ]
 
     async with remote_exec_engine.begin() as connection:  # autovacuum can't see this transaction
@@ -1138,7 +1139,7 @@ async def test_with_no_depth_limit_revoking_reads_each_ancestor_claimed_ahead_on
         await connection.execute(sa.text("ANALYZE"))
         await connection.execute(sa.text("SET LOCAL statement_timeout = '10s'"))
         plan = await connection.scalar(
-            sa.text(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {coordinator_module.REVOKE_AHEAD.text}"),
+            sa.text(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql.REVOKE_AHEAD.text}"),
             {"batch_id": batch_id, "keys": ["t0"]},
         )
         assert plan[0]["Plan"]["Shared Hit Blocks"] + plan[0]["Plan"]["Shared Read Blocks"] < 20 * n
@@ -1347,9 +1348,9 @@ async def test_claiming_ahead_reads_each_ancestors_action_by_key(
         )
         walk = {"batch_id": new, "keys": [f"k{i}" for i in range(2 * width, 3 * width)], "depth": 2, "outlined": []}
         claiming = (
-            coordinator_module.CLAIM_AHEAD_ACTION, {**walk, "tier": "standard", "taken": [], "outlined_only": False}
+            sql.CLAIM_AHEAD_ACTION, {**walk, "tier": "standard", "taken": [], "outlined_only": False}
         )
-        naming = (coordinator_module.AHEAD_PARENTS, {**walk, "keys": walk["keys"][:1]})
+        naming = (sql.AHEAD_PARENTS, {**walk, "keys": walk["keys"][:1]})
         # Exercise the hash join chosen with a large batch history.
         for settings, statements in (
             ([], (claiming, naming)),
@@ -1362,7 +1363,7 @@ async def test_claiming_ahead_reads_each_ancestors_action_by_key(
                 plan = await connection.scalar(sa.text(f"EXPLAIN (ANALYZE, FORMAT JSON) {query.text}"), values)
                 reads = actions_read(plan[0]["Plan"])
                 assert reads and all("input_key" in read for read in reads), (settings, reads)
-        rows = await connection.execute(coordinator_module.AHEAD_PARENTS, {**walk, "keys": ["k64"]})
+        rows = await connection.execute(sql.AHEAD_PARENTS, {**walk, "keys": ["k64"]})
         assert [(row.input_key, row.distance) for row in rows] == [
             *((f"k{i}", 2) for i in range(2 * parents - 1)), *((f"k{width + i}", 1) for i in range(parents))
         ]
@@ -1401,7 +1402,7 @@ async def test_claiming_ahead_passes_over_a_locked_candidate_and_locks_the_one_i
 
     async def claimed() -> str | None:
         async with remote_exec_engine.begin() as connection:
-            row = (await connection.execute(coordinator_module.CLAIM_AHEAD_ACTION, claiming)).first()
+            row = (await connection.execute(sql.CLAIM_AHEAD_ACTION, claiming)).first()
             await connection.rollback()
         return None if row is None else row.input_key
 
@@ -1411,7 +1412,7 @@ async def test_claiming_ahead_passes_over_a_locked_candidate_and_locks_the_one_i
         await holder.execute(locking, {"id": batch_id, "key": "c0"})
         await claimer.begin()
         await claimer.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
-        assert (await claimer.execute(coordinator_module.CLAIM_AHEAD_ACTION, claiming)).scalar() == "c1"
+        assert (await claimer.execute(sql.CLAIM_AHEAD_ACTION, claiming)).scalar() == "c1"
         await holder.rollback()
         await holder.begin()
         with pytest.raises(sa.exc.DBAPIError, match="could not obtain lock"):
@@ -1442,7 +1443,7 @@ async def test_reading_the_candidates_reads_each_childs_action_by_key(
             connection, new, width=width, layers=layers, parents=parents, ahead_cap=64, roots_running=True,
         )
         for depth in (1, None):
-            query = coordinator_module.AHEAD_CANDIDATES
+            query = sql.AHEAD_CANDIDATES
             plan = await connection.scalar(
                 sa.text(f"EXPLAIN (ANALYZE, FORMAT JSON) {query.text}"), {"depth": depth, "outlined": []}
             )

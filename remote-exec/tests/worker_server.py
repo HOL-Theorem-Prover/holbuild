@@ -1,0 +1,140 @@
+import json
+import subprocess
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import suppress
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from remote_exec.cache import blob_key
+
+SPEC = "5" * 64
+RECORD = f"holbuild-action-result-v1\nspec={SPEC}\ninput-key={'6' * 64}\nstatus=built\n"
+
+
+@dataclass
+class Server:
+    url: str = ""
+    specs: dict[str, str] = field(default_factory=dict)  # under /cas/
+    zstd_specs: dict[str, str] = field(default_factory=dict)  # as 0.15.0 and later write them, compressed under /ac/
+    completed: list[str] = field(default_factory=list)  # without the memory lines, which go in ``memory``
+    memory: list[dict[str, int]] = field(default_factory=list)  # each completion's anon-cap-mb and peak-anon-mb
+    protection: list[dict[str, object]] = field(default_factory=list)
+    claims: list[dict[str, object]] = field(default_factory=list)
+    heartbeats: list[dict[str, object]] = field(default_factory=list)
+    lease_posts: list[str] = field(default_factory=list)  # "heartbeat", "outlined", "complete", "published", in order
+    published: list[tuple[str, bool, int]] = field(default_factory=list)
+    reports: list[dict[str, object]] = field(default_factory=list)
+    report_status: int = 204  # 404 from a coordinator older than /v1/work/report
+    lease_lost: bool = False
+    unavailable: int = 0  # how many more completes answer 502, as a proxy does while the coordinator restarts
+    cut_short: bool = False  # whether /cas/ answers close the connection before the body they announce is sent
+    next_claim: dict[str, object] | None = None
+    queued_claims: list[dict[str, object]] = field(default_factory=list)  # next_claim's successors, in order
+    claim_started: threading.Event = field(default_factory=threading.Event)
+    hold_claim: threading.Event | None = None
+    spilled: bool = False  # whether a claim finding no work says the host is one claims fill after Spot
+    protection_reply: dict[str, object] = field(default_factory=dict)
+    protection_status: int = 200
+    protection_answering: Callable[[], None] | None = None  # runs before each protection answer, as a slow agent
+    spec_reads: int = 0  # /cas/ requests
+
+
+@pytest.fixture
+def server() -> Iterator[Server]:
+    state = Server()
+
+    class Handler(BaseHTTPRequestHandler):
+        def body(self) -> str:
+            return self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+
+        def reply(self, status: int, body: str = "", headers: dict[str, str] | None = None) -> None:
+            self.send_response(status)
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(body)))
+            with suppress(BrokenPipeError, ConnectionResetError):
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+        def do_GET(self) -> None:
+            if state.cut_short:
+                self.send_response(200)
+                self.send_header("Content-Length", "1000")
+                self.end_headers()
+                self.wfile.write(b"holbuild-action-spec-v1\n")
+                self.close_connection = True
+                return
+            compressed = {f"/ac/{blob_key(digest)}": spec for digest, spec in state.zstd_specs.items()}
+            if self.path in compressed:
+                body = subprocess.run(["zstd", "-qc"], input=compressed[self.path].encode(), capture_output=True,
+                                      check=True).stdout
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            state.spec_reads += self.path.startswith("/cas/")
+            spec = state.specs.get(self.path.removeprefix("/cas/"))
+            self.reply(404) if spec is None else self.reply(200, spec)
+
+        def do_POST(self) -> None:
+            body = self.body()
+            if self.path.startswith("/moved/"):
+                self.send_response(303)
+                self.send_header("Location", self.path.removeprefix("/moved"))
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.path == "/v1/work/claim":
+                state.claims.append(json.loads(body))
+                state.claim_started.set()
+                if state.hold_claim is not None:
+                    state.hold_claim.wait(15)
+                claimed, state.next_claim = state.next_claim, state.queued_claims.pop(0) if state.queued_claims else None
+                if claimed is None:
+                    return self.reply(204, headers={"Holbuild-Spilled": "1"} if state.spilled else None)
+                return self.reply(200, json.dumps(claimed))
+            if self.path == "/v1/work/report":
+                state.reports.append(json.loads(body))
+                return self.reply(state.report_status)
+            if self.path.endswith(("/heartbeat", "/complete", "/outlined", "/published")):
+                state.lease_posts.append(self.path.rsplit("/", 1)[1])
+            if self.path.endswith("/outlined"):
+                return self.reply(204)
+            if self.path.endswith("/published"):
+                state.published.append((self.path.split("/")[3], json.loads(body)["ok"], len(state.claims)))
+                return self.reply(204)
+            if self.path.endswith("/complete"):
+                if state.unavailable > 0:
+                    state.unavailable -= 1
+                    return self.reply(502)
+                lines = body.splitlines(keepends=True)
+                memory = [line for line in lines if line.startswith(("anon-cap-mb=", "peak-anon-mb="))]
+                state.memory.append({k: int(v) for k, _, v in (line.strip().partition("=") for line in memory)})
+                state.completed.append("".join(line for line in lines if line not in memory))
+            if self.path.endswith("/heartbeat"):
+                state.heartbeats.append(json.loads(body))
+                if state.lease_lost:
+                    return self.reply(409)
+            self.reply(200, json.dumps({"accepted": True}) if self.path.endswith("/complete") else '{"lease_s": 3}')
+
+        def do_PUT(self) -> None:
+            state.protection.append(json.loads(self.body()))
+            if state.protection_answering is not None:
+                state.protection_answering()
+            self.reply(state.protection_status, json.dumps(state.protection_reply))
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    state.url = f"http://127.0.0.1:{httpd.server_address[1]}"
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield state
+    finally:
+        httpd.shutdown()

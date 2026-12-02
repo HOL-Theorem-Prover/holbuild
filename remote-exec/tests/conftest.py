@@ -16,6 +16,8 @@ from remote_exec.app import create_app
 from remote_exec.coordinator import Coordinator
 from remote_exec.worker import releases
 from helpers import FakeCache, Settled, make_settings
+from worker_host import host as host, telemetry as telemetry
+from worker_server import server as server
 
 REMOTE_EXEC_DIR = Path(__file__).resolve().parents[1]
 
