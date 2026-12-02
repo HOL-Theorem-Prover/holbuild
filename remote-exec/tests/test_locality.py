@@ -629,7 +629,7 @@ async def test_a_holder_claiming_unwoken_during_a_hold_takes_its_build_before_be
     await run_on(http, cache, "host-1", "b0", "b", D1, rank=1)
     await submit_as(http, "b1", "b")
     assert await claim_on(http, "host-3", rank=1) is None
-    wake = standard_waiters(coordinator, "host-0")["host-0"]
+    standard_waiters(coordinator, "host-0")
     coordinator.report_worker("host-0", "host-0-w", ["standard"])
 
     claimed = await claim_on(http, "host-1", rank=1)
