@@ -158,6 +158,7 @@ fun cache_manifest_blobs_from_lines input_key lines =
     end
   end
 
+(* Theory cache lookups reject run entries. *)
 fun is_run_manifest text = List.exists (fn line => line = "kind=run") (cache_manifest_lines text)
 
 fun run_manifest_text {input_key, parent, outputs} =

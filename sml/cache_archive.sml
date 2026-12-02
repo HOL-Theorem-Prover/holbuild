@@ -245,9 +245,9 @@ type capsule_package =
 fun capsule_manifest_text ({name, version, toolchain_key, ...} : capsule_package) =
   HolbuildKVCodec.render
     ([capsule_format,
-      "name=" ^ manifest_value name] @
+      HolbuildKVCodec.field ("name", manifest_value name)] @
      optional_manifest_line "version" version @
-     ["toolchain_key=" ^ manifest_value toolchain_key,
+     [HolbuildKVCodec.field ("toolchain_key", manifest_value toolchain_key),
       "holbuild_version=" ^ HolbuildVersion.version])
 
 (* The staged tree, not the publisher's umask or file modes, decides the

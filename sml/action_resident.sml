@@ -1,3 +1,4 @@
+(* Only exec-action writes the dependency tree, under action.lock. *)
 structure HolbuildActionResident =
 struct
 
