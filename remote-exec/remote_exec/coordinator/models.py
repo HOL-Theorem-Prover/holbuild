@@ -1,9 +1,11 @@
 """The coordinator's settings and data records."""
 
+import asyncio
 import os
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, NamedTuple, Self
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -366,3 +368,184 @@ class Priority:
 
     critical_depth: int  # edges on the longest path from the action to one nothing in the batch depends on
     descendant_count: int  # actions of the batch that depend on it, directly or transitively
+
+
+@dataclass
+class AheadRead:
+    """AHEAD_CANDIDATES read from ``at``, as (batch, input key, tier, priority, (critical depth, descendants), whether
+    its unfinished parents all published their outline, spec), best first, which the claims ahead share, less those
+    they claimed and those of a batch since found at its cap that would wait, and the batches and tiers found since
+    with nothing left to claim ahead; with Coordinator.ahead_changes when it began."""
+
+    at: float
+    changes: int
+    candidates: list[tuple[UUID, str, str, int, tuple[int, int], bool, str]]
+    exhausted: set[tuple[UUID, str]]
+
+
+@dataclass
+class Outranking:
+    """The claims ahead a claim that may take them puts before a ready build (see Coordinator._outranked_by_ahead):
+    ``best``, the highest priority of a candidate of each tier of ``ahead_tiers``, and ``deepest``, the place of
+    each batch and tier's deepest candidate in claim order, from ``read``; ``kept``, whether the claim's host is still
+    below the scale-in line for claims ahead of a tier (see Coordinator._claim_ahead_in)."""
+
+    ahead_tiers: list[str]
+    read: AheadRead
+    best: dict[str, int]
+    deepest: dict[tuple[UUID, str], tuple[int, int]]
+    kept: Callable[[str], bool]
+
+    def above(self, priority: int) -> list[str]:
+        """The tiers with a candidate of a batch of a higher priority than ``priority``."""
+        return [t for t in self.ahead_tiers if t in self.best and self.best[t] > priority]
+
+    def deeper(self, batch_id: UUID, tier: str, ready: tuple[int, int] | None) -> bool:
+        """Whether a candidate of ``batch_id`` and ``tier`` may have a deeper chain of dependents
+        than its first ready build, at ``ready`` or not known, so rank before it as the batch's ready builds rank
+        among themselves."""
+        deepest = self.deepest.get((batch_id, tier))
+        return deepest is not None and (ready is None or deepest > ready)
+
+
+@dataclass
+class AheadTurn:
+    """The lock a batch's claims ahead take in turn, and how many hold or wait for it."""
+
+    lock: asyncio.Lock
+    claims: int = 0
+
+
+class RankEntry(NamedTuple):
+    """A shared ranking's entry for a batch and tier with a ready build, ordered as CLAIM_CANDIDATES ranks them."""
+
+    neg_priority: int
+    running: int
+    claimed: bool  # ever claimed from
+    last_claimed: datetime
+    created: datetime
+    batch_id: UUID
+    tier_position: int  # in the claim's tiers
+    tier: str
+    max_heap_mb: int | None
+
+    @property
+    def key(self) -> tuple[UUID, str]:
+        return self.batch_id, self.tier
+
+
+@dataclass
+class Ranking:
+    """The running batches with ready build actions, as CLAIM_CANDIDATES ranks them, read at ``at``: a heap of
+    RankEntry, the batches and tiers it ranked, and those found without an unlocked ready action since."""
+
+    at: float
+    forgotten: int  # Coordinator.rankings_forgotten when it was read
+    heap: list[RankEntry]
+    ranked: set[tuple[UUID, str]]  # the batches and tiers it ranked
+    exhausted: set[tuple[UUID, str]]
+    running_priority: int  # running builds of batches of a positive priority, and the claims of them since the read
+    # The theory of each batch and tier's first ready build, until a claim from it makes that unknown.
+    theories: dict[tuple[UUID, str], str]
+    # The (critical depth, descendants) of each batch and tier's first ready build, until a claim from it makes
+    # that unknown.
+    depths: dict[tuple[UUID, str], tuple[int, int]]
+    capped: bool = False  # see Coordinator._cap_priorities
+
+
+@dataclass(frozen=True)
+class Claimed:
+    """The action a claim locked, and its batch's heap limit."""
+
+    batch_id: UUID
+    input_key: str
+    spec_sha256: str
+    theory: str
+    max_heap_mb: int | None
+    # The hold the claim took for the build, by its (batch, tier), put back if its lease fails.
+    hold: "tuple[tuple[UUID, str], Hold] | None" = None
+    tier: str = ""  # a build's, claimed from a shared ranking
+    contention: "Contention | None" = None  # logged once its lease commits; see Coordinator._contention
+
+
+# The batch, tier and theory of a build a claim was woken for.
+Hint = tuple[UUID, str, str]
+
+
+class Publication(NamedTuple):
+    key: str
+    token: UUID
+    host: str
+    deadline: float
+
+
+class Hold(NamedTuple):
+    """A build left for a holder, optionally extended for a pending upload."""
+
+    start: float
+    until: float
+    theory: str
+    publication: Publication | None = None
+
+
+# How a pending publication ended, each counted in LocalityCounts as ``pending_<end>``.
+PublicationEnd = Literal["finished", "failed", "replaced", "lost", "quarantined", "expired"]
+
+
+@dataclass(frozen=True)
+class ClaimCtx:
+    worker: str
+    host_id: str | None = None
+    hint: Hint | None = None
+    hint_only: frozenset[str] = frozenset()
+    held_tiers: frozenset[str] = frozenset()
+    worker_tiers: list[str] | None = None
+    disconnected: Callable[[], Awaitable[bool]] | None = None
+
+
+class Competitor(NamedTuple):
+    """The best candidate of another batch a build claim left in its ranking (see Coordinator._competitor): its
+    entry, and the theory and critical depth of its batch's first ready build when the claim chose."""
+
+    entry: RankEntry
+    theory: str
+    depth: int
+
+
+@dataclass(frozen=True)
+class Contention:
+    """A claim contention line (see Coordinator._contention), as the claim saw it, but for its batches'
+    waiting-ahead counts, which are read once the claim's lease commits: why it is logged, the claiming host and
+    worker, the tier, how long the build was ready, the claimed build and its best competitor as (batch, theory,
+    priority, running, critical depth, tier), the ranking's builds of a positive priority running and whether it was
+    capped when the claim chose, and the kept hosts' headroom."""
+
+    reasons: str
+    host: str
+    worker: str
+    tier: str
+    wait: str
+    winner: tuple[UUID, str, int, int, int, str]
+    competitor: tuple[UUID, str, int, int, int, str] | None
+    running_priority: int
+    capped: bool
+    kept: str
+
+    def line(self, priority_cap: int, ahead: list[int] | None) -> str:
+        """The line, with ``ahead``, the winner's and competitor's waiting-ahead counts, or ``?`` without them."""
+
+        def build(place: tuple[UUID, str, int, int, int, str], count: int | None) -> str:
+            batch, theory, priority, running, depth, tier = place
+            return (
+                f"{str(batch)[:8]},{theory},p{priority},r{running},a{'?' if count is None else count},d{depth}"
+                + ("" if tier == self.tier else f",{tier}")
+            )
+
+        counts: list[int | None] = list(ahead) if ahead is not None else [None, None]
+        other = "-" if self.competitor is None else build(self.competitor, counts[1])
+        return (
+            f"claim contention {self.reasons} host={self.host} worker={self.worker} tier={self.tier} "
+            f"wait_s={self.wait} winner={build(self.winner, counts[0])} competitor={other} "
+            f"running_priority={self.running_priority} priority_cap={priority_cap} capped={int(self.capped)} "
+            f"kept={self.kept}"
+        )

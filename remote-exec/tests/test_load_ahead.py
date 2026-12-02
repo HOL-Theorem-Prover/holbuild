@@ -37,7 +37,8 @@ from helpers import (
 
 from remote_exec import coordinator as coordinator_module
 from remote_exec.coordinator import sql
-from remote_exec.coordinator import CLAIM_RECHECK_SECONDS, Coordinator, RankEntry, _claim_rank, _Ranking
+from remote_exec.coordinator import CLAIM_RECHECK_SECONDS, Coordinator, _claim_rank
+from remote_exec.coordinator.models import RankEntry, Ranking
 
 
 async def claim_ahead(
@@ -295,7 +296,7 @@ def test_a_ranking_entry_counted_for_a_claim_ahead_is_put_back_after_a_cap_rewro
     stopped = RankEntry(-2, 1, True, at, at, batch, 0, "standard", None)
     counted = stopped._replace(running=2)
     other = RankEntry(-1, 0, False, at, at, uuid4(), 0, "standard", None)
-    ranking = _Ranking(0.0, 0, [stopped, other], set(), set(), 1, {}, {})
+    ranking = Ranking(0.0, 0, [stopped, other], set(), set(), 1, {}, {})
     Coordinator._replace_entry(ranking, stopped, counted)
     ranking.capped = True
     ranking.heap[:] = [e._replace(neg_priority=0) for e in ranking.heap]

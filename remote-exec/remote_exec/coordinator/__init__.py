@@ -16,7 +16,7 @@ import shlex
 import time
 from collections import Counter, defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, NamedTuple
 from uuid import UUID, uuid4
@@ -35,18 +35,31 @@ from . import sql
 from .models import (
     ActionStatus,
     AheadParent,
+    AheadRead,
+    AheadTurn,
     BatchStatus,
     Claim,
+    ClaimCtx,
+    Claimed,
+    Competitor,
+    Contention,
+    Hint,
+    Hold,
     HostReport,
     HostStatus,
     LocalityCounts,
     MemoryAttempt,
+    Outranking,
     PhaseReport,
     PhaseTotals,
     Priority,
+    Publication,
+    PublicationEnd,
     Quarantine,
     QueueCounts,
     QueueStatus,
+    RankEntry,
+    Ranking,
     ScaleRun,
     Settings,
 )
@@ -257,105 +270,7 @@ def is_auth_failure(error: BaseException) -> bool:
 AHEAD_CLAIM_KEYS = 32
 
 
-@dataclass
-class _AheadRead:
-    """AHEAD_CANDIDATES read from ``at``, as (batch, input key, tier, priority, (critical depth, descendants), whether
-    its unfinished parents all published their outline, spec), best first, which the claims ahead share, less those
-    they claimed and those of a batch since found at its cap that would wait, and the batches and tiers found since
-    with nothing left to claim ahead; with Coordinator.ahead_changes when it began."""
-
-    at: float
-    changes: int
-    candidates: list[tuple[UUID, str, str, int, tuple[int, int], bool, str]]
-    exhausted: set[tuple[UUID, str]]
-
-
-@dataclass
-class _Outranking:
-    """The claims ahead a claim that may take them puts before a ready build (see Coordinator._outranked_by_ahead):
-    ``best``, the highest priority of a candidate of each tier of ``ahead_tiers``, and ``deepest``, the place of
-    each batch and tier's deepest candidate in claim order, from ``read``; ``kept``, whether the claim's host is still
-    below the scale-in line for claims ahead of a tier (see Coordinator._claim_ahead_in)."""
-
-    ahead_tiers: list[str]
-    read: _AheadRead
-    best: dict[str, int]
-    deepest: dict[tuple[UUID, str], tuple[int, int]]
-    kept: Callable[[str], bool]
-
-    def above(self, priority: int) -> list[str]:
-        """The tiers with a candidate of a batch of a higher priority than ``priority``."""
-        return [t for t in self.ahead_tiers if t in self.best and self.best[t] > priority]
-
-    def deeper(self, batch_id: UUID, tier: str, ready: tuple[int, int] | None) -> bool:
-        """Whether a candidate of ``batch_id`` and ``tier`` may have a deeper chain of dependents
-        than its first ready build, at ``ready`` or not known, so rank before it as the batch's ready builds rank
-        among themselves."""
-        deepest = self.deepest.get((batch_id, tier))
-        return deepest is not None and (ready is None or deepest > ready)
-
-
-@dataclass
-class _AheadTurn:
-    """The lock a batch's claims ahead take in turn, and how many hold or wait for it."""
-
-    lock: asyncio.Lock
-    claims: int = 0
-
-
-class RankEntry(NamedTuple):
-    """A shared ranking's entry for a batch and tier with a ready build, ordered as CLAIM_CANDIDATES ranks them."""
-
-    neg_priority: int
-    running: int
-    claimed: bool  # ever claimed from
-    last_claimed: datetime
-    created: datetime
-    batch_id: UUID
-    tier_position: int  # in the claim's tiers
-    tier: str
-    max_heap_mb: int | None
-
-    @property
-    def key(self) -> tuple[UUID, str]:
-        return self.batch_id, self.tier
-
-
-@dataclass
-class _Ranking:
-    """The running batches with ready build actions, as CLAIM_CANDIDATES ranks them, read at ``at``: a heap of
-    RankEntry, the batches and tiers it ranked, and those found without an unlocked ready action since."""
-
-    at: float
-    forgotten: int  # Coordinator.rankings_forgotten when it was read
-    heap: list[RankEntry]
-    ranked: set[tuple[UUID, str]]  # the batches and tiers it ranked
-    exhausted: set[tuple[UUID, str]]
-    running_priority: int  # running builds of batches of a positive priority, and the claims of them since the read
-    # The theory of each batch and tier's first ready build, until a claim from it makes that unknown.
-    theories: dict[tuple[UUID, str], str]
-    # The (critical depth, descendants) of each batch and tier's first ready build, until a claim from it makes
-    # that unknown.
-    depths: dict[tuple[UUID, str], tuple[int, int]]
-    capped: bool = False  # see Coordinator._cap_priorities
-
-
 _NEVER = datetime.min.replace(tzinfo=UTC)  # the last claim of a batch never claimed from, for ordering
-
-
-@dataclass(frozen=True)
-class _Claimed:
-    """The action a claim locked, and its batch's heap limit."""
-
-    batch_id: UUID
-    input_key: str
-    spec_sha256: str
-    theory: str
-    max_heap_mb: int | None
-    # The hold the claim took for the build, by its (batch, tier), put back if its lease fails.
-    hold: "tuple[tuple[UUID, str], Hold] | None" = None
-    tier: str = ""  # a build's, claimed from a shared ranking
-    contention: "_Contention | None" = None  # logged once its lease commits; see Coordinator._contention
 
 
 class ClaimRank(NamedTuple):
@@ -373,85 +288,6 @@ class ClaimRank(NamedTuple):
 # A wake handed to a waiting claim: its tier, whether it was for a claim ahead, and the batch and theory made ready,
 # if it was for one.
 Wake = tuple[str, bool, UUID | None, str | None]
-# The batch, tier and theory of a build a claim was woken for.
-Hint = tuple[UUID, str, str]
-class Publication(NamedTuple):
-    key: str
-    token: UUID
-    host: str
-    deadline: float
-
-
-class Hold(NamedTuple):
-    """A build left for a holder, optionally extended for a pending upload."""
-
-    start: float
-    until: float
-    theory: str
-    publication: Publication | None = None
-
-
-# How a pending publication ended, each counted in LocalityCounts as ``pending_<end>``.
-PublicationEnd = Literal["finished", "failed", "replaced", "lost", "quarantined", "expired"]
-
-
-@dataclass(frozen=True)
-class ClaimCtx:
-    worker: str
-    host_id: str | None = None
-    hint: Hint | None = None
-    hint_only: frozenset[str] = frozenset()
-    held_tiers: frozenset[str] = frozenset()
-    worker_tiers: list[str] | None = None
-    disconnected: Callable[[], Awaitable[bool]] | None = None
-
-
-class Competitor(NamedTuple):
-    """The best candidate of another batch a build claim left in its ranking (see Coordinator._competitor): its
-    entry, and the theory and critical depth of its batch's first ready build when the claim chose."""
-
-    entry: RankEntry
-    theory: str
-    depth: int
-
-
-@dataclass(frozen=True)
-class _Contention:
-    """A claim contention line (see Coordinator._contention), as the claim saw it, but for its batches'
-    waiting-ahead counts, which are read once the claim's lease commits: why it is logged, the claiming host and
-    worker, the tier, how long the build was ready, the claimed build and its best competitor as (batch, theory,
-    priority, running, critical depth, tier), the ranking's builds of a positive priority running and whether it was
-    capped when the claim chose, and the kept hosts' headroom."""
-
-    reasons: str
-    host: str
-    worker: str
-    tier: str
-    wait: str
-    winner: tuple[UUID, str, int, int, int, str]
-    competitor: tuple[UUID, str, int, int, int, str] | None
-    running_priority: int
-    capped: bool
-    kept: str
-
-    def line(self, priority_cap: int, ahead: list[int] | None) -> str:
-        """The line, with ``ahead``, the winner's and competitor's waiting-ahead counts, or ``?`` without them."""
-
-        def build(place: tuple[UUID, str, int, int, int, str], count: int | None) -> str:
-            batch, theory, priority, running, depth, tier = place
-            return (
-                f"{str(batch)[:8]},{theory},p{priority},r{running},a{'?' if count is None else count},d{depth}"
-                + ("" if tier == self.tier else f",{tier}")
-            )
-
-        counts: list[int | None] = list(ahead) if ahead is not None else [None, None]
-        other = "-" if self.competitor is None else build(self.competitor, counts[1])
-        return (
-            f"claim contention {self.reasons} host={self.host} worker={self.worker} tier={self.tier} "
-            f"wait_s={self.wait} winner={build(self.winner, counts[0])} competitor={other} "
-            f"running_priority={self.running_priority} priority_cap={priority_cap} capped={int(self.capped)} "
-            f"kept={self.kept}"
-        )
 
 
 def _claim_rank(tiers: list[str], host_id: str | None, host_rank: int = 0, workers: int = 0) -> ClaimRank:
@@ -492,8 +328,8 @@ class Coordinator:
         self.claim_waiters: list[tuple[list[str], ClaimRank, asyncio.Future[Wake], bool]] = []
         self.claiming: Counter[tuple[str, str]] = Counter()  # the claims under way, by host and worker
         self.ahead_workers: set[tuple[str, str]] = set()  # the workers, by host, whose last claim could claim ahead
-        self.rankings: dict[tuple[str, ...], _Ranking] = {}  # the build claims' shared rankings, by tiers
-        self.ranking_reads: dict[tuple[str, ...], asyncio.Task[_Ranking]] = {}
+        self.rankings: dict[tuple[str, ...], Ranking] = {}  # the build claims' shared rankings, by tiers
+        self.ranking_reads: dict[tuple[str, ...], asyncio.Task[Ranking]] = {}
         self.run_admission = asyncio.Lock()  # wait before checkout; the DB advisory lock still spans replicas
         # When a run claim of (tiers, slots) last found none to take: every claim asks, so a "no" is reused for as
         # long as a ranking read is, until a run is made ready or a run lease ends (_runs_changed).
@@ -501,10 +337,10 @@ class Coordinator:
         self.runs_changed = 0  # how many times _runs_changed ran, so a "no" read across one isn't kept
         self.rankings_forgotten = 0  # how many times _forget_rankings dropped one, so reads begun before keep none
         # The claims ahead's shared read, the lock its readers take, and how many times _ahead_changed outdated it.
-        self.ahead_read: _AheadRead | None = None
+        self.ahead_read: AheadRead | None = None
         self.ahead_lock = asyncio.Lock()
         self.ahead_changes = 0
-        self.ahead_turns: dict[UUID, _AheadTurn] = {}  # by batch; see _claim_ahead_in
+        self.ahead_turns: dict[UUID, AheadTurn] = {}  # by batch; see _claim_ahead_in
         # When each cache entry was last found, the checks of the cache under way, and how many times
         # input-missing results forgot both; see _in_cache.
         self.found_in_cache: dict[str, float] = {}
@@ -955,8 +791,8 @@ class Coordinator:
             self.request_release(batch_id)
 
     def _outranked_by_ahead(
-        self, read: _AheadRead, ahead_tiers: list[str], kept: Callable[[str], bool]
-    ) -> _Outranking | None:
+        self, read: AheadRead, ahead_tiers: list[str], kept: Callable[[str], bool]
+    ) -> Outranking | None:
         """The actions of ``ahead_tiers`` that may be claimed ahead and rank before a ready build:
         those of a batch of a higher priority than the build's, of any tier, and those of its own
         batch and tier with a deeper chain of dependents. Builds of a batch rank among themselves that way, deepest
@@ -971,10 +807,10 @@ class Coordinator:
                 deepest.setdefault((batch_id, tier), place)  # the read is best first
         if not best:
             return None
-        return _Outranking(ahead_tiers, read, best, deepest, kept)
+        return Outranking(ahead_tiers, read, best, deepest, kept)
 
     async def _claim(
-        self, tiers: list[str], ctx: ClaimCtx, outranked: _Outranking | None = None,
+        self, tiers: list[str], ctx: ClaimCtx, outranked: Outranking | None = None,
     ) -> tuple[Claim | None, float | None]:
         """Try the reserved run floor first. Held builds take precedence over idle run slots.
 
@@ -1087,7 +923,7 @@ class Coordinator:
             ranking = await self._current_ranking(key, after=started)
 
     @staticmethod
-    def _replace_entry(ranking: "_Ranking", entry: "RankEntry", by: "RankEntry") -> None:
+    def _replace_entry(ranking: "Ranking", entry: "RankEntry", by: "RankEntry") -> None:
         """Put ``by`` in ``entry``'s place in ``ranking``, if a concurrent claim hasn't taken it out or changed it.
         The place is found whatever its priority, which a cap may have rewritten since (_cap_priorities), and ``by``
         is capped as it is."""
@@ -1146,7 +982,7 @@ class Coordinator:
     async def _lease(
         self,
         conn: AsyncConnection,
-        row: _Claimed,
+        row: Claimed,
         worker: str,
         ahead_parents: tuple[AheadParent, ...] = (),
         *,
@@ -1192,7 +1028,7 @@ class Coordinator:
 
     async def _claim_ahead(
         self,
-        read: _AheadRead,
+        read: AheadRead,
         tiers: list[str],
         ctx: ClaimCtx,
         *,
@@ -1218,7 +1054,7 @@ class Coordinator:
 
     async def _claim_ahead_in(
         self,
-        read: _AheadRead,
+        read: AheadRead,
         batch_id: UUID,
         tier: str,
         ctx: ClaimCtx,
@@ -1293,7 +1129,7 @@ class Coordinator:
                     return None
                 claimed = await self._lease(
                     conn,
-                    _Claimed(batch_id, row.input_key, row.spec_sha256, row.theory, batch.max_heap_mb),
+                    Claimed(batch_id, row.input_key, row.spec_sha256, row.theory, batch.max_heap_mb),
                     ctx.worker,
                     ahead_parents,
                 )
@@ -1319,7 +1155,7 @@ class Coordinator:
         """Hold ``batch_id``'s claims ahead in this process to one at a time; see _claim_ahead_in."""
         turn = self.ahead_turns.get(batch_id)
         if turn is None:
-            turn = self.ahead_turns[batch_id] = _AheadTurn(asyncio.Lock())
+            turn = self.ahead_turns[batch_id] = AheadTurn(asyncio.Lock())
         turn.claims += 1
         try:
             async with turn.lock:
@@ -1329,7 +1165,7 @@ class Coordinator:
             if not turn.claims:
                 del self.ahead_turns[batch_id]
 
-    async def _ahead_candidates(self) -> _AheadRead:
+    async def _ahead_candidates(self) -> AheadRead:
         """The last read of AHEAD_CANDIDATES if it began after this call, or if it is younger than
         ``claim_ranking_seconds`` and began after the last _ahead_changed; else a new one. A read is made under
         ``ahead_lock``, and the calls that waited for it take it: claims arriving together read once, not once each
@@ -1349,7 +1185,7 @@ class Coordinator:
                     sql.AHEAD_CANDIDATES,
                     {"depth": self.settings.ahead_depth_limit, "outlined": list(self.outlined_tokens)},
                 )).all()
-            self.ahead_read = _AheadRead(
+            self.ahead_read = AheadRead(
                 at, changes,
                 [
                     (
@@ -1384,7 +1220,7 @@ class Coordinator:
                 return row
             taken.append(row.input_key)
 
-    async def _claim_first(self, conn: AsyncConnection, params: dict[str, object]) -> _Claimed | None:
+    async def _claim_first(self, conn: AsyncConnection, params: dict[str, object]) -> Claimed | None:
         """Lock the first ready action ``params`` accept that no other claim holds; see CLAIM_CANDIDATES."""
         for candidate in (await conn.execute(sql.CLAIM_CANDIDATES, params)).all():
             row = (
@@ -1399,12 +1235,12 @@ class Coordinator:
                 )
             ).first()
             if row is not None:
-                return _Claimed(candidate.batch_id, row.input_key, row.spec_sha256, row.theory, candidate.max_heap_mb)
+                return Claimed(candidate.batch_id, row.input_key, row.spec_sha256, row.theory, candidate.max_heap_mb)
         return None
 
     async def _claim_build(
-        self, conn: AsyncConnection, ranking: "_Ranking", ctx: ClaimCtx, outranked: _Outranking | None = None,
-    ) -> tuple[_Claimed | None, float | None, RankEntry | None]:
+        self, conn: AsyncConnection, ranking: "Ranking", ctx: ClaimCtx, outranked: Outranking | None = None,
+    ) -> tuple[Claimed | None, float | None, RankEntry | None]:
         """Lock a ready build from the shared ranking, without refreshing it inside the transaction.
 
         Charge the candidate before awaiting its lock so concurrent claims see the updated running count and cap.
@@ -1536,7 +1372,7 @@ class Coordinator:
                     kept, ctx.worker, host_id, (priority, running, batch_id, tier), row, competitor, chosen
                 )
                 taken = None if hold is None else ((batch_id, tier), hold)
-                claimed = _Claimed(
+                claimed = Claimed(
                     batch_id, row.input_key, row.spec_sha256, row.theory, entry.max_heap_mb, taken, tier, contention
                 )
                 return claimed, None, None
@@ -1557,7 +1393,7 @@ class Coordinator:
 
     def _competitor(
         self,
-        ranking: "_Ranking",
+        ranking: "Ranking",
         batch_id: UUID,
         host_id: str | None,
         hint_only: frozenset[str],
@@ -1589,7 +1425,7 @@ class Coordinator:
         row: sa.Row[Any],
         competitor: Competitor | None,
         chosen: tuple[int, bool],
-    ) -> _Contention | None:
+    ) -> Contention | None:
         """The line to log for the build ``row`` ``worker`` locked, of ``winner``'s (negated priority, running,
         batch, tier), with its best ``competitor`` (see _competitor) and the ranking's (running_priority, capped)
         ``chosen`` when the claim chose: when the build was ready CONTENTION_WAIT_SECONDS with a positive critical
@@ -1631,7 +1467,7 @@ class Coordinator:
         if competitor is not None:
             c = competitor.entry
             other = (c.batch_id, competitor.theory, -c.neg_priority, c.running, competitor.depth, c.tier)
-        return _Contention(
+        return Contention(
             "+".join(reasons),
             "-" if host_id is None else host_id[:8],
             worker or "-",
@@ -1643,7 +1479,7 @@ class Coordinator:
             ";".join(hosts) or "-",
         )
 
-    def _log_contention(self, contention: _Contention) -> None:
+    def _log_contention(self, contention: Contention) -> None:
         """Log ``contention`` in the background, once it has read its batches' waiting-ahead counts on a connection
         of its own; without them while CONTENTION_PENDING lines are reading theirs. Nothing about it can fail or
         delay the claim it describes."""
@@ -1654,7 +1490,7 @@ class Coordinator:
         self.contention_logs.add(task)
         task.add_done_callback(self.contention_logs.discard)
 
-    async def _log_counted(self, contention: _Contention) -> None:
+    async def _log_counted(self, contention: Contention) -> None:
         batches = [contention.winner[0]] + ([] if contention.competitor is None else [contention.competitor[0]])
         outlined = list(self.outlined_tokens)
         try:
@@ -1669,7 +1505,7 @@ class Coordinator:
             return
         claims_logger.info(contention.line(self.settings.priority_cap, ahead))
 
-    def _cap_priorities(self, ranking: "_Ranking") -> None:
+    def _cap_priorities(self, ranking: "Ranking") -> None:
         """Cap ``ranking`` once batches of a positive priority run ``priority_cap`` builds: rank their builds like
         priority-0 ones until the next read. A cap stays for the ranking's life, so claims that fail to lock
         don't flip the order back and forth."""
@@ -1681,7 +1517,7 @@ class Coordinator:
 
     def _hinted_entry(
         self,
-        ranking: "_Ranking",
+        ranking: "Ranking",
         entry: RankEntry,
         host_id: str | None,
         hint: Hint | None,
@@ -1713,7 +1549,7 @@ class Coordinator:
 
     def _local_entry(
         self,
-        ranking: "_Ranking",
+        ranking: "Ranking",
         entry: RankEntry,
         host_id: str | None,
         hint_only: frozenset[str],
@@ -1754,7 +1590,7 @@ class Coordinator:
         return local
 
     def _held(
-        self, ranking: "_Ranking", entry: RankEntry, host_id: str | None, kept: Callable[[str], set[str]]
+        self, ranking: "Ranking", entry: RankEntry, host_id: str | None, kept: Callable[[str], set[str]]
     ) -> float | None:
         """When the hold of candidate ``entry`` for a host other than ``host_id`` ends, or None if a claim from
         ``host_id`` may take it now.
@@ -1806,7 +1642,7 @@ class Coordinator:
         return hold.until
 
     def _leaves(
-        self, ranking: "_Ranking", entry: RankEntry, host_id: str | None, kept: Callable[[str], set[str]]
+        self, ranking: "Ranking", entry: RankEntry, host_id: str | None, kept: Callable[[str], set[str]]
     ) -> bool:
         """Whether a claim from ``host_id`` leaves candidate ``entry`` to a kept host holding more of its theory,
         while the hold that starts or has started (see _held) lasts."""
@@ -1816,7 +1652,7 @@ class Coordinator:
         mine = self._level(host_id, theory)
         return mine != 3 and self._best_level(theory, entry.tier, host_id, kept) > mine
 
-    def _hold_ended(self, ranking: "_Ranking", head: tuple[UUID, str]) -> bool:
+    def _hold_ended(self, ranking: "Ranking", head: tuple[UUID, str]) -> bool:
         """Whether the build of ``head`` that ``ranking`` knows was held for a holder (see _held) and its hold has
         ended: it has waited its hold out, so no claim passes it over again."""
         hold = self.holds.get(head)
@@ -1825,7 +1661,7 @@ class Coordinator:
         )
 
     def _held_here(
-        self, ranking: "_Ranking", key: tuple[UUID, str], host_id: str | None, kept: Callable[[str], set[str]]
+        self, ranking: "Ranking", key: tuple[UUID, str], host_id: str | None, kept: Callable[[str], set[str]]
     ) -> bool:
         """Whether the build of ``key`` that ``ranking`` knows is held (see _held) for ``host_id``, a kept host
         holding the most of its theory now, and its hold hasn't ended."""
@@ -1849,7 +1685,7 @@ class Coordinator:
 
     def _held_entry(
         self,
-        ranking: "_Ranking",
+        ranking: "Ranking",
         entry: RankEntry,
         host_id: str | None,
         held_tiers: frozenset[str],
@@ -1911,7 +1747,7 @@ class Coordinator:
             self._wake_at_hold_end(key, hold)
 
     def _wake_holders(
-        self, ranking: "_Ranking", entry: RankEntry, host_id: str | None, kept: Callable[[str], set[str]]
+        self, ranking: "Ranking", entry: RankEntry, host_id: str | None, kept: Callable[[str], set[str]]
     ) -> None:
         """Wake a claim waiting on a host candidate ``entry`` is held for, if its hold hasn't ended, as a claim from
         ``host_id`` passes it over: a holder may have started waiting since the hold began."""
@@ -2254,7 +2090,7 @@ class Coordinator:
             before += slots
         return kept
 
-    async def _current_ranking(self, key: tuple[str, ...], *, after: float = 0) -> "_Ranking":
+    async def _current_ranking(self, key: tuple[str, ...], *, after: float = 0) -> "Ranking":
         """Share one read per tier key, fresh enough for invalidations seen on entry and ``after``.
 
         An empty ranking stays valid for the TTL, until a release invalidates it. An exhausted nonempty ranking
@@ -2273,7 +2109,7 @@ class Coordinator:
             read = self.ranking_reads.get(key)
             if read is None or read.done():
 
-                async def rank() -> _Ranking:
+                async def rank() -> Ranking:
                     try:
                         async with self.engine.connect() as conn:
                             ranking = await self._rank(conn, key)
@@ -2287,7 +2123,7 @@ class Coordinator:
                 read = asyncio.get_running_loop().create_task(rank())
                 self.ranking_reads[key] = read
 
-                def done(task: asyncio.Task[_Ranking]) -> None:
+                def done(task: asyncio.Task[Ranking]) -> None:
                     # Observe failures even when every shielded caller was cancelled.
                     if not task.cancelled():
                         task.exception()
@@ -2298,7 +2134,7 @@ class Coordinator:
             if ranking.forgotten >= forgotten and ranking.at >= after:
                 return ranking
 
-    async def _rank(self, conn: AsyncConnection, key: tuple[str, ...]) -> "_Ranking":
+    async def _rank(self, conn: AsyncConnection, key: tuple[str, ...]) -> "Ranking":
         at = asyncio.get_running_loop().time()
         forgotten = self.rankings_forgotten
         params = {"tiers": list(key), "classes": ["build"], "run_slots": self.settings.run_slots}
@@ -2311,7 +2147,7 @@ class Coordinator:
             for row in rows
         ]
         heapq.heapify(heap)
-        ranking = _Ranking(
+        ranking = Ranking(
             at, forgotten, heap, {(row.batch_id, row.tier) for row in rows}, set(),
             rows[0].running_priority if rows else 0, {(row.batch_id, row.tier): self._theory_key(row.batch_id, row.theory) for row in rows},
             {(row.batch_id, row.tier): (row.critical_depth, row.descendant_count) for row in rows},
@@ -2319,7 +2155,7 @@ class Coordinator:
         self._cap_priorities(ranking)
         return ranking
 
-    def _keep_ranking(self, key: tuple[str, ...], ranking: "_Ranking") -> None:
+    def _keep_ranking(self, key: tuple[str, ...], ranking: "Ranking") -> None:
         """Share ``ranking`` with later claims, unless a release dropped a ranking while it was read, since its
         snapshot may predate the actions that release made ready."""
         if ranking.forgotten == self.rankings_forgotten:
@@ -2483,7 +2319,7 @@ class Coordinator:
             "high": max(0, counts.claimable_high - since["high"]),
         }
 
-    def _leased_build(self, ranking: "_Ranking", tier: str) -> None:
+    def _leased_build(self, ranking: "Ranking", tier: str) -> None:
         """Count a build of ``tier`` this process leased from ``ranking`` off the builds of ``tier`` a claim could
         take, so claims stop passing better-ranked waiters (see _defers) once those can take the rest, and off the
         ready builds, which the scale-in line counts beside the leases (see _kept_hosts). Then, while

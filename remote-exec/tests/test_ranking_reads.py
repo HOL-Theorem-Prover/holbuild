@@ -13,7 +13,8 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from remote_exec.coordinator import Coordinator, _Ranking
+from remote_exec.coordinator import Coordinator
+from remote_exec.coordinator.models import Ranking
 from helpers import make_settings
 
 
@@ -50,7 +51,7 @@ async def completed_read_race(url: str, freshness: str) -> None:
         rank = coordinator._rank
         calls = 0
 
-        async def held(conn: Any, tiers: tuple[str, ...]) -> _Ranking:
+        async def held(conn: Any, tiers: tuple[str, ...]) -> Ranking:
             nonlocal calls
             calls += 1
             ranking = await rank(conn, tiers)
@@ -75,7 +76,7 @@ async def completed_read_race(url: str, freshness: str) -> None:
         after = asyncio.get_running_loop().time() if freshness == "after" else 0
         forgotten = coordinator.rankings_forgotten
 
-        async def late() -> _Ranking:
+        async def late() -> Ranking:
             # Always ready to run, so we observe completion before its newly queued callbacks.
             while not read.done():
                 await asyncio.sleep(0)
@@ -104,7 +105,7 @@ async def test_cancelled_ranking_waiters_leave_read_shared_and_slot_cleared(
     rank = coordinator._rank
     calls = 0
 
-    async def held(conn: Any, key: tuple[str, ...]) -> _Ranking:
+    async def held(conn: Any, key: tuple[str, ...]) -> Ranking:
         nonlocal calls
         calls += 1
         entered.set()
@@ -149,7 +150,7 @@ async def test_failure_after_every_waiter_cancels_is_observed(
     errors: list[dict[str, Any]] = []
     monkeypatch.setattr(asyncio.get_running_loop(), "call_exception_handler", errors.append)
 
-    async def failed(conn: Any, key: tuple[str, ...]) -> _Ranking:
+    async def failed(conn: Any, key: tuple[str, ...]) -> Ranking:
         entered.set()
         await go.wait()
         raise sa.exc.TimeoutError("abandoned read failed")

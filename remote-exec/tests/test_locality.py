@@ -29,7 +29,8 @@ from helpers import (
 )
 
 from remote_exec import coordinator as coordinator_module
-from remote_exec.coordinator import ClaimCtx, Coordinator, Hold, HostReport, _claim_rank
+from remote_exec.coordinator import Coordinator, HostReport, _claim_rank
+from remote_exec.coordinator.models import ClaimCtx, Hold
 from remote_exec.formats import FormatError, parse_result
 
 D1 = "d" * 64
