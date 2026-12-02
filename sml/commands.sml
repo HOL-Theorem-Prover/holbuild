@@ -2892,10 +2892,8 @@ fun split_scratch_input_flag args =
 
 fun action_spec_command tc cli_jobs args =
   let
-    fun parse _ ("--upload", NONE, _) = Consume true
-      | parse upload ("--remote-only", NONE, _) = Consume upload
-      | parse upload _ = Keep upload
-    val (upload, args) = split_options parse false args
+    val upload = ref false
+    val args = split_switches [("--upload", upload), ("--remote-only", ref false)] args
     val parsed as ({dry_run, watch, repl_on_failure, ...}, _) =
       split_flags (split_scratch_input_flag (split_tool_cache_flag args))
     val _ =
@@ -2903,7 +2901,7 @@ fun action_spec_command tc cli_jobs args =
         raise Error "action-spec does not run builds: remove --dry-run, --watch and --repl-on-failure"
       else ()
   in
-    build_once_with_prepared_mode (ExportActionSpecs {upload = upload}) tc cli_jobs NONE parsed
+    build_once_with_prepared_mode (ExportActionSpecs {upload = !upload}) tc cli_jobs NONE parsed
   end
 
 val run_action_usage =
