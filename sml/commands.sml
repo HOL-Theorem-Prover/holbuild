@@ -1960,6 +1960,29 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
               Option.app (fn {settled, ...} => ignore (settled ())) (!settled_ahead);
               settled_ahead := NONE));
            #stop planning ())
+        fun collect_follow batch_id {on_done, note_failure, on_failure} =
+          let
+            val logs = ref []
+            (* Cancellation can omit the log from an earlier attempt. *)
+            val seen = ref []
+            val misfit = ref false
+            fun on_change (key, state, failure, log, detail) =
+              (HolbuildResubmit.observe_action (key, state);
+               logs := List.filter (fn (k, _) => k <> key) (!logs);
+               if state = "cancelled" then ()
+               else seen := (key, log) :: List.filter (fn (k, _) => k <> key) (!seen);
+               if state = "done" then (on_done key; logs := (key, log) :: !logs)
+               else if state = "failed" then note_failure () else ();
+               Option.app (fn text =>
+                 if Option.isSome (HolbuildStatus.find_substring "does not match its parents" text)
+                 then misfit := true else ()) detail;
+               case (state, failure, log) of
+                   ("failed", SOME kind, SOME sha) => on_failure (key, kind, sha)
+                 | _ => ())
+            val result = timed_phase "remote_exec.follow" (fn () => HolbuildRemoteExec.follow url batch_id on_change)
+          in
+            {result = result, logs = rev (!logs), seen = !seen, misfit = !misfit}
+          end
         val fast_followed =
           case (fast_batch, HolbuildResubmit.ready ()) of
               (SOME batch_id, SOME ready) =>
@@ -1971,27 +1994,15 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                     val spans = HolbuildBuildExec.start_in_background
                                   (fn () => HolbuildBuildExec.spec_failure_spans spec (#script ready))
                     val planning = HolbuildBuildExec.start_in_background (plan_ahead (#input_key ready))
-                    val logs = ref []
-                    val seen = ref []
-                    val misfit = ref false
                     val done = ref []
-                    fun on_change (key, state, _, log, detail) =
-                      (HolbuildResubmit.observe_action (key, state);
-                       logs := List.filter (fn (k, _) => k <> key) (!logs);
-                       if state = "cancelled" then () else seen := (key, log) :: List.filter (fn (k, _) => k <> key) (!seen);
-                       if state = "done" then (done := key :: !done; logs := (key, log) :: !logs) else ();
-                       case detail of
-                           SOME text =>
-                             if Option.isSome (HolbuildStatus.find_substring "does not match its parents" text)
-                             then misfit := true else ()
-                         | NONE => ())
-                    val result =
+                    val {result, logs, seen, misfit} =
                       HolbuildRemoteExec.while_followed url batch_id (fn () =>
-                        timed_phase "remote_exec.follow" (fn () => HolbuildRemoteExec.follow url batch_id on_change))
+                        collect_follow batch_id
+                          {on_done = fn key => done := key :: !done, note_failure = ignore, on_failure = ignore})
                       handle e => (#stop spans (); drop_ahead planning; raise e)
                   in
                     SOME {batch_id = batch_id, ready = ready, spec = spec, spans = spans, planning = planning,
-                          collected = {result = result, logs = rev (!logs), seen = !seen, misfit = !misfit, done = !done}}
+                          collected = {result = result, logs = logs, seen = seen, misfit = misfit, done = !done}}
                   end
             | _ => NONE
         (* A proof failure of the fast batch's action, the batch's only one,
@@ -2280,33 +2291,22 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                   (!needs_local orelse !HolbuildHolSharedCache.local_build_needed);
                 HolbuildBuildExec.raise_build_failures (map final_error diagnosed @ later_errors)
               end
-            (* A batch that abandon would cancel is cancelled on an interrupt too.
-               While it runs, the entries of the theories it finishes, and of a
-               submitted batch the theories outside it that the remote cache
-               already holds, are copied into the local cache, for the build
-               that follows to restore, and where the proof units are in the
-               scripts of a small batch's theories is worked out, for the
-               diagnostic of a proof that fails.  An attached batch's theories
-               are unknown, so none of the others are copied before it ends. *)
+            fun note_done add key =
+              case node_with_input_key key of
+                  SOME node =>
+                    if HolbuildBuildExec.check_only_node build_options node
+                    then HolbuildBuildExec.note_checked_verdict key
+                    else (HolbuildBuildExec.expect_remote_entry key; add key)
+                | NONE => (HolbuildBuildExec.expect_remote_entry key; add key)
             fun follow in_batch batch_id =
               case !fast_collected of
                   SOME (followed, collected) =>
                     if followed = batch_id then (fast_collected := NONE; followed_already collected)
                     else follow_live in_batch batch_id
                 | NONE => follow_live in_batch batch_id
-            (* The tail of a fast batch followed before planning, from what
-               that follow collected: the ledger and plan record writes, and
-               the theories it finished noted for the restore. *)
             and followed_already {result, logs, seen, misfit, done} =
               (record_pending ();
-               List.app (fn key =>
-                           case node_with_input_key key of
-                               SOME node =>
-                                 if HolbuildBuildExec.check_only_node build_options node
-                                 then HolbuildBuildExec.note_checked_verdict key
-                                 else HolbuildBuildExec.expect_remote_entry key
-                             | NONE => HolbuildBuildExec.expect_remote_entry key)
-                        done;
+               List.app (note_done ignore) done;
                (result, logs, seen, misfit,
                 Option.map (fn {settled, ...} => timed_phase "remote_exec.settled" settled) fast_settled,
                 {spans = fn _ => NONE, drain = fn () => (), stop = fn () => ()}, fn _ => NONE))
@@ -2322,8 +2322,6 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                 val {add, drain, stop} =
                   HolbuildBuildExec.start_remote_exec_prefetch build_options project node_with_input_key jobs
                     outside_batch
-                (* What the restore after the batch would find up to date is
-                   checked while it runs: on a busy host those reads are slow. *)
                 val settled =
                   (case in_batch of
                        SOME batch_keys =>
@@ -2336,10 +2334,6 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                   HolbuildBuildExec.start_remote_failure_spans build_options tc project plan keys toolchain_key
                     (Option.getOpt (in_batch, []))
                   handle e => (stop (); Option.app (fn {settled, ...} => ignore (settled ())) settled; raise e)
-                (* A proof that fails is diagnosed as soon as the batch says so,
-                   while the rest of it runs: printed at once in text mode, so
-                   that whoever watches the build can start on it, and recorded
-                   for the command summary.  proof_failed reuses it. *)
                 val early_diagnoses = ref (Redblackmap.mkDict String.compare)
                 val early_mutex = Mutex.mutex ()
                 fun diagnose_early (key, kind, sha) =
@@ -2366,26 +2360,15 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                       SOME (diagnosed_sha, e) => if diagnosed_sha = sha then SOME e else NONE
                     | NONE => NONE
                 val following = ref true
-                (* Planning, export and early cutoff leave garbage that a
-                   major collection would only reclaim once the heap grows
-                   again; following waits on the coordinator for as long as
-                   the batch runs, so collect it once the work started above
-                   has finished. *)
+                (* The heap may not grow again during follow, so reclaim the
+                   planning and export garbage once the background reads finish. *)
                 val _ = Thread.fork (fn () =>
                   (drain (); Option.app (fn {drain, ...} => drain ()) settled; #drain failure_spans ();
                    if !following then PolyML.fullGC () else ()), [])
                 fun stop_all () =
                   (following := false; stop (); Option.map (fn {settled, ...} => settled ()) settled)
-                (* The ledger and plan record writes wait for the work above
-                   to start: none of it reads what they write. *)
+                (* These writes can overlap the background reads. *)
                 val _ = record_pending () handle e => (ignore (stop_all ()); #stop early_pool (); #stop failure_spans (); raise e)
-                val logs = ref []
-                (* Each action's last log on the stream before it was
-                   cancelled: an earlier attempt's, if any. *)
-                val seen = ref []
-                (* Whether a worker found a theory not to fit its parents in
-                   the remote cache, rather than missing from it. *)
-                val misfit = ref false
                 val follow_start = Time.now ()
                 val failure_seen = ref false
                 fun note_first_failure () =
@@ -2396,39 +2379,20 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                        (HolbuildToolchain.phase_line_milliseconds
                           {name = "remote_exec.first_failure", status = "ok",
                            ms = Time.toMilliseconds (Time.- (Time.now (), follow_start)), fields = []}))
-                fun on_change (key, state, failure, log, detail) =
-                  (HolbuildResubmit.observe_action (key, state);
-                   logs := List.filter (fn (k, _) => k <> key) (!logs);
-                   if state = "cancelled" then () else seen := (key, log) :: List.filter (fn (k, _) => k <> key) (!seen);
-                   if state = "done" then
-                     ((case node_with_input_key key of
-                           SOME node =>
-                             if HolbuildBuildExec.check_only_node build_options node
-                             then HolbuildBuildExec.note_checked_verdict key
-                             else (HolbuildBuildExec.expect_remote_entry key; add key)
-                         | NONE => (HolbuildBuildExec.expect_remote_entry key; add key));
-                      logs := (key, log) :: !logs)
-                   else if state = "failed" then note_first_failure ()
-                   else ();
-                   case detail of
-                       SOME text =>
-                         if Option.isSome (HolbuildStatus.find_substring "does not match its parents" text)
-                         then misfit := true else ()
-                     | NONE => ();
-                   case (state, failure, log) of
-                       ("failed", SOME kind, SOME sha) =>
-                         if (kind = "proof" orelse kind = "tactic-timeout") andalso
-                            not (Redblackset.member (!early_queued, key))
-                         then (early_queued := Redblackset.add (!early_queued, key); #add early_pool (key, kind, sha))
-                         else ()
-                     | _ => ())
+                fun queue_failure (key, kind, sha) =
+                  if (kind = "proof" orelse kind = "tactic-timeout") andalso
+                     not (Redblackset.member (!early_queued, key))
+                  then (early_queued := Redblackset.add (!early_queued, key); #add early_pool (key, kind, sha))
+                  else ()
                 fun follow_batch () =
                   let
-                    val result = timed_phase "remote_exec.follow" (fn () => HolbuildRemoteExec.follow url batch_id on_change)
+                    val {result, logs, seen, misfit} =
+                      collect_follow batch_id
+                        {on_done = note_done add, note_failure = note_first_failure, on_failure = queue_failure}
                     val settled = timed_phase "remote_exec.settled" stop_all
                     val _ = #drain early_pool ()
                   in
-                    (result, rev (!logs), !seen, !misfit, settled, failure_spans, early)
+                    (result, logs, seen, misfit, settled, failure_spans, early)
                   end
                   handle e => (stop_all (); #stop early_pool (); #stop failure_spans (); raise e)
               in
