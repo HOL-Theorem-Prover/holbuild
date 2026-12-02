@@ -2,24 +2,36 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 import httpx
 from pydantic import SecretStr
+from sqlalchemy import event
 
 from remote_exec.cache_pool import AdapterError, AdapterRequest, AdapterResponse, CommandAdapter, Instance
 from remote_exec.coordinator import Coordinator, HostReport, Settings
 
 if TYPE_CHECKING:
     import pytest
+    from sqlalchemy.engine import Engine
 
 CLIENT_TOKEN = "client-secret"
 WORKER_TOKEN = "worker-secret"
 CLIENT = {"Authorization": f"Bearer {CLIENT_TOKEN}"}
 WORKER = {"Authorization": f"Bearer {WORKER_TOKEN}"}
+
+
+@contextmanager
+def sql_listener(engine: Engine, name: str, callback: Callable[..., None]) -> Iterator[None]:
+    event.listen(engine, name, callback)
+    try:
+        yield
+    finally:
+        event.remove(engine, name, callback)
 
 
 def input_key(name: str) -> str:

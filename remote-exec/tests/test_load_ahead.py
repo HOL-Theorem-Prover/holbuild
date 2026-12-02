@@ -1,6 +1,7 @@
 """Claims ahead of running parents, for batches submitted with ``speculative_loading``."""
 
 import asyncio
+from contextlib import ExitStack
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -26,6 +27,7 @@ from helpers import (
     input_key,
     result,
     spec,
+    sql_listener,
     states,
     submit,
 )
@@ -427,8 +429,6 @@ async def test_claims_ahead_take_the_deepest_child_first_and_stop_at_the_cap(
 async def test_concurrent_claims_ahead_of_one_batch_wait_for_its_lock_one_connection_at_a_time(
     http: httpx.AsyncClient, cache: FakeCache, remote_exec_engine: AsyncEngine
 ) -> None:
-    """Each claim ahead locks its batch's row; those waiting for it would each hold a pooled connection, which one big
-    batch's claims filled. They take turns in memory instead, and the turns after the cap filled skip the batch."""
     children = [f"c{i}" for i in range(12)]
     await submit(http, ["p", *children], [(c, "p") for c in children], speculative_loading="2")
     await claim_named(http, "p")
@@ -445,17 +445,13 @@ async def test_concurrent_claims_ahead_of_one_batch_wait_for_its_lock_one_connec
     def end(conn: Any) -> None:
         holding.discard(id(conn))
 
-    events = [("before_cursor_execute", lock), ("commit", end), ("rollback", end)]
-    for name, listener in events:
-        sa.event.listen(remote_exec_engine.sync_engine, name, listener)
-    try:
+    with ExitStack() as listeners:
+        for name, callback in (("before_cursor_execute", lock), ("commit", end), ("rollback", end)):
+            listeners.enter_context(sql_listener(remote_exec_engine.sync_engine, name, callback))
         claims = await asyncio.gather(*(claim_ahead(http) for _ in range(12)))
-    finally:
-        for name, listener in events:
-            sa.event.remove(remote_exec_engine.sync_engine, name, listener)
     assert len([c for c in claims if c is not None]) == 2
     assert most == 1
-    assert locks == 2  # the claims after the second skip the full batch without a connection
+    assert locks == 2
 
 
 async def test_claims_ahead_go_one_generation_deep_and_follow_a_parent_finishing(
@@ -482,14 +478,21 @@ async def test_claims_ahead_go_one_generation_deep_and_follow_a_parent_finishing
     assert (await batch(http, batch_id))["state"] == "done"
 
 
-async def test_an_abandoned_claim_ahead_costs_no_attempt_and_is_built_plainly_after_its_parents(
-    http: httpx.AsyncClient, cache: FakeCache, remote_exec_engine: AsyncEngine
+@pytest.mark.parametrize("failure", ["ahead-abandoned", "input-missing"])
+async def test_a_claim_ahead_gives_up_without_an_attempt_and_retries_plain(
+    http: httpx.AsyncClient, cache: FakeCache, remote_exec_engine: AsyncEngine, failure: str,
 ) -> None:
     batch_id = await submit(http, ["a", "b"], [("b", "a")], speculative_loading="4")
     a = await claim_named(http, "a")
     b = await claim_ahead(http)
-    assert b is not None
-    assert (await complete(http, b["attempt_token"], result("b", "failed", "ahead-abandoned"))).status_code == 200
+    if failure == "input-missing":
+        assert b is not None and b["ahead_parents"] == parents("a")
+        # A stale cache entry for an unfinished parent must not burn attempts.
+        record = result("b", "failed", failure, missing=f"theory {input_key('a')}")
+    else:
+        assert b is not None
+        record = result("b", "failed", failure)
+    assert (await complete(http, b["attempt_token"], record)).status_code == 200
     assert await ahead_state(remote_exec_engine, "b") == ("waiting", "abandoned", 0, 1)
     assert await claim_ahead(http) is None
 
@@ -497,7 +500,8 @@ async def test_an_abandoned_claim_ahead_costs_no_attempt_and_is_built_plainly_af
     assert (await complete(http, a, result("a", "built"))).status_code == 200
     plain = await claim_ahead(http)
     assert plain is not None and (plain["theory"], plain["ahead_parents"]) == ("pkg:b", [])
-    assert await ahead_state(remote_exec_engine, "b") == ("running", "abandoned", 1, 0)
+    if failure == "ahead-abandoned":
+        assert await ahead_state(remote_exec_engine, "b") == ("running", "abandoned", 1, 0)
     cache.keys.add(ac_key("b"))
     assert (await complete(http, plain["attempt_token"], result("b", "built"))).status_code == 200
     assert (await batch(http, batch_id))["state"] == "done"
@@ -591,29 +595,21 @@ async def test_claims_of_workers_that_load_ahead_share_reads_of_the_candidates(
     http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: AsyncEngine,
     together: bool, ranking_seconds: float, most_reads: int,
 ) -> None:
-    """A worker that loads ahead looks for a candidate of a higher priority before each ready build it claims.
-    Claims arriving together take one read of the candidates, even when every read is too old for a later claim;
-    and plain claims don't outdate the read, so claims one after another keep it for ``claim_ranking_seconds``.
-    A large batch arriving, its builds claimed by hundreds of such workers at once, reads the candidates a few
-    times, not once per claim."""
     coordinator.settings.claim_ranking_seconds = ranking_seconds
     names = [f"b{i}" for i in range(200)]
     await submit(http, ["p", "c", *names], [("c", "p")], speculative_loading="4")
-    await claim_named(http, "p")  # c may now be claimed ahead, after the ready builds of its priority
+    await claim_named(http, "p")
     reads = 0
 
     def count(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
         nonlocal reads
         reads += "WITH RECURSIVE outlined AS" in statement  # AHEAD_CANDIDATES
 
-    sa.event.listen(remote_exec_engine.sync_engine, "before_cursor_execute", count)
-    try:
+    with sql_listener(remote_exec_engine.sync_engine, "before_cursor_execute", count):
         if together:
             claimed = await asyncio.gather(*(claim_ahead(http) for _ in names))
         else:
             claimed = [await claim_ahead(http) for _ in names]
-    finally:
-        sa.event.remove(remote_exec_engine.sync_engine, "before_cursor_execute", count)
     assert sorted(c["theory"] for c in claimed if c is not None) == sorted(f"pkg:{n}" for n in names)
     assert 1 <= reads <= most_reads
 
@@ -976,29 +972,6 @@ async def test_input_missing_from_a_claim_ahead_counts_its_attempt_and_makes_it_
     assert await ahead_state(remote_exec_engine, "b") == ("waiting", "no", 1, 2)
 
 
-async def test_input_missing_for_a_parent_still_building_costs_no_attempt_and_waits_for_its_build(
-    http: httpx.AsyncClient, cache: FakeCache, remote_exec_engine: AsyncEngine
-) -> None:
-    # The claim ahead finds an entry of an earlier build of the running parent, whose blobs the cache lost. Claimed
-    # ahead again at once, it used up its attempts on the same entry and failed the batch.
-    batch_id = await submit(http, ["a", "b"], [("b", "a")], speculative_loading="4")
-    a = await claim_named(http, "a")
-    b = await claim_ahead(http)
-    assert b is not None and b["ahead_parents"] == parents("a")
-    missing = result("b", "failed", "input-missing", missing=f"theory {input_key('a')}")
-    assert (await complete(http, b["attempt_token"], missing)).status_code == 200
-    assert await ahead_state(remote_exec_engine, "b") == ("waiting", "abandoned", 0, 1)
-    assert await claim_ahead(http) is None
-
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, a, result("a", "built"))).status_code == 200
-    plain = await claim_ahead(http)
-    assert plain is not None and (plain["theory"], plain["ahead_parents"]) == ("pkg:b", [])
-    cache.keys.add(ac_key("b"))
-    assert (await complete(http, plain["attempt_token"], result("b", "built"))).status_code == 200
-    assert (await batch(http, batch_id))["state"] == "done"
-
-
 async def test_a_claim_ahead_of_several_tiers_takes_a_higher_priority_before_a_batch_with_one_of_its_first_tier(
     http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: AsyncEngine
 ) -> None:
@@ -1074,19 +1047,18 @@ async def test_requeueing_a_parent_of_a_batch_that_does_not_load_ahead_looks_for
     def executed(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
         statements.append(statement)
 
-    sa.event.listen(remote_exec_engine.sync_engine, "before_cursor_execute", executed)
-    batch_id = await submit(http, ["a", "b", "p", "q", "d"], [("b", "a"), ("d", "p"), ("d", "q")])
-    await build(http, cache, "a")
-    await build(http, cache, "p")
-    tokens = await claim_all(http, 2)
+    with sql_listener(remote_exec_engine.sync_engine, "before_cursor_execute", executed):
+        batch_id = await submit(http, ["a", "b", "p", "q", "d"], [("b", "a"), ("d", "p"), ("d", "q")])
+        await build(http, cache, "a")
+        await build(http, cache, "p")
+        tokens = await claim_all(http, 2)
 
-    cache.keys -= {ac_key("a"), ac_key("p")}
-    missing = result("b", "failed", "input-missing", missing=f"theory {input_key('a')}")
-    assert (await complete(http, tokens["b"], missing)).status_code == 200
-    cache.keys.add(ac_key("q"))
-    assert (await complete(http, tokens["q"], result("q", "built"))).status_code == 200
-    await coordinator.released()
-    sa.event.remove(remote_exec_engine.sync_engine, "before_cursor_execute", executed)
+        cache.keys -= {ac_key("a"), ac_key("p")}
+        missing = result("b", "failed", "input-missing", missing=f"theory {input_key('a')}")
+        assert (await complete(http, tokens["b"], missing)).status_code == 200
+        cache.keys.add(ac_key("q"))
+        assert (await complete(http, tokens["q"], result("q", "built"))).status_code == 200
+        await coordinator.released()
     assert await states(http, batch_id) == {"a": "ready", "b": "waiting", "p": "ready", "q": "done", "d": "waiting"}
     assert not [statement for statement in statements if "revoked" in statement]
 
