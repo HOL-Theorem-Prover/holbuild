@@ -6,6 +6,8 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 # build --tool-cache NAME: what a theory child leaves in HOLBUILD_TOOL_CACHE_DIR
 # on one worker, failed builds included, reaches the next action with the same
@@ -16,10 +18,7 @@ server_pid=""
 ahead_pid=""
 cleanup() {
   if [[ -n "$ahead_pid" ]]; then wait "$ahead_pid" 2>/dev/null || true; fi
-  if [[ -n "$server_pid" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
+  cleanup_pids TERM "$server_pid"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -29,25 +28,8 @@ start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$control"
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "tools"
-
-[build]
-members = ["src"]
-TOML
-cat > "$project/src/AScript.sml" <<'SML'
-Theory A
-Ancestors bool
-
-Theorem a_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+write_simple_project "$project" tools
+write_action_theorem "$project" A bool a_thm 'simp[]'
 
 # write_t VERSION WRITES [PROOF [ANCESTOR [LIBRARY]]]: T prints what its
 # tool cache's file `seen` held, runs WRITES, and tries its proof.
@@ -81,8 +63,6 @@ QED
 SML
 }
 
-field() { awk -v want="$2" -v col="$3" '$1 == "action" && $5 == want { print $col }' "$1"; }
-
 # worker NAME SPEC [HOST [OPTION...]]: mount a fresh worker cache, or the cache saved
 # for HOST, at the same path. Fleet workers have separate stores and the
 # same action-root path. Save the result and HOL log under NAME.
@@ -90,11 +70,7 @@ worker() {
   local name=$1 spec=$2 cache=$tmpdir/action-worker saved=$tmpdir/worker-${3:-$1}
   if [[ -d "$saved" ]]; then mv "$saved" "$cache"; fi
   link_hol_toolchain_cache "$cache"
-  set +e
-  HOLBUILD_CACHE=$cache "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$spec" \
-    --cache-limit-gb 1000 --result "$tmpdir/$name.result" "${@:4}" > "$tmpdir/$name.log" 2>&1
-  worker_status=$?
-  set -e
+  run_exec_action_worker "$name" "$cache" "$spec" "$PWD" ${4+"${@:4}"}
   mv "$cache" "$saved"
   local log_sha
   log_sha=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/$name.result")
@@ -102,13 +78,8 @@ worker() {
   curl -fsS "$remote_url/cas/$log_sha" > "$tmpdir/$name.hol"
 }
 
-# expect NAME STATUS HELD: the worker exited STATUS and T saw HELD.
 expect() {
-  if [[ "$worker_status" != "$2" ]]; then
-    echo "worker $1 exited $worker_status, wanted $2" >&2
-    cat "$tmpdir/$1.log" "$tmpdir/$1.result" "$tmpdir/$1.hol" >&2 || true
-    exit 1
-  fi
+  expect_exec_action_exit "$1" "$2" "$tmpdir/$1.hol"
   grep -qxF "tool cache held: $3" "$tmpdir/$1.hol" || {
     echo "worker $1: T did not see '$3' in its tool cache" >&2
     cat "$tmpdir/$1.hol" "$tmpdir/$1.log" >&2
@@ -120,9 +91,9 @@ expect() {
 export_t() {
   local version=$1
   shift
-  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload "$@" TTheory) \
+  exec_action_client action-spec --upload "$@" TTheory \
     > "$tmpdir/batch-$version.txt"
-  spec_t=$(field "$tmpdir/batch-$version.txt" tools:TTheory 4)
+  spec_t=$(action_field "$tmpdir/batch-$version.txt" tools:TTheory 4)
   local dep_spec target name
   while read -r dep_spec target; do
     name=${target#*:}
@@ -140,19 +111,18 @@ write_t v1 'val _ = tool_put "seen" "v1";'
 export_t plain
 export_t v1 --tool-cache probe
 specs=$project/.holbuild/action-specs
-diff "$specs/$(field "$tmpdir/batch-plain.txt" tools:TTheory 4)" "$specs/$spec_t" > "$tmpdir/spec.diff" && {
+diff "$specs/$(action_field "$tmpdir/batch-plain.txt" tools:TTheory 4)" "$specs/$spec_t" > "$tmpdir/spec.diff" && {
   echo "the spec does not name the tool cache" >&2; exit 1; }
 [[ "$(grep -c '^[<>]' "$tmpdir/spec.diff")" == 1 ]] && grep -qx '> option tool-cache=probe' "$tmpdir/spec.diff" || {
   echo "--tool-cache changed more of the spec than its option:" >&2; cat "$tmpdir/spec.diff" >&2; exit 1; }
-[[ "$(field "$tmpdir/batch-plain.txt" tools:TTheory 3)" == "$(field "$tmpdir/batch-v1.txt" tools:TTheory 3)" ]] || {
+[[ "$(action_field "$tmpdir/batch-plain.txt" tools:TTheory 3)" == "$(action_field "$tmpdir/batch-v1.txt" tools:TTheory 3)" ]] || {
   echo "--tool-cache changed the action's input key" >&2; exit 1; }
-if (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --tool-cache ../x TTheory) \
+if exec_action_client action-spec --tool-cache ../x TTheory \
      > "$tmpdir/bad-name.log" 2>&1; then
   echo "a tool cache name with a slash was accepted" >&2; exit 1
 fi
 require_grep "\-\-tool-cache NAME takes letters" "$tmpdir/bad-name.log"
 
-# The first action starts empty and publishes what it wrote.
 worker v1 "$spec_t"
 expect v1 0 nothing
 require_grep "published tool cache (1 files)" "$tmpdir/v1.log"
@@ -189,7 +159,6 @@ expect_restore() {
 }
 expect_restore v1 0
 
-# Another worker restores it into its own action root.
 write_t v2 'val _ = tool_put "seen" "v2";'
 export_t v2 --tool-cache probe
 worker v2 "$spec_t"
@@ -204,8 +173,8 @@ sed -i 's/^  simp\[\]$/  simp[] (* proof comment *)/' "$project/src/AScript.sml"
 write_t proof_edit ''
 export_t proof-edit --tool-cache probe
 [[ -f "$tmpdir/a-proof-edit.result" ]] || { echo "A did not rebuild after the proof edit" >&2; exit 1; }
-edited_a_key=$(field "$tmpdir/batch-proof-edit.txt" tools:ATheory 2)
-edited_a_spec=$(field "$tmpdir/batch-proof-edit.txt" tools:ATheory 4)
+edited_a_key=$(action_field "$tmpdir/batch-proof-edit.txt" tools:ATheory 2)
+edited_a_spec=$(action_field "$tmpdir/batch-proof-edit.txt" tools:ATheory 4)
 edited_a_ac=$(printf 'holbuild-remote-ac-v1\n%s\n' "$edited_a_key" | sha256sum | cut -d' ' -f1)
 mv "$tmpdir/remote/ac/$edited_a_ac" "$tmpdir/edited-a.entry"
 (
@@ -449,12 +418,12 @@ share_worker() {
   grep -qx "status=built" "$tmpdir/$name.result" || { cat "$tmpdir/$name.result" >&2; exit 1; }
 }
 write_u 'simp[]'
-(cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload UTheory) > "$tmpdir/batch-u1.txt"
-share_worker u1 "$(field "$tmpdir/batch-u1.txt" tools:UTheory 4)"
+exec_action_client action-spec --upload UTheory > "$tmpdir/batch-u1.txt"
+share_worker u1 "$(action_field "$tmpdir/batch-u1.txt" tools:UTheory 4)"
 write_u 'ACCEPT_TAC TRUTH'
-(cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload --tool-cache probe UTheory) \
+exec_action_client action-spec --upload --tool-cache probe UTheory \
   > "$tmpdir/batch-u2.txt"
-share_worker u2 "$(field "$tmpdir/batch-u2.txt" tools:UTheory 4)"
+share_worker u2 "$(action_field "$tmpdir/batch-u2.txt" tools:UTheory 4)"
 require_grep "restored shared theorem_context checkpoint" "$tmpdir/u2.log"
 require_grep "from: theorem-context checkpoint after u1" "$tmpdir/u2.log"
 
@@ -475,16 +444,7 @@ expect output-edit 0 nothing
 # Proof and lemma edits, and naming a transitive theory before its loader,
 # all keep the dependency outputs. The latter changes the old context key.
 # These probes fail in the script, so an unchanged repeat really runs again.
-cat > "$project/src/BScript.sml" <<'SML'
-Theory B
-Ancestors A
-
-Theorem b_thm:
-  T
-Proof
-  ACCEPT_TAC ATheory.a_thm
-QED
-SML
+write_action_theorem "$project" B A b_thm 'ACCEPT_TAC ATheory.a_thm'
 probe() {
   export_t "$1" --tool-cache probe
   worker "$1" "$spec_t"
@@ -513,8 +473,8 @@ mention=$(printf '%s\n%s' "$lemma" 'val _ = ignore ATheory.a_thm;')
 write_t transitive "$mention" "ALL_TAC >> $pending" B
 probe transitive-mention index
 probe transitive-repeat index
-[[ "$(field "$tmpdir/batch-transitive-mention.txt" tools:TTheory 4)" == \
-   "$(field "$tmpdir/batch-transitive-repeat.txt" tools:TTheory 4)" ]]
+[[ "$(action_field "$tmpdir/batch-transitive-mention.txt" tools:TTheory 4)" == \
+   "$(action_field "$tmpdir/batch-transitive-repeat.txt" tools:TTheory 4)" ]]
 seed_key=$(restore_value transitive-seed toolcachekey)
 seed_context=$(restore_value transitive-seed toolcachecontextkey)
 mention_context=$(restore_value transitive-mention toolcachecontextkey)

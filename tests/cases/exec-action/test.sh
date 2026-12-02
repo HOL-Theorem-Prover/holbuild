@@ -6,6 +6,8 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 # Export specs from one checkout, run them as a worker would with only the
 # remote cache as input, then restore the results in the original checkout.
@@ -13,14 +15,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
 background=()
 cleanup() {
-  for pid in ${background[@]+"${background[@]}"}; do
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-  done
-  if [[ -n "${server_pid:-}" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
+  cleanup_pids TERM ${background[@]+"${background[@]}"} "${server_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -31,15 +26,7 @@ start_remote_cache_server "$remote_root" "$tmpdir/server" "$control"
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "worker"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" worker
 cat > "$project/src/AScript.sml" <<'SML'
 Theory A
 Ancestors bool
@@ -79,16 +66,7 @@ Proof
   ACCEPT_TAC (CONJUNCT1 a_thm2)
 QED
 SML
-cat > "$project/src/CScript.sml" <<'SML'
-Theory C
-Ancestors B
-
-Theorem c_thm:
-  T
-Proof
-  ACCEPT_TAC b_thm
-QED
-SML
+write_action_theorem "$project" C B c_thm 'ACCEPT_TAC b_thm'
 cat > "$project/src/MissingRssScript.sml" <<'SML'
 Theory MissingRss
 Ancestors bool
@@ -109,54 +87,25 @@ structure TextIO = struct
 end
 SML
 
-hb() {
-  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" "$@")
-}
-
-# worker NAME SPEC [OPTION...]: exec-action in its own cache root and cwd, as
-# a separate worker container would; the record goes to $tmpdir/NAME.result.
 worker() {
   local name=$1 spec=$2
   shift 2
-  local cache=$tmpdir/worker-$name
+  local cache=$tmpdir/worker-$name cwd=$tmpdir/cwd-$name
   link_hol_toolchain_cache "$cache"
-  mkdir -p "$tmpdir/cwd-$name"
-  set +e
-  (cd "$tmpdir/cwd-$name" &&
-     HOLBUILD_CACHE=$cache "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$spec" \
-       --cache-limit-gb 1000 --result "$tmpdir/$name.result" "$@") > "$tmpdir/$name.log" 2>&1
-  worker_status=$?
-  set -e
+  mkdir -p "$cwd"
+  run_exec_action_worker "$name" "$cache" "$spec" "$cwd" "$@"
 }
 
-# expect NAME EXIT LINE...: the worker's exit code and result lines.
 expect() {
-  local name=$1 code=$2
-  shift 2
-  if [[ "$worker_status" != "$code" ]]; then
-    echo "worker $name exited $worker_status, wanted $code" >&2
-    cat "$tmpdir/$name.log" "$tmpdir/$name.result" >&2 || true
-    exit 1
-  fi
-  require_grep '^holbuild-action-result-v1$' "$tmpdir/$name.result"
-  for line in "$@"; do
-    grep -qxF -- "$line" "$tmpdir/$name.result" || {
-      echo "worker $name result lacks '$line':" >&2
-      cat "$tmpdir/$name.result" "$tmpdir/$name.log" >&2
-      exit 1
-    }
-  done
+  expect_exec_action "$1" "$2" holbuild-action-result-v1 ${3+"${@:3}"}
 }
 
-spec_for() { awk -v want="$2" '$1 == "action" && $5 == want { print $4 }' "$1"; }
-key_for() { awk -v want="$2" '$1 == "action" && $5 == want { print $2 }' "$1"; }
-
-hb action-spec --upload --all-checkpoints CTheory MissingRssTheory > "$tmpdir/batch.txt"
-spec_a=$(spec_for "$tmpdir/batch.txt" worker:ATheory)
-spec_b=$(spec_for "$tmpdir/batch.txt" worker:BTheory)
-spec_c=$(spec_for "$tmpdir/batch.txt" worker:CTheory)
-spec_missing_rss=$(spec_for "$tmpdir/batch.txt" worker:MissingRssTheory)
-key_a=$(key_for "$tmpdir/batch.txt" worker:ATheory)
+exec_action_client action-spec --upload --all-checkpoints CTheory MissingRssTheory > "$tmpdir/batch.txt"
+spec_a=$(action_field "$tmpdir/batch.txt" worker:ATheory 4)
+spec_b=$(action_field "$tmpdir/batch.txt" worker:BTheory 4)
+spec_c=$(action_field "$tmpdir/batch.txt" worker:CTheory 4)
+spec_missing_rss=$(action_field "$tmpdir/batch.txt" worker:MissingRssTheory 4)
+key_a=$(action_field "$tmpdir/batch.txt" worker:ATheory 2)
 [[ -n "$spec_a" && -n "$spec_b" && -n "$spec_c" && -n "$spec_missing_rss" ]] || { cat "$tmpdir/batch.txt" >&2; exit 1; }
 
 # A theory whose parent isn't in the cache yet fails without building it.
@@ -340,7 +289,7 @@ done
 built=$(grep -lx 'status=built' "$tmpdir/twin1.result" "$tmpdir/twin2.result" | head -n 1)
 [[ -n "$built" ]] || { echo "neither concurrent worker built the action" >&2; exit 1; }
 built_worker=$tmpdir/worker-$(basename "$built" .result)
-ac_a=$(awk '$1 == "action" && $5 == "worker:ATheory" { print $3 }' "$tmpdir/batch.txt")
+ac_a=$(action_field "$tmpdir/batch.txt" worker:ATheory 3)
 require_file "$remote_root/ac/$ac_a"
 
 # Only the trees the hydrate keeps stay, with their records, for the next
@@ -382,8 +331,8 @@ QED
 
 val _ = TextIO.output (TextIO.stdErr, "no newline after this")
 SML
-hb action-spec --upload --skip-proof-steps PlainTheory > "$tmpdir/batch-plain.txt"
-worker plain "$(spec_for "$tmpdir/batch-plain.txt" worker:PlainTheory)"
+exec_action_client action-spec --upload --skip-proof-steps PlainTheory > "$tmpdir/batch-plain.txt"
+worker plain "$(action_field "$tmpdir/batch-plain.txt" worker:PlainTheory 4)"
 expect plain 0 "status=built"
 for phase in holload holscript holexport; do
   grep -qE "^phase-ms=(.*,)?$phase:[0-9]+(,|\$)" "$tmpdir/plain.result" || {
@@ -432,7 +381,6 @@ dep_dat=$(awk '$1 == "blob" && $2 == "dat" { print $3 }' "$tmpdir/worker-b/actio
 require_file "$tmpdir/worker-b/blobs/$dep_dat"
 mv "$tmpdir/worker-b/blobs/$dep_dat" "$tmpdir/dep.dat"
 
-# The rest of the chain builds in order on another worker.
 worker b "$spec_b"
 expect b 0 "status=built"
 cmp "$tmpdir/dep.dat" "$tmpdir/worker-b/blobs/$dep_dat"
@@ -585,8 +533,8 @@ Proof
   ACCEPT_TAC b_thm
 QED
 SML
-  hb action-spec --upload DTheory > "$tmpdir/batch-d.txt"
-  worker c "$(spec_for "$tmpdir/batch-d.txt" worker:DTheory)"
+  exec_action_client action-spec --upload DTheory > "$tmpdir/batch-d.txt"
+  worker c "$(action_field "$tmpdir/batch-d.txt" worker:DTheory 4)"
   expect c 0 "status=built"
   rm "$project/src/DScript.sml"
   # A failed action fills the store too: a theory's failing attempts are
@@ -601,8 +549,8 @@ Proof
   ACCEPT_TAC b_thm
 QED
 SML
-  hb action-spec --upload FTheory > "$tmpdir/batch-f.txt"
-  worker f "$(spec_for "$tmpdir/batch-f.txt" worker:FTheory)"
+  exec_action_client action-spec --upload FTheory > "$tmpdir/batch-f.txt"
+  worker f "$(action_field "$tmpdir/batch-f.txt" worker:FTheory 4)"
   expect f 1 "status=failed" "failure=proof"
   for theory in A B; do
     compgen -G "$tmpdir/worker-f/theory-modules/*/*-$theory-*.pmo" > /dev/null || {
@@ -615,7 +563,7 @@ SML
   # the modules worker c published before its first child, which loads A
   # and B from them.
   mv "$tmpdir/worker-c" "$tmpdir/worker-c.first"
-  worker c "$(spec_for "$tmpdir/batch-f.txt" worker:FTheory)"
+  worker c "$(action_field "$tmpdir/batch-f.txt" worker:FTheory 4)"
   expect c 1 "status=failed" "failure=proof"
   rm "$project/src/FScript.sml"
   require_grep 'holmodhitn=2 holmodmissn=0 holmodwriten=0' "$tmpdir/c.log"
@@ -631,18 +579,9 @@ fi
 # The next action on worker c keeps the dependencies it names again, here
 # A, and removes the rest; a dependency whose local entry changed since is
 # installed again, and without its records the worker empties the root.
-cat > "$project/src/A2Script.sml" <<'SML'
-Theory A2
-Ancestors A
-
-Theorem a2_thm:
-  T
-Proof
-  ACCEPT_TAC a_thm
-QED
-SML
-hb action-spec --upload A2Theory > "$tmpdir/batch-a2.txt"
-spec_a2=$(spec_for "$tmpdir/batch-a2.txt" worker:A2Theory)
+write_action_theorem "$project" A2 A a2_thm 'ACCEPT_TAC a_thm'
+exec_action_client action-spec --upload A2Theory > "$tmpdir/batch-a2.txt"
+spec_a2=$(action_field "$tmpdir/batch-a2.txt" worker:A2Theory 4)
 resident_stem() { awk -F'\t' -v want="$1" '$1 == "theory" && $3 ~ want { print $2 }' "$tmpdir/worker-c/action-resident"; }
 stem_a=$(resident_stem 'ATheory$')
 stem_b=$(resident_stem 'BTheory$')
@@ -721,7 +660,7 @@ expect c 0
 require_file "$tmpdir/worker-c/action/.holbuild/action-extra/$key_a/results/A.nsv"
 # Two dependencies in one directory, both replaced in one hydrate: each
 # install's directory must survive the removal of the other's old copy.
-key_b=$(key_for "$tmpdir/batch.txt" worker:BTheory)
+key_b=$(action_field "$tmpdir/batch.txt" worker:BTheory 2)
 worker c "$spec_c"
 expect c 0
 stem_a=$(resident_stem 'ATheory$')
@@ -754,7 +693,7 @@ require_grep "the action root lost $lost_a" "$tmpdir/c.log"
 require_grep "the action root lost $lost_lib" "$tmpdir/c.log"
 
 # The original checkout restores all three results without building.
-hb build CTheory > "$tmpdir/client.log" 2>&1 || { cat "$tmpdir/client.log" >&2; exit 1; }
+exec_action_client build CTheory > "$tmpdir/client.log" 2>&1 || { cat "$tmpdir/client.log" >&2; exit 1; }
 for theory in A B C; do
   require_grep "${theory}Theory restored from cache" "$tmpdir/client.log"
 done
@@ -792,9 +731,9 @@ Proof
   slow_tac
 QED
 SML
-hb action-spec --upload DTheory > "$tmpdir/batch-d.txt"
-hb action-spec --upload --tactic-timeout 0.5 ETheory > "$tmpdir/batch-e.txt"
-spec_d=$(spec_for "$tmpdir/batch-d.txt" worker:DTheory)
+exec_action_client action-spec --upload DTheory > "$tmpdir/batch-d.txt"
+exec_action_client action-spec --upload --tactic-timeout 0.5 ETheory > "$tmpdir/batch-e.txt"
+spec_d=$(action_field "$tmpdir/batch-d.txt" worker:DTheory 4)
 
 # A failure around the HOL child, here a machine memory budget no child fits
 # in, is an infrastructure failure (exit 3), not a proof failure.
@@ -837,8 +776,8 @@ val _ =
   in wait 1200 end
 val _ = let val f = load in f "$lost_lib" end
 SML
-hb action-spec --upload LostTheory > "$tmpdir/batch-lost.txt"
-spec_lost=$(spec_for "$tmpdir/batch-lost.txt" worker:LostTheory)
+exec_action_client action-spec --upload LostTheory > "$tmpdir/batch-lost.txt"
+spec_lost=$(action_field "$tmpdir/batch-lost.txt" worker:LostTheory 4)
 (worker lost "$spec_lost"; echo "$worker_status" > "$tmpdir/lost.status") &
 lost_pid=$!
 background+=("$lost_pid")
@@ -864,8 +803,8 @@ Theory Lost
 Ancestors bool
 val _ = let val f = load in f "$tmpdir/worker-lost/action/.holbuild/obj/gone" end
 SML
-hb action-spec --upload LostTheory > "$tmpdir/batch-lost.txt"
-worker lost "$(spec_for "$tmpdir/batch-lost.txt" worker:LostTheory)"
+exec_action_client action-spec --upload LostTheory > "$tmpdir/batch-lost.txt"
+worker lost "$(action_field "$tmpdir/batch-lost.txt" worker:LostTheory 4)"
 expect lost 1 "status=failed" "failure=proof"
 require_file "$tmpdir/worker-lost/action-resident"
 rm -r "$project/src/LostScript.sml" "$project/src/.hol"
@@ -877,8 +816,8 @@ Theory Inline
 Ancestors bool
 Theorem marker: T Proof simp[] QED
 SML
-hb action-spec --upload InlineTheory > "$tmpdir/batch-inline.txt"
-worker inline "$(spec_for "$tmpdir/batch-inline.txt" worker:InlineTheory)"
+exec_action_client action-spec --upload InlineTheory > "$tmpdir/batch-inline.txt"
+worker inline "$(action_field "$tmpdir/batch-inline.txt" worker:InlineTheory 4)"
 expect inline 1 "status=failed" "failure=proof"
 log_sha=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/inline.result")
 [[ -n "$log_sha" ]] || { echo "malformed source has no action log" >&2; exit 1; }
@@ -931,8 +870,8 @@ for name, value in expected.items():
 PY
 
 cp "$HOLBUILD_ROOT/tests/fixtures/TerminalFailureScript.sml" "$project/src/TerminalFailureScript.sml"
-hb action-spec --upload TerminalFailureTheory > "$tmpdir/batch-terminal.txt"
-worker terminal "$(spec_for "$tmpdir/batch-terminal.txt" worker:TerminalFailureTheory)"
+exec_action_client action-spec --upload TerminalFailureTheory > "$tmpdir/batch-terminal.txt"
+worker terminal "$(action_field "$tmpdir/batch-terminal.txt" worker:TerminalFailureTheory 4)"
 expect terminal 1 "status=failed" "failure=proof"
 log_sha=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/terminal.result")
 curl -fsS "$remote_url/cas/$log_sha" > "$tmpdir/terminal-action.log"
@@ -949,7 +888,7 @@ assert 'preceding HOL output:' in summary and 'HOL message: terminal context' in
 assert 'handled diagnostic' not in summary, summary
 assert len(summary.strip().splitlines()) <= 12, summary
 PY
-worker e "$(spec_for "$tmpdir/batch-e.txt" worker:ETheory)"
+worker e "$(action_field "$tmpdir/batch-e.txt" worker:ETheory 4)"
 expect e 1 "status=failed" "failure=tactic-timeout"
 
 # A HOL child killed by a signal leaves no diagnostic of its own: the action's
@@ -961,8 +900,8 @@ Ancestors bool
 
 val _ = Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill);
 SML
-hb action-spec --upload KilledTheory > "$tmpdir/batch-killed.txt"
-worker killed "$(spec_for "$tmpdir/batch-killed.txt" worker:KilledTheory)"
+exec_action_client action-spec --upload KilledTheory > "$tmpdir/batch-killed.txt"
+worker killed "$(action_field "$tmpdir/batch-killed.txt" worker:KilledTheory 4)"
 expect killed 3 "status=failed" "failure=internal"
 log_sha=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/killed.result")
 [[ -n "$log_sha" ]] || { echo "the killed action has no log" >&2; cat "$tmpdir/killed.result" >&2; exit 1; }
@@ -983,34 +922,17 @@ Ancestors bool
 fun holbuild_extra_outputs (_ : string list) = ()
 val _ = holbuild_extra_outputs ["results/unwritten.txt"]
 SML
-hb action-spec --upload UnwrittenTheory > "$tmpdir/batch-unwritten.txt"
-worker unwritten "$(spec_for "$tmpdir/batch-unwritten.txt" worker:UnwrittenTheory)"
+exec_action_client action-spec --upload UnwrittenTheory > "$tmpdir/batch-unwritten.txt"
+worker unwritten "$(action_field "$tmpdir/batch-unwritten.txt" worker:UnwrittenTheory 4)"
 expect unwritten 3 "status=failed"
 require_grep '^peak-rss-mb=[1-9][0-9]*$' "$tmpdir/unwritten.result"
 
 # Default action specs enable theorem checkpoints for dependencies too.
-cat > "$project/src/FScript.sml" <<'SML'
-Theory F
-
-Theorem f_thm:
-  T
-Proof
-  simp[]
-QED
-SML
-cat > "$project/src/GScript.sml" <<'SML'
-Theory G
-Ancestors F
-
-Theorem g_thm:
-  T
-Proof
-  ACCEPT_TAC f_thm
-QED
-SML
-hb action-spec --upload GTheory > "$tmpdir/batch-g.txt"
-spec_f=$(spec_for "$tmpdir/batch-g.txt" worker:FTheory)
-spec_g=$(spec_for "$tmpdir/batch-g.txt" worker:GTheory)
+write_action_theorem "$project" F '' f_thm 'simp[]'
+write_action_theorem "$project" G F g_thm 'ACCEPT_TAC f_thm'
+exec_action_client action-spec --upload GTheory > "$tmpdir/batch-g.txt"
+spec_f=$(action_field "$tmpdir/batch-g.txt" worker:FTheory 4)
+spec_g=$(action_field "$tmpdir/batch-g.txt" worker:GTheory 4)
 for spec in "$spec_f" "$spec_g" "$spec_a" "$spec_d"; do
   if grep -q 'theorem-checkpoints' "$project/.holbuild/action-specs/$spec"; then
     echo "a default spec disables theorem checkpoints" >&2
@@ -1053,12 +975,12 @@ stale_worker() {
 }
 stale_worker stale-deps MTheory
 stale_worker stale-own MTheory
-hb action-spec --upload MTheory > "$tmpdir/batch-m.txt"
-spec_m=$(spec_for "$tmpdir/batch-m.txt" worker:MTheory)
-key_n=$(key_for "$tmpdir/batch-m.txt" worker:NTheory)
-hb build MTheory > "$tmpdir/remote-m.log" 2>&1 || { cat "$tmpdir/remote-m.log" >&2; exit 1; }
-hb action-spec --upload PTheory > "$tmpdir/batch-p.txt"
-spec_p=$(spec_for "$tmpdir/batch-p.txt" worker:PTheory)
+exec_action_client action-spec --upload MTheory > "$tmpdir/batch-m.txt"
+spec_m=$(action_field "$tmpdir/batch-m.txt" worker:MTheory 4)
+key_n=$(action_field "$tmpdir/batch-m.txt" worker:NTheory 2)
+exec_action_client build MTheory > "$tmpdir/remote-m.log" 2>&1 || { cat "$tmpdir/remote-m.log" >&2; exit 1; }
+exec_action_client action-spec --upload PTheory > "$tmpdir/batch-p.txt"
+spec_p=$(action_field "$tmpdir/batch-p.txt" worker:PTheory 4)
 [[ -n $spec_m && -n $key_n && -n $spec_p ]] || { cat "$tmpdir/batch-m.txt" "$tmpdir/batch-p.txt" >&2; exit 1; }
 
 # The worker's NTheory and MTheory differ from the remote's: it restores the
@@ -1079,7 +1001,7 @@ expect stale-own 0 "spec=$spec_m" "status=cached"
 # the store (the fixture then stops serving it), and takes the store's in the
 # same attempt.  stale_host NAME: a stale worker whose MTheory the cache
 # serves, holding no NTheory.
-key_m=$(key_for "$tmpdir/batch-m.txt" worker:MTheory)
+key_m=$(action_field "$tmpdir/batch-m.txt" worker:MTheory 2)
 ac_m=$(printf 'holbuild-remote-ac-v1\n%s\n' "$key_m" | sha256sum | cut -d' ' -f1)
 stale_host() {
   stale_worker "$1" MTheory
@@ -1101,8 +1023,8 @@ Proof
   simp[]
 QED
 SML
-hb action-spec --upload STheory > "$tmpdir/batch-s.txt"
-spec_s=$(spec_for "$tmpdir/batch-s.txt" worker:STheory)
+exec_action_client action-spec --upload STheory > "$tmpdir/batch-s.txt"
+spec_s=$(action_field "$tmpdir/batch-s.txt" worker:STheory 4)
 [[ -n $spec_s ]] || { cat "$tmpdir/batch-s.txt" >&2; exit 1; }
 rm "$project/src/SScript.sml"
 stale_host stale-host-dep
@@ -1142,8 +1064,8 @@ Proof
 QED
 SML
 stale_worker stale-lib NTheory
-hb action-spec --upload QTheory > "$tmpdir/batch-q.txt"
-spec_q=$(spec_for "$tmpdir/batch-q.txt" worker:QTheory)
+exec_action_client action-spec --upload QTheory > "$tmpdir/batch-q.txt"
+spec_q=$(action_field "$tmpdir/batch-q.txt" worker:QTheory 4)
 [[ -n $spec_q ]] || { cat "$tmpdir/batch-q.txt" >&2; exit 1; }
 worker stale-lib "$spec_q"
 expect stale-lib 0 "spec=$spec_q" "status=built"
@@ -1159,8 +1081,8 @@ Proof
   simp[]
 QED
 SML
-hb action-spec --upload RTheory > "$tmpdir/batch-r.txt"
-spec_r=$(spec_for "$tmpdir/batch-r.txt" worker:RTheory)
+exec_action_client action-spec --upload RTheory > "$tmpdir/batch-r.txt"
+spec_r=$(action_field "$tmpdir/batch-r.txt" worker:RTheory 4)
 [[ -n $spec_r ]] || { cat "$tmpdir/batch-r.txt" >&2; exit 1; }
 old_dat=$(awk '$1 == "blob" && $2 == "dat" { print $3 }' "$tmpdir/worker-stale-deps/actions/$key_n/manifest")
 rm "$tmpdir/worker-stale-deps/blobs/$old_dat"
