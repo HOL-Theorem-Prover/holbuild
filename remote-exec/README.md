@@ -595,7 +595,13 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   `published`, a later build of the theory (and checkout) saves checkpoints,
   the host fails the theory's action for its own reasons or runs out of
   memory for it, quarantines or goes quiet, the coordinator restarts or the
-  11 s pass; then the builds held for it go as at a hold's end. A host whose
+  11 s pass; then the builds held for it go as at a hold's end. When
+  `publication-scope=deps` marks a fresh dependency heap, the coordinator
+  can also hold known siblings with its `deps-key` across checkouts for up
+  to 28 s. It uses that hold while the uploader is a kept host with the
+  best available locality, giving an eligible theory-prefix upload
+  precedence. Each dependency upload's report ends only its own holds.
+  A host whose
   fresh report says `memory_short` holds no build, and its report ends the
   holds waiting for its uploads; one that ran out of memory for a theory's
   action (`memory`, except when Poly/ML's own heap ran out) forgets the
@@ -1217,9 +1223,13 @@ says `checkpoint-target=true` (a record without it counts as a non-target,
 which saves only a failed prefix), and to a `memory` failure a
 `max-heap-mb=<n>` line with the `--max-heap` it ran `exec-action` under.
 A `publication=pending` line says a failed action answered before uploading
-the failed prefix it left (a failed record without it uploaded first; passing
-and interrupted actions publish after their result either way); its worker
-posts `published` (below) when the upload ends. Workers ask for that order
+its saved state. With `publication-scope=deps`, the pending upload covers a
+fresh dependency heap and the coordinator can hold builds with a matching
+`deps-key` for that host. Without the scope line, it covers a failed prefix
+and holds builds of that theory in the same checkout. A failed record without
+`publication=pending` uploads first. Passing and interrupted actions publish
+after their result either way. The worker posts `published` (below) when the
+upload ends. Workers ask for that order
 (`exec-action --answer-before-upload`, releases 0.15.41 and later) unless
 started with `--upload-before-result` (`REMOTE_EXEC_UPLOAD_BEFORE_RESULT=1`),
 which keeps the upload before the result
@@ -1239,7 +1249,7 @@ out.
 `complete` whose record said `publication=pending`, once the upload of its
 saved state finished (`true`) or failed
 
-- 204, also for a token that isn't its theory's pending publication (late,
+- 204, also for a token that isn't a pending publication (late,
   repeated, replaced by a newer one, or from before a restart), which ends
   nothing
 
