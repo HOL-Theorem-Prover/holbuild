@@ -102,7 +102,7 @@ for mode in native steps pipeline-native pipeline-steps; do
   flags=(--no-cache)
   target=ATheory
   [[ "$mode" != native && "$mode" != pipeline-native ]] || flags+=(--skip-proof-steps)
-  [[ "$mode" != steps ]] || flags+=(--trace-steps)
+  [[ "$mode" != steps ]] || flags+=(--trace-steps --checkpoint-seconds 0)
   [[ "$mode" != pipeline-* ]] || target=BTheory
   log="$tmpdir/$mode.log"
   if ! (cd "$tmpdir/$mode" && HOLBUILD_CACHE_TRACE=1 HOLBUILD_ECHO_CHILD_LOGS=1 \
@@ -129,6 +129,7 @@ for proof in hidden nested scoped 'partial\[right\]' local_rec_def; do
   require_grep "holbuild proof-ir before theorem=$proof " "$tmpdir/steps.log"
 done
 require_grep 'holbuild termination condition goal for local_rec_def' "$tmpdir/steps.log"
+require_file "$(find "$tmpdir/steps/.holbuild/checkpoints" -name 'partial_left_*_context.save' -print -quit)"
 require_no_local_checkpoints "$tmpdir/steps"
 
 script="$tmpdir/steps/src/AScript.sml"

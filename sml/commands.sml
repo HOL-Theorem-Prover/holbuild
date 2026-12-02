@@ -198,7 +198,8 @@ fun execution_plan_help () = print
   \  holbuild [GLOBAL OPTIONS] execution-plan THEORY:theorem:NAME\n\
   \  holbuild [GLOBAL OPTIONS] execution-plan THEORY:termination:NAME\n\n\
   \Inspect a theorem or explicit termination proof's proof-step plan.\n\
-  \Without a kind, a theorem takes precedence over a same-name termination proof.\n\n\
+  \For a shared name, look for a top-level theorem, a top-level termination\n\
+  \proof, a theorem in a local block, then a termination proof in a local block.\n\n\
   \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
 
 fun check_help () = print
