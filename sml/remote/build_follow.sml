@@ -41,88 +41,175 @@ fun note_done build_options node_with_input_key add key =
 
 fun is_proof_failure kind = kind = "proof" orelse kind = "tactic-timeout"
 
-fun live {url, tc, project, plan, keys, toolchain_key, jobs, build_options, node_with_input_key,
-          prefetch_keys, deferred, record_pending} batch_keys batch_id =
-  HolbuildRemoteExec.while_followed url batch_id (fn () =>
+fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, node_with_input_key,
+              prefetch_keys, deferred, record_pending, remote_only, build_theory_locally} =
   let
-    val outside_batch =
-      if null batch_keys then []
-      else
-        let val in_batch = Redblackset.addList (Redblackset.empty String.compare, batch_keys)
-        in List.filter (fn key => not (Redblackset.member (in_batch, key))) (!prefetch_keys) end
-    val {add, drain, stop} =
-      HolbuildBuildExec.start_remote_exec_prefetch build_options project node_with_input_key jobs
-        outside_batch
-    val settled =
-      (if null batch_keys then NONE else SOME (HolbuildBuildExec.start_settled_check
-         (HolbuildBuildExec.remote_restore_options true build_options) tc project plan
-         keys toolchain_key jobs batch_keys (!deferred)))
-      handle e => (stop (); raise e)
-    val failure_spans =
-      HolbuildBuildExec.start_remote_failure_spans build_options tc project plan keys toolchain_key batch_keys
-      handle e => (stop (); Option.app (fn {settled, ...} => ignore (settled ())) settled; raise e)
-    val early_diagnoses = ref (Redblackmap.mkDict String.compare)
-    val early_mutex = Mutex.mutex ()
-    fun diagnose_early (key, kind, sha) =
-      case node_with_input_key key of
-          NONE => ()
-        | SOME node =>
-            case HolbuildBuildExec.remote_proof_failure build_options tc project plan keys toolchain_key node
-                   (#spans failure_spans node) {kind = kind, log_sha256 = sha} of
-                NONE => ()
-              | SOME e =>
-                  let val msg = HolbuildBuildExec.build_error_message e
-                  in
-                    Mutex.lock early_mutex;
-                    early_diagnoses := Redblackmap.insert (!early_diagnoses, key, (sha, e));
-                    Mutex.unlock early_mutex;
-                    !HolbuildStatus.command_failure (HolbuildBuildPlan.logical_name node, msg);
-                    if HolbuildStatus.json_mode () then ()
-                    else HolbuildStatus.message_stderr ("holbuild: " ^ msg ^ "\n")
-                  end
-    val early_pool = HolbuildBuildExec.start_background_pool 2 diagnose_early
-    val early_queued = ref (Redblackset.empty String.compare)
-    fun early (key, sha) =
-      case Redblackmap.peek (!early_diagnoses, key) of
-          SOME (diagnosed_sha, e) => if diagnosed_sha = sha then SOME e else NONE
-        | NONE => NONE
-    val following = ref true
-    (* The heap may not grow again during follow, so reclaim the
-       planning and export garbage once the background reads finish. *)
-    val _ = Thread.fork (fn () =>
-      (drain (); Option.app (fn {drain, ...} => drain ()) settled; #drain failure_spans ();
-       if !following then PolyML.fullGC () else ()), [])
-    fun stop_all () =
-      (following := false; stop (); Option.map (fn {settled, ...} => settled ()) settled)
-    (* These writes can overlap the background reads. *)
-    fun stop_on_error e = (ignore (stop_all ()); #stop early_pool (); #stop failure_spans (); raise e)
-    val _ = record_pending () handle e => stop_on_error e
-    val follow_start = Time.now ()
-    val failure_seen = ref false
-    fun note_first_failure () =
-      if !failure_seen then ()
-      else
-        (failure_seen := true;
-         HolbuildToolchain.append_timing
-           (HolbuildToolchain.phase_line_milliseconds
-              {name = "remote_exec.first_failure", status = "ok",
-               ms = Time.toMilliseconds (Time.- (Time.now (), follow_start)), fields = []}))
-    fun queue_failure (key, kind, sha) =
-      if is_proof_failure kind andalso
-         not (Redblackset.member (!early_queued, key))
-      then (early_queued := Redblackset.add (!early_queued, key); #add early_pool (key, kind, sha))
-      else ()
+    fun diagnose_proof node spans kind sha =
+      HolbuildBuildExec.remote_proof_failure build_options tc project plan keys toolchain_key node
+        spans {kind = kind, log_sha256 = sha}
+    fun worker_failure name kind = name ^ " failed on a remote worker: " ^ kind
+    val missing_log = "could not fetch the failed theory's build log"
+    fun warn_log detail = HolbuildBuildExec.warn ("remote execution: " ^ missing_log ^ detail)
+    fun proof_failed reason failures spans early restore_finished_logs later =
+      let
+        val _ = HolbuildStatus.message_stderr ("holbuild: remote execution: " ^ reason ^ "\n")
+        val needs_local = ref false
+        fun diagnose ({input_key, kind, log_sha256, ...} : HolbuildRemoteExec.action_failure) =
+          case node_with_input_key input_key of
+              NONE => (NONE, input_key, HolbuildBuildExec.Error ("failed remote action " ^ input_key ^ ": " ^ kind), false)
+            | SOME node =>
+                let
+                  val name = HolbuildBuildPlan.logical_name node
+                  val is_proof = is_proof_failure kind
+                  val previous = if is_proof then Option.mapPartial (fn sha => early (input_key, sha)) log_sha256 else NONE
+                  val error =
+                    case previous of
+                        SOME _ => previous
+                      | NONE =>
+                          Option.mapPartial (fn sha =>
+                            if is_proof then diagnose_proof node (spans node) kind sha
+                            else Option.map (fn path => HolbuildBuildExec.error_with_captured_output
+                                       (worker_failure name kind) (SOME (HolbuildBuildExec.RetainedLog path)))
+                                   (HolbuildBuildExec.fetch_remote_build_log project node sha)) log_sha256
+                  fun without_log () =
+                    let val e = HolbuildBuildExec.Error (missing_log ^ ": " ^ name ^ " (" ^ kind ^ ")")
+                    in
+                      if remote_only then (needs_local := true; e)
+                      else if is_proof then
+                        (warn_log ("; building " ^ name ^ " locally");
+                         (HolbuildStatus.reporting_finished_only (fn () => build_theory_locally name);
+                          HolbuildBuildExec.Error (name ^ " failed remotely: " ^ kind))
+                         handle Thread.Interrupt => raise Thread.Interrupt | e => e)
+                      else e
+                    end
+                in
+                  (SOME (HolbuildBuildPlan.key node), name,
+                   case error of SOME e => e | NONE => without_log (),
+                   Option.isSome previous andalso not (HolbuildStatus.json_mode ()))
+                end
+        val diagnosed = map diagnose failures
+        val later_errors = later ()
+        val _ = restore_finished_logs ()
+        fun report (SOME key, name, e, _) =
+              HolbuildStatus.report_remote_failure key name (HolbuildBuildExec.build_error_message e)
+                (HolbuildBuildExec.build_error_debug_artifacts e)
+          | report (NONE, _, _, _) = ()
+        fun final_error (_, name, e, printed) =
+          (name, if printed then HolbuildBuildExec.Error (HolbuildStatus.failure_brief (HolbuildBuildExec.build_error_message e))
+                 else e)
+      in
+        List.app report diagnosed;
+        HolbuildHolSharedCache.local_build_needed := (!needs_local orelse !HolbuildHolSharedCache.local_build_needed);
+        HolbuildBuildExec.raise_build_failures (map final_error diagnosed @ later_errors)
+      end
+
+    fun report_failed_log ({input_key, theory, log_sha256, ...} : HolbuildRemoteExec.action_failure) =
+      Option.app (fn sha =>
+        let fun warn reason = warn_log (": " ^ input_key ^ ": " ^ reason)
+        in
+          (case node_with_input_key input_key of
+               NONE => HolbuildBuildExec.report_batch_log project theory sha
+             | SOME node =>
+                 case HolbuildBuildExec.fetch_remote_build_log project node sha of
+                     NONE => warn_log (": " ^ HolbuildBuildPlan.logical_name node)
+                   | SOME path => HolbuildStatus.message_stderr (HolbuildBuildExec.child_log_detail path ^ "\n"))
+          handle HolbuildRemoteCache.Unavailable reason => warn reason
+               | HolbuildBuildExec.Error reason => warn reason
+               | OS.SysErr (reason, _) => warn reason
+               | e as IO.Io _ => warn (General.exnMessage e)
+        end) log_sha256
+
+    fun report_failed_theory ({input_key, kind, ...} : HolbuildRemoteExec.action_failure) =
+      Option.app (fn node =>
+        let val name = HolbuildBuildPlan.logical_name node
+        in HolbuildStatus.report_remote_failure (HolbuildBuildPlan.key node) name
+             (worker_failure name kind) HolbuildStatus.no_debug_artifacts
+        end) (node_with_input_key input_key)
+
+    fun follow_live batch_keys batch_id =
+      HolbuildRemoteExec.while_followed url batch_id (fn () =>
+      let
+        val outside_batch =
+          if null batch_keys then []
+          else
+            let val in_batch = Redblackset.addList (Redblackset.empty String.compare, batch_keys)
+            in List.filter (fn key => not (Redblackset.member (in_batch, key))) (!prefetch_keys) end
+        val {add, drain, stop} =
+          HolbuildBuildExec.start_remote_exec_prefetch build_options project node_with_input_key jobs
+            outside_batch
+        val settled =
+          (if null batch_keys then NONE else SOME (HolbuildBuildExec.start_settled_check
+             (HolbuildBuildExec.remote_restore_options true build_options) tc project plan
+             keys toolchain_key jobs batch_keys (!deferred)))
+          handle e => (stop (); raise e)
+        val failure_spans =
+          HolbuildBuildExec.start_remote_failure_spans build_options tc project plan keys toolchain_key batch_keys
+          handle e => (stop (); Option.app (fn {settled, ...} => ignore (settled ())) settled; raise e)
+        val early_diagnoses = ref (Redblackmap.mkDict String.compare)
+        val early_mutex = Mutex.mutex ()
+        fun diagnose_early (key, kind, sha) =
+          case node_with_input_key key of
+              NONE => ()
+            | SOME node =>
+                case diagnose_proof node (#spans failure_spans node) kind sha of
+                    NONE => ()
+                  | SOME e =>
+                      let val msg = HolbuildBuildExec.build_error_message e
+                      in
+                        Mutex.lock early_mutex;
+                        early_diagnoses := Redblackmap.insert (!early_diagnoses, key, (sha, e));
+                        Mutex.unlock early_mutex;
+                        !HolbuildStatus.command_failure (HolbuildBuildPlan.logical_name node, msg);
+                        if HolbuildStatus.json_mode () then ()
+                        else HolbuildStatus.message_stderr ("holbuild: " ^ msg ^ "\n")
+                      end
+        val early_pool = HolbuildBuildExec.start_background_pool 2 diagnose_early
+        val early_queued = ref (Redblackset.empty String.compare)
+        fun early (key, sha) =
+          case Redblackmap.peek (!early_diagnoses, key) of
+              SOME (diagnosed_sha, e) => if diagnosed_sha = sha then SOME e else NONE
+            | NONE => NONE
+        val following = ref true
+        (* The heap may not grow again during follow, so reclaim the
+           planning and export garbage once the background reads finish. *)
+        val _ = Thread.fork (fn () =>
+          (drain (); Option.app (fn {drain, ...} => drain ()) settled; #drain failure_spans ();
+           if !following then PolyML.fullGC () else ()), [])
+        fun stop_all () =
+          (following := false; stop (); Option.map (fn {settled, ...} => settled ()) settled)
+        (* These writes can overlap the background reads. *)
+        fun stop_on_error e = (ignore (stop_all ()); #stop early_pool (); #stop failure_spans (); raise e)
+        val _ = record_pending () handle e => stop_on_error e
+        val follow_start = Time.now ()
+        val failure_seen = ref false
+        fun note_first_failure () =
+          if !failure_seen then ()
+          else
+            (failure_seen := true;
+             HolbuildToolchain.append_timing
+               (HolbuildToolchain.phase_line_milliseconds
+                  {name = "remote_exec.first_failure", status = "ok",
+                   ms = Time.toMilliseconds (Time.- (Time.now (), follow_start)), fields = []}))
+        fun queue_failure (key, kind, sha) =
+          if is_proof_failure kind andalso
+             not (Redblackset.member (!early_queued, key))
+          then (early_queued := Redblackset.add (!early_queued, key); #add early_pool (key, kind, sha))
+          else ()
+      in
+        let
+          val {result, logs, seen, misfit} =
+            collect url batch_id
+              {on_done = note_done build_options node_with_input_key add, note_failure = note_first_failure,
+               on_failure = queue_failure}
+          val settled = HolbuildToolchain.time_phase "remote_exec.settled" stop_all
+        in
+          #drain early_pool ();
+          (result, logs, seen, misfit, settled, failure_spans, early)
+        end
+        handle e => stop_on_error e
+      end)
   in
-    let
-      val {result, logs, seen, misfit} =
-        collect url batch_id
-          {on_done = note_done build_options node_with_input_key add, note_failure = note_first_failure,
-           on_failure = queue_failure}
-      val settled = HolbuildToolchain.time_phase "remote_exec.settled" stop_all
-    in
-      #drain early_pool ();
-      (result, logs, seen, misfit, settled, failure_spans, early)
-    end
-    handle e => stop_on_error e
-  end)
+    {follow_live = follow_live, proof_failed = proof_failed,
+     report_failed_log = report_failed_log, report_failed_theory = report_failed_theory}
+  end
 end

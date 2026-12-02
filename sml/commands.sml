@@ -2112,78 +2112,12 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                                                        (#check_only_targets build_options))
                               tc project theory_plan toolchain_key jobs)
               end
-            (* Diagnose every final failure. A missing proof log retains the
-               single-theory diagnostic fallback.  EARLY gives the diagnostic
-               of a proof that follow diagnosed as it failed, given its input
-               key and log; text mode printed it then, so the error here only
-               names it. *)
-            fun proof_failed reason (failures : HolbuildRemoteExec.action_failure list) spans early restore_finished_logs later =
-              let
-                val _ = HolbuildStatus.message_stderr ("holbuild: remote execution: " ^ reason ^ "\n")
-                val needs_local = ref false
-                fun diagnose ({input_key, kind, log_sha256, ...} : HolbuildRemoteExec.action_failure) =
-                  case node_with_input_key input_key of
-                      NONE => (NONE, input_key, HolbuildBuildExec.Error ("failed remote action " ^ input_key ^ ": " ^ kind), false)
-                    | SOME node =>
-                        let
-                          val name = HolbuildBuildPlan.logical_name node
-                          val is_proof = HolbuildRemoteBuildFollow.is_proof_failure kind
-                          val shown =
-                            case log_sha256 of
-                                SOME sha => is_proof andalso Option.isSome (early (input_key, sha))
-                              | NONE => false
-                          val error =
-                            case log_sha256 of
-                                NONE => NONE
-                              | SOME sha =>
-                                  if shown then early (input_key, sha)
-                                  else if is_proof then
-                                    HolbuildBuildExec.remote_proof_failure build_options tc project plan keys toolchain_key node
-                                      (spans node) {kind = kind, log_sha256 = sha}
-                                  else
-                                    Option.map (fn path => HolbuildBuildExec.error_with_captured_output
-                                      (name ^ " failed on a remote worker: " ^ kind)
-                                      (SOME (HolbuildBuildExec.RetainedLog path)))
-                                      (HolbuildBuildExec.fetch_remote_build_log project node sha)
-                        in
-                          (SOME (HolbuildBuildPlan.key node), name,
-                           case error of
-                               SOME e => e
-                             | NONE =>
-                                 let val msg = "could not fetch the failed theory's build log: " ^ name ^ " (" ^ kind ^ ")"
-                                 in
-                                   if remote_only then
-                                     (needs_local := true; HolbuildBuildExec.Error msg)
-                                   else if is_proof then
-                                     (HolbuildBuildExec.warn ("remote execution: could not fetch the failed theory's build log; building " ^ name ^ " locally");
-                                      (HolbuildStatus.reporting_finished_only (fn () => build_theory_locally name);
-                                       HolbuildBuildExec.Error (name ^ " failed remotely: " ^ kind))
-                                      handle Thread.Interrupt => raise Thread.Interrupt
-                                           | e => e)
-                                   else HolbuildBuildExec.Error msg
-                                 end,
-                           shown andalso not (HolbuildStatus.json_mode ()))
-                        end
-                val diagnosed = map diagnose failures
-                val later_errors = later ()
-                val _ = restore_finished_logs ()
-                fun report (SOME key, name, e, _) =
-                      HolbuildStatus.report_remote_failure key name (HolbuildBuildExec.build_error_message e)
-                        (HolbuildBuildExec.build_error_debug_artifacts e)
-                  | report (NONE, _, _, _) = ()
-                fun final_error (_, name, e, printed) =
-                  (name, if printed then HolbuildBuildExec.Error (HolbuildStatus.failure_brief (HolbuildBuildExec.build_error_message e))
-                         else e)
-              in
-                List.app report diagnosed;
-                HolbuildHolSharedCache.local_build_needed :=
-                  (!needs_local orelse !HolbuildHolSharedCache.local_build_needed);
-                HolbuildBuildExec.raise_build_failures (map final_error diagnosed @ later_errors)
-              end
-            val follow_live = HolbuildRemoteBuildFollow.live
-              {url = url, tc = tc, project = project, plan = plan, keys = keys, toolchain_key = toolchain_key,
-               jobs = jobs, build_options = build_options, node_with_input_key = node_with_input_key,
-               prefetch_keys = prefetch_keys, deferred = deferred, record_pending = record_pending}
+            val {follow_live, proof_failed, report_failed_log, report_failed_theory} =
+              HolbuildRemoteBuildFollow.for_plan
+                {url = url, tc = tc, project = project, plan = plan, keys = keys, toolchain_key = toolchain_key,
+                 jobs = jobs, build_options = build_options, node_with_input_key = node_with_input_key,
+                 prefetch_keys = prefetch_keys, deferred = deferred, record_pending = record_pending,
+                 remote_only = remote_only, build_theory_locally = build_theory_locally}
             fun follow in_batch batch_id =
               case !fast_collected of
                   SOME (followed, {result, logs, seen, misfit, done}) =>
@@ -2196,39 +2130,6 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
                         Option.map (fn {settled, ...} => timed_phase "remote_exec.settled" settled) fast_settled,
                         {spans = fn _ => NONE, drain = fn () => (), stop = fn () => ()}, fn _ => NONE))
                 | NONE => follow_live in_batch batch_id
-            fun report_failed_log ({input_key, theory, log_sha256, ...} : HolbuildRemoteExec.action_failure) =
-              case log_sha256 of
-                  NONE => ()
-                | SOME sha =>
-                    let
-                      fun warn_log reason =
-                        HolbuildBuildExec.warn ("remote execution: could not fetch the failed theory's build log: " ^
-                          input_key ^ ": " ^ reason)
-                    in
-                      (case node_with_input_key input_key of
-                           NONE => HolbuildBuildExec.report_batch_log project theory sha
-                         | SOME node =>
-                             case HolbuildBuildExec.fetch_remote_build_log project node sha of
-                                 NONE => HolbuildBuildExec.warn
-                                   ("remote execution: could not fetch the failed theory's build log: " ^
-                                    HolbuildBuildPlan.logical_name node)
-                               | SOME path => HolbuildStatus.message_stderr (HolbuildBuildExec.child_log_detail path ^ "\n"))
-                      handle HolbuildRemoteCache.Unavailable reason => warn_log reason
-                           | HolbuildBuildExec.Error reason => warn_log reason
-                           | OS.SysErr (reason, _) => warn_log reason
-                           | e as IO.Io _ => warn_log (General.exnMessage e)
-                    end
-            (* A theory that failed on a worker other than in a proof, which
-               under --remote-only no local build reports. *)
-            fun report_failed_theory ({input_key, kind, ...} : HolbuildRemoteExec.action_failure) =
-              case node_with_input_key input_key of
-                  NONE => ()
-                | SOME node =>
-                    let val name = HolbuildBuildPlan.logical_name node
-                    in
-                      HolbuildStatus.report_remote_failure (HolbuildBuildPlan.key node) name
-                        (name ^ " failed on a remote worker: " ^ kind) HolbuildStatus.no_debug_artifacts
-                    end
             (* Restores what the remote cache holds, and nothing else: after a
                batch failed, the build must not retry its failed theories.  It
                reports only what it restores: the failures are the batch's.
