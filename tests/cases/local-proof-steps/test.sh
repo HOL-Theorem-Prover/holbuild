@@ -61,9 +61,9 @@ QED
   end
 in
 Theorem scoped:
-  T /\ T
+  T /\ (1 = 1)
 Proof
-  CONJ_TAC >- local_tac >- ACCEPT_TAC hidden
+  CONJ_TAC >- local_tac >- REFL_TAC
 QED
 Resume partial[right]:
   (event "LOCAL_RIGHT"; local_tac)
@@ -132,7 +132,7 @@ require_grep 'holbuild termination condition goal for local_rec_def' "$tmpdir/st
 require_no_local_checkpoints "$tmpdir/steps"
 
 script="$tmpdir/steps/src/AScript.sml"
-sed 's/CONJ_TAC >- local_tac >- ACCEPT_TAC hidden/CONJ_TAC >- local_tac >- ((fn g => (OS.Process.sleep (Time.fromSeconds 4); ALL_TAC g)) >> ACCEPT_TAC hidden)/' \
+sed 's/CONJ_TAC >- local_tac >- REFL_TAC/CONJ_TAC >- local_tac >- ((fn g => (OS.Process.sleep (Time.fromSeconds 4); ALL_TAC g)) >> REFL_TAC)/' \
   "$project/src/AScript.sml" > "$script"
 timeout_log="$tmpdir/timeout.log"
 if (cd "$tmpdir/steps" && "$HOLBUILD_BIN" build --no-cache ATheory) > "$timeout_log" 2>&1; then
@@ -141,8 +141,10 @@ if (cd "$tmpdir/steps" && "$HOLBUILD_BIN" build --no-cache ATheory) > "$timeout_
 fi
 require_grep 'tactic timed out.*2\.5' "$timeout_log"
 require_grep 'fragment:.*OS.Process.sleep' "$timeout_log"
-require_grep 'failed tactic top input goal:' "$timeout_log"
-require_grep '^T$' "$timeout_log"
+awk '/^failed tactic top input goal:$/ { goal = 1; next }
+     /^(child failure|instrumented log):/ { goal = 0 }
+     goal' "$timeout_log" > "$tmpdir/timeout-goal.log"
+require_grep '^[[:space:]]*1 = 1[[:space:]]*$' "$tmpdir/timeout-goal.log"
 require_grep 'from: theorem-context checkpoint after partial_left_' "$timeout_log"
 require_no_local_checkpoints "$tmpdir/steps"
 
@@ -183,6 +185,18 @@ if (cd "$project" && "$HOLBUILD_BIN" build --no-cache RepeatedTheory) > "$log" 2
 fi
 require_grep "theorem: aux (line $second_aux)" "$log"
 require_grep 'fragment: FAIL_TAC "second aux failed"' "$log"
+
+cat >> "$repeat_script" <<'SML'
+
+Definition aux:
+  repeat_aux n = if n = 0 then 0 else repeat_aux (n - 1)
+Termination
+  WF_REL_TAC `measure I` >> simp []
+End
+SML
+log="$tmpdir/termination-plan.log"
+(cd "$project" && "$HOLBUILD_BIN" execution-plan RepeatedTheory:aux) > "$log" 2>&1
+require_grep 'holbuild proof-ir plan termination RepeatedTheory:aux ' "$log"
 
 cat >> "$repeat_script" <<'SML'
 

@@ -782,37 +782,38 @@ type execution_plan_unit = {kind : string, name : string, tactic_start : int,
 fun theorem_match kind theorem source =
   let
     val text = read_text (#source_path source)
-    fun named_units name in_local units =
-      let val matches = List.filter (fn unit => name unit = theorem) units
-      in case List.filter (not o in_local) matches of [] => matches | top_level => top_level end
+    fun named_units name in_local plan_unit units =
+      let val (outer, inner) =
+        List.partition (not o in_local) (List.filter (fn unit => name unit = theorem) units)
+      in (map plan_unit outer, map plan_unit inner) end
+    fun select label units =
+      case units of
+          [] => NONE
+        | [unit] => SOME (source, unit)
+        | _ => raise Error ("duplicate " ^ label ^ " in " ^ describe_source source ^ ": " ^ theorem)
     val boundaries =
       if kind = SOME "termination" then []
       else HolbuildBuildExec.discover_theorem_boundaries (#source_path source) text
-    val theorem_matches =
-      map (fn ({name, tactic_start, tactic_end, tactic_text, ...} : HolbuildTheoryCheckpoints.boundary) =>
-             {kind = "theorem", name = name, tactic_start = tactic_start,
-              tactic_end = tactic_end, tactic_text = tactic_text})
-          (named_units #name #in_local boundaries)
-    fun termination_match () =
-      let
-        val terminations =
-          HolbuildBuildExec.discover_termination_diagnostics_strict (#source_path source) text
-        val termination_units =
-          map (fn ({name, tactic_start, tactic_end, tactic_text, ...} : HolbuildTheoryCheckpoints.termination) =>
-                 {kind = "termination", name = name, tactic_start = tactic_start,
-                  tactic_end = tactic_end, tactic_text = tactic_text})
-              (named_units #name #in_local terminations)
-      in
-        case termination_units of
-            [] => NONE
-          | [unit] => SOME (source, unit)
-          | _ => raise Error ("duplicate termination proof in " ^ describe_source source ^ ": " ^ theorem)
-      end
+    val (outer_theorems, local_theorems) =
+      named_units #name #in_local
+        (fn ({name, tactic_start, tactic_end, tactic_text, ...} : HolbuildTheoryCheckpoints.boundary) =>
+          {kind = "theorem", name = name, tactic_start = tactic_start,
+           tactic_end = tactic_end, tactic_text = tactic_text}) boundaries
+    fun termination_matches () =
+      if kind = SOME "theorem" then ([], [])
+      else
+        named_units #name #in_local
+          (fn ({name, tactic_start, tactic_end, tactic_text, ...} : HolbuildTheoryCheckpoints.termination) =>
+            {kind = "termination", name = name, tactic_start = tactic_start,
+             tactic_end = tactic_end, tactic_text = tactic_text})
+          (HolbuildBuildExec.discover_termination_diagnostics_strict (#source_path source) text)
   in
-    case theorem_matches of
-        [] => if kind = SOME "theorem" then NONE else termination_match ()
-      | [unit] => SOME (source, unit)
-      | _ => raise Error ("duplicate theorem in " ^ describe_source source ^ ": " ^ theorem)
+    if not (null outer_theorems) then select "theorem" outer_theorems
+    else case termination_matches () of
+        ([], local_terminations) =>
+          if null local_theorems then select "termination proof" local_terminations
+          else select "theorem" local_theorems
+      | (outer_terminations, _) => select "termination proof" outer_terminations
   end
 
 (* The theorem and termination names theorem_match accepts for source. *)
