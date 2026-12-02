@@ -60,14 +60,11 @@ fun list_listing archive_path =
     (* Not beside the archive, whose directory may be read-only. *)
     val listing = HolbuildTempPath.temporary "tar-list"
     fun cleanup () = OS.FileSys.remove listing handle OS.SysErr _ => ()
-    fun read () =
-      let val input = TextIO.openIn listing
-      in TextIO.inputAll input before TextIO.closeIn input end
   in
     (run ("TAR_OPTIONS= tar -tvf " ^ quote archive_path ^
           " --numeric-owner --quoting-style=escape > " ^ quote listing)
          ("could not list tar archive: " ^ archive_path);
-     read () before cleanup ())
+     HolbuildFileUtil.read_text listing before cleanup ())
     handle e => (cleanup (); raise e)
   end
 
