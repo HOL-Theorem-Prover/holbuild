@@ -30,6 +30,7 @@ from helpers import (
     FakeCache,
     Settled,
     ac_key,
+    backdate_leases,
     batch,
     batch_text,
     build,
@@ -37,12 +38,14 @@ from helpers import (
     claim_all,
     claim_named,
     complete,
+    complete_built,
     contention_lines,
     input_key,
     make_host_report,
     make_settings,
     post_claim,
     result,
+    seed_layered_batch,
     spec,
     sql_listener,
     states,
@@ -512,9 +515,8 @@ async def test_child_is_released_only_once_every_parent_key_is_in_the_cache(
 ) -> None:
     batch_id = await submit(http, ["a", "b", "c"], [("c", "a"), ("c", "b")])
     tokens = await claim_all(http, 2)
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, tokens["a"], result("a", "built"))).status_code == 200
-    # "b" reports built, but only "a" answers HEAD: "c" keeps waiting and "b" is built again.
+    await complete_built(http, cache, tokens["a"], "a")
+    # "b" reports built without a cache entry.
     assert (await complete(http, tokens["b"], result("b", "built"))).status_code == 200
     assert await states(http, batch_id) == {"a": "done", "b": "ready", "c": "waiting"}
 
@@ -787,8 +789,7 @@ async def test_expired_lease_returns_the_action_and_drops_the_old_token(
 ) -> None:
     batch_id = await submit(http, ["a"])
     old = await claim_named(http, "a")
-    async with remote_exec_engine.begin() as connection:
-        await connection.execute(sa.text("UPDATE leases SET expires_at = now() - interval '1 second'"))
+    await backdate_leases(remote_exec_engine)
 
     assert (await http.post(f"/v1/work/{old}/heartbeat", headers=WORKER)).status_code == 409
     assert await claim(http) is None  # the sweep, not a claim, returns the action
@@ -798,8 +799,7 @@ async def test_expired_lease_returns_the_action_and_drops_the_old_token(
     assert (await complete(http, old, result("a", "built"))).status_code == 409
     assert (await http.post(f"/v1/work/{new}/heartbeat", headers=WORKER)).status_code == 200
 
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, new, result("a", "built"))).status_code == 200
+    await complete_built(http, cache, new, "a")
     assert (await batch(http, batch_id))["state"] == "done"
 
 
@@ -808,11 +808,7 @@ async def test_a_report_with_an_expired_lease_s_token_naming_another_running_act
 ) -> None:
     batch_id = await submit(http, ["a", "b"])
     tokens = await claim_all(http, 2)
-    async with remote_exec_engine.begin() as connection:
-        await connection.execute(
-            sa.text("UPDATE leases SET expires_at = now() - interval '1 second' WHERE input_key = :key"),
-            {"key": input_key("a")},
-        )
+    await backdate_leases(remote_exec_engine, "a")
     await coordinator.sweep()
 
     assert (await complete(http, tokens["a"], result("b", "built"))).status_code == 409
@@ -829,11 +825,9 @@ async def test_lease_expiring_on_every_attempt_fails_the_batch(
             await post_claim(http, {"tier": "standard", "worker": worker})
         ).json()
         assert claimed["theory"] == "pkg:a"
-        async with remote_exec_engine.begin() as connection:
-            await connection.execute(sa.text("UPDATE leases SET expires_at = now() - interval '1 second'"))
+        await backdate_leases(remote_exec_engine)
         await coordinator.sweep()
         if worker == "w2":
-            # Each retry says which workers lost it.
             action = (await batch(http, batch_id))["actions"][0]
             assert (action["state"], action["last_failure"], action["failure_detail"]) == (
                 "ready", "lease expired", "w1, w2"
@@ -849,11 +843,10 @@ async def test_lease_expiring_on_every_attempt_fails_the_batch(
 async def test_a_lease_whose_claim_never_reached_its_worker_goes_back_when_it_claims_again(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache
 ) -> None:
-    """A worker that gave up waiting for a claim's answer claims again; the lease the answer carried is no attempt."""
     batch_id = await submit(http, ["a"])
     lost = (await claim(http, worker="w9"))["attempt_token"]
 
-    assert await claim(http, "high", worker="w9") is None  # a claim of nothing, but it ends the lease
+    assert await claim(http, "high", worker="w9") is None
     action = (await batch(http, batch_id))["actions"][0]
     assert (action["attempts"], action["last_failure"], action["failure_detail"]) == (
         0, "unavailable", "w9 went on without this lease: its claim's answer or its result was lost"
@@ -861,8 +854,7 @@ async def test_a_lease_whose_claim_never_reached_its_worker_goes_back_when_it_cl
     assert (await http.post(f"/v1/work/{lost}/heartbeat", headers=WORKER)).status_code == 409
     await coordinator.released()
     token = (await claim(http, worker="w9"))["attempt_token"]
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, token, result("a", "built"))).status_code == 200
+    await complete_built(http, cache, token, "a")
     assert (await batch(http, batch_id))["state"] == "done"
 
 
@@ -1055,13 +1047,12 @@ async def test_a_key_another_batch_is_building_is_held_then_done_with_it(
     leader = await submit(http, ["a"])
     token = await claim_named(http, "a")
     ready = await submit(http, ["a", "b"])
-    waiting = await submit(http, ["p", "a", "c"], [("a", "p"), ("c", "a")])  # "a" waits on its parent; "c" on "a"
+    waiting = await submit(http, ["p", "a", "c"], [("a", "p"), ("c", "a")])
 
     await claim_named(http, "b")
     await claim_named(http, "p")
     assert await claim(http) is None
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, token, result("a", "built"))).status_code == 200
+    await complete_built(http, cache, token, "a")
     assert (await states(http, leader), await states(http, ready), await states(http, waiting)) == (
         {"a": "done"}, {"a": "done", "b": "running"}, {"p": "running", "a": "done", "c": "ready"}
     )
@@ -1073,14 +1064,12 @@ async def test_a_key_another_batch_is_building_is_held_then_done_with_it(
 async def test_the_copies_of_a_build_are_done_by_a_release_and_no_claim_takes_one_before(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The completion only queues its copies; a release marks each batch's done, and frees their children."""
     await submit(http, ["a"])
     token = await claim_named(http, "a")
     copies = [await submit(http, ["a", "c"], [("c", "a")]) for _ in range(3)]
     monkeypatch.setattr(coordinator, "request_release", lambda batch_id=None: None)
 
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, token, result("a", "built"))).status_code == 200
+    await complete_built(http, cache, token, "a")
     assert [await states(http, copy) for copy in copies] == [{"a": "ready", "c": "waiting"}] * 3
     assert await claim(http) is None
     await coordinator.release()
@@ -1111,9 +1100,6 @@ async def test_one_release_finishes_the_copies_of_several_builds_in_a_batch_each
 async def test_a_copy_with_another_spec_is_claimed_while_the_build_runs_and_not_done_by_it(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache
 ) -> None:
-    """A forced, traced or untimed build has the same keys as a plain one, but its own spec: the plain build can't
-    finish it, so it doesn't wait for it, as a timed build once waited hours on an untimed one."""
-
     await submit(http, ["a"])
     token = await claim_named(http, "a")
     forced_a = f"action {input_key('a')} {ac_key('a')} {spec('a forced')} pkg:a\n"
@@ -1126,8 +1112,7 @@ async def test_a_copy_with_another_spec_is_claimed_while_the_build_runs_and_not_
         f"action {input_key('p')} {ac_key('p')} {spec('p')} pkg:p\n{forced_a}edge {input_key('a')} {input_key('p')}\n"
     )
 
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, token, result("a", "built"))).status_code == 200
+    await complete_built(http, cache, token, "a")
     await coordinator.release()
     assert (await states(http, ready), await states(http, waiting)) == ({"a": "running"}, {"p": "ready", "a": "waiting"})
 
@@ -1157,13 +1142,12 @@ async def test_a_held_action_is_claimed_once_its_leaders_lease_expires(
     follower = await submit(http, ["a"])
     assert await claim(http) is None
 
-    async with remote_exec_engine.begin() as connection:
-        await connection.execute(sa.text("UPDATE leases SET expires_at = now() - interval '1 second'"))
+    await backdate_leases(remote_exec_engine)
     await claim_named(http, "a")  # before the sweep deletes the expired lease
     assert await states(http, follower) == {"a": "running"}
     await coordinator.sweep()
     assert await states(http, leader) == {"a": "ready"}
-    assert await claim(http) is None  # now the follower's lease holds the leader's retry
+    assert await claim(http) is None
 
 
 async def test_a_held_ready_build_names_the_batch_holding_it_and_when_that_batch_claimed_it(
@@ -1186,7 +1170,6 @@ async def test_a_held_ready_build_names_the_batch_holding_it_and_when_that_batch
 async def test_a_hold_that_starts_ends_or_is_claimed_again_after_ready_reaches_the_event_stream(
     http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Neither the leader's claim, nor the expiry of its lease, nor its claim again writes the held copy's row."""
     coordinator.settings.claim_ranking_seconds = 0
     follower = await submit(http, ["a"])
     reads = 0
@@ -1204,18 +1187,17 @@ async def test_a_hold_that_starts_ends_or_is_claimed_again_after_ready_reaches_t
     async def polled() -> None:
         start = reads
         async with asyncio.timeout(5):
-            while reads < start + 2:  # a poll that began after the write
+            while reads < start + 2:  # Skip a poll already in progress.
                 assert not stream.done()
                 await asyncio.sleep(0.01)
 
     monkeypatch.setattr(coordinator, "changes", counted)
     stream = asyncio.create_task(follow())
     await polled()
-    leader = await submit(http, ["a"], priority="1")  # claimed ahead of the follower's older copy
+    leader = await submit(http, ["a"], priority="1")
     await claim_named(http, "a")
     await polled()
-    async with remote_exec_engine.begin() as connection:
-        await connection.execute(sa.text("UPDATE leases SET expires_at = now() - interval '1 second'"))
+    await backdate_leases(remote_exec_engine)
     await polled()
     expired = await coordinator.get(UUID(follower))  # an expired lease holds nothing, before the sweep deletes it
     assert expired is not None and (expired.actions[0].held_by, expired.actions[0].held_since) == (None, None)
@@ -1453,12 +1435,9 @@ async def test_wakes_pack_compatible_hosts_with_fifo_ties(
 async def test_tail_hosts_empty_once_demand_falls_after_a_peak_ran_every_theory_on_them(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A peak runs the theories on every slot of every host; a smaller stream of the same theories then packs onto
-    the first hosts, and the others reach no leases, so they can scale in, though they hold the theories' contexts
-    (locality steers only hosts below the scale-in line)."""
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)  # only wakes end the waits in time
-    hosts, slots, theories, demand = [f"host-{i}" for i in range(4)], 3, 12, 6  # demand fits the first two hosts
-    running: deque[tuple[str, str, Claim]] = deque()  # host, action name and claim of each lease, oldest first
+    hosts, slots, theories, demand = [f"host-{i}" for i in range(4)], 3, 12, 6
+    running: deque[tuple[str, str, Claim]] = deque()
     claimed: asyncio.Queue[tuple[str, Claim]] = asyncio.Queue()
     waiting: list[asyncio.Task[None]] = []
 
@@ -1480,10 +1459,9 @@ async def test_tail_hosts_empty_once_demand_falls_after_a_peak_ran_every_theory_
     for step in range(48):
         while len(running) >= demand:
             host, name, claim = running.popleft()
-            cache.keys.add(ac_key(name))
-            assert (await complete(http, str(claim.attempt_token), result(name, "built"))).status_code == 200
+            await complete_built(http, cache, str(claim.attempt_token), name)
             waiting.append(asyncio.create_task(free_slot(host)))
-        for host in hosts:  # every host still runs something, so it reports leases and its workers are seen
+        for host in hosts:
             leases = sum(h == host for h, _, _ in running)
             coordinator.report_host(make_host_report(host, leases=leases, rank=1))
             for slot in range(slots):
@@ -1503,13 +1481,10 @@ async def test_tail_hosts_empty_once_demand_falls_after_a_peak_ran_every_theory_
 async def test_a_partly_drained_host_loses_work_to_a_full_one_and_empties(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Scale-in stopped the idle workers of burst host-0, the first in canonical order, and left two running; burst
-    host-1 kept all four. A stream of work that host-1 alone can run then goes to host-1, so host-0 empties and can
-    scale in."""
     burst = ["high", "standard"]
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)  # only wakes end the waits in time
     workers = {"host-0": 2, "host-1": 4}
-    running: deque[tuple[str, str, Claim]] = deque()  # host, action name and claim of each lease, oldest first
+    running: deque[tuple[str, str, Claim]] = deque()
     claimed: asyncio.Queue[tuple[str, Claim]] = asyncio.Queue()
     waiting: list[asyncio.Task[None]] = []
 
@@ -1525,19 +1500,18 @@ async def test_a_partly_drained_host_loses_work_to_a_full_one_and_empties(
         assert claim is not None
         await claimed.put((host, claim))
 
-    for host in ["host-0", "host-1", "host-0", "host-1"]:  # before the hosts are known, so on no scale-in line
+    for host in ["host-0", "host-1", "host-0", "host-1"]:
         await submit(http, [name := f"start-{len(running)}"])
         claim = await coordinator.claim(burst, host, host_id=host, host_rank=1)
         assert claim is not None
         running.append((host, name, claim))
     report()
-    for host in ["host-1", "host-1"]:  # host-1's idle workers wait for work
+    for host in ["host-1", "host-1"]:
         waiting.append(asyncio.create_task(free_slot(host)))
     drained_leases = []
     for step in range(12):
         host, name, claim = running.popleft()
-        cache.keys.add(ac_key(name))
-        assert (await complete(http, str(claim.attempt_token), result(name, "built"))).status_code == 200
+        await complete_built(http, cache, str(claim.attempt_token), name)
         waiting.append(asyncio.create_task(free_slot(host)))
         report()
         await asyncio.sleep(0.05)
@@ -1996,12 +1970,9 @@ async def child_ready(http: httpx.AsyncClient, coordinator: Coordinator, batch_i
 async def test_a_build_a_result_made_ready_waits_for_the_kept_hosts_worker_back_from_it_not_a_tail_hosts_claim(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Between its result and its next claim, host-a's worker neither holds a lease nor waits, but its host keeps the
-    worker's slot below the line, so the child isn't handed to the claim waiting on burst host-b above it."""
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)  # only wakes end the waits in time
     batch_id, parent, tail = await burst_hosts_running_a_parent(http, coordinator)
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, str(parent.attempt_token), result("a", "built"))).status_code == 200
+    await complete_built(http, cache, str(parent.attempt_token), "a")
     await child_ready(http, coordinator, batch_id)
     await asyncio.sleep(0.05)
     assert not tail.done()
@@ -2015,12 +1986,9 @@ async def test_a_build_a_result_made_ready_waits_for_the_kept_hosts_worker_back_
 async def test_a_kept_hosts_worker_that_does_not_come_back_from_its_result_leaves_its_slot_to_a_tail_host(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """host-a's worker stays away past TURNAROUND_SECONDS after its result, so host-a has no slot left for the child,
-    and burst host-b's claim, now below the line, takes it at its recheck."""
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 0.05)
     batch_id, parent, tail = await burst_hosts_running_a_parent(http, coordinator)
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, str(parent.attempt_token), result("a", "built"))).status_code == 200
+    await complete_built(http, cache, str(parent.attempt_token), "a")
     await child_ready(http, coordinator, batch_id)
     await asyncio.sleep(0.2)
     assert not tail.done()
@@ -2839,45 +2807,20 @@ async def test_a_peak_below_the_hint_writes_nothing(
 async def test_releasing_reads_each_selected_actions_edges_by_key(
     coordinator: Coordinator, remote_exec_engine: Any
 ) -> None:
-    """Finding the releasable actions and recounting a completed action's children read a few pages per action,
-    even in a batch the database's statistics don't know yet, as after every submit."""
     old, new = uuid4(), uuid4()
     width, layers, parents = 10, 20, 5
 
-    async def add(connection: Any, batch_id: UUID) -> None:
-        values = {"id": batch_id, "width": width, "parents": parents, "n": width * layers}
-        await connection.execute(
-            sa.text("INSERT INTO batches (id, state, profile) VALUES (:id, 'running', 'default')"), values
-        )
-        await connection.execute(
-            sa.text(
-                "INSERT INTO actions (batch_id, input_key, ac_key, spec_sha256, theory, remaining_deps, state, tier) "
-                "SELECT :id, 'k' || g, 'ac' || g, 's', 'pkg:t' || g, CASE WHEN g < :width THEN 0 ELSE :parents END, "
-                "'waiting', 'standard' FROM generate_series(0, :n - 1) g"
-            ),
-            values,
-        )
-        await connection.execute(  # each action after the first layer has parents in the layer before it
-            sa.text(
-                "INSERT INTO edges (batch_id, input_key, parent_key) "
-                "SELECT :id, 'k' || g, 'k' || ((g / :width - 1) * :width + (g + p) % :width) "
-                "FROM generate_series(:width, :n - 1) g, generate_series(0, :parents - 1) p"
-            ),
-            values,
-        )
-
     async with remote_exec_engine.begin() as connection:  # autovacuum can't see this transaction
         await connection.execute(sa.text("SET LOCAL statement_timeout = '10s'"))  # the old plans run for minutes
-        await add(connection, old)
+        await seed_layered_batch(connection, old, width=width, layers=layers, parents=parents)
         await connection.execute(sa.text("ANALYZE"))
-        await add(connection, new)
+        await seed_layered_batch(connection, new, width=width, layers=layers, parents=parents)
         roots = [f"k{i}" for i in range(width)]
         await connection.execute(
             sa.text("UPDATE actions SET state = 'done' WHERE batch_id = :id AND input_key = ANY(:keys)"),
             {"id": new, "keys": roots},
         )
         for query, parameters in [
-            # Leaves the roots' children releasable, so RELEASABLE looks up their parents.
             (coordinator_module.REFRESH_CHILDREN, {"batch_id": new, "keys": roots}),
             (coordinator_module.RELEASABLE_BATCH, {"batch_id": new}),
         ]:
@@ -3174,8 +3117,7 @@ async def test_a_memory_attempt_is_logged_with_its_host_and_its_retry_with_how_i
                     phase_ms="resctxn:1,resboundary:7")
     assert (await complete(http, failed["attempt_token"], record)).status_code == 200
     token = await claim_named(http, "a", "high")
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, token, result("a", "built"))).status_code == 200
+    await complete_built(http, cache, token, "a")
 
     assert memory_lines(caplog) == [
         f"memory attempt batch={batch_id} theory=pkg:a input_key={input_key('a')} attempt=1/3 retry=1 tier=standard "
@@ -3227,15 +3169,12 @@ async def test_a_memory_retry_held_back_for_an_input_the_batch_still_builds_logs
     tokens = await claim_all(http, 2)
     first = result("a", "failed", "memory", memory_cause="poly-out-of-store", max_heap_mb="12000")
     assert (await complete(http, tokens["a"], first)).status_code == 200
-    # The retry finds "x", still running, missing: that costs it no attempt.
     token = await claim_named(http, "a", "high")
     record = result("a", "failed", "input-missing", missing=f"theory {input_key('x')}")
     assert (await complete(http, token, record)).status_code == 200
-    cache.keys.add(ac_key("x"))
-    assert (await complete(http, tokens["x"], result("x", "built"))).status_code == 200
+    await complete_built(http, cache, tokens["x"], "x")
     token = await claim_named(http, "a", "high")
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, token, result("a", "built"))).status_code == 200
+    await complete_built(http, cache, token, "a")
 
     assert [line for line in memory_lines(caplog) if line.startswith("memory retry outcome")] == [
         f"memory retry outcome batch={batch_id} theory=pkg:a attempt=2 after=1 status=built failure=-"
@@ -3252,14 +3191,11 @@ async def test_a_memory_retry_whose_lease_expires_logs_that_as_its_outcome(
     first = result("a", "failed", "memory", memory_cause="poly-out-of-store", max_heap_mb="12000")
     assert (await complete(http, token, first)).status_code == 200
     await claim_named(http, "a", "high")
-    async with remote_exec_engine.begin() as connection:
-        await connection.execute(sa.text("UPDATE leases SET expires_at = now() - interval '1 second'"))
+    await backdate_leases(remote_exec_engine)
     await coordinator.sweep()
     token = await claim_named(http, "a", "high")
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, token, result("a", "built"))).status_code == 200
+    await complete_built(http, cache, token, "a")
 
-    # The expiry cost the retry's attempt, so the build after it isn't the retry's outcome.
     assert [line for line in memory_lines(caplog) if line.startswith("memory retry outcome")] == [
         f"memory retry outcome batch={batch_id} theory=pkg:a attempt=2 after=1 status=failed failure=lease-expired"
     ]
@@ -3402,8 +3338,7 @@ async def test_independent_failures_and_success_finish_before_the_batch_fails(
     assert (await http.post(f"/v1/work/{tokens['b']}/heartbeat", headers=WORKER)).status_code == 200
     assert (await complete(http, tokens["b"], result("b", "failed", "tactic-timeout"))).status_code == 200
     assert (await batch(http, batch_id))["state"] == "running"
-    cache.keys.add(ac_key("e"))
-    assert (await complete(http, tokens["e"], result("e", "built"))).status_code == 200
+    await complete_built(http, cache, tokens["e"], "e")
     assert (await batch(http, batch_id))["state"] == "running"
     await build(http, cache, "f")
     status = await batch(http, batch_id)
@@ -3442,9 +3377,6 @@ async def test_failed_requeued_parent_revokes_running_descendants(
 
 
 async def test_skipping_reads_each_descendants_children_by_key(remote_exec_engine: Any) -> None:
-    """Skipping a failed action's descendants handles about as many rows as they have edges, even in a batch the
-    database's statistics don't know yet, as after every submit: not the batch's edges per descendant, as when the
-    descendants were joined with every edge, tens of seconds under the batch's lock for a gate's batch."""
     old, new = uuid4(), uuid4()
     width, layers, parents = 32, 40, 5
     n = width * layers
@@ -3454,40 +3386,17 @@ async def test_skipping_reads_each_descendants_children_by_key(remote_exec_engin
         frontier = {child for child, parent in edges if parent in frontier} - descendants
         descendants |= frontier
 
-    async def add(connection: Any, batch_id: UUID) -> None:
-        values = {"id": batch_id, "width": width, "parents": parents, "n": n}
-        await connection.execute(
-            sa.text("INSERT INTO batches (id, state, profile) VALUES (:id, 'running', 'default')"), values
-        )
-        await connection.execute(
-            sa.text(
-                "INSERT INTO actions (batch_id, input_key, ac_key, spec_sha256, theory, remaining_deps, state, tier) "
-                "SELECT :id, 'k' || g, 'ac' || g, 's', 'pkg:t' || g, CASE WHEN g < :width THEN 0 ELSE :parents END, "
-                "CASE WHEN g < :width THEN 'running' ELSE 'waiting' END, 'standard' FROM generate_series(0, :n - 1) g"
-            ),
-            values,
-        )
-        await connection.execute(  # each action after the first layer has parents in the layer before it
-            sa.text(
-                "INSERT INTO edges (batch_id, input_key, parent_key) "
-                "SELECT :id, 'k' || g, 'k' || ((g / :width - 1) * :width + (g + p) % :width) "
-                "FROM generate_series(:width, :n - 1) g, generate_series(0, :parents - 1) p"
-            ),
-            values,
-        )
-
     def handled(plan: dict[str, Any]) -> int:
         return plan["Actual Rows"] * plan["Actual Loops"] + sum(handled(p) for p in plan.get("Plans", []))
 
     async with remote_exec_engine.begin() as connection:  # autovacuum can't see this transaction
         await connection.execute(sa.text("SET LOCAL statement_timeout = '10s'"))
-        await add(connection, old)  # analyzed while it runs, then built
+        await seed_layered_batch(connection, old, width=width, layers=layers, parents=parents, roots_running=True)
         await connection.execute(sa.text("ANALYZE"))
         await connection.execute(sa.text("UPDATE batches SET state = 'done' WHERE id = :id"), {"id": old})
         await connection.execute(sa.text("UPDATE actions SET state = 'done' WHERE batch_id = :id"), {"id": old})
-        await add(connection, new)
-        # Planned as for a large edges table, where a join of a step's descendants with the edges of a batch the
-        # statistics put at one edge became a nested loop over all of its edges per step.
+        await seed_layered_batch(connection, new, width=width, layers=layers, parents=parents, roots_running=True)
+        # Model the nested-loop plan chosen when the planner undercounts edges.
         await connection.execute(sa.text("SET LOCAL enable_hashjoin = off"))
         await connection.execute(sa.text("SET LOCAL enable_mergejoin = off"))
         query = coordinator_module.SKIP_DESCENDANTS
@@ -4665,8 +4574,7 @@ async def test_run_claims_take_the_slot_an_expired_run_lease_freed(
     await submit(http, ["run-a", "run-b"], **{"class": "run"})
     await claim_named(http, "run-a")
     assert await claim(http) is None
-    async with coordinator.engine.begin() as connection:
-        await connection.execute(sa.text("UPDATE leases SET expires_at = now() - interval '1 second'"))
+    await backdate_leases(coordinator.engine)
     await coordinator.expire_leases()
     assert await claim(http) is not None
 
@@ -4962,8 +4870,7 @@ async def test_expired_run_attempt_fails_only_its_action(http: httpx.AsyncClient
     token = await claim_named(http, "a")
     assert (await complete(http, token, result("a", "failed", "toolchain", detail="clone failed"))).status_code == 200
     await claim_named(http, "a", worker="w1")
-    async with coordinator.engine.begin() as connection:
-        await connection.execute(sa.text("UPDATE leases SET expires_at = now() - interval '1 second'"))
+    await backdate_leases(coordinator.engine)
     await coordinator.expire_leases()
     status = await batch(http, batch_id)
     assert status["state"] == "running"
