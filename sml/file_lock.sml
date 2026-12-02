@@ -5,7 +5,6 @@ structure FS = OS.FileSys
 exception Error of string
 datatype t = FileLock of {fd : Posix.IO.file_desc, path : string}
 val exists = HolbuildFileUtil.path_exists
-val ensure_dir = HolbuildFileUtil.ensure_dir
 fun read_text path = let val f = TextIO.openIn path fun close () = TextIO.closeIn f handle _ => () in (TextIO.inputAll f before close ()) handle e => (close (); raise e) end
 fun write_text path text = let val f = TextIO.openOut path fun close () = TextIO.closeOut f handle _ => () in (HolbuildBoundedOutput.text (f, text); close ()) handle e => (close (); raise e) end
 (* Write through an already-held descriptor. Opening and closing the path again
@@ -77,13 +76,20 @@ fun lock_holder_pid {path} =
   let val fd = open_lock_file path in blocking_lock_owner fd before close_fd fd end
   handle OS.SysErr _ => NONE
 fun try_acquire_path {path, obsolete_kind} =
-  let val _ = ensure_dir (Path.dir path) val _ = Option.app (fn kind => remove_obsolete_lock_dir kind path) obsolete_kind val fd = open_lock_file path val _ = set_close_on_exec fd
+  let
+    val _ = HolbuildFileUtil.ensure_parent path
+    val _ = Option.app (fn kind => remove_obsolete_lock_dir kind path) obsolete_kind
+    val fd = open_lock_file path
+    val _ = set_close_on_exec fd
   in if try_lock_fd fd then SOME (FileLock {fd = fd, path = path}) else (close_fd fd; NONE) end
   handle OS.SysErr (msg, _) => raise Error ("could not acquire lock: " ^ path ^ ": " ^ msg)
 (* fcntl locks belong to the process and are dropped when it closes any
    descriptor for the file, so callers must not acquire the same path twice. *)
 fun acquire_path_wait ltype path =
-  let val _ = ensure_dir (Path.dir path) val fd = open_lock_file path val _ = set_close_on_exec fd
+  let
+    val _ = HolbuildFileUtil.ensure_parent path
+    val fd = open_lock_file path
+    val _ = set_close_on_exec fd
   in (wait_lock_fd ltype fd; FileLock {fd = fd, path = path}) handle e => (close_fd fd; raise e) end
   handle OS.SysErr (msg, _) => raise Error ("could not acquire lock: " ^ path ^ ": " ^ msg)
 (* Blocks until no other process holds an exclusive lock on the path. *)

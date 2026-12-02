@@ -578,7 +578,7 @@ type context =
    targets : string list}
 
 fun write_record path text =
-  (HolbuildDependencies.ensure_dir (OS.Path.dir path);
+  (HolbuildFileUtil.ensure_parent path;
    SC.write_text_atomically path text)
 
 (* The records in DIR, newest first. *)
