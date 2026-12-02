@@ -2088,6 +2088,10 @@ class Coordinator:
         kept: Callable[[str], bool],
         above: int | None = None,
     ) -> Claim | None:
+        """Try candidates in priority order across tiers, above the competing build if supplied.
+
+        Recheck under the batch lock. At the cap, unfinished parents must all have published outlines.
+        """
         disconnected = ctx.disconnected
         for batch_id, tier in dict.fromkeys(
             (b, t) for b, _, t, priority, *_ in read.candidates if t in tiers and (above is None or priority > above)
