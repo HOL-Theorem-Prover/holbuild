@@ -2348,6 +2348,12 @@ fun plain_file_name name =
 val theory_child_oom_score = 200
 val ahead_child_oom_score = 700
 
+fun admission_totals () = (!HolbuildMachineMemory.admissions, !HolbuildMachineMemory.admission_ms)
+
+fun admission_since (count_before, ms_before) =
+  let val (count, ms) = admission_totals ()
+  in (count - count_before, ms - ms_before) end
+
 fun run_hol_files_to_log_with_failure ready tc load_context oom_score stage workdir context files log_name current_log error_message =
   let
     val log = Path.concat(stage, log_name)
@@ -2360,14 +2366,13 @@ fun run_hol_files_to_log_with_failure ready tc load_context oom_score stage work
     val _ = last_child_end := NONE
     (* The child is the only one this process admits meanwhile: a load
        ahead's driver starts none while its child runs. *)
-    val admissions_before = !HolbuildMachineMemory.admissions
-    val admission_before = !HolbuildMachineMemory.admission_ms
+    val before_run = admission_totals ()
     fun start_at_admission () =
-      let val admission = !HolbuildMachineMemory.admission_ms - admission_before
+      let val (count, ms) = admission_since before_run
       in
-        last_child_start := Option.map (fn start => start + admission) (!last_child_start);
-        hol_children_admitted := !hol_children_admitted + !HolbuildMachineMemory.admissions - admissions_before;
-        hol_children_admission_ms := !hol_children_admission_ms + admission
+        last_child_start := Option.map (fn start => start + ms) (!last_child_start);
+        hol_children_admitted := !hol_children_admitted + count;
+        hol_children_admission_ms := !hol_children_admission_ms + ms
       end
     val tool_env =
       (case !tool_cache_dir of SOME dir => ["HOLBUILD_TOOL_CACHE_DIR=" ^ dir] | NONE => []) @
@@ -5533,6 +5538,7 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
     fun observe_failure report run =
       let
         val _ = (remove_file ready; remove_file (ready ^ ".reported"))
+        val before_run = admission_totals ()
         val child = start_in_background run
         fun observe () =
           if #done child () then ()
@@ -5547,7 +5553,8 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
                   else
                     case describe_failure msg of
                         Error detail => report {ready = ready, log = build_log, resume = resume,
-                                                detail = detail, timed_out = file_exists timeout_marker}
+                                                detail = detail, timed_out = file_exists timeout_marker,
+                                                admission = admission_since before_run}
                       | _ => ()
                 end
               val _ = report_if_final () handle e =>
@@ -15062,6 +15069,7 @@ fun restore_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
       in
         (* The family lease keeps the immutable blobs available once the
            record has been selected. Validation can involve cache reads. *)
+        test_pause "HOLBUILD_TEST_PREFIX_SELECTED_PAUSE";
         restore_record heap text
       end
       handle OS.SysErr _ => NONE
@@ -18228,9 +18236,9 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
           | HolbuildCacheBackend.Conflict msg => log_failed msg
           | HolbuildCacheBackend.Skipped => log_failed "the cache skipped it"
       end
-    fun upload_log_from path =
+    fun upload_log_from capped path =
       (if not (file_exists path) then NONE
-       else if FS.fileSize path <= Position.fromInt log_upload_limit then publish_log path
+       else if capped orelse FS.fileSize path <= Position.fromInt log_upload_limit then publish_log path
        else
          (* Staged outside the root, where the child could have put a
             link in its place. *)
@@ -18242,7 +18250,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
       handle HolbuildRemoteCache.Unavailable msg => (log_unavailable := SOME msg; log_failed msg)
            | e => log_failed (General.exnMessage e)
     fun upload_log () =
-      if !HolbuildActionSandbox.child_completed then upload_log_from (build_log ()) else NONE
+      if !HolbuildActionSandbox.child_completed then upload_log_from false (build_log ()) else NONE
     fun append_to_log path line =
       let
         val _ = ensure_parent path
@@ -18260,7 +18268,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
       Option.isSome (!light_records) andalso
       (names_missing_file (dependency_file spec) msg orelse
        (log_names_missing_file (dependency_file spec) log handle _ => false))
-    fun report_result {status, failure, log, pending, early, log_path, child_start, elapsed} =
+    fun report_result {status, failure, log, pending, early, log_path, child_start, elapsed,
+                       admission = (active_count, active_ms), extra_phases} =
       let
         val wall_ms = Time.toMilliseconds (Time.- (Time.now (), start))
         val hol_phases =
@@ -18272,13 +18281,15 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                     count ("pubckptn", published_checkpoints) @ count ("pubgetn", publish_remote_reads) @
                     count ("pubrecwhy", published_record)
         val admission =
-          if !hol_children_admitted = 0 then [] else [("holadmit", !hol_children_admission_ms)]
+          if !hol_children_admitted + active_count = 0 then []
+          else [("holadmit", !hol_children_admission_ms + active_ms)]
         val active =
           case if early then !hol_phase_start else NONE of
               SOME t0 => [("holstart", Time.toMilliseconds t0), ("holend", Time.toMilliseconds elapsed),
                           ("hol", Time.toMilliseconds (Time.- (elapsed, t0)) - !hol_hydrate_ms)]
             | NONE => []
-        val merged = merge_phases (rev (!phases) @ active @ admission @ hol_phases @ !resume_steps @ drops)
+        val merged =
+          merge_phases (rev (!phases) @ extra_phases @ active @ admission @ hol_phases @ !resume_steps @ drops)
         (* The hol phases' time outside their HOL children: the
            driver's own, around and between the children. *)
         val driver =
@@ -18809,9 +18820,6 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
             fun deps_heap_phases () =
               let
                 val captured = Option.isSome (!captured_deps_heap)
-                (* A decline whose action restored a failed prefix of its
-                   own instead preloaded nothing: it isn't spent. *)
-                val _ = if !preloaded_deps_heap then declining_heap := NONE else release_heap_decline ()
                 val deps_loaded = deps_loaded_path (action_checkpoint_base checkpoint_root action) (#deps_key action)
                 (* A restored heap discarded at load isn't the one the
                    action ran on. *)
@@ -18825,10 +18833,13 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                   else NONE
                 fun count name = Option.map (fn n => (name, LargeInt.fromInt n))
               in
-                phases := List.mapPartial (fn p => p)
-                            [count "depsmissn" missing, Option.map (fn kb => ("rstdepskb", kb)) kb,
-                             count "modstoremissn" (!store_missing_modules)] @ !phases
+                List.mapPartial (fn p => p)
+                  [count "depsmissn" missing, Option.map (fn kb => ("rstdepskb", kb)) kb,
+                   count "modstoremissn" (!store_missing_modules)]
               end
+            fun finish_deps_heap_phases () =
+              (if !preloaded_deps_heap then declining_heap := NONE else release_heap_decline ();
+               if Option.isSome (!early_result) then () else phases := deps_heap_phases () @ !phases)
             (* It fills the host's module store for later actions, which a
                check-only action leaves to them: it takes only the modules a
                checkpoint it restores needs.  A light action, whose
@@ -18891,12 +18902,11 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                     phase "toolpublish" (fn () => publish_tool_cache (fn () => !cancelled) remote (share_store cache) key dir restored)
                 | NONE => ()
             val _ = set_attached_child (Option.map #join ahead)
-            val admission_before = !HolbuildMachineMemory.admission_ms
-            fun early_report lock_path record_path {ready, log, resume, detail, timed_out} =
+            fun early_report lock_path record_path {ready, log, resume, detail, timed_out,
+                                                    admission as (_, admission_ms)} =
               let
                 val ready_at = Time.now ()
-                val child_start = Option.map (fn began => began +
-                    (!HolbuildMachineMemory.admission_ms - admission_before)) (!last_child_start)
+                val child_start = Option.map (fn began => began + admission_ms) (!last_child_start)
                 val failure as (kind, msg) =
                   classify_run_failure_with_status (true, NONE) stage log oom_before detail
                 (* Classify this as if the already failed proof had just
@@ -18910,13 +18920,13 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                     val snapshot = temp_near (Path.concat (cache, "action-log"))
                     fun publish () =
                       let
-                        val _ = if file_size log <= Position.fromInt log_upload_limit
-                                then copy_binary log snapshot else write_truncated_log log snapshot
+                        val capped = file_size log > Position.fromInt log_upload_limit
+                        val _ = if capped then write_truncated_log log snapshot else copy_binary log snapshot
                         val _ = append_to_log snapshot ("holbuild: exec-action failed: " ^ msg)
                         (* The diagnostic is stable and the host will wait
                            for the new prefix. Let HOL start saving now. *)
                         val _ = resume ()
-                        val uploaded = phase "log" (fn () => upload_log_from snapshot)
+                        val uploaded = phase "log" (fn () => upload_log_from capped snapshot)
                       in
                         if Option.isSome uploaded andalso not (!cancelled) then
                           (if checks_only policy orelse not (Option.isSome tool_cache) then ()
@@ -18924,7 +18934,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                            check_cancelled ();
                            report_result {status = "failed", failure = SOME failure, log = uploaded,
                                           pending = true, early = true, log_path = snapshot,
-                                          child_start = child_start, elapsed = ready_at};
+                                          child_start = child_start, elapsed = ready_at, admission = admission,
+                                          extra_phases = deps_heap_phases ()};
                            early_result := SOME failure;
                            write_text (ready ^ ".reported") "")
                         else ()
@@ -18967,7 +18978,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                 if pipelined then with_outline_watch stage (fn () => publish_outline action policy stage) run_hol
                 else run_hol ())
               handle e =>
-                (deps_heap_phases ();
+                (finish_deps_heap_phases ();
                  set_attached_child NONE;
                  tools_first := (fn () => ());
                  deferred :=
@@ -18993,7 +19004,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                            else set_write_modules ());
                  raise e)
           in
-            deps_heap_phases ();
+            finish_deps_heap_phases ();
             tools_first := (fn () => if !cancelled orelse checks_only policy then ()
                                     else publish_tools (!HolbuildActionSandbox.child_completed));
             deferred :=
@@ -19639,7 +19650,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                 if Option.isSome (!early_result) then ()
                 else (report_result {status = status, failure = failure, log = log, pending = pending,
                                      early = false, log_path = build_log (), child_start = !last_child_start,
-                                     elapsed = Time.now ()}
+                                     elapsed = Time.now (), admission = (0, 0), extra_phases = []}
                       handle e => (drop_heap_snapshot () handle _ => (); raise e))
             in
               let

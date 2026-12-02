@@ -20,8 +20,20 @@ tmpdir=$(make_temp_dir)
 server_pids=()
 action_pids=()
 cleanup() {
-  for pid in ${action_pids[@]+"${action_pids[@]}"} ${server_pids[@]+"${server_pids[@]}"}; do
-    # A held action takes TERM as a cancel and still waits for its release.
+  local pause pid
+  for pause in "$tmpdir"/*.pause; do
+    [[ ! -d "$pause" ]] || touch "$pause/release"
+  done
+  for pid in "${action_pids[@]}"; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  for pid in "${action_pids[@]}"; do
+    for _ in $(seq 1 200); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.01
+    done
+  done
+  for pid in "${action_pids[@]}" "${server_pids[@]}"; do
     kill -KILL "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   done
@@ -179,10 +191,10 @@ start() {
   echo "$name neither held before its upload nor exited" >&2; cat "$tmpdir/$name.log" >&2; exit 1
 }
 
-# finish NAME: releases NAME's upload and waits for it to exit.
+# finish NAME [PAUSE]: releases NAME's upload and waits for it to exit.
 finish() {
   mount_slot "${slot_of[$1]}"
-  touch "$tmpdir/$1.pause/release"
+  touch "$tmpdir/${2:-$1.pause}/release"
   set +e
   wait "${pid_of[$1]}"
   worker_status=$?
@@ -781,25 +793,37 @@ export_t after-save --no-checkpoint-saves
 probe_spec=$spec
 write_t 25
 export_t saving
-pause_env=HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE start saving a1 --last-host
+printf 'MemTotal: 67108864 kB\nMemAvailable: 67108864 kB\n' > "$tmpdir/meminfo"
+mkdir "$tmpdir/saving-publish.pause"
+HOLBUILD_COOPERATE_DIR=$tmpdir/coop HOLBUILD_TEST_MEMINFO=$tmpdir/meminfo HOLBUILD_TEST_CGROUP= \
+  HOLBUILD_TEST_PUBLISH_PAUSE=$tmpdir/saving-publish.pause \
+  pause_env=HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE start saving a1 --last-host
 [[ -e "$tmpdir/saving.pause/reached" ]] || { cat "$tmpdir/saving.log" >&2; exit 1; }
 pending saving
+require_grep '^phase-ms=.*holadmit:[0-9][0-9]*' "$tmpdir/saving.result"
+require_grep '^phase-ms=.*rstdepskb:[1-9][0-9]*' "$tmpdir/saving.result"
+require_no_grep '^phase-ms=.*[,=]share:' "$tmpdir/saving.result"
 saving_log=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/saving.result")
 require_grep 'holbuild failed tactic top input goal:' "$tmpdir/remote/cas/$saving_log"
 require_grep '^Uncaught exception:.*25 failure' "$tmpdir/remote/cas/$saving_log"
 require_grep '^holbuild hol-phases .*failure-ready=1' "$tmpdir/remote/cas/$saving_log"
 
+waits_for_save() {
+  local name=$1
+  HOLBUILD_CACHE=$root "$real_bin" --remote-cache "$url" exec-action "$probe_spec" --share-heaps \
+    --cache-limit-gb 1000 --result "$tmpdir/$name.result" --last-host > "$tmpdir/$name.log" 2>&1 &
+  follower_pid=$!
+  action_pids+=("$follower_pid")
+  for _ in $(seq 1 500); do
+    grep -q "waiting for this host's failed prefix" "$tmpdir/$name.log" && break
+    sleep 0.01
+  done
+  require_grep "waiting for this host's failed prefix" "$tmpdir/$name.log"
+  [[ ! -e "$tmpdir/$name.result" ]]
+}
+
 mount_slot a2
-HOLBUILD_CACHE=$root "$real_bin" --remote-cache "$url" exec-action "$probe_spec" --share-heaps \
-  --cache-limit-gb 1000 --result "$tmpdir/cancelled.result" --last-host > "$tmpdir/cancelled.log" 2>&1 &
-follower_pid=$!
-action_pids+=("$follower_pid")
-for _ in $(seq 1 500); do
-  grep -q "waiting for this host's failed prefix" "$tmpdir/cancelled.log" && break
-  sleep 0.01
-done
-require_grep "waiting for this host's failed prefix" "$tmpdir/cancelled.log"
-[[ ! -e "$tmpdir/cancelled.result" ]]
+waits_for_save cancelled
 kill -TERM "$follower_pid"
 for _ in $(seq 1 200); do
   kill -0 "$follower_pid" 2>/dev/null || break
@@ -813,10 +837,35 @@ fi
 wait "$follower_pid" || true
 reaped "$follower_pid"
 require_grep '^failure=unavailable$' "$tmpdir/cancelled.result"
+
+# Let the same waiting action finish before the producer can upload. Hold it
+# after reading the record so the two slots can switch their mounts.
+mkdir "$tmpdir/following.pause"
+HOLBUILD_TEST_PREFIX_SELECTED_PAUSE=$tmpdir/following.pause waits_for_save following
 unmount_slot a2
-finish saving
+mount_slot a1
+touch "$tmpdir/saving.pause/release"
+for _ in $(seq 1 1000); do
+  [[ -e "$tmpdir/saving-publish.pause/reached" && -e "$tmpdir/following.pause/reached" ]] && break
+  sleep 0.01
+done
+if [[ ! -e "$tmpdir/saving-publish.pause/reached" || ! -e "$tmpdir/following.pause/reached" ]]; then
+  cat "$tmpdir/saving.log" "$tmpdir/following.log" >&2
+  exit 1
+fi
+unmount_slot a1
+mount_slot a2
+touch "$tmpdir/following.pause/release"
+for _ in $(seq 1 1000); do
+  [[ -e "$tmpdir/following.result" ]] && break
+  sleep 0.01
+done
+failed following 26
+from following record 25
+[[ ! -e "$tmpdir/saving.result.published" ]]
+wait "$follower_pid" || [[ $? == 1 ]]
+reaped "$follower_pid"
+unmount_slot a2
+finish saving saving-publish.pause
 expect saving 1
 published saving ok
-probe after-save a2
-failed after-save 26
-from after-save record 25
