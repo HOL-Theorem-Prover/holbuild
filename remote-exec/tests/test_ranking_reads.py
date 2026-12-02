@@ -13,7 +13,6 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from remote_exec import coordinator as coordinator_module
 from remote_exec.coordinator import Coordinator, _Ranking
 from helpers import make_settings
 
@@ -26,7 +25,7 @@ async def test_completed_shared_read_with_callbacks_pending_does_not_spin(
     process = await asyncio.create_subprocess_exec(
         sys.executable, str(Path(__file__).resolve()),
         remote_exec_engine.url.render_as_string(hide_password=False), freshness,
-        env=os.environ | {"PYTHONPATH": str(Path(coordinator_module.__file__).resolve().parents[1])},
+        env=os.environ | {"PYTHONPATH": str(Path(__file__).resolve().parents[1])},
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
     )
     communicating = asyncio.create_task(process.communicate())

@@ -13,7 +13,6 @@ import httpx
 import sqlalchemy as sa
 import uvicorn
 
-from remote_exec import coordinator as coordinator_module
 from remote_exec.app import create_app
 from remote_exec.coordinator import Coordinator
 from helpers import CLIENT, WORKER, FakeCache, ac_key, input_key, make_settings, post_claim, result, submit
@@ -23,7 +22,7 @@ async def test_400_claimers_keep_http_live(coordinator: Coordinator) -> None:
     # A timeout on the server loop cannot interrupt a non-yielding completed-task retry.
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("REMOTE_EXEC_", "HOLBUILD_REMOTE_CACHE_"))}
-    env["PYTHONPATH"] = str(Path(coordinator_module.__file__).resolve().parents[1])
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
     process = await asyncio.create_subprocess_exec(
         sys.executable, str(Path(__file__).resolve()),
         coordinator.engine.url.render_as_string(hide_password=False), env=env,
