@@ -956,16 +956,7 @@ Ancestors bool
 val _ = save_thm ("n" ^ LargeInt.toString (Time.toMicroseconds (Time.now ())), TRUTH);
 SML
 for theory in M:N P:M; do
-  cat > "$project/src/${theory%%:*}Script.sml" <<SML
-Theory ${theory%%:*}
-Ancestors ${theory##*:}
-
-Theorem ${theory%%:*}_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+  write_action_theorem "$project" "${theory%%:*}" "${theory##*:}" "${theory%%:*}_thm" 'simp[]'
 done
 stale_worker() {
   mkdir -p "$tmpdir/copy-$1"
