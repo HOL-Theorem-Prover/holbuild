@@ -484,7 +484,8 @@ expect share 0 "status=built"
 
 mkdir "$tmpdir/waiter-gc"
 if ! (cd "$tmpdir/waiter-gc" &&
-  "$HOLDIR/bin/hol" run --noconfig --holstate "$HOLDIR/bin/hol.state" "$SCRIPT_DIR/waiter-gc.sml"
+  timeout -k 5s 60s "$HOLDIR/bin/hol" run --noconfig \
+    --holstate "$HOLDIR/bin/hol.state" "$SCRIPT_DIR/waiter-gc.sml"
 ) > "$tmpdir/waiter-gc.log" 2>&1; then
   cat "$tmpdir/waiter-gc.log" >&2
   exit 1
