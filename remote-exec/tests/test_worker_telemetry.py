@@ -148,6 +148,7 @@ def test_phases_taken_start_again_and_can_be_put_back() -> None:
 @contextlib.contextmanager
 def process_tree(tmp_path: Path, holder: str) -> Iterator[int]:
     ready = tmp_path / f"{Path(holder).name}.ready"
+    ready.unlink(missing_ok=True)
     process = subprocess.Popen(
         ["sh", "-c", f'(exec 3>"{holder}"; touch "{ready}"; sleep 30) & wait'], start_new_session=True
     )
@@ -259,7 +260,6 @@ def test_process_tree_leaves_out_a_forked_child_that_execs_during_the_recount(mo
 
 
 def test_an_exited_forked_child_is_no_longer_forked_before_exec() -> None:
-    # A zombie keeps PF_FORKNOEXEC, but its memory went back to its parent.
     pid = os.fork()
     if pid == 0:
         os._exit(0)
