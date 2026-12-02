@@ -58,7 +58,7 @@ write_t() {
   for ((i = 1; i < $1; i++)); do steps+="ALL_TAC >> "; done
   cat > "$project/src/TScript.sml" <<SML
 Theory T
-Ancestors A
+Ancestors ${ancestor:-A}
 
 Theorem t1:
   T
@@ -166,7 +166,7 @@ finish() {
 export_t() {
   local batch=$tmpdir/batch-$1.txt
   (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "${@:2}" TTheory) > "$batch"
-  spec=$(action_field "$batch" abu:ATheory 4)
+  spec=$(action_field "$batch" "abu:${ancestor:-A}Theory" 4)
   if [[ -n "$spec" ]]; then
     worker "a-$1" e1
     expect "a-$1" 0 "status=built"
@@ -646,15 +646,6 @@ expect strict 1
 failed strict 13
 from strict record 9
 not_pending strict
-
-# Without the flag, a fresh dependency heap still uploads before the result.
-printf '\nval cold_rollback = 0;\n' >> "$project/src/AScript.sml"
-write_t 14
-export_t cold-rollback
-abu_flag= upload_first cold-rollback b1
-expect cold-rollback 1
-failed cold-rollback 14
-not_pending cold-rollback
 require_grep "could not stage the failed prefix this host left" "$tmpdir/strict.log"
 
 # The store lost a blob of the chain in that check's record, which a cache
@@ -770,3 +761,14 @@ probe_spec=$spec
 probe cold-slow d1
 failed cold-slow 24
 from cold-slow cache 22
+
+sed 's/^Theory A$/Theory B/' "$project/src/AScript.sml" > "$project/src/BScript.sml"
+ancestor=B
+write_t 14
+export_t cold-rollback
+abu_flag= upload_first cold-rollback b1
+expect cold-rollback 1
+failed cold-rollback 14
+not_pending cold-rollback
+require_grep 'shared-heap lookup .* result=miss$' "$tmpdir/cold-rollback.log"
+require_grep 'shared-heap publish .* result=published ' "$tmpdir/cold-rollback.log"
