@@ -1,6 +1,5 @@
 import asyncio
 import logging
-from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -489,8 +488,21 @@ def test_settings_errors_do_not_print_credentials(monkeypatch: pytest.MonkeyPatc
     assert "secret" not in str(error.value)
 
 
-def host_report(host_id: str, cpu_idle_pct: float | None, rank: int = 0) -> HostReport:
-    return make_host_report(host_id, cpu_idle_pct=cpu_idle_pct, rank=rank, leases=2, disk_free=100 << 30)
+def host_report(host_id: str, cpu_idle_pct: float | None, rank: int = 0) -> dict[str, Any]:
+    report = make_host_report(host_id, cpu_idle_pct=cpu_idle_pct, rank=rank, leases=2, disk_free=100 << 30)
+    # Pin the wire fields independently of the coordinator's dataclass.
+    return {
+        "id": report.id,
+        "cpu_idle_pct": report.cpu_idle_pct,
+        "mem_total": report.mem_total,
+        "mem_available": report.mem_available,
+        "budget": report.budget,
+        "reserved": report.reserved,
+        "leases": report.leases,
+        "memory_short": report.memory_short,
+        "rank": report.rank,
+        "disk_free": report.disk_free,
+    }
 
 
 @pytest.mark.parametrize(("host_id", "host_rank"), [(None, 0), ("host-a", 0), ("host-a", 1)])
@@ -502,7 +514,7 @@ async def test_claim_forwards_optional_host_id_and_rank(
     monkeypatch.setattr(coordinator, "claim", claim)
     body: dict[str, Any] = {"tier": "high", "also_claim": ["standard"], "worker": "w1"}
     if host_id is not None:
-        body["host"] = asdict(host_report(host_id, 30.0, host_rank))
+        body["host"] = host_report(host_id, 30.0, host_rank)
     response = await post_claim(http, body)
     assert response.status_code == 204
     assert claim.await_args is not None
@@ -514,18 +526,18 @@ async def test_queue_lists_the_hosts_workers_reported(http: httpx.AsyncClient, c
     now = datetime(2026, 1, 1, tzinfo=UTC)
     coordinator.clock = lambda: now
     await submit(http, ["a"])
-    response = await post_claim(http, {"tier": "standard", "worker": "w1", "host": asdict(host_report("h1", 30.0))})
+    response = await post_claim(http, {"tier": "standard", "worker": "w1", "host": host_report("h1", 30.0)})
     token = response.json()["attempt_token"]
     now += timedelta(seconds=10)
-    heartbeat = {"host": asdict(host_report("h1", None))}
+    heartbeat = {"host": host_report("h1", None)}
     assert (await http.post(f"/v1/work/{token}/heartbeat", json=heartbeat, headers=WORKER)).status_code == 200
-    await post_claim(http, {"tier": "high", "worker": "w2", "host": asdict(host_report("h2", 80.0))})
+    await post_claim(http, {"tier": "high", "worker": "w2", "host": host_report("h2", 80.0)})
     now += timedelta(seconds=5)
 
     hosts = (await http.get("/v1/queue", headers=CLIENT)).json()["hosts"]
     assert hosts == [
-        {**asdict(host_report("h1", 30.0)), "age_s": 5.0, "quarantined": None, "workers": 1},  # the last idle share measured
-        {**asdict(host_report("h2", 80.0)), "age_s": 5.0, "quarantined": None, "workers": 1},
+        {**host_report("h1", 30.0), "age_s": 5.0, "quarantined": None, "workers": 1},  # the last idle share measured
+        {**host_report("h2", 80.0), "age_s": 5.0, "quarantined": None, "workers": 1},
     ]
 
     now += timedelta(seconds=120)
@@ -540,7 +552,7 @@ async def test_queue_counts_each_hosts_workers_seen_in_the_last_two_minutes(
     coordinator.clock = lambda: now
 
     async def report(worker: str) -> None:
-        body = {"tier": "standard", "worker": worker, "host": asdict(host_report("h1", 30.0))}
+        body = {"tier": "standard", "worker": worker, "host": host_report("h1", 30.0)}
         assert (await http.post("/v1/work/report", json=body, headers=WORKER)).status_code == 204
 
     for worker in ("w1", "w2", "w3"):
@@ -607,11 +619,11 @@ async def test_a_heartbeat_with_no_body_still_extends_the_lease(http: httpx.Asyn
 
 async def test_a_malformed_host_report_is_refused(http: httpx.AsyncClient) -> None:
     for report in (
-        {**asdict(host_report("h1", 30.0)), "leases": "many"},
-        asdict(host_report("h" * 65, 30.0)),
-        {**asdict(host_report("h1", 30.0)), "reserved": 2**53 + 1},
-        {**asdict(host_report("h1", 30.0)), "leases": -1},
-        asdict(host_report("h1", 101.0)),
+        {**host_report("h1", 30.0), "leases": "many"},
+        host_report("h" * 65, 30.0),
+        {**host_report("h1", 30.0), "reserved": 2**53 + 1},
+        {**host_report("h1", 30.0), "leases": -1},
+        host_report("h1", 101.0),
     ):
         response = await http.post(
             "/v1/work/claim", json={"tier": "standard", "worker": "w1", "host": report}, headers=WORKER
@@ -624,8 +636,8 @@ async def test_reports_from_more_hosts_than_it_remembers_are_dropped(
 ) -> None:
     monkeypatch.setattr(coordinator_module, "MAX_HOSTS", 2)
     for host_id in ("h1", "h2", "h3"):
-        coordinator.report_host(host_report(host_id, 50.0))
-    coordinator.report_host(host_report("h1", 10.0))
+        coordinator.report_host(HostReport(**host_report(host_id, 50.0)))
+    coordinator.report_host(HostReport(**host_report("h1", 10.0)))
 
     assert [host.report.cpu_idle_pct for host in (await coordinator.queue()).hosts] == [10.0, 50.0]
     assert sorted(coordinator.hosts) == ["h1", "h2"]
@@ -772,7 +784,7 @@ class BurstHosts:
 
     async def run(self, host: str, worker: str, *, tier: str = "high") -> None:
         body = {
-            "tier": tier, "also_claim": ["standard"], "worker": worker, "host": asdict(host_report(host, 50.0)),
+            "tier": tier, "also_claim": ["standard"], "worker": worker, "host": host_report(host, 50.0),
         }
         response = await post_claim(self.http, body)
         assert response.status_code == 200, response.text
@@ -783,7 +795,7 @@ class BurstHosts:
         """Heartbeat the leases running, or those on host ``only``, with their host's report."""
         for host, token, _ in self.leases.values():
             if only in (None, host):
-                body = {"host": {**asdict(host_report(host, 50.0)), "disk_free": disk_free}}
+                body = {"host": {**host_report(host, 50.0), "disk_free": disk_free}}
                 response = await self.http.post(f"/v1/work/{token}/heartbeat", json=body, headers=WORKER)
                 assert response.status_code == 200
 

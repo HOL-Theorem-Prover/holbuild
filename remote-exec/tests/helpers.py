@@ -78,8 +78,12 @@ async def batch(http: httpx.AsyncClient, batch_id: str) -> dict[str, Any]:
     return (await http.get(f"/v1/batches/{batch_id}", headers=CLIENT)).json()
 
 
-async def post_claim(http: httpx.AsyncClient, body: dict[str, Any]) -> httpx.Response:
-    return await http.post("/v1/work/claim", json=body, headers=WORKER)
+async def post_claim(
+    http: httpx.AsyncClient, body: dict[str, Any], *, timeout: float | None = None
+) -> httpx.Response:
+    return await http.post(
+        "/v1/work/claim", json=body, headers=WORKER, timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout
+    )
 
 
 async def claim(

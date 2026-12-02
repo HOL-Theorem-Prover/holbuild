@@ -111,7 +111,7 @@ async def herd(http: httpx.AsyncClient) -> None:
     async def worker(index: int) -> None:
         nonlocal completed, ahead_claims
         while True:
-            response = await http.post("/v1/work/claim", headers=WORKER, json={
+            response = await post_claim(http, {
                 "tier": "standard", "worker": f"load-{index}", "wait_s": 20, "ahead": bool(index % 2),
             }, timeout=25)
             if response.status_code == 204:
@@ -150,7 +150,7 @@ async def herd(http: httpx.AsyncClient) -> None:
     async def quarantined(index: int) -> None:
         """A worker on a host reporting too little disk: it waits apart from the herd and gets nothing."""
         while True:
-            response = await http.post("/v1/work/claim", headers=WORKER, json={
+            response = await post_claim(http, {
                 "tier": "standard", "worker": f"full-{index}", "wait_s": 20, "host": full_host,
             }, timeout=25)
             assert response.status_code == 204, f"quarantined claim: {response.status_code} {response.text}"
