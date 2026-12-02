@@ -12,8 +12,21 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from conftest import FakeCache
-from test_coordinator import CLIENT, WORKER, ac_key, complete, contention_lines, input_key, result, spec, submit
+from helpers import (
+    CLIENT,
+    FakeCache,
+    ac_key,
+    batch_text,
+    claim,
+    complete,
+    contention_lines,
+    post_claim,
+    published,
+    result,
+    spec,
+    submit,
+    submit_as,
+)
 
 from remote_exec import coordinator as coordinator_module
 from remote_exec.coordinator import Coordinator, HostReport, _claim_rank
@@ -29,28 +42,8 @@ def fresh_rankings(coordinator: Coordinator) -> None:
     coordinator.settings.claim_ranking_seconds = 0
 
 
-async def submit_as(
-    http: httpx.AsyncClient, name: str, theory: str, priority: int = 0, action_class: str = "build",
-    checkout: str | None = None,
-) -> UUID:
-    """A batch of one action, ``name``, building ``pkg:<theory>`` (or running a script in it: ``action_class``), from
-    client checkout ``checkout`` if given."""
-    text = f"holbuild-action-batch-v1\naction {input_key(name)} {ac_key(name)} {spec(name)} pkg:{theory}\n"
-    params = {"priority": priority, "class": action_class}
-    headers = CLIENT if checkout is None else {**CLIENT, "Holbuild-Checkout": checkout}
-    response = await http.post("/v1/batches", content=text, headers=headers, params=params)
-    assert response.status_code == 201, response.text
-    return UUID(response.json()["batch_id"])
-
-
 async def claim_on(http: httpx.AsyncClient, host: str, rank: int = 0) -> dict[str, Any] | None:
-    """A claim by a new worker on ``host``, as workers send it."""
-    body = {"tier": "standard", "worker": f"{host}-{uuid4().hex[:6]}", "host": {"id": host, "rank": rank}}
-    response = await http.post("/v1/work/claim", json=body, headers=WORKER)
-    if response.status_code == 204:
-        return None
-    assert response.status_code == 200, response.text
-    return response.json()
+    return await claim(http, worker=f"{host}-{uuid4().hex[:6]}", host={"id": host, "rank": rank})
 
 
 async def run_on(
@@ -154,7 +147,7 @@ async def test_a_batch_s_deeper_claim_ahead_goes_before_its_build_held_for_the_c
     coordinator.holds[(UUID(batch_id), "standard")] = (now, now + 60, "pkg:b")
 
     body = {"tier": "standard", "worker": "host-1-w", "host": {"id": "host-1", "rank": 0}, "ahead": True}
-    response = await http.post("/v1/work/claim", json=body, headers=WORKER)
+    response = await post_claim(http, body)
 
     assert response.status_code == 200 and response.json()["theory"] == "pkg:y"
 
@@ -1253,7 +1246,7 @@ async def test_each_checkout_of_a_theory_follows_its_own_last_host(
 
 
 async def test_a_batch_naming_a_malformed_checkout_is_refused(http: httpx.AsyncClient) -> None:
-    text = f"holbuild-action-batch-v1\naction {input_key('b1')} {ac_key('b1')} {spec('b1')} pkg:b\n"
+    text = batch_text(["b1"], theories={"b1": "b"})
     response = await http.post("/v1/batches", content=text, headers={**CLIENT, "Holbuild-Checkout": "/home/x"})
     assert response.status_code == 422, response.text
 
@@ -1459,7 +1452,7 @@ async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last
             if late and n == 1:
                 await asyncio.sleep(3 * coordinator_module.LOCALITY_HOLD_SECONDS)
             body = {"tier": "standard", "worker": f"{by}-w", "host": {"id": by, "rank": 0}}
-            response = await http.post("/v1/work/claim", json=body, headers=WORKER)
+            response = await post_claim(http, body)
             if response.status_code == 200:
                 claimed = response.json()
                 break
@@ -1494,11 +1487,6 @@ def test_a_result_says_whether_its_publication_is_pending() -> None:
     assert not parse_result(result("b1", "failed", "proof")).publication_pending
     with pytest.raises(FormatError, match="publication"):
         parse_result(result("b1", "failed", "proof", publication="done"))
-
-
-async def published(http: httpx.AsyncClient, token: str, ok: bool = True) -> None:
-    response = await http.post(f"/v1/work/{token}/published", json={"ok": ok}, headers=WORKER)
-    assert response.status_code == 204, response.text
 
 
 async def held_claim(coordinator: Coordinator, host: str = "host-3") -> "asyncio.Task[Any]":

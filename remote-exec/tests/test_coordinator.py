@@ -5,9 +5,9 @@ import json
 import logging
 import time
 from collections import Counter, deque
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -21,95 +21,33 @@ from starlette.requests import Request
 from remote_exec import app as app_module
 from remote_exec import coordinator as coordinator_module
 from remote_exec.app import CountResponses, create_app, summary_line
-from remote_exec.coordinator import Claim, Coordinator, HostReport, _claim_rank
+from remote_exec.coordinator import Claim, Coordinator, _claim_rank
 from remote_exec.formats import FormatError, parse_batch, parse_result
-from conftest import CLIENT_TOKEN, WORKER_TOKEN, FakeCache, Settled
-
-CLIENT = {"Authorization": f"Bearer {CLIENT_TOKEN}"}
-WORKER = {"Authorization": f"Bearer {WORKER_TOKEN}"}
-
-
-def input_key(name: str) -> str:
-    return hashlib.sha256(name.encode()).hexdigest()
-
-
-def ac_key(name: str) -> str:
-    return hashlib.sha256(f"holbuild-remote-ac-v1\n{input_key(name)}\n".encode()).hexdigest()
-
-
-def spec(name: str) -> str:
-    return hashlib.sha256(f"spec {name}".encode()).hexdigest()
-
-
-def batch_text(names: list[str], edges: list[tuple[str, str]] | None = None) -> str:
-    lines = ["holbuild-action-batch-v1"]
-    lines += [f"action {input_key(n)} {ac_key(n)} {spec(n)} pkg:{n}" for n in names]
-    lines += [f"edge {input_key(child)} {input_key(parent)}" for child, parent in edges or []]
-    return "\n".join(lines) + "\n"
-
-
-def result(name: str, status: str, failure: str | None = None, **extra: str) -> str:
-    lines = ["holbuild-action-result-v1", f"spec={spec(name)}", f"input-key={input_key(name)}", f"status={status}"]
-    if failure:
-        lines.append(f"failure={failure}")
-    lines += [f"{k.replace('_', '-')}={v}" for k, v in extra.items()]
-    lines += ["wall-ms=10"] + ([] if "detail" in extra else [f"log={'a' * 64} 12"])
-    return "\n".join(lines) + "\n"
-
-
-async def submit(
-    http: httpx.AsyncClient, names: list[str], edges: list[tuple[str, str]] | None = None, **params: str
-) -> str:
-    response = await http.post("/v1/batches", content=batch_text(names, edges), headers=CLIENT, params=params)
-    assert response.status_code == 201, response.text
-    return response.json()["batch_id"]
-
-
-async def states(http: httpx.AsyncClient, batch_id: str) -> dict[str, str]:
-    response = await http.get(f"/v1/batches/{batch_id}", headers=CLIENT)
-    assert response.status_code == 200
-    return {a["theory"].removeprefix("pkg:"): a["state"] for a in response.json()["actions"]}
-
-
-async def batch(http: httpx.AsyncClient, batch_id: str) -> dict[str, Any]:
-    return (await http.get(f"/v1/batches/{batch_id}", headers=CLIENT)).json()
-
-
-async def claim(http: httpx.AsyncClient, tier: str = "standard", worker: str | None = None) -> dict[str, Any] | None:
-    """A claim by ``worker``, by default one not seen before: a worker that claims again holds none of its leases."""
-    worker = f"w-{uuid4().hex[:8]}" if worker is None else worker
-    response = await http.post("/v1/work/claim", json={"tier": tier, "worker": worker}, headers=WORKER)
-    if response.status_code == 204:
-        return None
-    assert response.status_code == 200, response.text
-    return response.json()
-
-
-async def claim_named(http: httpx.AsyncClient, name: str, tier: str = "standard", worker: str | None = None) -> str:
-    claimed = await claim(http, tier, worker)
-    assert claimed is not None and claimed["theory"] == f"pkg:{name}", claimed
-    return claimed["attempt_token"]
-
-
-async def claim_all(http: httpx.AsyncClient, count: int) -> dict[str, str]:
-    """Claim ``count`` actions, in whatever order the coordinator hands them out; their tokens by name."""
-    tokens: dict[str, str] = {}
-    for _ in range(count):
-        claimed = await claim(http)
-        assert claimed is not None
-        tokens[claimed["theory"].removeprefix("pkg:")] = claimed["attempt_token"]
-    return tokens
-
-
-async def complete(http: httpx.AsyncClient, token: str, record: str) -> httpx.Response:
-    return await http.post(f"/v1/work/{token}/complete", content=record, headers=WORKER)
-
-
-async def build(http: httpx.AsyncClient, cache: FakeCache, name: str) -> None:
-    """Claim ``name``, publish it to the fake cache and complete it as built."""
-    token = await claim_named(http, name)
-    cache.keys.add(ac_key(name))
-    assert (await complete(http, token, result(name, "built", peak_rss_mb="100"))).status_code == 200
+from helpers import (
+    CLIENT,
+    WORKER,
+    FakeCache,
+    Settled,
+    ac_key,
+    batch,
+    batch_text,
+    build,
+    claim,
+    claim_all,
+    claim_named,
+    complete,
+    contention_lines,
+    input_key,
+    make_host_report,
+    make_settings,
+    post_claim,
+    result,
+    spec,
+    states,
+    submit,
+    submit_text,
+    wait_until,
+)
 
 
 async def test_submit_makes_roots_ready_and_children_wait(http: httpx.AsyncClient) -> None:
@@ -498,7 +436,7 @@ async def test_failed_shared_rankings_return_503_without_per_claim_fallbacks(
     monkeypatch.setattr(coordinator, "_current_ranking", join_ranking)
     await submit(http, ["a"])
     requests = [
-        asyncio.create_task(http.post("/v1/work/claim", json={"tier": "standard", "worker": "w"}, headers=WORKER))
+        asyncio.create_task(post_claim(http, {"tier": "standard", "worker": "w"}))
         for _ in range(20)
     ]
     try:
@@ -675,13 +613,6 @@ async def test_a_check_begun_before_an_input_went_missing_is_not_remembered(
     assert await check is True
     assert await coordinator._in_cache(ac_key("a"), asyncio.Semaphore(1)) is True
     assert cache.asked == [ac_key("a"), ac_key("a")]
-
-
-async def wait_until(condition: Callable[[], bool], timeout: float | None = None) -> None:
-    """Wait for ``condition``; with ``timeout``, fail if it doesn't hold within that many seconds."""
-    async with asyncio.timeout(timeout):
-        while not condition():
-            await asyncio.sleep(0.01)
 
 
 async def test_a_release_asks_the_cache_about_its_parents_at_once(
@@ -893,7 +824,7 @@ async def test_lease_expiring_on_every_attempt_fails_the_batch(
     batch_id = await submit(http, ["a"])
     for worker in ("w1", "w2", "w3"):
         claimed = (
-            await http.post("/v1/work/claim", json={"tier": "standard", "worker": worker}, headers=WORKER)
+            await post_claim(http, {"tier": "standard", "worker": worker})
         ).json()
         assert claimed["theory"] == "pkg:a"
         async with remote_exec_engine.begin() as connection:
@@ -1058,7 +989,7 @@ async def test_a_claim_whose_worker_left_as_the_endpoint_answered_gives_its_acti
     claims = coordinator.settings.max_interruptions + coordinator.settings.max_attempts + 1
     for _ in range(claims):
         left = False
-        response = await http.post("/v1/work/claim", json={"tier": "standard", "worker": "w9"}, headers=WORKER)
+        response = await post_claim(http, {"tier": "standard", "worker": "w9"})
         assert response.status_code == 204 and left
         await coordinator.released()
     (action,) = (await batch(http, batch_id))["actions"]
@@ -1181,18 +1112,15 @@ async def test_a_copy_with_another_spec_is_claimed_while_the_build_runs_and_not_
     """A forced, traced or untimed build has the same keys as a plain one, but its own spec: the plain build can't
     finish it, so it doesn't wait for it, as a timed build once waited hours on an untimed one."""
 
-    async def submit_forced(text: str) -> str:
-        response = await http.post("/v1/batches", content="holbuild-action-batch-v1\n" + text, headers=CLIENT)
-        assert response.status_code == 201, response.text
-        return response.json()["batch_id"]
-
     await submit(http, ["a"])
     token = await claim_named(http, "a")
     forced_a = f"action {input_key('a')} {ac_key('a')} {spec('a forced')} pkg:a\n"
-    ready = await submit_forced(forced_a)
+    ready = await submit_text(http, "holbuild-action-batch-v1\n" + forced_a)
     second = await claim_named(http, "a")
     assert second != token
-    waiting = await submit_forced(
+    waiting = await submit_text(
+        http,
+        "holbuild-action-batch-v1\n"
         f"action {input_key('p')} {ac_key('p')} {spec('p')} pkg:p\n{forced_a}edge {input_key('a')} {input_key('p')}\n"
     )
 
@@ -1243,14 +1171,13 @@ async def test_a_held_ready_build_names_the_batch_holding_it_and_when_that_batch
     await claim_named(http, "a")
     follower = await submit(http, ["a", "b"])
     forced = f"holbuild-action-batch-v1\naction {input_key('a')} {ac_key('a')} {spec('a forced')} pkg:a\n"
-    response = await http.post("/v1/batches", content=forced, headers=CLIENT)
-    assert response.status_code == 201, response.text
+    forced_batch = await submit_text(http, forced)
 
     claimed_at = (await batch(http, leader))["actions"][0]["last_claimed_at"]
     held = {a["theory"]: (a["held_by"], a["held_since"]) for a in (await batch(http, follower))["actions"]}
     assert held == {"pkg:a": (leader, claimed_at), "pkg:b": (None, None)}
     # A copy with another spec isn't held; nor is the leader's own copy.
-    for other in (response.json()["batch_id"], leader):
+    for other in (forced_batch, leader):
         assert [(a["held_by"], a["held_since"]) for a in (await batch(http, other))["actions"]] == [(None, None)]
 
 
@@ -1397,7 +1324,7 @@ async def test_a_waiting_claim_takes_an_action_that_becomes_ready_meanwhile(
 ) -> None:
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)  # only the wake can end the wait in time
     body = {"tier": "standard", "worker": "w1", "wait_s": 30}
-    waiting = asyncio.create_task(http.post("/v1/work/claim", json=body, headers=WORKER))
+    waiting = asyncio.create_task(post_claim(http, body))
     await asyncio.sleep(0.5)
     assert not waiting.done()
 
@@ -1533,17 +1460,14 @@ async def test_tail_hosts_empty_once_demand_falls_after_a_peak_ran_every_theory_
     claimed: asyncio.Queue[tuple[str, Claim]] = asyncio.Queue()
     waiting: list[asyncio.Task[None]] = []
 
-    async def submit_action(name: str, theory: str) -> None:
-        text = f"holbuild-action-batch-v1\naction {input_key(name)} {ac_key(name)} {spec(name)} pkg:{theory}\n"
-        assert (await http.post("/v1/batches", content=text, headers=CLIENT)).status_code == 201
-
     async def free_slot(host: str) -> None:
         claim = await coordinator.claim(["standard"], host, 30, host_id=host, host_rank=1)
         assert claim is not None
         await claimed.put((host, claim))
 
     for i in range(theories):
-        await submit_action(f"peak-{i}", f"t{i}")
+        name = f"peak-{i}"
+        await submit_text(http, batch_text([name], theories={name: f"t{i}"}))
     for i in range(theories):
         host = hosts[i % len(hosts)]
         claim = await coordinator.claim(["standard"], host, host_id=host, host_rank=1)
@@ -1559,11 +1483,12 @@ async def test_tail_hosts_empty_once_demand_falls_after_a_peak_ran_every_theory_
             waiting.append(asyncio.create_task(free_slot(host)))
         for host in hosts:  # every host still runs something, so it reports leases and its workers are seen
             leases = sum(h == host for h, _, _ in running)
-            coordinator.report_host(HostReport(host, 50.0, 64 << 30, 40 << 30, 52 << 30, 6 << 30, leases, False, 1))
+            coordinator.report_host(make_host_report(host, leases=leases, rank=1))
             for slot in range(slots):
                 coordinator.report_worker(host, f"{host}-{slot}", ["standard"])
         await asyncio.sleep(0.05)
-        await submit_action(f"s{step}", f"t{step % theories}")
+        name = f"s{step}"
+        await submit_text(http, batch_text([name], theories={name: f"t{step % theories}"}))
         host, claim = await asyncio.wait_for(claimed.get(), 10)
         running.append((host, f"s{step}", claim))
         tail_leases.append(sum(h in hosts[2:] for h, _, _ in running))
@@ -1589,13 +1514,9 @@ async def test_a_partly_drained_host_loses_work_to_a_full_one_and_empties(
     def report() -> None:
         for host, count in workers.items():
             leases = sum(h == host for h, _, _ in running)
-            coordinator.report_host(HostReport(host, 50.0, 64 << 30, 40 << 30, 52 << 30, 6 << 30, leases, False, 1))
+            coordinator.report_host(make_host_report(host, leases=leases, rank=1))
             for slot in range(count):
                 coordinator.report_worker(host, f"{host}-{slot}", burst)
-
-    async def submit_action(name: str) -> None:
-        text = f"holbuild-action-batch-v1\naction {input_key(name)} {ac_key(name)} {spec(name)} pkg:{name}\n"
-        assert (await http.post("/v1/batches", content=text, headers=CLIENT)).status_code == 201
 
     async def free_slot(host: str) -> None:
         claim = await coordinator.claim(burst, host, 30, host_id=host, host_rank=1)
@@ -1603,7 +1524,7 @@ async def test_a_partly_drained_host_loses_work_to_a_full_one_and_empties(
         await claimed.put((host, claim))
 
     for host in ["host-0", "host-1", "host-0", "host-1"]:  # before the hosts are known, so on no scale-in line
-        await submit_action(name := f"start-{len(running)}")
+        await submit(http, [name := f"start-{len(running)}"])
         claim = await coordinator.claim(burst, host, host_id=host, host_rank=1)
         assert claim is not None
         running.append((host, name, claim))
@@ -1618,7 +1539,7 @@ async def test_a_partly_drained_host_loses_work_to_a_full_one_and_empties(
         waiting.append(asyncio.create_task(free_slot(host)))
         report()
         await asyncio.sleep(0.05)
-        await submit_action(f"s{step}")
+        await submit(http, [f"s{step}"])
         host, claim = await asyncio.wait_for(claimed.get(), 10)
         running.append((host, f"s{step}", claim))
         drained_leases.append(sum(h == "host-0" for h, _, _ in running))
@@ -1626,14 +1547,6 @@ async def test_a_partly_drained_host_loses_work_to_a_full_one_and_empties(
         task.cancel()
     await asyncio.gather(*waiting, return_exceptions=True)
     assert drained_leases[-8:] == [0] * 8, drained_leases
-
-
-def busy(host_id: str, leases: int) -> HostReport:
-    return HostReport(host_id, 50.0, 64 << 30, 40 << 30, 52 << 30, 6 << 30, leases, False)
-
-
-def short_of_disk(host_id: str, free: int = 1 << 30) -> HostReport:
-    return replace(busy(host_id, 0), disk_free=free)
 
 
 async def fail_on(http: httpx.AsyncClient, coordinator: Coordinator, host_id: str, failure: str | None) -> None:
@@ -1651,7 +1564,7 @@ async def test_a_host_whose_last_five_results_were_infrastructure_failures_gets_
 ) -> None:
     now = coordinator.clock()
     coordinator.clock = lambda: now
-    coordinator.report_host(busy("host-a", 0))
+    coordinator.report_host(make_host_report("host-a"))
     # A failure of the action's own breaks the streak; only five infrastructure failures in a row quarantine.
     for failure in ["internal", "disk", "toolchain", "publish", "memory", "unavailable", "internal", "disk", "toolchain"]:
         await fail_on(http, coordinator, "host-a", failure)
@@ -1735,11 +1648,11 @@ async def test_a_host_reporting_too_little_disk_gets_no_work_until_it_reports_ro
     http: httpx.AsyncClient, coordinator: Coordinator
 ) -> None:
     await submit(http, ["a"])
-    coordinator.report_host(short_of_disk("host-a", coordinator_module.DISK_FLOOR - 1))
+    coordinator.report_host(make_host_report("host-a", disk_free=coordinator_module.DISK_FLOOR - 1))
     assert coordinator._quarantine("host-a") == "disk"
     assert await coordinator.claim(["standard"], "w", host_id="host-a") is None
 
-    coordinator.report_host(short_of_disk("host-a", coordinator_module.DISK_FLOOR))
+    coordinator.report_host(make_host_report("host-a", disk_free=coordinator_module.DISK_FLOOR))
     assert await coordinator.claim(["standard"], "w", host_id="host-a") is not None
 
 
@@ -1747,11 +1660,11 @@ async def test_a_claim_reporting_only_its_host_id_is_quarantined_and_freshens_no
     http: httpx.AsyncClient, coordinator: Coordinator
 ) -> None:
     await submit(http, ["a"])
-    coordinator.report_host(short_of_disk("host-a"))
+    coordinator.report_host(make_host_report("host-a", disk_free=1 << 30))
     reported = coordinator.hosts["host-a"]
     # A worker that can't read its host, as while an admission holds the cooperate dir's lock, sends only its id.
     body = {"tier": "standard", "worker": "w", "host": {"id": "host-a", "rank": 0}}
-    response = await http.post("/v1/work/claim", json=body, headers=WORKER)
+    response = await post_claim(http, body)
     assert response.status_code == 204, response.text
     assert coordinator.hosts["host-a"] == reported
 
@@ -1763,7 +1676,7 @@ async def test_a_failing_host_whose_workers_send_only_its_id_stays_quarantined(
     now = coordinator.clock()
     coordinator.clock = lambda: now
     if read_before:
-        coordinator.report_host(busy("host-a", 0))
+        coordinator.report_host(make_host_report("host-a"))
     for _ in range(coordinator_module.QUARANTINE_FAILURES):
         await fail_on(http, coordinator, "host-a", "internal")
     await submit(http, ["a"])
@@ -1771,14 +1684,14 @@ async def test_a_failing_host_whose_workers_send_only_its_id_stays_quarantined(
     for _ in range(3):
         now += timedelta(seconds=coordinator_module.HOST_REPORT_SECONDS / 2)
         coordinator.probe_at["host-a"] = now  # no probe due: only the quarantine decides
-        response = await http.post("/v1/work/claim", json=body, headers=WORKER)
+        response = await post_claim(http, body)
         assert response.status_code == 204, response.text
         await coordinator.queue()
     assert coordinator._quarantine("host-a") == "failures"
 
 
 async def test_a_disk_report_too_old_to_trust_quarantines_nothing(coordinator: Coordinator) -> None:
-    coordinator.report_host(short_of_disk("host-a"))
+    coordinator.report_host(make_host_report("host-a", disk_free=1 << 30))
     reported = coordinator.clock()
     coordinator.clock = lambda: reported + timedelta(seconds=coordinator_module.HOST_REPORT_SECONDS)
     assert coordinator._quarantine("host-a") is None
@@ -1788,7 +1701,7 @@ async def test_a_quarantined_hosts_claim_waits_apart_and_defers_nobody(
     http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 0.01)
-    coordinator.report_host(short_of_disk("host-a"))
+    coordinator.report_host(make_host_report("host-a", disk_free=1 << 30))
     waiting = asyncio.create_task(coordinator.claim(["high", "standard"], "w", 0.2, host_id="host-a"))
     await asyncio.sleep(0.05)
     assert coordinator.claim_waiters == []
@@ -1805,12 +1718,12 @@ async def test_a_worker_heartbeating_a_long_action_stays_counted_on_its_quaranti
     http: httpx.AsyncClient, coordinator: Coordinator
 ) -> None:
     await submit(http, ["a"])
-    body = {"tier": "standard", "worker": "w1", "host": {**asdict(busy("host-a", 0)), "disk_free": 100 << 30}}
-    response = await http.post("/v1/work/claim", json=body, headers=WORKER)
+    body = {"tier": "standard", "worker": "w1", "host": asdict(make_host_report("host-a", disk_free=100 << 30))}
+    response = await post_claim(http, body)
     assert response.status_code == 200, response.text
     claimed = coordinator.clock()
     coordinator.clock = lambda: claimed + timedelta(seconds=coordinator_module.HOST_REPORT_SECONDS)
-    heartbeat = {"host": asdict(short_of_disk("host-a"))}
+    heartbeat = {"host": asdict(make_host_report("host-a", disk_free=1 << 30))}
     token = response.json()["attempt_token"]
     assert (await http.post(f"/v1/work/{token}/heartbeat", json=heartbeat, headers=WORKER)).status_code == 200
     await coordinator.queue()
@@ -1826,14 +1739,14 @@ async def test_quarantined_hosts_workers_do_not_count_as_capacity(
     coordinator.settings = coordinator.settings.model_copy(update={"warm_workers": 2, "max_burst_workers": 10})
     await submit(http, ["a", "b", "c"])
     for host, worker, tier in [("warm", "w1", "standard"), ("warm", "w2", "standard"), ("burst", "b1", "high")]:
-        body = {"tier": tier, "worker": worker, "host": {**asdict(busy(host, 0)), "disk_free": 100 << 30}}
+        body = {"tier": tier, "worker": worker, "host": asdict(make_host_report(host, disk_free=100 << 30))}
         assert (await http.post("/v1/work/report", json=body, headers=WORKER)).status_code == 204
     assert (await coordinator.queue()).desired_burst_workers == 1
 
-    coordinator.report_host(short_of_disk("warm"))
+    coordinator.report_host(make_host_report("warm", disk_free=1 << 30))
     assert (await coordinator.queue()).desired_burst_workers == 3
-    coordinator.report_host(busy("warm", 0))
-    coordinator.report_host(short_of_disk("burst"))
+    coordinator.report_host(make_host_report("warm"))
+    coordinator.report_host(make_host_report("burst", disk_free=1 << 30))
     # The quarantined burst worker is replaced, on top of the demand.
     assert (await coordinator.queue()).desired_burst_workers == 2
     hosts = (await http.get("/v1/queue", headers=CLIENT)).json()["hosts"]
@@ -1845,15 +1758,15 @@ async def test_a_host_quarantined_mid_action_is_replaced_only_for_its_idle_worke
 ) -> None:
     coordinator.settings = coordinator.settings.model_copy(update={"warm_workers": 2, "max_burst_workers": 10})
     await submit(http, ["a", "b", "c"])
-    host = {**asdict(busy("warm", 0)), "disk_free": 100 << 30}
+    host = asdict(make_host_report("warm", disk_free=100 << 30))
     claim = {"tier": "standard", "worker": "w1", "host": host}
-    assert (await http.post("/v1/work/claim", json=claim, headers=WORKER)).status_code == 200
+    assert (await post_claim(http, claim)).status_code == 200
     report = {"tier": "standard", "worker": "w2", "host": host}
     assert (await http.post("/v1/work/report", json=report, headers=WORKER)).status_code == 204
     assert (await coordinator.queue()).desired_burst_workers == 1
 
     # w1's running action keeps w1; only idle w2 needs a burst worker in its place: one each for b and c.
-    coordinator.report_host(short_of_disk("warm"))
+    coordinator.report_host(make_host_report("warm", disk_free=1 << 30))
     assert (await coordinator.queue()).desired_burst_workers == 2
 
 
@@ -1862,14 +1775,14 @@ async def test_a_quarantined_hosts_worker_whose_batch_was_cancelled_is_replaced_
 ) -> None:
     coordinator.settings = coordinator.settings.model_copy(update={"warm_workers": 1, "max_burst_workers": 10})
     cancelled = await submit(http, ["a"])
-    claim = {"tier": "standard", "worker": "w1", "host": {**asdict(busy("warm", 0)), "disk_free": 100 << 30}}
-    assert (await http.post("/v1/work/claim", json=claim, headers=WORKER)).status_code == 200
+    claim = {"tier": "standard", "worker": "w1", "host": asdict(make_host_report("warm", disk_free=100 << 30))}
+    assert (await post_claim(http, claim)).status_code == 200
     assert (await http.post(f"/v1/batches/{cancelled}/cancel", headers=CLIENT)).status_code == 200
     await submit(http, ["b"])
     # The cancel took w1's lease, which no result ends; w1, back to claiming on its quarantined host, needs a
     # burst worker in its place for b.
-    claim["host"] = asdict(short_of_disk("warm"))
-    assert (await http.post("/v1/work/claim", json=claim, headers=WORKER)).status_code == 204
+    claim["host"] = asdict(make_host_report("warm", disk_free=1 << 30))
+    assert (await post_claim(http, claim)).status_code == 204
     assert (await coordinator.queue()).desired_burst_workers == 1
 
 
@@ -2246,7 +2159,7 @@ async def test_a_burst_host_short_of_memory_keeps_no_slot_for_claims_ahead_its_w
     for host, workers, ahead in hosts:
         for worker in workers:
             coordinator.report_worker(host, worker, burst, ahead=ahead)
-    coordinator.report_host(HostReport("host-a", 50.0, 64 << 30, 2 << 30, 52 << 30, 50 << 30, 0, True))
+    coordinator.report_host(make_host_report("host-a", mem_available=2 << 30, reserved=50 << 30, memory_short=True))
     parent = await coordinator.claim(burst, "p0", host_id="host-0")
     assert parent is not None and parent.theory == "pkg:a"
     child = await coordinator.claim(burst, "b0", host_id="host-b", ahead=True)
@@ -2263,7 +2176,7 @@ async def test_a_burst_host_short_of_memory_keeps_a_slot_for_its_worker_claiming
     for host, workers, ahead in [("host-0", ["p0", "p1"], False), ("host-b", ["b0"], True)]:
         for worker in workers:
             coordinator.report_worker(host, worker, burst, ahead=ahead)
-    coordinator.report_host(HostReport("host-b", 50.0, 64 << 30, 2 << 30, 52 << 30, 50 << 30, 0, True))
+    coordinator.report_host(make_host_report("host-b", mem_available=2 << 30, reserved=50 << 30, memory_short=True))
     parent = await coordinator.claim(burst, "p0", host_id="host-0")
     assert parent is not None and parent.theory == "pkg:a"
     child = await coordinator.claim(burst, "b0", 0.5, host_id="host-b", ahead=True)
@@ -2292,7 +2205,7 @@ def report_burst_hosts(coordinator: Coordinator, hosts: dict[str, tuple[int, int
     """Report burst hosts by id: their rank, workers and leases."""
     burst = ["high", "standard"]
     for host, (rank, workers, leases) in hosts.items():
-        coordinator.report_host(replace(busy(host, leases), rank=rank))
+        coordinator.report_host(make_host_report(host, leases=leases, rank=rank))
         for i in range(workers):
             coordinator.report_worker(host, f"{host}-w{i}", burst, ahead=True)
         for i in range(leases):
@@ -2325,7 +2238,7 @@ async def test_a_claim_that_finds_nothing_tells_a_burst_worker_whether_its_host_
     for host, rank, tier in [("od-a", 0, "high"), ("od-b", 0, "high"), ("spot", 1, "high"), ("od-b", 0, "standard")]:
         also = ["standard"] if tier == "high" else ["high"]  # od-b still ranks 2 with a worker taking both
         body = {"tier": tier, "also_claim": also, "worker": f"{host}-{tier}", "host": {"id": host, "rank": rank}}
-        response = await http.post("/v1/work/claim", json=body, headers=WORKER)
+        response = await post_claim(http, body)
         assert response.status_code == 204, response.text
         spilled[host, tier] = response.headers.get("Holbuild-Spilled")
     assert coordinator.spilled("od-b")
@@ -2348,7 +2261,7 @@ async def test_a_claim_that_finds_nothing_counts_its_worker_free_until_it_claims
         await release_unheld(*args)
 
     coordinator.release_unheld = releasing  # type: ignore[method-assign]
-    waiting = asyncio.create_task(http.post("/v1/work/claim", json=body, headers=WORKER))
+    waiting = asyncio.create_task(post_claim(http, body))
     await wait_until(lambda: bool(coordinator.claim_waiters), timeout=5)
     now += timedelta(seconds=coordinator_module.TURNAROUND_SECONDS + 10)
     assert (await waiting).status_code == 204
@@ -2360,7 +2273,7 @@ async def test_a_claim_that_finds_nothing_after_its_worker_gave_up_on_it_keeps_t
 ) -> None:
     """The worker stopped waiting for this claim and its next one took a lease, which stays noted for its host."""
     body = {"tier": "high", "also_claim": ["standard"], "worker": "w", "wait_s": 1, "host": {"id": "spot", "rank": 1}}
-    waiting = asyncio.create_task(http.post("/v1/work/claim", json=body, headers=WORKER))
+    waiting = asyncio.create_task(post_claim(http, body))
     await wait_until(lambda: bool(coordinator.claim_waiters), timeout=5)
     token = uuid4()
     coordinator.lease_hosts[token] = ("spot", "w", ["high", "standard"])
@@ -2639,7 +2552,7 @@ async def test_a_waiting_claim_finds_an_action_another_coordinator_process_made_
 
 async def test_a_waiting_claim_ends_empty_after_its_wait(http: httpx.AsyncClient) -> None:
     body = {"tier": "standard", "worker": "w1", "wait_s": 0.3}
-    response = await http.post("/v1/work/claim", json=body, headers=WORKER)
+    response = await post_claim(http, body)
     assert response.status_code == 204
     body["wait_s"] = 51
     assert (await http.post("/v1/work/claim", json=body, headers=WORKER)).status_code == 422
@@ -2813,7 +2726,7 @@ async def test_a_parent_and_its_child_claimed_ahead_finishing_at_once_do_not_dea
     batch_id = await submit(http, ["p", "x", "c"], [("x", "p"), ("c", "x"), ("c", "p")], speculative_loading="4")
     p = await claim_named(http, "p")
     body = {"tier": "standard", "worker": f"w-{uuid4().hex[:8]}", "ahead": True}
-    claimed = (await http.post("/v1/work/claim", json=body, headers=WORKER)).json()
+    claimed = (await post_claim(http, body)).json()
     assert claimed["theory"] == "pkg:x"
     cache.keys.update({ac_key("p"), ac_key("x")})
     async with remote_exec_engine.connect() as holder:
@@ -3032,10 +2945,9 @@ BURST = ["high", "standard"]
 
 async def burst_claim(http: httpx.AsyncClient) -> str:
     """The theory a burst worker, taking high work and standard work too, claims."""
-    body = {"tier": "high", "also_claim": ["standard"], "worker": f"w-{uuid4().hex[:8]}"}
-    response = await http.post("/v1/work/claim", json=body, headers=WORKER)
-    assert response.status_code == 200, response.text
-    return response.json()["theory"].removeprefix("pkg:")
+    claimed = await claim(http, "high", also_claim=["standard"])
+    assert claimed is not None
+    return claimed["theory"].removeprefix("pkg:")
 
 
 async def set_tier(coordinator: Coordinator, names: list[str], tier: str = "high") -> None:
@@ -3240,12 +3152,10 @@ async def test_a_memory_attempt_is_logged_with_its_host_and_its_retry_with_how_i
 ) -> None:
     caplog.set_level(logging.INFO, logger="uvicorn.memory")
     batch_id = await submit(http, ["a", "b"])
-    host = {**asdict(busy("1f2e3d4c-host", 0)), "mem_available": 3 << 30, "mem_total": 16 << 30}
+    host = {**asdict(make_host_report("1f2e3d4c-host")), "mem_available": 3 << 30, "mem_total": 16 << 30}
     claimed = []
     for worker in ("1f2e3d4c/w1", "1f2e3d4c/w2"):
-        response = await http.post(
-            "/v1/work/claim", json={"tier": "standard", "worker": worker, "host": host}, headers=WORKER
-        )
+        response = await post_claim(http, {"tier": "standard", "worker": worker, "host": host})
         assert response.status_code == 200, response.text
         claimed.append(response.json())
     failed = next(c for c in claimed if c["theory"] == "pkg:a")
@@ -3419,7 +3329,7 @@ async def test_a_declined_claim_leaves_the_last_attempts_record_to_the_retry_rul
 async def test_declined_claims_count_nothing_towards_a_hosts_quarantine(
     http: httpx.AsyncClient, coordinator: Coordinator
 ) -> None:
-    coordinator.report_host(busy("host-a", 0))
+    coordinator.report_host(make_host_report("host-a"))
     for _ in range(coordinator_module.QUARANTINE_FAILURES + 1):
         await fail_on(http, coordinator, "host-a", "declined")
     assert coordinator._quarantine("host-a") is None
@@ -3986,7 +3896,7 @@ async def test_reclaim_replaces_worker_and_clears_previous_finish_time(http: htt
     previous = (await batch(http, batch_id))["actions"][0]
     assert previous["finished_at"] is not None
 
-    response = await http.post("/v1/work/claim", json={"tier": "standard", "worker": "w2"}, headers=WORKER)
+    response = await post_claim(http, {"tier": "standard", "worker": "w2"})
     assert response.status_code == 200
     action = (await batch(http, batch_id))["actions"][0]
     assert datetime.fromisoformat(action["last_claimed_at"]) > datetime.fromisoformat(previous["finished_at"])
@@ -4591,9 +4501,9 @@ async def test_builds_beat_older_runs_across_all_accepted_tiers(
         await connection.execute(sa.text("UPDATE actions SET tier = 'high'"))
     await submit(http, ["build"])
     body = {"tier": "high", "also_claim": ["standard"], "worker": "w"}
-    assert (await http.post("/v1/work/claim", json=body, headers=WORKER)).json()["theory"] == "pkg:build"
+    assert (await post_claim(http, body)).json()["theory"] == "pkg:build"
     body["worker"] = "w2"
-    assert (await http.post("/v1/work/claim", json=body, headers=WORKER)).json()["theory"] == "pkg:run"
+    assert (await post_claim(http, body)).json()["theory"] == "pkg:run"
 
 
 async def test_run_slots_span_batches_and_free_on_completion(http: httpx.AsyncClient, coordinator: Coordinator) -> None:
@@ -5208,20 +5118,17 @@ async def test_cache_ring_does_not_retry_authorization_errors(coordinator: Coord
 
 
 def test_cache_ring_settings_accept_both_environment_names(monkeypatch: pytest.MonkeyPatch) -> None:
-    from remote_exec.coordinator import Settings
-
     monkeypatch.setenv("CACHE_URL", "http://stray.test")
     monkeypatch.delenv("REMOTE_EXEC_CACHE_URL", raising=False)
     monkeypatch.setenv("HOLBUILD_REMOTE_CACHE_URL", "http://one.test/,http://two.test/,http://one.test")
-    args = dict(database_url="unused", client_token="client", worker_token="worker")
-    assert Settings(**args).cache_url == "http://one.test,http://two.test"
+    assert make_settings().cache_url == "http://one.test,http://two.test"
     monkeypatch.setenv("REMOTE_EXEC_CACHE_URL", "http://explicit.test/")
-    assert Settings(**args).cache_url == "http://explicit.test"
-    assert Settings(**args, cache_url="http://argument.test/").cache_url == "http://argument.test"
+    assert make_settings().cache_url == "http://explicit.test"
+    assert make_settings(cache_url="http://argument.test/").cache_url == "http://argument.test"
     monkeypatch.delenv("REMOTE_EXEC_CACHE_URL")
     monkeypatch.delenv("HOLBUILD_REMOTE_CACHE_URL")
     with pytest.raises(ValueError, match="remote cache URL must not be empty"):
-        Settings(**args)
+        make_settings()
 
 
 @pytest.mark.parametrize(("cache_url", "slot", "error"), [
@@ -5230,21 +5137,15 @@ def test_cache_ring_settings_accept_both_environment_names(monkeypatch: pytest.M
     ("http://one.test", "https://two.test", "mix"),
 ])
 def test_plain_http_slots_refuse_credentials_and_mixed_schemes(cache_url: str, slot: str, error: str) -> None:
-    from remote_exec.coordinator import Settings
-
-    args = dict(database_url="unused", client_token="client", worker_token="worker", cache_url=cache_url)
     with pytest.raises(ValueError, match=error):
-        Settings(**args, cache_slots=[{"name": "two", "url": slot}])
+        make_settings(cache_url=cache_url, cache_slots=[{"name": "two", "url": slot}])
 
 
 def test_plain_http_slots_accept_a_credential_free_http_pool() -> None:
-    from remote_exec.coordinator import Settings
-
-    args = dict(database_url="unused", client_token="client", worker_token="worker")
-    assert Settings(**args, cache_url="http://one.test", cache_slots=[{"name": "two", "url": "http://two.test"}])
-    assert Settings(**args, cache_url="https://ci:secret@one.test",
+    assert make_settings(cache_url="http://one.test", cache_slots=[{"name": "two", "url": "http://two.test"}])
+    assert make_settings(cache_url="https://ci:secret@one.test",
                     cache_slots=[{"name": "two", "url": "https://two.test"}])
-    assert Settings(**args, cache_url="http://ci:secret@one.test")
+    assert make_settings(cache_url="http://ci:secret@one.test")
 
 
 def test_cache_ring_identity_ignores_credentials_but_preserves_request_urls() -> None:
@@ -5327,10 +5228,7 @@ async def test_priority_ranks_before_the_memory_tier_but_not_before_the_action_c
     async with remote_exec_engine.begin() as conn:
         await conn.execute(sa.text("UPDATE actions SET tier = 'high' WHERE theory = 'pkg:high'"))
     for name in ["priority", "high"]:
-        response = await http.post(
-            "/v1/work/claim", headers=WORKER,
-            json={"tier": "high", "also_claim": ["standard"], "worker": f"w-{name}"},
-        )
+        response = await post_claim(http, {"tier": "high", "also_claim": ["standard"], "worker": f"w-{name}"})
         assert response.status_code == 200, response.text
         assert response.json()["theory"] == f"pkg:{name}"
     await claim_named(http, "run")
@@ -5418,8 +5316,8 @@ async def test_a_capped_priority_build_of_the_high_tier_ranks_like_the_others(
     async with coordinator.engine.begin() as conn:
         await conn.execute(sa.text("UPDATE actions SET tier = 'high' WHERE theory = 'pkg:priority'"))
     body = {"tier": "high", "also_claim": ["standard"], "worker": "w1"}
-    assert (await http.post("/v1/work/claim", json=body, headers=WORKER)).json()["theory"] == "pkg:normal"
-    assert (await http.post("/v1/work/claim", json=body, headers=WORKER)).json()["theory"] == "pkg:priority"
+    assert (await post_claim(http, body)).json()["theory"] == "pkg:normal"
+    assert (await post_claim(http, body)).json()["theory"] == "pkg:priority"
 
 
 async def test_queue_reports_priority_subsets_without_double_counting(
@@ -5468,12 +5366,6 @@ async def test_a_request_that_raised_counts_as_a_500() -> None:
     assert counts == {("GET", "-", 500): 1}
 
 
-async def contention_lines(coordinator: Coordinator, caplog: pytest.LogCaptureFixture) -> list[str]:
-    """The claim contention lines logged, once those still reading their counts are."""
-    await asyncio.gather(*coordinator.contention_logs)
-    return [r.getMessage() for r in caplog.records if r.name == "uvicorn.claims"]
-
-
 async def test_a_deeper_build_of_another_batch_passed_over_is_logged_once_with_the_kept_hosts(
     http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -5481,14 +5373,14 @@ async def test_a_deeper_build_of_another_batch_passed_over_is_logged_once_with_t
     caplog.set_level(logging.INFO, logger="uvicorn.claims")
     await submit(http, ["a1", "a2"], priority="1")
     batch_b = await submit(http, ["p", "c"], [("c", "p")])
-    host = {**asdict(busy("1f2e3d4c-host", 0)), "disk_free": 100 << 30}
+    host = asdict(make_host_report("1f2e3d4c-host", disk_free=100 << 30))
     body = {"tier": "standard", "worker": "1f2e3d4c/w1", "host": host}
     # A worker of the host not seen lately, which the line doesn't count.
     coordinator.host_workers.setdefault("1f2e3d4c-host", {})["1f2e3d4c/gone"] = (
         coordinator.clock() - timedelta(seconds=coordinator_module.HOST_REPORT_SECONDS), ("standard",)
     )
     for name in ["a1", "a2"]:
-        response = await http.post("/v1/work/claim", json=body, headers=WORKER)
+        response = await post_claim(http, body)
         assert response.json()["theory"] == f"pkg:{name}", response.text
     # The second claim passes over p again within CONTENTION_WAIT_SECONDS: one line.
     (line,) = await contention_lines(coordinator, caplog)

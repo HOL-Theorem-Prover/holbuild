@@ -6,10 +6,9 @@ import httpx
 import pytest
 import sqlalchemy as sa
 
-from conftest import FakeCache
 from remote_exec import coordinator as coordinator_module
 from remote_exec.coordinator import Coordinator, _claim_rank
-from test_coordinator import ac_key, claim_named, complete, input_key, result, submit, wait_until
+from helpers import FakeCache, ac_key, claim_named, complete, input_key, result, submit, wait_until
 
 
 @pytest.mark.parametrize("ahead", [False, True])

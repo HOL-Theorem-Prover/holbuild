@@ -11,11 +11,11 @@ from uuid import uuid4
 import httpx
 import pytest
 import sqlalchemy as sa
-from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from remote_exec import coordinator as coordinator_module
-from remote_exec.coordinator import Coordinator, Settings, _Ranking
+from remote_exec.coordinator import Coordinator, _Ranking
+from helpers import make_settings
 
 
 @pytest.mark.parametrize("freshness", ["invalidation", "after"])
@@ -43,8 +43,7 @@ async def test_completed_shared_read_with_callbacks_pending_does_not_spin(
 async def completed_read_race(url: str, freshness: str) -> None:
     """Queue a late caller before the stale shared read's completion callbacks."""
     engine = create_async_engine(url)
-    settings = Settings(database_url=url, client_token=SecretStr("c"), worker_token=SecretStr("w"),
-                        cache_url="http://cache.test")
+    settings = make_settings(url, client_token="c", worker_token="w", cache_url="http://cache.test")
     async with httpx.AsyncClient() as cache:
         coordinator = Coordinator(engine, cache, settings)
         key = ("standard",)

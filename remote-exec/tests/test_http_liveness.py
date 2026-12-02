@@ -12,13 +12,11 @@ from pathlib import Path
 import httpx
 import sqlalchemy as sa
 import uvicorn
-from pydantic import SecretStr
 
-from conftest import CLIENT_TOKEN, WORKER_TOKEN, FakeCache
 from remote_exec import coordinator as coordinator_module
 from remote_exec.app import create_app
-from remote_exec.coordinator import Coordinator, Settings
-from test_coordinator import CLIENT, WORKER, ac_key, input_key, result, submit
+from remote_exec.coordinator import Coordinator
+from helpers import CLIENT, WORKER, FakeCache, ac_key, input_key, make_settings, post_claim, result, submit
 
 
 async def test_400_claimers_keep_http_live(coordinator: Coordinator) -> None:
@@ -52,8 +50,7 @@ async def test_400_claimers_keep_http_live(coordinator: Coordinator) -> None:
 
 async def serve(url: str) -> None:
     """Serve the normal coordinator pool independently of the HTTP load generator."""
-    settings = Settings(database_url=url, client_token=SecretStr(CLIENT_TOKEN),
-                        worker_token=SecretStr(WORKER_TOKEN), cache_url="http://cache.test")
+    settings = make_settings(url, cache_url="http://cache.test")
     coordinator = Coordinator.from_settings(settings)
     cache = FakeCache()
     await coordinator.cache.aclose()
@@ -107,8 +104,7 @@ async def herd(http: httpx.AsyncClient) -> None:
     assert (await http.get("/openapi.json")).status_code == 200
 
     await submit(http, ["held"])
-    response = await http.post("/v1/work/claim", headers=WORKER,
-                               json={"tier": "standard", "worker": "held-probe"})
+    response = await post_claim(http, {"tier": "standard", "worker": "held-probe"})
     assert response.status_code == 200 and response.json()["theory"] == "pkg:held", response.text
     held = response.json()["attempt_token"]
 
