@@ -401,7 +401,7 @@ sleep 1
 edit_b recorded
 exec_theory B recorded
 resumed recorded-B
-grep -q -- '-A-' "$(dirname "$modules")/.verified-modules" ||
+[[ -f "$(dirname "$modules")/.verified-modules-v2/${modules##*/}" ]] ||
   { echo "W didn't record A's module as hashed" >&2; exit 1; }
 edit_b trusted
 exec_theory B trusted
@@ -747,6 +747,11 @@ cmp "$tmpdir/C-poisoned.entry" "$c_heap_entry" || { echo "capture-unwritten-C pu
   { echo "capture-unwritten-C left a snapshot of the heap modules" >&2; exit 1; }
 rm -f "$modules"
 cp "$tmpdir/alternate-A.pmo" "$modules"
+sleep 2
+(cd "$HOLBUILD_ROOT" &&
+  VERIFY_STORE=$(dirname "$modules") VERIFY_MODE=seed VERIFY_MODULE=${modules##*/} \
+  "${HOLBUILD_POLY:-poly}" --script "$SCRIPT_DIR/../verified-module-record/check.sml")
+[[ -f "$(dirname "$modules")/.verified-modules-v2/${modules##*/}" ]]
 
 # Warm: W already holds the copy the entry names, so it fetches nothing,
 # but gives the heap up all the same.  C's own heap loads that copy.
@@ -755,6 +760,9 @@ edit_c warm-poisoned
 warm_requests=$(wc -l < "$server_log")
 exec_theory C warm-poisoned
 poisoned_once warm-poisoned-C
+# A warm record supplies the original observation. The private link
+# confirmation must still read and hash the module independently.
+phase warm-poisoned-C 'rstmodhashn:1(,|$)'
 if tail -n +"$((warm_requests + 1))" "$server_log" | grep -qx "GET /cas/$alternate_sha"; then
   echo "warm-poisoned-C fetched the module it held" >&2; exit 1
 fi
