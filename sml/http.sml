@@ -12,6 +12,16 @@ exception Error of string
 datatype result = Response of int   (* HTTP status *)
                 | Failed of string  (* transport error *)
 
+(* Whether a response header line is X-Bazel-Remote-Refresh: 1, with which a
+   host cache marks a 404 for a blob its shared store confirmed it lacks. *)
+fun refresh_mark_line line =
+  let val name = "x-bazel-remote-refresh:"
+  in
+    String.isPrefix name (String.map Char.toLower line) andalso
+    String.tokens Char.isSpace (String.extract (line, size name, NONE)) = ["1"]
+  end
+  handle Subscript => false
+
 fun is_darwin () =
   List.exists (fn field => field = ("sysname", "Darwin")) (Posix.ProcEnv.uname ())
 
@@ -112,6 +122,22 @@ in
                 | ["identity"] => set 0w0
                 | ["zstd"] => set 0w1
                 | _ => set 0w2)
+           else ();
+           n)
+        end
+        handle _ => 0)
+
+  (* Keeps in the byte at data whether the latest response carried the header
+     X-Bazel-Remote-Refresh: 1 (1) or not (0). *)
+  val header_refresh_mark =
+    buildCallback4 ((cPointer, cSize, cSize, cPointer), cSize)
+      (fn (line, item_size, items, data) =>
+        let
+          val n = item_size * items
+          val text = CharVector.tabulate (n, fn i => Byte.byteToChar (Memory.get8 (line, Word.fromInt i)))
+        in
+          (if String.isPrefix "http/" (String.map Char.toLower text) then Memory.set8 (data, 0w0, 0w0)
+           else if refresh_mark_line text then Memory.set8 (data, 0w0, 0w1)
            else ();
            n)
         end
@@ -627,7 +653,7 @@ fun get_zstd {url, dst, timeout} =
    A HEAD's Content-Length is ignored: only the status matters, and
    bazel-remote answers -1 for a blob it has only in its S3 backend, which
    libcurl otherwise rejects. *)
-fun head {url, headers, timeout} =
+fun head_with more_options {url, headers, timeout} =
   request {url = url, timeout = timeout, files = fn run =>
     with_file "/dev/null" "wb" (fn sink =>
       let
@@ -636,13 +662,30 @@ fun head {url, headers, timeout} =
           (check "HTTPGET" (setopt_long (easy, CURLOPT_HTTPGET, 1));
            check "NOBODY" (setopt_long (easy, CURLOPT_NOBODY, 1));
            check "IGNORE_CONTENT_LENGTH" (setopt_long (easy, CURLOPT_IGNORE_CONTENT_LENGTH, 1));
-           check "HTTPHEADER" (setopt_ptr (easy, CURLOPT_HTTPHEADER, header_list)))
+           check "HTTPHEADER" (setopt_ptr (easy, CURLOPT_HTTPHEADER, header_list));
+           more_options easy)
       in
         (* The handle is closed before this frees the list. *)
         run {output = sink, set_options = set_options}
         before slist_free_all header_list
         handle e => (slist_free_all header_list; raise e)
       end)}
+
+fun head request = head_with (fn _ => ()) request
+
+(* head, also saying whether the response carried the header
+   X-Bazel-Remote-Refresh: 1. *)
+fun head_refresh_mark request =
+  Foreign.Memory.alloca (0w1, fn mark =>
+    let
+      fun set_options easy =
+        (check "HEADERFUNCTION" (setopt_data_fn (easy, CURLOPT_HEADERFUNCTION, header_refresh_mark));
+         check "HEADERDATA" (setopt_ptr (easy, CURLOPT_HEADERDATA, mark)))
+      val _ = Foreign.Memory.set8 (mark, 0w0, 0w0)
+      val result = head_with set_options request
+    in
+      (result, Foreign.Memory.get8 (mark, 0w0) = 0w1)
+    end)
 
 (* Uploads src to url with PUT and the given extra request headers; the
    response body is discarded. *)

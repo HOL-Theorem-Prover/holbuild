@@ -229,14 +229,15 @@ server_pids+=("$server_pid")
 worker=$tmpdir/worker
 # exec_theory THEORY NAME [unshared] [tool cache name]: exec-action of THEORY's current spec
 # on W, sharing heaps unless told otherwise, after A's on another worker if
-# A has one.  With proof_fails=1, THEORY's proof fails.
+# A has one (or those of the theories in deps, in order).  With
+# proof_fails=1, THEORY's proof fails.
 exec_theory() {
   local theory=$1 name=$2 batch=$tmpdir/$2.batch spec dep cache share=(--share-heaps) options=() want
   [[ ${3:-} != unshared ]] || share=()
   [[ -z ${4:-} ]] || options=(--tool-cache "$4")
   (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload \
     ${options[@]+"${options[@]}"} "${theory}Theory") > "$batch"
-  for dep in A "$theory"; do
+  for dep in ${deps:-A} "$theory"; do
     spec=$(awk -v want="deps-modules:${dep}Theory" '$1 == "action" && $5 == want { print $4 }' "$batch")
     # A cached theory has no action.
     [[ -n "$spec" ]] || continue
@@ -464,14 +465,16 @@ edit_c() { sed -i "s/^  .*(\* c_thm.*\$/  rw[a_value_def] (* c_thm $1 *)/" "$pro
 rm -rf "$worker_modules" "$worker/checkpoint-store" "$worker/checkpoints"
 mkdir -p "$(dirname "$modules")"
 cp "$tmpdir/A.pmo" "$modules"
-# A cache that fails the probe of A's module leaves it to be put, and C's
-# heap is published all the same.
+# A cache that fails the probe of A's module, every time it is asked, leaves
+# it to be put, and C's heap is published all the same.
 echo 503 > "$tmpdir/control/cas-head-status-$module_sha"
 c_requests=$(wc -l < "$server_log")
 # The entries of the heaps' publish claims.
 claims() { grep -lx 'holbuild-shared-heap-claim-v1' "$tmpdir"/remote/ac/* | sort || true; }
 claims_before=$(claims)
-exec_theory C c
+# A retry comes only if its wait ends within the delays' sum, so one wait of
+# a second needs two.
+HOLBUILD_TEST_CACHE_RETRY_DELAYS=1,1 exec_theory C c
 c_claim=$(comm -13 <(echo "$claims_before") <(claims))
 [[ -n "$c_claim" && $(wc -l <<< "$c_claim") == 1 ]] || { echo "C's publish made claims: $c_claim" >&2; exit 1; }
 c_heap_entry=$(grep -lx "blob=$module_sha module ${modules##*/}" $(grep -lx 'holbuild-shared-heap-v1' "$tmpdir"/remote/ac/*) |
@@ -480,10 +483,10 @@ c_heap_entry=$(grep -lx "blob=$module_sha module ${modules##*/}" $(grep -lx 'hol
   { echo "C's heap entries naming A's module: $c_heap_entry" >&2; exit 1; }
 rm "$tmpdir/control/cas-head-status-$module_sha"
 publish_requests=$(tail -n +"$((c_requests + 1))" "$server_log")
-grep -qx "HEAD /cas/$module_sha" <<< "$publish_requests" ||
-  { echo "C's heap publish didn't probe A's module" >&2; exit 1; }
+[[ $(grep -cx "HEAD /cas/$module_sha" <<< "$publish_requests") -ge 2 ]] ||
+  { echo "C's heap publish didn't probe A's module again after a failed probe" >&2; exit 1; }
 grep -qx "PUT /cas/$module_sha" <<< "$publish_requests" ||
-  { echo "C's heap publish didn't put A's module after a failed probe" >&2; exit 1; }
+  { echo "C's heap publish didn't put A's module after failed probes" >&2; exit 1; }
 published=$(find "$worker/checkpoint-store" -type f -name '[0-9a-f]*' -size +1M)
 for heap in $published; do heap_modules "$heap"; done | grep -q -- '-A-' ||
   { echo "C's published heap doesn't load A's module" >&2; exit 1; }
@@ -935,3 +938,97 @@ break_b
 proof_fails=1 exec_theory B unindexed
 require_grep 'no shared checkpoint index' "$tmpdir/unindexed-B.log"
 phase unindexed-B 'rstheapdeclinen:1'
+
+# A heap publish asks each node to check its store for the modules.  D's
+# heap loads three modules, A's, Z's and C's.  Their blobs are gone from the
+# store, as when an object store expired them while a host's cache kept its
+# own copies.
+cat > "$project/src/DScript.sml" <<'SML'
+Theory D
+Ancestors C
+
+Theorem d_thm:
+  T
+Proof
+  simp[] (* d_thm *)
+QED
+SML
+edit_d() { sed -i "s/(\* d_thm.*\*)/(* d_thm $1 *)/" "$project/src/DScript.sml"; }
+rm -rf "$worker_modules" "$worker/checkpoint-store" "$worker/checkpoints"
+# The checks above left the cache without Z's and C's results.
+deps="A Z C" exec_theory D d-modules unshared
+d_modules=$(find "$worker_modules" -name '*.pmo' | grep -E -- '-(A|Z|C)-' || true)
+[[ $(wc -l <<< "$d_modules") -eq 3 ]] || { echo "W's store lacks D's three modules: $d_modules" >&2; exit 1; }
+d_module_shas=$(for module in $d_modules; do sha256sum "$module" | cut -d' ' -f1; done)
+# d_publish NAME: D's run NAME on W, from a fresh preload over the three
+# modules, after the store lost them; its requests to either node in
+# d_requests.
+mirror_log=$tmpdir/mirror/requests.log
+d_publish() {
+  local before mirror_before
+  for sha in $d_module_shas; do rm -f "$tmpdir/remote/cas/$sha"; done
+  rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
+  edit_d "$1"
+  before=$(wc -l < "$server_log")
+  mirror_before=$(wc -l < "$mirror_log")
+  exec_theory D "$1"
+  d_requests=$(tail -n +"$((before + 1))" "$server_log"; tail -n +"$((mirror_before + 1))" "$mirror_log")
+}
+d_heap_entries() {
+  grep -lE '^blob=[0-9a-f]+ module .*-C-' $(grep -lx 'holbuild-shared-heap-v1' "$tmpdir"/remote/ac/*) || true
+}
+# d_put_modules NAME: D's run NAME put each module.
+d_put_modules() {
+  for sha in $d_module_shas; do
+    grep -qx "PUT /cas/$sha" <<< "$d_requests" || { echo "$1 didn't put the module $sha" >&2; cat "$tmpdir/$1-D.log" >&2; exit 1; }
+  done
+}
+
+# A node that checked its store and marks the 404 says the store lost the
+# module: the worker doesn't publish a heap others couldn't load, and puts
+# none of its modules.  The node still holds its own copies, which answer a
+# HEAD without the check.
+touch "$tmpdir/control/refresh-checks"
+for sha in $d_module_shas; do touch "$tmpdir/control/cas-cached-$sha"; done
+d_publish d-marked
+rm "$tmpdir/control/refresh-checks"
+for sha in $d_module_shas; do
+  [[ ! -e $tmpdir/control/cas-cached-$sha ]] || { echo "d-marked's probe didn't check the store for $sha" >&2; exit 1; }
+done
+require_grep "not publishing the shared deps-loaded heap: the remote cache's store lost its theory module" \
+  "$tmpdir/d-marked-D.log"
+for sha in $d_module_shas; do
+  if grep -qx "PUT /cas/$sha" <<< "$d_requests"; then echo "d-marked put the module $sha" >&2; exit 1; fi
+done
+[[ -z $(d_heap_entries) ]] || { echo "d-marked published D's heap" >&2; exit 1; }
+
+# An unmarked 404, from a cache that doesn't check its store, leaves the
+# modules to be put, and the heap is published.
+d_publish d-unmarked
+d_put_modules d-unmarked
+[[ -n $(d_heap_entries) ]] || { echo "d-unmarked didn't publish D's heap" >&2; cat "$tmpdir/d-unmarked-D.log" >&2; exit 1; }
+
+# A ring with a node that refuses connections: a probe that passes it on the
+# way to a 404 is a miss, not a failure, so the cache stays enabled and the
+# modules and the heap are put.  The dead node is one that ranks first for
+# each module, so every probe passes it.
+dead_first() {
+  local sha other
+  for sha in $d_module_shas; do
+    for other in "$primary_url" "$mirror_url"; do
+      [[ $(printf '%s:%s' "$1" "$sha" | sha256sum | cut -d' ' -f1) > \
+         $(printf '%s:%s' "$other" "$sha" | sha256sum | cut -d' ' -f1) ]] || return 1
+    done
+  done
+}
+dead=0
+until dead_first "http://127.0.0.1:1/dead$dead"; do dead=$((dead + 1)); done
+rm -f $(d_heap_entries)
+remote_url=$primary_url,$mirror_url,http://127.0.0.1:1/dead$dead
+d_publish d-ring
+remote_url=$primary_url
+d_put_modules d-ring
+[[ -n $(d_heap_entries) ]] || { echo "d-ring didn't publish D's heap" >&2; cat "$tmpdir/d-ring-D.log" >&2; exit 1; }
+if grep -q 'remote cache disabled' "$tmpdir/d-ring-D.log"; then
+  echo "d-ring's probes disabled the cache:" >&2; cat "$tmpdir/d-ring-D.log" >&2; exit 1
+fi

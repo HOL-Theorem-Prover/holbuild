@@ -15210,21 +15210,40 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
               (* The host that wrote a module usually published it
                  (converge_modules), so only those the cache lacks are put.
                  Each is probed, even one named by an entry this run read:
-                 the cache may have lost it since.  A cache that doesn't
-                 answer leaves the module to be put.  Not a required read: a
-                 dead node beside a 404 must give a miss, not a failure that
-                 trips the breaker before the puts. *)
+                 the cache may have lost it since.  The probe asks a host
+                 cache to check its shared store, so that a copy only this
+                 host still has isn't taken as present.  A module the store
+                 confirmed it lost refuses the publish on a worker
+                 (fail_closed), whose heap other workers couldn't load; this
+                 host doesn't put the module again.  A cache that
+                 doesn't answer, or can't say, leaves the module to be put.
+                 Not a required read: a dead node beside a 404 must give a
+                 miss, not a failure that trips the breaker before the puts. *)
+              val lost_modules = ref []
+              fun absent module =
+                (Mutex.lock absent_mutex; absent_blobs := module :: !absent_blobs; Mutex.unlock absent_mutex)
               fun probe (path, module) =
                 if Redblackset.member (!uploaded, module) then ()
-                else if (HolbuildRemoteCache.blob_present remote module
-                         handle HolbuildRemoteCache.Unavailable _ => false)
-                then HolbuildRemoteCache.remember_blob remote
-                       {sha256 = module, size = Position.toString (FS.fileSize path)}
-                else (Mutex.lock absent_mutex; absent_blobs := module :: !absent_blobs;
-                      Mutex.unlock absent_mutex)
+                else
+                  case HolbuildRemoteCache.blob_probe remote module of
+                      HolbuildRemoteCache.BlobPresent =>
+                        HolbuildRemoteCache.remember_blob remote
+                          {sha256 = module, size = Position.toString (FS.fileSize path)}
+                    | HolbuildRemoteCache.BlobMissing =>
+                        (Mutex.lock absent_mutex; lost_modules := path :: !lost_modules;
+                         Mutex.unlock absent_mutex; absent module)
+                    | HolbuildRemoteCache.BlobUnknown => absent module
               val _ = parallel_all remote_probe_width probe modules
-              val _ = upload_all ((heap_file, sha) :: modules)
             in
+              case (!HolbuildRemoteCache.fail_closed, !lost_modules) of
+                  (true, path :: _) =>
+                    (verdict "refused";
+                     warn ("not publishing the shared deps-loaded heap: the remote cache's store lost its theory module " ^
+                           Path.file path);
+                     NONE)
+                | _ =>
+              let val _ = upload_all ((heap_file, sha) :: modules)
+              in
               if not (owns_claim claim_text) then (verdict "claim-lost"; NONE)
               else
                 let
@@ -15239,6 +15258,7 @@ fun publish_shared_checkpoints remote (ctx as {store, checkpoint_root, heap_key,
                     (verdict "published"; store_add store sha {sha = sha, src = heap_file, save = true}; SOME sha)
                   else (verdict "failed"; NONE)
                 end
+              end
             end
           fun upload claim_text =
             if heap_present () then (verdict "present"; NONE)

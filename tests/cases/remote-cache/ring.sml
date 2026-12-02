@@ -72,6 +72,26 @@ val _ = assert "an optional HEAD ends at the primary's 404" (not (RC.blob_presen
 val _ = assert "GET 404 handoff" (RC.required (fn () => fetch cache digest) = CB.Hit andalso RC.read_text dst = text);
 val _ = assert "HEAD 404 handoff"
   (RC.required (fn () => RC.blob_present cache digest));
+(* blob_probe asks each node to check its store: only a 404 the answering
+   node marks says the store lost the blob. *)
+val _ = assert "a probe's unmarked 404" (RC.blob_probe cache digest = RC.BlobUnknown);
+val _ = put primary ("cas-head-redirect-" ^ digest) "";
+val _ = assert "a redirect's mark doesn't mark the 404 after it" (RC.blob_probe cache digest = RC.BlobUnknown);
+val _ = clear primary ("cas-head-redirect-" ^ digest);
+val _ = put primary "refresh-checks" "";
+val _ = assert "a probe's marked 404" (RC.blob_probe cache digest = RC.BlobMissing);
+val _ = put primary ("cas-head-status-" ^ digest) "503";
+val _ = assert "a probe past a failed check" (RC.blob_probe cache digest = RC.BlobPresent);
+val _ = put backup "refresh-checks" "";
+val _ = RC.remove_file (stored backup "cas" digest);
+val _ = assert "a probe's marked 404 past a failed check" (RC.blob_probe cache digest = RC.BlobMissing);
+val _ = clear primary ("cas-head-status-" ^ digest);
+val _ = RC.write_text (stored primary "cas" digest) text;
+val _ = assert "a probe's 200" (RC.blob_probe cache digest = RC.BlobPresent);
+val _ = RC.remove_file (stored primary "cas" digest);
+val _ = RC.write_text (stored backup "cas" digest) text;
+val _ = clear primary "refresh-checks";
+val _ = clear backup "refresh-checks";
 val key = "handoff-action";
 val ac = RC.remote_action_key key;
 val [ac_primary, ac_backup] = RC.ranked_urls cache ac;
