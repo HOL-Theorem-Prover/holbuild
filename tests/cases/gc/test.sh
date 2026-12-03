@@ -11,6 +11,22 @@ tmpdir=$(make_temp_dir)
 cleanup() { chmod -R u+w "$tmpdir" 2>/dev/null || true; cleanup_temp_dir "$tmpdir"; }
 trap cleanup EXIT
 
+write_empty_project() {
+  cat > "$1/holproject.toml" <<TOML
+$(write_schema2_prelude)
+
+[project]
+name = "$2"
+
+[build]
+members = []
+TOML
+}
+
+write_checkpoint_budget() {
+  printf '%s\n' '[build]' 'checkpoint_limit_gb = 1' "${@:2}" > "$1/.holconfig.toml"
+}
+
 project=$tmpdir/project
 cache=$tmpdir/cache
 mkdir -p \
@@ -24,15 +40,7 @@ mkdir -p \
   "$cache/blobs" \
   "$cache/theory-modules"
 
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "gc"
-
-[build]
-members = []
-TOML
+write_empty_project "$project" gc
 
 printf 'stage residue\n' > "$project/.holbuild/stage/old-stage/file"
 printf 'old log\n' > "$project/.holbuild/logs/old.log"
@@ -79,19 +87,8 @@ require_grep "holbuild-checkpoint-index-v2" "$project/.holbuild/checkpoints/.ind
 index_budget_project=$tmpdir/index-budget-project
 index_budget_family="$index_budget_project/.holbuild/checkpoints/index-budget/src/OldScript.sml"
 mkdir -p "$index_budget_project/.holbuild/checkpoints/index-budget/src/OldScript.sml.deps/old"
-cat > "$index_budget_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "index-budget"
-
-[build]
-members = []
-TOML
-cat > "$index_budget_project/.holconfig.toml" <<'TOML'
-[build]
-checkpoint_limit_gb = 1
-TOML
+write_empty_project "$index_budget_project" index-budget
+write_checkpoint_budget "$index_budget_project"
 truncate -s 2G "$index_budget_family.deps/old/deps_loaded.save"
 printf 'ok\n' > "$index_budget_family.deps/old/deps_loaded.save.ok"
 cat > "$index_budget_project/.holbuild/checkpoints/.index-v2" <<EOF_INDEX
@@ -107,29 +104,15 @@ if [[ -e "$index_budget_family.deps/old" ]]; then
   exit 1
 fi
 
-# Recover from a syntactically valid index that still names real families but
-# omits families written by an older, unmanaged holbuild.  The large sidecar
-# also verifies that every artifact removed by remove_checkpoint is included in
-# budget accounting.
+# An older writer left a large prefix sidecar outside the still-valid index.
 drift_project=$tmpdir/index-drift-project
 drift_actual_family="$drift_project/.holbuild/checkpoints/index-drift/src/ActualScript.sml"
 drift_indexed_family="$drift_project/.holbuild/checkpoints/index-drift/src/IndexedScript.sml"
 drift_prefix="$drift_actual_family.theorems/key/proof/prefix/actual_failed_prefix.save.prefix"
 drift_indexed_save="$drift_indexed_family.deps/key/deps_loaded.save"
 mkdir -p "$(dirname "$drift_prefix")" "$(dirname "$drift_indexed_save")"
-cat > "$drift_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "index-drift"
-
-[build]
-members = []
-TOML
-cat > "$drift_project/.holconfig.toml" <<'TOML'
-[build]
-checkpoint_limit_gb = 1
-TOML
+write_empty_project "$drift_project" index-drift
+write_checkpoint_budget "$drift_project"
 truncate -s 2G "$drift_prefix"
 touch -t 200001010000 "$drift_prefix"
 printf 'indexed\n' > "$drift_indexed_save"
@@ -156,25 +139,12 @@ if grep -q "ActualScript.sml" "$drift_project/.holbuild/checkpoints/.index-v2"; 
   exit 1
 fi
 
-# A failed removal must not be credited as reclaimed bytes or dropped from the
-# persisted index.  A read-only directory makes the removal fail; root ignores
-# directory permissions, so the check is skipped there.
+# The read-only directory prevents removal only for an unprivileged user.
 delete_failure_project=$tmpdir/delete-failure-project
 delete_failure_family="$delete_failure_project/.holbuild/checkpoints/delete-failure/src/UndeletableScript.sml"
 mkdir -p "$delete_failure_family.deps/old"
-cat > "$delete_failure_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "delete-failure"
-
-[build]
-members = []
-TOML
-cat > "$delete_failure_project/.holconfig.toml" <<'TOML'
-[build]
-checkpoint_limit_gb = 1
-TOML
+write_empty_project "$delete_failure_project" delete-failure
+write_checkpoint_budget "$delete_failure_project"
 truncate -s 2G "$delete_failure_family.deps/old/deps_loaded.save"
 printf 'ok\n' > "$delete_failure_family.deps/old/deps_loaded.save.ok"
 chmod a-w "$delete_failure_family.deps/old"
@@ -195,15 +165,7 @@ rm -rf "$delete_failure_family.deps"
 clean_only_project=$tmpdir/clean-only-project
 clean_only_cache=$tmpdir/clean-only-cache
 mkdir -p "$clean_only_project/.holbuild/stage/old" "$clean_only_cache/tmp/old"
-cat > "$clean_only_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "gc-clean-only"
-
-[build]
-members = []
-TOML
+write_empty_project "$clean_only_project" gc-clean-only
 printf 'stage residue\n' > "$clean_only_project/.holbuild/stage/old/file"
 printf 'cache residue\n' > "$clean_only_cache/tmp/old/file"
 (cd "$clean_only_project" && env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_CACHE="$tmpdir/ignored-clean-only-cache" \
@@ -220,22 +182,10 @@ fi
 budget_project=$tmpdir/budget-project
 budget_family="$budget_project/.holbuild/checkpoints/checkpoint-budget/src/BadScript.sml"
 mkdir -p \
-  "$budget_project/src" \
   "$budget_family.deps/old-deps-key" \
   "$budget_family.theorems/old-deps-key/proof_ir_v3/old-prefix"
-cat > "$budget_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "checkpoint-budget"
-
-[build]
-members = ["src"]
-TOML
-cat > "$budget_project/.holconfig.toml" <<'TOML'
-[build]
-checkpoint_limit_gb = 1
-TOML
+write_simple_project "$budget_project" checkpoint-budget
+write_checkpoint_budget "$budget_project"
 cat > "$budget_project/src/BadScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Bad";
@@ -264,16 +214,7 @@ if [[ -e "$budget_family.deps/old-deps-key" || -e "$budget_family.theorems/old-d
 fi
 
 failure_index_project=$tmpdir/failure-index-project
-mkdir -p "$failure_index_project/src"
-cat > "$failure_index_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "checkpoint-failure-index"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$failure_index_project" checkpoint-failure-index
 cat > "$failure_index_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -301,11 +242,7 @@ name = "deep-watch"
 [build]
 members = ["deep"]
 TOML
-cat > "$deep_watch_project/.holconfig.toml" <<'TOML'
-[build]
-checkpoint_limit_gb = 1
-jobs = 1
-TOML
+write_checkpoint_budget "$deep_watch_project" 'jobs = 1'
 cat > "$deep_watch_project/deep/nested/TriggerScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Trigger";
@@ -334,21 +271,8 @@ fi
 
 mid_project=$tmpdir/mid-budget-project
 mid_family="$mid_project/.holbuild/checkpoints/mid-budget-generated/src/generated"
-mkdir -p "$mid_project/src"
-cat > "$mid_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "mid-budget"
-
-[build]
-members = ["src"]
-TOML
-cat > "$mid_project/.holconfig.toml" <<'TOML'
-[build]
-checkpoint_limit_gb = 1
-jobs = 1
-TOML
+write_simple_project "$mid_project" mid-budget
+write_checkpoint_budget "$mid_project" 'jobs = 1'
 cat > "$mid_project/src/FirstScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "First";
@@ -380,21 +304,9 @@ fi
 protected_project=$tmpdir/protected-active-project
 protected_slow_family="$protected_project/.holbuild/checkpoints/protected-active/src/SlowScript.sml"
 protected_live="$protected_slow_family.deps/live/deps_loaded.save"
-mkdir -p "$protected_project/src" "$protected_slow_family.deps/seed"
-cat > "$protected_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "protected-active"
-
-[build]
-members = ["src"]
-TOML
-cat > "$protected_project/.holconfig.toml" <<'TOML'
-[build]
-checkpoint_limit_gb = 1
-jobs = 3
-TOML
+mkdir -p "$protected_slow_family.deps/seed"
+write_simple_project "$protected_project" protected-active
+write_checkpoint_budget "$protected_project" 'jobs = 3'
 printf 'seed\n' > "$protected_slow_family.deps/seed/deps_loaded.save"
 printf 'ok\n' > "$protected_slow_family.deps/seed/deps_loaded.save.ok"
 cat > "$protected_project/src/SlowScript.sml" <<SML
@@ -435,21 +347,9 @@ dependency_project=$tmpdir/evict-completed-dependency-project
 dependency_family="$dependency_project/.holbuild/checkpoints/evict-completed-dependency/src/DependencyScript.sml"
 dependency_live="$dependency_family.deps/live/deps_loaded.save"
 dependency_slow_started=$tmpdir/evict-completed-dependency-slow-started
-mkdir -p "$dependency_project/src" "$dependency_family.deps/seed"
-cat > "$dependency_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "evict-completed-dependency"
-
-[build]
-members = ["src"]
-TOML
-cat > "$dependency_project/.holconfig.toml" <<'TOML'
-[build]
-checkpoint_limit_gb = 1
-jobs = 2
-TOML
+mkdir -p "$dependency_family.deps/seed"
+write_simple_project "$dependency_project" evict-completed-dependency
+write_checkpoint_budget "$dependency_project" 'jobs = 2'
 printf 'seed\n' > "$dependency_family.deps/seed/deps_loaded.save"
 printf 'ok\n' > "$dependency_family.deps/seed/deps_loaded.save.ok"
 cat > "$dependency_project/src/DependencyScript.sml" <<SML
@@ -504,21 +404,9 @@ gate_trash="$gate_project/.holbuild/checkpoints/checkpoint-maintenance-gate/src/
 gate_sync=$tmpdir/checkpoint-maintenance
 gate_started=$tmpdir/checkpoint-maintenance-dependent-started
 gate_live="$gate_family.deps/live/deps_loaded.save"
-mkdir -p "$gate_project/src" "$gate_family.deps/seed"
-cat > "$gate_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "checkpoint-maintenance-gate"
-
-[build]
-members = ["src"]
-TOML
-cat > "$gate_project/.holconfig.toml" <<'TOML'
-[build]
-checkpoint_limit_gb = 1
-jobs = 2
-TOML
+mkdir -p "$gate_family.deps/seed"
+write_simple_project "$gate_project" checkpoint-maintenance-gate
+write_checkpoint_budget "$gate_project" 'jobs = 2'
 printf 'seed\n' > "$gate_family.deps/seed/deps_loaded.save"
 printf 'ok\n' > "$gate_family.deps/seed/deps_loaded.save.ok"
 cat > "$gate_project/src/TriggerScript.sml" <<SML
@@ -589,21 +477,9 @@ protected_empty_project=$tmpdir/protected-empty-active-project
 protected_empty_slow_family="$protected_empty_project/.holbuild/checkpoints/protected-empty-active/src/SlowScript.sml"
 protected_empty_old_family="$protected_empty_project/.holbuild/checkpoints/protected-empty-active/src/OldScript.sml"
 protected_empty_live_dir="$protected_empty_slow_family.deps/live"
-mkdir -p "$protected_empty_project/src" "$protected_empty_old_family.deps/old"
-cat > "$protected_empty_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "protected-empty-active"
-
-[build]
-members = ["src"]
-TOML
-cat > "$protected_empty_project/.holconfig.toml" <<'TOML'
-[build]
-checkpoint_limit_gb = 1
-jobs = 3
-TOML
+mkdir -p "$protected_empty_old_family.deps/old"
+write_simple_project "$protected_empty_project" protected-empty-active
+write_checkpoint_budget "$protected_empty_project" 'jobs = 3'
 truncate -s 2G "$protected_empty_old_family.deps/old/deps_loaded.save"
 printf 'ok\n' > "$protected_empty_old_family.deps/old/deps_loaded.save.ok"
 cat > "$protected_empty_project/src/SlowScript.sml" <<SML
@@ -641,16 +517,7 @@ if grep -q "protected active empty family was pruned" "$tmpdir/protected-empty-a
 fi
 
 scan_project=$tmpdir/scan-project
-mkdir -p "$scan_project/src"
-cat > "$scan_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "scan-project"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$scan_project" scan-project
 cat > "$scan_project/src/ScanScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Scan";
