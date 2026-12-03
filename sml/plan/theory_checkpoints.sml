@@ -63,7 +63,7 @@ fun begin_theorem_line ({kind, name, theorem_start, in_local, tactic_text, conte
     [(case proof_ir_plan of
           SOME expr => "val _ = HolbuildProofRuntime.set_theorem_plan (SOME (" ^ expr ^ "));\n"
         | NONE => "val _ = HolbuildProofRuntime.set_theorem_plan NONE;\n"),
-     "val _ = holbuild_begin_theorem(",
+     "val _ = HolbuildProofRuntime.begin_theorem(",
      HolbuildToolchain.sml_string kind, ", ",
      HolbuildToolchain.sml_string name, ", ",
      Int.toString theorem_start, ", ",
@@ -186,8 +186,7 @@ fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed
      ", timeout_marker = " ^ option_string_sml timeout_marker ^
      ", plan_theorem = NONE : string option" ^
      ", trace_all = " ^ (if trace_all then "true" else "false") ^
-     ", plan_only_marker = NONE : string option};",
-   "val holbuild_begin_theorem = HolbuildProofRuntime.begin_theorem;"]
+     ", plan_only_marker = NONE : string option};"]
 
 (* A process resuming from a heap that holds the save runtime starts its
    share of the theory's CPU time here, as loading checkpoint_save_runtime.sml

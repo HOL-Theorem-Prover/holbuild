@@ -49,6 +49,8 @@ Proof
 QED
   val local_tac = (fn g =>
     (OS.Process.sleep (Time.fromMilliseconds 20); ACCEPT_TAC hidden g));
+  fun split_scoped g = (event "LOCAL_SCOPED"; CONJ_TAC g);
+  val holbuild_begin_theorem = ();
   val local_measure = qexists_tac `measure I`;
   local
     val nested_tac = local_tac;
@@ -63,7 +65,7 @@ in
 Theorem scoped:
   T /\ (1 = 1)
 Proof
-  CONJ_TAC >- local_tac >- REFL_TAC
+  split_scoped >- local_tac >- REFL_TAC
 QED
 Resume partial[right]:
   (event "LOCAL_RIGHT"; local_tac)
@@ -91,7 +93,7 @@ SML
 
 require_no_local_checkpoints() {
   if find "$1/.holbuild/checkpoints" -type f \
-      | grep -E '/(hidden|nested|scoped|partial_right_|local_rec_def)_.*\.save'; then
+      | grep -E '/(hidden|nested|scoped|partial_right|local_rec_def)_.*\.save'; then
     echo "saved a checkpoint inside local" >&2
     exit 1
   fi
@@ -113,9 +115,9 @@ for mode in native steps pipeline-native pipeline-steps; do
   if [[ "$mode" == pipeline-* ]]; then
     require_grep 'dispatch pipelined: .*ATheory' "$log"
     require_grep 'gate passed: ATheory' "$log"
-    expected=$(printf '%s\n' LOCAL_LEFT LOCAL_RIGHT LOCAL_AFTER)
-    if [[ $(grep '^LOCAL_\(LEFT\|RIGHT\|AFTER\)$' "$log") != "$expected" ]]; then
-      echo "the suspend/Resume group did not run inline ($mode)" >&2
+    expected=$(printf '%s\n' LOCAL_LEFT LOCAL_SCOPED LOCAL_RIGHT LOCAL_AFTER)
+    if [[ $(grep -E '^LOCAL_(LEFT|SCOPED|RIGHT|AFTER)$' "$log") != "$expected" ]]; then
+      echo "the lexical theorem or suspend/Resume group did not run inline ($mode)" >&2
       cat "$log" >&2
       exit 1
     fi
@@ -150,7 +152,7 @@ log="$tmpdir/local-termination-plan.log"
 require_grep 'holbuild proof-ir plan termination ATheory:local_rec_def ' "$log"
 
 script="$tmpdir/steps/src/AScript.sml"
-sed 's/CONJ_TAC >- local_tac >- REFL_TAC/CONJ_TAC >- local_tac >- ((fn g => (OS.Process.sleep (Time.fromSeconds 4); ALL_TAC g)) >> REFL_TAC)/' \
+sed 's/split_scoped >- local_tac >- REFL_TAC/split_scoped >- local_tac >- ((fn g => (OS.Process.sleep (Time.fromSeconds 4); ALL_TAC g)) >> REFL_TAC)/' \
   "$project/src/AScript.sml" > "$script"
 timeout_log="$tmpdir/timeout.log"
 if (cd "$tmpdir/steps" && "$HOLBUILD_BIN" build --no-cache ATheory) > "$timeout_log" 2>&1; then

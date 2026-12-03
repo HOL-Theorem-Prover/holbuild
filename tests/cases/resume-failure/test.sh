@@ -28,7 +28,7 @@ open HolKernel Parse boolLib bossLib markerLib;
 val _ = new_theory "A";
 (* A controlled instrumentation-only failure, independent of tactic ABI. *)
 fun only_plain () =
-  case #lookupVal PolyML.globalNameSpace "holbuild_begin_theorem" of
+  case #lookupStruct PolyML.globalNameSpace "HolbuildProofRuntime" of
       NONE => ACCEPT_TAC TRUTH
     | SOME _ => FAIL_TAC "instrumented Resume failure";
 Theorem partial:
