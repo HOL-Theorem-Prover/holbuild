@@ -13,16 +13,7 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "failed-prefix-theorem-attributes"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" failed-prefix-theorem-attributes
 
 # foo_simp is [simp] and [local]: a theorem resumed from its failed-prefix
 # checkpoint must keep both, so uses_simp proves by simp alone and the theory's

@@ -30,15 +30,7 @@ start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "headers"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" headers
 # Forty parents with long names push Opens's header past 4 KiB.
 parent=ParentOfTheHeaderTestWithANameLongEnoughForThePrinterToBreakItsHeaderLineAndForItsChildsOpens
 parents=()

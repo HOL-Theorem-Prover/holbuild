@@ -18,16 +18,7 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "failed-prefix-shadowed-basis"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" failed-prefix-shadowed-basis
 
 cat > "$project/src/appLib.sml" <<'SML'
 structure appLib =

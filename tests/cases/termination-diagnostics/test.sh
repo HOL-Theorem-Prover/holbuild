@@ -13,16 +13,7 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "termination-diagnostics"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" termination-diagnostics
 cat > "$project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -66,16 +57,7 @@ if grep -q "plan position:" "$skip_steps_log"; then
 fi
 
 success_project=$tmpdir/success-project
-mkdir -p "$success_project/src"
-cat > "$success_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "termination-success"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$success_project" termination-success
 cat > "$success_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -116,8 +98,7 @@ require_grep "ignored termination tactic ran" "$ignored_plan_log"
 
 # A theorem must not hide a same-name termination proof from explicit selectors.
 selector_project=$tmpdir/selector-project
-mkdir -p "$selector_project/src"
-cp "$success_project/holproject.toml" "$selector_project/holproject.toml"
+write_simple_project "$selector_project" termination-success
 cat > "$selector_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -194,8 +175,7 @@ fi
 # A definition rejected before HOL runs its Termination tactic prints no goal;
 # the previous definition's goal must not be reported for it.
 early_project=$tmpdir/early-failure-project
-mkdir -p "$early_project/src"
-cp "$project/holproject.toml" "$early_project/holproject.toml"
+write_simple_project "$early_project" termination-diagnostics
 cat > "$early_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -230,8 +210,7 @@ fi
 
 # A successful termination must not mask a later ordinary SML failure.
 late_project=$tmpdir/late-failure-project
-mkdir -p "$late_project/src"
-cp "$project/holproject.toml" "$late_project/holproject.toml"
+write_simple_project "$late_project" termination-diagnostics
 cat > "$late_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -262,8 +241,7 @@ fi
 require_grep "holbuild termination definition end for first_def at " "$late_child_log"
 
 timeout_project=$tmpdir/timeout-project
-mkdir -p "$timeout_project/src"
-cp "$project/holproject.toml" "$timeout_project/holproject.toml"
+write_simple_project "$timeout_project" termination-diagnostics
 cat > "$timeout_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -287,8 +265,7 @@ require_grep "termination: timeout_def (line " "$timeout_log"
 require_grep "plan position:" "$timeout_log"
 
 resume_project=$tmpdir/resume-project
-mkdir -p "$resume_project/src"
-cp "$project/holproject.toml" "$resume_project/holproject.toml"
+write_simple_project "$resume_project" termination-diagnostics
 cat > "$resume_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";

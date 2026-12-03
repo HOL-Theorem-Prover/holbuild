@@ -13,16 +13,7 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "failed-prefix-parse-error"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" failed-prefix-parse-error
 
 # The Resume block is missing its QED, so HOL's source reader reports a parse
 # error before the block's proof runs.  HOL remembers that error in the heap,

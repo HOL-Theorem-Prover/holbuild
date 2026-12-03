@@ -12,27 +12,12 @@ cleanup() { cleanup_temp_dir "$tmpdir"; }
 trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
-write_manifest() {
-  local project=$1
-  local name=$2
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "$name"
-
-[build]
-members = ["src"]
-TOML
-}
-
 # A failed-prefix resume can fail while closing a structural selector, outside
 # the leaf-tactic failure reporting path.  The original exception must be
 # accompanied by the same theorem, plan-position, and goal-state diagnostics
 # that a normal proof-IR failure receives.
 selector_project=$tmpdir/selector-project
-mkdir -p "$selector_project/src"
-write_manifest "$selector_project" "failed-prefix-selector-diagnostics"
+write_simple_project "$selector_project" "failed-prefix-selector-diagnostics"
 cat > "$selector_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -91,8 +76,7 @@ require_grep "selected goals were not solved" "$selector_instrumented_log"
 # escaped with only an internal exception.  The copies must agree so metadata
 # integrity validation does not safely repair the stale endpoint first.
 each_project=$tmpdir/each-project
-mkdir -p "$each_project/src"
-write_manifest "$each_project" "failed-prefix-each-diagnostics"
+write_simple_project "$each_project" "failed-prefix-each-diagnostics"
 cat > "$each_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -176,8 +160,7 @@ require_grep "tail count 99, open goals 2" "$each_instrumented_log"
 # initial runtime state must not reduce the diagnostic to the outer ORELSE and
 # its pre-choice goal.
 choice_project=$tmpdir/choice-project
-mkdir -p "$choice_project/src"
-write_manifest "$choice_project" "proof-ir-choice-failure-diagnostics"
+write_simple_project "$choice_project" "proof-ir-choice-failure-diagnostics"
 cat > "$choice_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";

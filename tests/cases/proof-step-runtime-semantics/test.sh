@@ -17,23 +17,8 @@ cleanup() { cleanup_temp_dir "$tmpdir"; }
 trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
-make_project() {
-  local p=$1
-  local name=$2
-  mkdir -p "$p/src"
-  cat > "$p/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "$name"
-
-[build]
-members = ["src"]
-TOML
-}
-
 runtime_project=$tmpdir/proof-step-runtime
-make_project "$runtime_project" proof-step-runtime
+write_simple_project "$runtime_project" proof-step-runtime
 cat > "$runtime_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -214,7 +199,7 @@ require_grep 'select matching-all \[`T`\] solve' "$tmpdir/select_goals_exact_mat
 require_grep 'rpt CONJ_TAC' "$tmpdir/chained_then1.plan.out"
 
 parser_project=$tmpdir/parser-recovery
-make_project "$parser_project" parser-recovery
+write_simple_project "$parser_project" parser-recovery
 cat > "$parser_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -237,7 +222,7 @@ require_grep "source: .*AScript.sml:" "$tmpdir/parser-recovery.out"
 require_grep "hol run failed while building theory script" "$tmpdir/parser-recovery.out"
 
 repeated_project=$tmpdir/repeated-label-source-location
-make_project "$repeated_project" repeated-label-source-location
+write_simple_project "$repeated_project" repeated-label-source-location
 cat > "$repeated_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -262,7 +247,7 @@ if grep -q "source: .*AScript.sml:7:3-12" "$tmpdir/repeated-label.out"; then
 fi
 
 first_empty_project=$tmpdir/first-empty-then
-make_project "$first_empty_project" first-empty-then
+write_simple_project "$first_empty_project" first-empty-then
 cat > "$first_empty_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -280,7 +265,7 @@ fi
 require_grep 'FIRST \[\]' "$tmpdir/first_empty_then.out"
 
 map_first_empty_project=$tmpdir/map-first-empty-then
-make_project "$map_first_empty_project" map-first-empty-then
+write_simple_project "$map_first_empty_project" map-first-empty-then
 cat > "$map_first_empty_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -301,7 +286,7 @@ require_grep 'MAP_FIRST' "$tmpdir/map_first_empty_then.out"
 # so a broken leaf fails the proof even where it never runs on a goal: after
 # the goal closes, or inside TRY. Both modes must fail each of these.
 eager_project=$tmpdir/eager-evaluation
-make_project "$eager_project" eager-evaluation
+write_simple_project "$eager_project" eager-evaluation
 eager_theory() {
   printf 'open HolKernel Parse boolLib bossLib;\nval _ = new_theory "%s";\n%s\nval _ = export_theory();\n' \
     "$1" "$2" > "$eager_project/src/$1Script.sml"
@@ -367,7 +352,7 @@ done
 # compiles that text to evaluate it: an edit that adds a broken leaf after
 # the goal closes must still fail the resumed proof.
 resume_project=$tmpdir/eager-resume
-make_project "$resume_project" eager-resume
+write_simple_project "$resume_project" eager-resume
 cat > "$resume_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";

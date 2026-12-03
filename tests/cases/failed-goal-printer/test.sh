@@ -13,14 +13,8 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "failed-goal-printer"
-
-[build]
-members = ["src"]
+write_simple_project "$project" failed-goal-printer
+cat >> "$project/holproject.toml" <<'TOML'
 roots = ["src/GoalPrintScript.sml"]
 tactic_timeout = 180.0
 TOML

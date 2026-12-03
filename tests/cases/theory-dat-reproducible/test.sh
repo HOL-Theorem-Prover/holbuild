@@ -25,15 +25,7 @@ theories=(ATheory BTheory CTheory)
 write_project() {
   local project=$1
   local a_extra=$2
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "theory-dat-reproducible"
-
-[build]
-members = ["src"]
-TOML
+  write_simple_project "$project" theory-dat-reproducible
   cat > "$project/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -157,13 +149,8 @@ fi
 # action keys identical. Explicit deps order the build without preloading them.
 write_parent_order_project() {
   local project=$1
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "parent-order"
-[build]
-members = ["src"]
+  write_simple_project "$project" parent-order
+  cat >> "$project/holproject.toml" <<'TOML'
 [actions.CTheory]
 deps = ["ATheory", "BTheory"]
 TOML
@@ -212,13 +199,8 @@ fi
 # share keys. The golden file pins one fixture's outputs per HOL revision and version.
 write_golden_project() {
   local project=$1
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "theory-golden"
-[build]
-members = ["src"]
+  write_simple_project "$project" theory-golden
+  cat >> "$project/holproject.toml" <<'TOML'
 [actions.GoldenTheory]
 deps = ["ZetaTheory", "AlphaTheory"]
 TOML
