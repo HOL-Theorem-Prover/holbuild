@@ -5,14 +5,9 @@ structure FS = OS.FileSys
 
 exception Error of string
 
-(* The remote cache gave no usable answer: no answer at all, 429, 5xx, or
-   the breaker below holds requests back.  Raised only when fail_closed. *)
 exception Unavailable of string
 
-(* Set by exec-action, whose result counts only once the remote cache holds
-   it: a request the cache doesn't answer raises Unavailable rather than
-   reading as a miss, a skipped write or a conflict.  A build leaves it off
-   and goes on without the remote cache. *)
+(* A worker can report success only once the remote cache holds its result. *)
 val fail_closed = ref false
 
 type blob_entry = {sha256 : string, size : string}
@@ -22,15 +17,9 @@ datatype t = RemoteCache of {urls : string list, blobs : blob_map ref}
 val metadata_header = "holbuild-remote-cache-action-v2"
 val manifest_marker = "manifest-text-v1\n"
 
-(* A request fails once it has moved no data for this long; one that keeps
-   moving data, such as a heap upload sharing a busy server, goes on up to
-   HolbuildHttp.max_transfer_seconds. *)
 val stall_timeout_seconds = 30
 
-(* A node whose disk lacks a blob fetches it from the shared store, checks it
-   and stores it before it sends a byte; for a heap of hundreds of MB that
-   can take over a minute, and giving up meanwhile only starts the same work
-   on the next node.  So a GET of a blob this large waits longer for data. *)
+(* A node refilling a large blob from the shared store sends no data until it has the complete blob. *)
 val large_blob_bytes = 64 * 1024 * 1024
 val large_blob_stall_timeout_seconds = 120
 
@@ -153,9 +142,6 @@ fun warn_restore_once message =
     else ()
   end
 
-(* Requests go through libcurl when HolbuildRemoteCacheConfig could set it
-   up, and otherwise through the curl command, which prints its own error
-   message. *)
 fun cli_status timeout options url =
   let
     val _ = HolbuildOffline.require_online "contact the remote cache"
@@ -174,13 +160,13 @@ fun cli_status timeout options url =
       | _ => HolbuildHttp.Failed "the curl command failed"
   end
 
+fun curl_headers headers = List.concat (map (fn header => ["-H", header]) headers)
+
 fun get_status_with_headers headers {url, dst, timeout} =
   if HolbuildRemoteCacheConfig.uses_libcurl () then
     HolbuildHttp.get_with_headers {url = url, dst = dst, headers = headers, timeout = timeout}
   else
-    (* --compressed advertises curl-supported response encodings, including zstd
-       when this curl build has zstd support, and streams decompressed bytes to dst. *)
-    cli_status timeout (["--compressed", "-o", dst] @ List.concat (map (fn h => ["-H", h]) headers)) url
+    cli_status timeout (["--compressed", "-o", dst] @ curl_headers headers) url
 
 fun get_status request = get_status_with_headers [] request
 
@@ -223,7 +209,7 @@ fun put_status_within timeout headers {url, src} =
   if HolbuildRemoteCacheConfig.uses_libcurl () then
     HolbuildHttp.put {url = url, src = src, headers = headers, timeout = timeout}
   else
-    cli_status timeout (List.concat (map (fn header => ["-H", header]) headers) @ ["-T", src, "-o", "/dev/null"]) url
+    cli_status timeout (curl_headers headers @ ["-T", src, "-o", "/dev/null"]) url
 
 fun put_status headers request = put_status_within stall_timeout_seconds headers request
 
@@ -244,7 +230,6 @@ fun disabled_unlocked () =
 
 val disabled_message = "the remote cache is disabled after repeated failures"
 
-(* Every caller skips a write when this holds; with fail_closed it raises. *)
 fun disabled () =
   let
     val _ = Mutex.lock transport_mutex
@@ -320,8 +305,6 @@ fun record_transport_outcome (generation, probe) result =
       | _ => ()
   end
 
-(* Under HOLBUILD_CACHE_TRACE, one line per request: its wall time, then the
-   HTTP status and the size of the file received or sent. *)
 fun traced method url path request =
   if not (HolbuildStatus.cache_trace_enabled ()) then request ()
   else
@@ -356,49 +339,33 @@ fun require_answer method url result =
 fun transient (HolbuildHttp.Failed _) = true
   | transient (HolbuildHttp.Response code) = code = 429 orelse (code >= 500 andalso code < 600)
 
-(* Reads made inside `required f`, on its thread, are for entries that must be
-   there, such as an action's inputs or what a write just put: they ask every
-   node before a miss, as the entry may be on another node only, and a node
-   that failed may be the one holding it, so a read that found it nowhere but
-   saw a node fail gives that failure, not a 404.  Any other read ends at the
-   first 404 and takes a 404 beside a failure as a miss, so that a lookup
-   before building or publishing doesn't stop on one dead node.  Per thread, as the hydrate path between the
-   caller and the read doesn't carry the caller's intent. *)
+(* Required reads walk past 404s and report an outage if a failed replica could hold the entry.
+   Ordinary lookups can miss beside a failed replica and let a build or publication proceed. *)
 val required_tag : bool Universal.tag = Universal.tag ()
 
 fun reads_required () = Option.getOpt (Thread.getLocal required_tag, false)
 
-fun required f =
+fun with_thread_local tag default value f =
   let
-    val outer = reads_required ()
-    fun restore () = Thread.setLocal (required_tag, outer)
+    val outer = Option.getOpt (Thread.getLocal tag, default)
+    fun restore () = Thread.setLocal (tag, outer)
   in
-    Thread.setLocal (required_tag, true);
+    Thread.setLocal (tag, value);
     (f () before restore ()) handle e => (restore (); raise e)
   end
 
-(* Reads of action entries made inside `revalidating f`, on its thread, ask
-   the cache to check its copy with its origin first (Cache-Control:
-   no-cache).  An action key doesn't fix its bytes, so a cache in front of a
-   shared store (a per-host bazel-remote over S3, say) can keep serving an
-   entry the store has since replaced; a caller that found an entry that
-   doesn't fit its parents asks for the store's.  Per thread, like
-   `required`. *)
+fun required f = with_thread_local required_tag false true f
+
+(* Action keys don't fix their manifest bytes. Revalidation bypasses stale copies in front of the origin. *)
 val revalidating_tag : bool Universal.tag = Universal.tag ()
 
 fun reads_revalidate () = Option.getOpt (Thread.getLocal revalidating_tag, false)
 
-fun revalidating f =
-  let
-    val outer = reads_revalidate ()
-    fun restore () = Thread.setLocal (revalidating_tag, outer)
-  in
-    Thread.setLocal (revalidating_tag, true);
-    (f () before restore ()) handle e => (restore (); raise e)
-  end
+fun revalidating f = with_thread_local revalidating_tag false true f
 
-(* A HEAD inside `revalidating` asks the cache to check with its origin
-   that it still holds the entry or blob. *)
+fun action_get () =
+  if reads_revalidate () then get_status_with_headers ["Cache-Control: no-cache"] else get_status
+
 fun head_status_with revalidate url =
   let val headers = if revalidate then ["Cache-Control: no-cache"] else []
   in
@@ -406,15 +373,12 @@ fun head_status_with revalidate url =
       HolbuildHttp.head {url = url, headers = headers, timeout = stall_timeout_seconds}
     else
       cli_status stall_timeout_seconds
-        (["-I", "--ignore-content-length", "-o", "/dev/null"] @ List.concat (map (fn h => ["-H", h]) headers)) url
+        (["-I", "--ignore-content-length", "-o", "/dev/null"] @ curl_headers headers) url
   end
 
 fun head_status url = head_status_with (reads_revalidate ()) url
 
-(* A HEAD of a CAS blob with X-Bazel-Remote-Refresh: 1 asks a host cache in
-   front of a shared store to check that the store holds the blob.  Its
-   result, and whether the answer carried the same header, which marks a 404
-   for a blob the store confirmed it lacks. *)
+(* A host cache marks a 404 with X-Bazel-Remote-Refresh only if the origin confirms the miss. *)
 val refresh_header = "X-Bazel-Remote-Refresh: 1"
 
 fun head_refresh url =
@@ -428,7 +392,6 @@ fun head_refresh url =
           ["-I", "--ignore-content-length", "-o", "/dev/null", "-D", headers_file, "-H", refresh_header] url
         handle e => (remove_file headers_file; raise e)
       val lines = String.fields (fn c => c = #"\n") (read_text headers_file) handle _ => []
-      (* The headers of the last response, past any redirect. *)
       fun last_response acc [] = acc
         | last_response acc (line :: rest) =
             last_response (if String.isPrefix "http/" (String.map Char.toLower line) then [] else line :: acc) rest
@@ -437,10 +400,7 @@ fun head_refresh url =
       (result, List.exists HolbuildHttp.refresh_mark_line (last_response [] lines))
     end
 
-(* A read's probes past its first nodes run on the caller's thread and on
-   helper threads, at most probe_helpers of them in the whole process, so
-   callers that run many lookups at once don't multiply threads,
-   connections or curl processes. *)
+(* The caller joins in and helper threads are bounded across all probes. *)
 val probe_helpers = 16
 val free_helpers = ref probe_helpers
 val helpers_mutex = Mutex.mutex ()
@@ -449,8 +409,6 @@ fun with_mutex mutex f =
   (Mutex.lock mutex; f () before Mutex.unlock mutex)
   handle e => (Mutex.unlock mutex; raise e)
 
-(* The result of probe on each of urls, in order.  The caller probes too, so
-   with every helper busy this is a plain serial walk. *)
 fun probe_all probe urls =
   let
     val nodes = Vector.fromList urls
@@ -570,8 +528,6 @@ fun routed_status_using usable method probe urls path request =
 
 fun routed_status method urls path request = routed_status_using (fn _ => true) method request urls path request
 
-(* NONE when the remote cache is disabled, without a request.  With
-   fail_closed, raises Unavailable instead, and for no answer, 429 or 5xx. *)
 fun send_result method url request =
   case begin_request () of
       NONE =>
@@ -617,20 +573,12 @@ fun wait_seconds n =
   if n <= 0 orelse not (!retry_one_node) then ()
   else (OS.Process.sleep (whole_seconds 1); wait_seconds (n - 1))
 
-(* A caller with a deadline of its own runs F under it. Reserve a full
-   stall timeout only when the HTTP client has no deadline of its own. *)
+(* Reserve a full stall timeout only when the HTTP client has no deadline of its own. *)
 val retry_deadline_tag : Time.time option Universal.tag = Universal.tag ()
 
 fun retry_deadline () = Option.join (Thread.getLocal retry_deadline_tag)
 
-fun retrying_within deadline f =
-  let
-    val outer = retry_deadline ()
-    fun restore () = Thread.setLocal (retry_deadline_tag, outer)
-  in
-    Thread.setLocal (retry_deadline_tag, SOME deadline);
-    (f () before restore ()) handle e => (restore (); raise e)
-  end
+fun retrying_within deadline f = with_thread_local retry_deadline_tag NONE (SOME deadline) f
 
 fun retrying_one_node method urls attempt =
   case urls of
@@ -709,7 +657,6 @@ fun curl_get {url, dst} = curl_get_urls {urls = [url], dst = dst}
 fun successful_put_code code =
   code = 200 orelse code = 201 orelse code = 204
 
-(* The result, and the node that answered last, if any. *)
 fun curl_put_urls_at headers {urls, src} =
   (case send_urls "PUT" urls src (fn url => put_status headers {url = url, src = src}) of
         NONE => (NONE, HolbuildCacheBackend.Skipped)
@@ -747,7 +694,6 @@ fun curl_put_zstd {urls, src, size} =
   in
     if disabled () then HolbuildCacheBackend.Skipped
     else
-      (* Unavailable passes through the PUT; the copy goes either way. *)
       remove_file_before (put () handle e => (remove_file compressed; raise e)) compressed
   end
   handle e as Unavailable _ => raise e
@@ -762,8 +708,6 @@ fun cas_urls cache sha256 = request_urls cache "cas" sha256
 fun lookup_blob cache sha256 =
   Redblackmap.peek (!(blob_map cache), sha256)
 
-(* The stall budget of a GET of a blob, by the size an action entry that
-   lists it gave; a blob no entry read here lists gets the usual one. *)
 fun blob_stall_timeout cache sha256 =
   case Option.mapPartial (Position.fromString o #size) (lookup_blob cache sha256) of
       SOME size =>
@@ -853,13 +797,7 @@ fun metadata_text manifest blobs =
      map (fn {sha256, size} => "blob " ^ sha256 ^ " " ^ size) blobs @
      [manifest_marker ^ manifest])
 
-(* An action's metadata, without recording its blobs as present: a caller
-   that may not use the manifest records them with remember_action.  The
-   lookup passes over a node whose manifest fails `usable`, as for a 404.
-   A lookup that passed over one and found nothing better, a miss or a
-   failure, asks once more, revalidating: a cache in front of the shared
-   store may still serve an entry the store has since replaced with a
-   usable one. *)
+(* If a GET sees only unusable replicas, revalidate once in case the origin has a newer manifest. *)
 fun fetch_action_using usable cache key =
   let
     val tmp = temp_path "action"
@@ -868,8 +806,7 @@ fun fetch_action_using usable cache key =
     fun usable_body path =
       let val ok = usable (#manifest (metadata_manifest (read_text path))) handle _ => true
       in if ok then () else passed_over := true; ok end
-    val get =
-      if reads_revalidate () then get_status_with_headers ["Cache-Control: no-cache"] else get_status
+    val get = action_get ()
     fun again () = !passed_over andalso not (reads_revalidate ())
     fun revalidated () = revalidating (fn () => fetch_action_using usable cache key)
   in
@@ -896,15 +833,11 @@ fun get_action_using usable cache key = Option.map (remember_action cache) (fetc
 
 fun get_action cache key = get_action_using (fn _ => true) cache key
 
-(* The entry for KEY, as get_action finds it, and, with none, whether a
-   node answered that it holds none (a 404), not with an error or an
-   unusable entry. *)
 fun probe_action cache key =
   let
     val tmp = temp_path "action"
     fun found () = SOME (remember_action cache (metadata_manifest (read_text tmp))) handle _ => NONE
-    val get =
-      if reads_revalidate () then get_status_with_headers ["Cache-Control: no-cache"] else get_status
+    val get = action_get ()
     val result =
       case send_urls "GET" (action_urls cache key) tmp
              (fn url => get {url = url, dst = tmp, timeout = stall_timeout_seconds}) of
@@ -997,13 +930,8 @@ fun publish_action cache {key, text} =
   handle e as Unavailable _ => raise e
        | e => HolbuildCacheBackend.Conflict (General.exnMessage e)
 
-(* A node answers a read of an entry it holds on its own disk without asking
-   the shared backing store, so a node holding the entry being replaced would
-   go on serving the old one.  Once a node took the new entry, every other node
-   is sent it too.  These writes are best effort: a node that fails one is only
-   traced and doesn't trip the breaker, so each is given only
-   replica_stall_seconds, and none is sent once refresh_replicas is cleared,
-   as by an interrupted action, which has a few seconds left. *)
+(* Refresh the other replicas after a replacement so they don't keep serving old bytes.
+   These best-effort writes don't trip the breaker and stop on interruption. *)
 val replica_stall_seconds = 2
 val refresh_replicas = ref true
 fun refresh_action_replicas cache key metadata taken =
@@ -1049,8 +977,6 @@ fun replace_action_everywhere cache {key, text} =
     handle e as Unavailable _ => raise e
          | e => HolbuildCacheBackend.Conflict (General.exnMessage e)
 
-(* put_action, which puts the entry, once no node holds one, only if FITS
-   () then (else Skipped). *)
 fun put_action_if fits cache policy {key, text} =
   if disabled () then HolbuildCacheBackend.Skipped
   else
@@ -1074,10 +1000,7 @@ fun put_action cache policy entry = put_action_if (fn () => true) cache policy e
 
 fun has_blob cache sha256 = Option.isSome (lookup_blob cache sha256)
 
-(* Whether the remote cache answers for the blob.  An action entry can
-   outlive its blobs (an object store expires each object on its own), so
-   an entry whose blobs are gone isn't usable.  Only a 404 says the blob is
-   gone; no answer, or another status, says nothing about it. *)
+(* Action entries can outlive their blobs. Only a 404 establishes that a blob is gone. *)
 fun blob_present cache sha256 =
   let val urls = cas_urls cache sha256
   in
@@ -1088,9 +1011,7 @@ fun blob_present cache sha256 =
   handle e as Unavailable _ => raise e
        | _ => true
 
-(* Whether the remote cache says it holds the blob: only a 200 to HEAD
-   does.  No answer or another status says nothing, and the caller then
-   puts the blob rather than taking it as present. *)
+(* Only a HEAD 200 lets publication skip uploading the blob. *)
 fun blob_confirmed cache sha256 =
   (case send_urls "HEAD" (cas_urls cache sha256) "" head_status of
        SOME (_, HolbuildHttp.Response 200) => true
@@ -1098,13 +1019,7 @@ fun blob_confirmed cache sha256 =
   handle e as Unavailable _ => raise e
        | _ => false
 
-(* What the remote cache says of a blob a shared heap will name, asking each
-   node's shared store (head_refresh).  BlobMissing only for a 404 that
-   carries the mark: the store confirmed it lacks the blob.  An unmarked 404
-   (a cache that doesn't check its store), a failed check, no answer or a
-   disabled cache say nothing.  An optional read, like blob_present: it ends
-   at the first 404, and its own node's answer says whether that 404 was
-   marked. *)
+(* An origin-confirmed 404 is distinct from an unmarked 404 from an older cache. *)
 datatype blob_probe = BlobPresent | BlobMissing | BlobUnknown
 
 fun blob_probe cache sha256 =
@@ -1172,9 +1087,6 @@ fun fetch_blob cache {hash, dst} =
         handle e as Unavailable _ => raise e
              | e => HolbuildCacheBackend.Corrupt (General.exnMessage e)
 
-(* Fetches a blob by its SHA-256 alone, without needing an action entry that
-   lists it, as a remote worker fetches its spec and sources; a GET fails
-   once it has moved no data for TIMEOUT seconds. *)
 fun fetch_unlisted_blob_within timeout cache {hash, dst} =
   (case curl_get_urls_by get_status_parallel_decode (fn _ => true)
                          {urls = cas_urls cache hash, dst = dst, timeout = timeout} of
