@@ -18,15 +18,8 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "impure_checkpoints"
-
-[build]
-members = ["src"]
+write_simple_project "$project" impure_checkpoints
+cat >> "$project/holproject.toml" <<'TOML'
 
 [actions.StampTheory]
 impure = true

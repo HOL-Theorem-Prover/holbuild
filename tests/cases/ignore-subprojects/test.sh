@@ -14,15 +14,7 @@ use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
 mkdir -p "$project/src/nested"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "ignore-subprojects"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" ignore-subprojects
 cat > "$project/src/Keep.sml" <<'SML'
 val keep = 1;
 SML

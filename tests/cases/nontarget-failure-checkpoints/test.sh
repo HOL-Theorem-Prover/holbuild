@@ -26,14 +26,8 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "nontarget"
-
-[build]
-members = ["src"]
+write_simple_project "$project" nontarget
+cat >> "$project/holproject.toml" <<'TOML'
 tactic_timeout = 0.2
 TOML
 

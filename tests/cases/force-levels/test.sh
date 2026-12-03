@@ -32,17 +32,10 @@ require_counts() {
 
 dep=$tmpdir/dep
 project=$tmpdir/project
-mkdir -p "$dep/src" "$project/src"
 export HOLBUILD_FORCE_DEP="$dep"
 
-cat > "$dep/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "dep"
-
-[build]
-members = ["src"]
+write_simple_project "$dep" dep
+cat >> "$dep/holproject.toml" <<'TOML'
 
 [actions.CTheory]
 cache = false
@@ -62,14 +55,8 @@ val _ = export_theory();
 SML
 
 dep_rev=$(init_git_repo "$dep")
-{
-  write_schema2_prelude
-  cat <<TOML
-[project]
-name = "force-levels"
-
-[build]
-members = ["src"]
+write_simple_project "$project" force-levels
+cat >> "$project/holproject.toml" <<TOML
 
 [dependencies.dep]
 git = "$dep"
@@ -81,7 +68,6 @@ cache = false
 [actions.BTheory]
 cache = false
 TOML
-} > "$project/holproject.toml"
 cat > "$project/src/BScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 open CTheory;

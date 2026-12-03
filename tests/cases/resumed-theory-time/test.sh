@@ -20,15 +20,8 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "resumed-theory-time"
-
-[build]
-members = ["src"]
+write_simple_project "$project" resumed-theory-time
+cat >> "$project/holproject.toml" <<'TOML'
 
 [actions.ATheory]
 cache = false

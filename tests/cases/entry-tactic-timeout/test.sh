@@ -13,16 +13,8 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "entry-timeouts"
-
-[build]
-members = ["src"]
+write_simple_project "$project" entry-timeouts
+cat >> "$project/holproject.toml" <<'TOML'
 roots = ["src/AScript", "src/BScript.sml"]
 
 [build.root_tactic_timeouts]
@@ -179,15 +171,8 @@ fi
 require_grep "tactic timed out after 0.1s while building BetaTheory: slow_tac" "$tmpdir/roots-group.log"
 
 heap_project=$tmpdir/heap
-mkdir -p "$heap_project/src"
-cat > "$heap_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "heap-timeout"
-
-[build]
-members = ["src"]
+write_simple_project "$heap_project" heap-timeout
+cat >> "$heap_project/holproject.toml" <<'TOML'
 roots = ["src/RootScript.sml"]
 tactic_timeout = 0.1
 

@@ -10,13 +10,8 @@ tmpdir=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmpdir"' EXIT
 use_case_cache "$tmpdir/cache"
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "staticerrors"
-[build]
-members = ["src"]
+write_simple_project "$project" staticerrors
+cat >> "$project/holproject.toml" <<'TOML'
 [actions.ATheory]
 cache = false
 TOML

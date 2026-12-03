@@ -33,15 +33,8 @@ require_grep "^case: \[LENGTH_APPEND,length_appendx\]$" "$tmpdir/suggest-test.lo
 require_grep "^far: \[\]$" "$tmpdir/suggest-test.log"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "did-you-mean"
-
-[build]
-members = ["src"]
+write_simple_project "$project" did-you-mean
+cat >> "$project/holproject.toml" <<'TOML'
 
 [[heap]]
 name = "main"
@@ -71,7 +64,6 @@ val _ = export_theory();
 SML
 done
 
-# Runs holbuild in the project, expecting it to fail; the log is $tmpdir/$1.log.
 expect_failure() {
   local name=$1
   shift

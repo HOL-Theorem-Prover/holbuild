@@ -16,15 +16,8 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "build-roots"
-
-[build]
-members = ["src"]
+write_simple_project "$project" build-roots
+cat >> "$project/holproject.toml" <<'TOML'
 roots = ["src/MainScript.sml"]
 TOML
 cat > "$project/src/DepScript.sml" <<'SML'

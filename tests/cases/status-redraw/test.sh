@@ -13,17 +13,7 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "status-redraw"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" status-redraw
 
 cat > "$project/.holconfig.toml" <<'TOML'
 [build]
@@ -96,15 +86,8 @@ require_grep "ATheory started" "$verbose_up_to_date_log"
 require_grep "ATheory is up to date in " "$verbose_up_to_date_log"
 
 plain_build_project=$tmpdir/plain-build-project
-mkdir -p "$plain_build_project/src"
-cat > "$plain_build_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "status-redraw-plain-build"
-
-[build]
-members = ["src"]
+write_simple_project "$plain_build_project" status-redraw-plain-build
+cat >> "$plain_build_project/holproject.toml" <<'TOML'
 
 [actions.BTheory]
 cache = false
@@ -146,15 +129,8 @@ if grep -q $'\033\\[0K' "$verbose_build_log"; then
 fi
 
 message_project=$tmpdir/message-project
-mkdir -p "$message_project/src"
-cat > "$message_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "status-redraw-message"
-
-[build]
-members = ["src"]
+write_simple_project "$message_project" status-redraw-message
+cat >> "$message_project/holproject.toml" <<'TOML'
 
 [actions.ATheory]
 cache = false

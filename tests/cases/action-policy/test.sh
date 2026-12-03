@@ -15,15 +15,8 @@ use_case_cache "$tmpdir/cache"
 make_theory_project() {
   local project=$1
   local action_stanza=$2
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "$(basename "$project")"
-
-[build]
-members = ["src"]
+  write_simple_project "$project" "$(basename "$project")"
+  cat >> "$project/holproject.toml" <<TOML
 
 $action_stanza
 TOML
@@ -72,16 +65,8 @@ echo compat > "$compat_project/extra.txt"
 require_grep "extra_dep=extra.txt@" "$compat_project/.holbuild/dep/extra_inputs_compat/src/AScript.sml.key"
 
 source_extra_project="$tmpdir/source_extra_policy"
-mkdir -p "$source_extra_project/src" "$source_extra_project/data"
-cat > "$source_extra_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "source_extra_policy"
-
-[build]
-members = ["src"]
-TOML
+mkdir -p "$source_extra_project/data"
+write_simple_project "$source_extra_project" source_extra_policy
 echo one > "$source_extra_project/data/message.txt"
 cat > "$source_extra_project/src/AScript.sml" <<'SML'
 fun holbuild_extra_deps (_ : string list) = ()
@@ -118,14 +103,8 @@ fi
 # through ../ stay inside the action's stage.
 manifest_stage_project="$tmpdir/manifest_stage_policy"
 mkdir -p "$manifest_stage_project/src/a" "$manifest_stage_project/data"
-cat > "$manifest_stage_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "manifest_stage_policy"
-
-[build]
-members = ["src"]
+write_simple_project "$manifest_stage_project" manifest_stage_policy
+cat >> "$manifest_stage_project/holproject.toml" <<'TOML'
 
 [actions.ATheory]
 extra_deps = ["src/a/side.txt", "data/message.txt"]
@@ -158,15 +137,9 @@ fi
 # the script's directory still runs the instrumented script (the tactic
 # timeout fires), and globs skip holbuild's state under .holbuild/.
 manifest_dir_project="$tmpdir/manifest_dir_policy"
-mkdir -p "$manifest_dir_project/src" "$manifest_dir_project/.holbuild"
-cat > "$manifest_dir_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "manifest_dir_policy"
-
-[build]
-members = ["src"]
+mkdir -p "$manifest_dir_project/.holbuild"
+write_simple_project "$manifest_dir_project" manifest_dir_policy
+cat >> "$manifest_dir_project/holproject.toml" <<'TOML'
 tactic_timeout = 0.1
 
 [actions.ATheory]
