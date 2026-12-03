@@ -273,9 +273,9 @@ async def test_a_hold_extends_to_a_publication_registered_while_stored_or_detach
     await submit_as(http, "b0", "b")
     running = await claim_on(http, "host-1")
     assert running is not None
-    await submit_as(http, "b1", "b")
+    batch = await submit_as(http, "b1", "b")
     claim = asyncio.create_task(coordinator.claim(["standard"], "host-3-w", 30, host_id="host-3"))
-    await asyncio.sleep(holds_module.LOCALITY_HOLD_SECONDS / 5)
+    await wait_until(lambda: (batch, "standard") in coordinator.holds.builds, timeout=5)
 
     async def register_upload(*_: object, **__: object) -> None:
         cache.keys.add(ac_key("b0"))
