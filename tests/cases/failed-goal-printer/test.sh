@@ -57,3 +57,46 @@ if printed_goal != expected + "\n":
     raise SystemExit("holbuild's goal differs from HOL's printer:\n--- HOL\n" + expected +
                      "\n--- holbuild\n" + printed_goal)
 PY
+
+for mode in top second slow; do
+  project=$tmpdir/$mode
+  write_simple_project "$project" "$mode"
+  cp "$SCRIPT_DIR/BoundedGoalScript.sml" "$project/src/"
+
+  output=$tmpdir/$mode.log
+  status=0
+  (cd "$project" && GOAL_PRINT_MODE=$mode timeout 45 "$HOLBUILD_BIN" -j1 build BoundedGoalTheory) \
+    > "$output" 2>&1 || status=$?
+  if [[ $status != 1 ]]; then
+    echo "$mode: expected proof failure, got exit status $status" >&2
+    tail -n 40 "$output" >&2
+    exit 1
+  fi
+  require_grep 'bounded goal failure' "$output"
+  require_grep 'failed tactic input goals: 2' "$output"
+
+  instrumented_log=$project/.holbuild/logs/current/$mode/BoundedGoalTheory/instrumented-failure.log
+  require_file "$instrumented_log"
+  python3 - "$mode" "$instrumented_log" "$output" <<'PY'
+import sys
+from pathlib import Path
+
+mode, log, summary = sys.argv[1:]
+text = Path(log).read_text()
+top, end, _ = text.split("holbuild failed tactic top input goal:\n", 1)[1].partition(
+    "holbuild end failed tactic top input goal\n")
+assert end, "missing top goal end marker"
+goals, end, _ = text.split("holbuild all failed tactic input goals:\n", 1)[1].partition(
+    "holbuild end all failed tactic input goals\n")
+assert end, "missing all-goals end marker"
+assert len(text) < 16_384, f"oversized failure log: {len(text)}"
+if mode == "second":
+    assert top.strip() == "T", top
+    assert "holbuild goal 2 of 2:\n" in goals
+    assert "holbuild failed tactic input goals truncated after 4096 bytes" in goals
+else:
+    assert not top, "incomplete top goal was presented as whole"
+    assert "top goal truncated; showing first 0 bytes\n" in Path(summary).read_text()
+    assert ("goal rendering timed out" if mode == "slow" else "byte limit") in text
+PY
+done

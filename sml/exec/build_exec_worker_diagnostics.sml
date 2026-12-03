@@ -173,11 +173,11 @@ fun classify_run_failure_with_status (child_failed, signal) stage log_path oom_b
            | (false, true) => SOME "poly-out-of-store"
            | (false, false) => NONE)
     val failure =
-      if Option.isSome oom_kills orelse out_of_store then Inputs.MemoryFailure
+      if child_failed andalso String.isPrefix "tactic timed out" diagnostic then Inputs.TacticTimeoutFailure
+      else if Option.isSome oom_kills orelse out_of_store then Inputs.MemoryFailure
       else if (if child_failed then child_reports_no_space log_path orelse Inputs.disk_full stage
                else String.isSubstring Inputs.no_space diagnostic) then Inputs.DiskFailure
       else if not child_failed then Inputs.InternalFailure
-      else if String.isPrefix "tactic timed out" diagnostic then Inputs.TacticTimeoutFailure
       else if Option.isSome signal then Inputs.InternalFailure
       else Inputs.ProofFailure
   in
