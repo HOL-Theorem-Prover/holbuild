@@ -45,6 +45,18 @@ val _ = assert "empty recovered tactic can be read"
   (#tactic_text (HolbuildTheorySpans.parse_boundary
     (P.split (P.join empty_tactic_boundary))) = "")
 
+fun reject_invalid_in_local parse fields =
+  (parse (P.split (P.join fields)); fail "invalid in_local was accepted")
+  handle HolbuildTheoryCheckpoints.Error msg =>
+    assert "invalid in_local error" (String.isSubstring "bad analyser in_local" msg)
+
+val _ = reject_invalid_in_local HolbuildTheorySpans.parse_boundary
+  ["boundary", "theorem", "marker", "marker", "29", "64", "64", "64", "64",
+   P.encode_proof_attrs [], "prefix", "truex", ""]
+val _ = reject_invalid_in_local HolbuildTheorySpans.parse_termination
+  ["termination", "marker", "marker", "1", "64", "64", "5", "20", "30",
+   "50", "marker n = n", "truex", "simp []"]
+
 fun join (a, b) = OS.Path.concat(a, b)
 
 fun write_text path text =

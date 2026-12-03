@@ -285,3 +285,10 @@ SML
 log="$tmpdir/repeated-plan.log"
 (cd "$project" && "$HOLBUILD_BIN" execution-plan RepeatedTheory:aux) > "$log" 2>&1
 require_grep 'exact_tac TRUTH' "$log"
+
+sed -i 's/^Definition local_rec_def:/Definition scoped:/' "$project/src/AScript.sml"
+log="$tmpdir/same-name-local-plan.log"
+(cd "$project" && "$HOLBUILD_BIN" execution-plan ATheory:termination:scoped) > "$log" 2>&1
+require_grep 'holbuild proof-ir plan termination ATheory:scoped ' "$log"
+(cd "$project" && "$HOLBUILD_BIN" execution-plan ATheory:scoped) > "$log" 2>&1
+require_grep 'holbuild proof-ir plan ATheory:scoped ' "$log"
