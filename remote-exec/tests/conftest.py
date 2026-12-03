@@ -94,6 +94,11 @@ async def coordinator(remote_exec_engine: AsyncEngine, cache: FakeCache) -> Asyn
         await coordinator.released()
 
 
+@pytest.fixture
+def fresh_rankings(coordinator: Coordinator) -> None:
+    coordinator.settings.claim_ranking_seconds = 0
+
+
 @pytest_asyncio.fixture
 async def http(coordinator: Coordinator) -> AsyncIterator[httpx.AsyncClient]:
     app = create_app(coordinator, coordinator.settings)

@@ -24,6 +24,8 @@ CLIENT_TOKEN = "client-secret"
 WORKER_TOKEN = "worker-secret"
 CLIENT = {"Authorization": f"Bearer {CLIENT_TOKEN}"}
 WORKER = {"Authorization": f"Bearer {WORKER_TOKEN}"}
+D1 = "d" * 64
+D2 = "e" * 64
 
 
 @contextmanager
@@ -324,3 +326,56 @@ class Provider(CommandAdapter):
         if request.op == "ready":
             return AdapterResponse(done=self.ready)
         return AdapterResponse(done=True)
+
+
+async def claim_on(http: httpx.AsyncClient, host: str, rank: int = 0) -> dict[str, Any] | None:
+    return await claim(http, worker=f"{host}-{uuid4().hex[:6]}", host={"id": host, "rank": rank})
+
+
+async def run_on(
+    http: httpx.AsyncClient,
+    cache: FakeCache,
+    host: str,
+    name: str,
+    theory: str,
+    deps_key: str | None,
+    failure: str | None = None,
+    rank: int = 0,
+    saves: bool = True,
+    cached: bool = False,
+    action_class: str = "build",
+    target: bool = True,
+    checkout: str | None = None,
+    pending: bool = False,
+    pending_deps: bool = False,
+) -> str:
+    await submit_as(http, name, theory, action_class=action_class, checkout=checkout)
+    claimed = await claim_on(http, host, rank)
+    assert claimed is not None and claimed["theory"] == f"pkg:{theory}", claimed
+    cache.keys.add(ac_key(name))
+    extra = {} if deps_key is None else {"deps_key": deps_key}
+    if not saves:
+        extra["checkpoint_saves"] = "false"
+    if target:
+        extra["checkpoint_target"] = "true"
+    if pending or pending_deps:
+        extra["publication"] = "pending"
+    if pending_deps:
+        extra["publication_scope"] = "deps"
+    record = result(name, "failed" if failure else "cached" if cached else "built", failure, **extra)
+    assert (await complete(http, claimed["attempt_token"], record)).status_code == 200
+    return claimed["attempt_token"]
+
+
+def locality_counts(coordinator: Coordinator, *names: str) -> dict[str, int]:
+    return {name: getattr(coordinator.locality, name) for name in names}
+
+
+def ran_on(coordinator: Coordinator, theory: str, *hosts: str) -> None:
+    """``pkg:<theory>`` ran on each of ``hosts`` in turn, which have a worker each and are kept, saving its
+    checkpoints."""
+    coordinator.settings.warm_workers = len(hosts)
+    for host in hosts:
+        coordinator.report_worker(host, f"{host}-w", ["standard"])
+        coordinator.locality_index.host_keys.setdefault(host, {})[f"pkg:{theory}"] = None
+        coordinator.locality_index.last_host[f"pkg:{theory}"] = host
