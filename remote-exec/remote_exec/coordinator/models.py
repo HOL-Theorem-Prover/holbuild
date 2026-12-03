@@ -225,8 +225,8 @@ class MemoryAttempt:
 
 @dataclass(frozen=True)
 class HostReport:
-    """What a worker reports of its host with a claim or heartbeat (``HostReport`` in worker.py): the share of CPU
-    time idle lately, memory in bytes as holbuild's ``--cooperate-dir`` admission sees it, and whether that
+    """A claim or heartbeat host report (see worker/telemetry.py): recent idle CPU share,
+    memory in bytes as holbuild's ``--cooperate-dir`` admission sees it, and whether that
     admission would hold a child back now or held the worker back since its last report. Claims pack onto hosts of
     lower ``rank`` first (the worker's ``--host-rank``)."""
 
@@ -250,7 +250,7 @@ PhaseSeconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 @dataclass(frozen=True)
 class PhaseReport:
-    """Where a worker's time went since its last report (``Phases`` in worker.py), in seconds: waiting for memory
+    """Where a worker's time went since its last report (``Phases`` in worker/telemetry.py), in seconds: waiting for memory
     before a claim, in claim requests, sleeping after a claim got nothing, taking and giving up an action's lease
     (scale-in protection, the heartbeat thread), finding the action's holbuild release,
     in exec-action before its first HOL child, from then to its last HOL child's end, after it, all of exec-action
