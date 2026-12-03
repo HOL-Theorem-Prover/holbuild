@@ -1150,7 +1150,6 @@ async def test_a_host_that_ran_a_theory_earlier_leaves_it_to_the_host_that_ran_i
 
     assert earlier is not None and last is not None
     assert (earlier.theory, last.theory) == (("pkg:a", "pkg:b") if locality else ("pkg:b", "pkg:a"))
-    # Only a claim from the theory's last host says so (_level 3), not one from a host that ran it before.
     assert (earlier.last_host, last.last_host) == ((False, True) if locality else (False, False))
     assert counts(coordinator, "last_hit", "last_unheld", "last_unknown", "held_waits") == (
         {"last_hit": 1, "last_unheld": 0, "last_unknown": 1, "held_waits": 1} if locality

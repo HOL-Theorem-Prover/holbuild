@@ -31,7 +31,7 @@ class LocalityIndex:
         return theory if checkout is None else f"{theory} {checkout}"
 
     def level(self, host_id: str, theory: str) -> int:
-        """Score newest checkpoints 3, older checkpoints 2, shared dependencies 1 and a cold host 0."""
+        """Score the last saver 3, other hosts that ran the theory 2, shared dependencies 1 and a cold host 0."""
         keys = self.host_keys.get(host_id)
         if not keys:
             return 0

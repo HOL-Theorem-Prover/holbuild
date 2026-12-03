@@ -606,13 +606,7 @@ class Coordinator:
                     now = self.clock()
                     if quarantine == "failures" and self.hosts.probe_due(host_id, now):
                         claimed, _ = await self._claim(tiers, ClaimCtx(worker, disconnected=disconnected))
-                        if claimed is not None:
-                            self.hosts.lease(claimed.attempt_token, host_id, worker, tiers)
-                        claimed = await self._answered(claimed, disconnected)
-                        if claimed is not None:
-                            theory = self.locality_index.theory_key(claimed.batch_id, claimed.theory)
-                            self.locality_index.ran_on(host_id, theory)
-                        return claimed
+                        return await self._answer_claim(claimed, disconnected, host_id, worker, tiers)
                     remaining = deadline - loop.time()
                     if remaining <= 0:
                         return None
@@ -668,15 +662,7 @@ class Coordinator:
                     return None
                 remaining = deadline - loop.time()
                 if claimed is not None or remaining <= 0:
-                    # Recorded before the answer, so the scale-in line counts a lease while it waits (as _claim
-                    # records a build's); a lease given back drops it.
-                    if claimed is not None and host_id is not None:
-                        self.hosts.lease(claimed.attempt_token, host_id, worker, tiers)
-                    claimed = await self._answered(claimed, disconnected)
-                    if claimed is not None and host_id is not None:
-                        theory = self.locality_index.theory_key(claimed.batch_id, claimed.theory)
-                        self.locality_index.ran_on(host_id, theory)
-                    return claimed
+                    return await self._answer_claim(claimed, disconnected, host_id, worker, tiers)
                 woken = loop.create_future()
                 if (self.made_ready, self.ahead_changes if ahead else 0) == seen:
                     waiter = (tiers, rank, woken, ahead)
@@ -702,16 +688,22 @@ class Coordinator:
             if not self.claiming[claiming]:
                 del self.claiming[claiming]
 
-    async def _answered(
-        self, claimed: Claim | None, disconnected: Callable[[], Awaitable[bool]] | None
+    async def _answer_claim(
+        self, claimed: Claim | None, disconnected: Callable[[], Awaitable[bool]] | None,
+        host_id: str | None, worker: str, tiers: list[str],
     ) -> Claim | None:
-        """``claimed``, or None once its lease is ended when its worker has gone by now, as one ECS stopped while
-        it waited does: no answer would reach it, so the action would wait out the lease. It goes back at once
-        without counting the attempt or interruption."""
-        if claimed is None or disconnected is None or not await disconnected():
-            return claimed
-        await self.give_back(claimed)
-        return None
+        if claimed is None:
+            return None
+        # Count the lease on the scale-in line while the disconnect check waits.
+        if host_id is not None:
+            self.hosts.lease(claimed.attempt_token, host_id, worker, tiers)
+        if disconnected is not None and await disconnected():
+            await self.give_back(claimed)
+            return None
+        if host_id is not None:
+            index = self.locality_index
+            index.ran_on(host_id, index.theory_key(claimed.batch_id, claimed.theory))
+        return claimed
 
     async def give_back(self, claimed: Claim) -> None:
         """End the lease of ``claimed``, whose worker never got the claim response, without charging an interruption."""
@@ -1517,7 +1509,7 @@ class Coordinator:
         ``host_id`` may take it now.
 
         A build is left for a host below the scale-in line (``kept``) that takes its tier and holds more of its
-        theory than ``host_id`` (_level), for LOCALITY_HOLD_SECONDS from the first claim it was left by, or while
+        theory than ``host_id`` (LocalityIndex.level), for LOCALITY_HOLD_SECONDS from the first claim it was left by, or while
         that host uploads a failed prefix or a fresh dependency heap (_pending_for), up to that publication's
         cap from the first claim (see _end_publication). Each claim leaving it sets which, as the
         publication and the scale-in line stand then, a hold live when the publication registered included. It is held
