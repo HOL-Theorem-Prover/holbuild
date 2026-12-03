@@ -214,7 +214,7 @@ write_u 'ACCEPT_TAC TRUTH'
 exec_action_client action-spec --upload --scratch-input "$tmpdir/two.txt" UTheory > "$tmpdir/batch-u2.txt"
 # A is built, so only the first batch exports it.
 key_A=$(action_field "$tmpdir/batch-one.txt" scratch:ATheory 2)
-ac_A=$(printf 'holbuild-remote-ac-v1\n%s\n' "$key_A" | sha256sum | cut -d' ' -f1)
+ac_A=$(exec_action_cache_key "$key_A")
 mv "$tmpdir/remote/ac/$ac_A" "$tmpdir/ac-A"
 start_ahead_worker u-two "$(action_field "$tmpdir/batch-u2.txt" scratch:UTheory 4)" \
   "$key_A:$(action_field "$tmpdir/batch-one.txt" scratch:ATheory 4)"

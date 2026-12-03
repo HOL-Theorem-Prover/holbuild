@@ -6,6 +6,8 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 # exec-action --share-heaps under a theory script that replaces the deps
 # heap and a theorem context the run saved: no other worker restores what
@@ -15,10 +17,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
 server_pids=()
 cleanup() {
-  for pid in ${server_pids[@]+"${server_pids[@]}"}; do
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-  done
+  cleanup_pids TERM ${server_pids[@]+"${server_pids[@]}"}
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -32,25 +31,8 @@ deps_url=$remote_url
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "forged"
-
-[build]
-members = ["src"]
-TOML
-cat > "$project/src/AScript.sml" <<'SML'
-Theory A
-Ancestors bool
-
-Theorem a_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+write_simple_project "$project" forged
+write_action_theorem "$project" A bool a_thm 'simp[]'
 
 worker_cache=$tmpdir/worker
 # write_t FIRST SECOND TAIL: theory T, its theorems' statements, then TAIL.
@@ -136,11 +118,7 @@ worker() {
   shift 3
   rm -rf "$worker_cache/checkpoints" "$worker_cache/checkpoint-store"
   link_hol_toolchain_cache "$worker_cache"
-  set +e
-  HOLBUILD_CACHE=$worker_cache "$HOLBUILD_BIN" --remote-cache "$url" exec-action "$spec" \
-    --cache-limit-gb 1000 --result "$tmpdir/$name.result" "$@" > "$tmpdir/$name.log" 2>&1
-  worker_status=$?
-  set -e
+  remote_url=$url run_exec_action_worker "$name" "$worker_cache" "$spec" "$PWD" "$@"
   if [[ "$worker_status" != 0 ]] || ! grep -qxE "status=(built|cached)" "$tmpdir/$name.result"; then
     echo "worker $name exited $worker_status:" >&2
     cat "$tmpdir/$name.log" "$tmpdir/$name.result" >&2 || true
@@ -148,16 +126,14 @@ worker() {
   fi
 }
 
-field() { awk -v want="$2" -v col="$3" '$1 == "action" && $5 == want { print $col }' "$1"; }
-
 # export NAME URL [OPTION]: T's spec in URL's cache, with A built there.
 export_t() {
   local name=$1 url=$2 option=${3-} batch spec_a
   batch=$tmpdir/batch-$name.txt
-  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload TTheory) > "$batch"
-  spec_a=$(field "$batch" forged:ATheory 4)
+  remote_url=$url exec_action_client action-spec --upload TTheory > "$batch"
+  spec_a=$(action_field "$batch" forged:ATheory 4)
   [[ -z "$spec_a" ]] || worker "a-$name" "$url" "$spec_a" ${option:+"$option"}
-  spec_t=$(field "$batch" forged:TTheory 4)
+  spec_t=$(action_field "$batch" forged:TTheory 4)
   [[ -n "$spec_t" ]] || { cat "$batch" >&2; exit 1; }
 }
 
