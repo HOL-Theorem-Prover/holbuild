@@ -755,8 +755,7 @@ class Coordinator:
                     self._put_back_hold(*row.hold)
                 raise
             if row is not None:
-                if row.hold is not None and row.hold[0] in self.holds.extended:
-                    self.holds.extended.discard(row.hold[0])
+                if row.hold is not None and self.holds.consume_extension(row.hold[0]):
                     if row.hold[1][2] == self.locality_index.theory_key(row.batch_id, row.theory):
                         waited = asyncio.get_running_loop().time() - row.hold[1][0]
                         self.locality.pending_held += 1
@@ -1252,7 +1251,7 @@ class Coordinator:
                 if len(self.passed_over) > MAX_LEASE_HOSTS:  # those of batches that ended unclaimed
                     del self.passed_over[next(iter(self.passed_over))]
             # Taken before the await, so a concurrent claim that misses the build doesn't drop it first.
-            hold = self.holds.builds.pop((batch_id, tier), None)
+            hold = self.holds.take((batch_id, tier))
             try:
                 row = await self._lock_unleased(
                     conn, sql.CLAIM_ACTION, {"batch_id": batch_id, "class": "build", "tier": tier}
@@ -1489,7 +1488,7 @@ class Coordinator:
     def _held(
         self, ranking: "Ranking", entry: RankEntry, host_id: str | None, kept: Callable[[str], set[str]]
     ) -> float | None:
-        """Reevaluate eligible hosts as their locality and the scale-in line change."""
+        """Return the hold deadline, or None if this claimant can take the build now."""
         head = entry.key
         if not self._leaves(ranking, entry, host_id, kept):
             return None
@@ -1547,7 +1546,6 @@ class Coordinator:
         held_tiers: frozenset[str],
         kept: Callable[[str], set[str]],
     ) -> RankEntry | None:
-        """Prefer the warmest held build at the current priority."""
         head = entry.key
         if host_id is None or self.passed_over.get(head, 0) >= LOCALITY_WINDOW or self._hold_ended(ranking, head):
             return None
@@ -1568,7 +1566,6 @@ class Coordinator:
         return best
 
     def _wake_at_hold_end(self, head: tuple[UUID, str], hold: Hold) -> None:
-        """Wake a waiter only if the timer still refers to the current hold."""
         if self.holds.builds.get(head) != hold:
             return
         batch_id, tier = head
@@ -1585,15 +1582,15 @@ class Coordinator:
             self.claim_waiters.remove(waiter)
 
     def _put_back_hold(self, key: tuple[UUID, str], hold: Hold) -> None:
-        """A hold can expire during the lease attempt. Replay its wake once restored."""
+        """Clamp ended or memory-short publication holds and replay expired holds' wakes."""
         now = asyncio.get_running_loop().time()
-        if hold.publication is not None:
-            publication = hold.publication
-            if (publication.token not in self.holds.publications.get(publication.key, {})
-                    or self.hosts.memory_short(publication.host, self.clock)):
-                hold = hold._replace(until=min(hold.until, now))
-        self.holds.builds.setdefault(key, hold)
-        if now >= hold[1]:
+        publication = hold.publication
+        end_now = publication is not None and (
+            publication.token not in self.holds.publications.get(publication.key, {})
+            or self.hosts.memory_short(publication.host, self.clock)
+        )
+        hold = self.holds.restore(key, hold, now, end_now=end_now)
+        if now >= hold.until:
             self._wake_at_hold_end(key, hold)
 
     def _wake_holders(
@@ -1718,7 +1715,7 @@ class Coordinator:
         loop = asyncio.get_running_loop()
         now = loop.time()
         cap = publication_cap(key)
-        publication = self.holds.register(key, token, host_id, now + cap)
+        publication = self.holds.register(key, token, host_id, now, cap)
         loop.call_at(publication.deadline, self._end_publication, publication, "expired")
 
         @functools.cache
@@ -1733,9 +1730,7 @@ class Coordinator:
                 if self._pending_for(hold.theory, tier, kept) != publication:
                     self._release_hold(head)
                     continue
-                hold = self.holds.builds[head] = Hold(
-                    hold.start, min(hold.start + cap, publication.deadline), hold.theory, publication
-                )
+                hold = self.holds.replace_publication(head, hold, publication, cap)
                 loop.call_at(hold.until, self._wake_at_hold_end, head, hold)
             if hold.theory == key or self.locality_index.deps_key(hold.theory) == key:
                 self._wake_holder(tier, batch_id, hold.theory, {host_id})
@@ -1767,7 +1762,7 @@ class Coordinator:
 
     def _release_hold(self, head: tuple[UUID, str]) -> None:
         """Count early release as ready so in-flight claims revisit the build."""
-        hold = self.holds.builds[head] = self.holds.builds[head]._replace(until=asyncio.get_running_loop().time())
+        hold = self.holds.release(head, asyncio.get_running_loop().time())
         self.made_ready += 1
         self._wake_at_hold_end(head, hold)
 
@@ -2061,15 +2056,7 @@ class Coordinator:
         }
 
     def _leased_build(self, ranking: "Ranking", tier: str) -> None:
-        """Count a build of ``tier`` this process leased from ``ranking`` off the builds of ``tier`` a claim could
-        take, so claims stop passing better-ranked waiters (see _defers) once those can take the rest, and off the
-        ready builds, which the scale-in line counts beside the leases (see _kept_hosts). Then, while
-        ``ranking`` may still have builds not held for a host of a tier a claim waits for, wake the best-ranked claim
-        waiting for the tier of the best-ranked of them: it passes the wake on as it leases, where the claims waiting
-        would otherwise sleep out their recheck for work another process made ready, or that they deferred to this one
-        (a held build waits for its hold's end, which wakes one). The ranking doesn't know whether the batch this build
-        came from has another, so the last lease of a batch may wake a claim that finds none. That wake makes no new
-        work ready, so made_ready stays."""
+        # The last lease may wake a waiter for a batch whose cached ranking still has an entry.
         self.leased[tier] += 1
         self.claimable[tier] = max(0, self.claimable.get(tier, 0) - 1)
         self.ready_builds = max(0, self.ready_builds - 1)

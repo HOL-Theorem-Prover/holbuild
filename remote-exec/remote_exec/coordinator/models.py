@@ -317,17 +317,16 @@ class LocalityCounts:
     keys_left: int = 0
     keys_lost: int = 0
     # A warm claim counts once at its highest level, theory before dependencies. A cold claim is missed_held if
-    # a kept host held either, and unheld otherwise.
+    # a kept, memory-ready host held either, and unheld otherwise.
     hit_theory: int = 0
     hit_deps: int = 0
     missed_held: int = 0
     unheld: int = 0
     held_waits: int = 0
     held_ms_total: int = 0
-    # A recorded last saver without the theory key counts as unknown. Claims elsewhere count by whether the last
-    # saver was kept for the tier and whether the same theory's hold expired. last_not_waiting counts claims
-    # elsewhere while that host was kept but had no claim in progress for the tier. Reclaim time starts at its first
-    # missed hold's end and stops at its next claim.
+    # No last saver, or one without the theory key, counts as unknown. Misses distinguish tier eligibility
+    # and hold expiry. last_not_waiting counts misses on a kept saver with no claim in progress for the tier.
+    # Reclaim time runs from the saver's first missed hold's end to its next claim.
     last_hit: int = 0
     last_unknown: int = 0
     last_above_line: int = 0
@@ -336,7 +335,8 @@ class LocalityCounts:
     last_not_waiting: int = 0
     last_reclaims: int = 0
     last_reclaim_ms_total: int = 0
-    # A worker may report the result before its saved state finishes uploading.
+    # A pending upload ends on a worker receipt, replacement, host loss, quarantine or deadline.
+    # pending_hit counts claims by a live uploader. pending_held counts leased builds once, with time from the first hold.
     pending_registered: int = 0
     pending_finished: int = 0
     pending_failed: int = 0
@@ -483,6 +483,7 @@ class Hold(NamedTuple):
     publication: Publication | None = None
 
 
+# Each outcome increments LocalityCounts.pending_<end>.
 PublicationEnd = Literal["finished", "failed", "replaced", "lost", "quarantined", "expired"]
 
 

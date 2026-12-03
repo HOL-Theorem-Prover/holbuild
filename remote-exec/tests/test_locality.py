@@ -1362,17 +1362,7 @@ async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
     locality: bool, uploads: str | None, late: bool,
 ) -> None:
-    """Replay claim_sequences.txt against the fleet's own history: each check's build is made ready, the host that
-    claimed it on the fleet claims first and, if that claim leaves it, the host its theory's latest finished check
-    ran on claims next, every host kept and free; whichever took it, the theory ran where it ran on the fleet, which
-    the coordinator learns once the check finished on the fleet. With locality, every check of a theory whose
-    earlier check finished lands on that check's host; without, the fleet's own claimer takes each, so as many land
-    there as on the fleet. With every failing check's upload pending (``uploads``) from the check's finish on the
-    fleet, on its fleet host, the same claims land where they did, the builds left for an uploading last host held
-    for its upload; the replay has no clock, so an upload stays pending until a later check of its theory finishes
-    and replaces it, or ends as soon as it is registered (``finished``). With the fleet's claimer coming back once
-    the usual hold has ended (``late``), before the last host does, it takes the builds left to the last host, but
-    those held for a pending upload, and as many with uploads finished as with none."""
+    # Learn hosts and uploads from the recorded finishes, independent of which host the replay claims on.
     coordinator.settings.locality = locality
     pending = uploads is not None
     monkeypatch.setattr(holds_module, "PUBLICATION_CAP_SECONDS", 3600.0)
@@ -1470,8 +1460,9 @@ PENDING = ["pending_registered", "pending_finished", "pending_failed", "pending_
            "pending_quarantined", "pending_expired", "pending_held"]
 
 
-def pending_counts(coordinator: Coordinator, **nonzero: int) -> dict[str, int]:
-    return {name: nonzero.get(name.removeprefix("pending_"), 0) for name in PENDING}
+def assert_pending_counts(coordinator: Coordinator, **nonzero: int) -> None:
+    expected = {name: nonzero.get(name.removeprefix("pending_"), 0) for name in PENDING}
+    assert counts(coordinator, *PENDING) == expected
 
 
 @pytest.mark.parametrize("end", ["publisher", "finished", "failed", "expired", "memory_short"])
@@ -1501,7 +1492,7 @@ async def test_a_pending_dependency_heap_holds_sibling_builds_across_checkouts(
         claimed = await asyncio.wait_for(foreign, 2)
         assert claimed is not None and claimed.theory == "pkg:b"
         if end != "memory_short":
-            assert counts(coordinator, *PENDING) == pending_counts(coordinator, registered=1, held=1, **{end: 1})
+            assert_pending_counts(coordinator, registered=1, held=1, **{end: 1})
     finally:
         foreign.cancel()
         await asyncio.gather(foreign, return_exceptions=True)
@@ -1595,9 +1586,6 @@ async def fail_together(
 async def test_a_build_left_for_a_host_uploading_its_theory_s_state_is_held_until_the_upload_ends(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, ok: bool
 ) -> None:
-    """``b`` failed on host-1, which answered before uploading the prefix it saved: a claim from cold host-3 leaves
-    ``b1`` to host-1 past the usual hold, until host-1's worker reports the upload finished or failed, and then
-    takes it at once. A repeated report ends nothing more."""
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)  # only the hold's end ends the wait in time
     token = await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending=True)
     await submit_as(http, "b1", "b")
@@ -1611,17 +1599,13 @@ async def test_a_build_left_for_a_host_uploading_its_theory_s_state_is_held_unti
     assert claimed is not None and claimed.theory == "pkg:b"
     assert loop.time() - ended < 1
     await published(http, token, ok)
-    assert counts(coordinator, *PENDING) == pending_counts(
-        coordinator, registered=1, held=1, **{"finished" if ok else "failed": 1}
-    )
+    assert_pending_counts(coordinator, registered=1, held=1, **{"finished" if ok else "failed": 1})
     assert coordinator.locality.pending_held_ms_total >= 2000 * holds_module.LOCALITY_HOLD_SECONDS
 
 
 async def test_a_build_left_for_a_host_uploading_its_theory_s_state_is_held_at_most_the_cap(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """host-1's worker never reports the upload's end, and host-1 claims nothing meanwhile: host-3 takes ``b1`` once
-    PUBLICATION_CAP_SECONDS passed, and no later."""
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
     monkeypatch.setattr(holds_module, "PUBLICATION_CAP_SECONDS", 2.0)
     await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending=True)
@@ -1633,14 +1617,12 @@ async def test_a_build_left_for_a_host_uploading_its_theory_s_state_is_held_at_m
 
     assert claimed is not None and claimed.theory == "pkg:b"
     assert deadline <= loop.time() < deadline + 1
-    assert counts(coordinator, *PENDING) == pending_counts(coordinator, registered=1, expired=1, held=1)
+    assert_pending_counts(coordinator, registered=1, expired=1, held=1)
 
 
 async def test_a_build_held_for_a_busy_uploading_host_is_released_when_the_upload_ends(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """host-1's one worker failed ``b0`` with its upload pending and has since leased ``a1``, so host-1 has no free
-    slot: host-3's claim leaves ``b1`` to it until the upload ends, and then takes it at once."""
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
     await submit_as(http, "b0", "b")
     running = await coordinator.claim(["standard"], "host-1-w", 0, host_id="host-1")
@@ -1661,7 +1643,7 @@ async def test_a_build_held_for_a_busy_uploading_host_is_released_when_the_uploa
 
     assert claimed is not None and claimed.theory == "pkg:b"
     assert loop.time() - ended < 1
-    assert counts(coordinator, *PENDING) == pending_counts(coordinator, registered=1, finished=1, held=1)
+    assert_pending_counts(coordinator, registered=1, finished=1, held=1)
 
 
 @pytest.mark.parametrize("failing", ["_lock_unleased", "_lease"])
@@ -1669,8 +1651,6 @@ async def test_a_hold_put_back_after_its_upload_ended_is_over(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
     failing: str,
 ) -> None:
-    """``b1`` is held for host-1's upload; host-1's claim takes the hold, the upload ends while the claim locks or
-    leases ``b1``, and the claim fails: the hold put back is over, so host-3 takes ``b1`` at once."""
     token = await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending=True)
     held = await submit_as(http, "b1", "b")
     coordinator.settings.claim_ranking_seconds = 3600
@@ -1693,9 +1673,7 @@ async def test_a_hold_put_back_after_its_upload_ended_is_over(
 async def test_a_hold_put_back_by_a_claim_that_failed_while_its_theory_s_upload_became_pending_lasts_until_it_ends(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """host-3's claim leaves ``b1`` to host-1, which runs ``b0`` of ``b``, and waits; host-1's claim takes the hold,
-    ``b0`` fails with its upload pending while the claim locks ``b1``, and the claim fails: host-3's claim, still
-    waiting, finds the hold put back and holds ``b1`` until the upload ends."""
+    # Fail the lease after the upload registered while the hold was detached from the batch.
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
     ran_on(coordinator, "b", "host-1")
     await submit_as(http, "b0", "b")
@@ -1722,7 +1700,7 @@ async def test_a_hold_put_back_by_a_claim_that_failed_while_its_theory_s_upload_
     claimed = await claim
 
     assert claimed is not None and claimed.theory == "pkg:b"
-    assert counts(coordinator, *PENDING) == pending_counts(coordinator, registered=1, finished=1, held=1)
+    assert_pending_counts(coordinator, registered=1, finished=1, held=1)
 
 
 @pytest.mark.parametrize("deps", [False, True])
@@ -1755,8 +1733,6 @@ async def test_a_hold_for_an_upload_whose_host_left_the_scale_in_line_lasts_as_a
 async def test_a_claim_that_an_upload_s_end_overtakes_takes_the_build_without_waiting_out_the_hold(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """host-3's claim leaves ``b1`` for host-1's upload, which ends before the claim waits: the claim takes ``b1``
-    at once rather than wait for the hold's end it reckoned."""
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
     token = await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending=True)
     held = await submit_as(http, "b1", "b")
@@ -1776,8 +1752,6 @@ async def test_a_claim_that_an_upload_s_end_overtakes_takes_the_build_without_wa
 async def test_a_claim_under_way_when_its_theory_s_upload_becomes_pending_holds_the_build_until_it_ends(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """host-3's claim leaves ``b1`` to host-1, which runs ``b0`` of ``b``, for the usual hold; ``b0`` fails with its
-    upload pending before the claim waits: the claim holds ``b1`` until the upload ends, not the usual hold."""
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
     ran_on(coordinator, "b", "host-1")
     await submit_as(http, "b0", "b")
@@ -1835,8 +1809,6 @@ async def test_a_hold_live_when_its_theory_s_upload_becomes_pending_holds_a_clai
 async def test_a_hold_that_ended_is_not_held_again_for_an_upload_registered_after(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
 ) -> None:
-    """host-3's claim leaves ``b1`` to host-1, which runs ``b0`` of ``b``, for the usual hold; once it has ended,
-    ``b0`` fails with its upload pending: host-3's next claim takes ``b1``."""
     ran_on(coordinator, "b", "host-1")
     await submit_as(http, "b0", "b")
     running = await claim_on(http, "host-1")
@@ -1893,7 +1865,7 @@ async def test_a_hold_for_a_pending_publication_ends_when_its_host_stops_claimin
     assert claimed is not None and claimed.theory == "pkg:b"
     assert loop.time() - ended < 1
     if end != "memory-short":
-        assert counts(coordinator, *PENDING) == pending_counts(coordinator, registered=1, held=1, **{end: 1})
+        assert_pending_counts(coordinator, registered=1, held=1, **{end: 1})
 
 
 @pytest.mark.parametrize("deps", [False, True])
@@ -1906,7 +1878,7 @@ async def test_a_pending_publication_ends_when_its_host_fails_the_theory_for_its
     await run_on(http, cache, "host-1", "b1", "b", D1, failure="internal")
 
     assert coordinator.holds.publications == {} and coordinator.locality_index.last_host == {}
-    assert counts(coordinator, *PENDING) == pending_counts(coordinator, registered=1, lost=1)
+    assert_pending_counts(coordinator, registered=1, lost=1)
 
 
 async def test_a_build_is_not_held_for_the_upload_of_a_host_short_of_memory(
@@ -1949,7 +1921,7 @@ async def test_a_quarantined_host_s_result_registers_no_pending_publication(
     assert (await complete(http, claimed["attempt_token"], record)).status_code == 200
 
     assert coordinator.holds.publications == {} and coordinator.locality_index.last_host == {"pkg:b": "host-1"}
-    assert counts(coordinator, *PENDING) == pending_counts(coordinator, registered=1, quarantined=1)
+    assert_pending_counts(coordinator, registered=1, quarantined=1)
 
 
 async def test_a_restarted_coordinator_holds_nothing_for_an_upload_begun_before(
@@ -1967,8 +1939,7 @@ async def test_a_restarted_coordinator_holds_nothing_for_an_upload_begun_before(
 async def test_a_newer_attempt_s_pending_publication_replaces_the_older_one_s(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``b`` failed on host-1 (attempt A), then on host-2 (attempt B), both answering before their uploads: A's late
-    report ends nothing, and a build of ``b`` stays held for host-2 until B's does."""
+    # A late receipt for the first upload leaves the second attempt's hold intact.
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
     coordinator.settings.warm_workers = 3
     with pytest.MonkeyPatch.context() as patch:
@@ -1996,16 +1967,12 @@ async def test_a_newer_attempt_s_pending_publication_replaces_the_older_one_s(
         await asyncio.gather(claim, return_exceptions=True)
 
     assert claimed is not None and claimed.theory == "pkg:b"
-    assert counts(coordinator, *PENDING) == pending_counts(
-        coordinator, registered=2, replaced=1, finished=1, held=1
-    )
+    assert_pending_counts(coordinator, registered=2, replaced=1, finished=1, held=1)
 
 
 async def test_a_newer_saving_build_without_a_pending_upload_ends_the_hold_for_the_older_one(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """host-2 saved newer checkpoints of ``b``, uploaded before its result: a build of ``b`` from host-3 is left to
-    host-2 for the usual hold only."""
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
     await fail_together(http, cache, [("host-1", "b0", None, True), ("host-2", "b1", None, False)])
     await submit_as(http, "b2", "b")
@@ -2016,14 +1983,12 @@ async def test_a_newer_saving_build_without_a_pending_upload_ends_the_hold_for_t
 
     assert claimed is not None and claimed.theory == "pkg:b"
     assert loop.time() - started < 2
-    assert counts(coordinator, *PENDING) == pending_counts(coordinator, registered=1, replaced=1)
+    assert_pending_counts(coordinator, registered=1, replaced=1)
 
 
 async def test_a_build_already_held_when_its_theory_s_upload_becomes_pending_stays_held_until_it_ends(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """host-1 runs ``b0`` of ``b``, which it ran before, while host-3's claim leaves ``b1`` to it for the usual hold;
-    ``b0`` fails with its upload pending: ``b1`` stays held for host-1 until that upload ends."""
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
     ran_on(coordinator, "b", "host-1")
     await submit_as(http, "b0", "b")
@@ -2042,14 +2007,12 @@ async def test_a_build_already_held_when_its_theory_s_upload_becomes_pending_sta
     claimed = await claim
 
     assert claimed is not None and claimed.theory == "pkg:b"
-    assert counts(coordinator, *PENDING) == pending_counts(coordinator, registered=1, finished=1, held=1)
+    assert_pending_counts(coordinator, registered=1, finished=1, held=1)
 
 
 async def test_a_build_of_another_checkout_is_not_held_for_an_upload_of_the_theory(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Checkout A's check of ``b`` failed on host-1 with its upload pending; checkout B's last check of ``b`` ran on
-    host-2. B's next check is left to host-2, not host-1, and host-2 takes it at once."""
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
     coordinator.settings.warm_workers = 3
     a, b = "a" * 64, "b" * 64
@@ -2064,4 +2027,4 @@ async def test_a_build_of_another_checkout_is_not_held_for_an_upload_of_the_theo
     assert left is None
     assert claimed is not None and (claimed.theory, claimed.checkout, claimed.last_host) == ("pkg:b", b, True)
     assert loop.time() - started < 1
-    assert counts(coordinator, *PENDING) == pending_counts(coordinator, registered=1)
+    assert_pending_counts(coordinator, registered=1)

@@ -14,6 +14,10 @@ def publication_cap(key: str) -> float:
     return PUBLICATION_CAP_SECONDS if ":" in key else DEPS_PUBLICATION_CAP_SECONDS
 
 
+def _extend(hold: Hold, publication: Publication, cap: float) -> Hold:
+    return Hold(hold.start, min(hold.start + cap, publication.deadline), hold.theory, publication)
+
+
 class Holds:
     def __init__(self) -> None:
         self.builds: dict[tuple[UUID, str], Hold] = {}
@@ -36,7 +40,7 @@ class Holds:
             if hold.until > now or (
                 hold.publication is None and hold.until > deadline - cap and now < hold.start + cap
             ):
-                hold = Hold(hold.start, min(hold.start + cap, deadline), theory, pending)
+                hold = _extend(hold, pending, cap)
                 self.extended.add(head)
         elif hold.publication is not None and now < hold.until:
             hold = Hold(hold.start, min(hold.until, hold.start + LOCALITY_HOLD_SECONDS), theory)
@@ -48,8 +52,33 @@ class Holds:
                 del self.builds[evicted]
         return hold, changed
 
-    def register(self, key: str, token: UUID, host_id: str, deadline: float) -> Publication:
-        publication = Publication(key, token, host_id, deadline)
+    def take(self, head: tuple[UUID, str]) -> Hold | None:
+        return self.builds.pop(head, None)
+
+    def consume_extension(self, head: tuple[UUID, str]) -> bool:
+        if head not in self.extended:
+            return False
+        self.extended.remove(head)
+        return True
+
+    def restore(self, head: tuple[UUID, str], hold: Hold, now: float, *, end_now: bool) -> Hold:
+        if end_now:
+            hold = hold._replace(until=min(hold.until, now))
+        self.builds.setdefault(head, hold)
+        return hold
+
+    def replace_publication(self, head: tuple[UUID, str], hold: Hold, publication: Publication, cap: float) -> Hold:
+        hold = _extend(hold, publication, cap)
+        self.builds[head] = hold
+        return hold
+
+    def release(self, head: tuple[UUID, str], now: float) -> Hold:
+        hold = self.builds[head]._replace(until=now)
+        self.builds[head] = hold
+        return hold
+
+    def register(self, key: str, token: UUID, host_id: str, now: float, cap: float) -> Publication:
+        publication = Publication(key, token, host_id, now + cap)
         self.publications.setdefault(key, {})[token] = publication
         return publication
 
