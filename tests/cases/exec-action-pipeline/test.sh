@@ -6,6 +6,8 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 # exec-action --pipeline: a theory publishes its outline under its own key
 # before proving, a child loading ahead of it starts on that outline, and
@@ -15,14 +17,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
 background=()
 cleanup() {
-  for pid in ${background[@]+"${background[@]}"}; do
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-  done
-  if [[ -n "${server_pid:-}" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
+  cleanup_pids TERM ${background[@]+"${background[@]}"} "${server_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -30,20 +25,11 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "pipe"
+write_simple_project "$project" pipe
 
-[build]
-members = ["src"]
-TOML
-
-# Proofs the outline stubs, slow enough for a child to take the outline
-# before the parent's final entry arrives, in steps short enough for the
-# tactic timeout.  a_imp uses no theorem from disk, so it is exported
-# without the DISK_THM oracle its outline stub carries.
+# A proves slowly so B can use its outline first. Each step stays below
+# the tactic timeout. a_imp uses no theorem from disk, so its export lacks
+# the outline stub's DISK_THM oracle.
 pause='(fn g => (OS.Process.sleep (Time.fromSeconds 2); ALL_TAC g))'
 cat > "$project/src/AScript.sml" <<SML
 Theory A
@@ -61,16 +47,7 @@ Proof
   DISCH_TAC >> FIRST_ASSUM ACCEPT_TAC
 QED
 SML
-cat > "$project/src/BScript.sml" <<'SML'
-Theory B
-Ancestors A
-
-Theorem b_thm:
-  T
-Proof
-  ACCEPT_TAC (CONJUNCT1 a_thm)
-QED
-SML
+write_action_theorem "$project" B A b_thm 'ACCEPT_TAC (CONJUNCT1 a_thm)'
 # O's proof makes an oracle, which nothing in scope shows, so its outline
 # lacks it and P's gate fails.
 cat > "$project/src/OScript.sml" <<SML
@@ -83,16 +60,7 @@ Proof
   $pause >> $pause >> $pause >> (fn (asl, w) => ACCEPT_TAC (mk_oracle_thm "made_here" (asl, w)) (asl, w))
 QED
 SML
-cat > "$project/src/PScript.sml" <<'SML'
-Theory P
-Ancestors O
-
-Theorem p_thm:
-  T
-Proof
-  ACCEPT_TAC o_thm
-QED
-SML
+write_action_theorem "$project" P O p_thm 'ACCEPT_TAC o_thm'
 # R's deferred proofs depend on each other's stubs, so its pipelined build
 # fails and it builds again with its proofs in place.
 cat > "$project/src/RScript.sml" <<'SML'
@@ -124,16 +92,7 @@ QED
 val _ = spin := true;
 SML
 # Q loads ahead of O and R, for a cache failure once O's outline is in.
-cat > "$project/src/QScript.sml" <<'SML'
-Theory Q
-Ancestors O R
-
-Theorem q_thm:
-  T
-Proof
-  ACCEPT_TAC o_thm
-QED
-SML
+write_action_theorem "$project" Q 'O R' q_thm 'ACCEPT_TAC o_thm'
 # E declares an extra output, which a pipelined build doesn't install.
 cat > "$project/src/EScript.sml" <<'SML'
 Theory E
@@ -150,32 +109,15 @@ Proof
 QED
 SML
 # The build's target, which isn't pipelined: a target saves checkpoints.
-cat > "$project/src/ZScript.sml" <<'SML'
-Theory Z
-Ancestors B E P Q R S
+write_action_theorem "$project" Z 'B E P Q R S' z_thm 'ACCEPT_TAC b_thm'
 
-Theorem z_thm:
-  T
-Proof
-  ACCEPT_TAC b_thm
-QED
-SML
-
-hb() {
-  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" "$@")
-}
-
-# worker_command NAME SPEC [OPTION...]: exec-action in its own cache root and
-# cwd, as a separate worker container would.
 worker_command() {
   local name=$1 spec=$2
   shift 2
   local cache=$tmpdir/worker-$name
   link_hol_toolchain_cache "$cache"
   mkdir -p "$tmpdir/cwd-$name"
-  (cd "$tmpdir/cwd-$name" &&
-     HOLBUILD_CACHE=$cache "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$spec" \
-       --cache-limit-gb 1000 --result "$tmpdir/$name.result" "$@") > "$tmpdir/$name.log" 2>&1
+  (cd "$tmpdir/cwd-$name" && exec_action_worker "$name" "$cache" "$spec" "$@")
 }
 worker() {
   set +e
@@ -196,50 +138,25 @@ worker_wait() {
   set -e
 }
 await_marker() {
-  local path=$tmpdir/worker-$1/action/.holbuild/ahead/$2
-  for _ in {1..1200}; do
-    [[ -e "$path" ]] && return 0
-    if ! kill -0 "${worker_pid[$1]}" 2>/dev/null; then break; fi
-    sleep 0.1
-  done
+  wait_for_exec_action_marker "$tmpdir/worker-$1/action/.holbuild/ahead/$2" "${worker_pid[$1]}" && return 0
   echo "worker $1 never wrote $2" >&2
   cat "$tmpdir/$1.log" "$tmpdir/$1.result" >&2 || true
   exit 1
 }
 expect() {
-  local name=$1 code=$2
-  shift 2
-  if [[ "$worker_status" != "$code" ]]; then
-    echo "worker $name exited $worker_status, wanted $code" >&2
-    cat "$tmpdir/$name.log" "$tmpdir/$name.result" >&2 || true
-    exit 1
-  fi
-  require_grep '^holbuild-action-result-v1$' "$tmpdir/$name.result"
-  for line in "$@"; do
-    grep -qxF -- "$line" "$tmpdir/$name.result" || {
-      echo "worker $name result lacks '$line':" >&2
-      cat "$tmpdir/$name.result" "$tmpdir/$name.log" >&2
-      exit 1
-    }
-  done
-}
-require_no_grep() {
-  if grep -q -- "$1" "$2"; then echo "unexpected '$1' in $2" >&2; cat "$2" >&2; exit 1; fi
+  expect_exec_action "$1" "$2" holbuild-action-result-v1 "${@:3}"
 }
 phase() { grep -qE "^phase-ms=(.*,)?$2:" "$tmpdir/$1.result"; }
 
-spec_for() { awk -v want="$2" '$1 == "action" && $5 == want { print $4 }' "$1"; }
-key_for() { awk -v want="$2" '$1 == "action" && $5 == want { print $2 }' "$1"; }
 ac_of() { printf 'holbuild-remote-ac-v1\n%s\n' "$1" | sha256sum | cut -d' ' -f1; }
 outline_ac_of() { ac_of "$(printf 'holbuild-outline-v1\n%s\n' "$1" | sha256sum | cut -d' ' -f1)"; }
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
-hb action-spec --upload ZTheory > "$tmpdir/batch.txt"
+exec_action_client action-spec --upload ZTheory > "$tmpdir/batch.txt"
 for theory in A B E O P Q R S Z; do
-  declare "spec_$theory=$(spec_for "$tmpdir/batch.txt" "pipe:${theory}Theory")"
-  declare "key_$theory=$(key_for "$tmpdir/batch.txt" "pipe:${theory}Theory")"
+  declare "spec_$theory=$(action_field "$tmpdir/batch.txt" "pipe:${theory}Theory" 4)"
+  declare "key_$theory=$(action_field "$tmpdir/batch.txt" "pipe:${theory}Theory" 2)"
 done
-# The client lets each theory but the target pipeline.
 for spec in "$spec_A" "$spec_B" "$spec_O" "$spec_P" "$spec_Q" "$spec_R" "$spec_S"; do
   require_grep '^option pipeline=true$' "$tmpdir/remote/cas/$spec"
 done
@@ -301,17 +218,14 @@ phase p finalswait || { echo "P's result lacks its wait for O's final entry:" >&
 worker plain-p "$spec_P"
 expect plain-p 0 "status=built"
 
-# A pipelined build that fails builds again with its proofs in place.
 worker r "$spec_R" --pipeline
 expect r 0 "status=built"
 require_grep 'pipeline: building plain' "$tmpdir/r.log"
 phase r fallback || { echo "no fallback phase:" >&2; cat "$tmpdir/r.result" >&2; exit 1; }
-# Why it was given up reaches the batch record and the uploaded log.
 require_grep '^detail=pipelined attempt failed, built plain: .*deferred proofs depend on each other' "$tmpdir/r.result"
 read -r r_log _ < <(sed -n 's/^log=//p' "$tmpdir/r.result")
 require_grep '^holbuild: pipeline: building plain: ' "$tmpdir/remote/cas/$r_log"
 require_grep 'deferred proofs depend on each other' "$tmpdir/remote/cas/$r_log"
-# So does one whose deferred proof runs past the tactic timeout.
 worker s "$spec_S" --pipeline
 expect s 0 "status=built"
 require_grep 'pipeline: building plain: tactic timed out' "$tmpdir/s.log"
@@ -321,7 +235,7 @@ require_grep 'pipeline: building plain: tactic timed out' "$tmpdir/s.log"
 first_remote=$tmpdir/remote
 kill "$server_pid"; wait "$server_pid" 2>/dev/null || true
 start_remote_cache_server "$tmpdir/remote2" "$tmpdir/server2"
-hb action-spec --upload ZTheory > /dev/null
+exec_action_client action-spec --upload ZTheory > /dev/null
 for theory in A B O R; do
   name=plain-$(tr '[:upper:]' '[:lower:]' <<<"$theory")2
   spec_var=spec_$theory
@@ -339,7 +253,7 @@ done
 # isn't told of one.
 kill "$server_pid"; wait "$server_pid" 2>/dev/null || true
 start_remote_cache_server "$tmpdir/remote3" "$tmpdir/server3" "$tmpdir/control3"
-hb action-spec --upload ZTheory > /dev/null
+exec_action_client action-spec --upload ZTheory > /dev/null
 echo 403 > "$tmpdir/control3/ac-put-status"
 worker refused "$spec_A" --pipeline
 require_grep 'not publishing the outline: .*the remote cache refused its entry' "$tmpdir/refused.log"
@@ -349,7 +263,7 @@ require_grep 'not publishing the outline: .*the remote cache refused its entry' 
 # output) builds plain, publishing no outline.
 kill "$server_pid"; wait "$server_pid" 2>/dev/null || true
 start_remote_cache_server "$tmpdir/remote4" "$tmpdir/server4"
-hb action-spec --upload ZTheory > /dev/null
+exec_action_client action-spec --upload ZTheory > /dev/null
 python3 - "$tmpdir/remote4/cas/$spec_E" "$tmpdir/extra-spec" <<'PY'
 import sys
 data = open(sys.argv[1], "rb").read()

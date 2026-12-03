@@ -490,6 +490,8 @@ RETURNING actions.input_key
 """)
 
 
+LEASE_BATCH = sa.text("SELECT batch_id FROM leases WHERE attempt_token = :token")
+
 # Lock a built action :key of batch :batch_id and its children, in key order, returning nothing. A build's result holds
 # its batch only shared (see Coordinator.complete), so builds of one batch finish at once: each takes every action
 # row it writes in this one statement and in one order, so no two wait on each other, a child claimed ahead included.

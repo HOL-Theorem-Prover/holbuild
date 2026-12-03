@@ -29,6 +29,8 @@ val plan_only_marker_ref = ref (NONE : string option)
 val plan_active_ref = ref false
 val trace_active_ref = ref false
 val trace_current_theorem_ref = ref ""
+val theory_epoch_ref = ref 0
+val theorem_epoch_ref = ref 0
 val theorem_info_ref = ref NONE : (string * string * string * string * string * string * string * (string * string list) list * int) option ref
 val context_info_ref = ref NONE : (string * string * int) option ref
 val failed_prefix_resume_active_ref = ref false
@@ -315,6 +317,10 @@ fun timeout_message label seconds =
    fails the build. *)
 exception TacticTimeout of string
 
+fun raise_tactic_timeout label seconds =
+  (write_timeout_marker label seconds;
+   raise TacticTimeout (timeout_message label seconds))
+
 (* Raised when the Poly/ML runtime interrupts a proof step before the tactic
    timeout: it interrupts a thread whose stack can't grow (a stack overflow,
    such as a runaway recursion) and, when the heap is exhausted, every thread.
@@ -332,22 +338,14 @@ fun active_theorem_name () =
 fun tactic_interrupted label =
   TacticInterrupted ("holbuild tactic interrupted by Poly/ML (stack overflow or out of memory): " ^ label)
 
-(* A step that times out runs once more with half the budget, meant to let a
-   cheap step that stalled pass while one that needs about the budget still
-   fails.  Callers compute the step from unchanged proof state and commit it
-   to the history only when it returns, so the first attempt leaves the proof
-   history unchanged (side effects of the tactic itself remain).  A retry that
-   passes is reported on stderr, which is the theory's build log; one that
-   times out fails as the first attempt would have, with the full budget in
-   the marker and the message. *)
+(* Proof history hasn't advanced, but retrying a theory-changing step could
+   repeat a kernel declaration against the mutated theory. *)
 fun retry_after_timeout label seconds first_attempt f x =
   let
     val gc = Timer.checkGCTime first_attempt
     val retry = Timer.startRealTimer ()
     val y = timeout (seconds / 2.0) f x
-      handle FunctionTimeout =>
-               (write_timeout_marker label seconds;
-                raise TacticTimeout (timeout_message label seconds))
+      handle FunctionTimeout => raise_tactic_timeout label seconds
            | FunctionInterrupted => raise tactic_interrupted label
   in
     HolbuildBoundedOutput.text (TextIO.stdErr,
@@ -421,9 +419,12 @@ fun with_tactic_timeout label program f x =
           val wall = Timer.startRealTimer ()
           val name = Option.getOpt (active_theorem_name (), !trace_current_theorem_ref)
           val position = !failed_plan_position_ref
+          val epoch = !theory_epoch_ref
           val result = capture_timeout (fn () =>
             timeout seconds f x
-            handle FunctionTimeout => retry_after_timeout label seconds first_attempt f x
+            handle FunctionTimeout =>
+                     if epoch = !theory_epoch_ref then retry_after_timeout label seconds first_attempt f x
+                     else raise_tactic_timeout label seconds
                  | FunctionInterrupted => raise tactic_interrupted label) ()
           val elapsed = Time.toReal (Timer.checkRealTimer wall)
           val _ =
@@ -810,6 +811,10 @@ fun save_failed_prefix_checkpoint () = timed_hol_phase "holsave" (fn () =>
     | SOME (kind, _, _, _, _, failed_prefix_path, failed_prefix_ok, proof_attrs, depth) =>
         if not (kind = "theorem" orelse kind = "resume") orelse
            not (!checkpoint_enabled_ref) orelse not (null proof_attrs) then ()
+        else if !theorem_epoch_ref <> !theory_epoch_ref then
+          (* Rewinding proof history cannot undo theory deltas. *)
+          (if !failed_prefix_resume_active_ref then ()
+           else discard_failed_prefix failed_prefix_path)
         else if !failed_prefix_resume_active_ref then
           (case !failed_prefix_resumed_step_count_ref of
                SOME resumed =>
@@ -850,6 +855,7 @@ fun begin_theorem (kind, name, tactic_text, context_path, context_ok,
                    failed_prefix_path, failed_prefix_ok, proof_attrs) =
   let val depth = length (PolyML.SaveState.showHierarchy())
   in
+    theorem_epoch_ref := !theory_epoch_ref;
     theorem_info_ref := SOME (kind, name, tactic_text, context_path, context_ok,
                               failed_prefix_path, failed_prefix_ok, proof_attrs, depth);
     context_info_ref := SOME (context_path, context_ok, depth)
@@ -1135,7 +1141,8 @@ fun early_failure_path e =
         case !theorem_info_ref of
             SOME (kind, _, _, _, _, _, _, attrs, _) =>
               if (kind = "theorem" orelse kind = "resume") andalso !checkpoint_enabled_ref andalso
-                 !failed_prefix_resume_active_ref andalso null attrs andalso not (QUse.hadError ()) andalso
+                 !failed_prefix_resume_active_ref andalso null attrs andalso
+                 !theorem_epoch_ref = !theory_epoch_ref andalso not (QUse.hadError ()) andalso
                  (case !failed_prefix_resumed_step_count_ref of
                       SOME resumed => !successful_step_count_ref > resumed
                     | NONE => false)
@@ -2614,6 +2621,7 @@ fun rewind_past_shared_leaves plan metadata =
 
 fun resume_failed_prefix name metadata_text tactic_text failed_prefix_path failed_prefix_ok =
   let
+    val _ = theorem_epoch_ref := !theory_epoch_ref
     val old_resume_active = !failed_prefix_resume_active_ref
     val old_resumed_step_count = !failed_prefix_resumed_step_count_ref
     fun restore_resume_flag () =
@@ -2740,7 +2748,10 @@ fun proof_ir_prover ctxt (g, tac) =
              raise e)
 
 fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, plan_theorem, trace_all, plan_only_marker} : config) =
-  (install_goal_fv_printer ();
+  (General.ignore (Listener.remove_listener Theory.delta_hook "HolbuildProofRuntime.theory_epoch");
+   Theory.register_hook ("HolbuildProofRuntime.theory_epoch",
+                         fn _ => theory_epoch_ref := Int.+ (!theory_epoch_ref, 1));
+   install_goal_fv_printer ();
    hol_phases_ref := [("holloadend", Time.toMilliseconds (Time.now ()))];
    hol_phase_nested_ms_ref := 0;
    hol_part_end_ref := Time.toMilliseconds (Time.now ());

@@ -273,6 +273,7 @@ fun shared_index_keys text =
       header :: lines => if header = shared_index_header then SOME (KV.values "checkpoint" lines) else NONE
     | [] => NONE
 
+(* A front cache can still hold the previous index after another publisher replaces it. *)
 fun read_shared_index read remote key =
   Option.mapPartial (shared_index_keys o #manifest)
     (read (fn () => HolbuildRemoteCache.revalidating (fn () => HolbuildRemoteCache.fetch_action remote key)))
@@ -1208,7 +1209,8 @@ fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
                 shared_manifest "holbuild-shared-heap-v1" NONE
                   (("heap", sha, "") :: map (fn (path, module) => ("module", module, Path.file path)) modules) ^
                 (case captured of SOME {missing, ...} => "missing=" ^ Int.toString missing ^ "\n" | NONE => "")
-              (* A store-confirmed missing module refuses worker publication. An inconclusive probe still uploads it. *)
+              (* A store-confirmed missing module refuses worker publication.
+                 Keep the probe optional so an inconclusive node still allows the upload. *)
               val lost_modules = ref []
               fun absent module =
                 (Mutex.lock absent_mutex; absent_blobs := module :: !absent_blobs; Mutex.unlock absent_mutex)
@@ -1563,7 +1565,7 @@ fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
                                   (("heap", heap, "") :: entries)})
           handle e => warning c e
         val sending = map (fn item => (item, ref false)) complete
-        (* A heap replaced during the batch keeps its new checkpoints local. *)
+        (* Keep checkpoints on a replaced heap local: remote restore follows the current heap. *)
         val publishing = null complete orelse (current heap handle HolbuildRemoteCache.Unavailable _ => false)
         val _ =
           if publishing then

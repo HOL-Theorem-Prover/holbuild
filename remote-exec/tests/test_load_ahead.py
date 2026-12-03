@@ -296,10 +296,9 @@ def test_a_ranking_entry_counted_for_a_claim_ahead_is_put_back_after_a_cap_rewro
     counted = stopped._replace(running=2)
     other = RankEntry(-1, 0, False, at, at, uuid4(), 0, "standard", None)
     ranking = Ranking(0.0, 0, [stopped, other], set(), set(), 1, {}, {})
-    Coordinator._replace_entry(ranking, stopped, counted)
-    ranking.capped = True
-    ranking.heap[:] = [e._replace(neg_priority=0) for e in ranking.heap]
-    Coordinator._replace_entry(ranking, counted, stopped)
+    ranking.replace_entry(stopped, counted)
+    ranking.cap_priorities(1)
+    ranking.replace_entry(counted, stopped)
     assert sorted(ranking.heap, key=lambda e: e.running) == [
         other._replace(neg_priority=0), stopped._replace(neg_priority=0)
     ]
