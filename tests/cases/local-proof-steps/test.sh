@@ -129,7 +129,17 @@ for proof in hidden nested scoped 'partial\[right\]' local_rec_def; do
   require_grep "holbuild proof-ir before theorem=$proof " "$tmpdir/steps.log"
 done
 require_grep 'holbuild termination condition goal for local_rec_def' "$tmpdir/steps.log"
-require_file "$(find "$tmpdir/steps/.holbuild/checkpoints" -name 'partial_left_*_context.save' -print -quit)"
+checkpoint_root="$tmpdir/steps/.holbuild/checkpoints"
+require_file "$(find "$checkpoint_root" -name 'partial_left_*_context.save' -print -quit)"
+context_dirs=$(find "$checkpoint_root" -type f \
+  \( -name 'partial_context.save' -o -name 'partial_left_*_context.save' \) -printf '%h\n' | sort -u)
+checkpoint_dirs=$(find "$checkpoint_root" -type d \
+  \( -path '*.theorems/*/*/*' ! -name '.failed' -o -name '*.decls' \) | sort)
+if [[ "$checkpoint_dirs" != "$context_dirs" ]]; then
+  echo "unexpected checkpoint directories" >&2
+  diff -u <(printf '%s\n' "$context_dirs") <(printf '%s\n' "$checkpoint_dirs") >&2 || true
+  exit 1
+fi
 require_no_local_checkpoints "$tmpdir/steps"
 
 log="$tmpdir/local-theorem-plan.log"
