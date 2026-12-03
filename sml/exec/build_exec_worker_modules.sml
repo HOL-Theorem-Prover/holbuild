@@ -676,32 +676,39 @@ fun declines_short_heap root tc wanted install infer (found as {entry, ...}) =
   let
     val explicit = heap_entry_missing entry
     fun missing () = case explicit of SOME _ => explicit | NONE => infer entry
-    val before_install = missing ()
+    fun attempt default f =
+      f () handle e => (warn ("kept the shared deps-loaded heap: " ^ General.exnMessage e); default)
+    fun candidate () =
+      let val count = missing ()
+      in
+        if short_heap_entry true count andalso may_decline_short_heap tc found then SOME count else NONE
+      end
+    fun decline () =
+      case cone_module_names root tc wanted of
+          NONE => false
+        | SOME names =>
+            let
+              val _ = count_store_missing (module_store tc) names
+              val record = heap_decline_record tc found
+              val min = module_writer_min_missing ()
+            in
+              length names >= min andalso valOf (!store_missing_modules) < min andalso reserve_heap_decline record andalso
+              (declining_heap := SOME record;
+               add_restore_step "rstheapdeclinen" 1;
+               HolbuildStatus.message_stdout "declined the shared deps-loaded heap: it lacks theory modules this host has\n";
+               true)
+            end
   in
-    short_heap_entry true before_install andalso may_decline_short_heap tc found andalso
-    (let
-       val installed = install ()
-       val short = Option.isSome explicit orelse
-                   short_heap_entry false (if installed then missing () else before_install)
-     in
-       short andalso
-       (case cone_module_names root tc wanted of
-            NONE => false
-          | SOME names =>
-              let
-                val _ = count_store_missing (module_store tc) names
-                val record = heap_decline_record tc found
-                val min = module_writer_min_missing ()
-              in
-                length names >= min andalso valOf (!store_missing_modules) < min andalso reserve_heap_decline record andalso
-                (declining_heap := SOME record;
-                 add_restore_step "rstheapdeclinen" 1;
-                 HolbuildStatus.message_stdout "declined the shared deps-loaded heap: it lacks theory modules this host has\n";
-                 true)
-              end)
-     end)
+    case attempt NONE candidate of
+        NONE => false
+      | SOME count =>
+          let val installed = install ()
+          in
+            attempt false (fn () =>
+              (Option.isSome explicit orelse short_heap_entry false (if installed then missing () else count))
+              andalso decline ())
+          end
   end
-  handle e => (warn ("kept the shared deps-loaded heap: " ^ General.exnMessage e); false)
 
 (* Gives the restore's decline, if any, back, for a run that preloaded
    nothing: a later action on the host may decline the heap. *)
@@ -985,18 +992,17 @@ fun write_missing_modules remote root tc wanted deadline =
             val _ = installed := unkeyed @ #installed result
             val _ = fetched := !fetched + length (#won result)
             val _ = published := #published result
-            val stored = map Path.file (HolbuildCache.children store)
             val added = !installed @ #won result
             (* Convergence may leave a module uninstalled (no time, a
                failed fetch) whose name a restore stored meanwhile. *)
             val (existing, unstored) =
-              List.partition (fn (file, _) => member_string file stored)
+              List.partition (fn (file, _) => file_exists (Path.concat (store, file)))
                 (List.filter (fn (file, _) => not (member_string file added)) written)
             val (other, absent) =
               case unstored of
                   [] => ([], [])
                 | _ =>
-                    let val parts = stored_parts stored
+                    let val parts = stored_parts (map Path.file (HolbuildCache.children store))
                     in List.partition (fn (_, part) => Binaryset.member (parts, part)) unstored end
           in
             run := WriterRan {report = report, killed = !killed, outputs = length outputs, discarded = map #1 discarded,
@@ -1124,12 +1130,12 @@ fun prefetch_modules remote root tc wanted =
     let
       val store = module_store tc
       val _ = seed_module_store tc
+      val {expected, base_theories, ...} = expected_modules root tc wanted
       val probed_file = Path.concat (store, module_store_probed_missing)
       fun probed () =
         if file_exists probed_file then probed_missing_lines (Time.now ()) (read_text probed_file) else []
-      fun unprobed () =
+      fun unprobed expected =
         let
-          val {expected, ...} = expected_modules root tc wanted
           val known =
             Binaryset.addList
               (stored_parts (map Path.file (HolbuildCache.children store)),
@@ -1147,7 +1153,10 @@ fun prefetch_modules remote root tc wanted =
               if Time.>= (Time.now (), give_up) then NONE
               else (OS.Process.sleep (Time.fromMilliseconds 200); acquire ())
       fun fetch () =
-        case unprobed () of
+        case unprobed
+               (if not (isSome base_theories) andalso store_lists_base_theories tc
+                then #expected (expected_modules root tc wanted)
+                else expected) of
             [] => ()
           | missing =>
               let
@@ -1169,7 +1178,7 @@ fun prefetch_modules remote root tc wanted =
                   handle e => (remove_file tmp; raise e)
               end
     in
-      if null (unprobed ()) then ()
+      if null (unprobed expected) then ()
       else
         case acquire () of
             NONE => fetch ()
