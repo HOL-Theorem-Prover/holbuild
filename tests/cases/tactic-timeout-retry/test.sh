@@ -14,15 +14,8 @@ use_case_cache "$tmpdir/cache"
 
 write_manifest() {
   local project=$1
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "retry"
-
-[build]
-members = ["src"]
+  write_simple_project "$project" retry
+  cat >> "$project/holproject.toml" <<'TOML'
 tactic_timeout = 1.0
 TOML
 }

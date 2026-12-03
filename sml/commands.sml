@@ -1,7 +1,8 @@
 structure HolbuildCommands =
 struct
 
-exception Error of string
+structure Options = HolbuildCliOptions
+exception Error = Options.Error
 
 (* EX_TEMPFAIL, the exit status of a --remote-only build that stopped where
    a local build would go on (HolbuildHolSharedCache.local_build_needed).
@@ -26,438 +27,10 @@ fun err msg = err_with_debug_artifacts msg HolbuildStatus.no_debug_artifacts
 
 fun warn msg = HolbuildStatus.message_stderr ("holbuild: warning: " ^ msg ^ "\n")
 
-fun global_help () = print
-  "holbuild: experimental project-aware build frontend for HOL4\n\n\
-  \Usage:\n\
-  \  holbuild [GLOBAL OPTIONS] [build] [TARGET ...]\n\
-  \  holbuild [GLOBAL OPTIONS] COMMAND [ARGS]\n\
-  \  holbuild --version\n\n\
-  \Primary command:\n\
-  \  [build] [TARGET ...]        Build project targets\n\n\
-  \Project interaction:\n\
-  \  repl [--from THEORY] [ARG ...]  Start HOL REPL with project context\n\
-  \  run [--from THEORY] [ARG ...]   Run HOL with project context\n\
-  \  context [--trknl]          Show resolved project context\n\n\
-  \Inspection and advanced commands:\n\
-  \  execution-plan T:[KIND:]NAME Inspect proof-step execution plan\n\
-  \  check SELECTOR ...          Check for cheats, oracles, axioms and hypotheses\n\
-  \  buildhol                    Build/reuse declared HOL and print its path\n\
-  \  heap NAME                   Build a configured heap\n\
-  \  executable NAME             Build a configured executable heap\n\
-  \  clean THEORY...             Remove local build outputs\n\
-  \  export -o FILE [TARGET ...]  Export cached build outputs\n\
-  \  action-spec [TARGET ...]   Export uncached theories for remote execution\n\
-  \  exec-action SPEC-SHA256    Run one exported theory action as a remote worker\n\
-  \  run-action TARGET ...      Run a script in theories' contexts on remote workers\n\
-  \  import FILE                  Import cached build outputs\n\
-  \  gc                          Remove stale project/cache state\n\n\
-  \Global options:\n\
-  \  --source-dir PATH\n\
-  \  --cache-dir PATH\n\
-  \  --offline                  No managed network access (or HOLBUILD_OFFLINE=1)\n\
-  \  --remote-cache URL\n\
-  \  --json\n\
-  \  --quiet, --verbose, --verbosity LEVEL\n\
-  \  -j N, -jN, --jobs N\n\
-  \  --max-heap MB\n\
-  \  --prefetch-concurrency N     Remote cache checks/prefetches at once\n\
-  \                               (default: 50 or 2 * jobs, whichever is larger)\n\
-  \  --cooperate-dir DIR          Share a machine memory budget with other holbuild\n\
-  \                               processes using DIR (or $HOLBUILD_COOPERATE_DIR)\n\
-  \  --machine-max-mem MB         Budget to record in DIR/budget if it is missing\n\
-  \                               (default without it: MemTotal less a reserve)\n\
-  \  --child-charge MB            Reservation per child (default: --max-heap, at\n\
-  \                               most 3072; --max-heap + 1024 without\n\
-  \                               MemAvailable)\n\n\
-  \With --cooperate-dir, each theory, generator or heap-export child reserves\n\
-  \--child-charge, and starts only while all reservations in DIR plus its own fit\n\
-  \the budget, and, while other children hold reservations, MemAvailable less the\n\
-  \charges of children started in the last 30 s covers its charge plus a margin.\n\
-  \The reserve is a quarter of MemTotal, at least 1 GiB and at most 30 GiB; the\n\
-  \margin is the reserve, or what the budget leaves out of MemTotal if that is\n\
-  \less (at least 1 GiB).\n\
-  \Where cgroup v2 limits the memory of holbuild's group or of a group enclosing\n\
-  \it, a child also starts only while the tightest of them has its charge left,\n\
-  \reservations or none. Fingerprint checks and run reserve for their HOL session.\n\
-  \This bounds admission; it does not enforce RSS. HOL toolchain builds and repl\n\
-  \reserve nothing.\n\
-  \To set or resize the budget, write DIR/budget (a byte count) while holding\n\
-  \DIR/lock:\n\
-  \  flock DIR/lock sh -c 'echo BYTES > DIR/budget.new && mv DIR/budget.new DIR/budget'\n\
-  \To return to the default, remove it: flock DIR/lock rm DIR/budget\n\
-  \Waiting for DIR/lock gives up after $HOLBUILD_COOPERATE_LOCK_TIMEOUT seconds\n\
-  \(default 600; 0 for no limit).\n\n\
-  \Use `holbuild COMMAND --help` for command-specific help.\n\
-  \Full reference: man holbuild.\n"
-
-fun build_help () = print
-  "Usage:\n\
-  \  holbuild [GLOBAL OPTIONS] [build] [OPTIONS] [TARGET ...]\n\n\
-  \Build project targets. With no TARGET, build the project's default targets.\n\n\
-  \Options:\n\
-  \  --watch\n\
-  \  --fail-fast  Stop after the first failure (default: finish independent work).\n\
-  \  --check-only\n\
-  \      Build the targets no other target depends on for their verdict alone:\n\
-  \      no outputs are written or cached, and earlier ones stay as they were.\n\
-  \  --dry-run\n\
-  \  --force[=theory|project|full]\n\
-  \      Bypass cached outputs; valid checkpoints, including failed prefixes, may resume.\n\
-  \  --no-cache\n\
-  \  --allow-cache-timeout-discrepancy\n\
-  \  --no-stat-cache\n\
-  \  --skip-checkpoints\n\
-  \  --no-checkpoint-saves\n\
-  \      Resume from checkpoints as usual, but save, remove and publish none, so\n\
-  \      the project's checkpoints stay as they were. Excludes --repl-on-failure.\n\
-  \  --checkpoint-seconds SECONDS (default: 2)\n\
-  \      Save a theorem or definition context only once SECONDS, and ten times\n\
-  \      the last such save's duration, have passed since that save; 0 saves\n\
-  \      every one. Remote workers use the same value; no cache key depends on it.\n\
-  \  --all-checkpoints\n\
-  \      Build targets save checkpoints as they run; other root-package\n\
-  \      theories save one only when a proof fails or times out. With this\n\
-  \      flag every one saves them as it runs.\n\
-  \  --skip-proof-steps\n\
-  \  --proof-scope root|all (default: root)\n\
-  \  --tactic-timeout SECONDS\n\
-  \  --heavy-tactic-timeout SECONDS (default: twice the tactic timeout)\n\
-  \      The timeout of steps calling metis_tac, METIS_TAC or BV_DECIDE_TAC;\n\
-  \      0 leaves them untimed.\n\
-  \  --trace-steps\n\
-  \  --repl-on-failure\n\
-  \  --retain-debug-artifacts\n\
-  \  --emit-output-hashes\n\
-  \  --warn-unreachable\n\
-  \  --trknl\n\
-  \  --tool-cache NAME\n\
-  \      Give theory children HOLBUILD_TOOL_CACHE_DIR, a directory a tool keeps\n\
-  \      files in from one build to the next: the cache root's tool-cache/NAME\n\
-  \      here; on a remote worker, one the remote cache fills and saves per\n\
-  \      theory dependencies.\n\
-  \  --scratch-input FILE\n\
-  \      Give theory children HOLBUILD_SCRATCH_INPUT, the path of FILE (on a\n\
-  \      remote worker, a read-only copy), for data a tool reads that must not\n\
-  \      change what the build produces. No key covers it: outputs and\n\
-  \      checkpoints are cached as if it were absent, so they must not depend on it.\n\
-  \      Given more than once, HOLBUILD_SCRATCH_INPUT holds the paths in order,\n\
-  \      separated by \":\".\n\
-  \  --remote-exec URL [--remote-only] [--priority N] [--speculative-loading[=N]]\n\
-  \      [--detach | --attach BATCH-ID]\n\n\
-  \With --remote-exec, theories the remote cache lacks and that aren't\n\
-  \built here for their current inputs (except with --detach) are built\n\
-  \by the coordinator's workers and restored from the remote cache. Needs\n\
-  \--remote-cache. A closure that can't run remotely or an unreachable\n\
-  \coordinator builds locally; --remote-only fails instead, with exit\n\
-  \status 75. --detach submits the batch and exits; --attach follows a\n\
-  \submitted batch and restores it. --speculative-loading starts loading a\n\
-  \theory's ancestors on a worker before its parents are built, at most N\n\
-  \theories of the batch at a time (1-64, default 16); it costs worker time\n\
-  \when a parent fails. A batch names its checkout (the host and project\n\
-  \root), whose theories' next builds the coordinator sends to the host\n\
-  \that built them last; HOLBUILD_CHECKOUT_ROOT, when set, names another\n\
-  \project root to follow, as a copy of a project does its original.\n\n\
-  \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
-
-fun context_help () = print
-  "Usage:\n\
-  \  holbuild [GLOBAL OPTIONS] context [--trknl]\n\n\
-  \Show resolved project context. Use --trknl to select the tracing-kernel\n\
-  \context. This command resolves metadata but does not build the toolchain.\n\n\
-  \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
-
-fun hol_session_help command intro = print
-  ("Usage:\n\
-  \  holbuild [GLOBAL OPTIONS] " ^ command ^
-   " [--from THEORY] [--remote-exec URL [--remote-only]]\n\
-  \         [ARG ...]\n\n" ^
-   intro ^ " with project context. Extra arguments are passed to HOL,\n\
-  \except two kinds, wherever they appear: holbuild's global options and\n\
-  \-h/--help, which holbuild takes itself, and Poly/ML runtime options\n\
-  \(--gcthreads, --maxheap, -H, ...), which holbuild's own runtime consumes;\n\
-  \holbuild rejects those where it can detect them (Linux).\n\n\
-  \Options:\n\
-  \  --from THEORY  Start from THEORY's deps_loaded build checkpoint (its\n\
-  \                 ancestors loaded) and load THEORY on top when it is built\n\
-  \                 for its current sources; without a current checkpoint,\n\
-  \                 from [run].heap or the HOL base state. Does not build THEORY.\n\
-  \                 Without --from, given .sml scripts, THEORY is inferred:\n\
-  \                 of the project theories the scripts depend on, the one\n\
-  \                 with the most ancestors.\n\
-  \  --remote-exec URL  Build [run].loads and any --from or inferred theory as\n\
-  \                 `build --remote-exec` does, on the coordinator's workers,\n\
-  \                 then start HOL locally. With --remote-only, fails instead\n\
-  \                 of building locally.\n\n\
-  \Targets are built without proof steps, as heap targets are: no step timeout\n\
-  \applies, and theories built by `build --skip-proof-steps` are reused.\n\n\
-  \Global options: see `holbuild --help`. Full reference: man holbuild.\n")
-
-fun execution_plan_help () = print
-  "Usage:\n\
-  \  holbuild [GLOBAL OPTIONS] execution-plan THEORY:NAME\n\
-  \  holbuild [GLOBAL OPTIONS] execution-plan THEORY:theorem:NAME\n\
-  \  holbuild [GLOBAL OPTIONS] execution-plan THEORY:termination:NAME\n\n\
-  \Inspect a theorem or explicit termination proof's proof-step plan.\n\
-  \Without a kind, a theorem takes precedence over a same-name termination proof.\n\n\
-  \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
-
-fun check_help () = print
-  "Usage:\n\
-  \  holbuild [GLOBAL OPTIONS] check THEORY[:THEOREM] [THEORY[:THEOREM] ...] [--remote-exec URL [--remote-only]]\n\
-  \  holbuild [GLOBAL OPTIONS] check --fingerprint THEORY [THEORY ...] [--remote-exec URL [--remote-only]]\n\
-  \  holbuild [GLOBAL OPTIONS] check --with-fingerprints THEORY[:THEOREM] [...] [--remote-exec URL [--remote-only]]\n\n\
-  \Build THEORY if needed, load it in HOL and check the tags and hypotheses of its stored\n\
-  \theorems, or of THEOREM alone. Prints one line per theorem that depends on an\n\
-  \oracle other than DISK_THM (cheat, for instance), per theorem with\n\
-  \undischarged hypotheses, per axiom declared in\n\
-  \THEORY or its ancestors outside HOL itself, and per use of a kernel-bypass\n\
-  \call (Thm.disk_thm, RunCall, ...) in the sources THEORY is built from outside\n\
-  \HOL, and exits non-zero if there are any. Otherwise prints a clean line and\n\
-  \exits zero. Each selector is checked in order in one HOL session; findings\n\
-  \do not stop later checks. Invalid selectors or load errors abort the command.\n\n\
-  \With --fingerprint, print instead one line per axiom, definition and theorem\n\
-  \stored in the selected theories and their ancestors, HOL's included, sorted\n\
-  \and deduplicated:\n\
-  \  fingerprint<TAB>THEORY<TAB>KIND<TAB>NAME<TAB>FINGERPRINT<TAB>ORACLES\n\
-  \KIND is axiom, definition or theorem; FINGERPRINT is the SHA-256 of the\n\
-  \statement's term structure, the same for alpha-equivalent statements;\n\
-  \ORACLES lists the oracles other than DISK_THM, comma-separated, or is -.\n\
-  \A script computes the same fingerprint with HolbuildFingerprint.thm or\n\
-  \HolbuildFingerprint.term.\n\n\
-  \With --with-fingerprints, check the selectors and also print the fingerprint\n\
-  \lines of their theories, in the same HOL session; the exit status is the\n\
-  \check's.\n\n\
-  \The build runs without proof steps or checkpoints, so it reuses theories\n\
-  \built by build --skip-proof-steps and applies no step timeout. With\n\
-  \--remote-exec URL [--remote-only], uncached theories are built on the\n\
-  \coordinator's workers and restored from the remote cache.\n\n\
-  \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
-
-fun buildhol_help () = print
-  "Usage:\n\
-  \  holbuild [GLOBAL OPTIONS] buildhol [--trknl]\n\n\
-  \Build/reuse the declared HOL tree and print its path. Use --trknl to select\n\
-  \the tracing kernel. A configured remote cache restores toolchains and\n\
-  \publishes successful local builds automatically. A global -j N is passed to\n\
-  \HOL's bin/build when the toolchain is built here.\n\n\
-  \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
-
-fun heap_help () = print
-  "Usage:\n\
-  \  holbuild [GLOBAL OPTIONS] heap NAME [--remote-exec URL [--remote-only]]\n\n\
-  \Build a configured heap.\n\n\
-  \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
-
-fun executable_help () = print
-  "Usage:\n\
-  \  holbuild [GLOBAL OPTIONS] executable NAME [--remote-exec URL [--remote-only]]\n\n\
-  \Build a configured executable heap.\n\n\
-  \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
-
-fun clean_help () = print
-  "Usage:\n\
-  \  holbuild [GLOBAL OPTIONS] clean THEORY...\n\n\
-  \Remove local build outputs for theories. Subsequent builds may restore outputs\n\
-  \from the global cache.\n\n\
-  \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
-
-fun gc_help () = print
-  "Usage:\n\
-  \  holbuild [GLOBAL OPTIONS] gc [OPTIONS]\n\n\
-  \Remove stale project/cache state, including HOL toolchains unused for the\n\
-  \retention period.\n\n\
-  \Options:\n\
-  \  --retention-days DAYS\n\
-  \  --max-checkpoints-gb GB\n\
-  \  --clean-only        project state only\n\
-  \  --cache-only        global cache only; no project needed\n\
-  \  --toolchains-only   installed HOL toolchains only; no project needed\n\n\
-  \The --*-only options are mutually exclusive.\n\n\
-  \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
-
-fun cache_help () = print
-  "`holbuild cache gc` is deprecated; use `holbuild gc --cache-only`.\n\
-  \Full reference: man holbuild.\n"
-
-fun action_spec_help () = print
-  "Usage:\n\
-  \  holbuild [GLOBAL OPTIONS] action-spec [--upload] [--remote-only] [OPTIONS] [TARGET ...]\n\n\
-  \Plan TARGETs as build would and write the ActionSpec of every theory the\n\
-  \remote cache can't satisfy to .holbuild/action-specs/SHA256, then print the\n\
-  \action batch. With --upload, also upload the specs and their sources to the\n\
-  \remote cache. Takes build's cache and proof options, --tool-cache and\n\
-  \--scratch-input. Needs --remote-cache. With --remote-only, an uncached HOL\n\
-  \toolchain exits 75 instead of building locally.\n\n\
-  \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
-
-fun exec_action_help () = print
-  "Usage:\n\
-  \  holbuild --remote-cache URL [GLOBAL OPTIONS] exec-action SPEC-SHA256\n\
-  \      --cache-limit-gb N [--cache-reserve-gb N] [--cache-min-free-gb N]\n\
-  \      [--share-heaps | --share-deps-heap] [--pipeline] [--last-host] [--checkout ID]\n\
-  \      [--answer-before-upload]\n\
-  \      [--result FILE] [--spec-file FILE]\n\
-  \      [--ahead-parent INPUT_KEY:SPEC-SHA256 ... [--ahead-wait-seconds N]]\n\
-  \  holbuild [GLOBAL OPTIONS] exec-action --sweep-only\n\
-  \      --cache-limit-gb N [--cache-reserve-gb N] [--cache-min-free-gb N]\n\n\
-  \Run the ActionSpec stored in the remote cache as SPEC-SHA256 (see\n\
-  \action-spec), or the run spec (see run-action), and publish its result to\n\
-  \the remote cache. The action runs in CACHE/action, with checkpoints in\n\
-  \CACHE/checkpoints, where CACHE is the cache root. Writes a\n\
-  \holbuild-action-result-v1 record to FILE, or to stdout.\n\n\
-  \Exit status: 0 built or cached; 1 proof, tactic-timeout, script or timeout\n\
-  \failure; 2 out of memory; 3 input-missing, publish, toolchain, disk,\n\
-  \ahead-abandoned or internal failure; 4 spec rejected.\n\n\
-  \--cache-limit-gb N   Before the action, evict least recently used\n\
-  \                     checkpoints, toolchains and local cache entries until\n\
-  \                     the cache root holds at most N GB minus the reserve.\n\
-  \--cache-reserve-gb N Room to keep free under the limit (default: a tenth).\n\
-  \--cache-min-free-gb N Also evict while the cache's disk has under N GB\n\
-  \                     free, to N GB plus 8 GB (default: 0, off).\n\
-  \--sweep-only         Run no action: only evict, as before one, and exit 0.\n\
-  \                     For a worker waiting for disk space.\n\
-  \--share-heaps        Resume from the deps-loaded heap and theorem checkpoints\n\
-  \                     other workers published, and publish this run's. The\n\
-  \                     host store CACHE/checkpoint-store keeps their files.\n\
-  \--share-deps-heap    As --share-heaps, but share only deps-loaded heaps and\n\
-  \                     save no theorem or definition checkpoint: for workers\n\
-  \                     whose actions come from users who don't trust each\n\
-  \                     other.\n\
-  \--pipeline           Build a theory whose spec allows it pipelined: publish\n\
-  \                     its outline to the remote cache once its script has\n\
-  \                     run, under a key of its own, then prove its deferred\n\
-  \                     proofs. With --ahead-parent, also start on a late\n\
-  \                     parent's outline, and install nothing until the\n\
-  \                     parent's entry is in and matches it. With --result\n\
-  \                     FILE, create FILE.outline once the outline is out.\n\
-  \--last-host          This host ran the theory's latest action that saved\n\
-  \                     checkpoints: with --share-heaps, try the failed prefix\n\
-  \                     it recorded then before looking for one in the remote\n\
-  \                     cache. A record that fails the checks a remote one\n\
-  \                     would is deleted, and the remote cache asked. An\n\
-  \                     action that saves no checkpoints only reads it, and\n\
-  \                     leaves one it refuses.\n\
-  \--checkout ID        The client checkout the action's batch came from: the\n\
-  \                     host keeps the failed-prefix record --last-host tries\n\
-  \                     per checkout, so checkouts building the same theory\n\
-  \                     keep their own.\n\
-  \--answer-before-upload\n\
-  \                     With --share-heaps, a failed action that left a failed\n\
-  \                     prefix on the deps heap it restored puts it in the\n\
-  \                     host store and record, writes its result with\n\
-  \                     publication=pending, and only then uploads it. With\n\
-  \                     --result FILE, FILE.published then says ok or failed.\n\
-  \--spec-file FILE     Take the spec from FILE instead of fetching it; refuse\n\
-  \                     it (exit status 4) unless it hashes to SPEC-SHA256.\n\
-  \--ahead-parent INPUT_KEY:SPEC-SHA256\n\
-  \                     Load ahead of this parent, a dependency of the theory\n\
-  \                     that another worker is still building from SPEC-SHA256:\n\
-  \                     load what is present, wait for the parent's entry in\n\
-  \                     the remote cache, then build. Repeat for each such\n\
-  \                     parent. A run that cannot go on as a plain build would\n\
-  \                     fails as ahead-abandoned (exit status 3).\n\
-  \--ahead-wait-seconds N\n\
-  \                     How long to wait for the parents (default: 14400).\n\n\
-  \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
-
-fun run_action_help () = print
-  "Usage:\n\
-  \  holbuild [GLOBAL OPTIONS] run-action --remote-exec URL [--remote-only]\n\
-  \      --outputs-dir D [--profile P] --script S [--support F]... [--load L]...\n\
-  \      --output N... [--option timeout=SECONDS] [--closure] [OPTIONS] TARGET...\n\
-  \  holbuild [GLOBAL OPTIONS] run-action --fetch-only --outputs-dir D --script S ...\n\
-  \  holbuild [GLOBAL OPTIONS] run-action --export-only --script S ...\n\n\
-  \Run script S in the context of each TARGET on remote workers, once per\n\
-  \set of inputs: runs the remote cache already holds aren't run again. The\n\
-  \others go to the coordinator at URL as one batch; then every run's\n\
-  \outputs are fetched into D/PACKAGE/THEORY (D/HOL/THEORY for a toolchain\n\
-  \theory), beside KEY (the run key) and CONTEXT. Failed runs fetch LOG when\n\
-  \available; a missing log warns without changing the run failure. A line is\n\
-  \printed: `CONTEXT RUN-KEY done|cached|failed CLASS|missing|held`. Runs\n\
-  \never execute locally.\n\n\
-  \A TARGET is a project theory (a logical name as build takes, or\n\
-  \PACKAGE:NAME), a theory of the HOL toolchain (hol:bool or hol:boolTheory),\n\
-  \or hol:* for every theory of the toolchain. A project theory must be built\n\
-  \(in the local or remote cache) first; one only the local cache holds is\n\
-  \published to the remote cache. Contexts reuse timed and untimed artifacts;\n\
-  \proof-step timeouts are checked by build, not by run-action.\n\n\
-  \--support F     A file the script reads, under the script's directory.\n\
-  \--load L        A library to load before the script, in order.\n\
-  \--output N      A file the script writes; at least one.\n\
-  \--option timeout=SECONDS  How long the run may take; not part of its key.\n\
-  \--closure       Also run in the context of each project TARGET's ancestry.\n\
-  \--profile P     The coordinator's memory profile for the batch.\n\
-  \--remote-only   Exit 75, not 1, when no --remote-exec is given.\n\
-  \--fetch-only    Fetch what the remote cache holds; submit nothing.\n\
-  \--export-only   Only write and upload each run's spec and print\n\
-  \                `CONTEXT RUN-KEY SPEC-SHA256`.\n\
-  \--held FILE     Run keys, one per line, whose outputs the caller already\n\
-  \                has: those runs are held, neither run nor fetched.\n\n\
-  \Exits 0 when every run ended (done, cached, failed, held or, with\n\
-  \--fetch-only, missing), 75 when the coordinator can't take or finish the batch or an\n\
-  \ended run can't be fetched, and 1 on errors, a cancelled batch, or a\n\
-  \TARGET that isn't built.\n\n\
-  \Takes build's cache options. Needs --remote-cache.\n\n\
-  \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
-
-fun export_help () = print
-  "Usage:\n\
-  \  holbuild [GLOBAL OPTIONS] export [--build [--remote-exec URL [--remote-only]]] [--closure | --sources-only] -o FILE [--metadata-out FILE] [TARGET ...]\n\n\
-  \Write the root package as a capsule: its source snapshot and the cached build\n\
-  \outputs of its own theories among the targets. Targets in other packages are\n\
-  \left out. With --build, build targets first.\n\n\
-  \  --closure       Write the cached outputs of the whole target closure, dependencies\n\
-  \                  included, and no source snapshot.\n\
-  \  --sources-only  Write the source snapshot only. Takes no targets and builds no theories.\n\n\
-  \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
-
-fun import_help () = print
-  "Usage:\n\
-  \  holbuild [GLOBAL OPTIONS] import FILE\n\n\
-  \Import cached build outputs from an hbx archive into the global cache.\n\n\
-  \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
-
-fun help_arg arg = arg = "--help" orelse arg = "-h"
-fun has_help_arg args = List.exists help_arg args
-
 val command_names = HolbuildNames.command_names
 
 fun known_command command =
   List.exists (fn name => name = command) command_names orelse command = "goalfrag-plan"
-
-fun unknown_command command =
-  Error ("unknown command: " ^ command ^ HolbuildSuggest.did_you_mean command command_names)
-
-fun command_help command =
-  case command of
-      "build" => build_help ()
-    | "context" => context_help ()
-    | "repl" => hol_session_help "repl" "Start HOL REPL"
-    | "run" => hol_session_help "run" "Run HOL"
-    | "execution-plan" => execution_plan_help ()
-    | "check" => check_help ()
-    | "buildhol" => buildhol_help ()
-    | "heap" => heap_help ()
-    | "executable" => executable_help ()
-    | "clean" => clean_help ()
-    | "export" => export_help ()
-    | "action-spec" => action_spec_help ()
-    | "exec-action" => exec_action_help ()
-    | "run-action" => run_action_help ()
-    | "import" => import_help ()
-    | "gc" => gc_help ()
-    | "cache" => cache_help ()
-    | "goalfrag-plan" => raise Error "goalfrag-plan has been removed; use execution-plan THEORY:THEOREM"
-    | _ => raise unknown_command command
-
-fun maybe_handle_command_help args =
-  case args of
-      [] => false
-    | command :: rest =>
-        if has_help_arg rest then
-          if known_command command then (command_help command; true)
-          else raise unknown_command command
-        else false
 
 fun nonnegative_real label text =
   case HolbuildTheoryCacheManifest.parse_nonnegative_finite_real_text text of
@@ -484,67 +57,6 @@ fun force_level_value text =
     | "all" => HolbuildBuildExec.ForceAll
     | _ => raise Error "--force must be one of: theory, project, full"
 
-datatype 'a flag_action =
-    Keep of 'a
-  | Consume of 'a
-  | ReadValue of string * (string -> 'a)
-
-(* Keep the original argument for pass-through and diagnostics. Each scan
-   decides which spellings it accepts and runs its handlers in argument order. *)
-fun split_options parse initial args =
-  let
-    fun loop state kept [] = (state, rev kept)
-      | loop state kept (arg :: rest) =
-          let
-            val (name, value) =
-              if String.isPrefix "--" arg then
-                let
-                  val (name, suffix) = Substring.splitl (fn c => c <> #"=") (Substring.full arg)
-                in
-                  (Substring.string name,
-                   if Substring.isEmpty suffix then NONE
-                   else SOME (Substring.string (Substring.triml 1 suffix)))
-                end
-              else (arg, NONE)
-          in
-            case parse state (name, value, arg) of
-                Keep next => loop next (arg :: kept) rest
-              | Consume next => loop next kept rest
-              | ReadValue (missing, read) =>
-                  (case (value, rest) of
-                       (SOME text, _) => loop (read text) kept rest
-                     | (NONE, text :: tail) => loop (read text) kept tail
-                     | (NONE, []) => raise Error missing)
-          end
-  in
-    loop initial [] args
-  end
-
-fun split_value flag missing read initial args =
-  let
-    fun parse state (name, _, _) =
-      if name = flag then ReadValue (missing, read) else Keep state
-  in
-    split_options parse initial args
-  end
-
-fun read_operand missing read =
-  ReadValue (missing, fn value =>
-    if String.isPrefix "-" value then raise Error missing else read value)
-
-fun set_flag flag = (flag := true; Consume ())
-
-fun split_switches switches args =
-  let
-    fun parse () (name, NONE, _) =
-          (case List.find (fn (flag, _) => flag = name) switches of
-               SOME (_, flag) => set_flag flag
-             | NONE => Keep ())
-      | parse () _ = Keep ()
-  in
-    #2 (split_options parse () args)
-  end
-
 fun split_flags args =
   let
     val emit_output_hashes = ref false
@@ -553,17 +65,17 @@ fun split_flags args =
     val fail_fast = ref false
     val check_only = ref false
     val no_checkpoint_saves = ref false
-    val args = split_switches
+    val args = Options.split_switches
       [("--emit-output-hashes", emit_output_hashes),
        ("--allow-cache-timeout-discrepancy", allow_cache_timeout_discrepancy),
        ("--all-checkpoints", all_checkpoints), ("--fail-fast", fail_fast),
        ("--check-only", check_only), ("--no-checkpoint-saves", no_checkpoint_saves)] args
     (* Early switches are removed even where a later scan would read a value. *)
     val (checkpoint_seconds, args) =
-      split_value "--checkpoint-seconds" "--checkpoint-seconds requires SECONDS"
+      Options.split_value "--checkpoint-seconds" "--checkpoint-seconds requires SECONDS"
         (nonnegative_real "--checkpoint-seconds") HolbuildBuildExec.default_checkpoint_seconds args
     val (heavy_tactic_timeout, args) =
-      split_value "--heavy-tactic-timeout" "--heavy-tactic-timeout requires SECONDS"
+      Options.split_value "--heavy-tactic-timeout" "--heavy-tactic-timeout requires SECONDS"
         (SOME o tactic_timeout_value "--heavy-tactic-timeout") NONE args
 
     val dry_run = ref false
@@ -581,47 +93,47 @@ fun split_flags args =
     val repl_on_failure = ref false
     val retain_debug_artifacts = ref false
     val warn_unreachable = ref false
-    fun skip_proof_steps () = (proof_steps := false; new_ir := false; Consume ())
+    fun skip_proof_steps () = (proof_steps := false; new_ir := false; Options.Consume ())
     fun parse () (name, value, arg) =
       case (name, value) of
-          ("--dry-run", NONE) => set_flag dry_run
-        | ("--watch", NONE) => set_flag watch
-        | ("--force", NONE) => (force := HolbuildBuildExec.ForceAll; Consume ())
-        | ("--force", SOME level) => (force := force_level_value level; Consume ())
-        | ("--force-theory", NONE) => (force := HolbuildBuildExec.ForceTargets; Consume ())
-        | ("--force-project", NONE) => (force := HolbuildBuildExec.ForceProject; Consume ())
-        | ("--force-full", NONE) => (force := HolbuildBuildExec.ForceAll; Consume ())
-        | ("--no-cache", NONE) => (use_cache := false; Consume ())
-        | ("--no-stat-cache", NONE) => set_flag no_stat_cache
-        | ("--skip-checkpoints", NONE) => set_flag skip_checkpoints
+          ("--dry-run", NONE) => Options.set_flag dry_run
+        | ("--watch", NONE) => Options.set_flag watch
+        | ("--force", NONE) => (force := HolbuildBuildExec.ForceAll; Options.Consume ())
+        | ("--force", SOME level) => (force := force_level_value level; Options.Consume ())
+        | ("--force-theory", NONE) => (force := HolbuildBuildExec.ForceTargets; Options.Consume ())
+        | ("--force-project", NONE) => (force := HolbuildBuildExec.ForceProject; Options.Consume ())
+        | ("--force-full", NONE) => (force := HolbuildBuildExec.ForceAll; Options.Consume ())
+        | ("--no-cache", NONE) => (use_cache := false; Options.Consume ())
+        | ("--no-stat-cache", NONE) => Options.set_flag no_stat_cache
+        | ("--skip-checkpoints", NONE) => Options.set_flag skip_checkpoints
         | ("--skip-proof-steps", NONE) => skip_proof_steps ()
         | ("--skip-goalfrag", NONE) =>
             (warn "--skip-goalfrag is deprecated; use --skip-proof-steps"; skip_proof_steps ())
         | ("--goalfrag", NONE) =>
             raise Error "--goalfrag has been removed; proof steps are enabled by default"
         | ("--new-ir", NONE) =>
-            (warn "--new-ir is deprecated and has no effect; proof IR is the default"; set_flag new_ir)
+            (warn "--new-ir is deprecated and has no effect; proof IR is the default"; Options.set_flag new_ir)
         | ("--goalfrag-plan", _) =>
             raise Error "--goalfrag-plan has been removed; use execution-plan THEORY:THEOREM"
-        | ("--trace-steps", NONE) => set_flag trace_steps
+        | ("--trace-steps", NONE) => Options.set_flag trace_steps
         | ("--trace-steps", SOME _) => raise Error "--trace-steps does not take an argument"
         | ("--goalfrag-trace", NONE) =>
-            (warn "--goalfrag-trace is deprecated; use --trace-steps"; set_flag trace_steps)
+            (warn "--goalfrag-trace is deprecated; use --trace-steps"; Options.set_flag trace_steps)
         | ("--goalfrag-trace", SOME _) =>
             raise Error "--goalfrag-trace has been replaced by --trace-steps and does not take an argument"
-        | ("--repl-on-failure", NONE) => set_flag repl_on_failure
-        | ("--retain-debug-artifacts", NONE) => set_flag retain_debug_artifacts
-        | ("--warn-unreachable", NONE) => set_flag warn_unreachable
-        | ("--trknl", NONE) => Consume ()
+        | ("--repl-on-failure", NONE) => Options.set_flag repl_on_failure
+        | ("--retain-debug-artifacts", NONE) => Options.set_flag retain_debug_artifacts
+        | ("--warn-unreachable", NONE) => Options.set_flag warn_unreachable
+        | ("--trknl", NONE) => Options.Consume ()
         | ("--proof-scope", _) =>
-            ReadValue ("--proof-scope requires root or all", fn scope => proof_scope := proof_scope_value scope)
+            Options.ReadValue ("--proof-scope requires root or all", fn scope => proof_scope := proof_scope_value scope)
         | ("--tactic-timeout", _) =>
-            ReadValue ("--tactic-timeout requires SECONDS", fn seconds =>
+            Options.ReadValue ("--tactic-timeout requires SECONDS", fn seconds =>
               (tactic_timeout := tactic_timeout_value "--tactic-timeout" seconds; tactic_timeout_set := true))
         | _ =>
             if String.isPrefix "--" arg then raise Error ("unknown build option: " ^ arg)
-            else Keep ()
-    val ((), targets) = split_options parse () args
+            else Options.Keep ()
+    val ((), targets) = Options.split_options parse () args
   in
     ({dry_run = !dry_run, watch = !watch, force = !force, use_cache = !use_cache,
       verify_cache = true, no_stat_cache = !no_stat_cache, skip_checkpoints = !skip_checkpoints,
@@ -996,76 +508,6 @@ fun print_execution_plan_selector new_ir project selector =
     val source = find_theory_source "execution-plan" index theory
   in
     print_static_execution_plan project new_ir source theorem (SOME (find_theorem_in_source kind theorem source))
-  end
-
-fun positive_int label text =
-  case Int.fromString text of
-      SOME n => if n >= 1 then n else raise Error (label ^ " must be a positive integer")
-    | NONE => raise Error (label ^ " must be a positive integer")
-
-fun verbosity_value text =
-  case text of
-      "quiet" => HolbuildStatus.Quiet
-    | "normal" => HolbuildStatus.Normal
-    | "verbose" => HolbuildStatus.Verbose
-    | _ => raise Error "--verbosity must be one of: quiet, normal, verbose"
-
-fun parse_global_options args =
-  let
-    val holdir = ref NONE
-    val source_dir = ref NONE
-    val cache_dir = ref NONE
-    val remote_cache = ref NONE
-    val jobs = ref NONE
-    val maxheap = ref NONE
-    val prefetch_concurrency = ref NONE
-    val json = ref false
-    val verbosity = ref HolbuildStatus.Normal
-    fun parse () (name, value, arg) =
-      case (name, value) of
-          ("--offline", NONE) => (HolbuildOffline.enable (); Consume ())
-        | ("--json", NONE) => set_flag json
-        | ("--quiet", NONE) => (verbosity := HolbuildStatus.Quiet; Consume ())
-        | ("--verbose", NONE) => (verbosity := HolbuildStatus.Verbose; Consume ())
-        | ("--verbosity", _) =>
-            ReadValue ("--verbosity requires LEVEL", fn level => verbosity := verbosity_value level)
-        | ("--holdir", _) => ReadValue ("--holdir requires PATH", fn path => holdir := SOME path)
-        | ("--source-dir", _) => ReadValue ("--source-dir requires PATH", fn path => source_dir := SOME path)
-        | ("--cache-dir", _) => ReadValue ("--cache-dir requires PATH", fn path => cache_dir := SOME path)
-        | ("--remote-cache", _) => ReadValue ("--remote-cache requires URL", fn url => remote_cache := SOME url)
-        | ("--jobs", _) => ReadValue ("--jobs requires N", fn n => jobs := SOME (positive_int "--jobs" n))
-        | ("-j", NONE) => ReadValue ("-j requires N", fn n => jobs := SOME (positive_int "-j" n))
-        | ("--max-heap", _) =>
-            ReadValue ("--max-heap requires MB", fn n => maxheap := SOME (positive_int "--max-heap" n))
-        | ("--prefetch-concurrency", _) =>
-            ReadValue ("--prefetch-concurrency requires N",
-              fn n => prefetch_concurrency := SOME (positive_int "--prefetch-concurrency" n))
-        | _ =>
-            if String.isPrefix "-j" arg andalso size arg > 2 then
-              (jobs := SOME (positive_int "-j" (String.extract (arg, 2, NONE))); Consume ())
-            else Keep ()
-    val ((), rest) = split_options parse () args
-  in
-    ({holdir = !holdir, source_dir = !source_dir, cache_dir = !cache_dir,
-      remote_cache = !remote_cache, jobs = !jobs, maxheap = !maxheap,
-      prefetch_concurrency = !prefetch_concurrency, json = !json, verbosity = !verbosity}, rest)
-  end
-
-fun parse_cooperation_options args =
-  let
-    fun parse (dir, mem, charge) (name, _, _) =
-      case name of
-          "--cooperate-dir" =>
-            ReadValue ("--cooperate-dir requires DIR", fn path =>
-              if path = "" then raise Error "--cooperate-dir requires DIR" else (SOME path, mem, charge))
-        | "--machine-max-mem" =>
-            ReadValue ("--machine-max-mem requires MB", fn n => (dir, SOME (positive_int "--machine-max-mem" n), charge))
-        | "--child-charge" =>
-            ReadValue ("--child-charge requires MB", fn n => (dir, mem, SOME (positive_int "--child-charge" n)))
-        | _ => Keep (dir, mem, charge)
-    val ((dir, mem, charge), rest) = split_options parse (NONE, NONE, NONE) args
-  in
-    (dir, mem, charge, rest)
   end
 
 fun configure_cooperation dir budget_mb charge_mb maxheap =
@@ -1790,10 +1232,10 @@ fun split_tool_cache_flag args =
         end
       else raise Error ("--tool-cache NAME takes letters, digits, '.', '_' and '-', not " ^
                         HolbuildHash.quote name)
-    fun parse () ("--tool-cache", NONE, _) = ReadValue ("--tool-cache requires NAME", set_up)
-      | parse () _ = Keep ()
+    fun parse () ("--tool-cache", NONE, _) = Options.ReadValue ("--tool-cache requires NAME", set_up)
+      | parse () _ = Options.Keep ()
   in
-    #2 (split_options parse () args)
+    #2 (Options.split_options parse () args)
   end
 
 fun split_scratch_input_flag args =
@@ -1820,16 +1262,16 @@ fun split_scratch_input_flag args =
             HolbuildBuildExec.scratch_input_paths := files
           end
       end
-    fun parse () ("--scratch-input", NONE, _) = ReadValue ("--scratch-input requires FILE", add)
-      | parse () _ = Keep ()
+    fun parse () ("--scratch-input", NONE, _) = Options.ReadValue ("--scratch-input requires FILE", add)
+      | parse () _ = Options.Keep ()
   in
-    #2 (split_options parse () args)
+    #2 (Options.split_options parse () args)
   end
 
 fun action_spec_command tc cli_jobs args =
   let
     val upload = ref false
-    val args = split_switches [("--upload", upload), ("--remote-only", ref false)] args
+    val args = Options.split_switches [("--upload", upload), ("--remote-only", ref false)] args
     val parsed as ({dry_run, watch, repl_on_failure, ...}, _) =
       split_flags (split_scratch_input_flag (split_tool_cache_flag args))
     val _ =
@@ -1884,13 +1326,13 @@ fun run_action_command tc cli_jobs args =
       else raise Error ("run-action: --profile takes letters, digits, '.', '_' and '-', got " ^
                         HolbuildHash.quote text)
     fun parse () (flag, value, _) =
-      let fun read action = read_operand ("run-action: " ^ flag ^ " requires a value") action
+      let fun read action = Options.read_operand ("run-action: " ^ flag ^ " requires a value") action
       in
         case (flag, value) of
-            ("--export-only", NONE) => set_flag export_only
-          | ("--fetch-only", NONE) => set_flag fetch_only
-          | ("--closure", NONE) => set_flag closure
-          | ("--remote-only", NONE) => set_flag remote_only
+            ("--export-only", NONE) => Options.set_flag export_only
+          | ("--fetch-only", NONE) => Options.set_flag fetch_only
+          | ("--closure", NONE) => Options.set_flag closure
+          | ("--remote-only", NONE) => Options.set_flag remote_only
           | ("--script", NONE) => read (once flag script)
           | ("--support", NONE) => read (push supports)
           | ("--load", NONE) => read (push loads)
@@ -1900,9 +1342,9 @@ fun run_action_command tc cli_jobs args =
           | ("--outputs-dir", NONE) => read (once flag outputs_dir)
           | ("--held", NONE) => read (once flag held)
           | ("--profile", NONE) => read (fn value => once flag profile (profile_name value))
-          | _ => Keep ()
+          | _ => Options.Keep ()
       end
-    val ((), rest) = split_options parse () args
+    val ((), rest) = Options.split_options parse () args
 
     val (flags as {dry_run, watch, trace_steps, repl_on_failure, use_cache, check_only,
                    tactic_timeout_set, heavy_tactic_timeout, proof_scope, new_ir, ...}, targets) =
@@ -2036,14 +1478,14 @@ fun split_remote_exec_flags args =
     fun parse (state as (url, remote_only, detach, attach)) (name, value, _) =
       case (name, value) of
           ("--remote-exec", NONE) =>
-            read_operand "--remote-exec requires URL" (fn text => (SOME text, remote_only, detach, attach))
-        | ("--remote-only", NONE) => Consume (url, true, detach, attach)
-        | ("--detach", NONE) => Consume (url, remote_only, true, attach)
+            Options.read_operand "--remote-exec requires URL" (fn text => (SOME text, remote_only, detach, attach))
+        | ("--remote-only", NONE) => Options.Consume (url, true, detach, attach)
+        | ("--detach", NONE) => Options.Consume (url, remote_only, true, attach)
         | ("--attach", NONE) =>
-            read_operand "--attach requires BATCH-ID" (fn text => (url, remote_only, detach, SOME text))
-        | _ => Keep state
+            Options.read_operand "--attach requires BATCH-ID" (fn text => (url, remote_only, detach, SOME text))
+        | _ => Options.Keep state
     val ((url, remote_only, detach, attach), rest) =
-      split_options parse (NONE, false, false, NONE) args
+      Options.split_options parse (NONE, false, false, NONE) args
   in
     ({url = url, remote_only = remote_only, detach = detach, attach = attach}, rest)
   end
@@ -2057,7 +1499,7 @@ fun split_build_priority args =
            | NONE => raise Error "--priority must be between 0 and 2147483647")
       else raise Error ("invalid --priority: " ^ value ^ "; expected an integer between 0 and 2147483647")
   in
-    split_value "--priority" "--priority requires an integer between 0 and 2147483647" (SOME o parse) NONE args
+    Options.split_value "--priority" "--priority requires an integer between 0 and 2147483647" (SOME o parse) NONE args
   end
 
 (* --speculative-loading[=N]: how many theories of a batch may load ahead of
@@ -2071,32 +1513,12 @@ fun split_speculative_loading args =
             if n >= 1 andalso n <= 64 then n
             else raise Error ("invalid --speculative-loading: " ^ value ^ "; expected an integer between 1 and 64")
         | NONE => raise Error ("invalid --speculative-loading: " ^ value ^ "; expected an integer between 1 and 64")
-    fun option _ ("--speculative-loading", NONE, _) = Consume (SOME 16)
-      | option _ ("--speculative-loading", SOME value, _) = Consume (SOME (parse value))
-      | option cap _ = Keep cap
+    fun option _ ("--speculative-loading", NONE, _) = Options.Consume (SOME 16)
+      | option _ ("--speculative-loading", SOME value, _) = Options.Consume (SOME (parse value))
+      | option cap _ = Options.Keep cap
   in
-    split_options option NONE args
+    Options.split_options option NONE args
   end
-
-(* After a command that built or imported, outside its project lock: the
-   project's automatic GC (when FIND_PROJECT finds one), then the cache's. The
-   command has already succeeded, so a project that no longer loads only
-   skips automatic GC with a warning. *)
-fun auto_gc find_project =
-  let
-    val project_option = find_project ()
-    val {auto, cache_gb, project_builds} =
-      case project_option of
-          SOME project => HolbuildLocalConfig.gc (HolbuildProject.local_config project)
-        | NONE => HolbuildLocalConfig.default_gc
-  in
-    if not auto orelse OS.Process.getEnv "HOLBUILD_AUTO_GC" = SOME "0" then ()
-    else
-      (Option.app (fn project => HolbuildBuildExec.auto_project_gc project project_builds) project_option;
-       HolbuildBuildExec.auto_cache_gc (Position.fromInt cache_gb * 1073741824))
-  end
-  handle Error msg => warn ("automatic gc skipped: " ^ msg)
-       | e => warn ("automatic gc skipped: " ^ General.exnMessage e)
 
 fun build tc cli_jobs args =
   let
@@ -2141,12 +1563,12 @@ fun build tc cli_jobs args =
              (RemoteExec {url = url, remote_only = remote_only, detach = detach, attach = attach, priority = priority,
                           speculative_loading = speculative_loading})
              tc cli_jobs NONE parsed;
-           if detach orelse not gc_after then () else auto_gc (SOME o load_project))
+           if detach orelse not gc_after then () else HolbuildCliGc.automatic (SOME o load_project))
       | NONE =>
           if watch then build_watch tc cli_jobs parsed
           else
             (build_once tc cli_jobs parsed;
-             if gc_after then auto_gc (SOME o load_project) else ())
+             if gc_after then HolbuildCliGc.automatic (SOME o load_project) else ())
   end
 
 fun chomp text =
@@ -2204,20 +1626,20 @@ fun parse_export_args args =
     val usage = "usage: holbuild export [--build] [--closure | --sources-only] -o FILE [--metadata-out FILE] [TARGET ...]"
     fun parse (state as (build_first, closure, sources_only, output, metadata_out)) (name, value, arg) =
       case (name, value) of
-          ("--build", NONE) => Consume (true, closure, sources_only, output, metadata_out)
-        | ("--closure", NONE) => Consume (build_first, true, sources_only, output, metadata_out)
-        | ("--sources-only", NONE) => Consume (build_first, closure, true, output, metadata_out)
+          ("--build", NONE) => Options.Consume (true, closure, sources_only, output, metadata_out)
+        | ("--closure", NONE) => Options.Consume (build_first, true, sources_only, output, metadata_out)
+        | ("--sources-only", NONE) => Options.Consume (build_first, closure, true, output, metadata_out)
         | ("-o", NONE) =>
-            ReadValue ("export -o requires FILE", fn path => (build_first, closure, sources_only, SOME path, metadata_out))
+            Options.ReadValue ("export -o requires FILE", fn path => (build_first, closure, sources_only, SOME path, metadata_out))
         | ("--output", _) =>
-            ReadValue ("export --output requires FILE", fn path => (build_first, closure, sources_only, SOME path, metadata_out))
+            Options.ReadValue ("export --output requires FILE", fn path => (build_first, closure, sources_only, SOME path, metadata_out))
         | ("--metadata-out", _) =>
-            ReadValue ("export --metadata-out requires FILE", fn path => (build_first, closure, sources_only, output, SOME path))
+            Options.ReadValue ("export --metadata-out requires FILE", fn path => (build_first, closure, sources_only, output, SOME path))
         | _ =>
             if String.isPrefix "--" arg then raise Error ("unknown export option: " ^ arg)
-            else Keep state
+            else Options.Keep state
     val ((build_first, closure, sources_only, output, metadata_out), targets) =
-      split_options parse (false, false, false, NONE, NONE) args
+      Options.split_options parse (false, false, false, NONE, NONE) args
     val mode =
       if closure andalso sources_only then raise Error "export --closure and --sources-only are exclusive"
       else if closure then Closure
@@ -2563,7 +1985,7 @@ fun import_archive args =
           print ("imported " ^ Int.toString (!result_count) ^ " cache action(s) from " ^ archive_path ^ "\n");
           (* Run inside a project, its [gc] settings apply; one that does not
              load skips automatic GC rather than falling back to the defaults. *)
-          auto_gc (fn () =>
+          HolbuildCliGc.automatic (fn () =>
                      case HolbuildProject.find_manifest_from (HolbuildProject.source_dir ()) of
                          NONE => NONE
                        | SOME _ => SOME (load_project ()))
@@ -2682,7 +2104,7 @@ fun build_heap_kind tc cli_jobs command args =
       end
   in
     HolbuildBuildExec.with_project_lock project (command ^ " " ^ target) execute_heap;
-    auto_gc (fn () => SOME project)
+    HolbuildCliGc.automatic (fn () => SOME project)
   end
 
 fun build_heap tc cli_jobs args = build_heap_kind tc cli_jobs "heap" args
@@ -2701,13 +2123,13 @@ fun split_run_options args =
     fun parse (leading, from, url, remote_only) (name, value, _) =
       case (name, value, leading) of
           ("--from", NONE, true) =>
-            read_operand "--from requires THEORY" (fn theory => (true, select from theory, url, remote_only))
-        | ("--from", SOME theory, true) => Consume (true, select from theory, url, remote_only)
+            Options.read_operand "--from requires THEORY" (fn theory => (true, select from theory, url, remote_only))
+        | ("--from", SOME theory, true) => Options.Consume (true, select from theory, url, remote_only)
         | ("--remote-exec", NONE, _) =>
-            read_operand "--remote-exec requires URL" (fn text => (leading, from, SOME text, remote_only))
-        | ("--remote-only", NONE, _) => Consume (leading, from, url, true)
-        | _ => Keep (false, from, url, remote_only)
-    val ((_, from, url, remote_only), rest) = split_options parse (true, NONE, NONE, false) args
+            Options.read_operand "--remote-exec requires URL" (fn text => (leading, from, SOME text, remote_only))
+        | ("--remote-only", NONE, _) => Options.Consume (leading, from, url, true)
+        | _ => Options.Keep (false, from, url, remote_only)
+    val ((_, from, url, remote_only), rest) = Options.split_options parse (true, NONE, NONE, false) args
   in
     ({from = from, url = url, remote_only = remote_only}, rest)
   end
@@ -3404,67 +2826,6 @@ fun dispatch tc jobs args =
             raise HolbuildBuildPlan.UnknownTarget
                     (target, if target = cmd then command_names @ candidates else candidates)
 
-datatype gc_scope = GcProjectAndCache | GcProjectOnly | GcCacheOnly | GcToolchainsOnly
-
-fun gc_scope_flag scope =
-  case scope of
-      GcProjectAndCache => ""
-    | GcProjectOnly => "--clean-only"
-    | GcCacheOnly => "--cache-only"
-    | GcToolchainsOnly => "--toolchains-only"
-
-fun select_gc_scope scope selected =
-  if scope = GcProjectAndCache orelse scope = selected then selected
-  else raise Error (gc_scope_flag scope ^ " and " ^ gc_scope_flag selected ^ " are mutually exclusive")
-
-fun parse_gc_args args =
-  let
-    fun parse (days, max_checkpoints_gb, scope) (name, value, arg) =
-      let
-        val unknown = "unknown gc option: " ^ arg
-        fun retention_days n = (HolbuildCache.parse_days n, max_checkpoints_gb, scope)
-      in
-        case (name, value) of
-            ("--retention-days", NONE) => ReadValue (unknown, retention_days)
-          | ("--days", NONE) => ReadValue (unknown, retention_days)
-          | ("--max-checkpoints-gb", NONE) =>
-              ReadValue ("--max-checkpoints-gb requires GB", fn n =>
-                case Int.fromString n of
-                    SOME gb => if gb >= 0 then (days, SOME gb, scope)
-                               else raise Error "--max-checkpoints-gb must be non-negative"
-                  | NONE => raise Error "--max-checkpoints-gb requires an integer")
-          | ("--clean-only", NONE) => Consume (days, max_checkpoints_gb, select_gc_scope scope GcProjectOnly)
-          | ("--cache-only", NONE) => Consume (days, max_checkpoints_gb, select_gc_scope scope GcCacheOnly)
-          | ("--toolchains-only", NONE) => Consume (days, max_checkpoints_gb, select_gc_scope scope GcToolchainsOnly)
-          | _ => raise Error unknown
-      end
-  in
-    #1 (split_options parse (HolbuildCache.default_retention_days, NONE, GcProjectAndCache) args)
-  end
-
-fun run_project_gc (days, max_checkpoints_gb_option) =
-  let
-    val project = load_project ()
-    val max_checkpoints_gb = Option.getOpt(max_checkpoints_gb_option, HolbuildBuildExec.project_checkpoint_limit_gb project)
-    fun clean_project () = HolbuildBuildExec.clean_project project days max_checkpoints_gb
-  in
-    HolbuildBuildExec.with_project_lock project "gc" clean_project
-  end
-
-fun gc args =
-  let
-    val (days, max_checkpoints_gb, scope) = parse_gc_args args
-    fun cache_gc () =
-      (HolbuildCache.gc_root (HolbuildCache.cache_root ()) days;
-       HolbuildBuildExec.gc_checkpoint_store days)
-  in
-    case scope of
-        GcProjectAndCache => (run_project_gc (days, max_checkpoints_gb); cache_gc ())
-      | GcProjectOnly => run_project_gc (days, max_checkpoints_gb)
-      | GcCacheOnly => cache_gc ()
-      | GcToolchainsOnly => HolbuildCache.gc_toolchains_root (HolbuildCache.cache_root ()) days
-  end
-
 fun reject_holdir holdir =
   case holdir of
       SOME _ => raise Error "--holdir is no longer supported; declare dependencies.hol"
@@ -3532,7 +2893,7 @@ fun exec_action_command maxheap jobs args =
     val last_host = ref false
     val answer_before_upload = ref false
     val deps_heap_only = ref false
-    val args = split_switches
+    val args = Options.split_switches
       [("--sweep-only", sweep_only), ("--pipeline", pipeline), ("--last-host", last_host),
        ("--answer-before-upload", answer_before_upload), ("--share-deps-heap", deps_heap_only)] args
     val ahead_parents = ref []
@@ -3546,7 +2907,7 @@ fun exec_action_command maxheap jobs args =
     fun take_ahead () (name, value, _) =
       case (name, value) of
           ("--ahead-parent", NONE) =>
-            ReadValue ("--ahead-parent requires INPUT_KEY:SPEC-SHA256", fn text =>
+            Options.ReadValue ("--ahead-parent requires INPUT_KEY:SPEC-SHA256", fn text =>
               let val parent = ahead_parent text
               in
                 if List.exists (fn {input_key, ...} => input_key = #input_key parent) (!ahead_parents)
@@ -3554,12 +2915,12 @@ fun exec_action_command maxheap jobs args =
                 else ahead_parents := parent :: !ahead_parents
               end)
         | ("--ahead-wait-seconds", NONE) =>
-            ReadValue ("--ahead-wait-seconds requires N", fn n =>
+            Options.ReadValue ("--ahead-wait-seconds requires N", fn n =>
               HolbuildBuildExec.ahead_wait_limit :=
-                Time.fromSeconds (IntInf.fromInt (positive_int "--ahead-wait-seconds" n)))
-        | ("--checkout", NONE) => ReadValue ("--checkout requires ID", fn id => checkout := SOME id)
-        | _ => Keep ()
-    val (_, remaining) = split_options take_ahead () args
+                Time.fromSeconds (IntInf.fromInt (Options.positive_int "--ahead-wait-seconds" n)))
+        | ("--checkout", NONE) => Options.ReadValue ("--checkout requires ID", fn id => checkout := SOME id)
+        | _ => Options.Keep ()
+    val (_, remaining) = Options.split_options take_ahead () args
 
     val spec = ref NONE
     val result = ref NONE
@@ -3570,20 +2931,20 @@ fun exec_action_command maxheap jobs args =
     val share = ref (!deps_heap_only)
     fun parse () (name, value, arg) =
       case (name, value) of
-          ("--result", NONE) => ReadValue ("--result requires FILE", fn file => result := SOME file)
-        | ("--spec-file", NONE) => ReadValue ("--spec-file requires FILE", fn file => spec_file := SOME file)
+          ("--result", NONE) => Options.ReadValue ("--result requires FILE", fn file => result := SOME file)
+        | ("--spec-file", NONE) => Options.ReadValue ("--spec-file requires FILE", fn file => spec_file := SOME file)
         | ("--cache-limit-gb", NONE) =>
-            ReadValue ("--cache-limit-gb requires N", fn n => limit := SOME (gb "--cache-limit-gb" n))
+            Options.ReadValue ("--cache-limit-gb requires N", fn n => limit := SOME (gb "--cache-limit-gb" n))
         | ("--cache-reserve-gb", NONE) =>
-            ReadValue ("--cache-reserve-gb requires N", fn n => reserve := SOME (gb "--cache-reserve-gb" n))
+            Options.ReadValue ("--cache-reserve-gb requires N", fn n => reserve := SOME (gb "--cache-reserve-gb" n))
         | ("--cache-min-free-gb", NONE) =>
-            ReadValue ("--cache-min-free-gb requires N", fn n => floor := gb "--cache-min-free-gb" n)
-        | ("--share-heaps", NONE) => set_flag share
+            Options.ReadValue ("--cache-min-free-gb requires N", fn n => floor := gb "--cache-min-free-gb" n)
+        | ("--share-heaps", NONE) => Options.set_flag share
         | _ =>
             if String.isPrefix "-" arg then raise Error ("unknown exec-action option: " ^ arg)
             else if Option.isSome (!spec) then raise Error "exec-action takes one SPEC-SHA256"
-            else (spec := SOME arg; Consume ())
-    val _ = split_options parse () remaining
+            else (spec := SOME arg; Options.Consume ())
+    val _ = Options.split_options parse () remaining
 
     val _ =
       if !deps_heap_only andalso List.exists (fn arg => arg = "--share-heaps") args then
@@ -3650,14 +3011,14 @@ fun dispatch_with_options {holdir, source_dir, cache_dir, remote_cache, jobs, ma
    Option.app HolbuildRemoteCacheConfig.set_url remote_cache;
    Option.app HolbuildRemoteCacheConfig.set_prefetch_concurrency prefetch_concurrency;
    if args = ["--version"] then print ("holbuild " ^ HolbuildVersion.version ^ "\n")
-   else if args = ["--help"] orelse args = ["-h"] then global_help ()
-   else if maybe_handle_command_help args then () else
+   else if HolbuildHelp.is_global args then HolbuildHelp.show_global ()
+   else if HolbuildHelp.handle_command args then () else
    (HolbuildHolSharedCache.restore_only := List.exists (fn arg => arg = "--remote-only") args;
    case args of
        (* Workers use this to check trust before a release's first action. *)
        ["sandbox-check"] => ignore (HolbuildActionSandbox.trusted_repositories ())
-     | "gc" :: rest => (reject_json "gc"; gc rest)
-     | "cache" :: rest => (reject_json "cache"; HolbuildCache.dispatch rest)
+     | "gc" :: rest => (reject_json "gc"; HolbuildCliGc.run load_project rest)
+     | "cache" :: rest => (reject_json "cache"; HolbuildCliGc.cache rest)
      | "import" :: rest => (reject_json "import"; import_archive rest)
      | "buildhol" :: rest => buildhol holdir maxheap jobs rest
      | "exec-action" :: rest =>
@@ -3752,18 +3113,18 @@ fun main raw_args =
      val _ =
        if raw_args = ["--version"] then
          (print ("holbuild " ^ HolbuildVersion.version ^ "\n"); HolbuildCommandSummary.exit_code := 0; OS.Process.exit OS.Process.success)
-       else if raw_args = ["--help"] orelse raw_args = ["-h"]
-       then (global_help (); HolbuildCommandSummary.exit_code := 0; OS.Process.exit OS.Process.success)
+       else if HolbuildHelp.is_global raw_args
+       then (HolbuildHelp.show_global (); HolbuildCommandSummary.exit_code := 0; OS.Process.exit OS.Process.success)
        else ()
-     val (cooperate_dir, machine_max_mem, child_charge, raw_args) = parse_cooperation_options raw_args
-     val (options, args) = parse_global_options raw_args
+     val ((cooperate_dir, machine_max_mem, child_charge), raw_args) = Options.parse_cooperation_options raw_args
+     val (options, args) = Options.parse_global_options raw_args
      val _ =
        if HolbuildOffline.enabled () then
          (if Option.isSome (#remote_cache options) then
             raise Error "--offline conflicts with explicit --remote-cache" else ();
           if List.exists (fn arg => arg = "--remote-exec") args then
             raise Error "--offline conflicts with explicit --remote-exec" else ();
-          if has_help_arg args then () else case args of
+          if HolbuildHelp.has_flag args then () else case args of
               "exec-action" :: _ => HolbuildOffline.require_online "execute a remote action"
             | "action-spec" :: rest =>
                 if List.exists (fn arg => arg = "--upload") rest then
@@ -3780,6 +3141,7 @@ fun main raw_args =
        | HolbuildOffline.Error msg => err msg
        | Error msg => err msg
        | HolbuildRemoteBuild.Error msg => err msg
+       | HolbuildHelp.Error msg => err msg
        | HolbuildToolchain.Error msg => err msg
        | HolbuildProject.Error msg => err msg
        | HolbuildProjectGraph.Error msg => err msg

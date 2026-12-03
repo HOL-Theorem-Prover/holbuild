@@ -1,16 +1,4 @@
 #!/usr/bin/env bash
-# When the worker starts a theory-module writer: never for a HOL without
-# the module helper, nor once a writer found the toolchain can't write
-# modules, nor when a store with its base theories lacks fewer than 16 of
-# the modules the action wants, nor while another process holds the
-# store's writer lock.  A fake HOL stands in for the writer: it counts its
-# runs, records its output directory's file system and leaves the files
-# named in $tmpdir/writes there, each module with bytes of its own, and
-# $tmpdir/report as its report.  The worker cache cap's sweep leaves a
-# store alone while its writer runs.  No writer starts too close to its
-# deadline, and one killed at it still stores its finished modules.
-# A store on a separate /dev/shm mount exercises cross-filesystem writes.
-# Rebuilding HOL in place gives it a new store.
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 source "$ROOT/tests/lib.sh"
@@ -396,10 +384,21 @@ val _ = OS.FileSys.rename
            new = "$tmpdir/remote/ac/" ^ a_entry};
 val _ = remove_store "hol5";
 val puts = cas_puts ();
-val {installed, fetched, published, ...} = fill_by "hol5" 100;
+val {installed, fetched, published, trace, ...} = fill_by "hol5" 100;
 val _ = check "a module was stored or uploaded under a malformed entry"
           (installed = 0 andalso fetched = 0 andalso published = 0 andalso not (stored "hol5" a) andalso
            cas_puts () = puts);
+val _ = check ("an unwritten module was not traced as absent: " ^ trace)
+          (String.isSubstring ",installed:0,existing:0,other:0,absent:1 " trace);
+
+(* A restore stores the missing module under another base ID. *)
+val _ = remove_store "hol5";
+val other_a = "beef-A-$a_sha.pmo";
+val _ = E.write_text "$tmpdir/plant" ("printf restored > " ^ OS.Path.concat (store "hol5", other_a) ^ "\n");
+val {installed, trace, ...} = fill_by "hol5" 100;
+val _ = check ("a module under another base ID was not traced as other: " ^ trace)
+          (installed = 0 andalso not (stored "hol5" a) andalso stored "hol5" other_a andalso
+           String.isSubstring ",installed:0,existing:0,other:1,absent:0 " trace);
 (* A restore stores A's own name while the malformed entry keeps the
    writer's module out: A counts as existing. *)
 val _ = remove_store "hol5";
@@ -690,6 +689,15 @@ rebuilt "ab12-A-$a_sha.pmo"
 printf 'rebuilt\n' > "$tmpdir/hol10/bin/hol.state"
 rebuilt "cd34-A-$a_sha.pmo"
 
+race_prelude='structure Cache = HolbuildRemoteCache;
+fun await_race_event missing event =
+  let
+    val limit = deadline 10
+    fun wait () =
+      if exists event then ()
+      else if Time.< (Time.now (), limit) then (OS.Process.sleep (Time.fromMilliseconds 10); wait ())
+      else raise Fail (missing ^ event)
+  in wait () end;'
 
 # Separate one-URL workers reach the same upstream. Each first sees a
 # miss, then both PUT. A third worker reads the first entry between the
@@ -703,7 +711,7 @@ server_pids+=("$server_pid")
 
 cat > "$tmpdir/worker-writer.sml" <<SML
 $writer_prelude
-structure Cache = HolbuildRemoteCache;
+$race_prelude
 val host1 = Cache.remote "$host1_url";
 val host2 = Cache.remote "$host2_url";
 val _ = HolbuildRemoteCacheConfig.set_url "$host1_url";
@@ -734,14 +742,7 @@ val _ = E.write_text (reader_stage ^ "/" ^ file) "reader module";
 fun put_gate control sequence phase = control ^ "action-put-" ^ Int.toString sequence ^ "-" ^ phase;
 fun enable control sequence phase = E.write_text (put_gate control sequence phase ^ "-enable") "";
 fun release control sequence phase = E.write_text (put_gate control sequence phase ^ "-release") "";
-fun await_event event =
-  let
-    val limit = deadline 10
-    fun wait () =
-      if exists event then ()
-      else if Time.< (Time.now (), limit) then (OS.Process.sleep (Time.fromMilliseconds 10); wait ())
-      else raise Fail ("worker did not reach " ^ event)
-  in wait () end;
+val await_event = await_race_event "worker did not reach ";
 fun await control sequence phase = await_event (put_gate control sequence phase ^ "-event");
 val _ = List.app (fn control => (enable control 1 "before"; enable control 1 "after")) [control1, control2];
 val _ = E.write_text (control2 ^ "download-enable") "";
@@ -892,7 +893,7 @@ host4_url=$remote_url
 server_pids+=("$server_pid")
 cat > "$tmpdir/local-writer.sml" <<SML
 $writer_prelude
-structure Cache = HolbuildRemoteCache;
+$race_prelude
 val host3 = Cache.remote "$host3_url";
 val host4 = Cache.remote "$host4_url";
 val _ = HolbuildRemoteCacheConfig.set_url "$host3_url";
@@ -914,14 +915,7 @@ val read_between_writes = "$tmpdir/local-read-between-writes";
 val _ = E.write_text (staged1 ^ "/" ^ file) "first local module";
 val _ = E.write_text (staged2 ^ "/" ^ file) "second local module";
 fun put_gate control phase = control ^ "action-put-1-" ^ phase;
-fun await_event event =
-  let
-    val limit = deadline 10
-    fun wait () =
-      if exists event then ()
-      else if Time.< (Time.now (), limit) then (OS.Process.sleep (Time.fromMilliseconds 10); wait ())
-      else raise Fail ("a fill did not reach " ^ event)
-  in wait () end;
+val await_event = await_race_event "a fill did not reach ";
 fun await control phase = await_event (put_gate control phase ^ "-event");
 fun release control phase = E.write_text (put_gate control phase ^ "-release") "";
 val _ = List.app (fn control => List.app (fn phase => E.write_text (put_gate control phase ^ "-enable") "")

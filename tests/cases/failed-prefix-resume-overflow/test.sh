@@ -14,16 +14,7 @@ use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
 marker=$tmpdir/suffix-ready
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "failed-prefix-resume-overflow"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" failed-prefix-resume-overflow
 
 # A failed prefix's metadata lists, for every successful leaf, the events
 # before it, so it grows with leaves times events.  Here 200 goals each run

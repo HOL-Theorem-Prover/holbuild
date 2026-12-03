@@ -220,22 +220,7 @@ chmod +x "$fakebin/polyc"
 export HOLBUILD_POLYC="$fakebin/polyc"
 
 b=$tmpdir/b
-mkdir -p "$b/src"
-cat > "$b/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
-
-[project]
-name = "b"
-
-[build]
-members = ["src"]
-
-[dependencies.hol]
-git = "$hol"
-rev = "$hol_rev"
-TOML
+HOLBUILD_TEST_HOL_GIT="$hol" HOLBUILD_TEST_HOL_REV="$hol_rev" write_simple_project "$b" b
 cat > "$b/src/Foo.sml" <<'SML'
 structure Foo = struct
   val value = true
@@ -246,16 +231,10 @@ b_rev=$(init_git_repo "$b")
 a=$tmpdir/a
 mkdir -p "$a"
 cat > "$a/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
+$(HOLBUILD_TEST_HOL_GIT="$hol" HOLBUILD_TEST_HOL_REV="$hol_rev" write_schema2_prelude)
 
 [project]
 name = "a"
-
-[dependencies.hol]
-git = "$hol"
-rev = "$hol_rev"
 
 [dependencies.b]
 git = "$b"
@@ -585,16 +564,10 @@ fi
 fork_root=$tmpdir/fork-root
 mkdir -p "$fork_root"
 cat > "$fork_root/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
+$(HOLBUILD_TEST_HOL_GIT="file://$hol" HOLBUILD_TEST_HOL_REV="$hol_rev" write_schema2_prelude)
 
 [project]
 name = "fork-root"
-
-[dependencies.hol]
-git = "file://$hol"
-rev = "$hol_rev"
 TOML
 (cd "$fork_root" && env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_POLY="$fakebin/poly" "$HOLBUILD_BIN" buildhol) > "$tmpdir/fork-buildhol.log"
 require_grep "$shared_hol" "$tmpdir/fork-buildhol.log"
@@ -645,16 +618,10 @@ legacy_hol_rev=$(init_git_repo "$legacy_hol")
 legacy_root=$tmpdir/legacy-root
 mkdir -p "$legacy_root"
 cat > "$legacy_root/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
+$(HOLBUILD_TEST_HOL_GIT="$legacy_hol" HOLBUILD_TEST_HOL_REV="$legacy_hol_rev" write_schema2_prelude)
 
 [project]
 name = "legacy-root"
-
-[dependencies.hol]
-git = "$legacy_hol"
-rev = "$legacy_hol_rev"
 TOML
 legacy_log=$tmpdir/legacy-hol.log
 (cd "$legacy_root" && env -u HOLDIR -u HOLBUILD_HOLDIR \

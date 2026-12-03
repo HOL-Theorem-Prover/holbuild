@@ -92,6 +92,28 @@ val _ =
     | "evict" =>
         (check "A" (SOME fake_id); count 1;
          if present store then raise Fail "verification recreated the evicted store" else ())
+    | "seed-scaling" =>
+        let
+          fun path name = OS.Path.concat (store, name)
+          val a_digest = HolbuildHash.file_sha256 (path "A")
+          val b_digest = HolbuildHash.file_sha256 (path "B")
+          val stream = OS.FileSys.openDir store
+          fun entries acc =
+            case OS.FileSys.readDir stream of
+                NONE => rev acc
+              | SOME name =>
+                  if name = "A" orelse name = "B" orelse String.isSuffix ".pmo" name then
+                    let
+                      val ident = valOf (HolbuildStatCache.stat_ident (path name))
+                      val (digest, id) = if name = "B" then (b_digest, "-")
+                                         else (a_digest, String.toString fake_id)
+                      val _ = HolbuildFileUtil.write_text (path (".verified-modules-v2/" ^ name ^ ".stamp"))
+                                (HolbuildStatCache.ident_text ident ^ "\t" ^ digest ^ "\t" ^ id)
+                    in entries (HolbuildStatCache.entry_line (name, (ident, digest)) :: acc) end
+                  else entries acc
+          val legacy = HolbuildStatCache.version ^ "\n" ^ String.concat (entries [])
+          val _ = OS.FileSys.closeDir stream
+        in HolbuildFileUtil.write_text (path ".verified-modules") legacy end
     | "seed" =>
         (case verify (valOf (OS.Process.getEnv "VERIFY_MODULE")) of
              SOME {id = SOME _, ...} => count 1

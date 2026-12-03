@@ -1,0 +1,405 @@
+structure HolbuildHelp : sig
+  exception Error of string
+  val is_global : string list -> bool
+  val has_flag : string list -> bool
+  val show_global : unit -> unit
+  val handle_command : string list -> bool
+end =
+struct
+
+exception Error of string
+
+fun is_flag arg = arg = "--help" orelse arg = "-h"
+fun has_flag args = List.exists is_flag args
+fun is_global [arg] = is_flag arg
+  | is_global _ = false
+
+fun show_global () = print
+  "holbuild: experimental project-aware build frontend for HOL4\n\n\
+  \Usage:\n\
+  \  holbuild [GLOBAL OPTIONS] [build] [TARGET ...]\n\
+  \  holbuild [GLOBAL OPTIONS] COMMAND [ARGS]\n\
+  \  holbuild --version\n\n\
+  \Primary command:\n\
+  \  [build] [TARGET ...]        Build project targets\n\n\
+  \Project interaction:\n\
+  \  repl [--from THEORY] [ARG ...]  Start HOL REPL with project context\n\
+  \  run [--from THEORY] [ARG ...]   Run HOL with project context\n\
+  \  context [--trknl]          Show resolved project context\n\n\
+  \Inspection and advanced commands:\n\
+  \  execution-plan T:[KIND:]NAME Inspect proof-step execution plan\n\
+  \  check SELECTOR ...          Check for cheats, oracles, axioms and hypotheses\n\
+  \  buildhol                    Build/reuse declared HOL and print its path\n\
+  \  heap NAME                   Build a configured heap\n\
+  \  executable NAME             Build a configured executable heap\n\
+  \  clean THEORY...             Remove local build outputs\n\
+  \  export -o FILE [TARGET ...]  Export cached build outputs\n\
+  \  action-spec [TARGET ...]   Export uncached theories for remote execution\n\
+  \  exec-action SPEC-SHA256    Run one exported theory action as a remote worker\n\
+  \  run-action TARGET ...      Run a script in theories' contexts on remote workers\n\
+  \  import FILE                  Import cached build outputs\n\
+  \  gc                          Remove stale project/cache state\n\n\
+  \Global options:\n\
+  \  --source-dir PATH\n\
+  \  --cache-dir PATH\n\
+  \  --offline                  No managed network access (or HOLBUILD_OFFLINE=1)\n\
+  \  --remote-cache URL\n\
+  \  --json\n\
+  \  --quiet, --verbose, --verbosity LEVEL\n\
+  \  -j N, -jN, --jobs N\n\
+  \  --max-heap MB\n\
+  \  --prefetch-concurrency N     Remote cache checks/prefetches at once\n\
+  \                               (default: 50 or 2 * jobs, whichever is larger)\n\
+  \  --cooperate-dir DIR          Share a machine memory budget with other holbuild\n\
+  \                               processes using DIR (or $HOLBUILD_COOPERATE_DIR)\n\
+  \  --machine-max-mem MB         Budget to record in DIR/budget if it is missing\n\
+  \                               (default without it: MemTotal less a reserve)\n\
+  \  --child-charge MB            Reservation per child (default: --max-heap, at\n\
+  \                               most 3072; --max-heap + 1024 without\n\
+  \                               MemAvailable)\n\n\
+  \With --cooperate-dir, each theory, generator or heap-export child reserves\n\
+  \--child-charge, and starts only while all reservations in DIR plus its own fit\n\
+  \the budget, and, while other children hold reservations, MemAvailable less the\n\
+  \charges of children started in the last 30 s covers its charge plus a margin.\n\
+  \The reserve is a quarter of MemTotal, at least 1 GiB and at most 30 GiB; the\n\
+  \margin is the reserve, or what the budget leaves out of MemTotal if that is\n\
+  \less (at least 1 GiB).\n\
+  \Where cgroup v2 limits the memory of holbuild's group or of a group enclosing\n\
+  \it, a child also starts only while the tightest of them has its charge left,\n\
+  \reservations or none. Fingerprint checks and run reserve for their HOL session.\n\
+  \This bounds admission; it does not enforce RSS. HOL toolchain builds and repl\n\
+  \reserve nothing.\n\
+  \To set or resize the budget, write DIR/budget (a byte count) while holding\n\
+  \DIR/lock:\n\
+  \  flock DIR/lock sh -c 'echo BYTES > DIR/budget.new && mv DIR/budget.new DIR/budget'\n\
+  \To return to the default, remove it: flock DIR/lock rm DIR/budget\n\
+  \Waiting for DIR/lock gives up after $HOLBUILD_COOPERATE_LOCK_TIMEOUT seconds\n\
+  \(default 600; 0 for no limit).\n\n\
+  \Use `holbuild COMMAND --help` for command-specific help.\n\
+  \Full reference: man holbuild.\n"
+
+fun hol_session_text command intro =
+  "Usage:\n\
+  \  holbuild [GLOBAL OPTIONS] " ^ command ^
+   " [--from THEORY] [--remote-exec URL [--remote-only]]\n\
+  \         [ARG ...]\n\n" ^
+   intro ^ " with project context. Extra arguments are passed to HOL,\n\
+  \except two kinds, wherever they appear: holbuild's global options and\n\
+  \-h/--help, which holbuild takes itself, and Poly/ML runtime options\n\
+  \(--gcthreads, --maxheap, -H, ...), which holbuild's own runtime consumes;\n\
+  \holbuild rejects those where it can detect them (Linux).\n\n\
+  \Options:\n\
+  \  --from THEORY  Start from THEORY's deps_loaded build checkpoint (its\n\
+  \                 ancestors loaded) and load THEORY on top when it is built\n\
+  \                 for its current sources; without a current checkpoint,\n\
+  \                 from [run].heap or the HOL base state. Does not build THEORY.\n\
+  \                 Without --from, given .sml scripts, THEORY is inferred:\n\
+  \                 of the project theories the scripts depend on, the one\n\
+  \                 with the most ancestors.\n\
+  \  --remote-exec URL  Build [run].loads and any --from or inferred theory as\n\
+  \                 `build --remote-exec` does, on the coordinator's workers,\n\
+  \                 then start HOL locally. With --remote-only, fails instead\n\
+  \                 of building locally.\n\n\
+  \Targets are built without proof steps, as heap targets are: no step timeout\n\
+  \applies, and theories built by `build --skip-proof-steps` are reused.\n\n\
+  \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+
+fun command_text "build" =
+    "Usage:\n\
+    \  holbuild [GLOBAL OPTIONS] [build] [OPTIONS] [TARGET ...]\n\n\
+    \Build project targets. With no TARGET, build the project's default targets.\n\n\
+    \Options:\n\
+    \  --watch\n\
+    \  --fail-fast  Stop after the first failure (default: finish independent work).\n\
+    \  --check-only\n\
+    \      Build the targets no other target depends on for their verdict alone:\n\
+    \      no outputs are written or cached, and earlier ones stay as they were.\n\
+    \  --dry-run\n\
+    \  --force[=theory|project|full]\n\
+    \      Bypass cached outputs; valid checkpoints, including failed prefixes, may resume.\n\
+    \  --no-cache\n\
+    \  --allow-cache-timeout-discrepancy\n\
+    \  --no-stat-cache\n\
+    \  --skip-checkpoints\n\
+    \  --no-checkpoint-saves\n\
+    \      Resume from checkpoints as usual, but save, remove and publish none, so\n\
+    \      the project's checkpoints stay as they were. Excludes --repl-on-failure.\n\
+    \  --checkpoint-seconds SECONDS (default: 2)\n\
+    \      Save a theorem or definition context only once SECONDS, and ten times\n\
+    \      the last such save's duration, have passed since that save; 0 saves\n\
+    \      every one. Remote workers use the same value; no cache key depends on it.\n\
+    \  --all-checkpoints\n\
+    \      Build targets save checkpoints as they run; other root-package\n\
+    \      theories save one only when a proof fails or times out. With this\n\
+    \      flag every one saves them as it runs.\n\
+    \  --skip-proof-steps\n\
+    \  --proof-scope root|all (default: root)\n\
+    \  --tactic-timeout SECONDS\n\
+    \  --heavy-tactic-timeout SECONDS (default: twice the tactic timeout)\n\
+    \      The timeout of steps calling metis_tac, METIS_TAC or BV_DECIDE_TAC;\n\
+    \      0 leaves them untimed.\n\
+    \  --trace-steps\n\
+    \  --repl-on-failure\n\
+    \  --retain-debug-artifacts\n\
+    \  --emit-output-hashes\n\
+    \  --warn-unreachable\n\
+    \  --trknl\n\
+    \  --tool-cache NAME\n\
+    \      Give theory children HOLBUILD_TOOL_CACHE_DIR, a directory a tool keeps\n\
+    \      files in from one build to the next: the cache root's tool-cache/NAME\n\
+    \      here; on a remote worker, one the remote cache fills and saves per\n\
+    \      theory dependencies.\n\
+    \  --scratch-input FILE\n\
+    \      Give theory children HOLBUILD_SCRATCH_INPUT, the path of FILE (on a\n\
+    \      remote worker, a read-only copy), for data a tool reads that must not\n\
+    \      change what the build produces. No key covers it: outputs and\n\
+    \      checkpoints are cached as if it were absent, so they must not depend on it.\n\
+    \      Given more than once, HOLBUILD_SCRATCH_INPUT holds the paths in order,\n\
+    \      separated by \":\".\n\
+    \  --remote-exec URL [--remote-only] [--priority N] [--speculative-loading[=N]]\n\
+    \      [--detach | --attach BATCH-ID]\n\n\
+    \With --remote-exec, theories the remote cache lacks and that aren't\n\
+    \built here for their current inputs (except with --detach) are built\n\
+    \by the coordinator's workers and restored from the remote cache. Needs\n\
+    \--remote-cache. A closure that can't run remotely or an unreachable\n\
+    \coordinator builds locally; --remote-only fails instead, with exit\n\
+    \status 75. --detach submits the batch and exits; --attach follows a\n\
+    \submitted batch and restores it. --speculative-loading starts loading a\n\
+    \theory's ancestors on a worker before its parents are built, at most N\n\
+    \theories of the batch at a time (1-64, default 16); it costs worker time\n\
+    \when a parent fails. A batch names its checkout (the host and project\n\
+    \root), whose theories' next builds the coordinator sends to the host\n\
+    \that built them last; HOLBUILD_CHECKOUT_ROOT, when set, names another\n\
+    \project root to follow, as a copy of a project does its original.\n\n\
+    \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  | command_text "context" =
+    "Usage:\n\
+    \  holbuild [GLOBAL OPTIONS] context [--trknl]\n\n\
+    \Show resolved project context. Use --trknl to select the tracing-kernel\n\
+    \context. This command resolves metadata but does not build the toolchain.\n\n\
+    \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  | command_text "repl" = hol_session_text "repl" "Start HOL REPL"
+  | command_text "run" = hol_session_text "run" "Run HOL"
+  | command_text "execution-plan" =
+    "Usage:\n\
+    \  holbuild [GLOBAL OPTIONS] execution-plan THEORY:NAME\n\
+    \  holbuild [GLOBAL OPTIONS] execution-plan THEORY:theorem:NAME\n\
+    \  holbuild [GLOBAL OPTIONS] execution-plan THEORY:termination:NAME\n\n\
+    \Inspect a theorem or explicit termination proof's proof-step plan.\n\
+    \Without a kind, a theorem takes precedence over a same-name termination proof.\n\n\
+    \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  | command_text "check" =
+    "Usage:\n\
+    \  holbuild [GLOBAL OPTIONS] check THEORY[:THEOREM] [THEORY[:THEOREM] ...] [--remote-exec URL [--remote-only]]\n\
+    \  holbuild [GLOBAL OPTIONS] check --fingerprint THEORY [THEORY ...] [--remote-exec URL [--remote-only]]\n\
+    \  holbuild [GLOBAL OPTIONS] check --with-fingerprints THEORY[:THEOREM] [...] [--remote-exec URL [--remote-only]]\n\n\
+    \Build THEORY if needed, load it in HOL and check the tags and hypotheses of its stored\n\
+    \theorems, or of THEOREM alone. Prints one line per theorem that depends on an\n\
+    \oracle other than DISK_THM (cheat, for instance), per theorem with\n\
+    \undischarged hypotheses, per axiom declared in\n\
+    \THEORY or its ancestors outside HOL itself, and per use of a kernel-bypass\n\
+    \call (Thm.disk_thm, RunCall, ...) in the sources THEORY is built from outside\n\
+    \HOL, and exits non-zero if there are any. Otherwise prints a clean line and\n\
+    \exits zero. Each selector is checked in order in one HOL session; findings\n\
+    \do not stop later checks. Invalid selectors or load errors abort the command.\n\n\
+    \With --fingerprint, print instead one line per axiom, definition and theorem\n\
+    \stored in the selected theories and their ancestors, HOL's included, sorted\n\
+    \and deduplicated:\n\
+    \  fingerprint<TAB>THEORY<TAB>KIND<TAB>NAME<TAB>FINGERPRINT<TAB>ORACLES\n\
+    \KIND is axiom, definition or theorem; FINGERPRINT is the SHA-256 of the\n\
+    \statement's term structure, the same for alpha-equivalent statements;\n\
+    \ORACLES lists the oracles other than DISK_THM, comma-separated, or is -.\n\
+    \A script computes the same fingerprint with HolbuildFingerprint.thm or\n\
+    \HolbuildFingerprint.term.\n\n\
+    \With --with-fingerprints, check the selectors and also print the fingerprint\n\
+    \lines of their theories, in the same HOL session; the exit status is the\n\
+    \check's.\n\n\
+    \The build runs without proof steps or checkpoints, so it reuses theories\n\
+    \built by build --skip-proof-steps and applies no step timeout. With\n\
+    \--remote-exec URL [--remote-only], uncached theories are built on the\n\
+    \coordinator's workers and restored from the remote cache.\n\n\
+    \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  | command_text "buildhol" =
+    "Usage:\n\
+    \  holbuild [GLOBAL OPTIONS] buildhol [--trknl]\n\n\
+    \Build/reuse the declared HOL tree and print its path. Use --trknl to select\n\
+    \the tracing kernel. A configured remote cache restores toolchains and\n\
+    \publishes successful local builds automatically. A global -j N is passed to\n\
+    \HOL's bin/build when the toolchain is built here.\n\n\
+    \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  | command_text "heap" =
+    "Usage:\n\
+    \  holbuild [GLOBAL OPTIONS] heap NAME [--remote-exec URL [--remote-only]]\n\n\
+    \Build a configured heap.\n\n\
+    \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  | command_text "executable" =
+    "Usage:\n\
+    \  holbuild [GLOBAL OPTIONS] executable NAME [--remote-exec URL [--remote-only]]\n\n\
+    \Build a configured executable heap.\n\n\
+    \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  | command_text "clean" =
+    "Usage:\n\
+    \  holbuild [GLOBAL OPTIONS] clean THEORY...\n\n\
+    \Remove local build outputs for theories. Subsequent builds may restore outputs\n\
+    \from the global cache.\n\n\
+    \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  | command_text "export" =
+    "Usage:\n\
+    \  holbuild [GLOBAL OPTIONS] export [--build [--remote-exec URL [--remote-only]]] [--closure | --sources-only] -o FILE [--metadata-out FILE] [TARGET ...]\n\n\
+    \Write the root package as a capsule: its source snapshot and the cached build\n\
+    \outputs of its own theories among the targets. Targets in other packages are\n\
+    \left out. With --build, build targets first.\n\n\
+    \  --closure       Write the cached outputs of the whole target closure, dependencies\n\
+    \                  included, and no source snapshot.\n\
+    \  --sources-only  Write the source snapshot only. Takes no targets and builds no theories.\n\n\
+    \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  | command_text "action-spec" =
+    "Usage:\n\
+    \  holbuild [GLOBAL OPTIONS] action-spec [--upload] [--remote-only] [OPTIONS] [TARGET ...]\n\n\
+    \Plan TARGETs as build would and write the ActionSpec of every theory the\n\
+    \remote cache can't satisfy to .holbuild/action-specs/SHA256, then print the\n\
+    \action batch. With --upload, also upload the specs and their sources to the\n\
+    \remote cache. Takes build's cache and proof options, --tool-cache and\n\
+    \--scratch-input. Needs --remote-cache. With --remote-only, an uncached HOL\n\
+    \toolchain exits 75 instead of building locally.\n\n\
+    \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  | command_text "exec-action" =
+    "Usage:\n\
+    \  holbuild --remote-cache URL [GLOBAL OPTIONS] exec-action SPEC-SHA256\n\
+    \      --cache-limit-gb N [--cache-reserve-gb N] [--cache-min-free-gb N]\n\
+    \      [--share-heaps | --share-deps-heap] [--pipeline] [--last-host] [--checkout ID]\n\
+    \      [--answer-before-upload]\n\
+    \      [--result FILE] [--spec-file FILE]\n\
+    \      [--ahead-parent INPUT_KEY:SPEC-SHA256 ... [--ahead-wait-seconds N]]\n\
+    \  holbuild [GLOBAL OPTIONS] exec-action --sweep-only\n\
+    \      --cache-limit-gb N [--cache-reserve-gb N] [--cache-min-free-gb N]\n\n\
+    \Run the ActionSpec stored in the remote cache as SPEC-SHA256 (see\n\
+    \action-spec), or the run spec (see run-action), and publish its result to\n\
+    \the remote cache. The action runs in CACHE/action, with checkpoints in\n\
+    \CACHE/checkpoints, where CACHE is the cache root. Writes a\n\
+    \holbuild-action-result-v1 record to FILE, or to stdout.\n\n\
+    \Exit status: 0 built or cached; 1 proof, tactic-timeout, script or timeout\n\
+    \failure; 2 out of memory; 3 input-missing, publish, toolchain, disk,\n\
+    \ahead-abandoned or internal failure; 4 spec rejected.\n\n\
+    \--cache-limit-gb N   Before the action, evict least recently used\n\
+    \                     checkpoints, toolchains and local cache entries until\n\
+    \                     the cache root holds at most N GB minus the reserve.\n\
+    \--cache-reserve-gb N Room to keep free under the limit (default: a tenth).\n\
+    \--cache-min-free-gb N Also evict while the cache's disk has under N GB\n\
+    \                     free, to N GB plus 8 GB (default: 0, off).\n\
+    \--sweep-only         Run no action: only evict, as before one, and exit 0.\n\
+    \                     For a worker waiting for disk space.\n\
+    \--share-heaps        Resume from the deps-loaded heap and theorem checkpoints\n\
+    \                     other workers published, and publish this run's. The\n\
+    \                     host store CACHE/checkpoint-store keeps their files.\n\
+    \--share-deps-heap    As --share-heaps, but share only deps-loaded heaps and\n\
+    \                     save no theorem or definition checkpoint: for workers\n\
+    \                     whose actions come from users who don't trust each\n\
+    \                     other.\n\
+    \--pipeline           Build a theory whose spec allows it pipelined: publish\n\
+    \                     its outline to the remote cache once its script has\n\
+    \                     run, under a key of its own, then prove its deferred\n\
+    \                     proofs. With --ahead-parent, also start on a late\n\
+    \                     parent's outline, and install nothing until the\n\
+    \                     parent's entry is in and matches it. With --result\n\
+    \                     FILE, create FILE.outline once the outline is out.\n\
+    \--last-host          This host ran the theory's latest action that saved\n\
+    \                     checkpoints: with --share-heaps, try the failed prefix\n\
+    \                     it recorded then before looking for one in the remote\n\
+    \                     cache. A record that fails the checks a remote one\n\
+    \                     would is deleted, and the remote cache asked. An\n\
+    \                     action that saves no checkpoints only reads it, and\n\
+    \                     leaves one it refuses.\n\
+    \--checkout ID        The client checkout the action's batch came from: the\n\
+    \                     host keeps the failed-prefix record --last-host tries\n\
+    \                     per checkout, so checkouts building the same theory\n\
+    \                     keep their own.\n\
+    \--answer-before-upload\n\
+    \                     With --share-heaps, a failed action that left a failed\n\
+    \                     prefix on the deps heap it restored puts it in the\n\
+    \                     host store and record, writes its result with\n\
+    \                     publication=pending, and only then uploads it. With\n\
+    \                     --result FILE, FILE.published then says ok or failed.\n\
+    \--spec-file FILE     Take the spec from FILE instead of fetching it; refuse\n\
+    \                     it (exit status 4) unless it hashes to SPEC-SHA256.\n\
+    \--ahead-parent INPUT_KEY:SPEC-SHA256\n\
+    \                     Load ahead of this parent, a dependency of the theory\n\
+    \                     that another worker is still building from SPEC-SHA256:\n\
+    \                     load what is present, wait for the parent's entry in\n\
+    \                     the remote cache, then build. Repeat for each such\n\
+    \                     parent. A run that cannot go on as a plain build would\n\
+    \                     fails as ahead-abandoned (exit status 3).\n\
+    \--ahead-wait-seconds N\n\
+    \                     How long to wait for the parents (default: 14400).\n\n\
+    \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  | command_text "run-action" =
+    "Usage:\n\
+    \  holbuild [GLOBAL OPTIONS] run-action --remote-exec URL [--remote-only]\n\
+    \      --outputs-dir D [--profile P] --script S [--support F]... [--load L]...\n\
+    \      --output N... [--option timeout=SECONDS] [--closure] [OPTIONS] TARGET...\n\
+    \  holbuild [GLOBAL OPTIONS] run-action --fetch-only --outputs-dir D --script S ...\n\
+    \  holbuild [GLOBAL OPTIONS] run-action --export-only --script S ...\n\n\
+    \Run script S in the context of each TARGET on remote workers, once per\n\
+    \set of inputs: runs the remote cache already holds aren't run again. The\n\
+    \others go to the coordinator at URL as one batch; then every run's\n\
+    \outputs are fetched into D/PACKAGE/THEORY (D/HOL/THEORY for a toolchain\n\
+    \theory), beside KEY (the run key) and CONTEXT. Failed runs fetch LOG when\n\
+    \available; a missing log warns without changing the run failure. A line is\n\
+    \printed: `CONTEXT RUN-KEY done|cached|failed CLASS|missing|held`. Runs\n\
+    \never execute locally.\n\n\
+    \A TARGET is a project theory (a logical name as build takes, or\n\
+    \PACKAGE:NAME), a theory of the HOL toolchain (hol:bool or hol:boolTheory),\n\
+    \or hol:* for every theory of the toolchain. A project theory must be built\n\
+    \(in the local or remote cache) first; one only the local cache holds is\n\
+    \published to the remote cache. Contexts reuse timed and untimed artifacts;\n\
+    \proof-step timeouts are checked by build, not by run-action.\n\n\
+    \--support F     A file the script reads, under the script's directory.\n\
+    \--load L        A library to load before the script, in order.\n\
+    \--output N      A file the script writes; at least one.\n\
+    \--option timeout=SECONDS  How long the run may take; not part of its key.\n\
+    \--closure       Also run in the context of each project TARGET's ancestry.\n\
+    \--profile P     The coordinator's memory profile for the batch.\n\
+    \--remote-only   Exit 75, not 1, when no --remote-exec is given.\n\
+    \--fetch-only    Fetch what the remote cache holds; submit nothing.\n\
+    \--export-only   Only write and upload each run's spec and print\n\
+    \                `CONTEXT RUN-KEY SPEC-SHA256`.\n\
+    \--held FILE     Run keys, one per line, whose outputs the caller already\n\
+    \                has: those runs are held, neither run nor fetched.\n\n\
+    \Exits 0 when every run ended (done, cached, failed, held or, with\n\
+    \--fetch-only, missing), 75 when the coordinator can't take or finish the batch or an\n\
+    \ended run can't be fetched, and 1 on errors, a cancelled batch, or a\n\
+    \TARGET that isn't built.\n\n\
+    \Takes build's cache options. Needs --remote-cache.\n\n\
+    \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  | command_text "import" =
+    "Usage:\n\
+    \  holbuild [GLOBAL OPTIONS] import FILE\n\n\
+    \Import cached build outputs from an hbx archive into the global cache.\n\n\
+    \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  | command_text "gc" =
+    "Usage:\n\
+    \  holbuild [GLOBAL OPTIONS] gc [OPTIONS]\n\n\
+    \Remove stale project/cache state, including HOL toolchains unused for the\n\
+    \retention period.\n\n\
+    \Options:\n\
+    \  --retention-days DAYS\n\
+    \  --max-checkpoints-gb GB\n\
+    \  --clean-only        project state only\n\
+    \  --cache-only        global cache only; no project needed\n\
+    \  --toolchains-only   installed HOL toolchains only; no project needed\n\n\
+    \The --*-only options are mutually exclusive.\n\n\
+    \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  | command_text "cache" =
+    "`holbuild cache gc` is deprecated; use `holbuild gc --cache-only`.\n\
+    \Full reference: man holbuild.\n"
+  | command_text "goalfrag-plan" =
+      raise Error "goalfrag-plan has been removed; use execution-plan THEORY:THEOREM"
+  | command_text command =
+      raise Error ("unknown command: " ^ command ^
+                   HolbuildSuggest.did_you_mean command HolbuildNames.command_names)
+
+fun handle_command (command :: args) =
+      has_flag args andalso (print (command_text command); true)
+  | handle_command [] = false
+
+end

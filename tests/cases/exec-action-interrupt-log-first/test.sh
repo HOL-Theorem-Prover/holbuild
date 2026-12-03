@@ -6,6 +6,8 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 # An interrupted exec-action writes its result, with its log, before it
 # publishes its checkpoints: a publish that outlasts the worker's few seconds
@@ -29,15 +31,7 @@ start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "il"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" il
 # Top-level code has no tactic timeout: A runs until it is stopped, after
 # saving its theorems' checkpoints.
 cat > "$project/src/AScript.sml" <<'SML'
@@ -59,8 +53,8 @@ QED
 val _ = (print "holbuild-test: running on\n"; TextIO.flushOut TextIO.stdOut;
          OS.Process.sleep (Time.fromSeconds 600));
 SML
-(cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload ATheory) > "$tmpdir/batch.txt"
-spec=$(awk '$1 == "action" && $5 == "il:ATheory" { print $4 }' "$tmpdir/batch.txt")
+exec_action_client action-spec --upload ATheory > "$tmpdir/batch.txt"
+spec=$(action_field "$tmpdir/batch.txt" il:ATheory 4)
 [[ -n "$spec" ]] || { cat "$tmpdir/batch.txt" >&2; exit 1; }
 
 # Once without --answer-before-upload and once with it: the flag changes
@@ -112,13 +106,11 @@ interrupted() {
   [[ -n "$log" ]] || { echo "the interrupted action's result has no log ($name)" >&2; cat "$result" >&2; exit 1; }
   [[ -f "$tmpdir/remote/cas/$log" ]] || { echo "the result's log $log was not uploaded ($name)" >&2; exit 1; }
   kill -0 "$action_pid" 2>/dev/null || { echo "exec-action did not wait on its checkpoint upload ($name)" >&2; exit 1; }
-  # What it waits on is the stalled upload.
   for _ in $(seq 1 300); do
     [[ -s "$tmpdir/control/cas-put-count" ]] && break
     sleep 0.1
   done
   [[ -s "$tmpdir/control/cas-put-count" ]] || { echo "no checkpoint upload reached the server ($name)" >&2; exit 1; }
-  # Stopped here: the stalled upload goes no further.
   kill -KILL "$action_pid" 2>/dev/null || true
   wait "$action_pid" 2>/dev/null || true
   action_pid=""

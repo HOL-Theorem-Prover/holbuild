@@ -21,16 +21,7 @@ unset HOLBUILD_REMOTE_CACHE_URL
 # without pipelining, while the theory is still pipelined.
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "resume-smlname"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" resume-smlname
 
 # a_slow is a proof the build defers, and takes long enough for B to
 # attempt its build on A's outline meanwhile.

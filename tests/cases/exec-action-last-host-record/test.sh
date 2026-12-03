@@ -111,7 +111,7 @@ record() {
 # the index and the prefix's entry again, to update them.
 read_entry() {
   local address
-  address=$(printf 'holbuild-remote-ac-v1\n%s\n' "$2" | sha256sum | cut -d' ' -f1)
+  address=$(exec_action_cache_key "$2")
   awk -v want="GET /ac/$address" '/^PUT / { exit } $0 == want { found = 1; exit } END { exit !found }' \
     "$tmpdir/$1.requests"
 }

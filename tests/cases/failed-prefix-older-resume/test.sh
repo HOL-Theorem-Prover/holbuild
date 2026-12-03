@@ -19,19 +19,9 @@ use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
 counter=$tmpdir/step-count.txt
-mkdir -p "$project/src"
+write_simple_project "$project" failed-prefix-older-resume
 touch "$counter"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
 
-[project]
-name = "failed-prefix-older-resume"
-
-[build]
-members = ["src"]
-TOML
-
-# counted_tac counts the times it runs, so a resume shows which steps it reran.
 cat > "$project/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -161,12 +151,10 @@ compare() {
   echo "$name: verdict $verdict_newest; steps rerun from the newest prefix $newest_ran, from the older $older_ran"
 }
 
-# A check that fails later than either prefix.
 edit 'FAIL_TAC "newest failure"' 'counted_tac >> FAIL_TAC "later failure"'
 compare later fail
 require_grep "later failure" "$tmpdir/later-from-older.log"
 
-# A check whose proof now finishes: the theory it exports is the same too.
 edit 'counted_tac >> FAIL_TAC "later failure"' 'ACCEPT_TAC (REFL ``3``)'
 compare passing pass
 require_grep "ATheory built" "$tmpdir/passing-from-older.log"

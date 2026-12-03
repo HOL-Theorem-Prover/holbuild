@@ -595,3 +595,26 @@ if (cd "$project" && "$HOLBUILD_BIN" gc --clean-only --cache-only) > "$tmpdir/ba
   exit 1
 fi
 require_grep "mutually exclusive" "$tmpdir/bad-flags.log"
+
+if [[ $(uname -s) == Linux ]]; then
+  command -v strace > /dev/null || { echo "strace is required" >&2; exit 1; }
+  for size in 20 2000; do
+    lease_cache=$tmpdir/lease-cache-$size
+    store=$lease_cache/checkpoint-store
+    mkdir -p "$store"/{first,second}
+    touch -d '2 days ago' "$store"/{first,second}
+    python3 - "$store" "$size" <<'PYSEED'
+from pathlib import Path
+import sys
+
+store = Path(sys.argv[1])
+for n in range(int(sys.argv[2])):
+    (store / f"unused-{n}.lease").touch()
+PYSEED
+    strace -f -qq -s 0 -y -e trace=%file -o "$tmpdir/lease-$size.trace" \
+      "$HOLBUILD_BIN" --cache-dir "$lease_cache" gc --cache-only --retention-days 1 \
+      > "$tmpdir/lease-$size.log" 2>&1
+    require_grep '^checkpoint store gc: removed families=2$' "$tmpdir/lease-$size.log"
+    require_no_grep 'stat[^[:space:]]*(.*unused-[0-9][0-9]*\.lease"' "$tmpdir/lease-$size.trace"
+  done
+fi

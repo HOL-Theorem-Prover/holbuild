@@ -6,25 +6,30 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 tmpdir=$(make_temp_dir)
 ring_server_pids=()
 cleanup() {
-  [[ -z "${server_pid:-}" ]] || kill "$server_pid" 2>/dev/null || true
-  [[ -z "${tls_server_pid:-}" ]] || kill "$tls_server_pid" 2>/dev/null || true
-  for pid in "${ring_server_pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  cleanup_pids TERM "${server_pid:-}" "${tls_server_pid:-}" ${ring_server_pids[@]+"${ring_server_pids[@]}"}
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
 
-# An HTTP/1.1 server, so libcurl keeps its connection open between requests.
-# Every request must carry the test credentials; /slow answers after 3 s,
-# /trickle sends its 6-byte body a byte every 0.5 s,
-# /gated once the file gate-release exists in the test directory (writing
-# gate-event there on arrival), /missing with 404 and /error with 500, and
-# PUT /store/<name> keeps a body that GET /store/<name> returns,
-# /connections returns how many connections the server has accepted, and
-# HEAD answers 200 with Content-Length -1.
+read_server_port() {
+  local port_file=$1 description=$2
+  for _ in {1..100}; do
+    [[ -s "$port_file" ]] && break
+    sleep 0.01
+  done
+  [[ -s "$port_file" ]] || {
+    echo "$description did not start" >&2
+    return 1
+  }
+  cat "$port_file"
+}
+
+# HTTP/1.1 keeps connections open for reuse. The slow, trickle and gated routes exercise stalled and active transfers.
 cat > "$tmpdir/server.py" <<'PY'
 import base64
 import http.server
@@ -64,19 +69,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
             time.sleep(3)
             self.reply(200, b"ok\n")
         elif self.path == "/trickle":
+            chunk = b"x" * 4096
+            chunks = 32
             try:
                 self.send_response(200)
-                self.send_header("Content-Length", "6")
+                self.send_header("Content-Length", str(len(chunk) * chunks))
                 self.end_headers()
-                for byte in b"slow!\n":
-                    self.wfile.write(bytes([byte]))
-                    self.wfile.flush()
-                    time.sleep(0.5)
+                for _ in range(chunks):
+                    time.sleep(0.1)
+                    self.wfile.write(chunk)
             except (BrokenPipeError, ConnectionResetError):
                 pass
         elif self.path == "/gated":
+            deadline = time.monotonic() + 15
+            release = test_dir / "gate-release"
             (test_dir / "gate-event").write_text("arrived\n")
-            while not (test_dir / "gate-release").exists():
+            while not release.exists():
+                if time.monotonic() >= deadline:
+                    self.reply(504, b"GC did not release the transfer\n")
+                    return
                 time.sleep(0.01)
             self.reply(200, b"ok\n")
         elif self.path == "/missing":
@@ -111,7 +122,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+class Server(http.server.ThreadingHTTPServer):
+    request_queue_size = 1024
+
+server = Server(("127.0.0.1", 0), Handler)
 pathlib.Path(sys.argv[1]).write_text(str(server.server_address[1]))
 server.serve_forever()
 PY
@@ -137,15 +151,8 @@ print(sum(link.startswith("socket:[") and link[8:-1] in inodes for link in links
 PY
 python3 "$tmpdir/server.py" "$tmpdir/port" "$tmpdir" &
 server_pid=$!
-for _ in {1..100}; do
-  [[ -s "$tmpdir/port" ]] && break
-  sleep 0.01
-done
-[[ -s "$tmpdir/port" ]] || {
-  echo "test HTTP server did not start" >&2
-  exit 1
-}
-HTTP_TEST_URL="http://127.0.0.1:$(< "$tmpdir/port")"
+port=$(read_server_port "$tmpdir/port" "test HTTP server")
+HTTP_TEST_URL="http://127.0.0.1:$port"
 export HTTP_TEST_URL HTTP_TEST_DIR=$tmpdir
 
 # Eight more servers, as the nodes of a cache ring.
@@ -155,15 +162,8 @@ for node in {1..8}; do
   ring_server_pids+=($!)
 done
 for node in {1..8}; do
-  for _ in {1..100}; do
-    [[ -s "$tmpdir/ring-port-$node" ]] && break
-    sleep 0.01
-  done
-  [[ -s "$tmpdir/ring-port-$node" ]] || {
-    echo "ring test HTTP server $node did not start" >&2
-    exit 1
-  }
-  HTTP_TEST_RING_URLS+=" http://127.0.0.1:$(< "$tmpdir/ring-port-$node")"
+  port=$(read_server_port "$tmpdir/ring-port-$node" "ring test HTTP server $node")
+  HTTP_TEST_RING_URLS+=" http://127.0.0.1:$port"
 done
 export HTTP_TEST_RING_URLS
 
@@ -215,15 +215,8 @@ server.serve_forever()
 PY
 python3 "$tmpdir/tls-server.py" "$tmpdir/tls-port" "$tmpdir" &
 tls_server_pid=$!
-for _ in {1..100}; do
-  [[ -s "$tmpdir/tls-port" ]] && break
-  sleep 0.01
-done
-[[ -s "$tmpdir/tls-port" ]] || {
-  echo "test HTTPS server did not start" >&2
-  exit 1
-}
-HTTPS_TEST_URL="https://127.0.0.1:$(< "$tmpdir/tls-port")"
+port=$(read_server_port "$tmpdir/tls-port" "test HTTPS server")
+HTTPS_TEST_URL="https://127.0.0.1:$port"
 export HTTPS_TEST_URL
 
 cat > "$tmpdir/http-test.sml" <<'SML'
@@ -340,7 +333,7 @@ val _ = assert "the handle works after a timeout"
 (* The timeout bounds a stall, not the transfer: a body that keeps arriving
    for longer than it completes. *)
 val _ = assert "a transfer that keeps moving outlasts the timeout"
-               (HolbuildHttp.get {url = url ^ "/trickle", dst = dir ^ "/trickle.out", timeout = 1}
+               (HolbuildHttp.get {url = url ^ "/trickle", dst = dir ^ "/trickle.out", timeout = 2}
                 = HolbuildHttp.Response 200)
 
 (* Concurrent requests share the pool without mixing up transfers: each of
@@ -352,6 +345,8 @@ val results_mutex = Mutex.mutex ()
 val failures = ref [] : string list ref
 val finished = ref 0
 fun record f = (Mutex.lock results_mutex; f (); Mutex.unlock results_mutex)
+fun describe_result (HolbuildHttp.Response status) = "HTTP " ^ Int.toString status
+  | describe_result (HolbuildHttp.Failed message) = message
 fun client thread =
   let
     fun request i =
@@ -367,7 +362,8 @@ fun client thread =
         if put = HolbuildHttp.Response 201 andalso get = HolbuildHttp.Response 200
            andalso read_file dst = "body " ^ name ^ "\n"
         then ()
-        else record (fn () => failures := name :: !failures)
+        else record (fn () =>
+          failures := (name ^ " PUT " ^ describe_result put ^ ", GET " ^ describe_result get) :: !failures)
       end
   in
     List.app request (List.tabulate (25, fn i => i))
@@ -496,22 +492,20 @@ val _ =
     end
   else ()
 
-(* A transfer waiting on a response must not hold up another thread's GC.
-   The server holds /gated until gate-release exists. *)
-val gated_done = ref false
+(* The server can reply successfully only after GC releases the transfer. *)
+val gated_result = ref NONE : HolbuildHttp.result option ref
 val _ = Thread.fork (fn () =>
-          ((ignore (HolbuildHttp.get {url = url ^ "/gated", dst = dir ^ "/gated.out", timeout = 30})
-            handle _ => ());
-           gated_done := true), [])
+          gated_result := SOME
+            (HolbuildHttp.get {url = url ^ "/gated", dst = dir ^ "/gated.out", timeout = 30}
+             handle e => HolbuildHttp.Failed (General.exnMessage e)), [])
 val _ = wait_for "the gated request" (fn () => OS.FileSys.access (dir ^ "/gate-event", [])) (in_10s ())
-val start = Time.now ()
 val _ = PolyML.fullGC ()
-val gc_time = Time.- (Time.now (), start)
-val _ = assert "the gated transfer is still running during the GC" (not (!gated_done))
+val _ = assert "the gated transfer is still running during the GC" (not (isSome (!gated_result)))
 val _ = write_file (dir ^ "/gate-release") ""
-val _ = assert ("GC waited " ^ Time.toString gc_time ^ " s for the transfer")
-               (Time.< (gc_time, Time.fromMilliseconds 1000))
-val _ = wait_for "the gated transfer" (fn () => !gated_done) (in_10s ())
+val _ = wait_for "the gated transfer" (fn () => isSome (!gated_result)) (in_10s ())
+val reply = valOf (!gated_result)
+val _ = assert ("the transfer failed while waiting for GC: " ^ describe_result reply)
+               (reply = HolbuildHttp.Response 200 andalso read_file (dir ^ "/gated.out") = "ok\n")
 
 (* CA settings come from the environment variables the curl command reads,
    with its precedence. *)
@@ -627,29 +621,9 @@ wait "$server_pid" "${ring_server_pids[@]}" 2>/dev/null || true
 server_pid=
 ring_server_pids=()
 
-# When libcurl can't be used, a build says why once and makes its requests
-# with the curl command: a first build publishes to the remote cache and a
-# second, with an empty local cache, restores from it.
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "remote-cache-libcurl-test"
-
-[build]
-members = ["src"]
-TOML
-cat > "$project/src/AScript.sml" <<'SML'
-Theory A
-Ancestors bool
-
-Theorem a_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+write_simple_project "$project" remote-cache-libcurl-test
+write_action_theorem "$project" A bool a_thm 'simp[]'
 printf 'connect-timeout = 10\n' > "$tmpdir/connect-timeout.curl"
 
 build_with_curl_command() {
@@ -688,9 +662,7 @@ build_with_curl_command no-asynchdns "libcurl .* has no asynchronous DNS resolve
 build_with_curl_command other-config-option "curl config .*: unsupported option connect-timeout" \
   HOLBUILD_REMOTE_CACHE_CURL_CONFIG="$tmpdir/connect-timeout.curl"
 
-# Through libcurl, a build takes its credentials from the curl config named
-# in .holconfig.toml: a first build publishes to a remote cache that requires
-# them and a second, with an empty local cache, restores from it.
+# The cache requires the credentials named in .holconfig.toml.
 mkdir -p "$tmpdir/no-curl"
 cat > "$tmpdir/no-curl/curl" <<'SH'
 #!/usr/bin/env bash

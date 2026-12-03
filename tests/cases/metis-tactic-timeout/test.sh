@@ -23,15 +23,8 @@ trap cleanup EXIT
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 use_case_cache "$tmpdir/cache"
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "metis-timeout"
-
-[build]
-members = ["src"]
+write_simple_project "$project" metis-timeout
+cat >> "$project/holproject.toml" <<'TOML'
 tactic_timeout = 1.0
 TOML
 

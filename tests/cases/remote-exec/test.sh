@@ -222,6 +222,7 @@ require_grep "BTheory restored from cache" "$tmpdir/attach.log"
 refute_grep "Theory built" "$tmpdir/attach.log"
 [[ $(grep -c '^POST' "$state/requests.log") -eq 2 ]] || { cat "$state/requests.log" >&2; exit 1; }
 
+# Remote-only retries to let a restarting coordinator recover before exiting 75.
 write_theories three
 run unreachable-only 75 build --remote-exec "$unreachable" --remote-only BTheory
 require_grep "remote execution: could not reach the coordinator at $unreachable" "$tmpdir/unreachable-only.log"
@@ -1091,31 +1092,11 @@ rm "$state/keep-going"
 : > "$state/results"
 : > "$tmpdir/worker.log"
 
-# A proof that fails on a worker: the build restores what the workers
-# finished, reports the failure from the worker's build log, and exits 1
-# without running HOL locally.  A <- B, with B's proof broken.
+# A <- B, with B's proof broken on the worker.
 project=$tmpdir/proof
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rxp"
-
-[build]
-members = ["src"]
-TOML
-# write_broken STAMP: A proves, B doesn't.
+write_simple_project "$project" rxp
 write_broken() {
-  cat > "$project/src/AScript.sml" <<SML
-Theory A
-Ancestors bool
-
-Theorem a_thm:
-  T
-Proof
-  simp[] (* $1 *)
-QED
-SML
+  write_action_theorem "$project" A bool a_thm "simp[] (* $1 *)"
   cat > "$project/src/BScript.sml" <<SML
 Theory B
 Ancestors A
@@ -1127,23 +1108,20 @@ Proof
 QED
 SML
 }
-# The theory builds a run starts: a local build would run HOL here.
 local_hol_runs() { grep -c "kind=run_in_dir_to_file" "$1" || true; }
 write_broken one
 : > "$tmpdir/server/requests.log"
 HOLBUILD_TIMING_DETAIL=fine HOLBUILD_TIMING_LOG=$tmpdir/proof.timing run proof 1 build --remote-exec "$coordinator" BTheory
 batch=$(sed -n 's/^holbuild: remote batch //p' "$tmpdir/proof.log")
-b_key=$(awk '$1 == "action" && $5 == "rxp:BTheory" { print $2 }' "$state/$batch.batch")
-log_sha=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$state/result-$b_key")
+b_key=$(action_field "$state/$batch.batch" rxp:BTheory 2)
+log_sha=$(result_log_hash "$state/result-$b_key")
 require_grep "remote rxp:BTheory: failed (proof), log /cas/$log_sha" "$tmpdir/proof.log"
 require_grep "remote execution: batch $batch failed: an action failed; remote workers finished 1 of 2 theories" "$tmpdir/proof.log"
 require_grep "ATheory restored from cache" "$tmpdir/proof.log"
 require_grep "proof failed on a remote worker while building BTheory" "$tmpdir/proof.log"
-# What only B's log yields: where the proof failed, and its goal.
 require_grep "^theorem: b_thm (line 4)$" "$tmpdir/proof.log"
 require_grep "^> 7 |   simp\[\] (\* one \*)$" "$tmpdir/proof.log"
 require_grep 'Failed to prove theorem "b_thm"' "$tmpdir/proof.log"
-# The diagnostic prints once, as the failure arrives; the error at exit names it.
 [[ $(grep -c "^theorem: b_thm (line 4)$" "$tmpdir/proof.log") -eq 1 ]] || { cat "$tmpdir/proof.log" >&2; exit 1; }
 require_grep "^holbuild: proof failed on a remote worker while building BTheory: theorem b_thm (line 4): .*(full diagnostic above)$" \
   "$tmpdir/proof.log"
@@ -1154,14 +1132,11 @@ refute_grep "Theory built\|building locally" "$tmpdir/proof.log"
 [[ $(local_hol_runs "$tmpdir/proof.timing") -eq 0 ]] || { cat "$tmpdir/proof.timing" >&2; exit 1; }
 # B is looked up once before the batch and once by its worker; the restore
 # after the batch doesn't look it up again, since it failed.
-b_ac=$(awk '$1 == "action" && $5 == "rxp:BTheory" { print $3 }' "$state/$batch.batch")
+b_ac=$(action_field "$state/$batch.batch" rxp:BTheory 3)
 [[ $(grep -c "^GET /ac/$b_ac$" "$tmpdir/server/requests.log") -eq 2 ]] ||
   { echo "BTheory looked up after its batch failed:" >&2; cat "$tmpdir/server/requests.log" >&2; exit 1; }
-# The report needs only where B's proofs are, not their checkpoints.
 refute_grep "build\.exec\.node\.\(proof_ir_plan\|checkpoint_specs\)" "$tmpdir/proof.timing"
 
-# --remote-only reports it the same way: a local build wouldn't help, so
-# the exit status is 1, not 75.
 write_broken one-only
 run proof-only 1 build --remote-exec "$coordinator" --remote-only BTheory
 require_grep "proof failed on a remote worker while building BTheory" "$tmpdir/proof-only.log"
@@ -1169,31 +1144,27 @@ require_grep "^theorem: b_thm (line 4)$" "$tmpdir/proof-only.log"
 # The same edit again, its spec gone from the remote cache meanwhile: the
 # export uploads the spec again, though the remote ledger knows its hash.
 batch=$(sed -n 's/^holbuild: remote batch //p' "$tmpdir/proof-only.log")
-b_spec=$(awk '$1 == "action" && $5 == "rxp:BTheory" { print $4 }' "$state/$batch.batch")
+b_spec=$(action_field "$state/$batch.batch" rxp:BTheory 4)
 rm "$remote_root/cas/$b_spec"
 run proof-only-again 1 build --remote-exec "$coordinator" --remote-only BTheory
 require_grep "proof failed on a remote worker while building BTheory" "$tmpdir/proof-only-again.log"
 [[ -f "$remote_root/cas/$b_spec" ]] || { echo "the export did not upload the spec again" >&2; exit 1; }
 
-# An action the batch deadline stopped: the log its worker uploaded as it
-# stopped, which arrives after the action's cancellation, is printed and
-# restored, as a failed action's is.
+# The worker uploads its log after the deadline cancellation.
 write_broken deadline
 touch "$state/deadline"
 run deadline-only 75 build --remote-exec "$coordinator" --remote-only BTheory
 rm "$state/deadline"
 batch=$(sed -n 's/^holbuild: remote batch //p' "$tmpdir/deadline-only.log")
-b_key=$(awk '$1 == "action" && $5 == "rxp:BTheory" { print $2 }' "$state/$batch.batch")
-log_sha=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$state/result-$b_key")
+b_key=$(action_field "$state/$batch.batch" rxp:BTheory 2)
+log_sha=$(result_log_hash "$state/result-$b_key")
 require_grep "remote rxp:BTheory: cancelled (deadline: still running after 12 h)" "$tmpdir/deadline-only.log"
 require_grep "remote rxp:BTheory: failed (deadline), log /cas/$log_sha" "$tmpdir/deadline-only.log"
 require_grep "batch $batch failed: deadline: still running after 12 h" "$tmpdir/deadline-only.log"
 [[ $(sha256sum < "$project/.holbuild/logs/current/rxp/BTheory/build.log" | cut -d' ' -f1) == "$log_sha" ]] ||
   { echo "the deadline-stopped theory's worker log was not restored" >&2; exit 1; }
 
-# An attached batch someone cancelled while an action ran: what the action's
-# worker printed up to then, in the log it uploaded as it stopped, is printed
-# and restored, though nothing failed; nothing is submitted again.
+# Cancel while the attached batch still has an action running.
 write_broken stopped
 run stopped-detach 0 build --remote-exec "$coordinator" --detach BTheory
 batch=$(sed -n 's/^holbuild: remote batch //p' "$tmpdir/stopped-detach.log")
@@ -1201,8 +1172,8 @@ posts=$(grep -c '^POST' "$state/requests.log")
 touch "$state/stopped"
 run stopped-only 1 build --remote-exec "$coordinator" --remote-only --attach "$batch" BTheory
 rm "$state/stopped"
-b_key=$(awk '$1 == "action" && $5 == "rxp:BTheory" { print $2 }' "$state/$batch.batch")
-log_sha=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$state/result-$b_key")
+b_key=$(action_field "$state/$batch.batch" rxp:BTheory 2)
+log_sha=$(result_log_hash "$state/result-$b_key")
 require_grep "remote rxp:BTheory: cancelled, log /cas/$log_sha" "$tmpdir/stopped-only.log"
 require_grep "child log tail ---" "$tmpdir/stopped-only.log"
 require_grep "b_thm" "$tmpdir/stopped-only.log"
@@ -1279,8 +1250,8 @@ run recorded-first 0 build --remote-exec "$coordinator" --detach BTheory
 first=$(sed -n 's/^holbuild: remote batch //p' "$tmpdir/recorded-first.log")
 run recorded-second 0 build --remote-exec "$coordinator" --detach BTheory
 second=$(sed -n 's/^holbuild: remote batch //p' "$tmpdir/recorded-second.log")
-b_key=$(awk '$1 == "action" && $5 == "rxp:BTheory" { print $2 }' "$state/$first.batch")
-[[ $first != "$second" && $b_key == $(awk '$1 == "action" && $5 == "rxp:BTheory" { print $2 }' "$state/$second.batch") ]] ||
+b_key=$(action_field "$state/$first.batch" rxp:BTheory 2)
+[[ $first != "$second" && $b_key == $(action_field "$state/$second.batch" rxp:BTheory 2) ]] ||
   { echo "wanted two batches of one action, got $first and $second" >&2; exit 1; }
 recorded() { # BATCH MARKER: BATCH ended cancelled, BTheory stopped with a log saying MARKER
   printf '%s\n' "$2" > "$tmpdir/$2.log"
@@ -1315,28 +1286,14 @@ require_grep "remote execution: batch $first cancelled" "$tmpdir/recorded-attach
 # cancelled it, the build prints the failed action's log as well as the
 # stopped one's, and runs, cancels and submits nothing.
 genpkg=$tmpdir/genpkg
-mkdir -p "$genpkg/src"
-cat > "$genpkg/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rxgenpkg"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$genpkg" rxgenpkg
 cp "$generated/src/GenScript.sml" "$genpkg/src/"
 git -C "$genpkg" init -q
 git -C "$genpkg" add .
 git -C "$genpkg" -c user.name=t -c user.email=t@t commit -q -m gen
 dependent=$tmpdir/dependent
-mkdir -p "$dependent/src"
-cat > "$dependent/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rxdependent"
-
-[build]
-members = ["src"]
+write_simple_project "$dependent" rxdependent
+cat >> "$dependent/holproject.toml" <<TOML
 
 [dependencies.rxgenpkg]
 git = "$genpkg"
@@ -1376,24 +1333,11 @@ require_grep "^GET /v1/batches/depgen/events" "$state/requests.log"
 refute_grep "^POST" "$state/requests.log"
 [[ $(grep -c . "$state/ran" || true) -eq $ran_before ]] || { echo "the attach ran a worker" >&2; cat "$state/ran" >&2; exit 1; }
 
-# A static error and a tactic timeout are reported from the worker's log too.
-write_failing_b() {
-  cat > "$project/src/BScript.sml" <<SML
-Theory B
-Ancestors A
-
-Theorem b_thm:
-  T
-Proof
-  $1
-QED
-SML
-}
-write_failing_b "simp[] >> no_such_tactic"
+write_action_theorem "$project" B A b_thm "simp[] >> no_such_tactic"
 run proof-static 1 build --remote-exec "$coordinator" --remote-only BTheory
 require_grep "proof failed on a remote worker while building BTheory" "$tmpdir/proof-static.log"
 require_grep "no_such_tactic" "$tmpdir/proof-static.log"
-write_failing_b "REPEAT ALL_TAC"
+write_action_theorem "$project" B A b_thm "REPEAT ALL_TAC"
 run proof-timeout 1 build --remote-exec "$coordinator" --remote-only --tactic-timeout 1 BTheory
 require_grep "tactic timed out on a remote worker while building BTheory" "$tmpdir/proof-timeout.log"
 require_grep "^theorem: b_thm (line 4)$" "$tmpdir/proof-timeout.log"
@@ -1402,16 +1346,7 @@ require_grep "^theorem: b_thm (line 4)$" "$tmpdir/proof-timeout.log"
 # the failed theory locally, which fails on the same proof: not C, which
 # doesn't need B and which the batch, failed at B, didn't finish.
 write_broken two
-cat > "$project/src/CScript.sml" <<SML
-Theory C
-Ancestors bool
-
-Theorem c_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+write_action_theorem "$project" C bool c_thm 'simp[]'
 touch "$state/drop-log"
 HOLBUILD_TIMING_LOG=$tmpdir/proof-nolog.timing run proof-nolog 1 build --remote-exec "$coordinator" BTheory CTheory
 rm "$state/drop-log"
@@ -1427,16 +1362,7 @@ refute_grep "on a remote worker\|CTheory built" "$tmpdir/proof-nolog.log"
 # alone): the build still fails, since B failed remotely and its child C
 # wasn't built.
 write_broken two
-cat > "$project/src/CScript.sml" <<SML
-Theory C
-Ancestors B
-
-Theorem c_thm:
-  T
-Proof
-  ACCEPT_TAC b_thm
-QED
-SML
+write_action_theorem "$project" C B c_thm 'ACCEPT_TAC b_thm'
 cat > "$state/heal" <<SML
 Theory B
 Ancestors A
@@ -1456,21 +1382,10 @@ require_grep "BTheory built" "$tmpdir/proof-nolog-healed.log"
 require_grep "BTheory failed remotely: proof" "$tmpdir/proof-nolog-healed.log"
 refute_grep "CTheory built" "$tmpdir/proof-nolog-healed.log"
 write_broken two
-cat > "$project/src/CScript.sml" <<SML
-Theory C
-Ancestors bool
+write_action_theorem "$project" C bool c_thm 'simp[]'
 
-Theorem c_thm:
-  T
-Proof
-  simp[]
-QED
-SML
-
-# B's diagnostic prints as soon as the batch reports B failed, while the rest
-# of the batch runs (the stub holds the stream after B, before C), and a build
-# stopped then still records the failure and when it was seen.  It runs the
-# binary itself, not the suite's timing wrapper, for its own PID's record.
+# Hold the event stream between B's failure and C. Run the binary directly
+# so the plan record belongs to the PID we signal.
 sed -i 's/(\* two \*)/(* early *)/' "$project/src/BScript.sml"
 touch "$state/hold"
 (cd "$project" && HOLBUILD_COMMAND_RECORD=$tmpdir/early.json exec env HOLBUILD_COMMAND_RECORD_PID=$BASHPID \
@@ -1527,7 +1442,6 @@ PY
 write_broken json
 run proof-json 1 --json build --remote-exec "$coordinator" --remote-only BTheory CTheory
 json_events proof-json $'node_finished ATheory\nnode_failed BTheory proof_failure b_thm\nerror'
-# So is a failure other than a proof's, which --remote-only builds nothing for.
 write_broken json-memory
 echo rxp:BTheory > "$state/memory-failure"
 run memory-json 75 --json build --remote-exec "$coordinator" --remote-only BTheory CTheory
@@ -1547,15 +1461,7 @@ json_events follow-json $'node_finished ATheory\nnode_finished BTheory\nbuild_fi
 # so the batch is resubmitted with it and its dependents, whose workers
 # rebuild it and replace its entry.
 nondet=$tmpdir/nondet
-mkdir -p "$nondet/src"
-cat > "$nondet/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rxnd"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$nondet" rxnd
 cat > "$nondet/src/NScript.sml" <<'SML'
 Theory N
 Ancestors bool
@@ -1563,23 +1469,11 @@ Ancestors bool
 val _ = save_thm ("n" ^ LargeInt.toString (Time.toMicroseconds (Time.now ())), TRUTH);
 SML
 for theory in M:N P:M; do
-  cat > "$nondet/src/${theory%%:*}Script.sml" <<SML
-Theory ${theory%%:*}
-Ancestors ${theory##*:}
-
-Theorem ${theory%%:*}_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+  write_action_theorem "$nondet" "${theory%%:*}" "${theory##*:}" "${theory%%:*}_thm" 'simp[]'
 done
-hn() {
-  (cd "$nondet" && "$HOLBUILD_BIN" --remote-cache "$remote_url" "$@")
-}
-n_ac=$(hn action-spec MTheory | awk '$1 == "action" && $5 == "rxnd:NTheory" { print $3 }')
+n_ac=$(project=$nondet hb action-spec MTheory | action_field - rxnd:NTheory 3)
 [[ -n $n_ac ]] || { echo "no action for NTheory" >&2; exit 1; }
-hn build MTheory > "$tmpdir/nondet-first.log" 2>&1 || { cat "$tmpdir/nondet-first.log" >&2; exit 1; }
+project=$nondet hb build MTheory > "$tmpdir/nondet-first.log" 2>&1 || { cat "$tmpdir/nondet-first.log" >&2; exit 1; }
 rm "$remote_root/ac/$n_ac"
 # A fresh copy of the project, with a cache of its own, builds NTheory again.
 mkdir -p "$tmpdir/nondet-again"
@@ -1594,7 +1488,7 @@ cp -r "$nondet/src" "$nondet/holproject.toml" "$tmpdir/nondet-client/"
 nondet=$tmpdir/nondet-client
 link_hol_toolchain_cache "$tmpdir/nondet-client-cache"
 HOLBUILD_CACHE=$tmpdir/nondet-client-cache HOLBUILD_CACHE_TRACE=1 \
-  hn build --remote-exec "$coordinator" --remote-only PTheory \
+  project=$nondet hb build --remote-exec "$coordinator" --remote-only PTheory \
   > "$tmpdir/nondet.log" 2>&1 || { cat "$tmpdir/nondet.log" "$tmpdir/worker.log" >&2; exit 1; }
 require_grep "failed: resubmit: .*; resubmitting with 2 theories rebuilt or rechecked" "$tmpdir/nondet.log"
 # The first batch copied MTheory's unusable entry into the local cache, which
@@ -1655,7 +1549,7 @@ copy_nondet stale-build-remote rxnv
 in_copy stale-build-remote --remote-cache "$remote_url" build NTheory > "$tmpdir/stale-build-remote.log" 2>&1 ||
   { cat "$tmpdir/stale-build-remote.log" >&2; exit 1; }
 m_ac=$(in_copy stale-build-remote --remote-cache "$remote_url" action-spec PTheory |
-  awk '$1 == "action" && $5 == "rxnv:MTheory" { print $3 }')
+  action_field - rxnv:MTheory 3)
 [[ -n $m_ac ]] || { echo "no action for MTheory" >&2; exit 1; }
 copy_nondet stale-build-client rxnv
 in_copy stale-build-client --remote-cache "$remote_url" build --remote-exec "$coordinator" --remote-only PTheory \
@@ -1670,7 +1564,7 @@ require_file "$remote_root/ac/$m_ac"
 # then MTheory, which doesn't fit the remote's NTheory as above.
 copy_nondet twice-remote rxnt
 n_ac=$(in_copy twice-remote --remote-cache "$remote_url" action-spec MTheory |
-  awk '$1 == "action" && $5 == "rxnt:NTheory" { print $3 }')
+  action_field - rxnt:NTheory 3)
 [[ -n $n_ac ]] || { echo "no action for NTheory" >&2; exit 1; }
 in_copy twice-remote --remote-cache "$remote_url" build MTheory > "$tmpdir/twice-remote.log" 2>&1 ||
   { cat "$tmpdir/twice-remote.log" >&2; exit 1; }
@@ -1690,7 +1584,6 @@ in_copy twice-client --remote-cache "$remote_url" build --remote-exec "$coordina
 require_grep "still missing blob $p_source after 3 attempts; .*; resubmitting$" "$tmpdir/twice.log"
 require_grep "still missing theory .*; resubmitting with 2 theories rebuilt or rechecked" "$tmpdir/twice.log"
 require_grep "remote execution: remote workers finished 2 of 2 theories" "$tmpdir/twice.log"
-# Each resubmission is a new batch, under an id of its own.
 [[ $(wc -l < "$state/submitted-ids") -eq 3 && $(sort -u "$state/submitted-ids" | wc -l) -eq 3 ]] ||
   { cat "$state/submitted-ids" >&2; exit 1; }
 
@@ -1704,16 +1597,7 @@ for theory in N O; do
   sed "s/^Theory N$/Theory $theory/" "$tmpdir/nondet/src/NScript.sml" > "$two/src/${theory}Script.sml"
 done
 for theory in M:N Q:O "P:M Q"; do
-  cat > "$two/src/${theory%%:*}Script.sml" <<SML
-Theory ${theory%%:*}
-Ancestors ${theory##*:}
-
-Theorem ${theory%%:*}_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+  write_action_theorem "$two" "${theory%%:*}" "${theory##*:}" "${theory%%:*}_thm" 'simp[]'
 done
 for copy in two-again two-client; do
   mkdir -p "$tmpdir/$copy"
@@ -1743,16 +1627,7 @@ three=$tmpdir/three-first
 mkdir -p "$three/src"
 sed 's/^name = "rxnd"/name = "rxn3"/' "$tmpdir/nondet/holproject.toml" > "$three/holproject.toml"
 for theory in N:bool O:bool M:N "P:M O"; do
-  cat > "$three/src/${theory%%:*}Script.sml" <<SML
-Theory ${theory%%:*}
-Ancestors ${theory##*:}
-
-Theorem ${theory%%:*}_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+  write_action_theorem "$three" "${theory%%:*}" "${theory##*:}" "${theory%%:*}_thm" 'simp[]'
 done
 mkdir -p "$tmpdir/three-client"
 cp -r "$three/src" "$three/holproject.toml" "$tmpdir/three-client/"
@@ -1775,21 +1650,15 @@ resubmitted=$(sed -n 's/^holbuild: remote batch //p' "$tmpdir/three.log" | tail 
 [[ $(awk '$1 == "action" { print $5 }' "$state/$resubmitted.batch" | sort | tr '\n' ' ') == "rxn3:NTheory rxn3:OTheory rxn3:PTheory " ]] ||
   { echo "resubmitted batch $resubmitted:" >&2; cat "$state/$resubmitted.batch" >&2; exit 1; }
 # P waits on N through the cached M.
-key_of() { awk -v theory="$1" '$1 == "action" && $5 == theory { print $2 }' "$state/$resubmitted.batch"; }
-require_grep "^edge $(key_of rxn3:PTheory) $(key_of rxn3:NTheory)$" "$state/$resubmitted.batch"
+p_key=$(action_field "$state/$resubmitted.batch" rxn3:PTheory 2)
+n_key=$(action_field "$state/$resubmitted.batch" rxn3:NTheory 2)
+require_grep "^edge $p_key $n_key$" "$state/$resubmitted.batch"
 require_grep "PTheory restored from cache" "$tmpdir/three.log"
 
 # A warm client's forced target must still run on a warm worker, while its
 # ancestor stays cached. The log must be from that execution, not a local HOL.
 project=$tmpdir/force-project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rxf"
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" rxf
 write_theories forced-traced
 cat > "$project/src/helperLib.sml" <<'SML'
 structure helperLib = struct val verdict = "remote execution verdict: PASS\n" end
@@ -1812,7 +1681,7 @@ batch=$(sed -n 's/^holbuild: remote batch //p' "$tmpdir/force-target.log")
 key=$(awk '$1 == "action" { print $2 }' "$state/$batch.batch")
 spec=$(awk '$1 == "action" { print $4 }' "$state/$batch.batch")
 require_grep '^option force=true$' "$remote_root/cas/$spec"
-log_sha=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$state/result-$key")
+log_sha=$(result_log_hash "$state/result-$key")
 local_log=$project/.holbuild/logs/current/rxf/BTheory/build.log
 [[ -n $log_sha && $(sha256sum < "$local_log" | cut -d' ' -f1) == "$log_sha" ]] ||
   { echo "forced log is not the worker's log" >&2; exit 1; }
@@ -1853,7 +1722,7 @@ for flag in --trace-steps --goalfrag-trace; do
   cmp "$local_log" "$project/.holbuild/logs/current/rxf/BTheory/proof-trace.log"
   [[ $(local_hol_runs "$tmpdir/trace-target.timing") -eq 0 ]] || { cat "$tmpdir/trace-target.timing" >&2; exit 1; }
   batch=$(sed -n 's/^holbuild: remote batch //p' "$tmpdir/trace-target.log")
-  spec=$(awk '$1 == "action" && $5 == "rxf:BTheory" { print $4 }' "$state/$batch.batch")
+  spec=$(action_field "$state/$batch.batch" rxf:BTheory 4)
   require_grep '^option trace-steps=true$' "$remote_root/cas/$spec"
 done
 rm "$state/share-heaps"
@@ -1921,14 +1790,7 @@ rm "$state/drop-success-log"
 # An outage fetching an ordinary ancestor's optional log must not discard
 # the forced target's result or require local HOL execution.
 project=$tmpdir/optional-log-project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rxoptional"
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" rxoptional
 write_theories optional-log-outage
 touch "$state/optional-log-outage"
 HOLBUILD_TIMING_LOG=$tmpdir/optional-log.timing run optional-log 0 build --remote-exec "$coordinator" --remote-only --force=theory BTheory
@@ -1942,16 +1804,9 @@ rm "$state/optional-log-outage"
 # worker finds built and reports with no log.  A's log from the first batch
 # must still reach logs/current.
 project=$tmpdir/resubmit-logs-project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rxresubmitlogs"
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" rxresubmitlogs
 write_theories resubmit-logs
-a_key=$(hb action-spec BTheory | awk '$1 == "action" && $5 == "rxresubmitlogs:ATheory" { print $2 }')
+a_key=$(hb action-spec BTheory | action_field - rxresubmitlogs:ATheory 2)
 [[ -n $a_key ]] || { echo "no action for ATheory" >&2; exit 1; }
 echo "rxresubmitlogs:BTheory theory $a_key" > "$state/fail-missing"
 : > "$state/results"
@@ -1968,7 +1823,7 @@ require_grep "Theory \"A\" took" "$project/.holbuild/logs/current/rxresubmitlogs
 # holds, out of the second batch; A's log still comes from the first.
 write_theories resubmit-logs-left-out
 rm -rf "$project/.holbuild/logs/current"
-b_key=$(hb action-spec BTheory | awk '$1 == "action" && $5 == "rxresubmitlogs:BTheory" { print $2 }')
+b_key=$(hb action-spec BTheory | action_field - rxresubmitlogs:BTheory 2)
 echo "rxresubmitlogs:BTheory theory $b_key" > "$state/fail-missing"
 : > "$state/results"
 run resubmit-logs-left-out 0 build --remote-exec "$coordinator" --remote-only BTheory
@@ -1984,7 +1839,7 @@ done
 # log still comes from the first batch.
 write_theories resubmit-logs-cancelled
 rm -rf "$project/.holbuild/logs/current"
-b_key=$(hb action-spec BTheory | awk '$1 == "action" && $5 == "rxresubmitlogs:BTheory" { print $2 }')
+b_key=$(hb action-spec BTheory | action_field - rxresubmitlogs:BTheory 2)
 echo "rxresubmitlogs:BTheory theory $b_key" > "$state/fail-missing"
 touch "$state/cancel-done"
 run resubmit-logs-cancelled 0 build --remote-exec "$coordinator" --remote-only BTheory
@@ -1996,7 +1851,7 @@ require_grep "Theory \"A\" took" "$project/.holbuild/logs/current/rxresubmitlogs
 # cancelled with its new log.
 write_theories resubmit-logs-streamed
 rm -rf "$project/.holbuild/logs/current"
-b_key=$(hb action-spec BTheory | awk '$1 == "action" && $5 == "rxresubmitlogs:BTheory" { print $2 }')
+b_key=$(hb action-spec BTheory | action_field - rxresubmitlogs:BTheory 2)
 echo "rxresubmitlogs:BTheory theory $b_key" > "$state/fail-missing"
 echo streamed > "$state/cancel-done"
 run resubmit-logs-streamed 0 build --remote-exec "$coordinator" --remote-only BTheory
@@ -2008,7 +1863,7 @@ require_grep "Theory \"A\" took" "$project/.holbuild/logs/current/rxresubmitlogs
 # on the second submission, A's worker fails it.
 write_theories resubmit-logs-failed
 rm -rf "$project/.holbuild/logs/current"
-a_key=$(hb action-spec BTheory | awk '$1 == "action" && $5 == "rxresubmitlogs:ATheory" { print $2 }')
+a_key=$(hb action-spec BTheory | action_field - rxresubmitlogs:ATheory 2)
 echo "rxresubmitlogs:BTheory theory $a_key" > "$state/fail-missing"
 echo "[[ ! -e '$state/submitted' ]] || echo rxresubmitlogs:ATheory > '$state/fail-result'; touch '$state/submitted'" \
   > "$state/on-submit"
@@ -2034,8 +1889,8 @@ done
 # a failed batch may have cancelled that repair: B's worker finds A missing,
 # then, in the resubmitted batch, B itself.
 write_theories resubmit-again
-a_key=$(hb action-spec BTheory | awk '$1 == "action" && $5 == "rxresubmitlogs:ATheory" { print $2 }')
-b_key=$(hb action-spec BTheory | awk '$1 == "action" && $5 == "rxresubmitlogs:BTheory" { print $2 }')
+a_key=$(hb action-spec BTheory | action_field - rxresubmitlogs:ATheory 2)
+b_key=$(hb action-spec BTheory | action_field - rxresubmitlogs:BTheory 2)
 echo "rxresubmitlogs:BTheory theory $a_key" > "$state/fail-missing"
 printf '%s\n' "echo x >> '$state/submits'" \
   "[[ \$(wc -l < '$state/submits') -ne 2 ]] || echo 'rxresubmitlogs:BTheory theory $b_key' > '$state/fail-missing'" \
@@ -2063,22 +1918,12 @@ in_copy heap-cap --max-heap 4096 --remote-cache "$remote_url" build \
   --remote-exec "$coordinator" --remote-only HeapTheory > "$tmpdir/heap-cap.log" 2>&1 ||
   { cat "$tmpdir/heap-cap.log" "$tmpdir/worker.log" >&2; exit 1; }
 heap_key=$(awk '$1 == "action" && $5 == "rxheap:HeapTheory" { print $2 }' "$state/"*.batch)
-heap_log=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$state/result-$heap_key")
+heap_log=$(result_log_hash "$state/result-$heap_key")
 require_grep '^heap-child-argv: .*/bin/hol .*--maxheap 4096 run ' "$remote_root/cas/$heap_log"
 
-# A worker strengthens a timeout-free entry, while the client still has its
-# older local manifest. The restore must pick up the stronger remote contract.
+# Seed the client with an entry built without a tactic timeout.
 copy_nondet timeout-contract rxtimeout
-cat > "$tmpdir/timeout-contract/src/TimeoutScript.sml" <<'SML'
-Theory Timeout
-Ancestors bool
-
-Theorem timeout_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+write_action_theorem "$tmpdir/timeout-contract" Timeout bool timeout_thm 'simp[]'
 in_copy timeout-contract --remote-cache "$remote_url" build --tactic-timeout 0 TimeoutTheory \
   > "$tmpdir/timeout-seed.log" 2>&1 || { cat "$tmpdir/timeout-seed.log" >&2; exit 1; }
 timeout_metadata=$tmpdir/timeout-contract/.holbuild/dep/rxtimeout/src/TimeoutScript.sml.key
@@ -2112,19 +1957,11 @@ refute_grep 'remote batch\|Theory built' "$tmpdir/timeout-cached.log"
 require_grep '^proof-timeout=2.5$' "$timeout_manifest"
 require_grep '^proof_timeout=2.5$' "$timeout_metadata"
 
-# Two-phase generated_source_owners remote build: Phase 1 builds Gen2Theory on
-# the remote worker and restores Gen2ML.sml; Phase 2 replans and builds
-# AfterGenTheory (which depends on Use2Lib -> Gen2ML) on the remote worker.
+# Plan AfterGenTheory after the first batch restores the generated Gen2ML.sml.
 gen2=$tmpdir/generated-two-phase
-mkdir -p "$gen2/src"
+write_simple_project "$gen2" rxgen2
 link_hol_toolchain_cache "$tmpdir/generated-two-phase-cache"
-cat > "$gen2/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rxgen2"
-
-[build]
-members = ["src"]
+cat >> "$gen2/holproject.toml" <<'TOML'
 
 [actions.Use2Lib]
 deps = ["Gen2Theory"]
@@ -2150,8 +1987,8 @@ Libs Use2Lib
 val _ = if Use2Lib.v = 8 then () else raise Fail "bad Use2Lib.v";
 val after_gen_thm = save_thm("after_gen_thm", TRUTH);
 SML
-(cd "$gen2" && HOLBUILD_CACHE=$tmpdir/generated-two-phase-cache "$HOLBUILD_BIN" --remote-cache "$remote_url" \
-  build --remote-exec "$coordinator" --remote-only --priority=3 AfterGenTheory) > "$tmpdir/gen2.log" 2>&1 ||
+in_copy generated-two-phase --remote-cache "$remote_url" build --remote-exec "$coordinator" \
+  --remote-only --priority=3 AfterGenTheory > "$tmpdir/gen2.log" 2>&1 ||
   { cat "$tmpdir/gen2.log" "$tmpdir/worker.log" >&2; exit 1; }
 require_grep "Gen2Theory restored from cache" "$tmpdir/gen2.log"
 [[ $(grep -c '^POST /v1/batches?priority=3 ' "$state/requests.log") -ge 2 ]] || { cat "$state/requests.log" >&2; exit 1; }
@@ -2184,8 +2021,6 @@ require_grep "remote execution: remote workers finished 1 of 1 theories" "$tmpdi
 require_grep "ChkTheory restored from cache" "$tmpdir/check-remote.log"
 require_grep "^ChkTheory.chk_thm: clean (1 theorem)$" "$tmpdir/check-remote.log"
 refute_grep "ChkTheory built" "$tmpdir/check-remote.log"
-# check's prebuild asks the worker to promote a large preload: the spec
-# carries the option, and the worker's child logs its decision.
 batch=$(sed -n 's/^holbuild: remote batch //p' "$tmpdir/check-remote.log")
 spec=$(awk '$1 == "action" { print $4 }' "$state/$batch.batch")
 require_grep '^option promote-preload=true$' "$remote_root/cas/$spec"
@@ -2274,7 +2109,6 @@ in_copy run-plain-remote --remote-cache "$remote_url" run \
 require_grep "RUN_SLOW_OK" "$tmpdir/run-plain-remote.log"
 refute_grep "remote batch\|RunSlowTheory built" "$tmpdir/run-plain-remote.log"
 
-# heap, executable, and export --build support --remote-exec --remote-only.
 copy_nondet heap-remote rxheapcmd
 cat >> "$tmpdir/heap-remote/holproject.toml" <<'TOML'
 
@@ -2463,12 +2297,10 @@ done < "$state/$batch.batch"
 touch "$state/fail"
 in_copy multi-failure clean HealthyTheory > /dev/null
 [[ ! -e "$tmpdir/multi-failure/.holbuild/obj/src/HealthyTheory.dat" ]]
-status=0
-in_copy multi-failure --remote-cache "$remote_url" build --remote-exec "$coordinator" \
-  --remote-only --attach "$batch" BadATheory BadBTheory HealthyTheory BlockedTheory \
-  > "$tmpdir/multi-failure-nolog.log" 2>&1 || status=$?
+HOLBUILD_CACHE=$tmpdir/multi-failure-cache project=$tmpdir/multi-failure \
+  run multi-failure-nolog 75 build --remote-exec "$coordinator" \
+  --remote-only --attach "$batch" BadATheory BadBTheory HealthyTheory BlockedTheory
 rm "$state/fail"
-[[ $status -eq 75 ]] || { cat "$tmpdir/multi-failure-nolog.log" >&2; exit 1; }
 require_file "$tmpdir/multi-failure/.holbuild/obj/src/HealthyTheory.dat"
 require_grep "could not fetch the failed theory's build log: BadATheory" "$tmpdir/multi-failure-nolog.log"
 require_grep "could not fetch the failed theory's build log: BadBTheory" "$tmpdir/multi-failure-nolog.log"
@@ -2483,12 +2315,10 @@ while read -r tag key ac spec theory; do
 done < "$state/$batch.batch"
 touch "$state/fail"
 in_copy multi-failure clean HealthyTheory > /dev/null
-status=0
-in_copy multi-failure --remote-cache "$remote_url" build --remote-exec "$coordinator" \
-  --remote-only --attach "$batch" BadATheory BadBTheory HealthyTheory BlockedTheory \
-  > "$tmpdir/multi-failure-memory.log" 2>&1 || status=$?
+HOLBUILD_CACHE=$tmpdir/multi-failure-cache project=$tmpdir/multi-failure \
+  run multi-failure-memory 75 build --remote-exec "$coordinator" \
+  --remote-only --attach "$batch" BadATheory BadBTheory HealthyTheory BlockedTheory
 rm "$state/fail"
-[[ $status -eq 75 ]] || { cat "$tmpdir/multi-failure-memory.log" >&2; exit 1; }
 require_grep 'remote failure summary: 2 failed, 1 skipped' "$tmpdir/multi-failure-memory.log"
 require_grep 'failed (memory)' "$tmpdir/multi-failure-memory.log"
 require_file "$tmpdir/multi-failure/.holbuild/obj/src/HealthyTheory.dat"
@@ -2503,12 +2333,10 @@ while read -r tag key ac spec theory; do
 done < "$state/$batch.batch"
 touch "$state/fail"
 in_copy multi-failure clean HealthyTheory > /dev/null
-status=0
-in_copy multi-failure --remote-cache "$remote_url" build --remote-exec "$coordinator" \
-  --remote-only --attach "$batch" BadATheory BadBTheory HealthyTheory BlockedTheory \
-  > "$tmpdir/multi-failure-memory-missing-log.log" 2>&1 || status=$?
+HOLBUILD_CACHE=$tmpdir/multi-failure-cache project=$tmpdir/multi-failure \
+  run multi-failure-memory-missing-log 75 build --remote-exec "$coordinator" \
+  --remote-only --attach "$batch" BadATheory BadBTheory HealthyTheory BlockedTheory
 rm "$state/fail"
-[[ $status -eq 75 ]] || { cat "$tmpdir/multi-failure-memory-missing-log.log" >&2; exit 1; }
 require_grep "could not fetch the failed theory's build log: BadATheory" "$tmpdir/multi-failure-memory-missing-log.log"
 require_grep "could not fetch the failed theory's build log: BadBTheory" "$tmpdir/multi-failure-memory-missing-log.log"
 require_file "$tmpdir/multi-failure/.holbuild/obj/src/HealthyTheory.dat"
@@ -2570,7 +2398,6 @@ require_grep 'holbuild: remote rxlocalcas:LocalUntrustedTheory: failed (spec-rej
 # The missing-input replay below needs the worker's normal resubmit signal.
 rm "$state/keep-going"
 
-# Batch priority is scheduling metadata; it reaches submit together with the other batch options.
 cat > "$tmpdir/local-cas/src/PriorityScript.sml" <<'SML'
 Theory Priority
 Ancestors bool
@@ -2603,7 +2430,6 @@ if in_copy local-cas build --priority 1 PriorityTheory > "$tmpdir/priority-no-ex
 fi
 require_grep 'priority needs --remote-exec URL' "$tmpdir/priority-no-exec.log"
 
-# So is the cap on theories loading ahead of their parents, 4 when given bare.
 in_copy local-cas --remote-cache "$remote_url" build --remote-exec "$coordinator" \
   --detach --speculative-loading LocalUntrustedTheory > "$tmpdir/speculative-default.log" 2>&1
 require_grep '^POST /v1/batches?speculative_loading=16 ' "$state/requests.log"
@@ -2652,14 +2478,7 @@ require_grep 'remote rxlocalcas:PriorityChildTheory: done' "$tmpdir/priority-att
 # Timings are execution results, not deterministic cached outputs. A forced
 # rebuild must keep the resident entry and return the worker's diagnostic.
 project=$tmpdir/publish-project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rxpublish"
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" rxpublish
 write_theories publish-log
 cat >> "$project/src/BScript.sml" <<'SML'
 fun holbuild_extra_outputs (_ : string list) = ()
@@ -2670,7 +2489,7 @@ val _ =
 SML
 run publish-seed 0 build --remote-exec "$coordinator" --remote-only BTheory
 batch=$(sed -n 's/^holbuild: remote batch //p' "$tmpdir/publish-seed.log")
-ac=$(awk '$1 == "action" && $5 == "rxpublish:BTheory" { print $3 }' "$state/$batch.batch")
+ac=$(action_field "$state/$batch.batch" rxpublish:BTheory 3)
 cp "$remote_root/ac/$ac" "$tmpdir/publish-resident"
 run publish-conflict 75 build --remote-exec "$coordinator" --remote-only --force=theory BTheory
 require_grep 'the remote cache holds different outputs for the action' "$tmpdir/publish-conflict.log"
@@ -2682,8 +2501,8 @@ local_log=$project/.holbuild/logs/current/rxpublish/BTheory/build.log
 require_grep "child log: $local_log" "$tmpdir/publish-conflict.log"
 require_grep 'the remote cache holds different outputs for the action' "$local_log"
 batch=$(sed -n 's/^holbuild: remote batch //p' "$tmpdir/publish-conflict.log")
-key=$(awk '$1 == "action" && $5 == "rxpublish:BTheory" { print $2 }' "$state/$batch.batch")
-log_sha=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$state/result-$key")
+key=$(action_field "$state/$batch.batch" rxpublish:BTheory 2)
+log_sha=$(result_log_hash "$state/result-$key")
 [[ -n $log_sha && $(sha256sum < "$local_log" | cut -d' ' -f1) == "$log_sha" ]] ||
   { echo 'publish failure log is not the worker log' >&2; exit 1; }
 cmp "$remote_root/ac/$ac" "$tmpdir/publish-resident"
@@ -2699,18 +2518,8 @@ require_grep 'remote execution: batch .* failed' "$tmpdir/publish-missing-log.lo
 require_no_file "$local_log"
 cmp "$remote_root/ac/$ac" "$tmpdir/publish-resident"
 
-# A retried action reports the attempts it used, its tier and the log its
-# failed attempt left, not only its failure.
 project=$tmpdir/retried
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rxr"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" rxr
 write_theories retried
 touch "$state/retried"
 run retried 0 build --remote-exec "$coordinator" --remote-only BTheory
@@ -2724,16 +2533,7 @@ require_grep "holbuild: remote rxr:BTheory: done$" "$tmpdir/retried.log"
 # stronger one on the next node, also after this build copied the weaker one.
 write_ring_timeout() {
   copy_nondet "$1" rxring
-  cat > "$tmpdir/$1/src/TimeoutScript.sml" <<'SML'
-Theory Timeout
-Ancestors bool
-
-Theorem ring_timeout_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+  write_action_theorem "$tmpdir/$1" Timeout bool ring_timeout_thm 'simp[]'
 }
 write_ring_timeout ring-seed
 in_copy ring-seed --remote-cache "$remote_url" build --tactic-timeout 0 TimeoutTheory \
@@ -2790,7 +2590,7 @@ write_ring_timeout ring-spec
 in_copy ring-spec --remote-cache "$first_url" action-spec --upload --tactic-timeout 2.5 TimeoutTheory \
   > "$tmpdir/ring-spec.batch" 2> "$tmpdir/ring-spec.log" ||
   { cat "$tmpdir/ring-spec.log" >&2; exit 1; }
-ring_spec=$(awk '$1 == "action" && $5 == "rxring:TimeoutTheory" { print $4 }' "$tmpdir/ring-spec.batch")
+ring_spec=$(action_field "$tmpdir/ring-spec.batch" rxring:TimeoutTheory 4)
 [[ -n "$ring_spec" ]]
 if [[ ${ranked_roots[1]} == "$remote_root" ]]; then
   single_url=$first_url
@@ -2906,14 +2706,9 @@ require_grep '^proof-timeout=2.5$' "${ranked_roots[1]}/ac/$ring_ac"
 # batch is submitted is hashed again by the next plan, which check mode
 # compares with full planning.
 project=$tmpdir/swap
-mkdir -p "$project/src" "$project/data"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rxswap"
-
-[build]
-members = ["src"]
+write_simple_project "$project" rxswap
+mkdir -p "$project/data"
+cat >> "$project/holproject.toml" <<'TOML'
 
 [actions.ATheory]
 extra_inputs = ["data/in.txt"]
@@ -2941,21 +2736,14 @@ require_grep "plan: from record (1 files rehashed" "$tmpdir/swap-check.log"
 # earlier one did, past five resubmissions: T's worker finds C1 missing, then
 # in each resubmitted batch the next of C2 ... C6, and the seventh batch builds.
 project=$tmpdir/many-resubmits
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rxmany"
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" rxmany
 for n in 1 2 3 4 5 6; do
   printf 'Theory C%s\nAncestors bool\n' "$n" > "$project/src/C${n}Script.sml"
 done
 printf 'Theory T\nAncestors C1 C2 C3 C4 C5 C6\n' > "$project/src/TScript.sml"
 spec=$(hb action-spec TTheory)
 for n in 1 2 3 4 5 6; do
-  echo "rxmany:TTheory theory $(awk -v theory="rxmany:C${n}Theory" '$1 == "action" && $5 == theory { print $2 }' <<< "$spec")"
+  echo "rxmany:TTheory theory $(action_field - "rxmany:C${n}Theory" 2 <<< "$spec")"
 done > "$state/fail-missing-queue"
 # Each submission arms the next miss.
 printf '%s\n' "[[ ! -s '$state/fail-missing-queue' ]] || { head -n 1 '$state/fail-missing-queue' > '$state/fail-missing'; sed -i 1d '$state/fail-missing-queue'; }" \
@@ -2973,14 +2761,7 @@ require_grep "TTheory restored from cache" "$tmpdir/many-resubmits.log"
 # misses: a --remote-only build resubmits it, forced, and its worker publishes
 # the blob again.  The pass that resubmits reports no failure.
 project=$tmpdir/restore-miss
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rxmiss"
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" rxmiss
 # lose_dat_a: ATheory's .dat blob gone from the remote store, still answering HEAD.
 lose_dat_a() {
   key_a=$(awk -F= '/^input_key=/ { print $2; exit }' "$project/.holbuild/dep/rxmiss/src/AScript.sml.key")
@@ -3021,7 +2802,6 @@ batches=($(sed -n 's/.*holbuild: remote batch \(b[0-9]*\).*/\1/p' "$tmpdir/resto
 [[ ${#batches[@]} -eq 2 ]] || { cat "$tmpdir/restore-miss-done.log" >&2; exit 1; }
 require_grep "^action .* rxmiss:BTheory$" "$state/${batches[0]}.batch"
 refute_grep "^action .* rxmiss:ATheory$" "$state/${batches[0]}.batch"
-# The first batch finished before the restore missed ATheory.
 finished_at=$(grep -n "remote execution: remote workers finished 1 of 1 theories" "$tmpdir/restore-miss-done.log" | head -1 | cut -d: -f1)
 missed_at=$(grep -n "1 theories the remote cache seemed to hold did not restore; resubmitting with 1 theories rebuilt or rechecked" \
   "$tmpdir/restore-miss-done.log" | cut -d: -f1)
@@ -3036,7 +2816,7 @@ project=$tmpdir/restore-misfit
 mkdir -p "$project/src"
 cp "$tmpdir/nondet/src/"*Script.sml "$project/src/"
 sed 's/^name = "rxnd"/name = "rxmf"/' "$tmpdir/nondet/holproject.toml" > "$project/holproject.toml"
-n_ac=$(hb action-spec PTheory | awk '$1 == "action" && $5 == "rxmf:NTheory" { print $3 }')
+n_ac=$(hb action-spec PTheory | action_field - rxmf:NTheory 3)
 [[ -n $n_ac ]] || { echo "no action for NTheory" >&2; exit 1; }
 run restore-misfit-base 0 build PTheory
 rm "$remote_root/ac/$n_ac"
@@ -3123,19 +2903,12 @@ PY
 # and the client installs nothing of it; ATheory, which it loads, is built
 # and restored as usual.  A failed proof fails the check as it fails a build.
 project=$tmpdir/check-only
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rxcheck"
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" rxcheck
 write_theories check-only
 run check-only 0 build --remote-exec "$coordinator" --remote-only --check-only BTheory
 require_grep "holbuild: remote rxcheck:BTheory: done" "$tmpdir/check-only.log"
 batch=$(sed -n 's/.*holbuild: remote batch \(b[0-9]*\).*/\1/p' "$tmpdir/check-only.log")
-key_b=$(awk '$1 == "action" && $5 == "rxcheck:BTheory" { print $3 }' "$state/$batch.batch")
+key_b=$(action_field "$state/$batch.batch" rxcheck:BTheory 3)
 [[ -n $key_b ]] || { cat "$state/$batch.batch" >&2; exit 1; }
 [[ ! -e "$remote_root/ac/$key_b" ]] || { echo "the check-only worker published BTheory" >&2; exit 1; }
 [[ -f "$project/.holbuild/obj/src/ATheory.dat" ]] || { echo "ATheory was not restored" >&2; exit 1; }
@@ -3148,7 +2921,7 @@ require_grep "check-only failure" "$tmpdir/check-only-fail.log"
 # remote cache but no outputs here, the check still goes to a worker, which
 # checks the entry against the parents it restores, and the client fetches
 # nothing of it.
-input_b=$(awk '$1 == "action" && $5 == "rxcheck:BTheory" { print $2 }' "$state/$batch.batch")
+input_b=$(action_field "$state/$batch.batch" rxcheck:BTheory 2)
 write_theories check-only
 run check-only-publish 0 build --remote-exec "$coordinator" --remote-only BTheory
 [[ -e "$remote_root/ac/$key_b" ]] || { echo "the plain build published no BTheory" >&2; exit 1; }
@@ -3170,7 +2943,6 @@ require_grep "early cutoff reused 1 of 1 deferred theories" "$tmpdir/check-cutof
 [[ $(grep -c 'holbuild: remote batch ' "$tmpdir/check-cutoff.log") == 1 ]] || {
   echo "the settled check-only theory went to another batch" >&2; cat "$tmpdir/check-cutoff.log" >&2; exit 1; }
 
-# A check takes its verdicts from the batch it submits and follows.
 for flag in --detach "--attach b1"; do
   # shellcheck disable=SC2086
   run "check-only-${flag%% *}" 1 build --remote-exec "$coordinator" --check-only $flag BTheory
@@ -3183,7 +2955,7 @@ done
 write_theories held
 run held-detach 0 build --remote-exec "$coordinator" --detach BTheory
 batch=$(sed -n 's/.*holbuild: remote batch \(b[0-9]*\).*/\1/p' "$tmpdir/held-detach.log")
-held_key=$(awk '$1 == "action" && $5 == "rxcheck:BTheory" { print $2 }' "$state/$batch.batch")
+held_key=$(action_field "$state/$batch.batch" rxcheck:BTheory 2)
 [[ -n $held_key ]] || { cat "$state/$batch.batch" >&2; exit 1; }
 held() { # STATE SINCE: BTheory's event, held since SINCE
   printf '{"type": "action", "input_key": "%s", "theory": "rxcheck:BTheory", "state": "%s", "tier": "standard", "attempts": 0, "last_failure": null, "log_sha256": null, "held_by": "holder", "held_since": "%s"}\n' \
@@ -3211,14 +2983,7 @@ LINES
 # answered 502, ride out a coordinator restart (503s, then a dropped stream),
 # and reattach a cut stream, saying the same.
 project=$tmpdir/transport
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rxt"
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" rxt
 # curl reads any run of spaces, = and : between an option and its value.
 printf 'header == "Authorization: Bearer stub-token"\n' > "$tmpdir/transport.curl"
 printf 'header = "Authorization: Bearer stub-token"\nconnect-timeout = 10\n' > "$tmpdir/transport-more.curl"
@@ -3306,9 +3071,7 @@ HOLBUILD_REMOTE_EXEC_CURL_CONFIG=$tmpdir/transport-file.curl \
   run header-file 0 build --remote-exec "$coordinator" --remote-only BTheory
 through curl header-file
 
-# A copy of the project names the checkout of the project it follows with
-# HOLBUILD_CHECKOUT_ROOT, as a build there does, through a symbolic link
-# too; without it, its own.
+# The checkout root can be a symlink to the original project.
 : > "$state/submitted-checkouts"
 write_theories checkout-own
 run checkout-own 0 build --remote-exec "$coordinator" --remote-only BTheory
@@ -3318,14 +3081,12 @@ cp "$project/holproject.toml" "$copy/"
 ln -s "$project" "$tmpdir/project-link"
 for name in checkout-followed checkout-copy; do
   project=$copy write_theories "$name"
-  set +e
-  (cd "$copy" &&
-   if [[ $name == checkout-followed ]]; then export HOLBUILD_CHECKOUT_ROOT=$tmpdir/project-link; fi &&
-   "$HOLBUILD_BIN" --remote-cache "$remote_url" build --remote-exec "$coordinator" --remote-only BTheory) \
-    > "$tmpdir/$name.log" 2>&1
-  status=$?
-  set -e
-  [[ $status == 0 ]] || { echo "$name exited $status" >&2; cat "$tmpdir/$name.log" >&2; exit 1; }
+  if [[ $name == checkout-followed ]]; then
+    HOLBUILD_CHECKOUT_ROOT=$tmpdir/project-link project=$copy \
+      run "$name" 0 build --remote-exec "$coordinator" --remote-only BTheory
+  else
+    project=$copy run "$name" 0 build --remote-exec "$coordinator" --remote-only BTheory
+  fi
 done
 mapfile -t checkouts < "$state/submitted-checkouts"
 [[ ${#checkouts[@]} == 3 && ${checkouts[0]} != - && ${checkouts[1]} == "${checkouts[0]}" &&

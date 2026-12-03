@@ -18,16 +18,7 @@ use_case_cache "$tmpdir/cache"
 check_goal_order() {
   local name=$1 block=$2 frame_pattern=$3
   local project=$tmpdir/$name marker=$tmpdir/$name-ready
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "$name"
-
-[build]
-members = ["src"]
-TOML
+  write_simple_project "$project" "$name"
 
   cat > "$project/src/AScript.sml" <<SML
 Theory A

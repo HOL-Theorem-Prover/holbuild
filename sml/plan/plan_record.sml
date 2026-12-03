@@ -1,19 +1,5 @@
-(* The plan record: what one planning run found, kept so the next run can
-   check cheaply which files moved and redo only the work below them.
-
-   A record lives in .holbuild/plan/<fingerprint>, where the fingerprint
-   hashes every planning input that is not a scanned file.  It keeps the stat
-   and hash of each selected source and extra-input file and of the files of
-   each generator that is up to date, the stat and
-   classified entries of each directory discovery listed for a package other
-   than HOL or a pinned git checkout, every discovered source, and per
-   selected node
-   everything execute reads from the plan.
-
-   A file counts as unchanged only when its size, mtime, ctime, inode and
-   device all match, as in git's index.  A file or directory modified within
-   a second of the run that recorded it is marked racy and checked again in
-   full on the next run. *)
+(* A stamp covers device, inode, size, mtime and ctime. Entries modified
+   within a second of recording are racy and get checked again on restore. *)
 structure HolbuildPlanRecord =
 struct
 
@@ -37,8 +23,6 @@ fun mode () =
     | SOME "check" => Check
     | SOME other => raise Error ("HOLBUILD_PLAN_RECORD must be on, off or check, not " ^ other)
 
-(* Records live with the project's other build state, wherever holbuild
-   runs from. *)
 fun record_dir project =
   OS.Path.concat (OS.Path.concat (HolbuildProject.artifact_root project, ".holbuild"), "plan")
 
@@ -78,7 +62,6 @@ fun fields_on sep text =
 
 fun split sep text = if text = "" then [] else fields_on sep text
 
-(* The fields of each line, in one pass over the record. *)
 fun lines_fields text =
   let
     fun piece i stop = String.substring(text, i + 1, stop - i - 1)
@@ -158,18 +141,14 @@ fun parse_external_kind "theory" = BP.ExternalTheory
   | parse_external_kind "input" = BP.ExternalInput
   | parse_external_kind text = bad ("external dependency kind " ^ text)
 
-(* ---- Contents ---- *)
-
 type file = {path : string, stamp : stamp, racy : bool, hash : string}
 type dir = {path : string, stamp : stamp, racy : bool, entries : string list}
 type stamped_dir = {path : string, stamp : stamp, racy : bool}
 
-(* A discovered source, by position of its package in the record. *)
 type source_entry =
   {package : int, kind : SI.kind, logical_name : string, relative_path : string,
    source_path : string}
 
-(* EDGES holds the node's edges as the record encodes them. *)
 type node_entry =
   {source : int, hash : string, deps : HolbuildDependencies.t,
    symbolic : (string * BP.dependency_reason) list,
@@ -206,8 +185,6 @@ fun deps_fields ({loads, uses, extra_deps, extra_outputs, holdep_mentions} : Hol
    external edges as one kind letter (or "-") per symbolic dependency, and
    resolved edges by symbolic position and target. *)
 exception Irregular
-(* A path the record would have to watch but cannot stat, such as a dangling
-   link in an extra-input directory. *)
 exception Unrecordable of string
 
 fun extracted_symbolic ({loads, holdep_mentions, ...} : HolbuildDependencies.t) =
@@ -320,9 +297,7 @@ fun encode ({fingerprint, toolchain, action_toolchain_key, packages, members, di
        ["E\n"])
   end
 
-(* In pieces: in a fresh Poly/ML 5.9.2 process, TextIO.inputAll of a file of
-   about 3 to 3.8 MB mostly aborts with "Run out of store", the heap-sizing
-   problem behind HolbuildDependencies.analyser_min_heap_mb. *)
+(* TextIO.inputAll can abort on multi-MB records in a fresh Poly/ML 5.9.2 process. *)
 fun read_text path =
   let
     val input = TextIO.openIn path
@@ -356,32 +331,28 @@ fun decode text : t =
              source_path = if path = "" then default_source_path root rel else path}
           end
       | source_line _ = bad "source"
-    fun deps_of [loads, uses, extra_deps, extra_outputs, holdep_mentions] =
-          {loads = split_items loads, uses = split_items uses, extra_deps = split_items extra_deps,
-           extra_outputs = split_items extra_outputs, holdep_mentions = split_items holdep_mentions}
-      | deps_of _ = bad "dependency facts"
-    fun node_line (source :: hash :: input_key :: extra_key :: config :: rest) =
-          (case rest of
-               [loads, uses, extra_deps, extra_outputs, mentions, declared, external, resolved] =>
-                 let
-                   val deps = deps_of [loads, uses, extra_deps, extra_outputs, mentions]
-                   val edges =
-                     expand_edges deps
-                       (map (fn item => case split_parts item of
-                                            [name, reason] => (name, parse_reason reason)
-                                          | _ => bad "declared dependency") (split_items declared))
-                       external
-                       (map (fn item => case split_parts item of
-                                            [position, target] => (parse_int position, parse_int target)
-                                          | _ => bad "resolved edge") (split_items resolved))
-                 in
-                   {source = parse_int source, hash = hash, input_key = input_key,
-                    extra_inputs_key = if extra_key = "" then NONE else SOME extra_key,
-                    config_lines = split_items config, deps = deps,
-                    symbolic = #symbolic edges, resolved = #resolved edges, external = #external edges,
-                    edges = [declared, external, resolved]}
-                 end
-             | _ => bad "node")
+    fun node_line [source, hash, input_key, extra_key, config, loads, uses, extra_deps,
+                   extra_outputs, mentions, declared, external, resolved] =
+          let
+            val deps =
+              {loads = split_items loads, uses = split_items uses, extra_deps = split_items extra_deps,
+               extra_outputs = split_items extra_outputs, holdep_mentions = split_items mentions}
+            val edges =
+              expand_edges deps
+                (map (fn item => case split_parts item of
+                                     [name, reason] => (name, parse_reason reason)
+                                   | _ => bad "declared dependency") (split_items declared))
+                external
+                (map (fn item => case split_parts item of
+                                     [position, target] => (parse_int position, parse_int target)
+                                   | _ => bad "resolved edge") (split_items resolved))
+          in
+            {source = parse_int source, hash = hash, input_key = input_key,
+             extra_inputs_key = if extra_key = "" then NONE else SOME extra_key,
+             config_lines = split_items config, deps = deps,
+             symbolic = #symbolic edges, resolved = #resolved edges, external = #external edges,
+             edges = [declared, external, resolved]}
+          end
       | node_line _ = bad "node"
     fun id_field text =
       case HolbuildKVCodec.pair text of
@@ -440,8 +411,6 @@ fun decode text : t =
             selected_plan_id = id "selected_plan_id", resolved_plan_id = id "resolved_plan_id"}}
   end
   handle Subscript => bad "short entry"
-
-(* ---- Fingerprint ---- *)
 
 fun read_optional path = SOME (read_text path) handle IO.Io _ => NONE
 
@@ -538,11 +507,8 @@ fun fingerprint {project : HolbuildProject.t, graph, holdir, kernel_variant, tar
     ^ "-" ^ HolbuildHash.string_sha256 (BP.canonical_fields (BP.canonical_list "targets" target_args))
   end
 
-(* The part of FINGERPRINT that names every input but the targets. *)
 fun inputs_part fingerprint =
   Substring.string (Substring.takel (fn c => c <> #"-") (Substring.full fingerprint))
-
-(* ---- Members ---- *)
 
 fun member_kinds graph =
   let
@@ -558,11 +524,8 @@ fun member_kinds graph =
     List.concat (map members (List.filter (not o is_hol_package) (HolbuildProjectGraph.packages graph)))
   end
 
-(* ---- Writing ---- *)
-
 fun under root path = path = root orelse String.isPrefix (root ^ "/") path
 
-(* What the plan record keeps beyond the plan itself. *)
 type context =
   {fingerprint : string,
    start_ns : LargeInt.int,
@@ -579,7 +542,6 @@ fun write_record path text =
   (HolbuildFileUtil.ensure_parent path;
    SC.write_text_atomically path text)
 
-(* The records in DIR, newest first. *)
 fun records_newest_first dir =
   let
     val stream = OS.FileSys.openDir dir
@@ -623,13 +585,9 @@ fun prune_records dir =
 
 datatype write_outcome = Written | NotWritten of string
 
-(* A source as BP.key names its node. *)
-fun source_key (source : SI.source) =
-  #package source ^ "\000" ^ #relative_path source ^ "\000" ^ #logical_name source
+val source_key = BP.source_key
 
-(* The record of PLAN and its KEYS.  A plan restored from PRIOR has its
-   sources, roots and dependency edges, so only what the files and keys say
-   is taken from the plan. *)
+(* Refresh file facts and keys while reusing the prior record's graph. *)
 fun build ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, members, dirs,
             stamps, index, targets} : context) prior plan keys : t =
   let
@@ -654,6 +612,12 @@ fun build ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, membe
         if #input_key known = BP.input_key_for keys node then known
         else raise Error ("stale input key for " ^ BP.logical_name node)
       end
+    fun node_entry source hash deps (symbolic, resolved, external, edges)
+                   (known : BP.known_input_key) : node_entry =
+      {source = source, hash = hash, deps = deps,
+       symbolic = symbolic, resolved = resolved, external = external, edges = edges,
+       config_lines = #config_lines known, input_key = #input_key known,
+       extra_inputs_key = #extra_inputs_key known}
     fun from_plan () =
       let
         val package_names = map HolbuildProject.package_name packages
@@ -675,7 +639,7 @@ fun build ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, membe
         fun source_entry (source : SI.source) =
           {package = package_index (#package source), kind = #kind source, logical_name = #logical_name source,
            relative_path = #relative_path source, source_path = #source_path source}
-        fun node_entry node =
+        fun planned_node node =
           let
             val known = known_of node
             val deps = BP.dependencies plan node
@@ -685,15 +649,12 @@ fun build ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, membe
                              (BP.resolved_dependency_edges plan node)
             val external = map (fn {name, kind, reason, ...} => (name, kind, reason)) (BP.external_dependencies plan node)
           in
-            {source = position node, hash = BP.source_hash plan node, deps = deps,
-             symbolic = symbolic, resolved = resolved, external = external,
-             edges = encoded_edges deps symbolic resolved external,
-             config_lines = #config_lines known, input_key = #input_key known,
-             extra_inputs_key = #extra_inputs_key known}
+            node_entry (position node) (BP.source_hash plan node) deps
+              (symbolic, resolved, external, encoded_edges deps symbolic resolved external) known
           end
       in
         {sources = map source_entry index, roots = map position (BP.root_nodes plan),
-         selected = map node_entry selected}
+         selected = map planned_node selected}
       end
     fun from_record (record : t) =
       {sources = #sources record, roots = #roots record,
@@ -702,10 +663,8 @@ fun build ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, membe
            (fn (node, {source, deps, symbolic, resolved, external, edges, ...} : node_entry) =>
               let val known = known_of node
               in
-                {source = source, hash = BP.source_hash plan node, deps = deps,
-                 symbolic = symbolic, resolved = resolved, external = external, edges = edges,
-                 config_lines = #config_lines known, input_key = #input_key known,
-                 extra_inputs_key = #extra_inputs_key known}
+                node_entry source (BP.source_hash plan node) deps
+                  (symbolic, resolved, external, edges) known
               end)
            (selected, #selected record)}
     val {sources, roots, selected = node_entries} =
@@ -723,11 +682,8 @@ fun build ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, membe
     val known_hashes =
       List.foldl (fn ((path, hash), map) => Binarymap.insert(map, path, hash))
         (Binarymap.mkDict String.compare) (source_files @ input_files)
-    (* The files of the generators that would not run again, which a
-       restore checks are unchanged, with the hashes they had when found so;
-       those of the others would change.  A plan that read an output of one
-       that would run, or a generator's file as it no longer is, would
-       outlive the generator's next run. *)
+    (* Do not record a graph that read an unsettled generator output or a file
+       whose hash changed while planning. *)
     val _ = HolbuildHolSharedCache.wait_test_gate "HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE"
     val generators = map HolbuildGenerators.settled_files packages
     val generator_hashes = List.concat (map #settled generators)
@@ -743,8 +699,7 @@ fun build ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, membe
           SOME (path, _) => raise Unrecordable ("a generator's file changed while planning: " ^ path)
         | NONE => ()
     val generator_files = SI.sort_unique_strings (map #1 generator_hashes)
-    (* With the SML sources theories write, which a restore checks are
-       unchanged too. *)
+    (* Restore also checks the generated SML source hashes. *)
     val file_hashes =
       List.foldl
         (fn ((path, hash), hashes) =>
@@ -802,11 +757,7 @@ fun not_written (Unencodable text) = NotWritten ("a path or name holds a control
   | not_written (Unrecordable reason) = NotWritten reason
   | not_written e = raise e
 
-(* The write of the record of PLAN and its KEYS into DIR, which says why
-   not if it can't; PRIOR is the record PLAN was restored from.  The record
-   is built now, so the stamps of the files planning hashed are taken now:
-   a stamp taken later could pair a replaced file with the old hash.  With
-   the write, the record, if it could be built. *)
+(* Take stamps before deferring the write, or a replaced file could keep an old hash. *)
 fun writer dir context prior plan keys : t option * (unit -> write_outcome) =
   let val record = build context prior plan keys
   in
@@ -817,8 +768,6 @@ fun writer dir context prior plan keys : t option * (unit -> write_outcome) =
               handle e => not_written e)
   end
   handle e => let val outcome = not_written e in (NONE, fn () => outcome) end
-
-(* ---- Reading ---- *)
 
 (* SLICED: the plan is for other targets than the record's, whose plan held
    them. *)
@@ -836,10 +785,6 @@ fun fall reason = raise Fall reason
 fun configure_analyser ({holdir, ...} : HolbuildToolchain.t) =
   HolbuildDependencies.configure_analyser_for_holdir holdir
 
-(* Check the record in TEXT against the files it names and rebuild the plan
-   from it, or say why planning must start over.  With TARGETS_OF, the
-   record is one of other targets, and the plan is the part of its plan
-   below the targets TARGETS_OF finds among its sources. *)
 fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns} text targets_of =
   let
     val record = decode text handle Error msg => fall msg
@@ -852,7 +797,6 @@ fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns} text
     val _ = if map (fn package => (HolbuildProject.package_name package, HolbuildProject.package_root package)) packages =
                #packages record then ()
             else fall "packages changed"
-    (* Sources *)
     val package_vector = Vector.fromList packages
     val package_ids = Vector.map SI.source_graph_package_id package_vector
     val sources =
@@ -884,7 +828,6 @@ fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns} text
     val changed = ref false
     val stamps = ref (Binarymap.mkDict String.compare)
     fun note_stamp path st = stamps := Binarymap.insert(!stamps, path, st)
-    (* Toolchain *)
     val {hol, state, racy, key} = #toolchain record
     val hol_path = HolbuildToolchain.hol tc
     val state_path = HolbuildToolchain.base_state tc
@@ -895,7 +838,6 @@ fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns} text
              if not racy andalso same_stamp (h, hol) andalso same_stamp (s, state) then key
              else (changed := true; HolbuildToolchain.toolchain_key tc))
         | _ => fall "the toolchain is missing"
-    (* Members and directories *)
     val _ = if member_kinds graph = #members record then () else fall "a package member appeared or vanished"
     (* The directories whose stat held, whose entries' readability is
        checked once the files' stamps are known. *)
@@ -939,7 +881,6 @@ fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns} text
       List.app
         (fn dir => case mode_change (Option.isSome o hash_of) dir of SOME reason => fall reason | NONE => ())
         held_dirs
-    (* Extra-input directories that moved are expanded again. *)
     val moved_input_dirs =
       List.foldl
         (fn ({path, stamp = recorded, racy} : stamped_dir, set) =>
@@ -1090,8 +1031,6 @@ fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns} text
   end
   handle Fall reason => Fallback reason
 
-(* The records in DIR of other targets for the inputs FINGERPRINT names,
-   newest first. *)
 fun other_records dir fingerprint =
   let
     val prefix = OS.Path.concat (dir, inputs_part fingerprint ^ "-")
@@ -1100,8 +1039,6 @@ fun other_records dir fingerprint =
     List.filter (fn path => String.isPrefix prefix path andalso path <> exact) (records_newest_first dir)
   end
 
-(* The plan from the record of FINGERPRINT, or else, given TARGETS_OF, from
-   the newest record of other targets whose plan holds these. *)
 fun restore {dir, graph, tc, fingerprint, start_ns, targets_of} =
   let
     val inputs = {graph = graph, tc = tc, fingerprint = fingerprint, start_ns = start_ns}
@@ -1121,9 +1058,6 @@ fun restore {dir, graph, tc, fingerprint, start_ns, targets_of} =
       | (NONE, SOME _) => slice (other_records dir fingerprint)
   end
 
-
-(* How many of the plan's keys differ from those the record kept, whose
-   sources are INDEX. *)
 fun changed_keys (record : t) index plan keys =
   let
     val sources = Vector.fromList index
@@ -1137,8 +1071,6 @@ fun changed_keys (record : t) index plan keys =
       (fn (node, n) => if Binarymap.peek(recorded, BP.key node) = SOME (BP.input_key_for keys node) then n else n + 1)
       0 (BP.selected_nodes plan)
   end
-
-(* ---- Check mode ---- *)
 
 (* A source as the plan reads it; restored sources keep no node identities
    or canonical artifacts (SI.restore_source). *)
@@ -1159,7 +1091,6 @@ fun source_text (source : SI.source) =
 fun deps_text ({loads, uses, extra_deps, extra_outputs, holdep_mentions} : HolbuildDependencies.t) =
   String.concatWith " | " (map (String.concatWith ",") [loads, uses, extra_deps, extra_outputs, holdep_mentions])
 
-(* Everything a planned build reads, one fact per line, in order. *)
 fun plan_lines ({index, targets, plan, ...} : {index : SI.source list, targets : string list,
                                                entry_plan : BP.t option, plan : BP.t,
                                                toolchain_key : string, components : 'a option}, keys) =
@@ -1211,8 +1142,6 @@ fun plan_lines ({index, targets, plan, ...} : {index : SI.source list, targets :
     List.concat (map node_lines (BP.selected_nodes plan))
   end
 
-(* Fails on the first fact the plan from the record and full planning
-   disagree on. *)
 fun compare ((from_record, record_keys), (from_full, full_keys)) =
   let
     fun first_difference (a :: rest_a, b :: rest_b) =

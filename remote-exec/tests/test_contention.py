@@ -49,7 +49,7 @@ async def test_contention_logs_wait_only_when_ready_time_is_known(
     if timing == "ready":
         assert await contention_lines(coordinator, caplog) == []
     async with coordinator.engine.begin() as conn:
-        # Measure from the parent's result. A retried build may have become ready again later.
+        # Backdate submission to distinguish it from the parent's result time.
         await conn.execute(sa.text("UPDATE batches SET created_at = now() - interval '1 hour'"))
         if timing == "missing-parent-result":
             # A cached parent or one built in another batch may have no result time here.
@@ -63,6 +63,7 @@ async def test_contention_logs_wait_only_when_ready_time_is_known(
                 "UPDATE actions SET last_claimed_at = now() - interval '20 seconds' WHERE theory = 'pkg:c'"
             ))
     if timing != "ready":
+        # A retry or a missing parent result leaves the ready time unknown.
         await claim_named(http, "c")
         assert await contention_lines(coordinator, caplog) == []
         return

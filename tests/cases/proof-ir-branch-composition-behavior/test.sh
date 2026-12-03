@@ -12,23 +12,8 @@ cleanup() { cleanup_temp_dir "$tmpdir"; }
 trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
-write_project_toml() {
-  local project=$1
-  local name=$2
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "$name"
-
-[build]
-members = ["src"]
-TOML
-}
-
 success_project=$tmpdir/success-project
-write_project_toml "$success_project" "proof-ir-branch-composition-success"
+write_simple_project "$success_project" "proof-ir-branch-composition-success"
 cat > "$success_project/src/BranchScript.sml" <<'SML'
 Theory Branch
 
@@ -235,7 +220,7 @@ check_failure_project() {
   local expected1=$3
   local expected2=$4
   local project=$tmpdir/$name-project
-  write_project_toml "$project" "$name"
+  write_simple_project "$project" "$name"
   cat > "$project/src/FailScript.sml" <<SML
 Theory Fail
 
@@ -288,7 +273,7 @@ check_failure_project \
   'plan position: 03 end'
 
 cases_failure_project=$tmpdir/cases-failure-project
-write_project_toml "$cases_failure_project" "cases-failure"
+write_simple_project "$cases_failure_project" "cases-failure"
 cat > "$cases_failure_project/src/CasesFailScript.sml" <<'SML'
 Theory CasesFail
 
@@ -310,7 +295,7 @@ require_grep 'FAIL_TAC "case failure"' "$cases_failure_log"
 require_grep 'plan position: 05 step FAIL_TAC "case failure"' "$cases_failure_log"
 
 timeout_project=$tmpdir/timeout-project
-write_project_toml "$timeout_project" "proof-ir-branch-composition-timeout"
+write_simple_project "$timeout_project" "proof-ir-branch-composition-timeout"
 cat > "$timeout_project/src/TimeoutScript.sml" <<'SML'
 Theory Timeout
 
@@ -334,7 +319,7 @@ require_grep "timed out" "$timeout_log"
 require_grep "plan position: 02 step slow_tac" "$timeout_log"
 
 each_timeout_project=$tmpdir/each-timeout-project
-write_project_toml "$each_timeout_project" "proof-ir-each-timeout"
+write_simple_project "$each_timeout_project" "proof-ir-each-timeout"
 cat > "$each_timeout_project/src/EachTimeoutScript.sml" <<'SML'
 Theory EachTimeout
 

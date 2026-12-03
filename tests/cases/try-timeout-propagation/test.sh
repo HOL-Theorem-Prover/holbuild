@@ -18,16 +18,7 @@ use_case_cache "$tmpdir/cache"
 # prefix is saved at the combinator's entry, after the steps before it.
 write_project() {
   local project=$1 name=$2 proof=$3
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "$name"
-
-[build]
-members = ["src"]
-TOML
+  write_simple_project "$project" "$name"
   cat > "$project/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";

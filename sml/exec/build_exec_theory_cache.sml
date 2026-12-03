@@ -44,10 +44,15 @@ fun create_current_log_link src NONE = ()
   | create_current_log_link src (SOME dst) =
       if HolbuildActionSandbox.active () orelse not (current_logs_enabled ()) then ()
       else
-        (Base.ensure_parent dst;
-         Base.remove_file dst;
-         ignore (OS.Process.system
-           ("ln -s " ^ HolbuildToolchain.quote (Storage.absolute_path src) ^ " " ^ HolbuildToolchain.quote dst)))
+        (let
+           val _ = Base.ensure_parent dst
+           val _ = Base.remove_file dst
+           val path =
+             if Path.isAbsolute src then Storage.canonical_path src
+             else Path.concat(OS.FileSys.fullPath (Path.dir src), Path.file src) handle _ => src
+         in
+           ignore (OS.Process.system ("ln -s " ^ HolbuildToolchain.quote path ^ " " ^ HolbuildToolchain.quote dst))
+         end)
         handle _ => ()
 
 fun finalize_current_log src NONE = src
@@ -274,15 +279,6 @@ fun find_substring needle haystack =
     if n = 0 then NONE else loop 0
   end
 
-fun hol_state_load_failure text =
-  Option.isSome (find_substring "Couldn't load HOL base-state" text)
-
-fun selected_hol_state_missing_failure text =
-  Option.isSome (find_substring "selected HOL base-state checkpoint is missing" text)
-
-fun holbuild_runtime_missing_failure text =
-  Option.isSome (find_substring "Structure (HolbuildRuntime) has not been declared" text)
-
 (* The markers are on the line after the first, where run_hol_files_to_log
    puts them; the child's own output comes later, after
    "--- child log tail ---". *)
@@ -294,8 +290,6 @@ fun hol_exit_line marker text =
 
 val hol_silent_exit_line = hol_exit_line hol_silent_exit_marker
 
-fun hol_silent_exit_failure text = Option.isSome (hol_silent_exit_line text)
-
 (* Defensive recovery for already-invalid checkpoint artifacts. Holbuild should
    preserve parent/child heap families atomically; this path is not a substitute
    for that invariant. It keeps old/manual/interrupted artifacts from surfacing
@@ -305,38 +299,24 @@ fun hol_silent_exit_failure text = Option.isSome (hol_silent_exit_line text)
    they come from the source run after the checkpoint, and retrying from earlier
    contexts repeats them after discarding valid checkpoints. *)
 fun invalid_checkpoint_retryable base_context run_context msg =
-  (hol_state_load_failure msg orelse selected_hol_state_missing_failure msg orelse
-   holbuild_runtime_missing_failure msg) andalso
+  (Option.isSome (find_substring "Couldn't load HOL base-state" msg) orelse
+   Option.isSome (find_substring "selected HOL base-state checkpoint is missing" msg) orelse
+   Option.isSome (find_substring "Structure (HolbuildRuntime) has not been declared" msg)) andalso
   hol_context_path run_context <> hol_context_path base_context
 
-fun theorem_context_path_matches path
-      ({context_path, ...} : HolbuildTheoryCheckpoints.checkpoint) =
-  path = context_path
-
-fun theorem_failed_prefix_path_matches path
-      ({failed_prefix_path, ...} : HolbuildTheoryCheckpoints.checkpoint) =
-  path = failed_prefix_path
-
-fun declaration_context_path_matches path ({context_path, ...} : HolbuildTheoryCheckpoints.declaration_checkpoint) =
-  path = context_path
-
-fun remove_source_checkpoints_for_deps base deps_key =
-  (Storage.remove_theorem_checkpoints_for_deps base deps_key;
-   Storage.remove_declaration_checkpoints_for_deps base deps_key)
-
-fun remove_loaded_checkpoint_descendants base deps_key deps_loaded theorem_checkpoints declaration_checkpoints loaded_path =
+fun remove_loaded_checkpoint_descendants base deps_key deps_loaded
+      (theorem_checkpoints : HolbuildTheoryCheckpoints.checkpoint list)
+      (declaration_checkpoints : HolbuildTheoryCheckpoints.declaration_checkpoint list) loaded_path =
   if loaded_path = deps_loaded then
     Storage.remove_deps_checkpoint_family base deps_key deps_loaded
+  else if List.exists (fn c => loaded_path = #failed_prefix_path c) theorem_checkpoints then
+    Base.remove_checkpoint loaded_path
+  else if List.exists (fn c => loaded_path = #context_path c) theorem_checkpoints orelse
+          List.exists (fn c => loaded_path = #context_path c) declaration_checkpoints then
+    (Storage.remove_theorem_checkpoints_for_deps base deps_key;
+     Storage.remove_declaration_checkpoints_for_deps base deps_key)
   else
-    case List.find (theorem_failed_prefix_path_matches loaded_path) theorem_checkpoints of
-        SOME checkpoint => Base.remove_checkpoint (#failed_prefix_path checkpoint)
-      | NONE =>
-          case List.find (theorem_context_path_matches loaded_path) theorem_checkpoints of
-              SOME _ => remove_source_checkpoints_for_deps base deps_key
-            | NONE =>
-                case List.find (declaration_context_path_matches loaded_path) declaration_checkpoints of
-                    SOME _ => remove_source_checkpoints_for_deps base deps_key
-                  | NONE => Base.remove_checkpoint loaded_path
+    Base.remove_checkpoint loaded_path
 
 fun preserve_log src dst =
   if Storage.file_exists src then
@@ -376,12 +356,6 @@ fun checkpoint_failure_output log_dir stage =
     (HolbuildStatus.retain_debug_artifacts ())
     (stage_build_output stage)
     (Storage.current_checkpoint_failure_log log_dir)
-
-fun proof_trace_output log_dir stage =
-  retained_or_ephemeral_output
-    (HolbuildStatus.retain_debug_artifacts ())
-    (stage_build_output stage)
-    (Storage.current_proof_trace_log log_dir)
 
 val large_log_warning_threshold = 65536
 
@@ -424,16 +398,13 @@ fun error_with_captured_output message output =
     else Base.ErrorWithDebugArtifacts (message, artifacts)
   end
 
-fun cleanup_json_stage stage =
-  if HolbuildStatus.json_mode () then Base.remove_tree stage else ()
-
 fun cache_root () = HolbuildCache.cache_root ()
 
 fun timeout_text NONE = "none"
   | timeout_text (SOME seconds) = Real.toString seconds
 
-val parse_timeout_text = HolbuildTheoryCacheManifest.parse_timeout_text
-val timeout_satisfies = HolbuildTheoryCacheManifest.timeout_satisfies
+val parse_timeout_text = Manifest.parse_timeout_text
+val timeout_satisfies = Manifest.timeout_satisfies
 
 fun cache_timeout_satisfies allow_discrepancy requested built =
   allow_discrepancy orelse timeout_satisfies requested built
@@ -446,7 +417,7 @@ fun timeout_equal (NONE, NONE) = true
   | timeout_equal (SOME a, SOME b) = Real.== (a, b)
   | timeout_equal _ = false
 
-val legacy_default_proof_timeout = HolbuildTheoryCacheManifest.legacy_default_proof_timeout
+val legacy_default_proof_timeout = Manifest.legacy_default_proof_timeout
 
 datatype proof_timeout_field =
     ProofTimeoutAbsent
@@ -499,15 +470,15 @@ fun cache_manifest_text {input_key, sig_hash, sml_hash, dat_hash, trace_hash, ex
      (case trace_hash of NONE => [] | SOME hash => ["blob trace " ^ hash]) @
      map (fn (path, hash) => "blob " ^ extra_blob_role path ^ " " ^ hash) extra_hashes)
 
-val cache_manifest_lines = HolbuildTheoryCacheManifest.cache_manifest_lines
-val valid_sha1_text = HolbuildTheoryCacheManifest.valid_sha1_text
+val cache_manifest_lines = Manifest.cache_manifest_lines
+val valid_sha1_text = Manifest.valid_sha1_text
 fun cache_manifest_blobs_from_lines key lines =
-  HolbuildTheoryCacheManifest.cache_manifest_blobs_from_lines key lines
-  handle HolbuildTheoryCacheManifest.Error msg => raise Base.Error msg
+  Manifest.cache_manifest_blobs_from_lines key lines
+  handle Manifest.Error msg => raise Base.Error msg
 
 fun run_manifest_outputs key text =
-  HolbuildTheoryCacheManifest.run_manifest_outputs key text
-  handle HolbuildTheoryCacheManifest.Error msg => raise Base.Error msg
+  Manifest.run_manifest_outputs key text
+  handle Manifest.Error msg => raise Base.Error msg
 
 fun transient_stage_mldep_in_manifest text =
   first_some
@@ -541,12 +512,8 @@ fun transient_cache_manifest_error root input_key manifest manifest_text dep =
   end
 
 fun cache_manifest_proof_timeout lines =
-  HolbuildTheoryCacheManifest.cache_manifest_proof_timeout lines
-  handle HolbuildTheoryCacheManifest.Error msg => raise Base.Error msg
-
-fun cache_manifest_proof_timeout_text key text =
-  HolbuildTheoryCacheManifest.cache_manifest_proof_timeout_text key text
-  handle HolbuildTheoryCacheManifest.Error msg => raise Base.Error msg
+  Manifest.cache_manifest_proof_timeout lines
+  handle Manifest.Error msg => raise Base.Error msg
 
 (* Try a replica with an unreadable timeout contract and let restore validate it. *)
 fun manifest_timeout_satisfies allow_discrepancy requested text =
@@ -554,8 +521,8 @@ fun manifest_timeout_satisfies allow_discrepancy requested text =
   handle _ => true
 
 fun cache_manifest_contract key text =
-  HolbuildTheoryCacheManifest.cache_manifest_contract key text
-  handle HolbuildTheoryCacheManifest.Error msg => raise Base.Error msg
+  Manifest.cache_manifest_contract key text
+  handle Manifest.Error msg => raise Base.Error msg
 
 fun cache_manifest_outputs_equal input_key left right =
   if Manifest.is_run_manifest left orelse Manifest.is_run_manifest right then
@@ -573,8 +540,8 @@ fun cache_manifest_outputs_equal input_key left right =
     end
 
 fun cache_manifest_outputs_equal_but_dat input_key left right =
-  HolbuildTheoryCacheManifest.cache_manifest_outputs_equal_but_dat input_key left right
-  handle HolbuildTheoryCacheManifest.Error msg => raise Base.Error msg
+  Manifest.cache_manifest_outputs_equal_but_dat input_key left right
+  handle Manifest.Error msg => raise Base.Error msg
 
 fun cache_entry_usable root input_key text =
   let
@@ -709,7 +676,7 @@ fun publish_theory_action_seen fits_remote_parents seen remote (request as {key,
       let val resident = compatible_contract resident_text
       in not (Manifest.timeout_at_least_as_strong (#proof_timeout resident) (#proof_timeout incoming)) end
       handle Base.Error detail => raise HolbuildRemoteCache.Error detail
-           | HolbuildTheoryCacheManifest.Error detail => raise HolbuildRemoteCache.Error detail
+           | Manifest.Error detail => raise HolbuildRemoteCache.Error detail
     val _ =
       if Option.isSome initial_resident andalso Option.isSome (#proof_timeout incoming) andalso
          (case result of HolbuildCacheBackend.Published => true
@@ -828,21 +795,31 @@ fun copy_remote_cache_entry_if fits usable root url key =
   let
     val remote = HolbuildRemoteCache.remote url
     val local_cache = HolbuildFSCacheBackend.filesystem root
+    fun lookup () = HolbuildRemoteCache.get_action_using usable remote key
+    fun copy_manifest manifest =
+      (HolbuildFSCacheBackend.ensure_layout local_cache;
+       (* Before the copy, which a build worker may restore as soon as
+          its manifest lands. *)
+       note_remote_copy key;
+       case #action (HolbuildCacheTransfer.copy_entry
+                       {source = remote_cache_source_with_action remote key manifest,
+                        destination = fs_cache_destination_if fits local_cache,
+                        stage_dir = HolbuildFSCacheBackend.blobs_dir local_cache}
+                       key) of
+           HolbuildCacheBackend.Skipped => false
+         | _ => true)
     fun copy () =
-      case HolbuildRemoteCache.get_action_using usable remote key of
+      case lookup () of
           NONE => false
         | SOME manifest =>
-            (HolbuildFSCacheBackend.ensure_layout local_cache;
-             (* Before the copy, which a build worker may restore as soon as
-                its manifest lands. *)
-             note_remote_copy key;
-             case #action (HolbuildCacheTransfer.copy_entry
-                             {source = remote_cache_source_with_action remote key manifest,
-                              destination = fs_cache_destination_if fits local_cache,
-                              stage_dir = HolbuildFSCacheBackend.blobs_dir local_cache}
-                             key) of
-                 HolbuildCacheBackend.Skipped => false
-               | _ => true)
+            (copy_manifest manifest
+             handle e as HolbuildCacheTransfer.Error message =>
+               if HolbuildRemoteCache.reads_revalidate () orelse
+                  not (String.isPrefix "source cache blob missing: " message) then raise e
+               else
+                 case HolbuildRemoteCache.revalidating lookup of
+                     SOME fresh => copy_manifest fresh
+                   | NONE => raise e)
   in
     if remote_entry_expected key then HolbuildRemoteCache.required copy else copy ()
   end
@@ -934,8 +911,11 @@ fun publish_cache_manifest root cache_key subject staged_sig published_sml stage
     val existing = HolbuildCache.get_action root cache_key
     fun write_manifest text = HolbuildCache.write_action root {key = cache_key, text = text}
     fun publish_same_outputs old =
-      let val old_timeout = cache_manifest_proof_timeout_text cache_key old
-          val best_timeout = timeout_min (old_timeout, proof_timeout)
+      let
+        val old_timeout =
+          Manifest.cache_manifest_proof_timeout_text cache_key old
+          handle Manifest.Error msg => raise Base.Error msg
+        val best_timeout = timeout_min (old_timeout, proof_timeout)
       in
         if timeout_equal (old_timeout, best_timeout) then HolbuildCache.touch_action root cache_key
         else write_manifest (manifest_with best_timeout)
@@ -979,9 +959,6 @@ fun plan_load_stem plan name =
   Option.map (fn node => (Base.load_stem node, HolbuildBuildPlan.load_order plan node))
              (HolbuildBuildPlan.node_named plan name)
 
-fun stable_generated_mldeps mldeps =
-  List.filter (not o Manifest.transient_stage_mldep) mldeps
-
 fun read_name_report kind path =
   let
     val names = String.tokens (fn c => c = #"\n") (Base.read_text path)
@@ -1004,7 +981,7 @@ fun generated_theory_loads resolve {parents, mldeps} =
       case resolve name of
           SOME (stem, order) => (order, stem)
         | NONE => (HolbuildBuildPlan.external_load_order name, name)
-    val names = map (fn parent => parent ^ "Theory") parents @ stable_generated_mldeps mldeps
+    val names = map (fn parent => parent ^ "Theory") parents @ List.filter (not o Manifest.transient_stage_mldep) mldeps
   in
     map #2 (HolbuildBuildPlan.sort_by_load_order #1 (Base.unique_by #2 (map load names)))
   end
@@ -1013,7 +990,8 @@ fun write_local_theory_manifests plan node generated_metadata =
   let
     val {sig_path, sml_path, script_uo, theory_ui, theory_uo, ...} = Base.theory_outputs node
     val theory_loads = generated_theory_loads (plan_load_stem plan) generated_metadata
-    val script_loads = Base.manifest_loads plan node
+    val script_loads =
+      map Base.load_name (Base.ordered_loads plan node Base.load_stem (HolbuildBuildPlan.direct_project_deps plan node))
   in
     Base.write_object_manifest theory_ui [sig_path];
     Base.write_object_manifest theory_uo (theory_loads @ [sml_path]);

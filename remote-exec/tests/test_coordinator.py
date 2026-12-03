@@ -996,32 +996,23 @@ async def test_a_claim_whose_worker_left_as_the_endpoint_answered_gives_its_acti
     assert leased == claims
 
 
-async def test_a_late_claim_leaves_the_leases_its_worker_claimed_since(
-    http: httpx.AsyncClient, coordinator: Coordinator
+@pytest.mark.parametrize("reply", ["claim", "heartbeat"])
+async def test_a_late_reply_leaves_the_leases_its_worker_claimed_since(
+    http: httpx.AsyncClient, coordinator: Coordinator, reply: str,
 ) -> None:
-    """A claim answered after its worker gave up and claimed again mustn't end the lease that worker now runs."""
     batch_id = await submit(http, ["a", "b"])
-    arrived = datetime.now(UTC)
-    late = await coordinator.claim(["standard"], "w9")
-    running = await coordinator.claim(["standard"], "w9")  # the worker's next claim, answered first
-    assert late is not None and running is not None
-
-    await coordinator.release_unheld("w9", str(late.attempt_token), arrived)
-    actions = {a["theory"]: a for a in (await batch(http, batch_id))["actions"]}
-    assert (actions[running.theory]["state"], actions[running.theory]["attempts"]) == ("running", 1)
-
-
-async def test_a_late_heartbeat_leaves_the_leases_its_worker_claimed_since(
-    http: httpx.AsyncClient, coordinator: Coordinator
-) -> None:
-    """A heartbeat answered after its worker moved on mustn't end the lease that worker now runs."""
-    batch_id = await submit(http, ["a", "b"])
+    # The claim's arrival precedes its lease. The heartbeat sees that lease before it waits.
+    arrived = datetime.now(UTC) if reply == "claim" else None
     old = await coordinator.claim(["standard"], "w9")
-    arrived = datetime.now(UTC)
-    running = await coordinator.claim(["standard"], "w9")  # claimed while the heartbeat waited
+    if arrived is None:
+        arrived = datetime.now(UTC)
+    running = await coordinator.claim(["standard"], "w9")
     assert old is not None and running is not None
 
-    assert await coordinator.heartbeat(old.attempt_token, arrived)
+    if reply == "claim":
+        await coordinator.release_unheld("w9", str(old.attempt_token), arrived)
+    else:
+        assert await coordinator.heartbeat(old.attempt_token, arrived)
     actions = {a["theory"]: a for a in (await batch(http, batch_id))["actions"]}
     assert (actions[running.theory]["state"], actions[running.theory]["attempts"]) == ("running", 1)
 
@@ -1829,23 +1820,14 @@ async def test_a_tail_host_claims_while_more_builds_are_ready_than_better_waiter
     assert await coordinator.claim(["standard"], "tail", host_id="host-b") is None
 
 
-async def test_a_tail_host_defers_to_a_better_waiter_when_the_other_ready_builds_wait_on_single_flight(
-    http: httpx.AsyncClient, coordinator: Coordinator
+@pytest.mark.parametrize("leased", [False, True], ids=["shared-ready-key", "single-flight"])
+async def test_a_tail_host_defers_the_only_claimable_key_to_a_better_waiter(
+    http: httpx.AsyncClient, coordinator: Coordinator, leased: bool,
 ) -> None:
     await submit(http, ["a"])
-    assert await coordinator.claim(["standard"], "w", host_id="host-a") is not None
-    await submit(http, ["a", "b"])  # its ``a`` waits for that lease, so only ``b`` can be claimed
-    await coordinator.queue()
-    wake = asyncio.get_running_loop().create_future()
-    coordinator.claim_waiters.append((["standard"], _claim_rank(["standard"], "host-a"), wake, False))
-    assert await coordinator.claim(["standard"], "tail", host_id="host-b") is None
-
-
-async def test_a_tail_host_defers_to_a_better_waiter_when_the_ready_builds_share_one_key(
-    http: httpx.AsyncClient, coordinator: Coordinator
-) -> None:
-    await submit(http, ["a"])
-    await submit(http, ["a"])  # single-flight leases ``a`` once
+    if leased:
+        assert await coordinator.claim(["standard"], "w", host_id="host-a") is not None
+    await submit(http, ["a", "b"] if leased else ["a"])
     await coordinator.queue()
     wake = asyncio.get_running_loop().create_future()
     coordinator.claim_waiters.append((["standard"], _claim_rank(["standard"], "host-a"), wake, False))
@@ -2119,38 +2101,29 @@ async def test_an_ahead_wake_for_a_change_since_the_last_read_goes_to_the_claim_
     assert child is not None and child.ahead_parents
 
 
-async def test_a_burst_host_short_of_memory_keeps_no_slot_for_claims_ahead_its_workers_dont_make(
-    http: httpx.AsyncClient, coordinator: Coordinator
+@pytest.mark.parametrize(
+    ("short_host", "wait"),
+    [
+        pytest.param("host-a", 0, id="earlier-host-cannot-claim-ahead"),
+        pytest.param("host-b", 0.5, id="claiming-host-keeps-slot"),
+    ],
+)
+async def test_a_memory_short_burst_host_keeps_slots_only_for_its_ahead_workers(
+    http: httpx.AsyncClient, coordinator: Coordinator, short_host: str, wait: float,
 ) -> None:
-    """host-a, short of memory, comes before host-b in packing order, but its workers don't claim ahead: it holds no
-    slot on the line for claims ahead, so host-b's claim takes ``b``, the one action that may be claimed ahead."""
     burst = ["high", "standard"]
     await submit(http, ["a", "b"], [("b", "a")], speculative_loading="4")
-    hosts = [("host-0", ["p0", "p1"], False), ("host-a", ["a0", "a1"], False), ("host-b", ["b0"], True)]
+    hosts = [("host-0", ["p0", "p1"], False)]
+    if short_host == "host-a":
+        hosts.append(("host-a", ["a0", "a1"], False))
+    hosts.append(("host-b", ["b0"], True))
     for host, workers, ahead in hosts:
         for worker in workers:
             coordinator.report_worker(host, worker, burst, ahead=ahead)
-    coordinator.report_host(make_host_report("host-a", mem_available=2 << 30, reserved=50 << 30, memory_short=True))
+    coordinator.report_host(make_host_report(short_host, mem_available=2 << 30, reserved=50 << 30, memory_short=True))
     parent = await coordinator.claim(burst, "p0", host_id="host-0")
     assert parent is not None and parent.theory == "pkg:a"
-    child = await coordinator.claim(burst, "b0", host_id="host-b", ahead=True)
-    assert child is not None and child.theory == "pkg:b" and child.ahead_parents
-
-
-async def test_a_burst_host_short_of_memory_keeps_a_slot_for_its_worker_claiming_ahead(
-    http: httpx.AsyncClient, coordinator: Coordinator
-) -> None:
-    """host-b, short of memory and holding no lease, is the only host whose workers claim ahead: its worker b0, past
-    its wait for memory, claims and takes ``b``."""
-    burst = ["high", "standard"]
-    await submit(http, ["a", "b"], [("b", "a")], speculative_loading="4")
-    for host, workers, ahead in [("host-0", ["p0", "p1"], False), ("host-b", ["b0"], True)]:
-        for worker in workers:
-            coordinator.report_worker(host, worker, burst, ahead=ahead)
-    coordinator.report_host(make_host_report("host-b", mem_available=2 << 30, reserved=50 << 30, memory_short=True))
-    parent = await coordinator.claim(burst, "p0", host_id="host-0")
-    assert parent is not None and parent.theory == "pkg:a"
-    child = await coordinator.claim(burst, "b0", 0.5, host_id="host-b", ahead=True)
+    child = await coordinator.claim(burst, "b0", wait, host_id="host-b", ahead=True)
     assert child is not None and child.theory == "pkg:b" and child.ahead_parents
 
 

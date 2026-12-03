@@ -19,20 +19,12 @@ for mode in on check; do
   project=$tmpdir/$reader-$mode
   flags=()
   [[ $reader != hol ]] || flags=(--with-fingerprints)
-  mkdir -p "$project/src"
-  {
-    write_schema2_prelude
-    cat <<'TOML'
-[project]
-name = "check-run-loads"
-
-[build]
-members = ["src"]
+  write_simple_project "$project" check-run-loads
+  cat >> "$project/holproject.toml" <<'TOML'
 
 [run]
 loads = ["Probe"]
 TOML
-  } > "$project/holproject.toml"
   cat > "$project/src/CleanScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Clean";
