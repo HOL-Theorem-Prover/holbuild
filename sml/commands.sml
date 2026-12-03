@@ -1,7 +1,8 @@
 structure HolbuildCommands =
 struct
 
-exception Error of string
+structure Options = HolbuildCliOptions
+exception Error = Options.Error
 
 (* EX_TEMPFAIL, the exit status of a --remote-only build that stopped where
    a local build would go on (HolbuildHolSharedCache.local_build_needed).
@@ -56,67 +57,6 @@ fun force_level_value text =
     | "all" => HolbuildBuildExec.ForceAll
     | _ => raise Error "--force must be one of: theory, project, full"
 
-datatype 'a flag_action =
-    Keep of 'a
-  | Consume of 'a
-  | ReadValue of string * (string -> 'a)
-
-(* Keep the original argument for pass-through and diagnostics. Each scan
-   decides which spellings it accepts and runs its handlers in argument order. *)
-fun split_options parse initial args =
-  let
-    fun loop state kept [] = (state, rev kept)
-      | loop state kept (arg :: rest) =
-          let
-            val (name, value) =
-              if String.isPrefix "--" arg then
-                let
-                  val (name, suffix) = Substring.splitl (fn c => c <> #"=") (Substring.full arg)
-                in
-                  (Substring.string name,
-                   if Substring.isEmpty suffix then NONE
-                   else SOME (Substring.string (Substring.triml 1 suffix)))
-                end
-              else (arg, NONE)
-          in
-            case parse state (name, value, arg) of
-                Keep next => loop next (arg :: kept) rest
-              | Consume next => loop next kept rest
-              | ReadValue (missing, read) =>
-                  (case (value, rest) of
-                       (SOME text, _) => loop (read text) kept rest
-                     | (NONE, text :: tail) => loop (read text) kept tail
-                     | (NONE, []) => raise Error missing)
-          end
-  in
-    loop initial [] args
-  end
-
-fun split_value flag missing read initial args =
-  let
-    fun parse state (name, _, _) =
-      if name = flag then ReadValue (missing, read) else Keep state
-  in
-    split_options parse initial args
-  end
-
-fun read_operand missing read =
-  ReadValue (missing, fn value =>
-    if String.isPrefix "-" value then raise Error missing else read value)
-
-fun set_flag flag = (flag := true; Consume ())
-
-fun split_switches switches args =
-  let
-    fun parse () (name, NONE, _) =
-          (case List.find (fn (flag, _) => flag = name) switches of
-               SOME (_, flag) => set_flag flag
-             | NONE => Keep ())
-      | parse () _ = Keep ()
-  in
-    #2 (split_options parse () args)
-  end
-
 fun split_flags args =
   let
     val emit_output_hashes = ref false
@@ -125,17 +65,17 @@ fun split_flags args =
     val fail_fast = ref false
     val check_only = ref false
     val no_checkpoint_saves = ref false
-    val args = split_switches
+    val args = Options.split_switches
       [("--emit-output-hashes", emit_output_hashes),
        ("--allow-cache-timeout-discrepancy", allow_cache_timeout_discrepancy),
        ("--all-checkpoints", all_checkpoints), ("--fail-fast", fail_fast),
        ("--check-only", check_only), ("--no-checkpoint-saves", no_checkpoint_saves)] args
     (* Early switches are removed even where a later scan would read a value. *)
     val (checkpoint_seconds, args) =
-      split_value "--checkpoint-seconds" "--checkpoint-seconds requires SECONDS"
+      Options.split_value "--checkpoint-seconds" "--checkpoint-seconds requires SECONDS"
         (nonnegative_real "--checkpoint-seconds") HolbuildBuildExec.default_checkpoint_seconds args
     val (heavy_tactic_timeout, args) =
-      split_value "--heavy-tactic-timeout" "--heavy-tactic-timeout requires SECONDS"
+      Options.split_value "--heavy-tactic-timeout" "--heavy-tactic-timeout requires SECONDS"
         (SOME o tactic_timeout_value "--heavy-tactic-timeout") NONE args
 
     val dry_run = ref false
@@ -153,47 +93,47 @@ fun split_flags args =
     val repl_on_failure = ref false
     val retain_debug_artifacts = ref false
     val warn_unreachable = ref false
-    fun skip_proof_steps () = (proof_steps := false; new_ir := false; Consume ())
+    fun skip_proof_steps () = (proof_steps := false; new_ir := false; Options.Consume ())
     fun parse () (name, value, arg) =
       case (name, value) of
-          ("--dry-run", NONE) => set_flag dry_run
-        | ("--watch", NONE) => set_flag watch
-        | ("--force", NONE) => (force := HolbuildBuildExec.ForceAll; Consume ())
-        | ("--force", SOME level) => (force := force_level_value level; Consume ())
-        | ("--force-theory", NONE) => (force := HolbuildBuildExec.ForceTargets; Consume ())
-        | ("--force-project", NONE) => (force := HolbuildBuildExec.ForceProject; Consume ())
-        | ("--force-full", NONE) => (force := HolbuildBuildExec.ForceAll; Consume ())
-        | ("--no-cache", NONE) => (use_cache := false; Consume ())
-        | ("--no-stat-cache", NONE) => set_flag no_stat_cache
-        | ("--skip-checkpoints", NONE) => set_flag skip_checkpoints
+          ("--dry-run", NONE) => Options.set_flag dry_run
+        | ("--watch", NONE) => Options.set_flag watch
+        | ("--force", NONE) => (force := HolbuildBuildExec.ForceAll; Options.Consume ())
+        | ("--force", SOME level) => (force := force_level_value level; Options.Consume ())
+        | ("--force-theory", NONE) => (force := HolbuildBuildExec.ForceTargets; Options.Consume ())
+        | ("--force-project", NONE) => (force := HolbuildBuildExec.ForceProject; Options.Consume ())
+        | ("--force-full", NONE) => (force := HolbuildBuildExec.ForceAll; Options.Consume ())
+        | ("--no-cache", NONE) => (use_cache := false; Options.Consume ())
+        | ("--no-stat-cache", NONE) => Options.set_flag no_stat_cache
+        | ("--skip-checkpoints", NONE) => Options.set_flag skip_checkpoints
         | ("--skip-proof-steps", NONE) => skip_proof_steps ()
         | ("--skip-goalfrag", NONE) =>
             (warn "--skip-goalfrag is deprecated; use --skip-proof-steps"; skip_proof_steps ())
         | ("--goalfrag", NONE) =>
             raise Error "--goalfrag has been removed; proof steps are enabled by default"
         | ("--new-ir", NONE) =>
-            (warn "--new-ir is deprecated and has no effect; proof IR is the default"; set_flag new_ir)
+            (warn "--new-ir is deprecated and has no effect; proof IR is the default"; Options.set_flag new_ir)
         | ("--goalfrag-plan", _) =>
             raise Error "--goalfrag-plan has been removed; use execution-plan THEORY:THEOREM"
-        | ("--trace-steps", NONE) => set_flag trace_steps
+        | ("--trace-steps", NONE) => Options.set_flag trace_steps
         | ("--trace-steps", SOME _) => raise Error "--trace-steps does not take an argument"
         | ("--goalfrag-trace", NONE) =>
-            (warn "--goalfrag-trace is deprecated; use --trace-steps"; set_flag trace_steps)
+            (warn "--goalfrag-trace is deprecated; use --trace-steps"; Options.set_flag trace_steps)
         | ("--goalfrag-trace", SOME _) =>
             raise Error "--goalfrag-trace has been replaced by --trace-steps and does not take an argument"
-        | ("--repl-on-failure", NONE) => set_flag repl_on_failure
-        | ("--retain-debug-artifacts", NONE) => set_flag retain_debug_artifacts
-        | ("--warn-unreachable", NONE) => set_flag warn_unreachable
-        | ("--trknl", NONE) => Consume ()
+        | ("--repl-on-failure", NONE) => Options.set_flag repl_on_failure
+        | ("--retain-debug-artifacts", NONE) => Options.set_flag retain_debug_artifacts
+        | ("--warn-unreachable", NONE) => Options.set_flag warn_unreachable
+        | ("--trknl", NONE) => Options.Consume ()
         | ("--proof-scope", _) =>
-            ReadValue ("--proof-scope requires root or all", fn scope => proof_scope := proof_scope_value scope)
+            Options.ReadValue ("--proof-scope requires root or all", fn scope => proof_scope := proof_scope_value scope)
         | ("--tactic-timeout", _) =>
-            ReadValue ("--tactic-timeout requires SECONDS", fn seconds =>
+            Options.ReadValue ("--tactic-timeout requires SECONDS", fn seconds =>
               (tactic_timeout := tactic_timeout_value "--tactic-timeout" seconds; tactic_timeout_set := true))
         | _ =>
             if String.isPrefix "--" arg then raise Error ("unknown build option: " ^ arg)
-            else Keep ()
-    val ((), targets) = split_options parse () args
+            else Options.Keep ()
+    val ((), targets) = Options.split_options parse () args
   in
     ({dry_run = !dry_run, watch = !watch, force = !force, use_cache = !use_cache,
       verify_cache = true, no_stat_cache = !no_stat_cache, skip_checkpoints = !skip_checkpoints,
@@ -568,76 +508,6 @@ fun print_execution_plan_selector new_ir project selector =
     val source = find_theory_source "execution-plan" index theory
   in
     print_static_execution_plan project new_ir source theorem (SOME (find_theorem_in_source kind theorem source))
-  end
-
-fun positive_int label text =
-  case Int.fromString text of
-      SOME n => if n >= 1 then n else raise Error (label ^ " must be a positive integer")
-    | NONE => raise Error (label ^ " must be a positive integer")
-
-fun verbosity_value text =
-  case text of
-      "quiet" => HolbuildStatus.Quiet
-    | "normal" => HolbuildStatus.Normal
-    | "verbose" => HolbuildStatus.Verbose
-    | _ => raise Error "--verbosity must be one of: quiet, normal, verbose"
-
-fun parse_global_options args =
-  let
-    val holdir = ref NONE
-    val source_dir = ref NONE
-    val cache_dir = ref NONE
-    val remote_cache = ref NONE
-    val jobs = ref NONE
-    val maxheap = ref NONE
-    val prefetch_concurrency = ref NONE
-    val json = ref false
-    val verbosity = ref HolbuildStatus.Normal
-    fun parse () (name, value, arg) =
-      case (name, value) of
-          ("--offline", NONE) => (HolbuildOffline.enable (); Consume ())
-        | ("--json", NONE) => set_flag json
-        | ("--quiet", NONE) => (verbosity := HolbuildStatus.Quiet; Consume ())
-        | ("--verbose", NONE) => (verbosity := HolbuildStatus.Verbose; Consume ())
-        | ("--verbosity", _) =>
-            ReadValue ("--verbosity requires LEVEL", fn level => verbosity := verbosity_value level)
-        | ("--holdir", _) => ReadValue ("--holdir requires PATH", fn path => holdir := SOME path)
-        | ("--source-dir", _) => ReadValue ("--source-dir requires PATH", fn path => source_dir := SOME path)
-        | ("--cache-dir", _) => ReadValue ("--cache-dir requires PATH", fn path => cache_dir := SOME path)
-        | ("--remote-cache", _) => ReadValue ("--remote-cache requires URL", fn url => remote_cache := SOME url)
-        | ("--jobs", _) => ReadValue ("--jobs requires N", fn n => jobs := SOME (positive_int "--jobs" n))
-        | ("-j", NONE) => ReadValue ("-j requires N", fn n => jobs := SOME (positive_int "-j" n))
-        | ("--max-heap", _) =>
-            ReadValue ("--max-heap requires MB", fn n => maxheap := SOME (positive_int "--max-heap" n))
-        | ("--prefetch-concurrency", _) =>
-            ReadValue ("--prefetch-concurrency requires N",
-              fn n => prefetch_concurrency := SOME (positive_int "--prefetch-concurrency" n))
-        | _ =>
-            if String.isPrefix "-j" arg andalso size arg > 2 then
-              (jobs := SOME (positive_int "-j" (String.extract (arg, 2, NONE))); Consume ())
-            else Keep ()
-    val ((), rest) = split_options parse () args
-  in
-    ({holdir = !holdir, source_dir = !source_dir, cache_dir = !cache_dir,
-      remote_cache = !remote_cache, jobs = !jobs, maxheap = !maxheap,
-      prefetch_concurrency = !prefetch_concurrency, json = !json, verbosity = !verbosity}, rest)
-  end
-
-fun parse_cooperation_options args =
-  let
-    fun parse (dir, mem, charge) (name, _, _) =
-      case name of
-          "--cooperate-dir" =>
-            ReadValue ("--cooperate-dir requires DIR", fn path =>
-              if path = "" then raise Error "--cooperate-dir requires DIR" else (SOME path, mem, charge))
-        | "--machine-max-mem" =>
-            ReadValue ("--machine-max-mem requires MB", fn n => (dir, SOME (positive_int "--machine-max-mem" n), charge))
-        | "--child-charge" =>
-            ReadValue ("--child-charge requires MB", fn n => (dir, mem, SOME (positive_int "--child-charge" n)))
-        | _ => Keep (dir, mem, charge)
-    val ((dir, mem, charge), rest) = split_options parse (NONE, NONE, NONE) args
-  in
-    (dir, mem, charge, rest)
   end
 
 fun configure_cooperation dir budget_mb charge_mb maxheap =
@@ -1362,10 +1232,10 @@ fun split_tool_cache_flag args =
         end
       else raise Error ("--tool-cache NAME takes letters, digits, '.', '_' and '-', not " ^
                         HolbuildHash.quote name)
-    fun parse () ("--tool-cache", NONE, _) = ReadValue ("--tool-cache requires NAME", set_up)
-      | parse () _ = Keep ()
+    fun parse () ("--tool-cache", NONE, _) = Options.ReadValue ("--tool-cache requires NAME", set_up)
+      | parse () _ = Options.Keep ()
   in
-    #2 (split_options parse () args)
+    #2 (Options.split_options parse () args)
   end
 
 fun split_scratch_input_flag args =
@@ -1392,16 +1262,16 @@ fun split_scratch_input_flag args =
             HolbuildBuildExec.scratch_input_paths := files
           end
       end
-    fun parse () ("--scratch-input", NONE, _) = ReadValue ("--scratch-input requires FILE", add)
-      | parse () _ = Keep ()
+    fun parse () ("--scratch-input", NONE, _) = Options.ReadValue ("--scratch-input requires FILE", add)
+      | parse () _ = Options.Keep ()
   in
-    #2 (split_options parse () args)
+    #2 (Options.split_options parse () args)
   end
 
 fun action_spec_command tc cli_jobs args =
   let
     val upload = ref false
-    val args = split_switches [("--upload", upload), ("--remote-only", ref false)] args
+    val args = Options.split_switches [("--upload", upload), ("--remote-only", ref false)] args
     val parsed as ({dry_run, watch, repl_on_failure, ...}, _) =
       split_flags (split_scratch_input_flag (split_tool_cache_flag args))
     val _ =
@@ -1456,13 +1326,13 @@ fun run_action_command tc cli_jobs args =
       else raise Error ("run-action: --profile takes letters, digits, '.', '_' and '-', got " ^
                         HolbuildHash.quote text)
     fun parse () (flag, value, _) =
-      let fun read action = read_operand ("run-action: " ^ flag ^ " requires a value") action
+      let fun read action = Options.read_operand ("run-action: " ^ flag ^ " requires a value") action
       in
         case (flag, value) of
-            ("--export-only", NONE) => set_flag export_only
-          | ("--fetch-only", NONE) => set_flag fetch_only
-          | ("--closure", NONE) => set_flag closure
-          | ("--remote-only", NONE) => set_flag remote_only
+            ("--export-only", NONE) => Options.set_flag export_only
+          | ("--fetch-only", NONE) => Options.set_flag fetch_only
+          | ("--closure", NONE) => Options.set_flag closure
+          | ("--remote-only", NONE) => Options.set_flag remote_only
           | ("--script", NONE) => read (once flag script)
           | ("--support", NONE) => read (push supports)
           | ("--load", NONE) => read (push loads)
@@ -1472,9 +1342,9 @@ fun run_action_command tc cli_jobs args =
           | ("--outputs-dir", NONE) => read (once flag outputs_dir)
           | ("--held", NONE) => read (once flag held)
           | ("--profile", NONE) => read (fn value => once flag profile (profile_name value))
-          | _ => Keep ()
+          | _ => Options.Keep ()
       end
-    val ((), rest) = split_options parse () args
+    val ((), rest) = Options.split_options parse () args
 
     val (flags as {dry_run, watch, trace_steps, repl_on_failure, use_cache, check_only,
                    tactic_timeout_set, heavy_tactic_timeout, proof_scope, new_ir, ...}, targets) =
@@ -1608,14 +1478,14 @@ fun split_remote_exec_flags args =
     fun parse (state as (url, remote_only, detach, attach)) (name, value, _) =
       case (name, value) of
           ("--remote-exec", NONE) =>
-            read_operand "--remote-exec requires URL" (fn text => (SOME text, remote_only, detach, attach))
-        | ("--remote-only", NONE) => Consume (url, true, detach, attach)
-        | ("--detach", NONE) => Consume (url, remote_only, true, attach)
+            Options.read_operand "--remote-exec requires URL" (fn text => (SOME text, remote_only, detach, attach))
+        | ("--remote-only", NONE) => Options.Consume (url, true, detach, attach)
+        | ("--detach", NONE) => Options.Consume (url, remote_only, true, attach)
         | ("--attach", NONE) =>
-            read_operand "--attach requires BATCH-ID" (fn text => (url, remote_only, detach, SOME text))
-        | _ => Keep state
+            Options.read_operand "--attach requires BATCH-ID" (fn text => (url, remote_only, detach, SOME text))
+        | _ => Options.Keep state
     val ((url, remote_only, detach, attach), rest) =
-      split_options parse (NONE, false, false, NONE) args
+      Options.split_options parse (NONE, false, false, NONE) args
   in
     ({url = url, remote_only = remote_only, detach = detach, attach = attach}, rest)
   end
@@ -1629,7 +1499,7 @@ fun split_build_priority args =
            | NONE => raise Error "--priority must be between 0 and 2147483647")
       else raise Error ("invalid --priority: " ^ value ^ "; expected an integer between 0 and 2147483647")
   in
-    split_value "--priority" "--priority requires an integer between 0 and 2147483647" (SOME o parse) NONE args
+    Options.split_value "--priority" "--priority requires an integer between 0 and 2147483647" (SOME o parse) NONE args
   end
 
 (* --speculative-loading[=N]: how many theories of a batch may load ahead of
@@ -1643,11 +1513,11 @@ fun split_speculative_loading args =
             if n >= 1 andalso n <= 64 then n
             else raise Error ("invalid --speculative-loading: " ^ value ^ "; expected an integer between 1 and 64")
         | NONE => raise Error ("invalid --speculative-loading: " ^ value ^ "; expected an integer between 1 and 64")
-    fun option _ ("--speculative-loading", NONE, _) = Consume (SOME 16)
-      | option _ ("--speculative-loading", SOME value, _) = Consume (SOME (parse value))
-      | option cap _ = Keep cap
+    fun option _ ("--speculative-loading", NONE, _) = Options.Consume (SOME 16)
+      | option _ ("--speculative-loading", SOME value, _) = Options.Consume (SOME (parse value))
+      | option cap _ = Options.Keep cap
   in
-    split_options option NONE args
+    Options.split_options option NONE args
   end
 
 (* After a command that built or imported, outside its project lock: the
@@ -1776,20 +1646,20 @@ fun parse_export_args args =
     val usage = "usage: holbuild export [--build] [--closure | --sources-only] -o FILE [--metadata-out FILE] [TARGET ...]"
     fun parse (state as (build_first, closure, sources_only, output, metadata_out)) (name, value, arg) =
       case (name, value) of
-          ("--build", NONE) => Consume (true, closure, sources_only, output, metadata_out)
-        | ("--closure", NONE) => Consume (build_first, true, sources_only, output, metadata_out)
-        | ("--sources-only", NONE) => Consume (build_first, closure, true, output, metadata_out)
+          ("--build", NONE) => Options.Consume (true, closure, sources_only, output, metadata_out)
+        | ("--closure", NONE) => Options.Consume (build_first, true, sources_only, output, metadata_out)
+        | ("--sources-only", NONE) => Options.Consume (build_first, closure, true, output, metadata_out)
         | ("-o", NONE) =>
-            ReadValue ("export -o requires FILE", fn path => (build_first, closure, sources_only, SOME path, metadata_out))
+            Options.ReadValue ("export -o requires FILE", fn path => (build_first, closure, sources_only, SOME path, metadata_out))
         | ("--output", _) =>
-            ReadValue ("export --output requires FILE", fn path => (build_first, closure, sources_only, SOME path, metadata_out))
+            Options.ReadValue ("export --output requires FILE", fn path => (build_first, closure, sources_only, SOME path, metadata_out))
         | ("--metadata-out", _) =>
-            ReadValue ("export --metadata-out requires FILE", fn path => (build_first, closure, sources_only, output, SOME path))
+            Options.ReadValue ("export --metadata-out requires FILE", fn path => (build_first, closure, sources_only, output, SOME path))
         | _ =>
             if String.isPrefix "--" arg then raise Error ("unknown export option: " ^ arg)
-            else Keep state
+            else Options.Keep state
     val ((build_first, closure, sources_only, output, metadata_out), targets) =
-      split_options parse (false, false, false, NONE, NONE) args
+      Options.split_options parse (false, false, false, NONE, NONE) args
     val mode =
       if closure andalso sources_only then raise Error "export --closure and --sources-only are exclusive"
       else if closure then Closure
@@ -2273,13 +2143,13 @@ fun split_run_options args =
     fun parse (leading, from, url, remote_only) (name, value, _) =
       case (name, value, leading) of
           ("--from", NONE, true) =>
-            read_operand "--from requires THEORY" (fn theory => (true, select from theory, url, remote_only))
-        | ("--from", SOME theory, true) => Consume (true, select from theory, url, remote_only)
+            Options.read_operand "--from requires THEORY" (fn theory => (true, select from theory, url, remote_only))
+        | ("--from", SOME theory, true) => Options.Consume (true, select from theory, url, remote_only)
         | ("--remote-exec", NONE, _) =>
-            read_operand "--remote-exec requires URL" (fn text => (leading, from, SOME text, remote_only))
-        | ("--remote-only", NONE, _) => Consume (leading, from, url, true)
-        | _ => Keep (false, from, url, remote_only)
-    val ((_, from, url, remote_only), rest) = split_options parse (true, NONE, NONE, false) args
+            Options.read_operand "--remote-exec requires URL" (fn text => (leading, from, SOME text, remote_only))
+        | ("--remote-only", NONE, _) => Options.Consume (leading, from, url, true)
+        | _ => Options.Keep (false, from, url, remote_only)
+    val ((_, from, url, remote_only), rest) = Options.split_options parse (true, NONE, NONE, false) args
   in
     ({from = from, url = url, remote_only = remote_only}, rest)
   end
@@ -2997,21 +2867,21 @@ fun parse_gc_args args =
         fun retention_days n = (HolbuildCache.parse_days n, max_checkpoints_gb, scope)
       in
         case (name, value) of
-            ("--retention-days", NONE) => ReadValue (unknown, retention_days)
-          | ("--days", NONE) => ReadValue (unknown, retention_days)
+            ("--retention-days", NONE) => Options.ReadValue (unknown, retention_days)
+          | ("--days", NONE) => Options.ReadValue (unknown, retention_days)
           | ("--max-checkpoints-gb", NONE) =>
-              ReadValue ("--max-checkpoints-gb requires GB", fn n =>
+              Options.ReadValue ("--max-checkpoints-gb requires GB", fn n =>
                 case Int.fromString n of
                     SOME gb => if gb >= 0 then (days, SOME gb, scope)
                                else raise Error "--max-checkpoints-gb must be non-negative"
                   | NONE => raise Error "--max-checkpoints-gb requires an integer")
-          | ("--clean-only", NONE) => Consume (days, max_checkpoints_gb, select_gc_scope scope GcProjectOnly)
-          | ("--cache-only", NONE) => Consume (days, max_checkpoints_gb, select_gc_scope scope GcCacheOnly)
-          | ("--toolchains-only", NONE) => Consume (days, max_checkpoints_gb, select_gc_scope scope GcToolchainsOnly)
+          | ("--clean-only", NONE) => Options.Consume (days, max_checkpoints_gb, select_gc_scope scope GcProjectOnly)
+          | ("--cache-only", NONE) => Options.Consume (days, max_checkpoints_gb, select_gc_scope scope GcCacheOnly)
+          | ("--toolchains-only", NONE) => Options.Consume (days, max_checkpoints_gb, select_gc_scope scope GcToolchainsOnly)
           | _ => raise Error unknown
       end
   in
-    #1 (split_options parse (HolbuildCache.default_retention_days, NONE, GcProjectAndCache) args)
+    #1 (Options.split_options parse (HolbuildCache.default_retention_days, NONE, GcProjectAndCache) args)
   end
 
 fun run_project_gc (days, max_checkpoints_gb_option) =
@@ -3104,7 +2974,7 @@ fun exec_action_command maxheap jobs args =
     val last_host = ref false
     val answer_before_upload = ref false
     val deps_heap_only = ref false
-    val args = split_switches
+    val args = Options.split_switches
       [("--sweep-only", sweep_only), ("--pipeline", pipeline), ("--last-host", last_host),
        ("--answer-before-upload", answer_before_upload), ("--share-deps-heap", deps_heap_only)] args
     val ahead_parents = ref []
@@ -3118,7 +2988,7 @@ fun exec_action_command maxheap jobs args =
     fun take_ahead () (name, value, _) =
       case (name, value) of
           ("--ahead-parent", NONE) =>
-            ReadValue ("--ahead-parent requires INPUT_KEY:SPEC-SHA256", fn text =>
+            Options.ReadValue ("--ahead-parent requires INPUT_KEY:SPEC-SHA256", fn text =>
               let val parent = ahead_parent text
               in
                 if List.exists (fn {input_key, ...} => input_key = #input_key parent) (!ahead_parents)
@@ -3126,12 +2996,12 @@ fun exec_action_command maxheap jobs args =
                 else ahead_parents := parent :: !ahead_parents
               end)
         | ("--ahead-wait-seconds", NONE) =>
-            ReadValue ("--ahead-wait-seconds requires N", fn n =>
+            Options.ReadValue ("--ahead-wait-seconds requires N", fn n =>
               HolbuildBuildExec.ahead_wait_limit :=
-                Time.fromSeconds (IntInf.fromInt (positive_int "--ahead-wait-seconds" n)))
-        | ("--checkout", NONE) => ReadValue ("--checkout requires ID", fn id => checkout := SOME id)
-        | _ => Keep ()
-    val (_, remaining) = split_options take_ahead () args
+                Time.fromSeconds (IntInf.fromInt (Options.positive_int "--ahead-wait-seconds" n)))
+        | ("--checkout", NONE) => Options.ReadValue ("--checkout requires ID", fn id => checkout := SOME id)
+        | _ => Options.Keep ()
+    val (_, remaining) = Options.split_options take_ahead () args
 
     val spec = ref NONE
     val result = ref NONE
@@ -3142,20 +3012,20 @@ fun exec_action_command maxheap jobs args =
     val share = ref (!deps_heap_only)
     fun parse () (name, value, arg) =
       case (name, value) of
-          ("--result", NONE) => ReadValue ("--result requires FILE", fn file => result := SOME file)
-        | ("--spec-file", NONE) => ReadValue ("--spec-file requires FILE", fn file => spec_file := SOME file)
+          ("--result", NONE) => Options.ReadValue ("--result requires FILE", fn file => result := SOME file)
+        | ("--spec-file", NONE) => Options.ReadValue ("--spec-file requires FILE", fn file => spec_file := SOME file)
         | ("--cache-limit-gb", NONE) =>
-            ReadValue ("--cache-limit-gb requires N", fn n => limit := SOME (gb "--cache-limit-gb" n))
+            Options.ReadValue ("--cache-limit-gb requires N", fn n => limit := SOME (gb "--cache-limit-gb" n))
         | ("--cache-reserve-gb", NONE) =>
-            ReadValue ("--cache-reserve-gb requires N", fn n => reserve := SOME (gb "--cache-reserve-gb" n))
+            Options.ReadValue ("--cache-reserve-gb requires N", fn n => reserve := SOME (gb "--cache-reserve-gb" n))
         | ("--cache-min-free-gb", NONE) =>
-            ReadValue ("--cache-min-free-gb requires N", fn n => floor := gb "--cache-min-free-gb" n)
-        | ("--share-heaps", NONE) => set_flag share
+            Options.ReadValue ("--cache-min-free-gb requires N", fn n => floor := gb "--cache-min-free-gb" n)
+        | ("--share-heaps", NONE) => Options.set_flag share
         | _ =>
             if String.isPrefix "-" arg then raise Error ("unknown exec-action option: " ^ arg)
             else if Option.isSome (!spec) then raise Error "exec-action takes one SPEC-SHA256"
-            else (spec := SOME arg; Consume ())
-    val _ = split_options parse () remaining
+            else (spec := SOME arg; Options.Consume ())
+    val _ = Options.split_options parse () remaining
 
     val _ =
       if !deps_heap_only andalso List.exists (fn arg => arg = "--share-heaps") args then
@@ -3327,8 +3197,8 @@ fun main raw_args =
        else if HolbuildHelp.is_global raw_args
        then (HolbuildHelp.show_global (); HolbuildCommandSummary.exit_code := 0; OS.Process.exit OS.Process.success)
        else ()
-     val (cooperate_dir, machine_max_mem, child_charge, raw_args) = parse_cooperation_options raw_args
-     val (options, args) = parse_global_options raw_args
+     val ((cooperate_dir, machine_max_mem, child_charge), raw_args) = Options.parse_cooperation_options raw_args
+     val (options, args) = Options.parse_global_options raw_args
      val _ =
        if HolbuildOffline.enabled () then
          (if Option.isSome (#remote_cache options) then
