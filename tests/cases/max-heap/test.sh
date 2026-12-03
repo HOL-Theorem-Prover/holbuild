@@ -13,18 +13,7 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-{
-  write_schema2_prelude
-  cat <<'TOML'
-
-[project]
-name = "maxheap"
-
-[build]
-members = ["src"]
-TOML
-} > "$project/holproject.toml"
+write_simple_project "$project" maxheap
 # The theory child prints its own command line, as the OS passed it, so the
 # test sees the heap cap before the child's Poly/ML runtime consumes it.
 cat > "$project/src/AScript.sml" <<'SML'
