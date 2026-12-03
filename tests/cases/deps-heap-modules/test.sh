@@ -12,6 +12,13 @@ source "$SCRIPT_DIR/../../lib/exec_action.sh"
 # A deps heap may refer to loaded theory modules. Removing one exercises
 # recovery from a local checkpoint, the host heap store and a shared heap.
 tmpdir=$(make_temp_dir)
+trace_scaling=0
+if [[ $(uname -s) == Linux && ${HOLBUILD_TEST_REQUIRE_THEORY_MODULES:-0} == 1 ]]; then
+  command -v strace > /dev/null || { echo "strace is required" >&2; exit 1; }
+  tmpdir=$(cd "$tmpdir" && pwd -P)
+  trace_scaling=1
+  source "$SCRIPT_DIR/scaling.sh"
+fi
 server_pids=()
 worker_pid=
 cleanup() {
@@ -214,7 +221,7 @@ worker=$tmpdir/worker
 # A has one (or those of the theories in deps, in order).  With
 # proof_fails=1, THEORY's proof fails.
 exec_theory() {
-  local theory=$1 name=$2 batch=$tmpdir/$2.batch spec dep cache share=(--share-heaps) options=() want
+  local theory=$1 name=$2 batch=$tmpdir/$2.batch spec dep cache share=(--share-heaps) options=() want runner status
   [[ ${3:-} != unshared ]] || share=()
   [[ -z ${4:-} ]] || options=(--tool-cache "$4")
   exec_action_client action-spec --upload ${options[@]+"${options[@]}"} "${theory}Theory" > "$batch"
@@ -227,9 +234,14 @@ exec_theory() {
     link_hol_toolchain_cache "$cache"
     want='status=(built|cached)'
     [[ $dep != "$theory" || ${proof_fails:-0} != 1 ]] || want='failure=proof'
-    exec_action_worker "$name-$dep" "$cache" "$spec" ${share[@]+"${share[@]}"} ||
-      [[ $want == failure=proof ]] ||
-      { cat "$tmpdir/$name-$dep.log" "$tmpdir/$name-$dep.result" >&2; return 1; }
+    runner=exec_action_worker
+    [[ $dep != "$theory" || ${trace_worker:-0} != 1 ]] || runner=trace_action
+    status=0
+    "$runner" "$name-$dep" "$cache" "$spec" ${share[@]+"${share[@]}"} || status=$?
+    if [[ $status != 0 && ! ( $want == failure=proof && ( $runner != trace_action || $status == 1 ) ) ]]; then
+      cat "$tmpdir/$name-$dep.log" "$tmpdir/$name-$dep.result" >&2
+      return 1
+    fi
     grep -qxE "$want" "$tmpdir/$name-$dep.result" ||
       { cat "$tmpdir/$name-$dep.result" "$tmpdir/$name-$dep.log" >&2; return 1; }
   done
@@ -274,6 +286,10 @@ for entry in $(grep -lx "blob=$short_heap heap.*" "$tmpdir"/remote/ac/*); do
   [[ $entry == "$short_entry" ]] || cp "$entry" "$tmpdir/short-checkpoints/"
 done
 [[ -n $(ls "$tmpdir/short-checkpoints") ]] || { echo "no checkpoint entry names the short heap" >&2; exit 1; }
+if (( trace_scaling )); then
+  short_index=$(grep -lx 'holbuild-shared-checkpoint-index-v1' "$tmpdir"/remote/ac/*)
+  cp "$short_index" "$tmpdir/short.index"
+fi
 exec_theory Z z unshared
 rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
 server_log=$tmpdir/server/requests.log
@@ -307,6 +323,10 @@ for heap in $published; do
   grep -qx "PUT /cas/$(sha256sum "$heap" | cut -d' ' -f1)" <<< "$publish_requests" ||
     { echo "B's heap publish didn't put the heap $heap" >&2; exit 1; }
 done
+if (( trace_scaling )); then
+  TIMEFORMAT="cache scaling short restore and prefetch: %3R s"
+  time trace_short_and_prefetch
+fi
 
 # A store that doesn't list its base theories yet can't tell which of the
 # cone's theories the base state has.  B's heap that loads A's module from
@@ -646,16 +666,39 @@ release_paused() {
 }
 mkdir -p "$(dirname "$z_module")"
 cp "$tmpdir/Z.pmo" "$z_module"
-edit_c post-restore
-start_paused "${tool_entry##*/}" C post-restore shared pause
-cp "$tmpdir/Z.pmo" "$tmpdir/replacement.pmo"
-mv "$tmpdir/replacement.pmo" "$modules"
-release_paused
-require_grep 'restored shared theorem_context checkpoint' "$tmpdir/post-restore-C.log"
-require_grep 'Required module missing or changed' "$tmpdir/post-restore-C.log"
-phase post-restore-C 'rstmodrejn:1'
-phase post-restore-C 'rstdropn:1'
-require_grep '^status=built$' "$tmpdir/post-restore-C.result"
+post_restore() {
+  local name=$1 size=${2:-} stored
+  edit_c "$name"
+  if [[ -n $size ]]; then
+    seed_scaling_store "${modules%/*}" "$worker/checkpoint-store" "$size"
+  fi
+  trace_worker=${size:+1} start_paused "${tool_entry##*/}" C "$name" shared pause
+  if [[ -n $size ]]; then
+    stored=$(linked_checkpoint_blob "$worker")
+  fi
+  cp "$tmpdir/Z.pmo" "$tmpdir/replacement.pmo"
+  mv "$tmpdir/replacement.pmo" "$modules"
+  release_paused
+  require_grep 'restored shared theorem_context checkpoint' "$tmpdir/$name-C.log"
+  require_grep 'Required module missing or changed' "$tmpdir/$name-C.log"
+  phase "$name-C" 'rstmodrejn:1'
+  phase "$name-C" 'rstdropn:1'
+  require_grep '^status=built$' "$tmpdir/$name-C.result"
+  if [[ -n $size ]]; then
+    require_file "$stored"
+    python3 "$SCRIPT_DIR/check-trace.py" "$tmpdir/$name-C" reload "${modules%/*}" "$worker/checkpoint-store"
+    clear_scaling_store "${modules%/*}" "$worker/checkpoint-store"
+  fi
+}
+if (( trace_scaling )); then
+  TIMEFORMAT="cache scaling discard at 2000: %3R s"
+  time post_restore post-restore-large 2000
+  cp -p "$tmpdir/A.pmo" "$modules"
+  TIMEFORMAT="cache scaling discard at 20: %3R s"
+  time post_restore post-restore 20
+else
+  post_restore post-restore
+fi
 
 # A poisoned heap entry: C's, rewritten to name the other-ID copy of A's
 # module, as by a publish that hashed the store while another restore
