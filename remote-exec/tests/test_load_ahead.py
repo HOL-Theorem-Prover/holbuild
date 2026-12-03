@@ -3,7 +3,7 @@
 import asyncio
 from contextlib import ExitStack
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -310,9 +310,10 @@ def test_a_missed_build_lock_reverses_the_priority_and_sibling_charges() -> None
     sibling = selected._replace(tier_position=1, tier="high")
     ranking = Ranking(0.0, 0, [sibling], {selected.key, sibling.key}, set(), 1, {}, {})
 
-    charge = ranking.charge_build(selected, selected.key, at, priority_cap=3)
+    charged_at = at + timedelta(seconds=1)
+    charge = ranking.charge_build(selected, selected.key, charged_at, priority_cap=3)
     assert ranking.running_priority == 2
-    assert sibling._replace(running=2, claimed=True) in ranking.heap
+    assert sibling._replace(running=2, claimed=True, last_claimed=charged_at) in ranking.heap
 
     ranking.uncharge_build(charge)
     assert ranking.running_priority == 1
