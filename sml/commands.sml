@@ -1520,26 +1520,6 @@ fun split_speculative_loading args =
     Options.split_options option NONE args
   end
 
-(* After a command that built or imported, outside its project lock: the
-   project's automatic GC (when FIND_PROJECT finds one), then the cache's. The
-   command has already succeeded, so a project that no longer loads only
-   skips automatic GC with a warning. *)
-fun auto_gc find_project =
-  let
-    val project_option = find_project ()
-    val {auto, cache_gb, project_builds} =
-      case project_option of
-          SOME project => HolbuildLocalConfig.gc (HolbuildProject.local_config project)
-        | NONE => HolbuildLocalConfig.default_gc
-  in
-    if not auto orelse OS.Process.getEnv "HOLBUILD_AUTO_GC" = SOME "0" then ()
-    else
-      (Option.app (fn project => HolbuildBuildExec.auto_project_gc project project_builds) project_option;
-       HolbuildBuildExec.auto_cache_gc (Position.fromInt cache_gb * 1073741824))
-  end
-  handle Error msg => warn ("automatic gc skipped: " ^ msg)
-       | e => warn ("automatic gc skipped: " ^ General.exnMessage e)
-
 fun build tc cli_jobs args =
   let
     val _ = HolbuildDiagnosticLimits.validate ()
@@ -1583,12 +1563,12 @@ fun build tc cli_jobs args =
              (RemoteExec {url = url, remote_only = remote_only, detach = detach, attach = attach, priority = priority,
                           speculative_loading = speculative_loading})
              tc cli_jobs NONE parsed;
-           if detach orelse not gc_after then () else auto_gc (SOME o load_project))
+           if detach orelse not gc_after then () else HolbuildCliGc.automatic (SOME o load_project))
       | NONE =>
           if watch then build_watch tc cli_jobs parsed
           else
             (build_once tc cli_jobs parsed;
-             if gc_after then auto_gc (SOME o load_project) else ())
+             if gc_after then HolbuildCliGc.automatic (SOME o load_project) else ())
   end
 
 fun chomp text =
@@ -2005,7 +1985,7 @@ fun import_archive args =
           print ("imported " ^ Int.toString (!result_count) ^ " cache action(s) from " ^ archive_path ^ "\n");
           (* Run inside a project, its [gc] settings apply; one that does not
              load skips automatic GC rather than falling back to the defaults. *)
-          auto_gc (fn () =>
+          HolbuildCliGc.automatic (fn () =>
                      case HolbuildProject.find_manifest_from (HolbuildProject.source_dir ()) of
                          NONE => NONE
                        | SOME _ => SOME (load_project ()))
@@ -2124,7 +2104,7 @@ fun build_heap_kind tc cli_jobs command args =
       end
   in
     HolbuildBuildExec.with_project_lock project (command ^ " " ^ target) execute_heap;
-    auto_gc (fn () => SOME project)
+    HolbuildCliGc.automatic (fn () => SOME project)
   end
 
 fun build_heap tc cli_jobs args = build_heap_kind tc cli_jobs "heap" args
@@ -2846,67 +2826,6 @@ fun dispatch tc jobs args =
             raise HolbuildBuildPlan.UnknownTarget
                     (target, if target = cmd then command_names @ candidates else candidates)
 
-datatype gc_scope = GcProjectAndCache | GcProjectOnly | GcCacheOnly | GcToolchainsOnly
-
-fun gc_scope_flag scope =
-  case scope of
-      GcProjectAndCache => ""
-    | GcProjectOnly => "--clean-only"
-    | GcCacheOnly => "--cache-only"
-    | GcToolchainsOnly => "--toolchains-only"
-
-fun select_gc_scope scope selected =
-  if scope = GcProjectAndCache orelse scope = selected then selected
-  else raise Error (gc_scope_flag scope ^ " and " ^ gc_scope_flag selected ^ " are mutually exclusive")
-
-fun parse_gc_args args =
-  let
-    fun parse (days, max_checkpoints_gb, scope) (name, value, arg) =
-      let
-        val unknown = "unknown gc option: " ^ arg
-        fun retention_days n = (HolbuildCache.parse_days n, max_checkpoints_gb, scope)
-      in
-        case (name, value) of
-            ("--retention-days", NONE) => Options.ReadValue (unknown, retention_days)
-          | ("--days", NONE) => Options.ReadValue (unknown, retention_days)
-          | ("--max-checkpoints-gb", NONE) =>
-              Options.ReadValue ("--max-checkpoints-gb requires GB", fn n =>
-                case Int.fromString n of
-                    SOME gb => if gb >= 0 then (days, SOME gb, scope)
-                               else raise Error "--max-checkpoints-gb must be non-negative"
-                  | NONE => raise Error "--max-checkpoints-gb requires an integer")
-          | ("--clean-only", NONE) => Options.Consume (days, max_checkpoints_gb, select_gc_scope scope GcProjectOnly)
-          | ("--cache-only", NONE) => Options.Consume (days, max_checkpoints_gb, select_gc_scope scope GcCacheOnly)
-          | ("--toolchains-only", NONE) => Options.Consume (days, max_checkpoints_gb, select_gc_scope scope GcToolchainsOnly)
-          | _ => raise Error unknown
-      end
-  in
-    #1 (Options.split_options parse (HolbuildCache.default_retention_days, NONE, GcProjectAndCache) args)
-  end
-
-fun run_project_gc (days, max_checkpoints_gb_option) =
-  let
-    val project = load_project ()
-    val max_checkpoints_gb = Option.getOpt(max_checkpoints_gb_option, HolbuildBuildExec.project_checkpoint_limit_gb project)
-    fun clean_project () = HolbuildBuildExec.clean_project project days max_checkpoints_gb
-  in
-    HolbuildBuildExec.with_project_lock project "gc" clean_project
-  end
-
-fun gc args =
-  let
-    val (days, max_checkpoints_gb, scope) = parse_gc_args args
-    fun cache_gc () =
-      (HolbuildCache.gc_root (HolbuildCache.cache_root ()) days;
-       HolbuildBuildExec.gc_checkpoint_store days)
-  in
-    case scope of
-        GcProjectAndCache => (run_project_gc (days, max_checkpoints_gb); cache_gc ())
-      | GcProjectOnly => run_project_gc (days, max_checkpoints_gb)
-      | GcCacheOnly => cache_gc ()
-      | GcToolchainsOnly => HolbuildCache.gc_toolchains_root (HolbuildCache.cache_root ()) days
-  end
-
 fun reject_holdir holdir =
   case holdir of
       SOME _ => raise Error "--holdir is no longer supported; declare dependencies.hol"
@@ -3098,8 +3017,8 @@ fun dispatch_with_options {holdir, source_dir, cache_dir, remote_cache, jobs, ma
    case args of
        (* Workers use this to check trust before a release's first action. *)
        ["sandbox-check"] => ignore (HolbuildActionSandbox.trusted_repositories ())
-     | "gc" :: rest => (reject_json "gc"; gc rest)
-     | "cache" :: rest => (reject_json "cache"; HolbuildCache.dispatch rest)
+     | "gc" :: rest => (reject_json "gc"; HolbuildCliGc.run load_project rest)
+     | "cache" :: rest => (reject_json "cache"; HolbuildCliGc.cache rest)
      | "import" :: rest => (reject_json "import"; import_archive rest)
      | "buildhol" :: rest => buildhol holdir maxheap jobs rest
      | "exec-action" :: rest =>
