@@ -33,8 +33,8 @@ fun run wants source_path =
 fun parse_boundary fields =
   case fields of
       ["boundary", kind, name, safe_name, theorem_start, theorem_stop, boundary,
-       tactic_start, tactic_end, proof_attrs, prefix_hash, tactic_text] =>
-        {kind = kind, name = name, safe_name = safe_name,
+       tactic_start, tactic_end, proof_attrs, prefix_hash, in_local, tactic_text] =>
+        {kind = kind, name = name, safe_name = safe_name, in_local = in_local = "true",
          theorem_start = int "theorem_start" theorem_start,
          theorem_stop = int "theorem_stop" theorem_stop,
          boundary = int "boundary" boundary,
@@ -48,8 +48,8 @@ fun parse_boundary fields =
 fun parse_termination fields =
   case fields of
       ["termination", name, safe_name, definition_start, definition_stop, boundary,
-       quote_start, quote_end, tactic_start, tactic_end, quote_text, tactic_text] =>
-        {name = name, safe_name = safe_name,
+       quote_start, quote_end, tactic_start, tactic_end, quote_text, in_local, tactic_text] =>
+        {name = name, safe_name = safe_name, in_local = in_local = "true",
          definition_start = int "definition_start" definition_start,
          definition_stop = int "definition_stop" definition_stop,
          boundary = int "boundary" boundary,
