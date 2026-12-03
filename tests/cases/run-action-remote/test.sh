@@ -6,6 +6,10 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
+# shellcheck source=../../lib/remote_exec.sh
+source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 
 # run-action --remote-exec against a stub coordinator whose "workers" run
 # each run with exec-action, sharing only the remote cache with the client,
@@ -13,10 +17,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() {
-  for pid in ${run_pid:-} ${server_pid:-} ${coordinator_pid:-}; do
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-  done
+  cleanup_pids TERM "${run_pid:-}" "${server_pid:-}" "${coordinator_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -51,46 +52,13 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
 done
 SH
 chmod +x "$tmpdir/run-batch"
-python3 "$SCRIPT_DIR/../../fixtures/remote_exec_coordinator.py" \
-  "$state/port" "$state" "$tmpdir/run-batch" &
-coordinator_pid=$!
-for _ in {1..100}; do
-  [[ -s "$state/port" ]] && break
-  sleep 0.01
-done
-coordinator="http://127.0.0.1:$(< "$state/port")"
+start_stub_coordinator "$state" "$tmpdir/run-batch"
 export HOLBUILD_TEST_RETRY_DELAYS=0,0,0,0
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rr"
-
-[build]
-members = ["src"]
-TOML
-cat > "$project/src/AScript.sml" <<'SML'
-Theory A
-Ancestors bool
-
-Theorem a_thm:
-  T
-Proof
-  simp[]
-QED
-SML
-cat > "$project/src/CScript.sml" <<'SML'
-Theory C
-Ancestors A
-
-Theorem c_thm:
-  T
-Proof
-  ACCEPT_TAC a_thm
-QED
-SML
+write_simple_project "$project" rr
+write_action_theorem "$project" A bool a_thm 'simp[]'
+write_action_theorem "$project" C A c_thm 'ACCEPT_TAC a_thm'
 
 runner=$tmpdir/runner
 mkdir -p "$runner"
@@ -111,16 +79,11 @@ SML
 script run.sml 1
 
 out=$tmpdir/out
-hb() {
-  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" "$@")
-}
-# run NAME EXPECTED-EXIT ARGS...: run-action with ARGS; stdout to
-# $tmpdir/NAME.out, stderr to $tmpdir/NAME.err.
 run() {
   local name=$1 code=$2
   shift 2
   set +e
-  hb run-action --outputs-dir "$out" --output first --output second "$@" \
+  exec_action_client run-action --outputs-dir "$out" --output first --output second "$@" \
     > "$tmpdir/$name.out" 2> "$tmpdir/$name.err"
   local status=$?
   set -e
@@ -159,7 +122,6 @@ key_c=$(awk '/^[^ ]/ { name = $1 } $1 == "input_key:" && name == "CTheory" { pri
 require_grep "^input_key=$key_c$" "$metadata"
 require_no_file "$(ac_file "$key_c")"
 
-# A toolchain context, run and fetched.
 run hol 0 --remote-exec "$coordinator" --script "$runner/run.sml" hol:bool
 hol_key=$(line hol HOL:boolTheory done)
 [[ $(< "$out/HOL/boolTheory/KEY") == "$hol_key" ]]
@@ -315,7 +277,7 @@ import sys
 with open(sys.argv[1], "r+") as lock:
     fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 PYLOCK
-hb build CTheory > "$tmpdir/concurrent-build.log" 2>&1 || {
+exec_action_client build CTheory > "$tmpdir/concurrent-build.log" 2>&1 || {
   cat "$tmpdir/concurrent-build.log" >&2
   exit 1
 }
@@ -383,7 +345,7 @@ require_grep 'holbuild: remote rr:CTheory: failed (spec-rejected: exec-action HO
 # Stop during input hydration, before HOL exists. The driver must not
 # launch the script or publish its result after the transfer finishes.
 script interrupted.sml interrupted
-hb run-action --export-only --script "$runner/interrupted.sml" --output first --output second hol:bool \
+exec_action_client run-action --export-only --script "$runner/interrupted.sml" --output first --output second hol:bool \
   > "$tmpdir/interrupted-spec.txt"
 read -r context interrupted_key interrupted_spec < "$tmpdir/interrupted-spec.txt"
 python3 - "$HOLBUILD_BIN" "$remote_url" "$interrupted_spec" "$tmpdir" <<'PYTEST'
