@@ -13,17 +13,7 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-{
-  write_schema2_prelude
-  cat <<'TOML'
-[project]
-name = "external-key-test"
-
-[build]
-members = ["src"]
-TOML
-} > "$project/holproject.toml"
+write_simple_project "$project" external-key-test
 cat > "$project/src/BScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = load "pred_setLib";

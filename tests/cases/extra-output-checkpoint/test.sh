@@ -11,15 +11,7 @@ tmpdir=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmpdir"' EXIT
 use_case_cache "$tmpdir/cache"
 project=$tmpdir/project
-mkdir -p "$project/src"
-write_schema2_prelude > "$project/holproject.toml"
-cat >> "$project/holproject.toml" <<'TOML'
-[project]
-name = "extra-output-checkpoint"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" extra-output-checkpoint
 cat > "$project/src/AScript.sml" <<'SML'
 fun holbuild_extra_outputs (_ : string list) = ()
 val _ = holbuild_extra_outputs ["results/A.out"]
