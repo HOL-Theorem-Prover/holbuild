@@ -29,7 +29,7 @@ def test_ecs_protection_failures_other_than_deployment_blocked_are_only_logged(
     assert str(next(iter(reply.values()))) in capsys.readouterr().err
 
 
-def test_a_refusal_after_a_clear_that_failed_is_taken_for_an_unprotected_tasks(server: Server) -> None:
+def test_reacquisition_retries_an_unknown_clear_and_requires_a_fresh_grant(server: Server) -> None:
     protection = Protection(None, server.url)
     assert protection.set(enabled=True)
     server.protection_status = 500  # ECS may have cleared it all the same
@@ -37,7 +37,17 @@ def test_a_refusal_after_a_clear_that_failed_is_taken_for_an_unprotected_tasks(s
     server.protection_status = 200
     server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
     assert not protection.set(enabled=True)
-    assert protection.on is False  # so the worker claims again only once ECS protects it
+    assert protection.on is None
+    requests = list(server.protection)
+    assert not protection.reacquire()
+    assert server.protection == requests
+    server.protection_reply = {}
+    assert protection.set(enabled=False)
+    server.protection_reply = {"error": {"Code": "AccessDeniedException"}}
+    assert not protection.reacquire()
+    server.protection_reply = {}
+    assert protection.reacquire()
+    assert protection.on is True and not protection.blocked
 
 
 def test_an_enable_that_got_no_answer_leaves_protection_unknown_but_one_the_agent_refused_leaves_it_off(

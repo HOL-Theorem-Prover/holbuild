@@ -820,19 +820,67 @@ def test_protection_stays_on_between_back_to_back_actions_and_goes_off_once_a_cl
     assert all(call["ProtectionEnabled"] for call in held) and cleared == {"ProtectionEnabled": False}
 
 
-class ScriptedProtection:
+def test_refused_renewal_clears_protection_after_completion_before_claiming_again(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage_release(tmp_path, server, "1.2.3")
+    server.next_claim = claim()
+    monkeypatch.setenv("ECS_AGENT_URI", server.url)
+    action_gate = tmp_path / "action-gate"
+    monkeypatch.setenv("HOLBUILD_FAKE_LEASE", str(action_gate))
+    action_gate.with_suffix(".before").touch()
+    action_gate.with_suffix(".hol").touch()
+    blocked = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
+    during_action = iter([blocked, {}])
+    after_clear = iter([blocked, None, {}])
+    events: list[str] = []
+
+    def answer_protection() -> None:
+        server.protection_reply = {}
+        if len(server.claims) != 1:
+            return
+        if not server.protection[-1]["ProtectionEnabled"]:
+            events.append("clear after completion" if server.completed else "clear before completion")
+        elif "clear after completion" in events:
+            reply = next(after_clear, {})
+            server.protection_reply = reply
+            if reply is None:
+                events.append("disconnected before claim")
+            else:
+                events.append("refused before claim" if reply else "granted before claim")
+        elif logs[1].exists() and (reply := next(during_action, None)) is not None:
+            server.protection_reply = reply
+            events.append("refused during action" if reply else "renewed during action")
+            if not reply:
+                action_gate.with_suffix(".after").touch()
+
+    server.protection_answering = answer_protection
+    with running_worker(tmp_path, server, "0") as process:
+        deadline = time.monotonic() + 20
+        while len(server.claims) < 2 and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert len(server.claims) == 2, (tmp_path / "worker.log").read_text()
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
+    assert server.completed == [RECORD]
+    assert events == [
+        "refused during action", "renewed during action", "clear after completion",
+        "refused before claim", "disconnected before claim", "clear after completion", "granted before claim",
+    ]
+
+
+class ScriptedProtection(Protection):
     """Protection whose fresh protections ECS accepts or refuses in the order ``fresh`` gives (accepted once it runs
     out), recording each call in ``events``."""
 
     def __init__(
         self, events: list[str], fresh: list[bool], clears: list[bool] | None = None, *, spells: bool = True
     ) -> None:
+        super().__init__(None, None)
         self.events = events
         self.spells = spells
         self.fresh = fresh
         self.clears = clears or []  # whether each clear works (it works once this runs out)
-        self.on: bool | None = False
-        self.since = 0.0
         self.times: list[float] = []  # when each call came
         self.timeouts: list[float] = []
 
@@ -850,7 +898,7 @@ class ScriptedProtection:
                 self.since = time.monotonic()
             self.on = enabled
         else:
-            self.on = False  # as Protection: the refusal says the task is unprotected
+            self.blocked = True
         return accepted
 
 
@@ -1071,7 +1119,7 @@ def test_a_refusal_while_protection_is_unknown_gates_the_next_claim_on_protectio
     tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     events = scripted_main(tmp_path, server, monkeypatch, [False, True], 1, unknown_before=True)
-    assert events == ["claim", "run", "on:False", "on:True", "claim", "off"]
+    assert events == ["claim", "run", "on:False", "off", "on:True", "claim", "off"]
 
 
 def test_an_over_spell_is_cleared_at_an_actions_end_while_protection_is_unknown(

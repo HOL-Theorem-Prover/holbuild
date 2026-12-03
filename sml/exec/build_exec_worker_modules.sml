@@ -10,7 +10,6 @@ local
        HolbuildBuildExecScheduling
        HolbuildBuildExecRemoteClient
        HolbuildBuildExecWorkerInputs
-       HolbuildBuildExecWorkerSupport
        HolbuildBuildExecSharedCheckpoints
        HolbuildBuildExecWorkerRun
 in

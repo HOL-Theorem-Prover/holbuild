@@ -223,6 +223,14 @@ AHEAD_CLAIM_KEYS = 32
 _NEVER = datetime.min.replace(tzinfo=UTC)  # the last claim of a batch never claimed from, for ordering
 
 
+class _BuildSelection(NamedTuple):
+    entry: RankEntry
+    passed: tuple[UUID, str] | None
+    only_held: bool
+    competitor: Competitor | None
+    chosen: tuple[int, bool]
+
+
 class ClaimRank(NamedTuple):
     """How a waiting claim ranks for wakes and deferral, least first: standard work packs onto warm workers first,
     then reported hosts of lower rank, then fuller burst hosts, so a partly drained one loses work to full ones and
@@ -554,32 +562,12 @@ class Coordinator:
         *,
         ahead: bool = False,
     ) -> Claim | None:
-        """Lease work or poll until the deadline, preferring the best-ranked compatible waiter.
-
-        Polling also picks up work released by another replica. A departing waiter passes on its wake
-        and gives back any lease it took before seeing the disconnect.
-        """
+        """Lease work or poll until the deadline, including work another replica released."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait_s
-        rank = self._waiter_rank(tiers, host_id, host_rank)
-        # Done once a wake was handed to this claim.
         woken: asyncio.Future[Wake] = loop.create_future()
 
-        def undeferred(*, ahead_only: bool) -> list[str]:
-            """The tiers this claim doesn't leave to better-ranked unwoken waiters (see _defers), of those that may
-            claim ahead if ``ahead_only``."""
-            # An ahead wake bypassed better-ranked waiters that can't claim ahead, so it lifts only the ahead deferral,
-            # but, from a burst host, not of the tiers whose scale-in line for claims ahead moved past it since.
-            if woken.done() and ahead_only:
-                return [tier for tier in tiers if not self._above_line(rank, tier, ahead=True)]
-            # A build wake lifts it for builds, but, from a burst host, only of the tier it was woken for (see
-            # _wake_claim) and the tiers whose scale-in line takes the host in.
-            if woken.done() and not woken.result()[1]:
-                return [tier for tier in tiers if tier == woken.result()[0] or not self._above_line(rank, tier)]
-            return [tier for tier in tiers if not self._defers(tier, rank, ahead_only=ahead_only)]
-
-        # Counted from entry to return, so its host keeps its slot on the scale-in line (see _kept_hosts) also while
-        # it tries to claim rather than waits.
+        # Keep the host's slot on the scale-in line during both attempts and waits.
         claiming = (host_id or "", worker)
         self.claiming[claiming] += 1
         try:
@@ -599,41 +587,25 @@ class Coordinator:
                     if disconnected is not None and await disconnected():
                         return None
                     continue
-                # Work made claimable during the attempt is retried at once, for workers that can take it.
                 seen = (self.made_ready, self.ahead_changes if ahead else 0)
-                # One read of claims ahead for the attempt, so the scale-in line for claims ahead counts the actions
-                # the attempt may claim ahead, not those of an older read (see _ahead_ready).
+                # Refresh ahead candidates before evaluating the scale-in line.
                 read = await self._ahead_candidates() if ahead else None
                 if ahead and disconnected is not None and await disconnected():
                     self._pass_wake(woken)
                     return None
-                rank = self._waiter_rank(tiers, host_id, host_rank)  # as the host's workers are now
-                eligible_tiers = undeferred(ahead_only=False)
-                # A better-ranked waiter that can't claim ahead leaves the actions claimed ahead to this one.
-                ahead_tiers = undeferred(ahead_only=True) if ahead else []
-                # A claim woken for a batch made ready prefers it; see _claim_build. So does one from a host a build is
-                # held for, which takes that build even where it defers to better-ranked waiters, which would
-                # otherwise take it cold, but only that build.
-                hint, held_tiers = None, frozenset[str]()
-                if woken.done() and (wake := woken.result())[2] is not None and wake[3] is not None and not wake[1]:
-                    hint = (wake[2], wake[0], wake[3])
-                elif not woken.done():
-                    held_tiers = self._held_for(tiers, host_id)
-                hint_only = held_tiers.difference(eligible_tiers)
-                claim_tiers = [t for t in tiers if t in eligible_tiers or t in hint_only]
+                rank = self._waiter_rank(tiers, host_id, host_rank)
+                wake = woken.result() if woken.done() else None
+                claim_tiers, ahead_tiers, ctx = self._claim_eligibility(
+                    tiers, rank, wake, worker, host_id, disconnected, ahead=ahead,
+                )
 
+                # The line can move during the lock wait.
                 def kept(tier: str) -> bool:
-                    """Whether this host is still below the line for claims ahead of ``tier``, which may have moved
-                    past it during the claim's awaits; checked as each claim ahead is about to be made."""
                     return not self._above_line(rank, tier, ahead=True)
 
                 outranked = (
                     self._outranked_by_ahead(read, ahead_tiers, kept)
                     if read is not None and ahead_tiers and claim_tiers else None
-                )
-                ctx = ClaimCtx(
-                    worker, host_id=host_id, hint=hint, hint_only=hint_only, held_tiers=held_tiers,
-                    worker_tiers=tiers, disconnected=disconnected,
                 )
                 claimed, held_until = await self._claim(claim_tiers, ctx, outranked) if claim_tiers else (None, None)
                 # Builds left for their holders still rank before claims ahead.
@@ -654,7 +626,6 @@ class Coordinator:
                     self.claim_waiters.append(waiter)
                     try:
                         with contextlib.suppress(TimeoutError):
-                            # A build left for its holder may be claimed once its hold ends.
                             wait = min(remaining, CLAIM_RECHECK_SECONDS)
                             if held_until is not None:
                                 wait = min(wait, max(0.0, held_until - loop.time()))
@@ -672,6 +643,35 @@ class Coordinator:
             self.claiming[claiming] -= 1
             if not self.claiming[claiming]:
                 del self.claiming[claiming]
+
+    def _claim_eligibility(
+        self, tiers: list[str], rank: ClaimRank, wake: Wake | None, worker: str, host_id: str | None,
+        disconnected: Callable[[], Awaitable[bool]] | None, *, ahead: bool,
+    ) -> tuple[list[str], list[str], ClaimCtx]:
+        eligible = self._eligible_tiers(tiers, rank, wake, ahead_only=False)
+        ahead_tiers = self._eligible_tiers(tiers, rank, wake, ahead_only=True) if ahead else []
+        hint, held_tiers = None, frozenset[str]()
+        if wake is None:
+            held_tiers = self._held_for(tiers, host_id)
+        else:
+            tier, woken_ahead, batch_id, theory = wake
+            if not woken_ahead and batch_id is not None and theory is not None:
+                hint = (batch_id, tier, theory)
+        # Deferred tiers can take only the build held for this host.
+        hint_only = held_tiers.difference(eligible)
+        claim_tiers = [tier for tier in tiers if tier in eligible or tier in hint_only]
+        ctx = ClaimCtx(
+            worker, host_id=host_id, hint=hint, hint_only=hint_only, held_tiers=held_tiers,
+            worker_tiers=tiers, disconnected=disconnected,
+        )
+        return claim_tiers, ahead_tiers, ctx
+
+    def _eligible_tiers(self, tiers: list[str], rank: ClaimRank, wake: Wake | None, *, ahead_only: bool) -> list[str]:
+        if wake is None or (wake[1] and not ahead_only):
+            return [tier for tier in tiers if not self._defers(tier, rank, ahead_only=ahead_only)]
+        if ahead_only:
+            return [tier for tier in tiers if not self._above_line(rank, tier, ahead=True)]
+        return [tier for tier in tiers if tier == wake[0] or not self._above_line(rank, tier)]
 
     async def _answer_claim(
         self, claimed: Claim | None, disconnected: Callable[[], Awaitable[bool]] | None,
@@ -693,9 +693,7 @@ class Coordinator:
     async def give_back(self, claimed: Claim) -> None:
         """End the lease of ``claimed``, whose worker never got the claim response, without charging an interruption."""
         async with self.engine.connect() as conn:
-            batch_id = await conn.scalar(
-                sa.text("SELECT batch_id FROM leases WHERE attempt_token = :token"), {"token": claimed.attempt_token}
-            )
+            batch_id = await conn.scalar(sql.LEASE_BATCH, {"token": claimed.attempt_token})
         if batch_id is not None:
             await self._end_lease(claimed.attempt_token, batch_id, given_back=True)
             self.request_release(batch_id)
@@ -777,12 +775,10 @@ class Coordinator:
                 # this claim started.
                 assert outranked is not None
                 priority, batch_id, tier = stopped.neg_priority, stopped.batch_id, stopped.tier
-                # Capped by a concurrent claim since, claims ahead of other batches no longer outrank the build.
                 if not ranking.capped and (above := outranked.above(-priority)):
-                    # Only batches of a positive priority, above the build's, are claimed from: counted before the
-                    # claim's await, as _claim_build's are.
+                    # Only positive-priority batches can outrank the build here.
                     ranking.running_priority += 1
-                    self._cap_priorities(ranking)
+                    ranking.cap_priorities(self.settings.priority_cap)
                     claimed = await self._claim_ahead(outranked.read, above, ctx, kept=outranked.kept, above=-priority)
                     if claimed is not None:
                         return claimed, None
@@ -801,19 +797,18 @@ class Coordinator:
                         if disconnected is not None and await disconnected():
                             return None, None
                     if ready is not None and outranked.deeper(batch_id, tier, ready):
-                        # Counted in the ranking as a build of the batch is (_claim_build), before the claim's
-                        # await, so concurrent claims spread over batches and keep to the priority cap.
+                        # Charge before the await so concurrent claims see the updated running count.
                         counted = stopped._replace(running=stopped.running + 1, claimed=True, last_claimed=self.clock())
-                        self._replace_entry(ranking, stopped, counted)
+                        ranking.replace_entry(stopped, counted)
                         if priority != 0:
                             ranking.running_priority += 1
-                            self._cap_priorities(ranking)
+                            ranking.cap_priorities(self.settings.priority_cap)
                         claimed = await self._claim_ahead_in(
                             outranked.read, batch_id, tier, ctx, kept=outranked.kept, deeper_than=ready,
                         )
                         if claimed is not None:
                             return claimed, None
-                        self._replace_entry(ranking, counted, stopped)
+                        ranking.replace_entry(counted, stopped)
                         if priority != 0:
                             ranking.running_priority -= 1
                 outranked = None
@@ -829,19 +824,6 @@ class Coordinator:
             if self.rankings.get(key) is ranking:
                 self.rankings.pop(key)
             ranking = await self._current_ranking(key, after=started)
-
-    @staticmethod
-    def _replace_entry(ranking: "Ranking", entry: "RankEntry", by: "RankEntry") -> None:
-        """Put ``by`` in ``entry``'s place in ``ranking``, if a concurrent claim hasn't taken it out or changed it.
-        The place is found whatever its priority, which a cap may have rewritten since (_cap_priorities), and ``by``
-        is capped as it is."""
-        if ranking.capped:
-            by = by._replace(neg_priority=0)
-        for i, e in enumerate(ranking.heap):
-            if e[1:] == entry[1:]:
-                ranking.heap[i] = by
-                heapq.heapify(ranking.heap)
-                return
 
     async def _claim_run(
         self, tiers: list[str], ctx: ClaimCtx, slots: int, *, builds_first: bool = False,
@@ -1150,21 +1132,16 @@ class Coordinator:
     async def _claim_build(
         self, conn: AsyncConnection, ranking: "Ranking", ctx: ClaimCtx, outranked: Outranking | None = None,
     ) -> tuple[Claimed | None, float | None, RankEntry | None]:
-        """Lock a ready build from the shared ranking, without refreshing it inside the transaction.
-
-        Charge the candidate before awaiting its lock so concurrent claims see the updated running count and cap.
-        Separate rankings for different tier lists can briefly overshoot the cap.
-        """
         host_id, hint = ctx.host_id, ctx.hint
         hint_only, held_tiers = ctx.hint_only, ctx.held_tiers
+
         def kept_lines(tier: str) -> set[str]:
             return self._kept_hosts(
                 (len(ranking.heap) if tier != "high" else sum(e.tier == "high" for e in ranking.heap)) + 1, tier
             )
 
         kept = functools.cache(kept_lines)
-        # The contention line's competitor reads lines of its own, so that only the steps that use the claim's
-        # draw them, from the heap and fleet as they are when they first ask.
+        # Each view snapshots the fleet when it first needs a kept tier.
         competitor_kept = functools.cache(kept_lines)
         held: list[RankEntry] = []  # taken out of the heap only until this claim awaits or returns
         held_until: float | None = None
@@ -1178,12 +1155,13 @@ class Coordinator:
 
         while ranking.heap:
             entry = heapq.heappop(ranking.heap)
-            if entry.key in ranking.exhausted:
+            key = entry.key
+            if key in ranking.exhausted:
                 continue
-            priority, running, batch_id, tier = entry.neg_priority, entry.running, entry.batch_id, entry.tier
+            tier = entry.tier
             # Try the wake hint or held tiers only on their first matching candidate.
             hinted, fits = None, False
-            if hint is not None and priority == hint_priority:
+            if hint is not None and entry.neg_priority == hint_priority:
                 hinted, hint = self._hinted_entry(ranking, entry, host_id, hint, kept), None
                 fits = self._held_here(ranking, (hinted or entry).key, host_id, kept)
             elif check_held and tier in held_tiers:
@@ -1194,25 +1172,23 @@ class Coordinator:
                 held.append(entry)
                 continue
             if outranked is not None and (
-                (not ranking.capped and outranked.above(-priority))
-                or outranked.deeper(batch_id, tier, ranking.depths.get((batch_id, tier)))
+                (not ranking.capped and outranked.above(-entry.neg_priority))
+                or outranked.deeper(entry.batch_id, tier, ranking.depths.get(key))
             ):
                 heapq.heappush(ranking.heap, entry)
                 put_back_held()
                 # Held builds rank before claims ahead too, so a claim that left some waits for their holds to end.
                 return None, held_until, entry
-            passed = None  # the candidate passed over for one this host is warm for
+            passed = None
             local = hinted if tier in hint_only else hinted or self._local_entry(ranking, entry, host_id, hint_only, kept)
-            # Nor is a batch swapped in whose deeper claim ahead goes before its ready build, even one held here.
             if (
                 local is not None and outranked is not None
                 and outranked.deeper(local.batch_id, local.tier, ranking.depths.get(local.key))
             ):
                 local = None
-                if tier in hint_only and not self._held_here(ranking, (batch_id, tier), host_id, kept):
+                if tier in hint_only and not self._held_here(ranking, key, host_id, kept):
                     held.append(entry)
                     continue
-            # Only the held build is taken for its hold: another of the batch is another claim's to take.
             only_held = tier in hint_only or (
                 local is not None and self._held_here(ranking, local.key, host_id, kept)
             )
@@ -1220,83 +1196,68 @@ class Coordinator:
                 ranking.heap[ranking.heap.index(local)] = entry
                 heapq.heapify(ranking.heap)
                 self._wake_holders(ranking, entry, host_id, kept)
-                passed, entry = (batch_id, tier), local
-                priority, running, batch_id, tier = entry.neg_priority, entry.running, entry.batch_id, entry.tier
+                passed, entry = key, local
             elif (until := self._held(ranking, entry, host_id, kept)) is not None:
                 held.append(entry)
                 held_until = until if held_until is None else min(held_until, until)
                 continue
-            # Before the builds this claim passed over for their holds are back: it could take none of them.
-            competitor = self._competitor(ranking, batch_id, host_id, hint_only, competitor_kept)
-            chosen = (ranking.running_priority, ranking.capped)  # as the claim chose, before it counts
+            competitor = self._competitor(ranking, entry.batch_id, host_id, hint_only, competitor_kept)
+            selection = _BuildSelection(entry, passed, only_held, competitor, (ranking.running_priority, ranking.capped))
             put_back_held()
-            now = self.clock()
-            heapq.heappush(ranking.heap, entry._replace(running=running + 1, claimed=True, last_claimed=now))
-            # A batch ranked for both tiers counts the claim for both, else it would get two claims to another's one.
-            sibling = next(
-                (e for e in ranking.heap if e.batch_id == batch_id and e.tier != tier and e.key not in ranking.exhausted),
-                None,
-            )
-            if sibling is not None:
-                counted = sibling._replace(running=sibling.running + 1, claimed=True, last_claimed=now)
-                self._replace_entry(ranking, sibling, counted)
-            # The batch's next ready build is another one, whose theory and place the ranking don't know.
-            theory = ranking.theories.pop((batch_id, tier), None)
-            ranking.depths.pop((batch_id, tier), None)
-            if priority != 0:
-                ranking.running_priority += 1
-                self._cap_priorities(ranking)
-            if passed is not None:  # counted before the lock's await, as the cap is, so concurrent claims see it
-                self.passed_over[passed] = self.passed_over.get(passed, 0) + 1
-                if len(self.passed_over) > MAX_LEASE_HOSTS:  # those of batches that ended unclaimed
-                    del self.passed_over[next(iter(self.passed_over))]
-            # Taken before the await, so a concurrent claim that misses the build doesn't drop it first.
-            hold = self.holds.take((batch_id, tier))
-            try:
-                row = await self._lock_unleased(
-                    conn, sql.CLAIM_ACTION, {"batch_id": batch_id, "class": "build", "tier": tier}
-                )
-            except BaseException:  # the build stays ready
-                if theory is not None:
-                    ranking.theories.setdefault((batch_id, tier), theory)
-                if hold is not None:
-                    self._put_back_hold((batch_id, tier), hold)
-                raise
-            theory_key = None if row is None else self.locality_index.theory_key(batch_id, row.theory)
-            if row is not None and only_held and (hold is None or theory_key != hold[2]):
-                row = None  # another build of the batch; the lock ends with the transaction
-            self.passed_over.pop((batch_id, tier), None)
-            if row is not None:
-                if passed is not None:
-                    self.locality.claims += 1
-                if hold is not None and theory_key == hold[2]:
-                    waited = round((asyncio.get_running_loop().time() - hold[0]) * 1000)
-                    self.locality.held_waits += 1
-                    self.locality.held_ms_total += waited
-                if host_id is not None:
-                    self._count_claim(theory_key, tier, host_id, kept, hold)
-                contention = self._contention(
-                    kept, ctx.worker, host_id, (priority, running, batch_id, tier), row, competitor, chosen
-                )
-                taken = None if hold is None else ((batch_id, tier), hold)
-                claimed = Claimed(
-                    batch_id, row.input_key, row.spec_sha256, row.theory, entry.max_heap_mb, taken, tier, contention
-                )
+            if (claimed := await self._try_lock_build(conn, ranking, ctx, kept, selection)) is not None:
                 return claimed, None, None
-            if passed is not None and (count := self.passed_over.get(passed)) is not None:
-                if count > 1:
-                    self.passed_over[passed] = count - 1
-                else:
-                    del self.passed_over[passed]
-            if priority != 0:
-                ranking.running_priority -= 1
-            if sibling is not None:
-                self._replace_entry(ranking, counted, sibling)
-            if hold is not None:
-                self._put_back_hold((batch_id, tier), hold)
-            ranking.exhausted.add((batch_id, tier))
         put_back_held()
         return None, held_until, None
+
+    async def _try_lock_build(
+        self, conn: AsyncConnection, ranking: Ranking, ctx: ClaimCtx,
+        kept: Callable[[str], set[str]], selection: _BuildSelection,
+    ) -> Claimed | None:
+        entry, passed, only_held, competitor, chosen = selection
+        key = entry.key
+        batch_id, tier = key
+        charge = ranking.charge_build(entry, key, self.clock(), self.settings.priority_cap)
+        if passed is not None:
+            self.passed_over[passed] = self.passed_over.get(passed, 0) + 1
+            if len(self.passed_over) > MAX_LEASE_HOSTS:
+                del self.passed_over[next(iter(self.passed_over))]
+        # Take the hold before the lock can yield to another claim.
+        hold = self.holds.take(key)
+        try:
+            row = await self._lock_unleased(conn, sql.CLAIM_ACTION, {"batch_id": batch_id, "class": "build", "tier": tier})
+        except BaseException:
+            ranking.restore_build_theory(charge)
+            if hold is not None:
+                self._put_back_hold(key, hold)
+            raise
+        theory_key = None if row is None else self.locality_index.theory_key(batch_id, row.theory)
+        if row is not None and only_held and (hold is None or theory_key != hold.theory):
+            row = None  # The transaction still holds the lock on the other build.
+        self.passed_over.pop(key, None)
+        if row is not None:
+            if passed is not None:
+                self.locality.claims += 1
+            if hold is not None and theory_key == hold.theory:
+                waited = round((asyncio.get_running_loop().time() - hold.start) * 1000)
+                self.locality.held_waits += 1
+                self.locality.held_ms_total += waited
+            if ctx.host_id is not None:
+                self._count_claim(theory_key, tier, ctx.host_id, kept, hold)
+            contention = self._contention(kept, ctx.worker, ctx.host_id, entry, row, competitor, chosen)
+            return Claimed(
+                batch_id, row.input_key, row.spec_sha256, row.theory, entry.max_heap_mb,
+                None if hold is None else (key, hold), tier, contention,
+            )
+        if passed is not None and (count := self.passed_over.get(passed)) is not None:
+            if count > 1:
+                self.passed_over[passed] = count - 1
+            else:
+                del self.passed_over[passed]
+        ranking.uncharge_build(charge)
+        if hold is not None:
+            self._put_back_hold(key, hold)
+        ranking.exhausted.add(key)
+        return None
 
     def _competitor(
         self,
@@ -1306,11 +1267,7 @@ class Coordinator:
         hint_only: frozenset[str],
         kept: Callable[[str], set[str]],
     ) -> Competitor | None:
-        """The best candidate of another batch than ``batch_id`` in ``ranking``'s heap whose first ready build the
-        ranking knows (one not claimed from since the read), or None, for a claim from ``host_id``: not one it would
-        leave for a hold, another host's (see _held), or, of tiers ``hint_only``, any but its own (_held_here). Only
-        the heap's top three are looked at, which hold its two best entries, so a candidate claimed from or exhausted
-        since can hide the next one."""
+        # The first three heap positions contain the two best entries.
         for entry in sorted(ranking.heap[:3]):
             key = entry.key
             theory, depth = ranking.theories.get(key), ranking.depths.get(key)
@@ -1328,29 +1285,23 @@ class Coordinator:
         kept: Callable[[str], set[str]],
         worker: str,
         host_id: str | None,
-        winner: tuple[int, int, UUID, str],
+        winner: RankEntry,
         row: sa.Row[Any],
         competitor: Competitor | None,
         chosen: tuple[int, bool],
     ) -> Contention | None:
-        """The line to log for the build ``row`` ``worker`` locked, of ``winner``'s (negated priority, running,
-        batch, tier), with its best ``competitor`` (see _competitor) and the ranking's (running_priority, capped)
-        ``chosen`` when the claim chose: when the build was ready CONTENTION_WAIT_SECONDS with a positive critical
-        depth (``slow``), the competitor is deeper (``passed``, once per its batch and tier each
-        CONTENTION_WAIT_SECONDS), or by a CONTENTION_SAMPLE chance when there is one (``sample``); else None. For
-        replays of claim order against hosts and sleepers; changes nothing it reads."""
-        priority, running, batch_id, tier = winner
+        tier = winner.tier
         reasons = []
         if row.ready_s is not None and row.ready_s > CONTENTION_WAIT_SECONDS:
             reasons.append("slow")
         if competitor is not None:
-            c_batch, c_tier = competitor.entry.key
             if competitor.depth > max(0, row.critical_depth):
+                competitor_key = competitor.entry.key
                 now = asyncio.get_running_loop().time()
-                last = self.contention_logged.get((c_batch, c_tier))
+                last = self.contention_logged.get(competitor_key)
                 if last is None or now - last >= CONTENTION_WAIT_SECONDS:
-                    self.contention_logged.pop((c_batch, c_tier), None)
-                    self.contention_logged[(c_batch, c_tier)] = now
+                    self.contention_logged.pop(competitor_key, None)
+                    self.contention_logged[competitor_key] = now
                     if len(self.contention_logged) > MAX_LEASE_HOSTS:
                         del self.contention_logged[next(iter(self.contention_logged))]
                     reasons.append("passed")
@@ -1364,7 +1315,6 @@ class Coordinator:
             report = self.hosts.reports.get(kept_id)
             short = "?" if report is None else int(report[1].memory_short)
             idle = "?" if report is None or report[1].cpu_idle_pct is None else report[1].cpu_idle_pct
-            # Its workers seen lately, as _kept_hosts counts them: the others may have gone.
             live = sum(
                 (at - seen).total_seconds() < HOST_REPORT_SECONDS
                 for seen, _ in self.hosts.workers.get(kept_id, {}).values()
@@ -1380,16 +1330,13 @@ class Coordinator:
             worker or "-",
             tier,
             "-" if row.ready_s is None else f"{row.ready_s:.1f}",
-            (batch_id, row.theory, -priority, running, row.critical_depth, tier),
+            (winner.batch_id, row.theory, -winner.neg_priority, winner.running, row.critical_depth, tier),
             other,
             *chosen,
             ";".join(hosts) or "-",
         )
 
     def _log_contention(self, contention: Contention) -> None:
-        """Log ``contention`` in the background, once it has read its batches' waiting-ahead counts on a connection
-        of its own; without them while CONTENTION_PENDING lines are reading theirs. Nothing about it can fail or
-        delay the claim it describes."""
         if len(self.contention_logs) >= CONTENTION_PENDING:
             claims_logger.info(contention.line(self.settings.priority_cap, None))
             return
@@ -1411,16 +1358,6 @@ class Coordinator:
             claims_logger.info(contention.line(self.settings.priority_cap, None))
             return
         claims_logger.info(contention.line(self.settings.priority_cap, ahead))
-
-    def _cap_priorities(self, ranking: "Ranking") -> None:
-        """Cap ``ranking`` once batches of a positive priority run ``priority_cap`` builds: rank their builds like
-        priority-0 ones until the next read. A cap stays for the ranking's life, so claims that fail to lock
-        don't flip the order back and forth."""
-        if ranking.capped or ranking.running_priority < self.settings.priority_cap:
-            return
-        ranking.capped = True
-        ranking.heap[:] = [e._replace(neg_priority=0) for e in ranking.heap]
-        heapq.heapify(ranking.heap)
 
     def _hinted_entry(
         self,
@@ -1904,7 +1841,7 @@ class Coordinator:
             {(row.batch_id, row.tier): theory_key(row.batch_id, row.theory) for row in rows},
             {(row.batch_id, row.tier): (row.critical_depth, row.descendant_count) for row in rows},
         )
-        self._cap_priorities(ranking)
+        ranking.cap_priorities(self.settings.priority_cap)
         return ranking
 
     def _keep_ranking(self, key: tuple[str, ...], ranking: "Ranking") -> None:
@@ -2276,9 +2213,7 @@ class Coordinator:
         input_refunded = False
         peaks: list[tuple[str, str, str, int, bool]] = []  # and whether each may lower the hint; see _record_peak
         async with self.engine.begin() as conn:
-            batch_id = await conn.scalar(
-                sa.text("SELECT batch_id FROM leases WHERE attempt_token = :token"), {"token": token}
-            )
+            batch_id = await conn.scalar(sql.LEASE_BATCH, {"token": token})
             if batch_id is None:
                 self._forget_lease(token)
                 return False
