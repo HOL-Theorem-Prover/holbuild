@@ -336,11 +336,8 @@ fun best_replay_candidate requested_timeout base theorem_checkpoints declaration
       [] => NONE
     | first :: rest => SOME (List.foldl (fn (a, b) => if #boundary a >= #boundary b then a else b) first rest)
 
-fun strict_nonnegative_int_text text =
-  size text > 0 andalso List.all Char.isDigit (String.explode text)
-
 fun strict_nonnegative_int text =
-  if strict_nonnegative_int_text text then Int.fromString text else NONE
+  if text <> "" andalso CharVector.all Char.isDigit text then Int.fromString text else NONE
 
 fun failed_prefix_metadata path =
   case Storage.current_metadata (path ^ ".meta") of

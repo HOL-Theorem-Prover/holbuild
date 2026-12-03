@@ -1257,17 +1257,12 @@ fun output_exists_for_node node path =
     | _ => Storage.file_exists path
 
 fun write_metadata emit_output_hashes checkpoint_policy proof_timeout project plan keys input_key toolchain_key node =
-  Base.write_text (TheoryCache.metadata_path project node)
-    (KV.render (metadata_core_lines checkpoint_policy proof_timeout plan keys input_key toolchain_key node @
-                (if emit_output_hashes then output_hash_lines checkpoint_policy plan node else [])))
+  Base.write_manifest (TheoryCache.metadata_path project node)
+    (metadata_core_lines checkpoint_policy proof_timeout plan keys input_key toolchain_key node @
+     (if emit_output_hashes then output_hash_lines checkpoint_policy plan node else []))
 
 fun metadata_has_parent_hashes lines =
   KV.find "parent_hashes" lines = SOME "v1"
-
-fun theory_parent_metadata_needs_refresh node text =
-  case #kind (HolbuildBuildPlan.source_of node) of
-      HolbuildSourceIndex.TheoryScript => not (metadata_has_parent_hashes (KV.lines text))
-    | _ => false
 
 fun parse_parent_dat_metadata_line line =
   let val prefix = "parent_dat="
@@ -1383,7 +1378,8 @@ fun up_to_date_metadata dat_hash_cache allow_timeout_discrepancy checkpoint_poli
   else NONE
 
 fun metadata_needs_rewrite emit_output_hashes node text =
-  theory_parent_metadata_needs_refresh node text orelse
+  (#kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript andalso
+   not (metadata_has_parent_hashes (KV.lines text))) orelse
   emit_output_hashes orelse
   List.exists (String.isPrefix "output-sha256=") (KV.lines text)
 
