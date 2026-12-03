@@ -34,18 +34,10 @@ write_fake_poly "$fakebin"
 mkdir -p "$project" "$outside"
 
 write_manifest() {
-  cat > "$project/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
-
-[project]
-name = "gc-toolchains-only-test"
-
-[dependencies.hol]
-git = "$hol"
-rev = "$1"
-TOML
+  {
+    HOLBUILD_TEST_HOL_GIT=$hol HOLBUILD_TEST_HOL_REV=$1 write_schema2_prelude
+    printf '[project]\nname = "gc-toolchains-only-test"\n'
+  } > "$project/holproject.toml"
 }
 
 unset HOLDIR HOLBUILD_HOLDIR
