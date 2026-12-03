@@ -9,6 +9,8 @@ source "$SCRIPT_DIR/../../lib.sh"
 # shellcheck source=../../lib/exec_action.sh
 source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
+# A deps heap may refer to loaded theory modules. Removing one exercises
+# recovery from a local checkpoint, the host heap store and a shared heap.
 tmpdir=$(make_temp_dir)
 server_pids=()
 worker_pid=
@@ -156,6 +158,7 @@ fi
 deps_saved false true
 needs_a "$(deps_heap)"
 
+# Resume from b_first's context on a heap whose module is gone.
 find "$module_cache" -name '*-A-*.pmo' -delete
 edit_b two
 build "$tmpdir/resume.log"
@@ -164,6 +167,7 @@ discarded_once "$tmpdir/resume.log"
 same_outputs
 deps_saved true false
 
+# Exercise recovery from a failed-prefix checkpoint on the same kind of heap.
 rm -rf "$checkpoints" "$HOLBUILD_CACHE/checkpoint-store"
 edit_b prefix
 build "$tmpdir/prefix-heap.log"
@@ -216,6 +220,7 @@ exec_theory() {
   exec_action_client action-spec --upload ${options[@]+"${options[@]}"} "${theory}Theory" > "$batch"
   for dep in ${deps:-A} "$theory"; do
     spec=$(action_field "$batch" "deps-modules:${dep}Theory" 4)
+    # A cached theory has no action.
     [[ -n "$spec" ]] || continue
     cache=$worker
     [[ $dep == "$theory" ]] || cache=$tmpdir/worker-deps
@@ -244,6 +249,7 @@ resumed() {
     echo "$1 dropped a checkpoint:" >&2; cat "$tmpdir/$1.result" "$tmpdir/$1.log" >&2; exit 1
   fi
 }
+heap_blob() { sed -n 's/^blob=\([0-9a-f]*\) heap$/\1/p' "$@"; }
 worker_modules=$worker/theory-modules
 # A's run on W, sharing no heap, leaves W's store listing its base
 # theories, without a module of B's cone.  B's first run on W then
@@ -262,7 +268,7 @@ short_missing=$(sed -n 's/^missing=//p' "$short_entry")
 phase short-B "depsmissn:$short_missing"
 phase short-B 'rstdepskb:[1-9][0-9]*'
 cp "$short_entry" "$tmpdir/short.entry"
-short_heap=$(awk '$1 ~ /^blob=/ && $2 == "heap" { print substr($1, 6) }' "$tmpdir/short.entry")
+short_heap=$(heap_blob "$tmpdir/short.entry")
 mkdir "$tmpdir/short-checkpoints"
 for entry in $(grep -lx "blob=$short_heap heap.*" "$tmpdir"/remote/ac/*); do
   [[ $entry == "$short_entry" ]] || cp "$entry" "$tmpdir/short-checkpoints/"
@@ -371,7 +377,6 @@ grep -qx 'status=built' "$tmpdir/dropped-B.result"
 if grep -qE '^phase-ms=(.*,)?rstrejectn:' "$tmpdir/dropped-B.result"; then
   echo 'checkpoints on the heap given up were tried' >&2; cat "$tmpdir/dropped-B.result" >&2; exit 1
 fi
-heap_blob() { sed -n 's/^blob=\([0-9a-f]*\) heap$/\1/p' "$1"; }
 old_heap=$(heap_blob "$tmpdir/ac-before-loss/${heap_entry##*/}")
 new_heap=$(heap_blob "$heap_entry" 2>/dev/null || true)
 if ! grep -qx 'holbuild-shared-heap-v1' "$heap_entry" || [[ -z $new_heap || $new_heap == "$old_heap" ]]; then
@@ -510,7 +515,7 @@ cmp "$tmpdir/A.pmo" "$modules"
 grep -qx "blob=$module_sha module ${modules##*/}" "$heap_entry" ||
   { echo 'the heap entry with an unlisted module was not replaced' >&2; exit 1; }
 
-heap_sha=$(printf '%s' "$manifest" | sed -n 's/^blob=\([0-9a-f]*\) heap$/\1/p')
+heap_sha=$(heap_blob <<< "$manifest")
 set_heap_manifest "$manifest""blob=$heap_sha module ${modules##*/}"$'\n'
 rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
 edit_b conflicting
