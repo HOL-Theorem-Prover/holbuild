@@ -15,16 +15,7 @@ use_case_cache "$tmpdir/cache"
 make_project() {
   local project=$1
   local body=$2
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "diff"
-
-[build]
-members = ["src"]
-TOML
+  write_simple_project "$project" diff
   cat > "$project/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -152,8 +143,6 @@ compare_success_artifacts() {
   compare_dat_semantics "$name" "$hol_artifacts" "$ir_flat"
 }
 
-# check_case EXPECT NAME BODY: EXPECT is `succeeds` or `fails`, what native
-# `hol run` must do with BODY; holbuild's proof-step build must agree with it.
 check_case() {
   local expect=$1
   local name=$2
