@@ -77,8 +77,8 @@ struct
   fun run_shell_output_cancellable token script =
     (launches := !launches + 1; RealProcessGroup.run_shell_output_cancellable token script)
 end;
-use "sml/dependencies.sml";
-use "sml/theory_spans.sml";
+use "sml/project/dependencies.sml";
+use "sml/plan/theory_spans.sml";
 structure D = HolbuildDependencies;
 structure G = HolbuildProcessGroup;
 
