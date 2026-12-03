@@ -2151,8 +2151,7 @@ class Coordinator:
         """An idle worker's recorded leases ended without a result, for example on cancellation."""
         if idle:
             for token in [t for t, (h, w, _) in self.hosts.leases.items() if h == host_id and w == worker]:
-                del self.hosts.leases[token]
-                self.outlined_tokens.pop(token, None)
+                self._forget_lease(token)
         if self.hosts.seen(host_id, worker, tiers, self.clock):
             if ahead:
                 self.ahead_workers.add((host_id, worker))
@@ -2237,6 +2236,32 @@ class Coordinator:
         for token in tokens:
             self.outlined_tokens.pop(token, None)
 
+    def _forget_lease(self, token: UUID) -> None:
+        self.hosts.leases.pop(token, None)
+        self.outlined_tokens.pop(token, None)
+
+    async def _keep_revoked_log(self, conn: AsyncConnection, batch_id: UUID, token: UUID, result: Result) -> bool:
+        revoked = (
+            await conn.execute(
+                sa.text("DELETE FROM leases WHERE attempt_token = :token RETURNING input_key"), {"token": token}
+            )
+        ).first()
+        if revoked is None:
+            return False
+        kept = await conn.execute(
+            sa.text(
+                "UPDATE actions SET log_sha256 = COALESCE(:log, log_sha256) "
+                "WHERE batch_id = :batch_id AND input_key = :input_key AND spec_sha256 = :spec"
+            ),
+            {"log": result.log_sha256, "batch_id": batch_id, "input_key": revoked.input_key, "spec": result.spec_sha256},
+        )
+        if kept.rowcount != 1 or result.input_key not in (None, revoked.input_key):
+            raise ResultMismatch(
+                f"result for {result.input_key} (spec {result.spec_sha256}) does not match the lease's "
+                f"action {revoked.input_key}"
+            )
+        return True
+
     async def complete(self, token: UUID, result: Result) -> bool:
         """Apply a worker's result record; False when its lease is stale, and the record is dropped.
 
@@ -2247,48 +2272,22 @@ class Coordinator:
         # Builds can finish concurrently. A failure, cancel, deadline or batch end takes its batch lock alone.
         # Raise peak hints outside the batch locks: concurrent builds of the same theory raise the same hint.
         built = result.status != "failed"
-        refunded = False  # an ``input-missing`` result that cost no attempt
+        failure = result.failure
+        input_refunded = False
         peaks: list[tuple[str, str, str, int, bool]] = []  # and whether each may lower the hint; see _record_peak
         async with self.engine.begin() as conn:
             batch_id = await conn.scalar(
                 sa.text("SELECT batch_id FROM leases WHERE attempt_token = :token"), {"token": token}
             )
             if batch_id is None:
-                self.hosts.leases.pop(token, None)
-                self.outlined_tokens.pop(token, None)
+                self._forget_lease(token)
                 return False
             if await self._lock_batch(conn, batch_id, shared=built) != "running" or await conn.scalar(
                 sa.text("SELECT failure IS NOT NULL FROM batches WHERE id = :id"), {"id": batch_id}
             ):
-                # Revoked with its batch (a cancel, a final failure, the deadline): the worker stopped the action, and
-                # only the log it left is kept, for the client to show how far it got.
-                revoked = (
-                    await conn.execute(
-                        sa.text("DELETE FROM leases WHERE attempt_token = :token RETURNING input_key"),
-                        {"token": token},
-                    )
-                ).first()
-                if revoked is None:
-                    self.hosts.leases.pop(token, None)
-                    self.outlined_tokens.pop(token, None)
-                    return False
-                # A record for another action rolls the lease's deletion back, as on a live lease.
-                kept = await conn.execute(
-                    sa.text(
-                        "UPDATE actions SET log_sha256 = COALESCE(:log, log_sha256) "
-                        "WHERE batch_id = :batch_id AND input_key = :input_key AND spec_sha256 = :spec"
-                    ),
-                    {"log": result.log_sha256, "batch_id": batch_id, "input_key": revoked.input_key,
-                     "spec": result.spec_sha256},
-                )
-                if kept.rowcount != 1 or result.input_key not in (None, revoked.input_key):
-                    raise ResultMismatch(
-                        f"result for {result.input_key} (spec {result.spec_sha256}) does not match the lease's "
-                        f"action {revoked.input_key}"
-                    )
-                self.hosts.leases.pop(token, None)
-                self.outlined_tokens.pop(token, None)
-                return True
+                kept = await self._keep_revoked_log(conn, batch_id, token, result)
+                self._forget_lease(token)
+                return kept
             lease = (
                 await conn.execute(
                     sa.text(
@@ -2298,8 +2297,7 @@ class Coordinator:
                 )
             ).first()
             if lease is None:
-                self.hosts.leases.pop(token, None)
-                self.outlined_tokens.pop(token, None)
+                self._forget_lease(token)
                 return False
             if built:
                 await conn.execute(sql.LOCK_BUILT, {"batch_id": batch_id, "key": lease.input_key})
@@ -2323,7 +2321,7 @@ class Coordinator:
             # A failure without a log, such as an interruption, keeps the log an earlier attempt left, the only
             # evidence of why that one failed. A declined claim ran nothing, so it leaves the last attempt's record,
             # which the retry rules read, as it was.
-            if result.failure != "declined":
+            if failure != "declined":
                 await conn.execute(
                     sa.text(
                         "UPDATE actions SET log_sha256 = CASE WHEN CAST(:failed AS boolean) "
@@ -2334,7 +2332,7 @@ class Coordinator:
                     {
                         "failed": result.status == "failed",
                         "log": result.log_sha256,
-                        "failure": result.failure,
+                        "failure": failure,
                         "detail": result.detail,
                         "timings": json.dumps(result.timings) if result.timings is not None else None,
                         "batch_id": batch_id,
@@ -2351,13 +2349,20 @@ class Coordinator:
             collateral = (
                 leased is not None and "high" in leased[2] and result.memory_cause in ("kernel-oom", "sigkill-unknown")
             )
-            if result.failure == "memory" and action.tier == "standard" and not collateral:
+            if failure == "memory" and action.tier == "standard" and not collateral:
                 # The tier it failed on is the hint: future batches place this theory on the high tier.
                 peaks.append((package, theory, action.profile, self.settings.standard_tier_mb, False))
                 await conn.execute(
                     sa.text("UPDATE actions SET tier = 'high' WHERE batch_id = :batch_id AND input_key = :input_key"),
                     {"batch_id": batch_id, "input_key": action.input_key},
                 )
+            refund = None
+            if failure == "declined":
+                refund = "attempt"
+            elif (failure == "ahead-abandoned" and action.ahead == "ahead") or (
+                failure == "unavailable" and action.interruptions < self.settings.max_interruptions
+            ):
+                refund = failure
             if built:
                 await self._set_state(conn, batch_id, action.input_key, "done")
                 if result.peak_rss_mb is not None:
@@ -2373,52 +2378,35 @@ class Coordinator:
                         # claimed ahead now; and an action claimed ahead that finished before its parents' results
                         # came frees its slot of the cap.
                         unblocked = bool(refreshed) or (action.ahead == "ahead" and action.remaining_deps > 0)
-            elif result.failure == "ahead-abandoned" and action.ahead == "ahead":
-                await self._retry(
-                    conn, batch_id, action.input_key, ahead_batch=action.ahead_batch, refund="ahead-abandoned"
+            elif refund is not None or (
+                action.attempts < self.settings.max_attempts and (
+                    failure in ("publish", "toolchain", "internal", "memory", "unavailable", "ahead-abandoned")
+                    or (failure == "disk" and action.last_failure != "disk")
                 )
-            elif result.failure == "declined":
-                await self._retry(conn, batch_id, action.input_key, ahead_batch=action.ahead_batch, refund="attempt")
-            elif result.failure == "unavailable" and action.interruptions < self.settings.max_interruptions:
-                await self._retry(
-                    conn, batch_id, action.input_key, ahead_batch=action.ahead_batch, refund="unavailable"
-                )
-            elif action.attempts < self.settings.max_attempts and (
-                # ``ahead-abandoned`` from an action not claimed ahead is an error in the worker.
-                result.failure in ("publish", "toolchain", "internal", "memory", "unavailable", "ahead-abandoned")
-                or (result.failure == "disk" and action.last_failure != "disk")
             ):
-                await self._retry(conn, batch_id, action.input_key, ahead_batch=action.ahead_batch)
-            elif result.failure == "input-missing":
+                await self._retry(conn, batch_id, action.input_key, ahead_batch=action.ahead_batch, refund=refund)
+            elif failure == "input-missing":
                 self._forget_cache_findings()
-                refunded = await self._input_missing(
+                input_refunded = await self._input_missing(
                     conn, batch_id, action.input_key, action.theory, action.attempts, result,
                     ahead_batch=action.ahead_batch,
                 )
             else:
                 detail = f": {result.detail}" if result.detail else ""
                 await self._fail(
-                    conn, batch_id, action.input_key, action.action_class, f"{action.theory}: {result.failure}{detail}"
+                    conn, batch_id, action.input_key, action.action_class, f"{action.theory}: {failure}{detail}"
                 )
         if action.action_class == "run":
             self._runs_changed()  # a run slot came free, or the run is ready again
-        # As above: a result that cost no attempt interrupted the attempt rather than ending it.
-        counted = not (
-            refunded
-            or result.failure == "declined"
-            or (result.failure == "unavailable" and action.interruptions < self.settings.max_interruptions)
-            or (result.failure == "ahead-abandoned" and action.ahead == "ahead")
-        )
         self._log_memory(
             batch_id, action.input_key, action.theory, action.tier, action.attempts, result, leased, token,
-            counted=counted,
+            counted=refund is None and not input_refunded,
         )
         for *peak, lower in peaks:
             await self._record_peak(*peak, lower=lower)
         if built:
             await self._finish_when_done(batch_id)
-        self.hosts.leases.pop(token, None)
-        self.outlined_tokens.pop(token, None)
+        self._forget_lease(token)
         if leased is not None:
             # Seen now, so its host keeps the worker's slot on the scale-in line until it claims again.
             self.report_worker(*leased)
@@ -2712,8 +2700,7 @@ class Coordinator:
             ).first()
             if lease is None:
                 return
-            self.hosts.leases.pop(token, None)
-            self.outlined_tokens.pop(token, None)
+            self._forget_lease(token)
             action = (
                 await conn.execute(
                     sa.text(

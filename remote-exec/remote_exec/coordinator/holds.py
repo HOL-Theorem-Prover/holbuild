@@ -64,6 +64,7 @@ class Holds:
     def restore(self, head: tuple[UUID, str], hold: Hold, now: float, *, end_now: bool) -> Hold:
         if end_now:
             hold = hold._replace(until=min(hold.until, now))
+        # Return the attempted hold. The wake ignores it if the stored hold differs.
         self.builds.setdefault(head, hold)
         return hold
 
