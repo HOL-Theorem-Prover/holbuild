@@ -208,8 +208,8 @@ fi
 
 # A theory's cache key covers its inputs, not its outputs, so holbuild must
 # never change what a theory exports without bumping theory_manifest_version
-# (sml/build_exec.sml): entries from before and after would share keys.  The
-# golden file pins one fixture's outputs per HOL revision and version.
+# (sml/exec/build_exec_proof_setup.sml): entries from before and after would
+# share keys. The golden file pins one fixture's outputs per HOL revision and version.
 write_golden_project() {
   local project=$1
   mkdir -p "$project/src"
@@ -263,8 +263,8 @@ write_golden_project "$golden_root/project"
 link_hol_toolchain_cache "$golden_root/cache"
 (cd "$golden_root/project" && HOLBUILD_CACHE="$golden_root/cache" "$HOLBUILD_BIN" build GoldenTheory) \
   > "$golden_root/build.log" 2>&1 || { cat "$golden_root/build.log" >&2; exit 1; }
-manifest_version=$(sed -n 's/^val theory_manifest_version = "\(.*\)"$/\1/p' "$HOLBUILD_ROOT/sml/build_exec.sml")
-[[ -n "$manifest_version" ]] || { echo "theory_manifest_version not found in sml/build_exec.sml" >&2; exit 1; }
+manifest_version=$(sed -n 's/^val theory_manifest_version = "\(.*\)"$/\1/p' "$HOLBUILD_ROOT/sml/exec/build_exec_proof_setup.sml")
+[[ -n "$manifest_version" ]] || { echo "theory_manifest_version not found in sml/exec/build_exec_proof_setup.sml" >&2; exit 1; }
 hol_rev=$(holbuild_pinned_hol_rev)
 if [[ "$hol_rev" != "$(tr -d '[:space:]' < "$HOLBUILD_ROOT/vendor/hol/REV")" ]]; then
   echo "skipping golden outputs: HOL $hol_rev is not vendor/hol/REV"

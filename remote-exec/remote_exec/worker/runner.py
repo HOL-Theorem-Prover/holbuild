@@ -1,11 +1,13 @@
 import argparse
 import contextlib
 import ctypes
+import errno
 import fcntl
 import hashlib
 import os
 import random
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -13,20 +15,21 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
-from remote_exec.formats import sanitize_detail
+from remote_exec.formats import DISK_FLOOR, sanitize_detail
 
 from . import lifecycle, telemetry
 from .client import COORDINATOR_ERRORS, Coordinator
 from .lifecycle import Drain, DrainStopped, stop_group
 from .protection import Protection
-from .releases import RELEASE, Releases, SpecHead, Unreleased, exec_action_env
-from .telemetry import ActionMemory, ExecSpans, Phases
+from .releases import RELEASE, CacheUnavailable, Releases, SpecHead, Unreleased, exec_action_env
+from .telemetry import MIB, ActionMemory, ExecSpans, HostMemory, Phases
 
 
 MIN_AHEAD_RELEASE = (0, 14, 26)
+MIN_SWEEP_ONLY_RELEASE = (0, 14, 60)
 MIN_FREE_FLOOR_RELEASE = (0, 14, 57)
 MIN_PIPELINE_RELEASE = (0, 14, 75)
 MIN_SHARE_DEPS_HEAP_RELEASE = (0, 14, 99)
@@ -36,6 +39,11 @@ MIN_CHECKOUT_RELEASE = (0, 15, 34)
 MIN_ANSWER_BEFORE_UPLOAD_RELEASE = (0, 15, 41)
 DRAINING = "the worker is draining"
 DEFAULT_MAX_HEAP_MB = 12000
+CACHE_MIN_FREE_GB = 16
+WRITER_ROOT_PREFIX = "module-writer-"
+MEMORY_POLL_SECONDS = 2
+MEMORY_REPORT_SECONDS = 10
+DISK_POLL_SECONDS = 10
 # Poly/ML permanent space, the driver and solvers are outside --maxheap.
 ANON_HEADROOM_MIB = 12288
 CHECKPOINT_PUBLISH_SECONDS = 15
@@ -627,3 +635,214 @@ def _late_result(
         return None
     print(f"{theory}: exit {returncode}", file=sys.stderr, flush=True)
     return None if pending else record
+
+
+def wait_for_memory(
+    directory: str, charge: int, drain: Drain | None = None, *, while_waiting: Callable[[], None] | None = None
+) -> None:
+    """Wait for local HOL admission. exec-action still reserves the charge itself."""
+    logged = False
+    called = 0.0
+    if drain is not None and drain.stop.is_set():
+        return
+    while (why := HostMemory.read(directory).shortfall(charge)) is not None:
+        if not logged:
+            print(f"waiting for memory before claiming: {why}", file=sys.stderr, flush=True)
+            logged = True
+        if while_waiting is not None and (not called or time.monotonic() - called >= MEMORY_REPORT_SECONDS):
+            called = time.monotonic()
+            while_waiting()
+        if drain is None:
+            time.sleep(MEMORY_POLL_SECONDS)
+        elif drain.stop.wait(MEMORY_POLL_SECONDS):
+            break
+
+
+def disk_shortfall() -> str | None:
+    for path in telemetry.disk_paths():
+        if (free := telemetry.free_bytes(path)) < DISK_FLOOR:
+            return f"{path} has {free // MIB} MiB free, below {DISK_FLOOR // MIB} MiB"
+    return None
+
+
+def remove_entry(entry: os.DirEntry[str]) -> None:
+    def writable(function: Callable[..., Any], path: str, _: BaseException) -> None:
+        os.chmod(os.path.dirname(path), 0o700)
+        if function in (os.open, os.scandir):
+            # Retry a directory rmtree skipped because it could not open it.
+            os.chmod(path, 0o700)
+            shutil.rmtree(path, onexc=writable)
+        else:
+            function(path)
+
+    try:
+        if entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path, onexc=writable)
+        else:
+            os.unlink(entry.path)
+    except OSError as error:
+        print(f"cleaning {entry.path} failed: {error}", file=sys.stderr)
+
+
+def remove_children(directory: str) -> None:
+    try:
+        entries = list(os.scandir(directory))
+    except FileNotFoundError:
+        return
+    for entry in entries:
+        remove_entry(entry)
+
+
+def sweep_cache(releases: Releases, cache_limit_gb: int, cache_min_free_gb: int = CACHE_MIN_FREE_GB) -> None:
+    """Sweep under the newest installed release that supports a standalone sweep."""
+    if (release := releases.newest(MIN_SWEEP_ONLY_RELEASE)) is None:
+        return
+    version, holbuild = release
+    command = [holbuild, "exec-action", "--sweep-only", "--cache-limit-gb", str(cache_limit_gb),
+               "--cache-min-free-gb", str(cache_min_free_gb)]
+    process = subprocess.Popen(command, env=exec_action_env(version=version), stdout=2, start_new_session=True)
+    try:
+        with releases.drain.interruptible():
+            returncode = process.wait(timeout=900)
+    except subprocess.TimeoutExpired:
+        print("sweeping the cache for disk space timed out", file=sys.stderr)
+        return
+    except DrainStopped:
+        return
+    finally:
+        stop_group(process)
+    if returncode != 0:
+        print(f"sweeping the cache for disk space failed: exit {returncode}", file=sys.stderr)
+
+
+def wait_for_disk(
+    drain: Drain, coordinator: Coordinator, tiers: list[str], worker: str, sweep: Callable[[], None],
+    *, reaper: Reaper | None = None, before_wait: Callable[[], None] | None = None,
+) -> None:
+    """Stop the reaper and clear worker-local scratch before sweeping shared cache entries."""
+    if disk_shortfall() is None:
+        return
+    if before_wait is not None:
+        before_wait()
+    if reaper is not None:
+        reaper.stop()
+    cache = os.environ.get("HOLBUILD_CACHE")
+    if cache:
+        writer_roots: list[os.DirEntry[str]] = []
+        with contextlib.suppress(FileNotFoundError), os.scandir(cache) as entries:
+            writer_roots = [entry for entry in entries if entry.name.startswith(WRITER_ROOT_PREFIX)]
+        for entry in writer_roots:
+            remove_entry(entry)
+        # Clear records before the roots they describe, including files left by older releases.
+        for records in ("action-resident", "parked-records", "parked-stats"):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(os.path.join(cache, records))
+        for directory in ("action", "action-scratch", "parked", "action-parked", "tmp"):
+            remove_children(os.path.join(cache, directory))
+    logged = False
+    while disk_shortfall() is not None:
+        sweep()
+        if drain.stop.is_set() or (why := disk_shortfall()) is None:
+            return
+        if not logged:
+            print(f"waiting for disk space before claiming: {why}", file=sys.stderr, flush=True)
+        try:
+            coordinator.report(tiers, worker)
+        except COORDINATOR_ERRORS as error:
+            if not logged:
+                print(f"reporting the host failed: {error}", file=sys.stderr)
+        logged = True
+        if drain.stop.wait(DISK_POLL_SECONDS):
+            return
+
+
+def full_disk(error: Exception) -> str | None:
+    why = disk_shortfall()
+    if why is None and not (isinstance(error, OSError) and error.errno == errno.ENOSPC):
+        return None
+    return f"the worker's disk is full: {error}" + ("" if why is None else f"; {why}")
+
+
+def with_claim_fields(
+    record: str, deps_key: str | None, max_heap_mb: int, *, checkpoint_saves: bool, checkpoint_target: bool,
+    memory: telemetry.ActionMemory | None = None,
+) -> str:
+    added = "" if deps_key is None else f"deps-key={deps_key}\n"
+    if memory is not None:
+        added += f"anon-cap-mb={memory.cap_mb}\n"
+        if (peak := memory.peak_mb()) is not None:
+            added += f"peak-anon-mb={peak}\n"
+    if not checkpoint_saves:
+        added += "checkpoint-saves=false\n"
+    if checkpoint_target:
+        added += "checkpoint-target=true\n"
+    if "failure=memory" in record.splitlines():
+        added += f"max-heap-mb={max_heap_mb}\n"
+    if not added:
+        return record
+    separator = "" if record.endswith("\n") else "\n"
+    return f"{record}{separator}{added}"
+
+
+def run_one(
+    coordinator: Coordinator,
+    args: argparse.Namespace,
+    releases: Releases,
+    protection: Protection,
+    claim: dict[str, Any],
+    phases: Phases,
+    *,
+    claimed: float | None = None,
+    reaper: Reaper | None = None,
+) -> bool:
+    """Run and report one claim. True tells the claim loop to wait before retrying."""
+    token = claim["attempt_token"]
+    spec = claim["spec_sha256"]
+    drain = coordinator.drain
+    releases = replace(releases, drain=drain)
+    # Coordinators before 0.14.80 don't name the batch.
+    batch = f" in batch {claim['batch_id']}" if "batch_id" in claim else ""
+    print(f"running {claim['theory']} ({claim['input_key']}){batch}", file=sys.stderr, flush=True)
+    with Lease(coordinator, token, claim["lease_s"], protection, claimed=claimed).held(phases) as lease:
+        completed = False
+
+        def report(record: str) -> None:
+            # Keep the heartbeat alive through completion retries.
+            nonlocal completed
+            completed = True
+            lease.completing.set()
+            try:
+                with phases.timed("complete"):
+                    coordinator.complete(
+                        token,
+                        with_claim_fields(
+                            record, claim.get("deps_key"),
+                            effective_max_heap(args, claim.get("max_heap_mb")),
+                            checkpoint_saves=claim.get("checkpoint_saves", True),
+                            checkpoint_target=claim.get("checkpoint_target", False), memory=lease.memory,
+                        ),
+                        claim["lease_s"],
+                    )
+            finally:
+                lease.done.set()
+
+        def given_back(record: str) -> str:
+            # A protection refusal takes precedence for any result before launch.
+            refused = lease.refused if lease.enabled.is_set() else not lease.protected(phases)
+            return declined_record(spec) if refused else record
+
+        try:
+            record = execute(args, releases, lease, claim, phases, report, reaper=reaper)
+        except Exception as error:
+            if not completed:
+                detail = str(error) if isinstance(error, CacheUnavailable) else full_disk(error)
+                failure = "internal" if detail is None else "unavailable"
+                report(given_back(failed_record(spec, failure, detail)))
+            raise
+        if record is None:
+            return False
+        if not completed:
+            record = given_back(record)
+            report(record)
+        lines = record.splitlines()
+        return "failure=unavailable" in lines or "failure=declined" in lines

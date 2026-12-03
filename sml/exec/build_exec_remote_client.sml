@@ -1,0 +1,1561 @@
+structure HolbuildBuildExecRemoteClient =
+struct
+local
+  open HolbuildBuildExecBase
+       HolbuildBuildExecCheckpointStorage
+       HolbuildBuildExecTheoryCache
+       HolbuildBuildExecProofSetup
+       HolbuildBuildExecTheoryActions
+       HolbuildBuildExecLocalBuild
+       HolbuildBuildExecScheduling
+in
+(* Where the proof units are in theory `node`'s script, as read now: what
+   the diagnostic of a proof that failed in it places the failure with, as
+   a local build of it would. *)
+type failure_spans = {source_text : string, boundaries : HolbuildTheoryCheckpoints.boundary list,
+                      terminations : HolbuildTheoryCheckpoints.termination list}
+
+(* The failure_spans of theory ACTION under POLICY, from its script as read now. *)
+fun action_failure_spans policy (action : theory_action) : failure_spans =
+  let
+    val source_text = read_text (#source_file action)
+    val {source_boundaries, termination_diagnostics} =
+      source_spans_for_action policy action source_text
+      handle Error _ => {source_boundaries = NONE, termination_diagnostics = []}
+  in
+    {source_text = source_text,
+     boundaries =
+       case source_boundaries of
+           SOME {boundaries, ...} =>
+             if proof_steps_enabled policy orelse checkpoint_enabled policy then boundaries else []
+         | NONE => [],
+     terminations = termination_diagnostics}
+  end
+
+fun remote_failure_spans options project plan keys toolchain_key node : failure_spans =
+  (* Where the proof units are needs no deps key. *)
+  action_failure_spans (checkpoint_policy_for_node options project node)
+    (theory_action (project_artifact_root project) plan keys toolchain_key "" node)
+
+(* The batches whose theories' spans are worked out while they run: at most
+   this many theories, as an edit's are. *)
+val remote_failure_spans_limit = 4
+
+(* For build --remote-exec while it follows a batch of theories (their input
+   keys BATCH_KEYS): works out each one's failure_spans on background
+   threads, so that the diagnostic of a proof one of them fails needn't wait
+   for the HOL analyser.  Returns {spans, drain, stop}: spans waits for them
+   and gives a node's, if worked out; drain waits for them; stop drops those
+   not started and waits for the others. *)
+fun start_remote_failure_spans options tc project plan keys toolchain_key batch_keys =
+  let
+    val in_batch = Binaryset.addList (Binaryset.empty String.compare, batch_keys)
+    val nodes =
+      if length batch_keys > remote_failure_spans_limit then []
+      else List.filter (fn node => Binaryset.member (in_batch, HolbuildBuildPlan.input_key_for keys node))
+             (HolbuildBuildPlan.selected_nodes plan)
+    val spans = ref (Binarymap.mkDict String.compare)
+    val mutex = Mutex.mutex ()
+    fun analyse node =
+      let val result = remote_failure_spans options project plan keys toolchain_key node
+      in
+        Mutex.lock mutex;
+        spans := Binarymap.insert (!spans, HolbuildBuildPlan.key node, result);
+        Mutex.unlock mutex
+      end
+    val {add, drain, stop} = start_background_pool remote_failure_spans_limit analyse
+  in
+    List.app add nodes;
+    {spans = fn node => (drain (); Binarymap.peek (!spans, HolbuildBuildPlan.key node)), drain = drain, stop = stop}
+  end
+
+(* The diagnostic of theory ACTION's proof that failed on a remote worker
+   (failure KIND), from its worker log LOG and its script's SPANS. *)
+fun remote_proof_error policy (action : theory_action) log ({source_text, boundaries, terminations} : failure_spans) kind =
+  let
+    val heading =
+      (if kind = "tactic-timeout" then "tactic timed out" else "proof failed") ^
+      " on a remote worker while building " ^ #logical action
+    val output = SOME (RetainedLog log)
+  in
+    error_with_captured_output
+      (heading ^ "\n" ^
+       failure_detail policy (#source_file action) source_text boundaries terminations
+         output "hol run failed while building theory script")
+      output
+  end
+
+(* The error of theory `node`, whose proof failed on a remote worker
+   (failure kind `proof` or `tactic-timeout`): the diagnostic a local build
+   would give, from the worker's build log, which the remote cache holds as
+   blob `log_sha256`, and the script's SPANS if worked out already.  The log
+   goes where a local build leaves it.  NONE when the log can't be fetched.
+   Runs no HOL. *)
+fun remote_proof_failure (options : build_options) tc project plan keys toolchain_key node spans {kind, log_sha256} =
+  let
+    fun diagnose node =
+      case detail_time_phase "build.remote_failure.log" (fn () => fetch_remote_build_log project node log_sha256) of
+          NONE => NONE
+        | SOME log =>
+            SOME (remote_proof_error (checkpoint_policy_for_node options project node)
+                    (theory_action (project_artifact_root project) plan keys toolchain_key "" node) log
+                    (case spans of
+                         SOME spans => spans
+                       | NONE => remote_failure_spans options project plan keys toolchain_key node)
+                    kind)
+  in
+    detail_time_phase "build.remote_failure.report" (fn () => diagnose node handle Error _ => NONE)
+  end
+
+(* ActionSpecs: a theory action serialized for a remote worker, and the batch
+   of uncached actions a coordinator schedules.  Everything a spec names is
+   relative to an action root or the theory's stage root, never to this
+   machine.  The README describes the formats. *)
+
+val action_spec_header = "holbuild-action-spec-v1"
+val action_batch_header = "holbuild-action-batch-v1"
+
+fun spec_token context text =
+  if text <> "" andalso not (CharVector.exists (fn c => Char.isSpace c orelse Char.isCntrl c) text)
+  then text
+  else raise Error ("action-spec: " ^ context ^ " can't run remotely: " ^
+                    HolbuildHash.quote text ^ " is empty or contains whitespace")
+
+fun is_theory_node node = #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript
+
+fun escapes_root rel = Path.isAbsolute rel orelse rel = ".." orelse String.isPrefix "../" rel
+
+(* Whether the preload names a HOL theory or library by a path on this
+   machine rather than by name; a worker has no such file. *)
+fun hol_load_by_path name = CharVector.exists (fn c => c = #"/") name
+
+(* Why a theory can't run remotely, if it can't. *)
+fun excluded_reason plan node =
+  if always_reexecute node then SOME "it sets always_reexecute"
+  else if not (cache_enabled node) then SOME "it sets cache = false"
+  else if escapes_root (HolbuildBuildPlan.relative_path node) then
+    SOME "its script lies outside its package root"
+  else
+    case List.find (fn {path, ...} => escapes_root path) (#inputs (theory_inputs plan node)) of
+        SOME {path, ...} => SOME ("its extra input " ^ path ^ " lies outside its package root")
+      | NONE =>
+          case List.find hol_load_by_path (HolbuildBuildPlan.direct_external_theories plan node @
+                                           HolbuildBuildPlan.direct_external_libs plan node) of
+              SOME name => SOME ("it loads " ^ name ^ " by path")
+            | NONE => NONE
+
+(* Passes over replicas whose timeout contract is too weak, as a restore does. *)
+fun remote_entry_satisfies remote (options : build_options) project plan node input_key =
+  let
+    val requested = tactic_timeout (checkpoint_policy_for_node options project node)
+    val usable = manifest_timeout_satisfies (#allow_cache_timeout_discrepancy options) requested
+  in
+    case HolbuildRemoteCache.get_action_using usable remote input_key of
+        NONE => false
+      | SOME text =>
+          entry_satisfies options project plan node input_key
+            (fn sha => HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.blob_present remote sha)) text
+  end
+
+(* Whether the remote cache holds an entry this build would restore,
+   after publishing the local cache's entry there, with PUBLISH, when only
+   the local cache holds one. *)
+fun remote_available remote options project plan node input_key publish =
+  remote_entry_satisfies remote options project plan node input_key orelse
+  publish andalso local_entry_satisfies options project plan node input_key andalso
+  (publish_remote_cache_key (cache_root ()) input_key;
+   remote_entry_satisfies remote options project plan node input_key)
+
+(* Where a worker places a library's source, relative to its action root. *)
+fun library_source_path node =
+  normalize_path (String.concatWith "/"
+    [".holbuild/action-src", package node, HolbuildBuildPlan.relative_path node])
+
+fun library_manifest root plan node =
+  let
+    val context = package node ^ ":" ^ logical_name node
+    fun name text =
+      if CharVector.exists (fn c => c = #"/") text then
+        raise Error ("action-spec: " ^ context ^ " can't run remotely: it loads " ^ text ^ " by path")
+      else spec_token context text
+    fun rooted path = spec_token context (root_relative root path)
+    fun load (LoadObject stem) = rooted stem
+      | load other = name (load_name other)
+    val loads =
+      map load (ordered_loads plan node load_stem (HolbuildBuildPlan.direct_project_deps plan node)) @
+      [spec_token context (library_source_path node)]
+    fun line suffix loads =
+      String.concatWith " "
+        (["lib", context, rooted (drop_suffix suffix (one_with_suffix suffix (#objects (source_artifacts node)))),
+          suffix] @ loads)
+  in
+    case #kind (HolbuildBuildPlan.source_of node) of
+        HolbuildSourceIndex.Sig => [line ".ui" loads]
+      | HolbuildSourceIndex.Sml =>
+          line ".uo" loads ::
+          (if has_signature_companion plan node then [] else [line ".ui" []])
+      | HolbuildSourceIndex.TheoryScript => []
+  end
+
+(* One export can name a shared library thousands of times. Reuse only
+   identities outside the filesystem's racy timestamp window; this table is
+   discarded after export and never substitutes for a planned source hash.
+   SEED holds hashes an earlier export recorded the same way, reused while
+   the file's stat still matches; RECORDED gives what this one holds. *)
+fun export_file_hash seed =
+  let
+    val start_ns = Time.toNanoseconds (Time.now ())
+    val hashes = ref (Redblackmap.fromList String.compare seed)
+    val mutex = Mutex.mutex ()
+    fun locked f =
+      (Mutex.lock mutex;
+       (f () before Mutex.unlock mutex)
+       handle e => (Mutex.unlock mutex; raise e))
+    fun hash path =
+      case HolbuildStatCache.stat_ident path of
+          NONE => HolbuildHash.file_sha256 path
+        | SOME ident =>
+            let
+              val cached = locked (fn () => Redblackmap.peek (!hashes, path))
+              fun compute () =
+                let val digest = HolbuildHash.file_sha256 path
+                in
+                  case HolbuildStatCache.stat_ident path of
+                      SOME final_ident =>
+                        if not (HolbuildStatCache.same_ident (ident, final_ident)) then
+                          raise Error ("file changed while exporting: " ^ path)
+                        else
+                          (if HolbuildPlanRecord.racy_at start_ns ident then ()
+                           else locked (fn () => hashes := Redblackmap.insert (!hashes, path, (ident, digest)));
+                           digest)
+                    | NONE => raise Error ("file disappeared while exporting: " ^ path)
+                end
+            in
+              case cached of
+                  SOME (recorded, digest) =>
+                    if HolbuildStatCache.same_ident (ident, recorded) then digest else compute ()
+                | NONE => compute ()
+            end
+    fun recorded path = locked (fn () => Redblackmap.peek (!hashes, path))
+  in {hash = hash, recorded = recorded} end
+
+(* build --scratch-input's hashes are kept from export to export, under
+   git's index scheme (export_file_hash), so an unchanged file isn't read
+   again; a missing or damaged record only means it is. *)
+fun scratch_input_stats root = in_root root ".holbuild/scratch-input-stats"
+
+(* The record's entries; a damaged record's numbers can overflow its parse. *)
+fun scratch_input_entries root =
+  Binarymap.listItems (!(#entries (HolbuildStatCache.load {path = scratch_input_stats root})))
+  handle Overflow => []
+
+fun scratch_input_seed root =
+  if null (!scratch_input_files) then []
+  else
+    List.filter (fn (file, _) => List.exists (fn f => f = file) (!scratch_input_files))
+      (scratch_input_entries root)
+
+(* The most files the record holds: it keeps other builds' files too, so
+   builds that alternate between inputs each skip the rehash. *)
+val scratch_input_stats_limit = 8
+
+fun record_scratch_input_hash root recorded =
+  case List.mapPartial (fn file => Option.map (fn entry => (file, entry)) (recorded file))
+         (!scratch_input_files) of
+      [] => ()
+    | fresh =>
+        let
+          val others =
+            List.filter (fn (file, _) => not (List.exists (fn (f, _) => f = file) fresh))
+              (scratch_input_entries root)
+          val kept = List.take (others, Int.min (length others, Int.max (0, scratch_input_stats_limit - length fresh)))
+        in
+          HolbuildStatCache.flush
+            (HolbuildStatCache.new_instance true (SOME (scratch_input_stats root))
+               (List.foldl (fn ((file, entry), entries) => Binarymap.insert (entries, file, entry))
+                  (HolbuildStatCache.empty_entries ()) (kept @ fresh)))
+        end
+        handle _ => ()
+
+fun file_line hash_file role path from =
+  String.concatWith " "
+    ["file", role, path, hash_file from, Position.toString (FS.fileSize from)]
+
+fun dep_theory_line root keys token label dep =
+  String.concatWith " "
+    [label, token (package dep ^ ":" ^ logical_name dep),
+     token (root_relative root (load_stem dep)), HolbuildBuildPlan.input_key_for keys dep]
+
+(* A dependency's load order, which a worker sorts restored manifests by;
+   "." stands for an empty package or directory. *)
+fun load_order_spec_line plan token dep =
+  let
+    val {tier, package, dir, ...} = HolbuildBuildPlan.load_order plan dep
+    fun field "" = "."
+      | field text = token text
+  in
+    String.concatWith " "
+      ["order", token (HolbuildBuildPlan.package dep ^ ":" ^ logical_name dep), Int.toString tier,
+       field package, field dir]
+  end
+
+fun theory_load_spec_line token (LoadTheory name) = "load theory " ^ token name
+  | theory_load_spec_line token (LoadLibrary name) = "load library " ^ token name
+  | theory_load_spec_line token (LoadObject stem) = "load object " ^ token stem
+
+fun bool_option name value = "option " ^ name ^ "=" ^ bool_text value
+
+(* The spec lines that make DEPS available to a worker: each library's
+   source, each theory to restore, and each library's load manifest. *)
+fun dependency_spec_lines hash_file root plan keys token deps =
+  let
+    val theory_deps = List.filter is_theory_node deps
+    val libraries = List.filter (not o is_theory_node) deps
+    (* A library's key comes from its planned source hash, which the action
+       text doesn't carry, so the file shipped must be the one planned. *)
+    fun library_line lib =
+      let val line = file_line hash_file "library" (token (library_source_path lib)) (source_file lib)
+      in
+        if List.nth (String.tokens Char.isSpace line, 3) = HolbuildBuildPlan.source_hash plan lib then line
+        else raise Error ("library changed since the build was planned: " ^ source_file lib)
+      end
+  in
+    {library_lines = map library_line libraries,
+     dep_lines =
+       List.concat
+         (map (fn dep => [dep_theory_line root keys token "dep theory" dep, load_order_spec_line plan token dep])
+              theory_deps),
+     lib_lines =
+       List.concat (map (library_manifest root plan) libraries) @
+       map (load_order_spec_line plan token) libraries,
+     library_files = map source_file libraries}
+  end
+
+(* A spec's lines but those its source and action text decide, which
+   action_spec_assemble puts with these: TARGET is its target and source
+   lines up to the source's hash, BODY its file and output lines, OPTIONS
+   its option lines before the scratch inputs' hashes and TIMING those
+   after, FILES the files besides the source it names, whose hashes it
+   holds. *)
+type spec_parts =
+  {runtime : string, toolchain_line : string, deps_key : string, target : string list,
+   body : string list, options : string list, timing : string list, files : string list}
+
+fun action_spec_parts hash_file {root, plan, keys, action_toolchain_key, runtime, toolchain_line} policy
+                      {theorem_checkpoints, forced, skip_checkpoints, pipeline, install_dependencies_first}
+                      (action : theory_action) node : spec_parts =
+  let
+    val context = #package action ^ ":" ^ #logical action
+    val token = spec_token context
+    val {sig_path, sml_path, data_path} = #outputs action
+    val input_lines =
+      map (fn {path, from} => file_line hash_file "input" (token path) from) (#inputs action)
+    val {library_lines, dep_lines, lib_lines, library_files} =
+      dependency_spec_lines hash_file root plan keys token (HolbuildBuildPlan.transitive_project_deps plan node)
+  in
+    {runtime = runtime, toolchain_line = toolchain_line,
+     deps_key = dependency_input_context_key action_toolchain_key plan keys node,
+     target = ["target " ^ token context, "source " ^ token (#package action) ^ " " ^ token (#relative_path action)],
+     body =
+       input_lines @
+       library_lines @
+       dep_lines @
+       lib_lines @
+       map (theory_load_spec_line token) (#loads action) @
+       ["output sig " ^ token sig_path,
+        "output sml " ^ token sml_path,
+        "output dat " ^ token data_path] @
+       map (fn decl => "output extra " ^ token decl) (#extra_outputs action),
+     options =
+       [bool_option "proof-steps" (proof_steps_enabled policy),
+        "option tactic-timeout=" ^ timeout_text (tactic_timeout policy),
+        bool_option "new-ir" (proof_ir_enabled policy)] @
+       (if timeout_text (heavy_tactic_timeout policy) =
+           timeout_text (heavy_budget NONE (tactic_timeout policy)) then []
+        else ["option heavy-tactic-timeout=" ^ timeout_text (heavy_tactic_timeout policy)]) @
+       (if theorem_checkpoints then [] else [bool_option "theorem-checkpoints" false]) @
+       (if checkpoint_target_enabled policy then [bool_option "checkpoint-target" true] else []) @
+       (if skip_checkpoints then [bool_option "skip-checkpoints" true] else []) @
+       (if promotes_preload policy then [bool_option "promote-preload" true] else []) @
+       (if checks_only policy then [bool_option "check-only" true] else []) @
+       (if checkpoint_saves_enabled policy then [] else [bool_option "no-checkpoint-saves" true]) @
+       (if Real.== (checkpoint_seconds policy, default_checkpoint_seconds) then []
+        else ["option checkpoint-seconds=" ^ Real.toString (checkpoint_seconds policy)]) @
+       (if forced then [bool_option "force" true] else []) @
+       (if trace_steps policy then [bool_option "trace-steps" true] else []) @
+       (if pipeline then [bool_option "pipeline" true] else []) @
+       (if install_dependencies_first then [bool_option "install-dependencies-first" true] else []) @
+       (case !tool_cache_name of SOME name => ["option tool-cache=" ^ name] | NONE => []),
+     timing = if timing_source_loads () then [bool_option "source-load-timing" true] else [],
+     files = map #from (#inputs action) @ library_files}
+  end
+
+(* An exported theory action: its node, input key, spec and its sha256,
+   the files the spec names with their hashes, and the parts its action
+   text and spec are made of. *)
+type exported_spec =
+  {node : HolbuildBuildPlan.node, input_key : string, spec_sha256 : string, text : string,
+   blobs : (string * string) list,
+   action_parts : {head : string list, tail : string list}, spec_parts : spec_parts}
+
+fun action_spec_assemble ({runtime, toolchain_line, deps_key, target, body, options, timing, ...} : spec_parts)
+                         {input_key, action_text, source_hash, source_size, scratch_hashes} =
+  KV.render
+    ([action_spec_header,
+      "holbuild-version=" ^ HolbuildVersion.version,
+      "holbuild-runtime=" ^ runtime,
+      toolchain_line,
+      "input-key=" ^ input_key,
+      "action-text-sha256=" ^ HolbuildToolchain.hash_text action_text,
+      "deps-key=" ^ deps_key] @
+     List.take (target, length target - 1) @
+     [String.concatWith " " [List.last target, source_hash, Position.toString source_size]] @
+     body @
+     options @
+     map (fn hash => "option scratch-input=" ^ hash) scratch_hashes @
+     timing @
+     ["action-text"]) ^ action_text
+
+(* Omit default options to preserve specs from older clients. *)
+fun action_spec_text hash_file context policy flags (action : theory_action) node action_text =
+  let
+    val parts = action_spec_parts hash_file context policy flags action node
+    val source = #source_file action
+  in
+    {parts = parts,
+     text = action_spec_assemble parts
+              {input_key = #input_key action, action_text = action_text, source_hash = hash_file source,
+               source_size = FS.fileSize source, scratch_hashes = map hash_file (!scratch_input_files)},
+     files = source :: #files parts @ !scratch_input_files}
+  end
+
+(* A theory waits for the nearest uncached theories it depends on, looking
+   through libraries and cached theories, which a worker restores but
+   doesn't build. *)
+fun uncached_parents plan uncached node =
+  let
+    fun walk (dep, (seen, parents)) =
+      let val key = HolbuildBuildPlan.key dep
+      in
+        if Binaryset.member (seen, key) then (seen, parents)
+        else
+          let val seen = Binaryset.add (seen, key)
+          in
+            if is_theory_node dep andalso uncached dep then (seen, dep :: parents)
+            else List.foldl walk (seen, parents) (HolbuildBuildPlan.direct_project_deps plan dep)
+          end
+      end
+    val (_, parents) =
+      List.foldl walk (Binaryset.empty String.compare, []) (HolbuildBuildPlan.direct_project_deps plan node)
+  in
+    rev parents
+  end
+
+(* PUT whether or not the remote cache already holds the blob: a cache
+   node can answer for a blob from its own disk after its backing store has
+   dropped it, and a PUT writes it to that store anew.
+   A skipped PUT, a PUT that got no answer or a 429 or 5xx, and any failed
+   PUT while the remote cache's breaker is tripped, is tried again each
+   second, for up to spec_upload_outage, so that a short outage costs a wait
+   rather than the build; each try sends nothing until the breaker admits it.
+   Any other failure fails at once.  Returns whether the blob went up: false when
+   stopped () held before a try, which it then doesn't make. *)
+val spec_upload_outage = Time.fromSeconds 180
+
+fun publish_spec_blob remote stopped {hash, path} =
+  let
+    val give_up = Time.+ (Time.now (), spec_upload_outage)
+    fun fail message = raise Error ("could not upload " ^ path ^ ": " ^ message)
+    fun retry message =
+      if Time.>= (Time.now (), give_up) then fail message
+      else (OS.Process.sleep (Time.fromSeconds 1); publish ())
+    and publish () =
+      not (stopped ()) andalso
+      (case HolbuildRemoteCache.publish_hashed_blob remote {hash = hash, src = path} of
+           HolbuildCacheBackend.Published => true
+         | HolbuildCacheBackend.AlreadyPresent => true
+         | HolbuildCacheBackend.Conflict message =>
+             if HolbuildRemoteCache.tripped () orelse
+                HolbuildRemoteCache.transient_put_failure message
+             then retry message
+             else fail message
+         | HolbuildCacheBackend.Skipped => retry "skipped")
+  in
+    publish ()
+  end
+
+(* The remote ledger: what earlier exports found the remote cache at a URL
+   to hold, one "theory <input key>" or "blob <sha256>" per line, so that the
+   next export doesn't ask again.  Its entries are content-addressed, so it
+   lives in the cache root and every project and worktree using that root
+   shares it.  The remote cache can lose either; a worker that finds one
+   missing fails its batch, and the build then forgets the ledger
+   (forget_remote_ledger) and resubmits.  Builds change it under its lock,
+   rewriting it whole; a build that would take it past
+   max_remote_ledger_entries keeps only those it used or learned, so it
+   grows past that bound only as far as one build's own entries.
+
+   A remote cache may drop what it holds after a while, however often it is
+   read (one over S3 expires each object a fixed time after it was written).
+   So the ledger's first line, "#started <seconds>", says when its oldest
+   entry was learned, and a ledger started remote_ledger_lifetime_seconds ago
+   or more, or without that line, counts as empty.  Its blobs are learned
+   only from PUTs, which write them anew; a theory it lists that the remote
+   cache dropped since costs a resubmission, as above. *)
+fun remote_ledger_path remote =
+  Path.concat(Path.concat(cache_root (), "remote-ledger"),
+              HolbuildHash.string_sha256 (HolbuildRemoteCache.base_url remote))
+
+val max_remote_ledger_entries = 100000
+
+val remote_ledger_lifetime_seconds : LargeInt.int = 12 * 60 * 60
+
+val remote_ledger_started = "#started "
+
+(* TEXT if it is a ledger started less than remote_ledger_lifetime_seconds
+   before NOW, with when it started; else the empty ledger, starting NOW. *)
+fun live_remote_ledger now text =
+  let
+    val first = hd (String.fields (fn c => c = #"\n") text)
+    val started =
+      if String.isPrefix remote_ledger_started first
+      then LargeInt.fromString (String.extract (first, size remote_ledger_started, NONE))
+      else NONE
+  in
+    case started of
+        SOME t => if t <= now andalso now - t < remote_ledger_lifetime_seconds then (t, text) else (now, "")
+      | NONE => (now, "")
+  end
+
+fun now_seconds () = Time.toSeconds (Time.now ())
+
+fun read_live_remote_ledger path =
+  live_remote_ledger (now_seconds ()) (read_text path handle IO.Io _ => "")
+
+fun read_remote_ledger path =
+  let val (started, text) = read_live_remote_ledger path
+  in
+    (started,
+     Binaryset.addList (Binaryset.empty String.compare,
+                        List.filter (not o String.isPrefix remote_ledger_started)
+                          (String.tokens (fn c => c = #"\n") text)))
+  end
+
+(* Whether ITEM is a whole line of TEXT, by binary search: the ledger is
+   written sorted by String.compare.  Only an exact whole line matches, so a
+   ledger out of order can only hide entries, which costs a check or an
+   upload, never claim one. *)
+fun sorted_lines_member text item =
+  let
+    val n = size text
+    fun line_start i = if i > 0 andalso String.sub (text, i - 1) <> #"\n" then line_start (i - 1) else i
+    fun line_end i = if i < n andalso String.sub (text, i) <> #"\n" then line_end (i + 1) else i
+    (* LO and HI are line starts, or HI is the end of TEXT. *)
+    fun search lo hi =
+      if lo >= hi then false
+      else
+        let
+          val start = line_start ((lo + hi) div 2)
+          val stop = line_end start
+        in
+          case String.compare (item, String.substring (text, start, stop - start)) of
+              EQUAL => true
+            | LESS => search lo start
+            | GREATER => search (stop + 1) hi
+        end
+  in
+    search 0 n
+  end
+
+fun with_remote_ledger_lock path f =
+  let val lock = detail_time_phase "action_spec.ledger.lock" (fn () =>
+                   HolbuildFileLock.acquire_exclusive_path_wait {path = path ^ ".lock"})
+  in (f () before HolbuildFileLock.release lock) handle e => (HolbuildFileLock.release lock; raise e) end
+
+(* Adds LEARNED to the ledger, keeping the entries other builds added
+   meanwhile, but not those a concurrent forget dropped.  When that would
+   pass max_remote_ledger_entries, it keeps of the others only those in USED. *)
+fun record_remote_ledger_entries path {learned, used} =
+  with_remote_ledger_lock path (fn () =>
+    let
+      val (started, existing) = detail_time_phase "action_spec.ledger.parse" (fn () => read_remote_ledger path)
+      val merged = Binaryset.addList (existing, learned)
+      val entries =
+        if Binaryset.numItems merged <= max_remote_ledger_entries then merged
+        else Binaryset.addList (Binaryset.intersection (existing, used), learned)
+    in
+      detail_time_phase "action_spec.ledger.write" (fn () =>
+        write_text path (String.concat (map (fn line => line ^ "\n")
+                                          ((remote_ledger_started ^ LargeInt.toString started) ::
+                                           Binaryset.listItems entries))))
+    end)
+  handle e => warn ("could not record the remote ledger " ^ path ^ ": " ^ General.exnMessage e)
+
+fun forget_remote_ledger () =
+  case HolbuildRemoteCacheConfig.url () of
+      NONE => ()
+    | SOME url =>
+        let val path = remote_ledger_path (HolbuildRemoteCache.remote url)
+        in
+          with_remote_ledger_lock path (fn () => remove_file path)
+          handle e => warn ("could not forget the remote ledger " ^ path ^ ": " ^ General.exnMessage e)
+        end
+
+(* The input keys of the plan's theories whose input key is one of MISSING
+   or MISFITS, or that depend on a theory whose input key is one of MISFITS. *)
+fun theory_keys_depending_on (options : build_options) tc project plan keys toolchain_key {missing, misfits} =
+  let
+    val key_of = HolbuildBuildPlan.input_key_for keys
+    fun among list node = List.exists (fn key => key_of node = key) list
+    fun depends node =
+      among missing node orelse among misfits node orelse
+      List.exists (among misfits) (HolbuildBuildPlan.transitive_project_deps plan node)
+  in
+    map key_of (List.filter (fn node => is_theory_node node andalso depends node) (HolbuildBuildPlan.selected_nodes plan))
+  end
+
+(* Drops the local cache's entry for key when its outputs differ from the
+   remote cache's, so that the next restore takes the remote's; true when it
+   dropped it. *)
+fun drop_local_copy_if_stale remote key =
+  let val cache = cache_root ()
+  in
+    case HolbuildCache.get_action cache key of
+        NONE => false
+      | SOME mine =>
+          case HolbuildRemoteCache.get_action remote key of
+              NONE => false
+            | SOME theirs =>
+                not (cache_manifest_outputs_equal key mine theirs handle _ => false) andalso
+                drop_cache_manifest_if_unchanged cache key mine
+  end
+
+(* Drops the local cache's entries for keys, so that a build restores them
+   from the remote cache. *)
+fun drop_local_cache_entries keys =
+  let val root = cache_root ()
+  in
+    List.app (fn key => HolbuildCache.with_action_publish_lock_wait root key
+                          (fn () => HolbuildCache.remove_action root key))
+             keys
+  end
+
+(* The spec line naming the HOL a worker installs: the project's git HOL. *)
+fun spec_toolchain_line (tc : HolbuildToolchain.t) project =
+  case HolbuildProject.resolved_hol_dependency_with {kernel_variant = #kernel_variant tc} project of
+      SOME (HolbuildProject.Dependency {source = HolbuildProject.GitSource {git, rev}, ...}) =>
+        "toolchain git=" ^ spec_token "the HOL dependency" git ^ " rev=" ^ spec_token "the HOL dependency" rev ^
+        " kernel=" ^ HolbuildToolchain.kernel_variant_name (#kernel_variant tc)
+    | _ => raise Error "action-spec: the project has no git dependencies.hol"
+
+(* Runs PRED over ITEMS on the prefetch pool and returns, in order, the
+   items it fails for, reporting "<doing>: <done>/<total> <items_name>"
+   at most every 5 s. *)
+fun failing_on_pool remote jobs doing items_name pred items =
+  let
+    datatype check = Pass | Fail | CheckFailed of exn
+    val checks = map (fn item => (item, ref Fail)) items
+    val total = length items
+    val completed = ref 0
+    val next_report = ref (Time.now ())
+    val progress_mutex = Mutex.mutex ()
+    fun report () =
+      let val now = Time.now ()
+      in
+        if not (HolbuildStatus.quiet_mode ()) andalso
+           (!completed = total orelse Time.>= (now, !next_report)) then
+          (HolbuildStatus.message_stderr
+             (doing ^ ": " ^ Int.toString (!completed) ^ "/" ^
+              Int.toString total ^ " " ^ items_name ^ "\n");
+           next_report := Time.+ (now, Time.fromSeconds 5))
+        else ()
+      end
+    fun check (item, result) =
+      (* Each check owns the mutable blob metadata, as restore prefetch does. *)
+      (result := ((if pred (HolbuildRemoteCache.remote (HolbuildRemoteCache.base_url remote)) item
+                   then Pass else Fail) handle e => CheckFailed e);
+       Mutex.lock progress_mutex;
+       ((completed := !completed + 1; report ()) before Mutex.unlock progress_mutex)
+       handle e => (Mutex.unlock progress_mutex; raise e))
+  in
+    if null items then []
+    else
+      let
+        val _ = report ()
+        val {add, drain, stop} = start_background_pool (prefetch_limit jobs) check
+        val _ = (List.app add checks; drain ()) handle e => (stop (); raise e)
+      in
+        List.mapPartial (fn (item, result) =>
+          case !result of Pass => NONE | Fail => SOME item | CheckFailed e => raise e) checks
+      end
+  end
+
+(* Uploads FILES to the remote cache's CAS, those it lacks, on the prefetch
+   pool.  Specs share their sources, so each file goes up once.  After the
+   first failure the uploads not yet started are skipped, and those waiting
+   out the remote cache's breaker stop, for the caller to fall back at once.  A file whose (path, sha256) known holds is taken as
+   present; learn is told the (path, sha256) of each one uploaded or found
+   present. *)
+fun upload_spec_files hash_file remote jobs {known, learn} files =
+  let
+    val upload_failed = ref false
+    val failure_mutex = Mutex.mutex ()
+    fun with_failure_lock f =
+      (Mutex.lock failure_mutex; f () before Mutex.unlock failure_mutex)
+      handle e => (Mutex.unlock failure_mutex; raise e)
+    fun failed () = with_failure_lock (fn () => !upload_failed)
+    fun uploaded remote path =
+      failed () orelse
+      (let val hash = hash_file path
+       in
+         if known (path, hash) then ()
+         else if publish_spec_blob remote failed {hash = hash, path = path} then learn (path, hash)
+         else ()
+       end;
+       true)
+      handle e => (with_failure_lock (fn () => upload_failed := true); raise e)
+    val files = unique_strings files
+  in
+    if null files then ()
+    else HolbuildToolchain.time_phase "action_spec.upload" (fn () =>
+           ignore (failing_on_pool remote jobs "uploading to remote cache" "files" uploaded files))
+  end
+
+(* Writes the ActionSpec of every theory in the plan the remote cache can't
+   satisfy, or whose input key is in forced, uploads them and their sources
+   with upload, removes the spec files unless keep_specs, and returns the
+   batch.
+   With local_resumable, a theory built here for its current input key, and
+   not forced, stays out unchecked, unless a theory in the batch depends on
+   it and it can't be published from the local cache.
+   A theory whose input key is in skip, or that depends on one, stays out.
+   A theory built here whose key is in publish joins the batch unless it is
+   or can be published to the remote cache, as one a theory in the batch
+   depends on does.
+   With defer, so do the theories early cutoff may reuse once their
+   dependencies are built, and those that depend on them; deferred holds
+   their keys, for settle_deferred.  Deferring only schedules: whether a
+   theory's outputs are reused is decided by early cutoff alone.
+   With named_targets, the build named its targets, the theories an edit
+   checks; without, every root-package theory is one, and, as under
+   --all-checkpoints, a target the build didn't name has a worker install its
+   dependencies before HOL starts, which a fresh preload, the usual start of
+   such a theory, needs. *)
+fun export_action_specs (options : build_options) tc project plan keys toolchain_key jobs
+      {upload, keep_specs, local_resumable, forced, skip, defer, publish, ledger, named_targets} =
+  let
+    val root = project_artifact_root project
+    val {hash = hash_file, recorded} = export_file_hash (scratch_input_seed root)
+    val _ = if upload then HolbuildOffline.require_online "upload action specs" else ()
+    val installs_dependencies_first =
+      List.map HolbuildProject.package_name
+        (List.filter HolbuildProject.package_install_dependencies_first
+           (HolbuildBuildPlan.analysis_packages (HolbuildBuildPlan.analysis_state plan)))
+    val remote =
+      case HolbuildRemoteCacheConfig.url () of
+          SOME url => HolbuildRemoteCache.remote url
+        | NONE => raise Error "action-spec needs a remote cache: pass --remote-cache URL"
+    val _ =
+      if #trknl options then
+        raise Error "action-spec: tracing-kernel actions key on the exact HOL executable and stay local"
+      else if not (#use_cache options) then
+        raise Error "action-spec: a remote action's result is its cache entry, so --no-cache can't apply"
+      else ()
+    val ledger_path = remote_ledger_path remote
+    (* The ledger's entries this export found it to hold, and those it
+       learned the remote cache to hold. *)
+    val used = ref (Binaryset.empty String.compare)
+    val learned = ref (Binaryset.empty String.compare)
+    val ledger_mutex = Mutex.mutex ()
+    fun add set item =
+      (Mutex.lock ledger_mutex;
+       (set := Binaryset.add (!set, item); Mutex.unlock ledger_mutex)
+       handle e => (Mutex.unlock ledger_mutex; raise e))
+    fun learn item = if ledger then add learned item else ()
+    val config_lines = build_config_lines_for_node options project
+    val action_toolchain_key = HolbuildToolchain.action_toolchain_key tc (fn _ => toolchain_key)
+    val theories = List.filter is_theory_node (HolbuildBuildPlan.selected_nodes plan)
+    (* Each theory with its input key: the theory action, which stages its
+       inputs and orders its loads, is built only for those exported. *)
+    val actions =
+      detail_time_phase "action_spec.export.actions" (fn () =>
+        map (fn node => (node, {input_key = HolbuildBuildPlan.input_key_for keys node})) theories)
+    val _ =
+      List.app
+        (fn (node, _) =>
+            case excluded_reason plan node of
+                SOME reason =>
+                  raise Error ("action-spec: " ^ package node ^ ":" ^ logical_name node ^
+                               " can't run remotely: " ^ reason)
+              | NONE => ())
+        actions
+    val failing = failing_on_pool remote jobs
+    (* Materialized theories and valid local cache entries need no worker.
+       Dependencies of exported actions still go through the publication
+       pass below: a worker cannot restore from the client's local cache. *)
+    fun is_forced (node, action) =
+      force_node options project node orelse trace_steps (checkpoint_policy_for_node options project node) orelse
+      List.exists (fn key => key = #input_key action) forced
+    (* A check-only theory's verdict comes from its outputs, a pass this
+       build has, or a worker: its parents may not be installed here yet,
+       so a cache entry can't be checked against them (check_only_verdict). *)
+    fun check_only (node, _) = check_only_node options node
+    fun local_blobs (node, action) =
+      if not local_resumable orelse is_forced (node, action) then NONE
+      else if check_only (node, action) andalso checked_verdict (#input_key action) then SOME []
+      else if
+        (case current_metadata (metadata_path project node) of
+             SOME text =>
+               metadata_input_key_matches (#input_key action) text andalso
+               metadata_timeout_satisfies (#allow_cache_timeout_discrepancy options)
+                 (checkpoint_policy_for_node options project node) node text
+           | NONE => false)
+      then SOME []
+      else if check_only (node, action) then NONE
+      else
+        case HolbuildCache.get_action (cache_root ()) (#input_key action) of
+            NONE => NONE
+          | SOME text =>
+              if entry_satisfies options project plan node (#input_key action) (fn _ => true) text
+              then SOME (HolbuildCacheTransfer.unique_blobs text)
+              else NONE
+    val (here_actions, other_actions) =
+      detail_time_phase "action_spec.export.built_here" (fn () =>
+        let
+          (* Read in parallel: each reads a theory's metadata, and on a busy
+             host those files are often out of the page cache. *)
+          val blobs_of = Array.array (length actions, NONE)
+          val _ =
+            detail_time_phase "action_spec.export.built_here.keys" (fn () =>
+              parallel_all remote_probe_width (fn (i, action) => Array.update (blobs_of, i, local_blobs action))
+                (ListPair.zip (List.tabulate (length actions, fn i => i), actions)))
+          val prepared = ListPair.zip (actions, Array.foldr op:: [] blobs_of)
+          val blobs = unique_strings (List.concat (List.mapPartial #2 prepared))
+          val verified =
+            detail_time_phase "action_spec.export.built_here.verified_blobs" (fn () =>
+              Binaryset.addList (Binaryset.empty String.compare, HolbuildCache.verified_blobs (cache_root ()) blobs))
+          fun built_here (_, NONE) = false
+            | built_here (_, SOME hashes) = List.all (fn hash => Binaryset.member (verified, hash)) hashes
+          val (here, other) = List.partition built_here prepared
+        in (map #1 here, map #1 other) end)
+    fun key_set list = Binaryset.addList (Binaryset.empty String.compare, list)
+    (* Whether the theory, or one it depends on, has its input key in SET. *)
+    fun meets set (node, _) =
+      Binaryset.numItems set > 0 andalso
+      List.exists (fn node => Binaryset.member (set, HolbuildBuildPlan.input_key_for keys node))
+        (node :: HolbuildBuildPlan.transitive_project_deps plan node)
+    fun input_keys actions = key_set (map (#input_key o #2) actions)
+    fun uncached_in actions =
+      let val keys = key_set (map (fn (node, _) => HolbuildBuildPlan.key node) actions)
+      in fn node => Binaryset.member (keys, HolbuildBuildPlan.key node)
+      end
+    val unskipped = List.filter (not o meets (key_set skip)) other_actions
+    fun remote_check actions =
+      detail_time_phase "action_spec.export.remote_check" (fn () =>
+        failing "checking remote cache" "theories" (fn remote => fn (node, action) =>
+                    not (is_forced (node, action)) andalso not (check_only (node, action)) andalso
+                    remote_entry_satisfies remote options project plan node (#input_key action))
+                actions)
+    (* Early cutoff aliases the entry of the theory's last build, so one
+       without a usable entry gains nothing from waiting. *)
+    fun cutoff_candidate (node, _) =
+      case early_cutoff_own_metadata (#allow_cache_timeout_discrepancy options)
+             (checkpoint_policy_for_node options project node) project plan toolchain_key node of
+          SOME text =>
+            let val lines = KV.lines text
+            in
+              Option.isSome (KV.find "deps_output_key" lines) andalso
+              (case KV.find "input_key" lines of
+                   SOME old_key => local_entry_satisfies options project plan node old_key
+                 | NONE => false)
+            end
+        | NONE => false
+    (* Settling runs without force, so a forced theory must not wait for it. *)
+    val candidates =
+      if defer andalso not (List.exists is_forced actions) then List.filter cutoff_candidate unskipped
+      else []
+    (* The theories that may be deferred are checked last: one that depends
+       on a theory the remote cache lacks waits for that theory's batch
+       whatever the cache holds, so it isn't checked.  During the batch the
+       prefetch fetches what the cache does hold. *)
+    val uncached_actions =
+      let
+        val (cone, outside) = List.partition (meets (input_keys candidates)) unskipped
+        val missing = remote_check outside
+        val (waiting, rest) = List.partition (meets (input_keys missing)) cone
+        val uncached = uncached_in (missing @ waiting @ remote_check rest)
+      in
+        List.filter (uncached o #1) unskipped
+      end
+    val candidates = List.filter (uncached_in uncached_actions o #1) candidates
+    val (deferred, uncached_actions) = List.partition (meets (input_keys candidates)) uncached_actions
+    (* The workers restore from the remote cache what the batch's theories
+       depend on, so each one built here goes there from the local cache
+       unless it is there already; one that can't joins the batch.  The
+       batch then holds every theory its theories depend on that the remote
+       cache lacks, as before.  The remote cache is asked afresh about
+       the theories in PUBLISH, which nothing has published yet. *)
+    val held = key_set publish
+    val batch_deps =
+      List.foldl (fn ((node, _), set) =>
+                     Binaryset.addList (set, map HolbuildBuildPlan.key (HolbuildBuildPlan.transitive_project_deps plan node)))
+                 held uncached_actions
+    (* A check-only theory a batch never loads, and one held back needs only
+       its verdict, no entry. *)
+    val deps_actions = List.filter (fn (node, _) => Binaryset.member (batch_deps, HolbuildBuildPlan.key node) andalso
+                                                    not (check_only_node options node)) here_actions
+    (* Read once, without the lock, as writers replace the file by rename;
+       and only by an export with something to look up, so a build with
+       nothing to do reads none of it. *)
+    val ledger_text =
+      if ledger andalso not (null uncached_actions andalso null deps_actions) then
+        #2 (read_live_remote_ledger ledger_path)
+      else ""
+    fun known item = sorted_lines_member ledger_text item andalso (add used item; true)
+    fun known_theory (node, action) =
+      not (Binaryset.member (held, HolbuildBuildPlan.key node)) andalso known ("theory " ^ #input_key action)
+    fun available remote (node, action) =
+      remote_available remote options project plan node (#input_key action) upload andalso
+      (learn ("theory " ^ #input_key action); true)
+    (* Only the theories the ledger doesn't know go to the pool, so with a
+       ledger that knows them all no thread starts. *)
+    val unavailable =
+      detail_time_phase "action_spec.export.publish_deps" (fn () =>
+        failing "checking remote cache" "theories" available (List.filter (not o known_theory) deps_actions))
+    val uncached_actions =
+      if null unavailable then uncached_actions
+      else
+        let val included = uncached_in (uncached_actions @ unavailable)
+        in List.filter (fn (node, _) => included node) actions
+        end
+    val uncached = uncached_in uncached_actions
+    val toolchain_line = spec_toolchain_line tc project
+    val spec_dir = Path.concat(root, ".holbuild/action-specs")
+    val context = {root = root, plan = plan, keys = keys, action_toolchain_key = action_toolchain_key,
+                   runtime = runtime_identity (), toolchain_line = toolchain_line}
+    (* Not pipeline_enabled: --remote-only builds nothing locally (restore_only)
+       but has the workers build, and pipelinable checks the rest per theory. *)
+    val pipelining = pipeline_switched_on ()
+    (* Only a lone theory's spec is kept whole, for the re-submit record
+       (compare_export): a spec grows with its theory's dependencies, and
+       thousands of them kept until the upload outgrew the client's heap. *)
+    val lone = case uncached_actions of [_] => true | _ => false
+    (* No deps key: nothing here reads it, and action_spec_text writes the
+       spec's own.  Computing it for every theory is quadratic in the plan. *)
+    fun export (node, _) =
+      let
+        val action = theory_action root plan keys toolchain_key "" node
+        val {parts = action_parts, text = action_text} =
+          HolbuildBuildPlan.action_parts_with plan config_lines action_toolchain_key keys node
+        val _ =
+          if HolbuildToolchain.hash_text action_text = #input_key action then ()
+          else raise Error ("internal error: action text of " ^ logical_name node ^ " does not hash to its input key")
+        val policy = checkpoint_policy_for_node options project node
+        val {parts = spec_parts, text, files} =
+          action_spec_text hash_file context policy
+            {theorem_checkpoints = true,
+             forced = force_node options project node, skip_checkpoints = #skip_checkpoints options,
+             pipeline = pipelining andalso pipelinable options project plan node,
+             install_dependencies_first =
+               List.exists (fn name => name = package node) installs_dependencies_first orelse
+               (checkpoint_target_enabled policy andalso
+                not (named_targets andalso force_target_node (#checkpoint_targets options) node))}
+            action node action_text
+        val spec_sha256 = HolbuildHash.string_sha256 text
+        val path = Path.concat(spec_dir, spec_sha256)
+        val _ = (ensure_dir spec_dir; write_text path text)
+      in
+        {files = files @ [path], spec = path, lines = String.concatWith " "
+          ["action", #input_key action, HolbuildRemoteCache.remote_action_key (#input_key action),
+           spec_sha256, package node ^ ":" ^ logical_name node] ::
+        map (fn parent => "edge " ^ #input_key action ^ " " ^ HolbuildBuildPlan.input_key_for keys parent)
+            (uncached_parents plan uncached node),
+         exported =
+           if lone then
+             SOME ({node = node, input_key = #input_key action, spec_sha256 = spec_sha256, text = text,
+                    blobs = map (fn file => (file, hash_file file)) files,
+                    action_parts = action_parts, spec_parts = spec_parts} : exported_spec)
+           else NONE}
+      end
+    (* Each spec's files join the upload's, first appearance first, as the
+       spec is written, so that no spec's list outlives it. *)
+    fun add_spec (action, {seen, files, lines, specs, exported}) =
+      let
+        val {files = spec_files, spec, lines = spec_lines, exported = this} = export action
+        fun add_file (file, (seen, files)) =
+          if Binaryset.member (seen, file) then (seen, files) else (Binaryset.add (seen, file), file :: files)
+        val (seen, files) = List.foldl add_file (seen, files) spec_files
+      in
+        {seen = seen, files = files, lines = List.revAppend (spec_lines, lines), specs = spec :: specs,
+         exported = if Option.isSome this then this else exported}
+      end
+    val {files = upload_files, lines = action_lines, specs, exported, ...} =
+      detail_time_phase "action_spec.export.specs" (fn () =>
+        List.foldl add_spec {seen = Binaryset.empty String.compare, files = [], lines = [], specs = [], exported = NONE}
+          uncached_actions)
+    val (upload_files, action_lines, specs) = (rev upload_files, rev action_lines, rev specs)
+    (* A worker rejects a spec it can't fetch rather than reporting it
+       missing, so a spec the ledger hid would never be uploaded again: specs
+       skip the ledger, and as no lookup would read them, the ledger doesn't
+       learn them. *)
+    fun is_spec path = String.isPrefix (spec_dir ^ "/") path
+    (* Once uploaded, workers read a spec from the remote cache alone, so
+       without keep_specs nothing reads the local copy again. *)
+    fun remove_specs () = if keep_specs then () else List.app remove_file specs
+    val _ =
+      (if upload then
+         upload_spec_files hash_file remote jobs
+           {known = fn (path, hash) => not (is_spec path) andalso known ("blob " ^ hash),
+            learn = fn (path, hash) => if is_spec path then () else learn ("blob " ^ hash)}
+           upload_files
+       else ())
+      handle e => (remove_specs (); raise e)
+    val _ = remove_specs ()
+    val _ = record_scratch_input_hash root recorded
+    (* The caller records the ledger once the batch is submitted: it waits
+       for the ledger's lock, which other builds hold to rewrite it. *)
+    fun record () =
+      if not ledger orelse Binaryset.isEmpty (!learned) then ()
+      else record_remote_ledger_entries ledger_path {learned = Binaryset.listItems (!learned), used = !used}
+  in
+    {batch = KV.render (action_batch_header :: action_lines),
+     deferred = map (HolbuildBuildPlan.key o #1) deferred, record = record,
+     exported = {count = length uncached_actions, lone = exported},
+     (* The cache entries the build may restore that aren't here, for
+        start_remote_exec_prefetch. *)
+     prefetch = List.mapPartial (fn (node, action) =>
+                                   if cache_enabled node andalso not (force_node options project node) andalso
+                                      not (check_only_node options node)
+                                   then SOME (#input_key action) else NONE)
+                                other_actions}
+  end
+
+(* Run specs: a caller's script to run in the context of a built theory, or
+   of a theory of the HOL toolchain, keyed by what it reads, for a remote
+   worker.  The README describes the formats. *)
+
+val run_spec_header = "holbuild-run-spec-v1"
+
+datatype run_context =
+    HolContext of string  (* a theory of the toolchain's sigobj, as XTheory *)
+  | ProjectContext of {package : string option, logical : string}
+
+datatype run_load =
+    ToolchainLoad of string  (* a library of the toolchain's sigobj *)
+  | PlannedLoad of {package : string option, logical : string}
+
+type run_request =
+  {contexts : run_context list, script : string, supports : string list,
+   loads : run_load list, outputs : string list, timeout : int option, closure : bool}
+
+(* A run's context, resolved against the plan. *)
+datatype resolved_context = ToolchainContext of string | PlannedContext of HolbuildBuildPlan.node
+
+(* A run of a request: its context's name (PACKAGE:THEORY, or HOL:XTheory),
+   the run text's context= value, and its run key. *)
+type run = {name : string, context : string, run_key : string}
+
+fun run_token what text =
+  if text <> "" andalso not (CharVector.exists (fn c => Char.isSpace c orelse Char.isCntrl c) text)
+  then text
+  else raise Error ("run-action: " ^ what ^ " " ^ HolbuildHash.quote text ^ " is empty or contains whitespace")
+
+(* A theory's logical name, XTheory; the Theory structure itself is none. *)
+fun theory_logical_name name = size name > size "Theory" andalso has_suffix "Theory" name
+
+fun sigobj_has holdir name = FS.access (Path.concat (Path.concat (holdir, "sigobj"), name ^ ".uo"), [])
+
+(* Every theory of the toolchain, as XTheory. *)
+fun toolchain_theories holdir =
+  let
+    val dir = FS.openDir (Path.concat (holdir, "sigobj"))
+    fun loop acc =
+      case FS.readDir dir of
+          NONE => acc
+        | SOME file =>
+            loop (if has_suffix ".uo" file andalso theory_logical_name (drop_suffix ".uo" file)
+                  then drop_suffix ".uo" file :: acc else acc)
+  in
+    sort_strings (loop [] before FS.closeDir dir)
+  end
+
+fun qualified_name text =
+  case String.fields (fn c => c = #":") text of
+      [logical] => {package = NONE, logical = run_token "name" logical}
+    | [package, logical] =>
+        if package <> "" andalso logical <> "" then
+          {package = SOME (run_token "package" package), logical = run_token "name" logical}
+        else raise Error ("run-action: expected NAME or PACKAGE:NAME, got " ^ HolbuildHash.quote text)
+    | _ => raise Error ("run-action: expected NAME or PACKAGE:NAME, got " ^ HolbuildHash.quote text)
+
+(* A fetched run's directory holds KEY, CONTEXT and LOG beside its outputs. *)
+fun output_name text =
+  if text = "KEY" orelse text = "CONTEXT" orelse text = "LOG" then
+    raise Error ("run-action: KEY, CONTEXT and LOG are not output names: a fetched run's directory holds them")
+  else if text <> "" andalso String.sub (text, 0) <> #"." andalso
+     CharVector.all (fn c => Char.isAlphaNum c orelse c = #"." orelse c = #"_" orelse c = #"-") text
+  then text
+  else raise Error ("run-action: output name " ^ HolbuildHash.quote text ^
+                    " must be letters, digits, '.', '_' and '-', not starting with '.'")
+
+(* The request a run-action command line makes: hol:X is a toolchain theory
+   when sigobj has it (X or XTheory), hol:* every one; a library sigobj has
+   is the toolchain's; the rest are planned as build targets. *)
+fun run_request holdir {targets, script, supports, loads, outputs, timeout, closure} : run_request =
+  let
+    fun context target =
+      if target = "hol:*" then map HolContext (toolchain_theories holdir)
+      else
+        case qualified_name target of
+            name as {package = SOME "hol", logical} =>
+              let val theory = if theory_logical_name logical then logical else logical ^ "Theory"
+              in if sigobj_has holdir theory then [HolContext theory] else [ProjectContext name] end
+          | name => [ProjectContext name]
+    fun load text =
+      case qualified_name text of
+          name as {package = NONE, logical} =>
+            if sigobj_has holdir logical then ToolchainLoad logical else PlannedLoad name
+        | name => PlannedLoad name
+    val outputs = map output_name outputs
+  in
+    if null targets then raise Error "run-action: name at least one TARGET"
+    else if null outputs then raise Error "run-action: declare at least one --output"
+    else if length (unique_strings outputs) <> length outputs then raise Error "run-action: an --output is declared twice"
+    else
+      {contexts = List.concat (map context targets), script = script, supports = supports,
+       loads = map load loads, outputs = sort_strings outputs, timeout = timeout, closure = closure}
+  end
+
+(* The build targets to plan for a request. *)
+fun run_planning_targets ({contexts, loads, ...} : run_request) =
+  unique_strings
+    (List.mapPartial (fn ProjectContext {logical, ...} => SOME logical | HolContext _ => NONE) contexts @
+     List.mapPartial (fn PlannedLoad {logical, ...} => SOME logical | ToolchainLoad _ => NONE) loads)
+
+(* A library's .uo; its signature, a node of the same name, is its dependency. *)
+fun is_sml_node node = #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.Sml
+
+fun planned_node plan kind want {package = wanted_package, logical} =
+  let
+    val text = (case wanted_package of SOME p => p ^ ":" | NONE => "") ^ logical
+    fun matches node =
+      logical_name node = logical andalso want node andalso
+      (case wanted_package of SOME p => package node = p | NONE => true)
+  in
+    case List.filter matches (HolbuildBuildPlan.selected_nodes plan) of
+        [node] => node
+      | [] => raise Error ("run-action: " ^ text ^ " is not a " ^ kind ^ " of the project")
+      | _ => raise Error ("run-action: several packages have " ^ logical ^ "; name it as PACKAGE:" ^ logical)
+  end
+
+(* PATH as an absolute path, named as given: symbolic links are kept, since
+   a script opens its files by these names. *)
+fun given_file what path =
+  let val full = normalize_path (Path.mkAbsolute {path = path, relativeTo = FS.getDir ()})
+  in
+    if (not (FS.isDir full) handle OS.SysErr _ => false) then full
+    else raise Error ("run-action: no " ^ what ^ " " ^ path)
+  end
+
+(* The caller's script, and its support files by their path relative to the
+   script's directory, sorted. *)
+fun run_files script supports =
+  let
+    val script = given_file "script" script
+    val dir = Path.dir script
+    fun support path =
+      let val rel = Path.mkRelative {path = given_file "support file" path, relativeTo = dir}
+      in
+        if escapes_root rel then
+          raise Error ("run-action: support file " ^ path ^ " is not under the script's directory " ^ dir)
+        else {rel = run_token "support file" rel, path = Path.concat (dir, rel)}
+      end
+    val supports = map support supports
+    val rels = map #rel supports
+    val _ = if length (unique_strings rels) = length rels then ()
+            else raise Error "run-action: a --support file is given twice"
+  in
+    {script = script,
+     supports = List.concat (map (fn rel => List.filter (fn s => #rel s = rel) supports) (sort_strings rels))}
+  end
+
+(* Nodes in order of first appearance. *)
+fun unique_nodes nodes = unique_by HolbuildBuildPlan.key nodes
+
+(* A run's entry in the remote cache, if it has one with exactly the
+   declared OUTPUTS: its text and its (name, sha256) outputs. *)
+fun remote_run_entry remote run_key outputs =
+  case HolbuildRemoteCache.get_action remote run_key of
+      NONE => NONE
+    | SOME text =>
+        let val found = run_manifest_outputs run_key text
+        in
+          if sort_strings (map #1 found) = sort_strings outputs then SOME (text, found) else NONE
+        end
+        handle Error _ => NONE
+
+(* Whether the remote cache holds a run's entry and every output it names. *)
+fun run_already_done remote run_key outputs =
+  case remote_run_entry remote run_key outputs of
+      SOME (_, found) =>
+        List.all (fn (_, sha) => HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.blob_present remote sha)) found
+    | NONE => false
+
+(* The runs of REQUEST, one per context: with --closure, each project
+   context's dependency theories follow the contexts named.  Each run has
+   its context's name, the run text's context= value, its run key and the
+   theories a worker restores for it; computing them reads no cache.
+   EXPORT writes the run specs of the runs given under .holbuild/run-specs
+   and uploads the specs and every file they name to the remote cache, then
+   removes the specs it wrote unless KEEP_SPECS.  A
+   theory a worker restores that the remote cache lacks is published there
+   from the local cache first; a run with one that neither cache holds is
+   refused, and EXPORT returns it among the refused.  PLANNED is the plan of
+   the request's run_planning_targets, NONE when it has none. *)
+fun plan_runs tc project planned jobs {keep_specs}
+              ({contexts, script, supports, loads, outputs, timeout, closure} : run_request) =
+  let
+    val remote =
+      case HolbuildRemoteCacheConfig.url () of
+          SOME url => HolbuildRemoteCache.remote url
+        | NONE => raise Error "run-action needs a remote cache: pass --remote-cache URL"
+    val _ =
+      if HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc) then
+        raise Error "run-action: tracing-kernel actions key on the exact HOL executable and stay local"
+      else ()
+    val hash_file = #hash (export_file_hash [])
+    val root = project_artifact_root project
+    val action_toolchain_key = HolbuildToolchain.action_toolchain_key tc HolbuildToolchain.toolchain_key
+    val toolchain_line = spec_toolchain_line tc project
+    val runtime = runtime_identity ()
+    val {script, supports} = run_files script supports
+    val script_sha256 = hash_file script
+    val planned =
+      Option.map (fn {options, plan, toolchain_key} =>
+                     {options = options, plan = plan, toolchain_key = toolchain_key,
+                      keys = HolbuildBuildPlan.input_keys (build_config_lines_for_node options project)
+                               action_toolchain_key plan})
+                 planned
+    fun the_plan () =
+      case planned of
+          SOME p => p
+        | NONE => raise Error "internal error: run-action has project targets but no plan"
+    (* Each load with its planned node, if it has one. *)
+    val loads =
+      map (fn ToolchainLoad name => (NONE, run_token "library" name)
+            | PlannedLoad name =>
+                (SOME (planned_node (#plan (the_plan ())) "library" is_sml_node name), #logical name))
+          loads
+    (* Libraries of the hol package come with the toolchain, so the
+       toolchain key fixes them, as it does sigobj's. *)
+    fun load_key_line (NONE, name) = "load=" ^ name
+      | load_key_line (SOME node, _) =
+          if package node = "hol" then "load=" ^ logical_name node
+          else "load=" ^ package node ^ ":" ^ logical_name node ^ "@" ^
+               HolbuildBuildPlan.input_key_for (#keys (the_plan ())) node
+    fun run_load_line (NONE, name) = "run-load HOLLIB:" ^ name
+      | run_load_line (SOME node, _) = "run-load " ^ package node ^ ":" ^ logical_name node
+    fun load_closure () =
+      unique_nodes (List.concat (List.mapPartial
+                     (fn (SOME node, _) => SOME (HolbuildBuildPlan.transitive_project_deps (#plan (the_plan ())) node @ [node])
+                       | (NONE, _) => NONE)
+                   loads))
+    val run_text_tail =
+      ["script=" ^ script_sha256] @
+      map (fn {rel, path} => "support=" ^ rel ^ "@" ^ hash_file path) supports @
+      map load_key_line loads @
+      map (fn name => "output=" ^ name) outputs
+    val spec_dir = Path.concat (root, ".holbuild/run-specs")
+    val named =
+      map (fn HolContext theory => ToolchainContext theory
+            | ProjectContext wanted =>
+                PlannedContext (planned_node (#plan (the_plan ())) "theory" is_theory_node wanted))
+          contexts
+    val expanded =
+      if closure then
+        named @
+        List.concat (map (fn PlannedContext node =>
+                               map PlannedContext (List.filter is_theory_node
+                                              (HolbuildBuildPlan.transitive_project_deps (#plan (the_plan ())) node))
+                           | ToolchainContext _ => [])
+                         named)
+      else named
+    fun context_name (ToolchainContext theory) = "HOL:" ^ theory
+      | context_name (PlannedContext node) = package node ^ ":" ^ logical_name node
+    val expanded = unique_by context_name expanded
+    fun run context =
+      let
+        val name = context_name context
+        val key_line = "context=" ^ name ^
+          (case context of ToolchainContext _ => ""
+             | PlannedContext node => "@" ^ HolbuildBuildPlan.input_key_for (#keys (the_plan ())) node)
+        val input_layout =
+          case context of
+              PlannedContext node =>
+                if Option.isSome (HolbuildBuildPlan.extra_inputs_key (#plan (the_plan ())) node)
+                then ["context-input-layout=package-v1"] else []
+            | ToolchainContext _ => []
+        val run_text =
+          KV.render
+            (["holbuild-run-v1", "toolchain=" ^ action_toolchain_key, key_line] @ input_layout @ run_text_tail)
+        val run_key = HolbuildToolchain.hash_text run_text
+        fun prepare load_closure =
+          let
+            (* THEORIES are restored by the worker and have their scripts shipped. *)
+            val (context_line, {library_lines, dep_lines, lib_lines, library_files}, load_lines,
+                 theories, inputs) =
+              case context of
+                  ToolchainContext theory =>
+                    let
+                      val name = "HOL:" ^ theory
+                      val extras = load_closure
+                    in
+                      case planned of
+                          SOME {plan, keys, ...} =>
+                            ("context " ^ name,
+                             dependency_spec_lines hash_file root plan keys (spec_token name) extras, [],
+                             List.filter is_theory_node extras, [])
+                        | NONE =>
+                            ("context " ^ name,
+                             {library_lines = [], dep_lines = [], lib_lines = [], library_files = []}, [], [], [])
+                    end
+                | PlannedContext node =>
+                    let
+                      val {plan, keys, toolchain_key, ...} = the_plan ()
+                      val name = package node ^ ":" ^ logical_name node
+                      val token = spec_token name
+                      (* Run specs need the action's staging and loads, not its deps key. *)
+                      val action = theory_action root plan keys toolchain_key "" node
+                      val _ =
+                        case excluded_reason plan node of
+                            SOME reason => raise Error ("run-action: " ^ name ^ " can't run remotely: " ^ reason)
+                          | NONE => ()
+                      val planned_inputs = List.concat
+                        (map (fn decl => map #2 (#files (HolbuildBuildPlan.planned_input_expansion plan node decl)))
+                             (HolbuildBuildPlan.extra_input_decls plan node))
+                      val _ =
+                        if sort_strings (unique_strings planned_inputs) =
+                           sort_strings (unique_strings (map #from (#inputs action))) then ()
+                        else raise Error ("extra input files changed since the build was planned: " ^ name)
+                      val planned_hashes = HolbuildBuildPlan.input_hashes plan
+                      fun planned_hash from =
+                        case List.find (fn (path, _) => path = from) planned_hashes of
+                            SOME (_, hash) => hash
+                          | NONE => raise Error ("extra input was not hashed by the plan: " ^ from)
+                      val deps = HolbuildBuildPlan.transitive_project_deps plan node
+                      val closure = node :: deps
+                      val in_closure = Binaryset.addList (Binaryset.empty String.compare, map HolbuildBuildPlan.key closure)
+                      val extras = List.filter (fn n => not (Binaryset.member (in_closure, HolbuildBuildPlan.key n))) load_closure
+                      val context_lines = dependency_spec_lines hash_file root plan keys token deps
+                      val extra_lines = dependency_spec_lines hash_file root plan keys token extras
+                    in
+                      (dep_theory_line root keys token "context" node,
+                       {library_lines = #library_lines context_lines @ #library_lines extra_lines,
+                        dep_lines = #dep_lines context_lines @ #dep_lines extra_lines @
+                                    [load_order_spec_line plan token node],
+                        lib_lines = #lib_lines context_lines @ #lib_lines extra_lines,
+                        library_files = #library_files context_lines @ #library_files extra_lines},
+                       map (theory_load_spec_line token) (#loads action),
+                       node :: List.filter is_theory_node (deps @ extras),
+                       map (fn {path, from} =>
+                              {path = normalize_path (String.concatWith "/"
+                                        [".holbuild/action-src", package node, path]),
+                               from = from, hash = planned_hash from})
+                           (#inputs action))
+                    end
+            fun write () =
+              let
+                val token = spec_token name
+                (* The context's key names each script's planned hash, so the
+                   file shipped must be the one planned. *)
+                fun script_line node =
+                  let val line = file_line hash_file "context-script" (token (library_source_path node)) (source_file node)
+                  in
+                    if List.nth (String.tokens Char.isSpace line, 3) =
+                       HolbuildBuildPlan.source_hash (#plan (the_plan ())) node
+                    then line
+                    else raise Error ("theory script changed since the build was planned: " ^ source_file node)
+                  end
+                fun input_line {path, from, hash} =
+                  let
+                    val expected = hash
+                    val line = file_line hash_file "input" (token path) from
+                  in
+                    if List.nth (String.tokens Char.isSpace line, 3) = expected then line
+                    else raise Error ("extra input changed since the build was planned: " ^ from)
+                  end
+                val input_lines = unique_strings (map input_line inputs)
+                val input_paths = map (fn line => List.nth (String.tokens Char.isSpace line, 2)) input_lines
+                val _ = if length (unique_strings input_paths) = length input_paths then ()
+                        else raise Error ("run-action: conflicting extra inputs for " ^ name)
+                val lines =
+                  [run_spec_header,
+                   "holbuild-version=" ^ HolbuildVersion.version,
+                   "holbuild-runtime=" ^ runtime,
+                   toolchain_line,
+                   "run-key=" ^ run_key,
+                   context_line] @
+                  library_lines @ dep_lines @ lib_lines @ load_lines @ map script_line theories @ input_lines @
+                  ["script " ^ script_sha256 ^ " " ^ Position.toString (FS.fileSize script)] @
+                  map (fn {rel, path} => file_line hash_file "support" rel path) supports @
+                  map run_load_line loads @
+                  map (fn output => "output " ^ output) outputs @
+                  (case timeout of SOME seconds => ["option timeout=" ^ Int.toString seconds] | NONE => []) @
+                  ["run-text"]
+                val text = KV.render lines ^ run_text
+                val spec_sha256 = HolbuildHash.string_sha256 text
+                val path = Path.concat (spec_dir, spec_sha256)
+                val _ = (ensure_dir spec_dir; write_text path text)
+              in
+                {spec_sha256 = spec_sha256,
+                 files = script :: map #path supports @ map source_file theories @ library_files @ map #from inputs @ [path]}
+              end
+          in {theories = theories, write = write} end
+      in
+        {run = {name = name, context = String.extract (key_line, size "context=", NONE), run_key = run_key},
+         prepare = prepare}
+      end
+    val runs = map run expanded
+    fun key_of node = HolbuildBuildPlan.input_key_for (#keys (the_plan ())) node
+    fun export wanted =
+      let
+        val wanted_keys = Binaryset.addList (Binaryset.empty String.compare, map #run_key wanted)
+        val chosen = List.filter (fn {run = {run_key, ...}, ...} => Binaryset.member (wanted_keys, run_key)) runs
+        val load_closure = if null chosen then [] else load_closure ()
+        val runs = map (fn {run, prepare} =>
+                          let val {theories, write} = prepare load_closure
+                          in {run = run, theories = theories, write = write} end) chosen
+        val theories = unique_nodes (List.concat (map #theories runs))
+        (* A theory the remote cache still lacks though the local cache
+           holds it failed to publish, which a later try may not. *)
+        val unavailable =
+          case planned of
+              NONE => []
+            | SOME {options, plan, ...} =>
+                let
+                  val unavailable =
+                    failing_on_pool remote jobs "checking remote cache" "theories"
+                      (fn remote => fn node => remote_available remote options project plan node (key_of node) true)
+                      theories
+                in
+                  case List.find (fn node => local_entry_satisfies options project plan node (key_of node))
+                                 unavailable of
+                      SOME node =>
+                        raise Error ("could not publish " ^ package node ^ ":" ^ logical_name node ^
+                                     " to the remote cache")
+                    | NONE => unavailable
+                end
+        val unavailable_keys = Binaryset.addList (Binaryset.empty String.compare, map HolbuildBuildPlan.key unavailable)
+        fun is_unavailable node = Binaryset.member (unavailable_keys, HolbuildBuildPlan.key node)
+        fun refuse (run : run) node =
+          let val needed = package node ^ ":" ^ logical_name node
+          in
+            HolbuildStatus.message_stderr
+              ("holbuild: run-action: " ^
+               (if needed = #name run then #name run else #name run ^ " needs " ^ needed ^ ", which") ^
+               " is not in the local or remote cache for its current inputs; build it first\n")
+          end
+        val (refused, ready) =
+          List.partition (fn {theories, ...} => List.exists is_unavailable theories) runs
+        val _ =
+          List.app (fn {run, theories, ...} => refuse run (valOf (List.find is_unavailable theories))) refused
+        val written = map (fn {run, write, ...} => (run, write ())) ready
+        fun remove_specs () =
+          if keep_specs then ()
+          else List.app (fn (_, {spec_sha256, ...}) => remove_file (Path.concat (spec_dir, spec_sha256))) written
+        val _ = upload_spec_files hash_file remote jobs {known = fn _ => false, learn = fn _ => ()}
+                    (List.concat (map (#files o #2) written))
+                handle e => (remove_specs (); raise e)
+        val _ = remove_specs ()
+      in
+        {exported = map (fn (run, {spec_sha256, ...}) => (run, spec_sha256)) written,
+         refused = map #run refused}
+      end
+  in
+    {remote = remote, runs = map #run runs, export = export}
+  end
+
+(* run-action --export-only: exports every run of REQUEST and returns a
+   line "<context> <run_key> <spec_sha256>" for each run exported, and
+   whether a run was refused. *)
+fun export_run_specs tc project planned jobs request =
+  let
+    val {runs, export, ...} = plan_runs tc project planned jobs {keep_specs = true} request
+    val {exported, refused} = export runs
+  in
+    {lines = map (fn ({name, run_key, ...} : run, spec_sha256) => String.concatWith " " [name, run_key, spec_sha256])
+                 exported,
+     refused = not (null refused)}
+  end
+
+(* Fetches a run's entry and outputs from the remote cache into
+   DIR/<package>/<theory>, as KEY (the run key), CONTEXT (the run text's
+   context= value) and the declared outputs, replacing what was there;
+   false when it can't fetch any of them. *)
+fun fetch_run remote dir outputs ({name, context, run_key} : run) =
+  case remote_run_entry remote run_key outputs of
+      NONE => false
+    | SOME (_, found) =>
+        let
+          val (package, theory) =
+            case String.fields (fn c => c = #":") name of
+                [package, theory] => (package, theory)
+              | _ => raise Error ("internal error: run context " ^ name)
+          val final = Path.concat (Path.concat (dir, package), theory)
+          val tmp = HolbuildTempPath.near final ".fetch"
+          fun fetched (output, hash) =
+            HolbuildRemoteCache.required (fn () =>
+              HolbuildRemoteCache.fetch_blob remote {hash = hash, dst = Path.concat (tmp, output)}) =
+            HolbuildCacheBackend.Hit
+          val _ = (remove_tree tmp; ensure_dir tmp)
+          val _ = if (FS.isDir tmp handle OS.SysErr _ => false) then ()
+                  else raise Error ("run-action: could not create " ^ tmp)
+        in
+          if List.all fetched found then
+            (write_text (Path.concat (tmp, "KEY")) (run_key ^ "\n");
+             write_text (Path.concat (tmp, "CONTEXT")) (context ^ "\n");
+             remove_tree final;
+             FS.rename {old = tmp, new = final};
+             true)
+          else (remove_tree tmp; false)
+        end
+
+(* Replaces a failed run's outputs with its identity and optional worker log.
+   An unavailable diagnostic must not hide the known run failure. *)
+fun fetch_failed_run remote dir ({name, context, run_key} : run) log_sha256 =
+  let
+    val (package, theory) =
+      case String.fields (fn c => c = #":") name of
+          [package, theory] => (package, theory)
+        | _ => raise Error ("internal error: run context " ^ name)
+    val final = Path.concat (Path.concat (dir, package), theory)
+    val tmp = HolbuildTempPath.near final ".fetch"
+    val log = Path.concat (tmp, "LOG")
+    val _ = (remove_tree tmp; ensure_dir tmp)
+    val _ = if (FS.isDir tmp handle OS.SysErr _ => false) then ()
+            else raise Error ("run-action: could not create " ^ tmp)
+    val _ =
+      case log_sha256 of
+          NONE => ()
+        | SOME hash =>
+            if (HolbuildRemoteCache.required (fn () =>
+                  HolbuildRemoteCache.fetch_unlisted_blob remote {hash = hash, dst = log}) =
+                HolbuildCacheBackend.Hit
+                handle HolbuildRemoteCache.Unavailable _ => false) then ()
+            else (remove_tree log; warn ("could not fetch the log of failed run " ^ name))
+  in
+    write_text (Path.concat (tmp, "KEY")) (run_key ^ "\n");
+    write_text (Path.concat (tmp, "CONTEXT")) (context ^ "\n");
+    remove_tree final;
+    FS.rename {old = tmp, new = final}
+  end
+
+(* holbuild exec-action: a remote worker builds one ActionSpec in a fixed
+   action root under the cache root, with only the remote cache as input, and
+   reports the outcome as a result record.  See README, "Running one theory
+   action as a remote worker". *)
+
+val action_result_header = "holbuild-action-result-v1"
+
+end
+end

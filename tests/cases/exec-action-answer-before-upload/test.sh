@@ -336,10 +336,15 @@ finish v1
 expect v1 1
 published v1 ok
 spec=$sibling_spec
-worker v1-local-after e1 --checkout local
+worker v1-local-after e1 --checkout local --answer-before-upload
 expect v1-local-after 1
 failed v1-local-after 1
 require_grep 'shared-heap publish .* result=restored checkpoints=[1-9]' "$tmpdir/v1-local-after.log"
+require_grep '^  from: deps-loaded checkpoint$' "$tmpdir/v1-local-after.log"
+fresh_log="$tmpdir/remote/cas/$(result_log_hash "$tmpdir/v1-local-after.result")"
+require_no_grep '^holbuild failure-ready:' "$fresh_log"
+require_grep '^Exception raised at boolLib[.]store_thm_at:' "$fresh_log"
+require_grep 'Failed to prove theorem "t3":' "$fresh_log"
 rec=$(record host-a)
 [[ -n "$rec" ]] || { echo "v1 recorded no failed prefix" >&2; exit 1; }
 # Without the flag, a failure that resumed from the heap uploads first.
