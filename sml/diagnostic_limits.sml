@@ -14,7 +14,7 @@ fun from_env name =
         (case strict_nonnegative_int value of
              SOME n => n
            | NONE => raise Fail (name ^ "=" ^ value ^
-               ": expected a nonnegative integer byte limit or unlimited (0 disables truncation)"))
+               ": expected a nonnegative integer byte limit or unlimited"))
 
 fun failed_goals () = from_env "HOLBUILD_FAILED_GOALS_LIMIT"
 fun goal_state () = from_env "HOLBUILD_GOAL_STATE_LIMIT"

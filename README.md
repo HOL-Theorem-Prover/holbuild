@@ -1198,8 +1198,12 @@ holbuild build --skip-checkpoints MyTheory
   section of `instrumented-failure.log`; `HOLBUILD_GOAL_STATE_LIMIT` separately
   sets the top-goal preview limit in text and JSON diagnostics. Both default to
   `4096`. Set either environment variable to a nonnegative decimal integer to
-  change its limit, or to `0` or `unlimited` to disable truncation. Invalid values
-  fail the build with an error. For example,
+  change its limit, or to `0` or `unlimited` to remove the configured limit.
+  The logged top goal has a separate 1 MiB ceiling, and the all-goals section
+  has a 4 MiB safety ceiling. Rendering has a shared five-second budget.
+  If the top goal cannot finish within these bounds, its log reports why
+  and the failure report still identifies the failing step.
+  Invalid settings fail the build with an error. For example,
   `HOLBUILD_FAILED_GOALS_LIMIT=65536 holbuild build MyTheory` keeps a larger goal
   log while retaining bounded summaries. These settings are read at runtime,
   including after checkpoint restores; no rebuild of holbuild is needed. For

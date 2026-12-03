@@ -921,18 +921,7 @@ fun cached_grammar_term_printer () =
   handle Interrupt => raise Interrupt
        | _ => NONE
 
-fun with_cached_grammar_term_printer f =
-  case cached_grammar_term_printer () of
-      NONE => f ()
-    | SOME printer =>
-        let val old = Parse.set_term_printer printer
-        in
-          (f () before ignore (Parse.set_term_printer old))
-          handle e => (ignore (Parse.set_term_printer old); raise e)
-        end
-
-val goal_text_printer_ref =
-  ref (fn goal => PP.pp_to_string 100 goalStack.std_pp_goal goal)
+val with_goal_fvs_ref = ref (fn (run : unit -> unit) => run ())
 
 fun install_goal_fv_printer () =
   let
@@ -941,51 +930,114 @@ fun install_goal_fv_printer () =
        never type-check a name from the other API. *)
     val text =
       if Option.isSome (#lookupStruct PolyML.globalNameSpace "HOLFlags") then
-        "val _ = HolbuildProofRuntime.goal_text_printer_ref := (fn goal => \
-        \HOLFlags.with_bflags [(goalStack.print_fvs, true)] \
-        \(fn () => PP.pp_to_string 100 goalStack.std_pp_goal goal) ());"
+        "val _ = HolbuildProofRuntime.with_goal_fvs_ref := (fn run => \
+        \HOLFlags.with_bflags [(goalStack.print_fvs, true)] run ());"
       else
-        "val _ = HolbuildProofRuntime.goal_text_printer_ref := (fn goal => \
-        \Feedback.trace (\"Goalstack.print_goal_fvs\", 1) \
-        \(fn () => PP.pp_to_string 100 goalStack.std_pp_goal goal) ());"
+        "val _ = HolbuildProofRuntime.with_goal_fvs_ref := (fn run => \
+        \Feedback.trace (\"Goalstack.print_goal_fvs\", 1) run ());"
     val stream = TextIO.openString text
   in
     PolyML.compiler (fn () => TextIO.input1 stream, []) ()
   end
 
-fun goal_text goal = (!goal_text_printer_ref) goal ^ "\n"
+exception GoalOutputLimit
 
-fun top_goal_text [] = "<no open goals>\n"
-  | top_goal_text (goal :: _) = goal_text goal
-
-fun numbered_goal_text total (index, goal) =
-  String.concat ["holbuild goal ", Int.toString index, " of ", Int.toString total, ":\n",
-                 goal_text goal]
-
-(* Goals are formatted only up to the limit: a failed step can leave many
-   large goals, and only the first limit bytes are printed. *)
-fun all_goals_text goals =
-  if length goals <= 1 then ""
-  else
-    let
-      val total = length goals
-      val limit = HolbuildDiagnosticLimits.failed_goals ()
-      fun collect _ [] _ texts = (String.concat (rev texts), false)
-        | collect index (goal :: rest) bytes texts =
-            if limit > 0 andalso bytes >= limit then (String.concat (rev texts), true)
-            else
-              let val text = numbered_goal_text total (index, goal)
-              in collect (index + 1) rest (bytes + size text) (text :: texts) end
-      val (text, omitted) = collect 1 goals 0 []
-      val shown =
-        if limit = 0 orelse (size text <= limit andalso not omitted) then text
+fun bounded_goal_output limit =
+  let
+    val state = ref (0, [] : string list)
+    fun put chunk =
+      let
+        val (bytes, chunks) = !state
+        val left = limit - bytes
+        val n = size chunk
+      in
+        if n <= left then
+          (if n = 0 then () else state := (bytes + n, chunk :: chunks))
         else
-          String.concat [String.substring(text, 0, limit),
-                         "\nholbuild failed tactic input goals truncated after ", Int.toString limit, " bytes\n"]
-    in
-      String.concat ["holbuild all failed tactic input goals:\n", shown,
-                     "holbuild end all failed tactic input goals\n"]
-    end
+          (if left = 0 then () else state := (limit, String.substring (chunk, 0, left) :: chunks);
+           raise GoalOutputLimit)
+      end
+  in
+    {put = put, contents = fn () => String.concat (rev (#2 (!state))),
+     bytes = fn () => #1 (!state)}
+  end
+
+fun render_goal put goal =
+  let
+    val final_newline = ref false
+    fun emit chunk = (put chunk; final_newline := chunk = "\n")
+  in
+    PP.prettyPrint (emit, 100) (goalStack.std_pp_goal goal);
+    if !final_newline then () else put "\n"
+  end
+
+fun render_failed_goals total goals =
+  let
+    val top_limit = 1024 * 1024
+    val configured_limit = HolbuildDiagnosticLimits.failed_goals ()
+    val all_ceiling = 4 * top_limit
+    val all_limit = if configured_limit = 0 then all_ceiling else Int.min (configured_limit, all_ceiling)
+    val top = ref NONE
+    val all = bounded_goal_output all_limit
+    val restore_printer = ref (fn () => ())
+    fun install_printer printer =
+      let val old = Parse.get_term_printer ()
+      in
+        restore_printer := (fn () => ignore (Parse.set_term_printer old));
+        ignore (Parse.set_term_printer printer)
+      end
+    fun numbered index render =
+      (#put all ("holbuild goal " ^ Int.toString index ^ " of " ^ Int.toString total ^ ":\n");
+       render ())
+    fun render_rest _ [] = ()
+      | render_rest index (goal :: rest) =
+          (numbered index (fn () => render_goal (#put all) goal); render_rest (index + 1) rest)
+    fun render () =
+      case goals of
+          [] => top := SOME "<no open goals>\n"
+        | goal :: rest =>
+            let
+              val _ = Option.app install_printer (cached_grammar_term_printer ())
+              val buffer = bounded_goal_output top_limit
+              val _ = render_goal (#put buffer) goal
+              val text = #contents buffer ()
+            in
+              top := SOME text;
+              if null rest then ()
+              else (numbered 1 (fn () => #put all text); render_rest 2 rest)
+            end
+    val result = capture_timeout (fn () => (!with_goal_fvs_ref) (fn () => timeout 5.0 render ())) ()
+    (* The renderer may have been killed before it could restore the printer. *)
+    val _ = (!restore_printer) ()
+    val stopped =
+      case result of
+          TimeoutResult () => NONE
+        | TimeoutException GoalOutputLimit => SOME "goal rendering reached the byte limit"
+        | TimeoutException FunctionTimeout => SOME "goal rendering timed out"
+        | TimeoutException FunctionInterrupted => SOME "goal rendering was interrupted"
+        | TimeoutException Interrupt => SOME "goal rendering was interrupted"
+        | TimeoutException e => raise e
+    val top_notice =
+      case (!top, stopped) of
+          (NONE, SOME why) => "holbuild failed tactic top input goal omitted: " ^ why ^ "\n"
+        | _ => ""
+    val all_notice =
+      case stopped of
+          NONE => ""
+        | SOME why =>
+            let val bytes = #bytes all ()
+            in
+              "\nholbuild failed tactic input goals truncated after " ^ Int.toString bytes ^ " bytes" ^
+              (if bytes = all_limit then "\n" else " (" ^ why ^ ")\n")
+            end
+    val all_text =
+      if total <= 1 then ""
+      else String.concat ["holbuild all failed tactic input goals:\n", #contents all (), all_notice,
+                          "holbuild end all failed tactic input goals\n"]
+  in
+    String.concat ["holbuild failed tactic top input goal:\n", getOpt (!top, ""),
+                   "holbuild end failed tactic top input goal\n", top_notice, all_text]
+  end
 
 fun failed_theorem_line () =
   case active_theorem_name () of
@@ -1096,18 +1148,19 @@ fun diagnostic_fragment_label label =
   end
 
 fun print_goal_state label goals = timed_hol_phase "holprint" (fn () =>
-  (failed_goal_state_printed_ref := true;
-   HolbuildBoundedOutput.text (TextIO.stdErr, with_cached_grammar_term_printer (fn () =>
-    String.concat ["\nholbuild goal state at failed fragment: ", diagnostic_fragment_label label,
-                   failed_theorem_line (),
-                   failed_step_end_line (),
-                   failed_step_span_line (),
-                   failed_plan_position_line (),
-                   "\nholbuild failed tactic input goal count: ", Int.toString (length goals), "\n",
-                   "holbuild failed tactic top input goal:\n",
-                   top_goal_text goals,
-                   "holbuild end failed tactic top input goal\n",
-                   all_goals_text goals]))))
+  let
+    val total = length goals
+    val header =
+      String.concat ["\nholbuild goal state at failed fragment: ", diagnostic_fragment_label label,
+                     failed_theorem_line (), failed_step_end_line (), failed_step_span_line (),
+                     failed_plan_position_line (),
+                     "\nholbuild failed tactic input goal count: ", Int.toString total, "\n"]
+  in
+    failed_goal_state_printed_ref := true;
+    HolbuildBoundedOutput.text (TextIO.stdErr, header);
+    TextIO.flushOut TextIO.stdErr;
+    HolbuildBoundedOutput.text (TextIO.stdErr, render_failed_goals total goals)
+  end)
 
 fun print_current_goal_state label =
   print_goal_state label (history_top_goals() handle _ => [])
