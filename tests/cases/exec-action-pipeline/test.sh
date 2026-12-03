@@ -111,45 +111,14 @@ SML
 # The build's target, which isn't pipelined: a target saves checkpoints.
 write_action_theorem "$project" Z 'B E P Q R S' z_thm 'ACCEPT_TAC b_thm'
 
-worker_command() {
-  local name=$1 spec=$2
-  shift 2
-  local cache=$tmpdir/worker-$name
-  link_hol_toolchain_cache "$cache"
-  mkdir -p "$tmpdir/cwd-$name"
-  (cd "$tmpdir/cwd-$name" && exec_action_worker "$name" "$cache" "$spec" "$@")
-}
-worker() {
-  set +e
-  worker_command "$@"
-  worker_status=$?
-  set -e
-}
 declare -A worker_pid
-worker_start() {
-  worker_command "$@" &
-  worker_pid[$1]=$!
-  background+=("$!")
-}
-worker_wait() {
-  set +e
-  wait "${worker_pid[$1]}"
-  worker_status=$?
-  set -e
-}
-await_marker() {
-  wait_for_exec_action_marker "$tmpdir/worker-$1/action/.holbuild/ahead/$2" "${worker_pid[$1]}" && return 0
-  echo "worker $1 never wrote $2" >&2
-  cat "$tmpdir/$1.log" "$tmpdir/$1.result" >&2 || true
-  exit 1
-}
+
 expect() {
   expect_exec_action "$1" "$2" holbuild-action-result-v1 "${@:3}"
 }
 phase() { grep -qE "^phase-ms=(.*,)?$2:" "$tmpdir/$1.result"; }
 
-ac_of() { printf 'holbuild-remote-ac-v1\n%s\n' "$1" | sha256sum | cut -d' ' -f1; }
-outline_ac_of() { ac_of "$(printf 'holbuild-outline-v1\n%s\n' "$1" | sha256sum | cut -d' ' -f1)"; }
+outline_ac_of() { exec_action_cache_key "$(printf 'holbuild-outline-v1\n%s\n' "$1" | sha256sum | cut -d' ' -f1)"; }
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 exec_action_client action-spec --upload ZTheory > "$tmpdir/batch.txt"
@@ -166,9 +135,9 @@ done
 
 # B starts on A's outline while A proves, and commits once A's final entry
 # passes the gate.
-worker_start b "$spec_B" --ahead-parent "$key_A:$spec_A" --pipeline
-await_marker b waiting-ATheory
-worker_start a "$spec_A" --pipeline
+start_exec_action_worker b "$spec_B" --ahead-parent "$key_A:$spec_A" --pipeline
+require_exec_action_marker b waiting-ATheory
+start_exec_action_worker a "$spec_A" --pipeline
 # The worker learns of the outline from a file beside the result, once the
 # outline is in the cache under its own key, while A still proves.
 for _ in {1..600}; do
@@ -178,11 +147,11 @@ for _ in {1..600}; do
 done
 require_file "$tmpdir/a.result.outline"
 require_file "$tmpdir/remote/ac/$(outline_ac_of "$key_A")"
-[[ ! -e "$tmpdir/remote/ac/$(ac_of "$key_A")" ]] || { echo "A published its entry before proving" >&2; exit 1; }
-worker_wait a
+[[ ! -e "$tmpdir/remote/ac/$(exec_action_cache_key "$key_A")" ]] || { echo "A published its entry before proving" >&2; exit 1; }
+wait_exec_action_worker a
 expect a 0 "status=built"
 require_grep 'pipeline: published the outline' "$tmpdir/a.log"
-worker_wait b
+wait_exec_action_worker b
 expect b 0 "status=built"
 grep -qE '^phase-ms=(.*,)?outlined:1(,|$)' "$tmpdir/b.result" || {
   echo "B did not start on A's outline:" >&2; cat "$tmpdir/b.result" "$tmpdir/b.log" >&2; exit 1
@@ -196,29 +165,29 @@ grep -qE '^phase-ms=(.*,)?finalswait:[1-9][0-9]*(,|$)' "$tmpdir/b.result" || {
 # P starts on O's outline, which lacks the oracle O's proof makes: P is
 # given up and publishes nothing.  Q, also on O's outline, is given up when
 # the cache fails while it waits for R.
-worker_start p "$spec_P" --ahead-parent "$key_O:$spec_O" --pipeline
-worker_start q "$spec_Q" --ahead-parent "$key_O:$spec_O" --ahead-parent "$key_R:$spec_R" --pipeline
-await_marker p waiting-OTheory
-await_marker q waiting-OTheory
-worker_start o "$spec_O" --pipeline
-await_marker q arrived-OTheory
-echo 500 > "$tmpdir/control/ac-get-status-$(ac_of "$key_R")"
-worker_wait q
+start_exec_action_worker p "$spec_P" --ahead-parent "$key_O:$spec_O" --pipeline
+start_exec_action_worker q "$spec_Q" --ahead-parent "$key_O:$spec_O" --ahead-parent "$key_R:$spec_R" --pipeline
+require_exec_action_marker p waiting-OTheory
+require_exec_action_marker q waiting-OTheory
+start_exec_action_worker o "$spec_O" --pipeline
+require_exec_action_marker q arrived-OTheory
+echo 500 > "$tmpdir/control/ac-get-status-$(exec_action_cache_key "$key_R")"
+wait_exec_action_worker q
 expect q 3 "status=failed" "failure=ahead-abandoned"
 require_grep 'built on an outline' "$tmpdir/q.log"
-rm "$tmpdir/control/ac-get-status-$(ac_of "$key_R")"
-worker_wait o
+rm "$tmpdir/control/ac-get-status-$(exec_action_cache_key "$key_R")"
+wait_exec_action_worker o
 expect o 0 "status=built"
-worker_wait p
+wait_exec_action_worker p
 expect p 3 "status=failed" "failure=ahead-abandoned"
 require_grep 'the outline of pipe:OTheory failed the gate: digest differs' "$tmpdir/p.log"
 # Given up after its wait for O's final entry, P still reports the wait.
 phase p finalswait || { echo "P's result lacks its wait for O's final entry:" >&2; cat "$tmpdir/p.result" >&2; exit 1; }
-[[ ! -e "$tmpdir/remote/ac/$(ac_of "$key_P")" ]] || { echo "P published on a failed gate" >&2; exit 1; }
-worker plain-p "$spec_P"
+[[ ! -e "$tmpdir/remote/ac/$(exec_action_cache_key "$key_P")" ]] || { echo "P published on a failed gate" >&2; exit 1; }
+run_exec_action_in_worker_dir plain-p "$spec_P"
 expect plain-p 0 "status=built"
 
-worker r "$spec_R" --pipeline
+run_exec_action_in_worker_dir r "$spec_R" --pipeline
 expect r 0 "status=built"
 require_grep 'pipeline: building plain' "$tmpdir/r.log"
 phase r fallback || { echo "no fallback phase:" >&2; cat "$tmpdir/r.result" >&2; exit 1; }
@@ -226,7 +195,7 @@ require_grep '^detail=pipelined attempt failed, built plain: .*deferred proofs d
 read -r r_log _ < <(sed -n 's/^log=//p' "$tmpdir/r.result")
 require_grep '^holbuild: pipeline: building plain: ' "$tmpdir/remote/cas/$r_log"
 require_grep 'deferred proofs depend on each other' "$tmpdir/remote/cas/$r_log"
-worker s "$spec_S" --pipeline
+run_exec_action_in_worker_dir s "$spec_S" --pipeline
 expect s 0 "status=built"
 require_grep 'pipeline: building plain: tactic timed out' "$tmpdir/s.log"
 
@@ -239,13 +208,13 @@ exec_action_client action-spec --upload ZTheory > /dev/null
 for theory in A B O R; do
   name=plain-$(tr '[:upper:]' '[:lower:]' <<<"$theory")2
   spec_var=spec_$theory
-  worker "$name" "${!spec_var}"
+  run_exec_action_in_worker_dir "$name" "${!spec_var}"
   expect "$name" 0 "status=built"
   require_no_grep 'published the outline' "$tmpdir/$name.log"
   [[ ! -e "$tmpdir/$name.result.outline" ]] || { echo "$name marked an outline" >&2; exit 1; }
 done
 for key in "$key_A" "$key_B" "$key_O" "$key_R"; do
-  cmp "$first_remote/ac/$(ac_of "$key")" "$tmpdir/remote2/ac/$(ac_of "$key")"
+  cmp "$first_remote/ac/$(exec_action_cache_key "$key")" "$tmpdir/remote2/ac/$(exec_action_cache_key "$key")"
 done
 [[ ! -e "$tmpdir/remote2/ac/$(outline_ac_of "$key_A")" ]] || { echo "a plain build published an outline" >&2; exit 1; }
 
@@ -255,7 +224,7 @@ kill "$server_pid"; wait "$server_pid" 2>/dev/null || true
 start_remote_cache_server "$tmpdir/remote3" "$tmpdir/server3" "$tmpdir/control3"
 exec_action_client action-spec --upload ZTheory > /dev/null
 echo 403 > "$tmpdir/control3/ac-put-status"
-worker refused "$spec_A" --pipeline
+run_exec_action_in_worker_dir refused "$spec_A" --pipeline
 require_grep 'not publishing the outline: .*the remote cache refused its entry' "$tmpdir/refused.log"
 [[ ! -e "$tmpdir/refused.result.outline" ]] || { echo "a refused outline was marked" >&2; exit 1; }
 
@@ -272,7 +241,7 @@ PY
 require_grep '^option pipeline=true$' "$tmpdir/extra-spec"
 extra_spec=$(sha256sum "$tmpdir/extra-spec" | cut -d' ' -f1)
 cp "$tmpdir/extra-spec" "$tmpdir/remote4/cas/$extra_spec"
-worker extra "$extra_spec" --pipeline
+run_exec_action_in_worker_dir extra "$extra_spec" --pipeline
 expect extra 0 "status=built"
 require_no_grep 'published the outline' "$tmpdir/extra.log"
 [[ ! -e "$tmpdir/extra.result.outline" ]] || { echo "an ineligible spec marked an outline" >&2; exit 1; }

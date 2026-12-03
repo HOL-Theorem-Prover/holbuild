@@ -28,6 +28,38 @@ wait_for_exec_action_marker() {
   return 1
 }
 
+exec_action_in_worker_dir() {
+  local name=$1 spec=$2
+  shift 2
+  local cache=$tmpdir/worker-$name
+  link_hol_toolchain_cache "$cache"
+  mkdir -p "$tmpdir/cwd-$name"
+  (cd "$tmpdir/cwd-$name" && exec_action_worker "$name" "$cache" "$spec" "$@")
+}
+
+run_exec_action_in_worker_dir() {
+  worker_status=0
+  exec_action_in_worker_dir "$@" || worker_status=$?
+}
+
+start_exec_action_worker() {
+  exec_action_in_worker_dir "$@" &
+  worker_pid[$1]=$!
+  background+=("$!")
+}
+
+wait_exec_action_worker() {
+  worker_status=0
+  wait "${worker_pid[$1]}" || worker_status=$?
+}
+
+require_exec_action_marker() {
+  wait_for_exec_action_marker "$tmpdir/worker-$1/action/.holbuild/ahead/$2" "${worker_pid[$1]}" && return 0
+  echo "worker $1 never wrote $2" >&2
+  cat "$tmpdir/$1.log" "$tmpdir/$1.result" >&2 || true
+  exit 1
+}
+
 expect_exec_action_exit() {
   local name=$1 code=$2
   shift 2
@@ -58,4 +90,12 @@ write_action_theorem() {
     if [[ -n "$ancestors" ]]; then printf 'Ancestors %s\n' "$ancestors"; fi
     printf '\nTheorem %s:\n  T\nProof\n  %s\nQED\n' "$theorem" "$proof"
   } > "$project/src/${theory}Script.sml"
+}
+
+exec_action_cache_key() {
+  printf 'holbuild-remote-ac-v1\n%s\n' "$1" | sha256sum | cut -d' ' -f1
+}
+
+exec_action_phase_value() {
+  grep '^phase-ms=' "$tmpdir/$1.result" | tr ',=' '\n\n' | sed -n "s/^$2:\([0-9]*\)\$/\1/p"
 }

@@ -6,6 +6,8 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 # A worker checking a named target that resumes from a checkpoint installs
 # no dependency before HOL: the checkpoint has them loaded.  It installs them
@@ -54,7 +56,6 @@ SCAN_LOG=$tmpdir/scan.log "${HOLBUILD_POLY:-poly}" --script "$tmpdir/scan.sml" >
 
 project=$tmpdir/project
 mkdir -p "$project/src"
-# write_toml [EXTRA]: the manifest, with EXTRA in its [build] table.
 write_toml() {
   cat > "$project/holproject.toml" <<TOML
 $(write_schema2_prelude)
@@ -71,16 +72,7 @@ TOML
 }
 write_toml
 
-cat > "$project/src/CScript.sml" <<'SML'
-Theory C
-Ancestors bool
-
-Theorem c:
-  T
-Proof
-  ACCEPT_TAC TRUTH
-QED
-SML
+write_action_theorem "$project" C bool c 'ACCEPT_TAC TRUTH'
 # A differs each time it is built.
 cat > "$project/src/AScript.sml" <<'SML'
 Theory A
@@ -131,7 +123,7 @@ export_spec() {
   local name=$1 targets=(TTheory)
   [[ $2 == unnamed ]] && targets=()
   shift 2
-  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "$@" "${targets[@]}") \
+  remote_url=$url exec_action_client action-spec --upload "$@" "${targets[@]}" \
     > "$tmpdir/$name.batch"
   spec=$(action_field "$tmpdir/$name.batch" light:TTheory 4)
   remote_key=$(action_field "$tmpdir/$name.batch" light:TTheory 3)
@@ -145,25 +137,7 @@ run_spec() {
     rm -rf "$worker_cache"
     link_hol_toolchain_cache "$worker_cache"
   fi
-  set +e
-  HOLBUILD_CACHE=$worker_cache "$HOLBUILD_BIN" --remote-cache "$url" exec-action "$spec" --share-heaps \
-    --answer-before-upload --cache-limit-gb 1000 --result "$tmpdir/$name.result" \
-    > "$tmpdir/$name.log" 2>&1
-  worker_status=$?
-  set -e
-}
-expect_worker() {
-  local name=$1 code=$2
-  shift 2
-  if [[ "$worker_status" != "$code" ]]; then
-    echo "worker $name exited $worker_status, wanted $code" >&2
-    cat "$tmpdir/$name.log" "$tmpdir/$name.result" >&2 || true
-    exit 1
-  fi
-  for line in "$@"; do
-    grep -qxF -- "$line" "$tmpdir/$name.result" || {
-      echo "worker $name result lacks '$line':" >&2; cat "$tmpdir/$name.result" >&2; exit 1; }
-  done
+  remote_url=$url run_exec_action_worker "$name" "$worker_cache" "$spec" "$PWD" --share-heaps --answer-before-upload
 }
 phases() { sed -n 's/^phase-ms=//p' "$tmpdir/$1.result" | tr , '\n'; }
 # hydrated NAME LIGHT INSTALLED: the worker's hydrate left LIGHT dependencies
@@ -196,15 +170,11 @@ stayed_light() {
   ! phases "$1" | grep -q "^lightrerun:" || {
     echo "worker $1 built again on every dependency:" >&2; cat "$tmpdir/$1.result" "$tmpdir/$1.log" >&2; exit 1; }
 }
-# outputs NAME: T's entry in the remote cache, which names its outputs'
-# hashes.
 outputs() {
   require_file "$tmpdir/remote/ac/$remote_key"
   cp "$tmpdir/remote/ac/$remote_key" "$tmpdir/$1.entry"
 }
-# Removes T's entry from the remote, so the next action builds it again.
 forget_t() { rm -f "$tmpdir/remote/ac/$remote_key"; }
-# report NAME: the log the worker reported, timings aside.
 report() {
   local log
   log=$(result_log_hash "$tmpdir/$1.result")
@@ -221,14 +191,14 @@ write_t 'FAIL_TAC "first failure"'
 # A failing target, with no checkpoint to resume from, starts from a fresh
 # preload: its dependencies are installed first.  It shares its prefix.
 worker first
-expect_worker first 1 "status=failed" "failure=proof"
+expect_exec_action first 1 "status=failed" "failure=proof"
 asks_dependencies_first && { echo "a named target's spec asks for the dependencies first" >&2; exit 1; }
 hydrated first 2 2
 
 # Resuming from it on a fresh host, a failing check installs nothing.
 write_t 'ALL_TAC >> FAIL_TAC "resumed failure"'
 worker resume-fail
-expect_worker resume-fail 1 "status=failed" "failure=proof"
+expect_exec_action resume-fail 1 "status=failed" "failure=proof"
 require_grep "resumed failure" "$tmpdir/resume-fail.log"
 hydrated resume-fail 2 0
 
@@ -259,7 +229,7 @@ require_file "$tmpdir/preload-rerun.result"
 worker_status=0
 wait "$preload_pid" || worker_status=$?
 preload_pid=""
-expect_worker preload-rerun 1 "status=failed" "failure=proof"
+expect_exec_action preload-rerun 1 "status=failed" "failure=proof"
 reran preload-rerun
 phases preload-rerun | grep -qx 'preloaded:1'
 require_grep 'after preload rerun' "$tmpdir/preload-rerun.log"
@@ -269,19 +239,19 @@ require_no_file "${leases[0]}"
 # outputs a full install gives.
 write_t "ALL_TAC >> ACCEPT_TAC TRUTH"
 worker resume-pass
-expect_worker resume-pass 0 "status=built"
+expect_exec_action resume-pass 0 "status=built"
 require_grep "from: failed-prefix checkpoint in t2" "$tmpdir/resume-pass.log"
 hydrated resume-pass 2 2
 outputs resume-pass
 # Run again on a fresh host, it restores its published entry, installs the
 # dependencies and restores it again against them.
 run_spec resume-cached
-expect_worker resume-cached 0 "status=cached"
+expect_exec_action resume-cached 0 "status=cached"
 hydrated resume-cached 2 2
 forget_t
 write_toml "install_dependencies_first = true"
 worker full-pass
-expect_worker full-pass 0 "status=built"
+expect_exec_action full-pass 0 "status=built"
 asks_dependencies_first || { echo "no spec asks for the dependencies first" >&2; exit 1; }
 hydrated full-pass full 2
 outputs full-pass
@@ -294,7 +264,7 @@ write_toml
 # and diagnostics a full install gives.
 write_t "ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH" "$(load_c 'ACCEPT_TAC (DB.fetch "C" "c")')"
 worker load-pass
-expect_worker load-pass 0 "status=built"
+expect_exec_action load-pass 0 "status=built"
 reran load-pass
 write_t 'ALL_TAC >> ALL_TAC >> ALL_TAC >>
   (fn g => (load ("../../../obj/src/C" ^ "Theory"); FAIL_TAC "after the load" g))'
@@ -303,7 +273,7 @@ write_t 'ALL_TAC >> ALL_TAC >> ALL_TAC >>
 # neither.
 cp -a "$tmpdir/remote" "$tmpdir/remote.before"
 worker load-fail
-expect_worker load-fail 1 "status=failed" "failure=proof"
+expect_exec_action load-fail 1 "status=failed" "failure=proof"
 reran load-fail
 require_grep "after the load" "$tmpdir/load-fail.log"
 report load-fail > "$tmpdir/load-fail.report"
@@ -311,7 +281,7 @@ write_toml "install_dependencies_first = true"
 rm -rf "$tmpdir/remote"/*
 cp -a "$tmpdir/remote.before"/. "$tmpdir/remote"/
 worker load-fail-full
-expect_worker load-fail-full 1 "status=failed" "failure=proof"
+expect_exec_action load-fail-full 1 "status=failed" "failure=proof"
 require_grep "after the load" "$tmpdir/load-fail-full.log"
 diff "$tmpdir/load-fail.report" <(report load-fail-full) ||
   { echo "the rerun and the full install reported different logs" >&2; exit 1; }
@@ -329,13 +299,13 @@ write_t "ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH" "$(printf '\n%s\n%s\n' \
   'val c_loaded = (load ("../../../obj/src/C" ^ "Theory"); true) handle _ => false;' \
   'val _ = save_thm (if c_loaded then "c_loaded" else "c_missing", TRUTH);')"
 worker load-catch
-expect_worker load-catch 0 "status=built"
+expect_exec_action load-catch 0 "status=built"
 reran load-catch
 outputs load-catch
 forget_t
 write_toml "install_dependencies_first = true"
 worker load-catch-full
-expect_worker load-catch-full 0 "status=built"
+expect_exec_action load-catch-full 0 "status=built"
 outputs load-catch-full
 cmp "$tmpdir/load-catch.entry" "$tmpdir/load-catch-full.entry" ||
   { echo "the rerun and the full install published different entries" >&2; exit 1; }
@@ -345,13 +315,13 @@ write_toml
 write_t "ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH" "$(printf '\n%s\n\nTheorem t3:\n  T\nProof\n  %s\nQED\n' \
   'val _ = qload ("../../../obj/src/C" ^ "Theory");' 'ACCEPT_TAC (DB.fetch "C" "c")')"
 worker qload-pass
-expect_worker qload-pass 0 "status=built"
+expect_exec_action qload-pass 0 "status=built"
 reran qload-pass
 write_t "ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH" "$(printf '\n%s\n%s\n' \
   'val c_loaded = (qload ("../../../obj/src/C" ^ "Theory"); true) handle _ => false;' \
   'val _ = save_thm (if c_loaded then "c_loaded" else "c_missing", TRUTH);')"
 worker qload-catch
-expect_worker qload-catch 0 "status=built"
+expect_exec_action qload-catch 0 "status=built"
 reran qload-catch
 write_toml "install_dependencies_first = true"
 
@@ -361,7 +331,7 @@ write_toml "install_dependencies_first = true"
 write_t "ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH" "$(printf '\nTheorem t3:\n  T\nProof\n  %s\nQED\n' \
   '(if OS.FileSys.access ("../../../obj/src/C" ^ "Theory.ui", []) then ACCEPT_TAC TRUTH else FAIL_TAC "no C")')"
 worker probe-full
-expect_worker probe-full 0 "status=built"
+expect_exec_action probe-full 0 "status=built"
 hydrated probe-full full 2
 write_toml
 
@@ -371,12 +341,12 @@ write_toml
 catch_other='val _ = (load ("noSuch" ^ "Lib"); ()) handle _ => ();'
 write_t "ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH" "$(printf '\n%s\n' "$catch_other")"
 worker other-catch
-expect_worker other-catch 0 "status=built"
+expect_exec_action other-catch 0 "status=built"
 stayed_light other-catch
 write_t "ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH" "$(printf '\n%s\n\nTheorem t3:\n  T\nProof\n  %s\nQED\n' \
   "$catch_other" 'FAIL_TAC "after the other load"')"
 worker other-fail
-expect_worker other-fail 1 "status=failed" "failure=proof"
+expect_exec_action other-fail 1 "status=failed" "failure=proof"
 require_grep "after the other load" "$tmpdir/other-fail.log"
 stayed_light other-fail
 
@@ -384,7 +354,7 @@ stayed_light other-fail
 # none, has its dependencies installed first.
 write_t "ALL_TAC >> ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH"
 worker unnamed fresh unnamed
-expect_worker unnamed 0 "status=built"
+expect_exec_action unnamed 0 "status=built"
 hydrated unnamed full 2
 
 # A kept copy of A whose entry the remote has since replaced, as when A was
@@ -396,9 +366,9 @@ hydrated unnamed full 2
 # the heap, with nothing installed to weigh a decline.
 write_t "ALL_TAC >> ALL_TAC >> ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH"
 worker kept-pass
-expect_worker kept-pass 0 "status=built"
+expect_exec_action kept-pass 0 "status=built"
 a_key=$(cd "$project" && "$HOLBUILD_BIN" build --dry-run ATheory | awk '/input_key:/ {print $2; exit}')
-a_entry=$tmpdir/remote/ac/$(printf 'holbuild-remote-ac-v1\n%s\n' "$a_key" | sha256sum | cut -d' ' -f1)
+a_entry=$tmpdir/remote/ac/$(exec_action_cache_key "$a_key")
 require_file "$a_entry"
 # The client's own cache keeps A's first outputs, which a rebuild publishes
 # again: drop it too.
@@ -412,7 +382,7 @@ restore_kept() { rm -rf "$worker_cache"; cp -a "$tmpdir/worker.kept" "$worker_ca
 rm -rf "$worker_cache/theory-modules"
 write_t 'ALL_TAC >> FAIL_TAC "kept failure"'
 worker kept-fail keep
-expect_worker kept-fail 1 "status=failed" "failure=proof"
+expect_exec_action kept-fail 1 "status=failed" "failure=proof"
 require_grep "kept failure" "$tmpdir/kept-fail.log"
 hydrated kept-fail 0 0
 if [[ ${HOLBUILD_TEST_REQUIRE_THEORY_MODULES:-0} == 1 ]]; then
@@ -422,7 +392,7 @@ if [[ ${HOLBUILD_TEST_REQUIRE_THEORY_MODULES:-0} == 1 ]]; then
   find "$worker_cache/theory-modules" -mindepth 2 -maxdepth 2 -type f -name '[0-9a-fA-F]*-*' | grep -q . ||
     { echo "the host stored no theory module" >&2; exit 1; }
   run_spec kept-short keep
-  expect_worker kept-short 1 "status=failed" "failure=proof"
+  expect_exec_action kept-short 1 "status=failed" "failure=proof"
   require_grep "kept failure" "$tmpdir/kept-short.log"
   hydrated kept-short 0 0
   phases kept-short | grep -qx 'resfpn:1' ||
@@ -431,11 +401,11 @@ fi
 restore_kept
 write_t "ALL_TAC >> ALL_TAC >> ALL_TAC >> ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH"
 worker kept-stale keep
-expect_worker kept-stale 3 "status=failed" "failure=internal"
+expect_exec_action kept-stale 3 "status=failed" "failure=internal"
 cat "$tmpdir/kept-stale.result" "$tmpdir/kept-stale.log" > "$tmpdir/kept-stale.both"
 require_grep "the dependencies installed differ from the records the build started from" "$tmpdir/kept-stale.both"
 worker kept-retry keep
-expect_worker kept-retry 0 "status=built"
+expect_exec_action kept-retry 0 "status=built"
 
 # A light check leaves what an earlier action installed in the worker's
 # root, though its spec doesn't name it: a failing one never prunes the root;
@@ -446,7 +416,7 @@ write_toml
 sed -i '/^\[actions\.TTheory\]/,$d' "$project/holproject.toml"
 write_t 'FAIL_TAC "without C"'
 worker drop-c-first
-expect_worker drop-c-first 1 "status=failed" "failure=proof"
+expect_exec_action drop-c-first 1 "status=failed" "failure=proof"
 c_files() { find "$worker_cache" -path '*/obj/src/CTheory.dat' | grep -q .; }
 rm -rf "$worker_cache"
 cp -a "$tmpdir/worker.with-c" "$worker_cache"
@@ -455,14 +425,14 @@ c_files || { echo "the host holds no copy of C" >&2; exit 1; }
 rm -rf "$worker_cache/theory-modules"
 write_t 'ALL_TAC >> FAIL_TAC "resumed without C"'
 worker drop-c-fail keep
-expect_worker drop-c-fail 1 "status=failed" "failure=proof"
+expect_exec_action drop-c-fail 1 "status=failed" "failure=proof"
 require_grep "resumed without C" "$tmpdir/drop-c-fail.log"
 ! phases drop-c-fail | grep -q "^hydprune" ||
   { echo "a failing light check pruned the root" >&2; cat "$tmpdir/drop-c-fail.result" >&2; exit 1; }
 c_files || { echo "a failing light check removed C" >&2; exit 1; }
 write_t "ALL_TAC >> ACCEPT_TAC TRUTH"
 worker drop-c-pass keep
-expect_worker drop-c-pass 0 "status=built"
+expect_exec_action drop-c-pass 0 "status=built"
 require_grep "from: failed-prefix checkpoint in t2" "$tmpdir/drop-c-pass.log"
 phases drop-c-pass | grep -qx "hydprunen:[1-9][0-9]*" ||
   { echo "a passing light check did not prune the root" >&2; cat "$tmpdir/drop-c-pass.result" >&2; exit 1; }
@@ -476,17 +446,17 @@ mkdir -p "$project/data"
 echo file > "$project/data/x"
 write_t 'FAIL_TAC "input file"'
 worker input-file
-expect_worker input-file 1 "status=failed" "failure=proof"
+expect_exec_action input-file 1 "status=failed" "failure=proof"
 rm "$project/data/x"
 mkdir "$project/data/x"
 echo nested > "$project/data/x/y"
 write_toml
 printf 'extra_inputs = ["data/x/y"]\n' >> "$project/holproject.toml"
 worker input-dir keep
-expect_worker input-dir 1 "status=failed" "failure=proof"
+expect_exec_action input-dir 1 "status=failed" "failure=proof"
 rm -r "$project/data/x"
 echo file > "$project/data/x"
 write_toml
 printf 'extra_inputs = ["data/x"]\n' >> "$project/holproject.toml"
 worker input-back keep
-expect_worker input-back 1 "status=failed" "failure=proof"
+expect_exec_action input-back 1 "status=failed" "failure=proof"

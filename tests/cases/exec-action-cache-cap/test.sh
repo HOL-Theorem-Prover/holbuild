@@ -14,14 +14,8 @@ source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
 background=()
 cleanup() {
-  for pid in ${background[@]+"${background[@]}"}; do
-    kill -KILL "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-  done
-  if [[ -n "${server_pid:-}" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
+  cleanup_pids KILL ${background[@]+"${background[@]}"}
+  cleanup_pids TERM "${server_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -45,7 +39,6 @@ export HOLBUILD_POLYC=$fakebin/polyc
 export HOLBUILD_TEST_BUILD_COUNT=$build_count
 export HOLBUILD_CACHE=$cache
 
-# toolchain_project NAME REV: a project pinned to that fake HOL revision.
 toolchain_project() {
   mkdir -p "$tmpdir/$1"
   cat > "$tmpdir/$1/holproject.toml" <<TOML
@@ -62,14 +55,12 @@ rev = "$2"
 TOML
 }
 
-# toolchain_entry NAME: build the project's toolchain and print its entry.
 toolchain_entry() {
   (cd "$tmpdir/$1" && "$HOLBUILD_BIN" buildhol) > "$tmpdir/$1.buildhol" 2>&1 ||
     { cat "$tmpdir/$1.buildhol" >&2; exit 1; }
   dirname "$(tail -n 1 "$tmpdir/$1.buildhol")"
 }
 
-# at YEAR PATH...: set modification times, oldest years evicted first.
 at() {
   python3 - "$@" <<'PY'
 import calendar, os, sys
@@ -79,7 +70,6 @@ for path in sys.argv[2:]:
 PY
 }
 
-# sparse PATH GB: a file of that apparent size taking no disk space.
 sparse() {
   mkdir -p "$(dirname "$1")"
   python3 - "$1" "$2" <<'PY'
@@ -179,7 +169,6 @@ evicted "$cache/blobs/$blob2" "a blob whose entry was evicted"
 evicted "$cache/blobs/$orphan" "an old unreferenced blob"
 kept "$cache/blobs/$recent_orphan" "a recently used unreferenced blob"
 evicted "$cache/theory-modules/old.pmo" "an old compiled theory module"
-# The sweep logs how long each step held gc.lock.
 grep -Eq '^holbuild: worker cache sweep \(ms\): (wait=[0-9]+ )?walk=[0-9]+ families=[0-9]+ evict=[0-9]+ rewalk=[0-9]+$' \
   "$tmpdir/exec.log" ||
   { echo "no step timing for the sweep" >&2; cat "$tmpdir/exec.log" >&2; exit 1; }
@@ -329,7 +318,6 @@ kill "$holder"; wait "$holder" 2>/dev/null || true
 cmp "$state" "$tmpdir/aged-state" || { echo "the refresh scanned while gc.lock was held" >&2; exit 1; }
 # A small cap reuses a fresh measurement too, as a 50 GB worker cap does:
 # its reserve absorbs growth until the stamp expires.
-# stamp_age SECONDS: backdate the shared measurement.
 stamp_age() {
   python3 - "$state" "$1" <<'AGE'
 import sys, time

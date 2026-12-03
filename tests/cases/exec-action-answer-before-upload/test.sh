@@ -6,6 +6,8 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 # A failed check can stage its new deps heap or failed prefix on the host
 # and answer before uploading it. Another slot can restore the staged
@@ -50,16 +52,7 @@ real_bin=${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}
 
 project=$tmpdir/project
 write_simple_project "$project" abu
-cat > "$project/src/AScript.sml" <<'SML'
-Theory A
-Ancestors bool
-
-Theorem a_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+write_action_theorem "$project" A bool a_thm 'simp[]'
 
 # write_t N [WHAT [FIRST]]: theory T, whose t3 fails with "WHAT failure" (N
 # by default) after its step FIRST and N - 1 more, so the failed prefix of
@@ -111,16 +104,11 @@ slot d1 host-d
 # where A is built
 slot e1 host-e
 
-# worker NAME SLOT [OPTION...]: exec-action of $spec, sharing heaps, on SLOT.
 worker() {
   local name=$1 slot=$2
   shift 2
   mount_slot "$slot"
-  set +e
-  HOLBUILD_CACHE=$root "$HOLBUILD_BIN" --remote-cache "$url" exec-action "$spec" --share-heaps \
-    --cache-limit-gb 1000 --result "$tmpdir/$name.result" "$@" > "$tmpdir/$name.log" 2>&1
-  worker_status=$?
-  set -e
+  remote_url=$url run_exec_action_worker "$name" "$root" "$spec" "$PWD" --share-heaps "$@"
   unmount_slot "$slot"
 }
 
@@ -173,7 +161,6 @@ start() {
   echo "$name neither held before its upload nor exited" >&2; cat "$tmpdir/$name.log" >&2; exit 1
 }
 
-# finish NAME [PAUSE]: releases NAME's upload and waits for it to exit.
 finish() {
   mount_slot "${slot_of[$1]}"
   touch "$tmpdir/${2:-$1.pause}/release"
@@ -185,7 +172,6 @@ finish() {
   unmount_slot "${slot_of[$1]}"
 }
 
-# export_t NAME [OPTION...]: export the target (T by default) and build its ancestor.
 export_t() {
   local batch=$tmpdir/batch-$1.txt
   local target=${theory:-T}Theory
@@ -193,30 +179,12 @@ export_t() {
   spec=$(action_field "$batch" "abu:${ancestor:-A}Theory" 4)
   if [[ -n "$spec" ]]; then
     worker "a-$1" e1
-    expect "a-$1" 0 "status=built"
+    expect_exec_action "a-$1" 0 "status=built"
   fi
   spec=$(action_field "$batch" "abu:$target" 4)
   [[ -n "$spec" ]] || { cat "$batch" >&2; exit 1; }
 }
 
-expect() {
-  local name=$1 code=$2
-  shift 2
-  if [[ "$worker_status" != "$code" ]]; then
-    echo "worker $name exited $worker_status, wanted $code" >&2
-    cat "$tmpdir/$name.log" "$tmpdir/$name.result" >&2 || true
-    exit 1
-  fi
-  for line in "$@"; do
-    grep -qxF -- "$line" "$tmpdir/$name.result" || {
-      echo "worker $name result lacks '$line':" >&2
-      cat "$tmpdir/$name.result" "$tmpdir/$name.log" >&2
-      exit 1
-    }
-  done
-}
-
-# failed NAME WHAT: NAME's result says it failed t3 with "WHAT failure".
 failed() {
   [[ -s "$tmpdir/$1.result" ]] || { echo "$1 wrote no result" >&2; cat "$tmpdir/$1.log" >&2; exit 1; }
   grep -qx "status=failed" "$tmpdir/$1.result" && grep -qx "failure=proof" "$tmpdir/$1.result" || {
@@ -229,7 +197,6 @@ pending() {
     echo "$1 did not answer before its upload:" >&2; cat "$tmpdir/$1.result" "$tmpdir/$1.log" >&2; exit 1; }
 }
 
-# not_pending NAME: NAME's result says no upload is pending.
 not_pending() {
   if grep -q "^publication=" "$tmpdir/$1.result" || [[ -e "$tmpdir/$1.result.published" ]]; then
     echo "$1 answered before its upload:" >&2; cat "$tmpdir/$1.result" >&2; exit 1
@@ -246,14 +213,12 @@ upload_first() {
   finish "$1"
 }
 
-# published NAME OUTCOME: NAME reported its upload's end as OUTCOME.
 published() {
   [[ "$(cat "$tmpdir/$1.result.published" 2>/dev/null)" == "$2" ]] || {
     echo "$1 reported its upload '$(cat "$tmpdir/$1.result.published" 2>/dev/null)', wanted $2" >&2
     cat "$tmpdir/$1.log" >&2; exit 1; }
 }
 
-# record HOST: the failed-prefix record in HOST's store.
 record() {
   local found
   found=$(compgen -G "$tmpdir/$1-store/*/records/*" || true)
@@ -263,7 +228,6 @@ record() {
 
 leaf() { sed -n 's/^blob=\([0-9a-f]*\) leaf .*/\1/p' "$1"; }
 
-# steps NAME: the leaf steps of the failed prefix NAME resumed from.
 steps() {
   sed -n 's/^  restoring proof-ir prefix with \([0-9]*\) successful leaf steps$/\1/p' "$tmpdir/$1.log"
 }
@@ -318,26 +282,26 @@ require_grep "^publication-scope=deps$" "$tmpdir/v1.result"
 # different checkout. The remote cache still has no heap for another host.
 spec=$sibling_spec
 worker v1-local a2 --checkout local
-expect v1-local 1
+expect_exec_action v1-local 1
 failed v1-local 1
 require_grep 'shared-heap lookup .* result=staged$' "$tmpdir/v1-local.log"
 require_grep 'shared-heap publish .* result=awaiting-heap checkpoints=0$' "$tmpdir/v1-local.log"
 spec=$cold_probe_spec
 worker v1-retry a2 --last-host
-expect v1-retry 1
+expect_exec_action v1-retry 1
 failed v1-retry 1
 require_grep 'shared-heap lookup .* result=staged$' "$tmpdir/v1-retry.log"
 require_grep 'restored local failed_prefix record' "$tmpdir/v1-retry.log"
 [[ $(steps v1-retry) =~ ^[1-9][0-9]*$ ]]
 worker v1-foreign c1 --checkout foreign
-expect v1-foreign 1
+expect_exec_action v1-foreign 1
 require_grep 'shared-heap lookup .* result=miss$' "$tmpdir/v1-foreign.log"
 finish v1
-expect v1 1
+expect_exec_action v1 1
 published v1 ok
 spec=$sibling_spec
 worker v1-local-after e1 --checkout local --answer-before-upload
-expect v1-local-after 1
+expect_exec_action v1-local-after 1
 failed v1-local-after 1
 require_grep 'shared-heap publish .* result=restored checkpoints=[1-9]' "$tmpdir/v1-local-after.log"
 require_grep '^  from: deps-loaded checkpoint$' "$tmpdir/v1-local-after.log"
@@ -351,7 +315,7 @@ rec=$(record host-a)
 write_t 2
 export_t v2
 HOLBUILD_EARLY_FAILURE=$tmpdir/inherited-ready abu_flag= upload_first v2 b1
-expect v2 1
+expect_exec_action v2 1
 failed v2 2
 not_pending v2
 if diagnostics v2 | grep '^holbuild failure-ready:'; then
@@ -397,14 +361,14 @@ from probe-c cache 2
 write_t 4
 export_t newer
 worker newer b1
-expect newer 1
+expect_exec_action newer 1
 failed newer 4
 from newer cache 2
 probe probe-a-newer a2
 failed probe-a-newer 4
 from probe-a-newer record 3
 finish v3
-expect v3 1
+expect_exec_action v3 1
 published v3 ok
 # Uploaded, the record is a plain one again.
 rec=$(record host-a)
@@ -436,7 +400,7 @@ failed save-a 4
 pending save-a
 from save-a record 3
 finish save-a
-expect save-a 1
+expect_exec_action save-a 1
 published save-a ok
 
 # A passing check publishes after its result, flag or not, and answers
@@ -458,10 +422,10 @@ pending later
 from later cache 4
 later_record=$(< "$(record host-b)")
 finish pass
-expect pass 0 "status=built"
+expect_exec_action pass 0 "status=built"
 [[ "$(cat "$(record host-b)" 2>/dev/null)" == "$later_record" ]] || { echo "pass's publish changed the later check's record" >&2; exit 1; }
 finish later
-expect later 1
+expect_exec_action later 1
 published later ok
 
 # A check that answered first still uploads when its record goes for no
@@ -476,10 +440,10 @@ write_t 4
 sed -i 's/FAIL_TAC "4 failure"/simp[]/' "$project/src/TScript.sml"
 export_t pass4
 worker pass4 a2
-expect pass4 0 "status=built"
+expect_exec_action pass4 0 "status=built"
 [[ -z "$(record host-a)" ]] || { echo "pass4 left the record" >&2; exit 1; }
 finish gone
-expect gone 1
+expect_exec_action gone 1
 published gone ok
 if grep -q "a later check's failed prefix is recorded here" "$tmpdir/gone.log"; then
   echo "gone took a removed record for a later attempt's" >&2; exit 1
@@ -517,12 +481,12 @@ export_t v5b
 echo 500 > "$control/ac-put-status"
 worker v5b a1 --last-host
 rm "$control/ac-put-status"
-expect v5b 1
+expect_exec_action v5b 1
 failed v5b 5
 from v5b record 5
 require_grep "^attempt=" "$(record host-a)"
 worker v5c a2 --last-host
-expect v5c 1
+expect_exec_action v5c 1
 failed v5c 5
 from v5c record 5
 probe republished c1
@@ -547,11 +511,11 @@ failed v7 7
 pending v7
 from v7 record 6
 finish v6
-expect v6 1
+expect_exec_action v6 1
 published v6 failed
 require_grep "a later check's failed prefix is recorded here" "$tmpdir/v6.log"
 finish v7
-expect v7 1
+expect_exec_action v7 1
 published v7 ok
 rec=$(record host-a)
 while read -r sha; do
@@ -580,11 +544,11 @@ failed short later
 pending short
 from short cache 7
 finish long
-expect long 1
+expect_exec_action long 1
 published long failed
 require_grep "a later check's failed prefix is recorded here" "$tmpdir/long.log"
 finish short
-expect short 1
+expect_exec_action short 1
 published short ok
 probe cold-short d1
 failed cold-short 8
@@ -609,13 +573,13 @@ pending late
 from late cache 7
 late_record=$(< "$(record host-a)")
 finish early
-expect early 1
+expect_exec_action early 1
 failed early 9
 not_pending early
 require_grep "a later check's failed prefix is recorded here" "$tmpdir/early.log"
 [[ "$(cat "$(record host-a)" 2>/dev/null)" == "$late_record" ]] || { echo "early's staging replaced late's record" >&2; exit 1; }
 finish late
-expect late 1
+expect_exec_action late 1
 published late ok
 probe cold-late d1
 failed cold-late 10
@@ -634,7 +598,7 @@ start z b1 --checkout z
 failed z 8
 pending z
 finish z
-expect z 1
+expect_exec_action z 1
 published z ok
 write_t 9
 export_t x
@@ -647,10 +611,10 @@ start y a2 --checkout y
 failed y 10
 pending y
 finish y
-expect y 1
+expect_exec_action y 1
 published y ok
 finish x
-expect x 1
+expect_exec_action x 1
 published x ok
 probe probe-x a2 --checkout x
 failed probe-x 11
@@ -677,7 +641,7 @@ failed tools 12
 pending tools
 require_grep "published tool cache (1 files)" "$tmpdir/tools.log"
 finish tools
-expect tools 1
+expect_exec_action tools 1
 published tools ok
 # A host store that can't take the new prefix's files stages nothing: the
 # check uploads before its result, as without the flag.
@@ -686,7 +650,7 @@ export_t strict
 for dir in "$tmpdir"/host-a-store/*/; do chmod a-w "$dir"; done
 upload_first strict a1 --checkout x --last-host
 for dir in "$tmpdir"/host-a-store/*/; do chmod u+w "$dir"; done
-expect strict 1
+expect_exec_action strict 1
 failed strict 13
 from strict record 9
 not_pending strict
@@ -705,7 +669,7 @@ touch "$control/cas-cached-$lost"
 write_t 14
 export_t stale
 worker stale a1 --checkout x --last-host
-expect stale 1
+expect_exec_action stale 1
 failed stale 14
 from stale record 13
 [[ -f "$tmpdir/remote/cas/$lost" ]] || { echo "stale left the lost blob $lost out of the cache" >&2; exit 1; }
@@ -728,10 +692,10 @@ start staged a2
 failed staged later
 pending staged
 finish staged
-expect staged 1
+expect_exec_action staged 1
 published staged ok
 finish first
-expect first 1
+expect_exec_action first 1
 failed first 16
 if grep -q "^publication=" "$tmpdir/first.result"; then echo "first answered before its upload" >&2; exit 1; fi
 require_grep "a later check's failed prefix is recorded here" "$tmpdir/first.log"
@@ -746,12 +710,12 @@ pause_env=HOLBUILD_TEST_SHARE_PAUSE start old a1
 write_t 17 later
 export_t new
 abu_flag= upload_first new a2
-expect new 1
+expect_exec_action new 1
 failed new later
 not_pending new
 new_record=$(< "$(record host-a)")
 finish old
-expect old 1
+expect_exec_action old 1
 failed old 18
 not_pending old
 require_grep "a later check's failed prefix is recorded here" "$tmpdir/old.log"
@@ -769,7 +733,7 @@ export_t locked
 chmod a-w "$tmpdir"/host-a-store/*/record-locks/* "$tmpdir"/host-a-store/*/record-locks
 abu_flag= upload_first locked a1
 chmod u+w "$tmpdir"/host-a-store/*/record-locks "$tmpdir"/host-a-store/*/record-locks/*
-expect locked 1
+expect_exec_action locked 1
 failed locked 20
 not_pending locked
 require_grep "could not lock this host's failed-prefix record" "$tmpdir/locked.log"
@@ -794,11 +758,11 @@ start quick a2
 failed quick later
 pending quick
 finish quick
-expect quick 1
+expect_exec_action quick 1
 published quick ok
 quick_record=$(< "$(record host-a)")
 finish slow
-expect slow 1
+expect_exec_action slow 1
 failed slow 23
 not_pending slow
 require_file "$tmpdir/slow-save.pause/reached"
@@ -893,12 +857,12 @@ require_no_file "$tmpdir/saving.result.published"
 worker_status=0
 wait "$follower_pid" || worker_status=$?
 reaped "$follower_pid"
-expect following 1
+expect_exec_action following 1
 unmount_slot a2
 
 export_t ordinary --no-checkpoint-saves
 worker ordinary d1
-expect ordinary 1 "status=failed" "failure=proof"
+expect_exec_action ordinary 1 "status=failed" "failure=proof"
 failure_text() {
   awk '/^holbuild: exec-action failed:/ { failure=1 }
        /^holbuild: exec-action phases/ && failure { exit }
@@ -908,7 +872,7 @@ failure_text() {
 diff <(failure_text saving) <(failure_text ordinary)
 
 finish saving saving-publish.pause
-expect saving 1 "status=failed" "failure=proof"
+expect_exec_action saving 1 "status=failed" "failure=proof"
 published saving ok
 
 # A saved-state child reaches its barrier while the driver still has to
@@ -955,7 +919,7 @@ finish_preload() {
   wait "$preload_pid" || worker_status=$?
   reaped "$preload_pid"
   shift
-  expect "$name" "$@"
+  expect_exec_action "$name" "$@"
   unmount_slot a2
 }
 start_preload_at_build() {
@@ -1049,7 +1013,7 @@ ancestor=B
 write_t 14
 export_t cold-rollback
 abu_flag= upload_first cold-rollback b1
-expect cold-rollback 1
+expect_exec_action cold-rollback 1
 failed cold-rollback 14
 not_pending cold-rollback
 require_grep 'shared-heap lookup .* result=miss$' "$tmpdir/cold-rollback.log"
@@ -1066,7 +1030,7 @@ require_grep '^publication-scope=deps$' "$tmpdir/cold-no-prefix.result"
 require_grep 'script failure before the first proof' "$tmpdir/cold-no-prefix.log"
 require_no_file "$tmpdir/cold-no-prefix.result.published"
 finish cold-no-prefix
-expect cold-no-prefix 1 "status=failed"
+expect_exec_action cold-no-prefix 1 "status=failed"
 published cold-no-prefix ok
 
 sed 's/^Theory A$/Theory D/' "$project/src/AScript.sml" > "$project/src/DScript.sml"
@@ -1082,7 +1046,7 @@ marker=$(find "$tmpdir/host-b-store" -type f -path '*/pending/*')
 printf '500\n' > "$control/cas-put-status"
 finish cold-upload-fails
 rm "$control/cas-put-status"
-expect cold-upload-fails 1 "status=failed" "failure=proof"
+expect_exec_action cold-upload-fails 1 "status=failed" "failure=proof"
 published cold-upload-fails failed
 require_grep 'shared-heap publish .* result=failed checkpoints=0$' "$tmpdir/cold-upload-fails.log"
 require_no_file "$marker"

@@ -6,6 +6,8 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 # exec-action reports `unavailable` when the remote cache gives no answer, 429
 # or 5xx: fetching the spec, publishing the result or reading it back.  The
@@ -14,13 +16,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() {
-  local pid
-  for pid in "${server_pid:-}" "${second_pid:-}"; do
-    if [[ -n "$pid" ]]; then
-      kill "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-    fi
-  done
+  cleanup_pids TERM "${server_pid:-}" "${second_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -31,62 +27,27 @@ start_remote_cache_server "$remote_root" "$tmpdir/server" "$control"
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "worker"
+write_simple_project "$project" worker
+write_action_theorem "$project" A bool a_thm 'simp[]'
+write_action_theorem "$project" B A b_thm 'simp[]'
 
-[build]
-members = ["src"]
-TOML
-cat > "$project/src/AScript.sml" <<'SML'
-Theory A
-Ancestors bool
-
-Theorem a_thm:
-  T
-Proof
-  simp[]
-QED
-SML
-cat > "$project/src/BScript.sml" <<'SML'
-Theory B
-Ancestors A
-
-Theorem b_thm:
-  T
-Proof
-  simp[]
-QED
-SML
-
-(cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload ATheory) > "$tmpdir/batch.txt"
-spec=$(awk '$1 == "action" && $5 == "worker:ATheory" { print $4 }' "$tmpdir/batch.txt")
-ac=$(awk '$1 == "action" && $5 == "worker:ATheory" { print $3 }' "$tmpdir/batch.txt")
+exec_action_client action-spec --upload ATheory > "$tmpdir/batch.txt"
+spec=$(action_field "$tmpdir/batch.txt" worker:ATheory 4)
+ac=$(action_field "$tmpdir/batch.txt" worker:ATheory 3)
 [[ -n "$spec" && -n "$ac" ]] || { cat "$tmpdir/batch.txt" >&2; exit 1; }
 
 # exec-action asks a cache of one node again for 90 s before it gives up;
 # these cases want its answer at once.  The cache's restarts are below.
 export HOLBUILD_TEST_CACHE_RETRY_DELAYS=
 
-# worker NAME [URL]: exec-action in NAME's own cache root, against URL
-# (default: the stub cache); the record goes to $tmpdir/NAME.result.
 worker() {
   local name=$1 url=${2:-$remote_url}
   local cache=$tmpdir/worker-$name
   link_hol_toolchain_cache "$cache"
   mkdir -p "$tmpdir/cwd-$name"
-  set +e
-  (cd "$tmpdir/cwd-$name" &&
-     HOLBUILD_CACHE=$cache "$HOLBUILD_BIN" --remote-cache "$url" exec-action "$spec" \
-       --cache-limit-gb 1000 --result "$tmpdir/$name.result") > "$tmpdir/$name.log" 2>&1
-  worker_status=$?
-  set -e
+  remote_url=$url run_exec_action_worker "$name" "$cache" "$spec" "$tmpdir/cwd-$name"
 }
 
-# expect NAME EXIT FAILURE MESSAGE: the worker's exit code, its failure, and
-# a line of its log.  Nothing calls a cache outage a conflict.
 expect() {
   local name=$1 code=$2 failure=$3 message=$4
   if [[ "$worker_status" != "$code" ]] || ! grep -qx "failure=$failure" "$tmpdir/$name.result"; then
@@ -250,9 +211,9 @@ done
 
 # Hydrating a dependency: B's worker fetches A's entry, and the cache
 # answers 500 for it.  That is not a missing input.
-(cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload BTheory) > "$tmpdir/batch-b.txt"
+exec_action_client action-spec --upload BTheory > "$tmpdir/batch-b.txt"
 spec_a=$spec
-spec=$(awk '$1 == "action" && $5 == "worker:BTheory" { print $4 }' "$tmpdir/batch-b.txt")
+spec=$(action_field "$tmpdir/batch-b.txt" worker:BTheory 4)
 [[ -n "$spec" ]] || { cat "$tmpdir/batch-b.txt" >&2; exit 1; }
 echo 500 > "$control/ac-get-status-$ac"
 worker b
@@ -279,8 +240,8 @@ spec=$spec_a
 
 # A traced rerun must return its new log even though the theory outputs are
 # already published. An outage during that upload retries the action.
-(cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --trace-steps --upload ATheory) > "$tmpdir/batch-traced.txt"
-spec=$(awk '$1 == "action" && $5 == "worker:ATheory" { print $4 }' "$tmpdir/batch-traced.txt")
+exec_action_client action-spec --trace-steps --upload ATheory > "$tmpdir/batch-traced.txt"
+spec=$(action_field "$tmpdir/batch-traced.txt" worker:ATheory 4)
 [[ -n "$spec" ]] || { cat "$tmpdir/batch-traced.txt" >&2; exit 1; }
 printf 'holbuild proof-ir before theorem=a_thm ' > "$control/cas-put-reject-text"
 worker traced-log
@@ -430,9 +391,9 @@ Proof
   simp[]
 QED
 SML
-(cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload BigTheory) > "$tmpdir/batch-big.txt"
-spec=$(awk '$1 == "action" && $5 == "worker:BigTheory" { print $4 }' "$tmpdir/batch-big.txt")
-big_ac=$(awk '$1 == "action" && $5 == "worker:BigTheory" { print $3 }' "$tmpdir/batch-big.txt")
+exec_action_client action-spec --upload BigTheory > "$tmpdir/batch-big.txt"
+spec=$(action_field "$tmpdir/batch-big.txt" worker:BigTheory 4)
+big_ac=$(action_field "$tmpdir/batch-big.txt" worker:BigTheory 3)
 [[ -n "$spec" && -n "$big_ac" ]] || { cat "$tmpdir/batch-big.txt" >&2; exit 1; }
 printf '[holbuild: truncated ' > "$control/cas-put-reject-text"
 worker big-refused

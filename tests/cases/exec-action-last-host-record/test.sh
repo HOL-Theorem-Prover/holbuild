@@ -93,9 +93,6 @@ export_t() {
   [[ -n "$spec" ]] || { cat "$batch" >&2; exit 1; }
 }
 
-phase_ms() {
-  grep '^phase-ms=' "$tmpdir/$1.result" | tr ',=' '\n\n' | sed -n "s/^$2:\([0-9]*\)\$/\1/p"
-}
 
 # record CACHE: the failed-prefix record on host CACHE, if any.
 record() {
@@ -111,7 +108,7 @@ record() {
 # the index and the prefix's entry again, to update them.
 read_entry() {
   local address
-  address=$(printf 'holbuild-remote-ac-v1\n%s\n' "$2" | sha256sum | cut -d' ' -f1)
+  address=$(exec_action_cache_key "$2")
   awk -v want="GET /ac/$address" '/^PUT / { exit } $0 == want { found = 1; exit } END { exit !found }' \
     "$tmpdir/$1.requests"
 }
@@ -132,13 +129,13 @@ read_selected() {
 from_record() {
   require_grep "holbuild resume: restored local failed_prefix record" "$tmpdir/$1.log"
   require_grep "from: failed-prefix checkpoint in ${2:-t3}" "$tmpdir/$1.log"
-  [[ "$(phase_ms "$1" rstlocaln)" == 1 && -z "$(phase_ms "$1" rstlocalrejn)" ]] || {
+  [[ "$(exec_action_phase_value "$1" rstlocaln)" == 1 && -z "$(exec_action_phase_value "$1" rstlocalrejn)" ]] || {
     echo "$1 counted no restore from its record:" >&2; cat "$tmpdir/$1.result" >&2; exit 1; }
   if grep -q "shared checkpoint index lists" "$tmpdir/$1.log" || read_entry "$1" "$index_key"; then
     echo "$1 read the checkpoint index though its record restored:" >&2; cat "$tmpdir/$1.log" >&2; exit 1
   fi
-  [[ "$(phase_ms "$1" rstgetn)" == 1 ]] || {
-    echo "$1 read $(phase_ms "$1" rstgetn) entries restoring, wanted the heap's only" >&2; exit 1; }
+  [[ "$(exec_action_phase_value "$1" rstgetn)" == 1 ]] || {
+    echo "$1 read $(exec_action_phase_value "$1" rstgetn) entries restoring, wanted the heap's only" >&2; exit 1; }
   if read_selected "$1"; then
     echo "$1 read the cache's entry of the prefix it restored from its record" >&2; exit 1
   fi
@@ -149,10 +146,10 @@ from_record() {
 # without one.
 refused() {
   require_grep "holbuild resume: refused local failed_prefix record .*: $2" "$tmpdir/$1.log"
-  [[ "$(phase_ms "$1" rstlocalrejn)" == 1 && -z "$(phase_ms "$1" rstlocaln)" ]] || {
+  [[ "$(exec_action_phase_value "$1" rstlocalrejn)" == 1 && -z "$(exec_action_phase_value "$1" rstlocaln)" ]] || {
     echo "$1 did not count one refused record:" >&2; cat "$tmpdir/$1.result" >&2; exit 1; }
-  [[ "$(phase_ms "$1" rstlocalrejwhy)" == "$3" ]] || {
-    echo "$1 gave refusal reason $(phase_ms "$1" rstlocalrejwhy), wanted $3" >&2; exit 1; }
+  [[ "$(exec_action_phase_value "$1" rstlocalrejwhy)" == "$3" ]] || {
+    echo "$1 gave refusal reason $(exec_action_phase_value "$1" rstlocalrejwhy), wanted $3" >&2; exit 1; }
   require_grep "shared checkpoint index lists" "$tmpdir/$1.log"
   require_grep "from: failed-prefix checkpoint in t3" "$tmpdir/$1.log"
 }
@@ -180,8 +177,8 @@ same_failure() {
 # recorded NAME CODE: NAME's publish said CODE of its host's record (1 the
 # prefix the cache took recorded, 2 the one restored unchanged).
 recorded() {
-  [[ "$(phase_ms "$1" pubrecwhy)" == "$2" ]] || {
-    echo "$1 reported record outcome $(phase_ms "$1" pubrecwhy), wanted $2" >&2; exit 1; }
+  [[ "$(exec_action_phase_value "$1" pubrecwhy)" == "$2" ]] || {
+    echo "$1 reported record outcome $(exec_action_phase_value "$1" pubrecwhy), wanted $2" >&2; exit 1; }
 }
 
 # A failure records the failed prefix it shared.
@@ -220,8 +217,8 @@ cp "$tmpdir/v1.record" "$rec"
 worker v2-last "$host_a" --last-host
 same_failure v2-last
 from_record v2-last
-(( $(phase_ms v2-last rstgetn) < $(phase_ms v2 rstgetn) )) || {
-  echo "v2-last read $(phase_ms v2-last rstgetn) entries, v2 $(phase_ms v2 rstgetn)" >&2; exit 1; }
+(( $(exec_action_phase_value v2-last rstgetn) < $(exec_action_phase_value v2 rstgetn) )) || {
+  echo "v2-last read $(exec_action_phase_value v2-last rstgetn) entries, v2 $(exec_action_phase_value v2 rstgetn)" >&2; exit 1; }
 while read -r sha; do
   if grep -q "^PUT /cas/$sha" "$tmpdir/v2-last.requests"; then
     echo "v2-last uploaded blob $sha, which it restored from its record" >&2; exit 1
@@ -278,15 +275,15 @@ rm "$family/$(sed -n 's/^blob=\([0-9a-f]*\) leaf .*/\1/p' "$rec")"
 worker blobs-gone "$host_a" --last-host
 same_failure blobs-gone
 from_record blobs-gone
-(( $(phase_ms blobs-gone rstfetchn) > 0 )) || {
+(( $(exec_action_phase_value blobs-gone rstfetchn) > 0 )) || {
   echo "blobs-gone fetched no blob:" >&2; cat "$tmpdir/blobs-gone.result" >&2; exit 1; }
 rm -rf "$host_a/checkpoint-store"
 worker family-gone "$host_a" --last-host
 same_failure family-gone
 require_grep "shared checkpoint index lists" "$tmpdir/family-gone.log"
-[[ -z "$(phase_ms family-gone rstlocaln)$(phase_ms family-gone rstlocalrejn)" ]] || {
+[[ -z "$(exec_action_phase_value family-gone rstlocaln)$(exec_action_phase_value family-gone rstlocalrejn)" ]] || {
   echo "family-gone counted a record:" >&2; cat "$tmpdir/family-gone.result" >&2; exit 1; }
-[[ "$(phase_ms family-gone rstlocalmissn)" == 1 && -z "$(phase_ms v2 rstlocalmissn)" ]] || {
+[[ "$(exec_action_phase_value family-gone rstlocalmissn)" == 1 && -z "$(exec_action_phase_value v2 rstlocalmissn)" ]] || {
   echo "family-gone did not count the missing record, or v2 (no --last-host) did" >&2; exit 1; }
 
 # Stale: host B advances the shared prefix past the one host A's record
@@ -361,7 +358,7 @@ cp "$rec" "$tmpdir/planted.record"
 worker v7-refused "$host_a" --last-host
 expect_exec_action v7-refused 1 "status=failed" "failure=proof"
 require_grep "holbuild resume: refused local failed_prefix record .*: not this action's" "$tmpdir/v7-refused.log"
-[[ "$(phase_ms v7-refused rstlocalrorejn)" == 1 && -z "$(phase_ms v7-refused rstlocalrejn)" ]] || {
+[[ "$(exec_action_phase_value v7-refused rstlocalrorejn)" == 1 && -z "$(exec_action_phase_value v7-refused rstlocalrejn)" ]] || {
   echo "v7-refused did not count one read-only refusal:" >&2; cat "$tmpdir/v7-refused.result" >&2; exit 1; }
 cmp -s "$tmpdir/planted.record" "$rec" || { echo "v7-refused changed or deleted the record" >&2; exit 1; }
 

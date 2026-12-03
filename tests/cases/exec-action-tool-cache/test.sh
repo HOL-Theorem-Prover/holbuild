@@ -147,7 +147,7 @@ tool_key=$(printf 'holbuild-tool-cache-v1\nname=probe\ndeps_key=%s\ntoolchain=%s
   "$deps_output" "$toolchain" | sha256sum | cut -d' ' -f1)
 tool_context_key=$(printf 'holbuild-tool-cache-v1\nname=probe\ndeps_key=%s\ntoolchain=%s' \
   "$deps_key" "$toolchain" | sha256sum | cut -d' ' -f1)
-tool_ac=$(printf 'holbuild-remote-ac-v1\n%s\n' "$tool_key" | sha256sum | cut -d' ' -f1)
+tool_ac=$(exec_action_cache_key "$tool_key")
 [[ -f "$tmpdir/remote/ac/$tool_ac" ]] || { echo "no tool cache entry at the documented key" >&2; exit 1; }
 expect_restore() {
   local result=$tmpdir/$1.result
@@ -175,7 +175,7 @@ export_t proof-edit --tool-cache probe
 [[ -f "$tmpdir/a-proof-edit.result" ]] || { echo "A did not rebuild after the proof edit" >&2; exit 1; }
 edited_a_key=$(action_field "$tmpdir/batch-proof-edit.txt" tools:ATheory 2)
 edited_a_spec=$(action_field "$tmpdir/batch-proof-edit.txt" tools:ATheory 4)
-edited_a_ac=$(printf 'holbuild-remote-ac-v1\n%s\n' "$edited_a_key" | sha256sum | cut -d' ' -f1)
+edited_a_ac=$(exec_action_cache_key "$edited_a_key")
 mv "$tmpdir/remote/ac/$edited_a_ac" "$tmpdir/edited-a.entry"
 (
   worker proof-edit "$spec_t" proof-edit --ahead-parent "$edited_a_key:$edited_a_spec" --ahead-wait-seconds 30

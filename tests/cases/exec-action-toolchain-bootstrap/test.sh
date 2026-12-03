@@ -3,6 +3,8 @@ set -euo pipefail
 HOLBUILD_BIN=$1
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 # exec-action builds a HOL toolchain from a trusted repository at the spec's
 # commit, publishes it, and restores the published archive on a worker
@@ -17,9 +19,9 @@ trap cleanup EXIT
 unset HOLBUILD_REMOTE_CACHE_URL HOLBUILD_REMOTE_CACHE_CURL_CONFIG
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 
-# A real action spec, pointed at the fake HOL below.
 use_case_cache "$tmpdir/client"
-mkdir -p "$tmpdir/project/src"
+project=$tmpdir/project
+mkdir -p "$project/src"
 cat > "$tmpdir/project/holproject.toml" <<TOML
 $(write_schema2_prelude)
 [project]
@@ -35,8 +37,8 @@ Proof
   simp[]
 QED
 SML
-(cd "$tmpdir/project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload PlainTheory) > "$tmpdir/batch"
-spec=$(awk '$1 == "action" && $5 == "toolchain-bootstrap:PlainTheory" {print $4}' "$tmpdir/batch")
+exec_action_client action-spec --upload PlainTheory > "$tmpdir/batch"
+spec=$(action_field "$tmpdir/batch" toolchain-bootstrap:PlainTheory 4)
 [[ -n "$spec" ]]
 
 worker=$tmpdir/worker

@@ -302,7 +302,6 @@ done
 require_file "$built_worker/action-resident"
 [[ ! -e "$built_worker/checkpoints" ]] || { echo "the worker retained private checkpoints" >&2; exit 1; }
 
-# A successful build reports its peak memory and uploads its log.
 require_grep '^peak-rss-mb=[1-9][0-9]*$' "$built"
 require_grep '^log=[0-9a-f]\{64\} [0-9][0-9]*$' "$built"
 log_sha=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$built")
@@ -343,7 +342,6 @@ if grep -qE '^phase-ms=(.*,)?(holtactics|holscriptstart|holscriptend|holexporten
   echo "the plain script's record has a proof runtime phase or a raw mark:" >&2; cat "$tmpdir/plain.result" >&2; exit 1
 fi
 
-# Rerunning a done action reports it cached.
 worker again "$spec_a"
 expect again 0 "status=cached"
 
@@ -385,7 +383,6 @@ mv "$tmpdir/worker-b/blobs/$dep_dat" "$tmpdir/dep.dat"
 worker b "$spec_b"
 expect b 0 "status=built"
 cmp "$tmpdir/dep.dat" "$tmpdir/worker-b/blobs/$dep_dat"
-# Its record times the action and its phases.
 require_grep '^wall-ms=[0-9][0-9]*$' "$tmpdir/b.result"
 for phase in hydrate hydfiles hyddeps hydcheck hydinst hydstale hydmisfit analyse hol check holload holscript holexport holleaves holtactics; do
   grep -qE "^phase-ms=(.*,)?$phase:[0-9]+(,|\$)" "$tmpdir/b.result" || {
@@ -994,7 +991,7 @@ expect stale-own 0 "spec=$spec_m" "status=cached"
 # same attempt.  stale_host NAME: a stale worker whose MTheory the cache
 # serves, holding no NTheory.
 key_m=$(action_field "$tmpdir/batch-m.txt" worker:MTheory 2)
-ac_m=$(printf 'holbuild-remote-ac-v1\n%s\n' "$key_m" | sha256sum | cut -d' ' -f1)
+ac_m=$(exec_action_cache_key "$key_m")
 stale_host() {
   stale_worker "$1" MTheory
   rm "$tmpdir/worker-$1/actions/$key_n/manifest"
@@ -1092,7 +1089,7 @@ new_dat=$(awk '$1 == "blob" && $2 == "dat" { print $3 }' "$tmpdir/worker-replace
 [[ $old_dat != "$new_dat" ]] || { echo "N did not produce replacement outputs" >&2; exit 1; }
 # Publish that independently checked replacement to the fixture cache.
 python3 "$SCRIPT_DIR/../../fixtures/remote_cache_entry.py" "$tmpdir/worker-replacement" "$key_n" "$remote_root/cas" \
-  "$remote_root/ac/$(printf 'holbuild-remote-ac-v1\n%s\n' "$key_n" | sha256sum | cut -d' ' -f1)"
+  "$remote_root/ac/$(exec_action_cache_key "$key_n")"
 worker stale-deps "$spec_r"
 expect stale-deps 0 "status=built"
 cmp "$tmpdir/worker-replacement/blobs/$new_dat" "$tmpdir/worker-stale-deps/blobs/$new_dat"

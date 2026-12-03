@@ -6,6 +6,8 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 # exec-action --share-heaps: a worker whose local heap, checkpoints and store
 # are gone resumes from the heap and checkpoints an earlier run published,
@@ -16,10 +18,7 @@ server_pids=()
 other_fs=""
 cleanup() {
   [[ -z "$other_fs" ]] || rm -rf "$other_fs"
-  for pid in ${server_pids[@]+"${server_pids[@]}"}; do
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-  done
+  cleanup_pids TERM ${server_pids[@]+"${server_pids[@]}"}
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -34,25 +33,8 @@ cold_url=$remote_url
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "share"
-
-[build]
-members = ["src"]
-TOML
-cat > "$project/src/AScript.sml" <<'SML'
-Theory A
-Ancestors bool
-
-Theorem a_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+write_simple_project "$project" share
+write_action_theorem "$project" A bool a_thm 'simp[]'
 
 # write_t FIRST THIRD [FOURTH [FIFTH]]: theory T, its first theorem's
 # statement and its later theorems' proofs varied.  A theorem's context
@@ -100,31 +82,9 @@ worker() {
   local name=$1 url=$2 cache=$3 spec=$4
   shift 4
   link_hol_toolchain_cache "$cache"
-  set +e
-  HOLBUILD_CACHE=$cache "$HOLBUILD_BIN" --remote-cache "$url" exec-action "$spec" \
-    --cache-limit-gb 1000 --result "$tmpdir/$name.result" "$@" > "$tmpdir/$name.log" 2>&1
-  worker_status=$?
-  set -e
+  remote_url=$url run_exec_action_worker "$name" "$cache" "$spec" "$PWD" "$@"
 }
 
-expect() {
-  local name=$1 code=$2
-  shift 2
-  if [[ "$worker_status" != "$code" ]]; then
-    echo "worker $name exited $worker_status, wanted $code" >&2
-    cat "$tmpdir/$name.log" "$tmpdir/$name.result" >&2 || true
-    exit 1
-  fi
-  for line in "$@"; do
-    grep -qxF -- "$line" "$tmpdir/$name.result" || {
-      echo "worker $name result lacks '$line':" >&2
-      cat "$tmpdir/$name.result" "$tmpdir/$name.log" >&2
-      exit 1
-    }
-  done
-}
-
-field() { awk -v want="$2" -v col="$3" '$1 == "action" && $5 == want { print $col }' "$1"; }
 
 shared=$tmpdir/worker-shared
 cold=$tmpdir/worker-cold
@@ -134,18 +94,18 @@ export_t() {
   local version=$1 url
   shift
   for url in "$shared_url" "$cold_url"; do
-    (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "$@" TTheory) \
+    remote_url=$url exec_action_client action-spec --upload "$@" TTheory \
       > "$tmpdir/batch-$version-${url##*:}.txt"
   done
   batch=$tmpdir/batch-$version-${shared_url##*:}.txt
-  spec_t=$(field "$batch" share:TTheory 4)
-  ac_t=$(field "$batch" share:TTheory 3)
-  spec_a=$(field "$batch" share:ATheory 4)
+  spec_t=$(action_field "$batch" share:TTheory 4)
+  ac_t=$(action_field "$batch" share:TTheory 3)
+  spec_a=$(action_field "$batch" share:ATheory 4)
   if [[ -n "$spec_a" ]]; then
     worker "a-shared-$version" "$shared_url" "$shared" "$spec_a" --share-heaps
-    expect "a-shared-$version" 0 "status=built"
+    expect_exec_action "a-shared-$version" 0 "status=built"
     worker "a-cold-$version" "$cold_url" "$cold" "$spec_a"
-    expect "a-cold-$version" 0 "status=built"
+    expect_exec_action "a-cold-$version" 0 "status=built"
   fi
   [[ -n "$spec_t" ]] || { cat "$batch" >&2; exit 1; }
 }
@@ -154,7 +114,7 @@ export_t() {
 cold() {
   rm -rf "$cold/checkpoints"
   worker "cold-$1" "$cold_url" "$cold" "$spec_t"
-  expect "cold-$1" "$2"
+  expect_exec_action "cold-$1" "$2"
 }
 
 # same_outputs VERSION: both remotes hold the same entry for T.
@@ -252,7 +212,7 @@ fi
 requests=$tmpdir/server/requests.log
 before_v1=$(wc -l < "$requests")
 worker v1 "$shared_url" "$shared" "$spec_t" --share-heaps
-expect v1 0 "status=built"
+expect_exec_action v1 0 "status=built"
 # With no heap published yet, the worker's restore, before its first upload,
 # looked for no checkpoint on it.
 tail -n +"$((before_v1 + 1))" "$requests" | awk '$1 == "PUT" { exit } $1 == "GET" { print $2 }' | grep '^/ac/' \
@@ -271,7 +231,7 @@ read -r published_key published_v1 < <(heap_line v1 publish)
   echo "v1 logged lookup $lookup_v1 and publish $published_v1 of $published_key, not a miss and a publish of $heap_v1" >&2
   exit 1; }
 require_grep '^holbuild-shared-heap-v1$' \
-  "$tmpdir/remote/ac/$(printf 'holbuild-remote-ac-v1\n%s\n' "$heap_v1" | sha256sum | cut -d' ' -f1)"
+  "$tmpdir/remote/ac/$(exec_action_cache_key "$heap_v1")"
 # A dependency that passed, not a target, publishes nothing, and says so.
 grep -qE '^holbuild shared-heap publish theory=share:[^ ]* heap=[0-9a-f]{64} result=non-target checkpoints=0$' \
   "$tmpdir/a-shared-v1.log" || { echo "A logged no non-target publish:" >&2; cat "$tmpdir/a-shared-v1.log" >&2; exit 1; }
@@ -288,7 +248,7 @@ export_t v2
 cold v2 0
 forget_local
 HOLBUILD_CACHE_TRACE=1 worker v2 "$shared_url" "$shared" "$spec_t" --share-heaps
-expect v2 0 "status=built"
+expect_exec_action v2 0 "status=built"
 resumed v2 "deps-loaded checkpoint" "deps-loaded heap"
 [[ "$(heap_line v2 lookup)" == "$heap_v1 hit" ]] || { echo "v2 logged no hit on the heap v1 published" >&2; exit 1; }
 # The restore took its blobs zstd-encoded and decoded them itself.
@@ -309,7 +269,7 @@ export_t v3
 cold v3 0
 forget_local
 worker v3 "$shared_url" "$shared" "$spec_t" --share-heaps
-expect v3 0 "status=built"
+expect_exec_action v3 0 "status=built"
 resumed v3 "theorem-context checkpoint after t2" "theorem_context checkpoint"
 require_grep "shared checkpoint index lists [1-9][0-9]* of" "$tmpdir/v3.log"
 same_outputs v3
@@ -352,7 +312,7 @@ write_t "T \\/ F" "REFL_TAC" "ACCEPT_TAC TRUTH"
 export_t v3a
 forget_local
 worker v3a "$shared_url" "$shared" "$spec_t" --share-heaps
-expect v3a 0 "status=built"
+expect_exec_action v3a 0 "status=built"
 resumed v3a "theorem-context checkpoint after t3" "theorem_context checkpoint"
 require_grep "no shared checkpoint index: probing all" "$tmpdir/v3a.log"
 [[ -n "$(index_entries)" ]] || { echo "v3a published no shared checkpoint index" >&2; exit 1; }
@@ -363,7 +323,7 @@ write_t "T \\/ F" "REFL_TAC" "ACCEPT_TAC TRUTH" "ACCEPT_TAC TRUTH"
 export_t v3b
 forget_local
 worker v3b "$shared_url" "$shared" "$spec_t" --share-heaps
-expect v3b 0 "status=built"
+expect_exec_action v3b 0 "status=built"
 resumed v3b "theorem-context checkpoint after t3" "theorem_context checkpoint"
 
 # A published checkpoint the index doesn't list isn't probed: the edit
@@ -373,14 +333,14 @@ write_t "T \\/ F" "REFL_TAC" "ACCEPT_TAC TRUTH" "REWRITE_TAC []"
 export_t v3c
 forget_local
 worker v3c "$shared_url" "$shared" "$spec_t" --share-heaps
-expect v3c 0 "status=built"
+expect_exec_action v3c 0 "status=built"
 resumed v3c "deps-loaded checkpoint" "deps-loaded heap"
 require_grep "shared checkpoint index lists 0 of" "$tmpdir/v3c.log"
 write_t "T \\/ F" "REFL_TAC" "ACCEPT_TAC TRUTH" "MATCH_ACCEPT_TAC TRUTH"
 export_t v3d
 forget_local
 worker v3d "$shared_url" "$shared" "$spec_t" --share-heaps
-expect v3d 0 "status=built"
+expect_exec_action v3d 0 "status=built"
 resumed v3d "theorem-context checkpoint after t4" "theorem_context checkpoint"
 
 # A cache in front of the store may still serve an index from before the
@@ -398,7 +358,7 @@ write_t "T \\/ F" "REFL_TAC" "ACCEPT_TAC TRUTH" "REWRITE_TAC [TRUTH]"
 export_t v3e
 forget_local
 worker v3e "$shared_url" "$shared" "$spec_t" --share-heaps
-expect v3e 0 "status=built"
+expect_exec_action v3e 0 "status=built"
 resumed v3e "theorem-context checkpoint after t4" "theorem_context checkpoint"
 for path in $(index_entries); do
   [[ -s "$tmpdir/v3e-before-${path##*/}" ]] || { echo "v3d published an empty index" >&2; exit 1; }
@@ -416,7 +376,7 @@ export_t v3f
 forget_local
 worker v3f "$shared_url" "$shared" "$spec_t" --share-heaps
 rm "$tmpdir/control/ac-put-reject-text"
-expect v3f 0 "status=built"
+expect_exec_action v3f 0 "status=built"
 grep -qE '^holbuild shared-heap publish theory=share:[^ ]* heap=[0-9a-f]{64} result=[a-z-]+ checkpoints=0$' \
   "$tmpdir/v3f.log" || { echo "v3f counted refused checkpoint entries:" >&2; cat "$tmpdir/v3f.log" >&2; exit 1; }
 
@@ -427,7 +387,7 @@ touch "$tmpdir/before-v4"
 before_v4=$(wc -l < "$requests")
 worker v4 "$shared_url" "$shared" "$spec_t" --share-heaps
 after_v4=$(wc -l < "$requests")
-expect v4 1 "status=failed" "failure=proof"
+expect_exec_action v4 1 "status=failed" "failure=proof"
 require_grep "seeded failure" "$tmpdir/v4.log"
 # A failed action shares its checkpoints before its result, which the next
 # build may follow at once; a passing one after it.  The theory modules are
@@ -481,7 +441,7 @@ forget_local
 before_v4a=$(wc -l < "$requests")
 traced_worker v4a "$shared_url" "$shared" "$spec_t" --share-heaps
 after_v4a=$(wc -l < "$requests")
-expect v4a 1 "status=failed" "failure=proof"
+expect_exec_action v4a 1 "status=failed" "failure=proof"
 require_grep "later failure" "$tmpdir/v4a.log"
 resumed v4a "failed-prefix checkpoint in t3" "failed_prefix checkpoint"
 [[ "$(grep -cx "$failed_prefix_key" "$tmpdir/control/no-cache-gets")" -ge 1 ]] || {
@@ -497,9 +457,6 @@ done
 # Its hol phase splits into the driver's time outside the child, the load,
 # the runtime's parts and the gaps between them, the tail and the exit,
 # up to each part's rounding to a millisecond.
-phase_ms() {
-  grep '^phase-ms=' "$tmpdir/$1.result" | tr ',=' '\n\n' | sed -n "s/^$2:\([0-9]*\)\$/\1/p"
-}
 # shared_reads NAME FROM TO: NAME's record counts the entries its restore
 # (rstgetn) and its publish (pubgetn) read, each a GET of the cache's /ac/
 # among request log lines FROM to TO: together at most all of those, and at
@@ -507,8 +464,8 @@ phase_ms() {
 # the publish read; the restore at least those before the first upload.
 shared_reads() {
   local name=$1 rst pub counts all shared restored
-  rst=$(phase_ms "$name" rstgetn)
-  pub=$(phase_ms "$name" pubgetn)
+  rst=$(exec_action_phase_value "$name" rstgetn)
+  pub=$(exec_action_phase_value "$name" pubgetn)
   counts=$(sed -n "$(($2 + 1)),${3}p" "$requests" |
     while read -r method path _; do
       [[ $method == PUT ]] && echo put
@@ -529,11 +486,11 @@ shared_reads() {
 }
 shared_reads v4 "$before_v4" "$after_v4"
 shared_reads v4a "$before_v4a" "$after_v4a"
-hol_ms=$(phase_ms v4a hol)
+hol_ms=$(exec_action_phase_value v4a hol)
 parts_ms=0
 for step in holdriver holload holplan holreplay holresume holgap holsalvage holrewind holleaves holtactics holprint holsave \
             holtail holexit; do
-  parts_ms=$((parts_ms + $(phase_ms v4a "$step")))
+  parts_ms=$((parts_ms + $(exec_action_phase_value v4a "$step")))
 done
 (( hol_ms - parts_ms <= 20 && parts_ms - hol_ms <= 20 )) || {
   echo "v4a's hol phase took ${hol_ms} ms, its parts ${parts_ms} ms:" >&2; cat "$tmpdir/v4a.result" >&2; exit 1; }
@@ -550,7 +507,7 @@ forget_local
 before_v4b=$(wc -l < "$requests")
 traced_worker v4b "$shared_url" "$shared" "$spec_t" --share-heaps
 after_v4b=$(wc -l < "$requests")
-expect v4b 1 "status=failed" "failure=proof"
+expect_exec_action v4b 1 "status=failed" "failure=proof"
 shared_reads v4b "$before_v4b" "$after_v4b"
 resumed v4b "failed-prefix checkpoint in t3" "failed_prefix checkpoint"
 v4a_steps=$(restored_steps v4a)
@@ -569,8 +526,8 @@ if [[ -n $trace_links ]]; then
   state=$(sed -n 's/^[0-9]* *[a-z]*(\(AT_FDCWD, \)\?"\([^"]*checkpoint-store\/[^"]*\)".*\/\.failed\/t3_failed_prefix\.save".* = 0$/\2/p' \
             "$tmpdir/v4b.links".* | head -1)
   state_kb=$(( $(stat -c %s "$state") / 1024 ))
-  (( $(phase_ms v4b rstcopykb) < state_kb )) || {
-    echo "v4b copied $(phase_ms v4b rstcopykb) KiB with a $state_kb KiB failed prefix:" >&2
+  (( $(exec_action_phase_value v4b rstcopykb) < state_kb )) || {
+    echo "v4b copied $(exec_action_phase_value v4b rstcopykb) KiB with a $state_kb KiB failed prefix:" >&2
     cat "$tmpdir/v4b.result" >&2; exit 1; }
 fi
 store_intact v4b
@@ -586,7 +543,7 @@ admitted() {
   forget_local
   worker "$1" "$shared_url" "$shared" "$spec_t" --share-heaps \
     --cooperate-dir "$coop" --machine-max-mem 2048 --child-charge 2048
-  expect "$1" 1 "status=failed" "failure=proof"
+  expect_exec_action "$1" 1 "status=failed" "failure=proof"
   resumed "$1" "failed-prefix checkpoint in t3" "failed_prefix checkpoint"
 }
 held_admitted() {
@@ -646,14 +603,14 @@ for version in v4c v4d v4e; do
   worker "$version" "$shared_url" "$shared" "$spec_t" --share-heaps
   case "$version" in
     v4c)
-      expect v4c 1 "status=failed" "failure=proof"
+      expect_exec_action v4c 1 "status=failed" "failure=proof"
       require_grep "unshared failure" "$tmpdir/v4c.log"
       resumed v4c "failed-prefix checkpoint in t3" "failed_prefix checkpoint" ;;
     v4d)
-      expect v4d 0 "status=built"
+      expect_exec_action v4d 0 "status=built"
       resumed v4d "failed-prefix checkpoint in t3" "failed_prefix checkpoint" ;;
     v4e)
-      expect v4e 1 "status=failed" "failure=proof"
+      expect_exec_action v4e 1 "status=failed" "failure=proof"
       require_grep "missed failure" "$tmpdir/v4e.log"
       resumed v4e "deps-loaded checkpoint" "deps-loaded heap" ;;
   esac
@@ -671,7 +628,7 @@ done
 # would share its deps heap, contexts and failed prefix.
 rm -rf "$cold/checkpoints"
 worker v4f "$cold_url" "$cold" "$spec_t" --share-heaps
-expect v4f 1 "status=failed" "failure=proof"
+expect_exec_action v4f 1 "status=failed" "failure=proof"
 require_grep "missed failure" "$tmpdir/v4f.log"
 ! grep -q "restored shared" "$tmpdir/v4f.log" || { cat "$tmpdir/v4f.log" >&2; echo "v4f restored shared state" >&2; exit 1; }
 if grep -qlE '^holbuild-shared-' "$tmpdir"/remote-cold/ac/*; then
@@ -686,7 +643,7 @@ export_t v5
 cold v5 0
 forget_local
 worker v5 "$shared_url" "$shared" "$spec_t" --share-heaps
-expect v5 0 "status=built"
+expect_exec_action v5 0 "status=built"
 resumed v5 "failed-prefix checkpoint in t3" "failed_prefix checkpoint"
 same_outputs v5
 
@@ -698,7 +655,7 @@ export_t v6
 cold v6 0
 forget_local
 worker v6 "$shared_url" "$shared" "$spec_t" --share-heaps
-expect v6 0 "status=built"
+expect_exec_action v6 0 "status=built"
 resumed v6 "failed-prefix checkpoint in t3" "failed_prefix checkpoint"
 same_outputs v6
 
@@ -709,7 +666,7 @@ export_t v7
 cold v7 0
 forget_local
 worker v7 "$shared_url" "$shared" "$spec_t" --share-heaps
-expect v7 0 "status=built"
+expect_exec_action v7 0 "status=built"
 resumed v7 "theorem-context checkpoint after t4" "theorem_context checkpoint"
 same_outputs v7
 
@@ -719,7 +676,7 @@ write_t "T \\/ F" "rw[]" "ACCEPT_TAC TRUTH" "FAIL_TAC \"after the context\""
 export_t v7f
 forget_local
 traced_worker v7f "$shared_url" "$shared" "$spec_t" --share-heaps
-expect v7f 1 "status=failed" "failure=proof"
+expect_exec_action v7f 1 "status=failed" "failure=proof"
 require_grep "after the context" "$tmpdir/v7f.log"
 resumed v7f "theorem-context checkpoint after t4" "theorem_context checkpoint"
 if grep -q "Permission denied" "$tmpdir/v7f.log"; then
@@ -744,7 +701,7 @@ export_t v8
 cold v8 0
 forget_local
 worker v8 "$shared_url" "$shared" "$spec_t" --share-heaps
-expect v8 0 "status=built"
+expect_exec_action v8 0 "status=built"
 require_grep "the cache lost blob $heap_blob" "$tmpdir/v8.log"
 same_outputs v8
 write_t "T \\/ F" "rw[]" "ACCEPT_TAC TRUTH" "REWRITE_TAC []"
@@ -753,7 +710,7 @@ cold v9 0
 forget_local
 before_v9=$(wc -l < "$requests")
 worker v9 "$shared_url" "$shared" "$spec_t" --share-heaps
-expect v9 0 "status=built"
+expect_exec_action v9 0 "status=built"
 resumed v9 "theorem-context checkpoint after t4" "theorem_context checkpoint"
 same_outputs v9
 
@@ -762,7 +719,7 @@ same_outputs v9
 source_get="GET /cas/$(sha256sum "$project/src/TScript.sml" | cut -d' ' -f1)"
 before_again=$(wc -l < "$requests")
 worker v9-again "$shared_url" "$shared" "$spec_t" --share-heaps
-expect v9-again 0 "status=cached"
+expect_exec_action v9-again 0 "status=cached"
 tail -n +"$((before_v9 + 1))" "$requests" | head -n "$((before_again - before_v9))" | grep -qxF "$source_get" \
   || { echo "v9 fetched no source" >&2; exit 1; }
 if tail -n +"$((before_again + 1))" "$requests" | grep -qxF "$source_get"; then
@@ -782,7 +739,7 @@ if [[ -d /dev/shm && -w /dev/shm && $(stat -c %d /dev/shm) != $(stat -c %d "$tmp
   mkdir -p "$shared"
   ln -s "$other_fs" "$shared/checkpoint-store"
   worker v10 "$shared_url" "$shared" "$spec_t" --share-heaps
-  expect v10 0 "status=built"
+  expect_exec_action v10 0 "status=built"
   require_grep 'linking its states symbolically' "$tmpdir/v10.log"
   resumed v10 "theorem-context checkpoint after t4" "theorem_context checkpoint"
   for state in "$other_fs"/*/*; do
@@ -808,7 +765,7 @@ QED
 SML
 export_legacy() {
   (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$shared_url" action-spec --upload LegacyTheory) > "$tmpdir/legacy.batch"
-  spec_legacy=$(field "$tmpdir/legacy.batch" share:LegacyTheory 4)
+  spec_legacy=$(action_field "$tmpdir/legacy.batch" share:LegacyTheory 4)
   sed '/^action-text$/i option theorem-checkpoints=false' "$project/.holbuild/action-specs/$spec_legacy" > "$tmpdir/legacy.spec"
   spec_legacy=$(sha256sum "$tmpdir/legacy.spec" | cut -d' ' -f1)
   curl -fsS -X PUT --data-binary "@$tmpdir/legacy.spec" "$shared_url/cas/$spec_legacy"
@@ -816,13 +773,13 @@ export_legacy() {
 legacy=$tmpdir/worker-legacy
 export_legacy
 worker legacy1 "$shared_url" "$legacy" "$spec_legacy" --share-heaps
-expect legacy1 0 "status=built"
+expect_exec_action legacy1 0 "status=built"
 [[ -d "$legacy/checkpoint-store" ]] || { echo "old spec shared no dependency heap" >&2; exit 1; }
 sed -i 's/ACCEPT_TAC a_thm/MATCH_ACCEPT_TAC a_thm/' "$project/src/LegacyScript.sml"
 export_legacy
 rm -rf "$legacy/checkpoint-store"
 worker legacy2 "$shared_url" "$legacy" "$spec_legacy" --share-heaps
-expect legacy2 0 "status=built"
+expect_exec_action legacy2 0 "status=built"
 resumed legacy2 "deps-loaded checkpoint" "deps-loaded heap"
 
 # Interrupt a target after completed saves (a dependency saves none while its
@@ -853,8 +810,8 @@ Proof
 QED
 SML
 (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$shared_url" action-spec --upload InterruptedTheory) > "$tmpdir/cancel.batch"
-spec_interrupt=$(field "$tmpdir/cancel.batch" share:InterruptedTheory 4)
-key_interrupt=$(field "$tmpdir/cancel.batch" share:InterruptedTheory 3)
+spec_interrupt=$(action_field "$tmpdir/cancel.batch" share:InterruptedTheory 4)
+key_interrupt=$(action_field "$tmpdir/cancel.batch" share:InterruptedTheory 3)
 interrupted=$tmpdir/worker-interrupted
 link_hol_toolchain_cache "$interrupted"
 python3 - "$HOLBUILD_BIN" "$shared_url" "$spec_interrupt" "$interrupted" "$tmpdir" <<'PYTEST'
@@ -910,11 +867,11 @@ require_grep 'exec-action failed: interrupted' "$tmpdir/remote/cas/$interrupted_
 [[ ! -e "$interrupted/checkpoints" ]] || { echo "interrupted action kept private checkpoints" >&2; exit 1; }
 sed -i 's/OS.Process.sleep (Time.fromSeconds 120)/()/' "$project/src/InterruptedScript.sml"
 (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$shared_url" action-spec --upload InterruptedTheory) > "$tmpdir/resume.batch"
-spec_interrupt=$(field "$tmpdir/resume.batch" share:InterruptedTheory 4)
+spec_interrupt=$(action_field "$tmpdir/resume.batch" share:InterruptedTheory 4)
 # A replacement worker uses the same canonical paths but has no local store.
 rm -rf "$interrupted/checkpoint-store"
 worker interrupted-resume "$shared_url" "$interrupted" "$spec_interrupt" --share-heaps
-expect interrupted-resume 0 "status=built"
+expect_exec_action interrupted-resume 0 "status=built"
 require_grep 'restored shared .* checkpoint' "$tmpdir/interrupted-resume.log"
 require_grep 'checkpoint after completed' "$tmpdir/interrupted-resume.log"
 
@@ -942,17 +899,17 @@ SML
 }
 export_x() {
   (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$shared_url" action-spec --upload XTheory) > "$tmpdir/x-$1.batch"
-  spec_x=$(field "$tmpdir/x-$1.batch" share:XTheory 4)
+  spec_x=$(action_field "$tmpdir/x-$1.batch" share:XTheory 4)
 }
 write_x "simp[]"
 export_x 1
 worker x1 "$shared_url" "$shared" "$spec_x" --share-heaps
-expect x1 0 "status=built"
+expect_exec_action x1 0 "status=built"
 write_x "ACCEPT_TAC TRUTH"
 export_x 2
 forget_local
 worker x2 "$shared_url" "$shared" "$spec_x" --share-heaps
-expect x2 0 "status=built"
+expect_exec_action x2 0 "status=built"
 require_grep "restored shared deps-loaded heap" "$tmpdir/x2.log"
 x2_log=$(sed -n 's/^log=\([^ ]*\) .*/\1/p' "$tmpdir/x2.result")
 if grep -q "dropping checkpoint\|restored shared theorem_context" "$tmpdir/x2.log" "$tmpdir/remote/cas/$x2_log"; then
@@ -995,30 +952,30 @@ run_p() {
   local bin=$1 name=$2
   write_p "$3"
   (cd "$project" && "$bin" --remote-cache "$shared_url" action-spec --upload PTheory) > "$tmpdir/$name.batch"
-  spec_p=$(field "$tmpdir/$name.batch" share:PTheory 4)
+  spec_p=$(action_field "$tmpdir/$name.batch" share:PTheory 4)
   forget_local
   HOLBUILD_BIN=$bin worker "$name" "$shared_url" "$shared" "$spec_p" --share-heaps
 }
 run_p "$HOLBUILD_BIN" p-seed "FAIL_TAC \"before the runtime change\""
-expect p-seed 1 "status=failed" "failure=proof"
+expect_exec_action p-seed 1 "status=failed" "failure=proof"
 run_p "$HOLBUILD_BIN" p-seed2 "ALL_TAC >> FAIL_TAC \"still before the runtime change\""
-expect p-seed2 1 "status=failed" "failure=proof"
+expect_exec_action p-seed2 1 "status=failed" "failure=proof"
 resumed p-seed2 "failed-prefix checkpoint in p2" "failed_prefix checkpoint"
 printf '\n(* changed after the heap *)\n' >> "$patched/share/holbuild/sml/proof_runtime.sml"
 run_p "$patched/bin/holbuild" p-runtime "ALL_TAC >> rw[]"
-expect p-runtime 0 "status=built"
+expect_exec_action p-runtime 0 "status=built"
 resumed p-runtime "deps-loaded checkpoint" "deps-loaded heap"
 write_t "T \\/ F" "rw[]" "ACCEPT_TAC TRUTH" "ASM_REWRITE_TAC []"
 HOLBUILD_BIN=$patched/bin/holbuild export_t t-runtime
 forget_local
 HOLBUILD_BIN=$patched/bin/holbuild worker t-runtime "$shared_url" "$shared" "$spec_t" --share-heaps
-expect t-runtime 0 "status=built"
+expect_exec_action t-runtime 0 "status=built"
 resumed t-runtime "deps-loaded checkpoint" "deps-loaded heap"
 write_x "REWRITE_TAC []"
 HOLBUILD_BIN=$patched/bin/holbuild export_x 3
 forget_local
 HOLBUILD_BIN=$patched/bin/holbuild worker x3 "$shared_url" "$shared" "$spec_x" --share-heaps
-expect x3 0 "status=built"
+expect_exec_action x3 0 "status=built"
 require_grep "restored shared deps-loaded heap" "$tmpdir/x3.log"
 require_grep "from: deps-loaded checkpoint" "$tmpdir/x3.log"
 printf '\n(* changed in the heap *)\n' >> "$patched/share/holbuild/sml/checkpoint_save_runtime.sml"
@@ -1026,7 +983,7 @@ write_x "MATCH_ACCEPT_TAC TRUTH"
 HOLBUILD_BIN=$patched/bin/holbuild export_x 4
 forget_local
 HOLBUILD_BIN=$patched/bin/holbuild worker x4 "$shared_url" "$shared" "$spec_x" --share-heaps
-expect x4 0 "status=built"
+expect_exec_action x4 0 "status=built"
 if grep -q "restored shared deps-loaded heap" "$tmpdir/x4.log"; then
   echo "a changed heap runtime restored the old shared deps heap" >&2
   cat "$tmpdir/x4.log" >&2
@@ -1053,20 +1010,11 @@ Proof
 QED
 SML
 }
-cat > "$project/src/VScript.sml" <<'SML'
-Theory V
-Ancestors U
-
-Theorem v:
-  T
-Proof
-  ACCEPT_TAC TRUTH
-QED
-SML
+write_action_theorem "$project" V U v 'ACCEPT_TAC TRUTH'
 export_u() {
   (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$shared_url" action-spec --upload VTheory) \
     > "$tmpdir/u-$1.batch"
-  spec_u=$(field "$tmpdir/u-$1.batch" share:UTheory 4)
+  spec_u=$(action_field "$tmpdir/u-$1.batch" share:UTheory 4)
   [[ -n "$spec_u" ]] || { cat "$tmpdir/u-$1.batch" >&2; exit 1; }
 }
 standalone_entry() {
@@ -1083,7 +1031,7 @@ write_u 'FAIL_TAC "standalone seeded failure"'
 export_u seed
 forget_local
 worker u-seed "$shared_url" "$shared" "$spec_u" --share-heaps
-expect u-seed 1 "status=failed" "failure=proof"
+expect_exec_action u-seed 1 "status=failed" "failure=proof"
 standalone=$(standalone_entry)
 [[ -n "$standalone" ]] || { echo "u-seed published no standalone failed prefix" >&2; exit 1; }
 standalone_key=${standalone##*/}
@@ -1095,14 +1043,14 @@ write_u 'ALL_TAC >> FAIL_TAC "standalone later failure"'
 export_u advance
 forget_local
 worker u-advance "$shared_url" "$shared" "$spec_u" --share-heaps
-expect u-advance 1 "status=failed" "failure=proof"
+expect_exec_action u-advance 1 "status=failed" "failure=proof"
 resumed u-advance "failed-prefix checkpoint in u2" "standalone failed_prefix checkpoint"
 [[ "$(grep -cx "$standalone_key" "$tmpdir/control/no-cache-gets")" -ge 1 ]] || {
   echo "u-advance did not revalidate the standalone failed-prefix manifest" >&2; exit 1; }
 
 forget_local
 worker u-repeat "$shared_url" "$shared" "$spec_u" --share-heaps
-expect u-repeat 1 "status=failed" "failure=proof"
+expect_exec_action u-repeat 1 "status=failed" "failure=proof"
 resumed u-repeat "failed-prefix checkpoint in u2" "standalone failed_prefix checkpoint"
 u_advance_steps=$(restored_steps u-advance)
 u_repeat_steps=$(restored_steps u-repeat)

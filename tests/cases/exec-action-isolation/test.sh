@@ -3,6 +3,8 @@ set -euo pipefail
 HOLBUILD_BIN=$1
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 tmpdir=$(make_temp_dir)
 cleanup() {
   if [[ -n "${server_pid:-}" ]]; then kill "$server_pid"; wait "$server_pid" 2>/dev/null || true; fi
@@ -12,7 +14,8 @@ trap cleanup EXIT
 unset HOLBUILD_REMOTE_CACHE_URL HOLBUILD_REMOTE_CACHE_CURL_CONFIG
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 use_case_cache "$tmpdir/client"
-mkdir -p "$tmpdir/project/src"
+project=$tmpdir/project
+mkdir -p "$project/src"
 cat > "$tmpdir/project/holproject.toml" <<TOML
 $(write_schema2_prelude)
 [project]
@@ -51,10 +54,10 @@ Proof
   simp[]
 QED
 SML
-(cd "$tmpdir/project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload \
-  IsolatedTheory LockedTheory) > "$tmpdir/batch"
-spec=$(awk '$1 == "action" && $5 == "isolation:IsolatedTheory" {print $4}' "$tmpdir/batch")
-locked=$(awk '$1 == "action" && $5 == "isolation:LockedTheory" {print $4}' "$tmpdir/batch")
+exec_action_client action-spec --upload \
+  IsolatedTheory LockedTheory > "$tmpdir/batch"
+spec=$(action_field "$tmpdir/batch" isolation:IsolatedTheory 4)
+locked=$(action_field "$tmpdir/batch" isolation:LockedTheory 4)
 [[ -n "$spec" && -n "$locked" ]]
 link_hol_toolchain_cache "$tmpdir/worker"
 
@@ -82,12 +85,8 @@ sed 's|^toolchain git=[^ ]* |toolchain git=https://untrusted.invalid/HOL.git |' 
   "$tmpdir/remote/cas/$spec" > "$tmpdir/rejected-spec"
 rejected=$(sha256sum "$tmpdir/rejected-spec" | cut -d' ' -f1)
 cp "$tmpdir/rejected-spec" "$tmpdir/remote/cas/$rejected"
-set +e
-HOLBUILD_CACHE="$tmpdir/worker" "$HOLBUILD_BIN" --remote-cache "$remote_url" \
-  exec-action "$rejected" --cache-limit-gb 1000 --result "$tmpdir/rejected.result" \
-  > "$tmpdir/rejected.log" 2>&1
-status=$?
-set -e
+status=0
+exec_action_worker rejected "$tmpdir/worker" "$rejected" || status=$?
 [[ $status == 4 ]] || { cat "$tmpdir/rejected.log" "$tmpdir/rejected.result" >&2; exit 1; }
 require_grep '^failure=spec-rejected$' "$tmpdir/rejected.result"
 require_grep 'HOL repository is not trusted' "$tmpdir/rejected.log"
