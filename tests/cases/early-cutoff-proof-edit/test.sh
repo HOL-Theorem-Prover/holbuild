@@ -16,15 +16,7 @@ use_case_cache "$tmpdir/cache"
 # source locations and dependency records) but not its digest, so B and C
 # are reused and still load; a statement change rebuilds them.
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "cutoff"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" cutoff
 
 # write_a PREFIX PROOF STATEMENT [PRECEDENCE] [NOTE]: PREFIX goes before
 # a_thm, which states STATEMENT and is proved by PROOF.  The datatype
@@ -177,13 +169,11 @@ require_no_cutoff CTheory "$tmpdir/cheat-removed.log"
 require_grep "BTheory built" "$tmpdir/cheat-removed.log"
 require_grep "CTheory built" "$tmpdir/cheat-removed.log"
 
-# A precedence change, an integer among the theory data, rebuilds B.
 write_a $'(* a comment\n   of three\n   lines *)' "simp[helper2]" "(1:num) + 1 = 2" 501
 build "$tmpdir/precedence-edit.log"
 require_no_cutoff BTheory "$tmpdir/precedence-edit.log"
 require_grep "BTheory built" "$tmpdir/precedence-edit.log"
 
-# A statement change in A, with the precedence kept, rebuilds B and C.
 write_a $'(* a comment\n   of three\n   lines *)' "simp[]" "(2:num) + 2 = 4" 501
 build "$tmpdir/statement-edit.log"
 require_no_cutoff BTheory "$tmpdir/statement-edit.log"

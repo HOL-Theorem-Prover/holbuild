@@ -14,16 +14,7 @@ use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
 marker=$tmpdir/suffix-ready
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "failed-prefix-try-each-resume"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" failed-prefix-try-each-resume
 
 cat > "$project/src/AScript.sml" <<SML
 Theory A

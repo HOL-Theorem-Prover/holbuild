@@ -12,15 +12,9 @@ use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
 fresh=$tmpdir/fresh
-mkdir -p "$project/src" "$fresh/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "checkpoint-original-source"
-
-[build]
-members = ["src"]
+write_simple_project "$project" checkpoint-original-source
+mkdir -p "$fresh/src"
+cat >> "$project/holproject.toml" <<'TOML'
 
 [actions.SourceReaderTheory]
 cache = false

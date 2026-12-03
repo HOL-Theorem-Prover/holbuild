@@ -12,28 +12,13 @@ cleanup() { rm -rf "$tmpdir"; }
 trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
-write_project() {
-  local project=$1
-  local name=$2
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "$name"
-
-[build]
-members = ["src"]
-TOML
-}
-
 # If an edit introduces NO_TAC before the saved failed-prefix point, holbuild
 # must not silently resume past it from a stale failed-prefix checkpoint.
 # The edited build should fail even though the suffix would now prove the goal.
 direct_project=$tmpdir/direct-project
 direct_counter=$tmpdir/direct-count.txt
 touch "$direct_counter"
-write_project "$direct_project" "checkpoint-edit-resume-no-tac-direct"
+write_simple_project "$direct_project" "checkpoint-edit-resume-no-tac-direct"
 cat > "$direct_project/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -86,7 +71,7 @@ fi
 replace_project=$tmpdir/replace-project
 replace_counter=$tmpdir/replace-count.txt
 touch "$replace_counter"
-write_project "$replace_project" "checkpoint-edit-resume-no-tac-replace"
+write_simple_project "$replace_project" "checkpoint-edit-resume-no-tac-replace"
 cat > "$replace_project/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -135,7 +120,7 @@ replace_second_count=$(wc -c < "$replace_counter" | tr -d ' ')
 struct_project=$tmpdir/struct-project
 struct_counter=$tmpdir/struct-count.txt
 touch "$struct_counter"
-write_project "$struct_project" "checkpoint-edit-resume-no-tac-struct"
+write_simple_project "$struct_project" "checkpoint-edit-resume-no-tac-struct"
 cat > "$struct_project/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -188,7 +173,7 @@ struct_second_count=$(wc -c < "$struct_counter" | tr -d ' ')
 multigoal_project=$tmpdir/multigoal-project
 multigoal_counter=$tmpdir/multigoal-count.txt
 touch "$multigoal_counter"
-write_project "$multigoal_project" "checkpoint-edit-resume-no-tac-multigoal"
+write_simple_project "$multigoal_project" "checkpoint-edit-resume-no-tac-multigoal"
 cat > "$multigoal_project/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -239,7 +224,7 @@ multigoal_second_count=$(wc -c < "$multigoal_counter" | tr -d ' ')
 focused_project=$tmpdir/focused-project
 focused_counter=$tmpdir/focused-count.txt
 touch "$focused_counter"
-write_project "$focused_project" "checkpoint-edit-resume-no-tac-focused"
+write_simple_project "$focused_project" "checkpoint-edit-resume-no-tac-focused"
 cat > "$focused_project/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -290,7 +275,7 @@ focused_second_count=$(wc -c < "$focused_counter" | tr -d ' ')
 dynamic_project=$tmpdir/dynamic-project
 dynamic_counter=$tmpdir/dynamic-count.txt
 touch "$dynamic_counter"
-write_project "$dynamic_project" "checkpoint-edit-resume-no-tac-dynamic"
+write_simple_project "$dynamic_project" "checkpoint-edit-resume-no-tac-dynamic"
 cat > "$dynamic_project/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";

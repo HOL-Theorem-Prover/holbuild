@@ -19,19 +19,9 @@ use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
 counter=$tmpdir/step-count.txt
-mkdir -p "$project/src"
+write_simple_project "$project" failed-prefix-finish-failure
 touch "$counter"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
 
-[project]
-name = "failed-prefix-finish-failure"
-
-[build]
-members = ["src"]
-TOML
-
-# counted_tac counts the times it runs, so a resume shows which steps it reran.
 # finish is the file's first theorem: its checkpoint's parent is the
 # dependency heap.
 cat > "$project/src/AScript.sml" <<SML
@@ -88,7 +78,6 @@ expect_count() {
 finish_end=$'counted_tac\nQED\nTheorem partial'
 resume_end=$'counted_tac\nQED\nFinalise'
 
-# finish ends with its second conjunct open.
 expect_failure "$tmpdir/finish-seed.log" "finish"
 require_grep "^ *2 = 2" "$tmpdir/finish-seed.log"
 expect_count 2 "finish seed"
@@ -102,7 +91,6 @@ require_grep "from: failed-prefix checkpoint in finish" "$tmpdir/finish-step.log
 require_grep "^ *2 = 2" "$tmpdir/finish-step.log"
 expect_count 2 "finish appended step"
 
-# The Resume block then ends with its second conjunct open.
 edit 'FAIL_TAC "after finish"' 'REWRITE_TAC []'
 expect_failure "$tmpdir/resume-seed.log" "partial"
 require_grep "from: failed-prefix checkpoint in finish" "$tmpdir/resume-seed.log"
