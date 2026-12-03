@@ -562,32 +562,12 @@ class Coordinator:
         *,
         ahead: bool = False,
     ) -> Claim | None:
-        """Lease work or poll until the deadline, preferring the best-ranked compatible waiter.
-
-        Polling also picks up work released by another replica. A departing waiter passes on its wake
-        and gives back any lease it took before seeing the disconnect.
-        """
+        """Lease work or poll until the deadline, including work another replica released."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait_s
-        rank = self._waiter_rank(tiers, host_id, host_rank)
-        # Done once a wake was handed to this claim.
         woken: asyncio.Future[Wake] = loop.create_future()
 
-        def undeferred(*, ahead_only: bool) -> list[str]:
-            """The tiers this claim doesn't leave to better-ranked unwoken waiters (see _defers), of those that may
-            claim ahead if ``ahead_only``."""
-            # An ahead wake bypassed better-ranked waiters that can't claim ahead, so it lifts only the ahead deferral,
-            # but, from a burst host, not of the tiers whose scale-in line for claims ahead moved past it since.
-            if woken.done() and ahead_only:
-                return [tier for tier in tiers if not self._above_line(rank, tier, ahead=True)]
-            # A build wake lifts it for builds, but, from a burst host, only of the tier it was woken for (see
-            # _wake_claim) and the tiers whose scale-in line takes the host in.
-            if woken.done() and not woken.result()[1]:
-                return [tier for tier in tiers if tier == woken.result()[0] or not self._above_line(rank, tier)]
-            return [tier for tier in tiers if not self._defers(tier, rank, ahead_only=ahead_only)]
-
-        # Counted from entry to return, so its host keeps its slot on the scale-in line (see _kept_hosts) also while
-        # it tries to claim rather than waits.
+        # Keep the host's slot on the scale-in line during both attempts and waits.
         claiming = (host_id or "", worker)
         self.claiming[claiming] += 1
         try:
@@ -607,41 +587,25 @@ class Coordinator:
                     if disconnected is not None and await disconnected():
                         return None
                     continue
-                # Work made claimable during the attempt is retried at once, for workers that can take it.
                 seen = (self.made_ready, self.ahead_changes if ahead else 0)
-                # One read of claims ahead for the attempt, so the scale-in line for claims ahead counts the actions
-                # the attempt may claim ahead, not those of an older read (see _ahead_ready).
+                # Refresh ahead candidates before evaluating the scale-in line.
                 read = await self._ahead_candidates() if ahead else None
                 if ahead and disconnected is not None and await disconnected():
                     self._pass_wake(woken)
                     return None
-                rank = self._waiter_rank(tiers, host_id, host_rank)  # as the host's workers are now
-                eligible_tiers = undeferred(ahead_only=False)
-                # A better-ranked waiter that can't claim ahead leaves the actions claimed ahead to this one.
-                ahead_tiers = undeferred(ahead_only=True) if ahead else []
-                # A claim woken for a batch made ready prefers it; see _claim_build. So does one from a host a build is
-                # held for, which takes that build even where it defers to better-ranked waiters, which would
-                # otherwise take it cold, but only that build.
-                hint, held_tiers = None, frozenset[str]()
-                if woken.done() and (wake := woken.result())[2] is not None and wake[3] is not None and not wake[1]:
-                    hint = (wake[2], wake[0], wake[3])
-                elif not woken.done():
-                    held_tiers = self._held_for(tiers, host_id)
-                hint_only = held_tiers.difference(eligible_tiers)
-                claim_tiers = [t for t in tiers if t in eligible_tiers or t in hint_only]
+                rank = self._waiter_rank(tiers, host_id, host_rank)
+                wake = woken.result() if woken.done() else None
+                claim_tiers, ahead_tiers, ctx = self._claim_eligibility(
+                    tiers, rank, wake, worker, host_id, disconnected, ahead=ahead,
+                )
 
+                # The line can move during the lock wait.
                 def kept(tier: str) -> bool:
-                    """Whether this host is still below the line for claims ahead of ``tier``, which may have moved
-                    past it during the claim's awaits; checked as each claim ahead is about to be made."""
                     return not self._above_line(rank, tier, ahead=True)
 
                 outranked = (
                     self._outranked_by_ahead(read, ahead_tiers, kept)
                     if read is not None and ahead_tiers and claim_tiers else None
-                )
-                ctx = ClaimCtx(
-                    worker, host_id=host_id, hint=hint, hint_only=hint_only, held_tiers=held_tiers,
-                    worker_tiers=tiers, disconnected=disconnected,
                 )
                 claimed, held_until = await self._claim(claim_tiers, ctx, outranked) if claim_tiers else (None, None)
                 # Builds left for their holders still rank before claims ahead.
@@ -662,7 +626,6 @@ class Coordinator:
                     self.claim_waiters.append(waiter)
                     try:
                         with contextlib.suppress(TimeoutError):
-                            # A build left for its holder may be claimed once its hold ends.
                             wait = min(remaining, CLAIM_RECHECK_SECONDS)
                             if held_until is not None:
                                 wait = min(wait, max(0.0, held_until - loop.time()))
@@ -680,6 +643,35 @@ class Coordinator:
             self.claiming[claiming] -= 1
             if not self.claiming[claiming]:
                 del self.claiming[claiming]
+
+    def _claim_eligibility(
+        self, tiers: list[str], rank: ClaimRank, wake: Wake | None, worker: str, host_id: str | None,
+        disconnected: Callable[[], Awaitable[bool]] | None, *, ahead: bool,
+    ) -> tuple[list[str], list[str], ClaimCtx]:
+        eligible = self._eligible_tiers(tiers, rank, wake, ahead_only=False)
+        ahead_tiers = self._eligible_tiers(tiers, rank, wake, ahead_only=True) if ahead else []
+        hint, held_tiers = None, frozenset[str]()
+        if wake is None:
+            held_tiers = self._held_for(tiers, host_id)
+        else:
+            tier, woken_ahead, batch_id, theory = wake
+            if not woken_ahead and batch_id is not None and theory is not None:
+                hint = (batch_id, tier, theory)
+        # Deferred tiers can take only the build held for this host.
+        hint_only = held_tiers.difference(eligible)
+        claim_tiers = [tier for tier in tiers if tier in eligible or tier in hint_only]
+        ctx = ClaimCtx(
+            worker, host_id=host_id, hint=hint, hint_only=hint_only, held_tiers=held_tiers,
+            worker_tiers=tiers, disconnected=disconnected,
+        )
+        return claim_tiers, ahead_tiers, ctx
+
+    def _eligible_tiers(self, tiers: list[str], rank: ClaimRank, wake: Wake | None, *, ahead_only: bool) -> list[str]:
+        if wake is None or (wake[1] and not ahead_only):
+            return [tier for tier in tiers if not self._defers(tier, rank, ahead_only=ahead_only)]
+        if ahead_only:
+            return [tier for tier in tiers if not self._above_line(rank, tier, ahead=True)]
+        return [tier for tier in tiers if tier == wake[0] or not self._above_line(rank, tier)]
 
     async def _answer_claim(
         self, claimed: Claim | None, disconnected: Callable[[], Awaitable[bool]] | None,
@@ -701,9 +693,7 @@ class Coordinator:
     async def give_back(self, claimed: Claim) -> None:
         """End the lease of ``claimed``, whose worker never got the claim response, without charging an interruption."""
         async with self.engine.connect() as conn:
-            batch_id = await conn.scalar(
-                sa.text("SELECT batch_id FROM leases WHERE attempt_token = :token"), {"token": claimed.attempt_token}
-            )
+            batch_id = await conn.scalar(sql.LEASE_BATCH, {"token": claimed.attempt_token})
         if batch_id is not None:
             await self._end_lease(claimed.attempt_token, batch_id, given_back=True)
             self.request_release(batch_id)
@@ -2223,9 +2213,7 @@ class Coordinator:
         input_refunded = False
         peaks: list[tuple[str, str, str, int, bool]] = []  # and whether each may lower the hint; see _record_peak
         async with self.engine.begin() as conn:
-            batch_id = await conn.scalar(
-                sa.text("SELECT batch_id FROM leases WHERE attempt_token = :token"), {"token": token}
-            )
+            batch_id = await conn.scalar(sql.LEASE_BATCH, {"token": token})
             if batch_id is None:
                 self._forget_lease(token)
                 return False

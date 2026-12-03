@@ -544,7 +544,7 @@ STATEMENTS = [
     ),
     Statement("UPDATE leases SET expires_at = now() + make_interval", lambda f: {"lease": 120, "token": f.token}, 100),
     # complete
-    Statement("SELECT batch_id FROM leases WHERE attempt_token = :token", lambda f: {"token": f.token}, 100),
+    Statement(sql.LEASE_BATCH, lambda f: {"token": f.token}, 100),
     Statement("SELECT failure IS NOT NULL FROM batches WHERE id = :id", lambda f: {"id": f.fresh}, 100),
     Statement("DELETE FROM leases WHERE attempt_token = :token RETURNING input_key", lambda f: {"token": f.token}, 100),
     Statement(
