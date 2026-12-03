@@ -14,18 +14,7 @@ use_case_cache "$tmpdir/cache"
 
 dep=$tmpdir/dep
 project=$tmpdir/project
-mkdir -p "$dep/src" "$project/src"
-
-{
-  write_schema2_prelude
-  cat <<'TOML'
-[project]
-name = "dep"
-
-[build]
-members = ["src"]
-TOML
-} > "$dep/holproject.toml"
+write_simple_project "$dep" dep
 cat > "$dep/src/BaseScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Base";
@@ -40,20 +29,13 @@ end
 SML
 dep_rev=$(init_git_repo "$dep")
 
-{
-  write_schema2_prelude
-  cat <<TOML
-[project]
-name = "consumer"
-
-[build]
-members = ["src"]
+write_simple_project "$project" consumer
+cat >> "$project/holproject.toml" <<TOML
 
 [dependencies.dep]
 git = "$dep"
 rev = "$dep_rev"
 TOML
-} > "$project/holproject.toml"
 cat > "$project/src/CleanScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Clean";
@@ -561,18 +543,8 @@ require_grep "^CheatTheory: clean (2 theorems)$" "$log"
 # check builds plain, as heap does: no step timeout, no checkpoints, and it
 # reuses theories built by build --skip-proof-steps --skip-checkpoints.
 slow=$tmpdir/slow
-mkdir -p "$slow/src"
-{
-  write_schema2_prelude
-  cat <<'TOML'
-[project]
-name = "slow"
-
-[build]
-members = ["src"]
-tactic_timeout = 0.1
-TOML
-} > "$slow/holproject.toml"
+write_simple_project "$slow" slow
+printf 'tactic_timeout = 0.1\n' >> "$slow/holproject.toml"
 cat > "$slow/src/SlowScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Slow";
@@ -620,16 +592,7 @@ fi
 # counted heap with a transient save it removes at once; below it, it
 # doesn't. A plain build never does.
 project=$tmpdir/promote
-mkdir -p "$project/src"
-{
-  write_schema2_prelude
-  cat <<'TOML'
-[project]
-name = "promote"
-[build]
-members = ["src"]
-TOML
-} > "$project/holproject.toml"
+write_simple_project "$project" promote
 for name in PromoteSmall PromoteLarge PromoteBuild; do
   cat > "$project/src/${name}Script.sml" <<SML
 Theory $name
@@ -695,16 +658,7 @@ fi
 
 # A cold batch builds both targets; a later batch reuses the deepest checkpoint.
 project=$tmpdir/batch-checkpoint
-mkdir -p "$project/src"
-{
-  write_schema2_prelude
-  cat <<'TOML'
-[project]
-name = "batch-checkpoint"
-[build]
-members = ["src"]
-TOML
-} > "$project/holproject.toml"
+write_simple_project "$project" batch-checkpoint
 cat > "$project/src/BatchParentScript.sml" <<'SML'
 Theory BatchParent
 Theorem parent_thm: T

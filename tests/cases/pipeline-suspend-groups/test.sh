@@ -29,20 +29,6 @@ else
   groups=0
 fi
 
-new_project() {
-  local project=$tmpdir/$1
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "$1"
-
-[build]
-members = ["src"]
-TOML
-}
-
 require_no_grep() {
   local pattern=$1 file=$2
   if grep -q -- "$pattern" "$file"; then
@@ -116,7 +102,7 @@ fast='--skip-checkpoints --skip-proof-steps'
 # place too; and one kept in place since the script reads its theorem's
 # hypotheses before its `Finalise`, where the stub would have a
 # placeholder.
-new_project pass
+write_simple_project "$tmpdir/pass" pass
 cat > "$tmpdir/pass/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib markerLib;
 val _ = new_theory "A";
@@ -367,7 +353,7 @@ SML
 
 # A label that no `Resume` block proves: the outline suspends only the
 # resumed one, and the group's proof leaves the other.
-new_project unresolved
+write_simple_project "$tmpdir/unresolved" unresolved
 cat > "$tmpdir/unresolved/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib markerLib;
 val _ = new_theory "A";
@@ -387,7 +373,7 @@ check_fallback unresolved 0
 # A theorem whose every `suspend` runs on no goal: a build in place saves
 # it at its statement, with its attribute, and skips its `Resume` block, so
 # the attempt fails and the plain build passes.
-new_project all_dead
+write_simple_project "$tmpdir/all_dead" all_dead
 cat > "$tmpdir/all_dead/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib markerLib;
 val _ = new_theory "A";
@@ -408,7 +394,7 @@ if [[ $groups = 1 ]]; then
 fi
 
 # A Resume block that cites another theorem while it is still suspended.
-new_project cites
+write_simple_project "$tmpdir/cites" cites
 cat > "$tmpdir/cites/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib markerLib;
 val _ = new_theory "A";
@@ -436,7 +422,7 @@ check_fallback cites 0
 
 # A cheat behind a helper: the group is deferred, and its cheat appears
 # only once it is proved, which the outline didn't predict.
-new_project helper_cheat
+write_simple_project "$tmpdir/helper_cheat" helper_cheat
 cat > "$tmpdir/helper_cheat/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib markerLib;
 val _ = new_theory "A";
@@ -457,7 +443,7 @@ check_fallback helper_cheat 1
 # Two groups open at once that suspend the same goal under the same label,
 # which a plain build rejects when it stashes the second.  (Not `T`, the
 # first group's placeholder.)
-new_project same_goal
+write_simple_project "$tmpdir/same_goal" same_goal
 cat > "$tmpdir/same_goal/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib markerLib;
 val _ = new_theory "A";
@@ -488,7 +474,7 @@ fi
 
 # The same with the second theorem in place (it isn't resumed here): the
 # group stays in place too.
-new_project same_goal_in_place
+write_simple_project "$tmpdir/same_goal_in_place" same_goal_in_place
 cat > "$tmpdir/same_goal_in_place/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib markerLib;
 val _ = new_theory "A";
@@ -513,7 +499,7 @@ check_fallback same_goal_in_place 0
 # A theorem suspended by ML code between a group's theorem and its
 # Finalise: the same goal under the same label, which a plain build rejects
 # while the group is open, so the group stays in place.
-new_project ml_suspend
+write_simple_project "$tmpdir/ml_suspend" ml_suspend
 cat > "$tmpdir/ml_suspend/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib markerLib;
 val _ = new_theory "A";
@@ -538,7 +524,7 @@ check_fallback ml_suspend 0
 # A group finalised [local] whose Resume block proves its goal from the
 # theorem's own deferred stub, reached through a structure the scan for lookups doesn't read; a
 # plain build has the suspended theorem itself, which proves nothing.
-new_project own_stub
+write_simple_project "$tmpdir/own_stub" own_stub
 cat > "$tmpdir/own_stub/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib markerLib;
 val _ = new_theory "A";
@@ -564,7 +550,7 @@ fi
 # A deferred local theorem proved from its own stub, through a reference
 # the script sets after it: no theorem of the export depends on it, and the
 # cycle is still found, so A builds plain, where the reference holds TRUTH.
-new_project local_cycle
+write_simple_project "$tmpdir/local_cycle" local_cycle
 cat > "$tmpdir/local_cycle/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
