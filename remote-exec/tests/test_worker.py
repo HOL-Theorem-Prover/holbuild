@@ -1002,11 +1002,18 @@ def test_only_ecs_protection_is_dropped_between_actions_after_its_longest_spell(
 BURST_ARGS = ("--tier", "high", "--also-claim", "standard", "--claim-wait-seconds", "0")
 
 
-def test_a_burst_worker_that_ran_an_action_exits_once_a_claim_finds_nothing(
-    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(("idle_exit", "spilled"), [
+    pytest.param(0, False, id="no-idle-delay"),
+    pytest.param(60, True, id="spilled-on-demand"),
+])
+def test_a_burst_worker_that_ran_an_action_exits_at_its_first_empty_claim(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, idle_exit: float, spilled: bool
 ) -> None:
-    # Its task goes in a scale-in, or ECS starts it again on the fullest host with room, so partly drained hosts empty.
-    events = scripted_main(tmp_path, server, monkeypatch, [], [True, False, True], args=BURST_ARGS, exits=True)
+    # An idle delay on spilled hosts would let stray work keep them alive.
+    events = scripted_main(
+        tmp_path, server, monkeypatch, [], [True, False, True], args=BURST_ARGS, exits=True, idle_exit=idle_exit,
+        spilled=spilled,
+    )
     assert events == ["claim", "run", "on:True", "claim", "off"]
 
 
@@ -1021,17 +1028,6 @@ def test_a_burst_worker_exits_only_once_its_claims_found_no_work_for_the_idle_ex
     assert events == ["claim", "run", "on:True", "claim", "off", "claim"]
     events = scripted_main(tmp_path, server, monkeypatch, [], [True, False, False], args=BURST_ARGS, idle_exit=60)
     assert events == ["claim", "run", "on:True", "claim", "off", "claim", "claim"]
-
-
-def test_a_burst_worker_on_a_host_claims_fill_after_spot_exits_at_its_first_claim_that_finds_nothing(
-    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Waiting out its idle time there, it would catch stray work and keep the On-Demand host up.
-    events = scripted_main(
-        tmp_path, server, monkeypatch, [], [True, False, True], args=BURST_ARGS, exits=True, idle_exit=60,
-        spilled=True,
-    )
-    assert events == ["claim", "run", "on:True", "claim", "off"]
 
 
 def test_a_burst_worker_that_ran_no_action_keeps_claiming(
