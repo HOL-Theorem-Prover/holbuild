@@ -1128,9 +1128,8 @@ fun print_step_failure_goal_state label goals =
     HolbuildBoundedOutput.text (TextIO.stdErr,
       String.concat ["holbuild failed to print goal state: ", General.exnMessage print_e, "\n"])
 
-(* A warm worker can answer once the diagnostic is complete. It claims the
-   host's prefix-save lock before acknowledging the request. An ordinary
-   run, or a failure that leaves no new prefix, uses the usual save path. *)
+(* A direct failed-prefix continuation has no outer theorem declaration
+   to wrap the exception before HOL reports it. *)
 fun early_failure_path e =
   case e of
       TacticInterrupted _ => NONE
@@ -1141,11 +1140,11 @@ fun early_failure_path e =
         case !theorem_info_ref of
             SOME (kind, _, _, _, _, failed_prefix_path, _, attrs, _, _) =>
               if (kind = "theorem" orelse kind = "resume") andalso !checkpoint_enabled_ref andalso
-                 failed_prefix_path <> "" andalso null attrs andalso not (QUse.hadError ()) andalso
-                 (not (!failed_prefix_resume_active_ref) orelse
-                  (case !failed_prefix_resumed_step_count_ref of
-                       SOME resumed => !successful_step_count_ref > resumed
-                     | NONE => false))
+                 failed_prefix_path <> "" andalso !failed_prefix_resume_active_ref andalso
+                 null attrs andalso not (QUse.hadError ()) andalso
+                 (case !failed_prefix_resumed_step_count_ref of
+                      SOME resumed => !successful_step_count_ref > resumed
+                    | NONE => false)
               then OS.Process.getEnv "HOLBUILD_EARLY_FAILURE"
               else NONE
           | NONE => NONE
