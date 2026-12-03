@@ -2,19 +2,23 @@ import itertools
 import os
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
 
 import pytest
 
-from remote_exec.formats import parse_result
+from remote_exec.formats import DISK_FLOOR, parse_result
 from remote_exec.worker import runner
+from remote_exec.worker import telemetry as telemetry_module
 from remote_exec.worker.client import Coordinator
 from remote_exec.worker.lifecycle import Drain
 from remote_exec.worker.protection import Protection
+from remote_exec.worker.releases import COMPLETE, Releases
 from remote_exec.worker.runner import Lease, Reaper, ResultWake
 from remote_exec.worker.telemetry import ActionMemory, Phases
+from worker_host import GIB, Host
 from worker_server import SPEC, Server
 
 
@@ -198,3 +202,227 @@ def test_a_failure_detail_is_one_line_of_printable_ascii() -> None:
     record = runner.failed_record(SPEC, "spec-rejected", "bad\nspec=\x00\u00e9" + "x" * 600)
     assert record.endswith(f"\nfailure=spec-rejected\ndetail=bad spec=  {'x' * 489}\n")
     assert parse_result(record).detail == f"bad spec=  {'x' * 489}"
+
+
+@pytest.mark.parametrize("report_status", [204, 404])
+def test_a_worker_short_of_disk_cleans_its_own_action_and_temp_dirs_then_waits_reporting_its_host(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, report_status: int
+) -> None:
+    cache = tmp_path / "cache"
+    (cache / "action" / "a1" / "ro").mkdir(parents=True)
+    (cache / "action" / "a1" / "ro" / "theory.dat").write_text("x")
+    (cache / "action" / "a1" / "ro").chmod(0o500)
+    (cache / "tmp").mkdir()
+    (cache / "tmp" / "scratch").write_text("x")
+    (cache / "store").mkdir()
+    (cache / "store" / "kept").write_text("x")
+    (cache / "module-writer-123" / ".holbuild" / "obj").mkdir(parents=True)
+    (cache / "module-writer-123" / ".holbuild" / "obj" / "ATheory.dat").write_text("x")
+    monkeypatch.setenv("HOLBUILD_CACHE", str(cache))
+    server.report_status = report_status
+    polls = 0
+
+    def shortfall() -> str | None:
+        return "short" if polls < 2 else None
+
+    def wait(seconds: float) -> bool:
+        nonlocal polls
+        assert seconds == runner.DISK_POLL_SECONDS
+        polls += 1
+        return False
+
+    drain = Drain()
+    monkeypatch.setattr(runner, "disk_shortfall", shortfall)
+    monkeypatch.setattr(drain.stop, "wait", wait)
+
+    runner.wait_for_disk(drain, Coordinator(server.url, "w"), ["high", "standard"], "w1", lambda: None)
+
+    assert sorted(p.name for p in cache.rglob("*")) == [
+        "action", "kept", "store", "tmp"
+    ]
+    assert [(r["tier"], r["also_claim"], r["worker"]) for r in server.reports] == [("high", ["standard"], "w1")] * 2
+
+
+def test_a_worker_whose_cleaning_makes_room_waits_for_nothing(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "action" / "a1").mkdir(parents=True)
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path))
+    monkeypatch.setattr(runner, "disk_shortfall", lambda: "short" if (tmp_path / "action" / "a1").exists() else None)
+    drain = Drain()
+    monkeypatch.setattr(drain.stop, "wait", lambda _: pytest.fail("waited"))
+
+    runner.wait_for_disk(drain, Coordinator(server.url, "w"), ["standard"], "w1", lambda: None)
+
+    assert server.reports == []
+
+
+def test_an_idle_worker_short_of_disk_sweeps_the_cache_until_there_is_room_without_claiming(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "action" / "a1").mkdir(parents=True)
+    (tmp_path / "parked" / "p1").mkdir(parents=True)
+    (tmp_path / "action-parked" / "p1").mkdir(parents=True)
+    (tmp_path / "action-scratch").mkdir()
+    (tmp_path / "action-scratch" / ("0" * 64)).write_text("kept input\n")
+    (tmp_path / "action-resident").write_text("holbuild-action-resident-v1\n")
+    (tmp_path / "parked-records").write_text("holbuild-action-resident-v1\n")
+    (tmp_path / "parked-stats").write_text("stats\n")
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path))
+    sweeps = 0
+
+    def sweep() -> None:
+        nonlocal sweeps
+        assert not (tmp_path / "action-resident").exists(), "the sweep ran before the action root's record went"
+        assert not (tmp_path / "parked-records").exists(), "the sweep ran before the parked theories' record went"
+        sweeps += 1
+
+    monkeypatch.setattr(runner, "disk_shortfall", lambda: "short" if sweeps < 3 else None)
+    drain = Drain()
+    waits = 0
+
+    def wait(_: float) -> bool:
+        nonlocal waits
+        waits += 1
+        return waits > 10
+
+    monkeypatch.setattr(drain.stop, "wait", wait)
+
+    runner.wait_for_disk(drain, Coordinator(server.url, "w"), ["standard"], "w1", sweep)
+
+    assert (sweeps, waits, len(server.reports)) == (3, 2, 2)
+    assert not (tmp_path / "action-resident").exists()
+    assert not (tmp_path / "parked-records").exists()
+    assert not (tmp_path / "parked-stats").exists()
+    assert list((tmp_path / "parked").iterdir()) == []
+    assert list((tmp_path / "action-parked").iterdir()) == []
+    assert list((tmp_path / "action-scratch").iterdir()) == []
+
+
+@pytest.mark.parametrize("mode", [0o000, 0o300])
+def test_cleaning_removes_directories_it_cannot_read(tmp_path: Path, mode: int) -> None:
+    (tmp_path / "a1" / "locked" / "deeper").mkdir(parents=True)
+    (tmp_path / "a1" / "locked" / "deeper" / "theory.dat").write_text("x")
+    (tmp_path / "a1" / "locked" / "theory.uo").write_text("x")
+    (tmp_path / "a1" / "locked").chmod(mode)
+    (tmp_path / "top").mkdir()
+    (tmp_path / "top").chmod(mode)
+
+    runner.remove_children(str(tmp_path))
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_cache_sweep_runs_the_newest_release_that_has_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = tmp_path / "argv"
+
+    def release(root: Path, version: str, *, built: bool = True) -> None:
+        executable = root / f"v{version}" / "bin" / "holbuild"
+        executable.parent.mkdir(parents=True)
+        executable.write_text(f"#!/bin/sh\necho {version} \"$@\" >> {log}\n")
+        executable.chmod(0o755)
+        if built:
+            (root / f"v{version}" / COMPLETE).touch()
+
+    baked, built = tmp_path / "baked", tmp_path / "built"
+    release(baked, "0.14.58")
+    release(baked, "0.15.0")
+    release(built, "0.15.1", built=False)  # a build that didn't finish
+    release(built, "0.15.0")
+    release(built, "0.14.60")
+    releases = Releases(str(built), "unused", "http://cache.test", None, baked_root=str(baked))
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+
+    runner.sweep_cache(releases, 200, 30)
+
+    assert log.read_text() == "0.15.0 exec-action --sweep-only --cache-limit-gb 200 --cache-min-free-gb 30\n"
+    old = tmp_path / "old"
+    release(old, "0.14.59")  # released before --sweep-only
+    assert Releases(str(tmp_path / "none"), "unused", "", None, baked_root=str(old)).newest(
+        runner.MIN_SWEEP_ONLY_RELEASE
+    ) is None
+
+
+def test_a_drain_stops_the_cache_sweep_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    executable = tmp_path / "baked" / "v0.15.0" / "bin" / "holbuild"
+    executable.parent.mkdir(parents=True)
+    executable.write_text(f"#!/bin/sh\necho $$ > {tmp_path}/pid\nexec sleep 60\n")
+    executable.chmod(0o755)
+    drain = Drain()
+    releases = Releases(str(tmp_path / "built"), "unused", "http://cache.test", None,
+                        baked_root=str(tmp_path / "baked"), drain=drain)
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+
+    def stop() -> None:
+        while not (tmp_path / "pid").exists():
+            time.sleep(0.05)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    threading.Thread(target=stop, daemon=True).start()
+    started = time.monotonic()
+    with drain.installed():
+        runner.sweep_cache(releases, 200)
+
+    assert drain.stop.is_set()
+    assert time.monotonic() - started < 10, "the sweep outlived the drain"
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "pid").read_text()), 0)
+
+
+@pytest.mark.parametrize("tmpdir", ["full", None])
+def test_the_disk_check_measures_exec_actions_temp_root_whatever_python_picked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tmpdir: str | None
+) -> None:
+    full = str(tmp_path / "full") if tmpdir else "/tmp"
+    if tmpdir:
+        monkeypatch.setenv("TMPDIR", full)
+    else:
+        monkeypatch.delenv("TMPDIR", raising=False)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "python"))
+    monkeypatch.delenv("HOLBUILD_CACHE", raising=False)
+    monkeypatch.setattr(telemetry_module, "free_bytes", lambda path: GIB if path == full else 100 * GIB)
+
+    assert runner.disk_shortfall() == f"{full} has 1024 MiB free, below {DISK_FLOOR // 2**20} MiB"
+
+
+def test_worker_waits_for_memory_and_says_so_once(
+    host: Host, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(runner, "MEMORY_POLL_SECONDS", 0.05)
+    host.available(10 * GIB)
+    host.lease(3 * GIB)
+    waiter = threading.Thread(target=runner.wait_for_memory, args=(str(host.dir), 3 * GIB), daemon=True)
+    waiter.start()
+    time.sleep(0.5)
+    assert waiter.is_alive()
+
+    host.available(20 * GIB)
+    waiter.join(timeout=10)
+
+    assert not waiter.is_alive()
+    assert capsys.readouterr().err.count("waiting for memory before claiming") == 1
+
+
+def test_a_worker_waiting_for_memory_reports_as_it_starts_and_while_it_waits(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner, "MEMORY_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(runner, "MEMORY_REPORT_SECONDS", 0.3)
+    host.available(10 * GIB)
+    host.lease(3 * GIB)
+    calls: list[float] = []
+    args = (str(host.dir), 3 * GIB)
+    waiter = threading.Thread(
+        target=runner.wait_for_memory, args=args, kwargs={"while_waiting": lambda: calls.append(time.monotonic())},
+        daemon=True,
+    )
+    waiter.start()
+    time.sleep(1)
+    host.available(20 * GIB)
+    waiter.join(timeout=10)
+
+    assert not waiter.is_alive()
+    assert 2 <= len(calls) <= 5
+    assert all(b - a >= 0.3 for a, b in itertools.pairwise(calls))

@@ -3,6 +3,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -50,9 +51,17 @@ def refused(command: list[str]) -> subprocess.CompletedProcess[bytes]:
 
 
 def test_one_node_spec_fetch_rides_out_a_cache_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # The host's cache daemon is replaced stop-first: connections are refused until the new one listens.
-    monkeypatch.setattr(releases, "ONE_NODE_RETRY_DELAYS", (0.01, 0.01, 0.01))
+    loader = Releases(str(tmp_path), "unused", "http://172.17.0.1:9092", None)
+    waits: list[float] = []
     asked: list[list[str]] = []
+
+    def wait(delay: float) -> bool:
+        waits.append(delay)
+        return False
+
+    monkeypatch.setattr(releases, "ONE_NODE_RETRY_DELAYS", (0.01, 0.01, 0.01))
+    monkeypatch.setattr(releases, "time", SimpleNamespace(monotonic=lambda: sum(waits)))
+    monkeypatch.setattr(loader.drain.stop, "wait", wait)
 
     def fetch(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
         asked.append(command)
@@ -61,7 +70,8 @@ def test_one_node_spec_fetch_rides_out_a_cache_restart(tmp_path: Path, monkeypat
         return subprocess.CompletedProcess(command, 0, b"holbuild-version=1.2.3\n\n200", b"")
 
     monkeypatch.setattr(subprocess, "run", fetch)
-    assert Releases(str(tmp_path), "unused", "http://172.17.0.1:9092", None).read_spec(SPEC).version == "1.2.3"
+    assert loader.read_spec(SPEC).version == "1.2.3"
+    assert waits == [0.01, 0.01]
     assert [command[-1] for command in asked] == [f"http://172.17.0.1:9092/cas/{SPEC}"] * 3
     assert all("--retry" not in command for command in asked)
     # A stalled attempt ends well inside the window, so it is asked again.

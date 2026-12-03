@@ -153,8 +153,8 @@ class Claim:
     max_heap_mb: int | None
     ahead_parents: tuple[AheadParent, ...] = ()  # empty unless the action was claimed ahead of these parents
     pipeline: bool = False  # build pipelined where the spec allows it; see Settings.pipeline
-    last_host: bool = False  # the claiming host ran the theory's latest action that saved checkpoints (_level 3)
-    checkout: str | None = None  # the checkout its batch named, if any; see Coordinator._theory_key
+    last_host: bool = False  # the claiming host ran the theory's latest action that saved checkpoints (level 3)
+    checkout: str | None = None  # the checkout its batch named, if any; see LocalityIndex.theory_key
 
 
 @dataclass(frozen=True)
@@ -305,14 +305,11 @@ class ScaleRun:
 
 @dataclass
 class LocalityCounts:
-    """What locality did in this process: claims that took another batch of the band than its head, and wakes sent
-    to another waiter than the best-ranked, for the claiming host's dependency contexts; and the hosts forgotten
-    holding contexts, those contexts, and how many of them no host below the scale-in line held then.
+    """Locality swaps, non-canonical wakes, and outcomes of build claims from known hosts, even with locality off.
 
-    Each build claim from a known host, with locality off too, counts once by what its host held of the leased
-    action's theory: the theory, only its dependency context, nothing while a kept host held either, or nothing any
-    kept host held. Builds left for a holder (see Coordinator._held) count, once claimed, how many and the
-    milliseconds from their first hold to the claim."""
+    On host expiry, keys_left counts keys removed, and keys_lost counts those absent from all kept hosts.
+    A completed hold is counted once when the build is leased, with time measured from its first hold.
+    """
 
     claims: int = 0
     wakes: int = 0
@@ -325,12 +322,8 @@ class LocalityCounts:
     unheld: int = 0
     held_waits: int = 0
     held_ms_total: int = 0
-    # Each build claim from a known host, with locality off too, counts once by the host of its theory's latest
-    # action that saved state (see Coordinator._level): claimed by it; none known; known but above the
-    # scale-in line for the tier; claimed elsewhere after its hold ended; claimed elsewhere with no hold. Claims
-    # elsewhere while it was kept also count when no claim of its for the tier was under way then (waiting, or
-    # woken and trying); and from the end of the first hold left to another host, the milliseconds until it next
-    # claimed a build, once it did.
+    # Last refers to the latest saver. last_not_waiting counts claims elsewhere while that host was kept but had no
+    # claim in progress for the tier. Reclaim time starts at its first missed hold's end and stops at its next claim.
     last_hit: int = 0
     last_unknown: int = 0
     last_above_line: int = 0

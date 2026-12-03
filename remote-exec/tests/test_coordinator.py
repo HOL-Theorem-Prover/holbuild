@@ -914,7 +914,7 @@ async def test_a_claim_whose_worker_has_gone_gives_its_action_back(
     ) == (
         "ready", 0, 2, "memory", "earlier"
     )
-    assert not coordinator.hosts.leases and not coordinator.host_keys.get("host-a")
+    assert not coordinator.hosts.leases and not coordinator.locality_index.host_keys.get("host-a")
     claimed = await coordinator.claim(["standard"], "w10")
     assert claimed is not None and claimed.theory == "pkg:a"
 

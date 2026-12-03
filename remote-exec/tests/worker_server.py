@@ -29,6 +29,7 @@ class Server:
     reports: list[dict[str, object]] = field(default_factory=list)
     report_status: int = 204  # 404 from a coordinator older than /v1/work/report
     lease_lost: bool = False
+    complete_status: int = 200
     unavailable: int = 0  # how many more completes answer 502, as a proxy does while the coordinator restarts
     cut_short: bool = False  # whether /cas/ answers close the connection before the body they announce is sent
     next_claim: dict[str, object] | None = None
@@ -111,6 +112,8 @@ def server() -> Iterator[Server]:
                 if state.unavailable > 0:
                     state.unavailable -= 1
                     return self.reply(502)
+                if state.complete_status != 200:
+                    return self.reply(state.complete_status)
                 lines = body.splitlines(keepends=True)
                 memory = [line for line in lines if line.startswith(("anon-cap-mb=", "peak-anon-mb="))]
                 state.memory.append({k: int(v) for k, _, v in (line.strip().partition("=") for line in memory)})
