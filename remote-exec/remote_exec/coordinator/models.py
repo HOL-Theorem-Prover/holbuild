@@ -316,14 +316,18 @@ class LocalityCounts:
     hosts_left: int = 0
     keys_left: int = 0
     keys_lost: int = 0
+    # A warm claim counts once at its highest level, theory before dependencies. A cold claim is missed_held if
+    # a kept host held either, and unheld otherwise.
     hit_theory: int = 0
     hit_deps: int = 0
     missed_held: int = 0
     unheld: int = 0
     held_waits: int = 0
     held_ms_total: int = 0
-    # Last refers to the latest saver. last_not_waiting counts claims elsewhere while that host was kept but had no
-    # claim in progress for the tier. Reclaim time starts at its first missed hold's end and stops at its next claim.
+    # A recorded last saver without the theory key counts as unknown. Claims elsewhere count by whether the last
+    # saver was kept for the tier and whether the same theory's hold expired. last_not_waiting counts claims
+    # elsewhere while that host was kept but had no claim in progress for the tier. Reclaim time starts at its first
+    # missed hold's end and stops at its next claim.
     last_hit: int = 0
     last_unknown: int = 0
     last_above_line: int = 0
