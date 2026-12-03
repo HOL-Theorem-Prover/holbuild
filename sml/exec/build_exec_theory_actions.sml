@@ -180,8 +180,10 @@ fun first_changed_byte path (checkpoint : HolbuildTheoryCheckpoints.checkpoint) 
   end
   handle IO.Io _ => []
 
+(* Counts checkpoints dropped after a child failed to load or resume them. *)
 val dropped_checkpoints = ref 0
 
+(* A failed action publishes before reporting its result, which includes this count. *)
 val published_checkpoints = ref 0
 
 (* What this exec-action's publish did with the host's failed-prefix record
@@ -194,6 +196,7 @@ val published_checkpoints = ref 0
    after this one.  0: no record was considered. *)
 val published_record = ref 0
 
+(* Host records carry this start time. A run preserves records from later starts. *)
 val run_started = ref Time.zeroTime
 fun run_stamp t = StringCvt.padLeft #"0" 24 (LargeInt.toString (Time.toNanoseconds t))
 fun later_run text =
@@ -223,8 +226,10 @@ val pending_checkpoint_published = ref false
 val publish_remote_reads = ref 0
 val publish_remote_reads_mutex = Mutex.mutex ()
 
+(* Counts heap loads rejected by the child for a missing or mismatched module. *)
 val rejected_heap_modules = ref 0
 
+(* A retry must bypass a deps heap the child gave up loading. *)
 val discarded_deps_heap = ref false
 
 fun write_theory_script capture defer_proofs policy root checkpoint_root base_context (action : Base.theory_action) source_text checkpoints declaration_checkpoints terminations script_start preload timeout_marker =
@@ -457,9 +462,12 @@ val fresh_preload_fill_tag : (unit -> unit) option Universal.tag = Universal.tag
 fun fill_before_fresh_preload () =
   Option.app (fn fill => fill ()) (Option.join (Thread.getLocal fresh_preload_fill_tag))
 
+(* The preload offers its heap before running the script. Only the captured
+   heap can be published as this action's own. *)
 val capture_deps_heap = ref false
 val captured_deps_heap = ref (NONE : string option)
 
+(* Set when a preload requests capture, even if capture fails. *)
 val preloaded_deps_heap = ref false
 
 (* The theory modules the captured heap loads, linked from the host's store
@@ -617,6 +625,7 @@ fun start_in_background f =
       in
         (HolbuildDependencies.outcome_value value, took)
       end
+    (* Children may register after stop, so keep killing them until the work exits. *)
     fun stop () =
       let
         fun until_returned () =
@@ -632,10 +641,10 @@ fun start_in_background f =
     {wait = wait, stop = stop, done = fn () => isSome (locked (fn () => !outcome))}
   end
 
-(* SPECULATIVE_LOG: the run is a pipelined build's speculative one (an
-   outline, or a proof on outlined parents), which logs there, produces no
-   theory module, and leaves its outputs in the stage for the caller to
-   install or drop. *)
+(* The caller owns the stage and its declared extra outputs after success.
+   A speculative run (an outline or a proof on outlined parents) logs to
+   speculative_log and leaves all outputs staged for the caller. It produces
+   no theory module. *)
 fun run_theory_action check_cancelled early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context (action : Base.theory_action)
       {original_source, script_source = source_text} theorem_checkpoints declaration_checkpoints termination_diagnostics =
   let
@@ -1423,6 +1432,7 @@ fun heavy_budget explicit tactic_timeout =
         in if Real.isFinite doubled then SOME doubled else NONE end
     | (SOME _, SOME heavy) => heavy
 
+(* Check-only candidates are named targets that no other target depends on. *)
 fun check_only_node ({check_only_targets, ...} : ProofSetup.build_options) node =
   #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript andalso
   force_target_node check_only_targets node

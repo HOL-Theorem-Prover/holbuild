@@ -238,6 +238,7 @@ fun declaration_checkpoint_specs proof_engine proof_timeout base deps_key inputs
        HolbuildHash.prefix_sha256s source
          (map (fn ({boundary, ...} : HolbuildTheoryCheckpoints.termination) => boundary) terminations))
 
+(* Preload names must be stable across checkout paths. *)
 fun preload_order_lines plan node =
   map (fn Base.LoadTheory name => "external_theory " ^ name
         | Base.LoadLibrary name => "external_lib " ^ name
@@ -537,6 +538,8 @@ fun start_background_pool limit work =
     {add = add, drain = wait, stop = stop}
   end
 
+(* Raise the first failure in input order. Skip later items that have yet
+   to start. *)
 fun parallel_all width work items =
   case items of
       [] => ()
@@ -1172,6 +1175,7 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
       case #proof_ir_plan checkpoint of
           SOME expr => "val _ = HolbuildProofRuntime.set_theorem_plan (SOME (" ^ expr ^ "));\n"
         | NONE => "val _ = HolbuildProofRuntime.set_theorem_plan NONE;\n"
+    (* The holplan gap starts when the proof runtime is installed. *)
     val plan_line = plan_line ^ "val _ = HolbuildProofRuntime.end_gap \"holplan\";\n"
     val replay_block =
       plan_line ^ (if #kind checkpoint = "resume" then resume_replay () else theorem_replay ())
@@ -1192,6 +1196,7 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
          timeout_marker = SOME timeout_marker,
          trace_all = trace_steps policy,
          new_ir = proof_ir_enabled policy,
+         (* The resumed theorem and the suffix share the prelude's runtime. *)
          runtime_installed = true,
          defer = fn _ => HolbuildTheoryCheckpoints.Inline}
   in
