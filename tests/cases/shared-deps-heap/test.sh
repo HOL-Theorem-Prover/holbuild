@@ -6,36 +6,23 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 tmpdir=$(make_temp_dir)
-cleanup() { rm -rf "$tmpdir"; }
+lease_pid=
+cleanup() {
+  cleanup_pids TERM "$lease_pid"
+  rm -rf "$tmpdir"
+}
 trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 unset HOLBUILD_REMOTE_CACHE_URL
 store=$tmpdir/cache/checkpoint-store
 
-# Two worktrees of one project share the host's deps heaps.
 make_tree() {
   local project=$1
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "heaps"
-
-[build]
-members = ["src"]
-TOML
-  cat > "$project/src/AScript.sml" <<'SML'
-Theory A
-Ancestors bool
-
-Theorem a_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+  write_simple_project "$project" heaps
+  write_action_theorem "$project" A bool a_thm 'simp[]'
   cat > "$project/src/helperLib.sml" <<'SML'
 structure helperLib = struct val helper_thm = boolTheory.TRUTH end
 SML
@@ -62,7 +49,6 @@ second=$tmpdir/second
 make_tree "$first"
 make_tree "$second"
 
-# The first tree's build adds its deps heaps to the store, by hard link.
 (cd "$first" && build_uncached BTheory) > "$tmpdir/first.log" 2>&1 \
   || { cat "$tmpdir/first.log" >&2; exit 1; }
 first_outputs=$(outputs "$first")
@@ -261,8 +247,9 @@ ln -f "$stored" "$third_heap"
   || { cat "$tmpdir/clean-linked.log" >&2; exit 1; }
 [[ -e "$stored" ]] || { echo "clean-only gc removed a store heap another tree still links" >&2; exit 1; }
 
-fourth_ok=$(cat "$fourth_heap.ok")
-python3 - "$family_dir.lease" <<'PY' > "$tmpdir/lease.ready" &
+hold_lease() {
+  rm -f "$tmpdir/lease.ready"
+  python3 - "$1" <<'PY' > "$tmpdir/lease.ready" &
 import fcntl, os, sys, time
 fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
 fcntl.lockf(fd, fcntl.LOCK_SH)
@@ -270,12 +257,16 @@ sys.stdout.write("locked\n")
 sys.stdout.flush()
 time.sleep(60)
 PY
-lease_pid=$!
-while [[ ! -s "$tmpdir/lease.ready" ]]; do sleep 0.02; done
+  lease_pid=$!
+  while [[ ! -s "$tmpdir/lease.ready" ]]; do sleep 0.02; done
+}
+
+fourth_ok=$(cat "$fourth_heap.ok")
+hold_lease "$family_dir.lease"
 (cd "$fourth" && "$HOLBUILD_BIN" gc --clean-only --days 0) > "$tmpdir/clean-leased.log" 2>&1 \
-  || { kill "$lease_pid" 2>/dev/null || true; cat "$tmpdir/clean-leased.log" >&2; exit 1; }
-kill "$lease_pid" 2>/dev/null || true
-wait "$lease_pid" 2>/dev/null || true
+  || { cat "$tmpdir/clean-leased.log" >&2; exit 1; }
+cleanup_pids TERM "$lease_pid"
+lease_pid=
 [[ -e "$stored" ]] || { echo "clean-only gc removed a leased store family" >&2; exit 1; }
 
 mkdir -p "$(dirname "$fourth_heap")"
@@ -304,21 +295,11 @@ touch -d '3 hours ago' "$linked_big"
 touch -d '2 hours ago' "$orphan_leased"
 touch -d '1 hour ago' "$orphan_old"
 
-rm -f "$tmpdir/lease.ready"
-python3 - "$orphan_leased.lease" <<'PY' > "$tmpdir/lease.ready" &
-import fcntl, os, sys, time
-fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
-fcntl.lockf(fd, fcntl.LOCK_SH)
-sys.stdout.write("locked\n")
-sys.stdout.flush()
-time.sleep(60)
-PY
-lease_pid=$!
-while [[ ! -s "$tmpdir/lease.ready" ]]; do sleep 0.02; done
+hold_lease "$orphan_leased.lease"
 (cd "$second" && "$HOLBUILD_BIN" build BTheory) > "$tmpdir/cap-sweep.log" 2>&1 \
-  || { kill "$lease_pid" 2>/dev/null || true; cat "$tmpdir/cap-sweep.log" >&2; exit 1; }
-kill "$lease_pid" 2>/dev/null || true
-wait "$lease_pid" 2>/dev/null || true
+  || { cat "$tmpdir/cap-sweep.log" >&2; exit 1; }
+cleanup_pids TERM "$lease_pid"
+lease_pid=
 
 [[ ! -e "$orphan_old" ]] || { echo "cap sweep kept the oldest unlinked family over budget" >&2; exit 1; }
 [[ -e "$orphan_old.lease" ]] || { echo "cap sweep removed the evicted family's lease file" >&2; exit 1; }

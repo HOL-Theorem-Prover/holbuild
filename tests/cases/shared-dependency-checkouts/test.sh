@@ -7,9 +7,6 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
 
-# Git dependencies are checked out once per cache, read-only, and linked from
-# each project's .holbuild/src; cache GC collects checkouts like toolchains.
-
 tmpdir=$(make_temp_dir)
 holder=
 cleanup() {
@@ -22,6 +19,15 @@ cleanup() {
 trap cleanup EXIT
 
 fail() { echo "$*" >&2; exit 1; }
+
+run() {
+  local dir=$1 name=$2 failure=$3
+  shift 3
+  (cd "$dir" && "$HOLBUILD_BIN" "$@") > "$tmpdir/$name.log" 2>&1 || {
+    cat "$tmpdir/$name.log" >&2
+    fail "$failure"
+  }
+}
 
 # snapshot DIR: every entry's path, mode and modification time.
 snapshot() {
@@ -40,12 +46,7 @@ age() { python3 -c 'import os, sys, time; t = time.time() - float(sys.argv[1]) *
 
 checkout_of() { printf '%s/git/checkouts/%s-%s-v2' "$HOLBUILD_CACHE" "$(printf %s "$1" | sha1sum | cut -d' ' -f1)" "$2"; }
 
-# A real build against a theory in a git dependency writes nothing into the
-# shared checkout: the dependency's declared extra outputs, an SML source among
-# them, go under each consuming project's .holbuild, whether its theory is
-# built or restored from the cache.  Other theories read one of them as an
-# extra input, by its path and through its directory.  The dependency's members overlap, so discovery reaches its
-# generated source twice.
+# Overlapping dependency members let discovery reach the generated source twice.
 use_case_cache "$tmpdir/cache"
 dep=$tmpdir/dep
 mkdir -p "$dep/src"
@@ -116,12 +117,8 @@ echo 'structure GUse = struct val y = GenML.x end' > "$dep/src/GUse.sml"
 dep_rev=$(init_git_repo "$dep")
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-{
-  write_schema2_prelude
-  printf '[project]\nname = "user"\n\n[build]\nmembers = ["src"]\n\n'
-  printf '[dependencies.dep]\ngit = "%s"\nrev = "%s"\n' "$dep" "$dep_rev"
-} > "$project/holproject.toml"
+write_simple_project "$project" user
+printf '\n[dependencies.dep]\ngit = "%s"\nrev = "%s"\n' "$dep" "$dep_rev" >> "$project/holproject.toml"
 cat > "$project/src/UScript.sml" <<'SML'
 fun holbuild_extra_outputs (_ : string list) = ();
 val () = holbuild_extra_outputs ["results/U.txt"];
@@ -143,7 +140,6 @@ require_file "$checkout/src/DScript.sml"
 [[ -z $(find "$checkout" -type f -perm -u=w) ]] || fail "shared checkout has writable files"
 if (echo edit >> "$project/.holbuild/src/dep/src/DScript.sml") 2> /dev/null; then fail "edited a shared checkout file in place"; fi
 before=$(snapshot "$checkout")
-# require_outputs PROJECT: the dependency's and the project's extra outputs.
 require_outputs() {
   require_grep "dep result" "$1/.holbuild/packages/dep/extra-outputs/src/results/D.txt"
   require_file "$1/.holbuild/packages/dep/extra-outputs/src/DGenML.sml"
@@ -151,19 +147,13 @@ require_outputs() {
   require_grep "read dep result" "$1/.holbuild/packages/dep/extra-outputs/src/out/F.txt"
   require_grep "user result 43" "$1/src/results/U.txt"
 }
-(cd "$project" && "$HOLBUILD_BIN" build) > "$tmpdir/build.log" 2>&1 || { cat "$tmpdir/build.log" >&2; fail "build failed"; }
+run "$project" build "build failed" build
 require_outputs "$project"
 [[ $(snapshot "$checkout") == "$before" ]] || fail "build wrote into the shared checkout"
-(cd "$project" && "$HOLBUILD_BIN" --verbose build) > "$tmpdir/rebuild.log" 2>&1 || { cat "$tmpdir/rebuild.log" >&2; fail "rebuild failed"; }
+run "$project" rebuild "rebuild failed" --verbose build
 require_grep "UTheory is up to date" "$tmpdir/rebuild.log"
 
-# A second project directory links to the same checkout instead of cloning,
-# and restores the dependency's theory and its outputs from the cache.  An
-# output of its own that exists with no claim, as in a copied project, is
-# taken over and replaced.  Its record from
-# 0.14.64 of outputs in the dependency's sources, here files the checkout
-# tracks, is dropped without removing them, whether or not their claims
-# survived.
+# Seed the copy with 0.14.64 records that name files tracked by the dependency.
 (cd "$tmpdir/copy" && "$HOLBUILD_BIN" clean DTheory) > /dev/null
 require_file "$tmpdir/copy/.holbuild/packages/dep/extra-outputs.source"
 record=$(grep -l 'results/D.txt' "$project"/.holbuild/extra-outputs/actions/*.outputs)
@@ -183,7 +173,7 @@ printf 'holbuild-extra-output-owner-v1\n%s\npath %s\n' "$(sed -n 2p "$record")" 
   fail "second project made another checkout"
 mkdir -p "$tmpdir/copy/src/results"
 echo stray > "$tmpdir/copy/src/results/U.txt"
-(cd "$tmpdir/copy" && "$HOLBUILD_BIN" build) > "$tmpdir/copy-build.log" 2>&1 || { cat "$tmpdir/copy-build.log" >&2; fail "second build failed"; }
+run "$tmpdir/copy" copy-build "second build failed" build
 require_grep "DTheory restored from cache" "$tmpdir/copy-build.log"
 require_grep "UTheory restored from cache" "$tmpdir/copy-build.log"
 require_outputs "$tmpdir/copy"
@@ -193,7 +183,7 @@ require_outputs "$tmpdir/copy"
 # A source in the extra-output directory that no theory of the dependency
 # declares, say from an older pin, is not the dependency's.
 echo 'structure DUse = struct val y = 0 end' > "$tmpdir/copy/.holbuild/packages/dep/extra-outputs/src/DUse.sml"
-(cd "$tmpdir/copy" && "$HOLBUILD_BIN" --verbose build) > "$tmpdir/copy-stale.log" 2>&1 || { cat "$tmpdir/copy-stale.log" >&2; fail "build with a stale output failed"; }
+run "$tmpdir/copy" copy-stale "build with a stale output failed" --verbose build
 require_grep "UTheory is up to date" "$tmpdir/copy-stale.log"
 
 # A plan record notices a generated source appearing in the extra-output
@@ -206,11 +196,11 @@ open HolKernel Parse boolLib bossLib;
 val _ = new_theory "T";
 val _ = export_theory();
 SML
-(cd "$tmpdir/copy" && "$HOLBUILD_BIN" build) > "$tmpdir/copy-t.log" 2>&1 || { cat "$tmpdir/copy-t.log" >&2; fail "build of T failed"; }
+run "$tmpdir/copy" copy-t "build of T failed" build
 require_grep "TTheory built" "$tmpdir/copy-t.log"
 require_grep "y=1" "$tmpdir/copy/src/T.txt"
 echo 'structure GenML = struct val x = 2 end' > "$tmpdir/copy/.holbuild/packages/dep/extra-outputs/src/GenML.sml"
-(cd "$tmpdir/copy" && "$HOLBUILD_BIN" build) > "$tmpdir/copy-t2.log" 2>&1 || { cat "$tmpdir/copy-t2.log" >&2; fail "rebuild of T failed"; }
+run "$tmpdir/copy" copy-t2 "rebuild of T failed" build
 require_grep "GUse built" "$tmpdir/copy-t2.log"
 require_grep "y=2" "$tmpdir/copy/src/T.txt"
 
@@ -222,7 +212,7 @@ git -C "$dep" add src/more.txt
 git -C "$dep" commit -q --no-gpg-sign -m more
 dep_rev2=$(git -C "$dep" rev-parse HEAD)
 sed -i "s/$dep_rev/$dep_rev2/" "$tmpdir/copy/holproject.toml"
-(cd "$tmpdir/copy" && "$HOLBUILD_BIN" build) > "$tmpdir/copy-repin.log" 2>&1 || { cat "$tmpdir/copy-repin.log" >&2; fail "build after a repin failed"; }
+run "$tmpdir/copy" copy-repin "build after a repin failed" build
 require_grep "y=1" "$tmpdir/copy/src/T.txt"
 require_outputs "$tmpdir/copy"
 
@@ -233,7 +223,7 @@ mkdir -p "$tmpdir/dep-override/src/results"
 echo "stray result" > "$tmpdir/dep-override/src/results/D.txt"
 echo stray > "$tmpdir/dep-override/src/results/P.txt"
 printf '[overrides.dep]\npath = "../dep-override"\n' > "$tmpdir/over/.holconfig.toml"
-(cd "$tmpdir/over" && "$HOLBUILD_BIN" build) > "$tmpdir/over.log" 2>&1 || { cat "$tmpdir/over.log" >&2; fail "build with an overridden dependency failed"; }
+run "$tmpdir/over" over "build with an overridden dependency failed" build
 require_outputs "$tmpdir/over"
 for reader in E F; do
   if grep -q P.txt "$tmpdir/over/.holbuild/packages/dep/extra-outputs/src/out/$reader.txt"; then
