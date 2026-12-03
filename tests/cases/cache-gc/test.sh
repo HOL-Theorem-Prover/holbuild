@@ -11,11 +11,32 @@ tmpdir=$(make_temp_dir)
 holder=
 legacy_holder=
 cleanup() {
-  if [[ -n $holder ]]; then kill "$holder" 2>/dev/null || true; wait "$holder" 2>/dev/null || true; fi
-  if [[ -n $legacy_holder ]]; then kill "$legacy_holder" 2>/dev/null || true; wait "$legacy_holder" 2>/dev/null || true; fi
+  cleanup_pids TERM "$holder" "$legacy_holder"
   chmod -R u+w "$tmpdir" 2>/dev/null || true; rm -rf "$tmpdir"
 }
 trap cleanup EXIT
+
+hold_action_lock() {
+  local pid_var=$1 lock=$2 ready=$3
+  python3 -c '
+import fcntl, sys, time
+with open(sys.argv[1], "r+") as lock:
+    fcntl.lockf(lock, fcntl.LOCK_EX)
+    open(sys.argv[2], "w").close()
+    time.sleep(120)
+' "$lock" "$ready" &
+  printf -v "$pid_var" '%s' "$!"
+  for _ in {1..100}; do
+    [[ -e "$ready" ]] && break
+    sleep 0.1
+  done
+  require_file "$ready"
+}
+
+run_gc_progress() {
+  env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_CACHE="$1" HOLBUILD_TEST_GC_PROGRESS_INTERVAL=0 \
+    "$HOLBUILD_BIN" gc --cache-only
+}
 
 cache=$tmpdir/cache
 mkdir -p "$cache/tmp/oldtmp" "$cache/blobs" "$cache/actions/live" "$cache/actions/old" "$cache/actions/nomani" "$cache/actions/fresh-nomani" "$cache/actions/old/nested/dir" "$cache/locks/action-stale.lock"
@@ -39,18 +60,8 @@ touch -d '10 days ago' \
   "$cache/locks/action-held.lock" \
   "$cache/locks/action-stale.lock"
 
-python3 -c '
-import fcntl, os, sys, time
-with open(sys.argv[1], "r+") as lock:
-    fcntl.lockf(lock, fcntl.LOCK_EX)
-    open(sys.argv[2], "w").close()
-    time.sleep(120)
-' "$cache/locks/action-held.lock" "$tmpdir/legacy-held-ready" &
-legacy_holder=$!
-for _ in $(seq 100); do [[ -e "$tmpdir/legacy-held-ready" ]] && break; sleep 0.1; done
-require_file "$tmpdir/legacy-held-ready"
+hold_action_lock legacy_holder "$cache/locks/action-held.lock" "$tmpdir/legacy-held-ready"
 
-# Sharded action locks: GC unlinks stale ones nobody holds.
 mkdir -p "$cache/action-locks/ab"
 : > "$cache/action-locks/ab/ab-held.lock"
 : > "$cache/action-locks/ab/ab-stale.lock"
@@ -62,19 +73,9 @@ mkdir -p "$tmpdir/outside"
 touch -d '10 days ago' "$tmpdir/outside/outside.lock"
 ln -s "$tmpdir/outside" "$cache/action-locks/cd"
 ln -s "$tmpdir/outside/outside.lock" "$cache/action-locks/ab/ab-link.lock"
-python3 -c '
-import fcntl, os, sys, time
-with open(sys.argv[1], "r+") as lock:
-    fcntl.lockf(lock, fcntl.LOCK_EX)
-    open(sys.argv[2], "w").close()
-    time.sleep(120)
-' "$cache/action-locks/ab/ab-held.lock" "$tmpdir/held-ready" &
-holder=$!
-for _ in $(seq 100); do [[ -e "$tmpdir/held-ready" ]] && break; sleep 0.1; done
-require_file "$tmpdir/held-ready"
+hold_action_lock holder "$cache/action-locks/ab/ab-held.lock" "$tmpdir/held-ready"
 
-env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_CACHE="$cache" HOLBUILD_TEST_GC_PROGRESS_INTERVAL=0 \
-  "$HOLBUILD_BIN" gc --cache-only > "$tmpdir/cache-gc.log" 2>&1
+run_gc_progress "$cache" > "$tmpdir/cache-gc.log" 2>&1
 
 require_file "$cache/blobs/live"
 [[ $(stat -c %Y "$cache/blobs/live") -gt $(date -d '1 day ago' +%s) ]] ||
@@ -96,49 +97,33 @@ require_grep 'cache gc: locks:' "$tmpdir/cache-gc.log"
 
 kill "$legacy_holder"; wait "$legacy_holder" 2>/dev/null || true
 legacy_holder=
-env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_CACHE="$cache" HOLBUILD_TEST_GC_PROGRESS_INTERVAL=0 \
-  "$HOLBUILD_BIN" gc --cache-only > "$tmpdir/drain-gc.log" 2>&1
+run_gc_progress "$cache" > "$tmpdir/drain-gc.log" 2>&1
 [[ ! -e "$cache/locks/action-held.lock" ]] || { echo "held action lock survived after release" >&2; exit 1; }
 if [[ $(stat -c %h "$cache/locks") -eq 2 ]]; then
 [[ -s "$cache/locks/gc.lock" ]] || { echo "flat lock drain marker missing" >&2; exit 1; }
-env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_CACHE="$cache" HOLBUILD_TEST_GC_PROGRESS_INTERVAL=0 \
-  "$HOLBUILD_BIN" gc --cache-only > "$tmpdir/post-drain-gc.log" 2>&1
+run_gc_progress "$cache" > "$tmpdir/post-drain-gc.log" 2>&1
 ! grep -q 'cache gc: locks:' "$tmpdir/post-drain-gc.log" ||
   { echo "GC scanned drained legacy lock directory" >&2; exit 1; }
 : > "$cache/locks/action-marker-check.lock"
-env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_CACHE="$cache" HOLBUILD_TEST_GC_PROGRESS_INTERVAL=0 \
-  "$HOLBUILD_BIN" gc --cache-only > "$tmpdir/marker-check-gc.log" 2>&1
+run_gc_progress "$cache" > "$tmpdir/marker-check-gc.log" 2>&1
 require_file "$cache/locks/action-marker-check.lock"
 ! grep -q 'cache gc: locks:' "$tmpdir/marker-check-gc.log" ||
   { echo "GC scanned after the drained marker" >&2; exit 1; }
 rm "$cache/locks/action-marker-check.lock"
 
-# A new obsolete action-lock directory changes locks/ link count and must make
-# the flat-lock stage run again despite the drained marker. A held flat lock
-# in that rescan clears the marker so a later pass cannot skip it.
+# A subdirectory changes the link count and invalidates the drained marker.
 mkdir "$cache/locks/action-obsolete-dir"
 touch -d '10 days ago' "$cache/locks/action-obsolete-dir"
 : > "$cache/locks/action-held-rescan.lock"
-python3 -c '
-import fcntl, os, sys, time
-with open(sys.argv[1], "r+") as lock:
-    fcntl.lockf(lock, fcntl.LOCK_EX)
-    open(sys.argv[2], "w").close()
-    time.sleep(120)
-' "$cache/locks/action-held-rescan.lock" "$tmpdir/legacy-rescan-held-ready" &
-legacy_holder=$!
-for _ in $(seq 100); do [[ -e "$tmpdir/legacy-rescan-held-ready" ]] && break; sleep 0.1; done
-require_file "$tmpdir/legacy-rescan-held-ready"
-env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_CACHE="$cache" HOLBUILD_TEST_GC_PROGRESS_INTERVAL=0 \
-  "$HOLBUILD_BIN" gc --cache-only > "$tmpdir/subdir-gc.log" 2>&1
+hold_action_lock legacy_holder "$cache/locks/action-held-rescan.lock" "$tmpdir/legacy-rescan-held-ready"
+run_gc_progress "$cache" > "$tmpdir/subdir-gc.log" 2>&1
 [[ ! -e "$cache/locks/action-obsolete-dir" ]] || { echo "obsolete action-lock directory survived" >&2; exit 1; }
 require_file "$cache/locks/action-held-rescan.lock"
 [[ ! -s "$cache/locks/gc.lock" ]] || { echo "drain marker survived a rescan with a held lock" >&2; exit 1; }
 require_grep 'cache gc: locks:' "$tmpdir/subdir-gc.log"
 kill "$legacy_holder"; wait "$legacy_holder" 2>/dev/null || true
 legacy_holder=
-env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_CACHE="$cache" HOLBUILD_TEST_GC_PROGRESS_INTERVAL=0 \
-  "$HOLBUILD_BIN" gc --cache-only > "$tmpdir/rescan-drain-gc.log" 2>&1
+run_gc_progress "$cache" > "$tmpdir/rescan-drain-gc.log" 2>&1
 [[ ! -e "$cache/locks/action-held-rescan.lock" ]] || { echo "rescan-held action lock survived after release" >&2; exit 1; }
 [[ -s "$cache/locks/gc.lock" ]] || { echo "drain marker missing after rescan lock release" >&2; exit 1; }
 fi
@@ -170,8 +155,7 @@ chmod u+w "$cache/locks"
 # Once the legacy live blob is healed, no manifest needs reading. The regular
 # lock files also need no scan on filesystems with conventional link counts.
 chmod a-r "$cache/actions/live/manifest"
-env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_CACHE="$cache" HOLBUILD_TEST_GC_PROGRESS_INTERVAL=0 \
-  "$HOLBUILD_BIN" gc --cache-only > "$tmpdir/fast-gc.log" 2>&1
+run_gc_progress "$cache" > "$tmpdir/fast-gc.log" 2>&1
 chmod u+r "$cache/actions/live/manifest"
 require_file "$cache/blobs/live"
 if [[ $(stat -c %h "$cache/locks") -eq 2 ]]; then
@@ -271,6 +255,7 @@ fi
 require_grep "cache gc already running" "$tmpdir/live-gc.log"
 kill "$holder" 2>/dev/null || true
 wait "$holder" 2>/dev/null || true
+holder=
 env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_CACHE="$live_cache" "$HOLBUILD_BIN" gc --cache-only > "$tmpdir/live-gc-after-kill.log"
 [[ ! -e "$live_cache/locks/gc.lock.owner" ]] || { echo "cache gc lock owner survived after retry" >&2; exit 1; }
 
@@ -308,16 +293,14 @@ make_progress_cache() {
 }
 progress_cache=$tmpdir/progress-cache
 make_progress_cache "$progress_cache"
-env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_CACHE="$progress_cache" HOLBUILD_TEST_GC_PROGRESS_INTERVAL=0 \
-  "$HOLBUILD_BIN" gc --cache-only > "$tmpdir/progress.log" 2>&1
+run_gc_progress "$progress_cache" > "$tmpdir/progress.log" 2>&1
 require_grep "cache gc: blobs: 1/20 scanned, 1 removed" "$tmpdir/progress.log"
 require_grep "cache gc: blobs: 20/20 scanned, 20 removed" "$tmpdir/progress.log"
 first_progress=$(grep -n "cache gc: blobs:" "$tmpdir/progress.log" | head -n 1 | cut -d: -f1)
 summary=$(grep -n "cache gc: removed" "$tmpdir/progress.log" | cut -d: -f1)
 [[ $first_progress -lt $summary ]] || { echo "GC progress was not reported before completion" >&2; exit 1; }
 make_progress_cache "$progress_cache"
-env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_CACHE="$progress_cache" HOLBUILD_TEST_GC_PROGRESS_INTERVAL=0 \
-  "$HOLBUILD_BIN" gc --cache-only > "$tmpdir/progress.out" 2> /dev/null
+run_gc_progress "$progress_cache" > "$tmpdir/progress.out" 2> /dev/null
 [[ $(wc -l < "$tmpdir/progress.out") -eq 1 ]] || { echo "GC progress leaked onto stdout" >&2; exit 1; }
 require_grep "blobs=20 " "$tmpdir/progress.out"
 
@@ -344,7 +327,6 @@ require_grep "failed to remove cache path: .*$fail_cache/tmp/stuck/ro/file" "$tm
 env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_CACHE="$fail_cache" "$HOLBUILD_BIN" gc --cache-only > "$tmpdir/fail-retry.log"
 require_grep "removed tmp=1 " "$tmpdir/fail-retry.log"
 
-# --quiet turns progress off.
 make_progress_cache "$progress_cache"
 env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_CACHE="$progress_cache" HOLBUILD_TEST_GC_PROGRESS_INTERVAL=0 \
   "$HOLBUILD_BIN" --quiet gc --cache-only > "$tmpdir/quiet-progress.out" 2> "$tmpdir/quiet-progress.err"
@@ -400,7 +382,6 @@ fi
 make_progress_cache "$progress_cache"
 mkdir -p "$progress_cache/hol-toolchains/.trash/interrupted/hol"
 : > "$progress_cache/hol-toolchains/.trash/interrupted/hol/file"
-env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_CACHE="$progress_cache" HOLBUILD_TEST_GC_PROGRESS_INTERVAL=0 \
-  "$HOLBUILD_BIN" gc --cache-only > "$tmpdir/trash.out" 2> "$tmpdir/trash.err"
+run_gc_progress "$progress_cache" > "$tmpdir/trash.out" 2> "$tmpdir/trash.err"
 require_grep "cache gc: toolchain-trash: 1/1 scanned, 1 removed" "$tmpdir/trash.err"
 [[ ! -e "$progress_cache/hol-toolchains/.trash/interrupted" ]] || { echo "toolchain trash survived GC" >&2; exit 1; }

@@ -13,16 +13,7 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "autogcwiring"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" autogcwiring
 cat > "$project/src/AScript.sml" <<'SML'
 Theory A
 Theorem a_thm: T
@@ -91,7 +82,7 @@ require_untouched "$tmpdir/disabled.log"
 
 write_config
 echo "(* edit *)" >> "$project/src/AScript.sml"
-(cd "$project" && HOLBUILD_AUTO_GC=0 "$HOLBUILD_BIN" build ATheory) > "$tmpdir/env-disabled.log" 2>&1
+HOLBUILD_AUTO_GC=0 run_holbuild "$tmpdir/env-disabled.log" build ATheory
 require_untouched "$tmpdir/env-disabled.log"
 
 run_holbuild "$tmpdir/export.log" export --build -o "$tmpdir/a.hbx" ATheory
@@ -108,7 +99,6 @@ run_holbuild "$tmpdir/reimport.log" import "$tmpdir/a.hbx"
 [[ -d $project/.holbuild/stage/young ]] || { echo "young staging directory removed" >&2; exit 1; }
 ! grep -q "automatic" "$tmpdir/reimport.log" || { echo "automatic gc ran again without new work:" >&2; cat "$tmpdir/reimport.log" >&2; exit 1; }
 
-# --quiet collects without the report.
 plant_residue
 echo "(* edit *)" >> "$project/src/AScript.sml"
 run_holbuild "$tmpdir/quiet.log" --quiet build ATheory

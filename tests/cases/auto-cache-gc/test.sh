@@ -29,10 +29,6 @@ auto_gc() {
   require_grep "auto-gc-returned" "$log"
 }
 
-require_no_grep() {
-  ! grep -q "$1" "$2" || { echo "unexpected '$1' in $2:" >&2; cat "$2" >&2; exit 1; }
-}
-
 require_journal() {
   local cache=$1 expected=$2 actual
   actual=$(tr '\n' ' ' < "$cache/locks/gc-growth.journal")
@@ -64,7 +60,6 @@ auto_gc "$clean" 10 "$tmpdir/clean.log"
 require_no_grep "automatic" "$tmpdir/clean.log"
 require_journal "$clean" 0
 
-# Below the threshold: nothing runs.
 below=$tmpdir/below
 make_cache "$below" 6
 auto_gc "$below" 10 "$tmpdir/below.log"
