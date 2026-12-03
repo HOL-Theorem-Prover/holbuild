@@ -308,10 +308,10 @@ def main() -> None:
                 break
             if protect_first:
                 with phases.timed("lease"):
-                    refused = not protection.set(enabled=True, timeout=5)
-                if refused:
-                    with phases.timed("lease"):
+                    if protection.blocked:
                         unprotect()
+                    ready = protection.reacquire()
+                if not ready:
                     with phases.timed("idle"):
                         drain.stop.wait(CLAIM_RETRY_SECONDS)
                     continue
@@ -345,11 +345,11 @@ def main() -> None:
                 unavailable = True
             idle_since = time.monotonic()
             spell_over = protection.spells and time.monotonic() - protection.since > PROTECTED_SPELL_SECONDS
-            if protection.on is not False and (unavailable or spell_over):
+            if protection.blocked or (protection.on is not False and (unavailable or spell_over)):
                 with phases.timed("lease"):
                     unprotect()
-                protect_first = not unavailable
-                if protect_first:
+                protect_first = protection.blocked or not unavailable
+                if protect_first and not protection.blocked:
                     with phases.timed("idle"):
                         drain.stop.wait(SPELL_GAP_SECONDS)
             else:
