@@ -161,6 +161,7 @@ use "sml/command_summary.sml";
 use "sml/resubmit_record.sml";
 use "sml/remote/build_follow.sml";
 use "sml/remote/build_recovery.sml";
+use "sml/remote/build.sml";
 use "sml/commands.sml";
 use "sml/complete.sml";
 
