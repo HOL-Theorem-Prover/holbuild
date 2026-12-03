@@ -329,8 +329,8 @@ their metadata stay as they were. Outputs that are up to date or would be cut
 off, and a local cache entry whose `.dat` records the parent outputs installed
 here, pass it without a build; an entry only the remote cache holds isn't
 fetched, and with `--remote-exec` a worker checks it. What it loads is built
-and cached as usual, and a failed proof still saves its failed prefix, from
-which the next build or check resumes. It excludes `--emit-output-hashes`,
+and cached as usual. The next build or check can resume from any failed prefix
+the check saves. It excludes `--emit-output-hashes`,
 `--trknl` and `--repl-on-failure`, and with `--remote-exec`, `--detach` and
 `--attach`: a check takes its verdicts from the batch it submits and follows.
 
@@ -1093,9 +1093,10 @@ theory.
 By default, `holbuild` instruments modern theorem and explicit termination
 proofs in the root package and executes them as proof steps. This gives better
 failure locations, per-step tactic timeouts, and optional traces. Theorem proofs
-without proof execution attributes also support failed-prefix checkpoints;
-termination proofs currently replay from the preceding clean
-definition/theorem/dependency checkpoint.
+without proof execution attributes also support failed-prefix checkpoints.
+When a failed proof changes the HOL theory, holbuild keeps only its previously
+accepted failed prefix, if there is one. Termination proofs currently replay
+from the preceding clean definition/theorem/dependency checkpoint.
 
 A failed termination proof reports its definition, proof source and termination
 goal. Once the definition succeeds, that goal is cleared so a later error in the
@@ -1174,10 +1175,11 @@ holbuild build --skip-checkpoints MyTheory
 - `--heavy-tactic-timeout SECONDS` sets the timeout of steps containing
   `metis_tac`, `METIS_TAC` or `BV_DECIDE_TAC` instead; `0` leaves them
   untimed. It applies only where steps are timed at all.
-  A step that times out runs once more with half the timeout; if that
-  finishes, the step passes and the theory's build log says so
-  (`holbuild tactic timeout retry passed: ...`). Otherwise it fails the build,
-  even inside `TRY` or an `ORELSE` alternative.
+  A timed-out step retries once at half the timeout if the HOL theory stays
+  unchanged during the first attempt. A successful retry lets the proof
+  continue and appears in the theory's build log
+  (`holbuild tactic timeout retry passed: ...`). A timeout that remains fails
+  the build, even inside `TRY` or an `ORELSE` alternative.
 - `--proof-scope root|all` (also `--proof-scope=root|all`) selects which
   theories receive proof instrumentation and the invocation's timeout. `root`
   is the default. `all` includes dependency theories in the selected build
@@ -1220,7 +1222,7 @@ holbuild build --skip-checkpoints MyTheory
   there are none of those either) save them as they run: the
   `deps_loaded` checkpoint and theorem and declaration contexts, unless a
   local parallel build pipelines one (below) that it didn't name. Any other
-  theory saves a checkpoint only when one of its proofs fails or times out:
+  theory can save a checkpoint only when one of its proofs fails or times out:
   the failed proof's prefix, which the next build resumes from. A theory that
   passes is then not slowed by saving checkpoints nobody will resume from,
   though editing it later loads its ancestors again. `--all-checkpoints`,
