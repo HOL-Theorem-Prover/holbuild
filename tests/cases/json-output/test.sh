@@ -13,17 +13,7 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "json-output"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" json-output
 
 cat > "$project/src/JScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;

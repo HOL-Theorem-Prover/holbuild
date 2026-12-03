@@ -128,16 +128,7 @@ PYTEST
 grep -q "parent-hash parser unit tests passed" "$tmpdir/parent-hash-parser-test.log"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "parenthash"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" parenthash
 cat > "$project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -306,15 +297,8 @@ require_grep "BTheory built" "$replaced_child_log"
 # theory parent.  Such a dependency must not invalidate BTheory on every run
 # or make its cache entry unusable.
 ordering_project=$tmpdir/ordering-project
-mkdir -p "$ordering_project/src"
-cat > "$ordering_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "ordering-parent-hash"
-
-[build]
-members = ["src"]
+write_simple_project "$ordering_project" ordering-parent-hash
+cat >> "$ordering_project/holproject.toml" <<'TOML'
 
 [actions.BTheory]
 deps = ["ATheory"]
@@ -366,16 +350,7 @@ PY
 # .dat.  The restored child must be rejected and rebuilt, also when the parent
 # is reached only through an ML library (C loads Helper, which loads A).
 nondet_project=$tmpdir/nondet-project
-mkdir -p "$nondet_project/src"
-cat > "$nondet_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "nondet-parent-hash"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$nondet_project" nondet-parent-hash
 cat > "$nondet_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -424,7 +399,6 @@ if grep -q "cache entry already exists with different outputs" "$nondet_child_lo
   exit 1
 fi
 
-# Check both the combined parent/policy miss above and a parent-only miss.
 for pass in 1 2; do
   rm "$nondet_project/.holbuild/obj/src/"{B,C}Theory.dat
   (cd "$nondet_project" && HOLBUILD_CACHE_TRACE=1 "$HOLBUILD_BIN" build BTheory CTheory) > "$tmpdir/nondet-restored.log" 2>&1
@@ -544,7 +518,6 @@ if grep -q "BTheory built" "$persisted_log"; then
 fi
 [[ ! -e "$remote_control/ac-stale-$ac_b" ]] || {
   echo "the build didn't ask the cache to check its local copy of BTheory" >&2; exit 1; }
-# A build whose entries fit asks for no check.
 rm -f "$remote_control/no-cache-gets"
 fits_cache=$tmpdir/fallback-fits-cache
 link_hol_toolchain_cache "$fits_cache"

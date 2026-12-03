@@ -260,7 +260,7 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
       fun run_from_deps_checkpoint () =
         (ensure_source_checkpoint_parents ();
          Base.write_text generated_script (ProofSetup.instrumented_source NONE policy false (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations);
-         ProofSetup.deps_loaded_resume_message logical;
+         ProofSetup.checkpoint_resume_message logical ["from: deps-loaded checkpoint"];
          resume_steps := [("resdepsn", 1)];
          {context = TheoryCache.HolState deps_loaded, files = [script_start], failure_checkpoints = [deps_loaded], failed_prefix_context = NONE})
       (* A theory that isn't a target saves no deps heap: its failed
@@ -278,7 +278,9 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
           val _ = ensure_source_checkpoint_parents ()
           val contexts = ProofSetup.deps_checkpoint_exists deps_loaded deps_key
           val _ = Base.write_text generated_script (ProofSetup.failed_prefix_resume_source policy contexts timeout_marker source_name source_text checkpoints declaration_checkpoints terminations checkpoint)
-          val _ = ProofSetup.failed_prefix_resume_message logical checkpoint step_count
+          val _ = ProofSetup.checkpoint_resume_message logical
+            ["from: failed-prefix checkpoint in " ^ #safe_name checkpoint,
+             "restoring proof-ir prefix with " ^ Int.toString step_count ^ " successful leaf steps"]
           val _ = resume_steps := [("resfpn", 1), ("resstepn", LargeInt.fromInt step_count),
                                    ("resboundary", LargeInt.fromInt (#boundary checkpoint))] @
                                   first_changed_byte path checkpoint
@@ -289,7 +291,9 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
         let
           val _ = ensure_source_checkpoint_parents ()
           val _ = Base.write_text generated_script (ProofSetup.instrumented_source NONE policy false (SOME timeout_marker) source_name source_text boundary checkpoints declaration_checkpoints terminations)
-          val _ = ProofSetup.source_context_resume_message logical (#source_file action) source_text kind safe_name boundary
+          val _ = ProofSetup.checkpoint_resume_message logical
+            ["from: " ^ kind ^ " checkpoint after " ^ safe_name,
+             "continuing at: " ^ ProofSetup.source_location_text (#source_file action) source_text boundary]
           val _ = resume_steps := [("resctxn", 1), ("resboundary", LargeInt.fromInt boundary)]
         in
           {context = TheoryCache.HolState path, files = [script_start], failure_checkpoints = failure_checkpoints @ [deps_loaded], failed_prefix_context = NONE}
@@ -302,7 +306,10 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
         if resumes andalso ProofSetup.proof_steps_enabled policy then
           ProofSetup.best_failed_prefix_checkpoint (ProofSetup.tactic_timeout policy) checkpoints
         else NONE
-      val replay = if resumes then ProofSetup.replay_candidate policy base checkpoints declaration_checkpoints else NONE
+      val replay =
+        if resumes then
+          ProofSetup.best_replay_candidate (ProofSetup.tactic_timeout policy) base checkpoints declaration_checkpoints
+        else NONE
     in
       case failed_prefix of
           SOME failed =>
@@ -400,6 +407,8 @@ fun install_theory_stage check_cancelled cache_allowed policy {stage, logical, s
     Base.remove_file (Storage.current_checkpoint_failure_log log_dir)
   end
 
+(* Callers prepare the stage before choosing the final dependency context,
+   so staged files here must not depend on parent outputs. *)
 fun prepare_theory_stage speculative check_only tc root (action : Base.theory_action) =
   let
     val stage_root = Storage.stage_root_at root (#input_key action)
@@ -458,9 +467,6 @@ fun take_preloaded_child () =
    thread: what to do before a child that preloads the theory's
    dependencies afresh, its first run's or a retry's. *)
 val fresh_preload_fill_tag : (unit -> unit) option Universal.tag = Universal.tag ()
-
-fun fill_before_fresh_preload () =
-  Option.app (fn fill => fill ()) (Option.join (Thread.getLocal fresh_preload_fill_tag))
 
 (* The preload offers its heap before running the script. Only the captured
    heap can be published as this action's own. *)
@@ -700,7 +706,8 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
         preloaded
     val _ =
       if not (Option.isSome attached) andalso fresh_preload then
-        (!Base.before_fresh_preload (); fill_before_fresh_preload ())
+        (!Base.before_fresh_preload ();
+         Option.app (fn fill => fill ()) (Option.join (Thread.getLocal fresh_preload_fill_tag)))
       else ()
     (* A speculative child runs no checkpoints, so it starts from the
        preload, which then also loads the runtime its deferred proofs use. *)
@@ -784,7 +791,7 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
             in
               (* A silent exit means a checkpoint saved after a source parse
                  error, which holbuild before 0.13.7 wrote. *)
-              if TheoryCache.hol_silent_exit_failure msg orelse
+              if Option.isSome (TheoryCache.hol_silent_exit_line msg) orelse
                  List.exists (fn marker => String.isSubstring marker failure_text)
                    ["failed-prefix checkpoint cannot rewind",
                     "failed-prefix checkpoint history does not match metadata",
@@ -928,7 +935,7 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
           let
             val failure_error = describe_failure msg
             val _ = ProofSetup.run_failure_repl tc policy theorem_checkpoints (#failure_checkpoints run_spec) deps_loaded stage
-            val _ = TheoryCache.cleanup_json_stage stage_root
+            val _ = if HolbuildStatus.json_mode () then Base.remove_tree stage_root else ()
           in
             raise failure_error
           end)
@@ -939,7 +946,8 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
         if HolbuildStatus.json_mode () then
           HolbuildStatus.message_stdout (Base.read_text build_log handle _ => "")
         else
-          (case TheoryCache.proof_trace_output log_dir stage of
+          (case TheoryCache.retained_or_ephemeral_output (HolbuildStatus.retain_debug_artifacts ())
+                  (TheoryCache.stage_build_output stage) (Storage.current_proof_trace_log log_dir) of
                NONE => ()
              | SOME output => HolbuildStatus.message_stdout ("proof step trace log: " ^ TheoryCache.captured_output_path output ^ "\n"))
       else ()
@@ -1006,7 +1014,7 @@ fun sml_like_manifests_current plan node =
     fun current output_suffix =
       let
         val path = Base.one_with_suffix output_suffix (#objects (Base.source_artifacts node))
-        val text = Base.manifest_text (sml_like_manifest_lines plan node (fn stem => stem))
+        val text = KV.render (sml_like_manifest_lines plan node (fn stem => stem))
       in
         List.all (fn path => Base.read_text path = text handle IO.Io _ => false)
                  [path, Base.hfs_remapped_path path]
@@ -1219,11 +1227,6 @@ fun metadata_core_lines checkpoint_policy proof_timeout plan keys input_key tool
     action_policy_lines plan node
   end
 
-fun metadata_text emit_output_hashes checkpoint_policy proof_timeout plan keys input_key toolchain_key node =
-  KV.render
-    (metadata_core_lines checkpoint_policy proof_timeout plan keys input_key toolchain_key node @
-     (if emit_output_hashes then output_hash_lines checkpoint_policy plan node else []))
-
 fun metadata_serves text = KV.find "proofs" (KV.lines text) <> SOME "cached"
 
 fun metadata_input_key_matches input_key text =
@@ -1254,16 +1257,12 @@ fun output_exists_for_node node path =
     | _ => Storage.file_exists path
 
 fun write_metadata emit_output_hashes checkpoint_policy proof_timeout project plan keys input_key toolchain_key node =
-  Base.write_text (TheoryCache.metadata_path project node)
-             (metadata_text emit_output_hashes checkpoint_policy proof_timeout plan keys input_key toolchain_key node)
+  Base.write_manifest (TheoryCache.metadata_path project node)
+    (metadata_core_lines checkpoint_policy proof_timeout plan keys input_key toolchain_key node @
+     (if emit_output_hashes then output_hash_lines checkpoint_policy plan node else []))
 
 fun metadata_has_parent_hashes lines =
   KV.find "parent_hashes" lines = SOME "v1"
-
-fun theory_parent_metadata_needs_refresh node text =
-  case #kind (HolbuildBuildPlan.source_of node) of
-      HolbuildSourceIndex.TheoryScript => not (metadata_has_parent_hashes (KV.lines text))
-    | _ => false
 
 fun parse_parent_dat_metadata_line line =
   let val prefix = "parent_dat="
@@ -1285,14 +1284,13 @@ fun metadata_parent_hashes lines =
     (Binarymap.mkDict String.compare)
     lines
 
-fun theory_parent_hash_recorded parent_hashes dep =
-  Binarymap.peek (parent_hashes, theory_name_from_logical (Base.logical_name dep)) <> NONE
-
 (* Action dependencies also express build ordering.  A theory dependency is a
    parent only when the exported .dat records it, so do not make an ordering-only
    edge invalidate an otherwise valid artifact. *)
 fun project_theory_parent_deps parent_hashes theory_deps =
-  List.filter (theory_parent_hash_recorded parent_hashes) theory_deps
+  List.filter
+    (fn dep => Binarymap.peek (parent_hashes, theory_name_from_logical (Base.logical_name dep)) <> NONE)
+    theory_deps
 
 fun same_theory_parent_deps left right =
   let
@@ -1325,9 +1323,6 @@ fun dat_parent_hashes_match dat_hash_cache plan node dat_path =
   in List.all (theory_parent_hash_matches dat_hash_cache parent_hashes)
               (project_theory_parent_deps parent_hashes (project_theory_deps plan node))
   end
-
-fun child_dat_parent_hashes_match dat_hash_cache plan node =
-  dat_parent_hashes_match dat_hash_cache plan node (#data_path (Base.theory_outputs node))
 
 fun metadata_parent_hashes_match dat_hash_cache plan node text =
   let
@@ -1364,7 +1359,7 @@ fun theory_parent_hashes_match dat_hash_cache plan node metadata_text =
              HolbuildSourceIndex.TheoryScript =>
                (case metadata_text of
                     SOME text => metadata_parent_hashes_match dat_hash_cache plan node text
-                  | NONE => child_dat_parent_hashes_match dat_hash_cache plan node)
+                  | NONE => dat_parent_hashes_match dat_hash_cache plan node (#data_path (Base.theory_outputs node)))
            | _ => true)
         handle _ => false)
 
@@ -1383,7 +1378,8 @@ fun up_to_date_metadata dat_hash_cache allow_timeout_discrepancy checkpoint_poli
   else NONE
 
 fun metadata_needs_rewrite emit_output_hashes node text =
-  theory_parent_metadata_needs_refresh node text orelse
+  (#kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript andalso
+   not (metadata_has_parent_hashes (KV.lines text))) orelse
   emit_output_hashes orelse
   List.exists (String.isPrefix "output-sha256=") (KV.lines text)
 
@@ -1401,11 +1397,8 @@ fun up_to_date dat_hash_cache emit_output_hashes allow_timeout_discrepancy check
                true)
           | NONE => false)
 
-fun root_package_name project =
-  HolbuildProject.package_name (HolbuildProject.project_package project)
-
 fun root_package_node project node =
-  HolbuildBuildPlan.package node = root_package_name project
+  HolbuildBuildPlan.package node = HolbuildProject.root_package_name project
 
 fun force_target_node targets node =
   List.exists (fn target => target = HolbuildBuildPlan.logical_name node) targets

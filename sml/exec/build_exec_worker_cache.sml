@@ -30,7 +30,7 @@ fun checkpoint_cache_families families =
   List.map
     (fn ({base, mtime, bytes} : Checkpoints.checkpoint_family) =>
         {mtime = mtime,
-         evict = fn () => (Checkpoints.remove_checkpoint_family_base base;
+         evict = fn () => (Checkpoints.remove_checkpoint_family_base_without_store_eviction base;
                            if Checkpoints.checkpoint_family_root_exists base then NONE else SOME bytes)})
     families
 

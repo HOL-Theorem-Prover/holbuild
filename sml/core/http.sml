@@ -1,11 +1,6 @@
 structure HolbuildHttp =
 struct
 
-(* HTTP GET and PUT for the remote cache, through libcurl bound with Foreign.
-   Requests share one multi handle, which keeps connections open between
-   requests and the CA bundle it parsed, so only a connection's first request
-   pays for the TCP connect and TLS handshake, and only the first connection
-   for the CA bundle load. *)
 
 exception Error of string
 
@@ -77,8 +72,7 @@ in
   val fopen = buildCall2 (libc "fopen", (cString, cString), cPointer)
   val fclose = buildCall1 (libc "fclose", cPointer, cInt)
 
-  (* The OpenSSL 3 libcurl uses, if it does: not among `symbols`, since
-     setup goes on without it. *)
+  (* Resolve these separately so libcurl setup can succeed without OpenSSL 3. *)
   val crypto = getSymbol (loadLibraryIndirect (fn () => "libcrypto.so.3"))
   val openssl_fetches =
     map (fn name => buildCall3 (crypto name, (cPointer, cPointer, cPointer), cPointer))
@@ -89,21 +83,14 @@ in
 
   fun resolve_symbols () = List.app (ignore o symbolAsAddress) (!symbols)
 
-  (* libcurl's connection sockets are not close-on-exec, so without this
-     every child holbuild starts would inherit the open connections.  A
-     child started between libcurl's socket() and this callback still
-     inherits that one socket, and keeps it open until the child exits;
-     closing that window would need SOCK_CLOEXEC, which macOS lacks.  (The
-     wakeup pipe each multi handle creates is close-on-exec only from libcurl
-     8.10; a child holding it keeps no connection open.) *)
+  (* libcurl sockets lack close-on-exec until the callback runs. The socket-to-callback race
+     would require SOCK_CLOEXEC, which macOS lacks. *)
   val sockopt_cloexec =
     buildCallback3 ((cPointer, cInt, cInt), cInt)
       (fn (_, fd, _) =>
         (Posix.IO.setfd (Posix.FileSys.wordToFD (SysWord.fromInt fd), Posix.IO.FD.cloexec); 0))
 
-  (* Keeps in the byte at data the Content-Encoding of the latest response:
-     0 for none (or identity), 1 for zstd, 2 for any other.  Each response,
-     a redirect's included, starts with its status line. *)
+  (* Every response, including redirects, starts with a status line. Reset the encoding there. *)
   val header_encoding =
     buildCallback4 ((cPointer, cSize, cSize, cPointer), cSize)
       (fn (line, item_size, items, data) =>
@@ -127,8 +114,6 @@ in
         end
         handle _ => 0)
 
-  (* Keeps in the byte at data whether the latest response carried the header
-     X-Bazel-Remote-Refresh: 1 (1) or not (0). *)
   val header_refresh_mark =
     buildCallback4 ((cPointer, cSize, cSize, cPointer), cSize)
       (fn (line, item_size, items, data) =>
@@ -179,11 +164,8 @@ val CURL_GLOBAL_DEFAULT = 3
 val CURL_VERSION_ASYNCHDNS = 0wx80 : Word32.word
 val CURL_ERROR_SIZE = 0w256
 
-(* Seconds to wait for a connection, in both remote cache clients. *)
 val connect_timeout_seconds = 5
 
-(* The longest any transfer may take, in both remote cache clients, however
-   steadily it moves data. *)
 val max_transfer_seconds = 1800
 
 val deadline_tag : Time.time option Universal.tag = Universal.tag ()
@@ -252,12 +234,7 @@ fun fill_openssl_method_stores () =
 fun version_text number =
   String.concatWith "." (map (fn unit => Int.toString (number div unit mod 256)) [65536, 256, 1])
 
-(* Loads libcurl, checks that it can run transfers without blocking the GC,
-   and initialises it.  Must run before the process starts any other
-   thread: it resolves every foreign symbol this structure calls, fills
-   OpenSSL's method stores, and before libcurl 7.84 curl_global_init is not
-   thread-safe even against threads that never use curl.  Raises Error, or
-   Foreign.Foreign if libcurl can't be loaded. *)
+(* Resolve symbols and initialize libcurl before starting any request threads. *)
 fun setup {user} =
   let
     val _ = HolbuildOffline.require_online "initialize the HTTP client"
@@ -339,42 +316,26 @@ fun new_handle () : request_handle =
 
 val pool_mutex = Mutex.mutex ()
 
-(* The most requests in flight at once, and the most idle connections the
-   multi handle keeps.  A request holds a socket (two while it reconnects)
-   and its files, an idle connection a socket.  Poly/ML waits on streams
-   with select(), which aborts the process at a descriptor of 1024 or more,
-   so these stay well below that however many threads make requests at
-   once. *)
+(* Bound connections and files below Poly/ML's select() descriptor limit. *)
 val max_requests = 64
 
-(* The process's one multi handle, while the pump runs.  libcurl keeps the
-   parsed CA bundle, DNS answers and idle connections per multi handle, so
-   every request shares them: a burst of requests parses the bundle once,
-   not once per connection. *)
+(* The multi handle owns the reusable CA store and connections. *)
 val multi = ref Foreign.Memory.null
 
-(* The pump thread, while one runs; it is the only thread that calls
-   curl_multi_* other than curl_multi_wakeup, since a multi handle isn't
-   thread-safe. *)
+(* Only the pump calls curl_multi_* except for curl_multi_wakeup. *)
 val pump_thread : Thread.thread option ref = ref NONE
 
-(* Easy handles waiting for the pump to add them. *)
 val queued : Foreign.Memory.voidStar list ref = ref []
 
-(* Easy handles whose requests gave up on them, for the pump to stop. *)
 val aborting : Foreign.Memory.voidStar list ref = ref []
 
 datatype outcome = Code of int  (* CURLcode *)
                  | Raised of exn
 
-(* Transfers the pump has finished and removed, not yet collected by their
-   requests. *)
 val finished : (Foreign.Memory.voidStar * outcome) list ref = ref []
 
-(* The requests in flight: queued, running or finished. *)
 val in_flight = ref 0
 
-(* Broadcast when a transfer finishes or a request leaves. *)
 val pool_changed = ConditionVar.conditionVar ()
 
 (* Signalled when a handle is queued.  An idle pump waits on it rather than
@@ -382,11 +343,7 @@ val pool_changed = ConditionVar.conditionVar ()
    sleeping thread stops only when its sleep ends. *)
 val pump_wake = ConditionVar.conditionVar ()
 
-(* How long the pump keeps the multi handle with no request: well below the
-   cache server's own idle timeout, so it never holds a connection the
-   server has closed (left in CLOSE-WAIT until the process exits), and the
-   connections close in quiet stretches, such as a long local build, while
-   a burst of requests reuses them. *)
+(* Close idle sockets before the server does so they don't linger in CLOSE-WAIT. *)
 fun idle_timeout () =
   Time.fromMilliseconds
     (case Option.mapPartial LargeInt.fromString (OS.Process.getEnv "HOLBUILD_TEST_HTTP_IDLE_MS") of
@@ -401,13 +358,7 @@ fun with_pool_lock f =
   end
   handle e => (Mutex.unlock pool_mutex; raise e)
 
-(* Drives the transfers on m: adds queued handles, runs them, and hands
-   each finished one back to its request.  A foreign call keeps the ML
-   heap, so a GC waits for every thread inside one; the poll returns at
-   least every 20 ms, and at once when a request queues a handle.  DNS
-   can't block here: setup requires an asynchronous resolver.  With no
-   transfer for the idle timeout it closes m, and with it the connections,
-   and ends. *)
+(* Foreign calls hold up GC. Require async DNS and bound each poll to 20 ms. *)
 fun pump m =
   let
     val running = ref [] : Foreign.Memory.voidStar list ref
@@ -440,8 +391,6 @@ fun pump m =
         if not (null (!running)) orelse wait_for_work (Time.+ (Time.now (), idle_timeout ()))
         then SOME (!queued before queued := [], !aborting before aborting := [])
         else NONE)
-    (* Stops a running transfer its request gave up on, as a callback
-       aborting it would. *)
     fun stop easy =
       if List.exists (fn e => e = easy) (!running) then
         (mcheck "curl_multi_remove_handle" (multi_remove_handle (m, easy));
@@ -477,7 +426,6 @@ fun pump m =
       end
   end
 
-(* Waits for a place among the requests in flight. *)
 fun enter () =
   with_pool_lock (fn () =>
     let
@@ -491,7 +439,6 @@ fun enter () =
 fun leave () =
   with_pool_lock (fn () => (in_flight := !in_flight - 1; ConditionVar.broadcast pool_changed))
 
-(* The multi handle, starting it and its pump if none runs. *)
 fun current_multi () =
   if !multi <> Foreign.Memory.null then !multi
   else
@@ -517,8 +464,6 @@ fun uninterruptible f =
     handle e => (Thread.setAttributes saved; raise e)
   end
 
-(* Runs easy's transfer on the shared multi handle and waits for it to
-   finish. *)
 fun run_transfer easy =
   uninterruptible (fn () => with_pool_lock (fn () =>
     let
@@ -543,7 +488,11 @@ fun c_string_at p =
     CharVector.tabulate (len 0, fn i => Byte.byteToChar (Foreign.Memory.get8 (p, Word.fromInt i)))
   end
 
-(* The result of a finished transfer. *)
+fun response_code easy =
+  Foreign.Memory.alloca (0w8, fn status =>
+    (check "RESPONSE_CODE" (getinfo_ptr (easy, CURLINFO_RESPONSE_CODE, status));
+     SysWord.toInt (Foreign.Memory.get64 (status, 0w0))))
+
 fun transfer_result ({easy, errors, no_ca_directory} : request_handle) outcome =
   case outcome of
       Raised e => raise e
@@ -552,10 +501,7 @@ fun transfer_result ({easy, errors, no_ca_directory} : request_handle) outcome =
         else if code <> 0 then
           Failed (easy_strerror code ^
                   (case c_string_at errors of "" => "" | detail => ": " ^ detail))
-        else
-          Foreign.Memory.alloca (0w8, fn status =>
-            (check "RESPONSE_CODE" (getinfo_ptr (easy, CURLINFO_RESPONSE_CODE, status));
-             Response (SysWord.toInt (Foreign.Memory.get64 (status, 0w0)))))
+        else Response (response_code easy)
 
 fun with_file path mode f =
   let val file = fopen (path, mode)
@@ -564,13 +510,7 @@ fun with_file path mode f =
     else f file before ignore (fclose file) handle e => (ignore (fclose file); raise e)
   end
 
-(* Runs one request on a new easy handle, writing the response body to
-   output.  It fails once it has moved no data for timeout seconds, or after
-   max_transfer_seconds: a slow transfer that keeps moving, as a large upload
-   to a busy server, isn't cut off.  files opens the request's files, then
-   runs the transfer with the output and set_options, which sets the
-   request's own options.  It opens them only once the request has a place
-   in flight, so requests waiting for one hold no descriptors. *)
+(* Open the files after admission so waiting requests hold no descriptors. *)
 fun request_once {url, timeout, files} =
   (HolbuildOffline.require_online "send an HTTP request";
    enter ();
@@ -599,47 +539,45 @@ fun request args =
   request_once args
   handle CaDirectoryNeeded => (clear_ca_directory := false; request_once args)
 
-(* Downloads url into dst with the given extra request headers, decoding
-   any content encoding. *)
+(* The request closes its easy handle before the attached header list is freed. *)
+fun with_header_list headers f =
+  let val header_list = List.foldl (fn (h, l) => slist_append (l, h)) Foreign.Memory.null headers
+  in
+    (f header_list before slist_free_all header_list)
+    handle e => (slist_free_all header_list; raise e)
+  end
+
 fun get_with_headers {url, dst, headers, timeout} =
   request {url = url, timeout = timeout, files = fn run =>
     with_file dst "wb" (fn output =>
-      let
-        val header_list = List.foldl (fn (h, l) => slist_append (l, h)) Foreign.Memory.null headers
-        fun set_options easy =
+      with_header_list headers (fn header_list =>
+        run {output = output, set_options = fn easy =>
           (check "HTTPGET" (setopt_long (easy, CURLOPT_HTTPGET, 1));
-           check "HTTPHEADER" (setopt_ptr (easy, CURLOPT_HTTPHEADER, header_list)))
-      in
-        (* The handle is closed before this frees the list. *)
-        run {output = output, set_options = set_options}
-        before slist_free_all header_list
-        handle e => (slist_free_all header_list; raise e)
-      end)}
+           check "HTTPHEADER" (setopt_ptr (easy, CURLOPT_HTTPHEADER, header_list)))}))}
 
 fun get {url, dst, timeout} = get_with_headers {url = url, dst = dst, headers = [], timeout = timeout}
 
 datatype encoding = Identity | Zstd | OtherEncoding
 
-(* Downloads url into dst as the server sends it, asking for zstd, and says
-   how the body is encoded: libcurl decodes nothing. *)
+(* Request zstd with automatic decoding disabled. *)
 fun get_zstd {url, dst, timeout} =
   Foreign.Memory.alloca (0w1, fn encoding =>
     let
-      val header_list = slist_append (Foreign.Memory.null, "Accept-Encoding: zstd")
-      fun set_options easy =
-        (check "HTTPGET" (setopt_long (easy, CURLOPT_HTTPGET, 1));
-         check "ACCEPT_ENCODING" (setopt_ptr (easy, CURLOPT_ACCEPT_ENCODING, Foreign.Memory.null));
-         check "HTTPHEADER" (setopt_ptr (easy, CURLOPT_HTTPHEADER, header_list));
-         check "HEADERFUNCTION" (setopt_data_fn (easy, CURLOPT_HEADERFUNCTION, header_encoding));
-         check "HEADERDATA" (setopt_ptr (easy, CURLOPT_HEADERDATA, encoding)))
-      val _ = Foreign.Memory.set8 (encoding, 0w0, 0w0)
-      (* The handle is closed before this frees the list. *)
       val result =
-        request {url = url, timeout = timeout, files = fn run =>
-          with_file dst "wb" (fn output => run {output = output, set_options = set_options})}
-        handle e => (slist_free_all header_list; raise e)
+        with_header_list ["Accept-Encoding: zstd"] (fn header_list =>
+          let
+            fun set_options easy =
+              (check "HTTPGET" (setopt_long (easy, CURLOPT_HTTPGET, 1));
+               check "ACCEPT_ENCODING" (setopt_ptr (easy, CURLOPT_ACCEPT_ENCODING, Foreign.Memory.null));
+               check "HTTPHEADER" (setopt_ptr (easy, CURLOPT_HTTPHEADER, header_list));
+               check "HEADERFUNCTION" (setopt_data_fn (easy, CURLOPT_HEADERFUNCTION, header_encoding));
+               check "HEADERDATA" (setopt_ptr (easy, CURLOPT_HEADERDATA, encoding)))
+          in
+            Foreign.Memory.set8 (encoding, 0w0, 0w0);
+            request {url = url, timeout = timeout, files = fn run =>
+              with_file dst "wb" (fn output => run {output = output, set_options = set_options})}
+          end)
     in
-      slist_free_all header_list;
       (result,
        case Foreign.Memory.get8 (encoding, 0w0) of
            0w0 => Identity
@@ -647,34 +585,20 @@ fun get_zstd {url, dst, timeout} =
          | _ => OtherEncoding)
     end)
 
-(* Asks for url with HEAD.  HTTPGET first clears a pooled handle's upload
-   from an earlier put, which NOBODY alone leaves in place before libcurl
-   7.72; the next get or put, setting HTTPGET or UPLOAD, turns NOBODY off.
-   A HEAD's Content-Length is ignored: only the status matters, and
-   bazel-remote answers -1 for a blob it has only in its S3 backend, which
-   libcurl otherwise rejects. *)
+(* Ignore HEAD Content-Length: bazel-remote can return -1 for an S3-only blob. *)
 fun head_with more_options {url, headers, timeout} =
   request {url = url, timeout = timeout, files = fn run =>
     with_file "/dev/null" "wb" (fn sink =>
-      let
-        val header_list = List.foldl (fn (h, l) => slist_append (l, h)) Foreign.Memory.null headers
-        fun set_options easy =
+      with_header_list headers (fn header_list =>
+        run {output = sink, set_options = fn easy =>
           (check "HTTPGET" (setopt_long (easy, CURLOPT_HTTPGET, 1));
            check "NOBODY" (setopt_long (easy, CURLOPT_NOBODY, 1));
            check "IGNORE_CONTENT_LENGTH" (setopt_long (easy, CURLOPT_IGNORE_CONTENT_LENGTH, 1));
            check "HTTPHEADER" (setopt_ptr (easy, CURLOPT_HTTPHEADER, header_list));
-           more_options easy)
-      in
-        (* The handle is closed before this frees the list. *)
-        run {output = sink, set_options = set_options}
-        before slist_free_all header_list
-        handle e => (slist_free_all header_list; raise e)
-      end)}
+           more_options easy)}))}
 
 fun head request = head_with (fn _ => ()) request
 
-(* head, also saying whether the response carried the header
-   X-Bazel-Remote-Refresh: 1. *)
 fun head_refresh_mark request =
   Foreign.Memory.alloca (0w1, fn mark =>
     let
@@ -687,26 +611,17 @@ fun head_refresh_mark request =
       (result, Foreign.Memory.get8 (mark, 0w0) = 0w1)
     end)
 
-(* Uploads src to url with PUT and the given extra request headers; the
-   response body is discarded. *)
 fun put {url, src, headers, timeout} =
   request {url = url, timeout = timeout, files = fn run =>
     with_file src "rb" (fn input =>
-    with_file "/dev/null" "wb" (fn sink =>
-      let
-        val header_list = List.foldl (fn (h, l) => slist_append (l, h)) Foreign.Memory.null headers
-        fun set_options easy =
-          (check "UPLOAD" (setopt_long (easy, CURLOPT_UPLOAD, 1));
-           check "READDATA" (setopt_ptr (easy, CURLOPT_READDATA, input));
-           check "INFILESIZE_LARGE"
-             (setopt_long (easy, CURLOPT_INFILESIZE_LARGE, Position.toInt (OS.FileSys.fileSize src)));
-           check "HTTPHEADER" (setopt_ptr (easy, CURLOPT_HTTPHEADER, header_list)))
-      in
-        (* run clears HTTPHEADER, or the handle is closed, before this frees the list. *)
-        run {output = sink, set_options = set_options}
-        before slist_free_all header_list
-        handle e => (slist_free_all header_list; raise e)
-      end))}
+      with_file "/dev/null" "wb" (fn sink =>
+        with_header_list headers (fn header_list =>
+          run {output = sink, set_options = fn easy =>
+            (check "UPLOAD" (setopt_long (easy, CURLOPT_UPLOAD, 1));
+             check "READDATA" (setopt_ptr (easy, CURLOPT_READDATA, input));
+             check "INFILESIZE_LARGE"
+               (setopt_long (easy, CURLOPT_INFILESIZE_LARGE, Position.toInt (OS.FileSys.fileSize src)));
+             check "HTTPHEADER" (setopt_ptr (easy, CURLOPT_HTTPHEADER, header_list)))})))}
 
 (* Streamed responses: each streaming request's key, the address its write
    callback is given, with the body that came and its caller hasn't taken,
@@ -771,18 +686,7 @@ fun run_streaming easy key pending on_data =
       handle e => (give_up (); ignore (loop ignore); forget (); raise e)
     end)
 
-(* Sends one request as the curl command does by default, the way the
-   remote-exec client used to through it: no redirects followed, TCP
-   keepalive probes after 60 s idle (libcurl's default timing), no
-   Accept-Encoding, and none of the remote cache's credentials, only the
-   given headers.  BODY, when given, is POSTed.  The response body goes to
-   on_data on this thread as it arrives, so a stream such as an event feed is
-   read while it lasts.  Returns the HTTP status, 0 when no answer came, as
-   the curl command's `%{http_code}` gives it, also after a transport error,
-   and that error, described as the curl command prints it,
-   `curl: (CODE) detail`.  max_time bounds the whole request, when given;
-   connect_timeout its connection.  Shares the multi handle's connections
-   with every other request. *)
+(* Match curl command output and timeout semantics for coordinator requests. *)
 fun stream_once {url, headers, body, connect_timeout, max_time, on_data} =
   (HolbuildOffline.require_online "send an HTTP request";
    enter ();
@@ -794,17 +698,13 @@ fun stream_once {url, headers, body, connect_timeout, max_time, on_data} =
       fun release () =
         (with_pool_lock (fn () => streams := List.filter (fn (k, _) => k <> key) (!streams));
          close handle_; slist_free_all header_list; Foreign.Memory.free key)
-      fun status () =
-        Foreign.Memory.alloca (0w8, fn status =>
-          (check "RESPONSE_CODE" (getinfo_ptr (easy, CURLINFO_RESPONSE_CODE, status));
-           SysWord.toInt (Foreign.Memory.get64 (status, 0w0))))
       fun result outcome =
         case outcome of
             Raised e => raise e
           | Code code =>
               if code = CURLE_PEER_FAILED_VERIFICATION andalso no_ca_directory then raise CaDirectoryNeeded
               else
-                {status = status (),
+                {status = response_code easy,
                  failure =
                    if code = 0 then NONE
                    else SOME ("curl: (" ^ Int.toString code ^ ") " ^

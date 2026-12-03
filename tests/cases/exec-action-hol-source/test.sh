@@ -13,10 +13,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() {
-  if [[ -n "${server_pid:-}" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
+  cleanup_pids TERM "${server_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -57,7 +54,6 @@ Theory use
 Ancestors countchars
 SML
 
-# The worker: every action of the batch, in order, in its own cache root.
 link_hol_toolchain_cache "$tmpdir/client"
 (cd "$project" && HOLBUILD_CACHE=$tmpdir/client "$HOLBUILD_BIN" --remote-cache "$remote_url" \
    action-spec --upload countcharsTheory) > "$tmpdir/batch.txt"

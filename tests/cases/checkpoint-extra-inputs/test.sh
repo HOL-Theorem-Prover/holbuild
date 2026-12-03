@@ -16,15 +16,9 @@ use_case_cache "$tmpdir/cache"
 # After an input-only edit, no checkpoint saved from the old bytes may be
 # resumed: the rebuilt theory must define input_flag from the new bytes.
 project=$tmpdir/project
-mkdir -p "$project/src" "$project/data"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "checkpoint-extra-inputs"
-
-[build]
-members = ["src"]
+write_simple_project "$project" checkpoint-extra-inputs
+mkdir -p "$project/data"
+cat >> "$project/holproject.toml" <<'TOML'
 
 [actions.ManifestCtxTheory]
 extra_inputs = ["data/manifest_ctx.txt"]

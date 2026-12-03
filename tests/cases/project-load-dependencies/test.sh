@@ -14,17 +14,7 @@ use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
 dep=$tmpdir/lib
-mkdir -p "$project/src" "$dep/src"
-{
-  write_schema2_prelude
-  cat <<'TOML'
-[project]
-name = "lib"
-
-[build]
-members = ["src"]
-TOML
-} > "$dep/holproject.toml"
+write_simple_project "$dep" lib
 cat > "$dep/src/Foo.sig" <<'SML'
 signature FOO = sig
   val value : bool
@@ -36,20 +26,13 @@ structure Foo : FOO = struct
 end
 SML
 dep_rev=$(init_git_repo "$dep")
-{
-  write_schema2_prelude
-  cat <<TOML
-[project]
-name = "app"
-
-[build]
-members = ["src"]
+write_simple_project "$project" app
+cat >> "$project/holproject.toml" <<TOML
 
 [dependencies.lib]
 git = "$dep"
 rev = "$dep_rev"
 TOML
-} > "$project/holproject.toml"
 cat > "$project/src/Bar.sml" <<'SML'
 load "Foo";
 

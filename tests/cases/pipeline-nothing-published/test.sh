@@ -17,16 +17,7 @@ unset HOLBUILD_REMOTE_CACHE_URL
 # proof and again without: nothing of C's may be published anywhere, since
 # only a commit after B's gate may.
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "unpublished"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" unpublished
 pause='(fn g => (OS.Process.sleep (Time.fromSeconds 2); ALL_TAC g))'
 cat > "$project/src/BScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;

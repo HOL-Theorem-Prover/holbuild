@@ -16,15 +16,7 @@ use_case_cache "$tmpdir/cache"
 unset HOLBUILD_CHECKPOINT_EVERY_CONTEXT
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "gate"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" gate
 write_script() {
   cat > "$project/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
@@ -89,7 +81,6 @@ for name in quick_one quick_two quick_three last_one; do
   fi
 done
 
-# The fixed build resumes from the latest context that was saved.
 write_script 'ACCEPT_TAC TRUTH' '()'
 fixed_log=$tmpdir/fixed.log
 (cd "$project" && "$HOLBUILD_BIN" build ATheory) > "$fixed_log" 2>&1

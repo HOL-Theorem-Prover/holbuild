@@ -6,6 +6,8 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/hbx.sh
+source "$SCRIPT_DIR/../../lib/hbx.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() { cleanup_temp_dir "$tmpdir"; }
@@ -19,15 +21,7 @@ link_hol_toolchain_cache "$fresh_cache"
 SECRET=sentinel-secret-7f3a
 
 dep_repo=$tmpdir/dep-repo
-mkdir -p "$dep_repo/src"
-{ write_schema2_prelude; cat <<TOML
-[project]
-name = "dep"
-
-[build]
-members = ["src"]
-TOML
-} > "$dep_repo/holproject.toml"
+write_simple_project "$dep_repo" dep
 cat > "$dep_repo/src/BScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "B";
@@ -74,16 +68,6 @@ run_in() {
   local dir=$1 cache=$2
   shift 2
   (cd "$dir" && HOLBUILD_CACHE="$cache" "$HOLBUILD_BIN" "$@")
-}
-
-expect_failure() {
-  local name=$1 pattern=$2
-  shift 2
-  if "$@" > "$tmpdir/$name.log" 2>&1; then
-    echo "$name: command succeeded but should have failed" >&2
-    exit 1
-  fi
-  require_grep "$pattern" "$tmpdir/$name.log"
 }
 
 run_in "$project" "$source_cache" build --tactic-timeout 0 ATheory > "$tmpdir/build.log" 2>&1
@@ -230,19 +214,13 @@ done
 
 # A dependency's credential does not reach the sidecar either.
 creds=$tmpdir/creds
-mkdir -p "$creds/src"
-{ write_schema2_prelude; cat <<TOML
+write_simple_project "$creds" creds
+cat >> "$creds/holproject.toml" <<TOML
+
 [dependencies.dep]
 git = "https://user:$SECRET@example.invalid/other.git"
 rev = "$dep_rev"
-
-[project]
-name = "creds"
-
-[build]
-members = ["src"]
 TOML
-} > "$creds/holproject.toml"
 printf 'structure S = struct end\n' > "$creds/src/S.sml"
 # The credentialed URL is served by the local dependency repository.
 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$dep_repo.insteadOf" \

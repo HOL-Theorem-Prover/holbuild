@@ -1198,8 +1198,12 @@ holbuild build --skip-checkpoints MyTheory
   section of `instrumented-failure.log`; `HOLBUILD_GOAL_STATE_LIMIT` separately
   sets the top-goal preview limit in text and JSON diagnostics. Both default to
   `4096`. Set either environment variable to a nonnegative decimal integer to
-  change its limit, or to `0` or `unlimited` to disable truncation. Invalid values
-  fail the build with an error. For example,
+  change its limit, or to `0` or `unlimited` to remove the configured limit.
+  The logged top goal has a separate 1 MiB ceiling, and the all-goals section
+  has a 4 MiB safety ceiling. Rendering has a shared five-second budget.
+  If the top goal cannot finish within these bounds, its log reports why
+  and the failure report still identifies the failing step.
+  Invalid settings fail the build with an error. For example,
   `HOLBUILD_FAILED_GOALS_LIMIT=65536 holbuild build MyTheory` keeps a larger goal
   log while retaining bounded summaries. These settings are read at runtime,
   including after checkpoint restores; no rebuild of holbuild is needed. For
@@ -2915,10 +2919,13 @@ Repository tests resolve the schema 2 HOL toolchain cache automatically:
 make test
 ```
 
-On Linux the suite needs `strace`, which the `bounded-writes` case uses to
-check the size of every file write and `exec-action-share-heaps` to check
-that restored states are linked from the checkpoint store; `bounded-writes` skips without OpenSSL 3's
-`libcrypto`, without which holbuild links cached blobs instead of copying them.
+On Linux the suite needs `strace`. The `bounded-writes` case checks file write
+sizes, and `exec-action-share-heaps` checks that restored states are linked
+from the checkpoint store. The large-cache checks run in `verified-module-record`
+and `gc`. The `deps-heap-modules` case also checks large-cache behavior when
+`HOLBUILD_TEST_REQUIRE_THEORY_MODULES=1`.
+The `bounded-writes` case skips without OpenSSL 3's `libcrypto`, which holbuild
+uses to copy cached blobs instead of linking them.
 
 The runner sets `HOLBUILD_PLAN_RECORD=check` unless it is already set, so
 every build in the suite that plans from a plan record is also checked

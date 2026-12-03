@@ -29,20 +29,10 @@ theory() {
   } > "$file"
 }
 
-# A chain A <- B <- C <- D and a library; EXTRA goes into the manifest.
 make_project() {
   local dir=$1 extra=${2:-}
-  mkdir -p "$dir/src"
-  cat > "$dir/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "record"
-
-[build]
-members = ["src"]
-$extra
-TOML
+  write_simple_project "$dir" record
+  printf '%s\n' "$extra" >> "$dir/holproject.toml"
   theory "$dir/src/AScript.sml" A
   theory "$dir/src/BScript.sml" B A
   theory "$dir/src/CScript.sml" C B
@@ -106,7 +96,6 @@ noop() {
 
 racy_entries_are_rehashed() {
   local p=$tmpdir/racy
-  mkdir -p "$p"
   make_project "$p"
   touch "$p/src/Lib.sml"
   expect_plan "full (no plan record" "$p"
@@ -471,25 +460,9 @@ record_off() {
   require_grep "HOLBUILD_PLAN_RECORD" "$tmpdir/bad-mode.log"
 }
 
-package_manifest() {
-  local dir=$1 name=$2
-  mkdir -p "$dir/src"
-  cat > "$dir/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "$name"
-
-[build]
-members = ["src"]
-TOML
-}
-
-# A root package whose UseScript.sml uses the library of package NAME, got
-# from DEPENDENCY (manifest lines).
 using_project() {
   local dir=$1 name=$2 structure=$3 dependency=$4
-  package_manifest "$dir" root
+  write_simple_project "$dir" root
   printf '\n[dependencies.%s]\n%s\n' "$name" "$dependency" >> "$dir/holproject.toml"
   cat > "$dir/src/UseScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
@@ -501,7 +474,7 @@ SML
 
 library_package() {
   local dir=$1 name=$2 structure=$3
-  package_manifest "$dir" "$name"
+  write_simple_project "$dir" "$name"
   echo "structure $structure = struct val value = 1 end" > "$dir/src/$structure.sml"
 }
 

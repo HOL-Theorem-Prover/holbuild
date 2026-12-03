@@ -28,6 +28,15 @@ wait_for_exec_action_marker() {
   return 1
 }
 
+run_exec_action_in_worker_dir() {
+  local name=$1 spec=$2
+  shift 2
+  local cache=$tmpdir/worker-$name cwd=$tmpdir/cwd-$name
+  link_hol_toolchain_cache "$cache"
+  mkdir -p "$cwd"
+  run_exec_action_worker "$name" "$cache" "$spec" "$cwd" "$@"
+}
+
 expect_exec_action_exit() {
   local name=$1 code=$2
   shift 2
@@ -58,4 +67,12 @@ write_action_theorem() {
     if [[ -n "$ancestors" ]]; then printf 'Ancestors %s\n' "$ancestors"; fi
     printf '\nTheorem %s:\n  T\nProof\n  %s\nQED\n' "$theorem" "$proof"
   } > "$project/src/${theory}Script.sml"
+}
+
+exec_action_cache_key() {
+  printf 'holbuild-remote-ac-v1\n%s\n' "$1" | sha256sum | cut -d' ' -f1
+}
+
+exec_action_phases() {
+  sed -n 's/^phase-ms=//p' "$tmpdir/$1.result" | tr ',' '\n'
 }

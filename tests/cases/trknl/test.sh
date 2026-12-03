@@ -22,15 +22,7 @@ trknl_holbuild() {
 }
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "trknl"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" trknl
 cat > "$project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";

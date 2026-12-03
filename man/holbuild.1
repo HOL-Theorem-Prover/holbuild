@@ -1125,7 +1125,9 @@ Both default to 4096; a nonnegative integer sets the limit, and
 .B 0
 or
 .B unlimited
-removes it.
+removes the configured limit.
+Goal rendering has a shared five-second budget and hard limits of 1 MiB for
+the logged top goal and 4 MiB for the all-input-goals section.
 .TP
 .B HOLBUILD_CACHE_TRACE
 .B 1

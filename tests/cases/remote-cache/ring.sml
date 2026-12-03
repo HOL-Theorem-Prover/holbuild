@@ -408,4 +408,30 @@ val _ = List.app (fn node => seed_index node (index_text 1)) [first, second, thi
 val _ = RC.replace_action_unconditionally replicas {key = index_key, text = index_text 4};
 val _ = assert "a plain replacement writes one node"
   (length (List.filter (fn node => index_at node = index_text 4) [first, second, third]) = 1);
+
+val _ = HolbuildRemoteCacheConfig.set_url one;
+val _ = RC.write_text (stored one "cas" digest) text;
+val _ = seed one (theory_manifest "10.0");
+val broken_action = RC.metadata_text (other_dat_manifest "10.0")
+  [blob, {sha256 = other_dat, size = Int.toString (size other_dat_text)}];
+fun hydrate_case name run expected revalidations =
+  let
+    val local_root = dir ^ "/hydrate-" ^ env "RING_TRANSPORT" ^ "-" ^ name
+    val log = control one "no-cache-gets"
+    val _ = RC.remove_file log
+    val hydrated = run (fn () => HolbuildBuildExec.hydrate_remote_cache_key_using timed local_root theory_key)
+  in
+    assert (name ^ ": hydration") (hydrated = expected);
+    assert (name ^ ": local action")
+      (HolbuildCache.get_action local_root theory_key =
+       (if expected then SOME (theory_manifest "10.0") else NONE));
+    assert (name ^ ": action revalidations")
+      ((if RC.path_exists log then RC.read_text log else "") = revalidations)
+  end;
+val _ = hydrate_case "normal-hit" (fn f => f ()) true "";
+val _ = put one ("ac-stale-" ^ theory_ac) broken_action;
+val _ = hydrate_case "stale-manifest" (fn f => f ()) true (theory_ac ^ "\n");
+val _ = RC.write_text (stored one "ac" theory_ac) broken_action;
+val _ = hydrate_case "blob-still-missing" (fn f => f ()) false (theory_ac ^ "\n");
+val _ = hydrate_case "already-revalidating" RC.revalidating false (theory_ac ^ "\n");
 val _ = print "cache ring passed\n";

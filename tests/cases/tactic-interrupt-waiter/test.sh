@@ -20,16 +20,7 @@ use_case_cache "$tmpdir/cache"
 # interrupts.
 write_project() {
   local project=$1 proof=$2
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "tactic-interrupt-waiter"
-
-[build]
-members = ["src"]
-TOML
+  write_simple_project "$project" tactic-interrupt-waiter
   cat > "$project/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
