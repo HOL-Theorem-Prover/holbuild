@@ -53,45 +53,44 @@ fun nth_line lines n = List.nth(lines, n - 1) handle _ => ""
 fun repeat_text text n = String.concat (List.tabulate(Int.max(0, n), fn _ => text))
 fun spaces n = repeat_text " " n
 
-fun source_context_text source_text line =
+fun source_excerpt source_text first last caret =
   let
     val lines = source_lines source_text
-    val start = Int.max(1, line - 2)
-    val stop = Int.min(length lines, line + 2)
+    val start = Int.max(1, first - 2)
+    val stop = Int.min(length lines, last + 2)
     val width = size (Int.toString stop)
-    fun padded n = spaces (width - size (Int.toString n)) ^ Int.toString n
+    fun underline n =
+      case caret of
+          SOME (col, count) =>
+            if n = first then
+              String.concat ["  ", spaces width, " | ", spaces (col - 1), repeat_text "^" count, "\n"]
+            else ""
+        | NONE => ""
     fun row n =
-      String.concat [if n = line then "> " else "  ", padded n, " | ", nth_line lines n, "\n"]
+      let val number = Int.toString n
+      in
+        String.concat [if first <= n andalso n <= last then "> " else "  ",
+                       spaces (width - size number), number, " | ", nth_line lines n, "\n",
+                       underline n]
+      end
     fun loop n acc = if n > stop then rev acc else loop (n + 1) (row n :: acc)
   in
     String.concat (loop start [])
   end
+
+fun source_context_text source_text line = source_excerpt source_text line line NONE
 
 fun source_context_text_span source_text {start_offset, end_offset} =
   let
-    val lines = source_lines source_text
     val start_line = line_number_at source_text start_offset
     val start_col = column_number_at source_text start_offset
     val end_line = line_number_at source_text (Int.max(start_offset, end_offset - 1))
-    val start = Int.max(1, start_line - 2)
-    val stop = Int.min(length lines, end_line + 2)
-    val width = size (Int.toString stop)
-    fun padded n = spaces (width - size (Int.toString n)) ^ Int.toString n
-    fun underline n =
-      if start_line <> end_line orelse n <> start_line then ""
-      else
-        let val caret_count = Int.max(1, end_offset - start_offset)
-        in String.concat ["  ", spaces width, " | ", spaces (start_col - 1), repeat_text "^" caret_count, "\n"] end
-    fun row n =
-      String.concat [if n >= start_line andalso n <= end_line then "> " else "  ",
-                     padded n, " | ", nth_line lines n, "\n",
-                     underline n]
-    fun loop n acc = if n > stop then rev acc else loop (n + 1) (row n :: acc)
+    val caret = if start_line = end_line then SOME (start_col, Int.max(1, end_offset - start_offset)) else NONE
   in
-    String.concat (loop start [])
+    source_excerpt source_text start_line end_line caret
   end
 
-(* A lexical scan for a diagnostic, after HOL has already rejected the script. *)
+(* Only run the lexical scan after HOL has rejected the script. *)
 local
   datatype quotation = Delimited of string | Statement | Terms | Verbatim
 
@@ -424,15 +423,10 @@ fun static_error_source_line source_path source_text block =
       SOME line => SOME line
     | NONE => source_line_from_loc_marker source_text block
 
-(* The first line of what a fleet worker appends to a theory's log after
-   the child's output: why its pipelined attempt was given up, or why the
-   action failed. *)
 fun worker_report line =
   String.isPrefix "holbuild: pipeline: building plain:" line orelse
   String.isPrefix "holbuild: exec-action failed:" line
 
-(* The child's own output in a log's LINES: those before a worker's first
-   report, which can quote an earlier run's errors. *)
 fun child_output lines =
   let
     fun take [] acc = rev acc
@@ -899,10 +893,7 @@ fun take_n n lines acc =
 
 fun child_failure_excerpt lines =
   let
-    (* A worker appends its reports to the raw log.  Diagnose only
-       the raw output, and keep preceding output separate from the cause.
-       Leave out holbuild's own runtime marker lines (`holbuild hol-phases
-       ...`): they carry per-run values, not HOL output. *)
+    (* Worker reports can quote past failures. Runtime marker values are per-run. *)
     fun runtime_marker line = String.isPrefix "holbuild " line
     val early_prefix = "holbuild failure-ready: "
     fun scan [] _ failure terminal = (failure, terminal)
