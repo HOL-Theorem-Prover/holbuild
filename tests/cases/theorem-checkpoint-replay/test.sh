@@ -172,6 +172,7 @@ if grep -q "theorem_boundary\|_end_of_proof.save\|deps_loaded=\|final_context=" 
   echo "successful metadata retained checkpoint paths" >&2
   exit 1
 fi
+# Successful builds keep context checkpoints for the next edit.
 if ! find "$project/.holbuild/checkpoints" -path '*_context.save' -print -quit 2>/dev/null | grep -q .; then
   echo "successful theorem build should retain theorem context checkpoints" >&2
   exit 1
@@ -534,10 +535,15 @@ val _ = export_theory();
 ''')
 PY
 multi_goal_large_log=$tmpdir/multi-goal-large.log
-if (cd "$multi_goal_large_project" && "$HOLBUILD_BIN" build ATheory) > "$multi_goal_large_log" 2>&1; then
-  echo "expected large multi-goal proof to fail build" >&2
-  exit 1
-fi
+expect_large_multi_goal_failure() {
+  local log=$1
+  shift
+  if (cd "$multi_goal_large_project" && "$HOLBUILD_BIN" "$@" ATheory) > "$log" 2>&1; then
+    echo "expected large multi-goal proof to fail build" >&2
+    exit 1
+  fi
+}
+expect_large_multi_goal_failure "$multi_goal_large_log" build
 multi_goal_large_child_log="$multi_goal_large_project/.holbuild/logs/current/multi-goal-large/ATheory/instrumented-failure.log"
 require_file "$multi_goal_large_child_log"
 require_grep "holbuild all failed tactic input goals:" "$multi_goal_large_child_log"
@@ -547,11 +553,7 @@ require_grep "holbuild end all failed tactic input goals" "$multi_goal_large_chi
 # Reuse the failed checkpoint with changed settings, without rebuilding holbuild.
 for limit in 16384 0 unlimited; do
   configured_log=$tmpdir/multi-goal-$limit.log
-  if (cd "$multi_goal_large_project" && HOLBUILD_FAILED_GOALS_LIMIT=$limit \
-      "$HOLBUILD_BIN" build ATheory) > "$configured_log" 2>&1; then
-    echo "expected large multi-goal proof to fail build" >&2
-    exit 1
-  fi
+  HOLBUILD_FAILED_GOALS_LIMIT=$limit expect_large_multi_goal_failure "$configured_log" build
   require_grep "from: failed-prefix checkpoint" "$configured_log"
   require_grep "showing first 4096 bytes" "$configured_log"
   python3 - "$multi_goal_large_child_log" <<'PYTHON'
@@ -576,11 +578,7 @@ print(len(text.split("holbuild all failed tactic input goals:\n", 1)[1].split(
 PYTHON
 )
 for limit in "$goals_size" "$((goals_size - 1))"; do
-  if (cd "$multi_goal_large_project" && HOLBUILD_FAILED_GOALS_LIMIT=$limit \
-      "$HOLBUILD_BIN" build ATheory) > "$tmpdir/multi-goal-boundary-$limit.log" 2>&1; then
-    echo "expected large multi-goal proof to fail build" >&2
-    exit 1
-  fi
+  HOLBUILD_FAILED_GOALS_LIMIT=$limit expect_large_multi_goal_failure "$tmpdir/multi-goal-boundary-$limit.log" build
   python3 - "$multi_goal_large_child_log" "$limit" "$goals_size" <<'PYTHON'
 import sys
 from pathlib import Path
@@ -607,11 +605,7 @@ for marker in markers:
     marker.write_text(text)
 PYTHON
 upgrade_log=$tmpdir/upgrade.log
-if (cd "$multi_goal_large_project" && HOLBUILD_FAILED_GOALS_LIMIT=16384 \
-    "$HOLBUILD_BIN" build ATheory) > "$upgrade_log" 2>&1; then
-  echo "expected large multi-goal proof to fail build" >&2
-  exit 1
-fi
+HOLBUILD_FAILED_GOALS_LIMIT=16384 expect_large_multi_goal_failure "$upgrade_log" build
 if grep -q "from: failed-prefix checkpoint" "$upgrade_log"; then
   echo "restored failed-prefix checkpoint with the old diagnostic printer" >&2
   exit 1
@@ -625,12 +619,8 @@ fi
 # The summary limit is independent, including structured truncation metadata.
 for limit in 128 16384 0 unlimited; do
   configured_json=$tmpdir/summary-$limit.json
-  if (cd "$multi_goal_large_project" && HOLBUILD_FAILED_GOALS_LIMIT=128 \
-      HOLBUILD_GOAL_STATE_LIMIT=$limit "$HOLBUILD_BIN" --json build \
-      --retain-debug-artifacts ATheory) > "$configured_json" 2>&1; then
-    echo "expected large multi-goal proof to fail build" >&2
-    exit 1
-  fi
+  HOLBUILD_FAILED_GOALS_LIMIT=128 HOLBUILD_GOAL_STATE_LIMIT=$limit \
+    expect_large_multi_goal_failure "$configured_json" --json build --retain-debug-artifacts
   require_grep "truncated after 128 bytes" "$multi_goal_large_child_log"
   python3 - "$configured_json" "$limit" <<'PYTHON'
 import json
