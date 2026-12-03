@@ -8,10 +8,9 @@
 # named in $tmpdir/writes there, each module with bytes of its own, and
 # $tmpdir/report as its report.  The worker cache cap's sweep leaves a
 # store alone while its writer runs.  No writer starts too close to its
-# deadline, and one killed at it still stores the modules it finished.  Where /dev/shm is another file
-# system, a store there stands for one a worker's containers share on a
-# mount of its own: the writer writes on that file system.  A HOL rebuilt
-# in its directory gets a store of its own.
+# deadline, and one killed at it still stores its finished modules.
+# A store on a separate /dev/shm mount exercises cross-filesystem writes.
+# Rebuilding HOL in place gives it a new store.
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 source "$ROOT/tests/lib.sh"
@@ -19,13 +18,12 @@ tmpdir=$(make_temp_dir)
 other_fs=
 server_pids=()
 cleanup() {
-  for pid in "${server_pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  cleanup_pids TERM ${server_pids[@]+"${server_pids[@]}"}
   cleanup_temp_dir "$tmpdir"
   [[ -z $other_fs ]] || rm -rf "$other_fs"
 }
 trap cleanup EXIT
 mkdir -p "$tmpdir/cache" "$tmpdir/root/src" "$tmpdir/root/.holbuild"
-# A second node, for a cache of two.
 start_remote_cache_server "$tmpdir/remote2" "$tmpdir/server2"
 server_pids+=("$server_pid")
 remote2_url=$remote_url
@@ -58,8 +56,7 @@ printf '(("bool" . "%s"))\n' "$bool_sha" > "$tmpdir/root/src/ATheory.dat"
 a_sha=$(sha "$tmpdir/root/src/ATheory.dat")
 printf '(("A" . "%s") ("bool" . "%s"))\n' "$a_sha" "$bool_sha" > "$tmpdir/root/src/BTheory.dat"
 b_sha=$(sha "$tmpdir/root/src/BTheory.dat")
-# Sixteen more theories, so that an action can lack enough modules for a
-# writer on a store with its base theories.
+# The writer threshold for a store with its base theories is 16 missing modules.
 for i in $(seq 1 16); do
   printf '(("bool" . "%s"))\n' "$bool_sha" > "$tmpdir/root/src/P${i}Theory.dat"
   echo "\"ab12-P$i-$(sha "$tmpdir/root/src/P${i}Theory.dat").pmo\""
@@ -81,7 +78,6 @@ for _ in \$(seq 3000); do [[ -e "$tmpdir/control/cas-put-count" ]] && break; sle
 mv "\$2" "$tmpdir/remote/ac/\$1"
 touch "$tmpdir/control/cas-put-release"
 SH
-# hold-lookups: lets the held entry GETs go after 16 s.
 cat > "$tmpdir/hold-lookups" <<SH
 sleep 16
 touch "$tmpdir/control/action-get-release"
@@ -100,11 +96,19 @@ done
 for entry in \$new; do rm -f "$tmpdir/remote/ac/\$entry" "$tmpdir/remote2/ac/\$entry"; done
 SH
 
-cat > "$tmpdir/writer.sml" <<SML
-use "sml/holbuild-script.sml";
+writer_prelude='use "sml/holbuild-script.sml";
 structure E = HolbuildBuildExec;
 fun check message condition = if condition then () else raise Fail message;
 fun exists path = OS.FileSys.access (path, []);
+fun deadline seconds = Time.+ (Time.now (), Time.fromSeconds seconds);'
+
+run_writer() {
+  (cd "$ROOT" && HOLBUILD_CACHE="$tmpdir/cache" \
+    "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$tmpdir/$1.sml")
+}
+
+cat > "$tmpdir/writer.sml" <<SML
+$writer_prelude
 fun runs hol =
   let val path = "$tmpdir/" ^ hol ^ ".runs"
   in if exists path then length (String.tokens Char.isSpace (E.read_text path)) else 0 end;
@@ -117,7 +121,7 @@ fun tc hol = {holdir = "$tmpdir/" ^ hol, maxheap = NONE,
               kernel_variant = HolbuildToolchain.StandardKernel};
 val remote = HolbuildRemoteCache.remote "$remote_url";
 fun fill_by hol seconds =
-  E.fill_module_store remote "$tmpdir/root" (tc hol) wanted (Time.+ (Time.now (), Time.fromSeconds seconds));
+  E.fill_module_store remote "$tmpdir/root" (tc hol) wanted (deadline seconds);
 fun fill hol = ignore (fill_by hol 100);
 fun store hol = E.module_store (tc hol);
 fun stored hol file = exists (OS.Path.concat (store hol, file));
@@ -659,32 +663,28 @@ SML
 else
   echo "skipping the store on another file system: no /dev/shm on another file system"
 fi
-(cd "$ROOT" && HOLBUILD_CACHE="$tmpdir/cache" \
-  "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$tmpdir/writer.sml")
+run_writer writer
 
 # A HOL rebuilt in its directory has a base state of another id, so its
 # modules go in a store of their own: its writer stores A's module though
 # the first build's store holds A's under the old id.  Each build is used
 # by a process of its own, as each action is.
 cat > "$tmpdir/rebuilt.sml" <<SML
-use "sml/holbuild-script.sml";
-structure E = HolbuildBuildExec;
-fun check message condition = if condition then () else raise Fail message;
+$writer_prelude
 val tc = {holdir = "$tmpdir/hol10", maxheap = NONE, kernel_variant = HolbuildToolchain.StandardKernel};
 val module = valOf (OS.Process.getEnv "MODULE");
 val {installed, ...} =
   E.fill_module_store (HolbuildRemoteCache.remote "$remote_url") "$tmpdir/root" tc
     {deps = [{target = "p:ATheory", stem = "src/ATheory", key = ""}], loads = []}
-    (Time.+ (Time.now (), Time.fromSeconds 100));
+    (deadline 100);
 val _ = check ("the writer did not store " ^ module)
-          (installed = 1 andalso OS.FileSys.access (OS.Path.concat (E.module_store tc, module), []));
+          (installed = 1 andalso exists (OS.Path.concat (E.module_store tc, module)));
 SML
 : > "$tmpdir/hol10/tools-poly/poly/theory_modules.ML"
 rm -f "$tmpdir/report"
 rebuilt() {
   echo "$1" > "$tmpdir/writes"
-  (cd "$ROOT" && HOLBUILD_CACHE="$tmpdir/cache" MODULE=$1 \
-    "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$tmpdir/rebuilt.sml")
+  MODULE=$1 run_writer rebuilt
 }
 rebuilt "ab12-A-$a_sha.pmo"
 printf 'rebuilt\n' > "$tmpdir/hol10/bin/hol.state"
@@ -702,12 +702,8 @@ host2_url=$remote_url
 server_pids+=("$server_pid")
 
 cat > "$tmpdir/worker-writer.sml" <<SML
-use "sml/holbuild-script.sml";
-structure E = HolbuildBuildExec;
+$writer_prelude
 structure Cache = HolbuildRemoteCache;
-fun check message condition = if condition then () else raise Fail message;
-fun exists path = OS.FileSys.access (path, []);
-fun deadline seconds = Time.+ (Time.now (), Time.fromSeconds seconds);
 val host1 = Cache.remote "$host1_url";
 val host2 = Cache.remote "$host2_url";
 val _ = HolbuildRemoteCacheConfig.set_url "$host1_url";
@@ -883,8 +879,7 @@ val _ = E.write_text "$tmpdir/writer.curl" "max-time = 30\n";
 val _ = HolbuildRemoteCacheConfig.local_curl_config := SOME "$tmpdir/writer.curl";
 val _ = check_stalled_lookups "C";
 SML
-(cd "$ROOT" && HOLBUILD_CACHE="$tmpdir/cache" \
-  "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$tmpdir/worker-writer.sml")
+run_writer worker-writer
 
 # Two local builds' fills (not fail-closed) race the same way: each keeps
 # the module the upstream ends with, and so does a fetch that read the
@@ -896,12 +891,8 @@ start_remote_cache_server "$tmpdir/local-upstream" "$tmpdir/host4" "$tmpdir/host
 host4_url=$remote_url
 server_pids+=("$server_pid")
 cat > "$tmpdir/local-writer.sml" <<SML
-use "sml/holbuild-script.sml";
-structure E = HolbuildBuildExec;
+$writer_prelude
 structure Cache = HolbuildRemoteCache;
-fun check message condition = if condition then () else raise Fail message;
-fun exists path = OS.FileSys.access (path, []);
-fun deadline seconds = Time.+ (Time.now (), Time.fromSeconds seconds);
 val host3 = Cache.remote "$host3_url";
 val host4 = Cache.remote "$host4_url";
 val _ = HolbuildRemoteCacheConfig.set_url "$host3_url";
@@ -958,5 +949,4 @@ val _ = check ("local fills did not all keep the upstream's module, " ^ winner)
   (winner = "second local module" andalso
    E.read_text (store1 ^ "/" ^ file) = winner andalso E.read_text (store2 ^ "/" ^ file) = winner);
 SML
-(cd "$ROOT" && HOLBUILD_CACHE="$tmpdir/cache" \
-  "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$tmpdir/local-writer.sml")
+run_writer local-writer

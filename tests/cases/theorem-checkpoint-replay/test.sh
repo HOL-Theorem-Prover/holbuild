@@ -14,16 +14,7 @@ use_case_cache "$tmpdir/cache"
 repo_root=$(cd "$SCRIPT_DIR/../../.." && pwd)
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "replay"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" replay
 cat > "$project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 
@@ -181,7 +172,6 @@ if grep -q "theorem_boundary\|_end_of_proof.save\|deps_loaded=\|final_context=" 
   echo "successful metadata retained checkpoint paths" >&2
   exit 1
 fi
-# checkpoints persist after successful builds for incremental rebuilds
 if ! find "$project/.holbuild/checkpoints" -path '*_context.save' -print -quit 2>/dev/null | grep -q .; then
   echo "successful theorem build should retain theorem context checkpoints" >&2
   exit 1
@@ -196,8 +186,7 @@ same_artifact_skip_proof_steps_log=$tmpdir/same-artifact-skip-proof-steps.log
 require_grep "ATheory is up to date" "$same_artifact_skip_proof_steps_log"
 
 trace_project=$tmpdir/trace-project
-mkdir -p "$trace_project/src"
-cp "$project/holproject.toml" "$trace_project/holproject.toml"
+write_simple_project "$trace_project" replay
 cp "$project/src/AScript.sml" "$trace_project/src/AScript.sml"
 plan_log=$tmpdir/execution-plan.log
 (cd "$trace_project" && "$HOLBUILD_BIN" execution-plan ATheory:b_thm) > "$plan_log" 2>&1
@@ -254,8 +243,7 @@ if grep -q "ATheory is up to date\|ATheory restored from cache" "$force_log"; th
 fi
 
 skip_proof_steps_project=$tmpdir/skip-proof-steps-project
-mkdir -p "$skip_proof_steps_project/src"
-cp "$project/holproject.toml" "$skip_proof_steps_project/holproject.toml"
+write_simple_project "$skip_proof_steps_project" replay
 cp "$project/src/AScript.sml" "$skip_proof_steps_project/src/AScript.sml"
 (cd "$skip_proof_steps_project" && "$HOLBUILD_BIN" build --skip-proof-steps ATheory)
 require_file "$skip_proof_steps_project/.holbuild/obj/src/ATheory.sig"
@@ -265,12 +253,9 @@ if grep -q "theorem_boundary a_thm" "$skip_proof_steps_project/.holbuild/dep/rep
   echo "--skip-proof-steps should not create theorem boundaries" >&2
   exit 1
 fi
-# --skip-proof-steps does not create theorem context checkpoints,
-# but deps checkpoints persist for incremental rebuilds
 
 plain_replay_project=$tmpdir/plain-replay-project
-mkdir -p "$plain_replay_project/src"
-cp "$project/holproject.toml" "$plain_replay_project/holproject.toml"
+write_simple_project "$plain_replay_project" replay
 cat > "$plain_replay_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -306,8 +291,7 @@ fi
 require_grep "ATheory built" "$plain_replay_log"
 
 resume_replay_project=$tmpdir/resume-replay-project
-mkdir -p "$resume_replay_project/src"
-cp "$project/holproject.toml" "$resume_replay_project/holproject.toml"
+write_simple_project "$resume_replay_project" replay
 cat > "$resume_replay_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib markerLib;
 val _ = new_theory "A";
@@ -341,8 +325,7 @@ require_grep "continuing at: .*AScript.sml:" "$resume_replay_log"
 require_grep "ATheory built" "$resume_replay_log"
 
 failure_project=$tmpdir/failure-project
-mkdir -p "$failure_project/src"
-cp "$project/holproject.toml" "$failure_project/holproject.toml"
+write_simple_project "$failure_project" replay
 python3 - <<PY
 from pathlib import Path
 src = Path("$project/src/AScript.sml").read_text()
@@ -464,16 +447,7 @@ HOLBUILD_HOLDIR="$HOLDIR" HOLDIR="$HOLDIR" poly --error-exit < "$synthetic_large
 }
 
 multi_goal_project=$tmpdir/multi-goal-project
-mkdir -p "$multi_goal_project/src"
-cat > "$multi_goal_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "multi-goal"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$multi_goal_project" multi-goal
 cat > "$multi_goal_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -507,16 +481,7 @@ require_grep "holbuild goal 2 of 2:" "$multi_goal_child_log"
 require_grep "holbuild end all failed tactic input goals" "$multi_goal_child_log"
 
 branch_input_project=$tmpdir/branch-input-project
-mkdir -p "$branch_input_project/src"
-cat > "$branch_input_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "branch-input"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$branch_input_project" branch-input
 cat > "$branch_input_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -552,16 +517,7 @@ if grep -q "holbuild goal 3 of" "$branch_input_child_log"; then
 fi
 
 multi_goal_large_project=$tmpdir/multi-goal-large-project
-mkdir -p "$multi_goal_large_project/src"
-cat > "$multi_goal_large_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "multi-goal-large"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$multi_goal_large_project" multi-goal-large
 python3 - <<PY
 from pathlib import Path
 long_var = "0 < " + "1" * 5000
@@ -751,8 +707,7 @@ if [[ -e "$failure_project/.holbuild/checkpoints/replay/src/AScript.sml.b_thm_co
 fi
 
 stale_prefix_project=$tmpdir/stale-prefix-project
-mkdir -p "$stale_prefix_project/src"
-cp "$project/holproject.toml" "$stale_prefix_project/holproject.toml"
+write_simple_project "$stale_prefix_project" replay
 cat > "$stale_prefix_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -801,9 +756,8 @@ fi
 
 slow_prefix_project=$tmpdir/slow-prefix-project
 slow_prefix_counter=$tmpdir/slow-prefix-count.txt
-mkdir -p "$slow_prefix_project/src"
+write_simple_project "$slow_prefix_project" replay
 touch "$slow_prefix_counter"
-cp "$project/holproject.toml" "$slow_prefix_project/holproject.toml"
 cat > "$slow_prefix_project/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -856,16 +810,8 @@ require_grep "ATheory built" "$slow_prefix_changed_log"
 
 failed_root_project=$tmpdir/failed-root-project
 failed_root_counter=$tmpdir/failed-root-dep-count.txt
-mkdir -p "$failed_root_project/src"
+write_simple_project "$failed_root_project" failed-root
 touch "$failed_root_counter"
-cat > "$failed_root_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "failed-root"
-[build]
-members = ["src"]
-TOML
 cat > "$failed_root_project/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -907,16 +853,7 @@ require_grep "ATheory is up to date" "$failed_root_again_log"
 require_grep "from: failed-prefix checkpoint in b_thm" "$failed_root_again_log"
 
 changed_prefix_project=$tmpdir/changed-prefix-project
-mkdir -p "$changed_prefix_project/src"
-cat > "$changed_prefix_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "changed-prefix"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$changed_prefix_project" changed-prefix
 cat > "$changed_prefix_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -959,15 +896,9 @@ require_grep "ATheory built" "$changed_prefix_fixed_log"
 
 priority_project=$tmpdir/priority-project
 priority_counter=$tmpdir/priority-counter.txt
-mkdir -p "$priority_project/src"
+write_simple_project "$priority_project" priority
 touch "$priority_counter"
-cat > "$priority_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "priority"
-[build]
-members = ["src"]
+cat >> "$priority_project/holproject.toml" <<'TOML'
 [actions.CTheory]
 always_reexecute = true
 TOML
@@ -1032,15 +963,9 @@ require_grep 'CTheory built' "$tmpdir/priority-keep-going.log"
 
 always_context_project=$tmpdir/always-context-project
 always_context_counter=$tmpdir/always-context-counter.txt
-mkdir -p "$always_context_project/src"
+write_simple_project "$always_context_project" always-context
 touch "$always_context_counter"
-cat > "$always_context_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "always-context"
-[build]
-members = ["src"]
+cat >> "$always_context_project/holproject.toml" <<'TOML'
 [actions.ATheory]
 always_reexecute = true
 TOML
@@ -1081,8 +1006,7 @@ always_context_count=$(wc -c < "$always_context_counter" | tr -d ' ')
 [[ "$always_context_count" = "0" ]] || { echo "always_reexecute reran prefix before theorem-context replay; count $always_context_count" >&2; exit 1; }
 
 branch_failure_project=$tmpdir/branch-failure-project
-mkdir -p "$branch_failure_project/src"
-cp "$project/holproject.toml" "$branch_failure_project/holproject.toml"
+write_simple_project "$branch_failure_project" replay
 cat > "$branch_failure_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -1109,8 +1033,7 @@ if grep -q "fragment: CONJ_TAC >- FAIL_TAC" "$branch_failure_log"; then
 fi
 
 grouped_failure_project=$tmpdir/grouped-failure-project
-mkdir -p "$grouped_failure_project/src"
-cp "$project/holproject.toml" "$grouped_failure_project/holproject.toml"
+write_simple_project "$grouped_failure_project" replay
 cat > "$grouped_failure_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -1144,8 +1067,7 @@ else:
 PY
 
 close_paren_failure_project=$tmpdir/close-paren-failure-project
-mkdir -p "$close_paren_failure_project/src"
-cp "$project/holproject.toml" "$close_paren_failure_project/holproject.toml"
+write_simple_project "$close_paren_failure_project" replay
 cat > "$close_paren_failure_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -1236,8 +1158,7 @@ run_branch_close_case() {
   local expected_note=$2
   local case_project=$tmpdir/branch-close-$name-project
   local case_log=$tmpdir/branch-close-$name.log
-  mkdir -p "$case_project/src"
-  cp "$project/holproject.toml" "$case_project/holproject.toml"
+  write_simple_project "$case_project" replay
   cat > "$case_project/src/AScript.sml"
   if (cd "$case_project" && "$HOLBUILD_BIN" build ATheory) > "$case_log" 2>&1; then
     echo "expected branch-close case '$name' to fail build" >&2
@@ -1318,8 +1239,7 @@ val _ = export_theory();
 SML
 
 leaf_label_project=$tmpdir/branch-close-leaf-project
-mkdir -p "$leaf_label_project/src"
-cp "$project/holproject.toml" "$leaf_label_project/holproject.toml"
+write_simple_project "$leaf_label_project" replay
 cat > "$leaf_label_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -1350,8 +1270,7 @@ if "note: " in text[source:plan]:
 PY
 
 termination_branch_close_project=$tmpdir/branch-close-termination-project
-mkdir -p "$termination_branch_close_project/src"
-cp "$project/holproject.toml" "$termination_branch_close_project/holproject.toml"
+write_simple_project "$termination_branch_close_project" replay
 cat > "$termination_branch_close_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -1387,8 +1306,7 @@ if expected not in text[note:plan].splitlines():
 PY
 
 same_fragment_project=$tmpdir/same-fragment-project
-mkdir -p "$same_fragment_project/src"
-cp "$project/holproject.toml" "$same_fragment_project/holproject.toml"
+write_simple_project "$same_fragment_project" replay
 cat > "$same_fragment_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -1416,8 +1334,7 @@ if grep -q "theorem: first_same_prefix" "$same_fragment_log"; then
 fi
 
 malformed_project=$tmpdir/malformed-project
-mkdir -p "$malformed_project/src"
-cp "$project/holproject.toml" "$malformed_project/holproject.toml"
+write_simple_project "$malformed_project" replay
 cat > "$malformed_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -1454,8 +1371,7 @@ fi
 
 bad_decl_timeout_project=$tmpdir/bad-decl-timeout-project
 bad_decl_timeout_marker=$tmpdir/bad-decl-timeout-raw-ran
-mkdir -p "$bad_decl_timeout_project/src"
-cp "$project/holproject.toml" "$bad_decl_timeout_project/holproject.toml"
+write_simple_project "$bad_decl_timeout_project" replay
 cat > "$bad_decl_timeout_project/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -1495,8 +1411,7 @@ if [ -e "$bad_decl_timeout_marker" ]; then
 fi
 
 timeout_project=$tmpdir/timeout-project
-mkdir -p "$timeout_project/src"
-cp "$project/holproject.toml" "$timeout_project/holproject.toml"
+write_simple_project "$timeout_project" replay
 cat > "$timeout_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -1523,9 +1438,8 @@ fi
 
 proof_steps_shorten_project=$tmpdir/proof-steps-shorten-project
 proof_steps_shorten_counter=$tmpdir/proof-steps-shorten-count.txt
-mkdir -p "$proof_steps_shorten_project/src"
+write_simple_project "$proof_steps_shorten_project" replay
 touch "$proof_steps_shorten_counter"
-cp "$project/holproject.toml" "$proof_steps_shorten_project/holproject.toml"
 python3 - <<PY
 from pathlib import Path
 project = Path("$proof_steps_shorten_project")
@@ -1605,9 +1519,8 @@ require_grep 'holbuild proof-ir before theorem=shortened_proof_step_replay step=
 
 proof_steps_resume_project=$tmpdir/proof-steps-resume-project
 proof_steps_resume_counter=$tmpdir/proof-steps-resume-count.txt
-mkdir -p "$proof_steps_resume_project/src"
+write_simple_project "$proof_steps_resume_project" replay
 touch "$proof_steps_resume_counter"
-cp "$project/holproject.toml" "$proof_steps_resume_project/holproject.toml"
 cat > "$proof_steps_resume_project/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib markerLib;
 val _ = new_theory "A";
