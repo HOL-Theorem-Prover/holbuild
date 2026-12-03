@@ -229,7 +229,8 @@ for name in ahead ahead-lib ahead-order ahead2; do
   }
 done
 # holload leaves out the wait for the late parent, seconds here.
-if (( $(exec_action_phase_value ahead-order holload) >= $(exec_action_phase_value ahead-order aheadwait) )); then
+phase_ms() { sed -n "s/^phase-ms=\(.*,\)\?$2:\([0-9]*\).*/\2/p" "$tmpdir/$1.result"; }
+if (( $(phase_ms ahead-order holload) >= $(phase_ms ahead-order aheadwait) )); then
   echo "holload counts the wait for the late parent:" >&2; cat "$tmpdir/ahead-order.result" >&2; exit 1
 fi
 # A preload that stops after its parents arrived gives the run up, whatever
@@ -288,7 +289,7 @@ require_grep 'loading ahead found a build to reuse' "$tmpdir/reuse.log"
 grep -qE '^phase-ms=(.*,)?hydrate:[0-9]+,' "$tmpdir/reuse.result" || {
   echo "no hydrate phase:" >&2; cat "$tmpdir/reuse.result" >&2; exit 1
 }
-repeated=$(sed -n 's/^phase-ms=//p' "$tmpdir/reuse.result" | tr , '\n' | cut -d: -f1 | sort | uniq -d)
+repeated=$(exec_action_phases reuse | cut -d: -f1 | sort | uniq -d)
 [[ -z "$repeated" ]] || { echo "phase-ms repeats $repeated:" >&2; cat "$tmpdir/reuse.result" >&2; exit 1; }
 
 # A parent published by the time the run starts is no reason to load ahead.

@@ -73,6 +73,6 @@ exec_action_cache_key() {
   printf 'holbuild-remote-ac-v1\n%s\n' "$1" | sha256sum | cut -d' ' -f1
 }
 
-exec_action_phase_value() {
-  grep '^phase-ms=' "$tmpdir/$1.result" | tr ',=' '\n\n' | sed -n "s/^$2:\([0-9]*\)\$/\1/p"
+exec_action_phases() {
+  sed -n 's/^phase-ms=//p' "$tmpdir/$1.result" | tr ',' '\n'
 }

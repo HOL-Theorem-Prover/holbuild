@@ -457,6 +457,10 @@ done
 # Its hol phase splits into the driver's time outside the child, the load,
 # the runtime's parts and the gaps between them, the tail and the exit,
 # up to each part's rounding to a millisecond.
+phase_ms() {
+  grep '^phase-ms=' "$tmpdir/$1.result" | tr ',=' '\n\n' | sed -n "s/^$2:\([0-9]*\)\$/\1/p"
+}
+
 # shared_reads NAME FROM TO: NAME's record counts the entries its restore
 # (rstgetn) and its publish (pubgetn) read, each a GET of the cache's /ac/
 # among request log lines FROM to TO: together at most all of those, and at
@@ -464,8 +468,8 @@ done
 # the publish read; the restore at least those before the first upload.
 shared_reads() {
   local name=$1 rst pub counts all shared restored
-  rst=$(exec_action_phase_value "$name" rstgetn)
-  pub=$(exec_action_phase_value "$name" pubgetn)
+  rst=$(phase_ms "$name" rstgetn)
+  pub=$(phase_ms "$name" pubgetn)
   counts=$(sed -n "$(($2 + 1)),${3}p" "$requests" |
     while read -r method path _; do
       [[ $method == PUT ]] && echo put
@@ -486,11 +490,11 @@ shared_reads() {
 }
 shared_reads v4 "$before_v4" "$after_v4"
 shared_reads v4a "$before_v4a" "$after_v4a"
-hol_ms=$(exec_action_phase_value v4a hol)
+hol_ms=$(phase_ms v4a hol)
 parts_ms=0
 for step in holdriver holload holplan holreplay holresume holgap holsalvage holrewind holleaves holtactics holprint holsave \
             holtail holexit; do
-  parts_ms=$((parts_ms + $(exec_action_phase_value v4a "$step")))
+  parts_ms=$((parts_ms + $(phase_ms v4a "$step")))
 done
 (( hol_ms - parts_ms <= 20 && parts_ms - hol_ms <= 20 )) || {
   echo "v4a's hol phase took ${hol_ms} ms, its parts ${parts_ms} ms:" >&2; cat "$tmpdir/v4a.result" >&2; exit 1; }
@@ -526,8 +530,8 @@ if [[ -n $trace_links ]]; then
   state=$(sed -n 's/^[0-9]* *[a-z]*(\(AT_FDCWD, \)\?"\([^"]*checkpoint-store\/[^"]*\)".*\/\.failed\/t3_failed_prefix\.save".* = 0$/\2/p' \
             "$tmpdir/v4b.links".* | head -1)
   state_kb=$(( $(stat -c %s "$state") / 1024 ))
-  (( $(exec_action_phase_value v4b rstcopykb) < state_kb )) || {
-    echo "v4b copied $(exec_action_phase_value v4b rstcopykb) KiB with a $state_kb KiB failed prefix:" >&2
+  (( $(phase_ms v4b rstcopykb) < state_kb )) || {
+    echo "v4b copied $(phase_ms v4b rstcopykb) KiB with a $state_kb KiB failed prefix:" >&2
     cat "$tmpdir/v4b.result" >&2; exit 1; }
 fi
 store_intact v4b

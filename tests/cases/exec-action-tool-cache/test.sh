@@ -450,7 +450,7 @@ probe() {
   require_grep '^failure=proof$' "$tmpdir/$1.result"
 }
 restore_value() {
-  sed -n 's/^phase-ms=//p' "$tmpdir/$1.result" | tr ',' '\n' | sed -n "s/^$2://p"
+  exec_action_phases "$1" | sed -n "s/^$2://p"
 }
 pending='FAIL_TAC "pending"'
 write_t transitive 'val _ = tool_put "seen" "index";' "$pending" B

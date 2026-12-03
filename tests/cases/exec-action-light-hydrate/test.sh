@@ -139,35 +139,34 @@ run_spec() {
   fi
   remote_url=$url run_exec_action_worker "$name" "$worker_cache" "$spec" "$PWD" --share-heaps --answer-before-upload
 }
-phases() { sed -n 's/^phase-ms=//p' "$tmpdir/$1.result" | tr , '\n'; }
 # hydrated NAME LIGHT INSTALLED: the worker's hydrate left LIGHT dependencies
 # uninstalled (full: it installed every one first), and installed INSTALLED.
 hydrated() {
   if [[ $2 == full ]]; then
-    ! phases "$1" | grep -q "^hydlightn:" || {
+    ! exec_action_phases "$1" | grep -q "^hydlightn:" || {
       echo "worker $1 left dependencies uninstalled:" >&2; cat "$tmpdir/$1.result" >&2; exit 1; }
   else
-    phases "$1" | grep -qx "hydlightn:$2" || {
+    exec_action_phases "$1" | grep -qx "hydlightn:$2" || {
       echo "worker $1 left not $2 dependencies uninstalled:" >&2; cat "$tmpdir/$1.result" >&2; exit 1; }
   fi
   if [[ $3 == 0 ]]; then
-    ! phases "$1" | grep -q "^hydinstn:[1-9]" || {
+    ! exec_action_phases "$1" | grep -q "^hydinstn:[1-9]" || {
       echo "worker $1 installed a dependency:" >&2; cat "$tmpdir/$1.result" "$tmpdir/$1.log" >&2; exit 1; }
   else
-    phases "$1" | grep -qx "hydinstn:$3" || {
+    exec_action_phases "$1" | grep -qx "hydinstn:$3" || {
       echo "worker $1 installed not $3 dependencies:" >&2; cat "$tmpdir/$1.result" >&2; exit 1; }
   fi
 }
 reran() {
-  phases "$1" | grep -qx "lightrerun:1" || {
+  exec_action_phases "$1" | grep -qx "lightrerun:1" || {
     echo "worker $1 did not build again on every dependency:" >&2; cat "$tmpdir/$1.result" "$tmpdir/$1.log" >&2; exit 1; }
 }
 # stayed_light NAME: the worker left dependencies uninstalled before HOL and
 # didn't build again.
 stayed_light() {
-  phases "$1" | grep -q "^hydlightn:[1-9]" || {
+  exec_action_phases "$1" | grep -q "^hydlightn:[1-9]" || {
     echo "worker $1 installed every dependency before HOL:" >&2; cat "$tmpdir/$1.result" >&2; exit 1; }
-  ! phases "$1" | grep -q "^lightrerun:" || {
+  ! exec_action_phases "$1" | grep -q "^lightrerun:" || {
     echo "worker $1 built again on every dependency:" >&2; cat "$tmpdir/$1.result" "$tmpdir/$1.log" >&2; exit 1; }
 }
 outputs() {
@@ -231,7 +230,7 @@ wait "$preload_pid" || worker_status=$?
 preload_pid=""
 expect_exec_action preload-rerun 1 "status=failed" "failure=proof"
 reran preload-rerun
-phases preload-rerun | grep -qx 'preloaded:1'
+exec_action_phases preload-rerun | grep -qx 'preloaded:1'
 require_grep 'after preload rerun' "$tmpdir/preload-rerun.log"
 require_no_file "${leases[0]}"
 
@@ -395,7 +394,7 @@ if [[ ${HOLBUILD_TEST_REQUIRE_THEORY_MODULES:-0} == 1 ]]; then
   expect_exec_action kept-short 1 "status=failed" "failure=proof"
   require_grep "kept failure" "$tmpdir/kept-short.log"
   hydrated kept-short 0 0
-  phases kept-short | grep -qx 'resfpn:1' ||
+  exec_action_phases kept-short | grep -qx 'resfpn:1' ||
     { echo "kept-short didn't resume from its failed prefix:" >&2; cat "$tmpdir/kept-short.result" >&2; exit 1; }
 fi
 restore_kept
@@ -427,14 +426,14 @@ write_t 'ALL_TAC >> FAIL_TAC "resumed without C"'
 worker drop-c-fail keep
 expect_exec_action drop-c-fail 1 "status=failed" "failure=proof"
 require_grep "resumed without C" "$tmpdir/drop-c-fail.log"
-! phases drop-c-fail | grep -q "^hydprune" ||
+! exec_action_phases drop-c-fail | grep -q "^hydprune" ||
   { echo "a failing light check pruned the root" >&2; cat "$tmpdir/drop-c-fail.result" >&2; exit 1; }
 c_files || { echo "a failing light check removed C" >&2; exit 1; }
 write_t "ALL_TAC >> ACCEPT_TAC TRUTH"
 worker drop-c-pass keep
 expect_exec_action drop-c-pass 0 "status=built"
 require_grep "from: failed-prefix checkpoint in t2" "$tmpdir/drop-c-pass.log"
-phases drop-c-pass | grep -qx "hydprunen:[1-9][0-9]*" ||
+exec_action_phases drop-c-pass | grep -qx "hydprunen:[1-9][0-9]*" ||
   { echo "a passing light check did not prune the root" >&2; cat "$tmpdir/drop-c-pass.result" >&2; exit 1; }
 ! c_files || { echo "a passing light check kept C" >&2; exit 1; }
 
