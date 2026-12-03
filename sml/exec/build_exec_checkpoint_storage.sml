@@ -1,13 +1,17 @@
 structure HolbuildBuildExecCheckpointStorage =
 struct
+
 local
-  open HolbuildBuildExecBase
+  structure KV = HolbuildKVCodec
+  structure FS = OS.FileSys
+  structure Path = OS.Path
+  structure Base = HolbuildBuildExecBase
 in
+
 fun stage_root_at root input_key = Path.concat(Path.concat(root, ".holbuild/stage"), input_key)
 
-fun stage_dir (project : HolbuildProject.t) input_key = stage_root_at (project_artifact_root project) input_key
+fun stage_dir (project : HolbuildProject.t) input_key = stage_root_at (Base.project_artifact_root project) input_key
 
-(* A theory's latest child logs, under its action root. *)
 fun current_log_dir root package logical =
   Path.concat(Path.concat(Path.concat(Path.concat(root, ".holbuild/logs"), "current"), package), logical)
 
@@ -16,8 +20,6 @@ fun current_checkpoint_failure_log dir = Path.concat(dir, "instrumented-failure.
 fun current_proof_trace_log dir = Path.concat(dir, "proof-trace.log")
 
 fun staged_theory_file stage logical ext = Path.concat(Path.concat(stage, ".hol/objs"), logical ^ ext)
-fun staged_dat_reference stage logical = Path.concat(stage, logical ^ ".dat")
-
 fun canonical_path path = Path.mkCanonical path handle Path.InvalidArc => path
 
 fun absolute_path path =
@@ -39,7 +41,7 @@ fun has_space text =
 fun read_holpath_name dir =
   let
     val path = Path.concat(dir, ".holpath")
-    val text = read_text path
+    val text = Base.read_text path
     val trimmed = drop_trailing_newline text
   in
     if trimmed = "" orelse has_space trimmed then NONE else SOME trimmed
@@ -76,14 +78,12 @@ fun holpath_stage_references path =
   end
 
 fun stage_dat_references stage logical =
-  let val path = staged_dat_reference stage logical
-  in unique_strings (path :: holpath_stage_references path) end
+  let val path = Path.concat(stage, logical ^ ".dat")
+  in Base.unique_strings (path :: holpath_stage_references path) end
 
 fun stage_dat_replacements stage logical final_dat =
   map (fn path_ref => (path_ref, final_dat)) (stage_dat_references stage logical)
 
-(* A theory's checkpoints live under one base path in a checkpoint root, by
-   default the one in its action root; the functions below take that base. *)
 fun default_checkpoint_root root = Path.concat(root, ".holbuild/checkpoints")
 
 fun checkpoint_base_in checkpoint_root package relative_path =
@@ -93,7 +93,7 @@ fun checkpoint_base_at root package relative_path =
   checkpoint_base_in (default_checkpoint_root root) package relative_path
 
 fun checkpoint_base (project : HolbuildProject.t) node =
-  checkpoint_base_at (project_artifact_root project) (HolbuildBuildPlan.package node)
+  checkpoint_base_at (Base.project_artifact_root project) (HolbuildBuildPlan.package node)
     (HolbuildBuildPlan.relative_path node)
 
 fun deps_checkpoint_root base = base ^ ".deps"
@@ -109,10 +109,8 @@ fun theorem_checkpoints_for_deps_root base deps_key =
 fun theorem_checkpoint_dir base deps_key proof_engine prefix_hash =
   Path.concat(Path.concat(theorem_checkpoints_for_deps_root base deps_key, proof_engine), prefix_hash)
 
-fun declaration_checkpoint_root base = base ^ ".decls"
-
 fun declaration_checkpoints_for_deps_root base deps_key =
-  Path.concat(declaration_checkpoint_root base, deps_key)
+  Path.concat(base ^ ".decls", deps_key)
 
 fun declaration_checkpoint_dir base deps_key proof_engine prefix_hash =
   Path.concat(Path.concat(declaration_checkpoints_for_deps_root base deps_key, proof_engine), prefix_hash)
@@ -123,9 +121,9 @@ fun remove_legacy_checkpoint_family base =
     val prefix = Path.file base ^ "."
     fun checkpoint_entry name =
       String.isPrefix prefix name andalso
-      (has_suffix ".save" name orelse has_suffix ".save.ok" name)
+      (Base.has_suffix ".save" name orelse Base.has_suffix ".save.ok" name)
     fun remove_entry name =
-      if checkpoint_entry name then remove_file (Path.concat(dir, name)) else ()
+      if checkpoint_entry name then Base.remove_file (Path.concat(dir, name)) else ()
     val stream = FS.openDir dir
       handle OS.SysErr _ => raise Fail "holbuild checkpoint directory missing"
     fun close () = FS.closeDir stream handle _ => ()
@@ -140,10 +138,10 @@ fun remove_legacy_checkpoint_family base =
   handle Fail "holbuild checkpoint directory missing" => ()
 
 fun remove_theorem_checkpoints_for_deps base deps_key =
-  remove_tree (theorem_checkpoints_for_deps_root base deps_key)
+  Base.remove_tree (theorem_checkpoints_for_deps_root base deps_key)
 
 fun remove_declaration_checkpoints_for_deps base deps_key =
-  remove_tree (declaration_checkpoints_for_deps_root base deps_key)
+  Base.remove_tree (declaration_checkpoints_for_deps_root base deps_key)
 
 (* Delete these before deleting or replacing the deps parent.  A deps heap path
    is stable for a deps_key, so surviving descendants must never outlive
@@ -190,8 +188,6 @@ fun file_id path =
   in SOME (Posix.FileSys.ST.dev st, Posix.FileSys.ST.ino st) end
   handle OS.SysErr _ => NONE
 
-(* The shared heap and checkpoint store: one family per heap directory,
-   used when an action restores from it or adds to it. *)
 fun share_store cache = Path.concat(cache, "checkpoint-store")
 
 (* An action holds a shared lease on each store family it uses until it
@@ -203,7 +199,6 @@ fun share_store cache = Path.concat(cache, "checkpoint-store")
 fun store_lease_path dir = dir ^ ".lease"
 
 val store_leases = ref ([] : (string * HolbuildFileLock.t * int ref) list)
-(* A build's theory workers lease families from several threads. *)
 val store_leases_mutex = Mutex.mutex ()
 
 fun with_store_leases f =
@@ -266,7 +261,7 @@ fun evict_store_family_if eligible dir =
               else
                 let val bytes = tree_bytes dir
                 in
-                  (remove_tree dir handle e => (HolbuildFileLock.release lock; raise e));
+                  (Base.remove_tree dir handle e => (HolbuildFileLock.release lock; raise e));
                   HolbuildFileLock.release lock;
                   if path_exists dir then NONE else SOME bytes
                 end)
@@ -274,10 +269,9 @@ fun evict_store_family_if eligible dir =
 
 fun evict_store_family dir = evict_store_family_if (fn () => true) dir
 
-(* A family that can't be removed stays; the others are still swept. *)
 fun try_evict_store_family_if eligible dir =
   evict_store_family_if eligible dir
-  handle e => (warn ("could not remove store family " ^ dir ^ ": " ^ General.exnMessage e); NONE)
+  handle e => (Base.warn ("could not remove store family " ^ dir ^ ": " ^ General.exnMessage e); NONE)
 
 fun store_families store =
   List.filter (fn path => FS.isDir path handle OS.SysErr _ => false) (HolbuildCache.children store)
@@ -323,21 +317,21 @@ fun with_unlinked_store_eviction deps_paths remove =
     if null shared_ids then ()
     else
       (List.app evict_if_orphaned (store_families (share_store (HolbuildCache.cache_root ())))
-       handle e => warn ("could not evict unlinked store heap: " ^ General.exnMessage e))
+       handle e => Base.warn ("could not evict unlinked store heap: " ^ General.exnMessage e))
   end
 
 fun remove_deps_checkpoint_family base deps_key deps_loaded =
   with_unlinked_store_eviction [deps_loaded] (fn () =>
     (remove_deps_checkpoint_descendants base deps_key;
-     remove_checkpoint deps_loaded))
+     Base.remove_checkpoint deps_loaded))
 
 fun remove_checkpoint_family base =
   with_unlinked_store_eviction (base_deps_loaded_paths base) (fn () =>
     (remove_legacy_checkpoint_family base;
-     remove_trees [base ^ ".theorems", base ^ ".decls", base ^ ".deps"]))
+     Base.remove_trees [base ^ ".theorems", base ^ ".decls", base ^ ".deps"]))
 
 fun failed_prefix_ok_artifact path =
-  has_suffix "_failed_prefix.save.ok" path andalso path_exists (drop_suffix ".ok" path)
+  Base.has_suffix "_failed_prefix.save.ok" path andalso path_exists (Base.drop_suffix ".ok" path)
 
 fun contains_failed_prefix_ok path =
   if not (path_exists path) then false
@@ -351,13 +345,13 @@ fun node_has_failed_prefix_checkpoint project node =
 fun stale cutoff path = Time.<(FS.modTime path, cutoff) handle OS.SysErr _ => false
 
 fun retention_cutoff days =
-  if days < 0 then raise Error "retention days must be non-negative"
+  if days < 0 then raise Base.Error "retention days must be non-negative"
   else Time.-(Time.now(), Time.fromSeconds (IntInf.fromInt (days * 86400)))
 
 fun remove_stale_children cutoff dir =
   List.foldl
     (fn (path, removed) =>
-        if stale cutoff path then (remove_tree path; removed + 1) else removed)
+        if stale cutoff path then (Base.remove_tree path; removed + 1) else removed)
     0
     (children dir)
 
@@ -373,17 +367,17 @@ fun env_bool name default =
 
 fun with_project_lock project command f =
   HolbuildProjectLock.with_lock project command f
-  handle HolbuildProjectLock.Error msg => raise Error msg
+  handle HolbuildProjectLock.Error msg => raise Base.Error msg
 
 fun project_state_dir (project : HolbuildProject.t) name =
-  Path.concat(Path.concat(project_artifact_root project, ".holbuild"), name)
+  Path.concat(Path.concat(Base.project_artifact_root project, ".holbuild"), name)
 
 fun checkpoint_clean_artifact path =
-  has_suffix ".save" path orelse has_suffix ".save.ok" path orelse
-  has_suffix ".save.tmp" path orelse has_suffix ".save.ok.tmp" path orelse
-  has_suffix ".save.bak" path orelse has_suffix ".save.ok.bak" path orelse
-  has_suffix ".meta" path orelse has_suffix ".prefix" path orelse
-  has_suffix ".steps" path
+  Base.has_suffix ".save" path orelse Base.has_suffix ".save.ok" path orelse
+  Base.has_suffix ".save.tmp" path orelse Base.has_suffix ".save.ok.tmp" path orelse
+  Base.has_suffix ".save.bak" path orelse Base.has_suffix ".save.ok.bak" path orelse
+  Base.has_suffix ".meta" path orelse Base.has_suffix ".prefix" path orelse
+  Base.has_suffix ".steps" path
 
 fun remove_empty_dir path = FS.rmDir path handle OS.SysErr _ => ()
 
@@ -394,46 +388,46 @@ fun remove_empty_dirs dir =
      remove_empty_dir dir)
 
 fun checkpoint_save_artifact_base path =
-  if has_suffix ".save.ok.tmp" path then SOME (drop_suffix ".ok.tmp" path)
-  else if has_suffix ".save.ok.bak" path then SOME (drop_suffix ".ok.bak" path)
-  else if has_suffix ".save.ok" path then SOME (drop_suffix ".ok" path)
-  else if has_suffix ".save.tmp" path then SOME (drop_suffix ".tmp" path)
-  else if has_suffix ".save.bak" path then SOME (drop_suffix ".bak" path)
-  else if has_suffix ".meta" path then SOME (drop_suffix ".meta" path)
-  else if has_suffix ".prefix" path then SOME (drop_suffix ".prefix" path)
-  else if has_suffix ".steps" path then SOME (drop_suffix ".steps" path)
-  else if has_suffix ".save" path then SOME path
+  if Base.has_suffix ".save.ok.tmp" path then SOME (Base.drop_suffix ".ok.tmp" path)
+  else if Base.has_suffix ".save.ok.bak" path then SOME (Base.drop_suffix ".ok.bak" path)
+  else if Base.has_suffix ".save.ok" path then SOME (Base.drop_suffix ".ok" path)
+  else if Base.has_suffix ".save.tmp" path then SOME (Base.drop_suffix ".tmp" path)
+  else if Base.has_suffix ".save.bak" path then SOME (Base.drop_suffix ".bak" path)
+  else if Base.has_suffix ".meta" path then SOME (Base.drop_suffix ".meta" path)
+  else if Base.has_suffix ".prefix" path then SOME (Base.drop_suffix ".prefix" path)
+  else if Base.has_suffix ".steps" path then SOME (Base.drop_suffix ".steps" path)
+  else if Base.has_suffix ".save" path then SOME path
   else NONE
 
 fun checkpoint_marker_base path =
   let val name = Path.file path
   in
-    if has_suffix ".deps" name then
-      SOME (Path.concat(Path.dir path, drop_suffix ".deps" name))
-    else if has_suffix ".theorems" name then
-      SOME (Path.concat(Path.dir path, drop_suffix ".theorems" name))
-    else if has_suffix ".decls" name then
-      SOME (Path.concat(Path.dir path, drop_suffix ".decls" name))
+    if Base.has_suffix ".deps" name then
+      SOME (Path.concat(Path.dir path, Base.drop_suffix ".deps" name))
+    else if Base.has_suffix ".theorems" name then
+      SOME (Path.concat(Path.dir path, Base.drop_suffix ".theorems" name))
+    else if Base.has_suffix ".decls" name then
+      SOME (Path.concat(Path.dir path, Base.drop_suffix ".decls" name))
     (* Older holbuild versions saved a .final_context.save beside each theory
        checkpoint; it still belongs to that family, so cleaning removes it. *)
-    else if has_suffix ".final_context.save.ok.tmp" name then
-      SOME (Path.concat(Path.dir path, drop_suffix ".final_context.save.ok.tmp" name))
-    else if has_suffix ".final_context.save.ok.bak" name then
-      SOME (Path.concat(Path.dir path, drop_suffix ".final_context.save.ok.bak" name))
-    else if has_suffix ".final_context.save.ok" name then
-      SOME (Path.concat(Path.dir path, drop_suffix ".final_context.save.ok" name))
-    else if has_suffix ".final_context.save.tmp" name then
-      SOME (Path.concat(Path.dir path, drop_suffix ".final_context.save.tmp" name))
-    else if has_suffix ".final_context.save.bak" name then
-      SOME (Path.concat(Path.dir path, drop_suffix ".final_context.save.bak" name))
-    else if has_suffix ".final_context.save.meta" name then
-      SOME (Path.concat(Path.dir path, drop_suffix ".final_context.save.meta" name))
-    else if has_suffix ".final_context.save.prefix" name then
-      SOME (Path.concat(Path.dir path, drop_suffix ".final_context.save.prefix" name))
-    else if has_suffix ".final_context.save.steps" name then
-      SOME (Path.concat(Path.dir path, drop_suffix ".final_context.save.steps" name))
-    else if has_suffix ".final_context.save" name then
-      SOME (Path.concat(Path.dir path, drop_suffix ".final_context.save" name))
+    else if Base.has_suffix ".final_context.save.ok.tmp" name then
+      SOME (Path.concat(Path.dir path, Base.drop_suffix ".final_context.save.ok.tmp" name))
+    else if Base.has_suffix ".final_context.save.ok.bak" name then
+      SOME (Path.concat(Path.dir path, Base.drop_suffix ".final_context.save.ok.bak" name))
+    else if Base.has_suffix ".final_context.save.ok" name then
+      SOME (Path.concat(Path.dir path, Base.drop_suffix ".final_context.save.ok" name))
+    else if Base.has_suffix ".final_context.save.tmp" name then
+      SOME (Path.concat(Path.dir path, Base.drop_suffix ".final_context.save.tmp" name))
+    else if Base.has_suffix ".final_context.save.bak" name then
+      SOME (Path.concat(Path.dir path, Base.drop_suffix ".final_context.save.bak" name))
+    else if Base.has_suffix ".final_context.save.meta" name then
+      SOME (Path.concat(Path.dir path, Base.drop_suffix ".final_context.save.meta" name))
+    else if Base.has_suffix ".final_context.save.prefix" name then
+      SOME (Path.concat(Path.dir path, Base.drop_suffix ".final_context.save.prefix" name))
+    else if Base.has_suffix ".final_context.save.steps" name then
+      SOME (Path.concat(Path.dir path, Base.drop_suffix ".final_context.save.steps" name))
+    else if Base.has_suffix ".final_context.save" name then
+      SOME (Path.concat(Path.dir path, Base.drop_suffix ".final_context.save" name))
     else NONE
   end
 
@@ -453,9 +447,9 @@ fun checkpoint_family_base path =
 
 fun remove_checkpoint_family_base base =
   with_unlinked_store_eviction (base_deps_loaded_paths base) (fn () =>
-    (remove_trees [base ^ ".theorems", base ^ ".decls", base ^ ".deps"];
-     remove_checkpoint (base ^ ".final_context.save");
-     remove_checkpoint base))
+    (Base.remove_trees [base ^ ".theorems", base ^ ".decls", base ^ ".deps"];
+     Base.remove_checkpoint (base ^ ".final_context.save");
+     Base.remove_checkpoint base))
 
 type checkpoint_family = {base : string, mtime : Time.time, bytes : Position.int}
 
@@ -466,7 +460,7 @@ fun note_checkpoint_full_scan () =
       NONE => ()
     | SOME path =>
         let
-          val _ = ensure_parent path
+          val _ = Base.ensure_parent path
           val out = TextIO.openAppend path
         in
           TextIO.output(out, "scan\n");
@@ -550,12 +544,6 @@ val checkpoint_index_header = "holbuild-checkpoint-index-v2"
 
 fun checkpoint_index_path dir = Path.concat(dir, ".index-v2")
 
-fun checkpoint_index_tmp_path dir = Path.concat(dir, ".index-v2.tmp")
-
-fun legacy_checkpoint_index_path dir = Path.concat(dir, ".index-v1")
-
-fun legacy_checkpoint_index_tmp_path dir = Path.concat(dir, ".index-v1.tmp")
-
 fun checkpoint_index_dirty_path dir = Path.concat(dir, ".index-dirty")
 
 fun checkpoint_index_with_families dir families =
@@ -630,8 +618,6 @@ fun merge_checkpoint_family_measurements index measurements =
     index
     measurements
 
-fun parse_index_root line = Option.mapPartial String.fromString (KV.value "root" line)
-
 fun parse_index_family_line line =
   case String.fields (fn c => c = #"\t") line of
       ["family", base_text, mtime_text, bytes_text] =>
@@ -646,7 +632,7 @@ fun parse_index_family_line line =
 
 fun read_checkpoint_index dir =
   let
-    val lines = KV.lines (read_text (checkpoint_index_path dir))
+    val lines = KV.lines (Base.read_text (checkpoint_index_path dir))
     fun parse_families rows families =
       case rows of
           [] => SOME (rev families)
@@ -662,7 +648,7 @@ fun read_checkpoint_index dir =
         header :: root_line :: rest =>
           if header <> checkpoint_index_header then NONE
           else
-            (case parse_index_root root_line of
+            (case Option.mapPartial String.fromString (KV.value "root" root_line) of
                  SOME root =>
                    if root <> dir then NONE
                    else
@@ -697,18 +683,18 @@ fun checkpoint_index_text ({dir, families, ...} : checkpoint_index) =
 fun write_checkpoint_index_atomically (index as {dir, ...} : checkpoint_index) =
   let
     val path = checkpoint_index_path dir
-    val tmp = checkpoint_index_tmp_path dir
-    val _ = ensure_parent path
+    val tmp = Path.concat(dir, ".index-v2.tmp")
+    val _ = Base.ensure_parent path
     val output = TextIO.openOut tmp
-      handle e => raise Error ("could not write " ^ path ^ ": " ^ General.exnMessage e)
+      handle e => raise Base.Error ("could not write " ^ path ^ ": " ^ General.exnMessage e)
     fun close_output () = TextIO.closeOut output handle _ => ()
   in
     (HolbuildBoundedOutput.text (output, checkpoint_index_text index);
      TextIO.closeOut output;
-     rename_replace {old = tmp, new = path};
-     remove_file (legacy_checkpoint_index_tmp_path dir);
-     remove_file (legacy_checkpoint_index_path dir))
-    handle e => (close_output (); remove_file tmp; raise e)
+     Base.rename_replace {old = tmp, new = path};
+     Base.remove_file (Path.concat(dir, ".index-v1.tmp"));
+     Base.remove_file (Path.concat(dir, ".index-v1")))
+    handle e => (close_output (); Base.remove_file tmp; raise e)
   end
 
 fun rebuild_checkpoint_index dir =
@@ -738,10 +724,6 @@ fun load_or_rebuild_checkpoint_index dir =
                     else rebuild_checkpoint_index dir
     | NONE => rebuild_checkpoint_index dir
 
-fun checkpoint_bytes dir = total_checkpoint_bytes (collect_checkpoint_families dir)
-
-fun bytes_text bytes = IntInf.toString bytes
-
 fun gb_decimal_text bytes =
   let
     val tenths = (bytes * 10 + 536870912) div 1073741824
@@ -751,7 +733,6 @@ fun gb_decimal_text bytes =
     IntInf.toString whole ^ "." ^ IntInf.toString frac
   end
 
-(* Oldest first. *)
 fun sort_by_mtime_ascending (mtime_of : 'a -> Time.time) families =
   let
     fun split xs =
@@ -824,7 +805,7 @@ fun evict_from_index_excluding (index as {dir, families, total_bytes} : checkpoi
               val _ = remove_checkpoint_family_base base
             in
               if checkpoint_family_root_exists base then
-                (warn ("could not completely evict checkpoint family: " ^ base);
+                (Base.warn ("could not completely evict checkpoint family: " ^ base);
                  evict rest freed removed removed_bases)
               else
                 let
@@ -864,9 +845,9 @@ fun checkpoint_eviction_text ({before_bytes, after_bytes, max_bytes, evicted} : 
   "checkpoint_gb_before=" ^ gb_decimal_text before_bytes ^
   " checkpoint_gb_after=" ^ gb_decimal_text after_bytes ^
   " checkpoint_max_gb=" ^ gb_decimal_text max_bytes ^
-  " checkpoint_bytes_before=" ^ bytes_text before_bytes ^
-  " checkpoint_bytes_after=" ^ bytes_text after_bytes ^
-  " checkpoint_max_bytes=" ^ bytes_text max_bytes ^
+  " checkpoint_bytes_before=" ^ IntInf.toString before_bytes ^
+  " checkpoint_bytes_after=" ^ IntInf.toString after_bytes ^
+  " checkpoint_max_bytes=" ^ IntInf.toString max_bytes ^
   " evicted=" ^ Int.toString evicted
 
 fun gc_state_path project = project_state_dir project "gc.state"
@@ -879,10 +860,10 @@ type project_gc_counts =
    while it runs counts towards the next automatic GC. *)
 fun collect_project project days max_checkpoints_gb : project_gc_counts =
   let
-    val _ = write_text (gc_state_path project) "0\n"
+    val _ = Base.write_text (gc_state_path project) "0\n"
     val cutoff = retention_cutoff days
     val checkpoint_dir = project_state_dir project "checkpoints"
-    val checkpoint_bytes_initial = checkpoint_bytes checkpoint_dir
+    val checkpoint_bytes_initial = total_checkpoint_bytes (collect_checkpoint_families checkpoint_dir)
     val stage = remove_stale_children cutoff (project_state_dir project "stage")
     val logs = remove_stale_children cutoff (project_state_dir project "logs")
     (* Specs left by action-spec, run-action --export-only, an interrupted
@@ -892,7 +873,7 @@ fun collect_project project days max_checkpoints_gb : project_gc_counts =
     val checkpoints = remove_stale_checkpoint_families cutoff checkpoint_dir
     val eviction = evict_oldest_checkpoints_with_stats checkpoint_dir (gb_to_bytes max_checkpoints_gb)
     val _ = write_checkpoint_index_atomically (rebuild_checkpoint_index checkpoint_dir)
-    val _ = remove_file (checkpoint_index_dirty_path checkpoint_dir)
+    val _ = Base.remove_file (checkpoint_index_dirty_path checkpoint_dir)
   in
     {stage = stage, logs = logs, action_specs = action_specs, run_specs = run_specs, checkpoints = checkpoints,
      checkpoint_bytes_initial = checkpoint_bytes_initial, eviction = eviction}
@@ -906,7 +887,7 @@ fun project_gc_text ({stage, logs, action_specs, run_specs, checkpoints, checkpo
   " run_specs=" ^ Int.toString run_specs ^
   " checkpoints=" ^ Int.toString checkpoints ^
   " checkpoint_gb_initial=" ^ gb_decimal_text checkpoint_bytes_initial ^
-  " checkpoint_bytes_initial=" ^ bytes_text checkpoint_bytes_initial ^
+  " checkpoint_bytes_initial=" ^ IntInf.toString checkpoint_bytes_initial ^
   " " ^ checkpoint_eviction_text eviction
 
 fun clean_project project days max_checkpoints_gb =
@@ -914,7 +895,7 @@ fun clean_project project days max_checkpoints_gb =
 
 fun file_exists path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
 
-fun checkpoint_exists path = file_exists path andalso file_exists (checkpoint_ok_path path)
+fun checkpoint_exists path = file_exists path andalso file_exists (Base.checkpoint_ok_path path)
 
 fun file_hash path = HolbuildStatCache.file_sha256 (HolbuildStatCache.current_instance ()) path
 
@@ -952,16 +933,15 @@ fun theory_sml_hash_literal text =
 fun hol_dat_hash path =
   let
     val literal =
-      if has_suffix ".dat" path then
+      if Base.has_suffix ".dat" path then
         theory_sml_hash_literal
-          (read_prefix (Option.isSome o theory_sml_hash_literal) (drop_suffix ".dat" path ^ ".sml"))
+          (Base.read_prefix (Option.isSome o theory_sml_hash_literal) (Base.drop_suffix ".dat" path ^ ".sml"))
         handle IO.Io _ => NONE
       else NONE
   in
     case literal of SOME hash => hash | NONE => hol_file_sha1 path
   end
 
-(* hol_dat_hash of the .dat at PATH, given its Theory.sml's text. *)
 fun written_dat_hash path sml_text =
   case theory_sml_hash_literal sml_text of SOME hash => hash | NONE => hol_file_sha1 path
 
@@ -1009,19 +989,15 @@ fun sort_strings xs =
     List.foldl (fn (x, acc) => insert x acc) [] xs
   end
 
-fun expand_extra_dep base decl =
-  HolbuildBuildPlan.expand_extra_dep base decl
-  handle HolbuildBuildPlan.Error msg => raise Error msg
-
 fun expand_input plan node decl =
   #files (HolbuildBuildPlan.expand_input plan node decl)
-  handle HolbuildBuildPlan.Error msg => raise Error msg
+  handle HolbuildBuildPlan.Error msg => raise Base.Error msg
 
 fun extra_dep_lines plan node (decl as (label, _, name)) =
   let val expanded = sort_strings (map (fn (rel, abs) => rel ^ "@" ^ file_hash abs) (expand_input plan node decl))
   in (label ^ "_decl=" ^ name) :: map (fn s => label ^ "=" ^ s) expanded end
 
-fun current_metadata path = SOME (read_text path) handle IO.Io _ => NONE
+fun current_metadata path = SOME (Base.read_text path) handle IO.Io _ => NONE
 
 end
 end

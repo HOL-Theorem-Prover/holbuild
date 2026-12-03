@@ -1,21 +1,24 @@
 structure HolbuildBuildExecTheoryCache =
 struct
+
 local
-  open HolbuildBuildExecBase
-       HolbuildBuildExecCheckpointStorage
+  structure Manifest = HolbuildTheoryCacheManifest
+  structure KV = HolbuildKVCodec
+  structure Path = OS.Path
+  structure Base = HolbuildBuildExecBase
+  structure Storage = HolbuildBuildExecCheckpointStorage
 in
+
 datatype hol_context = HolState of string
 
 fun hol_context_path (HolState path) = path
 
-fun hol_context_args (HolState path) = ["--holstate", path]
-
 fun validate_hol_context context =
   let val path = hol_context_path context
   in
-    if file_exists path then ()
+    if Storage.file_exists path then ()
     else
-      raise Error
+      raise Base.Error
         (String.concat
            ["selected HOL base-state checkpoint is missing\n",
             "checkpoint: ", path, "\n",
@@ -23,14 +26,14 @@ fun validate_hol_context context =
   end
 
 fun tail_text path =
-  if not (file_exists path) then ""
+  if not (Storage.file_exists path) then ""
   else
     let
       val tmp = HolbuildTempPath.temporary "log-tail"
       val _ = OS.Process.system ("tail -c 65536 " ^ HolbuildToolchain.quote path ^
                                  " 2>/dev/null | tail -n 80 > " ^ HolbuildToolchain.quote tmp)
-      val text = read_text tmp handle _ => ""
-      val _ = remove_file tmp
+      val text = Base.read_text tmp handle _ => ""
+      val _ = Base.remove_file tmp
     in
       text
     end
@@ -41,19 +44,19 @@ fun create_current_log_link src NONE = ()
   | create_current_log_link src (SOME dst) =
       if HolbuildActionSandbox.active () orelse not (current_logs_enabled ()) then ()
       else
-        (ensure_parent dst;
-         remove_file dst;
+        (Base.ensure_parent dst;
+         Base.remove_file dst;
          ignore (OS.Process.system
-           ("ln -s " ^ HolbuildToolchain.quote (absolute_path src) ^ " " ^ HolbuildToolchain.quote dst)))
+           ("ln -s " ^ HolbuildToolchain.quote (Storage.absolute_path src) ^ " " ^ HolbuildToolchain.quote dst)))
         handle _ => ()
 
 fun finalize_current_log src NONE = src
   | finalize_current_log src (SOME dst) =
       if not (current_logs_enabled ()) then src
-      else (copy_binary src dst; dst) handle _ => src
+      else (Base.copy_binary src dst; dst) handle _ => src
 
 fun child_log_detail path =
-  if file_exists path then
+  if Storage.file_exists path then
     if HolbuildStatus.json_mode () then
       String.concatWith "\n"
         ["--- child log tail ---",
@@ -70,34 +73,28 @@ fun child_log_detail path =
   else
     "child log was not created: " ^ path
 
-fun echo_child_logs () = env_bool "HOLBUILD_ECHO_CHILD_LOGS" false
+fun echo_child_logs () = Storage.env_bool "HOLBUILD_ECHO_CHILD_LOGS" false
 val cache_trace = HolbuildStatus.cache_trace
 
 fun hol_run_file_arg stage file =
-  if canonical_path (Path.dir file) = canonical_path stage then Path.file file else file
+  if Storage.canonical_path (Path.dir file) = Storage.canonical_path stage then Path.file file else file
 
-(* The exit status of the latest HOL child, NONE while one is starting.
-   exec-action tells a failure of the HOL run itself from an error around
-   it, and an OOM kill from another failure, by this. *)
+(* NONE while the child starts. exec-action uses the status to distinguish
+   HOL failures and OOM kills from errors around the run. *)
 val last_child_status : OS.Process.status option ref = ref NONE
 
-(* When the latest HOL child of run_hol_files_to_log started (ms since the
-   epoch), for its holload: when its machine memory reservation was granted,
-   so a wait for memory is not HOL's; NONE for a child started otherwise.  A
-   load ahead's join moves it past the child's waits for late parents. *)
+(* HOL timing starts at memory admission. A load-ahead join also excludes
+   time the child spent waiting for parents. NONE if start was not recorded. *)
 val last_child_start : LargeInt.int option ref = ref NONE
 
-(* When that child ended, as its parent saw it; NONE until it has. *)
+(* The parent's timestamp when the latest child ends, in epoch milliseconds. *)
 val last_child_end : LargeInt.int option ref = ref NONE
 
-(* How long the children run_hol_files_to_log started have run in all, for
-   exec-action's holdriver; NONE once a load ahead's child, started before
-   the hol phase, has joined it. *)
+(* Elapsed child time for holdriver. A joined load-ahead child began before
+   the HOL phase, so the aggregate becomes NONE. *)
 val hol_children_ms : LargeInt.int option ref = ref (SOME 0)
 
-(* How many of those children were admitted under machine memory
-   reservations, and the milliseconds they waited for it, which their
-   holload leaves out: exec-action's holadmit. *)
+(* These reservations and their waits feed holadmit. holload excludes the waits. *)
 val hol_children_admitted = ref 0
 val hol_children_admission_ms = ref (0 : LargeInt.int)
 
@@ -141,32 +138,24 @@ fun exit_detail status log =
     | NONE =>
         case Posix.Process.fromStatus status of
             Posix.Process.W_EXITSTATUS w =>
-              if file_size log = 0 then
+              if Storage.file_size log = 0 then
                 [hol_silent_exit_marker ^ " (exit status " ^ Word8.fmt StringCvt.DEC w ^ ")"]
               else []
           | _ => []
 
-(* build --tool-cache NAME: the name, which exported specs carry, and the
-   directory theory children see as HOLBUILD_TOOL_CACHE_DIR, where a tool
-   keeps files that live longer than one build. *)
+(* Specs carry the tool cache name. Children get its directory through HOLBUILD_TOOL_CACHE_DIR. *)
 val tool_cache_name : string option ref = ref NONE
 val tool_cache_dir : string option ref = ref NONE
 
-(* build --scratch-input FILE, given once or more: files theory children
-   read through HOLBUILD_SCRATCH_INPUT, their paths in order, separated by
-   ":".  The client's FILEs, which exported specs name by their SHA-256, and
-   the paths children see (on a worker, the staged copies).  Nothing keys
-   them: what they hold must not change what a build produces. *)
+(* Specs carry scratch input content hashes for transport, but action keys
+   omit them, so scratch contents must not affect build outputs.
+   Children see the corresponding paths, staged on a worker, in HOLBUILD_SCRATCH_INPUT. *)
 val scratch_input_files : string list ref = ref []
 val scratch_input_paths : string list ref = ref []
 
-(* A theory child's source-load context: whether it is a checkpoint target,
-   and whether it starts from the base state (cold), the deps heap (deps)
-   or a script prefix's checkpoint (prefix). *)
 fun source_load_context policy_target start =
   (if policy_target then "target-" else "nontarget-") ^ start
 
-(* A name safe as one path component: a tool cache's, or a file's in it. *)
 fun plain_file_name name =
   name <> "" andalso name <> "." andalso name <> ".." andalso
   CharVector.all (fn c => Char.isAlphaNum c orelse c = #"." orelse c = #"_" orelse c = #"-") name
@@ -192,7 +181,7 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
                                      tc oom_score stage workdir prepare log_name current_log error_message =
   let
     val log = Path.concat(stage, log_name)
-    val _ = ensure_parent log
+    val _ = Base.ensure_parent log
     val _ = create_current_log_link log current_log
     val _ = last_child_status := NONE
     val started = Time.toMilliseconds (Time.now ())
@@ -221,15 +210,15 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
           (case scratch of
                [] => []
              | paths => ["HOLBUILD_SCRATCH_INPUT=" ^ String.concatWith ":" paths]) @
-          (if timing_source_loads ()
+          (if Base.timing_source_loads ()
            then ["HOLBUILD_TIMING_SOURCE_LOADS=1", "HOLBUILD_SOURCE_LOAD_CONTEXT=" ^ load_context]
            else []) @
-          (if missing_loads then [report_missing_loads_env ^ "=1"] else []) @
+          (if missing_loads then [Base.report_missing_loads_env ^ "=1"] else []) @
           (case ready of SOME path => [failure_env ^ "=" ^ path] | NONE => [])
       in
         (if null tool_env then [] else "env" :: tool_env) @
         HolbuildToolchain.theory_run_argv tc @ ["--noconfig"] @
-        hol_context_args context @ map (hol_run_file_arg workdir) files
+        ["--holstate", hol_context_path context] @ map (hol_run_file_arg workdir) files
       end
     val status =
       (case HolbuildToolchain.run_scored_in_dir_to_file_prepared token on_lease (SOME oom_score) workdir argv log of
@@ -240,7 +229,7 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
         (start_at_admission ();
          if HolbuildActionSandbox.active () andalso not (!HolbuildActionSandbox.child_completed) then
            raise HolbuildActionSandbox.Error msg
-         else raise Error msg)
+         else raise Base.Error msg)
     val _ = last_child_status := SOME status
     val ended = Time.toMilliseconds (Time.now ())
     val _ = last_child_end := SOME ended
@@ -248,9 +237,9 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
     val detail_log = finalize_current_log log current_log
   in
     if HolbuildToolchain.success status then
-      if echo_child_logs () then HolbuildStatus.message_stdout (read_text log handle _ => "") else ()
+      if echo_child_logs () then HolbuildStatus.message_stdout (Base.read_text log handle _ => "") else ()
     else
-      raise Error (String.concatWith "\n"
+      raise Base.Error (String.concatWith "\n"
         ([error_message] @ exit_detail status log @ [child_log_detail detail_log]))
   end
 
@@ -258,7 +247,7 @@ fun run_hol_files_to_log_with_failure ready tc load_context oom_score stage work
   run_hol_files_to_log_prepared
     {token = NONE, on_lease = fn _ => (), child_time = fn (started, ended) => ended - started,
      tools = !tool_cache_dir, scratch = !scratch_input_paths, ready = ready,
-     missing_loads = !report_missing_loads}
+     missing_loads = !Base.report_missing_loads}
     tc oom_score stage workdir (fn () => (load_context, context, files)) log_name current_log error_message
 
 val run_hol_files_to_log = run_hol_files_to_log_with_failure NONE
@@ -332,32 +321,32 @@ fun declaration_context_path_matches path ({context_path, ...} : HolbuildTheoryC
   path = context_path
 
 fun remove_source_checkpoints_for_deps base deps_key =
-  (remove_theorem_checkpoints_for_deps base deps_key;
-   remove_declaration_checkpoints_for_deps base deps_key)
+  (Storage.remove_theorem_checkpoints_for_deps base deps_key;
+   Storage.remove_declaration_checkpoints_for_deps base deps_key)
 
 fun remove_loaded_checkpoint_descendants base deps_key deps_loaded theorem_checkpoints declaration_checkpoints loaded_path =
   if loaded_path = deps_loaded then
-    remove_deps_checkpoint_family base deps_key deps_loaded
+    Storage.remove_deps_checkpoint_family base deps_key deps_loaded
   else
     case List.find (theorem_failed_prefix_path_matches loaded_path) theorem_checkpoints of
-        SOME checkpoint => remove_checkpoint (#failed_prefix_path checkpoint)
+        SOME checkpoint => Base.remove_checkpoint (#failed_prefix_path checkpoint)
       | NONE =>
           case List.find (theorem_context_path_matches loaded_path) theorem_checkpoints of
               SOME _ => remove_source_checkpoints_for_deps base deps_key
             | NONE =>
                 case List.find (declaration_context_path_matches loaded_path) declaration_checkpoints of
                     SOME _ => remove_source_checkpoints_for_deps base deps_key
-                  | NONE => remove_checkpoint loaded_path
+                  | NONE => Base.remove_checkpoint loaded_path
 
 fun preserve_log src dst =
-  if file_exists src then
-    (ensure_parent dst; copy_binary src dst; SOME dst)
+  if Storage.file_exists src then
+    (Base.ensure_parent dst; Base.copy_binary src dst; SOME dst)
     handle _ => SOME src
   else NONE
 
 fun preserve_debug_log src dst =
-  if file_exists src then
-    (ensure_parent dst; copy_binary src dst; SOME dst)
+  if Storage.file_exists src then
+    (Base.ensure_parent dst; Base.copy_binary src dst; SOME dst)
     handle _ => NONE
   else NONE
 
@@ -371,7 +360,7 @@ fun captured_output_retained (RetainedLog _) = true
 
 fun stage_build_output stage = Path.concat(stage, "holbuild-build.log")
 
-fun available_output path = if file_exists path then SOME path else NONE
+fun available_output path = if Storage.file_exists path then SOME path else NONE
 
 fun retained_or_ephemeral_output retain src dst =
   if HolbuildStatus.json_mode () then
@@ -386,20 +375,18 @@ fun checkpoint_failure_output log_dir stage =
   retained_or_ephemeral_output
     (HolbuildStatus.retain_debug_artifacts ())
     (stage_build_output stage)
-    (current_checkpoint_failure_log log_dir)
+    (Storage.current_checkpoint_failure_log log_dir)
 
 fun proof_trace_output log_dir stage =
   retained_or_ephemeral_output
     (HolbuildStatus.retain_debug_artifacts ())
     (stage_build_output stage)
-    (current_proof_trace_log log_dir)
+    (Storage.current_proof_trace_log log_dir)
 
 val large_log_warning_threshold = 65536
 
-fun retained_log_is_large path = file_size path > Position.fromInt large_log_warning_threshold
-
 fun retained_log_warning path =
-  String.concat ["instrumented log warning: log is ", Position.toString (file_size path),
+  String.concat ["instrumented log warning: log is ", Position.toString (Storage.file_size path),
                  " bytes (>64 KiB); do not read the whole log. Use the summary above; ",
                  "only read targeted ranges if explicitly needed.\n"]
 
@@ -410,7 +397,7 @@ fun retained_log_reference output =
   else
     case output of
         SOME (RetainedLog path) =>
-          if retained_log_is_large path then
+          if Storage.file_size path > Position.fromInt large_log_warning_threshold then
             String.concat [retained_log_warning path, "instrumented log: ", path, "\n"]
           else
             String.concat ["instrumented log: ", path, "\n"]
@@ -433,12 +420,12 @@ fun captured_output_debug_artifacts output =
 fun error_with_captured_output message output =
   let val artifacts = captured_output_debug_artifacts output
   in
-    if HolbuildStatus.debug_artifacts_empty artifacts then Error message
-    else ErrorWithDebugArtifacts (message, artifacts)
+    if HolbuildStatus.debug_artifacts_empty artifacts then Base.Error message
+    else Base.ErrorWithDebugArtifacts (message, artifacts)
   end
 
 fun cleanup_json_stage stage =
-  if HolbuildStatus.json_mode () then remove_tree stage else ()
+  if HolbuildStatus.json_mode () then Base.remove_tree stage else ()
 
 fun cache_root () = HolbuildCache.cache_root ()
 
@@ -483,18 +470,14 @@ fun proof_timeout_field_satisfies allow_discrepancy requested field =
         cache_timeout_satisfies allow_discrepancy requested built
     | ProofTimeoutInvalid => false
 
-fun file_hash_matches path hash =
-  file_exists path andalso file_hash path = hash
-  handle _ => false
-
 fun cache_blob root path =
   let
-    val hash = file_hash path
+    val hash = Storage.file_hash path
   in
     case HolbuildCache.publish_blob root {hash = hash, src = path} of
         HolbuildCacheBackend.Published => hash
       | HolbuildCacheBackend.AlreadyPresent => hash
-      | HolbuildCacheBackend.Conflict detail => raise Error ("could not publish cache blob " ^ hash ^ ": " ^ detail)
+      | HolbuildCacheBackend.Conflict detail => raise Base.Error ("could not publish cache blob " ^ hash ^ ": " ^ detail)
       | HolbuildCacheBackend.Skipped => hash
   end
 
@@ -518,25 +501,19 @@ fun cache_manifest_text {input_key, sig_hash, sml_hash, dat_hash, trace_hash, ex
 
 val cache_manifest_lines = HolbuildTheoryCacheManifest.cache_manifest_lines
 val valid_sha1_text = HolbuildTheoryCacheManifest.valid_sha1_text
-val transient_stage_mldep = HolbuildTheoryCacheManifest.transient_stage_mldep
-val valid_mldep_name = HolbuildTheoryCacheManifest.valid_mldep_name
-
 fun cache_manifest_blobs_from_lines key lines =
   HolbuildTheoryCacheManifest.cache_manifest_blobs_from_lines key lines
-  handle HolbuildTheoryCacheManifest.Error msg => raise Error msg
-
-val is_run_manifest = HolbuildTheoryCacheManifest.is_run_manifest
-val run_manifest_text = HolbuildTheoryCacheManifest.run_manifest_text
+  handle HolbuildTheoryCacheManifest.Error msg => raise Base.Error msg
 
 fun run_manifest_outputs key text =
   HolbuildTheoryCacheManifest.run_manifest_outputs key text
-  handle HolbuildTheoryCacheManifest.Error msg => raise Error msg
+  handle HolbuildTheoryCacheManifest.Error msg => raise Base.Error msg
 
 fun transient_stage_mldep_in_manifest text =
   first_some
     (fn line =>
         case String.tokens Char.isSpace line of
-            ["mldep", dep] => if transient_stage_mldep dep then SOME dep else NONE
+            ["mldep", dep] => if Manifest.transient_stage_mldep dep then SOME dep else NONE
           | _ => NONE)
     (cache_manifest_lines text)
 
@@ -560,32 +537,28 @@ fun transient_cache_manifest_error root input_key manifest manifest_text dep =
     val dropped = drop_cache_manifest_if_unchanged root input_key manifest_text
     val action = if dropped then "; deleted cache manifest" else "; cache manifest not deleted because manifest changed"
   in
-    raise Error ("cache manifest contains transient stage mldep: " ^ dep ^ action)
+    raise Base.Error ("cache manifest contains transient stage mldep: " ^ dep ^ action)
   end
 
 fun cache_manifest_proof_timeout lines =
   HolbuildTheoryCacheManifest.cache_manifest_proof_timeout lines
-  handle HolbuildTheoryCacheManifest.Error msg => raise Error msg
+  handle HolbuildTheoryCacheManifest.Error msg => raise Base.Error msg
 
 fun cache_manifest_proof_timeout_text key text =
   HolbuildTheoryCacheManifest.cache_manifest_proof_timeout_text key text
-  handle HolbuildTheoryCacheManifest.Error msg => raise Error msg
+  handle HolbuildTheoryCacheManifest.Error msg => raise Base.Error msg
 
-(* For picking a remote replica: an entry whose timeout contract cannot be
-   read is left to the checks that restore it. *)
+(* Try a replica with an unreadable timeout contract and let restore validate it. *)
 fun manifest_timeout_satisfies allow_discrepancy requested text =
   cache_timeout_satisfies allow_discrepancy requested (cache_manifest_proof_timeout (cache_manifest_lines text))
   handle _ => true
 
 fun cache_manifest_contract key text =
   HolbuildTheoryCacheManifest.cache_manifest_contract key text
-  handle HolbuildTheoryCacheManifest.Error msg => raise Error msg
+  handle HolbuildTheoryCacheManifest.Error msg => raise Base.Error msg
 
-val timeout_at_least_as_strong = HolbuildTheoryCacheManifest.timeout_at_least_as_strong
-
-(* A run's entry (kind=run) is compared by its declared outputs. *)
 fun cache_manifest_outputs_equal input_key left right =
-  if is_run_manifest left orelse is_run_manifest right then
+  if Manifest.is_run_manifest left orelse Manifest.is_run_manifest right then
     run_manifest_outputs input_key left = run_manifest_outputs input_key right
   else
     let
@@ -601,9 +574,7 @@ fun cache_manifest_outputs_equal input_key left right =
 
 fun cache_manifest_outputs_equal_but_dat input_key left right =
   HolbuildTheoryCacheManifest.cache_manifest_outputs_equal_but_dat input_key left right
-  handle HolbuildTheoryCacheManifest.Error msg => raise Error msg
-
-val stronger_but_for_dat = HolbuildTheoryCacheManifest.stronger_but_for_dat
+  handle HolbuildTheoryCacheManifest.Error msg => raise Base.Error msg
 
 fun cache_entry_usable root input_key text =
   let
@@ -639,14 +610,14 @@ fun cache_conflict_warning cache_key manifest_path subject old_manifest new_mani
     val new_outputs =
       cache_manifest_blobs_from_lines cache_key (cache_manifest_lines new_manifest)
   in
-    warn (String.concat
+    Base.warn (String.concat
       ["cache entry already exists with different outputs for ", subject, ": ", cache_key,
        "\n  existing cache entry: ", manifest_path,
        "\n  existing outputs: ", cache_manifest_output_summary old_outputs,
        "\n  new outputs: ", cache_manifest_output_summary new_outputs])
   end
   handle _ =>
-    warn ("cache entry already exists with different outputs for " ^ subject ^ ": " ^ cache_key ^
+    Base.warn ("cache entry already exists with different outputs for " ^ subject ^ ": " ^ cache_key ^
           "\n  existing cache entry: " ^ manifest_path)
 
 (* The filesystem cache backend verifies the source blob and its materialized
@@ -655,20 +626,17 @@ fun cache_conflict_warning cache_key manifest_path subject old_manifest new_mani
 fun copy_blob _ root hash dst =
   case HolbuildCache.fetch_blob root {hash = hash, dst = dst} of
       HolbuildCacheBackend.Hit => ()
-    | HolbuildCacheBackend.Miss => raise Error ("cache blob missing: " ^ hash)
-    | HolbuildCacheBackend.Corrupt detail => raise Error ("cache blob missing or corrupt: " ^ hash ^ " (" ^ detail ^ ")")
+    | HolbuildCacheBackend.Miss => raise Base.Error ("cache blob missing: " ^ hash)
+    | HolbuildCacheBackend.Corrupt detail => raise Base.Error ("cache blob missing or corrupt: " ^ hash ^ " (" ^ detail ^ ")")
 
 fun fs_cache_source cache : HolbuildCacheTransfer.source =
   {get_action = HolbuildFSCacheBackend.get_action cache,
    fetch_blob = HolbuildFSCacheBackend.fetch_blob cache}
 
-(* FITS: as HolbuildFSCacheBackend.put_action_if. *)
 fun fs_cache_destination_if fits cache : HolbuildCacheTransfer.destination =
   {has_blob = HolbuildFSCacheBackend.verify_blob cache,
    put_action = HolbuildFSCacheBackend.put_action_if fits cache,
    publish_blob = HolbuildFSCacheBackend.consume_verified_blob cache}
-
-fun fs_cache_destination cache = fs_cache_destination_if (fn () => true) cache
 
 (* The HTTP cache has no compare-and-swap operation.  Re-read after each
    authorized replacement and retry a weaker observation, but retain the
@@ -694,21 +662,20 @@ fun publish_theory_action_seen fits_remote_parents seen remote (request as {key,
         if #non_timeout_text resident = #non_timeout_text incoming orelse
            (fits_remote_parents andalso cache_manifest_outputs_equal_but_dat key text resident_text) then
           resident
-        else raise Error "resident manifest differs outside proof-timeout"
+        else raise Base.Error "resident manifest differs outside proof-timeout"
       end
     fun attempt attempts resident =
       let
         fun retry detail =
           if attempts > 1 then attempt (attempts - 1) (read ())
           else conflict detail
-        (* After a write, which may have gone to a later node. *)
         fun verify result =
           case HolbuildRemoteCache.required read of
               NONE => retry "action missing after publication"
             | SOME observed_text =>
                 let val observed = compatible_contract observed_text
                 in
-                  if timeout_at_least_as_strong (#proof_timeout observed) (#proof_timeout incoming) then result
+                  if Manifest.timeout_at_least_as_strong (#proof_timeout observed) (#proof_timeout incoming) then result
                   else retry "weaker proof-timeout observed after publication"
                 end
         fun publish_missing () =
@@ -729,9 +696,9 @@ fun publish_theory_action_seen fits_remote_parents seen remote (request as {key,
           | SOME resident_text =>
               let val resident = compatible_contract resident_text
               in
-                if timeout_at_least_as_strong (#proof_timeout resident) (#proof_timeout incoming) then
+                if Manifest.timeout_at_least_as_strong (#proof_timeout resident) (#proof_timeout incoming) then
                   HolbuildCacheBackend.AlreadyPresent
-                else if timeout_at_least_as_strong (#proof_timeout incoming) (#proof_timeout resident) then
+                else if Manifest.timeout_at_least_as_strong (#proof_timeout incoming) (#proof_timeout resident) then
                   replace_weaker ()
                 else
                   conflict "proof-timeout contracts are incomparable"
@@ -740,8 +707,8 @@ fun publish_theory_action_seen fits_remote_parents seen remote (request as {key,
     val result = attempt remote_theory_publish_attempts initial_resident
     fun weaker resident_text =
       let val resident = compatible_contract resident_text
-      in not (timeout_at_least_as_strong (#proof_timeout resident) (#proof_timeout incoming)) end
-      handle Error detail => raise HolbuildRemoteCache.Error detail
+      in not (Manifest.timeout_at_least_as_strong (#proof_timeout resident) (#proof_timeout incoming)) end
+      handle Base.Error detail => raise HolbuildRemoteCache.Error detail
            | HolbuildTheoryCacheManifest.Error detail => raise HolbuildRemoteCache.Error detail
     val _ =
       if Option.isSome initial_resident andalso Option.isSome (#proof_timeout incoming) andalso
@@ -756,10 +723,9 @@ fun publish_theory_action_seen fits_remote_parents seen remote (request as {key,
   handle e as HolbuildRemoteCache.Unavailable _ => raise e
        | e => HolbuildCacheBackend.Conflict (General.exnMessage e)
 
-(* The result, and, when RESIDENT was NONE, the remote's entry for the key as
-   last read, after the PUT.  Over a resident entry, publication may end
-   without reading again, and replica repair writes after its last read, so
-   then the caller reads itself. *)
+(* Returns the publication result and the last read entry if there was no
+   resident. With a resident, publication may finish without another read
+   or repair a replica after its last read. The caller must reread that entry. *)
 fun publish_theory_action fits_remote_parents remote resident request =
   let
     val seen = ref resident
@@ -782,8 +748,6 @@ fun remote_cache_source_with_action remote key manifest : HolbuildCacheTransfer.
   {get_action = fn requested => if requested = key then SOME manifest else HolbuildRemoteCache.get_action remote requested,
    fetch_blob = fn request => HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.fetch_blob remote request)}
 
-(* The keys whose entries this process copied from the remote cache, so that
-   restoring one counts as a remote hit. *)
 val remote_copied_keys = ref (Redblackset.empty String.compare)
 val remote_copied_mutex = Mutex.mutex ()
 
@@ -859,10 +823,7 @@ fun with_demand_key key f =
     (f () before release ()) handle e => (release (); raise e)
   end
 
-(* Copies the remote entry for key into the local cache, from the first node
-   whose manifest passes `usable`, if FITS () when it puts the manifest (as
-   HolbuildFSCacheBackend.put_action_if).  Returns false on a remote miss or
-   a skipped put, and raises if the entry is unusable. *)
+(* A remote miss or skipped put returns false. Errors on unusable entries propagate. *)
 fun copy_remote_cache_entry_if fits usable root url key =
   let
     val remote = HolbuildRemoteCache.remote url
@@ -905,7 +866,7 @@ fun hydrate_remote_cache_key_using usable root key =
              key, and a rebuild needs the space too. *)
           if String.isSubstring "No space left on device" (General.exnMessage e) then raise e
           else
-            (warn ("remote cache entry unusable for " ^ key ^ ": " ^ General.exnMessage e);
+            (Base.warn ("remote cache entry unusable for " ^ key ^ ": " ^ General.exnMessage e);
              false)
 
 (* Copies the first replica whose manifest passes USABLE, as a restore would
@@ -940,7 +901,7 @@ fun publish_remote_cache_key root key =
         in
           cache_trace ("remote cache published: " ^ key)
         end
-        handle e => warn ("could not publish remote cache entry " ^ key ^ ": " ^ General.exnMessage e)
+        handle e => Base.warn ("could not publish remote cache entry " ^ key ^ ": " ^ General.exnMessage e)
 
 fun publish_remote_cache_key_if_usable root key =
   case HolbuildCache.get_action root key of
@@ -985,15 +946,14 @@ fun publish_cache_manifest root cache_key subject staged_sig published_sml stage
           if old = manifest then HolbuildCache.touch_action root cache_key
           else if cache_entry_usable root cache_key old then
             if cache_manifest_outputs_equal cache_key old manifest then publish_same_outputs old
-            else if stronger_but_for_dat cache_key manifest old then write_manifest manifest
+            else if Manifest.stronger_but_for_dat cache_key manifest old then write_manifest manifest
             else cache_conflict_warning cache_key manifest_path subject old manifest
           else
             write_manifest manifest
       | NONE => write_manifest manifest
   end
 
-(* False in exec-action, which publishes a build's entry to the remote cache
-   itself once it has checked it. *)
+(* exec-action disables this and publishes after checking the entry itself. *)
 val publish_builds_remotely = ref true
 
 fun publish_theory_cache subject input_key proof_timeout staged_sig published_sml staged_dat
@@ -1001,7 +961,7 @@ fun publish_theory_cache subject input_key proof_timeout staged_sig published_sm
   let
     val root = cache_root ()
     val _ = HolbuildCache.ensure_layout root
-    val cache_mldeps = List.filter (not o transient_stage_mldep) mldeps
+    val cache_mldeps = List.filter (not o Manifest.transient_stage_mldep) mldeps
     fun publish () =
       publish_cache_manifest root input_key subject staged_sig published_sml staged_dat staged_trace
                              staged_extras parents cache_mldeps proof_timeout
@@ -1009,29 +969,29 @@ fun publish_theory_cache subject input_key proof_timeout staged_sig published_sm
   in
     (HolbuildCache.with_action_publish_lock root input_key publish skip_locked_publish;
      if !publish_builds_remotely then publish_remote_cache_key_if_usable root input_key else ())
-    handle e => warn ("could not publish cache entry: " ^ General.exnMessage e)
+    handle e => Base.warn ("could not publish cache entry: " ^ General.exnMessage e)
   end
 
 (* A generated theory's parents and ML dependencies are names; a resolver
    maps the project's to their object stems and load orders, and the rest stay
    names for HOL to find in its sigobj. *)
 fun plan_load_stem plan name =
-  Option.map (fn node => (load_stem node, HolbuildBuildPlan.load_order plan node))
+  Option.map (fn node => (Base.load_stem node, HolbuildBuildPlan.load_order plan node))
              (HolbuildBuildPlan.node_named plan name)
 
 fun stable_generated_mldeps mldeps =
-  List.filter (not o transient_stage_mldep) mldeps
+  List.filter (not o Manifest.transient_stage_mldep) mldeps
 
 fun read_name_report kind path =
   let
-    val names = String.tokens (fn c => c = #"\n") (read_text path)
+    val names = String.tokens (fn c => c = #"\n") (Base.read_text path)
     val _ =
       List.app
-        (fn name => if valid_mldep_name name then ()
-                    else raise Error ("invalid generated theory " ^ kind ^ ": " ^ name))
+        (fn name => if Manifest.valid_mldep_name name then ()
+                    else raise Base.Error ("invalid generated theory " ^ kind ^ ": " ^ name))
         names
   in
-    unique_strings names
+    Base.unique_strings names
   end
 
 fun read_generated_load_metadata {parents_report, mldeps_report} =
@@ -1046,42 +1006,40 @@ fun generated_theory_loads resolve {parents, mldeps} =
         | NONE => (HolbuildBuildPlan.external_load_order name, name)
     val names = map (fn parent => parent ^ "Theory") parents @ stable_generated_mldeps mldeps
   in
-    map #2 (HolbuildBuildPlan.sort_by_load_order #1 (unique_by #2 (map load names)))
+    map #2 (HolbuildBuildPlan.sort_by_load_order #1 (Base.unique_by #2 (map load names)))
   end
 
 fun write_local_theory_manifests plan node generated_metadata =
   let
-    val {sig_path, sml_path, script_uo, theory_ui, theory_uo, ...} = theory_outputs node
+    val {sig_path, sml_path, script_uo, theory_ui, theory_uo, ...} = Base.theory_outputs node
     val theory_loads = generated_theory_loads (plan_load_stem plan) generated_metadata
-    val script_loads = manifest_loads plan node
+    val script_loads = Base.manifest_loads plan node
   in
-    write_object_manifest theory_ui [sig_path];
-    write_object_manifest theory_uo (theory_loads @ [sml_path]);
-    write_object_manifest script_uo (script_loads @ [source_file node])
+    Base.write_object_manifest theory_ui [sig_path];
+    Base.write_object_manifest theory_uo (theory_loads @ [sml_path]);
+    Base.write_object_manifest script_uo (script_loads @ [Base.source_file node])
   end
 
-(* Also the theory's checkpoints, unless KEEP_CHECKPOINTS (build
-   --no-checkpoint-saves). *)
 fun remove_failed_cache_outputs keep_checkpoints project node =
   let
-    val {sig_path, sml_path, data_path, script_uo, theory_ui, theory_uo} = theory_outputs node
-    val trace_path = drop_suffix ".dat" data_path ^ ".tr.gz"
+    val {sig_path, sml_path, data_path, script_uo, theory_ui, theory_uo} = Base.theory_outputs node
+    val trace_path = Base.drop_suffix ".dat" data_path ^ ".tr.gz"
     (* Invalidate HOL load manifests before removing their targets.  If another
        reader observes the artifact directory while we discard a bad cache entry,
        it should see the theory as unavailable, not a .uo that still points at a
        now-missing generated Theory.sml. *)
     val manifest_paths =
-      [script_uo, hfs_remapped_path script_uo,
-       theory_ui, hfs_remapped_path theory_ui,
-       theory_uo, hfs_remapped_path theory_uo]
+      [script_uo, Base.hfs_remapped_path script_uo,
+       theory_ui, Base.hfs_remapped_path theory_ui,
+       theory_uo, Base.hfs_remapped_path theory_uo]
     val payload_paths =
-      [data_path, hfs_remapped_path data_path,
-       sig_path, hfs_remapped_path sig_path,
-       sml_path, hfs_remapped_path sml_path,
-       trace_path, hfs_remapped_path trace_path]
+      [data_path, Base.hfs_remapped_path data_path,
+       sig_path, Base.hfs_remapped_path sig_path,
+       sml_path, Base.hfs_remapped_path sml_path,
+       trace_path, Base.hfs_remapped_path trace_path]
   in
-    List.app remove_file (manifest_paths @ payload_paths);
-    if keep_checkpoints then () else remove_checkpoint_family (checkpoint_base project node)
+    List.app Base.remove_file (manifest_paths @ payload_paths);
+    if keep_checkpoints then () else Storage.remove_checkpoint_family (Storage.checkpoint_base project node)
   end
 
 datatype theory_cache_restore = CacheMiss | CacheRestored of real option
@@ -1101,7 +1059,7 @@ fun checked_cache_entry allow_timeout_discrepancy {root, input_key, subject, exp
              (manifest_timeout_satisfies allow_timeout_discrepancy requested_timeout) root input_key of
           SOME text => text
         | NONE => (cache_trace ("cache miss: " ^ subject ^ " " ^ cache_key_role ^ "=" ^ input_key ^ " (no manifest)");
-                   raise Error "cache entry not found")
+                   raise Base.Error "cache entry not found")
     val _ =
       case transient_stage_mldep_in_manifest manifest_text of
           SOME dep => transient_cache_manifest_error root input_key manifest manifest_text dep
@@ -1113,15 +1071,15 @@ fun checked_cache_entry allow_timeout_discrepancy {root, input_key, subject, exp
           NONE => ()
         | SOME expected =>
             if map #1 extra_hashes = expected then ()
-            else raise Error "cache manifest extra outputs do not match the action declaration"
+            else raise Base.Error "cache manifest extra outputs do not match the action declaration"
     val _ =
       if require_trace andalso not (Option.isSome trace_hash) then
-        raise Error "cache manifest missing blob role: trace"
+        raise Base.Error "cache manifest missing blob role: trace"
       else ()
     val proof_timeout = cache_manifest_proof_timeout manifest_lines
     val _ =
       if cache_timeout_satisfies allow_timeout_discrepancy requested_timeout proof_timeout then ()
-      else raise Error ("cache entry built with insufficient tactic-timeout contract: built " ^
+      else raise Base.Error ("cache entry built with insufficient tactic-timeout contract: built " ^
                         timeout_text proof_timeout ^ ", requested " ^ timeout_text requested_timeout)
   in
     {blobs = blobs, proof_timeout = proof_timeout, manifest_text = manifest_text}
@@ -1139,14 +1097,14 @@ fun install_cache_entry {copy, sml_text, object, refresh} input_key subject
                          proof_timeout, manifest_text = _}
                         {outputs = {sig_path, sml_path, data_path}, extra_destination, write_manifests} =
   let
-    val trace_path = drop_suffix ".dat" data_path ^ ".tr.gz"
+    val trace_path = Base.drop_suffix ".dat" data_path ^ ".tr.gz"
     val _ = copy dat_hash data_path
     val _ = object data_path
     val _ = copy sig_hash sig_path
     val _ = object sig_path
-    val text = replace_all cache_sml_token data_path (sml_text sml_hash sml_path)
+    val text = Base.replace_all cache_sml_token data_path (sml_text sml_hash sml_path)
   in
-    write_text sml_path text;
+    Base.write_text sml_path text;
     object sml_path;
     (case trace_hash of
          NONE => ()
@@ -1156,7 +1114,7 @@ fun install_cache_entry {copy, sml_text, object, refresh} input_key subject
     List.app
       (fn (declaration, hash) =>
           let val destination = extra_destination declaration
-          in ensure_parent destination; copy hash destination end)
+          in Base.ensure_parent destination; copy hash destination end)
       extra_hashes;
     write_manifests {parents = parents, mldeps = mldeps};
     refresh ();
@@ -1167,25 +1125,25 @@ fun install_cache_entry {copy, sml_text, object, refresh} input_key subject
 fun materialize_theory_cache keep_checkpoints verify_cache allow_timeout_discrepancy project plan input_key requested_timeout require_trace node =
   let
     val root = cache_root ()
-    val subject = logical_name node
+    val subject = Base.logical_name node
     val entry =
       checked_cache_entry allow_timeout_discrepancy
         {root = root, input_key = input_key, subject = subject,
-         expected_extra_outputs = SOME (source_extra_output_declarations plan node),
+         expected_extra_outputs = SOME (Base.source_extra_output_declarations plan node),
          requested_timeout = requested_timeout, require_trace = require_trace}
-    val {sig_path, sml_path, data_path, ...} = theory_outputs node
-    val extra_output_paths = source_extra_output_paths plan node
-    val _ = claim_extra_outputs project node extra_output_paths
+    val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
+    val extra_output_paths = Base.source_extra_output_paths plan node
+    val _ = Base.claim_extra_outputs project node extra_output_paths
     fun write_manifests metadata =
-      (record_materialized_extra_outputs project node extra_output_paths;
+      (Base.record_materialized_extra_outputs project node extra_output_paths;
        write_local_theory_manifests plan node metadata)
   in
     CacheRestored
       (#proof_timeout
         (install_cache_entry
            {copy = copy_blob verify_cache root,
-            sml_text = fn hash => fn dst => (copy_blob verify_cache root hash dst; read_text dst),
-            object = fn path => link_or_copy_file path (hfs_remapped_path path),
+            sml_text = fn hash => fn dst => (copy_blob verify_cache root hash dst; Base.read_text dst),
+            object = fn path => Base.link_or_copy_file path (Base.hfs_remapped_path path),
             (* copy_blob doesn't refresh the blobs it copies. *)
             refresh = fn () => HolbuildCache.touch_action root input_key}
            input_key subject entry
@@ -1193,18 +1151,18 @@ fun materialize_theory_cache keep_checkpoints verify_cache allow_timeout_discrep
             extra_destination = HolbuildBuildPlan.extra_output_path node,
             write_manifests = write_manifests}))
   end
-  handle Error "cache entry not found" => CacheMiss
+  handle Base.Error "cache entry not found" => CacheMiss
        | e => (remove_failed_cache_outputs keep_checkpoints project node;
-               cache_trace ("cache miss: " ^ logical_name node ^ " " ^
+               cache_trace ("cache miss: " ^ Base.logical_name node ^ " " ^
                             cache_key_role ^ "=" ^ input_key ^
                             " (" ^ General.exnMessage e ^ ")");
-               warn ("cache entry unusable for " ^ logical_name node ^ ": " ^ General.exnMessage e);
+               Base.warn ("cache entry unusable for " ^ Base.logical_name node ^ ": " ^ General.exnMessage e);
                CacheMiss)
 
 fun metadata_path (project : HolbuildProject.t) node =
   let
     val source = HolbuildBuildPlan.source_of node
-    val base = Path.concat(Path.concat(project_artifact_root project, ".holbuild/dep"), #package source)
+    val base = Path.concat(Path.concat(Base.project_artifact_root project, ".holbuild/dep"), #package source)
   in
     Path.concat(base, #relative_path source ^ ".key")
   end
