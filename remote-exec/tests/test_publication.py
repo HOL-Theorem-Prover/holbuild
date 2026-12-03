@@ -1,5 +1,4 @@
 import asyncio
-from typing import Any
 from uuid import UUID
 
 import httpx
@@ -18,9 +17,10 @@ from helpers import (
     result,
     run_on,
     submit_as,
+    wait_until,
 )
 from remote_exec import coordinator as coordinator_module
-from remote_exec.coordinator import Coordinator, HostReport, holds as holds_module
+from remote_exec.coordinator import Claim, Coordinator, HostReport, holds as holds_module
 from remote_exec.formats import FormatError, parse_result
 
 pytestmark = pytest.mark.usefixtures("fresh_rankings")
@@ -41,9 +41,10 @@ def test_a_pending_result_can_name_a_dependency_heap() -> None:
         parse_result(result("b1", "failed", "proof", publication_scope="deps"))
 
 
-async def held_claim(coordinator: Coordinator, host: str = "host-3") -> "asyncio.Task[Any]":
-    """A claim from ``host`` for 30 s, once it has been held longer than a hold without a pending publication."""
-    claim = asyncio.create_task(coordinator.claim(["standard"], f"{host}-w", 30, host_id=host))
+async def held_claim(coordinator: Coordinator) -> asyncio.Task[Claim | None]:
+    claim = asyncio.create_task(coordinator.claim(["standard"], "host-3-w", 30, host_id="host-3"))
+    # Database work before the claim waits doesn't count toward the hold.
+    await wait_until(lambda: bool(coordinator.claim_waiters) or claim.done(), timeout=5)
     await asyncio.sleep(2 * holds_module.LOCALITY_HOLD_SECONDS)
     assert not claim.done()
     return claim
