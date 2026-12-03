@@ -223,16 +223,7 @@ if grep -q "insufficient tactic-timeout contract" "$legacy_cache_log"; then
 fi
 
 root_timeout_project=$tmpdir/root-timeout
-mkdir -p "$root_timeout_project/src"
-cat > "$root_timeout_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "root-timeout"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$root_timeout_project" root-timeout
 cat > "$root_timeout_project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -319,16 +310,7 @@ PY
 }
 
 contract_project=$tmpdir/timeout-contract-hardening
-mkdir -p "$contract_project/src"
-cat > "$contract_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "timeout-contract-hardening"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$contract_project" timeout-contract-hardening
 cat > "$contract_project/src/ContractScript.sml" <<'SML'
 Theory Contract
 Ancestors bool

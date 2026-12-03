@@ -16,16 +16,7 @@ export HOLBUILD_PIPELINE=off
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "targets"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" targets
 for theory in A B; do
   parent=$([ "$theory" = B ] && echo "open ATheory;" || true)
   cat > "$project/src/${theory}Script.sml" <<SML

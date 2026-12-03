@@ -21,16 +21,7 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "recovered-theorem-blocks"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" recovered-theorem-blocks
 
 # Holdep reads the unclosed block differently, so the script names the modules
 # the closed one mentions itself: both then have the same dependencies, and the

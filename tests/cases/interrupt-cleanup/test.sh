@@ -25,16 +25,7 @@ use_case_cache "$tmpdir/cache"
 project=$tmpdir/project
 started=$tmpdir/sleeper.started
 pid_file=$tmpdir/sleeper.pid
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "interrupt_cleanup"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" interrupt_cleanup
 cat > "$project/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";

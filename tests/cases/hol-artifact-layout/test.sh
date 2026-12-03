@@ -36,15 +36,7 @@ check_layout() {
   shift
   local project=$tmpdir/$label objroot=$tmpdir/$label-objroot
   use_case_cache "$tmpdir/$label-cache"
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "layout"
-
-[build]
-members = ["src"]
-TOML
+  write_simple_project "$project" layout
   if [[ $label == toml ]]; then
     printf 'objroot = "%s"\n' "$objroot" > "$project/holproject.local.toml"
   fi

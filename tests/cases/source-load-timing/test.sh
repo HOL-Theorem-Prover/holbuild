@@ -147,15 +147,7 @@ grep -qx 'holbuild hol-phases srclib=0 srclibn=0 srcrt=0 srcrtn=0 srcthy=0 srcth
 # child loads K from it.
 use_case_cache "$tmpdir/cache"
 local_project=$tmpdir/local
-mkdir -p "$local_project/src"
-cat > "$local_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "local"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$local_project" local
 for name in K K2; do
   cat > "$local_project/src/${name}Script.sml" <<SML
 open HolKernel Parse boolLib bossLib;
@@ -244,15 +236,7 @@ theories=$(awk '$1 == "holbuild" && $2 == "source-load" && $4 == "kind=theory" {
 control=$tmpdir/control
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$control"
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "timing"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" timing
 # write_theory NAME ANCESTOR THEOREM
 write_theory() {
   cat > "$project/src/$1Script.sml" <<SML

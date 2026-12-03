@@ -13,16 +13,7 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "parallel_subprocesses"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" parallel_subprocesses
 child_log=$project/child.log
 : > "$child_log"
 cat > "$project/src/stagePathLib.sml" <<'SML'
@@ -73,16 +64,7 @@ for i in 1 2 3 4 5 6; do
 done
 
 fail_project=$tmpdir/fail-project
-mkdir -p "$fail_project/src"
-cat > "$fail_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "parallel_failure_cleanup"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$fail_project" parallel_failure_cleanup
 fail_child_log=$fail_project/child.log
 cat > "$fail_project/src/SlowScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
@@ -122,16 +104,7 @@ if grep -q "END slow" "$fail_child_log" 2>/dev/null; then
 fi
 
 exit_project=$tmpdir/parallel-exit-project
-mkdir -p "$exit_project/src"
-cat > "$exit_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "parallel_exit"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$exit_project" parallel_exit
 cat > "$exit_project/.holconfig.toml" <<TOML
 [build]
 checkpoint_limit_gb = 1

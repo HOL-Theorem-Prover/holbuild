@@ -13,16 +13,7 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "direct-preload"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" direct-preload
 cat > "$project/src/AScript.sml" <<'SML'
 Theory A
 

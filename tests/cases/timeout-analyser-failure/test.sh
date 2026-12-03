@@ -79,15 +79,7 @@ SH
 chmod +x "$fake_polyc"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "timeout-analyser-failure"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" timeout-analyser-failure
 cat > "$project/src/AScript.sml" <<'SML'
 Theory A
 Ancestors bool

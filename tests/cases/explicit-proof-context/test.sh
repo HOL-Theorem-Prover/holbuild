@@ -22,16 +22,7 @@ use_case_cache "$tmpdir/cache"
 make_project() {
   local p=$1
   local name=$2
-  mkdir -p "$p/src"
-  cat > "$p/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "$name"
-
-[build]
-members = ["src"]
-TOML
+  write_simple_project "$p" "$name"
 }
 
 # Each proof starts with diverge_tac, which changes the live context after the
