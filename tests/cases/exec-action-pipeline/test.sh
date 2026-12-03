@@ -112,6 +112,23 @@ SML
 write_action_theorem "$project" Z 'B E P Q R S' z_thm 'ACCEPT_TAC b_thm'
 
 declare -A worker_pid
+worker_start() {
+  exec_action_in_worker_dir "$@" &
+  worker_pid[$1]=$!
+  background+=("$!")
+}
+
+worker_wait() {
+  worker_status=0
+  wait "${worker_pid[$1]}" || worker_status=$?
+}
+
+await_marker() {
+  wait_for_exec_action_marker "$tmpdir/worker-$1/action/.holbuild/ahead/$2" "${worker_pid[$1]}" && return 0
+  echo "worker $1 never wrote $2" >&2
+  cat "$tmpdir/$1.log" "$tmpdir/$1.result" >&2 || true
+  exit 1
+}
 
 expect() {
   expect_exec_action "$1" "$2" holbuild-action-result-v1 "${@:3}"
@@ -135,9 +152,9 @@ done
 
 # B starts on A's outline while A proves, and commits once A's final entry
 # passes the gate.
-start_exec_action_worker b "$spec_B" --ahead-parent "$key_A:$spec_A" --pipeline
-require_exec_action_marker b waiting-ATheory
-start_exec_action_worker a "$spec_A" --pipeline
+worker_start b "$spec_B" --ahead-parent "$key_A:$spec_A" --pipeline
+await_marker b waiting-ATheory
+worker_start a "$spec_A" --pipeline
 # The worker learns of the outline from a file beside the result, once the
 # outline is in the cache under its own key, while A still proves.
 for _ in {1..600}; do
@@ -148,10 +165,10 @@ done
 require_file "$tmpdir/a.result.outline"
 require_file "$tmpdir/remote/ac/$(outline_ac_of "$key_A")"
 [[ ! -e "$tmpdir/remote/ac/$(exec_action_cache_key "$key_A")" ]] || { echo "A published its entry before proving" >&2; exit 1; }
-wait_exec_action_worker a
+worker_wait a
 expect a 0 "status=built"
 require_grep 'pipeline: published the outline' "$tmpdir/a.log"
-wait_exec_action_worker b
+worker_wait b
 expect b 0 "status=built"
 grep -qE '^phase-ms=(.*,)?outlined:1(,|$)' "$tmpdir/b.result" || {
   echo "B did not start on A's outline:" >&2; cat "$tmpdir/b.result" "$tmpdir/b.log" >&2; exit 1
@@ -165,20 +182,20 @@ grep -qE '^phase-ms=(.*,)?finalswait:[1-9][0-9]*(,|$)' "$tmpdir/b.result" || {
 # P starts on O's outline, which lacks the oracle O's proof makes: P is
 # given up and publishes nothing.  Q, also on O's outline, is given up when
 # the cache fails while it waits for R.
-start_exec_action_worker p "$spec_P" --ahead-parent "$key_O:$spec_O" --pipeline
-start_exec_action_worker q "$spec_Q" --ahead-parent "$key_O:$spec_O" --ahead-parent "$key_R:$spec_R" --pipeline
-require_exec_action_marker p waiting-OTheory
-require_exec_action_marker q waiting-OTheory
-start_exec_action_worker o "$spec_O" --pipeline
-require_exec_action_marker q arrived-OTheory
+worker_start p "$spec_P" --ahead-parent "$key_O:$spec_O" --pipeline
+worker_start q "$spec_Q" --ahead-parent "$key_O:$spec_O" --ahead-parent "$key_R:$spec_R" --pipeline
+await_marker p waiting-OTheory
+await_marker q waiting-OTheory
+worker_start o "$spec_O" --pipeline
+await_marker q arrived-OTheory
 echo 500 > "$tmpdir/control/ac-get-status-$(exec_action_cache_key "$key_R")"
-wait_exec_action_worker q
+worker_wait q
 expect q 3 "status=failed" "failure=ahead-abandoned"
 require_grep 'built on an outline' "$tmpdir/q.log"
 rm "$tmpdir/control/ac-get-status-$(exec_action_cache_key "$key_R")"
-wait_exec_action_worker o
+worker_wait o
 expect o 0 "status=built"
-wait_exec_action_worker p
+worker_wait p
 expect p 3 "status=failed" "failure=ahead-abandoned"
 require_grep 'the outline of pipe:OTheory failed the gate: digest differs' "$tmpdir/p.log"
 # Given up after its wait for O's final entry, P still reports the wait.

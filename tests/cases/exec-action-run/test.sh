@@ -149,15 +149,6 @@ export_run() {
     awk '{ print $2, $3 }'
 }
 
-worker() {
-  local name=$1 spec=$2
-  shift 2
-  local cache=$tmpdir/worker-$name
-  link_hol_toolchain_cache "$cache"
-  mkdir -p "$tmpdir/cwd-$name"
-  run_exec_action_worker "$name" "$cache" "$spec" "$tmpdir/cwd-$name" "$@"
-}
-
 ac_file() {
   printf '%s/ac/%s' "$remote_root" \
     "$(exec_action_cache_key "$1")"
@@ -181,7 +172,7 @@ require_grep '^context-input-layout=package-v1$' "$remote_root/cas/$spec"
 # Successful runs made before declared-input staging must not be reused.
 old_run_key=$(sed '1,/^run-text$/d; /^context-input-layout=/d' "$remote_root/cas/$spec" | sha256sum | cut -d' ' -f1)
 [[ "$run_key" != "$old_run_key" ]]
-worker run "$spec"
+run_exec_action_in_worker_dir run "$spec"
 expect_exec_action run 0 status=built "input-key=$run_key"
 # Only a theory action's root keeps its dependencies for the next one.
 [[ ! -e "$tmpdir/worker-run/action" ]] || { echo "a run left its action root" >&2; exit 1; }
@@ -204,7 +195,7 @@ second=$(output_blob "$run_key" second)
 printf 'conf\n42\n0\n' | cmp - "$second"
 
 # Run again, it is cached: no HOL, so no log.
-worker run "$spec"
+run_exec_action_in_worker_dir run "$spec"
 expect_exec_action run 0 status=cached "input-key=$run_key"
 if grep -q '^log=' "$tmpdir/run.result"; then
   echo "a cached run uploaded a log" >&2
@@ -223,7 +214,7 @@ SML
 exec_action_client build CTheory > /dev/null
 read -r run_key2 spec2 < <(export_run run.sml --support "$runner/data/conf.txt" --load helperLib run:CTheory)
 [[ "$run_key2" != "$run_key" ]]
-worker run2 "$spec2"
+run_exec_action_in_worker_dir run2 "$spec2"
 expect_exec_action run2 0 status=built "input-key=$run_key2"
 require_file "$(ac_file "$run_key2")"
 
@@ -248,7 +239,7 @@ printf '%s\n' $((2048 * 1024 * 1024)) > "$coop/lease-held"
 held_pid=$!
 for _ in $(seq 1 100); do [[ -e "$tmpdir/lease-held" ]] && break; sleep 0.1; done
 require_file "$tmpdir/lease-held"
-worker hol "$hol_spec" --cooperate-dir "$coop" --machine-max-mem 2048 --child-charge 2048
+run_exec_action_in_worker_dir hol "$hol_spec" --cooperate-dir "$coop" --machine-max-mem 2048 --child-charge 2048
 wait "$held_pid"
 expect_exec_action hol 0 status=built "input-key=$hol_key"
 require_grep "waiting for machine memory" "$tmpdir/hol.log"
@@ -271,7 +262,7 @@ printf '0\n' | cmp - "$(output_blob "$hol_key" second)"
 # final failure, and nothing is cached.
 for script in raise one; do
   read -r key spec < <(export_run "$script.sml" hol:bool)
-  worker "$script" "$spec"
+  run_exec_action_in_worker_dir "$script" "$spec"
   expect_exec_action "$script" 1 status=failed failure=script
   require_no_file "$(ac_file "$key")"
 done
@@ -284,7 +275,7 @@ require_grep 'did not write its declared output second' "$tmpdir/one.log"
 events=$tmpdir/memory.events
 printf 'oom 5\noom_kill 5\n' > "$events"
 read -r key spec < <(export_run raise.sml hol:bool)
-HOLBUILD_TEST_MEMORY_EVENTS=$events worker raise-counted "$spec"
+HOLBUILD_TEST_MEMORY_EVENTS=$events run_exec_action_in_worker_dir raise-counted "$spec"
 expect_exec_action raise-counted 1 status=failed failure=script
 if grep -q 'OOM killer' "$tmpdir/raise-counted.log"; then
   echo "a script failure with no new OOM kill was blamed on the OOM killer" >&2
@@ -293,7 +284,7 @@ fi
 
 printf 'oom 0\noom_kill 0\n' > "$events"
 read -r key spec < <(export_run oom.sml hol:bool)
-( HOLBUILD_TEST_MEMORY_EVENTS=$events worker oom "$spec"; echo "$worker_status" > "$tmpdir/oom.status" ) &
+( HOLBUILD_TEST_MEMORY_EVENTS=$events run_exec_action_in_worker_dir oom "$spec"; echo "$worker_status" > "$tmpdir/oom.status" ) &
 oomer=$!
 oom_output=$tmpdir/worker-oom/action/.holbuild/run-output
 for _ in {1..1200}; do
@@ -313,7 +304,7 @@ require_grep 'the nested HOL child failed' "$tmpdir/oom.log"
 # The record says what the evidence of a memory failure was, so retries can
 # be told apart: Poly/ML out of store here, the OOM killer above.
 read -r key spec < <(export_run store.sml hol:bool)
-worker store "$spec"
+run_exec_action_in_worker_dir store "$spec"
 expect_exec_action store 2 status=failed failure=memory memory-cause=poly-out-of-store
 require_grep 'Run out of store - interrupting threads' "$tmpdir/store.log"
 if (( $(wc -c < "$tmpdir/store.log") > 70000 )); then
@@ -328,7 +319,7 @@ fi
 # An output that is not a regular file fails as script rather than blocking
 # the worker on it.
 read -r key spec < <(export_run fifo.sml hol:bool)
-worker fifo "$spec"
+run_exec_action_in_worker_dir fifo "$spec"
 expect_exec_action fifo 1 status=failed failure=script
 require_no_file "$(ac_file "$key")"
 
@@ -338,7 +329,7 @@ read -r key spec < <(export_run run.sml --support "$runner/data/conf.txt" --load
 grep -v '^run-load ' "$remote_root/cas/$spec" > "$tmpdir/tampered-spec"
 tampered=$(sha256sum "$tmpdir/tampered-spec" | awk '{ print $1 }')
 cp "$tmpdir/tampered-spec" "$remote_root/cas/$tampered"
-worker tampered "$tampered"
+run_exec_action_in_worker_dir tampered "$tampered"
 expect_exec_action tampered 4 status=failed failure=spec-rejected
 require_grep 'the run-loads do not match the run text' "$tmpdir/tampered.log"
 require_grep '^detail=.*the run-loads do not match the run text' "$tmpdir/tampered.result"
@@ -365,7 +356,7 @@ Path(dst).write_text(text)
 PYTEST
   tampered=$(sha256sum "$tmpdir/tampered-spec" | awk '{ print $1 }')
   cp "$tmpdir/tampered-spec" "$remote_root/cas/$tampered"
-  worker "$malformed" "$tampered"
+  run_exec_action_in_worker_dir "$malformed" "$tampered"
   expect_exec_action "$malformed" 4 status=failed failure=spec-rejected
 done
 require_grep 'not a canonical action-src path' "$tmpdir/escape.log"
@@ -389,7 +380,7 @@ rm "$project/src/DScript.sml"
 # A script past its timeout is killed with its process group.
 read -r key spec < <(export_run sleep.sml --option timeout=5 hol:bool)
 started=$SECONDS
-( worker sleep "$spec"; echo "$worker_status" > "$tmpdir/sleep.status" ) &
+( run_exec_action_in_worker_dir sleep "$spec"; echo "$worker_status" > "$tmpdir/sleep.status" ) &
 sleeper=$!
 # Its processes are seen while it runs, so their absence below means
 # something.

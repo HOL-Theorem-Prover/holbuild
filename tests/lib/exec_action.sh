@@ -42,24 +42,6 @@ run_exec_action_in_worker_dir() {
   exec_action_in_worker_dir "$@" || worker_status=$?
 }
 
-start_exec_action_worker() {
-  exec_action_in_worker_dir "$@" &
-  worker_pid[$1]=$!
-  background+=("$!")
-}
-
-wait_exec_action_worker() {
-  worker_status=0
-  wait "${worker_pid[$1]}" || worker_status=$?
-}
-
-require_exec_action_marker() {
-  wait_for_exec_action_marker "$tmpdir/worker-$1/action/.holbuild/ahead/$2" "${worker_pid[$1]}" && return 0
-  echo "worker $1 never wrote $2" >&2
-  cat "$tmpdir/$1.log" "$tmpdir/$1.result" >&2 || true
-  exit 1
-}
-
 expect_exec_action_exit() {
   local name=$1 code=$2
   shift 2

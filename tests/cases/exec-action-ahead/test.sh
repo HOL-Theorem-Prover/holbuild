@@ -142,6 +142,23 @@ write_action_theorem "$project" Y X y_thm 'simp[]'
 write_action_theorem "$project" Z 'X Y' z_thm 'simp[]'
 
 declare -A worker_pid
+worker_start() {
+  exec_action_in_worker_dir "$@" &
+  worker_pid[$1]=$!
+  background+=("$!")
+}
+
+worker_wait() {
+  worker_status=0
+  wait "${worker_pid[$1]}" || worker_status=$?
+}
+
+await_marker() {
+  wait_for_exec_action_marker "$tmpdir/worker-$1/action/.holbuild/ahead/$2" "${worker_pid[$1]}" && return 0
+  echo "worker $1 never wrote $2" >&2
+  cat "$tmpdir/$1.log" "$tmpdir/$1.result" >&2 || true
+  exit 1
+}
 
 expect() {
   expect_exec_action "$1" "$2" holbuild-action-result-v1 "${@:3}"
@@ -182,16 +199,16 @@ mv "$tmpdir/source-A" "$tmpdir/remote/cas/$source_A"
 # the one that loads it through a library, the one that only waits for it,
 # at the end of its preload, then loads it from its script, and the one two
 # generations ahead, whose parent B builds ahead of A meanwhile.
-start_exec_action_worker ahead "$spec_B" --ahead-parent "$key_A:$spec_A"
-start_exec_action_worker ahead2 "$spec_J" --ahead-parent "$key_B:$spec_B" --ahead-parent "$key_A:$spec_A"
-start_exec_action_worker ahead-lib "$spec_F" --ahead-parent "$key_A:$spec_A"
-start_exec_action_worker ahead-order "$spec_G" --ahead-parent "$key_A:$spec_A"
-start_exec_action_worker ahead-fails "$spec_K" --ahead-parent "$key_A:$spec_A"
-require_exec_action_marker ahead waiting-ATheory
-require_exec_action_marker ahead-fails waiting-ATheory
-require_exec_action_marker ahead-lib waiting-ATheory
-require_exec_action_marker ahead2 waiting-ATheory
-require_exec_action_marker ahead-order finishing
+worker_start ahead "$spec_B" --ahead-parent "$key_A:$spec_A"
+worker_start ahead2 "$spec_J" --ahead-parent "$key_B:$spec_B" --ahead-parent "$key_A:$spec_A"
+worker_start ahead-lib "$spec_F" --ahead-parent "$key_A:$spec_A"
+worker_start ahead-order "$spec_G" --ahead-parent "$key_A:$spec_A"
+worker_start ahead-fails "$spec_K" --ahead-parent "$key_A:$spec_A"
+await_marker ahead waiting-ATheory
+await_marker ahead-fails waiting-ATheory
+await_marker ahead-lib waiting-ATheory
+await_marker ahead2 waiting-ATheory
+await_marker ahead-order finishing
 sleep 3
 kill -0 "${worker_pid[ahead-order]}" 2>/dev/null || {
   echo "the run went past its preload before its parent arrived" >&2
@@ -201,7 +218,7 @@ kill -0 "${worker_pid[ahead-order]}" 2>/dev/null || {
 run_exec_action_in_worker_dir a "$spec_A"
 expect a 0 "status=built"
 for name in ahead ahead-lib ahead-order ahead2; do
-  wait_exec_action_worker "$name"
+  worker_wait "$name"
   expect "$name" 0 "status=built"
   ahead_phases "$name" || { echo "no load-ahead timings:" >&2; cat "$tmpdir/$name.result" >&2; exit 1; }
   grep -qE '^phase-ms=(.*,)?holload:[0-9]+' "$tmpdir/$name.result" || {
@@ -209,13 +226,12 @@ for name in ahead ahead-lib ahead-order ahead2; do
   }
 done
 # holload leaves out the wait for the late parent, seconds here.
-phase_ms() { sed -n "s/^phase-ms=\(.*,\)\?$2:\([0-9]*\).*/\2/p" "$tmpdir/$1.result"; }
-if (( $(phase_ms ahead-order holload) >= $(phase_ms ahead-order aheadwait) )); then
+if (( $(exec_action_phase_value ahead-order holload) >= $(exec_action_phase_value ahead-order aheadwait) )); then
   echo "holload counts the wait for the late parent:" >&2; cat "$tmpdir/ahead-order.result" >&2; exit 1
 fi
 # A preload that stops after its parents arrived gives the run up, whatever
 # stopped it: a plain retry reports what a plain build would.
-wait_exec_action_worker ahead-fails
+worker_wait ahead-fails
 expect ahead-fails 3 "status=failed" "failure=ahead-abandoned"
 require_grep 'stopped before the end of its preload' "$tmpdir/ahead-fails.log"
 
@@ -242,10 +258,10 @@ run_exec_action_in_worker_dir strict-ahead "$spec_B"
 expect strict-ahead 0 "status=built"
 ac_A=$(exec_action_cache_key "$key_A")
 mv "$tmpdir/remote/ac/$ac_A" "$tmpdir/ac-A"
-start_exec_action_worker strict-ahead "$spec_B_strict" --ahead-parent "$key_A:$spec_A"
-require_exec_action_marker strict-ahead waiting-ATheory
+worker_start strict-ahead "$spec_B_strict" --ahead-parent "$key_A:$spec_A"
+await_marker strict-ahead waiting-ATheory
 mv "$tmpdir/ac-A" "$tmpdir/remote/ac/$ac_A"
-wait_exec_action_worker strict-ahead
+worker_wait strict-ahead
 expect strict-ahead 0 "status=built"
 ahead_phases strict-ahead || { echo "no load-ahead timings:" >&2; cat "$tmpdir/strict-ahead.result" >&2; exit 1; }
 if grep -q 'loading ahead found a build to reuse' "$tmpdir/strict-ahead.log"; then
@@ -259,11 +275,11 @@ mv "$tmpdir/ac-B-weak" "$tmpdir/remote/ac/$ac_B"
 # builds plain, hydrating a second time; its result names each phase once.
 mv "$tmpdir/remote/ac/$ac_A" "$tmpdir/ac-A"
 mv "$tmpdir/remote/ac/$ac_B" "$tmpdir/ac-B"
-start_exec_action_worker reuse "$spec_B" --ahead-parent "$key_A:$spec_A"
-require_exec_action_marker reuse waiting-ATheory
+worker_start reuse "$spec_B" --ahead-parent "$key_A:$spec_A"
+await_marker reuse waiting-ATheory
 mv "$tmpdir/ac-B" "$tmpdir/remote/ac/$ac_B"
 mv "$tmpdir/ac-A" "$tmpdir/remote/ac/$ac_A"
-wait_exec_action_worker reuse
+worker_wait reuse
 expect reuse 0
 require_grep 'loading ahead found a build to reuse' "$tmpdir/reuse.log"
 grep -qE '^phase-ms=(.*,)?hydrate:[0-9]+,' "$tmpdir/reuse.result" || {
@@ -278,21 +294,21 @@ expect late 0 "status=built"
 if ahead_phases late; then echo "loaded ahead of a published parent" >&2; exit 1; fi
 
 # A parent with toolchain ancestors outside the base heap loads ahead.
-start_exec_action_worker ahead-toolchain "$spec_I" --ahead-parent "$key_H:$spec_H"
-require_exec_action_marker ahead-toolchain waiting-HTheory
+worker_start ahead-toolchain "$spec_I" --ahead-parent "$key_H:$spec_H"
+await_marker ahead-toolchain waiting-HTheory
 run_exec_action_in_worker_dir h "$spec_H"
 expect h 0 "status=built"
-wait_exec_action_worker ahead-toolchain
+worker_wait ahead-toolchain
 expect ahead-toolchain 0 "status=built"
 ahead_phases ahead-toolchain || { echo "no load-ahead timings for I" >&2; exit 1; }
 
 # A parent whose load evaluates files its predicted manifest doesn't name
 # gives the run up, and the plain retry builds.
-start_exec_action_worker mismatch "$spec_E" --ahead-parent "$key_D:$spec_D"
-require_exec_action_marker mismatch waiting-DTheory
+worker_start mismatch "$spec_E" --ahead-parent "$key_D:$spec_D"
+await_marker mismatch waiting-DTheory
 run_exec_action_in_worker_dir d "$spec_D"
 expect d 0 "status=built"
-wait_exec_action_worker mismatch
+worker_wait mismatch
 expect mismatch 3 "status=failed" "failure=ahead-abandoned"
 require_grep 'evaluated other files than its manifest names' "$tmpdir/mismatch.log"
 run_exec_action_in_worker_dir plain-e "$spec_E"
@@ -302,15 +318,15 @@ expect plain-e 0 "status=built"
 # loaded gives the run up.
 run_exec_action_in_worker_dir x1 "$spec_X"
 expect x1 0 "status=built"
-start_exec_action_worker other-x "$spec_Z" --ahead-parent "$key_Y:$spec_Y"
-require_exec_action_marker other-x waiting-YTheory
+worker_start other-x "$spec_Z" --ahead-parent "$key_Y:$spec_Y"
+await_marker other-x waiting-YTheory
 ac_X=$(exec_action_cache_key "$key_X")
 rm "$tmpdir/remote/ac/$ac_X"
 run_exec_action_in_worker_dir x2 "$spec_X"
 expect x2 0 "status=built"
 run_exec_action_in_worker_dir y "$spec_Y"
 expect y 0 "status=built"
-wait_exec_action_worker other-x
+worker_wait other-x
 expect other-x 3 "status=failed" "failure=ahead-abandoned"
 require_grep 'does not match its parents' "$tmpdir/other-x.log"
 
@@ -336,16 +352,16 @@ done
 # The heap is shared at the first wait step that has to wait, and only there:
 # Z waits for X, then for Y, which arrives only after Z waits for it.  Only
 # an action sharing heaps saves one, so only it shares.
-start_exec_action_worker share "$spec_Z" --share-heaps --ahead-parent "$key_X:$spec_X" --ahead-parent "$key_Y:$spec_Y"
-require_exec_action_marker share waiting-XTheory
+worker_start share "$spec_Z" --share-heaps --ahead-parent "$key_X:$spec_X" --ahead-parent "$key_Y:$spec_Y"
+await_marker share waiting-XTheory
 run_exec_action_in_worker_dir share-x "$spec_X"
 expect share-x 0 "status=built"
-require_exec_action_marker share waiting-YTheory
+await_marker share waiting-YTheory
 shared=$(cat "$tmpdir/worker-share/action/.holbuild/ahead/shared")
 [[ "$shared" == XTheory ]] || { echo "Z shared the heap at '$shared', wanted XTheory" >&2; exit 1; }
 run_exec_action_in_worker_dir share-y "$spec_Y"
 expect share-y 0 "status=built"
-wait_exec_action_worker share
+worker_wait share
 expect share 0 "status=built"
 
 mkdir "$tmpdir/waiter-gc"
