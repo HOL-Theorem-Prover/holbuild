@@ -24,9 +24,6 @@ build_count=$tmpdir/build-count
 write_fake_hol "$hol"
 hol_rev=$(init_git_repo "$hol")
 write_fake_poly "$fakebin"
-# The fake analyser reports as loads the words of a source's "(* loads: *)"
-# line, logs how many files each process got, and fails on a source marked
-# "(* analyser-fail *)".
 cat > "$fakebin/polyc" <<'SH'
 #!/usr/bin/env sh
 set -eu
@@ -103,22 +100,8 @@ export HOLBUILD_TEST_BUILD_COUNT=$build_count
 # theory 20 below them, and every source names its own dependencies.
 write_project() {
   local project=$1
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
-
-[project]
-name = "parallel-analyser-test"
-
-[dependencies.hol]
-git = "$hol"
-rev = "$hol_rev"
-
-[build]
-members = ["src"]
-TOML
+  HOLBUILD_TEST_HOL_GIT=$hol HOLBUILD_TEST_HOL_REV=$hol_rev \
+    write_simple_project "$project" parallel-analyser-test
   local loads=""
   for i in $(seq 1 40); do
     loads="$loads T${i}Theory"
@@ -187,7 +170,6 @@ if ! diff -r "$tmpdir/serial/.holbuild/obj" "$tmpdir/parallel/.holbuild/obj"; th
 fi
 require_grep "load=T5Theory" "$tmpdir/parallel/.holbuild/obj/src/T25Script.uo.deps"
 
-# A failing process fails planning with the error one process gives.
 for kind in serial parallel; do
   rm -rf "$tmpdir/$kind/.holbuild"
   printf '(* analyser-fail *)\n' >> "$tmpdir/$kind/src/T33Script.sml"

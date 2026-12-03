@@ -23,54 +23,18 @@ expect_dry_run_failure() {
   require_grep "$pattern" "$log"
 }
 
-write_root_manifest() {
-  local dir=$1
-  {
-    write_schema2_prelude
-    cat <<'TOML'
-[project]
-name = "root"
-
-[build]
-members = ["src"]
-TOML
-  } > "$dir/holproject.toml"
-}
-
-write_dep_manifest() {
-  local dir=$1
-  {
-    write_schema2_prelude
-    cat <<'TOML'
-[project]
-name = "dep"
-
-[build]
-members = ["src"]
-TOML
-  } > "$dir/holproject.toml"
-}
-
 write_root_with_dep() {
   local dir=$1 depdir=$2 deprev=$3
-  {
-    write_schema2_prelude
-    cat <<TOML
-[project]
-name = "root"
-
-[build]
-members = ["src"]
+  write_simple_project "$dir" root
+  cat >> "$dir/holproject.toml" <<TOML
 
 [dependencies.dep]
 git = "$depdir"
 rev = "$deprev"
 TOML
-  } > "$dir/holproject.toml"
 }
 
-mkdir -p "$tmpdir/companion/src"
-write_root_manifest "$tmpdir/companion"
+write_simple_project "$tmpdir/companion" root
 cat > "$tmpdir/companion/src/Foo.sig" <<'SML'
 signature Foo = sig val x : int end
 SML
@@ -81,8 +45,8 @@ SML
 require_grep "Foo (sig, package root)" "$tmpdir/companion.log"
 require_grep "Foo (sml, package root)" "$tmpdir/companion.log"
 
-mkdir -p "$tmpdir/duplicate_module/src" "$tmpdir/dep_module/src"
-write_dep_manifest "$tmpdir/dep_module"
+mkdir -p "$tmpdir/duplicate_module/src"
+write_simple_project "$tmpdir/dep_module" dep
 cat > "$tmpdir/duplicate_module/src/Foo.sml" <<'SML'
 structure Foo = struct val x = 1 end
 SML
@@ -93,8 +57,8 @@ dep_rev=$(init_git_repo "$tmpdir/dep_module")
 write_root_with_dep "$tmpdir/duplicate_module" "$tmpdir/dep_module" "$dep_rev"
 expect_dry_run_failure duplicate_module "duplicate logical name Foo"
 
-mkdir -p "$tmpdir/remote_companion_root/src" "$tmpdir/remote_companion_dep/src"
-write_dep_manifest "$tmpdir/remote_companion_dep"
+mkdir -p "$tmpdir/remote_companion_root/src"
+write_simple_project "$tmpdir/remote_companion_dep" dep
 cat > "$tmpdir/remote_companion_root/src/Foo.sig" <<'SML'
 signature Foo = sig val x : int end
 SML
@@ -105,8 +69,8 @@ dep_rev=$(init_git_repo "$tmpdir/remote_companion_dep")
 write_root_with_dep "$tmpdir/remote_companion_root" "$tmpdir/remote_companion_dep" "$dep_rev"
 expect_dry_run_failure remote_companion_root "duplicate logical name Foo"
 
-mkdir -p "$tmpdir/duplicate_theory/src" "$tmpdir/dep_theory/src"
-write_dep_manifest "$tmpdir/dep_theory"
+mkdir -p "$tmpdir/duplicate_theory/src"
+write_simple_project "$tmpdir/dep_theory" dep
 cat > "$tmpdir/duplicate_theory/src/FooScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Foo";
@@ -123,8 +87,7 @@ expect_dry_run_failure duplicate_theory "duplicate logical name FooTheory"
 
 # A selected root must not change the key order of same-package signature and
 # implementation dependencies that are also selected by an umbrella root.
-mkdir -p "$tmpdir/root-stability/src"
-write_root_manifest "$tmpdir/root-stability"
+write_simple_project "$tmpdir/root-stability" root
 cat > "$tmpdir/root-stability/src/Shared.sig" <<'SML'
 signature Shared = sig val value : bool end
 SML
