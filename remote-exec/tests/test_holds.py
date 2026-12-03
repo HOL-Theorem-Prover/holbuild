@@ -19,7 +19,7 @@ def test_evicting_the_oldest_hold_clears_its_extension(monkeypatch: pytest.Monke
     assert not state.extended
 
 
-@pytest.mark.parametrize(("registered", "extends"), [(0.25, True), (0.5, False)])
+@pytest.mark.parametrize(("registered", "extends"), [(0.499, True), (0.5, False)])
 def test_extending_an_ordinary_hold_depends_on_when_the_upload_started(registered: float, extends: bool) -> None:
     state = holds.Holds()
     head = (UUID(int=0), "standard")
