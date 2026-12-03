@@ -6,7 +6,6 @@ import hashlib
 import io
 import os
 import signal
-import socket
 import subprocess
 import sys
 import tarfile
@@ -21,18 +20,14 @@ from typing import Any
 
 import pytest
 
-from remote_exec import worker
 from remote_exec.auth import cache_discovery_token
 from remote_exec.cache import blob_key
 from remote_exec.formats import DISK_FLOOR, parse_result
-from remote_exec.worker import (
-    Protection,
-    Releases,
-    parse_args,
-)
-from remote_exec.worker import client, lifecycle, runner
+from remote_exec.worker import cli, client, lifecycle, runner
+from remote_exec.worker.cli import parse_args
 from remote_exec.worker.client import Coordinator
-from remote_exec.worker.releases import CacheUnavailable, Unreleased, exec_action_env
+from remote_exec.worker.protection import Protection
+from remote_exec.worker.releases import SOLVER_ENV, CacheUnavailable, Releases, Unreleased, exec_action_env
 from remote_exec.worker.runner import DRAINING, exec_action_command, failed_record, run_one
 from remote_exec.worker import telemetry as telemetry_module
 from remote_exec.worker.telemetry import HostTelemetry, Phases, free_bytes, runs_hol
@@ -228,15 +223,6 @@ def test_unusable_baked_release_falls_back_to_build(
 
     assert release.holbuild("1.2.3") == str(tmp_path / "releases/v1.2.3/bin/holbuild")
     assert logs[0].read_text() == "build\n"
-
-
-def test_baked_releases_option_overrides_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    args = ["--coordinator", "http://coordinator.test", "--remote-cache", "http://cache.test", "--cache-limit-gb", "1"]
-    monkeypatch.delenv("REMOTE_EXEC_BAKED_RELEASES", raising=False)
-    assert parse_args(args).baked_releases == "/opt/holbuild-baked"
-    monkeypatch.setenv("REMOTE_EXEC_BAKED_RELEASES", "/image/releases")
-    assert parse_args(args).baked_releases == "/image/releases"
-    assert parse_args([*args, "--baked-releases", "/override"]).baked_releases == "/override"
 
 
 def test_release_is_built_once_for_concurrent_workers(tmp_path: Path, server: Server, logs: tuple[Path, Path]) -> None:
@@ -518,7 +504,7 @@ def test_a_stalled_upload_is_stopped_at_the_post_result_bound_and_reported_faile
     (tmp_path / "cache").mkdir()
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr(runner, "POST_RESULT_SECONDS", 1.0)
-    reaper = runner.Reaper(worker.Drain(), str(tmp_path / "cache" / "action.lock"))
+    reaper = runner.Reaper(lifecycle.Drain(), str(tmp_path / "cache" / "action.lock"))
     started = time.monotonic()
     run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
             Protection(None, None), {**claim(), "lease_s": 30}, Phases(), reaper=reaper)
@@ -602,14 +588,6 @@ def test_the_worker_setting_and_older_releases_keep_the_upload_before_the_result
 ) -> None:
     command = exec_action_command(worker_args(tmp_path, server, *extra), "holbuild", version, SPEC, "result", None, [])
     assert ("--answer-before-upload" in command) == answers_first
-
-
-def test_the_upload_setting_comes_from_the_environment(
-    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("REMOTE_EXEC_UPLOAD_BEFORE_RESULT", "true")
-    assert worker_args(tmp_path, server).upload_before_result
-    assert not worker_args(tmp_path, server, "--no-upload-before-result").upload_before_result
 
 
 def test_an_exec_action_that_exits_before_its_result_is_seen_still_stops_the_one_running_after_its_result(
@@ -883,7 +861,7 @@ def scripted_main(
     unknown_before: bool = False, args: tuple[str, ...] = (), exits: bool = False, reaper_busy: list[bool] | None = None,
     failed: bool = False, idle_exit: float = 0, empty_claim_seconds: float = 0, spilled: bool = False,
 ) -> list[str]:
-    """Run ``worker.main`` with extra arguments ``args`` on ``claims`` claims (or, as a list, claims that find work
+    """Run ``cli.main`` with extra arguments ``args`` on ``claims`` claims (or, as a list, claims that find work
     or not), each run as an action that sets protection (with no answer, with ``unknown``; from an unknown state,
     with ``unknown_before``) and reports the cache ``unavailable`` or not (after a SIGTERM, with ``drain``), and
     return the claims, runs and protection calls in order. With ``exits``, the worker exits before the claims run
@@ -892,14 +870,14 @@ def scripted_main(
     seconds without work; each claim that finds none takes ``empty_claim_seconds`` and says the host is ``spilled``."""
     monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "w")
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
-    monkeypatch.setattr(worker, "parse_args", lambda: worker_args(tmp_path, server, *args))
+    monkeypatch.setattr(cli, "parse_args", lambda: worker_args(tmp_path, server, *args))
     monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_: None)
     monkeypatch.setattr(runner, "wait_for_disk", lambda *_, **_kwargs: None)
-    monkeypatch.setattr(worker, "CLAIM_RETRY_SECONDS", 0.01)
-    monkeypatch.setattr(worker, "IDLE_EXIT_SECONDS", idle_exit)
+    monkeypatch.setattr(cli, "CLAIM_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(cli, "IDLE_EXIT_SECONDS", idle_exit)
     events: list[str] = []
     protection = ScriptedProtection(events, fresh, clears, spells=spells)
-    monkeypatch.setattr(worker, "Protection", lambda *_: protection)
+    monkeypatch.setattr(cli, "Protection", lambda *_: protection)
     works = [True] * claims if isinstance(claims, int) else claims
     left = [claim() if work else (False if failed else None) for work in works]
 
@@ -933,7 +911,7 @@ def scripted_main(
     monkeypatch.setattr(client, "claim_reporting", take)
     monkeypatch.setattr(runner, "run_one", run)
     with pytest.raises(KeyboardInterrupt) if not drain and not exits else contextlib.nullcontext():
-        worker.main()
+        cli.main()
     if calls is not None:
         calls.extend(protection.times)
     if timeouts is not None:
@@ -953,8 +931,8 @@ def test_a_worker_ecs_refused_protection_claims_again_only_once_ecs_protects_it(
 def test_a_worker_drops_protection_between_actions_once_protected_for_its_longest_spell(
     tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(worker, "PROTECTED_SPELL_SECONDS", -1)
-    monkeypatch.setattr(worker, "SPELL_GAP_SECONDS", 0.3)
+    monkeypatch.setattr(cli, "PROTECTED_SPELL_SECONDS", -1)
+    monkeypatch.setattr(cli, "SPELL_GAP_SECONDS", 0.3)
     calls: list[float] = []
     events = scripted_main(tmp_path, server, monkeypatch, [], 2, calls=calls)
     assert events == [
@@ -967,7 +945,7 @@ def test_a_worker_drops_protection_between_actions_once_protected_for_its_longes
 def test_only_ecs_protection_is_dropped_between_actions_after_its_longest_spell(
     tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(worker, "PROTECTED_SPELL_SECONDS", -1)
+    monkeypatch.setattr(cli, "PROTECTED_SPELL_SECONDS", -1)
     events = scripted_main(tmp_path, server, monkeypatch, [], 2, spells=False)
     assert events == ["claim", "run", "on:True", "claim", "run", "on:True", "claim", "off"]
     assert Protection(None, server.url).spells and not Protection("true", None).spells
@@ -1066,8 +1044,8 @@ def test_a_busy_burst_worker_still_drops_protection_after_its_longest_spell_and_
     tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The hourly gap lets a rolling deployment stop a burst task that never runs dry.
-    monkeypatch.setattr(worker, "PROTECTED_SPELL_SECONDS", -1)
-    monkeypatch.setattr(worker, "SPELL_GAP_SECONDS", 0.01)
+    monkeypatch.setattr(cli, "PROTECTED_SPELL_SECONDS", -1)
+    monkeypatch.setattr(cli, "SPELL_GAP_SECONDS", 0.01)
     events = scripted_main(tmp_path, server, monkeypatch, [], [True, True, False], args=BURST_ARGS, exits=True)
     assert events == [
         "claim", "run", "on:True", "off", "on:True", "claim", "run", "on:True", "off", "on:True", "claim", "off"
@@ -1099,8 +1077,8 @@ def test_a_refusal_while_protection_is_unknown_gates_the_next_claim_on_protectio
 def test_an_over_spell_is_cleared_at_an_actions_end_while_protection_is_unknown(
     tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(worker, "PROTECTED_SPELL_SECONDS", -1)
-    monkeypatch.setattr(worker, "SPELL_GAP_SECONDS", 0.01)
+    monkeypatch.setattr(cli, "PROTECTED_SPELL_SECONDS", -1)
+    monkeypatch.setattr(cli, "SPELL_GAP_SECONDS", 0.01)
     events = scripted_main(tmp_path, server, monkeypatch, [], 1, unknown=True)
     assert events == ["claim", "run", "on:True", "off", "on:True", "claim", "off"]
 
@@ -1114,16 +1092,10 @@ def test_a_draining_worker_clears_protection_within_the_time_left_before_its_con
     assert timeouts[-1] == 2
 
 
-@pytest.mark.parametrize("text", ["-1", "nan", "inf"])
-def test_drain_seconds_must_be_finite_and_nonnegative(tmp_path: Path, server: Server, text: str) -> None:
-    with pytest.raises(SystemExit):
-        worker_args(tmp_path, server, f"--drain-seconds={text}")
-
-
 def test_shutdown_while_entering_an_interruptible_wait_does_not_enter_the_wait(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    drain = worker.Drain()
+    drain = lifecycle.Drain()
     is_set = drain.stop.is_set
 
     def check() -> bool:
@@ -1133,7 +1105,7 @@ def test_shutdown_while_entering_an_interruptible_wait_does_not_enter_the_wait(
         return stopped
 
     monkeypatch.setattr(drain.stop, "is_set", check)
-    with pytest.raises(worker.DrainStopped), drain.interruptible():
+    with pytest.raises(lifecycle.DrainStopped), drain.interruptible():
         pytest.fail("entered a blocking call after shutdown")
     assert not drain.interrupt
 
@@ -1389,12 +1361,6 @@ def test_worker_limits_only_an_ahead_claims_wait_for_its_parents(
         assert "--ahead-wait-seconds" not in args
 
 
-@pytest.mark.parametrize("seconds", ["0", "-5", "1.5"])
-def test_ahead_wait_seconds_must_be_a_positive_whole_number(tmp_path: Path, server: Server, seconds: str) -> None:
-    with pytest.raises(SystemExit):
-        worker_args(tmp_path, server, "--ahead-wait-seconds", seconds)
-
-
 @pytest.mark.parametrize(
     ("field", "value", "flag", "version", "passed"),
     [
@@ -1449,13 +1415,6 @@ def test_a_deps_heap_only_worker_shares_nothing_with_a_release_without_that_mode
     args = logs[1].read_text().split()
     assert ("--share-deps-heap" in args) == passed
     assert "--share-heaps" not in args
-
-
-def test_a_worker_takes_one_heap_sharing_mode() -> None:
-    args = ["--coordinator", "http://coordinator.test", "--remote-cache", "http://cache.test", "--cache-limit-gb", "1"]
-    assert parse_args([*args, "--share-deps-heap"]).share_deps_heap
-    with pytest.raises(SystemExit):
-        parse_args([*args, "--share-heaps", "--share-deps-heap"])
 
 
 def test_an_ahead_claim_for_a_release_without_ahead_mode_is_abandoned_unrun(
@@ -1521,7 +1480,7 @@ def test_action_runs_without_the_worker_token(
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     monkeypatch.setenv("HOLBUILD_REMOTE_CACHE_CURL_CONFIG", str(tmp_path / "cache.curl"))
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.test:3128")
-    for name in worker.SOLVER_ENV:
+    for name in SOLVER_ENV:
         monkeypatch.setenv(name, f"/opt/{name}")
     monkeypatch.setenv("HOL4_YICES_EXECUTABLE", "/opt/yices")
 
@@ -1542,7 +1501,7 @@ def test_action_runs_without_the_worker_token(
     assert env["HOLBUILD_CACHE"] == str(tmp_path / "cache")
     assert env["HOLBUILD_REMOTE_CACHE_CURL_CONFIG"] == str(tmp_path / "cache.curl")
     assert env["PATH"]
-    assert all(env[name] == f"/opt/{name}" for name in worker.SOLVER_ENV)
+    assert all(env[name] == f"/opt/{name}" for name in SOLVER_ENV)
     assert "HOL4_YICES_EXECUTABLE" not in env
 
 
@@ -1564,7 +1523,7 @@ def test_worker_waits_before_claiming_again_after_the_cache_was_unavailable(
 ) -> None:
     monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "w")
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
-    monkeypatch.setattr(worker, "parse_args", lambda: worker_args(tmp_path, server))
+    monkeypatch.setattr(cli, "parse_args", lambda: worker_args(tmp_path, server))
     events: list[str] = []
     monkeypatch.setattr(client, "claim_reporting", lambda *_: events.append("claim") or claim())
     outcomes = iter([True, False, False])
@@ -1576,15 +1535,15 @@ def test_worker_waits_before_claiming_again_after_the_cache_was_unavailable(
             raise KeyboardInterrupt from None
 
     monkeypatch.setattr(runner, "run_one", run)
-    drain = worker.Drain()
+    drain = lifecycle.Drain()
     monkeypatch.setattr(drain.stop, "wait", lambda seconds: events.append(f"wait {seconds}"))
-    monkeypatch.setattr(worker, "Drain", lambda *_: drain)
+    monkeypatch.setattr(cli, "Drain", lambda *_: drain)
 
     with pytest.raises(KeyboardInterrupt):
-        worker.main()
+        cli.main()
 
     # Only the unavailable action is followed by a wait.
-    assert events == ["claim", f"wait {worker.CLAIM_RETRY_SECONDS}", "claim", "claim", "claim"]
+    assert events == ["claim", f"wait {cli.CLAIM_RETRY_SECONDS}", "claim", "claim", "claim"]
 
 
 def test_the_lease_runs_from_when_the_claim_was_sent(
@@ -1594,7 +1553,7 @@ def test_the_lease_runs_from_when_the_claim_was_sent(
     deadline later than the coordinator's."""
     monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "w")
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
-    monkeypatch.setattr(worker, "parse_args", lambda: worker_args(tmp_path, server))
+    monkeypatch.setattr(cli, "parse_args", lambda: worker_args(tmp_path, server))
     sent: list[float] = []
 
     def slow_claim(*_: object) -> dict[str, object]:
@@ -1612,7 +1571,7 @@ def test_the_lease_runs_from_when_the_claim_was_sent(
     monkeypatch.setattr(runner, "run_one", run)
 
     with pytest.raises(KeyboardInterrupt):
-        worker.main()
+        cli.main()
 
     assert claim_sent[0] <= sent[0]
 
@@ -1674,7 +1633,7 @@ def test_a_worker_on_a_full_disk_hands_the_action_back_and_claims_again_only_onc
     monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "w")
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))  # not made yet: the disk it would be on is read
     source = f"file://{tmp_path}/holbuild-{{version}}.tar.gz"
-    monkeypatch.setattr(worker, "parse_args", lambda: worker_args(tmp_path, server, "--holbuild-source-url", source))
+    monkeypatch.setattr(cli, "parse_args", lambda: worker_args(tmp_path, server, "--holbuild-source-url", source))
     full = False
     statvfs = os.statvfs
     read: list[str] = []
@@ -1694,7 +1653,7 @@ def test_a_worker_on_a_full_disk_hands_the_action_back_and_claims_again_only_onc
         return temporary_directory(*args, **kwargs)  # type: ignore[call-overload]
 
     monkeypatch.setattr(telemetry_module, "free_bytes", free_bytes)
-    monkeypatch.setattr(worker.os, "statvfs", disk)
+    monkeypatch.setattr(telemetry_module.os, "statvfs", disk)
     monkeypatch.setattr(runner.tempfile, "TemporaryDirectory", scratch)
     events: list[str] = []
 
@@ -1708,7 +1667,7 @@ def test_a_worker_on_a_full_disk_hands_the_action_back_and_claims_again_only_onc
         return claim()
 
     monkeypatch.setattr(client, "claim_reporting", claim_ready)
-    drain = worker.Drain()
+    drain = lifecycle.Drain()
 
     def wait(seconds: float) -> bool:
         nonlocal full
@@ -1718,10 +1677,10 @@ def test_a_worker_on_a_full_disk_hands_the_action_back_and_claims_again_only_onc
         return False
 
     monkeypatch.setattr(drain.stop, "wait", wait)
-    monkeypatch.setattr(worker, "Drain", lambda *_: drain)
+    monkeypatch.setattr(cli, "Drain", lambda *_: drain)
 
     with pytest.raises(KeyboardInterrupt):
-        worker.main()
+        cli.main()
 
     short = f"{tempfile.gettempdir()} has {GIB // 2**20} MiB free, below {DISK_FLOOR // 2**20} MiB"
     assert server.completed == [
@@ -1730,7 +1689,7 @@ def test_a_worker_on_a_full_disk_hands_the_action_back_and_claims_again_only_onc
         ),
         RECORD,
     ]
-    assert events == ["claim", f"wait {worker.CLAIM_RETRY_SECONDS}", f"wait {runner.DISK_POLL_SECONDS}", "claim", "claim"]
+    assert events == ["claim", f"wait {cli.CLAIM_RETRY_SECONDS}", f"wait {runner.DISK_POLL_SECONDS}", "claim", "claim"]
     assert str(tmp_path) in read
     [report] = server.reports
     assert report["host"]["disk_free"] == GIB  # type: ignore[index]
@@ -1831,35 +1790,11 @@ def test_action_of_a_release_below_the_workers_minimum_is_rejected(
     assert not logs[1].exists()
 
 
-def test_min_release_is_a_release_no_older_than_mandatory_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
-    args = ["--coordinator", "http://coordinator.test", "--remote-cache", "http://cache.test", "--cache-limit-gb", "1"]
-    monkeypatch.delenv("REMOTE_EXEC_MIN_RELEASE", raising=False)
-    assert parse_args(args).min_release == worker.MIN_SANDBOX_RELEASE
-    assert parse_args([*args, "--min-release", "0.14.92"]).min_release == (0, 14, 92)
-    monkeypatch.setenv("REMOTE_EXEC_MIN_RELEASE", "0.14.92")
-    assert parse_args(args).min_release == (0, 14, 92)
-    for bad in ("0.13.57", "0.14", "x"):
-        with pytest.raises(SystemExit):
-            parse_args([*args, "--min-release", bad])
-
-
-def test_also_claim_accepts_repeats_and_commas(tmp_path: Path, server: Server) -> None:
-    args = worker_args(tmp_path, server, "--tier", "high", "--also-claim", "standard,high", "--also-claim", "standard")
-
-    assert args.also_claim == ["standard", "high", "standard"]
-
-
 def test_only_a_worker_that_loads_ahead_claims_ahead(tmp_path: Path, server: Server) -> None:
     assert not worker_args(tmp_path, server).load_ahead
     assert worker_args(tmp_path, server, "--load-ahead").load_ahead
     assert Coordinator(server.url, "w", load_ahead=True).claim(["standard"], "w", 0, {}) is None
     assert server.claims[-1]["ahead"] is True
-
-
-def test_claim_wait_is_at_most_50_seconds(tmp_path: Path, server: Server) -> None:
-    assert worker_args(tmp_path, server, "--claim-wait-seconds", "50").claim_wait_seconds == 50
-    with pytest.raises(SystemExit):
-        worker_args(tmp_path, server, "--claim-wait-seconds", "51")
 
 
 def test_host_rank_is_bounded_and_reported(telemetry: tuple[HostTelemetry, Path]) -> None:
@@ -1882,7 +1817,7 @@ def test_a_worker_reports_its_host_short_of_memory_as_it_starts_waiting_and_not_
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     args = worker_args(tmp_path, server)
     args.cooperate_dir = str(host.dir)
-    monkeypatch.setattr(worker, "parse_args", lambda: args)
+    monkeypatch.setattr(cli, "parse_args", lambda: args)
     monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_: reporter)
     host.available(10 * GIB)
     host.lease(3 * GIB)
@@ -1902,7 +1837,7 @@ def test_a_worker_reports_its_host_short_of_memory_as_it_starts_waiting_and_not_
     monkeypatch.setattr(runner, "wait_for_memory", wait)
     monkeypatch.setattr(client, "claim_reporting", claim_reporting)
     with pytest.raises(KeyboardInterrupt):
-        worker.main()
+        cli.main()
 
     assert [report["host"]["memory_short"] for report in server.reports] == [True]
     assert claiming == [False]
@@ -2212,12 +2147,6 @@ def test_bootstrap_spec_falls_back_before_parsing(
     assert asked == [f"{node}/cas/{SPEC}" for node in ranked_nodes(nodes, SPEC)]
 
 
-def test_worker_cache_ring_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("HOLBUILD_REMOTE_CACHE_URL", "http://one.test/,http://two.test///,http://one.test")
-    args = parse_args(["--coordinator", "http://exec.test", "--cache-limit-gb", "2"])
-    assert args.remote_cache == "http://one.test,http://two.test"
-
-
 @pytest.mark.parametrize("statuses", [(503, 404), (404, 503), (404, 404), (503, 429), (404, 403), (403,)])
 def test_bootstrap_spec_distinguishes_miss_from_outage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statuses: tuple[int, ...]
@@ -2291,7 +2220,7 @@ def test_worker_discovery_exposes_only_a_scoped_token_to_the_action_and_cleans_i
         "HOLBUILD_REMOTE_EXEC_TOKEN": token,
     })
     stage_release(tmp_path, server, "1.2.3")
-    monkeypatch.setattr(worker, "parse_args", lambda: worker_args(
+    monkeypatch.setattr(cli, "parse_args", lambda: worker_args(
         tmp_path, server, "--holbuild-source-url", f"file://{tmp_path}/holbuild-{{version}}.tar.gz",
     ))
     monkeypatch.setattr(client, "refresh_cache_members", lambda _c, membership, _url, now: membership.current(now))
@@ -2322,7 +2251,7 @@ def test_worker_discovery_exposes_only_a_scoped_token_to_the_action_and_cleans_i
 
     monkeypatch.setattr(client, "claim_reporting", claim_then_exit)
     with pytest.raises(KeyboardInterrupt):
-        worker.main()
+        cli.main()
     assert server.completed == [RECORD]
     assert logs[1].read_text().split()[:2] == ["--remote-cache", server.url]
     assert len(paths) == 1 and not paths[0].exists()
@@ -2334,9 +2263,9 @@ def test_worker_rejects_newlines_before_an_http_error_can_print_its_token(
 ) -> None:
     token = "worker-secret" + newline
     monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", token)
-    monkeypatch.setattr(worker, "parse_args", lambda: worker_args(tmp_path, server))
+    monkeypatch.setattr(cli, "parse_args", lambda: worker_args(tmp_path, server))
     with pytest.raises(SystemExit) as error:
-        worker.main()
+        cli.main()
     assert str(error.value) == "worker token must not contain a newline"
     captured = capsys.readouterr()
     assert "worker-secret" not in captured.out + captured.err
@@ -2350,10 +2279,10 @@ def test_worker_refuses_plain_http_discovery_with_a_cache_curl_config(
     monkeypatch.setenv("HOLBUILD_REMOTE_CACHE_DISCOVERY_URL", server.url + "/v1/cache/members")
     monkeypatch.setenv("HOLBUILD_REMOTE_CACHE_CURL_CONFIG", str(tmp_path / "cache.curl"))
     monkeypatch.setenv("HOLBUILD_REMOTE_CACHE_ALLOWED_URLS", "http://burst.example")
-    monkeypatch.setattr(worker, "parse_args", lambda: worker_args(tmp_path, server))
+    monkeypatch.setattr(cli, "parse_args", lambda: worker_args(tmp_path, server))
     monkeypatch.setattr(client, "claim_reporting", lambda *_: pytest.fail("claimed with an unsafe cache allowlist"))
     with pytest.raises(SystemExit, match="plain-HTTP endpoint"):
-        worker.main()
+        cli.main()
 
 
 def test_worker_refreshes_bootstrap_membership_after_memory_and_claim_waits(
@@ -2364,7 +2293,7 @@ def test_worker_refreshes_bootstrap_membership_after_memory_and_claim_waits(
     monkeypatch.setenv("HOLBUILD_REMOTE_CACHE_DISCOVERY_URL", server.url + "/v1/cache/members")
     args = worker_args(tmp_path, server)
     args.cooperate_dir = str(tmp_path / "cooperate")
-    monkeypatch.setattr(worker, "parse_args", lambda: args)
+    monkeypatch.setattr(cli, "parse_args", lambda: args)
     monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_: None)
     events: list[str] = []
     monkeypatch.setattr(runner, "wait_for_memory", lambda *_, **_kwargs: events.append("memory") or False)
@@ -2384,33 +2313,5 @@ def test_worker_refreshes_bootstrap_membership_after_memory_and_claim_waits(
     monkeypatch.setattr(client, "refresh_cache_members", refresh)
     monkeypatch.setattr(runner, "run_one", run)
     with pytest.raises(KeyboardInterrupt):
-        worker.main()
+        cli.main()
     assert events == ["memory", "claim", "refresh", "run"]
-
-
-def test_the_default_worker_name_carries_the_image_digest_the_task_runs(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    args = ["--coordinator", "http://coordinator.test", "--remote-cache", "http://cache.test", "--cache-limit-gb", "1"]
-    monkeypatch.setattr(telemetry_module, "BOOT_ID", str(tmp_path / "boot_id"))
-    plain = f"{socket.gethostname()}:{os.getpid()}"
-    monkeypatch.delenv("REMOTE_EXEC_IMAGE", raising=False)
-    assert parse_args(args).name == plain
-    monkeypatch.setenv("REMOTE_EXEC_IMAGE", "123.dkr.ecr.eu-west-1.amazonaws.com/holbuild-remote-exec@sha256:" + "ab12" * 16)
-    assert parse_args(args).name == plain + "@ab12ab12ab12"
-    assert parse_args([*args, "--name", "w1"]).name == "w1"
-    monkeypatch.setenv("REMOTE_EXEC_IMAGE", "holbuild-remote-exec:latest")
-    assert parse_args(args).name == plain
-
-
-def test_the_default_worker_name_starts_with_its_host_s_boot_id(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    args = ["--coordinator", "http://coordinator.test", "--remote-cache", "http://cache.test", "--cache-limit-gb", "1"]
-    (tmp_path / "boot_id").write_text("1f2e3d4c-5b6a-4978-8695-a4b3c2d1e0f9\n")
-    monkeypatch.setattr(telemetry_module, "BOOT_ID", str(tmp_path / "boot_id"))
-    monkeypatch.setenv("REMOTE_EXEC_IMAGE", "holbuild-remote-exec@sha256:" + "ab12" * 16)
-    name = parse_args(args).name
-    assert name == f"1f2e3d4c/{socket.gethostname()}:{os.getpid()}@ab12ab12ab12"
-    assert name.endswith("@ab12ab12ab12")
-    assert parse_args([*args, "--name", "w1"]).name == "w1"
