@@ -1087,11 +1087,11 @@ fun prefetch_modules remote root tc wanted =
     let
       val store = module_store tc
       val _ = seed_module_store tc
-      val {expected, ...} = expected_modules root tc wanted
+      val {expected, base_theories, ...} = expected_modules root tc wanted
       val probed_file = Path.concat (store, module_store_probed_missing)
       fun probed () =
         if file_exists probed_file then probed_missing_lines (Time.now ()) (read_text probed_file) else []
-      fun unprobed () =
+      fun unprobed expected =
         let
           val known =
             Binaryset.addList
@@ -1110,7 +1110,10 @@ fun prefetch_modules remote root tc wanted =
               if Time.>= (Time.now (), give_up) then NONE
               else (OS.Process.sleep (Time.fromMilliseconds 200); acquire ())
       fun fetch () =
-        case unprobed () of
+        case unprobed
+               (if not (isSome base_theories) andalso store_lists_base_theories tc
+                then #expected (expected_modules root tc wanted)
+                else expected) of
             [] => ()
           | missing =>
               let
@@ -1132,7 +1135,7 @@ fun prefetch_modules remote root tc wanted =
                   handle e => (remove_file tmp; raise e)
               end
     in
-      if null (unprobed ()) then ()
+      if null (unprobed expected) then ()
       else
         case acquire () of
             NONE => fetch ()

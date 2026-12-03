@@ -667,7 +667,7 @@ release_paused() {
 mkdir -p "$(dirname "$z_module")"
 cp "$tmpdir/Z.pmo" "$z_module"
 post_restore() {
-  local name=$1 size=${2:-} stored
+  local name=$1 size=${2:-} stored stored_id
   edit_c "$name"
   if [[ -n $size ]]; then
     seed_scaling_store "${modules%/*}" "$worker/checkpoint-store" "$size"
@@ -675,6 +675,7 @@ post_restore() {
   trace_worker=${size:+1} start_paused "${tool_entry##*/}" C "$name" shared pause
   if [[ -n $size ]]; then
     stored=$(linked_checkpoint_blob "$worker")
+    stored_id=$(stat -c '%d %i' "$stored")
   fi
   cp "$tmpdir/Z.pmo" "$tmpdir/replacement.pmo"
   mv "$tmpdir/replacement.pmo" "$modules"
@@ -685,7 +686,9 @@ post_restore() {
   phase "$name-C" 'rstdropn:1'
   require_grep '^status=built$' "$tmpdir/$name-C.result"
   if [[ -n $size ]]; then
-    require_file "$stored"
+    [[ $(stat -c '%d %i' "$stored") == "$stored_id" ]] ||
+      { echo "recovery removed or replaced $stored" >&2; return 1; }
+    require_grep 'modules_writer=none:covered' "$tmpdir/$name-C.log"
     python3 "$SCRIPT_DIR/check-trace.py" "$tmpdir/$name-C" reload "${modules%/*}" "$worker/checkpoint-store"
     clear_scaling_store "${modules%/*}" "$worker/checkpoint-store"
   fi
