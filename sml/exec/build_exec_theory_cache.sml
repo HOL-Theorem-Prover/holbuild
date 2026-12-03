@@ -818,21 +818,31 @@ fun copy_remote_cache_entry_if fits usable root url key =
   let
     val remote = HolbuildRemoteCache.remote url
     val local_cache = HolbuildFSCacheBackend.filesystem root
+    fun lookup () = HolbuildRemoteCache.get_action_using usable remote key
+    fun copy_manifest manifest =
+      (HolbuildFSCacheBackend.ensure_layout local_cache;
+       (* Before the copy, which a build worker may restore as soon as
+          its manifest lands. *)
+       note_remote_copy key;
+       case #action (HolbuildCacheTransfer.copy_entry
+                       {source = remote_cache_source_with_action remote key manifest,
+                        destination = fs_cache_destination_if fits local_cache,
+                        stage_dir = HolbuildFSCacheBackend.blobs_dir local_cache}
+                       key) of
+           HolbuildCacheBackend.Skipped => false
+         | _ => true)
     fun copy () =
-      case HolbuildRemoteCache.get_action_using usable remote key of
+      case lookup () of
           NONE => false
         | SOME manifest =>
-            (HolbuildFSCacheBackend.ensure_layout local_cache;
-             (* Before the copy, which a build worker may restore as soon as
-                its manifest lands. *)
-             note_remote_copy key;
-             case #action (HolbuildCacheTransfer.copy_entry
-                             {source = remote_cache_source_with_action remote key manifest,
-                              destination = fs_cache_destination_if fits local_cache,
-                              stage_dir = HolbuildFSCacheBackend.blobs_dir local_cache}
-                             key) of
-                 HolbuildCacheBackend.Skipped => false
-               | _ => true)
+            (copy_manifest manifest
+             handle e as HolbuildCacheTransfer.Error message =>
+               if HolbuildRemoteCache.reads_revalidate () orelse
+                  not (String.isPrefix "source cache blob missing: " message) then raise e
+               else
+                 case HolbuildRemoteCache.revalidating lookup of
+                     SOME fresh => copy_manifest fresh
+                   | NONE => raise e)
   in
     if remote_entry_expected key then HolbuildRemoteCache.required copy else copy ()
   end
