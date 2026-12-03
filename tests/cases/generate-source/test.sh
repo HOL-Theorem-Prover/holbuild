@@ -136,7 +136,7 @@ fi
 # only by an unrelated generator in that dependency.
 dep_project=$tmpdir/generator-dependency
 consumer_project=$tmpdir/generator-consumer
-mkdir -p "$dep_project/src" "$consumer_project/src"
+mkdir -p "$dep_project/src"
 cat > "$dep_project/holproject.toml" <<TOML
 $(write_schema2_prelude)
 
@@ -158,18 +158,12 @@ Proof ACCEPT_TAC TRUTH
 QED
 SML
 dep_rev=$(init_git_repo "$dep_project")
-cat > "$consumer_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
+write_simple_project "$consumer_project" generator-consumer
+cat >> "$consumer_project/holproject.toml" <<TOML
 
 [dependencies.generator-dependency]
 git = "$dep_project"
 rev = "$dep_rev"
-
-[project]
-name = "generator-consumer"
-
-[build]
-members = ["src"]
 TOML
 cat > "$consumer_project/src/ConsumerScript.sml" <<'SML'
 Theory Consumer
@@ -186,15 +180,8 @@ if find "$consumer_project/.holbuild/packages" -path '*/gen/UnusedScript.sml' -p
 fi
 
 data_project=$tmpdir/generated-data-project
-mkdir -p "$data_project/src"
-cat > "$data_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "generated_data"
-
-[build]
-members = ["src"]
+write_simple_project "$data_project" generated_data
+cat >> "$data_project/holproject.toml" <<'TOML'
 
 [actions.ATheory]
 extra_deps = ["data/generated.txt"]
@@ -317,15 +304,9 @@ require_grep "generator dependency cycle" "$cycle_log"
 # Ready generators retain FIFO manifest order: work unblocked by first must not
 # leapfrog independent work which was already ready.
 order_project=$tmpdir/order-project
-mkdir -p "$order_project/scripts" "$order_project/data" "$order_project/src"
-cat > "$order_project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "generator_order"
-
-[build]
-members = ["src"]
+mkdir -p "$order_project/scripts" "$order_project/data"
+write_simple_project "$order_project" generator_order
+cat >> "$order_project/holproject.toml" <<'TOML'
 
 [actions.ATheory]
 extra_deps = ["gen/dependent.txt"]

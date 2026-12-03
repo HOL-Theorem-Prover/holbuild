@@ -40,18 +40,7 @@ make_project() {
   local name=$1 seconds=$2
   shift 2
   local project=$tmpdir/$name theory
-  mkdir -p "$project/src"
-  {
-    write_schema2_prelude
-    cat <<TOML
-
-[project]
-name = "$name"
-
-[build]
-members = ["src"]
-TOML
-  } > "$project/holproject.toml"
+  write_simple_project "$project" "$name"
   for theory in "$@"; do
     cat > "$project/src/${theory}Script.sml" <<SML
 open HolKernel Parse boolLib bossLib;
@@ -82,7 +71,6 @@ check_overlaps() {
   ' "$events" || { cat "$events" >&2; exit 1; }
 }
 
-# holbuild_in DIR ARGS... runs holbuild from DIR, where its .holbuild state lives.
 holbuild_in() {
   (cd "$1" && shift && exec "$HOLBUILD_BIN" "$@")
 }

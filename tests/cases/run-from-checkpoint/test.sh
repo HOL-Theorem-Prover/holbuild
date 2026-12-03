@@ -7,15 +7,6 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
 
-require_no_grep() {
-  local pattern=$1
-  local path=$2
-  if grep -q "$pattern" "$path"; then
-    echo "unexpected pattern '$pattern' in $path" >&2
-    exit 1
-  fi
-}
-
 run_from() {
   local log=$1
   shift
@@ -35,17 +26,7 @@ use_case_cache "$tmpdir/cache"
 
 # A dependency package with a theory, and a .sig/.sml pair sharing one name.
 lib=$tmpdir/lib
-mkdir -p "$lib/src"
-{
-  write_schema2_prelude
-  cat <<'TOML'
-[project]
-name = "lib"
-
-[build]
-members = ["src"]
-TOML
-} > "$lib/holproject.toml"
+write_simple_project "$lib" lib
 cat > "$lib/src/CScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "C";
@@ -61,21 +42,15 @@ SML
 lib_rev=$(init_git_repo "$lib")
 
 project=$tmpdir/project
-mkdir -p "$project/src"
 # [run].heap is a second name for the HOL base state, so a session's loaded
 # state hierarchy shows whether it started from [run].heap, without building a
 # separate heap.
 run_heap=$tmpdir/run.heap
 ln -s "$HOLDIR/bin/hol.state" "$run_heap"
 write_manifest() {
+  write_simple_project "$project" runfrom
   {
-    write_schema2_prelude
     cat <<TOML
-[project]
-name = "runfrom"
-
-[build]
-members = ["src"]
 
 [dependencies.lib]
 git = "$lib"
@@ -84,7 +59,7 @@ TOML
     if [[ $1 == with-heap ]]; then
       printf '\n[run]\nheap = "%s"\n' "$run_heap"
     fi
-  } > "$project/holproject.toml"
+  } >> "$project/holproject.toml"
 }
 write_manifest with-heap
 cat > "$project/src/AScript.sml" <<'SML'

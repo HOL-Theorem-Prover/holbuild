@@ -12,22 +12,6 @@ cleanup() { rm -rf "$tmpdir"; }
 trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
-require_no_grep() {
-  local pattern=$1
-  local path=$2
-  if grep -q "$pattern" "$path"; then
-    echo "unexpected pattern '$pattern' in $path" >&2
-    exit 1
-  fi
-}
-
-write_manifest_prelude() {
-  cat <<TOML
-$(write_schema2_prelude)
-
-TOML
-}
-
 write_theory() {
   local path=$1
   local name=$2
@@ -49,7 +33,7 @@ SML
 root_groups_project=$tmpdir/root-groups
 mkdir -p "$root_groups_project/src" "$root_groups_project/gen"
 {
-  write_manifest_prelude
+  write_schema2_prelude
   cat <<'TOML'
 [project]
 name = "root-groups"
@@ -87,7 +71,7 @@ require_no_file "$root_groups_project/.holbuild/obj/gen/generatedTheory.dat"
 roots_project=$tmpdir/roots-group
 mkdir -p "$roots_project/src" "$roots_project/gen"
 {
-  write_manifest_prelude
+  write_schema2_prelude
   cat <<'TOML'
 [project]
 name = "roots-group"
@@ -119,7 +103,7 @@ require_no_file "$roots_project/.holbuild/obj/gen/GeneratedTheory.dat"
 cli_project=$tmpdir/cli-group
 mkdir -p "$cli_project/src" "$cli_project/gen"
 {
-  write_manifest_prelude
+  write_schema2_prelude
   cat <<'TOML'
 [project]
 name = "cli-group"
@@ -147,7 +131,7 @@ require_file "$cli_project/.holbuild/obj/src/Extra.uo"
 exclude_project=$tmpdir/exclude-group
 mkdir -p "$exclude_project/gen/excluded"
 {
-  write_manifest_prelude
+  write_schema2_prelude
   cat <<'TOML'
 [project]
 name = "exclude-group"
@@ -179,7 +163,7 @@ require_no_grep "Skipped" "$tmpdir/exclude-group.dry"
 any_source_project=$tmpdir/any-source-group
 mkdir -p "$any_source_project/gen"
 {
-  write_manifest_prelude
+  write_schema2_prelude
   cat <<'TOML'
 [project]
 name = "any-source-group"
@@ -203,7 +187,7 @@ require_grep "Helper (sml, package any-source-group)" "$tmpdir/any-source-group.
 empty_bad=$tmpdir/empty-bad
 mkdir -p "$empty_bad"
 {
-  write_manifest_prelude
+  write_schema2_prelude
   cat <<'TOML'
 [project]
 name = "empty-bad"
@@ -224,7 +208,7 @@ require_grep "matched no sources" "$tmpdir/empty-bad.log"
 empty_ok=$tmpdir/empty-ok
 mkdir -p "$empty_ok"
 {
-  write_manifest_prelude
+  write_schema2_prelude
   cat <<'TOML'
 [project]
 name = "empty-ok"
@@ -248,7 +232,7 @@ fi
 empty_with_sources=$tmpdir/empty-with-sources
 mkdir -p "$empty_with_sources/src"
 {
-  write_manifest_prelude
+  write_schema2_prelude
   cat <<'TOML'
 [project]
 name = "empty-with-sources"
@@ -274,7 +258,7 @@ require_no_file "$empty_with_sources/.holbuild/obj/src/SurpriseTheory.dat"
 undefined_root=$tmpdir/undefined-root
 mkdir -p "$undefined_root"
 {
-  write_manifest_prelude
+  write_schema2_prelude
   cat <<'TOML'
 [project]
 name = "undefined-root"
@@ -292,7 +276,7 @@ require_grep "unknown group" "$tmpdir/undefined-root.log"
 undefined_cli=$tmpdir/undefined-cli
 mkdir -p "$undefined_cli"
 {
-  write_manifest_prelude
+  write_schema2_prelude
   cat <<'TOML'
 [project]
 name = "undefined-cli"
@@ -309,7 +293,7 @@ require_grep "unknown group" "$tmpdir/undefined-cli.log"
 undefined_heap=$tmpdir/undefined-heap
 mkdir -p "$undefined_heap"
 {
-  write_manifest_prelude
+  write_schema2_prelude
   cat <<'TOML'
 [project]
 name = "undefined-heap"
@@ -333,7 +317,7 @@ require_grep "unknown group" "$tmpdir/undefined-heap.log"
 image_project=$tmpdir/image-group
 mkdir -p "$image_project/gen"
 {
-  write_manifest_prelude
+  write_schema2_prelude
   cat <<'TOML'
 [project]
 name = "image-group"
@@ -374,7 +358,7 @@ require_grep "group executable ok" "$tmpdir/image-group.exe.out"
 order_project=$tmpdir/order-image
 mkdir -p "$order_project/src"
 {
-  write_manifest_prelude
+  write_schema2_prelude
   cat <<'TOML'
 [project]
 name = "order-image"
@@ -410,7 +394,7 @@ require_grep "^BA$" "$tmpdir/order-image.out"
 warn_project=$tmpdir/warn-group
 mkdir -p "$warn_project/gen" "$warn_project/src"
 {
-  write_manifest_prelude
+  write_schema2_prelude
   cat <<'TOML'
 [project]
 name = "warn-group"
@@ -435,7 +419,7 @@ require_no_grep "WarnTwo" "$tmpdir/warn-group.err"
 empty_warn_project=$tmpdir/empty-warn-group
 mkdir -p "$empty_warn_project/gen" "$empty_warn_project/src"
 {
-  write_manifest_prelude
+  write_schema2_prelude
   cat <<'TOML'
 [project]
 name = "empty-warn-group"
@@ -458,7 +442,7 @@ require_grep "unreachable: empty-warn-group:src/OmittedScript.sml (OmittedTheory
 generate_project=$tmpdir/generate-group
 mkdir -p "$generate_project/scripts"
 {
-  write_manifest_prelude
+  write_schema2_prelude
   cat <<'TOML'
 [project]
 name = "generate-group"
