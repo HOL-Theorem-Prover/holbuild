@@ -14,6 +14,35 @@ local
        HolbuildBuildExecSharedCheckpoints
        HolbuildBuildExecWorkerRun
        HolbuildBuildExecWorkerModules
+
+  fun module_writer remote tc (wanted as {deps, loads = _}) =
+    let
+      (* holbuild and HOL use different names for the same theory outputs. *)
+      fun inputs stem =
+        let val dat = stem ^ ".dat"
+            val sml = stem ^ ".sml"
+        in [dat, hfs_remapped_path dat, sml, hfs_remapped_path sml] end
+    in
+      {inputs = List.concat (map (inputs o #stem) deps),
+       write = fn writer_root => fill_module_store remote writer_root tc wanted}
+    end
+
+  fun deps_heap_phases {captured, captured_missing : unit -> {missing : int, cone : int} option,
+                       discarded, preloaded, deps_loaded}
+                       ({heap, entry, ...} : shared_restore) =
+    let
+      val missing =
+        if captured then Option.map #missing (captured_missing ())
+        else if discarded then NONE
+        else Option.mapPartial heap_entry_missing entry
+      val kb = if preloaded orelse isSome heap then SOME (file_kb deps_loaded) handle OS.SysErr _ => NONE
+               else NONE
+      fun count name = Option.map (fn n => (name, LargeInt.fromInt n))
+    in
+      List.mapPartial (fn p => p)
+        [count "depsmissn" missing, Option.map (fn n => ("rstdepskb", n)) kb,
+         count "modstoremissn" (!store_missing_modules)]
+    end
 in
 (* Runs one ActionSpec, writes its result record and returns the exit code.
    `toolchain` ensures the spec's HOL toolchain and returns it; AHEAD_PARENTS are
@@ -943,24 +972,11 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
        whether the action builds pipelined. *)
     and build spec tc forced cutoff ahead pipelined =
       let
-        (* After the result, so that no action waits for the writer: this
-           one loads from .dat files what the store lacks, and later ones
-           on the host find the modules.  By now a load ahead has its late
-           parents in the root too. *)
+        val wanted = {deps = #deps spec, loads = #loads spec}
         fun set_write_modules () =
-          if not (!HolbuildActionSandbox.child_completed) orelse not (module_writer_supported tc) then ()
-          else
-            write_modules :=
-              (* holbuild reads a theory's files by their names, HOL by
-                 the names it maps them to. *)
-              SOME {inputs = List.concat (map (fn {stem, ...} =>
-                                                  List.concat (map (fn file => [file, hfs_remapped_path file])
-                                                                   [stem ^ ".dat", stem ^ ".sml"]))
-                                              (#deps spec)),
-                    write = fn writer_root =>
-                              fill_module_store remote writer_root tc {deps = #deps spec, loads = #loads spec}}
-        val action =
-          spec_theory_action root spec (cutoff_context spec cutoff)
+          if !HolbuildActionSandbox.child_completed andalso module_writer_supported tc
+          then write_modules := SOME (module_writer remote tc wanted) else ()
+        val action = spec_theory_action root spec (cutoff_context spec cutoff)
         val _ = note_heap_key_inputs tc spec cutoff action
         val _ = (cone_modules := NONE; store_missing_modules := NONE)
         (* A local entry that didn't restore must not stand in for this
@@ -976,11 +992,11 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                  else (discard_preloaded []; remove_checkpoint_family (action_checkpoint_base checkpoint_root action)))
             | NONE => ()
         val stage = action_stage root action
+        val policy = spec_policy spec
         val policy =
-          if pipelined then speculative_policy (spec_policy spec)
-          else if not share_heaps then unshared_checkpoints_policy false (spec_policy spec)
-          else if deps_heap_only then unshared_checkpoints_policy true (spec_policy spec)
-          else spec_policy spec
+          if pipelined then speculative_policy policy
+          else if not share_heaps orelse deps_heap_only then unshared_checkpoints_policy share_heaps policy
+          else policy
         val log_dir = current_log_dir root (#package spec) (#logical spec)
         val oom_before = cgroup_oom_kills ()
         val _ = last_child_status := NONE
@@ -996,17 +1012,15 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         val _ = publish_remote_reads := 0
         val _ = discarded_deps_heap := false
         val _ = preloaded_deps_heap := false
-        (* Built on a late parent's outline, the run is the load ahead's:
-           whatever stops it, nothing of it is published, and the action
-           builds again plain. *)
-        val outlined = case ahead of SOME {outlined, ...} => outlined | NONE => false
-        fun abandon_failure e =
-          (deferred := (fn () => ());
-           stage_failed := (fn _ => NONE);
-           tools_first := (fn () => ());
-           raise ActionFailed (AheadAbandoned,
-                               "built on an outline: " ^
-                               (case e of ActionFailed (_, msg) => msg | _ => General.exnMessage e)))
+        val outlined = getOpt (Option.map #outlined ahead, false)
+        (* An outline failure must be retried plain, with no pending uploads. *)
+        fun build_failure e =
+          if not outlined then raise e else
+            (deferred := (fn () => ());
+             stage_failed := (fn _ => NONE);
+             tools_first := (fn () => ());
+             raise ActionFailed (AheadAbandoned, "built on an outline: " ^
+                                 (case e of ActionFailed (_, msg) => msg | _ => General.exnMessage e)))
         val generated_metadata =
           (let
             (* A child loading ahead can write the source by now. *)
@@ -1049,19 +1063,14 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                               (* A throwaway run only reads the host's records. *)
                               last_host (not (checkpoint_saves_enabled policy))
                               (fetch_heap_modules remote tc)
-                              (* A check-only action has no store to
-                                 judge, and a non-target, or a run under
-                                 --no-checkpoint-saves, publishes no heap:
-                                 they restore it.  A light action's
-                                 dependencies, whose files name the
-                                 modules the decline counts, are installed
-                                 first, only for a heap it may decline. *)
+                              (* A light action installs the module-naming files only
+                                 if it might decline this heap. *)
                               (fn found =>
                                  not (#check_only spec) andalso saves_progress policy andalso
                                  (not (Option.isSome (!light_records)) orelse
                                   not (may_decline_short_heap tc found) orelse
                                   install ()) andalso
-                                 declines_short_heap root tc {deps = #deps spec, loads = #loads spec} found))
+                                 declines_short_heap root tc wanted found))
                           before add_restore_steps ())
                          handle e => (add_restore_steps (); release_heap_decline (); raise e))
                     in
@@ -1071,74 +1080,45 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                     end
                 | _ => nothing_restored
             val _ = validate_preloaded (#files restored)
-            (* How many of its cone's expected modules the heap this run's
-               preload saved doesn't load, and how many the cone expects. *)
             fun captured_missing () =
               case !captured_heap_modules of
                   SOME {modules, ...} =>
                     (Option.map
                        (fn names => {missing = length (unstored_modules (map (Path.file o #2) modules) names),
                                      cone = length names})
-                       (cone_module_names root tc {deps = #deps spec, loads = #loads spec})
+                       (cone_module_names root tc wanted)
                      handle e => (warn ("theory modules not counted: " ^ General.exnMessage e); NONE))
                 | NONE => NONE
 
-            (* The deps heap the run started from, the one its preload
-               saved or else the one restored: how many of its cone's
-               modules it doesn't load (depsmissn), when known, and its
-               size (rstdepskb); and how many of the cone's modules the
-               host's store lacked when it was looked at (modstoremissn). *)
-            fun deps_heap_phases () =
-              let
-                val captured = Option.isSome (!captured_deps_heap)
-                val deps_loaded = deps_loaded_path (action_checkpoint_base checkpoint_root action) (#deps_key action)
-                (* A restored heap discarded at load isn't the one the
-                   action ran on. *)
-                val missing =
-                  if captured then Option.map #missing (captured_missing ())
-                  else if !discarded_deps_heap then NONE
-                  else Option.mapPartial heap_entry_missing (#entry restored)
-                val kb =
-                  if !preloaded_deps_heap orelse Option.isSome (#heap restored)
-                  then SOME (file_kb deps_loaded) handle OS.SysErr _ => NONE
-                  else NONE
-                fun count name = Option.map (fn n => (name, LargeInt.fromInt n))
-              in
-                List.mapPartial (fn p => p)
-                  [count "depsmissn" missing, Option.map (fn kb => ("rstdepskb", kb)) kb,
-                   count "modstoremissn" (!store_missing_modules)]
-              end
+            fun heap_phases () =
+              deps_heap_phases
+                {captured = isSome (!captured_deps_heap), captured_missing = captured_missing,
+                 discarded = !discarded_deps_heap, preloaded = !preloaded_deps_heap,
+                 deps_loaded = deps_loaded_path (action_checkpoint_base checkpoint_root action) (#deps_key action)}
+                restored
             fun finish_deps_heap_phases () =
               (if !preloaded_deps_heap then declining_heap := NONE else release_heap_decline ();
-               if Option.isSome (!early_result) then () else phases := deps_heap_phases () @ !phases)
-            (* It fills the host's module store for later actions, which a
-               check-only action leaves to them: it takes only the modules a
-               checkpoint it restores needs.  A light action, whose
-               dependencies' files aren't there yet, does so once they are
-               installed before a fresh preload (build_light).  A decline is
-               given back if the run fails before HOL starts. *)
+               if isSome (!early_result) then () else phases := heap_phases () @ !phases)
+            fun release_decline_on_error f = f () handle e => (release_heap_decline (); raise e)
             val _ =
               if not (Option.isSome ahead) andalso not (Option.isSome (#heap restored)) andalso
                  not (#check_only spec) andalso not (Option.isSome (!light_records))
-              then prefetch_modules remote root tc {deps = #deps spec, loads = #loads spec}
-                   handle e => (release_heap_decline (); raise e)
+              then release_decline_on_error (fn () => prefetch_modules remote root tc wanted)
               else ()
             (* Under --no-checkpoint-saves the action restores shared
                checkpoints but publishes none, nor refreshes an index. *)
             fun publish_line verdict =
-              case shared of
-                  SOME ctx =>
-                    shared_heap_line "publish" (#theory ctx) (#heap_key ctx)
-                      (verdict ^ " checkpoints=" ^ Int.toString (!published_checkpoints))
-                | NONE => ()
+              Option.app (fn ctx => shared_heap_line "publish" (#theory ctx) (#heap_key ctx)
+                           (verdict ^ " checkpoints=" ^ Int.toString (!published_checkpoints))) shared
+            fun publish_checkpoints ctx failed mode =
+              publish_shared_checkpoints acquire_record remote ctx restored (captured_missing ()) failed mode
             fun publish_shared failed mode =
               ((if not (!HolbuildActionSandbox.child_completed) then publish_line "unvalidated"
                 else if not (checkpoint_saves_enabled policy) then publish_line "no-checkpoint-saves" else
                 case shared of
                     SOME ctx =>
                       (publishing_checkpoints := true;
-                       publish_line (phase "publish" (fn () =>
-                                       publish_shared_checkpoints acquire_record remote ctx restored (captured_missing ()) failed mode)
+                       publish_line (phase "publish" (fn () => publish_checkpoints ctx failed mode)
                                      before publishing_checkpoints := false)
                        handle e => (publishing_checkpoints := false; publish_line "failed"; raise e))
                   | NONE => ())
@@ -1152,16 +1132,16 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                   | SOME ctx => phase "stage" (fn () =>
                       let
                         fun stage_prefix fresh =
-                          publish_shared_checkpoints acquire_record remote ctx restored (captured_missing ()) true
-                            (StageOnly (attempt, fresh))
+                          publish_checkpoints ctx true (StageOnly (attempt, fresh))
+                        fun publish_later mode verdict pending =
+                          (deferred := (fn () => publish_shared true mode); publish_line verdict; SOME pending)
                         fun stage_heap ({file, sha}, cleanup) =
                           let val verdict = stage_prefix (SOME sha)
                           in
                             if verdict = "staged" orelse verdict = "no-prefix" then
                               (drop_staged_heap := cleanup;
-                               deferred := (fn () => publish_shared true
-                                 (PublishStagedHeap {file = file, sha = sha, attempt = attempt, prefix = verdict = "staged"}));
-                               publish_line "staged-deps"; SOME PendingDeps)
+                               publish_later (PublishStagedHeap {file = file, sha = sha, attempt = attempt,
+                                                                prefix = verdict = "staged"}) "staged-deps" PendingDeps)
                             else (cleanup (); NONE)
                           end
                       in
@@ -1169,23 +1149,23 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                            Option.isSome (!captured_deps_heap) andalso !captured_deps_heap <> #heap restored
                         then Option.mapPartial stage_heap (stage_deps_heap ctx attempt)
                         else if stage_prefix NONE = "staged" then
-                          (deferred := (fn () => publish_shared true (PublishStaged attempt));
-                           publish_line "staged"; SOME PendingPrefix)
+                          publish_later (PublishStaged attempt) "staged" PendingPrefix
                         else NONE
                       end)
             (* A load-ahead child is still behind the preload barrier.
                Restore using the dependency outputs before its join lets
                it run the theory script. *)
-            val tool_cache = setup_tool_cache spec cutoff
-              handle e => (release_heap_decline (); raise e)
-            val _ = (if Option.isSome ahead then () else stage_scratch_input spec)
-                    handle e => (release_heap_decline (); raise e)
+            val tool_cache = release_decline_on_error (fn () => setup_tool_cache spec cutoff)
+            val _ = if isSome ahead then () else release_decline_on_error (fn () => stage_scratch_input spec)
             fun publish_tools completed =
               if not completed then () else
               case tool_cache of
                   SOME (key, dir, restored) =>
                     phase "toolpublish" (fn () => publish_tool_cache (fn () => !cancelled) remote (share_store cache) key dir restored)
                 | NONE => ()
+            fun publish_failed_tools () =
+              if !cancelled orelse checks_only policy orelse isSome (!early_result) then ()
+              else publish_tools (!HolbuildActionSandbox.child_completed)
             val _ = set_attached_child (Option.map #join ahead)
             fun early_report lock_path record_path {ready, log, resume, detail, timed_out, admission_ms, admission} =
               let
@@ -1199,39 +1179,29 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                   (not timed_out orelse kind = TacticTimeoutFailure) andalso
                   not (needs_light_rerun spec msg log orelse lost_restored_file (!resident) root msg log orelse
                        scratch_input_lost ())
-                fun report () =
+                fun report snapshot =
                   let
-                    val snapshot = temp_near (Path.concat (cache, "action-log"))
-                    fun publish () =
-                      let
-                        val capped = file_size log > Position.fromInt log_upload_limit
-                        val _ = if capped then write_truncated_log log snapshot else copy_binary log snapshot
-                        val _ = append_to_log snapshot ("holbuild: exec-action failed: " ^ msg)
-                        (* The diagnostic is stable and the host will wait
-                           for the new prefix. Let HOL start saving now. *)
-                      in
-                        if not (file_exists ready) then ()
-                        else
-                          let
-                            val _ = resume ()
-                            val uploaded = phase "log" (fn () => upload_log_from capped snapshot)
-                          in
-                            if Option.isSome uploaded andalso not (!cancelled) then
-                              (if checks_only policy orelse not (Option.isSome tool_cache) then ()
-                               else (tools_first := (fn () => publish_tools true); publish_tools_now ());
-                               check_cancelled ();
-                               report_result {status = "failed", failure = SOME failure, log = uploaded,
-                                              pending = SOME PendingPrefix, early = true, log_path = snapshot,
-                                              child_start = child_start, elapsed = ready_at, admission = admission,
-                                              extra_phases = deps_heap_phases ()};
-                               early_result := SOME failure;
-                               write_text (ready ^ ".reported") "")
-                            else ()
-                          end
-                      end
+                    val capped = file_size log > Position.fromInt log_upload_limit
+                    val _ = if capped then write_truncated_log log snapshot else copy_binary log snapshot
+                    val _ = append_to_log snapshot ("holbuild: exec-action failed: " ^ msg)
                   in
-                    (publish () before remove_file snapshot)
-                    handle e => (remove_file snapshot; raise e)
+                    if not (file_exists ready) then () else
+                      let
+                        (* The stable diagnostic lets HOL save the prefix while we upload the log. *)
+                        val uploaded = (resume (); phase "log" (fn () => upload_log_from capped snapshot))
+                      in
+                        if isSome uploaded andalso not (!cancelled) then
+                          (if checks_only policy orelse not (isSome tool_cache) then ()
+                           else (tools_first := (fn () => publish_tools true); publish_tools_now ());
+                           check_cancelled ();
+                           report_result {status = "failed", failure = SOME failure, log = uploaded,
+                                          pending = SOME PendingPrefix, early = true, log_path = snapshot,
+                                          child_start = child_start, elapsed = ready_at, admission = admission,
+                                          extra_phases = heap_phases ()};
+                           early_result := SOME failure;
+                           write_text (ready ^ ".reported") "")
+                        else ()
+                      end
                   end
               in
                 if not final orelse !cancelled then ()
@@ -1242,7 +1212,13 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                         (release_prefix_save := release;
                          if file_exists ready andalso not (!cancelled) andalso
                             not (later_run (read_text record_path) handle _ => false)
-                         then report () else ())
+                         then
+                           let val snapshot = temp_near (Path.concat (cache, "action-log"))
+                           in
+                             (report snapshot before remove_file snapshot)
+                             handle e => (remove_file snapshot; raise e)
+                           end
+                         else ())
               end
             val early_failure =
               case (shared, #heap restored, result_file) of
@@ -1257,7 +1233,6 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                                             (local_record_path (#store ctx) heap (#record_key ctx)))
                     else NONE
                 | _ => NONE
-            (* A pipelined run leaves its outputs in the stage. *)
             fun run_hol () =
               run_theory_action_checkpoints check_cancelled (fn () => preload_timing := NONE)
                 early_failure (if pipelined then SOME log_dir else NONE) true policy tc
@@ -1271,21 +1246,14 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                 (finish_deps_heap_phases ();
                  set_attached_child NONE;
                  tools_first := (fn () => ());
-                 deferred :=
-                   (fn () =>
-                      (publish_shared true (if Option.isSome (!early_result) then PublishEarly else PublishNow);
-                       if !cancelled orelse checks_only policy orelse Option.isSome (!early_result)
-                       then () else publish_tools (!HolbuildActionSandbox.child_completed)));
-                 (* Its tool cache goes before its result either way. *)
+                 deferred := (fn () =>
+                   (publish_shared true (if isSome (!early_result) then PublishEarly else PublishNow);
+                    publish_failed_tools ()));
                  stage_failed := (fn attempt =>
                    case stage_shared attempt of
                        NONE => NONE
                      | pending =>
-                         (if !cancelled orelse checks_only policy orelse Option.isSome (!early_result)
-                          then () else publish_tools (!HolbuildActionSandbox.child_completed);
-                          if !cancelled then NONE else pending));
-                 (* An abandoned load ahead is built plain later, which
-                    writes the modules after its own result. *)
+                         (publish_failed_tools (); if !cancelled then NONE else pending));
                  (case e of
                       ActionFailed (AheadAbandoned, _) => ()
                     | _ => if outlined orelse checks_only policy orelse Option.isSome (!light_records) then ()
@@ -1297,8 +1265,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                                     else publish_tools (!HolbuildActionSandbox.child_completed));
             deferred :=
               (fn () =>
-                 ((* A passing non-target has no checkpoint to share. *)
-                  if checkpoint_target_enabled policy then publish_shared false PublishNow
+                 (if checkpoint_target_enabled policy then publish_shared false PublishNow
                   else (publish_line "non-target"; drop_heap_snapshot ());
                   if !cancelled orelse not (checkpoint_saves_enabled policy) then () else
                   (* After the publish: the checkpoints saved after
@@ -1329,13 +1296,13 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                  raise ActionFailed (InternalFailure, "a scratch input left the worker's cache while the action ran:\n" ^ text)
                else raise ActionFailed (failure, text)
              end))
-          handle e => if outlined then abandon_failure e else raise e
+          handle e => build_failure e
         val _ = peak := peak_rss_mb stage
         val cutoff =
           (if not pipelined orelse file_exists (stage_finalized_marker stage) then ()
            else raise ActionFailed (ProofFailure, "the pipelined build ended before its deferred proofs were finalized");
            case ahead of SOME {finals, ...} => finals cutoff | NONE => cutoff)
-          handle e => if outlined then abandon_failure e else raise e
+          handle e => build_failure e
         val _ =
           if not pipelined then ()
           else
@@ -1343,21 +1310,16 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
               {stage = stage, logical = #logical action, source_file = #source_file action,
                input_key = #input_key action, outputs = action_outputs root action, staged_extra_outputs = [],
                generated_metadata = generated_metadata, log_dir = log_dir}
-        (* A check-only run's verdict is its result: it publishes no
-           outputs, and writes no modules from them. *)
-        val _ = if checks_only policy then () else
-          phase "check" (fn () =>
-            (* Outputs built against out-of-date local copies of the parents
-               never reach the remote; the retry restores the remote's. *)
-            (if drop_stale_dep_copies false remote (theory_spec_deps spec) (dat_records_parent (in_root root (#data_path (#outputs spec))))
-             then raise ActionFailed (PublishFailure, "built against out-of-date local copies of its parents")
-             else ();
-             phase "publish" (fn () => check_remote_publication remote root spec);
-             case cutoff of
-                 SOME {pair_key, ...} => publish_early_cutoff remote pair_key (#input_key spec)
-               | NONE => ()))
-        val _ = if checks_only policy then () else set_write_modules ()
       in
+        if checks_only policy then () else
+          (phase "check" (fn () =>
+             (* The retry restores the remote's parents when local copies are stale. *)
+             (if drop_stale_dep_copies false remote (theory_spec_deps spec) (dat_records_parent (in_root root (#data_path (#outputs spec))))
+              then raise ActionFailed (PublishFailure, "built against out-of-date local copies of its parents")
+              else ();
+              phase "publish" (fn () => check_remote_publication remote root spec);
+              Option.app (fn {pair_key, ...} => publish_early_cutoff remote pair_key (#input_key spec)) cutoff));
+           set_write_modules ());
         "built"
       end
     (* Ahead of the late parents the claim named: built plain when none is
