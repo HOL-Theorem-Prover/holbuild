@@ -4,13 +4,28 @@ exec_action_client() {
   (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" "$@")
 }
 
+exec_action_worker() {
+  local name=$1 cache=$2 spec=$3
+  shift 3
+  HOLBUILD_CACHE=$cache "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$spec" \
+    --cache-limit-gb 1000 --result "$tmpdir/$name.result" "$@" > "$tmpdir/$name.log" 2>&1
+}
+
 run_exec_action_worker() {
   local name=$1 cache=$2 spec=$3 cwd=$4
   shift 4
   worker_status=0
-  (cd "$cwd" &&
-    HOLBUILD_CACHE=$cache "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$spec" \
-      --cache-limit-gb 1000 --result "$tmpdir/$name.result" "$@") > "$tmpdir/$name.log" 2>&1 || worker_status=$?
+  (cd "$cwd" && exec_action_worker "$name" "$cache" "$spec" "$@") || worker_status=$?
+}
+
+wait_for_exec_action_marker() {
+  local marker=$1 pid=$2
+  for _ in {1..1200}; do
+    [[ -e "$marker" ]] && return 0
+    kill -0 "$pid" 2>/dev/null || return 1
+    sleep 0.1
+  done
+  return 1
 }
 
 expect_exec_action_exit() {
