@@ -14388,7 +14388,7 @@ fun record_locks cancelled =
     {acquire = acquire_record, close = fn () => List.app (HolbuildFileLock.close_fd o #2) (!record_fds)}
   end
 
-fun with_record_range acquire path byte ltype wait f =
+fun with_record_range acquire path (byte : Position.int) ltype wait f =
   case acquire path byte ltype wait of
       NONE => NONE
     | SOME release => (SOME (f ()) before release ()) handle e => (release (); raise e)
