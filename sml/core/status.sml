@@ -6,11 +6,8 @@ struct
 datatype outcome = Built | UpToDate | Restored | RestoredRemote
 
 val command_outcome = ref (fn (_ : outcome) => ())
-(* Told each failed node's label and diagnostic as the build finds it. *)
 val command_failure = ref (fn (_ : string, _ : string) => ())
 
-(* thread is the worker building the node; waiting is set while that worker
-   waits for machine memory before launching the node's child. *)
 type active_node = {key : string, label : string, started_at : Time.time,
                     thread : Thread.thread, waiting : bool}
 
@@ -55,9 +52,7 @@ fun quiet_mode () = verbosity () = Quiet
 fun set_retain_debug_artifacts enabled = retain_debug_artifacts_ref := enabled
 fun retain_debug_artifacts () = !retain_debug_artifacts_ref
 
-(* While set, builds report only the nodes they finish: the restore after a
-   remote batch failed misses every theory the workers didn't finish, and
-   those misses are no failures of their own. *)
+(* After a failed remote batch, a restore miss for an unfinished node is not a new failure. *)
 val finished_only_ref = ref false
 fun finished_only () = !finished_only_ref
 fun reporting_finished_only f =
@@ -68,12 +63,8 @@ fun reporting_finished_only f =
     handle e => (finished_only_ref := previous; raise e)
   end
 
-(* While set, builds report no failures, nor what failures skip, nor, once
-   a node failed, their end: a --remote-only restore that may resubmit what
-   it can't restore, whose misses are no failures if it does.  A node is
-   reported started only once it finished, and its outcome is kept, so that
-   a later pass after a resubmission counts it from the start and reports
-   it neither again nor as unchanged. *)
+(* A restore that can resubmit delays starts until nodes finish. Carry their outcomes into
+   the next pass so they count there without duplicate events. *)
 val suppress_failures_ref = ref false
 val no_carried_outcomes : (string, outcome) Binarymap.dict = Binarymap.mkDict String.compare
 val carried_outcomes = ref no_carried_outcomes
@@ -118,20 +109,14 @@ fun json_bool_field name value =
 fun json_object_field name fields =
   "\"" ^ name ^ "\":{" ^ String.concatWith "," fields ^ "}"
 
-fun json_optional_string_field name value =
+fun json_optional_field format name value =
   case value of
       NONE => []
-    | SOME text => [json_string_field name text]
+    | SOME field => [format name field]
 
-fun json_optional_int_field name value =
-  case value of
-      NONE => []
-    | SOME n => [json_int_field name n]
-
-fun json_optional_bool_field name value =
-  case value of
-      NONE => []
-    | SOME b => [json_bool_field name b]
+val json_optional_string_field = json_optional_field json_string_field
+val json_optional_int_field = json_optional_field json_int_field
+val json_optional_bool_field = json_optional_field json_bool_field
 
 fun json_debug_artifacts_fields ({log} : debug_artifacts) =
   let val fields = json_optional_string_field "log" log
@@ -273,7 +258,6 @@ fun classify_failure message =
           String.isSubstring "\ntheorem: " message orelse String.isPrefix "theorem: " message orelse
           String.isSubstring "\nplan position: " message then
     "proof_failure"
-  (* HOL's term type checker: a statement or definition that does not type-check. *)
   else if String.isSubstring "Preterm.type-analysis" message then
     "type_error"
   else if String.isSubstring "child failure:" message orelse
@@ -352,9 +336,6 @@ fun json_failure_fields source_override message =
     json_evidence_limit_fields message
   end
 
-(* The error a diagnostic MESSAGE reports, on one line of at most 300
-   characters: its child failure, else its first line naming an error (a
-   static error in a child log's tail), else its first line. *)
 fun failure_error message =
   let
     val lines = String.fields (fn c => c = #"\n") message
@@ -370,8 +351,6 @@ fun failure_error message =
     if size text > 300 then String.substring (text, 0, 297) ^ "..." else text
   end
 
-(* A diagnostic MESSAGE, printed in full already, in one line: its first
-   line, the theorem it names unless that line does, and its error. *)
 fun failure_brief message =
   let
     val lines = String.fields (fn c => c = #"\n") message
@@ -689,26 +668,23 @@ fun finish status =
 fun message_to stream_name stream text =
   if json_mode () then json_message stream_name text
   else
-    case !current_status of
-        NONE => (HolbuildBoundedOutput.text (stream, text); TextIO.flushOut stream)
-      | SOME status =>
-          with_lock status
-            (fn () =>
-                let val {enabled, ended, ...} = status
-                in
-                  if enabled andalso not (!ended) then
-                    (HolbuildBoundedOutput.text (TextIO.stdOut, "\r" ^ clear_to_eol);
-                     TextIO.flushOut TextIO.stdOut;
-                     HolbuildBoundedOutput.text (stream, text);
-                     TextIO.flushOut stream;
-                     redraw status)
-                  else
-                    (HolbuildBoundedOutput.text (stream, text); TextIO.flushOut stream)
-                end)
+    let
+      fun write stream text = (HolbuildBoundedOutput.text (stream, text); TextIO.flushOut stream)
+    in
+      case !current_status of
+          NONE => write stream text
+        | SOME status =>
+            with_lock status (fn () =>
+              let val {enabled, ended, ...} = status
+              in
+                if enabled andalso not (!ended) then
+                  (write TextIO.stdOut ("\r" ^ clear_to_eol);
+                   write stream text;
+                   redraw status)
+                else write stream text
+              end)
+    end
 
-(* Marks the node built by the calling thread as waiting for machine memory
-   (SOME detail) or no longer waiting (NONE).  A wait outside any node, such
-   as a heap export, is reported without a label. *)
 fun set_waiting_for_memory detail =
   let
     val self = Thread.self ()
@@ -760,9 +736,13 @@ fun cache_trace_enabled () =
 fun cache_trace line =
   if cache_trace_enabled () then message_stdout (line ^ "\n") else ()
 
-(* Whether a node's failure is printed in full on stderr as it happens.  The
-   error the build then exits with names it in one line (failure_brief). *)
 fun failure_printed () = not (json_mode () orelse failures_suppressed ())
+
+fun emit_node_failure key label msg artifacts =
+  emit_json "node_failed"
+    (json_node_fields key label @
+     json_failure_field_for_node key msg @
+     json_debug_artifacts_fields artifacts)
 
 fun fail_with_debug_artifacts status key label msg artifacts =
   (with_lock status
@@ -777,10 +757,7 @@ fun fail_with_debug_artifacts status key label msg artifacts =
               failed := true;
               if failures_suppressed () then ()
               else if json_mode () then
-                emit_json "node_failed"
-                  (json_node_fields key label @
-                   json_failure_field_for_node key msg @
-                   json_debug_artifacts_fields artifacts)
+                emit_node_failure key label msg artifacts
               else if enabled then
                 (HolbuildBoundedOutput.text (TextIO.stdOut, "\r" ^ clear_to_eol);
                  TextIO.flushOut TextIO.stdOut)
@@ -793,15 +770,10 @@ fun fail_with_debug_artifacts status key label msg artifacts =
      message_stderr (label ^ " failed:" ^ (if CharVector.exists (fn c => c = #"\n") msg then "\n" else " ") ^ msg ^ "\n")
    else ())
 
-(* A node that failed outside any build's status: a theory that failed on a
-   remote worker.  Text mode reports it in the build's error. *)
 fun report_remote_failure key label msg artifacts =
   (!command_failure (label, msg);
    if json_mode () then
-     emit_json "node_failed"
-       (json_node_fields key label @
-        json_failure_field_for_node key msg @
-        json_debug_artifacts_fields artifacts)
+     emit_node_failure key label msg artifacts
    else ())
 
 fun fail status key label msg =

@@ -84,9 +84,6 @@ fun trim text =
   in if r < l then "" else String.substring(text, l, r - l + 1) end
 
 fun poly_command () = Option.getOpt(OS.Process.getEnv "HOLBUILD_POLY", "poly")
-(* Memoise f on its argument's last value.  A build computes the toolchain
-   key many times, and neither poly nor holbuild's own sources change during
-   one process. *)
 fun memo_by cache arg f () =
   let
     val a = arg ()
@@ -182,9 +179,7 @@ fun run_mutation k script =
 fun run_mutation_output k script =
   HolbuildProcessGroup.run_shell_output_with_mutation_lease {lease_path = mutation_lease_path k, script = script}
 
-(* Every command that runs or reads the toolchain through its own code
-   (configure, bin/build, bin/hol, Holmake, polyc on its sources, git on its
-   checkout) runs through RUN as an exec-action child. *)
+(* Toolchain commands may execute checkout code and run in the same child environment as HOL. *)
 fun confine run script = run (HolbuildActionSandbox.child_shell script)
 
 (* git over a toolchain checkout: under exec-action the build could have
@@ -289,7 +284,7 @@ fun hol_source_files holdir =
    rebuilds the entry.  Nothing else reads the identity from git. *)
 fun legacy_hol_source_files k holdir =
   let
-    (* Not command_output_using: git's stderr must not mix with the paths. *)
+    (* Git's stderr must stay out of the NUL-delimited paths. *)
     val {status, output} =
       confine (run_mutation_output k) (checkout_git () ^ " -C " ^ quote holdir ^ " ls-files -z 2>/dev/null")
   in
@@ -345,8 +340,6 @@ fun theory_toolchain_key_for_holdir holdir =
     parse_theory_toolchain_key path text
   end
 
-(* CHECK_CHECKOUT false skips the git status of the checkout, which takes the
-   entry's mutation lease. *)
 fun validate_entry check_checkout req k =
   let val dir = entry_dir_for_key k
       val holdir = holdir_for_key k
@@ -429,7 +422,6 @@ fun acquire_lock k =
         ToolchainLock lock)
        handle e => (HolbuildFileLock.release lock; raise e))
     val started = Time.now ()
-    (* Reports the owner when due, sleeps, then tries again. *)
     fun wait next_report =
       let
         val now = Time.now ()
@@ -475,7 +467,6 @@ fun hold_usage_lease k =
       held_usage_leases := (k, lease) :: !held_usage_leases
     end
 
-(* GC retention is measured from the last-used marker's mtime. *)
 fun touch_last_used k = write_file (last_used_for_key k) "" handle IO.Io _ => ()
 
 fun analyser_source_dir () =
@@ -557,7 +548,6 @@ local
     (fn () => {os = query "uname" ["-s"], arch = query "uname" ["-m"],
                libc = query "getconf" ["GNU_LIBC_VERSION"]})
 in
-  (* Native heap and archive keys use the same platform strings. *)
   fun platform_identity () =
     (Mutex.lock mutex;
      (identify () before Mutex.unlock mutex) handle e => (Mutex.unlock mutex; raise e))
@@ -595,8 +585,6 @@ fun archive_identity k =
        "platform-libc=" ^ libc]
   end
 
-(* Set by `build --remote-only`, which must find the toolchain in a cache
-   rather than build HOL locally. *)
 val restore_only = ref false
 
 (* Set when --remote-only stops for a reason a local build would get past;
@@ -709,9 +697,6 @@ fun heap_loads k =
     OS.Process.isSuccess (confine HolbuildProcessGroup.run_shell command)
   end
 
-(* What a toolchain archive must hold: a working HOL build.  The source
-   manifest is not required, since another holbuild version may have written
-   it in a different format; finish_entry regenerates it. *)
 fun complete_toolchain_contents k =
   let val holdir = holdir_for_key k
   in
@@ -752,13 +737,11 @@ fun cleanup_restore_state k =
    NotRestored covers no remote, no archive, and failing to fetch one. *)
 datatype restore_outcome = Restored | NotRestored | Rejected
 
-(* The blob of the archive the entry was restored from or published as;
-   NONE for an entry built and never published, or from an older holbuild. *)
+fun record_archive_blob k hash = write_file (archive_blob_for_key k) (hash ^ "\n")
+
 fun recorded_archive_blob k =
   SOME (trim (HolbuildFileLock.read_text (archive_blob_for_key k))) handle IO.Io _ => NONE
 
-(* Checks a toolchain just installed at entry K from the remote's archive as
-   a restore must. *)
 fun check_installed k =
   (signal_test_lock_event "HOLBUILD_TEST_TOOLCHAIN_RENAMED";
    wait_test_gate "HOLBUILD_TEST_TOOLCHAIN_RENAMED_GATE";
@@ -770,15 +753,13 @@ fun check_installed k =
 fun restore_entry k =
   let
     val _ = HolbuildOffline.require_online ("restore HOL toolchain at " ^ holdir_for_key k)
-    (* The analyser is not archived; finish_entry builds it for restored and
-       locally built entries alike. *)
     fun restore url =
       case HolbuildToolchainArchive.restore
              {remote = HolbuildRemoteCache.remote url, identity = archive_identity k,
               final_dir = entry_dir_for_key k} of
           SOME hash =>
             (check_installed k;
-             write_file (archive_blob_for_key k) (hash ^ "\n");
+             record_archive_blob k hash;
              write_file (ok_for_key k) "ok\n";
              Restored)
         | NONE => NotRestored
@@ -802,11 +783,7 @@ fun restore_entry k =
    publish, it discards its own build and restores that archive. *)
 val adopt_published_archive = ref false
 
-(* Whether this entry's own archive is the one the remote now holds; with no
-   remote there is nothing else it could hold. A failed publish only warns,
-   except that an unavailable remote cache is raised; a remote worker then
-   discards its unpublished build, so a retry doesn't run on bytes the remote
-   doesn't hold. *)
+(* A worker drops an unpublished build on an outage so a retry can't use bytes absent from the remote. *)
 fun publish_entry {replace} k =
   case HolbuildRemoteCacheConfig.url () of
       NONE => true
@@ -817,7 +794,7 @@ fun publish_entry {replace} k =
                     identity = archive_identity k,
                     entry_dir = entry_dir_for_key k,
                     replace = replace} of
-                SOME hash => (write_file (archive_blob_for_key k) (hash ^ "\n"); true)
+                SOME hash => (record_archive_blob k hash; true)
               | NONE => false
           else die "HOL toolchain is not complete enough to publish")
          handle error as HolbuildRemoteCache.Unavailable _ =>
@@ -833,7 +810,6 @@ fun adopt_published_entry k =
        Restored => ()
      | _ => die "could not restore the published HOL toolchain archive")
 
-(* false when the legacy entry's sources cannot be listed. *)
 fun generate_legacy_theory_toolchain req k =
   let val holdir = holdir_for_key k
   in
@@ -857,18 +833,18 @@ fun restore_or_build_entry jobs req k =
          ignore (build_entry jobs req k);
          Publish {replace = outcome = Rejected}))
 
-(* A swap of entry K for the remote's archive (replace_entry) that a killed
-   process left unfinished: the old entry still waits at its replaced path
-   and the new one has no build.ok, so the old one goes back.  Under the
-   toolchain lock, before anything cleans the staging directories. *)
+fun restore_replaced k {final, aside} =
+  (if path_exists final then remove_tree (run_mutation k) final else ();
+   FS.rename {old = aside, new = final})
+
+(* Recover an interrupted swap while holding the toolchain lock, before cleaning staging. *)
 fun recover_replaced k =
   let
     val final = entry_dir_for_key k
     val aside = HolbuildToolchainArchive.replaced_path final
   in
     if path_exists aside andalso not (path_exists (ok_for_key k)) then
-      ((if path_exists final then remove_tree (run_mutation k) final else ());
-       FS.rename {old = aside, new = final})
+      restore_replaced k {final = final, aside = aside}
     else ()
   end
 
@@ -910,8 +886,6 @@ fun with_exclusive_lease k f =
           handle e => (HolbuildFileLock.make_shared lease; raise e)
         else NONE
 
-(* F () under entry K's toolchain lock; NONE, without waiting, when another
-   process holds it. *)
 fun with_toolchain_lock_now k f =
   case try_acquire_lock_path (lock_dir k) of
       NONE => NONE
@@ -923,22 +897,15 @@ fun with_toolchain_lock_now k f =
           handle e => (release_lock build_lock; raise e)
         end
 
-(* Replaces entry K by the archive staged at STAGING_DIR and completes it as
-   finish_entry would.  The old entry waits beside it until the new one is
-   complete but for build.ok, and is put back if anything fails before
-   (by recover_replaced if the process dies).  It then goes to the trash,
-   which toolchain GC sweeps, before build.ok is written: a process killed
-   in between leaves an entry without build.ok, which the next use restores
-   from the remote.  The caller is the entry's only user. *)
+(* Keep the old entry through setup so a failed swap can roll back. After it goes to trash,
+   write build.ok last. A kill in between makes the next use restore from the remote. *)
 fun replace_entry req k {hash, staging_dir} =
   let
     val final = entry_dir_for_key k
     val aside = HolbuildToolchainArchive.replaced_path final
     val trash = Path.concat(trash_dir (), k ^ "." ^ HolbuildFileLock.current_pid_text () ^ ".replaced")
     fun put_back () =
-      if path_exists aside then
-        ((if path_exists final then remove_tree (run_mutation k) final else ());
-         FS.rename {old = aside, new = final})
+      if path_exists aside then restore_replaced k {final = final, aside = aside}
       else ()
   in
     (FS.rename {old = final, new = aside};
@@ -950,7 +917,7 @@ fun replace_entry req k {hash, staging_dir} =
      ignore (build_analyser k);
      signal_test_lock_event "HOLBUILD_TEST_TOOLCHAIN_REPLACE_COMPLETED";
      wait_test_gate "HOLBUILD_TEST_TOOLCHAIN_REPLACE_COMPLETED_GATE";
-     write_file (archive_blob_for_key k) (hash ^ "\n");
+     record_archive_blob k hash;
      ensure_dir (trash_dir ());
      if path_exists trash then remove_tree (run_mutation k) trash else ();
      FS.rename {old = aside, new = trash})
@@ -959,8 +926,6 @@ fun replace_entry req k {hash, staging_dir} =
     remove_tree (run_mutation k) trash
   end
 
-(* How long a remote worker trusts its last comparison of an entry with the
-   remote's record. *)
 val published_check_interval = Time.fromSeconds 600
 
 fun published_checked_recently k =
@@ -972,20 +937,8 @@ fun warn_reconcile message =
     "holbuild: warning: could not compare the HOL toolchain with the remote's archive: " ^
     message ^ "\n")
 
-(* A remote worker's complete entry K may not be the archive the remote now
-   holds: the remote's archive can be replaced (by another worker's build
-   after the store lost the old one) while this host keeps the entry it
-   restored before.  Then, while no other process uses the entry, it is
-   replaced by the remote's archive, fetched and checked first so that new
-   users wait only for the swap.  When the entry is the remote's but the
-   store has lost its record or its blob (asked past any cache in front of
-   it), the entry is published again, so that a host restoring it later gets
-   these bytes rather than building its own: archiving is deterministic, so
-   it is the same blob.  At most once per published_check_interval, which
-   restarts only once the comparison is done: a busy entry is compared again
-   by the next action.  Only a process's first use of the entry compares it,
-   before anything in the process runs on it.  A failure leaves the entry as
-   it is. *)
+(* Compare on first use in this process. A busy entry leaves the comparison timestamp
+   untouched so the next process can retry. If the origin lost the archive, republish the same bytes. *)
 val reconciled_keys = ref ([] : string list)
 
 fun reconcile_with_published req k =
@@ -1023,10 +976,8 @@ fun reconcile_with_published req k =
               else
                 case HolbuildToolchainArchive.publish
                        {remote = remote, identity = archive_identity k, entry_dir = final, replace = true} of
-                    SOME hash => write_file (archive_blob_for_key k) (hash ^ "\n")
+                    SOME hash => record_archive_blob k hash
                   | NONE => ()
-            (* Asked past any cache in front of the store, which then drops
-               a copy the store lost, so that a publish uploads it again. *)
             fun stored hash =
               HolbuildRemoteCache.revalidating (fn () => HolbuildRemoteCache.blob_present remote hash)
             val recorded = recorded_archive_blob k
@@ -1075,9 +1026,6 @@ fun ensure_built_with_kernel jobs req =
     holdir
   end
 
-(* Toolchain GC: installed toolchains are rebuildable cache entries, removed
-   when unused for the retention period. An entry being built, restored or
-   used by another holbuild process is skipped rather than waited for. *)
 
 fun child_names dir =
   let
@@ -1168,8 +1116,6 @@ fun gc_entry cutoff k =
             handle e => (release_lock build_lock; raise e)
           end
 
-(* Leftovers of an interrupted toolchain GC; HolbuildCache.gc_root removes
-   them with remove_unlocked_tree, then runs gc_entry over toolchain_keys. *)
 fun toolchain_trash () =
   List.map (fn name => Path.concat(trash_dir (), name)) (child_names (trash_dir ()))
 
