@@ -274,7 +274,8 @@ fun try_evict_store_family_if eligible dir =
   handle e => (Base.warn ("could not remove store family " ^ dir ^ ": " ^ General.exnMessage e); NONE)
 
 fun store_families store =
-  List.filter (fn path => FS.isDir path handle OS.SysErr _ => false) (HolbuildCache.children store)
+  List.filter (fn path => not (Base.has_suffix ".lease" path) andalso
+                          (FS.isDir path handle OS.SysErr _ => false)) (HolbuildCache.children store)
 
 (* How many links a host deps heap family's heap has: the store's own, and
    one per tree that holds it.  0 for other families. *)
@@ -302,7 +303,8 @@ fun base_deps_loaded_paths base =
    that store family immediately so checkpoint cleanup frees disk blocks. *)
 fun with_unlinked_store_eviction deps_paths remove =
   let
-    val shared_ids = List.mapPartial shared_file_id deps_paths
+    val shared_ids =
+      if HolbuildActionSandbox.active () then [] else List.mapPartial shared_file_id deps_paths
     val () = remove ()
     fun matches_removed dir =
       store_heap_links dir = 1 andalso
@@ -445,11 +447,14 @@ fun checkpoint_family_base path =
       | NONE => checkpoint_save_artifact_base path
   end
 
+fun remove_checkpoint_family_base_without_store_eviction base =
+  (Base.remove_trees [base ^ ".theorems", base ^ ".decls", base ^ ".deps"];
+   Base.remove_checkpoint (base ^ ".final_context.save");
+   Base.remove_checkpoint base)
+
 fun remove_checkpoint_family_base base =
-  with_unlinked_store_eviction (base_deps_loaded_paths base) (fn () =>
-    (Base.remove_trees [base ^ ".theorems", base ^ ".decls", base ^ ".deps"];
-     Base.remove_checkpoint (base ^ ".final_context.save");
-     Base.remove_checkpoint base))
+  with_unlinked_store_eviction (base_deps_loaded_paths base)
+    (fn () => remove_checkpoint_family_base_without_store_eviction base)
 
 type checkpoint_family = {base : string, mtime : Time.time, bytes : Position.int}
 

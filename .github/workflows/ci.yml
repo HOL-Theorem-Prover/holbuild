@@ -202,7 +202,7 @@ jobs:
         run: >-
           tests/run.sh theory-modules basic-theory checkpoint-extra-inputs
           checkpoint-recovery exec-action exec-action-share-heaps exec-action-share-heaps-forged exec-action-last-host-record exec-action-answer-before-upload
-          deps-heap-modules
+          deps-heap-modules large-cache-scaling
           preload-large-theory-sharing source-load-timing pipeline-suspend-groups check-promote-modules theory-module-refusal
           check-only theory-module-headers exec-action-light-hydrate hol-artifact-layout
 
