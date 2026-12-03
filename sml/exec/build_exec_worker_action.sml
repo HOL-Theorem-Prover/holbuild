@@ -1063,10 +1063,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                                  if it might decline this heap. *)
                               (fn found =>
                                  not (#check_only spec) andalso saves_progress policy andalso
-                                 (not (Option.isSome (!light_records)) orelse
-                                  not (may_decline_short_heap tc found) orelse
-                                  install ()) andalso
-                                 declines_short_heap root tc wanted found))
+                                 declines_short_heap root tc wanted
+                                   (fn () => not (Option.isSome (!light_records)) orelse install ()) found))
                           before add_restore_steps ())
                          handle e => (add_restore_steps (); release_heap_decline (); raise e))
                     in

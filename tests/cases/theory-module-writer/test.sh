@@ -384,10 +384,21 @@ val _ = OS.FileSys.rename
            new = "$tmpdir/remote/ac/" ^ a_entry};
 val _ = remove_store "hol5";
 val puts = cas_puts ();
-val {installed, fetched, published, ...} = fill_by "hol5" 100;
+val {installed, fetched, published, trace, ...} = fill_by "hol5" 100;
 val _ = check "a module was stored or uploaded under a malformed entry"
           (installed = 0 andalso fetched = 0 andalso published = 0 andalso not (stored "hol5" a) andalso
            cas_puts () = puts);
+val _ = check ("an unwritten module was not traced as absent: " ^ trace)
+          (String.isSubstring ",installed:0,existing:0,other:0,absent:1 " trace);
+
+(* A restore stores the missing module under another base ID. *)
+val _ = remove_store "hol5";
+val other_a = "beef-A-$a_sha.pmo";
+val _ = E.write_text "$tmpdir/plant" ("printf restored > " ^ OS.Path.concat (store "hol5", other_a) ^ "\n");
+val {installed, trace, ...} = fill_by "hol5" 100;
+val _ = check ("a module under another base ID was not traced as other: " ^ trace)
+          (installed = 0 andalso not (stored "hol5" a) andalso stored "hol5" other_a andalso
+           String.isSubstring ",installed:0,existing:0,other:1,absent:0 " trace);
 (* A restore stores A's own name while the malformed entry keeps the
    writer's module out: A counts as existing. *)
 val _ = remove_store "hol5";

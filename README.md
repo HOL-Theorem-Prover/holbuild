@@ -2919,10 +2919,13 @@ Repository tests resolve the schema 2 HOL toolchain cache automatically:
 make test
 ```
 
-On Linux the suite needs `strace`, which the `bounded-writes` case uses to
-check the size of every file write and `exec-action-share-heaps` to check
-that restored states are linked from the checkpoint store; `bounded-writes` skips without OpenSSL 3's
-`libcrypto`, without which holbuild links cached blobs instead of copying them.
+On Linux the suite needs `strace`. The `bounded-writes` case checks file write
+sizes, and `exec-action-share-heaps` checks that restored states are linked
+from the checkpoint store. The large-cache checks run in `verified-module-record`
+and `gc`. The `deps-heap-modules` case also checks large-cache behavior when
+`HOLBUILD_TEST_REQUIRE_THEORY_MODULES=1`.
+The `bounded-writes` case skips without OpenSSL 3's `libcrypto`, which holbuild
+uses to copy cached blobs instead of linking them.
 
 The runner sets `HOLBUILD_PLAN_RECORD=check` unless it is already set, so
 every build in the suite that plans from a plan record is also checked
