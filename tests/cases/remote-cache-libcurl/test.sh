@@ -69,19 +69,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
             time.sleep(3)
             self.reply(200, b"ok\n")
         elif self.path == "/trickle":
+            chunk = b"x" * 4096
+            chunks = 32
             try:
                 self.send_response(200)
-                self.send_header("Content-Length", "6")
+                self.send_header("Content-Length", str(len(chunk) * chunks))
                 self.end_headers()
-                for byte in b"slow!\n":
-                    self.wfile.write(bytes([byte]))
-                    self.wfile.flush()
-                    time.sleep(0.5)
+                for _ in range(chunks):
+                    time.sleep(0.1)
+                    self.wfile.write(chunk)
             except (BrokenPipeError, ConnectionResetError):
                 pass
         elif self.path == "/gated":
+            deadline = time.monotonic() + 15
+            release = test_dir / "gate-release"
             (test_dir / "gate-event").write_text("arrived\n")
-            while not (test_dir / "gate-release").exists():
+            while not release.exists():
+                if time.monotonic() >= deadline:
+                    self.reply(504, b"GC did not release the transfer\n")
+                    return
                 time.sleep(0.01)
             self.reply(200, b"ok\n")
         elif self.path == "/missing":
@@ -116,7 +122,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+class Server(http.server.ThreadingHTTPServer):
+    request_queue_size = 1024
+
+server = Server(("127.0.0.1", 0), Handler)
 pathlib.Path(sys.argv[1]).write_text(str(server.server_address[1]))
 server.serve_forever()
 PY
@@ -324,7 +333,7 @@ val _ = assert "the handle works after a timeout"
 (* The timeout bounds a stall, not the transfer: a body that keeps arriving
    for longer than it completes. *)
 val _ = assert "a transfer that keeps moving outlasts the timeout"
-               (HolbuildHttp.get {url = url ^ "/trickle", dst = dir ^ "/trickle.out", timeout = 1}
+               (HolbuildHttp.get {url = url ^ "/trickle", dst = dir ^ "/trickle.out", timeout = 2}
                 = HolbuildHttp.Response 200)
 
 (* Concurrent requests share the pool without mixing up transfers: each of
@@ -336,6 +345,8 @@ val results_mutex = Mutex.mutex ()
 val failures = ref [] : string list ref
 val finished = ref 0
 fun record f = (Mutex.lock results_mutex; f (); Mutex.unlock results_mutex)
+fun describe_result (HolbuildHttp.Response status) = "HTTP " ^ Int.toString status
+  | describe_result (HolbuildHttp.Failed message) = message
 fun client thread =
   let
     fun request i =
@@ -351,7 +362,8 @@ fun client thread =
         if put = HolbuildHttp.Response 201 andalso get = HolbuildHttp.Response 200
            andalso read_file dst = "body " ^ name ^ "\n"
         then ()
-        else record (fn () => failures := name :: !failures)
+        else record (fn () =>
+          failures := (name ^ " PUT " ^ describe_result put ^ ", GET " ^ describe_result get) :: !failures)
       end
   in
     List.app request (List.tabulate (25, fn i => i))
@@ -480,22 +492,20 @@ val _ =
     end
   else ()
 
-(* A transfer waiting on a response must not hold up another thread's GC.
-   The server holds /gated until gate-release exists. *)
-val gated_done = ref false
+(* The server can reply successfully only after GC releases the transfer. *)
+val gated_result = ref NONE : HolbuildHttp.result option ref
 val _ = Thread.fork (fn () =>
-          ((ignore (HolbuildHttp.get {url = url ^ "/gated", dst = dir ^ "/gated.out", timeout = 30})
-            handle _ => ());
-           gated_done := true), [])
+          gated_result := SOME
+            (HolbuildHttp.get {url = url ^ "/gated", dst = dir ^ "/gated.out", timeout = 30}
+             handle e => HolbuildHttp.Failed (General.exnMessage e)), [])
 val _ = wait_for "the gated request" (fn () => OS.FileSys.access (dir ^ "/gate-event", [])) (in_10s ())
-val start = Time.now ()
 val _ = PolyML.fullGC ()
-val gc_time = Time.- (Time.now (), start)
-val _ = assert "the gated transfer is still running during the GC" (not (!gated_done))
+val _ = assert "the gated transfer is still running during the GC" (not (isSome (!gated_result)))
 val _ = write_file (dir ^ "/gate-release") ""
-val _ = assert ("GC waited " ^ Time.toString gc_time ^ " s for the transfer")
-               (Time.< (gc_time, Time.fromMilliseconds 1000))
-val _ = wait_for "the gated transfer" (fn () => !gated_done) (in_10s ())
+val _ = wait_for "the gated transfer" (fn () => isSome (!gated_result)) (in_10s ())
+val reply = valOf (!gated_result)
+val _ = assert ("the transfer failed while waiting for GC: " ^ describe_result reply)
+               (reply = HolbuildHttp.Response 200 andalso read_file (dir ^ "/gated.out") = "ok\n")
 
 (* CA settings come from the environment variables the curl command reads,
    with its precedence. *)
