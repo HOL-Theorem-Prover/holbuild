@@ -44,10 +44,15 @@ fun create_current_log_link src NONE = ()
   | create_current_log_link src (SOME dst) =
       if HolbuildActionSandbox.active () orelse not (current_logs_enabled ()) then ()
       else
-        (Base.ensure_parent dst;
-         Base.remove_file dst;
-         ignore (OS.Process.system
-           ("ln -s " ^ HolbuildToolchain.quote (Storage.absolute_path src) ^ " " ^ HolbuildToolchain.quote dst)))
+        (let
+           val _ = Base.ensure_parent dst
+           val _ = Base.remove_file dst
+           val path =
+             if Path.isAbsolute src then Storage.canonical_path src
+             else Path.concat(OS.FileSys.fullPath (Path.dir src), Path.file src) handle _ => src
+         in
+           ignore (OS.Process.system ("ln -s " ^ HolbuildToolchain.quote path ^ " " ^ HolbuildToolchain.quote dst))
+         end)
         handle _ => ()
 
 fun finalize_current_log src NONE = src
@@ -299,34 +304,19 @@ fun invalid_checkpoint_retryable base_context run_context msg =
    Option.isSome (find_substring "Structure (HolbuildRuntime) has not been declared" msg)) andalso
   hol_context_path run_context <> hol_context_path base_context
 
-fun theorem_context_path_matches path
-      ({context_path, ...} : HolbuildTheoryCheckpoints.checkpoint) =
-  path = context_path
-
-fun theorem_failed_prefix_path_matches path
-      ({failed_prefix_path, ...} : HolbuildTheoryCheckpoints.checkpoint) =
-  path = failed_prefix_path
-
-fun declaration_context_path_matches path ({context_path, ...} : HolbuildTheoryCheckpoints.declaration_checkpoint) =
-  path = context_path
-
-fun remove_source_checkpoints_for_deps base deps_key =
-  (Storage.remove_theorem_checkpoints_for_deps base deps_key;
-   Storage.remove_declaration_checkpoints_for_deps base deps_key)
-
-fun remove_loaded_checkpoint_descendants base deps_key deps_loaded theorem_checkpoints declaration_checkpoints loaded_path =
+fun remove_loaded_checkpoint_descendants base deps_key deps_loaded
+      (theorem_checkpoints : HolbuildTheoryCheckpoints.checkpoint list)
+      (declaration_checkpoints : HolbuildTheoryCheckpoints.declaration_checkpoint list) loaded_path =
   if loaded_path = deps_loaded then
     Storage.remove_deps_checkpoint_family base deps_key deps_loaded
+  else if List.exists (fn c => loaded_path = #failed_prefix_path c) theorem_checkpoints then
+    Base.remove_checkpoint loaded_path
+  else if List.exists (fn c => loaded_path = #context_path c) theorem_checkpoints orelse
+          List.exists (fn c => loaded_path = #context_path c) declaration_checkpoints then
+    (Storage.remove_theorem_checkpoints_for_deps base deps_key;
+     Storage.remove_declaration_checkpoints_for_deps base deps_key)
   else
-    case List.find (theorem_failed_prefix_path_matches loaded_path) theorem_checkpoints of
-        SOME checkpoint => Base.remove_checkpoint (#failed_prefix_path checkpoint)
-      | NONE =>
-          case List.find (theorem_context_path_matches loaded_path) theorem_checkpoints of
-              SOME _ => remove_source_checkpoints_for_deps base deps_key
-            | NONE =>
-                case List.find (declaration_context_path_matches loaded_path) declaration_checkpoints of
-                    SOME _ => remove_source_checkpoints_for_deps base deps_key
-                  | NONE => Base.remove_checkpoint loaded_path
+    Base.remove_checkpoint loaded_path
 
 fun preserve_log src dst =
   if Storage.file_exists src then
@@ -366,12 +356,6 @@ fun checkpoint_failure_output log_dir stage =
     (HolbuildStatus.retain_debug_artifacts ())
     (stage_build_output stage)
     (Storage.current_checkpoint_failure_log log_dir)
-
-fun proof_trace_output log_dir stage =
-  retained_or_ephemeral_output
-    (HolbuildStatus.retain_debug_artifacts ())
-    (stage_build_output stage)
-    (Storage.current_proof_trace_log log_dir)
 
 val large_log_warning_threshold = 65536
 
@@ -413,9 +397,6 @@ fun error_with_captured_output message output =
     if HolbuildStatus.debug_artifacts_empty artifacts then Base.Error message
     else Base.ErrorWithDebugArtifacts (message, artifacts)
   end
-
-fun cleanup_json_stage stage =
-  if HolbuildStatus.json_mode () then Base.remove_tree stage else ()
 
 fun cache_root () = HolbuildCache.cache_root ()
 
@@ -532,10 +513,6 @@ fun transient_cache_manifest_error root input_key manifest manifest_text dep =
 
 fun cache_manifest_proof_timeout lines =
   Manifest.cache_manifest_proof_timeout lines
-  handle Manifest.Error msg => raise Base.Error msg
-
-fun cache_manifest_proof_timeout_text key text =
-  Manifest.cache_manifest_proof_timeout_text key text
   handle Manifest.Error msg => raise Base.Error msg
 
 (* Try a replica with an unreadable timeout contract and let restore validate it. *)
@@ -924,8 +901,11 @@ fun publish_cache_manifest root cache_key subject staged_sig published_sml stage
     val existing = HolbuildCache.get_action root cache_key
     fun write_manifest text = HolbuildCache.write_action root {key = cache_key, text = text}
     fun publish_same_outputs old =
-      let val old_timeout = cache_manifest_proof_timeout_text cache_key old
-          val best_timeout = timeout_min (old_timeout, proof_timeout)
+      let
+        val old_timeout =
+          Manifest.cache_manifest_proof_timeout_text cache_key old
+          handle Manifest.Error msg => raise Base.Error msg
+        val best_timeout = timeout_min (old_timeout, proof_timeout)
       in
         if timeout_equal (old_timeout, best_timeout) then HolbuildCache.touch_action root cache_key
         else write_manifest (manifest_with best_timeout)
@@ -969,9 +949,6 @@ fun plan_load_stem plan name =
   Option.map (fn node => (Base.load_stem node, HolbuildBuildPlan.load_order plan node))
              (HolbuildBuildPlan.node_named plan name)
 
-fun stable_generated_mldeps mldeps =
-  List.filter (not o Manifest.transient_stage_mldep) mldeps
-
 fun read_name_report kind path =
   let
     val names = String.tokens (fn c => c = #"\n") (Base.read_text path)
@@ -994,7 +971,7 @@ fun generated_theory_loads resolve {parents, mldeps} =
       case resolve name of
           SOME (stem, order) => (order, stem)
         | NONE => (HolbuildBuildPlan.external_load_order name, name)
-    val names = map (fn parent => parent ^ "Theory") parents @ stable_generated_mldeps mldeps
+    val names = map (fn parent => parent ^ "Theory") parents @ List.filter (not o Manifest.transient_stage_mldep) mldeps
   in
     map #2 (HolbuildBuildPlan.sort_by_load_order #1 (Base.unique_by #2 (map load names)))
   end
@@ -1003,7 +980,8 @@ fun write_local_theory_manifests plan node generated_metadata =
   let
     val {sig_path, sml_path, script_uo, theory_ui, theory_uo, ...} = Base.theory_outputs node
     val theory_loads = generated_theory_loads (plan_load_stem plan) generated_metadata
-    val script_loads = Base.manifest_loads plan node
+    val script_loads =
+      map Base.load_name (Base.ordered_loads plan node Base.load_stem (HolbuildBuildPlan.direct_project_deps plan node))
   in
     Base.write_object_manifest theory_ui [sig_path];
     Base.write_object_manifest theory_uo (theory_loads @ [sml_path]);

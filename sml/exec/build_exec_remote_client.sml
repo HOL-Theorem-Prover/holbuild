@@ -118,10 +118,6 @@ fun is_theory_node node = #kind (HolbuildBuildPlan.source_of node) = HolbuildSou
 
 fun escapes_root rel = Path.isAbsolute rel orelse rel = ".." orelse String.isPrefix "../" rel
 
-(* Whether the preload names a HOL theory or library by a path on this
-   machine rather than by name; a worker has no such file. *)
-fun hol_load_by_path name = CharVector.exists (fn c => c = #"/") name
-
 fun excluded_reason plan node =
   if Base.always_reexecute node then SOME "it sets always_reexecute"
   else if not (Base.cache_enabled node) then SOME "it sets cache = false"
@@ -131,8 +127,10 @@ fun excluded_reason plan node =
     case List.find (fn {path, ...} => escapes_root path) (#inputs (TheoryActions.theory_inputs plan node)) of
         SOME {path, ...} => SOME ("its extra input " ^ path ^ " lies outside its package root")
       | NONE =>
-          case List.find hol_load_by_path (HolbuildBuildPlan.direct_external_theories plan node @
-                                           HolbuildBuildPlan.direct_external_libs plan node) of
+          (* A worker cannot load a theory or library by a client-side path. *)
+          case List.find (CharVector.exists (fn c => c = #"/"))
+                 (HolbuildBuildPlan.direct_external_theories plan node @
+                  HolbuildBuildPlan.direct_external_libs plan node) of
               SOME name => SOME ("it loads " ^ name ^ " by path")
             | NONE => NONE
 
@@ -1074,8 +1072,6 @@ fun run_planning_targets ({contexts, loads, ...} : run_request) =
     (List.mapPartial (fn ProjectContext {logical, ...} => SOME logical | HolContext _ => NONE) contexts @
      List.mapPartial (fn PlannedLoad {logical, ...} => SOME logical | ToolchainLoad _ => NONE) loads)
 
-fun is_sml_node node = #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.Sml
-
 fun planned_node plan kind want {package = wanted_package, logical} =
   let
     val text = (case wanted_package of SOME p => p ^ ":" | NONE => "") ^ logical
@@ -1178,7 +1174,9 @@ fun plan_runs tc project planned jobs {keep_specs}
     val loads =
       map (fn ToolchainLoad name => (NONE, run_token "library" name)
             | PlannedLoad name =>
-                (SOME (planned_node (#plan (the_plan ())) "library" is_sml_node name), #logical name))
+                (SOME (planned_node (#plan (the_plan ())) "library"
+                  (fn node => #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.Sml) name),
+                 #logical name))
           loads
     (* Libraries of the hol package come with the toolchain, so the
        toolchain key fixes them, as it does sigobj's. *)

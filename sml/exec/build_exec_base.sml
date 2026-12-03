@@ -172,10 +172,6 @@ fun one_with_suffix suffix paths =
     | [] => raise Error ("missing expected " ^ suffix ^ " output")
     | _ => raise Error ("multiple " ^ suffix ^ " outputs")
 
-fun script_base node =
-  let val name = Path.file (source_file node)
-  in HolbuildSourceIndex.drop_suffix ".sml" name end
-
 val manifest_text = KV.render
 
 fun write_manifest path lines = write_text path (manifest_text lines)
@@ -212,11 +208,6 @@ fun drop_suffix suffix path =
 
 fun object_stem_with_suffix suffix dep =
   drop_suffix suffix (one_with_suffix suffix (#objects (source_artifacts dep)))
-
-fun loadable_project_dep dep =
-  case #kind (HolbuildBuildPlan.source_of dep) of
-      HolbuildSourceIndex.Sig => false
-    | _ => true
 
 fun load_stem dep =
   case #kind (HolbuildBuildPlan.source_of dep) of
@@ -362,7 +353,7 @@ fun ordered_loads plan node object deps =
         map (fn name => (HolbuildBuildPlan.external_load_order name, LoadLibrary name))
             (HolbuildBuildPlan.direct_external_libs plan node) @
         map (fn dep => (HolbuildBuildPlan.load_order plan dep, LoadObject (object dep)))
-            (List.filter loadable_project_dep deps)))
+            (List.filter (fn dep => #kind (HolbuildBuildPlan.source_of dep) <> HolbuildSourceIndex.Sig) deps)))
 
 fun preload_loads root plan node =
   ordered_loads plan node (fn dep => root_relative root (load_stem dep)) (project_preload_deps plan node)
@@ -370,9 +361,6 @@ fun preload_loads root plan node =
 fun load_name (LoadTheory name) = name
   | load_name (LoadLibrary name) = name
   | load_name (LoadObject stem) = stem
-
-fun manifest_loads plan node =
-  map load_name (ordered_loads plan node load_stem (HolbuildBuildPlan.direct_project_deps plan node))
 
 (* Where a preload asks the parent to take the deps heap it saved, and waits
    until the parent removes the request (with_deps_heap_capture). *)
@@ -762,9 +750,6 @@ fun generated_metadata_report_lines {parents_report, mldeps_report} =
     parent_lines @ mldep_lines
   end
 
-fun export_theory_if_needed_line sig_path =
-  "val _ = HolbuildRuntime.export_theory_if_needed " ^ HolbuildToolchain.sml_string sig_path ^ ";"
-
 (* Export now seals a theory in current HOL versions, so the source child
    captures metadata and exports, but never loads the generated theory module. *)
 (* The exporter is the child's last file, so the child's peak resident set
@@ -839,7 +824,7 @@ fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipeli
       (if check_only then [peak_rss] else
       generated_metadata_report_lines {parents_report = parents_report,
                                        mldeps_report = mldeps_report} @
-      [export_theory_if_needed_line sig_path] @
+      ["val _ = HolbuildRuntime.export_theory_if_needed " ^ HolbuildToolchain.sml_string sig_path ^ ";"] @
       (if pipelined then
          [phase_mark_line "holexportend",
           "val _ = HolbuildDeferred.publish_outline {sig_path = " ^ HolbuildToolchain.sml_string sig_path ^
@@ -867,9 +852,10 @@ fun theory_outputs node =
     val {sig_path, sml_path, ...} = generated_outputs node
     val data_path = one_with_suffix ".dat" (#theory_data (source_artifacts node))
     val objects = #objects (source_artifacts node)
+    val script_base = HolbuildSourceIndex.drop_suffix ".sml" (Path.file (source_file node))
   in
     {sig_path = sig_path, sml_path = sml_path, data_path = data_path,
-     script_uo = one_with_suffix (script_base node ^ ".uo") objects,
+     script_uo = one_with_suffix (script_base ^ ".uo") objects,
      theory_ui = one_with_suffix ".ui" objects,
      theory_uo = one_with_suffix (logical_name node ^ ".uo") objects}
   end
