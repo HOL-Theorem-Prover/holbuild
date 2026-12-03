@@ -576,6 +576,9 @@ fun unstored_modules listing expected =
     List.filter (fn name => not (Binaryset.member (stored, name))) expected
   end
 
+fun heap_modules_missing names text =
+  length (unstored_modules (shared_manifest_files "module" #2 (shared_manifest_entries text)) names)
+
 (* The expected module names (expected_modules) of the action's theories,
    once found, by a restore's look at a short heap (declines_short_heap) or
    a published heap's count (captured_missing); and how many of
@@ -596,6 +599,36 @@ fun cone_module_names root tc wanted =
         if store_lists_base_theories tc
         then (cone_modules := SOME (map #1 (#expected (expected_modules root tc wanted))); !cone_modules)
         else NONE
+
+fun inferred_heap_missing tc key dependency_identity cone_names text =
+  if not (store_lists_base_theories tc) then NONE
+  else
+    let
+      fun compute () = Option.map (fn names => heap_modules_missing names text) (cone_names ())
+    in
+      case dependency_identity () of
+          NONE => compute ()
+        | SOME inputs =>
+            let
+              val directory = Path.concat (module_store tc, ".heap-module-counts-v1")
+              val path = Path.concat (directory, key)
+              val stamp = HolbuildHash.string_sha256 (KV.render (HolbuildHash.string_sha256 text :: inputs))
+              fun read () =
+                (case KV.lines (HolbuildStatCache.read_text path) of
+                    [recorded, count] => if recorded = stamp then Int.fromString count else NONE
+                  | _ => NONE)
+                handle IO.Io _ => NONE | OS.SysErr _ => NONE
+              fun save count =
+                ((FS.mkDir directory
+                    handle e as OS.SysErr (_, SOME code) => if code = Posix.Error.exist then () else raise e);
+                 HolbuildStatCache.write_text_atomically path (KV.render [stamp, Int.toString count]))
+                handle IO.Io _ => () | OS.SysErr _ => ()
+            in
+              case read () of
+                  SOME count => SOME count
+                | NONE => let val count = compute () in Option.app save count; count end
+            end
+    end
 
 fun count_store_missing store names =
   store_missing_modules := SOME (length (unstored_modules (map Path.file (HolbuildCache.children store)) names))
@@ -633,21 +666,23 @@ fun reserve_heap_decline path =
 fun heap_decline_record tc {key, heap, entry = _} =
   Path.concat (Path.concat (module_store tc, module_store_declined_heaps), key ^ "-" ^ heap)
 
-(* Whether declines_short_heap may decline FOUND, judged without naming
-   its cone's modules, which needs the dependencies' files: the entry is
-   short, the toolchain writes modules, the host's store holds one at
-   least and lists its base theories, and no action on the host has
-   declined that heap before. *)
 fun may_decline_short_heap tc found =
-  module_writer_supported tc andalso short_heap_entry true (#entry found) andalso
+  module_writer_supported tc andalso
   store_lists_base_theories tc andalso
   not (path_exists (heap_decline_record tc found)) andalso
   List.exists (Option.isSome o module_file_theory_part o Path.file) (HolbuildCache.children (module_store tc))
 
-fun declines_short_heap root tc wanted prepare found =
+fun declines_short_heap root tc wanted install infer (found as {entry, ...}) =
   let
-    fun attempt f =
-      f () handle e => (warn ("kept the shared deps-loaded heap: " ^ General.exnMessage e); false)
+    val explicit = heap_entry_missing entry
+    fun missing () = case explicit of SOME _ => explicit | NONE => infer entry
+    fun attempt default f =
+      f () handle e => (warn ("kept the shared deps-loaded heap: " ^ General.exnMessage e); default)
+    fun candidate () =
+      let val count = missing ()
+      in
+        if short_heap_entry true count andalso may_decline_short_heap tc found then SOME count else NONE
+      end
     fun decline () =
       case cone_module_names root tc wanted of
           NONE => false
@@ -664,7 +699,15 @@ fun declines_short_heap root tc wanted prepare found =
                true)
             end
   in
-    attempt (fn () => may_decline_short_heap tc found) andalso prepare () andalso attempt decline
+    case attempt NONE candidate of
+        NONE => false
+      | SOME count =>
+          let val installed = install ()
+          in
+            attempt false (fn () =>
+              (Option.isSome explicit orelse short_heap_entry false (if installed then missing () else count))
+              andalso decline ())
+          end
   end
 
 (* Gives the restore's decline, if any, back, for a run that preloaded
