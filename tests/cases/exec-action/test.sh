@@ -459,6 +459,7 @@ time.sleep(3)
 open(sys.argv[3], "w").close()' "$tmpdir/worker-c/post-result.lock" "$tmpdir/previous-holds" "$tmpdir/previous-let-go" &
   previous=$!
   until [[ -e "$tmpdir/previous-holds" ]]; do sleep 0.05; done
+  requests_before_c=$(wc -l < "$request_log")
   PATH="$zstd_shim:$PATH" worker c "$spec_c"
   wait "$previous"
 else
@@ -493,8 +494,7 @@ if [[ ${HOLBUILD_TEST_REQUIRE_THEORY_MODULES:-0} == 1 ]]; then
     done
   done
 fi
-# After C's result, the worker wrote the modules of the theories C loads
-# into the host's store, which theory children only read.
+# The next theory child reads A and B's modules from the host's store.
 if [[ ${HOLBUILD_TEST_REQUIRE_THEORY_MODULES:-0} == 1 ]]; then
   for theory in A B; do
     compgen -G "$tmpdir/worker-c/theory-modules/*/*-$theory-*.pmo" > /dev/null || {
@@ -505,11 +505,20 @@ if [[ ${HOLBUILD_TEST_REQUIRE_THEORY_MODULES:-0} == 1 ]]; then
   done
   compgen -G "$tmpdir/worker-c/theory-modules/*/base-theories" > /dev/null || {
     echo "worker c recorded no base-state theories" >&2; exit 1; }
-  # The writer ran after the action root was emptied, and left nothing in it.
-  require_grep 'exec-action after the result (ms): [0-9]* modules_ms=[0-9]* modules_installed=[1-9][0-9]*/[1-9]' \
-    "$tmpdir/c.log"
-  # ... and published them to the remote cache.
-  require_grep 'modules_published=[1-9]' "$tmpdir/c.log"
+  require_grep 'exec-action after the result (ms): .* modules_published=[1-9]' "$tmpdir/c.log"
+  # A concurrent restore can install the module while the writer publishes it.
+  published_modules=$(
+    tail -n "+$((requests_before_c + 1))" "$request_log" |
+      awk '$1 == "PUT" && $2 ~ /^\/ac\// { print $2 }' | sort -u |
+      while IFS= read -r entry; do
+        sed -n 's/^blob=[0-9a-f]* file \(.*\.pmo\)$/\1/p' "$remote_root$entry"
+      done
+  )
+  [[ -n $published_modules ]] || { echo "worker c published no module entries" >&2; exit 1; }
+  while IFS= read -r module; do
+    compgen -G "$tmpdir/worker-c/theory-modules/*/$module" > /dev/null || {
+      echo "worker c's published module $module is missing from its store" >&2; exit 1; }
+  done <<< "$published_modules"
   [[ -z $(find "$tmpdir/worker-c/action" -name 'theory-module-writer*') ]] || {
     echo "worker c's writer left its files in the action root" >&2; exit 1; }
   [[ -s "$tmpdir/lock-at-publish" && -z $(grep -v '^free$' "$tmpdir/lock-at-publish") ]] || {
