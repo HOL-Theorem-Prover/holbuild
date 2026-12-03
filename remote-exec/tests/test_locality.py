@@ -30,6 +30,7 @@ from helpers import (
 
 from remote_exec import coordinator as coordinator_module
 from remote_exec.coordinator import hosts as hosts_module
+from remote_exec.coordinator import locality as locality_module
 from remote_exec.coordinator import ClaimCtx, Coordinator, Hold, HostReport, _claim_rank
 from remote_exec.formats import FormatError, parse_result
 
@@ -234,8 +235,8 @@ async def test_a_wake_goes_to_a_waiter_below_the_scale_in_line_that_holds_the_co
     ]
     for host in waiters:
         coordinator.report_worker(host, f"{host}-w", ["standard"])
-    coordinator.theory_deps.update({"pkg:b": D1, "pkg:c": D2})
-    coordinator.host_keys = {"host-1": {D1: None}, "host-9": {D1: None, D2: None}}
+    coordinator.locality_index.theory_deps.update({"pkg:b": D1, "pkg:c": D2})
+    coordinator.locality_index.host_keys = {"host-1": {D1: None}, "host-9": {D1: None, D2: None}}
 
     coordinator._wake_claim("standard", theory="pkg:b")
     coordinator._wake_claim("standard", theory="pkg:c")  # held only above the line: the canonical waiter
@@ -258,7 +259,7 @@ async def test_a_wake_passed_on_keeps_its_theory(coordinator: Coordinator) -> No
     ]
     for host in ["host-0", "host-1"]:
         coordinator.report_worker(host, f"{host}-w", ["standard"])
-    coordinator.host_keys = {"host-1": {"pkg:b": None}}
+    coordinator.locality_index.host_keys = {"host-1": {"pkg:b": None}}
 
     coordinator._pass_wake(left)
 
@@ -272,12 +273,12 @@ async def test_hosts_learn_contexts_and_forget_those_of_their_infrastructure_fai
     await run_on(http, cache, "host-1", "y", "y", D2, failure="internal")
     await run_on(http, cache, "host-1", "z", "z", None, failure="proof")
 
-    assert coordinator.theory_deps == {"pkg:x": D1, "pkg:y": D2}
-    assert list(coordinator.host_keys["host-1"]) == [D1, "pkg:x", "pkg:z"]
+    assert coordinator.locality_index.theory_deps == {"pkg:x": D1, "pkg:y": D2}
+    assert list(coordinator.locality_index.host_keys["host-1"]) == [D1, "pkg:x", "pkg:z"]
 
     await run_on(http, cache, "host-1", "x2", "x", None, failure="internal")  # a worker that reports no deps-key
 
-    assert list(coordinator.host_keys["host-1"]) == ["pkg:z"]
+    assert list(coordinator.locality_index.host_keys["host-1"]) == ["pkg:z"]
 
 
 async def test_hosts_keep_their_contexts_through_a_quiet_spell_and_count_those_no_kept_host_holds_once_gone(
@@ -288,21 +289,23 @@ async def test_hosts_keep_their_contexts_through_a_quiet_spell_and_count_those_n
     coordinator.settings.warm_workers = 1  # host-0 is kept
     for host in ["host-0", "host-9"]:
         coordinator.report_worker(host, f"{host}-w", ["standard"])
-    coordinator.host_keys = {"host-0": {D1: None}, "host-9": {D1: None, D2: None}}
+    coordinator.locality_index.host_keys = {"host-0": {D1: None}, "host-9": {D1: None, D2: None}}
     gone = coordinator.clock() - timedelta(seconds=hosts_module.HOST_REPORT_SECONDS + 1)
     coordinator.hosts.workers["host-9"] = {"host-9-w": (gone, ("high", "standard"))}
 
     queue = (await http.get("/v1/queue", headers=CLIENT)).json()
 
-    assert queue["locality"]["hosts_left"] == 0 and "host-9" in coordinator.host_keys
-    coordinator.keys_seen["host-9"] = coordinator.clock() - timedelta(seconds=coordinator_module.HOST_KEYS_SECONDS)
+    assert queue["locality"]["hosts_left"] == 0 and "host-9" in coordinator.locality_index.host_keys
+    coordinator.locality_index.keys_seen["host-9"] = (
+        coordinator.clock() - timedelta(seconds=locality_module.HOST_KEYS_SECONDS)
+    )
 
     queue = (await http.get("/v1/queue", headers=CLIENT)).json()
 
     assert {k: queue["locality"][k] for k in ["hosts_left", "keys_left", "keys_lost"]} == {
         "hosts_left": 1, "keys_left": 2, "keys_lost": 1
     }
-    assert "host-9" not in coordinator.host_keys
+    assert "host-9" not in coordinator.locality_index.host_keys
 
 
 def test_result_records_carry_an_optional_deps_key() -> None:
@@ -331,8 +334,8 @@ async def test_claims_count_what_their_host_held_of_the_theory(
     http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(coordinator_module, "LOCALITY_HOLD_SECONDS", 0)  # no build is left for its holder here
-    coordinator.theory_deps.update({"pkg:t": D1, "pkg:u": D1})
-    coordinator.host_keys = {"host-1": {"pkg:t": None}, "host-2": {D1: None}}
+    coordinator.locality_index.theory_deps.update({"pkg:t": D1, "pkg:u": D1})
+    coordinator.locality_index.host_keys = {"host-1": {"pkg:t": None}, "host-2": {D1: None}}
     for host in ["host-1", "host-2", "host-3"]:
         coordinator.report_worker(host, f"{host}-w", ["standard"])
 
@@ -442,7 +445,7 @@ async def test_a_hold_wakes_only_a_waiter_that_holds_the_theory(
     await run_on(http, cache, "c", "b0", "b", D1)
     batch_id = await submit_as(http, "b1", "b")
     if not holder_waiting:
-        coordinator.host_keys["b"] = {D1: None}
+        coordinator.locality_index.host_keys["b"] = {D1: None}
     hosts = ("b", "c") if holder_waiting else ("b",)
     waiters = standard_waiters(coordinator, *hosts)
     coordinator.report_worker("b", "b-w", ["standard"])
@@ -494,7 +497,7 @@ async def test_a_host_holding_only_the_context_leaves_the_build_to_a_host_that_r
     """Whether ``b1`` heads the ranking (held) or follows ``a1`` in its band (not swapped in)."""
     coordinator.settings.warm_workers = 3
     await run_on(http, cache, "host-2", "b0", "b", D1)
-    coordinator.host_keys["host-1"] = {D1: None}
+    coordinator.locality_index.host_keys["host-1"] = {D1: None}
     for name in ["b", "a"] if head == "b" else ["a", "b"]:
         await submit_as(http, f"{name}1", name)
 
@@ -512,8 +515,8 @@ async def test_a_wake_prefers_a_waiter_that_ran_the_theory_to_one_holding_only_i
     waiters = standard_waiters(coordinator, "host-0", "host-1", "host-2")
     for host in waiters:
         coordinator.report_worker(host, f"{host}-w", ["standard"])
-    coordinator.theory_deps["pkg:b"] = D1
-    coordinator.host_keys = {"host-1": {D1: None}, "host-2": {"pkg:b": None, D1: None}}
+    coordinator.locality_index.theory_deps["pkg:b"] = D1
+    coordinator.locality_index.host_keys = {"host-1": {D1: None}, "host-2": {"pkg:b": None, D1: None}}
 
     coordinator._wake_claim("standard", theory="pkg:b")
 
@@ -562,7 +565,7 @@ async def test_a_release_wake_counts_the_build_it_made_ready_in_the_scale_in_lin
     for host in waiters:
         coordinator.report_worker(host, f"{host}-w", ["standard"])
     coordinator.hosts.leases[uuid4()] = ("host-1", "host-1-w9", ["standard"])
-    coordinator.host_keys = {"host-1": {"pkg:b": None}}
+    coordinator.locality_index.host_keys = {"host-1": {"pkg:b": None}}
 
     coordinator._wake_claim("standard", theory="pkg:b")
 
@@ -720,8 +723,8 @@ async def held_in_a_busier_batch(
     assert leased is not None
     theory = "pkg:y" if leased["theory"] == "pkg:x" else "pkg:x"
     if context_only:
-        coordinator.theory_deps[theory] = D1
-    coordinator.host_keys["host-1"] = {D1 if context_only else theory: None}
+        coordinator.locality_index.theory_deps[theory] = D1
+    coordinator.locality_index.host_keys["host-1"] = {D1 if context_only else theory: None}
     coordinator.report_worker("host-1", "host-1-w", ["standard"])
     assert await claim_on(http, "host-3") is None
     return batch_id, theory
@@ -797,7 +800,7 @@ async def test_a_claim_passing_a_held_build_wakes_its_best_current_holder(
 ) -> None:
     batch_id, theory = await held_in_a_busier_batch(http, coordinator, monkeypatch, context_only=context_only)
     for host in new_holders:
-        coordinator.host_keys[host] = {theory: None}
+        coordinator.locality_index.host_keys[host] = {theory: None}
     waiters = standard_waiters(coordinator, *hosts)
     if not context_only:
         coordinator.report_worker("host-0", "host-0-w", ["standard"])
@@ -815,7 +818,7 @@ async def test_a_holder_claiming_unwoken_takes_its_held_build_only_while_it_hold
     the build over in between. ``a1``, in another band, heads the ranking. An unwoken claim from host-1 defers to the
     claim waiting on host-0; one from host-2 takes the build."""
     _, theory = await held_in_a_busier_batch(http, coordinator, monkeypatch, context_only=True)
-    coordinator.host_keys["host-2"] = {theory: None}
+    coordinator.locality_index.host_keys["host-2"] = {theory: None}
     coordinator.settings.warm_workers = 4  # host-2 below the scale-in line too
     await submit_as(http, "a1", "a")
     wait_on_host_0(coordinator)
@@ -878,7 +881,7 @@ async def test_a_held_build_of_a_hint_only_tier_that_a_claim_ahead_outranks_is_c
     await submit(http, ["s"])
     now = asyncio.get_running_loop().time()
     coordinator.holds[(held, "high")] = Hold(now, now + 60, "pkg:h")
-    coordinator.host_keys["host-1"] = {"pkg:h": None}
+    coordinator.locality_index.host_keys["host-1"] = {"pkg:h": None}
     coordinator.report_worker("host-1", "host-1-w", ["high", "standard"])
     asked: list[list[str]] = []
 
@@ -903,7 +906,7 @@ async def test_a_hint_only_claim_whose_held_build_a_claim_ahead_goes_before_leav
     held = UUID(await submit(http, ["h"]))
     now = asyncio.get_running_loop().time()
     coordinator.holds[(held, "high")] = Hold(now, now + 60, "pkg:h")
-    coordinator.host_keys["host-1"] = {"pkg:h": None}
+    coordinator.locality_index.host_keys["host-1"] = {"pkg:h": None}
     coordinator.report_worker("host-1", "host-1-w", ["high"])
 
     async def claim_ahead(*_: object, **__: object) -> None:
@@ -938,8 +941,8 @@ async def test_a_hint_only_claim_whose_better_held_build_a_claim_ahead_goes_befo
     now = asyncio.get_running_loop().time()
     coordinator.holds[(head, "high")] = Hold(now, now + 60, "pkg:g")
     coordinator.holds[(held, "high")] = Hold(now, now + 60, "pkg:h")
-    coordinator.theory_deps["pkg:g"] = D1
-    coordinator.host_keys["host-1"] = {"pkg:h": None, D1: None}
+    coordinator.locality_index.theory_deps["pkg:g"] = D1
+    coordinator.locality_index.host_keys["host-1"] = {"pkg:h": None, D1: None}
     coordinator.report_worker("host-1", "host-1-w", ["high"])
     outranked = SimpleNamespace(above=lambda *_: [], deepest={}, deeper=lambda batch, *_: batch == held)
 
@@ -999,9 +1002,9 @@ async def test_a_holder_claiming_unwoken_finds_the_build_held_for_it_among_sever
     """host-1 holds the context of ``x`` and ``y``, and kept host-2 ran ``x``: both builds are held, ``x`` for host-2
     and ``y`` for host-1, which takes ``y`` though the hold of ``x`` began first."""
     coordinator.settings.warm_workers = 4
-    coordinator.theory_deps["pkg:x"] = coordinator.theory_deps["pkg:y"] = D1
-    coordinator.host_keys["host-1"] = {D1: None}
-    coordinator.host_keys["host-2"] = {"pkg:x": None}
+    coordinator.locality_index.theory_deps["pkg:x"] = coordinator.locality_index.theory_deps["pkg:y"] = D1
+    coordinator.locality_index.host_keys["host-1"] = {D1: None}
+    coordinator.locality_index.host_keys["host-2"] = {"pkg:x": None}
     coordinator.report_worker("host-1", "host-1-w", ["standard"])
     coordinator.report_worker("host-2", "host-2-w", ["standard"])
     await submit_as(http, "x1", "x")
@@ -1082,7 +1085,7 @@ async def test_a_holder_claiming_unwoken_tries_each_tier_with_a_held_build(
     now = asyncio.get_running_loop().time()
     coordinator.holds[(held_high, "high")] = Hold(now, now + 60, "pkg:h")
     _, theory = await held_in_a_busier_batch(http, coordinator, monkeypatch)
-    coordinator.host_keys["host-1"]["pkg:h"] = None
+    coordinator.locality_index.host_keys["host-1"]["pkg:h"] = None
     coordinator.claim_waiters = [
         (
             ["high", "standard"], _claim_rank(["high", "standard"], "host-0", 0, 1),  # its one worker below
@@ -1128,8 +1131,8 @@ def ran_on(coordinator: Coordinator, theory: str, *hosts: str) -> None:
     coordinator.settings.warm_workers = len(hosts)
     for host in hosts:
         coordinator.report_worker(host, f"{host}-w", ["standard"])
-        coordinator.host_keys.setdefault(host, {})[f"pkg:{theory}"] = None
-        coordinator.last_host[f"pkg:{theory}"] = host
+        coordinator.locality_index.host_keys.setdefault(host, {})[f"pkg:{theory}"] = None
+        coordinator.locality_index.last_host[f"pkg:{theory}"] = host
 
 
 @pytest.mark.parametrize("locality", [True, False])
@@ -1147,7 +1150,6 @@ async def test_a_host_that_ran_a_theory_earlier_leaves_it_to_the_host_that_ran_i
 
     assert earlier is not None and last is not None
     assert (earlier.theory, last.theory) == (("pkg:a", "pkg:b") if locality else ("pkg:b", "pkg:a"))
-    # Only a claim from the theory's last host says so (_level 3), not one from a host that ran it before.
     assert (earlier.last_host, last.last_host) == ((False, True) if locality else (False, False))
     assert counts(coordinator, "last_hit", "last_unheld", "last_unknown", "held_waits") == (
         {"last_hit": 1, "last_unheld": 0, "last_unknown": 1, "held_waits": 1} if locality
@@ -1165,16 +1167,16 @@ async def test_the_last_host_is_the_host_of_the_latest_finished_action_that_save
     await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof")
     await run_on(http, cache, "host-2", "b1", "b", D1, failure="proof", saves=False)
 
-    assert coordinator.last_host == {"pkg:b": "host-1"}
-    assert (coordinator._level("host-1", "pkg:b"), coordinator._level("host-2", "pkg:b")) == (3, 2)
+    assert coordinator.locality_index.last_host == {"pkg:b": "host-1"}
+    assert [coordinator.locality_index.level(host, "pkg:b") for host in ("host-1", "host-2")] == [3, 2]
     await run_on(http, cache, "host-3", "b4", "b", D1, cached=True)
     await run_on(http, cache, "host-3", "b5", "b", D1, action_class="run")
     await run_on(http, cache, "host-3", "b6", "b", D1, target=False)
-    assert coordinator.last_host == {"pkg:b": "host-1"}
+    assert coordinator.locality_index.last_host == {"pkg:b": "host-1"}
     await run_on(http, cache, "host-2", "b2", "b", D1)
-    assert coordinator.last_host == {"pkg:b": "host-2"}
+    assert coordinator.locality_index.last_host == {"pkg:b": "host-2"}
     await run_on(http, cache, "host-2", "b3", "b", D1, failure="internal")
-    assert coordinator.last_host == {}
+    assert coordinator.locality_index.last_host == {}
 
 
 async def test_each_checkout_of_a_theory_follows_its_own_last_host(
@@ -1189,8 +1191,8 @@ async def test_each_checkout_of_a_theory_follows_its_own_last_host(
     await run_on(http, cache, "host-1", "b1", "b", D1, failure="proof", checkout=a)
     await run_on(http, cache, "host-2", "b2", "b", D1, failure="proof", checkout=b)
 
-    assert coordinator.last_host == {"pkg:b": "host-3", f"pkg:b {a}": "host-1", f"pkg:b {b}": "host-2"}
-    assert [coordinator._level(h, f"pkg:b {c}") for h in ("host-1", "host-2", "host-3")] == [1, 1, 1]
+    assert coordinator.locality_index.last_host == {"pkg:b": "host-3", f"pkg:b {a}": "host-1", f"pkg:b {b}": "host-2"}
+    assert [coordinator.locality_index.level(h, f"pkg:b {c}") for h in ("host-1", "host-2", "host-3")] == [1, 1, 1]
     await submit_as(http, "b3", "b", checkout=a)
     from_last = await claim_on(http, "host-1")
     await submit_as(http, "b4", "b", checkout=b)
@@ -1227,7 +1229,7 @@ async def test_a_build_killed_without_a_record_takes_the_last_host_only_as_a_tar
     )
 
     assert (await complete(http, claimed["attempt_token"], record)).status_code == 200
-    assert coordinator.last_host == {"pkg:b": "host-2" if target else "host-1"}
+    assert coordinator.locality_index.last_host == {"pkg:b": "host-2" if target else "host-1"}
 
 
 @pytest.mark.parametrize("cause", ["kernel-oom", "both", "sigkill-unknown", None])
@@ -1251,14 +1253,14 @@ async def test_a_host_that_ran_out_of_memory_for_a_theory_holds_none_of_it(
         patch.setattr(coordinator_module, "LOCALITY_HOLD_SECONDS", 0)  # host-2 claims b1, left for host-1
         await out_of_memory("b1", "b")
     await run_on(http, cache, "host-2", "c0", "c", D2, failure="proof")
-    assert coordinator.last_host == {"pkg:b": "host-1", "pkg:c": "host-2"}
+    assert coordinator.locality_index.last_host == {"pkg:b": "host-1", "pkg:c": "host-2"}
     await out_of_memory("c1", "c")
 
-    assert coordinator.last_host == {"pkg:b": "host-1"}
+    assert coordinator.locality_index.last_host == {"pkg:b": "host-1"}
     def kept(_tier: str) -> set[str]:
         return {"host-1", "host-2"}
 
-    assert coordinator._level("host-2", "pkg:b") == coordinator._level("host-2", "pkg:c") == 0
+    assert [coordinator.locality_index.level("host-2", theory) for theory in ("pkg:b", "pkg:c")] == [0, 0]
     assert coordinator._best_level("pkg:c", "high", "host-3", kept) == 0
     assert coordinator._best_level("pkg:b", "high", "host-3", kept) == 3
 
@@ -1387,17 +1389,17 @@ async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last
     repeats = on_last = 0
     for i, (theory, host, outcome, _) in enumerate(checks):
         for done_theory, done_host, done_outcome in finished.pop(i, []):
-            coordinator._ran_on(done_host, done_theory)
+            coordinator.locality_index.ran_on(done_host, done_theory)
             last[done_theory] = done_host
             if pending and done_outcome != "built":
-                coordinator.last_host = dict(last)
+                coordinator.locality_index.last_host = dict(last)
                 coordinator._register_publication(done_theory, done_host, token := uuid4())
                 if uploads == "finished":
                     coordinator.published(token, True)
             elif pending and (upload := coordinator._prefix_publication(done_theory)) is not None:
                 coordinator._end_publication(upload, "replaced")
         theory = f"pkg:{theory}"
-        coordinator.last_host = dict(last)
+        coordinator.locality_index.last_host = dict(last)
         upload = coordinator._prefix_publication(theory)
         # Where master puts it with the same claims, but a build held for an upload, which stays with its host.
         if uploads == "pending" and upload is not None and last.get(theory) == upload.host:
@@ -1423,9 +1425,9 @@ async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last
         # With uploads planted at the fleet's finishes, the replayed result changes no last host or upload.
         extra = {"checkpoint_saves": "false"} if pending else {}
         record = result(f"c{i}", "failed" if failure else "built", failure, **extra)
-        held = {host: dict(keys) for host, keys in coordinator.host_keys.items()}
+        held = {host: dict(keys) for host, keys in coordinator.locality_index.host_keys.items()}
         assert (await complete(http, claimed["attempt_token"], record)).status_code == 200
-        coordinator.host_keys = held  # its host holds the theory once the check finished on the fleet
+        coordinator.locality_index.host_keys = held  # its host holds the theory once the check finished on the fleet
 
     # The fleet's claimers: 260; with uploads pending, the 480 builds held for one stay with the uploading host.
     assert (repeats, on_last) == (821, 260 if not locality else 740 if late and uploads == "pending" else 260 if late
@@ -1540,7 +1542,7 @@ async def test_a_failure_with_changed_dependencies_keeps_the_old_keys_pending_he
     token = await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending_deps=True)
     await run_on(http, cache, "host-1", "a1", "a", D2, failure="toolchain")
     assert coordinator.publications[D1][UUID(token)].host == "host-1"
-    assert D1 in coordinator.host_keys["host-1"]
+    assert D1 in coordinator.locality_index.host_keys["host-1"]
 
 
 @pytest.mark.parametrize("holder", ["equal", "better", "pending_prefix"])
@@ -1552,8 +1554,8 @@ async def test_a_dependency_publication_respects_the_theory_s_holder(
                  target=holder == "pending_prefix")
     await run_on(http, cache, "host-1", "a0", "a", D1, failure="proof", pending_deps=True)
     if holder == "equal":
-        coordinator.last_host.pop("pkg:b")
-        coordinator.host_keys["host-2"].pop("pkg:b")
+        coordinator.locality_index.last_host.pop("pkg:b")
+        coordinator.locality_index.host_keys["host-2"].pop("pkg:b")
     batch = await submit_as(http, "b1", "b")
     if holder == "pending_prefix":
         assert await claim_on(http, "host-3") is None
@@ -1730,8 +1732,8 @@ async def test_a_hold_for_an_upload_whose_host_left_the_scale_in_line_lasts_as_a
     coordinator.settings.warm_workers = 2
     await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending=not deps, pending_deps=deps)
     coordinator.report_worker("host-2", "host-2-w", ["standard"])
-    coordinator.host_keys.setdefault("host-2", {})["pkg:b"] = None
-    coordinator.host_keys["host-2"][D1] = None
+    coordinator.locality_index.host_keys.setdefault("host-2", {})["pkg:b"] = None
+    coordinator.locality_index.host_keys["host-2"][D1] = None
     held = await submit_as(http, "b1", "b")
     assert await coordinator.claim(["standard"], "host-3-w", 0, host_id="host-3") is None
     start = coordinator.holds[(held, "standard")][0]
@@ -1898,7 +1900,7 @@ async def test_a_pending_publication_ends_when_its_host_fails_the_theory_for_its
 
     await run_on(http, cache, "host-1", "b1", "b", D1, failure="internal")
 
-    assert coordinator.publications == {} and coordinator.last_host == {}
+    assert coordinator.publications == {} and coordinator.locality_index.last_host == {}
     assert counts(coordinator, *PENDING) == pending_counts(coordinator, registered=1, lost=1)
 
 
@@ -1941,7 +1943,7 @@ async def test_a_quarantined_host_s_result_registers_no_pending_publication(
     record = result("b0", "failed", "proof", deps_key=D1, publication="pending")
     assert (await complete(http, claimed["attempt_token"], record)).status_code == 200
 
-    assert coordinator.publications == {} and coordinator.last_host == {"pkg:b": "host-1"}
+    assert coordinator.publications == {} and coordinator.locality_index.last_host == {"pkg:b": "host-1"}
     assert counts(coordinator, *PENDING) == pending_counts(coordinator, registered=1, quarantined=1)
 
 
@@ -1953,7 +1955,7 @@ async def test_a_restarted_coordinator_holds_nothing_for_an_upload_begun_before(
     restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
     restarted.published(UUID(token), True)
 
-    assert restarted.publications == {} and restarted.last_host == {}
+    assert restarted.publications == {} and restarted.locality_index.last_host == {}
     assert restarted.locality.pending_finished == 0
 
 
