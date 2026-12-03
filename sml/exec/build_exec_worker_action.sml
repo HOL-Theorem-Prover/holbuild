@@ -1777,6 +1777,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
     fun share_failed () =
       let val t0 = Time.now ()
       in
+        (* Tests hold a failed action here before its pre-result upload. *)
         test_pause "HOLBUILD_TEST_UPLOAD_PAUSE";
         publish_deferred ();
         deferred := (fn () => ());
@@ -1795,8 +1796,9 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
           (Option.app (fn msg => append_to_log (build_log ()) ("holbuild: pipeline: building plain: " ^ msg)) (!fallback);
            Option.app (fn (_, msg) => append_to_log (build_log ()) ("holbuild: exec-action failed: " ^ msg)) failure)
         val log = if reported then NONE else phase "log" upload_log
-        (* The log goes first so a failed checkpoint upload cannot trip its
-           breaker. Staged and interrupted actions can publish after the result. *)
+        (* Upload the log before checkpoints can trip the cache breaker.
+           Interrupted actions report before sharing because the worker
+           can kill them shortly after cancellation. *)
         val _ = if not reported andalso Option.isSome failure andalso not (!cancelled)
                 then test_pause "HOLBUILD_TEST_SHARE_PAUSE" else ()
         val staged =
@@ -1844,6 +1846,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
       let
         val t0 = Time.now ()
         val _ = pending_checkpoint_published := false
+        (* Tests pause pending uploads separately from other deferred work. *)
         val _ = test_pause (if Option.isSome pending then "HOLBUILD_TEST_PUBLISH_PAUSE" else "HOLBUILD_TEST_DEFERRED_PAUSE")
         val _ = publish_deferred ()
         val _ = !drop_staged_heap ()
@@ -1875,8 +1878,10 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
       end
     val (failure, t0, writer) = with_action_root_lock cache run_locked
     val _ = close_record_locks ()
-    (* The next action can use the root now. Serialize the sweep and writer
-       with any previous attempt still working after its result. *)
+    (* The next action can use the root now. "busy" means an earlier
+       attempt still holds the post-result lock. "unscheduled" means no
+       writer was staged: outputs were unvalidated, HOL lacked support,
+       or staging could not finish. *)
     fun none why =
       {ms = LargeInt.fromInt 0, installed = 0, missing = 0, probed = 0, fetched = 0, published = 0,
        trace = " modules_writer=none:" ^ why}
