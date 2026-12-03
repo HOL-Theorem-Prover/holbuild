@@ -6,6 +6,8 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/hbx.sh
+source "$SCRIPT_DIR/../../lib/hbx.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() { rm -rf "$tmpdir"; }
@@ -15,21 +17,7 @@ source_cache=$tmpdir/source-cache
 link_hol_toolchain_cache "$source_cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-{ write_schema2_prelude; cat <<TOML
-[project]
-name = "hbxorigin"
-
-[build]
-members = ["src"]
-TOML
-} > "$project/holproject.toml"
-cat > "$project/src/AScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "A";
-val a_thm = store_thm("a_thm", ``T``, ACCEPT_TAC TRUTH);
-val _ = export_theory();
-SML
+write_hbx_project "$project" hbxorigin
 init_git_repo "$project" > /dev/null
 SECRET=sentinel-secret-7f3a
 git -C "$project" remote add origin "https://user:$SECRET@example.org/project.git"

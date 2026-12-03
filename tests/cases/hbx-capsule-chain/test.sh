@@ -6,6 +6,8 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/hbx.sh
+source "$SCRIPT_DIR/../../lib/hbx.sh"
 
 # A package's capsule source snapshot builds like its git checkout: a chain
 # A <- B <- C is built from git checkouts and from snapshots extracted with plain
@@ -20,21 +22,10 @@ new_cache() {
   link_hol_toolchain_cache "$tmpdir/cache-$1"
 }
 
-# hb DIR CACHE ARGS...: run holbuild in DIR with the named cache.
 hb() {
   local dir=$1 cache=$2
   shift 2
   (cd "$dir" && HOLBUILD_CACHE="$tmpdir/cache-$cache" "$HOLBUILD_BIN" "$@")
-}
-
-expect_failure() {
-  local name=$1 pattern=$2
-  shift 2
-  if "$@" > "$tmpdir/$name.log" 2>&1; then
-    echo "$name: command succeeded but should have failed" >&2
-    exit 1
-  fi
-  require_grep "$pattern" "$tmpdir/$name.log"
 }
 
 # build_chain DIR CACHE NAME STATE...: build CTheory in DIR and require each
@@ -60,7 +51,6 @@ keys() {
   [[ $(wc -l < "$3") -eq 3 ]] || { echo "expected 3 input keys in $3.dry" >&2; cat "$3.dry" >&2; exit 1; }
 }
 
-# extract_snapshot CAPSULE DEST: the source snapshot with plain tar.
 extract_snapshot() {
   mkdir -p "$2"
   tar -xf "$1" -C "$2" --strip-components=2 holbuild-package/source
@@ -273,15 +263,8 @@ require_no_clone "$tmpdir/nob-snaps/C"
 # hides undeclared files, but a path out of the stage
 # (.holbuild/stage/KEY/src to the package root) still reaches the checkout.
 u_repo=$tmpdir/repos/U
-mkdir -p "$u_repo"/{src,data}
-cat > "$u_repo/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "pkg_u"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$u_repo" pkg_u
+mkdir -p "$u_repo/data"
 printf 'undeclared\n' > "$u_repo/data/undeclared.txt"
 cat > "$u_repo/src/UScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
