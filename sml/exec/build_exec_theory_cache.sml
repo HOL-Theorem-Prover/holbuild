@@ -138,6 +138,8 @@ fun exit_detail status log =
 val tool_cache_name : string option ref = ref NONE
 val tool_cache_dir : string option ref = ref NONE
 
+(* Specs carry scratch input hashes for transport, but action keys omit them.
+   Scratch input contents must not affect build outputs. *)
 val scratch_input_files : string list ref = ref []
 val scratch_input_paths : string list ref = ref []
 
@@ -536,6 +538,7 @@ fun cache_manifest_proof_timeout_text key text =
   HolbuildTheoryCacheManifest.cache_manifest_proof_timeout_text key text
   handle HolbuildTheoryCacheManifest.Error msg => raise Base.Error msg
 
+(* Try a replica with an unreadable timeout contract and let restore validate it. *)
 fun manifest_timeout_satisfies allow_discrepancy requested text =
   cache_timeout_satisfies allow_discrepancy requested (cache_manifest_proof_timeout (cache_manifest_lines text))
   handle _ => true
@@ -710,6 +713,9 @@ fun publish_theory_action_seen fits_remote_parents seen remote (request as {key,
   handle e as HolbuildRemoteCache.Unavailable _ => raise e
        | e => HolbuildCacheBackend.Conflict (General.exnMessage e)
 
+(* Returns the publication result and the last read entry if there was no
+   resident. With a resident, publication may finish without another read
+   or repair a replica after its last read. The caller must reread that entry. *)
 fun publish_theory_action fits_remote_parents remote resident request =
   let
     val seen = ref resident
@@ -807,6 +813,7 @@ fun with_demand_key key f =
     (f () before release ()) handle e => (release (); raise e)
   end
 
+(* A remote miss or skipped put returns false. Errors on unusable entries propagate. *)
 fun copy_remote_cache_entry_if fits usable root url key =
   let
     val remote = HolbuildRemoteCache.remote url
@@ -936,6 +943,7 @@ fun publish_cache_manifest root cache_key subject staged_sig published_sml stage
       | NONE => write_manifest manifest
   end
 
+(* exec-action disables this and publishes after checking the entry itself. *)
 val publish_builds_remotely = ref true
 
 fun publish_theory_cache subject input_key proof_timeout staged_sig published_sml staged_dat

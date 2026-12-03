@@ -248,7 +248,10 @@ datatype theory_load =
   | LoadLibrary of string  (* a HOL library, by name *)
   | LoadObject of string   (* a project theory or library: its object stem in the action root *)
 
-(* Inputs are staged relative to the stage root. Preload objects and outputs are relative to the action root. *)
+(* Preload objects and outputs are relative to the action root. Inputs are
+   staged at `path` relative to the stage root, from the file at `from`.
+   Extra outputs are relative to `script_dir`, which is empty for an external
+   script. Diagnostics name `source_file`. `inputs_key` keys checkpoints. *)
 type theory_action =
   {input_key : string,
    deps_key : string,
@@ -652,6 +655,7 @@ fun trace_line call =
   "(if Option.isSome (#lookupStruct PolyML.globalNameSpace \"HOLFlags\") then \"HOLFlags\" else \"Feedback\") ^ " ^
   HolbuildToolchain.sml_string ("." ^ call ^ " handle _ => ());") ^ ");"
 
+(* Spec option source-load-timing carries the client's HOLBUILD_TIMING_SOURCE_LOADS setting. *)
 val source_load_timing_option = ref false
 fun timing_source_loads () =
   !source_load_timing_option orelse OS.Process.getEnv "HOLBUILD_TIMING_SOURCE_LOADS" = SOME "1"
@@ -792,8 +796,10 @@ fun withheld_outline stage =
     else NONE
   end
 
+(* The build sets this from HOLBUILD_PROOF_THREADS or uses up to four of its jobs. *)
 val pipeline_proof_threads = ref 1
 
+(* Bind no names and start a fresh log line even after unterminated script output. *)
 fun phase_mark_line name =
   "val _ = (TextIO.output (TextIO.stdErr, \"\\nholbuild hol-phases " ^ name ^ "=\" ^ " ^
   "LargeInt.toString (Time.toMilliseconds (Time.now ())) ^ \"\\n\"); TextIO.flushOut TextIO.stdErr);"

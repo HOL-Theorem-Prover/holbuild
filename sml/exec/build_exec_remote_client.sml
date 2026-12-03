@@ -82,6 +82,7 @@ fun remote_proof_error policy (action : Base.theory_action) log ({source_text, b
       output
   end
 
+(* Diagnose from the worker log without running HOL. A missing log yields NONE. *)
 fun remote_proof_failure (options : ProofSetup.build_options) tc project plan keys toolchain_key node spans {kind, log_sha256} =
   let
     fun diagnose node =
@@ -241,6 +242,7 @@ fun scratch_input_seed root =
     List.filter (fn (file, _) => List.exists (fn f => f = file) (!TheoryCache.scratch_input_files))
       (scratch_input_entries root)
 
+(* Keep a few other builds' hashes so alternating inputs need no rehash. *)
 val scratch_input_stats_limit = 8
 
 fun record_scratch_input_hash root recorded =
@@ -541,6 +543,9 @@ fun with_remote_ledger_lock path f =
                    HolbuildFileLock.acquire_exclusive_path_wait {path = path ^ ".lock"})
   in (f () before HolbuildFileLock.release lock) handle e => (HolbuildFileLock.release lock; raise e) end
 
+(* Merge against the current ledger under the lock, preserving concurrent
+   additions without restoring entries just forgotten. Over the size limit,
+   only entries used by this export survive alongside the newly learned ones. *)
 fun record_remote_ledger_entries path {learned, used} =
   with_remote_ledger_lock path (fn () =>
     let
@@ -869,6 +874,7 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
     fun available remote (node, action) =
       remote_available remote options project plan node (#input_key action) upload andalso
       (learn ("theory " ^ #input_key action); true)
+    (* If the ledger knows every dependency, no pool thread starts. *)
     val unavailable =
       Base.detail_time_phase "action_spec.export.publish_deps" (fn () =>
         failing "checking remote cache" "theories" available (List.filter (not o known_theory) deps_actions))
@@ -892,6 +898,8 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
     val lone = case uncached_actions of [_] => true | _ => false
     fun export (node, _) =
       let
+        (* action_spec_text writes its own deps key. Computing the unused
+           action-record key here for every theory would walk the plan quadratically. *)
         val action = TheoryActions.theory_action root plan keys toolchain_key "" node
         val {parts = action_parts, text = action_text} =
           HolbuildBuildPlan.action_parts_with plan config_lines action_toolchain_key keys node
@@ -1247,6 +1255,7 @@ fun plan_runs tc project planned jobs {keep_specs}
                       val {plan, keys, toolchain_key, ...} = the_plan ()
                       val name = Base.package node ^ ":" ^ Base.logical_name node
                       val token = spec_token name
+                      (* A run spec uses the action's staging and loads, so it needs no deps key. *)
                       val action = TheoryActions.theory_action root plan keys toolchain_key "" node
                       val _ =
                         case excluded_reason plan node of

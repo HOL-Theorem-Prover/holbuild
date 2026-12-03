@@ -469,6 +469,7 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
       HolbuildToolchain.write_run_prelude prelude
         {prelude_lines = [], load_dirs = HolbuildToolchain.load_path_dirs_under (Base.in_root root ".holbuild"),
          from_loads = [], loads = map load (#run_loads spec)}
+    (* The first context script is the project context's source. *)
     val (context_key, source) =
       case (#context_theory spec, #context_scripts spec) of
           (SOME {key, ...}, {path, ...} :: _) => (key, Base.in_root root path)
