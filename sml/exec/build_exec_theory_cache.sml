@@ -274,15 +274,6 @@ fun find_substring needle haystack =
     if n = 0 then NONE else loop 0
   end
 
-fun hol_state_load_failure text =
-  Option.isSome (find_substring "Couldn't load HOL base-state" text)
-
-fun selected_hol_state_missing_failure text =
-  Option.isSome (find_substring "selected HOL base-state checkpoint is missing" text)
-
-fun holbuild_runtime_missing_failure text =
-  Option.isSome (find_substring "Structure (HolbuildRuntime) has not been declared" text)
-
 (* The markers are on the line after the first, where run_hol_files_to_log
    puts them; the child's own output comes later, after
    "--- child log tail ---". *)
@@ -294,8 +285,6 @@ fun hol_exit_line marker text =
 
 val hol_silent_exit_line = hol_exit_line hol_silent_exit_marker
 
-fun hol_silent_exit_failure text = Option.isSome (hol_silent_exit_line text)
-
 (* Defensive recovery for already-invalid checkpoint artifacts. Holbuild should
    preserve parent/child heap families atomically; this path is not a substitute
    for that invariant. It keeps old/manual/interrupted artifacts from surfacing
@@ -305,8 +294,9 @@ fun hol_silent_exit_failure text = Option.isSome (hol_silent_exit_line text)
    they come from the source run after the checkpoint, and retrying from earlier
    contexts repeats them after discarding valid checkpoints. *)
 fun invalid_checkpoint_retryable base_context run_context msg =
-  (hol_state_load_failure msg orelse selected_hol_state_missing_failure msg orelse
-   holbuild_runtime_missing_failure msg) andalso
+  (Option.isSome (find_substring "Couldn't load HOL base-state" msg) orelse
+   Option.isSome (find_substring "selected HOL base-state checkpoint is missing" msg) orelse
+   Option.isSome (find_substring "Structure (HolbuildRuntime) has not been declared" msg)) andalso
   hol_context_path run_context <> hol_context_path base_context
 
 fun theorem_context_path_matches path
@@ -432,8 +422,8 @@ fun cache_root () = HolbuildCache.cache_root ()
 fun timeout_text NONE = "none"
   | timeout_text (SOME seconds) = Real.toString seconds
 
-val parse_timeout_text = HolbuildTheoryCacheManifest.parse_timeout_text
-val timeout_satisfies = HolbuildTheoryCacheManifest.timeout_satisfies
+val parse_timeout_text = Manifest.parse_timeout_text
+val timeout_satisfies = Manifest.timeout_satisfies
 
 fun cache_timeout_satisfies allow_discrepancy requested built =
   allow_discrepancy orelse timeout_satisfies requested built
@@ -446,7 +436,7 @@ fun timeout_equal (NONE, NONE) = true
   | timeout_equal (SOME a, SOME b) = Real.== (a, b)
   | timeout_equal _ = false
 
-val legacy_default_proof_timeout = HolbuildTheoryCacheManifest.legacy_default_proof_timeout
+val legacy_default_proof_timeout = Manifest.legacy_default_proof_timeout
 
 datatype proof_timeout_field =
     ProofTimeoutAbsent
@@ -499,15 +489,15 @@ fun cache_manifest_text {input_key, sig_hash, sml_hash, dat_hash, trace_hash, ex
      (case trace_hash of NONE => [] | SOME hash => ["blob trace " ^ hash]) @
      map (fn (path, hash) => "blob " ^ extra_blob_role path ^ " " ^ hash) extra_hashes)
 
-val cache_manifest_lines = HolbuildTheoryCacheManifest.cache_manifest_lines
-val valid_sha1_text = HolbuildTheoryCacheManifest.valid_sha1_text
+val cache_manifest_lines = Manifest.cache_manifest_lines
+val valid_sha1_text = Manifest.valid_sha1_text
 fun cache_manifest_blobs_from_lines key lines =
-  HolbuildTheoryCacheManifest.cache_manifest_blobs_from_lines key lines
-  handle HolbuildTheoryCacheManifest.Error msg => raise Base.Error msg
+  Manifest.cache_manifest_blobs_from_lines key lines
+  handle Manifest.Error msg => raise Base.Error msg
 
 fun run_manifest_outputs key text =
-  HolbuildTheoryCacheManifest.run_manifest_outputs key text
-  handle HolbuildTheoryCacheManifest.Error msg => raise Base.Error msg
+  Manifest.run_manifest_outputs key text
+  handle Manifest.Error msg => raise Base.Error msg
 
 fun transient_stage_mldep_in_manifest text =
   first_some
@@ -541,12 +531,12 @@ fun transient_cache_manifest_error root input_key manifest manifest_text dep =
   end
 
 fun cache_manifest_proof_timeout lines =
-  HolbuildTheoryCacheManifest.cache_manifest_proof_timeout lines
-  handle HolbuildTheoryCacheManifest.Error msg => raise Base.Error msg
+  Manifest.cache_manifest_proof_timeout lines
+  handle Manifest.Error msg => raise Base.Error msg
 
 fun cache_manifest_proof_timeout_text key text =
-  HolbuildTheoryCacheManifest.cache_manifest_proof_timeout_text key text
-  handle HolbuildTheoryCacheManifest.Error msg => raise Base.Error msg
+  Manifest.cache_manifest_proof_timeout_text key text
+  handle Manifest.Error msg => raise Base.Error msg
 
 (* Try a replica with an unreadable timeout contract and let restore validate it. *)
 fun manifest_timeout_satisfies allow_discrepancy requested text =
@@ -554,8 +544,8 @@ fun manifest_timeout_satisfies allow_discrepancy requested text =
   handle _ => true
 
 fun cache_manifest_contract key text =
-  HolbuildTheoryCacheManifest.cache_manifest_contract key text
-  handle HolbuildTheoryCacheManifest.Error msg => raise Base.Error msg
+  Manifest.cache_manifest_contract key text
+  handle Manifest.Error msg => raise Base.Error msg
 
 fun cache_manifest_outputs_equal input_key left right =
   if Manifest.is_run_manifest left orelse Manifest.is_run_manifest right then
@@ -573,8 +563,8 @@ fun cache_manifest_outputs_equal input_key left right =
     end
 
 fun cache_manifest_outputs_equal_but_dat input_key left right =
-  HolbuildTheoryCacheManifest.cache_manifest_outputs_equal_but_dat input_key left right
-  handle HolbuildTheoryCacheManifest.Error msg => raise Base.Error msg
+  Manifest.cache_manifest_outputs_equal_but_dat input_key left right
+  handle Manifest.Error msg => raise Base.Error msg
 
 fun cache_entry_usable root input_key text =
   let
@@ -709,7 +699,7 @@ fun publish_theory_action_seen fits_remote_parents seen remote (request as {key,
       let val resident = compatible_contract resident_text
       in not (Manifest.timeout_at_least_as_strong (#proof_timeout resident) (#proof_timeout incoming)) end
       handle Base.Error detail => raise HolbuildRemoteCache.Error detail
-           | HolbuildTheoryCacheManifest.Error detail => raise HolbuildRemoteCache.Error detail
+           | Manifest.Error detail => raise HolbuildRemoteCache.Error detail
     val _ =
       if Option.isSome initial_resident andalso Option.isSome (#proof_timeout incoming) andalso
          (case result of HolbuildCacheBackend.Published => true
