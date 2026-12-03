@@ -251,10 +251,15 @@ fun module_writer_supported tc =
 (* Older readers ignore missing=, and older writers omit it. *)
 fun heap_entry_missing text = Option.mapPartial Int.fromString (KV.find "missing" (KV.lines text))
 
-fun short_heap_entry modules text =
+fun heap_entry_missing_with infer text =
   case heap_entry_missing text of
+      SOME n => SOME n
+    | NONE => infer text
+
+fun short_heap_entry unknown missing =
+  case missing of
       SOME n => n >= module_writer_min_missing ()
-    | NONE => modules andalso not (shared_manifest_has_blob "module" (fn _ => true) (shared_manifest_entries text))
+    | NONE => unknown
 
 (* The index is advisory. Every checkpoint is validated on restore. *)
 val shared_index_header = "holbuild-shared-checkpoint-index-v1"
@@ -973,9 +978,10 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                      then let val (prefixes, others) = leading_prefixes cs in (c :: prefixes, others) end
                      else ([], c :: cs)
                  | leading_prefixes [] = ([], [])
-               (* Try a listed leading failed prefix before declining a short heap, which would replay it. *)
+               (* An uncounted heap may be short. Try a leading failed prefix before deciding whether to decline. *)
                val short_listed =
-                 if resumes andalso short_heap_entry (#modules ctx) text then SOME (listed candidates) else NONE
+                 if resumes andalso short_heap_entry (#modules ctx) (heap_entry_missing text)
+                 then SOME (listed candidates) else NONE
                val (prefixes, others) =
                  case short_listed of
                      SOME (listed_candidates, true) => leading_prefixes listed_candidates
@@ -1078,7 +1084,7 @@ datatype publish_mode = PublishNow | PublishEarly
 fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_root, heap_key, index_key, standalone_key, base_state,
                                               deps_key, deps_loaded, candidates, module_store, ...} : shared_context)
                                ({heap = restored_heap, files = restored, stale, missing, poisoned, prefix, entry} : shared_restore)
-                               (captured : {missing : int, cone : int} option) failed mode =
+                               (captured : {missing : int, cone : int, infer : string -> int option} option) failed mode =
   let
     val heap_verdict = ref "none"
     fun verdict v = heap_verdict := v
@@ -1089,10 +1095,16 @@ fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
        Mutex.unlock TheoryActions.publish_remote_reads_mutex;
        f ())
     fun present key = not (member key stale) andalso Option.isSome (HolbuildRemoteCache.get_action remote key)
-    val complete =
+    val replaces_short =
       case captured of
-          SOME {missing, cone} => missing < module_writer_min_missing () andalso cone >= module_writer_min_missing ()
-        | NONE => false
+          SOME {missing, cone, infer} =>
+            let val min = module_writer_min_missing ()
+            in
+              if missing < min andalso cone >= min
+              then short_heap_entry false o heap_entry_missing_with infer
+              else fn _ => false
+            end
+        | NONE => fn _ => false
     (* A stale key can name a different heap by the time the publisher revalidates it. *)
     fun names_lost text =
       List.exists (fn (_, sha, _) => member sha missing) (shared_manifest_entries text) handle Base.Error _ => true
@@ -1107,7 +1119,7 @@ fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
             NONE => false
           | found as SOME text =>
               not (lost andalso names_lost text) andalso found <> poisoned andalso
-              not (complete andalso (short_heap_entry (#modules ctx) text handle Base.Error _ => false))
+              not (replaces_short text handle Base.Error _ => false)
       end
     (* A restored state still linked to the store keeps its old hash.
        Saving replaces the link, leaving the store blob immutable. *)

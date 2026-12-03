@@ -25,15 +25,7 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "checkonly"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" checkonly
 
 cat > "$project/src/AScript.sml" <<'SML'
 Theory A
@@ -71,7 +63,6 @@ obj=$project/.holbuild/obj/src
 t_outputs=("$obj/TTheory.dat" "$obj/TTheory.sig" "$obj/TTheory.sml")
 checkpoints=$project/.holbuild/checkpoints
 saves() { find "$checkpoints" -path "*/$1Script.sml*" -name '*.save' 2>/dev/null | sort; }
-# entries: the local cache's action entries, one file per line.
 entries() { find "$HOLBUILD_CACHE/actions" -type f 2>/dev/null | sort; }
 build() {
   local name=$1

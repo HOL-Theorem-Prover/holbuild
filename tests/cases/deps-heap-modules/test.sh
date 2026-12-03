@@ -12,6 +12,13 @@ source "$SCRIPT_DIR/../../lib/exec_action.sh"
 # A deps heap may refer to loaded theory modules. Removing one exercises
 # recovery from a local checkpoint, the host heap store and a shared heap.
 tmpdir=$(make_temp_dir)
+trace_scaling=0
+if [[ $(uname -s) == Linux && ${HOLBUILD_TEST_REQUIRE_THEORY_MODULES:-0} == 1 ]]; then
+  command -v strace > /dev/null || { echo "strace is required" >&2; exit 1; }
+  tmpdir=$(cd "$tmpdir" && pwd -P)
+  trace_scaling=1
+  source "$SCRIPT_DIR/scaling.sh"
+fi
 server_pids=()
 worker_pid=
 cleanup() {
@@ -214,7 +221,7 @@ worker=$tmpdir/worker
 # A has one (or those of the theories in deps, in order).  With
 # proof_fails=1, THEORY's proof fails.
 exec_theory() {
-  local theory=$1 name=$2 batch=$tmpdir/$2.batch spec dep cache share=(--share-heaps) options=() want
+  local theory=$1 name=$2 batch=$tmpdir/$2.batch spec dep cache share=(--share-heaps) options=() want runner status
   [[ ${3:-} != unshared ]] || share=()
   [[ -z ${4:-} ]] || options=(--tool-cache "$4")
   exec_action_client action-spec --upload ${options[@]+"${options[@]}"} "${theory}Theory" > "$batch"
@@ -227,9 +234,14 @@ exec_theory() {
     link_hol_toolchain_cache "$cache"
     want='status=(built|cached)'
     [[ $dep != "$theory" || ${proof_fails:-0} != 1 ]] || want='failure=proof'
-    exec_action_worker "$name-$dep" "$cache" "$spec" ${share[@]+"${share[@]}"} ||
-      [[ $want == failure=proof ]] ||
-      { cat "$tmpdir/$name-$dep.log" "$tmpdir/$name-$dep.result" >&2; return 1; }
+    runner=exec_action_worker
+    [[ $dep != "$theory" || ${trace_worker:-0} != 1 ]] || runner=trace_action
+    status=0
+    "$runner" "$name-$dep" "$cache" "$spec" ${share[@]+"${share[@]}"} || status=$?
+    if [[ $status != 0 && ! ( $want == failure=proof && ( $runner != trace_action || $status == 1 ) ) ]]; then
+      cat "$tmpdir/$name-$dep.log" "$tmpdir/$name-$dep.result" >&2
+      return 1
+    fi
     grep -qxE "$want" "$tmpdir/$name-$dep.result" ||
       { cat "$tmpdir/$name-$dep.result" "$tmpdir/$name-$dep.log" >&2; return 1; }
   done
@@ -274,6 +286,10 @@ for entry in $(grep -lx "blob=$short_heap heap.*" "$tmpdir"/remote/ac/*); do
   [[ $entry == "$short_entry" ]] || cp "$entry" "$tmpdir/short-checkpoints/"
 done
 [[ -n $(ls "$tmpdir/short-checkpoints") ]] || { echo "no checkpoint entry names the short heap" >&2; exit 1; }
+if (( trace_scaling )); then
+  short_index=$(grep -lx 'holbuild-shared-checkpoint-index-v1' "$tmpdir"/remote/ac/*)
+  cp "$short_index" "$tmpdir/short.index"
+fi
 exec_theory Z z unshared
 rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
 server_log=$tmpdir/server/requests.log
@@ -307,14 +323,36 @@ for heap in $published; do
   grep -qx "PUT /cas/$(sha256sum "$heap" | cut -d' ' -f1)" <<< "$publish_requests" ||
     { echo "B's heap publish didn't put the heap $heap" >&2; exit 1; }
 done
+if (( trace_scaling )); then
+  TIMEFORMAT="cache scaling short restore and prefetch: %3R s"
+  time trace_short_and_prefetch
+fi
+
+set_heap_manifest() {
+  local entry=$1 from=$2 text=$3
+  {
+    printf 'holbuild-remote-cache-action-v2\nmanifest-sha256 %s\nmanifest-size %s\n' \
+      "$(printf '%s' "$text" | sha256sum | cut -d' ' -f1)" "${#text}"
+    awk -v omit="${4:-}" '$1 == "blob" && $2 != omit' "$from"
+    printf 'manifest-text-v1\n%s' "$text"
+  } > "$entry"
+}
 
 # A store that doesn't list its base theories yet can't tell which of the
 # cone's theories the base state has.  B's heap that loads A's module from
 # it is published with no count, and W, once its store lists them, keeps
 # that heap.
 export HOLBUILD_TEST_MODULE_MIN_MISSING=1
-base_lists=$(find "$worker_modules" -name base-theories)
-for list in $base_lists; do mv "$list" "$list.unlisted"; done
+hide_base_lists() {
+  base_lists=$(find "$worker_modules" -name base-theories)
+  for list in $base_lists; do mv "$list" "$list.unlisted"; done
+}
+restore_base_lists() {
+  for list in $base_lists; do
+    if [[ -f $list ]]; then rm "$list.unlisted"; else mv "$list.unlisted" "$list"; fi
+  done
+}
+hide_base_lists
 rm -f "$short_entry"
 rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
 edit_b nolist
@@ -324,17 +362,39 @@ grep -q ' module ' "$short_entry" && ! grep -q '^missing=' "$short_entry" ||
 if grep -qE '^phase-ms=(.*,)?depsmissn:' "$tmpdir/nolist-B.result"; then
   echo "nolist-B counted missing modules:" >&2; cat "$tmpdir/nolist-B.result" >&2; exit 1
 fi
-for list in $base_lists; do
-  if [[ -f $list ]]; then rm "$list.unlisted"; else mv "$list.unlisted" "$list"; fi
-done
-rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
+restore_base_lists
+cp "$short_entry" "$tmpdir/nolist.entry"
+check_nolist_heap() {
+  local name=$1 spec
+  rm -rf "$worker/action" "$worker/checkpoint-store" "$worker/checkpoints"
+  exec_action_client action-spec --upload --check-only BTheory > "$tmpdir/$name.batch"
+  spec=$(action_field "$tmpdir/$name.batch" deps-modules:BTheory 4)
+  exec_action_worker "$name" "$worker" "$spec" --share-heaps
+  resumed "$name"
+  phase "$name" 'hydlightn:1'
+  if grep -qE '^phase-ms=(.*,)?hydinstn:[1-9]' "$tmpdir/$name.result"; then
+    echo "$name installed a dependency" >&2; cat "$tmpdir/$name.result" >&2; exit 1
+  fi
+}
+edit_b check-nolist
+check_nolist_heap uncounted-check
+if grep -qE '^phase-ms=(.*,)?depsmissn:' "$tmpdir/uncounted-check.result"; then
+  echo "a light restore counted an uninstalled dependency" >&2; cat "$tmpdir/uncounted-check.result" >&2; exit 1
+fi
 edit_b haslist
 exec_theory B haslist
+phase haslist-B 'depsmissn:0'
+cmp "$tmpdir/nolist.entry" "$short_entry"
+edit_b check-counted
+check_nolist_heap counted-check
+phase counted-check 'depsmissn:0'
 unset HOLBUILD_TEST_MODULE_MIN_MISSING
 resumed haslist-B
 if grep -qE '^phase-ms=(.*,)?rstheapdeclinen:' "$tmpdir/haslist-B.result"; then
   echo "haslist-B declined the heap nolist-B published:" >&2; cat "$tmpdir/haslist-B.result" >&2; exit 1
 fi
+manifest=$(sed '1,/^manifest-text-v1$/d' "$tmpdir/nolist.entry")
+set_heap_manifest "$short_entry" "$tmpdir/nolist.entry" "$manifest"$'\nmissing=0\n'
 
 # W loses its stores. The first cache node for A's module returns 404.
 # Restore must fetch the recorded module from the other cache node.
@@ -495,17 +555,8 @@ edit_b rewritten
 heap_entry=$(grep -lx 'holbuild-shared-heap-v1' "$tmpdir"/remote/ac/*)
 cp "$heap_entry" "$tmpdir/B-heap.entry"
 manifest=$(sed '1,/^manifest-text-v1$/d' "$tmpdir/B-heap.entry")$'\n'
-set_heap_manifest() {
-  local text=$1
-  {
-    printf 'holbuild-remote-cache-action-v2\nmanifest-sha256 %s\nmanifest-size %s\n' \
-      "$(printf '%s' "$text" | sha256sum | cut -d' ' -f1)" "${#text}"
-    awk -v omit="${2:-}" '$1 == "blob" && $2 != omit' "$tmpdir/B-heap.entry"
-    printf 'manifest-text-v1\n%s' "$text"
-  } > "$heap_entry"
-}
 unlisted=$(printf '%s' "$manifest" | sed '/ module /d')$'\n'
-set_heap_manifest "$unlisted" "$module_sha"
+set_heap_manifest "$heap_entry" "$tmpdir/B-heap.entry" "$unlisted" "$module_sha"
 rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
 edit_b unlisted
 exec_theory B unlisted
@@ -516,7 +567,7 @@ grep -qx "blob=$module_sha module ${modules##*/}" "$heap_entry" ||
   { echo 'the heap entry with an unlisted module was not replaced' >&2; exit 1; }
 
 heap_sha=$(heap_blob <<< "$manifest")
-set_heap_manifest "$manifest""blob=$heap_sha module ${modules##*/}"$'\n'
+set_heap_manifest "$heap_entry" "$tmpdir/B-heap.entry" "$manifest""blob=$heap_sha module ${modules##*/}"$'\n'
 rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
 edit_b conflicting
 exec_theory B conflicting
@@ -646,16 +697,42 @@ release_paused() {
 }
 mkdir -p "$(dirname "$z_module")"
 cp "$tmpdir/Z.pmo" "$z_module"
-edit_c post-restore
-start_paused "${tool_entry##*/}" C post-restore shared pause
-cp "$tmpdir/Z.pmo" "$tmpdir/replacement.pmo"
-mv "$tmpdir/replacement.pmo" "$modules"
-release_paused
-require_grep 'restored shared theorem_context checkpoint' "$tmpdir/post-restore-C.log"
-require_grep 'Required module missing or changed' "$tmpdir/post-restore-C.log"
-phase post-restore-C 'rstmodrejn:1'
-phase post-restore-C 'rstdropn:1'
-require_grep '^status=built$' "$tmpdir/post-restore-C.result"
+post_restore() {
+  local name=$1 size=${2:-} stored stored_id
+  edit_c "$name"
+  if [[ -n $size ]]; then
+    seed_scaling_store "${modules%/*}" "$worker/checkpoint-store" "$size"
+  fi
+  trace_worker=${size:+1} start_paused "${tool_entry##*/}" C "$name" shared pause
+  if [[ -n $size ]]; then
+    stored=$(linked_checkpoint_blob "$worker")
+    stored_id=$(stat -c '%d %i' "$stored")
+  fi
+  cp "$tmpdir/Z.pmo" "$tmpdir/replacement.pmo"
+  mv "$tmpdir/replacement.pmo" "$modules"
+  release_paused
+  require_grep 'restored shared theorem_context checkpoint' "$tmpdir/$name-C.log"
+  require_grep 'Required module missing or changed' "$tmpdir/$name-C.log"
+  phase "$name-C" 'rstmodrejn:1'
+  phase "$name-C" 'rstdropn:1'
+  require_grep '^status=built$' "$tmpdir/$name-C.result"
+  if [[ -n $size ]]; then
+    [[ $(stat -c '%d %i' "$stored") == "$stored_id" ]] ||
+      { echo "recovery removed or replaced $stored" >&2; return 1; }
+    require_grep 'modules_writer=none:covered' "$tmpdir/$name-C.log"
+    python3 "$SCRIPT_DIR/check-trace.py" "$tmpdir/$name-C" reload "${modules%/*}" "$worker/checkpoint-store"
+    clear_scaling_store "${modules%/*}" "$worker/checkpoint-store"
+  fi
+}
+if (( trace_scaling )); then
+  TIMEFORMAT="cache scaling discard at 2000: %3R s"
+  time post_restore post-restore-large 2000
+  cp -p "$tmpdir/A.pmo" "$modules"
+  TIMEFORMAT="cache scaling discard at 20: %3R s"
+  time post_restore post-restore 20
+else
+  post_restore post-restore
+fi
 
 # A poisoned heap entry: C's, rewritten to name the other-ID copy of A's
 # module, as by a publish that hashed the store while another restore
@@ -1106,3 +1183,48 @@ d_put_modules d-ring
 if grep -q 'remote cache disabled' "$tmpdir/d-ring-D.log"; then
   echo "d-ring's probes disabled the cache:" >&2; cat "$tmpdir/d-ring-D.log" >&2; exit 1
 fi
+
+# Publish D's heap with some modules before the store has a base list.
+d_entry=$(d_heap_entries)
+c_module=$(find "$worker_modules" -name '*-C-*.pmo')
+c_sha=$(sha256sum "$c_module" | cut -d' ' -f1)
+rm "$d_entry" "$c_module" "$tmpdir/remote/cas/$c_sha"
+hide_base_lists
+rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
+edit_d partial
+exec_theory D partial
+require_grep '^blob=.* module .*-A-' "$d_entry"
+if grep -qE '^missing=|^blob=.* module .*-C-' "$d_entry"; then
+  echo "D did not publish an uncounted partial heap" >&2; cat "$d_entry" >&2; exit 1
+fi
+restore_base_lists
+cp "$d_entry" "$tmpdir/partial.entry"
+
+cat >> "$project/src/DScript.sml" <<'SML'
+
+Theorem d_second:
+  T
+Proof
+  FAIL_TAC "first failure"
+QED
+SML
+rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
+HOLBUILD_TEST_MODULE_MIN_MISSING=2 proof_fails=1 exec_theory D partial-broken
+resumed partial-broken-D
+phase partial-broken-D 'depsmissn:1'
+
+export HOLBUILD_TEST_MODULE_MIN_MISSING=1
+rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
+sed -i 's/first failure/second failure/' "$project/src/DScript.sml"
+proof_fails=1 exec_theory D partial-rebroken
+phase partial-rebroken-D 'resfpn:1'
+phase partial-rebroken-D 'depsmissn:1'
+cmp "$tmpdir/partial.entry" "$d_entry"
+
+rm -rf "$worker/checkpoint-store" "$worker/checkpoints"
+sed -i -e '/^Theorem d_second:/,$d' -e 's/simp\[\] (\* d_thm/ACCEPT_TAC TRUTH (* d_thm/' "$project/src/DScript.sml"
+exec_theory D replace-partial
+phase replace-partial-D 'rstheapdeclinen:1'
+phase replace-partial-D 'depsmissn:0'
+grep -qx 'missing=0' "$d_entry" ||
+  { echo "the partial uncounted heap was not replaced" >&2; cat "$d_entry" "$tmpdir/replace-partial-D.log" >&2; exit 1; }

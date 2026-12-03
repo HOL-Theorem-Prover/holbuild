@@ -27,7 +27,7 @@ commands=$(sed -n '/^val command_names =/,/\]/p' "$ROOT/sml/project/names.sml" |
   for command in $commands; do "$HOLBUILD_BIN" "$command" --help; done
 } > "$tmpdir/help.txt" 2>&1
 
-option_sources=("$ROOT/sml/commands.sml" "$ROOT/sml/cli/help.sml")
+option_sources=("$ROOT/sml/commands.sml" "$ROOT/sml/cli/help.sml" "$ROOT/sml/cli/options.sml")
 {
   grep -Eo -- '(^|[^-A-Za-z0-9])--[a-z][a-z-]*' "$tmpdir/help.txt" | sed -E 's/^[^-]*//'
   grep -ho '"--[a-z][a-z-]*"' "${option_sources[@]}" | tr -d '"'

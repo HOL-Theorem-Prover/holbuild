@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+
+trace_action() {
+  local name=$1 cache=$2 spec=$3 status=0
+  shift 3
+  # The primer can reuse a stamp even if its roots have changed.
+  rm -f "$cache/locks/worker-cache-cap-v3.state"
+  HOLBUILD_CACHE=$cache "$HOLBUILD_BIN" exec-action --sweep-only --cache-limit-gb 1000 \
+    > "$tmpdir/$name.primer" 2>&1 || { cat "$tmpdir/$name.primer" >&2; return 2; }
+  HOLBUILD_CACHE=$cache strace -f -ff -qq -ttt -s 0 -y \
+    -e trace=open,openat,openat2,getdents64,rename,renameat,renameat2 -o "$tmpdir/$name.trace" \
+    "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" exec-action "$spec" \
+    --cache-limit-gb 1000 --result "$tmpdir/$name.result" "$@" > "$tmpdir/$name.log" 2>&1 || status=$?
+  if grep -Fq 'holbuild: worker cache sweep (ms):' "$tmpdir/$name.log"; then
+    echo "$name swept the cache during tracing (cache cap stamp aged past 30 s)" >&2
+    return 2
+  fi
+  return "$status"
+}
+
+seed_scaling_store() {
+  python3 - "$@" <<'PY'
+from pathlib import Path
+import sys
+
+store, checkpoints = map(Path, sys.argv[1:3])
+for n in range(int(sys.argv[3])):
+    (store / f"ba5e-Seed{n}-{n:040x}.pmo").touch()
+    family = checkpoints / f"seed-{n}"
+    family.mkdir()
+    family.with_suffix(".lease").touch()
+PY
+}
+
+clear_scaling_store() {
+  find "$1" -maxdepth 1 -name 'ba5e-Seed*.pmo' -delete
+  find "$2" -maxdepth 1 -name 'seed-*' -delete
+}
+
+linked_checkpoint_blob() {
+  local restored inode links
+  restored=$(find "$1/checkpoints" -name deps_loaded.save -print)
+  read -r links inode < <(stat -c '%h %i' "$restored")
+  (( links >= 2 )) || { echo "$restored is not linked to the checkpoint store" >&2; return 1; }
+  find "$1/checkpoint-store" -mindepth 2 -maxdepth 2 -inum "$inode" -print
+}
+
+trace_short_and_prefetch() (
+  export HOLBUILD_TEST_MODULE_MIN_MISSING=1
+  local original_project=$project backup=$tmpdir/worker-before-scaling server_pid= size store
+  # The worker action root is part of the shared heap key.
+  mv "$worker" "$backup"
+  trap 'cleanup_pids TERM ${server_pid:+"$server_pid"}; rm -rf "$worker"; mv "$backup" "$worker"' EXIT
+  project=$tmpdir/scaling-project
+  mkdir "$project" "$tmpdir/scaling-remote"
+  cp -a "$original_project/holproject.toml" "$original_project/src" "$project/"
+  cp -a --reflink=auto "$tmpdir"/remote/{ac,cas} "$tmpdir/scaling-remote/"
+  start_remote_cache_server "$tmpdir/scaling-remote" "$tmpdir/scaling-server"
+  local entries=$tmpdir/scaling-remote/ac checkpoint_store=$worker/checkpoint-store
+  mkdir -p "$checkpoint_store"
+  cp -a "$backup/theory-modules" "$worker/"
+  mkdir "$checkpoint_store/$short_heap"
+  cp "$tmpdir/scaling-remote/cas/$short_heap" "$checkpoint_store/$short_heap/$short_heap"
+  store=${modules%/*}
+
+  for size in 2000 20; do
+    seed_scaling_store "$store" "$checkpoint_store" "$size"
+    cp -p "$backup/${modules#"$worker"/}" "$modules"
+    cp "$tmpdir/short.entry" "$entries/${short_entry##*/}"
+    cp "$tmpdir/short.index" "$entries/${short_index##*/}"
+    cp "$tmpdir"/short-checkpoints/* "$entries/"
+    rm -rf "$worker/action" "$worker/checkpoints"
+    write_action_theorem "$project" B A b "FAIL_TAC \"scaling fixture $size\""
+    trace_worker=1 proof_fails=1 exec_theory B "short-$size"
+    phase "short-$size-B" 'hydlightn:1'
+    phase "short-$size-B" 'rsthitn:[1-9][0-9]*'
+    phase "short-$size-B" 'resdepsn:1'
+    require_grep 'modules_writer=none:unscheduled' "$tmpdir/short-$size-B.log"
+    python3 "$SCRIPT_DIR/check-trace.py" "$tmpdir/short-$size-B" short "$store" "$checkpoint_store"
+
+    rm -f "$modules" "$store/.probed-missing"
+    write_action_theorem "$project" B A b "simp[] (* scaling fixture $size *)"
+    trace_worker=1 exec_theory B "prefetch-$size" unshared
+    phase "prefetch-$size-B" 'holmodhitn:1'
+    require_grep '^status=built$' "$tmpdir/prefetch-$size-B.result"
+    require_grep 'modules_writer=none:covered' "$tmpdir/prefetch-$size-B.log"
+    python3 "$SCRIPT_DIR/check-trace.py" "$tmpdir/prefetch-$size-B" prefetch "$store" "$checkpoint_store"
+    clear_scaling_store "$store" "$checkpoint_store"
+  done
+)

@@ -764,8 +764,9 @@ fun top_goal_state_from_text text =
           val rest = String.extract(text, content_start, NONE)
         in
           case find_substring goal_state_end_marker rest of
+              (* The renderer closes an omitted goal's frame without a body. *)
               SOME rel_end =>
-                SOME {top_goal = String.substring(text, content_start, rel_end), marker_truncated = false}
+                SOME {top_goal = String.substring(text, content_start, rel_end), marker_truncated = rel_end = 0}
             | NONE =>
                 SOME {top_goal = String.substring(text, content_start,
                                                   size text - content_start),
@@ -870,7 +871,8 @@ fun goal_state_summary log_available {remaining_goals, top_goal, marker_truncate
   let
     val (text_truncated, preview) = truncate_goal_state top_goal
     val truncated = marker_truncated orelse text_truncated
-    val truncation_line = if truncated then truncation_summary log_available preview else ""
+    val truncation_line =
+      if truncated then truncation_summary (log_available andalso top_goal <> "") preview else ""
   in
     String.concat
       ["failed tactic top input goal:\n",
