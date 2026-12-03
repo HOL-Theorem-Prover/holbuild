@@ -10,7 +10,6 @@ local
        HolbuildBuildExecScheduling
        HolbuildBuildExecRemoteClient
        HolbuildBuildExecWorkerInputs
-       HolbuildBuildExecWorkerSupport
 in
 (* A blob a shared entry names that the remote cache no longer holds. *)
 exception MissingSharedBlob of string
