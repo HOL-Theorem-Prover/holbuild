@@ -9,10 +9,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() {
-  if [[ -n "${server_pid:-}" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
+  cleanup_pids TERM "${server_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -27,17 +24,12 @@ unset HOLBUILD_REMOTE_CACHE_URL
 # the same theory data.
 
 new_project() {
-  local project=$tmpdir/$1
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
+  write_simple_project "$tmpdir/$1" "$1"
+}
 
-[project]
-name = "$1"
-
-[build]
-members = ["src"]
-TOML
+copy_project() {
+  cp -r "$tmpdir/$1" "$tmpdir/$2"
+  rm -rf "$tmpdir/$2/.holbuild"
 }
 
 # A proof the outline stubs, which takes long enough for the children to
@@ -75,7 +67,6 @@ build_pipelined() {
   (cd "$tmpdir/$name" && HOLBUILD_CACHE_TRACE=1 "$HOLBUILD_BIN" -j4 build --skip-checkpoints --skip-proof-steps "$target") > "$tmpdir/$name.log" 2>&1
 }
 
-# Builds project NAME with default flags (checkpoints and proof steps on).
 build_pipelined_steps() {
   local name=$1
   shift
@@ -93,8 +84,7 @@ require_same_as_unpipelined() {
   local flags
   read -r -a flags <<< "${UNPIPELINED_FLAGS---skip-checkpoints --skip-proof-steps}"
   rm -rf "$tmpdir/$name-off"
-  cp -r "$tmpdir/$name" "$tmpdir/$name-off"
-  rm -rf "$tmpdir/$name-off/.holbuild"
+  copy_project "$name" "$name-off"
   (cd "$tmpdir/$name-off" && HOLBUILD_PIPELINE=off "$HOLBUILD_BIN" -j4 build --no-cache ${flags[@]+"${flags[@]}"} "$target") \
     > "$tmpdir/$name-off.log" 2>&1
   local theory
@@ -107,8 +97,6 @@ require_same_as_unpipelined() {
   done
 }
 
-# Requires the first line matching FIRST to come before the first matching
-# SECOND.
 require_before() {
   local first=$1 second=$2 file=$3 a b
   a=$(grep -n -m1 -- "$first" "$file" | cut -d: -f1)
@@ -235,8 +223,7 @@ fi
 require_same_as_unpipelined pass CTheory A B C
 # A copy of the project with an empty local cache restores all three from the
 # remote cache, the pipelined build's outputs byte for byte.
-cp -r "$tmpdir/pass" "$tmpdir/pass-remote"
-rm -rf "$tmpdir/pass-remote/.holbuild"
+copy_project pass pass-remote
 link_hol_toolchain_cache "$tmpdir/cache-remote"
 (cd "$tmpdir/pass-remote" && HOLBUILD_CACHE="$tmpdir/cache-remote" HOLBUILD_REMOTE_CACHE_URL=$remote_url \
   "$HOLBUILD_BIN" -j4 build --skip-checkpoints --skip-proof-steps CTheory) > "$tmpdir/pass-remote.log" 2>&1 ||
@@ -256,8 +243,7 @@ require_grep "CTheory is up to date" "$tmpdir/pass-again.log"
 # proofs.  A bare build's targets are the project's roots, here C, which
 # saves theorem checkpoints, which a speculative proof doesn't, so C builds
 # only on the committed B.
-cp -r "$tmpdir/pass" "$tmpdir/steps"
-rm -rf "$tmpdir/steps/.holbuild"
+copy_project pass steps
 sed -i 's|^members = \["src"\]$|&\nroots = ["src/CScript.sml"]|' "$tmpdir/steps/holproject.toml"
 require_grep '^roots = \["src/CScript.sml"\]$' "$tmpdir/steps/holproject.toml"
 build_pipelined_steps steps
@@ -272,8 +258,7 @@ UNPIPELINED_FLAGS="" require_same_as_unpipelined steps CTheory A B C
 
 # With --all-checkpoints every theory saves checkpoints, so none is
 # pipelined.
-cp -r "$tmpdir/pass" "$tmpdir/checkpointed"
-rm -rf "$tmpdir/checkpointed/.holbuild"
+copy_project pass checkpointed
 build_pipelined_steps checkpointed --all-checkpoints
 log=$tmpdir/checkpointed.log
 require_grep "CTheory built" "$log"
@@ -559,8 +544,7 @@ require_same_as_unpipelined digest CTheory B C
 # The same with C started ahead of B: C's attempt took in what B's outline
 # loaded when B arrived, so B's failed gate still drops it.
 rm -rf "$tmpdir/digest-ahead"
-cp -r "$tmpdir/digest" "$tmpdir/digest-ahead"
-rm -rf "$tmpdir/digest-ahead/.holbuild"
+copy_project digest digest-ahead
 sed -i 's/^val _ = new_theory "B";$/val _ = new_theory "B";\nval _ = OS.Process.sleep (Time.fromSeconds 10);/' "$tmpdir/digest-ahead/src/BScript.sml"
 (cd "$tmpdir/digest-ahead" && HOLBUILD_CACHE_TRACE=1 "$HOLBUILD_BIN" -j4 build --no-cache --skip-checkpoints --skip-proof-steps CTheory) \
   > "$tmpdir/digest-ahead.log" 2>&1
@@ -907,8 +891,7 @@ require_same_as_unpipelined ahead CTheory A B C
 # Chained: D starts ahead of C only once C, itself started ahead of B, has
 # loaded B's outline, so D predicts C's loads from what C really loaded.
 rm -rf "$tmpdir/ahead-chain"
-cp -r "$tmpdir/ahead" "$tmpdir/ahead-chain"
-rm -rf "$tmpdir/ahead-chain/.holbuild"
+copy_project ahead ahead-chain
 cat > "$tmpdir/ahead-chain/src/CScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib BTheory;
 val _ = new_theory "C";
@@ -943,8 +926,7 @@ require_same_as_unpipelined ahead-chain DTheory A B C D
 # waiting ahead would hold a lease its late parent may need; C still
 # pipelines on B's outline.
 rm -rf "$tmpdir/ahead-coop"
-cp -r "$tmpdir/ahead" "$tmpdir/ahead-coop"
-rm -rf "$tmpdir/ahead-coop/.holbuild"
+copy_project ahead ahead-coop
 # Plenty of memory and no cgroup limit, so admission depends on the
 # reservations alone, not on what the test machine has free.
 printf 'MemTotal:        67108864 kB\nMemAvailable:    67108864 kB\n' > "$tmpdir/plenty-meminfo"
@@ -962,8 +944,7 @@ require_grep "pipeline: committed: CTheory" "$log"
 # load differs and is abandoned.  C then builds without starting ahead
 # again, and nothing is remembered against it.
 rm -rf "$tmpdir/ahead-abandon"
-cp -r "$tmpdir/ahead" "$tmpdir/ahead-abandon"
-rm -rf "$tmpdir/ahead-abandon/.holbuild"
+copy_project ahead ahead-abandon
 cat > "$tmpdir/ahead-abandon/src/BScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib ATheory;
 val _ = load (String.concat ["gcd", "Theory"]);
