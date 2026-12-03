@@ -35,7 +35,8 @@
    follows the share: the share frees the duplicates but leaves them in the
    heap, and the GC hands that space back while the child waits.  No wait
    shares when the save won't (HolbuildRuntime.deps_save_shares): one that
-   refers to the theory modules loaded instead of copying them. *)
+   refers to the theory modules loaded instead of copying them. The first
+   wait still collects if sharing is skipped. *)
 structure HolbuildAheadLoad =
 struct
   val dir = ref ""
@@ -49,6 +50,7 @@ struct
   val completed : string list ref = ref []
   (* Whether a wait step that has to wait still shares the heap. *)
   val share = ref false
+  val collected = ref false
   (* Whether holbuild reads a deps heap saved with modules. *)
   val modules = ref false
 
@@ -88,6 +90,7 @@ struct
     (dir := directory;
      HolbuildRuntime.untimed_dir := directory;
      share := share_heap;
+     collected := false;
      modules := modules_readable;
      write "base-loaded"
        (String.concat (map (fn m => "loaded " ^ m ^ "\n") (Meta.loaded ()) @
@@ -101,6 +104,7 @@ struct
      await "ready";
      !restore ();
      dir := ""; HolbuildRuntime.untimed_dir := ""; recorded := []; count := 0; entries := []; completed := []; share := false;
+     collected := false;
      loader := (fn _ => ()); restore := (fn () => ()))
 
   fun enter parent = entries := (parent, Meta.loaded (), !count) :: !entries
@@ -175,11 +179,14 @@ struct
             SOME (_, loaded, position) => (loaded, position)
           | NONE => abandon ("the stand-in of " ^ parent ^ " was not entered")
       val since = List.drop (rev (!recorded), position)
-      (* Before waiting-P, so the timings count the share as loading. *)
+      (* Before waiting-P, so the timings count this work as loading. *)
       val _ =
-        if !share andalso not (exists ("arrived-" ^ parent)) andalso HolbuildRuntime.deps_save_shares (!modules) then
-          (share := false; HolbuildRuntime.share_heap (); PolyML.fullGC ();
-           write "shared" parent)
+        if not (exists ("arrived-" ^ parent)) then
+          if !share andalso HolbuildRuntime.deps_save_shares (!modules) then
+            (share := false; collected := true; HolbuildRuntime.share_heap ();
+             PolyML.fullGC (); write "shared" parent)
+          else if not (!collected) then (collected := true; PolyML.fullGC ())
+          else ()
         else ()
       val _ = write ("waiting-" ^ parent) ""
       val _ = await ("arrived-" ^ parent)
