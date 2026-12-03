@@ -9,7 +9,8 @@ struct
        HolbuildBuildExecScheduling
        HolbuildBuildExecRemoteClient
        HolbuildBuildExecWorkerInputs
-       HolbuildBuildExecWorkerSupport
+       HolbuildBuildExecWorkerCache
+       HolbuildBuildExecWorkerDiagnostics
        HolbuildBuildExecSharedCheckpoints
        HolbuildBuildExecWorkerRun
        HolbuildBuildExecWorkerModules

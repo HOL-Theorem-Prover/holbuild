@@ -10,7 +10,6 @@ local
        HolbuildBuildExecScheduling
        HolbuildBuildExecRemoteClient
        HolbuildBuildExecWorkerInputs
-       HolbuildBuildExecWorkerSupport
        HolbuildBuildExecSharedCheckpoints
 in
 (* Early cutoff for an action (DESIGN.md, "Early cutoff on remote
@@ -508,7 +507,7 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
     val argv =
       "env" :: env @ HolbuildToolchain.hol_subcommand_argv tc "run" @
       ["--noconfig", "--holstate", HolbuildToolchain.base_state tc, prelude, run_script_name]
-    val oom_before = cgroup_oom_kills ()
+    val oom_before = HolbuildBuildExecWorkerDiagnostics.cgroup_oom_kills ()
     val _ = last_child_status := NONE
     val _ = check_cancelled ()
     val {status, timed_out} =
@@ -530,7 +529,7 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
         let
           val msg = String.concatWith "\n" ("the script failed" :: exit_detail status log)
           val failure =
-            case classify_run_failure root log oom_before msg of
+            case HolbuildBuildExecWorkerDiagnostics.classify_run_failure root log oom_before msg of
                 (ProofFailure, msg) => (ScriptFailure, msg)
               | classified => classified
         in
