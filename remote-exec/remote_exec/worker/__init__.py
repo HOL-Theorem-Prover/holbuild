@@ -11,45 +11,35 @@ Each action runs on the holbuild release that exported it, which the worker buil
 import argparse
 import contextlib
 import ctypes
-import errno
 import functools
 import math
 import os
-import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
 from dataclasses import replace
-from typing import Any
 
 from remote_exec.auth import cache_discovery_token
 from remote_exec.cache import cache_nodes
-from remote_exec.formats import DISK_FLOOR, MAX_HOST_RANK
+from remote_exec.formats import MAX_HOST_RANK
 from remote_exec.membership import Membership, check_plain_http
 
 from . import client, runner, telemetry
 from .client import COORDINATOR_ERRORS, Coordinator
-from .lifecycle import Drain, DrainStopped, stop_group
+from .lifecycle import Drain, DrainStopped
 from .protection import Protection
 from .releases import (
     COMPLETE as COMPLETE,
     MIN_SANDBOX_RELEASE,
     RELEASE,
     SOLVER_ENV as SOLVER_ENV,
-    CacheUnavailable,
     Releases,
     SpecHead as SpecHead,
-    exec_action_env,
 )
-from .telemetry import MIB, HostMemory, Phases, child_charge
+from .telemetry import Phases, child_charge
 
 DEFAULT_SOURCE_URL = "https://github.com/HOL-Theorem-Prover/holbuild/archive/refs/tags/v{version}.tar.gz"
-
-MIN_SWEEP_ONLY_RELEASE = (0, 14, 60)
-CACHE_MIN_FREE_GB = 16  # --cache-min-free-gb's default: the free space the cache cap keeps on the cache's disk for writers it doesn't count
 
 # Longest a worker going from action to action keeps protection without a break. At an action's end past it, the
 # worker drops protection, waits SPELL_GAP_SECONDS and claims again only once ECS protects it anew, so a scale-in or
@@ -62,266 +52,6 @@ CLAIM_RETRY_SECONDS = 5  # least time between two claims that found nothing
 # How long a burst worker finds no work after its last action before it exits (below). A pause between waves is
 # shorter, so a task that would serve the next wave stays; an empty host left that long is one ECS scales in.
 IDLE_EXIT_SECONDS = 600
-# The roots exec-action's module writer reads its inputs from after the result, in the cache root.
-WRITER_ROOT_PREFIX = "module-writer-"
-MEMORY_POLL_SECONDS = 2
-MEMORY_REPORT_SECONDS = 10
-DISK_POLL_SECONDS = 10  # between two looks at the disk while waiting to claim
-
-
-def wait_for_memory(
-    directory: str, charge: int, drain: Drain | None = None, *, while_waiting: Callable[[], None] | None = None
-) -> None:
-    """Return once holbuild's admission in ``directory`` would start a child charged ``charge`` bytes, so that a
-    worker on a host whose memory is taken doesn't claim an action only to wait on it while other hosts could run it.
-    A check, not a reservation: workers racing past it still wait in exec-action's own admission.
-
-    Calls ``while_waiting`` as it starts to wait, and every MEMORY_REPORT_SECONDS it still waits."""
-    logged = False
-    called = 0.0
-    if drain is not None and drain.stop.is_set():
-        return
-    while (why := HostMemory.read(directory).shortfall(charge)) is not None:
-        if not logged:
-            print(f"waiting for memory before claiming: {why}", file=sys.stderr, flush=True)
-            logged = True
-        if while_waiting is not None and (not called or time.monotonic() - called >= MEMORY_REPORT_SECONDS):
-            called = time.monotonic()
-            while_waiting()
-        if drain is None:
-            time.sleep(MEMORY_POLL_SECONDS)
-        elif drain.stop.wait(MEMORY_POLL_SECONDS):
-            break
-
-
-def disk_shortfall() -> str | None:
-    """Why the host's disk has no room for an action now, or None if it has: one of ``disk_paths`` has less than
-    DISK_FLOOR free."""
-    for path in telemetry.disk_paths():
-        if (free := telemetry.free_bytes(path)) < DISK_FLOOR:
-            return f"{path} has {free // MIB} MiB free, below {DISK_FLOOR // MIB} MiB"
-    return None
-
-
-def remove_entry(entry: os.DirEntry[str]) -> None:
-    """Delete a file or a whole tree. HOL leaves read-only directories behind, which are made writable first."""
-    def writable(function: Callable[..., Any], path: str, _: BaseException) -> None:
-        os.chmod(os.path.dirname(path), 0o700)
-        if function in (os.open, os.scandir):
-            # A directory rmtree couldn't read (mode 000 or 300): it skipped it, so this removes it.
-            os.chmod(path, 0o700)
-            shutil.rmtree(path, onexc=writable)
-        else:
-            function(path)
-
-    try:
-        if entry.is_dir(follow_symlinks=False):
-            shutil.rmtree(entry.path, onexc=writable)
-        else:
-            os.unlink(entry.path)
-    except OSError as error:
-        print(f"cleaning {entry.path} failed: {error}", file=sys.stderr)
-
-
-def remove_children(directory: str) -> None:
-    """Delete everything in ``directory``, keeping it; a missing one has nothing to delete."""
-    try:
-        entries = list(os.scandir(directory))
-    except FileNotFoundError:
-        return
-    for entry in entries:
-        remove_entry(entry)
-
-
-def sweep_cache(releases: Releases, cache_limit_gb: int, cache_min_free_gb: int = CACHE_MIN_FREE_GB) -> None:
-    """Evict from the cache root as exec-action does before an action, down to its cap and the free-space floor,
-    with the newest release this host has that can do it without an action; none, and nothing is evicted."""
-    if (release := releases.newest(MIN_SWEEP_ONLY_RELEASE)) is None:
-        return
-    version, holbuild = release
-    command = [holbuild, "exec-action", "--sweep-only", "--cache-limit-gb", str(cache_limit_gb),
-               "--cache-min-free-gb", str(cache_min_free_gb)]
-    process = subprocess.Popen(command, env=exec_action_env(version=version), stdout=2, start_new_session=True)
-    try:
-        # A drain stops the sweep: the worker is idle, so it stops at once.
-        with releases.drain.interruptible():
-            returncode = process.wait(timeout=900)
-    except subprocess.TimeoutExpired:
-        print("sweeping the cache for disk space timed out", file=sys.stderr)
-        return
-    except DrainStopped:
-        return
-    finally:
-        stop_group(process)
-    if returncode != 0:
-        print(f"sweeping the cache for disk space failed: exit {returncode}", file=sys.stderr)
-
-
-def wait_for_disk(
-    drain: Drain, coordinator: Coordinator, tiers: list[str], worker: str, sweep: Callable[[], None],
-    *, reaper: runner.Reaper | None = None, before_wait: Callable[[], None] | None = None,
-) -> None:
-    """Return once the host's disk has room for an action (``disk_shortfall``), or the worker drains, so that a
-    worker on a full disk doesn't claim action after action only to fail each at once while other hosts could run
-    them. First the worker deletes what its own actions left in its cache root: the action roots, temp files,
-    the copies of scratch inputs kept for later actions and the parked theories releases 0.14.79-0.14.83 left,
-    which no other worker shares and no action of its own uses between claims, and the record of what its action root holds, which would no longer be true. It stops
-    the exec-action still running after its result, if any, and deletes the module writers' roots
-    (``module-writer-<pid>``), which a writer killed before it was done leaves. Each poll it
-    still waits it runs ``sweep``, the cache's own eviction of checkpoints and shared entries, and reports the host,
-    so the coordinator keeps the host, its disk and its workers in view. ``before_wait`` is called first if it
-    has to wait."""
-    if disk_shortfall() is None:
-        return
-    if before_wait is not None:
-        before_wait()
-    if reaper is not None:
-        reaper.stop()
-    cache = os.environ.get("HOLBUILD_CACHE")
-    if cache:
-        writer_roots: list[os.DirEntry[str]] = []
-        with contextlib.suppress(FileNotFoundError), os.scandir(cache) as entries:
-            writer_roots = [entry for entry in entries if entry.name.startswith(WRITER_ROOT_PREFIX)]
-        for entry in writer_roots:
-            remove_entry(entry)
-        for records in ("action-resident", "parked-records", "parked-stats"):
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(os.path.join(cache, records))
-        for directory in ("action", "action-scratch", "parked", "action-parked", "tmp"):
-            remove_children(os.path.join(cache, directory))
-    logged = False
-    while disk_shortfall() is not None:
-        sweep()
-        if drain.stop.is_set() or (why := disk_shortfall()) is None:
-            return
-        if not logged:
-            print(f"waiting for disk space before claiming: {why}", file=sys.stderr, flush=True)
-        try:
-            coordinator.report(tiers, worker)
-        except COORDINATOR_ERRORS as error:
-            if not logged:
-                print(f"reporting the host failed: {error}", file=sys.stderr)
-        logged = True
-        if drain.stop.wait(DISK_POLL_SECONDS):
-            return
-
-
-def full_disk(error: Exception) -> str | None:
-    """Why an action that failed in the worker with ``error`` failed for want of disk, or None if it didn't: the
-    error is ENOSPC, or the disk is short now (as when exec-action couldn't write its result record)."""
-    why = disk_shortfall()
-    if why is None and not (isinstance(error, OSError) and error.errno == errno.ENOSPC):
-        return None
-    return f"the worker's disk is full: {error}" + ("" if why is None else f"; {why}")
-
-
-def with_claim_fields(
-    record: str, deps_key: str | None, max_heap_mb: int, *, checkpoint_saves: bool, checkpoint_target: bool,
-    memory: telemetry.ActionMemory | None = None,
-) -> str:
-    """``record`` with the spec's ``deps-key`` added, when the worker read one, ``checkpoint-saves=false`` when the
-    spec saves no checkpoints, ``checkpoint-target=true`` when it is a checkpoint target, and, for a memory failure,
-    the ``max-heap-mb`` exec-action ran under, which tells the coordinator's memory lines whether retries ran under
-    the same cap. For an action that ran, ``memory`` adds its ``RssAnon`` cap as ``anon-cap-mb`` and, once sampled,
-    the process tree's peak as ``peak-anon-mb``."""
-    added = "" if deps_key is None else f"deps-key={deps_key}\n"
-    if memory is not None:
-        added += f"anon-cap-mb={memory.cap_mb}\n"
-        if (peak := memory.peak_mb()) is not None:
-            added += f"peak-anon-mb={peak}\n"
-    if not checkpoint_saves:
-        added += "checkpoint-saves=false\n"
-    if checkpoint_target:
-        added += "checkpoint-target=true\n"
-    if "failure=memory" in record.splitlines():
-        added += f"max-heap-mb={max_heap_mb}\n"
-    if not added:
-        return record
-    separator = "" if record.endswith("\n") else "\n"
-    return f"{record}{separator}{added}"
-
-
-def run_one(
-    coordinator: Coordinator,
-    args: argparse.Namespace,
-    releases: Releases,
-    protection: Protection,
-    claim: dict[str, Any],
-    phases: Phases,
-    *,
-    claimed: float | None = None,
-    reaper: runner.Reaper | None = None,
-) -> bool:
-    """Run one claimed action to its end, or until its lease is lost, and report it, adding its phases' time to
-    ``phases``. An error in the worker is reported for a retry and then raised, so that ``main`` waits before it
-    claims again. True when exec-action reported the remote cache ``unavailable``, or the worker gave the claim back
-    as ``declined`` because ECS refused to protect the task, after which ``main`` waits too. ``claimed`` is when the
-    claim's request was sent (``time.monotonic()``), by default now. With a ``reaper``, exec-action's work after its
-    result goes on there once it lets go of the action root."""
-    token = claim["attempt_token"]
-    spec = claim["spec_sha256"]
-    drain = coordinator.drain
-    releases = replace(releases, drain=drain)
-    # Coordinators before 0.14.80 don't name the batch.
-    batch = f" in batch {claim['batch_id']}" if "batch_id" in claim else ""
-    print(f"running {claim['theory']} ({claim['input_key']}){batch}", file=sys.stderr, flush=True)
-    with runner.Lease(coordinator, token, claim["lease_s"], protection, claimed=claimed).held(phases) as lease:
-        completed = False
-
-        def report(record: str) -> None:
-            """Completes the action once, even if posting it fails: the coordinator then retries it when the
-            worker claims again or the lease expires. The heartbeat goes on while the result is posted, so the lease
-            doesn't lapse while the coordinator restarts, and stops once it is: the token is spent then. Scale-in
-            protection stays on until exec-action exits."""
-            nonlocal completed
-            completed = True
-            lease.completing.set()
-            try:
-                with phases.timed("complete"):
-                    coordinator.complete(
-                        token,
-                        with_claim_fields(
-                            record, claim.get("deps_key"),
-                            runner.effective_max_heap(args, claim.get("max_heap_mb")),
-                            checkpoint_saves=claim.get("checkpoint_saves", True),
-                            checkpoint_target=claim.get("checkpoint_target", False), memory=lease.memory,
-                        ),
-                        claim["lease_s"],
-                    )
-            finally:
-                lease.done.set()
-
-        def given_back(record: str) -> str:
-            """``record`` for an action that ends unreported, or ``declined`` if ECS refused to protect the task: then
-            exec-action never started, and another worker takes the action at once, at no cost to it."""
-            refused = lease.refused if lease.enabled.is_set() else not lease.protected(phases)
-            return runner.declined_record(spec) if refused else record
-
-        try:
-            record = runner.execute(args, releases, lease, claim, phases, report, reaper=reaper)
-        except CacheUnavailable as error:
-            # The cache couldn't give the spec, as while it restarts: the action is retried without counting it.
-            if not completed:
-                report(given_back(runner.failed_record(spec, "unavailable", str(error))))
-            raise
-        except Exception as error:
-            # The coordinator retries the action now rather than when the lease expires. One the disk had no room
-            # for doesn't count as an attempt: the worker waits for space before it claims again, so it goes to
-            # another host.
-            if not completed:
-                full = full_disk(error)
-                report(given_back(
-                    runner.failed_record(spec, "internal")
-                    if full is None else runner.failed_record(spec, "unavailable", full)
-                ))
-            raise
-        if record is None:
-            return False
-        if not completed:
-            record = given_back(record)
-            report(record)
-        lines = record.splitlines()
-        return "failure=unavailable" in lines or "failure=declined" in lines
 
 
 def tier_list(text: str) -> list[str]:
@@ -397,8 +127,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--cache-limit-gb", required=True, type=int, help="holbuild exec-action --cache-limit-gb")
     parser.add_argument(
-        "--cache-min-free-gb", type=int, default=CACHE_MIN_FREE_GB,
-        help=f"holbuild exec-action --cache-min-free-gb, for actions and idle sweeps (default {CACHE_MIN_FREE_GB})",
+        "--cache-min-free-gb", type=int, default=runner.CACHE_MIN_FREE_GB,
+        help=f"holbuild exec-action --cache-min-free-gb, for actions and idle sweeps (default {runner.CACHE_MIN_FREE_GB})",
     )
     parser.add_argument("--tier", choices=("standard", "high"), default="standard")
     parser.add_argument(
@@ -553,7 +283,7 @@ def main() -> None:
             with open(config, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
                 out.write('header = "' + header + '"\n')
             releases = replace(releases, discovery_config=config)
-        sweep = functools.partial(sweep_cache, releases, args.cache_limit_gb, args.cache_min_free_gb)
+        sweep = functools.partial(runner.sweep_cache, releases, args.cache_limit_gb, args.cache_min_free_gb)
         reaper = runner.Reaper(drain, os.path.join(os.environ["HOLBUILD_CACHE"], "action.lock"))
         resources.callback(reaper.stop)
         def unprotect() -> None:
@@ -585,11 +315,11 @@ def main() -> None:
         idle_since: float | None = None
         while not drain.stop.is_set():
             with phases.timed("idle"):
-                wait_for_disk(drain, coordinator, tiers, args.name, sweep, reaper=reaper, before_wait=unprotect)
+                runner.wait_for_disk(drain, coordinator, tiers, args.name, sweep, reaper=reaper, before_wait=unprotect)
             if args.cooperate_dir is not None:
                 try:
                     with phases.timed("memory_wait"), drain.interruptible():
-                        wait_for_memory(args.cooperate_dir, charge, drain, while_waiting=waiting_for_memory)
+                        runner.wait_for_memory(args.cooperate_dir, charge, drain, while_waiting=waiting_for_memory)
                 except DrainStopped:
                     break
             if drain.stop.is_set():
@@ -625,7 +355,7 @@ def main() -> None:
                 nodes = client.refresh_cache_members(coordinator, membership, discovery_url, now)
                 releases = replace(releases, remote_cache=",".join(nodes))
             try:
-                unavailable = run_one(
+                unavailable = runner.run_one(
                     coordinator, args, releases, protection, claim, phases, claimed=started, reaper=reaper
                 )
             except Exception as error:  # noqa: BLE001  # run_one reported it where it could; the worker goes on
