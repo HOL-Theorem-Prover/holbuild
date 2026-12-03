@@ -22,9 +22,19 @@ class Protection:
         self.ecs_agent_uri = ecs_agent_uri
         # A failed clear or unanswered enable can leave the task's protection unknown.
         self.on: bool | None = False
+        self.blocked = False
         self.since = 0.0
         self.until = math.inf
         self.spells = command is None and ecs_agent_uri is not None
+
+    def reacquire(self) -> bool:
+        """After a deployment refusal, require a clear and a fresh grant before claiming."""
+        if self.blocked and self.on is not False:
+            return False
+        if not self.set(enabled=True, timeout=5) or (self.blocked and self.on is not True):
+            return False
+        self.blocked = False
+        return True
 
     def set(self, *, enabled: bool, timeout: float = 30) -> bool:
         """Return False only when ECS refuses to enable protection and no live window remains."""
@@ -56,10 +66,11 @@ class Protection:
                     blocked = isinstance(failure, dict) and failure.get("Reason") == "DEPLOYMENT_BLOCKED"
                     if self.on and time.monotonic() >= self.until:
                         self.on = False  # the window lapsed while this renewal was in flight
-                    if blocked and enabled and not self.on:
-                        print(f"ECS refused scale-in protection: {failure}", file=sys.stderr)
-                        self.on = False
-                        return False
+                    if blocked and enabled:
+                        self.blocked = True
+                        if not self.on:
+                            print(f"ECS refused scale-in protection: {failure}", file=sys.stderr)
+                            return False
                     raise ProtectionRefused(str(failure))
         except Exception as error:  # noqa: BLE001  # protection is best effort and must never stop an action
             print(f"setting scale-in protection to {enabled} failed: {error}", file=sys.stderr)
