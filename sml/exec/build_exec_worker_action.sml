@@ -28,14 +28,14 @@ local
        write = fn writer_root => fill_module_store remote writer_root tc wanted}
     end
 
-  fun deps_heap_phases {captured, captured_missing : unit -> {missing : int, cone : int} option,
+  fun deps_heap_phases {captured, captured_missing : unit -> int option, restored_missing,
                        discarded, preloaded, deps_loaded}
                        ({heap, entry, ...} : shared_restore) =
     let
       val missing =
-        if captured then Option.map #missing (captured_missing ())
+        if captured then captured_missing ()
         else if discarded then NONE
-        else Option.mapPartial heap_entry_missing entry
+        else Option.mapPartial restored_missing entry
       val kb = if preloaded orelse isSome heap then SOME (file_kb deps_loaded) handle OS.SysErr _ => NONE
                else NONE
       fun count name = Option.map (fn n => (name, LargeInt.fromInt n))
@@ -969,6 +969,29 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
     and build spec tc forced cutoff ahead pipelined =
       let
         val wanted = {deps = #deps spec, loads = #loads spec}
+        fun module_count_inputs () =
+          let
+            fun source {stem, target, ...} =
+              let
+                val path = in_root root stem
+                val installed = Resident.theory (!resident) path
+                val record = if isSome installed then installed
+                             else Option.mapPartial (fn records => Resident.theory records path) (!light_records)
+              in
+                Option.map (fn {source, ...} => stem ^ " " ^ target ^ " " ^ source) record
+              end
+            val deps = List.mapPartial source (#deps spec)
+          in
+            if length deps = length (#deps spec)
+            then SOME (List.mapPartial (fn LoadTheory name => SOME ("load=" ^ name) | _ => NONE) (#loads spec) @ deps)
+            else NONE
+          end
+        fun resident_cone () =
+          if Option.getOpt (Option.map (null o Resident.keys) (!light_records), true)
+          then cone_module_names root tc wanted
+          else NONE
+        fun infer_missing (ctx : shared_context) =
+          inferred_heap_missing tc (#heap_key ctx) module_count_inputs resident_cone
         fun set_write_modules () =
           if !HolbuildActionSandbox.child_completed andalso module_writer_supported tc
           then write_modules := SOME (module_writer remote tc wanted) else ()
@@ -1047,8 +1070,10 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                          preload; a failed install fails the action. *)
                       val install_failure = ref (NONE : exn option)
                       fun install () =
-                        (stop_preloaded (); install_light spec tc cutoff; true)
-                        handle e => (install_failure := SOME e; raise e)
+                        if Option.isSome (!light_records) then
+                          ((stop_preloaded (); install_light spec tc cutoff; true)
+                           handle e => (install_failure := SOME e; raise e))
+                        else false
                       val restored =
                         (restore_steps := [];
                          declining_heap := NONE;
@@ -1059,14 +1084,9 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                               (* A throwaway run only reads the host's records. *)
                               last_host (not (checkpoint_saves_enabled policy))
                               (fetch_heap_modules remote tc)
-                              (* A light action installs the module-naming files only
-                                 if it might decline this heap. *)
                               (fn found =>
                                  not (#check_only spec) andalso saves_progress policy andalso
-                                 (not (Option.isSome (!light_records)) orelse
-                                  not (may_decline_short_heap tc found) orelse
-                                  install ()) andalso
-                                 declines_short_heap root tc wanted found))
+                                 declines_short_heap root tc wanted install (infer_missing ctx) found))
                           before add_restore_steps ())
                          handle e => (add_restore_steps (); release_heap_decline (); raise e))
                     in
@@ -1081,14 +1101,17 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                   SOME {modules, ...} =>
                     (Option.map
                        (fn names => {missing = length (unstored_modules (map (Path.file o #2) modules) names),
-                                     cone = length names})
-                       (cone_module_names root tc wanted)
+                                     cone = length names, infer = SOME o heap_modules_missing names})
+                       (resident_cone ())
                      handle e => (warn ("theory modules not counted: " ^ General.exnMessage e); NONE))
                 | NONE => NONE
-
+            fun restored_missing text =
+              heap_entry_missing_with (fn text => Option.mapPartial (fn ctx => infer_missing ctx text) shared) text
+              handle e => (warn ("theory modules not counted: " ^ General.exnMessage e); NONE)
             fun heap_phases () =
               deps_heap_phases
-                {captured = isSome (!captured_deps_heap), captured_missing = captured_missing,
+                {captured = isSome (!captured_deps_heap), captured_missing = Option.map #missing o captured_missing,
+                 restored_missing = restored_missing,
                  discarded = !discarded_deps_heap, preloaded = !preloaded_deps_heap,
                  deps_loaded = deps_loaded_path (action_checkpoint_base checkpoint_root action) (#deps_key action)}
                 restored
