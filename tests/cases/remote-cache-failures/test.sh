@@ -10,15 +10,8 @@ source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmpdir"' EXIT
 project=$tmpdir/project
-mkdir -p "$project/src" "$tmpdir/tmp" "$tmpdir/shims"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "remote-cache-failures"
-
-[build]
-members = ["src"]
-TOML
+mkdir -p "$tmpdir/tmp" "$tmpdir/shims"
+write_simple_project "$project" remote-cache-failures
 for theory in A B C; do
   cat > "$project/src/${theory}Script.sml" <<SML
 Theory $theory
@@ -36,10 +29,7 @@ use_case_cache "$tmpdir/empty-cache"
 (cd "$project" && HOLBUILD_REMOTE_CACHE_URL= "$HOLBUILD_BIN" build ATheory) > "$tmpdir/empty.log" 2>&1
 require_grep 'ATheory built' "$tmpdir/empty.log"
 
-# Each failure gives one restore warning, and a miss none, with either client.
-# The curl command is a shim that records curl policy without relying on
-# network routing or wall-clock timing; libcurl talks to the fixture server,
-# told which status to answer GETs with, or to a closed port.
+# The curl shim records policy while libcurl uses real loopback requests.
 cat > "$tmpdir/shims/curl" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
