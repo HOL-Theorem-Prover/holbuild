@@ -253,7 +253,7 @@ fun heap_entry_missing text = Option.mapPartial Int.fromString (KV.find "missing
 fun short_heap_entry modules text =
   case heap_entry_missing text of
       SOME n => n >= module_writer_min_missing ()
-    | NONE => modules andalso not (List.exists (fn (role, _, _) => role = "module") (shared_manifest_entries text))
+    | NONE => modules andalso not (shared_manifest_has_blob "module" (fn _ => true) (shared_manifest_entries text))
 
 (* The index is advisory. Every checkpoint is validated on restore. *)
 val shared_index_header = "holbuild-shared-checkpoint-index-v1"
@@ -439,7 +439,8 @@ fun local_heap_modules_present store heap =
   List.all (fn (id, path) => TheoryActions.store_module_file store path andalso TheoryActions.module_file_id path = SOME id)
            (TheoryActions.saved_module_ids heap)
 
-(* The parent snapshots and checks the child's heap before trusting it in the host store. *)
+(* The parent snapshots and checks the child's heap before trusting it.
+   Lease the marker and verified bytes through publication and sibling restore, including across mounts. *)
 fun stage_deps_heap ({store, heap_key, deps_key, deps_loaded, base_state, module_store, ...} : shared_context) attempt =
   case (!TheoryActions.captured_deps_heap, !TheoryActions.captured_heap_modules) of
       (SOME sha, SOME _) =>
@@ -1106,7 +1107,8 @@ fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
               not (lost andalso names_lost text) andalso found <> poisoned andalso
               not (complete andalso (short_heap_entry (#modules ctx) text handle Base.Error _ => false))
       end
-    (* Spines share files. Memoize hashes without assuming a restored file is unchanged. *)
+    (* A restored state still linked to the store keeps its old hash.
+       Saving replaces the link, leaving the store blob immutable. *)
     fun linked path =
       let val st = Posix.FileSys.lstat path
       in Posix.FileSys.ST.isLink st orelse Posix.FileSys.ST.nlink st > 1 end
