@@ -108,7 +108,7 @@ worker() {
   local name=$1 slot=$2
   shift 2
   mount_slot "$slot"
-  remote_url=$url run_exec_action_worker "$name" "$root" "$spec" "$PWD" --share-heaps "$@"
+  run_exec_action_worker "$name" "$root" "$spec" "$PWD" --share-heaps "$@"
   unmount_slot "$slot"
 }
 

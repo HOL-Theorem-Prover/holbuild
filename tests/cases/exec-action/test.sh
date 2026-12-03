@@ -87,15 +87,7 @@ structure TextIO = struct
 end
 SML
 
-# Each worker has its own cwd to model a separate container.
-worker() {
-  local name=$1 spec=$2
-  shift 2
-  local cache=$tmpdir/worker-$name cwd=$tmpdir/cwd-$name
-  link_hol_toolchain_cache "$cache"
-  mkdir -p "$cwd"
-  run_exec_action_worker "$name" "$cache" "$spec" "$cwd" "$@"
-}
+worker() { run_exec_action_in_worker_dir "$@"; }
 
 expect() {
   expect_exec_action "$1" "$2" holbuild-action-result-v1 ${3+"${@:3}"}

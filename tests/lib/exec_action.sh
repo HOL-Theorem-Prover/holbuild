@@ -28,18 +28,13 @@ wait_for_exec_action_marker() {
   return 1
 }
 
-exec_action_in_worker_dir() {
+run_exec_action_in_worker_dir() {
   local name=$1 spec=$2
   shift 2
-  local cache=$tmpdir/worker-$name
+  local cache=$tmpdir/worker-$name cwd=$tmpdir/cwd-$name
   link_hol_toolchain_cache "$cache"
-  mkdir -p "$tmpdir/cwd-$name"
-  (cd "$tmpdir/cwd-$name" && exec_action_worker "$name" "$cache" "$spec" "$@")
-}
-
-run_exec_action_in_worker_dir() {
-  worker_status=0
-  exec_action_in_worker_dir "$@" || worker_status=$?
+  mkdir -p "$cwd"
+  run_exec_action_worker "$name" "$cache" "$spec" "$cwd" "$@"
 }
 
 expect_exec_action_exit() {

@@ -93,7 +93,6 @@ export_t() {
   [[ -n "$spec" ]] || { cat "$batch" >&2; exit 1; }
 }
 
-
 # record CACHE: the failed-prefix record on host CACHE, if any.
 record() {
   local found

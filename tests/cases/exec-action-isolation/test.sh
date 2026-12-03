@@ -16,7 +16,7 @@ start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 use_case_cache "$tmpdir/client"
 project=$tmpdir/project
 mkdir -p "$project/src"
-cat > "$tmpdir/project/holproject.toml" <<TOML
+cat > "$project/holproject.toml" <<TOML
 $(write_schema2_prelude)
 [project]
 name = "isolation"
@@ -27,7 +27,7 @@ printf 'user = "sentinel:credential"\n' > "$tmpdir/cache.curl"
 chmod 600 "$tmpdir/cache.curl"
 # A remote action's child gets a home and temporary directory of its own in
 # the action root, and none of the worker's credentials.
-cat > "$tmpdir/project/src/IsolatedScript.sml" <<'SML'
+cat > "$project/src/IsolatedScript.sml" <<'SML'
 Theory Isolated
 Ancestors bool
 
@@ -44,7 +44,7 @@ Proof
 QED
 SML
 # A directory without owner access doesn't survive the action's cleanup.
-cat > "$tmpdir/project/src/LockedScript.sml" <<'SML'
+cat > "$project/src/LockedScript.sml" <<'SML'
 Theory Locked
 Ancestors bool
 

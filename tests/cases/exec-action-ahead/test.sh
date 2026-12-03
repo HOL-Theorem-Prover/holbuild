@@ -143,7 +143,10 @@ write_action_theorem "$project" Z 'X Y' z_thm 'simp[]'
 
 declare -A worker_pid
 worker_start() {
-  exec_action_in_worker_dir "$@" &
+  (
+    run_exec_action_in_worker_dir "$@"
+    exit "$worker_status"
+  ) &
   worker_pid[$1]=$!
   background+=("$!")
 }

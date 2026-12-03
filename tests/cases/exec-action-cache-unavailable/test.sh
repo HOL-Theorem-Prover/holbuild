@@ -42,10 +42,7 @@ export HOLBUILD_TEST_CACHE_RETRY_DELAYS=
 
 worker() {
   local name=$1 url=${2:-$remote_url}
-  local cache=$tmpdir/worker-$name
-  link_hol_toolchain_cache "$cache"
-  mkdir -p "$tmpdir/cwd-$name"
-  remote_url=$url run_exec_action_worker "$name" "$cache" "$spec" "$tmpdir/cwd-$name"
+  remote_url=$url run_exec_action_in_worker_dir "$name" "$spec"
 }
 
 expect() {
