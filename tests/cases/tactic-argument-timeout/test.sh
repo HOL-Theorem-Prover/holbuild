@@ -13,15 +13,7 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-write_schema2_prelude > "$project/holproject.toml"
-cat >> "$project/holproject.toml" <<'TOML'
-[project]
-name = "tactic-argument-timeout"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" tactic-argument-timeout
 
 # A finite delay keeps a broken implementation from hanging the test runner.
 # Construction prints a marker so we can distinguish the outer expression

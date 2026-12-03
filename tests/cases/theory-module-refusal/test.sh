@@ -6,6 +6,8 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 # Two branches differ in the type of A's constant c, which B doesn't use:
 # C, on B, uses c, and its .dat file is the same on both, so its module's
@@ -25,25 +27,9 @@ trap '[[ ! -d $tmpdir/writer ]] || { touch "$tmpdir/writer/release"; sleep 1; }
       [[ -z $server_pid ]] || kill "$server_pid" 2>/dev/null; cleanup_temp_dir "$tmpdir"' EXIT
 use_case_cache "$tmpdir/cache"
 project=$tmpdir/project
-mkdir -p "$project/src"
-write_schema2_prelude > "$project/holproject.toml"
-cat >> "$project/holproject.toml" <<'TOML'
-[project]
-name = "module-refusal"
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" module-refusal
 set_a() { printf 'Theory A\nAncestors bool\n\nDefinition c_def:\n  c (x:%s) = T\nEnd\n' "$1" > "$project/src/AScript.sml"; }
-cat > "$project/src/BScript.sml" <<'SML'
-Theory B
-Ancestors A
-
-Theorem b_thm:
-  T
-Proof
-  REWRITE_TAC []
-QED
-SML
+write_action_theorem "$project" B A b_thm 'REWRITE_TAC []'
 cat > "$project/src/CScript.sml" <<'SML'
 Theory C
 Ancestors B
@@ -209,11 +195,10 @@ SML
 # A worker sharing heaps runs an edited D: its parent shares no deps heap
 # that requires C's refused module, which the preload couldn't release
 # (FAILS=1), and shares one that doesn't.  The child goes on either way.
-# spec_d NAME: the spec of D, edited, on the current branch, in NAME.spec.
 spec_d() {
   printf '\n(* %s *)\n' "$1" >> "$project/src/DScript.sml"
-  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload DTheory) > "$tmpdir/$1.batch"
-  awk '$1 == "action" && $5 == "module-refusal:DTheory" { print $4 }' "$tmpdir/$1.batch" > "$tmpdir/$1.spec"
+  exec_action_client action-spec --upload DTheory > "$tmpdir/$1.batch"
+  action_field "$tmpdir/$1.batch" module-refusal:DTheory 4 > "$tmpdir/$1.spec"
   [[ -s "$tmpdir/$1.spec" ]] || { echo "D has no action: $(cat "$tmpdir/$1.batch")" >&2; exit 1; }
 }
 # run_d NAME FAILS [unshared [MIN]]: runs NAME.spec on the worker; MIN,
@@ -222,8 +207,7 @@ run_d() {
   local name=$1 share=(--share-heaps)
   [[ ${3:-} != unshared ]] || share=()
   HOLBUILD_TEST_RELEASE_MODULE_FAILS=$2 HOLBUILD_TEST_MODULE_MIN_MISSING=${4:-} \
-    "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$(cat "$tmpdir/$name.spec")" \
-    ${share[@]+"${share[@]}"} --cache-limit-gb 1000 --result "$tmpdir/$name.result" > "$tmpdir/$name.log" 2>&1 ||
+    exec_action_worker "$name" "$HOLBUILD_CACHE" "$(cat "$tmpdir/$name.spec")" ${share[@]+"${share[@]}"} ||
     { cat "$tmpdir/$name.log" "$tmpdir/$name.result" >&2; exit 1; }
   require_grep '^status=built$' "$tmpdir/$name.result"
 }
@@ -302,7 +286,6 @@ rm "$c2_path"
 { grep -rlE -- '^blob=[0-9a-f]+ file [^ ]*-C2-[0-9a-f]+\.pmo$' "$tmpdir/remote/ac" || true; } | xargs -r rm --
 rm -rf "$HOLBUILD_CACHE/checkpoint-store" "$HOLBUILD_CACHE/checkpoints" "$tmpdir/writer"
 mkdir "$tmpdir/writer"
-# wait_for FILE PID: until FILE exists, while PID runs.
 wait_for() {
   for _ in {1..6000}; do
     [[ -e $1 ]] && return
