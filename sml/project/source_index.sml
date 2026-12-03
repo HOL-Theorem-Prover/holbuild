@@ -386,8 +386,6 @@ val observed_dirs : (string * string * HolbuildStatCache.ident option * string l
 fun observe_dir package path stamp entries =
   observed_dirs := (package, path, stamp, entries) :: !observed_dirs
 
-(* Why PATH can't be a holbuild_extra_outputs declaration, if it can't: it
-   names a fixed file under the declaring script's directory. *)
 fun extra_output_decl_problem path =
   let
     val components = String.tokens (fn c => c = #"/" orelse c = #"\\") path
@@ -415,9 +413,6 @@ fun declaration_entries path =
   handle IO.Io _ => raise Error ("cannot read " ^ path)
        | HolbuildDependencies.Error _ => []
 
-(* What discovery saw at an observed PATH: a directory's classified entries,
-   or the extra outputs a theory file declares, which decide whether its
-   package's extra-output sources are the package's. *)
 fun observed_entries path = if is_dir path then classified_entries path else declaration_entries path
 
 fun observe_declarations package path =
@@ -558,11 +553,7 @@ fun member_contains member path =
 
 fun scan_key name source_root = name ^ "\000" ^ source_root
 
-(* A dependency's extra-output root holds what its theories wrote from one
-   source of the package, whose identity is recorded beside it: its snapshot
-   and retrieval, and where its sources are.  Once that changes, as with a
-   new pin or an override, those files may be stale even where a theory
-   still declares their paths. *)
+(* A pin or override can invalidate the files even if their declarations still match. *)
 fun extra_output_root_identity package =
   let
     val provenance = HolbuildProject.package_provenance package
@@ -583,7 +574,7 @@ fun extra_output_root_current package root =
   (SOME (HolbuildFileUtil.read_text (extra_output_root_marker root))
    handle IO.Io _ => NONE) = SOME (extra_output_root_identity package)
 
-fun prevalidate_package package =
+fun package_source_scan package =
   let
     val name = HolbuildProject.package_name package
     val package_id = source_graph_package_id package
@@ -597,11 +588,8 @@ fun prevalidate_package package =
     val members =
       map (fn member => HolbuildProject.abs_under source_root member)
         (HolbuildProject.package_members package)
-    fun scan_existing (member, sources) =
-      if is_dir member orelse is_readable member then
-        scan_member name package_id source_root artifact_root policies generated_paths
-          excludes exclude_globs (member, sources)
-      else sources
+    fun scan_from root =
+      scan_member name package_id root artifact_root policies generated_paths excludes exclude_globs
     fun declared_output (output, sources) =
       let
         val path = HolbuildProject.abs_under source_root output
@@ -610,13 +598,26 @@ fun prevalidate_package package =
         if not (List.exists (fn member => member_contains member path) members) orelse
            excluded excludes exclude_globs rel then sources
         else
-          case classify name package_id source_root artifact_root policies
-                          generated_paths path of
+          case classify name package_id source_root artifact_root policies generated_paths path of
               NONE => sources
             | SOME source => source :: sources
       end
+    fun add_generated sources = List.foldl declared_output sources generated_paths
+  in
+    {name = name, source_root = source_root, policies = policies, generators = generators,
+     generated_paths = generated_paths, members = members, scan_from = scan_from, add_generated = add_generated}
+  end
+
+fun prevalidate_package package =
+  let
+    val {name, source_root, policies, generators, members, scan_from, add_generated, ...} =
+      package_source_scan package
+    val scan_tree_member = scan_from source_root
+    fun scan_existing (member, sources) =
+      if is_dir member orelse is_readable member then scan_tree_member (member, sources)
+      else sources
     val existing = List.foldl scan_existing [] members
-    val candidates = List.foldl declared_output existing generated_paths
+    val candidates = add_generated existing
     (* A dependency's targets may also be under its extra-output root, which
        discovery creates and scans, and checks its policies against. *)
     val _ =
@@ -631,7 +632,6 @@ fun prevalidate_package package =
     else NONE
   end
 
-(* Scans of the packages discovery may reuse, keyed by scan_key. *)
 fun prevalidate_graph graph =
   (observed_dirs := [];
    List.mapPartial prevalidate_package (HolbuildProjectGraph.packages graph))
@@ -654,8 +654,6 @@ fun deduplicate_sources sources =
     kept
   end
 
-(* The package-relative paths a theory script declares as extra outputs; []
-   for other sources. *)
 fun script_extra_outputs (script : source) =
   let val dir = Path.dir (normalize_path (#relative_path script))
   in
@@ -684,54 +682,23 @@ fun declared_extra_outputs (scripts : source list) rels =
 
 fun discover_package scans package =
   let
-    val name = HolbuildProject.package_name package
-    val package_id = source_graph_package_id package
-    val source_root = HolbuildProject.package_root package
-    val artifact_root = HolbuildProject.package_artifact_root package
-    val policies = HolbuildProject.package_action_policies package
-    val generated_paths =
-      List.concat
-        (map HolbuildProject.generator_outputs
-          (HolbuildProject.package_generators package))
-    val excludes = HolbuildProject.package_excludes package
-    val exclude_globs = HolbuildProject.package_exclude_globs package
-    val members =
-      map (fn member => HolbuildProject.abs_under source_root member)
-        (HolbuildProject.package_members package)
+    val {name, source_root, policies, generated_paths, members, scan_from, add_generated, ...} =
+      package_source_scan package
+    val scan_tree_member = scan_from source_root
     fun generated_under member =
       List.exists
         (fn output => member_contains member (HolbuildProject.abs_under source_root output))
         generated_paths
     fun scan_existing (member, sources) =
-      if is_dir member orelse is_readable member then
-        scan_member name package_id source_root artifact_root policies generated_paths
-          excludes exclude_globs (member, sources)
-      else if generated_under member then sources
-      else scan_member name package_id source_root artifact_root policies generated_paths
-             excludes exclude_globs (member, sources)
-    fun declared_output (output, sources) =
-      let
-        val path = HolbuildProject.abs_under source_root output
-        val rel = relative_path source_root path
-      in
-        if not (List.exists (fn member => member_contains member path) members) orelse
-           excluded excludes exclude_globs rel then sources
-        else
-          case classify name package_id source_root artifact_root policies generated_paths path of
-              NONE => sources
-            | SOME source => source :: sources
-      end
+      if is_dir member orelse is_readable member orelse not (generated_under member) then
+        scan_tree_member (member, sources)
+      else sources
     val existing =
       case (generated_paths, List.find (fn (k, _) => k = scan_key name source_root) scans) of
           ([], SOME (_, scanned)) => scanned
         | _ => List.foldl scan_existing [] members
-    val tree_sources =
-      deduplicate_sources (List.foldl declared_output existing generated_paths)
-    (* A dependency's theories write their extra outputs under its extra-output
-       root, which mirrors the package layout (see
-       HolbuildProject.package_extra_output_root).  The SML sources there are
-       the package's own, at the same relative paths, in place of any copy in
-       its source tree. *)
+    val tree_sources = deduplicate_sources (add_generated existing)
+    (* An admitted extra-output source shadows the same path in the package tree. *)
     val overlay =
       case HolbuildProject.package_extra_output_root package of
           NONE => []
@@ -742,12 +709,11 @@ fun discover_package scans package =
             if not (extra_output_root_current package root) then []
             else
             let
-              fun scan (member, acc) =
+              val scan_overlay_member = scan_from root
+              fun scan_overlay (member, acc) =
                 let val path = HolbuildProject.abs_under root member
                 in
-                  if is_dir path orelse is_readable path then
-                    scan_member name package_id root artifact_root policies generated_paths
-                      excludes exclude_globs (path, acc)
+                  if is_dir path orelse is_readable path then scan_overlay_member (path, acc)
                   else (observe_existing_ancestor path; acc)
                 end
               (* A producer may make the member's directory later, which a
@@ -761,17 +727,11 @@ fun discover_package scans package =
                   else observe_existing_ancestor parent
                 end
               val found =
-                deduplicate_sources (List.foldl scan [] (HolbuildProject.package_members package))
-              val rels = map (fn (output : source) => normalize_path (#relative_path output)) found
+                deduplicate_sources (List.foldl scan_overlay [] (HolbuildProject.package_members package))
               fun rel_of (source : source) = normalize_path (#relative_path source)
-              (* The root outlives pin and override changes, so only what a
-                 theory of the package declares now counts, including a theory
-                 another theory generated there, in place of its tree copy. *)
-              (* The theories that decide admissions: the tree's, each in
-                 place of its admitted overlay copy.  An admitted theory may
-                 admit more, and a replaced one may admit less, so the
-                 admissions are recomputed until they settle, at most once
-                 per candidate, or it is an error. *)
+              val rels = map rel_of found
+              (* Only outputs declared by current theories count. An admitted theory can
+                 replace its tree copy and change those declarations, so iterate to a fixed point. *)
               fun scripts_with admitted =
                 let val generated = List.filter (fn (output : source) => #kind output = TheoryScript) admitted
                 in
@@ -848,7 +808,6 @@ fun package_inventory package sources : package_inventory =
      extra_inputs = List.concat (map node_extra_inputs nodes)}
   end
 
-(* The discovery that found SOURCES, in their order, over PACKAGES. *)
 fun restored_discovery packages sources : discovery =
   {inventories =
      map (fn package =>
@@ -923,9 +882,6 @@ fun root_candidate_paths source_root root =
     [relative_path source_root exact, relative_path source_root sml]
   end
 
-(* A concrete root names a source of its own package either by logical name
-   (`MainTheory`) or by package-relative path (`src/MainScript.sml`, with the
-   `.sml` extension optional). *)
 fun source_matches_root package root =
   let
     val name = HolbuildProject.package_name package
