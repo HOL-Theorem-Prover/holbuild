@@ -2881,122 +2881,6 @@ fun buildhol holdir maxheap jobs args =
     print (holdir ^ "\n")
   end
 
-fun exec_action_command maxheap jobs args =
-  let
-    fun gb label text =
-      case Int.fromString text of
-          SOME n => if n >= 0 then IntInf.fromInt n * 1073741824
-                    else raise Error (label ^ " must be a non-negative integer")
-        | NONE => raise Error (label ^ " must be a non-negative integer")
-    val sweep_only = ref false
-    val pipeline = ref false
-    val last_host = ref false
-    val answer_before_upload = ref false
-    val deps_heap_only = ref false
-    val args = Options.split_switches
-      [("--sweep-only", sweep_only), ("--pipeline", pipeline), ("--last-host", last_host),
-       ("--answer-before-upload", answer_before_upload), ("--share-deps-heap", deps_heap_only)] args
-    val ahead_parents = ref []
-    val checkout = ref (NONE : string option)
-    fun ahead_parent text =
-      case String.fields (fn c => c = #":") text of
-          [input_key, spec_sha256] =>
-            if input_key <> "" andalso spec_sha256 <> "" then {input_key = input_key, spec_sha256 = spec_sha256}
-            else raise Error ("--ahead-parent takes INPUT_KEY:SPEC-SHA256, not " ^ text)
-        | _ => raise Error ("--ahead-parent takes INPUT_KEY:SPEC-SHA256, not " ^ text)
-    fun take_ahead () (name, value, _) =
-      case (name, value) of
-          ("--ahead-parent", NONE) =>
-            Options.ReadValue ("--ahead-parent requires INPUT_KEY:SPEC-SHA256", fn text =>
-              let val parent = ahead_parent text
-              in
-                if List.exists (fn {input_key, ...} => input_key = #input_key parent) (!ahead_parents)
-                then raise Error ("--ahead-parent names " ^ #input_key parent ^ " twice")
-                else ahead_parents := parent :: !ahead_parents
-              end)
-        | ("--ahead-wait-seconds", NONE) =>
-            Options.ReadValue ("--ahead-wait-seconds requires N", fn n =>
-              HolbuildBuildExec.ahead_wait_limit :=
-                Time.fromSeconds (IntInf.fromInt (Options.positive_int "--ahead-wait-seconds" n)))
-        | ("--checkout", NONE) => Options.ReadValue ("--checkout requires ID", fn id => checkout := SOME id)
-        | _ => Options.Keep ()
-    val (_, remaining) = Options.split_options take_ahead () args
-
-    val spec = ref NONE
-    val result = ref NONE
-    val spec_file = ref NONE
-    val limit = ref NONE
-    val reserve = ref NONE
-    val floor = ref 0
-    val share = ref (!deps_heap_only)
-    fun parse () (name, value, arg) =
-      case (name, value) of
-          ("--result", NONE) => Options.ReadValue ("--result requires FILE", fn file => result := SOME file)
-        | ("--spec-file", NONE) => Options.ReadValue ("--spec-file requires FILE", fn file => spec_file := SOME file)
-        | ("--cache-limit-gb", NONE) =>
-            Options.ReadValue ("--cache-limit-gb requires N", fn n => limit := SOME (gb "--cache-limit-gb" n))
-        | ("--cache-reserve-gb", NONE) =>
-            Options.ReadValue ("--cache-reserve-gb requires N", fn n => reserve := SOME (gb "--cache-reserve-gb" n))
-        | ("--cache-min-free-gb", NONE) =>
-            Options.ReadValue ("--cache-min-free-gb requires N", fn n => floor := gb "--cache-min-free-gb" n)
-        | ("--share-heaps", NONE) => Options.set_flag share
-        | _ =>
-            if String.isPrefix "-" arg then raise Error ("unknown exec-action option: " ^ arg)
-            else if Option.isSome (!spec) then raise Error "exec-action takes one SPEC-SHA256"
-            else (spec := SOME arg; Options.Consume ())
-    val _ = Options.split_options parse () remaining
-
-    val _ =
-      if !deps_heap_only andalso List.exists (fn arg => arg = "--share-heaps") args then
-        raise Error "exec-action takes --share-heaps or --share-deps-heap, not both"
-      else ()
-    val cache_cap =
-      case !limit of
-          SOME limit =>
-            {limit_bytes = limit, reserve_bytes = Option.getOpt (!reserve, limit div 10), min_free_bytes = !floor}
-        | NONE => raise Error "exec-action requires --cache-limit-gb N"
-    val _ =
-      if not (!sweep_only) then ()
-      else if Option.isSome (!spec) then raise Error "exec-action --sweep-only takes no SPEC-SHA256"
-      else
-        (HolbuildBuildExec.sweep_worker_cache cache_cap;
-         TextIO.flushOut TextIO.stdErr;
-         Posix.Process.exit 0w0)
-    val spec = case !spec of SOME s => s | NONE => raise Error "exec-action requires SPEC-SHA256"
-    fun toolchain {git, rev, kernel = _} =
-      let
-        val _ = HolbuildActionSandbox.require_trusted_repository {git = git, rev = rev}
-                handle HolbuildActionSandbox.Rejected msg =>
-                  raise HolbuildBuildExec.ActionFailed (HolbuildBuildExec.SpecRejected, msg)
-        (* Every worker must run the published archive's bytes, so a build
-           whose own publish lost is replaced by the stored archive. *)
-        val _ = HolbuildHolSharedCache.adopt_published_archive := true
-        val kernel_variant = HolbuildHolToolchainConfig.StandardKernel
-        val holdir = HolbuildHolSharedCache.ensure_built_with_kernel jobs
-                       {git = git, rev = rev, kernel_variant = kernel_variant}
-        val tc = {holdir = holdir, maxheap = maxheap, kernel_variant = kernel_variant}
-      in
-        configure_analyser_for_toolchain tc; tc
-      end
-    (* Errors outside the action must remain retryable. *)
-    val code =
-      (HolbuildRemoteCacheConfig.setup_client ();
-       HolbuildBuildExec.exec_action
-         {spec_sha256 = spec, spec_file = !spec_file, result_file = !result, cache_cap = cache_cap, share_heaps = !share,
-          deps_heap_only = !deps_heap_only,
-          toolchain = toolchain, ahead_parents = rev (!ahead_parents), pipeline = !pipeline,
-          last_host = !last_host, checkout = !checkout, answer_before_upload = !answer_before_upload})
-      handle e =>
-        (HolbuildStatus.message_stderr
-           ("holbuild: exec-action failed: " ^
-            Option.getOpt (build_iteration_error_message e, General.exnMessage e) ^ "\n");
-         3)
-  in
-    TextIO.flushOut TextIO.stdOut;
-    TextIO.flushOut TextIO.stdErr;
-    Posix.Process.exit (Word8.fromInt code)
-  end
-
 fun removed_legacy_proof_step_build_arg arg =
   arg = "--goalfrag" orelse arg = "--goalfrag-plan" orelse String.isPrefix "--goalfrag-plan=" arg
 
@@ -3023,7 +2907,7 @@ fun dispatch_with_options {holdir, source_dir, cache_dir, remote_cache, jobs, ma
      | "buildhol" :: rest => buildhol holdir maxheap jobs rest
      | "exec-action" :: rest =>
          (reject_json "exec-action"; reject_holdir holdir;
-          exec_action_command maxheap jobs rest)
+          HolbuildCliExecAction.run build_iteration_error_message maxheap jobs rest)
      | "goalfrag-plan" :: _ => raise Error "goalfrag-plan has been removed; use execution-plan THEORY:THEOREM"
      | "context" :: rest =>
          let val tc = context_toolchain_for (parse_kernel_variant "context" rest) holdir maxheap
