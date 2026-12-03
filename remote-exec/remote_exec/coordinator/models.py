@@ -1,6 +1,7 @@
 """The coordinator's settings and data records."""
 
 import asyncio
+import heapq
 import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -431,10 +432,15 @@ class RankEntry(NamedTuple):
         return self.batch_id, self.tier
 
 
+class BuildCharge(NamedTuple):
+    entry: RankEntry
+    theory: str | None
+    sibling_restore: tuple[RankEntry, RankEntry] | None
+
+
 @dataclass
 class Ranking:
-    """The running batches with ready build actions, as CLAIM_CANDIDATES ranks them, read at ``at``: a heap of
-    RankEntry, the batches and tiers it ranked, and those found without an unlocked ready action since."""
+    """The shared build-candidate heap and its snapshot metadata."""
 
     at: float
     forgotten: int  # Coordinator.rankings_forgotten when it was read
@@ -442,12 +448,59 @@ class Ranking:
     ranked: set[tuple[UUID, str]]  # the batches and tiers it ranked
     exhausted: set[tuple[UUID, str]]
     running_priority: int  # running builds of batches of a positive priority, and the claims of them since the read
-    # The theory of each batch and tier's first ready build, until a claim from it makes that unknown.
+    # The first ready build's metadata is unknown once a claim takes its place.
     theories: dict[tuple[UUID, str], str]
-    # The (critical depth, descendants) of each batch and tier's first ready build, until a claim from it makes
-    # that unknown.
     depths: dict[tuple[UUID, str], tuple[int, int]]
-    capped: bool = False  # see Coordinator._cap_priorities
+    capped: bool = False
+
+    def replace_entry(self, entry: RankEntry, by: RankEntry) -> None:
+        if self.capped:
+            by = by._replace(neg_priority=0)
+        # Match without priority, which a concurrent claim may have capped.
+        for i, current in enumerate(self.heap):
+            if current[1:] == entry[1:]:
+                self.heap[i] = by
+                heapq.heapify(self.heap)
+                return
+
+    def cap_priorities(self, priority_cap: int) -> None:
+        if self.capped or self.running_priority < priority_cap:
+            return
+        self.capped = True
+        self.heap[:] = [entry._replace(neg_priority=0) for entry in self.heap]
+        heapq.heapify(self.heap)
+
+    def charge_build(
+        self, entry: RankEntry, key: tuple[UUID, str], now: datetime, priority_cap: int,
+    ) -> BuildCharge:
+        heapq.heappush(self.heap, entry._replace(running=entry.running + 1, claimed=True, last_claimed=now))
+        # Both tiers of one batch share its running count for fair ranking.
+        sibling = next(
+            (e for e in self.heap if e.batch_id == entry.batch_id and e.tier != entry.tier and e.key not in self.exhausted),
+            None,
+        )
+        sibling_restore = None
+        if sibling is not None:
+            counted = sibling._replace(running=sibling.running + 1, claimed=True, last_claimed=now)
+            self.replace_entry(sibling, counted)
+            sibling_restore = (counted, sibling)
+        theory = self.theories.pop(key, None)
+        self.depths.pop(key, None)
+        if entry.neg_priority != 0:
+            self.running_priority += 1
+            self.cap_priorities(priority_cap)
+        return BuildCharge(entry, theory, sibling_restore)
+
+    def restore_build_theory(self, charge: BuildCharge) -> None:
+        if charge.theory is not None:
+            self.theories.setdefault(charge.entry.key, charge.theory)
+
+    def uncharge_build(self, charge: BuildCharge) -> None:
+        # A miss releases the priority slot. The ranking's cap lasts until its next read.
+        if charge.entry.neg_priority != 0:
+            self.running_priority -= 1
+        if charge.sibling_restore is not None:
+            self.replace_entry(*charge.sibling_restore)
 
 
 @dataclass(frozen=True)
@@ -509,11 +562,7 @@ class Competitor(NamedTuple):
 
 @dataclass(frozen=True)
 class Contention:
-    """A claim contention line (see Coordinator._contention), as the claim saw it, but for its batches'
-    waiting-ahead counts, which are read once the claim's lease commits: why it is logged, the claiming host and
-    worker, the tier, how long the build was ready, the claimed build and its best competitor as (batch, theory,
-    priority, running, critical depth, tier), the ranking's builds of a positive priority running and whether it was
-    capped when the claim chose, and the kept hosts' headroom."""
+    """Claim-time snapshot. Waiting-ahead counts are read after the lease commits."""
 
     reasons: str
     host: str
