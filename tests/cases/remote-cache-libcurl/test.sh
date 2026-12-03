@@ -11,7 +11,7 @@ source "$SCRIPT_DIR/../../lib/exec_action.sh"
 tmpdir=$(make_temp_dir)
 ring_server_pids=()
 cleanup() {
-  cleanup_pids TERM "${server_pid:-}" "${tls_server_pid:-}" "${ring_server_pids[@]}"
+  cleanup_pids TERM "${server_pid:-}" "${tls_server_pid:-}" ${ring_server_pids[@]+"${ring_server_pids[@]}"}
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -29,7 +29,7 @@ read_server_port() {
   cat "$port_file"
 }
 
-# HTTP/1.1 keeps the connection open between requests.
+# HTTP/1.1 keeps connections open for reuse. The slow, trickle and gated routes exercise stalled and active transfers.
 cat > "$tmpdir/server.py" <<'PY'
 import base64
 import http.server

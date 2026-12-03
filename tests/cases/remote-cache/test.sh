@@ -21,7 +21,7 @@ stop_remote_cache_server() {
 
 cleanup() {
   local pid
-  for pid in "${background_pids[@]}"; do
+  for pid in ${background_pids[@]+"${background_pids[@]}"}; do
     kill "$pid" 2>/dev/null || true
   done
   stop_remote_cache_server
@@ -270,6 +270,7 @@ assert_remote_proof_timeout 180.0
 # The cache still serves the weak entry after the store has replaced it.
 strong_ac=$(basename "$(remote_theory_action_path)")
 cp "$weak_action" "$remote_control/ac-stale-$strong_ac"
+# Count only revalidation requests from this build.
 rm -f "$remote_control/no-cache-gets"
 revalidated_log=$tmpdir/revalidated.log
 run_traced_build "$first" "$first_cache" \
@@ -592,8 +593,7 @@ if [[ $(action_put_count) != 6 ]]; then
 fi
 assert_server_action_paths
 
-# Two real cache servers, with independent stores and failure controls, exercise
-# the same ring through libcurl and the command fallback.
+# Four nodes with independent stores exercise the same ring through both transports.
 stop_remote_cache_server
 ring_dir=$tmpdir/ring
 ring_urls=()
