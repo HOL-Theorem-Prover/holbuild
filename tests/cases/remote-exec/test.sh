@@ -6,16 +6,17 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
+# shellcheck source=../../lib/remote_exec.sh
+source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 
 # build --remote-exec against a stub coordinator whose "workers" run each
 # action with exec-action, sharing only the remote cache with the client.
 
 tmpdir=$(make_temp_dir)
 cleanup() {
-  for pid in ${server_pid:-} ${coordinator_pid:-} ${ring_server_pid:-}; do
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-  done
+  cleanup_pids TERM "${server_pid:-}" "${coordinator_pid:-}" "${ring_server_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -117,51 +118,17 @@ done
 [[ ! -e "$state/failed-batch" ]]
 SH
 chmod +x "$tmpdir/run-batch"
-python3 "$SCRIPT_DIR/../../fixtures/remote_exec_coordinator.py" \
-  "$state/port" "$state" "$tmpdir/run-batch" &
-coordinator_pid=$!
-for _ in {1..100}; do
-  [[ -s "$state/port" ]] && break
-  sleep 0.01
-done
-coordinator="http://127.0.0.1:$(< "$state/port")"
-# Nothing listens here.
+start_stub_coordinator "$state" "$tmpdir/run-batch"
 unreachable="http://127.0.0.1:9"
 # Four quick retries rather than the production schedule's minutes.
 export HOLBUILD_TEST_RETRY_DELAYS=0,0,0,0
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rx"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" rx
 write_theories() {
   local stamp=$1
-  cat > "$project/src/AScript.sml" <<SML
-Theory A
-Ancestors bool
-
-Theorem a_thm:
-  T
-Proof
-  simp[] (* $stamp *)
-QED
-SML
-  cat > "$project/src/BScript.sml" <<SML
-Theory B
-Ancestors A
-
-Theorem b_thm:
-  T
-Proof
-  ACCEPT_TAC a_thm (* $stamp *)
-QED
-SML
+  write_action_theorem "$project" A bool a_thm "simp[] (* $stamp *)"
+  write_action_theorem "$project" B A b_thm "ACCEPT_TAC a_thm (* $stamp *)"
 }
 
 hb() {
@@ -197,10 +164,6 @@ plan_digest() {
   find "$project/.holbuild/plan" -maxdepth 1 -type f -print0 | LC_ALL=C sort -z | xargs -0 cat | sha256sum | cut -c1-64
 }
 
-# Submit and follow: the workers build both theories, and the client restores
-# them from the remote cache without building anything itself.  The plan
-# record is written only after the batch is submitted (record mode on, as
-# outside the tests).
 write_theories one
 echo "$project/.holbuild/plan" > "$state/watch"
 HOLBUILD_PLAN_RECORD=on run follow 0 build --remote-exec "$coordinator" BTheory
@@ -215,7 +178,6 @@ refute_grep "Theory built" "$tmpdir/follow.log"
 [[ $(grep -c . "$state/ran") -eq 2 ]] || { cat "$state/ran" >&2; exit 1; }
 require_grep "^action .* rx:ATheory$" "$state/b1.batch"
 require_grep "^edge " "$state/b1.batch"
-# Workers fetch the specs from the remote cache: none is left in the project.
 if find "$project/.holbuild/action-specs" -type f 2>/dev/null | grep .; then
   echo "build --remote-exec left its uploaded specs" >&2; exit 1
 fi
@@ -240,21 +202,17 @@ PY
 
 [[ $(plan_digest) != absent ]] || { echo "follow wrote no plan record" >&2; exit 1; }
 
-# With everything cached there is nothing to submit, and the deferred plan
-# record is still written.
 rm "$project"/.holbuild/plan/*
 HOLBUILD_PLAN_RECORD=on run cached 0 build --remote-exec "$coordinator" BTheory
 refute_grep "remote batch" "$tmpdir/cached.log"
 require_grep "remote execution: nothing to build remotely" "$tmpdir/cached.log"
 [[ $(plan_digest) != absent ]] || { echo "an empty batch wrote no plan record" >&2; exit 1; }
 
-# Detach and reattach.
 write_theories two
 record_before=$(plan_digest)
 HOLBUILD_PLAN_RECORD=on run detach 0 build --remote-exec "$coordinator" --detach BTheory
 require_grep "holbuild: remote batch b2" "$tmpdir/detach.log"
 rm "$state/watch"
-# A detached build writes the record of its edited plan, after the POST.
 [[ $(< "$state/b2.watched") == "$record_before" ]] || { echo "plan record changed before the POST" >&2; exit 1; }
 record_after=$(plan_digest)
 [[ $record_after != absent && $record_after != "$record_before" ]] || { echo "detach wrote no new plan record" >&2; exit 1; }
@@ -264,11 +222,6 @@ require_grep "BTheory restored from cache" "$tmpdir/attach.log"
 refute_grep "Theory built" "$tmpdir/attach.log"
 [[ $(grep -c '^POST' "$state/requests.log") -eq 2 ]] || { cat "$state/requests.log" >&2; exit 1; }
 
-# A coordinator that can't be reached, refuses the batch, or loses the
-# event stream: the build goes on locally, or fails with --remote-only (exit
-# status 75, so a caller can build locally) or --detach (1).  With
-# --remote-only an unreachable coordinator is retried first, as one moving
-# to a new instance is; without it the build falls back at once.
 write_theories three
 run unreachable-only 75 build --remote-exec "$unreachable" --remote-only BTheory
 require_grep "remote execution: could not reach the coordinator at $unreachable" "$tmpdir/unreachable-only.log"
@@ -292,8 +245,6 @@ run refused 0 build --remote-exec "$coordinator" BTheory
 require_grep "BTheory built" "$tmpdir/refused.log"
 rm "$state/refuse"
 
-# A dropped stream is reattached; one that stays down is given up on, and
-# the batch cancelled if the coordinator answers.
 write_theories five
 touch "$state/drop"
 run dropped 0 build --remote-exec "$coordinator" BTheory
@@ -323,9 +274,6 @@ run unknown 0 build --remote-exec "$coordinator" --attach nope BTheory
 require_grep "batch nope can't be followed (HTTP 404): .*, cancelled the batch; building locally" "$tmpdir/unknown.log"
 [[ $(grep -c "^POST /v1/batches/nope/cancel " "$state/requests.log") -eq 2 ]] || { echo "wanted a cancel of batch nope from each of unknown-only and unknown" >&2; exit 1; }
 
-# A batch reported done whose results aren't in the remote cache: with
-# --remote-only nothing is built locally, and the exit status says a local
-# build would go on.
 write_theories five-skip
 touch "$state/skip"
 run skipped-only 75 build --remote-exec "$coordinator" --remote-only BTheory
@@ -347,7 +295,6 @@ require_grep "BTheory built" "$tmpdir/failed.log"
 refute_grep "^POST /v1/batches/b8/cancel " "$state/requests.log"
 rm "$state/fail"
 
-# A batch that ended while its stream was down isn't reported cancelled.
 write_theories ended
 touch "$state/ended"
 run ended 0 build --remote-exec "$coordinator" BTheory
@@ -356,23 +303,7 @@ require_grep "the coordinator reported no theories; building locally" "$tmpdir/e
 refute_grep "cancel" "$tmpdir/ended.log"
 rm "$state/ended"
 
-# While a batch runs, the client checks which theories outside it are up to
-# date, so that the restore after it needn't.  A theory counts only if every
-# theory it depends on does: an ancestor the restore replaces would leave its
-# descendants' check stale.
-write_independent() {
-  cat > "$project/src/CScript.sml" <<SML
-Theory C
-Ancestors bool
-
-Theorem c_thm:
-  T
-Proof
-  simp[] (* $1 *)
-QED
-SML
-}
-write_independent one
+write_action_theorem "$project" C bool c_thm 'simp[] (* one *)'
 HOLBUILD_CACHE_TRACE=1 run settled 0 build --remote-exec "$coordinator" BTheory CTheory
 require_grep "up to date during the batch: 2 of 2 nodes outside it" "$tmpdir/settled.log"
 require_grep "CTheory restored from cache" "$tmpdir/settled.log"
@@ -384,18 +315,13 @@ refute_grep "BTheory restored" "$tmpdir/settled.log"
 cp "$project/.holbuild/obj/src/ATheory.dat" "$tmpdir/ATheory.dat"
 rm "$project/.holbuild/dep/rx/src/AScript.sml.key"
 printf '\n' >> "$project/.holbuild/obj/src/ATheory.dat"
-write_independent two
+write_action_theorem "$project" C bool c_thm 'simp[] (* two *)'
 HOLBUILD_CACHE_TRACE=1 run settled-ancestor 0 build --remote-exec "$coordinator" BTheory CTheory
 require_grep "up to date during the batch: 0 of 2 nodes outside it" "$tmpdir/settled-ancestor.log"
 require_grep "ATheory restored from cache" "$tmpdir/settled-ancestor.log"
 cmp "$tmpdir/ATheory.dat" "$project/.holbuild/obj/src/ATheory.dat"
 rm "$project/src/CScript.sml"
 
-# An interrupted build cancels the batch it follows, --remote-only too.
-# interrupt NAME ARGS...: starts hb with ARGS, logging to $tmpdir/NAME.log,
-# and sends holbuild SIGTERM once it follows its batch.  HOLBUILD_BIN may be
-# a wrapper that runs holbuild as its child, as tests/run.sh's does, so the
-# signal goes to that child if there is one, else to $! itself.
 interrupt() {
   local name=$1
   shift
@@ -407,6 +333,7 @@ interrupt() {
   done
   require_grep "remote rx:ATheory: running" "$tmpdir/$name.log"
   local targets
+  # Signal holbuild itself when the runner wraps it to record timings.
   targets=$(pgrep -x holbuild -P "$pid" || echo "$pid")
   # shellcheck disable=SC2086
   kill -TERM $targets
@@ -430,7 +357,6 @@ require_grep "^POST /v1/batches/$batch/cancel " "$state/requests.log"
 require_grep "holbuild: cancelled remote batch $batch" "$tmpdir/interrupted-only.log"
 rm "$state/hang"
 
-# Forced builds execute on the workers, including under --remote-only.
 run forced-only 0 build --remote-exec "$coordinator" --remote-only --force BTheory
 require_grep "remote execution: remote workers finished 2 of 2 theories" "$tmpdir/forced-only.log"
 run forced 0 build --remote-exec "$coordinator" --force BTheory
@@ -456,7 +382,6 @@ require_grep "remote workers finished 0 of 1 theories, cancelled the batch; buil
 require_grep "BTheory built" "$tmpdir/replay.log"
 rm "$state/replay"
 
-# The coordinator's credentials come from a curl config file.
 printf 'header = "Authorization: Bearer stub-token"\n' > "$tmpdir/coordinator.curl"
 write_theories seven
 HOLBUILD_REMOTE_EXEC_CURL_CONFIG=$tmpdir/coordinator.curl run auth 0 build --remote-exec "$coordinator" BTheory

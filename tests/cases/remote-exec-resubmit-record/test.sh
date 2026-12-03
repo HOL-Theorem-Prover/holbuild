@@ -6,6 +6,10 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
+# shellcheck source=../../lib/remote_exec.sh
+source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 
 # The re-submit record's fast path: a remote check of one named theory
 # sends the action the record says it would send, before planning, unless
@@ -19,10 +23,7 @@ unset REMOTE_ONLY
 tmpdir=$(make_temp_dir)
 cleanup() {
   rm -f "${state:-}/hang"
-  for pid in ${server_pid:-} ${coordinator_pid:-} ${landed_pid:-} ${held_pid:-} ${gate_writer:-}; do
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-  done
+  cleanup_pids TERM "${server_pid:-}" "${coordinator_pid:-}" "${landed_pid:-}" "${held_pid:-}" "${gate_writer:-}"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -60,48 +61,15 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
 done
 SH
 chmod +x "$tmpdir/run-batch"
-python3 "$SCRIPT_DIR/../../fixtures/remote_exec_coordinator.py" \
-  "$state/port" "$state" "$tmpdir/run-batch" &
-coordinator_pid=$!
-for _ in {1..100}; do
-  [[ -s "$state/port" ]] && break
-  sleep 0.01
-done
-coordinator="http://127.0.0.1:$(< "$state/port")"
+start_stub_coordinator "$state" "$tmpdir/run-batch"
 export HOLBUILD_TEST_RETRY_DELAYS=0,0,0,0
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rr"
+write_simple_project "$project" rr
+write_action_theorem "$project" A bool a_thm 'simp[]'
 
-[build]
-members = ["src"]
-TOML
-cat > "$project/src/AScript.sml" <<'SML'
-Theory A
-Ancestors bool
-
-Theorem a_thm:
-  T
-Proof
-  simp[]
-QED
-SML
-# write_b STAMP [ANCESTORS [TACTIC]]: an edit of B's proof alone.
 write_b() {
-  cat > "$project/src/BScript.sml" <<SML
-Theory B
-Ancestors ${2:-A}
-
-Theorem b_thm:
-  T
-Proof
-  ${3:-ACCEPT_TAC a_thm} (* $1 *)
-QED
-SML
+  write_action_theorem "$project" B "${2:-A}" b_thm "${3:-ACCEPT_TAC a_thm} (* $1 *)"
 }
 
 # check NAME EXPECTED-EXIT [BUILD-ARGS...]: a remote check of BTheory
