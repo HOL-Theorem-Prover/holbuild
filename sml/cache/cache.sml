@@ -547,26 +547,4 @@ fun parse_days text =
       SOME n => n
     | NONE => raise Error ("invalid retention days: " ^ text)
 
-fun parse_gc_args args =
-  let
-    fun loop days rest =
-      case rest of
-          [] => days
-        | "--retention-days" :: n :: xs => loop (parse_days n) xs
-        | "--days" :: n :: xs => loop (parse_days n) xs
-        | arg :: _ => raise Error ("unknown cache gc option: " ^ arg)
-  in
-    loop default_retention_days args
-  end
-
-fun gc args =
-  let val days = parse_gc_args args
-  in gc_root (cache_root ()) days end
-
-fun dispatch args =
-  case args of
-      "gc" :: rest => gc rest
-    | [] => raise Error "cache command requires subcommand: gc"
-    | cmd :: _ => raise Error ("unknown cache command: " ^ cmd ^ HolbuildSuggest.did_you_mean cmd ["gc"])
-
 end
