@@ -22,7 +22,6 @@ val after_child_passed = ref (fn (_ : string) => ())
    no file, a quiet one too: a worker's light action reruns on what its log
    names (exec_action, build_light; missing_loads_line). *)
 val report_missing_loads = ref false
-(* The environment variable that has such a child write them. *)
 val report_missing_loads_env = "HOLBUILD_REPORT_MISSING_LOADS"
 
 (* How HOL says a load or use found no file (tools-poly/poly/poly-init2.ML),
@@ -103,9 +102,7 @@ fun read_text path =
      handle e => (TextIO.closeIn input; raise e)
   end
 
-(* The start of the file at PATH: the shortest run of reads for which
-   ENOUGH holds of the text, or the whole file.  Each read doubles the
-   text, so a file read whole is copied a bounded number of times. *)
+(* Doubling keeps the total copied prefix length linear. *)
 fun read_prefix enough path =
   let
     val input = TextIO.openIn path
@@ -159,8 +156,7 @@ fun copy_rewriting_path {src, dst, replacements} =
 fun source_file node = #source_path (HolbuildBuildPlan.source_of node)
 fun source_artifacts node = #artifacts (HolbuildBuildPlan.source_of node)
 fun source_policy node = #policy (HolbuildBuildPlan.source_of node)
-fun source_deps plan node = HolbuildBuildPlan.dependencies plan node
-fun source_extra_output_declarations plan node = #extra_outputs (source_deps plan node)
+fun source_extra_output_declarations plan node = #extra_outputs (HolbuildBuildPlan.dependencies plan node)
 fun source_extra_output_paths plan node =
   map (HolbuildBuildPlan.extra_output_path node) (source_extra_output_declarations plan node)
 fun staged_extra_output_path stage declaration = normalize_path (Path.concat(stage, declaration))
@@ -210,8 +206,6 @@ fun write_root_object_manifest path lines =
 
 val runtime_line = HolbuildToolchain.runtime_line
 
-fun load_theory_line name = "HolbuildRuntime.load " ^ HolbuildToolchain.sml_string name ^ ";"
-
 fun drop_suffix suffix path =
   if has_suffix suffix path then String.substring(path, 0, size path - size suffix)
   else raise Error ("expected suffix " ^ suffix ^ " in " ^ path)
@@ -232,7 +226,7 @@ fun load_stem dep =
     | HolbuildSourceIndex.Sml => object_stem_with_suffix ".uo" dep
     | HolbuildSourceIndex.Sig => object_stem_with_suffix ".ui" dep
 
-(* Preserve first appearance while testing membership by a string key. *)
+(* Keep the first occurrence in load order. *)
 fun unique_by key values =
   let
     fun add (value, (seen, acc)) =
@@ -249,22 +243,12 @@ fun unique_strings values = unique_by (fn value => value) values
 
 fun load_project_line dep = "HolbuildRuntime.load " ^ HolbuildToolchain.sml_string dep ^ ";"
 
-(* What a theory's preload loads, in order. *)
 datatype theory_load =
     LoadTheory of string   (* a HOL theory, by name *)
   | LoadLibrary of string  (* a HOL library, by name *)
   | LoadObject of string   (* a project theory or library: its object stem in the action root *)
 
-(* A theory action: everything building one theory needs, without the build
-   plan.  Paths in the action root, the directory that holds `.holbuild/`,
-   are relative to it and made absolute only when the action runs: the
-   preload's objects and `outputs`.  `inputs` are staged under
-   the stage root, which mirrors the package layout; each `path` is relative
-   to it, and `from` says where the file's bytes are read.  `script_dir` is
-   the script's directory in the stage ("" when the script lies outside its
-   package root), `extra_outputs` are declared relative to it, and
-   `source_file` is where the script is read from and what diagnostics name.
-   `inputs_key` hashes the extra inputs, for the checkpoint keys. *)
+(* Inputs are staged relative to the stage root. Preload objects and outputs are relative to the action root. *)
 type theory_action =
   {input_key : string,
    deps_key : string,
@@ -291,7 +275,7 @@ fun root_relative root path =
     else raise Error ("internal error: " ^ path ^ " is not under the action root " ^ root)
   end
 
-fun theory_load_line _ (LoadTheory name) = load_theory_line name
+fun theory_load_line _ (LoadTheory name) = load_project_line name
   | theory_load_line _ (LoadLibrary name) = load_project_line name
   | theory_load_line root (LoadObject stem) = load_project_line (in_root root stem)
 
@@ -301,11 +285,10 @@ fun remove_checkpoint path = HolbuildCheckpointStore.remove_checkpoint path
 
 fun checkpoint_ok_text kind fields = HolbuildCheckpointStore.ok_text kind fields
 
-fun checkpoint_save_runtime_helper_path () =
-  Path.concat(HolbuildRuntimePaths.runtime_root (), "sml/checkpoint_save_runtime.sml")
-
 fun checkpoint_save_runtime_line () =
-  "HolbuildRuntime.use " ^ HolbuildToolchain.sml_string (checkpoint_save_runtime_helper_path ()) ^ ";"
+  "HolbuildRuntime.use " ^
+  HolbuildToolchain.sml_string
+    (Path.concat(HolbuildRuntimePaths.runtime_root (), "sml/checkpoint_save_runtime.sml")) ^ ";"
 
 (* PolyML.SaveState.showModuleDependencies, where holbuild's own Poly/ML
    has it, looked up by name so that holbuild builds on any Poly/ML.  A
@@ -324,7 +307,6 @@ val show_module_dependencies : (string -> (string * string) list) option =
          (Option.mapPartial (fn s => #lookupVal (contents s) "showModuleDependencies") save_state))
   end
 
-(* Whether holbuild reads deps heaps saved with modules. *)
 val module_heaps_read = Option.isSome show_module_dependencies
 
 (* PolyML child heaps remember their parent-chain filenames. The shared runtime
@@ -351,7 +333,7 @@ fun direct_external_loads plan node =
 fun project_preload_deps plan node =
   let
     val source = HolbuildBuildPlan.source_of node
-    val deps = source_deps plan node
+    val deps = HolbuildBuildPlan.dependencies plan node
     val load_names =
       unique_strings
         (#loads deps @ #holdep_mentions deps @
@@ -386,7 +368,6 @@ fun load_name (LoadTheory name) = name
   | load_name (LoadLibrary name) = name
   | load_name (LoadObject stem) = stem
 
-(* What an object manifest loads before the node's own source. *)
 fun manifest_loads plan node =
   map load_name (ordered_loads plan node load_stem (HolbuildBuildPlan.direct_project_deps plan node))
 
@@ -394,8 +375,6 @@ fun manifest_loads plan node =
    until the parent removes the request (with_deps_heap_capture). *)
 fun deps_heap_capture_request deps_loaded = deps_loaded ^ ".capture"
 
-(* Where that preload lists, before it asks, the modules HOL refused that
-   the deps heap may require (module_loader_line). *)
 fun deps_heap_refused_modules deps_loaded = deps_loaded ^ ".refused"
 
 (* Compiles [code] when HOL's module helper, once loaded, has the [values].
@@ -466,8 +445,6 @@ fun write_plain_preload load_lines path =
    the parent clears of it once the child has ended (run_theory_action). *)
 fun promote_scratch_path preload = preload ^ ".promote.save"
 
-(* The local heap in use from which a preload is promoted: 1 GiB, or
-   HOLBUILD_PROMOTE_PRELOAD_BYTES for tests. *)
 fun promote_preload_threshold () =
   case Option.mapPartial Int.fromString (OS.Process.getEnv "HOLBUILD_PROMOTE_PRELOAD_BYTES") of
       SOME bytes => bytes
@@ -590,7 +567,6 @@ fun exact_module_store prefix tc =
 
 fun module_store tc = exact_module_store "v5-" tc
 
-(* Older exact stores' prefixes, newest first. *)
 val legacy_exact_module_store_prefixes = ["v4-", "v3-"]
 fun module_store_v2 holdir = Path.concat (module_stores (), "v2-" ^ module_store_id holdir)
 
@@ -676,10 +652,6 @@ fun trace_line call =
   "(if Option.isSome (#lookupStruct PolyML.globalNameSpace \"HOLFlags\") then \"HOLFlags\" else \"Feedback\") ^ " ^
   HolbuildToolchain.sml_string ("." ^ call ^ " handle _ => ());") ^ ");"
 
-(* Whether theory children time their source loads (holbuild_runtime.sml's
-   source-load timing): set by HOLBUILD_TIMING_SOURCE_LOADS=1 on the client,
-   whose exported specs carry it as option source-load-timing, and by that
-   option in exec-action. *)
 val source_load_timing_option = ref false
 fun timing_source_loads () =
   !source_load_timing_option orelse OS.Process.getEnv "HOLBUILD_TIMING_SOURCE_LOADS" = SOME "1"
@@ -764,8 +736,6 @@ fun write_child_policy_with {module_cache = use_module_cache} tc path =
        (if timing_source_loads () then start_source_load_report_line else ""))
   end
 
-fun write_child_policy tc path = write_child_policy_with {module_cache = true} tc path
-
 (* Checkpoints are saved with the child policy in effect.  A `run --from`
    session loads these lines so it exports theories as a plain run does. *)
 val child_policy_reset_lines =
@@ -806,8 +776,6 @@ fun peak_rss_report_line path =
      "val out = TextIO.openOut ", HolbuildToolchain.sml_string path, " ",
      "in TextIO.output (out, l); TextIO.closeOut out end handle _ => ();"]
 
-(* Where a pipelined theory child in STAGE copies its outline, ending with
-   the file `ready` (HolbuildDeferred.publish_outline). *)
 fun stage_outline_dir stage = Path.concat(stage, "holbuild-outline")
 
 (* The file a pipelined theory child in STAGE writes once it has rewritten
@@ -816,8 +784,6 @@ fun stage_outline_dir stage = Path.concat(stage, "holbuild-outline")
    data, which no commit may take. *)
 fun stage_finalized_marker stage = Path.concat(stage_outline_dir stage, "finalized")
 
-(* Why the pipelined theory child in STAGE published no outline, if it
-   withheld it (an oracle in scope). *)
 fun withheld_outline stage =
   let val path = Path.concat(stage_outline_dir stage, "withheld")
   in
@@ -826,14 +792,8 @@ fun withheld_outline stage =
     else NONE
   end
 
-(* How many threads a pipelined theory child proves its deferred proofs
-   on: HOLBUILD_PROOF_THREADS, or else up to 4 of the build's jobs. *)
 val pipeline_proof_threads = ref 1
 
-(* A line of SML printing the time now, in milliseconds since the epoch, as
-   phase NAME of a "holbuild hol-phases" line (hol_log_phases).  It binds
-   nothing.  The mark starts a line of its own even after output the
-   script left unterminated. *)
 fun phase_mark_line name =
   "val _ = (TextIO.output (TextIO.stdErr, \"\\nholbuild hol-phases " ^ name ^ "=\" ^ " ^
   "LargeInt.toString (Time.toMilliseconds (Time.now ())) ^ \"\\n\"); TextIO.flushOut TextIO.stdErr);"
