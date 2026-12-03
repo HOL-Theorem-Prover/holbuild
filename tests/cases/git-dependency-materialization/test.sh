@@ -23,8 +23,7 @@ release_lease_holder() { timeout 10 sh -c ': > "$1"' sh "$tmpdir/blocker.fifo" |
 trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
-# dep_rev PROJECT NAME: the commit PROJECT's .holbuild/src/NAME holds. It is a
-# link to the cache's shared checkout <URL hash>-<commit>-v2.
+# Materialized dependencies link to shared checkouts named <URL hash>-<commit>-v2.
 dep_rev() {
   local link
   link=$(readlink "$1/.holbuild/src/$2") || { echo "$1/.holbuild/src/$2 is not a link" >&2; return 1; }
@@ -36,6 +35,12 @@ git_identity() {
   git -C "$1" config user.email test@example.com
   git -C "$1" config user.name 'Holbuild Test'
   git -C "$1" config commit.gpgsign false
+}
+
+write_local_hol_manifest() {
+  HOLBUILD_TEST_HOL_GIT="$hol_repo" HOLBUILD_TEST_HOL_REV="$hol_rev" write_schema2_prelude
+  printf '[project]\nname = "%s"\n' "$1"
+  cat
 }
 
 hol_repo=$tmpdir/hol-repo
@@ -51,31 +56,9 @@ repo=$tmpdir/dep-repo
 mkdir -p "$repo"
 git -C "$repo" init -q
 git_identity "$repo"
-cat > "$repo/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
-
-[dependencies.hol]
-git = "$hol_repo"
-rev = "$hol_rev"
-
-[project]
-name = "dep"
-TOML
+write_local_hol_manifest dep > "$repo/holproject.toml" < /dev/null
 mkdir -p "$repo/subdir"
-cat > "$repo/subdir/sub.manifest.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
-
-[dependencies.hol]
-git = "$hol_repo"
-rev = "$hol_rev"
-
-[project]
-name = "subdep"
-TOML
+write_local_hol_manifest subdep > "$repo/subdir/sub.manifest.toml" < /dev/null
 echo one > "$repo/value.txt"
 git -C "$repo" add .
 git -C "$repo" commit -q -m one
@@ -86,29 +69,8 @@ rev2=$(git -C "$repo" rev-parse HEAD)
 
 project=$tmpdir/project
 mkdir -p "$project"
-cat > "$project/sub.manifest.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
-
-[dependencies.hol]
-git = "$hol_repo"
-rev = "$hol_rev"
-
-[project]
-name = "subdep"
-TOML
-cat > "$project/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
-
-[project]
-name = "project"
-
-[dependencies.hol]
-git = "$hol_repo"
-rev = "$hol_rev"
+write_local_hol_manifest subdep > "$project/sub.manifest.toml" < /dev/null
+write_local_hol_manifest project > "$project/holproject.toml" <<TOML
 
 [dependencies.dep]
 git = "$repo"
@@ -167,17 +129,7 @@ require_grep '^two$' "$project/.holbuild/src/dep/value.txt"
 
 bad_short=$tmpdir/bad-short
 mkdir -p "$bad_short"
-cat > "$bad_short/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
-
-[project]
-name = "bad-short"
-
-[dependencies.hol]
-git = "$hol_repo"
-rev = "$hol_rev"
+write_local_hol_manifest bad-short > "$bad_short/holproject.toml" <<TOML
 
 [dependencies.dep]
 git = "$repo"
@@ -219,17 +171,7 @@ git -C "$no_manifest_repo" commit -q -m initial
 no_manifest_rev=$(git -C "$no_manifest_repo" rev-parse HEAD)
 no_manifest_project=$tmpdir/no-manifest-project
 mkdir -p "$no_manifest_project"
-cat > "$no_manifest_project/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
-
-[project]
-name = "no-manifest-project"
-
-[dependencies.hol]
-git = "$hol_repo"
-rev = "$hol_rev"
+write_local_hol_manifest no-manifest-project > "$no_manifest_project/holproject.toml" <<TOML
 
 [dependencies.dep]
 git = "$no_manifest_repo"
@@ -243,17 +185,7 @@ require_grep "dependency dep manifest not found: no holbuild.toml or holproject.
 
 missing_from_manifest=$tmpdir/missing-from-manifest
 mkdir -p "$missing_from_manifest"
-cat > "$missing_from_manifest/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
-
-[project]
-name = "missing-from-manifest"
-
-[dependencies.hol]
-git = "$hol_repo"
-rev = "$hol_rev"
+write_local_hol_manifest missing-from-manifest > "$missing_from_manifest/holproject.toml" <<TOML
 
 [dependencies.dep]
 git = "$repo"
@@ -327,17 +259,7 @@ require_grep 'dependencies.a from dependency must refer to a direct git dependen
 
 bad_from_path=$tmpdir/bad-from-path
 mkdir -p "$bad_from_path"
-cat > "$bad_from_path/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
-
-[project]
-name = "bad-from-path"
-
-[dependencies.hol]
-git = "$hol_repo"
-rev = "$hol_rev"
+write_local_hol_manifest bad-from-path > "$bad_from_path/holproject.toml" <<TOML
 
 [dependencies.dep]
 git = "$repo"
@@ -357,17 +279,7 @@ require_grep 'dependencies.subdep.path must be package-root-relative' "$tmpdir/b
 missing=$tmpdir/missing
 mkdir -p "$missing"
 missing_rev=0000000000000000000000000000000000000000
-cat > "$missing/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
-
-[project]
-name = "missing"
-
-[dependencies.hol]
-git = "$hol_repo"
-rev = "$hol_rev"
+write_local_hol_manifest missing > "$missing/holproject.toml" <<TOML
 
 [dependencies.dep]
 git = "$repo"
@@ -408,17 +320,7 @@ PY
 
 for race in race1 race2; do
   mkdir -p "$tmpdir/$race"
-  cat > "$tmpdir/$race/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
-
-[project]
-name = "$race"
-
-[dependencies.hol]
-git = "$hol_repo"
-rev = "$hol_rev"
+  write_local_hol_manifest "$race" > "$tmpdir/$race/holproject.toml" <<TOML
 
 [dependencies.dep]
 git = "$repo"
@@ -492,18 +394,7 @@ blocker_repo=$tmpdir/blocker-repo
 mkdir -p "$blocker_repo"
 git -C "$blocker_repo" init -q
 git_identity "$blocker_repo"
-cat > "$blocker_repo/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
-
-[dependencies.hol]
-git = "$hol_repo"
-rev = "$hol_rev"
-
-[project]
-name = "blocker"
-TOML
+write_local_hol_manifest blocker > "$blocker_repo/holproject.toml" < /dev/null
 git -C "$blocker_repo" add .
 git -C "$blocker_repo" commit -q -m blocker
 blocker_rev=$(git -C "$blocker_repo" rev-parse HEAD)

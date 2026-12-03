@@ -429,113 +429,61 @@ branch = "main"
 TOML
 expect_context_failure bad_dependency "unknown field in dependencies.dep: branch"
 
-make_project minimum_version_current
-cat > "$tmpdir/minimum_version_current/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "$holbuild_version"
+write_version_manifest() {
+  local name=$1
+  make_project "$name"
+  {
+    printf '[holbuild]\nschema = 2\n'
+    cat
+    cat <<TOML
 
 [dependencies.hol]
 git = "$schema2_repo"
 rev = "$schema2_rev"
 
 [project]
-name = "minimum_version_current"
+name = "$name"
+TOML
+  } > "$tmpdir/$name/holproject.toml"
+}
+
+write_version_manifest minimum_version_current <<TOML
+minimum_version = "$holbuild_version"
 TOML
 (cd "$tmpdir/minimum_version_current" && "$HOLBUILD_BIN" context) > "$tmpdir/minimum_version_current.log"
 
-make_project required_version_current
-cat > "$tmpdir/required_version_current/holproject.toml" <<TOML
-[holbuild]
-schema = 2
+write_version_manifest required_version_current <<TOML
 minimum_version = "0.10.0"
 required_version = "$holbuild_version"
-
-[dependencies.hol]
-git = "$schema2_repo"
-rev = "$schema2_rev"
-
-[project]
-name = "required_version_current"
 TOML
 expect_context_failure required_version_current "holbuild.required_version is not supported; use holbuild.minimum_version"
 
 future_holbuild_version=999.0.0
-make_project minimum_version_future
-cat > "$tmpdir/minimum_version_future/holproject.toml" <<TOML
-[holbuild]
-schema = 2
+write_version_manifest minimum_version_future <<TOML
 minimum_version = "$future_holbuild_version"
-
-[dependencies.hol]
-git = "$schema2_repo"
-rev = "$schema2_rev"
-
-[project]
-name = "minimum_version_future"
 TOML
 expect_context_failure minimum_version_future "project requires holbuild >= $future_holbuild_version, but this is holbuild $holbuild_version"
 
-make_project required_version_future
-cat > "$tmpdir/required_version_future/holproject.toml" <<TOML
-[holbuild]
-schema = 2
+write_version_manifest required_version_future <<TOML
 minimum_version = "0.10.0"
 required_version = "$future_holbuild_version"
-
-[dependencies.hol]
-git = "$schema2_repo"
-rev = "$schema2_rev"
-
-[project]
-name = "required_version_future"
 TOML
 expect_context_failure required_version_future "holbuild.required_version is not supported; use holbuild.minimum_version"
 
-make_project minimum_version_invalid
-cat > "$tmpdir/minimum_version_invalid/holproject.toml" <<TOML
-[holbuild]
-schema = 2
+write_version_manifest minimum_version_invalid <<TOML
 minimum_version = ">=0.2"
-
-[dependencies.hol]
-git = "$schema2_repo"
-rev = "$schema2_rev"
-
-[project]
-name = "minimum_version_invalid"
 TOML
 expect_context_failure minimum_version_invalid "invalid holbuild.minimum_version: expected MAJOR.MINOR.PATCH, got '>=0.2'"
 
-make_project required_version_invalid
-cat > "$tmpdir/required_version_invalid/holproject.toml" <<TOML
-[holbuild]
-schema = 2
+write_version_manifest required_version_invalid <<TOML
 minimum_version = "0.10.0"
 required_version = ">=0.2"
-
-[dependencies.hol]
-git = "$schema2_repo"
-rev = "$schema2_rev"
-
-[project]
-name = "required_version_invalid"
 TOML
 expect_context_failure required_version_invalid "holbuild.required_version is not supported; use holbuild.minimum_version"
 
-make_project required_version_both_set
-cat > "$tmpdir/required_version_both_set/holproject.toml" <<TOML
-[holbuild]
-schema = 2
+write_version_manifest required_version_both_set <<TOML
 minimum_version = "$holbuild_version"
 required_version = "$holbuild_version"
-
-[dependencies.hol]
-git = "$schema2_repo"
-rev = "$schema2_rev"
-
-[project]
-name = "required_version_both_set"
 TOML
 expect_context_failure required_version_both_set "holbuild.required_version is not supported; use holbuild.minimum_version"
 
