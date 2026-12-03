@@ -12,13 +12,10 @@ import argparse
 import contextlib
 import ctypes
 import errno
-import fcntl
 import functools
 import hashlib
 import math
 import os
-import random
-import select
 import shutil
 import signal
 import socket
@@ -27,7 +24,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
@@ -36,7 +33,7 @@ from remote_exec.cache import cache_nodes
 from remote_exec.formats import DISK_FLOOR, MAX_HOST_RANK, sanitize_detail
 from remote_exec.membership import Membership, check_plain_http
 
-from . import client, lifecycle, telemetry
+from . import client, lifecycle, runner, telemetry
 from .client import COORDINATOR_ERRORS, Coordinator
 from .lifecycle import Drain, DrainStopped, stop_group
 from .protection import Protection
@@ -78,9 +75,6 @@ CLAIM_RETRY_SECONDS = 5  # least time between two claims that found nothing
 # shorter, so a task that would serve the next wave stays; an empty host left that long is one ECS scales in.
 IDLE_EXIT_SECONDS = 600
 CHECKPOINT_PUBLISH_SECONDS = 15
-# How often a running exec-action is checked for exit and for its result where the worker can't wait for them
-# (ResultWake), and for letting go of the action root after its result.
-POLL_SECONDS = 0.1
 DEFAULT_MAX_HEAP_MB = 12000
 # What an action's process tree may hold above its HOL heap cap: Poly/ML's permanent space, where holbuild moves
 # preloaded ancestors and which --maxheap doesn't bound (several GiB on large projects), exec-action itself and
@@ -96,10 +90,6 @@ DRAIN_CHECKPOINT_PUBLISH_SECONDS = 8
 MEMORY_POLL_SECONDS = 2
 MEMORY_REPORT_SECONDS = 10
 DISK_POLL_SECONDS = 10  # between two looks at the disk while waiting to claim
-# Wait before retrying a heartbeat that failed, while the lease still holds; it doubles with each failure in a row, up
-# to the heartbeat interval, and each wait is jittered, so a fleet facing an overloaded coordinator doesn't add to its
-# load with retries in step.
-HEARTBEAT_RETRY_SECONDS = 5.0
 
 
 def wait_for_memory(
@@ -192,7 +182,7 @@ def sweep_cache(releases: Releases, cache_limit_gb: int, cache_min_free_gb: int 
 
 def wait_for_disk(
     drain: Drain, coordinator: Coordinator, tiers: list[str], worker: str, sweep: Callable[[], None],
-    *, reaper: "Reaper | None" = None, before_wait: Callable[[], None] | None = None,
+    *, reaper: runner.Reaper | None = None, before_wait: Callable[[], None] | None = None,
 ) -> None:
     """Return once the host's disk has room for an action (``disk_shortfall``), or the worker drains, so that a
     worker on a full disk doesn't claim action after action only to fail each at once while other hosts could run
@@ -358,105 +348,6 @@ def exec_action_command(
     return command
 
 
-class Lease:
-    """Heartbeats an action's lease from a thread while the action runs and its result is posted, and holds scale-in
-    protection, which that thread enables first, while the worker reads the action's spec. A lease the coordinator
-    can't renew is lost once it may have expired there."""
-
-    def __init__(
-        self, coordinator: Coordinator, token: str, lease_s: float, protection: Protection,
-        *, claimed: float | None = None,
-    ) -> None:
-        self.coordinator = coordinator
-        self.token = token
-        self.lease_s = lease_s
-        self.interval = max(1.0, lease_s / 3)
-        # The coordinator expires the lease lease_s after it took the claim or after the last heartbeat that renewed
-        # it, each after its request was sent: ``claimed``, by default now, is when the claim's was.
-        self.expires = (time.monotonic() if claimed is None else claimed) + lease_s
-        self.protection = protection
-        self.lost = threading.Event()
-        self.completing = threading.Event()  # the result is being posted: a stale lease no longer stops anything
-        self.checking = threading.Lock()
-        self.done = threading.Event()
-        self.refused = False  # ECS refused to protect the task for the action: it is being scaled in or replaced
-        self.memory: telemetry.ActionMemory | None = None  # exec-action's, once it started
-        self.enabled = threading.Event()  # the enable at the lease's start has its answer: ``refused`` is final
-        self.thread = threading.Thread(target=self._beat, daemon=True)
-
-    @contextlib.contextmanager
-    def held(self, phases: Phases) -> Iterator["Lease"]:
-        """Holds the lease, adding the time taking and giving it up blocks for to ``phases``' ``lease``. Protection
-        stays on after it, for the worker's next claim (Protection)."""
-        with phases.timed("lease"):
-            self.thread.start()
-        try:
-            yield self
-        finally:
-            self.done.set()
-            with phases.timed("lease"):
-                deadline = self.coordinator.drain.deadline
-                self.thread.join(timeout=None if deadline is None else max(
-                    0.0, deadline + self.coordinator.drain.publish_seconds + 7 - time.monotonic()
-                ))
-
-    def protected(self, phases: Phases) -> bool:
-        """Whether ECS didn't refuse to protect the task for the action, once the enable has its answer, adding the
-        time waited for it to ``phases``' ``lease``."""
-        with phases.timed("lease"):
-            self.enabled.wait()
-        return not self.refused
-
-    def check(self) -> bool:
-        """Whether the lease is lost, marking it lost once it may have expired at the coordinator before the result
-        is posted. The action's poll calls this too, so a heartbeat blocked on an unresponsive coordinator doesn't
-        hold the action past the deadline."""
-        with self.checking:
-            if not self.lost.is_set() and not self.completing.is_set() and time.monotonic() >= self.expires:
-                print("lease ran out without a renewal; stopping the action", file=sys.stderr)
-                self._lose()
-        return self.lost.is_set()
-
-    def _beat(self) -> None:
-        if not self.coordinator.drain.stop.is_set():
-            self.refused = not self.protection.set(enabled=True, timeout=5)
-        self.enabled.set()
-        wait = self.interval
-        retry = HEARTBEAT_RETRY_SECONDS
-        while not self.check():
-            left = self.expires - time.monotonic()
-            if self.done.wait(wait if left <= 0 or self.completing.is_set() else min(wait, left)):
-                return
-            if self.check():
-                return
-            sent = time.monotonic()
-            try:
-                alive = self.coordinator.heartbeat(self.token)
-            except COORDINATOR_ERRORS as error:
-                wait = min(retry, self.interval) * random.uniform(0.5, 1.0)
-                retry *= 2
-                print(f"heartbeat failed, retrying in {wait:.1f} s: {error}", file=sys.stderr)
-                continue
-            if not alive:
-                # A heartbeat that crossed the posted result finds its token spent: the lease ended as it should.
-                if not self.completing.is_set():
-                    print("lease lost; stopping the action", file=sys.stderr)
-                    self._lose()
-                return
-            with self.checking:
-                if self.lost.is_set():
-                    return
-                self.expires = sent + self.lease_s
-            wait = self.interval
-            retry = HEARTBEAT_RETRY_SECONDS
-            if not self.done.is_set() and not self.coordinator.drain.stop.is_set():
-                self.protection.set(enabled=True, timeout=5)
-
-    def _lose(self) -> None:
-        self.lost.set()
-        self.coordinator.drain.wake.set()
-
-
 def run_one(
     coordinator: Coordinator,
     args: argparse.Namespace,
@@ -466,7 +357,7 @@ def run_one(
     phases: Phases,
     *,
     claimed: float | None = None,
-    reaper: "Reaper | None" = None,
+    reaper: runner.Reaper | None = None,
 ) -> bool:
     """Run one claimed action to its end, or until its lease is lost, and report it, adding its phases' time to
     ``phases``. An error in the worker is reported for a retry and then raised, so that ``main`` waits before it
@@ -481,7 +372,7 @@ def run_one(
     # Coordinators before 0.14.80 don't name the batch.
     batch = f" in batch {claim['batch_id']}" if "batch_id" in claim else ""
     print(f"running {claim['theory']} ({claim['input_key']}){batch}", file=sys.stderr, flush=True)
-    with Lease(coordinator, token, claim["lease_s"], protection, claimed=claimed).held(phases) as lease:
+    with runner.Lease(coordinator, token, claim["lease_s"], protection, claimed=claimed).held(phases) as lease:
         completed = False
 
         def report(record: str) -> None:
@@ -538,82 +429,6 @@ def run_one(
         return "failure=unavailable" in lines or "failure=declined" in lines
 
 
-def released(lock: str) -> bool:
-    """Whether exec-action has let go of the worker's action root: its fcntl lock on ``lock``, which it holds from
-    before the action until it has emptied the root after the result. Releases before 0.14.94 hold it until they exit."""
-    try:
-        fd = os.open(lock, os.O_RDWR)
-    except FileNotFoundError:
-        return False
-    try:
-        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return False
-    finally:
-        os.close(fd)
-    return True
-
-
-class Reaper:
-    """The one exec-action a worker leaves running once it has let go of the action root after its result: the
-    cache cap's sweep and the theory module writer, which only help later actions, then run while the worker claims
-    and runs its next action. It is killed POST_RESULT_SECONDS after its result, and stopped once the next action's
-    result is reported (that exec-action waits for this one's exit before its own sweep and writer), when the worker
-    is short of disk and when it drains."""
-
-    def __init__(self, drain: Drain, lock: str) -> None:
-        self.drain = drain
-        self.lock = lock  # exec-action's action-root lock, $HOLBUILD_CACHE/action.lock
-        self.running: tuple[threading.Thread, threading.Event] | None = None
-
-    def hand(self, process: subprocess.Popen[Any], deadline: float, theory: str, memory: telemetry.ActionMemory) -> None:
-        """Takes over ``process`` and its memory sampler, stopping them at ``deadline`` at the latest."""
-        self.stop()
-        stop = threading.Event()
-        thread = threading.Thread(target=self._reap, args=(process, deadline, theory, stop, memory), daemon=True)
-        thread.start()
-        self.running = thread, stop
-
-    def stop_soon(self) -> None:
-        """Has the exec-action it holds, if any, stopped, without waiting for it."""
-        if self.running is not None:
-            self.running[1].set()
-
-    def busy(self) -> bool:
-        """Whether the exec-action it took over still runs."""
-        return self.running is not None and self.running[0].is_alive()
-
-    def stop(self) -> None:
-        """Stops the exec-action it holds, if any, and returns once it is reaped."""
-        if self.running is None:
-            return
-        thread, stop = self.running
-        stop.set()
-        thread.join()
-        self.running = None
-
-    def _reap(self, process: subprocess.Popen[Any], deadline: float, theory: str, stop: threading.Event,
-              memory: telemetry.ActionMemory) -> None:
-        # As in execute: killed at the deadline, also while stop_group gives it time to exit.
-        hard_stop = threading.Timer(max(0.0, deadline - time.monotonic()), lifecycle.kill_group, (process,))
-        hard_stop.daemon = True
-        hard_stop.start()
-        try:
-            while process.poll() is None and not self.drain.stop.is_set() and time.monotonic() < deadline:
-                if stop.wait(min(POLL_SECONDS, max(0.0, deadline - time.monotonic()))):
-                    break
-            if process.poll() is None:
-                print(f"{theory}: stopping exec-action's work after its result", file=sys.stderr, flush=True)
-            if memory.detail is None:
-                stop_group(process)
-            else:
-                process.wait()
-        finally:
-            hard_stop.cancel()
-            memory.stop()
-        print(f"{theory}: exit {process.returncode} after the result", file=sys.stderr, flush=True)
-
-
 def read_published(result: str) -> bool | None:
     """How the upload after a ``publication=pending`` result ended, once exec-action says (``<result>.published``,
     renamed into place): True if the failed prefix is in the remote cache."""
@@ -633,88 +448,15 @@ def read_result(path: str) -> str | None:
         return None
 
 
-# inotify(7)'s events for a file created in, or renamed into, a watched directory.
-IN_CREATE, IN_MOVED_TO = 0x100, 0x80
-
-
-class ResultWake:
-    """Sets ``wake`` when a file appears in exec-action's scratch directory (its result, which it renames into place
-    whole, or its outline) and when exec-action exits, so that the worker waits for those instead of looking every
-    POLL_SECONDS. The worker looks once after ``start``, which sees what came before it; a wake, what comes after.
-    Where inotify or pidfd_open(2) aren't available, ``start`` gives None and the worker polls."""
-
-    @classmethod
-    def start(cls, directory: str, process: subprocess.Popen[Any], wake: threading.Event) -> "ResultWake | None":
-        try:
-            libc = ctypes.CDLL(None, use_errno=True)
-            inotify = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
-        except (AttributeError, OSError):
-            return None
-        if inotify < 0:
-            return None
-        try:
-            if libc.inotify_add_watch(inotify, os.fsencode(directory), IN_CREATE | IN_MOVED_TO) < 0:
-                raise OSError(ctypes.get_errno(), "inotify_add_watch")
-            pidfd = os.pidfd_open(process.pid)
-        except (AttributeError, OSError):
-            os.close(inotify)
-            return None
-        try:
-            return cls(inotify, pidfd, wake)
-        except (OSError, RuntimeError):
-            os.close(inotify)
-            os.close(pidfd)
-            return None
-
-    def __init__(self, inotify: int, pidfd: int, wake: threading.Event) -> None:
-        self.inotify = inotify
-        self.pidfd = pidfd
-        self.wake = wake
-        # Closing the write end stops the thread.
-        self.stop_read, self.stop_write = os.pipe()
-        self.thread = threading.Thread(target=self._watch, daemon=True)
-        try:
-            self.thread.start()
-        except RuntimeError:
-            os.close(self.stop_read)
-            os.close(self.stop_write)
-            raise
-
-    def close(self) -> None:
-        os.close(self.stop_write)
-        self.thread.join()
-
-    def _watch(self) -> None:
-        poller = select.poll()
-        for fd in (self.inotify, self.pidfd, self.stop_read):
-            poller.register(fd, select.POLLIN)
-        try:
-            while True:
-                ready = {fd for fd, _ in poller.poll()}
-                if self.stop_read in ready:
-                    return
-                if self.inotify in ready:
-                    with contextlib.suppress(BlockingIOError):
-                        while os.read(self.inotify, 4096):
-                            pass
-                    self.wake.set()
-                if self.pidfd in ready:
-                    self.wake.set()
-                    return
-        finally:
-            for fd in (self.inotify, self.pidfd, self.stop_read):
-                os.close(fd)
-
-
 def execute(
     args: argparse.Namespace,
     releases: Releases,
-    lease: Lease,
+    lease: runner.Lease,
     claim: dict[str, Any],
     phases: Phases,
     report: Callable[[str], None],
     *,
-    reaper: Reaper | None = None,
+    reaper: runner.Reaper | None = None,
 ) -> str | None:
     """The result record of the claimed action, or None once its lease is lost. A record exec-action writes
     while it runs is passed to ``report`` at once; the record returned is then that one. One it writes as it
@@ -781,7 +523,7 @@ def execute(
         except BaseException:
             stop_group(process)
             raise
-        waker = ResultWake.start(scratch, process, drain.wake)
+        waker = runner.ResultWake.start(scratch, process, drain.wake)
         drained_out = lost = handed = False
         # exec-action writes its result (atomically) before publishing for later actions; it is reported then,
         # and the worker waits for the rest without the lease, at most POST_RESULT_SECONDS: with a reaper, only
@@ -855,7 +597,7 @@ def execute(
                             # exit before its own sweep and writer.
                             reaper.stop_soon()
                         continue
-                elif reaper is not None and released(reaper.lock):
+                elif reaper is not None and runner.released(reaper.lock):
                     handed = True
                     break
                 elif time.monotonic() - seen >= POST_RESULT_SECONDS:
@@ -866,7 +608,7 @@ def execute(
                     drained_out = reported is None and process.poll() is None
                     break
                 now = time.monotonic()
-                until_sample = POLL_SECONDS
+                until_sample = runner.POLL_SECONDS
                 if reported is None and cooperate_dir is not None:
                     until_sample = telemetry.HOL_SAMPLE_SECONDS - (now - stepped)
                     if until_sample <= 0:
@@ -880,7 +622,7 @@ def execute(
                     if cooperate_dir is not None:
                         wait = min(wait, until_sample)
                 else:
-                    wait = min(POLL_SECONDS, drain.remaining(), until_sample)
+                    wait = min(runner.POLL_SECONDS, drain.remaining(), until_sample)
                 drain.wake.wait(wait)
         finally:
             if waker is not None:
@@ -1197,7 +939,7 @@ def main() -> None:
                 out.write('header = "' + header + '"\n')
             releases = replace(releases, discovery_config=config)
         sweep = functools.partial(sweep_cache, releases, args.cache_limit_gb, args.cache_min_free_gb)
-        reaper = Reaper(drain, os.path.join(os.environ["HOLBUILD_CACHE"], "action.lock"))
+        reaper = runner.Reaper(drain, os.path.join(os.environ["HOLBUILD_CACHE"], "action.lock"))
         resources.callback(reaper.stop)
         def unprotect() -> None:
             """A worker that waits, found no work or exits is idle: a scale-in may take it."""

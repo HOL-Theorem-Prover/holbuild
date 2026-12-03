@@ -3,12 +3,12 @@ struct
 
 exception Error of string
 
-type boundary = {kind : string, name : string, safe_name : string, in_local : bool, theorem_start : int,
+type boundary = {kind : string, name : string, safe_name : string, theorem_start : int,
                  theorem_stop : int, boundary : int, tactic_start : int,
                  tactic_end : int, tactic_text : string,
                  proof_attrs : (string * string list) list, prefix_hash : string}
 
-type termination = {name : string, safe_name : string, in_local : bool, definition_start : int,
+type termination = {name : string, safe_name : string, definition_start : int,
                     definition_stop : int, boundary : int,
                     quote_start : int, quote_end : int, quote_text : string,
                     tactic_start : int, tactic_end : int, tactic_text : string}
@@ -103,14 +103,13 @@ fun qdecl_stop (HOLSourceAST.QuoteLiteral (pos, value)) = pos + size value
   | qdecl_stop (HOLSourceAST.DefinitionLabel {stop, ...}) = stop
 fun first_qdecl_start [] fallback = fallback | first_qdecl_start (q :: _) _ = qdecl_start q
 fun last_qdecl_stop [] fallback = fallback | last_qdecl_stop [q] _ = qdecl_stop q | last_qdecl_stop (_ :: rest) fallback = last_qdecl_stop rest fallback
-fun termination_diagnostic source in_local {definition_, name, colon, quote, termination_, tac, stop} =
+fun termination_diagnostic source {definition_, name, colon, quote, termination_, tac, stop} =
   let fun quote_start (SOME colon) _ _ = colon + 1 | quote_start NONE quote fallback = first_qdecl_start quote fallback
       val qstart = quote_start colon quote definition_
       val qend = Int.min(termination_, last_qdecl_stop quote termination_)
       val (ts, te) = HOLSourceAST.expSpan tac
       val b = statement_boundary source stop
-  in {name = name, safe_name = safe_name name, in_local = in_local,
-      definition_start = definition_, definition_stop = stop,
+  in {name = name, safe_name = safe_name name, definition_start = definition_, definition_stop = stop,
       boundary = b, quote_start = qstart, quote_end = qend, quote_text = slice source qstart qend,
       tactic_start = ts, tactic_end = te, tactic_text = slice source ts te} end
 
@@ -140,35 +139,11 @@ fun scan_spans source_path source {boundaries = mode, terminations = want_termin
         if fatal then raise Error (error_text (loc, span, msg))
         else (errors := (loc, span, msg) :: !errors; error_count := !error_count + 1)
       val result = HOLSourceParser.parseSML source_path (parser_reader source) record HOLSourceParser.initialScope
-      fun boundary in_local kind name theorem_start theorem_stop tactic_start tactic_end proof_attrs =
-        {kind = kind, name = name, in_local = in_local,
-         theorem_start = theorem_start, theorem_stop = theorem_stop,
+      fun boundary kind name theorem_start theorem_stop tactic_start tactic_end proof_attrs =
+        {kind = kind, name = name, theorem_start = theorem_start, theorem_stop = theorem_stop,
          boundary = statement_boundary source theorem_stop, tactic_start = tactic_start,
          tactic_end = tactic_end, proof_attrs = proof_attrs}
-      fun collect keep in_local (dec, acc as (bs, ts)) =
-        case dec of
-            HOLSourceAST.DecLocal {dec1, dec2, ...} =>
-              List.foldl (collect keep true) (List.foldl (collect keep true) acc dec1) dec2
-          | HOLSourceAST.HOLTheoremDecl {theorem_, id = (_, name), proof_, tac, stop, ...} =>
-              if not keep then acc
-              else
-                let val (s, e) = HOLSourceAST.expSpan tac
-                    val proof_attrs = case proof_ of SOME {attrs, ...} => proof_kvals (attr_args attrs) | NONE => []
-                in (boundary in_local "theorem" name theorem_ stop s e proof_attrs :: bs, ts) end
-          | HOLSourceAST.HOLResume {resume_, id = (_, id_name), attrs, tac, stop, ...} =>
-              if not keep then acc
-              else
-                let val (s, e) = HOLSourceAST.expSpan tac
-                    val {name, proof_attrs} = resume_label_and_attrs id_name attrs
-                in (boundary in_local "resume" name resume_ stop s e proof_attrs :: bs, ts) end
-          | HOLSourceAST.HOLDefinition {definition_, id = (_, name), colon, quote, termination = SOME {termination_, tac}, stop, ...} =>
-              if not want_terminations orelse !error_count > 0 then acc
-              else
-                (bs, termination_diagnostic source in_local
-                       {definition_ = definition_, name = name, colon = colon, quote = quote,
-                        termination_ = termination_, tac = tac, stop = stop} :: ts)
-          | _ => acc
-      fun loop (acc as (bs, ts)) =
+      fun loop bs ts =
         let val errors_before = !error_count
             val dec = #parseDec result ()
             val keep = case mode of
@@ -178,9 +153,27 @@ fun scan_spans source_path source {boundaries = mode, terminations = want_termin
         in
           case dec of
               NONE => (rev bs, rev ts)
-            | SOME d => loop (collect keep false (d, acc))
+            | SOME (HOLSourceAST.HOLTheoremDecl {theorem_, id = (_, name), proof_, tac, stop, ...}) =>
+                if not keep then loop bs ts
+                else
+                  let val (s, e) = HOLSourceAST.expSpan tac
+                      val proof_attrs = case proof_ of SOME {attrs, ...} => proof_kvals (attr_args attrs) | NONE => []
+                  in loop (boundary "theorem" name theorem_ stop s e proof_attrs :: bs) ts end
+            | SOME (HOLSourceAST.HOLResume {resume_, id = (_, id_name), attrs, tac, stop, ...}) =>
+                if not keep then loop bs ts
+                else
+                  let val (s, e) = HOLSourceAST.expSpan tac
+                      val {name, proof_attrs} = resume_label_and_attrs id_name attrs
+                  in loop (boundary "resume" name resume_ stop s e proof_attrs :: bs) ts end
+            | SOME (HOLSourceAST.HOLDefinition {definition_, id = (_, name), colon, quote, termination = SOME {termination_, tac}, stop, ...}) =>
+                if not want_terminations orelse !error_count > 0 then loop bs ts
+                else
+                  loop bs (termination_diagnostic source
+                             {definition_ = definition_, name = name, colon = colon, quote = quote,
+                              termination_ = termination_, tac = tac, stop = stop} :: ts)
+            | SOME _ => loop bs ts
         end
-      val (pending, terminations) = loop ([], [])
+      val (pending, terminations) = loop [] []
       val parse_errors = rev (!errors)
       val first_error = case parse_errors of [] => NONE | e :: _ => SOME (error_text e)
       val (terminations, termination_error) =
@@ -188,8 +181,8 @@ fun scan_spans source_path source {boundaries = mode, terminations = want_termin
             SOME _ => ([], if want_terminations then first_error else NONE)
           | NONE => (terminations, NONE)
       val hashes = HolbuildHash.prefix_sha256s source (map #boundary pending)
-      fun finish ({kind, name, in_local, theorem_start, theorem_stop, boundary, tactic_start, tactic_end, proof_attrs}, hash) =
-        {kind = kind, name = name, safe_name = safe_name name, in_local = in_local, theorem_start = theorem_start,
+      fun finish ({kind, name, theorem_start, theorem_stop, boundary, tactic_start, tactic_end, proof_attrs}, hash) =
+        {kind = kind, name = name, safe_name = safe_name name, theorem_start = theorem_start,
          theorem_stop = theorem_stop, boundary = boundary, tactic_start = tactic_start, tactic_end = tactic_end,
          tactic_text = slice source tactic_start tactic_end, proof_attrs = proof_attrs, prefix_hash = hash}
   in

@@ -29,6 +29,7 @@ from helpers import (
 )
 
 from remote_exec import coordinator as coordinator_module
+from remote_exec.coordinator import hosts as hosts_module
 from remote_exec.coordinator import ClaimCtx, Coordinator, Hold, HostReport, _claim_rank
 from remote_exec.formats import FormatError, parse_result
 
@@ -288,8 +289,8 @@ async def test_hosts_keep_their_contexts_through_a_quiet_spell_and_count_those_n
     for host in ["host-0", "host-9"]:
         coordinator.report_worker(host, f"{host}-w", ["standard"])
     coordinator.host_keys = {"host-0": {D1: None}, "host-9": {D1: None, D2: None}}
-    gone = coordinator.clock() - timedelta(seconds=coordinator_module.HOST_REPORT_SECONDS + 1)
-    coordinator.host_workers["host-9"] = {"host-9-w": (gone, ("high", "standard"))}
+    gone = coordinator.clock() - timedelta(seconds=hosts_module.HOST_REPORT_SECONDS + 1)
+    coordinator.hosts.workers["host-9"] = {"host-9-w": (gone, ("high", "standard"))}
 
     queue = (await http.get("/v1/queue", headers=CLIENT)).json()
 
@@ -529,7 +530,7 @@ def test_the_scale_in_line_counts_ready_builds_and_not_workers_waiting_for_memor
         coordinator.report_worker("host-0", f"host-0-w{i}", ["standard"])
     coordinator.report_worker("host-1", "host-1-w", ["standard"])
     coordinator.report_host(HostReport(id="host-0", memory_short=short, leases=1))
-    coordinator.lease_hosts[uuid4()] = ("host-0", "host-0-w0", ["standard"])
+    coordinator.hosts.leases[uuid4()] = ("host-0", "host-0-w0", ["standard"])
     coordinator.ready_builds = ready
 
     assert ("host-1" in coordinator._kept_hosts()) == kept
@@ -560,7 +561,7 @@ async def test_a_release_wake_counts_the_build_it_made_ready_in_the_scale_in_lin
     waiters = standard_waiters(coordinator, "host-0", "host-1")
     for host in waiters:
         coordinator.report_worker(host, f"{host}-w", ["standard"])
-    coordinator.lease_hosts[uuid4()] = ("host-1", "host-1-w9", ["standard"])
+    coordinator.hosts.leases[uuid4()] = ("host-1", "host-1-w9", ["standard"])
     coordinator.host_keys = {"host-1": {"pkg:b": None}}
 
     coordinator._wake_claim("standard", theory="pkg:b")
@@ -621,7 +622,7 @@ def test_the_high_line_counts_high_work_and_burst_workers_only(coordinator: Coor
         coordinator.report_worker("host-8", f"host-8-s{i}", ["standard"])
 
     assert coordinator._kept_hosts(1, "high") == {"host-8"}
-    coordinator.lease_hosts[uuid4()] = ("host-8", "host-8-w", ["high", "standard"])
+    coordinator.hosts.leases[uuid4()] = ("host-8", "host-8-w", ["high", "standard"])
     assert coordinator._kept_hosts(1, "high") == {"host-8", "host-9"}
 
 
@@ -1734,7 +1735,7 @@ async def test_a_hold_for_an_upload_whose_host_left_the_scale_in_line_lasts_as_a
     held = await submit_as(http, "b1", "b")
     assert await coordinator.claim(["standard"], "host-3-w", 0, host_id="host-3") is None
     start = coordinator.holds[(held, "standard")][0]
-    coordinator.host_workers.pop("host-1")
+    coordinator.hosts.workers.pop("host-1")
     loop = asyncio.get_running_loop()
 
     claimed = await coordinator.claim(["standard"], "host-3-w", 30, host_id="host-3")
@@ -1874,7 +1875,7 @@ async def test_a_hold_for_a_pending_publication_ends_when_its_host_stops_claimin
     ended = loop.time()
 
     if end == "lost":
-        coordinator.host_workers.pop("host-1")
+        coordinator.hosts.workers.pop("host-1")
         coordinator._forget_silent_hosts(coordinator.clock())
     elif end == "quarantined":
         coordinator.report_host(HostReport(id="host-1", disk_free=0, memory_short=False))
