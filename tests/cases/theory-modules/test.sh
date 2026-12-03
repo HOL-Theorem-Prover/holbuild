@@ -8,17 +8,10 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 server_pid=
-trap '[[ -z $server_pid ]] || kill "$server_pid" 2>/dev/null; cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_pids TERM "$server_pid"; cleanup_temp_dir "$tmpdir"' EXIT
 use_case_cache "$tmpdir/cache"
 project=$tmpdir/project
-mkdir -p "$project/src"
-write_schema2_prelude > "$project/holproject.toml"
-cat >> "$project/holproject.toml" <<'TOML'
-[project]
-name = "theory-modules"
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" theory-modules
 cat > "$project/src/ALoadEvents.sml" <<'SML'
 structure ALoadEvents = struct
   val loads = ref []
@@ -152,8 +145,6 @@ printf '\n' >> "$project/src/DScript.sml"
 rm -rf "$module_cache"
 HOLBUILD_REMOTE_CACHE_URL=$remote_url rebuild "$tmpdir/cold-remote-heap.log"
 require_grep 'module-cache hits=3 misses=0' "$log"
-# A run that can't share what it wrote, with the cache unreachable, is the
-# last.
 rm -rf "$module_cache"
 HOLBUILD_REMOTE_CACHE_URL=http://127.0.0.1:1 rebuild "$tmpdir/cold-dead-remote.log"
 require_grep 'module-cache hits=1 misses=2' "$log"

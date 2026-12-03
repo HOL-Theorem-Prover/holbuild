@@ -13,20 +13,8 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-
-[dependencies.hol]
-git = "https://github.com/HOL-Theorem-Prover/HOL.git"
-rev = "$(holbuild_pinned_hol_rev)"
-
-[project]
-name = "theory-tactic-timeout"
-
-[build]
-members = ["src"]
+write_simple_project "$project" theory-tactic-timeout
+cat >> "$project/holproject.toml" <<'TOML'
 tactic_timeout = 0.1
 
 [build.theory_tactic_timeouts]
@@ -88,7 +76,6 @@ PY
 require_grep "proof_timeout=none" "$project/.holbuild/dep/theory-tactic-timeout/src/SlowScript.sml.key"
 require_grep "proof_timeout=0.1" "$project/.holbuild/dep/theory-tactic-timeout/src/BaseScript.sml.key"
 
-# Entries may name the theory instead of its script.
 python3 - "$project/holproject.toml" <<'PY'
 from pathlib import Path
 p = Path(__import__('sys').argv[1])
@@ -112,7 +99,6 @@ fi
 require_grep "build.theory_tactic_timeouts references SlowTheory more than once" "$tmpdir/duplicate.log"
 rm -rf "$duplicate"
 
-# Invalid entries receive focused diagnostics.
 for path in src/MissingScript.sml src/Helper.sml @not-a-source MissingTheory Helper; do
   invalid=$tmpdir/invalid
   cp -R "$project" "$invalid"
