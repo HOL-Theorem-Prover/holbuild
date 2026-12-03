@@ -14,17 +14,8 @@ use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
 counter=$tmpdir/slow-prefix-count.txt
-mkdir -p "$project/src"
+write_simple_project "$project" new-ir-replay
 touch "$counter"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "new-ir-replay"
-
-[build]
-members = ["src"]
-TOML
 cat > "$project/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
