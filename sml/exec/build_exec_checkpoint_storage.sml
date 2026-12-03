@@ -221,9 +221,9 @@ fun lease_store_family_using acquire store heap =
   end
 
 fun lease_store_family store heap =
-  ignore (lease_store_family_using (SOME o HolbuildFileLock.acquire_shared_path_wait) store heap)
+  ignore (lease_store_family_using (SOME o HolbuildFileLock.acquire_shared_removable_wait) store heap)
 
-val try_lease_store_family = lease_store_family_using HolbuildFileLock.try_acquire_shared_path
+val try_lease_store_family = lease_store_family_using HolbuildFileLock.try_acquire_shared_removable
 
 fun release_store_family store heap =
   let val path = store_lease_path (Path.concat(store, heap))
@@ -252,7 +252,7 @@ fun evict_store_family_if eligible dir =
     with_store_leases (fn () =>
       if Option.isSome (find_store_lease lease) then NONE
       else
-        case HolbuildFileLock.try_acquire_path {path = lease, obsolete_kind = NONE}
+        case HolbuildFileLock.try_acquire_removable {path = lease}
              handle HolbuildFileLock.Error _ => NONE of
             NONE => NONE
           | SOME lock =>

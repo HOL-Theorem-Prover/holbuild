@@ -630,4 +630,5 @@ for transport in libcurl cli; do
       exit 1
     }
   require_grep 'cache ring passed' "$ring_dir/$transport.log"
+  require_grep 'remote cache entry unusable for replica-timeout-contract: .*source cache blob missing:' "$ring_dir/$transport.log"
 done
