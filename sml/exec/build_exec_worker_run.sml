@@ -37,7 +37,7 @@ fun unkeyed_dep_line line =
    when the run fails. *)
 fun base_loaded_modules tc =
   let
-    val cached = Path.concat(TheoryCache.cache_root (), "toolchain-base-loaded/" ^ Base.exact_toolchain_key tc)
+    val cached = Path.concat(HolbuildCache.cache_root (), "toolchain-base-loaded/" ^ Base.exact_toolchain_key tc)
     fun script dir =
       let
         val sml = Path.concat(dir, "probe.sml")
@@ -54,7 +54,7 @@ fun base_loaded_modules tc =
         " > " ^ HolbuildHash.quote (Path.concat(dir, "log")) ^ " 2>&1"
       end
     fun result (dir, status) =
-      if HolbuildToolchain.success status then HolbuildBuildExecLocalBuild.lines_of (Base.read_text (Path.concat(dir, "loaded")))
+      if HolbuildToolchain.success status then KV.lines (Base.read_text (Path.concat(dir, "loaded")))
       else raise Base.Error ("the toolchain's base state didn't run:\n" ^
                         (Base.read_text (Path.concat(dir, "log")) handle IO.Io _ => ""))
     fun probe lease =
@@ -68,7 +68,7 @@ fun base_loaded_modules tc =
         handle e => (remove (); raise e)
       end
   in
-    HolbuildBuildExecLocalBuild.lines_of (Base.read_text cached)
+    KV.lines (Base.read_text cached)
     handle IO.Io _ =>
       let
         val modules = HolbuildMachineMemory.with_reservation probe
@@ -209,7 +209,7 @@ fun reuse_earlier_build known remote root (spec : WorkerInputs.action_spec) {ali
       NONE => false
     | SOME old_key =>
         let
-          val cache = TheoryCache.cache_root ()
+          val cache = HolbuildCache.cache_root ()
           val new_key = #input_key spec
           val data_path = #data_path (#outputs spec)
         in

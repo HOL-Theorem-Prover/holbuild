@@ -151,7 +151,7 @@ fun remote_entry_satisfies remote (options : ProofSetup.build_options) project p
 fun remote_available remote options project plan node input_key publish =
   remote_entry_satisfies remote options project plan node input_key orelse
   publish andalso LocalBuild.local_entry_satisfies options project plan node input_key andalso
-  (TheoryCache.publish_remote_cache_key (TheoryCache.cache_root ()) input_key;
+  (TheoryCache.publish_remote_cache_key (HolbuildCache.cache_root ()) input_key;
    remote_entry_satisfies remote options project plan node input_key)
 
 fun library_source_path node =
@@ -478,7 +478,7 @@ fun publish_spec_blob remote stopped {hash, path} =
    only from PUTs, which write them anew; a theory it lists that the remote
    cache dropped since costs a resubmission, as above. *)
 fun remote_ledger_path remote =
-  Path.concat(Path.concat(TheoryCache.cache_root (), "remote-ledger"),
+  Path.concat(Path.concat(HolbuildCache.cache_root (), "remote-ledger"),
               HolbuildHash.string_sha256 (HolbuildRemoteCache.base_url remote))
 
 val max_remote_ledger_entries = 100000
@@ -587,7 +587,7 @@ fun theory_keys_depending_on (options : ProofSetup.build_options) tc project pla
    remote cache's, so that the next restore takes the remote's; true when it
    dropped it. *)
 fun drop_local_copy_if_stale remote key =
-  let val cache = TheoryCache.cache_root ()
+  let val cache = HolbuildCache.cache_root ()
   in
     case HolbuildCache.get_action cache key of
         NONE => false
@@ -600,7 +600,7 @@ fun drop_local_copy_if_stale remote key =
   end
 
 fun drop_local_cache_entries keys =
-  let val root = TheoryCache.cache_root ()
+  let val root = HolbuildCache.cache_root ()
   in
     List.app (fn key => HolbuildCache.with_action_publish_lock_wait root key
                           (fn () => HolbuildCache.remove_action root key))
@@ -773,7 +773,7 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
       then SOME []
       else if check_only (node, action) then NONE
       else
-        case HolbuildCache.get_action (TheoryCache.cache_root ()) (#input_key action) of
+        case HolbuildCache.get_action (HolbuildCache.cache_root ()) (#input_key action) of
             NONE => NONE
           | SOME text =>
               if LocalBuild.entry_satisfies options project plan node (#input_key action) (fn _ => true) text
@@ -791,7 +791,7 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
           val blobs = Base.unique_strings (List.concat (List.mapPartial #2 prepared))
           val verified =
             Base.detail_time_phase "action_spec.export.built_here.verified_blobs" (fn () =>
-              Binaryset.addList (Binaryset.empty String.compare, HolbuildCache.verified_blobs (TheoryCache.cache_root ()) blobs))
+              Binaryset.addList (Binaryset.empty String.compare, HolbuildCache.verified_blobs (HolbuildCache.cache_root ()) blobs))
           fun built_here (_, NONE) = false
             | built_here (_, SOME hashes) = List.all (fn hash => Binaryset.member (verified, hash)) hashes
           val (here, other) = List.partition built_here prepared
@@ -1444,6 +1444,7 @@ fun fetch_run remote dir outputs ({name, context, run_key} : run) =
           else (Base.remove_tree tmp; false)
         end
 
+(* A diagnostic fetch failure must not hide the known run failure. *)
 fun fetch_failed_run remote dir ({name, context, run_key} : run) log_sha256 =
   let
     val (package, theory) =

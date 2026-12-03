@@ -79,14 +79,22 @@ val cache_trace = HolbuildStatus.cache_trace
 fun hol_run_file_arg stage file =
   if Storage.canonical_path (Path.dir file) = Storage.canonical_path stage then Path.file file else file
 
+(* NONE while the child starts. exec-action uses the status to distinguish
+   HOL failures and OOM kills from errors around the run. *)
 val last_child_status : OS.Process.status option ref = ref NONE
 
+(* HOL timing starts at memory admission. A load-ahead join also excludes
+   time the child spent waiting for parents. NONE if start was not recorded. *)
 val last_child_start : LargeInt.int option ref = ref NONE
 
+(* The parent's timestamp when the latest child ends, in epoch milliseconds. *)
 val last_child_end : LargeInt.int option ref = ref NONE
 
+(* Elapsed child time for holdriver. A joined load-ahead child began before
+   the HOL phase, so the aggregate becomes NONE. *)
 val hol_children_ms : LargeInt.int option ref = ref (SOME 0)
 
+(* These reservations and their waits feed holadmit. holload excludes the waits. *)
 val hol_children_admitted = ref 0
 val hol_children_admission_ms = ref (0 : LargeInt.int)
 
@@ -135,11 +143,13 @@ fun exit_detail status log =
               else []
           | _ => []
 
+(* Specs carry the tool cache name. Children get its directory through HOLBUILD_TOOL_CACHE_DIR. *)
 val tool_cache_name : string option ref = ref NONE
 val tool_cache_dir : string option ref = ref NONE
 
-(* Specs carry scratch input hashes for transport, but action keys omit them.
-   Scratch input contents must not affect build outputs. *)
+(* Specs carry scratch input content hashes for transport, but action keys
+   omit them, so scratch contents must not affect build outputs.
+   Children see the corresponding paths, staged on a worker, in HOLBUILD_SCRATCH_INPUT. *)
 val scratch_input_files : string list ref = ref []
 val scratch_input_paths : string list ref = ref []
 
