@@ -13,16 +13,7 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "cachebad"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" cachebad
 cat > "$project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 
@@ -89,8 +80,7 @@ repaired_manifest_log=$tmpdir/repaired-manifest.log
 (cd "$project" && "$HOLBUILD_BIN" build ATheory) > "$repaired_manifest_log" 2>&1
 require_grep "ATheory restored from cache" "$repaired_manifest_log"
 
-# Intact blobs do not make malformed proof-policy metadata usable. A rebuild
-# must repair the manifest so a subsequent fresh workspace can restore it.
+# Corrupt only the policy metadata, leaving the blobs intact.
 sed 's/^proof-timeout=.*/proof-timeout=garbage/' "$manifest" > "$manifest.tmp"
 mv "$manifest.tmp" "$manifest"
 rm -rf "$project/.holbuild"

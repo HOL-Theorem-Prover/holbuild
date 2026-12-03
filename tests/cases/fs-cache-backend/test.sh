@@ -79,7 +79,7 @@ val transfer_source : HolbuildCacheTransfer.source =
              HolbuildCacheBackend.Hit)
         | result => result)};
 fun transfer () = HolbuildCacheTransfer.copy_blob transfer_source
-  (HolbuildBuildExec.fs_cache_destination cache)
+  (HolbuildBuildExecTheoryCache.fs_cache_destination_if (fn () => true) cache)
   (HolbuildFSCacheBackend.blobs_dir cache) hash (0, 0);
 val _ = assert "resident blob was not reused" (transfer () = (0, 1));
 val _ = assert "resident blob was downloaded again" (!fetches = 0);

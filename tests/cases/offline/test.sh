@@ -8,7 +8,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() {
-  [[ -z ${server_pid:-} ]] || { kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true; }
+  cleanup_pids TERM "${server_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -38,6 +38,10 @@ blocked_path=$tmpdir/intercept:$PATH
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 export OFFLINE_URL=$remote_url OFFLINE_TMP=$tmpdir
 
+run_intercepted() {
+  PATH="$blocked_path" "$HOLBUILD_BIN" "$@"
+}
+
 expect_failure() {
   local log=$1 pattern=$2
   shift 2
@@ -54,7 +58,6 @@ no_requests() {
   fi
 }
 
-# Offline is accepted on local commands, and does not need a project.
 (cd "$tmpdir" && "$HOLBUILD_BIN" --offline --version) > "$tmpdir/version"
 require_grep '^holbuild [0-9]' "$tmpdir/version"
 for command in build context buildhol action-spec exec-action import export clean gc cache heap executable check execution-plan; do
@@ -67,15 +70,15 @@ require_grep 'offline' "$tmpdir/help"
 
 # Explicit remote options conflict before even looking for a manifest.
 expect_failure cli-cache 'offline conflicts with explicit --remote-cache' \
-  env PATH="$blocked_path" "$HOLBUILD_BIN" --offline --remote-cache "$remote_url" build
+  run_intercepted --offline --remote-cache "$remote_url" build
 expect_failure env-cache 'offline conflicts with explicit --remote-cache' \
   env HOLBUILD_OFFLINE=1 PATH="$blocked_path" "$HOLBUILD_BIN" --remote-cache="$remote_url" build
 expect_failure cli-exec 'offline conflicts with explicit --remote-exec' \
-  env PATH="$blocked_path" "$HOLBUILD_BIN" --offline build --remote-exec "$remote_url"
+  run_intercepted --offline build --remote-exec "$remote_url"
 expect_failure worker 'offline: cannot execute a remote action' \
-  env PATH="$blocked_path" "$HOLBUILD_BIN" --offline exec-action missing
+  run_intercepted --offline exec-action missing
 expect_failure upload 'offline: cannot upload action specs' \
-  env PATH="$blocked_path" "$HOLBUILD_BIN" --offline action-spec --upload
+  run_intercepted --offline action-spec --upload
 no_requests
 
 # Dependency materialization, including a mirror whose commit is already warm.
@@ -98,18 +101,18 @@ TOML
 write_manifest "$rev"
 cd "$tmpdir/project"
 expect_failure cold-dep 'offline: cannot materialize dependency dep at' \
-  env PATH="$blocked_path" "$HOLBUILD_BIN" --offline context
+  run_intercepted --offline context
 require_grep 'run once without --offline' "$tmpdir/cold-dep"
 no_requests
 "$HOLBUILD_BIN" context > "$tmpdir/context-online"
-HOLBUILD_OFFLINE=0 PATH="$blocked_path" "$HOLBUILD_BIN" --offline context > "$tmpdir/context-offline"
+HOLBUILD_OFFLINE=0 run_intercepted --offline context > "$tmpdir/context-offline"
 cmp "$tmpdir/context-online" "$tmpdir/context-offline"
 # A project links the shared checkout offline, but a missing shared checkout
 # is not made from the mirror.
 shared=$HOLBUILD_CACHE/git/checkouts/$(printf %s "$tmpdir/dep" | sha1sum | cut -d' ' -f1)-$rev-v2
 [[ $(readlink .holbuild/src/dep) == "$shared" ]]
 rm .holbuild/src/dep
-HOLBUILD_OFFLINE=1 PATH="$blocked_path" "$HOLBUILD_BIN" context > /dev/null
+HOLBUILD_OFFLINE=1 run_intercepted context > /dev/null
 [[ $(readlink .holbuild/src/dep) == "$shared" ]]
 no_requests
 rm .holbuild/src/dep
@@ -121,7 +124,7 @@ mv "$tmpdir/saved-dep" "$shared"
 ln -s "$shared" .holbuild/src/dep
 write_manifest 0000000000000000000000000000000000000000
 expect_failure wrong-rev 'offline: cannot materialize dependency dep at' \
-  env PATH="$blocked_path" "$HOLBUILD_BIN" --offline context
+  run_intercepted --offline context
 [[ $(readlink .holbuild/src/dep) == "$shared" ]]
 write_manifest "$rev"
 no_requests
@@ -152,7 +155,7 @@ TOML
   # Valid entries may rebuild local metadata and the analyser offline.
   rm "$fake_entry/hol-source.manifest.toml" "$fake_entry/hol-source.members"
   mv "$fake_entry/analysers" "$tmpdir/old-analysers"
-  PATH="$blocked_path" "$HOLBUILD_BIN" --offline buildhol > "$tmpdir/fake-offline"
+  run_intercepted --offline buildhol > "$tmpdir/fake-offline"
   [[ $(tail -n 1 "$tmpdir/fake-offline") == "$fake_holdir" ]]
   require_file "$fake_entry/hol-source.manifest.toml"
   [[ $(wc -l < "$tmpdir/build-count") == 1 ]]
@@ -160,7 +163,7 @@ TOML
   printf 'sentinel\n' > "$fake_entry/sentinel"
   rm "$fake_holdir/bin/hol.state"
   expect_failure invalid-hol "offline: cannot repair HOL toolchain $fake_rev" \
-    env PATH="$blocked_path" "$HOLBUILD_BIN" --offline buildhol
+    run_intercepted --offline buildhol
   require_grep '^sentinel$' "$fake_entry/sentinel"
   [[ $(wc -l < "$tmpdir/build-count") == 1 ]]
   no_requests
@@ -186,18 +189,16 @@ curl_config = "$tmpdir/nonexistent-config"
 TOML
 export HOLBUILD_REMOTE_CACHE_URL=$remote_url HOLBUILD_REMOTE_CACHE_CURL_CONFIG=$tmpdir/also-missing
 export HOLBUILD_TEST_LIBCURL=$tmpdir/nonexistent-libcurl
-PATH="$blocked_path" "$HOLBUILD_BIN" --offline build ATheory > "$tmpdir/build" 2>&1
+run_intercepted --offline build ATheory > "$tmpdir/build" 2>&1
 require_file .holbuild/obj/src/ATheory.dat
-PATH="$blocked_path" "$HOLBUILD_BIN" --offline clean ATheory > "$tmpdir/clean"
-HOLBUILD_OFFLINE=1 HOLBUILD_CACHE_TRACE=1 PATH="$blocked_path" \
-  "$HOLBUILD_BIN" build ATheory > "$tmpdir/reuse" 2>&1
+run_intercepted --offline clean ATheory > "$tmpdir/clean"
+HOLBUILD_OFFLINE=1 HOLBUILD_CACHE_TRACE=1 run_intercepted build ATheory > "$tmpdir/reuse" 2>&1
 require_file .holbuild/obj/src/ATheory.dat
 require_grep 'cache hit' "$tmpdir/reuse"
 no_requests
 unset HOLBUILD_REMOTE_CACHE_URL HOLBUILD_REMOTE_CACHE_CURL_CONFIG HOLBUILD_TEST_LIBCURL
 
-# Actual lazy-fetch fixture: delete a loose commit from a promisor repository.
-# The online control must invoke the upload-pack interceptor and retrieve it.
+# The online control fetches the same missing commit tested offline.
 mkdir "$tmpdir/promisor-origin"
 printf 'payload\n' > "$tmpdir/promisor-origin/file"
 promisor_rev=$(init_git_repo "$tmpdir/promisor-origin")
@@ -207,6 +208,8 @@ promisor_rev=$(init_git_repo "$tmpdir/promisor-origin")
 mv "$tmpdir/promisor/.git/objects" "$tmpdir/packed-objects"
 mkdir "$tmpdir/promisor/.git/objects"
 "$real_git" -C "$tmpdir/promisor" unpack-objects < "$(echo "$tmpdir/packed-objects/pack/"*.pack)"
+# A lazy fetch can launch maintenance while this fixture resets the object store.
+"$real_git" -C "$tmpdir/promisor" config maintenance.auto false
 "$real_git" -C "$tmpdir/promisor" config remote.origin.promisor true
 "$real_git" -C "$tmpdir/promisor" config remote.origin.partialclonefilter blob:none
 cat > "$tmpdir/upload-pack" <<'UPLOAD'

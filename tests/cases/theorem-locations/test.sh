@@ -17,17 +17,7 @@ use_case_cache "$tmpdir/cache"
 
 write_project() {
   local project=$1
-  mkdir -p "$project/src"
-  {
-    write_schema2_prelude
-    cat <<'TOML'
-[project]
-name = "locs"
-
-[build]
-members = ["src"]
-TOML
-  } > "$project/holproject.toml"
+  write_simple_project "$project" locs
   # triple_def and the `Theorem ... =` forms follow a QED directly, so only
   # the pragma after that QED places them.
   cat > "$project/src/locScript.sml" <<'SML'

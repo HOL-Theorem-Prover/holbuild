@@ -6,6 +6,8 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/remote_exec.sh
+source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 
 if [[ $(uname -s) != Linux ]]; then
   echo 'SKIP remote-exec-submit-interrupt (requires LD_PRELOAD)'
@@ -14,10 +16,7 @@ fi
 
 tmpdir=$(make_temp_dir)
 cleanup() {
-  for pid in ${server_pid:-} ${coordinator_pid:-}; do
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-  done
+  cleanup_pids TERM "${server_pid:-}" "${coordinator_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -29,24 +28,10 @@ use_case_cache "$tmpdir/cache"
 state=$tmpdir/coordinator
 mkdir -p "$state"
 touch "$state/hang"
-python3 "$SCRIPT_DIR/../../fixtures/remote_exec_coordinator.py" \
-  "$state/port" "$state" /bin/false &
-coordinator_pid=$!
-for _ in {1..100}; do
-  [[ -s "$state/port" ]] && break
-  sleep 0.01
-done
-coordinator="http://127.0.0.1:$(< "$state/port")"
+start_stub_coordinator "$state" /bin/false
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "interrupt"
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" interrupt
 cat > "$project/src/AScript.sml" <<'SML'
 Theory A
 Ancestors bool
