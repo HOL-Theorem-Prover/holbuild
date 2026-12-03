@@ -717,20 +717,26 @@ require_no_grep "dispatch plain" "$log"
 require_no_grep "dispatch pipelined: [BC]Theory" "$log"
 require_same_as_unpipelined idle CTheory A B C
 
-# Under a backlog nothing is pipelined: six independent theories at -j2.
-# None has a child that could start on its outline, so each builds plain.
-new_project backlog
-for t in R1 R2 R3 R4 R5 R6; do
-  cat > "$tmpdir/backlog/src/${t}Script.sml" <<SML
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "$t";
-Theorem ${t}_thm:
+write_dispatch_theory() {
+  local project=$1 name=$2 proof=$3 opens="" dep
+  shift 3
+  for dep in "$@"; do opens="$opens ${dep}Theory"; done
+  cat > "$tmpdir/$project/src/${name}Script.sml" <<SML
+open HolKernel Parse boolLib bossLib$opens;
+val _ = new_theory "$name";
+Theorem ${name}_thm:
   T
 Proof
-  ACCEPT_TAC TRUTH
+  $proof
 QED
 val _ = export_theory();
 SML
+}
+
+truth='ACCEPT_TAC TRUTH'
+new_project backlog
+for t in R1 R2 R3 R4 R5 R6; do
+  write_dispatch_theory backlog "$t" "$truth"
 done
 (cd "$tmpdir/backlog" && HOLBUILD_CACHE_TRACE=1 "$HOLBUILD_BIN" -j2 build --no-cache --skip-checkpoints --skip-proof-steps) \
   > "$tmpdir/backlog.log" 2>&1
@@ -747,63 +753,24 @@ for t in $(sed -n 's/.*pipeline: dispatch plain: \([A-Za-z0-9]*\)Theory .*/\1/p'
   require_no_grep "attempt done: ${t}Theory" "$log"
 done
 
-# A worker is left over for a pipelined build only once every ready theory
-# ranked as high has one: three equally deep roots at -j3, each with a
-# child that could start on its outline.  The first dispatched sees two
-# more ranked as high with three workers free, so it builds plain.
+# Each of the three equally ranked roots needs a worker, leaving none
+# spare for a child to use its outline.
 new_project ranked
 for t in R1 R2 R3; do
-  cat > "$tmpdir/ranked/src/${t}Script.sml" <<SML
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "$t";
-Theorem ${t}_thm:
-  T
-Proof
-  ACCEPT_TAC TRUTH
-QED
-val _ = export_theory();
-SML
-  cat > "$tmpdir/ranked/src/${t}ChildScript.sml" <<SML
-open HolKernel Parse boolLib bossLib ${t}Theory;
-val _ = new_theory "${t}Child";
-Theorem ${t}Child_thm:
-  T
-Proof
-  ACCEPT_TAC ${t}Theory.${t}_thm
-QED
-val _ = export_theory();
-SML
+  write_dispatch_theory ranked "$t" "$truth"
+  write_dispatch_theory ranked "${t}Child" "ACCEPT_TAC ${t}Theory.${t}_thm" "$t"
 done
 (cd "$tmpdir/ranked" && HOLBUILD_CACHE_TRACE=1 "$HOLBUILD_BIN" -j3 build --no-cache --skip-checkpoints --skip-proof-steps) \
   > "$tmpdir/ranked.log" 2>&1
 log=$tmpdir/ranked.log
 require_grep "pipeline: dispatch plain: R[123]Theory (ranked ahead 2, free 3)" "$log"
 
-# The child must be able to start: K needs P and Q, and Q waits on S, which
-# heads the deeper chain and goes first.  When P is dispatched Q has no
-# build yet, so K couldn't start on P's outline and P builds plain, though
-# workers are free.
+# K can't use P's outline while Q still waits for S.
 new_project eligible
-write_eligible() {
-  local name=$1
-  shift
-  local opens=""
-  for dep in "$@"; do opens="$opens ${dep}Theory"; done
-  cat > "$tmpdir/eligible/src/${name}Script.sml" <<SML
-open HolKernel Parse boolLib bossLib$opens;
-val _ = new_theory "$name";
-Theorem ${name}_thm:
-  T
-Proof
-  ACCEPT_TAC TRUTH
-QED
-val _ = export_theory();
-SML
-}
-write_eligible S
-write_eligible Q S
-write_eligible P
-write_eligible K P Q
+write_dispatch_theory eligible S "$truth"
+write_dispatch_theory eligible Q "$truth" S
+write_dispatch_theory eligible P "$truth"
+write_dispatch_theory eligible K "$truth" P Q
 (cd "$tmpdir/eligible" && HOLBUILD_CACHE_TRACE=1 "$HOLBUILD_BIN" -j3 build --no-cache --skip-checkpoints --skip-proof-steps) \
   > "$tmpdir/eligible.log" 2>&1
 log=$tmpdir/eligible.log
@@ -818,42 +785,26 @@ require_grep "KTheory built" "$log"
 # Narrow; Bushy is pipelined, since of the other ready roots only Forked
 # ranks as high and counts against its spare worker.
 new_project order
-write_root() {
-  local name=$1
-  shift
-  local opens=""
-  for dep in "$@"; do opens="$opens ${dep}Theory"; done
-  cat > "$tmpdir/order/src/${name}Script.sml" <<SML
-open HolKernel Parse boolLib bossLib$opens;
-val _ = new_theory "$name";
-Theorem ${name}_thm:
-  T
-Proof
-  ACCEPT_TAC TRUTH
-QED
-val _ = export_theory();
-SML
-}
-write_root Bushy
-write_root Bushy1 Bushy
-write_root Bushy2 Bushy1
-write_root Bushy3 Bushy1
-write_root Bushy4 Bushy1
-write_root Forked
-write_root Forked1 Forked
-write_root Forked2 Forked
-write_root Forked3 Forked1
-write_root Fan
-write_root Fan1 Fan
-write_root Fan2 Fan
-write_root Fan3 Fan
-write_root Fan4 Fan
-write_root Wide
-write_root Wide1 Wide
-write_root Wide2 Wide
-write_root Narrow
-write_root Narrow1 Narrow
-write_root Leaf
+write_dispatch_theory order Bushy "$truth"
+write_dispatch_theory order Bushy1 "$truth" Bushy
+write_dispatch_theory order Bushy2 "$truth" Bushy1
+write_dispatch_theory order Bushy3 "$truth" Bushy1
+write_dispatch_theory order Bushy4 "$truth" Bushy1
+write_dispatch_theory order Forked "$truth"
+write_dispatch_theory order Forked1 "$truth" Forked
+write_dispatch_theory order Forked2 "$truth" Forked
+write_dispatch_theory order Forked3 "$truth" Forked1
+write_dispatch_theory order Fan "$truth"
+write_dispatch_theory order Fan1 "$truth" Fan
+write_dispatch_theory order Fan2 "$truth" Fan
+write_dispatch_theory order Fan3 "$truth" Fan
+write_dispatch_theory order Fan4 "$truth" Fan
+write_dispatch_theory order Wide "$truth"
+write_dispatch_theory order Wide1 "$truth" Wide
+write_dispatch_theory order Wide2 "$truth" Wide
+write_dispatch_theory order Narrow "$truth"
+write_dispatch_theory order Narrow1 "$truth" Narrow
+write_dispatch_theory order Leaf "$truth"
 (cd "$tmpdir/order" && HOLBUILD_CACHE_TRACE=1 "$HOLBUILD_BIN" -j3 build --no-cache --skip-checkpoints --skip-proof-steps) \
   > "$tmpdir/order.log" 2>&1
 log=$tmpdir/order.log
