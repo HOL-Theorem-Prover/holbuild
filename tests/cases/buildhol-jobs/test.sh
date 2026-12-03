@@ -23,16 +23,10 @@ rev=$(init_git_repo "$hol")
 write_fake_poly "$fakebin"
 mkdir -p "$project"
 cat > "$project/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
+$(HOLBUILD_TEST_HOL_GIT="$hol" HOLBUILD_TEST_HOL_REV="$rev" write_schema2_prelude)
 
 [project]
 name = "buildhol-jobs-test"
-
-[dependencies.hol]
-git = "$hol"
-rev = "$rev"
 TOML
 
 unset HOLDIR HOLBUILD_HOLDIR HOLBUILD_REMOTE_CACHE_URL
@@ -40,7 +34,6 @@ export HOLBUILD_POLY=$fakebin/poly
 export HOLBUILD_POLYC=$fakebin/polyc
 export HOLBUILD_TEST_BUILD_COUNT=$build_count
 
-# holbuild [ARGS...] in the project with cache $cache; prints the last line.
 run() {
   (cd "$project" && "$HOLBUILD_BIN" --cache-dir "$cache" "$@") > "$tmpdir/run.log" 2>&1 ||
     { cat "$tmpdir/run.log" >&2; exit 1; }

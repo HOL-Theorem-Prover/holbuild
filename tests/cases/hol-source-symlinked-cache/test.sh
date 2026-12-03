@@ -42,16 +42,10 @@ write_fake_poly "$fakebin"
 
 mkdir -p "$project"
 cat > "$project/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
+$(HOLBUILD_TEST_HOL_GIT="$hol" HOLBUILD_TEST_HOL_REV="$hol_rev" write_schema2_prelude)
 
 [project]
 name = "hol-source-symlinked-cache-test"
-
-[dependencies.hol]
-git = "$hol"
-rev = "$hol_rev"
 TOML
 
 cache_real=$tmpdir/cache-real
