@@ -8,87 +8,54 @@ local
        HolbuildBuildExecTheoryActions
        HolbuildBuildExecLocalBuild
        HolbuildBuildExecScheduling
-       HolbuildBuildExecRemoteClient
        HolbuildBuildExecWorkerInputs
        HolbuildBuildExecSharedCheckpoints
        HolbuildBuildExecWorkerRun
+
+  (* HOL names modules <hex base ID>-<theory>-<.dat SHA-1>.pmo. *)
+  fun module_file_parts file =
+    let val (id, rest) = Substring.position "-" (Substring.full file)
+    in
+      if Substring.size id > 0 andalso Substring.size rest > 1 andalso
+         Substring.isEmpty (Substring.dropl Char.isHexDigit id)
+      then SOME (id, Substring.triml 1 rest)
+      else NONE
+    end
+
+  fun theory_part file = Option.map (Substring.string o #2) (module_file_parts file)
+
+  fun stored_parts files =
+    Binaryset.addList (Binaryset.empty String.compare, List.mapPartial theory_part files)
 in
-(* The theory part `<theory>-<.dat SHA-1>.pmo` of a module file name: HOL
-   names modules `<base id>-<theory>-<.dat SHA-1>.pmo`, the base id in hex. *)
-fun module_file_theory_part file =
-  let val (id, rest) = Substring.position "-" (Substring.full file)
-  in
-    if Substring.size id > 0 andalso Substring.size rest > 1 andalso
-       CharVector.all Char.isHexDigit (Substring.string id)
-    then SOME (Substring.string (Substring.triml 1 rest))
-    else NONE
-  end
+val module_file_theory_part = theory_part
 
-(* The base id part, in hex, of a module file name (module_file_theory_part). *)
 fun module_file_base_id file =
-  case module_file_theory_part file of
-      SOME _ => SOME (Substring.string (#1 (Substring.position "-" (Substring.full file))))
-    | NONE => NONE
+  Option.map (Substring.string o #1) (module_file_parts file)
 
-(* Whether the writer's output [file] is one of the [expected] modules,
-   each `<theory>-<.dat SHA-1>.pmo`. *)
 fun module_file_wanted expected file =
   case module_file_theory_part file of
       SOME part => List.exists (fn e => e = part) expected
     | NONE => false
 
-(* The most theory modules one worker-run writer saves; tests lower it.
-   High enough that module_writer_time, not the count, ends a writer on a
-   deep cone: fleet writers install about one module per 200 ms, fetches
-   included, so a 60 s child stores about 300. *)
+(* Keep the count above what a normal writer can finish before its deadline. *)
 fun module_writer_limit () =
   case Option.mapPartial Int.fromString (OS.Process.getEnv "HOLBUILD_TEST_MODULE_WRITER_LIMIT") of
       SOME n => n
     | NONE => 512
 
-(* How long a writer's HOL child may run.  The worker kills exec-action
-   120 s after its result (POST_RESULT_SECONDS), so exec-action gives the
-   writer what is left of module_writer_budget after the result and starts
-   none with less than module_writer_min_time left. *)
+(* Leave time for publication before the worker kills exec-action 120 s after the result. *)
 val module_writer_time = Time.fromSeconds 60
 val module_writer_budget = Time.fromSeconds 100
 val module_writer_min_time = Time.fromSeconds 5
 
-(* The module writer's root after the result, in the cache root, named
-   for its exec-action's process. *)
 val writer_root_prefix = "module-writer-"
 
-(* The file the writer below leaves in its output for write_missing_modules:
-   one line per fact, a key then its value.  `status`: `ineligible` (HOL
-   loads no modules or its bindings changed), `no-base-id` (the base state
-   isn't in the hierarchy) or `failed <message>`, when nothing was written;
-   `base <id in hex>`; `needed <n>` theories, up to the last missing one;
-   `unvisited <n>` of them once the limit was reached; and per theory
-   visited, its outcome then its name: `written`, `registered` (stored
-   and usable), `refused` (stored, not usable), `unreadable` (stored, not
-   read), `noncanonical` (its .dat decoded to data not canonical here),
-   `noroots` (no module could be made of it) or `error`, the name followed
-   by the message. *)
 val module_writer_report = "writer-report"
 
-(* The most of a writer's report that is read: a line for each of the
-   few thousand theories it may visit. *)
 val module_writer_report_bytes = 1024 * 1024
 
-(* HOL's module writer (TheoryModules.write_modules), except for a theory
-   whose module is stored but HOL refuses it (module_loader_line): HOL
-   writes that module again, under the same name, which the worker would
-   not store anyway (write_missing_modules), and counts it against the
-   writer's limit, so enough of them leave the missing modules after them
-   unwritten.  Here such a theory is only registered, from its .dat file.
-   It reads each theory's name and hash from its Theory.sml itself, not
-   with HOL's sml_header, which in HOLs up to now reads only the first
-   4 KiB, where the opens may not have ended, and wants `thyname = "` on
-   one line, a line HOL's printer breaks for a name of 55 characters or
-   more.  A theory whose header it can't read is skipped with an error,
-   not the whole list; its descendants then have no canonical data, so
-   they get no module either.
-   It reports what it did with each theory (module_writer_report). *)
+(* Register refused modules from .dat so rewriting them cannot exhaust the writer's budget.
+   Read our own headers because older HOL only reads the first 4 KiB and expects thyname on one line. *)
 val module_writer_line =
   if_theory_modules_has
     ["eligible", "unchanged_bindings", "base_id_of", "absolute", "core_bindings",
@@ -374,7 +341,7 @@ fun converge_modules remote {store, staging, modules, deadline} =
     fun install_own file =
       if install_module store {src = Path.concat (staging, file), name = file}
       then count (fn () => installed := file :: !installed) else ()
-    fun local_fallback file = if remote_required then () else install_own file
+    fun fall_back file = (if remote_required then () else install_own file; NONE)
     fun manifest file sha = shared_manifest module_remote_header NONE [("file", sha, file)]
     fun lookup key = revalidate_module_action remote key
     fun upload file =
@@ -387,6 +354,10 @@ fun converge_modules remote {store, staging, modules, deadline} =
           | HolbuildCacheBackend.AlreadyPresent => SOME sha
           | _ => NONE
       end
+    fun with_upload file publish =
+      case (if fits publish_by then upload file else NONE) of
+          SOME sha => publish sha
+        | NONE => fall_back file
     fun download limit file text =
       case module_file_theory_part file of
           SOME wanted => HolbuildRemoteCache.required (fn () =>
@@ -400,82 +371,66 @@ fun converge_modules remote {store, staging, modules, deadline} =
         | MissingModuleBlob => repair ()
         | UnusableModuleEntry => NONE
     fun heal (module as (file, key)) broken =
-      let
-        fun replace sha =
-          let val text = manifest file sha
-          in
-            if fits publish_by andalso
-               HolbuildRemoteCache.replace_action_everywhere remote {key = key, text = text}
-               = HolbuildCacheBackend.Published
-            then SOME (file, key, text, WrittenModule)
-            else (local_fallback file; NONE)
-          end
-      in
-        case (if fits publish_by then upload file else NONE) of
-            SOME sha =>
-              if not (fits publish_by) then (local_fallback file; NONE)
-              else
-                (* Uploading the blob can outlast another host's repair. *)
-                (case HolbuildRemoteCache.required (fn () => lookup key) of
-                     SOME current =>
-                       if current = broken then replace sha
-                       else take_existing module current (fn () => (local_fallback file; NONE))
-                   | NONE => (local_fallback file; NONE))
-          | NONE => (local_fallback file; NONE)
-      end
+      with_upload file (fn sha =>
+        if not (fits publish_by) then fall_back file
+        else
+          (* Uploading the blob can outlast another host's repair. *)
+          case HolbuildRemoteCache.required (fn () => lookup key) of
+              NONE => fall_back file
+            | SOME current =>
+                if current <> broken then take_existing module current (fn () => fall_back file)
+                else
+                  let val text = manifest file sha
+                  in
+                    if fits publish_by andalso
+                       HolbuildRemoteCache.replace_action_everywhere remote {key = key, text = text}
+                       = HolbuildCacheBackend.Published
+                    then SOME (file, key, text, WrittenModule) else fall_back file
+                  end)
     fun use_existing module text = take_existing module text (fn () => heal module text)
     fun one (module as (file, key)) =
-      if not (fits publish_by) then (local_fallback file; NONE)
+      if not (fits publish_by) then fall_back file
       else
         case lookup key of
             SOME text => use_existing module text
           | NONE =>
-              case (if fits publish_by then upload file else NONE) of
-                  NONE => (local_fallback file; NONE)
-                | SOME sha =>
-                    let val text = manifest file sha
-                    in
-                      if not (fits publish_by) then (local_fallback file; NONE)
-                      else
-                        case HolbuildRemoteCache.revalidating (fn () =>
-                               HolbuildRemoteCache.put_action_if (fn () => fits publish_by)
-                                 remote HolbuildCacheBackend.PutIfAbsent {key = key, text = text}) of
-                            HolbuildCacheBackend.Published => SOME (file, key, text, WrittenModule)
-                          | HolbuildCacheBackend.Conflict at =>
-                              if at <> hd (HolbuildRemoteCache.action_urls remote key)
-                              then (local_fallback file; NONE)
-                              else if not (fits publish_by) then NONE
-                              else (case lookup key of SOME winner => use_existing module winner | NONE => NONE)
-                          | _ => (local_fallback file; NONE)
-                    end
+              with_upload file (fn sha =>
+                let val text = manifest file sha
+                in
+                  if not (fits publish_by) then fall_back file
+                  else
+                    case HolbuildRemoteCache.revalidating (fn () =>
+                           HolbuildRemoteCache.put_action_if (fn () => fits publish_by)
+                             remote HolbuildCacheBackend.PutIfAbsent {key = key, text = text}) of
+                        HolbuildCacheBackend.Published => SOME (file, key, text, WrittenModule)
+                      | HolbuildCacheBackend.Conflict at =>
+                          if at <> hd (HolbuildRemoteCache.action_urls remote key) then fall_back file
+                          else if not (fits publish_by) then NONE
+                          else Option.mapPartial (use_existing module) (lookup key)
+                      | _ => fall_back file
+                end)
     fun read_back (file, key, text, pending) =
       let
-        (* A local build keeps a module it couldn't confirm. *)
-        fun unconfirmed () =
-          if remote_required then ()
-          else
-            case pending of
-                ObservedModule downloaded => install_winner file downloaded
-              | WrittenModule => (published_one (); install_own file)
-        fun confirmed () =
+        fun install refresh =
           case pending of
               ObservedModule downloaded => install_winner file downloaded
             | WrittenModule =>
-                (HolbuildRemoteCache.refresh_action_replicas remote key
-                   (HolbuildRemoteCache.action_metadata remote key text)
-                   (SOME (hd (HolbuildRemoteCache.action_urls remote key)));
+                (if refresh then
+                   HolbuildRemoteCache.refresh_action_replicas remote key
+                     (HolbuildRemoteCache.action_metadata remote key text)
+                     (SOME (hd (HolbuildRemoteCache.action_urls remote key)))
+                 else ();
                  published_one ();
                  install_own file)
         fun latest () =
-          if not (fits deadline) then unconfirmed ()
-          else
-            case HolbuildRemoteCache.required (fn () => lookup key) of
-                SOME found =>
-                  if found = text then confirmed ()
-                  else (case download deadline file found of
-                            DownloadedModule downloaded => install_winner file downloaded
-                          | _ => ())
-              | NONE => unconfirmed ()
+          case (if fits deadline then HolbuildRemoteCache.required (fn () => lookup key) else NONE) of
+              SOME found =>
+                if found = text then install true
+                else (case download deadline file found of
+                          DownloadedModule downloaded => install_winner file downloaded
+                        | _ => ())
+            (* A local build keeps a module it couldn't confirm. *)
+            | NONE => if remote_required then () else install false
       in
         case pending of
             ObservedModule {src, ...} => ((latest () before remove_file src) handle e => (remove_file src; raise e))
@@ -484,7 +439,7 @@ fun converge_modules remote {store, staging, modules, deadline} =
     fun guarded limit f file =
       with_module_deadline remote_required limit f
       handle Thread.Interrupt => raise Thread.Interrupt
-           | e => (warn ("theory module not published: " ^ General.exnMessage e); local_fallback file)
+           | e => (warn ("theory module not published: " ^ General.exnMessage e); ignore (fall_back file))
     val confirm = ref []
     val _ =
       transfer_all (fn module as (file, _) =>
@@ -555,29 +510,7 @@ fun fetch_heap_modules remote tc wanted =
   end
   handle e => (warn ("theory modules not fetched: " ^ General.exnMessage e); {other_ids = [], lost = []})
 
-(* A remote action only reads the host's HOL theory modules (the child
-   policy), so that no action can plant one another loads.  After a
-   theory action's result, the worker fetches the modules missing from
-   the store for the theories the action loads that another host
-   published; then a child that runs no project code writes the
-   modules still missing, from their restored .dat files alone (HOL's
-   Meta.writeTheoryModules), and the worker stores and publishes only
-   the modules still missing, named for those theories' current .dat
-   files, each as first published (converge_modules), never replacing a
-   stored one.  Each theory is given after its parents: the
-   project's from the spec, the toolchain's beside their objects in its
-   sigobj.  Neither starts when the toolchain's HOL has no module helper,
-   when an earlier writer found it cannot write modules, when the store
-   has its base theories and lacks fewer than module_writer_min_missing of
-   the modules wanted, while another process writes to the store or the
-   cache cap's sweep removes it, or with less than module_writer_min_time
-   left before DEADLINE.  The child is killed at DEADLINE or after
-   module_writer_time; HOL writes each module whole (to a temporary name,
-   then renamed), so the modules it finished are stored all the same.  A
-   failure leaves later actions to load from .dat files.  The result: how
-   many modules were stored by the writer, of how many missing, and how
-   many entries were looked up in the remote cache, and how many modules
-   were fetched and published. *)
+(* Theory actions load modules read-only. The post-result writer reads restored .dat files without running project code. *)
 (* The modules a child loading LOADS and the theories DEPS may use, as
    `<theory>-<.dat SHA-1>.pmo` names, each with its theory's base path,
    parents first; and the store's base theories, once a writer recorded
@@ -638,8 +571,7 @@ fun expected_modules root tc {deps, loads} =
 (* The EXPECTED names (expected_modules) of which no file of LISTING, a
    store's file names, is a module under any id. *)
 fun unstored_modules listing expected =
-  let
-    val stored = Binaryset.addList (Binaryset.empty String.compare, List.mapPartial module_file_theory_part listing)
+  let val stored = stored_parts listing
   in
     List.filter (fn name => not (Binaryset.member (stored, name))) expected
   end
@@ -755,15 +687,7 @@ datatype module_writer_run =
   | WriterRan of {report : string list, killed : bool, outputs : int, discarded : string list,
                   installed : int, existing : int, other : int, absent : string list, won : int}
 
-(* The trace of an action's module store on the worker's line after the
-   result, for telling why expected modules weren't loaded or written:
-   the distinct base ids of the store's module FILES when the writer's
-   gate last listed them, with how many modules each has; how many of the
-   EXPECTED modules (`<theory>-<.dat SHA-1>.pmo`) it held under no id; and
-   HOL's base id and how many it held under that id or only under
-   another, once a writer reported it; and what the writer RUN did.
-   Examples are bounded, and what the writer reported is checked, so the
-   line stays short and on one line. *)
+(* Use the writer's last store listing and bound examples to keep the trace short and on one line. *)
 fun module_store_trace {files, expected, run} =
   let
     fun short id = String.substring (id, 0, Int.min (12, size id))
@@ -774,26 +698,26 @@ fun module_store_trace {files, expected, run} =
         String.substring (text, 0, Int.min (80, size text))
       end
     fun hex text = text <> "" andalso CharVector.all Char.isHexDigit text
-    fun count key xs =
-      List.foldl (fn (x, acc) =>
-                     case List.find (fn (k, _) => k = key x) acc of
-                         SOME _ => map (fn (k, n) => if k = key x then (k, n + 1) else (k, n)) acc
-                       | NONE => acc @ [(key x, 1)])
-                 [] xs
+    fun count (id, []) = [(id, 1)]
+      | count (id, (entry as (other, n)) :: rest) =
+          if id = other then (id, n + 1) :: rest else entry :: count (id, rest)
     fun most_first (x : string * int, []) = [x]
       | most_first (x, y :: ys) = if #2 x > #2 y then x :: y :: ys else y :: most_first (x, ys)
-    val ids = List.foldl most_first [] (count (fn id => id) (List.mapPartial module_file_base_id files))
+    val modules = List.mapPartial module_file_parts files
+    val ids = List.foldl most_first [] (List.foldl count [] (map (Substring.string o #1) modules))
     val ids_field =
       " modules_ids=" ^ Int.toString (length ids) ^
       (if null ids then ""
        else ":" ^ String.concatWith "," (map (fn (id, n) => short id ^ "x" ^ Int.toString n) (List.take (ids, Int.min (4, length ids)))))
     val report = case run of WriterRan {report, ...} => report | _ => []
-    fun fields line = String.tokens (fn c => c = #" ") line
-    fun values key = List.mapPartial (fn line => case fields line of k :: rest => if k = key then SOME rest else NONE | [] => NONE) report
+    val report_fields = map (String.tokens (fn c => c = #" ")) report
+    fun values key =
+      List.mapPartial (fn k :: rest => if k = key then SOME rest else NONE | [] => NONE)
+        report_fields
     val base = case values "base" of [id] :: _ => if hex id then SOME id else NONE | _ => NONE
     fun set xs = Binaryset.addList (Binaryset.empty String.compare, xs)
     val names = set files
-    val stored = set (List.mapPartial module_file_theory_part files)
+    val stored = set (map (Substring.string o #2) modules)
     val neither = List.filter (fn part => not (Binaryset.member (stored, part))) expected
     val store_fields =
       " modules_expected=" ^ Int.toString (length expected) ^ " modules_neither=" ^ Int.toString (length neither) ^
@@ -806,11 +730,10 @@ fun module_store_trace {files, expected, run} =
                " modules_base=" ^ short id ^ " modules_exact=" ^ Int.toString (length exact) ^
                " modules_foreign=" ^ Int.toString (length expected - length exact - length neither)
              end)
-    (* A module file as its short base id and theory part. *)
     fun file f =
-      case (module_file_base_id f, module_file_theory_part f) of
-          (SOME id, SOME part) => short id ^ "-" ^ part
-        | _ => f
+      case module_file_parts f of
+          SOME (id, part) => short (Substring.string id) ^ "-" ^ Substring.string part
+        | NONE => f
     val outcomes = ["written", "registered", "refused", "unreadable", "noncanonical", "noroots", "error"]
     fun named key = List.mapPartial (fn rest => case rest of name :: _ => SOME name | [] => NONE) (values key)
     fun examples (key, names) =
@@ -871,9 +794,9 @@ fun write_missing_modules remote root tc wanted deadline =
     fun missing_modules () =
       let
         val _ = listing := map Path.file (HolbuildCache.children store)
-        val names = Binaryset.addList (Binaryset.empty String.compare, unstored_modules (!listing) (map #1 expected))
+        val names = stored_parts (!listing)
       in
-        List.filter (fn (e, _) => Binaryset.member (names, e)) expected
+        List.filter (fn (part, _) => not (Binaryset.member (names, part))) expected
       end
     fun worth_writing missing =
       not (null missing) andalso
@@ -962,7 +885,6 @@ fun write_missing_modules remote root tc wanted deadline =
           ran
         end
 
-    val remote_keys = module_remote_keys tc
     val missing = missing_modules ()
     val probed = ref 0
     val fetched = ref 0
@@ -972,7 +894,8 @@ fun write_missing_modules remote root tc wanted deadline =
        again a module it refused; the store keeps the one it has. *)
     fun fill () =
       let
-        val keys = remote_keys missing handle e => (warn ("theory modules not fetched: " ^ General.exnMessage e); [])
+        val keys = module_remote_keys tc missing
+          handle e => (warn ("theory modules not fetched: " ^ General.exnMessage e); [])
         val _ =
           let
             val {probes, installed, ...} =
@@ -985,10 +908,6 @@ fun write_missing_modules remote root tc wanted deadline =
           end
           handle e => warn ("theory modules not fetched: " ^ General.exnMessage e)
         val still = missing_modules ()
-        fun key_of file =
-          Option.mapPartial
-            (fn part => Option.map #2 (List.find (fn (wanted, _) => wanted = part) keys))
-            (module_file_theory_part file)
         fun store_written () =
           let
             val report_file = Path.concat (output, module_writer_report)
@@ -1003,35 +922,45 @@ fun write_missing_modules remote root tc wanted deadline =
                  end
                else [])
               handle IO.Io _ => [] | OS.SysErr _ => []
-            val outputs = List.filter (isSome o module_file_theory_part) (map Path.file (HolbuildCache.children output))
-            val (written, discarded) = List.partition (module_file_wanted (map #1 still)) outputs
+            fun parse file = Option.map (fn part => (file, part)) (theory_part file)
+            val outputs = List.mapPartial (parse o Path.file) (HolbuildCache.children output)
+            val wanted = map #1 still
+            val (written, discarded) = List.partition (fn (_, part) => member_string part wanted) outputs
+            fun split ((file, part), (local_only, keyed)) =
+              case List.find (fn (name, _) => name = part) keys of
+                  SOME (_, key) => (local_only, (file, key) :: keyed)
+                | NONE => (file :: local_only, keyed)
+            val (local_only, keyed) = List.foldr split ([], []) written
             (* A worker cannot share a module whose .dat could not be
                hashed. Only a standalone writer keeps these files. *)
             val unkeyed =
               if !HolbuildRemoteCache.fail_closed then []
               else List.filter (fn file => install_module store {src = Path.concat (output, file), name = file})
-                     (List.filter (not o isSome o key_of) written)
+                     local_only
             val result =
               converge_modules remote
-                {store = store, staging = output,
-                 modules = List.mapPartial (fn file => Option.map (fn key => (file, key)) (key_of file)) written,
+                {store = store, staging = output, modules = keyed,
                  deadline = Time.+ (deadline, module_publish_grace)}
             val _ = installed := unkeyed @ #installed result
             val _ = fetched := !fetched + length (#won result)
             val _ = published := #published result
             val stored = map Path.file (HolbuildCache.children store)
-            fun has_part part = List.exists (fn f => module_file_theory_part f = SOME part) stored
-            fun member files f = List.exists (fn x => x = f) files
+            val added = !installed @ #won result
             (* Convergence may leave a module uninstalled (no time, a
                failed fetch) whose name a restore stored meanwhile. *)
             val (existing, unstored) =
-              List.partition (member stored)
-                (List.filter (not o member (!installed @ #won result)) written)
-            val (other, absent) = List.partition (fn f => has_part (valOf (module_file_theory_part f))) unstored
+              List.partition (fn (file, _) => member_string file stored)
+                (List.filter (fn (file, _) => not (member_string file added)) written)
+            val (other, absent) =
+              case unstored of
+                  [] => ([], [])
+                | _ =>
+                    let val parts = stored_parts stored
+                    in List.partition (fn (_, part) => Binaryset.member (parts, part)) unstored end
           in
-            run := WriterRan {report = report, killed = !killed, outputs = length outputs, discarded = discarded,
+            run := WriterRan {report = report, killed = !killed, outputs = length outputs, discarded = map #1 discarded,
                               installed = length (!installed), existing = length existing,
-                              other = length other, absent = absent, won = length (#won result)}
+                              other = length other, absent = map #1 absent, won = length (#won result)}
           end
       in
         if worth_writing still then
@@ -1102,26 +1031,15 @@ fun fill_module_store remote root tc wanted deadline =
      probed = probed, fetched = fetched, published = published, trace = trace}
   end
 
-(* Before a local build's child (build_theory), with a remote cache that
-   is on: fills the store as a worker does after an action, run after run,
-   each as long as a worker's (a deep cone takes several), while a run
-   shares what it stores: until one fetches and publishes no module, or the
-   cache goes off.  Its gates leave a store that
-   lacks fewer than module_writer_min_missing of WANTED's modules as it
-   is.  Writing the modules costs the run that writes them more than its
-   child saves by loading them; only a remote cache spreads that over later
-   runs and hosts.  Without one, the child's own loader writes a few as
-   before. *)
+(* Writing modules costs more than loading them saves on this run. The remote cache spreads that cost across later runs. *)
 fun fill_module_store_before_child {root, tc, wanted} =
   case HolbuildRemoteCacheConfig.url () of
       NONE => ()
     | SOME url =>
         let
           val remote = HolbuildRemoteCache.remote url
-          fun cache_on () =
-            not (HolbuildRemoteCache.disabled () handle HolbuildRemoteCache.Unavailable _ => true)
           fun fill () =
-            if not (cache_on ()) then ()
+            if (HolbuildRemoteCache.disabled () handle HolbuildRemoteCache.Unavailable _ => true) then ()
             else
               let
                 val {fetched, published, ...} =
@@ -1143,7 +1061,6 @@ val _ = fill_modules_before_child := fill_module_store_before_child
 val module_store_probed_missing = ".probed-missing"
 val module_probed_missing_life = Time.fromSeconds 600
 
-(* The lines of the probed-missing file TEXT still in force at NOW. *)
 fun probed_missing_lines now text =
   let
     val oldest = Time.toSeconds (Time.- (now, module_probed_missing_life))
@@ -1155,25 +1072,11 @@ fun probed_missing_lines now text =
     List.filter fresh (String.tokens (fn c => c = #"\n") text)
   end
 
-(* How long prefetch_modules waits for the store's writer lock, and has
-   for its requests: time for a stalled one (module_request_fits), and
-   then some. *)
 val module_prefetch_lock_wait = Time.fromSeconds 15
 val module_prefetch_time = Time.fromSeconds (Int.toLarge HolbuildRemoteCache.stall_timeout_seconds + 15)
 
-(* Before a theory action's first child, when it has no deps heap to
-   resume from: fetches the modules the store lacks of the theories it
-   loads (WANTED, as for fill_module_store) that another host published.
-   A new store (for a new toolchain, or under a new name) would otherwise
-   leave the action, and the deps heap it saves, without modules, until
-   the writer ran after enough results.  Only when the store lacks
-   module_writer_min_missing or more modules not already found
-   unpublished; before a writer has recorded the store's base theories,
-   those count as missing too, and are found unpublished once.  It waits
-   a little for the store's writer lock, so that actions starting
-   together fetch a module once, and then goes on without it: installs
-   are first-wins (install_module), and a writer can hold the lock for a
-   minute. *)
+(* Wait briefly for a concurrent writer before fetching to avoid duplicate work.
+   Installs are first-wins if the writer still holds the lock. *)
 fun prefetch_modules remote root tc wanted =
   if not (module_writer_supported tc) then ()
   else
@@ -1188,8 +1091,7 @@ fun prefetch_modules remote root tc wanted =
           val {expected, ...} = expected_modules root tc wanted
           val known =
             Binaryset.addList
-              (Binaryset.empty String.compare,
-               List.mapPartial (module_file_theory_part o Path.file) (HolbuildCache.children store) @
+              (stored_parts (map Path.file (HolbuildCache.children store)),
                map (hd o String.tokens Char.isSpace) (probed ()))
           val missing = List.filter (fn (e, _) => not (Binaryset.member (known, e))) expected
         in
