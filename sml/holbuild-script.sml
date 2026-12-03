@@ -162,6 +162,7 @@ use "sml/remote/command_summary.sml";
 use "sml/remote/resubmit_record.sml";
 use "sml/remote/build_follow.sml";
 use "sml/remote/build_recovery.sml";
+use "sml/remote/build.sml";
 use "sml/commands.sml";
 use "sml/cli/complete.sml";
 
