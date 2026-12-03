@@ -836,6 +836,7 @@ def run_one(
         except Exception as error:
             if not completed:
                 detail = str(error) if isinstance(error, CacheUnavailable) else full_disk(error)
+                # The coordinator can refund cache and disk outages so another worker can retry.
                 failure = "internal" if detail is None else "unavailable"
                 report(given_back(failed_record(spec, failure, detail)))
             raise

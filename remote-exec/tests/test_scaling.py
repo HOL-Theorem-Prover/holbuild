@@ -874,7 +874,7 @@ async def test_a_wave_after_a_lull_refills_the_live_hosts_at_once_with_a_theory_
     host, token, name = fleet.leases.pop("h1-w0")
     record = result(name, "failed", "proof", deps_key="d" * 64, checkpoint_target="true", publication="pending")
     assert (await complete(http, token, record)).status_code == 200
-    assert coordinator._prefix_publication(f"pkg:{name}").host == host
+    assert coordinator.holds.prefix_publication(f"pkg:{name}").host == host
 
     fleet.at(100)
     await submit_as(http, "a0-edit", name)

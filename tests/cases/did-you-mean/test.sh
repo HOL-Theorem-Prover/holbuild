@@ -16,7 +16,7 @@ use_case_cache "$tmpdir/cache"
 # at most three, nothing for a far miss or for the name itself.
 cat > "$tmpdir/suggest-test.sml" <<'SML'
 val _ = OS.FileSys.chDir (valOf (OS.Process.getEnv "HOLBUILD_ROOT"));
-use "sml/suggest.sml";
+use "sml/core/suggest.sml";
 fun show label names = print (label ^ ": [" ^ String.concatWith "," names ^ "]\n");
 val _ = show "tie" (HolbuildSuggest.nearest "fooThm" ["fpoThm", "fooThn", "faoThm", "foxThm", "fooThm"]);
 val _ = show "ranked" (HolbuildSuggest.nearest "abcdefgh" ["abcdefaa", "abcdefgz", "abcdxxxx"]);

@@ -225,8 +225,8 @@ class MemoryAttempt:
 
 @dataclass(frozen=True)
 class HostReport:
-    """What a worker reports of its host with a claim or heartbeat (``HostReport`` in worker.py): the share of CPU
-    time idle lately, memory in bytes as holbuild's ``--cooperate-dir`` admission sees it, and whether that
+    """A claim or heartbeat host report (see worker/telemetry.py): recent idle CPU share,
+    memory in bytes as holbuild's ``--cooperate-dir`` admission sees it, and whether that
     admission would hold a child back now or held the worker back since its last report. Claims pack onto hosts of
     lower ``rank`` first (the worker's ``--host-rank``)."""
 
@@ -250,7 +250,7 @@ PhaseSeconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 @dataclass(frozen=True)
 class PhaseReport:
-    """Where a worker's time went since its last report (``Phases`` in worker.py), in seconds: waiting for memory
+    """Where a worker's time went since its last report (``Phases`` in worker/telemetry.py), in seconds: waiting for memory
     before a claim, in claim requests, sleeping after a claim got nothing, taking and giving up an action's lease
     (scale-in protection, the heartbeat thread), finding the action's holbuild release,
     in exec-action before its first HOL child, from then to its last HOL child's end, after it, all of exec-action
@@ -316,14 +316,17 @@ class LocalityCounts:
     hosts_left: int = 0
     keys_left: int = 0
     keys_lost: int = 0
+    # A warm claim counts once at its highest level, theory before dependencies. A cold claim is missed_held if
+    # a kept, memory-ready host held either, and unheld otherwise.
     hit_theory: int = 0
     hit_deps: int = 0
     missed_held: int = 0
     unheld: int = 0
     held_waits: int = 0
     held_ms_total: int = 0
-    # Last refers to the latest saver. last_not_waiting counts claims elsewhere while that host was kept but had no
-    # claim in progress for the tier. Reclaim time starts at its first missed hold's end and stops at its next claim.
+    # No last saver, or one without the theory key, counts as unknown. Misses distinguish tier eligibility
+    # and hold expiry. last_not_waiting counts misses on a kept saver with no claim in progress for the tier.
+    # Reclaim time runs from the saver's first missed hold's end to its next claim.
     last_hit: int = 0
     last_unknown: int = 0
     last_above_line: int = 0
@@ -332,12 +335,8 @@ class LocalityCounts:
     last_not_waiting: int = 0
     last_reclaims: int = 0
     last_reclaim_ms_total: int = 0
-    # Publications a failing build reported pending (``publication=pending``: its result came before the upload of
-    # the saved state it left), by how each ended (see Coordinator._end_publication): the worker reported the upload
-    # finished or failed, a later saving build of the theory replaced it, its host was lost or quarantined, or
-    # PUBLICATION_CAP_SECONDS passed. Every end but finished leaves a follower an older saved state. Claims by the host
-    # of a live one; and builds left for it (see Coordinator._held), once claimed, and the milliseconds from their
-    # first hold to the claim.
+    # A pending upload ends on a worker receipt, replacement, host loss, quarantine or deadline.
+    # pending_hit counts claims by a live uploader. pending_held counts leased builds once, with time from the first hold.
     pending_registered: int = 0
     pending_finished: int = 0
     pending_failed: int = 0
@@ -478,15 +477,13 @@ class Publication(NamedTuple):
 
 
 class Hold(NamedTuple):
-    """A build left for a holder, optionally extended for a pending upload."""
-
     start: float
     until: float
     theory: str
     publication: Publication | None = None
 
 
-# How a pending publication ended, each counted in LocalityCounts as ``pending_<end>``.
+# Each outcome increments LocalityCounts.pending_<end>.
 PublicationEnd = Literal["finished", "failed", "replaced", "lost", "quarantined", "expired"]
 
 

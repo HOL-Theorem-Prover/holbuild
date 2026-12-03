@@ -417,7 +417,7 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
             return Response(status_code=204)
         if claimed is None:
             # A burst worker on a host claims fill after Spot exits at once rather than after its idle time, so the
-            # host empties (see worker.py).
+            # host empties (see worker/cli.py).
             spilled = body.host is not None and tiers[0] != "standard" and coordinator.spilled(body.host.id)
             return Response(status_code=204, headers={"Holbuild-Spilled": "1"} if spilled else None)
         return asdict(claimed)

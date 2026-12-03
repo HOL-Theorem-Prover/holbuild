@@ -1081,8 +1081,8 @@ checkpoint uploads happen after its result. A failed action's happen between
 its log and its result, and an interrupted one's after its result. A failed
 action's are timed as `share`, which encloses their `publish` span. With
 `publication=pending`, the checkpoint upload runs in `after_result`. When a
-warm failure answers as it saves its prefix, staging and upload follow the
-result. The result omits `share` and reports any tool-cache
+failed-prefix continuation answers as it saves its new prefix, staging and
+upload follow the result. The result omits `share` and reports any tool-cache
 publish in `toolpublish`. Otherwise the pending result's `share` covers
 staging and any tool-cache publish. Parallel action spans
 overlap, as do
