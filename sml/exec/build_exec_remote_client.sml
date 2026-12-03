@@ -82,7 +82,8 @@ fun remote_proof_error policy (action : Base.theory_action) log ({source_text, b
       output
   end
 
-(* Diagnose from the worker log without running HOL. A missing log yields NONE. *)
+(* Diagnose from the worker log without running HOL. Save it where a local
+   build would. A missing log yields NONE. *)
 fun remote_proof_failure (options : ProofSetup.build_options) tc project plan keys toolchain_key node spans {kind, log_sha256} =
   let
     fun diagnose node =
@@ -782,6 +783,7 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
     val (here_actions, other_actions) =
       Base.detail_time_phase "action_spec.export.built_here" (fn () =>
         let
+          (* Parallel reads overlap page-cache misses for theory metadata. *)
           val blobs_of = Array.array (length actions, NONE)
           val _ =
             Base.detail_time_phase "action_spec.export.built_here.keys" (fn () =>
