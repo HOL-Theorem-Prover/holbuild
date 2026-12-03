@@ -434,11 +434,13 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
       let val msg = "could not upload the action log: " ^ msg
       in warn msg; log_error := SOME msg; NONE end
     fun publish_log path =
-      let val sha = HolbuildHash.file_sha256 path
+      let
+        val sha = HolbuildHash.file_sha256 path
+        fun published () = SOME (sha, Position.toString (FS.fileSize path))
       in
         case HolbuildRemoteCache.publish_blob remote {hash = sha, src = path} of
-            HolbuildCacheBackend.Published => SOME (sha, Position.toString (FS.fileSize path))
-          | HolbuildCacheBackend.AlreadyPresent => SOME (sha, Position.toString (FS.fileSize path))
+            HolbuildCacheBackend.Published => published ()
+          | HolbuildCacheBackend.AlreadyPresent => published ()
           | HolbuildCacheBackend.Conflict msg => log_failed msg
           | HolbuildCacheBackend.Skipped => log_failed "the cache skipped it"
       end
@@ -1761,144 +1763,123 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
       in
         if !cancelled then ("failed", SOME (UnavailableFailure, "interrupted")) else result
       end
-    val (failure, t0, writer) =
-      with_action_root_lock cache
-        (fn () =>
-            let
-              val _ =
-                let val {limit_bytes, reserve_bytes, min_free_bytes} = cache_cap
-                in
-                  phase "cap" (fn () =>
-                    enforce_worker_cache_cap
-                      {cache = cache, checkpoint_root = checkpoint_root, limit_bytes = limit_bytes,
-                       reserve_bytes = reserve_bytes, min_free_bytes = min_free_bytes, refresh = false})
-                end
-              val (status, normal_failure) = attempt ()
-              val reported = Option.isSome (!early_result)
-              val failure = if reported then !early_result else normal_failure
-              (* The plain build's child rewrote the log, so the reason its
-                 pipelined attempt was given up goes after it. *)
-              val _ =
-                if reported orelse not (!HolbuildActionSandbox.child_completed) then () else
-                (Option.app (fn msg => append_to_log (build_log ()) ("holbuild: pipeline: building plain: " ^ msg)) (!fallback);
-                 Option.app (fn (_, msg) => append_to_log (build_log ()) ("holbuild: exec-action failed: " ^ msg)) failure)
-              fun share () =
-                let val t0 = Time.now ()
-                in
-                  (* Tests hold an upload before the result here. *)
-                  test_pause "HOLBUILD_TEST_UPLOAD_PAUSE";
-                  !deferred () handle e => warn ("deferred publishing failed: " ^ General.exnMessage e);
-                  deferred := (fn () => ());
-                  (* A run that failed after its HOL passed still holds its
-                     tool cache; it goes after the checkpoints. *)
-                  publish_tools_now ();
-                  phases := ("share", Time.toMilliseconds (Time.-(Time.now (), t0))) :: !phases
-                end
-              val log = if reported then NONE else phase "log" upload_log
-              (* A failed action's go after its log, whose upload they could
-                 otherwise stop by tripping the breaker, but before its
-                 result so the next build can resume from them. With
-                 --answer-before-upload, a failed prefix or a fresh deps
-                 heap that is ready to use on this host can go out after
-                 the result. The coordinator can hold followers for the
-                 host while publication is pending. An interrupted
-                 action's go after its result: it has a few seconds to stop
-                 in and is killed once they pass, so its log and result go
-                 first. *)
-              (* Tests hold a failed attempt here, before it stages or
-                 uploads, while a later one fails. *)
-              val _ = if not reported andalso Option.isSome failure andalso not (!cancelled)
-                      then test_pause "HOLBUILD_TEST_SHARE_PAUSE" else ()
-              val staged =
-                if answer_before_upload andalso Option.isSome failure andalso not (!cancelled) then
-                  let val t0 = Time.now ()
-                  in
-                    (!stage_failed attempt_id handle e => (warn ("could not stage shared checkpoints: " ^ General.exnMessage e); NONE))
-                    before phases := ("share", Time.toMilliseconds (Time.-(Time.now (), t0))) :: !phases
-                  end
-                else NONE
-              val _ = !release_prefix_save ()
-              val pending = if reported then SOME PendingPrefix else staged
-              val _ = if Option.isSome failure andalso not (!cancelled) andalso not (Option.isSome pending) then share () else ()
-              (* A final failure's log is its only diagnostic and nothing
-                 retries the action to recover it. *)
-              val failure =
-                if reported then failure else
-                case (failure, log) of
-                    (SOME (kind, msg), NONE) =>
-                      if List.exists (fn final => kind = final)
-                           [ProofFailure, TacticTimeoutFailure, ScriptFailure, TimeoutFailure] andalso
-                         file_exists (build_log ()) then
-                        SOME (if Option.isSome (!log_unavailable) then UnavailableFailure else PublishFailure,
-                              "could not upload the build log of a " ^ failure_name kind ^ " failure: " ^ msg)
-                      else failure
-                  | (NONE, NONE) =>
-                      if status = "built" andalso !log_required then
-                        SOME (if Option.isSome (!log_unavailable) then UnavailableFailure else PublishFailure,
-                              "could not upload the required build log")
-                      else NONE
-                  | _ => failure
-              val status = if Option.isSome failure then "failed" else status
-              (* A passing action's tool cache goes before its result, as a
-                 failed one's does. *)
-              val _ = if Option.isSome failure orelse !cancelled then () else publish_tools_now ()
-              val _ =
-                if Option.isSome (!early_result) then ()
-                else (report_result {status = status, failure = failure, log = log, pending = pending,
-                                     early = false, log_path = build_log (), child_start = !last_child_start,
-                                     elapsed = Time.now (), extra_phases = [],
-                                     admission = (!hol_children_admitted, !hol_children_admission_ms)}
-                      handle e => (!drop_staged_heap (); drop_heap_snapshot () handle _ => (); raise e))
+    fun sweep checkpoint_root refresh =
+      let val {limit_bytes, reserve_bytes, min_free_bytes} = cache_cap
+      in
+        enforce_worker_cache_cap
+          {cache = cache, checkpoint_root = checkpoint_root, limit_bytes = limit_bytes,
+           reserve_bytes = reserve_bytes, min_free_bytes = min_free_bytes, refresh = refresh}
+      end
+    fun publish_deferred () =
+      !deferred () handle e => warn ("deferred publishing failed: " ^ General.exnMessage e)
+    fun record_share t0 =
+      phases := ("share", Time.toMilliseconds (Time.-(Time.now (), t0))) :: !phases
+    fun share_failed () =
+      let val t0 = Time.now ()
+      in
+        test_pause "HOLBUILD_TEST_UPLOAD_PAUSE";
+        publish_deferred ();
+        deferred := (fn () => ());
+        publish_tools_now ();
+        record_share t0
+      end
+    fun log_failure_kind () =
+      if Option.isSome (!log_unavailable) then UnavailableFailure else PublishFailure
+    fun report_outcome status normal_failure =
+      let
+        val reported = Option.isSome (!early_result)
+        val failure = if reported then !early_result else normal_failure
+        (* A plain rerun overwrote the log from the pipelined attempt. *)
+        val _ =
+          if reported orelse not (!HolbuildActionSandbox.child_completed) then () else
+          (Option.app (fn msg => append_to_log (build_log ()) ("holbuild: pipeline: building plain: " ^ msg)) (!fallback);
+           Option.app (fn (_, msg) => append_to_log (build_log ()) ("holbuild: exec-action failed: " ^ msg)) failure)
+        val log = if reported then NONE else phase "log" upload_log
+        (* The log goes first so a failed checkpoint upload cannot trip its
+           breaker. Staged and interrupted actions can publish after the result. *)
+        val _ = if not reported andalso Option.isSome failure andalso not (!cancelled)
+                then test_pause "HOLBUILD_TEST_SHARE_PAUSE" else ()
+        val staged =
+          if answer_before_upload andalso Option.isSome failure andalso not (!cancelled) then
+            let val t0 = Time.now ()
             in
-              let
-                val t0 = Time.now ()
-                val _ = pending_checkpoint_published := false
-                (* Tests hold a pending upload (HOLBUILD_TEST_PUBLISH_PAUSE)
-                   to run followers, or kill the action, before it starts;
-                   any other action's publish after its result, a passing
-                   one's, with HOLBUILD_TEST_DEFERRED_PAUSE. *)
-                val _ = test_pause (if Option.isSome pending then "HOLBUILD_TEST_PUBLISH_PAUSE" else "HOLBUILD_TEST_DEFERRED_PAUSE")
-                val _ = !deferred () handle e => warn ("deferred publishing failed: " ^ General.exnMessage e)
-                val _ = !drop_staged_heap ()
-                (* The worker tells the coordinator how the upload ended. *)
-                val _ =
-                  case (pending, result_file) of
-                      (SOME _, SOME path) =>
-                        (let val tmp = path ^ ".published.tmp"
-                         in
-                           write_text tmp (if !pending_checkpoint_published then "ok\n" else "failed\n");
-                           FS.rename {old = tmp, new = path ^ ".published"}
-                         end
-                         handle e => warn ("could not report the upload's end: " ^ General.exnMessage e))
-                    | _ => ()
-                (* After the checkpoints, as in share (): this is a passing
-                   action whose log upload failed, or one with no tool cache
-                   to publish. *)
-                val _ = publish_tools_now ()
-                (* An abandoned or unpublished run's snapshot goes too. *)
-                val _ = drop_heap_snapshot () handle _ => ()
-                val writer = if !cancelled then NONE else Option.mapPartial stage_writer (!write_modules)
-              in
-                empty_root ();
-                (failure, t0, writer)
-              end
-            end)
+              (!stage_failed attempt_id
+               handle e => (warn ("could not stage shared checkpoints: " ^ General.exnMessage e); NONE))
+              before record_share t0
+            end
+          else NONE
+        val _ = !release_prefix_save ()
+        val pending = if reported then SOME PendingPrefix else staged
+        val _ =
+          if Option.isSome failure andalso not (!cancelled) andalso not (Option.isSome pending)
+          then share_failed () else ()
+        (* A final failure's log is its only diagnostic. *)
+        val failure =
+          if reported then failure else
+          case (failure, log) of
+              (SOME (kind, msg), NONE) =>
+                if List.exists (fn final => kind = final)
+                     [ProofFailure, TacticTimeoutFailure, ScriptFailure, TimeoutFailure] andalso
+                   file_exists (build_log ()) then
+                  SOME (log_failure_kind (), "could not upload the build log of a " ^ failure_name kind ^ " failure: " ^ msg)
+                else failure
+            | (NONE, NONE) =>
+                if status = "built" andalso !log_required then
+                  SOME (log_failure_kind (), "could not upload the required build log")
+                else NONE
+            | _ => failure
+        val status = if Option.isSome failure then "failed" else status
+        val _ = if Option.isSome failure orelse !cancelled then () else publish_tools_now ()
+        val _ =
+          if Option.isSome (!early_result) then ()
+          else (report_result {status = status, failure = failure, log = log, pending = pending,
+                               early = false, log_path = build_log (), child_start = !last_child_start,
+                               elapsed = Time.now (), extra_phases = [],
+                               admission = (!hol_children_admitted, !hol_children_admission_ms)}
+                handle e => (!drop_staged_heap (); drop_heap_snapshot () handle _ => (); raise e))
+      in
+        (failure, pending)
+      end
+    fun finish_publication pending =
+      let
+        val t0 = Time.now ()
+        val _ = pending_checkpoint_published := false
+        val _ = test_pause (if Option.isSome pending then "HOLBUILD_TEST_PUBLISH_PAUSE" else "HOLBUILD_TEST_DEFERRED_PAUSE")
+        val _ = publish_deferred ()
+        val _ = !drop_staged_heap ()
+        val _ =
+          case (pending, result_file) of
+              (SOME _, SOME path) =>
+                (let val tmp = path ^ ".published.tmp"
+                 in
+                   write_text tmp (if !pending_checkpoint_published then "ok\n" else "failed\n");
+                   FS.rename {old = tmp, new = path ^ ".published"}
+                 end
+                 handle e => warn ("could not report the upload's end: " ^ General.exnMessage e))
+            | _ => ()
+        val _ = publish_tools_now ()
+        val _ = drop_heap_snapshot () handle _ => ()
+        val writer = if !cancelled then NONE else Option.mapPartial stage_writer (!write_modules)
+      in
+        empty_root ();
+        (t0, writer)
+      end
+    fun run_locked () =
+      let
+        val _ = phase "cap" (fn () => sweep checkpoint_root false)
+        val (status, normal_failure) = attempt ()
+        val (failure, pending) = report_outcome status normal_failure
+        val (t0, writer) = finish_publication pending
+      in
+        (failure, t0, writer)
+      end
+    val (failure, t0, writer) = with_action_root_lock cache run_locked
     val _ = close_record_locks ()
-    (* Past the action-root lock, the worker's next action can start in the
-       root.  A worker draining after the result has a few seconds left for
-       the publish, not for a cache scan or the writer.  The writer goes
-       last: it only saves later actions loading time, and stops before the
-       worker's kill. *)
-    (* Why no writer ran: `cancelled`; `busy`: the previous action's work
-       after its result held the lock; `unscheduled`: this action set up
-       no writer (its outputs weren't validated, the HOL can't write
-       modules, or its writer couldn't be staged). *)
+    (* The next action can use the root now. Serialize the sweep and writer
+       with any previous attempt still working after its result. *)
     fun none why =
       {ms = LargeInt.fromInt 0, installed = 0, missing = 0, probed = 0, fetched = 0, published = 0,
        trace = " modules_writer=none:" ^ why}
-    (* One exec-action of a worker at a time sweeps and writes modules after
-       its result: the previous one may still be at it, until the worker
-       stops it once it has this one's result. *)
     val post_result_path = Path.concat (cache, "post-result.lock")
     fun post_result_lock deadline =
       case HolbuildFileLock.try_acquire_path {path = post_result_path, obsolete_kind = NONE} of
@@ -1909,23 +1890,21 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
               (warn "the previous action's work after its result still runs: skipping the cache sweep and the module writer";
                NONE)
             else (OS.Process.sleep (Time.fromMilliseconds 100); post_result_lock deadline)
-    val post_result = if !cancelled then NONE else post_result_lock (Time.+ (t0, module_writer_budget))
+    fun deadline () = Time.+ (t0, module_writer_budget)
+    val post_result = if !cancelled then NONE else post_result_lock (deadline ())
+    fun sweep_and_write () =
+      (* The next action owns the checkpoint root. *)
+      (sweep writer_checkpoints true;
+       if !cancelled then none "cancelled" else
+       case writer of
+           SOME write =>
+             (HolbuildActionSandbox.enable (writer_root, writer_checkpoints);
+              write writer_root (deadline ()))
+         | NONE => none "unscheduled")
     val {ms, installed, missing, probed, fetched, published, trace} =
-      if not (Option.isSome post_result) then none (if !cancelled then "cancelled" else "busy") else
-      let val {limit_bytes, reserve_bytes, min_free_bytes} = cache_cap
-      in
-        (* The checkpoint root is the next action's now: this sweep is
-           given an empty one instead. *)
-        enforce_worker_cache_cap
-          {cache = cache, checkpoint_root = writer_checkpoints, limit_bytes = limit_bytes,
-           reserve_bytes = reserve_bytes, min_free_bytes = min_free_bytes, refresh = true};
-        case writer of
-            SOME write =>
-              if !cancelled then none "cancelled"
-              else (HolbuildActionSandbox.enable (writer_root, writer_checkpoints);
-                    write writer_root (Time.+ (t0, module_writer_budget)))
-          | NONE => none (if !cancelled then "cancelled" else "unscheduled")
-      end
+      case post_result of
+          SOME _ => sweep_and_write ()
+        | NONE => none (if !cancelled then "cancelled" else "busy")
     val _ = if Option.isSome writer then HolbuildRemoveTree.remove_untrusted writer_root else ()
     val _ = Option.app HolbuildFileLock.release post_result
     val _ =
