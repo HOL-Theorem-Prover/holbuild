@@ -1448,7 +1448,8 @@ class Coordinator:
         hint: Hint | None,
         kept: Callable[[str], set[str]],
     ) -> RankEntry | None:
-        """A hold lets the hinted build bypass the band check while its priority matches."""
+        # A same-priority hint held for this host can cross bands. Otherwise the hint must be in-band with no better
+        # kept host. The head's expired hold and pass-over cap still apply.
         head = entry.key
         if not self.settings.locality or host_id is None or hint is None:
             return None
@@ -1711,6 +1712,7 @@ class Coordinator:
     def _count_claim(
         self, theory: str, tier: str, host_id: str, kept: Callable[[str], set[str]], hold: Hold | None
     ) -> None:
+        # Count the hold of the build this claim leased, if any, even when it moved past the ranking head.
         now = asyncio.get_running_loop().time()
         if (missed := self.last_missed.pop(host_id, None)) is not None:
             self.locality.last_reclaims += 1
@@ -1748,7 +1750,6 @@ class Coordinator:
     def _learn_locality(self, host_id: str, theory: str, result: Result, token: UUID, *, build: bool) -> None:
         """Forget locality on host failure so retries avoid it. A saved prefix or checkpoint updates the last saver."""
         learned = self.locality_index.remember_deps(theory, result.deps_key)
-        keys = self.locality_index.host_keys.get(host_id, {})
         host_memory = result.failure == "memory" and result.memory_cause != "poly-out-of-store"
         if result.status == "failed" and (result.failure in INFRA_FAILURES or host_memory):
             for key in {theory, learned, result.deps_key} - {None}:
@@ -1758,7 +1759,7 @@ class Coordinator:
                     continue
                 for upload in local_uploads:
                     self._end_publication(upload, "lost")
-                keys.pop(key, None)
+                self.locality_index.forget_key(host_id, key)
             self.locality_index.forget_saver(host_id, theory)
         elif result.status != "failed" or result.failure in RAN_FAILURES:
             self.locality_index.ran_on(host_id, theory)
@@ -2973,9 +2974,16 @@ class Coordinator:
     def _forget_silent_hosts(self, now: datetime) -> None:
         self.hosts.forget_silent(now)
         self.ahead_workers = {(h, w) for h, w in self.ahead_workers if w in self.hosts.workers.get(h, ())}
-        self.locality_index.forget_silent(now, self.hosts.workers, self._kept_hosts, self.locality)
+        index = self.locality_index
+        if gone := index.expired_hosts(now, self.hosts.workers):
+            kept = set().union(*(index.host_keys.get(host, {}) for host in self._kept_hosts()))
+            for host in gone:
+                keys = index.forget_host(host)
+                self.locality.hosts_left += 1
+                self.locality.keys_left += len(keys)
+                self.locality.keys_lost += sum(key not in kept for key in keys)
         self.hosts.forget_quarantines()
-        self.last_missed = {host: at for host, at in self.last_missed.items() if host in self.locality_index.host_keys}
+        self.last_missed = {host: at for host, at in self.last_missed.items() if host in index.host_keys}
         for upload in [p for p in self._publication_attempts() if p.host not in self.hosts.workers]:
             self._end_publication(upload, "lost")
 

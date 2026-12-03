@@ -305,7 +305,11 @@ class ScaleRun:
 
 @dataclass
 class LocalityCounts:
-    """Locality outcomes for each known host's build claim, even with locality disabled."""
+    """Locality swaps, non-canonical wakes, and outcomes of build claims from known hosts, even with locality off.
+
+    On host expiry, keys_left counts keys removed, and keys_lost counts those absent from all kept hosts.
+    A completed hold is counted once when the build is leased, with time measured from its first hold.
+    """
 
     claims: int = 0
     wakes: int = 0
@@ -318,7 +322,8 @@ class LocalityCounts:
     unheld: int = 0
     held_waits: int = 0
     held_ms_total: int = 0
-    # Last refers to the host that most recently saved checkpoint state.
+    # Last refers to the latest saver. last_not_waiting counts claims elsewhere while that host was kept but had no
+    # claim in progress for the tier. Reclaim time starts at its first missed hold's end and stops at its next claim.
     last_hit: int = 0
     last_unknown: int = 0
     last_above_line: int = 0

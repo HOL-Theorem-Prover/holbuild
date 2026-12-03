@@ -1,8 +1,6 @@
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from datetime import datetime
 from uuid import UUID
-
-from .models import LocalityCounts
 
 HOST_LOCALITY_KEYS = 2048
 HOST_KEYS_SECONDS = 1800
@@ -68,20 +66,21 @@ class LocalityIndex:
         if self.last_host.get(theory) == host_id:
             del self.last_host[theory]
 
-    def forget_silent(
-        self, now: datetime, live_hosts: Iterable[str], kept_hosts: Callable[[], set[str]], counts: LocalityCounts
-    ) -> None:
+    def forget_key(self, host_id: str, key: str) -> None:
+        if keys := self.host_keys.get(host_id):
+            keys.pop(key, None)
+
+    def expired_hosts(self, now: datetime, live_hosts: Iterable[str]) -> list[str]:
         # Workers may restart without losing their host's checkpoints.
         for host in live_hosts:
             self.keys_seen[host] = now
-        if gone := [
+        expired = [
             host for host in self.host_keys
             if (now - self.keys_seen.setdefault(host, now)).total_seconds() >= HOST_KEYS_SECONDS
-        ]:
-            kept = set().union(*(self.host_keys.get(host, {}).keys() for host in kept_hosts()))
-            for host in gone:
-                keys = self.host_keys.pop(host)
-                counts.hosts_left += 1
-                counts.keys_left += len(keys)
-                counts.keys_lost += sum(key not in kept for key in keys)
+        ]
         self.keys_seen = {host: at for host, at in self.keys_seen.items() if host in self.host_keys}
+        return expired
+
+    def forget_host(self, host_id: str) -> dict[str, None]:
+        del self.keys_seen[host_id]
+        return self.host_keys.pop(host_id)
