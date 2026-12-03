@@ -66,7 +66,7 @@ type leaf_snapshot = {count : int, prefix_end : int, path : HolbuildProofIr.proo
                       events : HolbuildProofIr.dynamic_event list,
                       sig_text : string * string, prefix_signature : string option,
                       history_count : int}
-val successful_leaf_snapshots_ref = ref ([] : leaf_snapshot list)
+val successful_leaf_snapshots_ref = ref ([] : (unit -> leaf_snapshot) list)
 (* Frame stacks are stored innermost-first, matching current_frames_ref push/pop order.
    Dynamic events are accumulated newest-first internally; metadata stores them in
    chronological order and resume_events_ref consumes that chronological stream. *)
@@ -726,11 +726,22 @@ fun failed_prefix_texts () =
                       SOME step => ["leaf_signature=" ^ step_signature_text step ^ "\n"]
                     | NONE => [])
         | _ => []
-    val prefix_signature_lines =
+    fun leaf_line snap = "leaf=" ^ leaf_snapshot_text snap ^ "\n"
+    val (prefix_signature_lines, leaf_lines) =
       case !successful_leaf_snapshots_ref of
-          ({prefix_signature = SOME saved_signature, ...} : leaf_snapshot) :: _ =>
-            ["prefix_signature=" ^ saved_signature ^ "\n"]
-        | _ => []
+          [] => ([], [])
+        | latest :: rest =>
+            let
+              val snap = latest ()
+              val signature_lines =
+                case #prefix_signature snap of
+                    SOME saved_signature => ["prefix_signature=" ^ saved_signature ^ "\n"]
+                  | NONE => []
+            in
+              (signature_lines,
+               List.foldl (fn (snapshot, lines) => leaf_line (snapshot ()) :: lines)
+                          [leaf_line snap] rest)
+            end
     val meta_text =
       String.concat (["proof_ir_failed_prefix_version=5\n",
                       "step_count=", Int.toString step_count, "\n",
@@ -738,8 +749,7 @@ fun failed_prefix_texts () =
                       "path=", path_text (!successful_path_ref), "\n",
                       "focus=", int_list_text (!successful_branch_tail_counts_ref), "\n",
                       "history_count=", Int.toString (!history_step_count_ref), "\n"] @
-                     leaf_signature_lines @ prefix_signature_lines @
-                     map (fn snap => "leaf=" ^ leaf_snapshot_text snap ^ "\n") (rev (!successful_leaf_snapshots_ref)) @
+                     leaf_signature_lines @ prefix_signature_lines @ leaf_lines @
                      map (fn frame => "frame=" ^ structural_frame_text frame ^ "\n") (!successful_frames_ref) @
                      map (fn event => "event=" ^ dynamic_event_text event ^ "\n") (rev (!dynamic_events_ref)))
     val _ =
@@ -1880,10 +1890,6 @@ fun run_built_steps resume_after_path display_index steps =
       let
         val count = !successful_step_count_ref + 1
         val prefix_end = HolbuildProofIr.step_end proof_step
-        val sig_text = (HolbuildProofIr.step_kind proof_step, HolbuildProofIr.step_program proof_step)
-        val prefix_signature =
-          Option.map HolbuildSha256.string_hex
-            (HolbuildProofIr.canonical_dependency_prefix steps path)
       in
         add_hol_phase "holreplayedn" 1;
         successful_step_count_ref := count;
@@ -1892,14 +1898,24 @@ fun run_built_steps resume_after_path display_index steps =
         successful_path_ref := path;
         successful_frames_ref := !current_frames_ref;
         successful_branch_tail_counts_ref := !branch_tail_count_ref;
-        successful_leaf_snapshots_ref := {count = count, prefix_end = prefix_end, path = path,
-                                          focus = !branch_tail_count_ref,
-                                          frames = !current_frames_ref,
-                                          events = rev (!dynamic_events_ref),
-                                          sig_text = sig_text,
-                                          prefix_signature = prefix_signature,
-                                          history_count = !history_step_count_ref} ::
-                                         !successful_leaf_snapshots_ref
+        if !checkpoint_enabled_ref then
+          let
+            val focus = !branch_tail_count_ref
+            val frames = !current_frames_ref
+            val events = !dynamic_events_ref
+            val history_count = !history_step_count_ref
+            (* Share the event list tail and hash the prefix only if saved. *)
+            fun snapshot () =
+              {count = count, prefix_end = prefix_end, path = path, focus = focus,
+               frames = frames, events = rev events, history_count = history_count,
+               sig_text = (HolbuildProofIr.step_kind proof_step, HolbuildProofIr.step_program proof_step),
+               prefix_signature =
+                 Option.map HolbuildSha256.string_hex
+                   (HolbuildProofIr.canonical_dependency_prefix steps path)}
+          in
+            successful_leaf_snapshots_ref := snapshot :: !successful_leaf_snapshots_ref
+          end
+        else ()
       end
     fun run_list _ _ _ [] = ()
       | run_list d path i (proof_step :: rest) =
@@ -2678,7 +2694,11 @@ fun resume_failed_prefix name metadata_text tactic_text failed_prefix_path faile
           val _ = current_frames_ref := #frames metadata
           val _ = resume_frames_ref := #frames metadata
           (* Metadata lists leaves oldest first; the ref holds them newest first. *)
-          val _ = successful_leaf_snapshots_ref := rev (take_at_most (#step_count metadata) (#leaves metadata))
+          val _ = successful_leaf_snapshots_ref :=
+            (if !checkpoint_enabled_ref then
+               rev (map (fn leaf => fn () => leaf)
+                        (take_at_most (#step_count metadata) (#leaves metadata)))
+             else [])
           val _ = branch_tail_count_ref := #focus metadata
           val _ = successful_branch_tail_counts_ref := #focus metadata
           val _ = dynamic_events_ref := rev (#events metadata)
