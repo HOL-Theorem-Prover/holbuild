@@ -27,20 +27,13 @@ fun drop_trailing_newline text =
     String.substring(text, 0, size text - 1)
   else text
 
-fun has_space text =
-  let
-    fun loop i = i < size text andalso (Char.isSpace (String.sub(text, i)) orelse loop (i + 1))
-  in
-    loop 0
-  end
-
 fun read_holpath_name dir =
   let
     val path = Path.concat(dir, ".holpath")
     val text = Base.read_text path
     val trimmed = drop_trailing_newline text
   in
-    if trimmed = "" orelse has_space trimmed then NONE else SOME trimmed
+    if trimmed = "" orelse CharVector.exists Char.isSpace trimmed then NONE else SOME trimmed
   end
   handle _ => NONE
 
@@ -316,14 +309,11 @@ fun remove_checkpoint_family base =
     (remove_legacy_checkpoint_family base;
      Base.remove_trees [base ^ ".theorems", base ^ ".decls", base ^ ".deps"]))
 
-fun failed_prefix_ok_artifact path =
-  Base.has_suffix "_failed_prefix.save.ok" path andalso path_exists (Base.drop_suffix ".ok" path)
-
 fun contains_failed_prefix_ok path =
   if not (path_exists path) then false
   else if FS.isDir path handle OS.SysErr _ => false then
     List.exists contains_failed_prefix_ok (children path)
-  else failed_prefix_ok_artifact path
+  else Base.has_suffix "_failed_prefix.save.ok" path andalso path_exists (Base.drop_suffix ".ok" path)
 
 fun node_has_failed_prefix_checkpoint project node =
   contains_failed_prefix_ok (theorem_checkpoint_root (checkpoint_base project node))
