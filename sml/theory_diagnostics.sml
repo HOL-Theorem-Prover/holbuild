@@ -607,17 +607,6 @@ fun find_failed_theorem_name lines =
       SOME name => SOME name
     | NONE => first_some (quoted_after "Failed to prove theorem \"") lines
 
-fun find_failed_declaration_start lines =
-  let val prefix = "holbuild failed declaration start: "
-  in
-    first_some (fn line =>
-      if String.isPrefix prefix line then Int.fromString (String.extract(line, size prefix, NONE))
-      else NONE) lines
-  end
-
-fun matches_declaration_start NONE _ in_local = not in_local
-  | matches_declaration_start (SOME start) actual _ = start = actual
-
 fun clamp_relative checkpoint offset =
   Int.max(0, Int.min(size (#tactic_text checkpoint), offset))
 
@@ -733,10 +722,8 @@ fun finish_span source_text (checkpoint : HolbuildTheoryCheckpoints.boundary) =
     {offset = finish_offset, width = 1}
   end
 
-fun failed_theorem_source_summary source_path source_text checkpoints label theorem_name start failed_span failed_end branch_close =
-  case List.find (fn (checkpoint : HolbuildTheoryCheckpoints.boundary) =>
-    #name checkpoint = theorem_name andalso
-    matches_declaration_start start (#theorem_start checkpoint) (#in_local checkpoint)) checkpoints of
+fun failed_theorem_source_summary source_path source_text checkpoints label theorem_name failed_span failed_end branch_close =
+  case List.find (fn (checkpoint : HolbuildTheoryCheckpoints.boundary) => #name checkpoint = theorem_name) checkpoints of
       NONE => NONE
     | SOME checkpoint =>
         SOME (checkpoint_source_summary source_path source_text checkpoint label branch_close
@@ -951,10 +938,8 @@ fun child_failure_summary path =
   end
   handle _ => NONE
 
-fun failed_termination_source_summary source_path source_text terminations label name start failed_span failed_end branch_close =
-  case List.find (fn (termination : HolbuildTheoryCheckpoints.termination) =>
-    #name termination = name andalso
-    matches_declaration_start start (#definition_start termination) (#in_local termination)) terminations of
+fun failed_termination_source_summary source_path source_text terminations label name failed_span failed_end branch_close =
+  case List.find (fn (termination : HolbuildTheoryCheckpoints.termination) => #name termination = name) terminations of
       NONE => NONE
     | SOME termination =>
         let
@@ -986,16 +971,15 @@ fun summarize_failed_fragment_source source_path source_text checkpoints termina
   let
     val lines = String.fields (fn c => c = #"\n") (read_text path)
     val label = find_failed_fragment_label lines
-    val start = find_failed_declaration_start lines
     val failed_end = find_failed_fragment_end lines
     val failed_span = find_failed_fragment_span lines
     val branch_close = has_branch_close_plan_position lines andalso Option.isSome failed_span
   in
     case (label, find_failed_theorem_name lines) of
         (SOME label', SOME theorem_name) =>
-          (case failed_theorem_source_summary source_path source_text checkpoints label' theorem_name start failed_span failed_end branch_close of
+          (case failed_theorem_source_summary source_path source_text checkpoints label' theorem_name failed_span failed_end branch_close of
                SOME summary => SOME summary
-             | NONE => failed_termination_source_summary source_path source_text terminations label' theorem_name start failed_span failed_end branch_close)
+             | NONE => failed_termination_source_summary source_path source_text terminations label' theorem_name failed_span failed_end branch_close)
       | _ => NONE
   end
   handle _ => NONE

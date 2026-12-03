@@ -1159,9 +1159,8 @@ holbuild build --skip-checkpoints MyTheory
 ```
 
 - `execution-plan THEORY:NAME` prints the proof-step plan for one theorem or
-  explicit termination proof. For a shared name, it looks for a top-level
-  theorem, a top-level termination proof, a theorem in a `local` block, then a
-  termination proof in a `local` block. Use `THEORY:termination:NAME` to
+  explicit termination proof. If a theorem and terminating definition have the
+  same name, the theorem takes precedence. Use `THEORY:termination:NAME` to
   select the termination proof, or `THEORY:theorem:NAME` to select only a theorem.
   Both explicit forms restrict name suggestions to the selected kind.
 - `--tactic-timeout SECONDS` changes the per-step timeout; `0` disables it.
