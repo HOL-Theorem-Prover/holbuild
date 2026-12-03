@@ -6,6 +6,7 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 # run --remote-exec --remote-only against a real coordinator and the remote
 # cache its workers use: a run of theories no cache holds builds nothing
@@ -30,38 +31,14 @@ use_case_cache "$tmpdir/cache"
 # A stamp no earlier run used, so neither cache holds these theories.
 stamp=$(basename "$tmpdir")-$(date +%s%N)
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "rx-live"
-
-[build]
-members = ["src"]
+write_simple_project "$project" rx-live
+cat >> "$project/holproject.toml" <<'TOML'
 
 [run]
 loads = ["BTheory"]
 TOML
-cat > "$project/src/AScript.sml" <<SML
-Theory A
-Ancestors bool
-
-Theorem a_thm:
-  T
-Proof
-  simp[] (* $stamp *)
-QED
-SML
-cat > "$project/src/BScript.sml" <<SML
-Theory B
-Ancestors A
-
-Theorem b_thm:
-  T
-Proof
-  ACCEPT_TAC a_thm (* $stamp *)
-QED
-SML
+write_action_theorem "$project" A bool a_thm "simp[] (* $stamp *)"
+write_action_theorem "$project" B A b_thm "ACCEPT_TAC a_thm (* $stamp *)"
 printf 'val _ = (BTheory.b_thm; print "RUN_REMOTE_OK\\n");\n' > "$tmpdir/run-script.sml"
 
 (cd "$project" && "$HOLBUILD_BIN" run --remote-exec "$HOLBUILD_TEST_REMOTE_EXEC_URL" --remote-only \

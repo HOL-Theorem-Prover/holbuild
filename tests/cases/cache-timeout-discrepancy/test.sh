@@ -13,15 +13,7 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "cache-timeout-discrepancy"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" cache-timeout-discrepancy
 cat > "$project/src/AScript.sml" <<'SML'
 Theory A
 Ancestors bool

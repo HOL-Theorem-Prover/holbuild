@@ -14,16 +14,7 @@ use_case_cache "$tmpdir/cache"
 
 make_project() {
   local project=$1
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "concurrent"
-
-[build]
-members = ["src"]
-TOML
+  write_simple_project "$project" concurrent
   cat > "$project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 
@@ -94,16 +85,8 @@ done
 parent_sensitive_source=$tmpdir/parent-sensitive-source
 parent_sensitive_a1=$tmpdir/parent-sensitive-a1
 parent_sensitive_a2=$tmpdir/parent-sensitive-a2
-mkdir -p "$parent_sensitive_source/src" "$parent_sensitive_a1" "$parent_sensitive_a2"
-cat > "$parent_sensitive_source/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "parentsensitive"
-
-[build]
-members = ["src"]
-TOML
+mkdir -p "$parent_sensitive_a1" "$parent_sensitive_a2"
+write_simple_project "$parent_sensitive_source" parentsensitive
 cat > "$parent_sensitive_source/src/AScript.sml" <<'SML'
 Theory A
 Ancestors arithmetic

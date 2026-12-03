@@ -6,6 +6,7 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 tmpdir=$(make_temp_dir)
 gate=$tmpdir/gate
@@ -14,13 +15,8 @@ consumer_pid=
 cleanup() {
   if [[ -n "$consumer_pid" ]]; then
     touch "$gate/release"
-    kill "$consumer_pid" 2>/dev/null || true
-    wait "$consumer_pid" 2>/dev/null || true
   fi
-  if [[ -n "${server_pid:-}" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
+  cleanup_pids TERM "$consumer_pid" "${server_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -31,14 +27,8 @@ trap cleanup EXIT
 # the local cache meanwhile were prefetched.
 write_project() {
   local project=$1
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "remote-cache-prefetch-test"
-
-[build]
-members = ["src"]
+  write_simple_project "$project" remote-cache-prefetch-test
+  cat >> "$project/holproject.toml" <<'TOML'
 
 [actions.GateTheory]
 cache = false
@@ -68,16 +58,7 @@ QED
 SML
   local child
   for child in Late Broken Absent; do
-    cat > "$project/src/${child}Script.sml" <<SML
-Theory $child
-Ancestors Gate
-
-Theorem ${child,,}_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+    write_action_theorem "$project" "$child" Gate "${child,,}_thm" 'simp[]'
   done
 }
 
@@ -107,7 +88,6 @@ print(f"{root}/ac/" + hashlib.sha256(f"holbuild-remote-ac-v1\n{key}\n".encode())
 PY
 }
 
-# Overwrites the remote CAS object holding the entry's .dat output.
 corrupt_remote_dat_blob() {
   python3 - "$remote_root" "$1" <<'PY'
 import pathlib

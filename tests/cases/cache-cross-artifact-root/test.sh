@@ -14,16 +14,7 @@ use_case_cache "$tmpdir/cache"
 
 write_project() {
   local project=$1
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "cache-cross-artifact-root"
-
-[build]
-members = ["src"]
-TOML
+  write_simple_project "$project" cache-cross-artifact-root
   cat > "$project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
