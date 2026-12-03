@@ -13,9 +13,8 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 analyser_root=$tmpdir/analyser-root
-mkdir -p "$analyser_root/sml"
-cp "$HOLBUILD_ROOT"/sml/*.sml "$analyser_root/sml/"
-cp -R "$HOLBUILD_ROOT/sml/analyser" "$analyser_root/sml/analyser"
+mkdir -p "$analyser_root"
+cp -R "$HOLBUILD_ROOT/sml" "$analyser_root/sml"
 printf '\n(* exit-zero incomplete analyser response regression fixture *)\n' >> "$analyser_root/sml/analyser/analysis_protocol.sml"
 
 fake_polyc=$tmpdir/fake-polyc

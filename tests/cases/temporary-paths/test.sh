@@ -53,10 +53,10 @@ struct
     fun tmpName () : string = raise Fail "temporary name generation called tmpName"
   end
 end;
-use "sml/stat_cache.sml";
-use "sml/fs_cache_backend.sml";
-use "sml/remote_cache.sml";
-use "sml/cache_archive.sml";
+use "sml/core/stat_cache.sml";
+use "sml/cache/fs_cache_backend.sml";
+use "sml/cache/remote_cache.sml";
+use "sml/cache/cache_archive.sml";
 use "sml/exec/build_exec_base.sml";
 use "sml/exec/build_exec.sml";
 
