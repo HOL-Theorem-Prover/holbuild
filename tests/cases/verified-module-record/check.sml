@@ -6,8 +6,8 @@ use "sml/bounded_output.sml";
 use "sml/spawn.sml";
 use "sml/temp_path.sml";
 use "sml/hash.sml";
-use "sml/file_util.sml";
-use "sml/stat_cache.sml";
+use "sml/core/file_util.sml";
+use "sml/core/stat_cache.sml";
 
 val store = valOf (OS.Process.getEnv "VERIFY_STORE");
 val mode = valOf (OS.Process.getEnv "VERIFY_MODE");
@@ -18,7 +18,7 @@ struct
     (if mode = "evict" then OS.FileSys.rename {old = store, new = store ^ ".evicted"} else ();
      HolbuildStatCache.same_ident stamps)
 end;
-use "sml/module_verification.sml";
+use "sml/core/module_verification.sml";
 
 val reads = ref 0;
 val hashes = ref 0;

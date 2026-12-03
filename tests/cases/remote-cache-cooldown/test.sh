@@ -21,7 +21,7 @@ structure HolbuildRemoteCacheConfig = struct
   open HolbuildRemoteCacheConfig
   fun uses_libcurl () = true
 end;
-use "sml/remote_cache.sml";
+use "sml/cache/remote_cache.sml";
 
 fun assert message condition = if condition then () else raise Fail message;
 fun advance seconds = clock := Time.+ (!clock, Time.fromSeconds seconds);
