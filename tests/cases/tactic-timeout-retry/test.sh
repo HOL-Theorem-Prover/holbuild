@@ -12,11 +12,8 @@ cleanup() { cleanup_temp_dir "$tmpdir"; }
 trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
-# A step that times out runs once more with half the budget (0.5s here).
-# `retry_sleep` is how long the step takes on its second call; the first
-# call always takes longer than the budget.
-write_project() {
-  local project=$1 retry_sleep=$2
+write_manifest() {
+  local project=$1
   mkdir -p "$project/src"
   cat > "$project/holproject.toml" <<TOML
 $(write_schema2_prelude)
@@ -28,6 +25,13 @@ name = "retry"
 members = ["src"]
 tactic_timeout = 1.0
 TOML
+}
+
+# A step that times out runs once more with half the budget (0.5s here).
+# The first call stalls. retry_sleep sets the duration of the second.
+write_project() {
+  local project=$1 retry_sleep=$2
+  write_manifest "$project"
   cat > "$project/src/AScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -79,3 +83,47 @@ require_grep '"kind":"tactic_timeout"' "$tmpdir/slow.log"
 if grep -q "tactic timeout retry passed" "$tmpdir/slow.log"; then cat "$tmpdir/slow.log" >&2; exit 1; fi
 require_grep $'^holbuild slow-proof-step\tt\t[0-9]*\tstep\tfailed\t[0-9.]*\t1000.000\tstall_tac$' \
   "$tmpdir/slow/.holbuild/logs/current/retry/ATheory/instrumented-failure.log"
+
+for mutation_attempt in 1 2; do
+  project=$tmpdir/mutation-$mutation_attempt
+  write_manifest "$project"
+  use_case_cache "$project/cache"
+  cat > "$project/src/MutationScript.sml" <<SML
+Theory Mutation
+Ancestors arithmetic
+
+val calls = ref 0
+fun define_then_stall mutate_on delay g =
+  (calls := !calls + 1;
+   TextIO.output (TextIO.stdErr, "tactic call " ^ Int.toString (!calls) ^ "\n");
+   if !calls >= mutate_on then Datatype \`retry_state = RetryState num\` else ();
+   OS.Process.sleep (Time.fromSeconds delay);
+   ALL_TAC g)
+
+Theorem timed_definition:
+  7 = 7
+Proof
+  define_then_stall $mutation_attempt 4 >> simp[]
+QED
+SML
+  if (cd "$project" && "$HOLBUILD_BIN" -j1 --json build --retain-debug-artifacts MutationTheory) > "$project/timeout.log" 2>&1; then
+    cat "$project/timeout.log" >&2
+    echo "mutation on attempt $mutation_attempt unexpectedly built" >&2
+    exit 1
+  fi
+  require_grep "tactic timed out after 1.0s while building MutationTheory: define_then_stall $mutation_attempt 4" "$project/timeout.log"
+  require_grep '"kind":"tactic_timeout"' "$project/timeout.log"
+  build_log=$project/.holbuild/logs/current/retry/MutationTheory/instrumented-failure.log
+  require_grep "^holbuild plan position: 00 step define_then_stall $mutation_attempt 4$" "$build_log"
+  require_grep '^7 = 7$' "$build_log"
+  [[ $(grep -c '^tactic call ' "$build_log") -eq $mutation_attempt ]] || { cat "$build_log" >&2; exit 1; }
+  if [[ -n $(find "$project/.holbuild/checkpoints" -name '*_failed_prefix.save*' -print -quit) ]]; then
+    echo "mutation on attempt $mutation_attempt left a failed-prefix checkpoint" >&2
+    exit 1
+  fi
+  sed "s/define_then_stall $mutation_attempt 4/define_then_stall 1 0/" "$project/src/MutationScript.sml" > "$project/fixed.sml"
+  mv "$project/fixed.sml" "$project/src/MutationScript.sml"
+  (cd "$project" && "$HOLBUILD_BIN" -j1 build MutationTheory) > "$project/fixed.log" 2>&1 ||
+    { cat "$project/fixed.log" >&2; exit 1; }
+  require_grep "MutationTheory built" "$project/fixed.log"
+done
