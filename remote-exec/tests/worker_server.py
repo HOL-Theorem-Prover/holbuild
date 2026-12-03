@@ -37,7 +37,7 @@ class Server:
     claim_started: threading.Event = field(default_factory=threading.Event)
     hold_claim: threading.Event | None = None
     spilled: bool = False  # whether a claim finding no work says the host is one claims fill after Spot
-    protection_reply: dict[str, object] = field(default_factory=dict)
+    protection_reply: dict[str, object] | None = field(default_factory=dict)
     protection_status: int = 200
     protection_answering: Callable[[], None] | None = None  # runs before each protection answer, as a slow agent
     spec_reads: int = 0  # /cas/ requests
@@ -128,6 +128,9 @@ def server() -> Iterator[Server]:
             state.protection.append(json.loads(self.body()))
             if state.protection_answering is not None:
                 state.protection_answering()
+            if state.protection_reply is None:
+                self.close_connection = True
+                return
             self.reply(state.protection_status, json.dumps(state.protection_reply))
 
         def log_message(self, format: str, *args: object) -> None:

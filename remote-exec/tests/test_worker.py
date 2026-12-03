@@ -832,7 +832,7 @@ def test_refused_renewal_clears_protection_after_completion_before_claiming_agai
     action_gate.with_suffix(".hol").touch()
     blocked = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
     during_action = iter([blocked, {}])
-    after_clear = iter([blocked, {}])
+    after_clear = iter([blocked, None, {}])
     events: list[str] = []
 
     def answer_protection() -> None:
@@ -841,9 +841,13 @@ def test_refused_renewal_clears_protection_after_completion_before_claiming_agai
             return
         if not server.protection[-1]["ProtectionEnabled"]:
             events.append("clear after completion" if server.completed else "clear before completion")
-        elif server.completed:
-            server.protection_reply = next(after_clear, {})
-            events.append("refused before claim" if server.protection_reply else "granted before claim")
+        elif "clear after completion" in events:
+            reply = next(after_clear, {})
+            server.protection_reply = reply
+            if reply is None:
+                events.append("disconnected before claim")
+            else:
+                events.append("refused before claim" if reply else "granted before claim")
         elif logs[1].exists() and (reply := next(during_action, None)) is not None:
             server.protection_reply = reply
             events.append("refused during action" if reply else "renewed during action")
@@ -861,7 +865,7 @@ def test_refused_renewal_clears_protection_after_completion_before_claiming_agai
     assert server.completed == [RECORD]
     assert events == [
         "refused during action", "renewed during action", "clear after completion",
-        "refused before claim", "granted before claim",
+        "refused before claim", "disconnected before claim", "clear after completion", "granted before claim",
     ]
 
 
