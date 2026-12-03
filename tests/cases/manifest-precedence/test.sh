@@ -14,18 +14,6 @@ cleanup() { rm -rf "$tmpdir"; }
 trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
-git_identity() {
-  git -C "$1" config user.email test@example.com
-  git -C "$1" config user.name 'Holbuild Test'
-  git -C "$1" config commit.gpgsign false
-}
-
-commit_repo() {
-  git -C "$1" add .
-  git -C "$1" commit -q -m initial
-  git -C "$1" rev-parse HEAD
-}
-
 write_holbuild_manifest() {
   local file=$1 name=$2
   {
@@ -189,10 +177,8 @@ fi
 # materialized git dependency.
 hol=$tmpdir/hol
 mkdir -p "$hol"
-git -C "$hol" init -q
-git_identity "$hol"
 echo upstream-hol > "$hol/README"
-hol_rev=$(commit_repo "$hol")
+hol_rev=$(init_git_repo "$hol")
 
 write_dependency_manifest() {
   local file=$1 name=$2
@@ -275,13 +261,10 @@ expect_context_failure "$missing_project" "dependency missing_leaf manifest not 
 # A materialized git dependency, and an explicit shim manifest that stays
 # authoritative although the shim's directory has a holbuild.toml.
 git_leaf=$tmpdir/git-leaf
-mkdir -p "$git_leaf"
-git -C "$git_leaf" init -q
-git_identity "$git_leaf"
 write_dependency_dir "$git_leaf" git_leaf
 write_source "$git_leaf/subdir" Sub
 write_dependency_manifest "$git_leaf/subdir/holbuild.toml" sub_holbuild
-git_leaf_rev=$(commit_repo "$git_leaf")
+git_leaf_rev=$(init_git_repo "$git_leaf")
 
 git_project=$tmpdir/git-project
 mkdir -p "$git_project"

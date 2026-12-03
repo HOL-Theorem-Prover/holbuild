@@ -10,12 +10,9 @@ tmpdir=$(make_temp_dir)
 trap 'rm -rf "$tmpdir"' EXIT
 use_case_cache "$tmpdir/cache"
 
-git_identity() { git -C "$1" config user.email test@example.com; git -C "$1" config user.name 'Holbuild Test'; git -C "$1" config commit.gpgsign false; }
 make_repo() {
   local dir=$1 name=$2 extra=${3:-}
   mkdir -p "$dir"
-  git -C "$dir" init -q
-  git_identity "$dir"
   cat > "$dir/holproject.toml" <<TOML
 [holbuild]
 schema = 2
@@ -25,9 +22,7 @@ minimum_version = "0.10.0"
 name = "$name"
 $extra
 TOML
-  git -C "$dir" add .
-  git -C "$dir" commit -q -m initial
-  git -C "$dir" rev-parse HEAD
+  init_git_repo "$dir"
 }
 
 hol=$tmpdir/hol
@@ -77,7 +72,6 @@ require_grep "package: hol \[root=$HOLBUILD_CACHE/hol-toolchains/" "$tmpdir/root
 [ -L "$root/.holbuild/src/b" ]
 [ ! -d "$root/.holbuild/packages/a/.holbuild/src/b" ]
 
-# Missing hol is rejected.
 nohol=$tmpdir/nohol
 mkdir -p "$nohol"
 cat > "$nohol/holproject.toml" <<TOML
