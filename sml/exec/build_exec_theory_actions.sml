@@ -400,6 +400,8 @@ fun install_theory_stage check_cancelled cache_allowed policy {stage, logical, s
     Base.remove_file (Storage.current_checkpoint_failure_log log_dir)
   end
 
+(* Callers prepare the stage before choosing the final dependency context,
+   so staged files here must not depend on parent outputs. *)
 fun prepare_theory_stage speculative check_only tc root (action : Base.theory_action) =
   let
     val stage_root = Storage.stage_root_at root (#input_key action)
@@ -784,7 +786,7 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
             in
               (* A silent exit means a checkpoint saved after a source parse
                  error, which holbuild before 0.13.7 wrote. *)
-              if TheoryCache.hol_silent_exit_failure msg orelse
+              if Option.isSome (TheoryCache.hol_silent_exit_line msg) orelse
                  List.exists (fn marker => String.isSubstring marker failure_text)
                    ["failed-prefix checkpoint cannot rewind",
                     "failed-prefix checkpoint history does not match metadata",
@@ -1006,7 +1008,7 @@ fun sml_like_manifests_current plan node =
     fun current output_suffix =
       let
         val path = Base.one_with_suffix output_suffix (#objects (Base.source_artifacts node))
-        val text = Base.manifest_text (sml_like_manifest_lines plan node (fn stem => stem))
+        val text = KV.render (sml_like_manifest_lines plan node (fn stem => stem))
       in
         List.all (fn path => Base.read_text path = text handle IO.Io _ => false)
                  [path, Base.hfs_remapped_path path]
