@@ -6,6 +6,8 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/hbx.sh
+source "$SCRIPT_DIR/../../lib/hbx.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() { cleanup_temp_dir "$tmpdir"; }
@@ -36,16 +38,6 @@ run_in() {
   local dir=$1 cache=$2
   shift 2
   (cd "$dir" && HOLBUILD_CACHE="$cache" "$HOLBUILD_BIN" "$@")
-}
-
-expect_failure() {
-  local name=$1 pattern=$2
-  shift 2
-  if "$@" > "$tmpdir/$name.log" 2>&1; then
-    echo "$name: command succeeded but should have failed" >&2
-    exit 1
-  fi
-  require_grep "$pattern" "$tmpdir/$name.log"
 }
 
 tree() { (cd "$1" && find . | LC_ALL=C sort); }
