@@ -80,8 +80,6 @@ fun try_acquire_path_as ltype {path, obsolete_kind} =
   in if try_lock_type ltype fd then SOME (FileLock {fd = fd, path = path}) else (close_fd fd; NONE) end
   handle OS.SysErr (msg, _) => raise Error ("could not acquire lock: " ^ path ^ ": " ^ msg)
 val try_acquire_path = try_acquire_path_as Posix.IO.F_WRLCK
-fun try_acquire_shared_path {path} =
-  try_acquire_path_as Posix.IO.F_RDLCK {path = path, obsolete_kind = NONE}
 (* fcntl locks belong to the process and are dropped when it closes any
    descriptor for the file, so callers must not acquire the same path twice. *)
 fun acquire_path_wait ltype path =
@@ -111,13 +109,17 @@ fun path (FileLock {path, ...}) = path
 (* Lock files that remove_unheld may unlink. A remover unlinks only while it
    holds the lock, and these lockers retry when the inode they locked is no
    longer the one at the path, so no holder is split from a new opener. *)
-fun try_acquire_removable {path} =
-  case try_acquire_path {path = path, obsolete_kind = NONE} of
-      SOME lock => if at_path lock then SOME lock else (release lock; try_acquire_removable {path = path})
+fun try_acquire_removable_as ltype {path} =
+  case try_acquire_path_as ltype {path = path, obsolete_kind = NONE} of
+      SOME lock => if at_path lock then SOME lock else (release lock; try_acquire_removable_as ltype {path = path})
     | NONE => NONE
-fun acquire_removable_wait {path} =
-  let val lock = acquire_exclusive_path_wait {path = path}
-  in if at_path lock then lock else (release lock; acquire_removable_wait {path = path}) end
+val try_acquire_removable = try_acquire_removable_as Posix.IO.F_WRLCK
+val try_acquire_shared_removable = try_acquire_removable_as Posix.IO.F_RDLCK
+fun acquire_removable_wait_as ltype {path} =
+  let val lock = acquire_path_wait ltype path
+  in if at_path lock then lock else (release lock; acquire_removable_wait_as ltype {path = path}) end
+val acquire_removable_wait = acquire_removable_wait_as Posix.IO.F_WRLCK
+val acquire_shared_removable_wait = acquire_removable_wait_as Posix.IO.F_RDLCK
 (* Unlinks a removable lock file unless a process holds its lock, and returns
    whether it did. The caller must hold no lock on the path. *)
 fun remove_unheld {path} =
