@@ -26,16 +26,7 @@ expect_build_failure() {
 
 make_project() {
   local project=$1
-  mkdir -p "$tmpdir/$project/src"
-  cat > "$tmpdir/$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "cycles"
-
-[build]
-members = ["src"]
-TOML
+  write_simple_project "$tmpdir/$project" cycles
 }
 
 make_project sml_cycle

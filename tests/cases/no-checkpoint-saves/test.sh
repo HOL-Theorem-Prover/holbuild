@@ -19,16 +19,7 @@ export HOLBUILD_PIPELINE=off
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "no-saves"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" no-saves
 
 # write_a FIRST SECOND: theory A, with FIRST the first theorem's proof and
 # SECOND the end of the second's.

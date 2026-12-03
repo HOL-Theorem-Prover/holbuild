@@ -19,16 +19,7 @@ unset HOLBUILD_REMOTE_CACHE_URL
 # rewrite the manifests rather than keep ones naming the old paths.
 
 old=$tmpdir/old
-mkdir -p "$old/src"
-cat > "$old/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "ml-manifest-moved"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$old" ml-manifest-moved
 cat > "$old/src/fooLib.sig" <<'SML'
 signature fooLib = sig val x : int end
 SML
