@@ -3,7 +3,7 @@
 import asyncio
 from contextlib import ExitStack
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -302,6 +302,22 @@ def test_a_ranking_entry_counted_for_a_claim_ahead_is_put_back_after_a_cap_rewro
     assert sorted(ranking.heap, key=lambda e: e.running) == [
         other._replace(neg_priority=0), stopped._replace(neg_priority=0)
     ]
+
+
+def test_a_missed_build_lock_reverses_the_priority_and_sibling_charges() -> None:
+    at = datetime.now(UTC)
+    selected = RankEntry(-2, 1, False, at, at, uuid4(), 0, "standard", None)
+    sibling = selected._replace(tier_position=1, tier="high")
+    ranking = Ranking(0.0, 0, [sibling], {selected.key, sibling.key}, set(), 1, {}, {})
+
+    charged_at = at + timedelta(seconds=1)
+    charge = ranking.charge_build(selected, selected.key, charged_at, priority_cap=3)
+    assert ranking.running_priority == 2
+    assert sibling._replace(running=2, claimed=True, last_claimed=charged_at) in ranking.heap
+
+    ranking.uncharge_build(charge)
+    assert ranking.running_priority == 1
+    assert sibling in ranking.heap
 
 
 async def test_a_ready_build_waits_for_a_claim_ahead_of_a_higher_priority_of_any_tier(
@@ -612,37 +628,27 @@ async def test_a_child_is_not_claimed_ahead_while_any_of_its_parents_waits_ahead
     assert await ahead_state(remote_exec_engine, "c") == ("waiting", "no", 0, 2)
 
 
-async def test_claims_ahead_sharing_a_read_take_the_deepest_child_of_any_batch_next(
-    http: httpx.AsyncClient, coordinator: Coordinator
+@pytest.mark.parametrize("tier", ["standard", "high"], ids=["shared-read", "across-tiers"])
+async def test_claims_ahead_take_the_deepest_child_of_any_batch_next(
+    http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: AsyncEngine, tier: str,
 ) -> None:
-    coordinator.settings.claim_ranking_seconds = 3600
+    if tier == "standard":
+        coordinator.settings.claim_ranking_seconds = 3600
     await submit(
         http, ["a", "x", "x2", "x3", "y"], [("x", "a"), ("x2", "x"), ("x3", "x2"), ("y", "a")], speculative_loading="4"
     )
     await submit(http, ["b", "z", "z2"], [("z", "b"), ("z2", "z")], speculative_loading="4")
+    if tier == "high":
+        async with remote_exec_engine.begin() as conn:
+            await conn.execute(
+                sa.text("UPDATE actions SET tier = 'high' WHERE input_key = ANY(CAST(:keys AS text[]))"),
+                {"keys": [input_key("y"), input_key("z")]},
+            )
     await claim_named(http, "a")
     await claim_named(http, "b")
 
-    claimed = [await claim_ahead(http) for _ in range(3)]
-    assert [c["theory"] for c in claimed if c is not None] == ["pkg:x", "pkg:z", "pkg:y"]
-
-
-async def test_a_claim_ahead_of_several_tiers_takes_the_deepest_child_whatever_its_tier(
-    http: httpx.AsyncClient, remote_exec_engine: AsyncEngine
-) -> None:
-    await submit(
-        http, ["a", "x", "x2", "x3", "y"], [("x", "a"), ("x2", "x"), ("x3", "x2"), ("y", "a")], speculative_loading="4"
-    )
-    await submit(http, ["b", "z", "z2"], [("z", "b"), ("z2", "z")], speculative_loading="4")
-    async with remote_exec_engine.begin() as conn:
-        await conn.execute(
-            sa.text("UPDATE actions SET tier = 'high' WHERE input_key = ANY(CAST(:keys AS text[]))"),
-            {"keys": [input_key("y"), input_key("z")]},
-        )
-    await claim_named(http, "a")
-    await claim_named(http, "b")
-
-    claimed = [await claim_ahead(http, "high", also_claim=["standard"]) for _ in range(3)]
+    also_claim = ["standard"] if tier == "high" else None
+    claimed = [await claim_ahead(http, tier, also_claim=also_claim) for _ in range(3)]
     assert [c["theory"] for c in claimed if c is not None] == ["pkg:x", "pkg:z", "pkg:y"]
 
 

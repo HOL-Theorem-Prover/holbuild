@@ -349,6 +349,7 @@ async def run_on(
     pending: bool = False,
     pending_deps: bool = False,
 ) -> str:
+    """Return the attempt token. With `action_class="run"`, run a script. With `pending`, report before upload."""
     await submit_as(http, name, theory, action_class=action_class, checkout=checkout)
     claimed = await claim_on(http, host, rank)
     assert claimed is not None and claimed["theory"] == f"pkg:{theory}", claimed
