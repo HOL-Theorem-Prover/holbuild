@@ -10,9 +10,7 @@ tmpdir=$(make_temp_dir)
 watch_pid=""
 
 cleanup() {
-  if [[ -n "$watch_pid" ]] && kill -0 "$watch_pid" 2>/dev/null; then
-    cleanup_pids TERM "$watch_pid"
-  fi
+  cleanup_pids TERM "$watch_pid"
   rm -rf "$tmpdir"
 }
 trap cleanup EXIT
