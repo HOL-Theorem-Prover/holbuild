@@ -58,30 +58,46 @@ if printed_goal != expected + "\n":
                      "\n--- holbuild\n" + printed_goal)
 PY
 
-for mode in top second slow; do
-  project=$tmpdir/$mode
-  write_simple_project "$project" "$mode"
+for variant in top second slow zero unlimited; do
+  mode=$variant
+  limit=4096
+  all_ceiling=4096
+  case $variant in
+    zero|unlimited)
+      mode=second
+      limit=$variant
+      if [[ $variant == zero ]]; then limit=0; fi
+      all_ceiling=4194304
+      ;;
+  esac
+
+  project=$tmpdir/$variant
+  write_simple_project "$project" "$variant"
   cp "$SCRIPT_DIR/BoundedGoalScript.sml" "$project/src/"
 
-  output=$tmpdir/$mode.log
+  output=$tmpdir/$variant.log
   status=0
-  (cd "$project" && GOAL_PRINT_MODE=$mode timeout 45 "$HOLBUILD_BIN" -j1 build BoundedGoalTheory) \
+  (cd "$project" && GOAL_PRINT_MODE=$mode HOLBUILD_FAILED_GOALS_LIMIT=$limit \
+    timeout 45 "$HOLBUILD_BIN" --max-heap 512 -j1 build BoundedGoalTheory) \
     > "$output" 2>&1 || status=$?
   if [[ $status != 1 ]]; then
-    echo "$mode: expected proof failure, got exit status $status" >&2
+    echo "$variant: expected proof failure, got exit status $status" >&2
     tail -n 40 "$output" >&2
     exit 1
   fi
   require_grep 'bounded goal failure' "$output"
   require_grep 'failed tactic input goals: 2' "$output"
 
-  instrumented_log=$project/.holbuild/logs/current/$mode/BoundedGoalTheory/instrumented-failure.log
+  instrumented_log=$project/.holbuild/logs/current/$variant/BoundedGoalTheory/instrumented-failure.log
   require_file "$instrumented_log"
-  python3 - "$mode" "$instrumented_log" "$output" <<'PY'
+  python3 - "$mode" "$all_ceiling" "$instrumented_log" "$output" <<'PY'
 import sys
 from pathlib import Path
 
-mode, log, summary = sys.argv[1:]
+mode, ceiling, log, summary = sys.argv[1:]
+ceiling = int(ceiling)
+log_size = Path(log).stat().st_size
+assert log_size < max(16_384, ceiling + 8192), f"oversized failure log: {log_size}"
 text = Path(log).read_text()
 top, end, _ = text.split("holbuild failed tactic top input goal:\n", 1)[1].partition(
     "holbuild end failed tactic top input goal\n")
@@ -89,11 +105,10 @@ assert end, "missing top goal end marker"
 goals, end, _ = text.split("holbuild all failed tactic input goals:\n", 1)[1].partition(
     "holbuild end all failed tactic input goals\n")
 assert end, "missing all-goals end marker"
-assert len(text) < 16_384, f"oversized failure log: {len(text)}"
 if mode == "second":
     assert top.strip() == "T", top
     assert "holbuild goal 2 of 2:\n" in goals
-    assert "holbuild failed tactic input goals truncated after 4096 bytes" in goals
+    assert f"holbuild failed tactic input goals truncated after {ceiling} bytes" in goals
 else:
     assert not top, "incomplete top goal was presented as whole"
     assert "top goal truncated; showing first 0 bytes\n" in Path(summary).read_text()

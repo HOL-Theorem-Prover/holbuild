@@ -8,7 +8,7 @@ End
 
 val mode = valOf (OS.Process.getEnv "GOAL_PRINT_MODE");
 
-(* A small shared document whose full layout exceeds the byte limit. *)
+(* A small shared document with a 1 GiB layout, beyond the test's child heap. *)
 fun large_document 0 = PP.add_string (CharVector.tabulate (4096, fn _ => #"x"))
   | large_document n =
       let val half = large_document (n - 1)
@@ -18,7 +18,7 @@ val _ = temp_add_user_printer ("diagnostic_goal", ``diagnostic_goal``,
   fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>
     if mode = "slow" then
       (OS.Process.sleep (Time.fromSeconds 60); smpp.add_string "slow goal")
-    else smpp.lift large_document 11);
+    else smpp.lift large_document 18);
 
 val marked_split = CONJ_TAC THENL [CONV_TAC (REWR_CONV (GSYM diagnostic_goal_def)), ALL_TAC];
 val split_tac = if mode = "second" then REVERSE marked_split else marked_split;
