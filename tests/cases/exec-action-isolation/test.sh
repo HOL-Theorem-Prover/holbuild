@@ -15,14 +15,7 @@ unset HOLBUILD_REMOTE_CACHE_URL HOLBUILD_REMOTE_CACHE_CURL_CONFIG
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 use_case_cache "$tmpdir/client"
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "isolation"
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" isolation
 printf 'user = "sentinel:credential"\n' > "$tmpdir/cache.curl"
 chmod 600 "$tmpdir/cache.curl"
 # A remote action's child gets a home and temporary directory of its own in

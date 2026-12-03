@@ -21,14 +21,7 @@ start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 
 use_case_cache "$tmpdir/client"
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$tmpdir/project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "toolchain-bootstrap"
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" toolchain-bootstrap
 cat > "$tmpdir/project/src/PlainScript.sml" <<'SML'
 Theory Plain
 Ancestors bool
