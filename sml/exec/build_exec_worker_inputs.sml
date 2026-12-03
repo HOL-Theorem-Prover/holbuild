@@ -880,16 +880,16 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
               raise ActionFailed (InputMissing (List.concat (map #1 found)),
                                   if null rest then msg else msg ^ " (and " ^ Int.toString (length rest) ^ " more)")
       end
-    (* Removing a dependency's old copy removes the directories it leaves
-       empty, which may be the directory another install has just made; so
-       the old copies all go before the installs run in parallel. *)
+    fun stale_deps () =
+      let val checks = map (fn dep => (dep, ref false)) (#deps spec)
+      in
+        hydrate_step "hydcheck" (fn () =>
+          (load_known (); transfer_all (fn (dep, stale) => stale := not (restorable kept dep)) checks));
+        map #1 (List.filter (! o #2) checks)
+      end
+    (* Remove old copies before parallel installs. Removing one may prune an empty parent directory. *)
     fun restore_deps_now () =
-      let
-        val checks = map (fn dep => (dep, ref false)) (#deps spec)
-        val _ = hydrate_step "hydcheck" (fn () =>
-                  (load_known ();
-                   transfer_all (fn (dep, stale) => stale := not (restorable kept dep)) checks))
-        val stale = map #1 (List.filter (! o #2) checks)
+      let val stale = stale_deps ()
       in
         hydrate_count "hydstatn" (HolbuildStatCache.with_lock seen (fn () => !(#hits seen) before #hits seen := 0));
         hydrate_count "hydinstn" (length stale);
@@ -918,11 +918,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
        records against these. *)
     fun light_deps_now () =
       let
-        val checks = map (fn dep => (dep, ref false)) (#deps spec)
-        val _ = hydrate_step "hydcheck" (fn () =>
-                  (load_known ();
-                   transfer_all (fn (dep, stale) => stale := not (restorable kept dep)) checks))
-        val stale = map #1 (List.filter (! o #2) checks)
+        val stale = stale_deps ()
         val records = Resident.empty ()
         val unknown = ref false
         val manifests = ref (Binarymap.mkDict String.compare)
@@ -1013,9 +1009,11 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
     (* Every path an item writes: two items sharing one would let a kept
        item stand for files another replaced or removed. *)
     fun theory_files stem = List.concat (map (fn suffix => objects (in_root root stem ^ suffix)) theory_suffixes)
-    val claims =
+    val written =
       map #dst files @
-      List.concat (map (fn {stem, suffix, ...} => objects (in_root root (stem ^ suffix))) (#libs spec)) @
+      List.concat (map (fn {stem, suffix, ...} => objects (in_root root (stem ^ suffix))) (#libs spec))
+    val claims =
+      written @
       List.concat (map (theory_files o #stem) (#deps spec) @ map (theory_files o #1) scratch)
     val _ =
       List.foldl (fn (path, seen) =>
@@ -1031,8 +1029,6 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
         fun dirs path =
           let val dir = Path.dir path
           in if dir = root orelse not (String.isPrefix (root ^ "/") dir) then [] else dir :: dirs dir end
-        val written =
-          map #dst files @ List.concat (map (fn {stem, suffix, ...} => objects (in_root root (stem ^ suffix))) (#libs spec))
         val claimed = Binaryset.addList (Binaryset.empty String.compare, written)
         val above = Binaryset.addList (Binaryset.empty String.compare, List.concat (map dirs written))
         fun conflicts path =
