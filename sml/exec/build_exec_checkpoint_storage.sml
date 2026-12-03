@@ -22,10 +22,6 @@ fun current_proof_trace_log dir = Path.concat(dir, "proof-trace.log")
 fun staged_theory_file stage logical ext = Path.concat(Path.concat(stage, ".hol/objs"), logical ^ ext)
 fun canonical_path path = Path.mkCanonical path handle Path.InvalidArc => path
 
-fun absolute_path path =
-  if Path.isAbsolute path then canonical_path path
-  else Path.concat(FS.fullPath (Path.dir path), Path.file path) handle _ => path
-
 fun drop_trailing_newline text =
   if size text > 0 andalso String.sub(text, size text - 1) = #"\n" then
     String.substring(text, 0, size text - 1)
@@ -77,23 +73,17 @@ fun holpath_stage_references path =
     loop (Path.dir canonical) []
   end
 
-fun stage_dat_references stage logical =
-  let val path = Path.concat(stage, logical ^ ".dat")
-  in Base.unique_strings (path :: holpath_stage_references path) end
-
 fun stage_dat_replacements stage logical final_dat =
-  map (fn path_ref => (path_ref, final_dat)) (stage_dat_references stage logical)
+  let val path = Path.concat(stage, logical ^ ".dat")
+  in map (fn path_ref => (path_ref, final_dat)) (Base.unique_strings (path :: holpath_stage_references path)) end
 
 fun default_checkpoint_root root = Path.concat(root, ".holbuild/checkpoints")
 
 fun checkpoint_base_in checkpoint_root package relative_path =
   Path.concat(Path.concat(checkpoint_root, package), relative_path)
 
-fun checkpoint_base_at root package relative_path =
-  checkpoint_base_in (default_checkpoint_root root) package relative_path
-
 fun checkpoint_base (project : HolbuildProject.t) node =
-  checkpoint_base_at (Base.project_artifact_root project) (HolbuildBuildPlan.package node)
+  checkpoint_base_in (default_checkpoint_root (Base.project_artifact_root project)) (HolbuildBuildPlan.package node)
     (HolbuildBuildPlan.relative_path node)
 
 fun deps_checkpoint_root base = base ^ ".deps"
@@ -106,14 +96,8 @@ fun theorem_checkpoint_root base = base ^ ".theorems"
 fun theorem_checkpoints_for_deps_root base deps_key =
   Path.concat(theorem_checkpoint_root base, deps_key)
 
-fun theorem_checkpoint_dir base deps_key proof_engine prefix_hash =
-  Path.concat(Path.concat(theorem_checkpoints_for_deps_root base deps_key, proof_engine), prefix_hash)
-
 fun declaration_checkpoints_for_deps_root base deps_key =
   Path.concat(base ^ ".decls", deps_key)
-
-fun declaration_checkpoint_dir base deps_key proof_engine prefix_hash =
-  Path.concat(Path.concat(declaration_checkpoints_for_deps_root base deps_key, proof_engine), prefix_hash)
 
 fun remove_legacy_checkpoint_family base =
   let
@@ -344,8 +328,6 @@ fun contains_failed_prefix_ok path =
 fun node_has_failed_prefix_checkpoint project node =
   contains_failed_prefix_ok (theorem_checkpoint_root (checkpoint_base project node))
 
-fun stale cutoff path = Time.<(FS.modTime path, cutoff) handle OS.SysErr _ => false
-
 fun retention_cutoff days =
   if days < 0 then raise Base.Error "retention days must be non-negative"
   else Time.-(Time.now(), Time.fromSeconds (IntInf.fromInt (days * 86400)))
@@ -353,7 +335,9 @@ fun retention_cutoff days =
 fun remove_stale_children cutoff dir =
   List.foldl
     (fn (path, removed) =>
-        if stale cutoff path then (Base.remove_tree path; removed + 1) else removed)
+        if (Time.<(FS.modTime path, cutoff) handle OS.SysErr _ => false)
+        then (Base.remove_tree path; removed + 1)
+        else removed)
     0
     (children dir)
 
@@ -381,13 +365,11 @@ fun checkpoint_clean_artifact path =
   Base.has_suffix ".meta" path orelse Base.has_suffix ".prefix" path orelse
   Base.has_suffix ".steps" path
 
-fun remove_empty_dir path = FS.rmDir path handle OS.SysErr _ => ()
-
 fun remove_empty_dirs dir =
   if not (path_exists dir) orelse not (FS.isDir dir handle OS.SysErr _ => false) then ()
   else
     (List.app remove_empty_dirs (children dir);
-     remove_empty_dir dir)
+     (FS.rmDir dir handle OS.SysErr _ => ()))
 
 fun checkpoint_save_artifact_base path =
   if Base.has_suffix ".save.ok.tmp" path then SOME (Base.drop_suffix ".ok.tmp" path)
@@ -458,8 +440,6 @@ fun remove_checkpoint_family_base base =
 
 type checkpoint_family = {base : string, mtime : Time.time, bytes : Position.int}
 
-fun max_time (a, b) = if Time.<(a, b) then b else a
-
 fun note_checkpoint_full_scan () =
   case OS.Process.getEnv "HOLBUILD_CHECKPOINT_SCAN_COUNTER" of
       NONE => ()
@@ -478,7 +458,8 @@ fun add_checkpoint_family_artifact (base, mtime, size) families =
       [] => [{base = base, mtime = mtime, bytes = size}]
     | ({base = family_base, mtime = family_mtime, bytes = family_bytes} : checkpoint_family) :: rest =>
         if family_base = base then
-          {base = family_base, mtime = max_time (family_mtime, mtime), bytes = family_bytes + size} :: rest
+          {base = family_base, mtime = if Time.<(family_mtime, mtime) then mtime else family_mtime,
+           bytes = family_bytes + size} :: rest
         else
           {base = family_base, mtime = family_mtime, bytes = family_bytes} ::
           add_checkpoint_family_artifact (base, mtime, size) rest
@@ -553,9 +534,6 @@ fun checkpoint_index_dirty_path dir = Path.concat(dir, ".index-dirty")
 
 fun checkpoint_index_with_families dir families =
   {dir = dir, families = families, total_bytes = total_checkpoint_bytes families}
-
-fun family_base_exists base families =
-  List.exists (fn ({base = family_base, ...} : checkpoint_family) => family_base = base) families
 
 fun sorted_families_by_base families =
   let
@@ -644,7 +622,7 @@ fun read_checkpoint_index dir =
         | line :: rest =>
             (case parse_index_family_line line of
                  SOME (family as {base, ...} : checkpoint_family) =>
-                   if path_under_dir base dir andalso not (family_base_exists base families) then
+                   if path_under_dir base dir andalso not (List.exists (fn f => #base f = base) families) then
                      parse_families rest (family :: families)
                    else NONE
                | NONE => NONE)
@@ -705,10 +683,6 @@ fun write_checkpoint_index_atomically (index as {dir, ...} : checkpoint_index) =
 fun rebuild_checkpoint_index dir =
   checkpoint_index_with_families dir (collect_checkpoint_families dir)
 
-fun checkpoint_index_roots_exist ({families, ...} : checkpoint_index) =
-  List.all (fn ({base, ...} : checkpoint_family) => checkpoint_family_root_exists base)
-           families
-
 fun checkpoint_index_covers_disk
       ({dir, families, ...} : checkpoint_index) =
   let
@@ -724,7 +698,7 @@ fun checkpoint_index_covers_disk
 
 fun load_or_rebuild_checkpoint_index dir =
   case read_checkpoint_index dir of
-      SOME index => if checkpoint_index_roots_exist index andalso
+      SOME index => if List.all (checkpoint_family_root_exists o #base) (#families index) andalso
                        checkpoint_index_covers_disk index then index
                     else rebuild_checkpoint_index dir
     | NONE => rebuild_checkpoint_index dir
@@ -768,9 +742,6 @@ fun sort_by_mtime_ascending (mtime_of : 'a -> Time.time) families =
     sort families
   end
 
-fun sort_families_by_mtime_ascending families =
-  sort_by_mtime_ascending (fn ({mtime, ...} : checkpoint_family) => mtime) families
-
 fun remove_stale_checkpoint_families cutoff dir =
   if not (path_exists dir) then 0
   else
@@ -801,7 +772,7 @@ fun evict_from_index_excluding (index as {dir, families, total_bytes} : checkpoi
     val before_bytes = total_bytes
     val evictable = List.filter (fn ({base, ...} : checkpoint_family) =>
                                     not (string_member base protected_bases)) families
-    val sorted = sort_families_by_mtime_ascending evictable
+    val sorted = sort_by_mtime_ascending #mtime evictable
     fun evict remaining freed removed removed_bases =
       case remaining of
           [] => (freed, removed, removed_bases)
@@ -835,17 +806,6 @@ fun evict_from_index_excluding (index as {dir, families, total_bytes} : checkpoi
               max_bytes = max_bytes, evicted = evicted})
   end
 
-fun evict_oldest_checkpoints_with_stats_excluding dir max_bytes protected_bases =
-  let
-    val (_, eviction) =
-      evict_from_index_excluding (rebuild_checkpoint_index dir) max_bytes protected_bases
-  in
-    eviction
-  end
-
-fun evict_oldest_checkpoints_with_stats dir max_bytes =
-  evict_oldest_checkpoints_with_stats_excluding dir max_bytes []
-
 fun checkpoint_eviction_text ({before_bytes, after_bytes, max_bytes, evicted} : checkpoint_eviction) =
   "checkpoint_gb_before=" ^ gb_decimal_text before_bytes ^
   " checkpoint_gb_after=" ^ gb_decimal_text after_bytes ^
@@ -876,7 +836,8 @@ fun collect_project project days max_checkpoints_gb : project_gc_counts =
     val action_specs = remove_stale_children cutoff (project_state_dir project "action-specs")
     val run_specs = remove_stale_children cutoff (project_state_dir project "run-specs")
     val checkpoints = remove_stale_checkpoint_families cutoff checkpoint_dir
-    val eviction = evict_oldest_checkpoints_with_stats checkpoint_dir (gb_to_bytes max_checkpoints_gb)
+    val (_, eviction) =
+      evict_from_index_excluding (rebuild_checkpoint_index checkpoint_dir) (gb_to_bytes max_checkpoints_gb) []
     val _ = write_checkpoint_index_atomically (rebuild_checkpoint_index checkpoint_dir)
     val _ = Base.remove_file (checkpoint_index_dirty_path checkpoint_dir)
   in
