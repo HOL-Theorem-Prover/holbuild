@@ -15,16 +15,7 @@ use_case_cache "$tmpdir/cache"
 write_project() {
   local project=$1
   local name=$2
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "$name"
-
-[build]
-members = ["src"]
-TOML
+  write_simple_project "$project" "$name"
 
   cat > "$project/src/BaseScript.sml" <<'SML'
 Theory Base

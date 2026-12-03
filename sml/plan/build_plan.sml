@@ -5,7 +5,6 @@ structure Path = OS.Path
 structure FS = OS.FileSys
 
 exception Error of string
-(* A target no node is named, with the names it could have meant. *)
 exception UnknownTarget of string * string list
 
 fun unknown_target_message (target, candidates) =
@@ -178,23 +177,25 @@ fun build_name_index nodes =
     Vector.fromList (group pairs)
   end
 
-fun indexed_nodes_named index name =
+fun lookup_index index name found missing =
   let
     fun search lo hi =
-      if lo > hi then []
+      if lo > hi then missing
       else
         let
           val mid = (lo + hi) div 2
-          val (candidate, nodes) = Vector.sub(index, mid)
+          val (candidate, value) = Vector.sub(index, mid)
         in
           case String.compare(name, candidate) of
               LESS => search lo (mid - 1)
             | GREATER => search (mid + 1) hi
-            | EQUAL => nodes
+            | EQUAL => found value
         end
   in
     search 0 (Vector.length index - 1)
   end
+
+fun indexed_nodes_named index name = lookup_index index name (fn nodes => nodes) []
 
 type key_index = (string * int) Vector.vector
 
@@ -206,13 +207,8 @@ fun build_key_index nodes =
     Vector.fromList (sort_pairs compare_pair_key (enumerate 0 nodes))
   end
 
-(* What an extra-input declaration expanded to: its files, each as
-   (declared relative path, absolute path), and the directories walked to
-   find them. *)
 type input_expansion = {files : (string * string) list, dirs : string list}
 
-(* A node's input key as an earlier computation found it, with what it was
-   computed from besides the node's own source and inputs. *)
 type known_input_key =
   {toolchain_key : string, config_lines : string list, dep_keys : string list,
    input_key : string, extra_inputs_key : string option}
@@ -282,23 +278,7 @@ fun generated_source_owner_nodes plan =
 
 fun generated_source_owners plan = unique_strings (map logical_name (generated_source_owner_nodes plan))
 
-fun find_key_id index node_key =
-  let
-    fun search lo hi =
-      if lo > hi then NONE
-      else
-        let
-          val mid = (lo + hi) div 2
-          val (candidate, id) = Vector.sub(index, mid)
-        in
-          case String.compare(node_key, candidate) of
-              LESS => search lo (mid - 1)
-            | GREATER => search (mid + 1) hi
-            | EQUAL => SOME id
-        end
-  in
-    search 0 (Vector.length index - 1)
-  end
+fun find_key_id index node_key = lookup_index index node_key SOME NONE
 
 fun indexed_key_id index node_key =
   case find_key_id index node_key of
@@ -385,7 +365,7 @@ fun signature_companion_deps_with lookup node =
           (lookup (logical_name node))
     | _ => []
 
-fun bootstrap_project_deps components analysis lookup nodes node =
+fun bootstrap_project_deps components analysis lookup node =
   let
     fun not_self candidate = key candidate <> key node
     val named_deps = List.concat (map lookup (bootstrap_dependency_names components analysis node))
@@ -395,21 +375,7 @@ fun bootstrap_project_deps components analysis lookup nodes node =
                      bootstrap_holdep_project_deps analysis lookup node))
   end
 
-fun graph_values index node =
-  let
-    val wanted = key node
-    fun search lo hi =
-      if lo > hi then []
-      else
-        let val mid = (lo + hi) div 2
-            val (candidate, values) = Vector.sub(index, mid)
-        in
-          case String.compare(wanted, candidate) of
-              LESS => search lo (mid - 1)
-            | GREATER => search (mid + 1) hi
-            | EQUAL => values
-        end
-  in search 0 (Vector.length index - 1) end
+fun graph_values index node = lookup_index index (key node) (fn values => values) []
 
 fun symbolic_dependencies plan node =
   graph_values (#symbolic (dependency_graph plan)) node
@@ -422,9 +388,7 @@ fun unresolved_dependencies plan node =
 fun reverse_dependency_edges plan node =
   graph_values (#reverse (dependency_graph plan)) node
 
-(* Resolved edges lead from selected nodes to selected nodes: the selection
-   is closed under them.  The adjacency holds those edges' targets, in edge
-   order; a node outside the selection has none. *)
+(* The selection is closed under resolved edges, which adjacency keeps in edge order. *)
 fun direct_project_deps
       ({selected_key_index, selected_node_index, selected_adjacency, ...} : t) node =
   case find_key_id selected_key_index (key node) of
@@ -471,49 +435,13 @@ fun cycle_message path node =
   "dependency cycle: " ^
   String.concatWith " -> " (rev (logical_name node :: map logical_name path))
 
-fun bootstrap_topo_sort components analysis lookup nodes roots =
+fun topo_sort roots key_index dependencies =
   let
-    val key_index = build_key_index nodes
-    val visited = Array.array (length nodes, false)
-    val active = Array.array (length nodes, false)
-    fun node_id node = indexed_key_id key_index (key node)
-    fun visit active_path node order =
-      let val id = node_id node
-      in
-        if Array.sub(visited, id) then order
-        else if Array.sub(active, id) then raise Error (cycle_message active_path node)
-        else
-          let
-            val _ = Array.update(active, id, true)
-            val deps = bootstrap_project_deps components analysis lookup nodes node
-            val order' = List.foldl (fn (dep, acc) => visit (node :: active_path) dep acc) order deps
-            val _ = Array.update(active, id, false)
-            val _ = Array.update(visited, id, true)
-          in
-            node :: order'
-          end
-      end
-    val order = List.foldl (fn (root, acc) => visit [] root acc) [] roots
-    val plan = rev order
-  in
-    plan
-  end
-
-fun topo_sort_resolved nodes roots (graph : resolved_dependency_graph) =
-  let
-    val key_index = build_key_index nodes
-    val node_index = Vector.fromList nodes
-    val visited = Array.array(length nodes, false)
-    val active = Array.array(length nodes, false)
-    fun node_id node = indexed_key_id key_index (key node)
-    fun dependencies node =
-      map (fn (edge : resolved_dependency_edge) =>
-        case find_key_id key_index (#to_node edge) of
-            SOME id => Vector.sub(node_index, id)
-          | NONE => raise Error ("internal resolved dependency target is missing: " ^ #to_node edge))
-        (graph_values (#resolved graph) node)
+    val count = Vector.length key_index
+    val visited = Array.array(count, false)
+    val active = Array.array(count, false)
     fun visit path node order =
-      let val id = node_id node
+      let val id = indexed_key_id key_index (key node)
       in
         if Array.sub(visited, id) then order
         else if Array.sub(active, id) then raise Error (cycle_message path node)
@@ -521,19 +449,36 @@ fun topo_sort_resolved nodes roots (graph : resolved_dependency_graph) =
           let
             val _ = Array.update(active, id, true)
             val order' = List.foldl (fn (dep, acc) => visit (node :: path) dep acc)
-                                      order (dependencies node)
+                                    order (dependencies node)
             val _ = Array.update(active, id, false)
             val _ = Array.update(visited, id, true)
-          in node :: order' end
+          in
+            node :: order'
+          end
       end
   in
     rev (List.foldl (fn (root, order) => visit [] root order) [] roots)
   end
 
+fun bootstrap_topo_sort components analysis lookup nodes roots =
+  topo_sort roots (build_key_index nodes)
+    (bootstrap_project_deps components analysis lookup)
 
-(* Each selected node's resolved dependencies as positions in the selected
-   order, kept in edge order so closures come out as topo_sort_resolved
-   orders them. *)
+fun topo_sort_resolved nodes roots (graph : resolved_dependency_graph) =
+  let
+    val key_index = build_key_index nodes
+    val node_index = Vector.fromList nodes
+    fun dependencies node =
+      map (fn (edge : resolved_dependency_edge) =>
+        case find_key_id key_index (#to_node edge) of
+            SOME id => Vector.sub(node_index, id)
+          | NONE => raise Error ("internal resolved dependency target is missing: " ^ #to_node edge))
+        (graph_values (#resolved graph) node)
+  in
+    topo_sort roots key_index dependencies
+  end
+
+(* Keep resolved edge order in the adjacency vector for selected_closure. *)
 fun build_selected_adjacency key_index selected (graph : resolved_dependency_graph) =
   Vector.fromList
     (map (fn node =>
@@ -541,9 +486,7 @@ fun build_selected_adjacency key_index selected (graph : resolved_dependency_gra
                 (graph_values (#resolved graph) node))
          selected)
 
-(* The same order as topo_sort_resolved over the selected nodes, walking
-   integer positions instead of looking up keys.  The selected nodes were
-   topologically sorted when the plan was built, so they have no cycle. *)
+(* The selected subgraph has already been checked for cycles. *)
 fun selected_closure
       ({selected_key_index, selected_node_index, selected_adjacency, ...} : t) roots =
   let
@@ -574,7 +517,6 @@ fun transitive_project_deps
           end
   end
 
-(* A selected node's position, which indexes the plan's per-node caches. *)
 fun plan_node_id ({selected_key_index, ...} : t) node =
   indexed_key_id selected_key_index (key node)
 
@@ -636,10 +578,8 @@ fun bootstrap_prefetch_nodes analysis nodes =
     (map (fn node => {source = source_of node,
                       cache_path = dependency_cache_path (source_of node)}) nodes)
 
-(* Dependency extraction is relatively expensive, so batch it one reachable
-   frontier at a time instead of prefetching every source in the universe.
-   Mark a frontier expanded before following its edges so cycles terminate;
-   bootstrap_topo_sort subsequently provides the usual cycle diagnostics and order. *)
+(* Prefetch only reachable sources, marking each frontier before following edges.
+   The later topological sort reports cycles. *)
 fun bootstrap_reachable_frontier components analysis lookup nodes roots =
   let
     val key_index = build_key_index nodes
@@ -661,7 +601,7 @@ fun bootstrap_reachable_frontier components analysis lookup nodes roots =
           [] => ()
         | fresh =>
             (bootstrap_prefetch_nodes analysis fresh;
-             loop (List.concat (map (bootstrap_project_deps components analysis lookup nodes) fresh)))
+             loop (List.concat (map (bootstrap_project_deps components analysis lookup) fresh)))
   in
     loop roots
   end
@@ -996,8 +936,6 @@ fun assemble {nodes, name_index, roots, selected, analysis, dependency_graph, re
      holdir = holdir}
   end
 
-(* Plans over SOURCES from the roots ROOTS_OF picks, given the name lookup
-   and the nodes; ANALYSIS may already hold some sources' facts. *)
 fun plan_roots components analysis holdir sources roots_of =
   let
     val resolution_context_id =
@@ -1087,10 +1025,8 @@ fun restore {holdir, sources, roots, selected, analysis, edges,
 fun plan_targets components holdir sources targets =
   plan_selection components holdir sources (SelectedTargets targets)
 
-(* The positions in SOURCES of the roots plan_targets picks for TARGETS. *)
 fun target_positions sources targets =
   let
-    (* Nodes only to look names up in: they build nothing. *)
     val nodes =
       map (fn source => {source = source, external_dirs = [], extra_output_dir = "", key = source_key source})
         sources
@@ -1136,11 +1072,8 @@ fun sort_strings xs =
     List.foldl (fn (x, acc) => insert x acc) [] xs
   end
 
-(* The readable files under ABS, and the paths whose stat moves when the
-   files could change: the directories walked and the unreadable files
-   skipped, whose change of mode moves only their own stat.  Skips .holbuild
-   directories: holbuild's own state, which other jobs change while this one
-   walks it. *)
+(* Watch unreadable files too: chmod does not change the containing directory stat.
+   Skip .holbuild, which other jobs can change during the walk. *)
 fun files_under abs rel (files, dirs) =
   if is_dir abs then
     List.foldl (fn (name, acc) => files_under (Path.concat(abs, name)) (join rel name) acc)
@@ -1171,10 +1104,7 @@ fun expand_extra_dep base decl = #files (expand_extra_dep_walk base decl)
    extra-output root and its theories' declarations. *)
 fun expansion_key package base decl = package ^ "\000" ^ base ^ "\000" ^ decl
 
-(* Expansions and file hashes are kept for the life of the plan, so a plan's
-   input keys and the plan record name the same files and contents, except
-   where generators run: a generator a later declaration triggers can rewrite
-   a file an earlier one read. *)
+(* A later generator can rewrite an input already read by this plan. *)
 fun keeps_inputs plan = not (HolbuildComponentProvider.runs_generators (analysis_state plan))
 
 fun input_expansion (plan as {input_expansions, ...} : t) expand package base decl =
@@ -1202,8 +1132,6 @@ fun input_hash (plan as {input_hashes, ...} : t) path =
 fun remember_input_hash ({input_hashes, ...} : t) path hash =
   input_hashes := Binarymap.insert(!input_hashes, path, hash)
 
-(* Every extra-input expansion the plan made, as (package, base, declaration,
-   expansion). *)
 fun input_expansions ({input_expansions, ...} : t) =
   map (fn (key, expansion) =>
          case String.fields (fn c => c = #"\000") key of
@@ -1211,7 +1139,6 @@ fun input_expansions ({input_expansions, ...} : t) =
            | _ => raise Error ("internal malformed expansion key: " ^ String.toString key))
       (Binarymap.listItems (!input_expansions))
 
-(* Every extra-input file the plan hashed, with its hash. *)
 fun input_hashes ({input_hashes, ...} : t) = Binarymap.listItems (!input_hashes)
 
 fun bool_text true = "true"
@@ -1267,8 +1194,6 @@ fun declared_outputs_among plan node rels =
          (output_dirs rel))
     rels
 
-(* The files of the theories whose declarations decide whether RELS, paths in
-   NODE's package, are declared extra outputs. *)
 fun declaring_script_files plan node rels =
   HolbuildSourceIndex.sort_unique_strings (List.concat
     (map (fn dir => map #1 (declaring_scripts_in plan (package node) dir))
@@ -1285,7 +1210,6 @@ fun input_overlay plan node dir =
 
 fun package_path dir rel = normalize_path (if dir = "" then rel else Path.concat(dir, rel))
 
-(* The package directory a declaration with LABEL is relative to. *)
 fun input_dir node label = if label = "extra_dep" then "" else Path.dir (relative_path node)
 
 (* The node's extra-input declarations, manifest-declared first, as
@@ -1331,12 +1255,7 @@ fun extra_input_decls plan node =
     manifest @ declared
   end
 
-(* What an extra-input declaration of NODE (see extra_input_decls) names.  A
-   directory or glob in a dependency also takes in the package's declared
-   extra outputs under it, which are written under the extra-output root.
-   Its directories to watch include, where a directory under that root
-   doesn't exist yet, the nearest one that does, and the theories whose
-   declarations decide which files count as outputs. *)
+(* Watch the declaring scripts and nearest existing overlay ancestor for outputs not on disk yet. *)
 fun expand_input plan node (label, base, decl) : input_expansion =
   let val dir = input_dir node label
   in
@@ -1406,8 +1325,6 @@ fun expand_input plan node (label, base, decl) : input_expansion =
 fun planned_input_expansion plan node (decl as (_, base, rel)) =
   input_expansion plan (fn () => expand_input plan node decl) (#package (source_of node)) base rel
 
-(* The node's manifest-declared and source-declared extra inputs, each with
-   the content hashes of the files it names. *)
 fun extra_input_lines plan node =
   let
     val source = source_of node
@@ -1437,11 +1354,7 @@ fun remember_extra_inputs_key (plan as {extra_inputs_key_cache, ...} : t) node l
     Array.update(extra_inputs_key_cache, plan_node_id plan node, SOME value)
   end
 
-(* Running a script prefix may read the node's extra inputs, so state saved
-   from such a run is valid only for the same input contents.  NONE when the
-   node has no extra inputs.  Recorded when the node's input key is computed,
-   so it names the same bytes as the action key, and building never rehashes
-   inputs or reruns their generators. *)
+(* Record this with the action key so checkpoint validation uses the same bytes. *)
 fun extra_inputs_key (plan as {extra_inputs_key_cache, ...} : t) node =
   case Array.sub(extra_inputs_key_cache, plan_node_id plan node) of
       SOME value => value
@@ -1490,7 +1403,6 @@ fun compare_load_order ({tier, package, dir, file} : load_order, b : load_order)
            | order => order)
     | order => order
 
-(* A HOL theory or library named without a node: it is in $(HOLDIR)/sigobj. *)
 fun external_load_order name : load_order = {tier = 0, package = "", dir = "sigobj", file = name}
 
 (* Package hol's modules are installed in sigobj, so they sort with the
@@ -1519,9 +1431,6 @@ fun source_name plan node =
       SOME name => name
     | NONE => default_source_name (package node) (#relative_path (source_of node))
 
-(* The lines of a node's action but the one naming its source's hash,
-   which goes between HEAD and TAIL, with each project dependency written
-   by DEP_TEXT and the node's extra inputs as INPUT_LINES. *)
 fun action_lines_around plan config_lines_for_node toolchain_key dep_text input_lines node =
   let
     val source = source_of node
@@ -1564,7 +1473,6 @@ fun action_lines_around plan config_lines_for_node toolchain_key dep_text input_
        map (fn (_, dep) => "dep=" ^ dep) (sort_by_load_order #1 (project_deps @ external_deps @ external_libs))}
   end
 
-(* The lines of an action whose source hashes to SOURCE_HASH. *)
 fun action_lines_of {head, tail} source_hash = head @ ["source-sha256=" ^ source_hash] @ tail
 
 fun action_text_of parts source_hash = HolbuildKVCodec.render (action_lines_of parts source_hash)
@@ -1573,7 +1481,6 @@ fun action_lines_with plan config_lines_for_node toolchain_key dep_text input_li
   action_lines_of (action_lines_around plan config_lines_for_node toolchain_key dep_text input_lines node)
     (source_hash_of (analysis_state plan) node)
 
-(* The node's action text, from its parts. *)
 fun action_parts_with plan config_lines_for_node toolchain_key keys node =
   let
     val input_lines = extra_input_lines plan node
@@ -1587,10 +1494,7 @@ fun action_parts_with plan config_lines_for_node toolchain_key keys node =
 fun action_text_with plan config_lines_for_node toolchain_key keys node =
   #text (action_parts_with plan config_lines_for_node toolchain_key keys node)
 
-(* What the node's action key commits to besides its dependencies' keys: the
-   action lines with each project dependency named but not keyed.  Two builds
-   with the same self key differ only in what their dependencies produced.
-   Needs the node's input key computed, for its extra-inputs key. *)
+(* Name project dependencies without their keys so cutoff can compare a node apart from its dependencies. *)
 fun self_input_key plan config_lines_for_node toolchain_key node =
   let
     val input_lines =
@@ -1605,9 +1509,7 @@ fun self_input_key plan config_lines_for_node toolchain_key node =
           action_lines_with plan config_lines_for_node toolchain_key dep_text input_lines node))
   end
 
-(* A node keeps a known input key while what it was computed from is the
-   same: the node's source and inputs (whoever remembered the key vouches for
-   those), the toolchain key, its config lines and its dependencies' keys. *)
+(* The caller that installs a known key vouches for the source and extra-input bytes. *)
 fun input_key_with (plan as {known_input_keys, extra_inputs_key_cache, ...} : t)
                    config_lines_for_node toolchain_key keys node =
   let

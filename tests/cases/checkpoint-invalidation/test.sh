@@ -13,16 +13,7 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "checkpointinvalid"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" checkpointinvalid
 cat > "$project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -42,7 +33,6 @@ metadata="$project/.holbuild/dep/checkpointinvalid/src/AScript.sml.key"
 require_file "$metadata"
 old_input_key=$(grep '^input_key=' "$metadata")
 require_grep '^dependency_context_key=' "$metadata"
-# checkpoints persist after successful builds for incremental rebuilds
 if ! find "$project/.holbuild/checkpoints" -path '*/first_context.save' -print -quit 2>/dev/null | grep -q .; then
   echo "successful build should retain theorem context checkpoint" >&2
   exit 1
@@ -100,4 +90,3 @@ rm -rf "$project/.holbuild/gen" "$project/.holbuild/obj" "$project/.holbuild/dep
 cache_restore_log=$tmpdir/cache-restore.log
 (cd "$project" && "$HOLBUILD_BIN" build ATheory) > "$cache_restore_log" 2>&1
 require_file "$project/.holbuild/obj/src/ATheory.dat"
-# Old-format checkpoint files should not prevent cache restore

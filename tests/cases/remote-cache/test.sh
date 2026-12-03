@@ -6,6 +6,7 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 tmpdir=$(make_temp_dir)
 background_pids=()
@@ -20,7 +21,7 @@ stop_remote_cache_server() {
 
 cleanup() {
   local pid
-  for pid in "${background_pids[@]}"; do
+  for pid in ${background_pids[@]+"${background_pids[@]}"}; do
     kill "$pid" 2>/dev/null || true
   done
   stop_remote_cache_server
@@ -29,27 +30,15 @@ cleanup() {
 trap cleanup EXIT
 
 write_project() {
-  local project=$1
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "remote-cache-test"
-
-[build]
-members = ["src"]
-TOML
-  cat > "$project/src/AScript.sml" <<'SML'
-Theory A
-Ancestors bool
-
-Theorem a_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+  write_simple_project "$1" remote-cache-test
+  write_action_theorem "$1" A bool a_thm 'simp[]'
 }
+
+run_traced_build() (
+  local project=$1 cache=$2
+  shift 2
+  cd "$project" && HOLBUILD_CACHE="$cache" HOLBUILD_CACHE_TRACE=1 "$HOLBUILD_BIN" "$@"
+)
 
 start_publisher() {
   local project=$1
@@ -86,13 +75,7 @@ wait_for_publisher() {
 }
 
 action_put_count() {
-  python3 - "$request_log" <<'PY'
-import pathlib
-import sys
-
-requests = pathlib.Path(sys.argv[1]).read_text().splitlines()
-print(sum(request.startswith("PUT /ac/") for request in requests))
-PY
+  awk '/^PUT \/ac\// { count++ } END { print count+0 }' "$request_log"
 }
 
 remote_theory_action_path() {
@@ -242,8 +225,6 @@ for cache in "$first_cache" "$second_cache" "$third_cache" "$fourth_cache" \
   link_hol_toolchain_cache "$cache"
 done
 
-# Record each zstd command line so the test can check uploads use level 1;
-# the later builds hydrating from these uploads check they round-trip.
 zstd_shim=$tmpdir/zstd-shim
 zstd_args=$tmpdir/zstd-args
 mkdir -p "$zstd_shim"
@@ -255,8 +236,8 @@ SH
 chmod +x "$zstd_shim/zstd"
 
 first_log=$tmpdir/first.log
-(cd "$first" && PATH="$zstd_shim:$PATH" HOLBUILD_CACHE="$first_cache" HOLBUILD_CACHE_TRACE=1 \
-  "$HOLBUILD_BIN" --remote-cache "$remote_url" build --tactic-timeout 0 ATheory) > "$first_log" 2>&1
+PATH="$zstd_shim:$PATH" run_traced_build "$first" "$first_cache" \
+  --remote-cache "$remote_url" build --tactic-timeout 0 ATheory > "$first_log" 2>&1
 require_grep "^-1 -vv " "$zstd_args"
 if grep -v "^-1 " "$zstd_args"; then
   echo "remote cache ran zstd without -1" >&2
@@ -274,9 +255,8 @@ weak_action=$tmpdir/weak-action
 cp "$(remote_theory_action_path)" "$weak_action"
 
 second_log=$tmpdir/second.log
-(cd "$second" && HOLBUILD_CACHE="$second_cache" HOLBUILD_CACHE_TRACE=1 \
-  "$HOLBUILD_BIN" --remote-cache "$remote_url" build --tactic-timeout 180 ATheory) > "$second_log" 2>&1
-# The entry is too weak for this build, which doesn't copy it.
+run_traced_build "$second" "$second_cache" \
+  --remote-cache "$remote_url" build --tactic-timeout 180 ATheory > "$second_log" 2>&1
 require_grep "entry passed over" "$second_log"
 if grep -q "remote cache \(hydrated\|prefetched\):\|insufficient tactic-timeout contract" "$second_log"; then
   echo "a build copied a remote entry too weak for it" >&2
@@ -287,17 +267,14 @@ require_grep "ATheory built" "$second_log"
 require_grep "remote cache published:" "$second_log"
 assert_remote_proof_timeout 180.0
 
-# A cache in front of the store can still serve the weak entry the second
-# build replaced there.  A build holding that weak entry locally, too weak for
-# its timeout, asks the cache to check its copy with the store and restores
-# the store's entry.
+# The cache still serves the weak entry after the store has replaced it.
 strong_ac=$(basename "$(remote_theory_action_path)")
 cp "$weak_action" "$remote_control/ac-stale-$strong_ac"
-# The second build's lookups passed over the weak entry and asked again.
+# Count only revalidation requests from this build.
 rm -f "$remote_control/no-cache-gets"
 revalidated_log=$tmpdir/revalidated.log
-(cd "$first" && HOLBUILD_CACHE="$first_cache" HOLBUILD_CACHE_TRACE=1 \
-  "$HOLBUILD_BIN" --remote-cache "$remote_url" build --tactic-timeout 180 ATheory) > "$revalidated_log" 2>&1
+run_traced_build "$first" "$first_cache" \
+  --remote-cache "$remote_url" build --tactic-timeout 180 ATheory > "$revalidated_log" 2>&1
 require_grep "ATheory restored from cache" "$revalidated_log"
 require_grep "^$strong_ac\$" "$remote_control/no-cache-gets"
 if grep -q "ATheory built" "$revalidated_log"; then
@@ -312,8 +289,8 @@ equal_action_before=$tmpdir/equal-action.before
 cp "$equal_action" "$equal_action_before"
 equal_puts_before=$(action_put_count)
 equal_log=$tmpdir/equal.log
-(cd "$second" && HOLBUILD_CACHE="$second_cache" HOLBUILD_CACHE_TRACE=1 \
-  "$HOLBUILD_BIN" --remote-cache "$remote_url" build --force --tactic-timeout 180 ATheory) > "$equal_log" 2>&1
+run_traced_build "$second" "$second_cache" \
+  --remote-cache "$remote_url" build --force --tactic-timeout 180 ATheory > "$equal_log" 2>&1
 require_grep "ATheory built" "$equal_log"
 require_grep "remote cache published:" "$equal_log"
 equal_puts_after=$(action_put_count)
@@ -340,8 +317,7 @@ third_log=$tmpdir/third.log
 # filesystems, where publishing would copy and re-hash every blob.
 mkdir -p "$third_cache/tmp"
 chmod a-w "$third_cache/tmp"
-(cd "$third" && HOLBUILD_CACHE="$third_cache" HOLBUILD_CACHE_TRACE=1 \
-  "$HOLBUILD_BIN" build ATheory) > "$third_log" 2>&1
+run_traced_build "$third" "$third_cache" build ATheory > "$third_log" 2>&1
 require_grep "remote cache \(hydrated\|prefetched\):" "$third_log"
 require_grep "remote cache GET .*/cas/[0-9a-f]* wall=[0-9]*ms 200 bytes=[0-9]*" "$third_log"
 require_grep "cache hit: ATheory" "$third_log"
@@ -355,8 +331,8 @@ fi
 fourth=$tmpdir/fourth
 write_project "$fourth"
 fourth_log=$tmpdir/fourth.log
-(cd "$fourth" && HOLBUILD_CACHE="$fourth_cache" HOLBUILD_CACHE_TRACE=1 \
-  "$HOLBUILD_BIN" --remote-cache "$remote_url" build --tactic-timeout 60 ATheory) > "$fourth_log" 2>&1
+run_traced_build "$fourth" "$fourth_cache" \
+  --remote-cache "$remote_url" build --tactic-timeout 60 ATheory > "$fourth_log" 2>&1
 require_grep "entry passed over" "$fourth_log"
 require_grep "ATheory built" "$fourth_log"
 assert_remote_proof_timeout 60.0
@@ -371,8 +347,8 @@ for invalid_timeout in 60.0junk 0.0 '~1.0' 1e-999 inf nan; do
   invalid_before=$tmpdir/invalid-$invalid_timeout.before
   cp "$remote_action" "$invalid_before"
   invalid_log=$tmpdir/invalid-$invalid_timeout.log
-  (cd "$fourth" && HOLBUILD_CACHE="$fourth_cache" HOLBUILD_CACHE_TRACE=1 \
-    "$HOLBUILD_BIN" --remote-cache "$remote_url" build --force --tactic-timeout 30 ATheory) > "$invalid_log" 2>&1
+  run_traced_build "$fourth" "$fourth_cache" \
+    --remote-cache "$remote_url" build --force --tactic-timeout 30 ATheory > "$invalid_log" 2>&1
   require_grep "cache manifest invalid proof-timeout" "$invalid_log"
   cmp "$invalid_before" "$remote_action" || {
     echo "malformed remote timeout $invalid_timeout was replaced" >&2
@@ -386,8 +362,8 @@ for byte_mutation in blank trailing; do
   byte_before=$tmpdir/$byte_mutation-action.before
   cp "$remote_action" "$byte_before"
   byte_log=$tmpdir/$byte_mutation-action.log
-  (cd "$fourth" && HOLBUILD_CACHE="$fourth_cache" HOLBUILD_CACHE_TRACE=1 \
-    "$HOLBUILD_BIN" --remote-cache "$remote_url" build --force --tactic-timeout 30 ATheory) > "$byte_log" 2>&1
+  run_traced_build "$fourth" "$fourth_cache" \
+    --remote-cache "$remote_url" build --force --tactic-timeout 30 ATheory > "$byte_log" 2>&1
   require_grep "resident manifest differs outside proof-timeout" "$byte_log"
   cmp "$byte_before" "$remote_action" || {
     echo "$byte_mutation non-timeout bytes were replaced" >&2
@@ -399,8 +375,8 @@ cp "$clean_remote_action" "$remote_action"
 fifth=$tmpdir/fifth
 write_project "$fifth"
 fifth_log=$tmpdir/fifth.log
-(cd "$fifth" && HOLBUILD_CACHE="$fifth_cache" HOLBUILD_CACHE_TRACE=1 \
-  "$HOLBUILD_BIN" --remote-cache "$remote_url" build --tactic-timeout 180 ATheory) > "$fifth_log" 2>&1
+run_traced_build "$fifth" "$fifth_cache" \
+  --remote-cache "$remote_url" build --tactic-timeout 180 ATheory > "$fifth_log" 2>&1
 require_grep "ATheory restored from cache" "$fifth_log"
 if grep -q "ATheory built" "$fifth_log"; then
   echo "stronger remote timeout contract was not reused" >&2
@@ -411,8 +387,8 @@ fi
 sixth=$tmpdir/sixth
 write_project "$sixth"
 sixth_log=$tmpdir/sixth.log
-(cd "$sixth" && HOLBUILD_CACHE="$sixth_cache" HOLBUILD_CACHE_TRACE=1 \
-  "$HOLBUILD_BIN" --remote-cache "$remote_url" build --tactic-timeout 0 ATheory) > "$sixth_log" 2>&1
+run_traced_build "$sixth" "$sixth_cache" \
+  --remote-cache "$remote_url" build --tactic-timeout 0 ATheory > "$sixth_log" 2>&1
 require_grep "ATheory restored from cache" "$sixth_log"
 if grep -q "ATheory built" "$sixth_log"; then
   echo "finite remote timeout contract did not satisfy unlimited request" >&2
@@ -423,8 +399,8 @@ fi
 weaker=$tmpdir/weaker
 write_project "$weaker"
 weaker_log=$tmpdir/weaker.log
-(cd "$weaker" && HOLBUILD_CACHE="$weaker_cache" HOLBUILD_CACHE_TRACE=1 \
-  "$HOLBUILD_BIN" --remote-cache "$remote_url" build --force --tactic-timeout 180 ATheory) > "$weaker_log" 2>&1
+run_traced_build "$weaker" "$weaker_cache" \
+  --remote-cache "$remote_url" build --force --tactic-timeout 180 ATheory > "$weaker_log" 2>&1
 require_grep "ATheory built" "$weaker_log"
 assert_remote_proof_timeout 60.0
 
@@ -440,8 +416,8 @@ lines[lines.index("proof-timeout=180.0")] = "proof-timeout=none"
 manifest.write_text("\n".join(lines) + "\n")
 PY
 unlimited_publish_log=$tmpdir/unlimited-publish.log
-(cd "$weaker" && HOLBUILD_CACHE="$weaker_cache" HOLBUILD_CACHE_TRACE=1 \
-  "$HOLBUILD_BIN" --remote-cache "$remote_url" build --force --tactic-timeout 0 ATheory) > "$unlimited_publish_log" 2>&1
+run_traced_build "$weaker" "$weaker_cache" \
+  --remote-cache "$remote_url" build --force --tactic-timeout 0 ATheory > "$unlimited_publish_log" 2>&1
 require_grep "ATheory built" "$unlimited_publish_log"
 assert_remote_proof_timeout 60.0
 clean_weaker_manifest=$tmpdir/weaker-manifest.clean
@@ -457,8 +433,8 @@ lines.insert(lines.index("load-metadata-v1") + 1, "mldep DifferentTheory")
 manifest.write_text("\n".join(lines) + "\n")
 PY
 conflict_log=$tmpdir/conflict.log
-(cd "$weaker" && HOLBUILD_CACHE="$weaker_cache" HOLBUILD_CACHE_TRACE=1 \
-  "$HOLBUILD_BIN" --remote-cache "$remote_url" build --force --tactic-timeout 0 ATheory) > "$conflict_log" 2>&1
+run_traced_build "$weaker" "$weaker_cache" \
+  --remote-cache "$remote_url" build --force --tactic-timeout 0 ATheory > "$conflict_log" 2>&1
 require_grep "resident manifest differs outside proof-timeout" "$conflict_log"
 assert_remote_proof_timeout 60.0
 
@@ -484,8 +460,8 @@ PY
 output_action_before=$tmpdir/output-action.before
 cp "$remote_action" "$output_action_before"
 output_conflict_log=$tmpdir/output-conflict.log
-(cd "$weaker" && HOLBUILD_CACHE="$weaker_cache" HOLBUILD_CACHE_TRACE=1 \
-  "$HOLBUILD_BIN" --remote-cache "$remote_url" build --force --tactic-timeout 30 ATheory) > "$output_conflict_log" 2>&1
+run_traced_build "$weaker" "$weaker_cache" \
+  --remote-cache "$remote_url" build --force --tactic-timeout 30 ATheory > "$output_conflict_log" 2>&1
 require_grep "resident manifest differs outside proof-timeout" "$output_conflict_log"
 cmp "$output_action_before" "$remote_action" || {
   echo "different output reference changed resident action bytes" >&2
@@ -500,9 +476,9 @@ link_hol_toolchain_cache "$discrepancy_cache"
 discrepancy_metadata=$discrepancy/.holbuild/dep/remote-cache-test/src/AScript.sml.key
 
 discrepancy_restore_log=$tmpdir/discrepancy-restore.log
-(cd "$discrepancy" && HOLBUILD_CACHE="$discrepancy_cache" HOLBUILD_CACHE_TRACE=1 \
-  "$HOLBUILD_BIN" --remote-cache "$remote_url" build \
-  --allow-cache-timeout-discrepancy --tactic-timeout 30 ATheory) > "$discrepancy_restore_log" 2>&1
+run_traced_build "$discrepancy" "$discrepancy_cache" \
+  --remote-cache "$remote_url" build \
+  --allow-cache-timeout-discrepancy --tactic-timeout 30 ATheory > "$discrepancy_restore_log" 2>&1
 require_grep "remote cache \(hydrated\|prefetched\):" "$discrepancy_restore_log"
 require_grep "ATheory restored from cache" "$discrepancy_restore_log"
 require_grep '^proof_timeout=60.0$' "$discrepancy_metadata"
@@ -515,9 +491,9 @@ require_grep "ATheory is up to date" "$discrepancy_up_to_date_log"
 require_grep '^proof_timeout=60.0$' "$discrepancy_metadata"
 
 discrepancy_strict_log=$tmpdir/discrepancy-strict.log
-(cd "$discrepancy" && HOLBUILD_CACHE="$discrepancy_cache" HOLBUILD_CACHE_TRACE=1 \
-  "$HOLBUILD_BIN" --remote-cache "$remote_url" build \
-  --tactic-timeout 30 ATheory) > "$discrepancy_strict_log" 2>&1
+run_traced_build "$discrepancy" "$discrepancy_cache" \
+  --remote-cache "$remote_url" build \
+  --tactic-timeout 30 ATheory > "$discrepancy_strict_log" 2>&1
 require_grep "insufficient tactic-timeout contract" "$discrepancy_strict_log"
 require_grep "ATheory built" "$discrepancy_strict_log"
 require_grep '^proof_timeout=30.0$' "$discrepancy_metadata"
@@ -617,25 +593,17 @@ if [[ $(action_put_count) != 6 ]]; then
 fi
 assert_server_action_paths
 
-# Two real cache servers, with independent stores and failure controls, exercise
-# the same ring through libcurl and the command fallback.
+# Four nodes with independent stores exercise the same ring through both transports.
 stop_remote_cache_server
 ring_dir=$tmpdir/ring
-start_remote_cache_server "$ring_dir/one/store" "$ring_dir/one/state" "$ring_dir/one/control"
-ring_one=$remote_url
-background_pids+=("$server_pid")
-server_pid=
-start_remote_cache_server "$ring_dir/two/store" "$ring_dir/two/state" "$ring_dir/two/control"
-ring_two=$remote_url
-background_pids+=("$server_pid")
-server_pid=
-start_remote_cache_server "$ring_dir/three/store" "$ring_dir/three/state" "$ring_dir/three/control"
-ring_three=$remote_url
-background_pids+=("$server_pid")
-server_pid=
-start_remote_cache_server "$ring_dir/four/store" "$ring_dir/four/state" "$ring_dir/four/control"
-ring_four=$remote_url
-python3 - "$ring_dir/vectors" "$ring_one" "$ring_two" <<'PY'
+ring_urls=()
+for node in one two three four; do
+  start_remote_cache_server "$ring_dir/$node/store" "$ring_dir/$node/state" "$ring_dir/$node/control"
+  ring_urls+=("$remote_url")
+  background_pids+=("$server_pid")
+  server_pid=
+done
+python3 - "$ring_dir/vectors" "${ring_urls[@]:0:2}" <<'PY'
 import hashlib
 import pathlib
 import sys
@@ -654,8 +622,9 @@ PY
 for transport in libcurl cli; do
   # Remove only this test's objects between runs, retaining the live servers.
   find "$ring_dir/one/store" "$ring_dir/two/store" "$ring_dir/three/store" "$ring_dir/four/store" -type f -delete
-  RING_DIR="$ring_dir" RING_ONE="$ring_one" RING_TWO="$ring_two" RING_THREE="$ring_three" RING_FOUR="$ring_four" \
-    RING_TRANSPORT="$transport" \
+  RING_DIR="$ring_dir" RING_TRANSPORT="$transport" \
+    RING_ONE="${ring_urls[0]}" RING_TWO="${ring_urls[1]}" \
+    RING_THREE="${ring_urls[2]}" RING_FOUR="${ring_urls[3]}" \
     poly --script "$SCRIPT_DIR/ring.sml" > "$ring_dir/$transport.log" 2>&1 || {
       cat "$ring_dir/$transport.log" >&2
       exit 1

@@ -6,25 +6,30 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 tmpdir=$(make_temp_dir)
 ring_server_pids=()
 cleanup() {
-  [[ -z "${server_pid:-}" ]] || kill "$server_pid" 2>/dev/null || true
-  [[ -z "${tls_server_pid:-}" ]] || kill "$tls_server_pid" 2>/dev/null || true
-  for pid in "${ring_server_pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  cleanup_pids TERM "${server_pid:-}" "${tls_server_pid:-}" ${ring_server_pids[@]+"${ring_server_pids[@]}"}
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
 
-# An HTTP/1.1 server, so libcurl keeps its connection open between requests.
-# Every request must carry the test credentials; /slow answers after 3 s,
-# /trickle sends its 6-byte body a byte every 0.5 s,
-# /gated once the file gate-release exists in the test directory (writing
-# gate-event there on arrival), /missing with 404 and /error with 500, and
-# PUT /store/<name> keeps a body that GET /store/<name> returns,
-# /connections returns how many connections the server has accepted, and
-# HEAD answers 200 with Content-Length -1.
+read_server_port() {
+  local port_file=$1 description=$2
+  for _ in {1..100}; do
+    [[ -s "$port_file" ]] && break
+    sleep 0.01
+  done
+  [[ -s "$port_file" ]] || {
+    echo "$description did not start" >&2
+    return 1
+  }
+  cat "$port_file"
+}
+
+# HTTP/1.1 keeps connections open for reuse. The slow, trickle and gated routes exercise stalled and active transfers.
 cat > "$tmpdir/server.py" <<'PY'
 import base64
 import http.server
@@ -137,15 +142,8 @@ print(sum(link.startswith("socket:[") and link[8:-1] in inodes for link in links
 PY
 python3 "$tmpdir/server.py" "$tmpdir/port" "$tmpdir" &
 server_pid=$!
-for _ in {1..100}; do
-  [[ -s "$tmpdir/port" ]] && break
-  sleep 0.01
-done
-[[ -s "$tmpdir/port" ]] || {
-  echo "test HTTP server did not start" >&2
-  exit 1
-}
-HTTP_TEST_URL="http://127.0.0.1:$(< "$tmpdir/port")"
+port=$(read_server_port "$tmpdir/port" "test HTTP server")
+HTTP_TEST_URL="http://127.0.0.1:$port"
 export HTTP_TEST_URL HTTP_TEST_DIR=$tmpdir
 
 # Eight more servers, as the nodes of a cache ring.
@@ -155,15 +153,8 @@ for node in {1..8}; do
   ring_server_pids+=($!)
 done
 for node in {1..8}; do
-  for _ in {1..100}; do
-    [[ -s "$tmpdir/ring-port-$node" ]] && break
-    sleep 0.01
-  done
-  [[ -s "$tmpdir/ring-port-$node" ]] || {
-    echo "ring test HTTP server $node did not start" >&2
-    exit 1
-  }
-  HTTP_TEST_RING_URLS+=" http://127.0.0.1:$(< "$tmpdir/ring-port-$node")"
+  port=$(read_server_port "$tmpdir/ring-port-$node" "ring test HTTP server $node")
+  HTTP_TEST_RING_URLS+=" http://127.0.0.1:$port"
 done
 export HTTP_TEST_RING_URLS
 
@@ -215,15 +206,8 @@ server.serve_forever()
 PY
 python3 "$tmpdir/tls-server.py" "$tmpdir/tls-port" "$tmpdir" &
 tls_server_pid=$!
-for _ in {1..100}; do
-  [[ -s "$tmpdir/tls-port" ]] && break
-  sleep 0.01
-done
-[[ -s "$tmpdir/tls-port" ]] || {
-  echo "test HTTPS server did not start" >&2
-  exit 1
-}
-HTTPS_TEST_URL="https://127.0.0.1:$(< "$tmpdir/tls-port")"
+port=$(read_server_port "$tmpdir/tls-port" "test HTTPS server")
+HTTPS_TEST_URL="https://127.0.0.1:$port"
 export HTTPS_TEST_URL
 
 cat > "$tmpdir/http-test.sml" <<'SML'
@@ -627,29 +611,9 @@ wait "$server_pid" "${ring_server_pids[@]}" 2>/dev/null || true
 server_pid=
 ring_server_pids=()
 
-# When libcurl can't be used, a build says why once and makes its requests
-# with the curl command: a first build publishes to the remote cache and a
-# second, with an empty local cache, restores from it.
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "remote-cache-libcurl-test"
-
-[build]
-members = ["src"]
-TOML
-cat > "$project/src/AScript.sml" <<'SML'
-Theory A
-Ancestors bool
-
-Theorem a_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+write_simple_project "$project" remote-cache-libcurl-test
+write_action_theorem "$project" A bool a_thm 'simp[]'
 printf 'connect-timeout = 10\n' > "$tmpdir/connect-timeout.curl"
 
 build_with_curl_command() {
@@ -688,9 +652,7 @@ build_with_curl_command no-asynchdns "libcurl .* has no asynchronous DNS resolve
 build_with_curl_command other-config-option "curl config .*: unsupported option connect-timeout" \
   HOLBUILD_REMOTE_CACHE_CURL_CONFIG="$tmpdir/connect-timeout.curl"
 
-# Through libcurl, a build takes its credentials from the curl config named
-# in .holconfig.toml: a first build publishes to a remote cache that requires
-# them and a second, with an empty local cache, restores from it.
+# The cache requires the credentials named in .holconfig.toml.
 mkdir -p "$tmpdir/no-curl"
 cat > "$tmpdir/no-curl/curl" <<'SH'
 #!/usr/bin/env bash

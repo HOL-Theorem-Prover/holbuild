@@ -25,32 +25,10 @@ archive_temp_snapshot() (
 )
 
 cleanup() {
-  if [[ -n "${server_pid:-}" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
+  cleanup_pids TERM "${server_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
-
-write_project() {
-  local project=$1
-  local hol=$2
-  local revision=$3
-  mkdir -p "$project"
-  cat > "$project/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
-
-[project]
-name = "toolchain-archive-test"
-
-[dependencies.hol]
-git = "$hol"
-rev = "$revision"
-TOML
-}
 
 physical_dir() (cd "$1" && pwd -P)
 
@@ -63,7 +41,13 @@ build_count=$tmpdir/build-count
 write_fake_hol "$hol"
 hol_rev=$(init_git_repo "$hol")
 write_fake_poly "$fakebin"
-write_project "$project" "$hol" "$hol_rev"
+mkdir -p "$project"
+HOLBUILD_TEST_HOL_GIT="$hol" HOLBUILD_TEST_HOL_REV="$hol_rev" \
+  write_schema2_prelude > "$project/holproject.toml"
+cat >> "$project/holproject.toml" <<'TOML'
+[project]
+name = "toolchain-archive-test"
+TOML
 remote_root=$tmpdir/remote
 server_control=$tmpdir/server-control
 start_remote_cache_server "$remote_root" "$tmpdir/server" "$server_control"
@@ -190,7 +174,6 @@ wrong_poly_log=$tmpdir/wrong-poly.log
 cp "$tmpdir/original-poly" "$fakebin/poly"
 chmod +x "$fakebin/poly"
 
-# Platform identity is likewise domain-separated.
 platformbin=$tmpdir/platformbin
 mkdir -p "$platformbin"
 cat > "$platformbin/uname" <<'SH'
@@ -209,6 +192,12 @@ wrong_platform_log=$tmpdir/wrong-platform.log
 [[ $(grep -c '^PUT ' "$request_log") -eq $((initial_put_count + 6)) ]]
 [[ $(grep -c '^GET /cas/' "$request_log") -eq $((initial_cas_get_count + 1)) ]]
 
+build_in_symlink_cache() (
+  cd "$project" &&
+    HOLBUILD_CACHE="$1" HOLBUILD_TEST_BUILD_COUNT="$symlink_build_count" \
+    "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol
+)
+
 # The path identity is the physical path, which the HOL build embeds. A cache
 # reached through a symlink is still a valid same-path installation.
 symlink_cache=$tmpdir/symlink-cache
@@ -218,11 +207,7 @@ mkdir -p "$symlink_cache_real"
 ln -s "$symlink_cache_real" "$symlink_cache"
 : > "$symlink_build_count"
 symlink_publish_log=$tmpdir/symlink-publish.log
-if (cd "$project" && \
-    HOLBUILD_CACHE="$symlink_cache" \
-    HOLBUILD_TEST_BUILD_COUNT="$symlink_build_count" \
-    "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol) \
-    > "$symlink_publish_log" 2>&1; then
+if build_in_symlink_cache "$symlink_cache" > "$symlink_publish_log" 2>&1; then
   symlink_holdir=$(tail -n 1 "$symlink_publish_log")
   require_file "$symlink_holdir/bin/Holmake"
   require_file "$(dirname "$symlink_holdir")/build.ok"
@@ -232,11 +217,7 @@ if (cd "$project" && \
   esac
   rm -rf "$symlink_cache_real/hol-toolchains"
   symlink_restore_log=$tmpdir/symlink-restore.log
-  if (cd "$project" && \
-      HOLBUILD_CACHE="$symlink_cache" \
-      HOLBUILD_TEST_BUILD_COUNT="$symlink_build_count" \
-      "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol) \
-      > "$symlink_restore_log" 2>&1; then
+  if build_in_symlink_cache "$symlink_cache" > "$symlink_restore_log" 2>&1; then
     symlink_restored_holdir=$(tail -n 1 "$symlink_restore_log")
     if [[ "$symlink_restored_holdir" != "$symlink_holdir" ]] ||
        [[ $(wc -l < "$symlink_build_count") -ne 1 ]] ||
@@ -248,14 +229,9 @@ if (cd "$project" && \
     record_regression_failure "symlink-alias toolchain archive was not restorable"
   fi
 
-  # The same physical path spelled without the symlink restores the archive.
   rm -rf "$symlink_cache_real/hol-toolchains"
   physical_restore_log=$tmpdir/physical-restore.log
-  if (cd "$project" && \
-      HOLBUILD_CACHE="$symlink_cache_real" \
-      HOLBUILD_TEST_BUILD_COUNT="$symlink_build_count" \
-      "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol) \
-      > "$physical_restore_log" 2>&1; then
+  if build_in_symlink_cache "$symlink_cache_real" > "$physical_restore_log" 2>&1; then
     if [[ $(wc -l < "$symlink_build_count") -ne 1 ]]; then
       record_regression_failure "physical spelling of a published path missed its archive"
     fi
@@ -270,11 +246,7 @@ if (cd "$project" && \
   rm "$symlink_cache"
   ln -s "$moved_cache_real" "$symlink_cache"
   moved_log=$tmpdir/symlink-moved.log
-  if (cd "$project" && \
-      HOLBUILD_CACHE="$symlink_cache" \
-      HOLBUILD_TEST_BUILD_COUNT="$symlink_build_count" \
-      "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol) \
-      > "$moved_log" 2>&1; then
+  if build_in_symlink_cache "$symlink_cache" > "$moved_log" 2>&1; then
     moved_holdir=$(tail -n 1 "$moved_log")
     if [[ $(wc -l < "$symlink_build_count") -ne 2 ]] ||
        [[ $(readlink "$moved_holdir/sigobj/Runtime.uo") != \

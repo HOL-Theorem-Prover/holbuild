@@ -18,19 +18,9 @@ use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
 counter=$tmpdir/step-count.txt
-mkdir -p "$project/src"
+write_simple_project "$project" failed-prefix-advance
 touch "$counter"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
 
-[project]
-name = "failed-prefix-advance"
-
-[build]
-members = ["src"]
-TOML
-
-# counted_tac counts the times it runs, so a resume shows which steps it reran.
 # The seed fails inside the inner CONJ_TAC branch, so the first resume has to
 # restore the goals the other branches still hold.  The theorem before makes
 # the checkpoint's parent a theorem context rather than the dependency heap.
@@ -115,8 +105,6 @@ context=$(find "$project/.holbuild/checkpoints" -name 'before_advance_context.sa
 require_file "$context"
 context_sum=$(sha256sum "$context")
 
-# The resume gets past the saved step into the last branch: the checkpoint
-# moves forward to there.
 edit 'FAIL_TAC "seed failure"' 'ACCEPT_TAC (REFL ``2``)'
 edit 'FAIL_TAC "unreached"' 'FAIL_TAC "first advance"'
 expect_failure "$tmpdir/first.log" "first advance"
@@ -139,7 +127,6 @@ second_steps=$(step_count)
 (( second_steps > first_steps )) || { echo "checkpoint stayed at $second_steps steps after a second resume got past it" >&2; exit 1; }
 require_no_temporary_files "second advance"
 
-# A resume that fails at the step it restored leaves the checkpoint alone.
 sums=$(checkpoint_sums)
 expect_failure "$tmpdir/same.log" "second advance"
 require_grep "restoring proof-ir prefix with $second_steps successful leaf steps" "$tmpdir/same.log"
@@ -166,7 +153,6 @@ failed_write() {
 failed_write ok 'FAIL_TAC "second advance"'
 failed_write meta "(fn g => (OS.FileSys.mkDir \"$checkpoint.new.ok.tmp\"; ALL_TAC g)) >> FAIL_TAC \"failed ok write\""
 
-# The checkpoint that survived resumes, and the proof finishes from it.
 edit "(fn g => (OS.FileSys.mkDir \"$checkpoint.new.meta.tmp\"; ALL_TAC g)) >> FAIL_TAC \"failed meta write\"" \
   'ACCEPT_TAC (REFL ``3``)'
 if ! (cd "$project" && "$HOLBUILD_BIN" build ATheory) >"$tmpdir/fixed.log" 2>&1; then
