@@ -1,23 +1,46 @@
+import argparse
 import contextlib
 import ctypes
 import fcntl
+import hashlib
 import os
 import random
 import select
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from typing import Any
 
-from . import lifecycle
+from remote_exec.formats import sanitize_detail
+
+from . import lifecycle, telemetry
 from .client import COORDINATOR_ERRORS, Coordinator
-from .lifecycle import Drain, stop_group
+from .lifecycle import Drain, DrainStopped, stop_group
 from .protection import Protection
-from .telemetry import ActionMemory, Phases
+from .releases import RELEASE, Releases, SpecHead, Unreleased, exec_action_env
+from .telemetry import ActionMemory, ExecSpans, Phases
 
 
+MIN_AHEAD_RELEASE = (0, 14, 26)
+MIN_FREE_FLOOR_RELEASE = (0, 14, 57)
+MIN_PIPELINE_RELEASE = (0, 14, 75)
+MIN_SHARE_DEPS_HEAP_RELEASE = (0, 14, 99)
+MIN_SPEC_FILE_RELEASE = (0, 15, 27)
+MIN_LAST_HOST_RELEASE = (0, 15, 32)
+MIN_CHECKOUT_RELEASE = (0, 15, 34)
+MIN_ANSWER_BEFORE_UPLOAD_RELEASE = (0, 15, 41)
+DRAINING = "the worker is draining"
+DEFAULT_MAX_HEAP_MB = 12000
+# Poly/ML permanent space, the driver and solvers are outside --maxheap.
+ANON_HEADROOM_MIB = 12288
+CHECKPOINT_PUBLISH_SECONDS = 15
+DRAIN_CHECKPOINT_PUBLISH_SECONDS = 8
+POST_RESULT_SECONDS = 120.0
 POLL_SECONDS = 0.1
 # Jitter keeps workers from retrying in step during a coordinator outage.
 HEARTBEAT_RETRY_SECONDS = 5.0
@@ -114,8 +137,22 @@ class Lease:
         self.coordinator.drain.wake.set()
 
 
+def _kill_timer(process: subprocess.Popen[Any], delay: float) -> threading.Timer:
+    timer = threading.Timer(delay, lifecycle.kill_group, (process,))
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+def _wait_or_stop(process: subprocess.Popen[Any], memory: ActionMemory) -> None:
+    if memory.detail is None:
+        stop_group(process)
+    else:
+        process.wait()
+
+
 def released(lock: str) -> bool:
-    """Probe the action-root lock. Releases before 0.14.94 hold it until exit."""
+    """The next action needs this lock. Releases before 0.14.94 hold it until exit."""
     try:
         fd = os.open(lock, os.O_RDWR)
     except FileNotFoundError:
@@ -130,7 +167,7 @@ def released(lock: str) -> bool:
 
 
 class Reaper:
-    """Own one post-result process and its memory sampler while the worker runs its next action."""
+    """Own the sweep, module writer and sampler once exec-action releases its action root."""
 
     def __init__(self, drain: Drain, lock: str) -> None:
         self.drain = drain
@@ -162,19 +199,14 @@ class Reaper:
     def _reap(self, process: subprocess.Popen[Any], deadline: float, theory: str, stop: threading.Event,
               memory: ActionMemory) -> None:
         # Enforce the deadline even while stop_group waits for exit.
-        hard_stop = threading.Timer(max(0.0, deadline - time.monotonic()), lifecycle.kill_group, (process,))
-        hard_stop.daemon = True
-        hard_stop.start()
+        hard_stop = _kill_timer(process, max(0.0, deadline - time.monotonic()))
         try:
             while process.poll() is None and not self.drain.stop.is_set() and time.monotonic() < deadline:
                 if stop.wait(min(POLL_SECONDS, max(0.0, deadline - time.monotonic()))):
                     break
             if process.poll() is None:
                 print(f"{theory}: stopping exec-action's work after its result", file=sys.stderr, flush=True)
-            if memory.detail is None:
-                stop_group(process)
-            else:
-                process.wait()
+            _wait_or_stop(process, memory)
         finally:
             hard_stop.cancel()
             memory.stop()
@@ -185,7 +217,7 @@ IN_CREATE, IN_MOVED_TO = 0x100, 0x80
 
 
 class ResultWake:
-    """Wake on result or outline creation or process exit. Fall back to polling if either probe fails."""
+    """Wake on result, outline or exit. The caller checks once after start for earlier events."""
 
     @classmethod
     def start(cls, directory: str, process: subprocess.Popen[Any], wake: threading.Event) -> "ResultWake | None":
@@ -248,3 +280,350 @@ class ResultWake:
         finally:
             for fd in (self.inotify, self.pidfd, self.stop_read):
                 os.close(fd)
+
+
+def effective_max_heap(args: argparse.Namespace, max_heap_mb: int | None) -> int:
+    return args.max_heap if max_heap_mb is None else max_heap_mb
+
+
+def declined_record(spec_sha256: str) -> str:
+    return failed_record(spec_sha256, "declined", "ECS refused scale-in protection: the task is being scaled in")
+
+
+def failed_record(spec_sha256: str, failure: str, detail: str | None = None, *, memory_cause: str | None = None) -> str:
+    record = f"holbuild-action-result-v1\nspec={spec_sha256}\ninput-key=\nstatus=failed\nfailure={failure}\n"
+    if memory_cause is not None:
+        record += f"memory-cause={memory_cause}\n"
+    return record if detail is None else f"{record}detail={sanitize_detail(detail)}\n"
+
+
+def recordless_failure(returncode: int, draining: bool) -> tuple[str, str] | None:
+    if draining:
+        return "unavailable", f"the worker drained; exec-action exited {returncode} without a result"
+    for stop in (signal.SIGTERM, signal.SIGINT):
+        if returncode in (-stop, 128 + stop):
+            return "unavailable", f"exec-action was stopped by {stop.name} without a result"
+    if returncode in (-signal.SIGKILL, 128 + signal.SIGKILL):
+        return "memory", "exec-action was killed by SIGKILL without a result, as by the kernel's OOM killer"
+    return None
+
+
+def exec_action_command(
+    args: argparse.Namespace, holbuild: str, version: str, spec: str, result: str, max_heap_mb: int | None,
+    ahead_parents: list[dict[str, str]], *, pipeline: bool = False, last_host: bool = False,
+    spec_file: str | None = None, checkout: str | None = None,
+) -> list[str]:
+    release = tuple(map(int, version.split(".")))
+    command = [holbuild, "--remote-cache", args.remote_cache]
+    command += ["--max-heap", str(effective_max_heap(args, max_heap_mb))]
+    if args.cooperate_dir is not None:
+        command += ["--cooperate-dir", args.cooperate_dir]
+    command += ["exec-action", spec, "--cache-limit-gb", str(args.cache_limit_gb)]
+    if release >= MIN_FREE_FLOOR_RELEASE:
+        command += ["--cache-min-free-gb", str(args.cache_min_free_gb)]
+    command += ["--result", result]
+    if spec_file is not None:
+        command += ["--spec-file", spec_file]
+    if args.share_heaps:
+        command.append("--share-heaps")
+    if args.share_deps_heap and release >= MIN_SHARE_DEPS_HEAP_RELEASE:
+        command.append("--share-deps-heap")
+    if pipeline and release >= MIN_PIPELINE_RELEASE:
+        command.append("--pipeline")
+    if last_host and release >= MIN_LAST_HOST_RELEASE:
+        command.append("--last-host")
+    if checkout is not None and release >= MIN_CHECKOUT_RELEASE:
+        command += ["--checkout", checkout]
+    if not args.upload_before_result and release >= MIN_ANSWER_BEFORE_UPLOAD_RELEASE:
+        command.append("--answer-before-upload")
+    for parent in ahead_parents:
+        command += ["--ahead-parent", f"{parent['input_key']}:{parent['spec_sha256']}"]
+    if ahead_parents and args.ahead_wait_seconds is not None:
+        command += ["--ahead-wait-seconds", str(args.ahead_wait_seconds)]
+    return command
+
+
+def read_published(result: str) -> bool | None:
+    try:
+        with open(result + ".published") as file:
+            return file.read().strip() == "ok"
+    except FileNotFoundError:
+        return None
+
+
+def read_result(path: str) -> str | None:
+    try:
+        with open(path) as file:
+            return file.read() or None
+    except FileNotFoundError:
+        return None
+
+
+def execute(
+    args: argparse.Namespace,
+    releases: Releases,
+    lease: Lease,
+    claim: dict[str, Any],
+    phases: Phases,
+    report: Callable[[str], None],
+    *,
+    reaper: Reaper | None = None,
+) -> str | None:
+    """Report a result as soon as it arrives, even if exec-action stays alive.
+    A record written while stopping for a lost lease still reports its log.
+    """
+    spec = claim["spec_sha256"]
+    drain = releases.drain
+    drain.publish_seconds = 0.0
+    if drain.stop.is_set():
+        return failed_record(spec, "unavailable", DRAINING)
+    ahead_parents = claim.get("ahead_parents", [])
+    try:
+        with phases.timed("release"):
+            head = releases.read_spec(spec)
+            version = head.version
+            claim["deps_key"] = head.deps_key
+            claim["checkpoint_saves"] = head.checkpoint_saves
+            claim["checkpoint_target"] = head.checkpoint_target
+            if drain.stop.is_set():
+                return failed_record(spec, "unavailable", DRAINING)
+            if ahead_parents and RELEASE.fullmatch(version) and tuple(map(int, version.split("."))) < MIN_AHEAD_RELEASE:
+                return failed_record(spec, "ahead-abandoned", f"holbuild {version} predates loading ahead")
+            holbuild = releases.holbuild(version)
+    except DrainStopped:
+        return failed_record(spec, "unavailable", DRAINING)
+    except Unreleased as error:
+        print(f"refusing {spec}: {error}", file=sys.stderr)
+        return failed_record(spec, "spec-rejected", f"the worker refuses the action: {error}")
+    if not lease.protected(phases):
+        return declined_record(spec)
+    if lease.check():
+        return None
+    if drain.stop.is_set():
+        return failed_record(spec, "unavailable", DRAINING)
+    with tempfile.TemporaryDirectory() as scratch:
+        action = _start_action(args, releases, lease, claim, holbuild, head, scratch, ahead_parents)
+        return _watch_action(action, scratch, drain, lease, claim, phases, report, reaper=reaper)
+
+
+@dataclass
+class _StartedAction:
+    process: subprocess.Popen[Any]
+    memory: ActionMemory
+    result: str
+    stepped: float
+    cooperate_dir: str | None
+
+
+def _start_action(
+    args: argparse.Namespace, releases: Releases, lease: Lease, claim: dict[str, Any],
+    holbuild: str, head: SpecHead, scratch: str, ahead_parents: list[dict[str, str]],
+) -> _StartedAction:
+    spec = claim["spec_sha256"]
+    version = head.version
+    result = os.path.join(scratch, "result")
+    # A corrupt body must go through exec-action's normal spec fetch and retry.
+    spec_file: str | None = None
+    if (
+        tuple(map(int, version.split("."))) >= MIN_SPEC_FILE_RELEASE
+        and hashlib.sha256(head.text).hexdigest() == spec
+    ):
+        spec_file = os.path.join(scratch, "spec")
+        with open(spec_file, "wb") as file:
+            file.write(head.text)
+    cooperate_dir = None if args.cooperate_dir is None else os.path.realpath(args.cooperate_dir)
+    max_heap_mb = claim.get("max_heap_mb")
+    heap_mb = effective_max_heap(args, max_heap_mb) or args.max_heap or DEFAULT_MAX_HEAP_MB
+    stepped = time.monotonic()
+    # A separate session lets the worker stop holbuild's whole process tree.
+    process = subprocess.Popen(
+        exec_action_command(
+            args, holbuild, version, spec, result, max_heap_mb, ahead_parents,
+            pipeline=claim.get("pipeline", False), last_host=claim.get("last_host", False), spec_file=spec_file,
+            checkout=claim.get("checkout"),
+        ),
+        env=exec_action_env(version=version, discovery_config=releases.discovery_config),
+        start_new_session=True,
+    )
+    try:
+        memory = lease.memory = telemetry.ActionMemory(process, heap_mb + ANON_HEADROOM_MIB, claim["theory"])
+    except BaseException:
+        stop_group(process)
+        raise
+    return _StartedAction(process, memory, result, stepped, cooperate_dir)
+
+
+def _watch_action(
+    action: _StartedAction, scratch: str, drain: Drain, lease: Lease, claim: dict[str, Any],
+    phases: Phases, report: Callable[[str], None], *, reaper: Reaper | None,
+) -> str | None:
+    process, memory, result = action.process, action.memory, action.result
+    cooperate_dir, stepped = action.cooperate_dir, action.stepped
+    spans = ExecSpans()
+    theory = claim["theory"]
+    waker = ResultWake.start(scratch, process, drain.wake)
+    drained_out = lost = handed = False
+    reported: str | None = None
+    seen = after_result = 0.0
+    # Posting may retry while the lease holds. The kill timer bounds the child separately.
+    hard_stop: threading.Timer | None = None
+    outline = result + ".outline"
+    told_outline = False
+    # Pending keeps the action lock and the coordinator's host hold until the upload ends.
+    pending = told_published = False
+
+    try:
+        while True:
+            # Clear before checking exit and files so concurrent events wake the next wait.
+            drain.wake.clear()
+            if pending and not told_published and (ok := read_published(result)) is not None:
+                told_published = True
+                _tell_published(lease, theory, seen, ok)
+            if process.poll() is not None or memory.detail is not None:
+                break
+            if reported is None:
+                if lease.check():
+                    lost = True
+                    break
+                if not told_outline and os.path.exists(outline):
+                    told_outline = True
+                    threading.Thread(target=lease.coordinator.outlined, args=(lease.token,), daemon=True).start()
+                if (record := read_result(result)) is not None:
+                    now = time.monotonic()
+                    if cooperate_dir is None:
+                        phases.add("exec", now - stepped)
+                    else:
+                        spans.step(now - stepped, hol=False)
+                    stepped = seen = now
+                    hard_stop = _kill_timer(process, POST_RESULT_SECONDS)
+                    # Choose the result between samples. Keep enforcing the cap while the network call runs.
+                    with memory.result_lock:
+                        if memory.detail is not None:
+                            break
+                        reported = record
+                    pending = "publication=pending" in record.splitlines()
+                    after_result = time.monotonic()
+                    report(record)
+                    stepped = after_result = time.monotonic()
+                    if reaper is not None:
+                        # This action's sweep and writer wait for the previous one's exit.
+                        reaper.stop_soon()
+                    continue
+            elif reaper is not None and released(reaper.lock):
+                handed = True
+                break
+            elif time.monotonic() - seen >= POST_RESULT_SECONDS:
+                print(f"{theory}: exec-action still running {POST_RESULT_SECONDS:.0f} s after its result; "
+                      "stopping it", file=sys.stderr, flush=True)
+                break
+            if drain.remaining() == 0:
+                drained_out = reported is None and process.poll() is None
+                break
+            now = time.monotonic()
+            until_sample = POLL_SECONDS
+            if reported is None and cooperate_dir is not None:
+                until_sample = telemetry.HOL_SAMPLE_SECONDS - (now - stepped)
+                if until_sample <= 0:
+                    spans.step(now - stepped, hol=telemetry.runs_hol(process.pid, cooperate_dir))
+                    stepped = now
+                    until_sample = telemetry.HOL_SAMPLE_SECONDS
+            if reported is None and waker is not None:
+                wait = min(drain.remaining(), max(0.0, lease.expires - now))
+                if cooperate_dir is not None:
+                    wait = min(wait, until_sample)
+            else:
+                wait = min(POLL_SECONDS, drain.remaining(), until_sample)
+            drain.wake.wait(wait)
+    finally:
+        if waker is not None:
+            waker.close()
+        if hard_stop is not None:
+            hard_stop.cancel()
+        if not handed:
+            timed_out = seen > 0 and time.monotonic() - seen >= POST_RESULT_SECONDS
+            _stop_action(process, memory, drain, timed_out=timed_out)
+        if pending and not told_published:
+            _tell_published(lease, theory, seen, read_published(result) or False)
+        if reported is not None:
+            phases.add("after_result", time.monotonic() - after_result)
+        elif cooperate_dir is None:
+            phases.add("exec", time.monotonic() - stepped)
+        if cooperate_dir is not None:
+            if reported is None:
+                spans.step(time.monotonic() - stepped, hol=False)
+            phases.add("before_hol", spans.before_hol)
+            phases.add("hol", spans.hol)
+            phases.add("after_hol", spans.after_hol)
+    if handed:
+        assert reaper is not None
+        reaper.hand(process, seen + POST_RESULT_SECONDS, theory, memory)
+        return reported
+    if reaper is not None:
+        reaper.stop_soon()
+    if reported is not None:
+        print(f"{theory}: exit {process.returncode} after the result", file=sys.stderr, flush=True)
+        return reported
+    return _late_result(action, claim, drain, lease, report, lost=lost, drained_out=drained_out)
+
+
+def _stop_action(
+    process: subprocess.Popen[Any], memory: ActionMemory, drain: Drain, *, timed_out: bool,
+) -> None:
+    if memory.detail is None and process.poll() is None and not timed_out:
+        drain.publish_seconds = DRAIN_CHECKPOINT_PUBLISH_SECONDS
+        # The driver stops HOL and flushes its record and saves. A group signal would kill them first.
+        with contextlib.suppress(ProcessLookupError):
+            process.send_signal(signal.SIGTERM)
+        deadline = time.monotonic() + CHECKPOINT_PUBLISH_SECONDS
+        while process.poll() is None:
+            effective = deadline if drain.deadline is None else min(deadline, drain.deadline + drain.publish_seconds)
+            remaining = effective - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                process.wait(timeout=min(0.1, remaining))
+            except subprocess.TimeoutExpired:
+                pass
+    try:
+        _wait_or_stop(process, memory)
+    finally:
+        memory.stop()
+
+
+def _tell_published(lease: Lease, theory: str, seen: float, ok: bool) -> None:
+    when = f"{time.monotonic() - seen:.3f} s after it" if seen else "after exec-action exited"
+    print(f"{theory}: upload after the result {'finished' if ok else 'failed'} {when}", file=sys.stderr, flush=True)
+    lease.coordinator.published(lease.token, ok)
+
+
+def _late_result(
+    action: _StartedAction, claim: dict[str, Any], drain: Drain, lease: Lease,
+    report: Callable[[str], None], *, lost: bool, drained_out: bool,
+) -> str | None:
+    spec, theory = claim["spec_sha256"], claim["theory"]
+    if action.memory.detail is not None:
+        return failed_record(spec, "memory", action.memory.detail, memory_cause="worker-anon-cap")
+    record = read_result(action.result)
+    if drained_out:
+        unavailable = failed_record(spec, "unavailable", "the worker's drain deadline passed before exec-action finished")
+        log = next((line for line in (record or "").splitlines() if line.startswith("log=")), None)
+        return unavailable if log is None else f"{unavailable}{log}\n"
+    returncode = action.process.returncode
+    if record is None:
+        if lost:
+            return None
+        if outcome := recordless_failure(returncode, drain.stop.is_set()):
+            failure, detail = outcome
+            print(f"{theory}: exec-action exited {returncode} without a result record, reporting {failure}",
+                  file=sys.stderr, flush=True)
+            return failed_record(spec, failure, detail, memory_cause="sigkill-unknown" if failure == "memory" else None)
+        raise RuntimeError(f"exec-action exited {returncode} without a result record")
+    pending = "publication=pending" in record.splitlines()
+    if lost or pending:
+        report(record)
+        if pending:
+            _tell_published(lease, theory, 0.0, read_published(action.result) or False)
+    if lost:
+        return None
+    print(f"{theory}: exit {returncode}", file=sys.stderr, flush=True)
+    return None if pending else record

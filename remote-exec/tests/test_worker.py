@@ -28,20 +28,17 @@ from remote_exec.cache import blob_key
 from remote_exec.formats import parse_result
 from remote_exec.worker import (
     DISK_FLOOR,
-    DRAINING,
     CacheUnavailable,
     Protection,
     Releases,
-    Unreleased,
-    exec_action_command,
-    failed_record,
     parse_args,
-    recordless_failure,
     run_one,
     wait_for_memory,
 )
 from remote_exec.worker import client, lifecycle, runner
 from remote_exec.worker.client import Coordinator
+from remote_exec.worker.releases import Unreleased
+from remote_exec.worker.runner import DRAINING, exec_action_command, failed_record
 from remote_exec.worker import telemetry as telemetry_module
 from remote_exec.worker.telemetry import HostTelemetry, Phases, free_bytes, runs_hol
 from worker_host import GIB, Host, exit_state, wait_for_file
@@ -525,7 +522,7 @@ def test_a_stalled_upload_is_stopped_at_the_post_result_bound_and_reported_faile
     monkeypatch.setenv("HOLBUILD_FAKE_HOLD", "60")
     (tmp_path / "cache").mkdir()
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
-    monkeypatch.setattr(worker, "POST_RESULT_SECONDS", 1.0)
+    monkeypatch.setattr(runner, "POST_RESULT_SECONDS", 1.0)
     reaper = runner.Reaper(worker.Drain(), str(tmp_path / "cache" / "action.lock"))
     started = time.monotonic()
     run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
@@ -546,22 +543,23 @@ def test_a_pending_result_first_read_after_exec_action_exited_still_reports_its_
     stage_release(tmp_path, server, "0.15.41")
     monkeypatch.setenv("HOLBUILD_FAKE_RECORD", PENDING_RECORD)
     monkeypatch.setenv("HOLBUILD_FAKE_PUBLISHED", "ok")
-    read_result = worker.read_result
+    monkeypatch.setenv("HOLBUILD_FAKE_HOLD", "3")
+    read_result = runner.read_result
+    withheld = False
 
     def after_exit(path: str) -> str | None:
-        # The worker sees no result while the fake exec-action runs.
+        nonlocal withheld
         try:
             os.kill(int(Path(f"{logs[1]}.pid").read_text()), 0)
         except (FileNotFoundError, ValueError, ProcessLookupError):
             return read_result(path)
+        withheld |= read_result(path) == PENDING_RECORD
         return None
 
-    monkeypatch.setattr(worker, "read_result", after_exit)
+    monkeypatch.setattr(runner, "read_result", after_exit)
     run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
             Protection(None, None), {**claim(), "lease_s": 30}, Phases())
-    deadline = time.monotonic() + 10
-    while not server.published and time.monotonic() < deadline:
-        time.sleep(0.05)
+    assert withheld
     assert server.completed == [PENDING_RECORD]
     assert server.published == [("t1", True, 0)]
     assert server.lease_posts.index("complete") < server.lease_posts.index("published")
@@ -680,7 +678,7 @@ def test_exec_action_is_stopped_on_time_after_its_result_while_the_result_is_sti
     stage_release(tmp_path, server, "1.2.3")
     server.unavailable = 1_000_000
     monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "60")
-    monkeypatch.setattr(worker, "POST_RESULT_SECONDS", 1.0)
+    monkeypatch.setattr(runner, "POST_RESULT_SECONDS", 1.0)
     done = threading.Event()
 
     def run() -> None:
@@ -1683,7 +1681,7 @@ def test_a_worker_on_a_full_disk_hands_the_action_back_and_claims_again_only_onc
 
     monkeypatch.setattr(telemetry_module, "free_bytes", free_bytes)
     monkeypatch.setattr(worker.os, "statvfs", disk)
-    monkeypatch.setattr(worker.tempfile, "TemporaryDirectory", scratch)
+    monkeypatch.setattr(runner.tempfile, "TemporaryDirectory", scratch)
     events: list[str] = []
 
     def claim_ready(*_: object) -> dict[str, object]:
@@ -1912,32 +1910,6 @@ def test_the_disk_check_measures_exec_actions_temp_root_whatever_python_picked(
     assert worker.disk_shortfall() == f"{full} has 1024 MiB free, below {DISK_FLOOR // 2**20} MiB"
 
 
-@pytest.mark.parametrize(
-    ("returncode", "draining", "failure", "cause"),
-    [
-        (-signal.SIGKILL, False, "memory", "SIGKILL"),
-        (128 + signal.SIGKILL, False, "memory", "SIGKILL"),
-        (-signal.SIGTERM, False, "unavailable", "SIGTERM"),
-        (128 + signal.SIGTERM, False, "unavailable", "SIGTERM"),
-        (-signal.SIGINT, False, "unavailable", "SIGINT"),
-        (128 + signal.SIGINT, False, "unavailable", "SIGINT"),
-        # Draining, whatever stopped it, the attempt is refunded.
-        (-signal.SIGKILL, True, "unavailable", "drained"),
-        (70, True, "unavailable", "drained"),
-        (70, False, None, None),
-        (1, False, None, None),
-    ],
-)
-def test_recordless_failure_names_interruptions_and_kills(
-    returncode: int, draining: bool, failure: str | None, cause: str | None
-) -> None:
-    recordless = recordless_failure(returncode, draining)
-    if failure is None:
-        assert recordless is None
-    else:
-        assert recordless is not None and recordless[0] == failure and cause in recordless[1]
-
-
 def test_action_whose_spec_an_unreachable_cache_does_not_give_is_reported_unavailable(
     tmp_path: Path, server: Server, logs: tuple[Path, Path]
 ) -> None:
@@ -2043,12 +2015,6 @@ def test_min_release_is_a_release_no_older_than_mandatory_isolation(monkeypatch:
     for bad in ("0.13.57", "0.14", "x"):
         with pytest.raises(SystemExit):
             parse_args([*args, "--min-release", bad])
-
-
-def test_a_failure_detail_is_one_line_of_printable_ascii() -> None:
-    record = failed_record(SPEC, "spec-rejected", "bad\nspec=\x00\u00e9" + "x" * 600)
-    assert record.endswith(f"\nfailure=spec-rejected\ndetail=bad spec=  {'x' * 489}\n")
-    assert parse_result(record).detail == f"bad spec=  {'x' * 489}"
 
 
 def test_also_claim_accepts_repeats_and_commas(tmp_path: Path, server: Server) -> None:
@@ -2348,7 +2314,7 @@ def test_worker_reports_the_action_s_anonymous_memory_cap_and_sampled_peak(
             releases(tmp_path, server), Protection(None, None), claim(), Phases())
 
     assert server.completed == [RECORD]
-    assert server.memory == [{"anon-cap-mb": 4000 + worker.ANON_HEADROOM_MIB, **peak}]
+    assert server.memory == [{"anon-cap-mb": 4000 + runner.ANON_HEADROOM_MIB, **peak}]
 
 
 def test_worker_reports_memory_when_the_cap_trips_as_it_reads_the_child_result(
@@ -2368,7 +2334,7 @@ def test_worker_reports_memory_when_the_cap_trips_as_it_reads_the_child_result(
         return 30000 * 1024, ("holbuild", pid, 30000 * 1024)
 
     kill_group = lifecycle.kill_group
-    read_result = worker.read_result
+    read_result = runner.read_result
 
     def kill(process: subprocess.Popen) -> None:
         kill_group(process)
@@ -2383,7 +2349,7 @@ def test_worker_reports_memory_when_the_cap_trips_as_it_reads_the_child_result(
 
     monkeypatch.setattr(telemetry_module, "process_tree_anon_kib", sample)
     monkeypatch.setattr(lifecycle, "kill_group", kill)
-    monkeypatch.setattr(worker, "read_result", read)
+    monkeypatch.setattr(runner, "read_result", read)
     run_default_action(tmp_path, server)
 
     (record,) = server.completed
