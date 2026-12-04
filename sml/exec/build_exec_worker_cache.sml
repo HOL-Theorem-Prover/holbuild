@@ -93,9 +93,9 @@ fun local_cache_families cache =
               (fn freed => freed + evict_blobs (List.concat (map release (Redblackset.listItems blobs))))
               (evict_path HolbuildRemoveTree.remove dir)
         fun evict () =
-          case HolbuildCache.with_action_publish_lock cache key evict_locked (fn () => NONE) of
+          case HolbuildCache.with_action_publish_lock cache key (SOME o evict_locked) (fn () => NONE) of
               NONE => NONE
-            | result => (ignore (HolbuildCache.remove_unheld_action_lock cache key); result)
+            | SOME result => (ignore (HolbuildCache.remove_unheld_action_lock cache key); result)
       in
         {mtime = Time.fromNanoseconds mtime_ns, evict = evict}
       end

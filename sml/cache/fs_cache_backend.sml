@@ -164,7 +164,7 @@ fun touch path = FS.setTime(path, NONE) handle OS.SysErr _ => ()
 fun app_manifest_blobs f text =
   List.app (Option.app f o blob_ref) (HolbuildKVCodec.lines text)
 
-fun refresh_blob path =
+fun refresh_mtime path =
   (FS.setTime (path, NONE); true)
   handle e as OS.SysErr (_, SOME err) => if err = Posix.Error.noent then false else raise e
 
@@ -184,7 +184,12 @@ fun with_action_commit_lock acquire cache f =
    after_action_commit_mutex (fn () => use_commit_lock f (acquire {path = action_commit_path cache})))
 
 fun action_inventory_time cache =
-  with_action_commit_lock HolbuildFileLock.acquire_exclusive_path_wait cache Time.now
+  with_action_commit_lock HolbuildFileLock.acquire_exclusive_path_wait cache (fn () =>
+    let val dir = blobs_dir cache
+    in
+      (* Sample on the same filesystem as the blobs. *)
+      if refresh_mtime dir then FS.modTime dir else Time.zeroTime
+    end)
 
 fun try_evict_action_blobs cache f =
   if Mutex.trylock action_commit_mutex then
@@ -208,8 +213,8 @@ fun write_action_repair cache repair {key, text} =
     fun refresh hash =
       let val blob = blob_path cache hash
       in
-        if refresh_blob blob then ()
-        else (repair hash; if refresh_blob blob then () else missing_blob hash)
+        if refresh_mtime blob then ()
+        else (repair hash; if refresh_mtime blob then () else missing_blob hash)
       end
   in
     (HolbuildBoundedOutput.text (output, text);
@@ -344,7 +349,7 @@ fun publish_blob cache {hash, src} =
       if file_hash_matches src hash then ()
       else raise Error ("blob SHA256 mismatch: expected " ^ hash)
   in
-    if verify_blob cache hash andalso refresh_blob blob then HolbuildCacheBackend.AlreadyPresent
+    if verify_blob cache hash andalso refresh_mtime blob then HolbuildCacheBackend.AlreadyPresent
     else
       (copy_binary src blob;
        if verify_blob cache hash then
