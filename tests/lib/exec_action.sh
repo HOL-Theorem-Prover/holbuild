@@ -28,6 +28,36 @@ wait_for_exec_action_marker() {
   return 1
 }
 
+hold_exec_action_lock() {
+  local lock=$1 mode=$2 gate=$3
+  mkdir -p "$(dirname "$lock")"
+  mkfifo "$gate-release"
+  python3 - "$lock" "$mode" "$gate" <<'PY' &
+import fcntl
+from pathlib import Path
+import sys
+
+lock, mode, gate = sys.argv[1:]
+with open(lock, "a+") as handle:
+    fcntl.lockf(handle, fcntl.LOCK_SH if mode == "shared" else fcntl.LOCK_EX)
+    Path(gate + "-held").touch()
+    with open(gate + "-release", "rb") as release:
+        release.read()
+PY
+  lock_pid=$!
+  wait_for_exec_action_marker "$gate-held" "$lock_pid"
+}
+
+wait_for_exec_action_lock_conflict() {
+  local trace=$1 pid=$2
+  for _ in {1..1200}; do
+    [[ -e "$trace" ]] && grep -Eq 'F_SETLK(64)?, .* = -1 (EAGAIN|EACCES)' "$trace" && return 0
+    kill -0 "$pid" 2>/dev/null || return 1
+    sleep 0.1
+  done
+  return 1
+}
+
 run_exec_action_in_worker_dir() {
   local name=$1 spec=$2
   shift 2

@@ -28,20 +28,6 @@ val rename_replace = HolbuildFileUtil.rename_replace
 
 val read_text = HolbuildFileUtil.read_text
 
-fun write_text path text =
-  let
-    val _ = ensure_parent path
-    val tmp = temp_near path
-    val output = TextIO.openOut tmp
-      handle e => raise Error ("could not write " ^ path ^ ": " ^ General.exnMessage e)
-    fun close_output () = TextIO.closeOut output handle _ => ()
-  in
-    (HolbuildBoundedOutput.text (output, text);
-     TextIO.closeOut output;
-     rename_replace {old = tmp, new = path})
-    handle e => (close_output (); remove_file tmp; raise e)
-  end
-
 fun copy_binary src dst =
   let
     val input = BinIO.openIn src
@@ -79,6 +65,7 @@ fun actions_dir cache = Path.concat(root cache, "actions")
 fun blobs_dir cache = Path.concat(root cache, "blobs")
 fun tmp_dir cache = Path.concat(root cache, "tmp")
 fun locks_dir cache = Path.concat(root cache, "locks")
+fun action_locks_dir cache = Path.concat(root cache, "action-locks")
 
 fun action_dir cache key = Path.concat(actions_dir cache, key)
 fun action_manifest cache key = Path.concat(action_dir cache key, "manifest")
@@ -178,14 +165,42 @@ fun touch_manifest_blobs cache text =
   List.app (fn line => Option.app (touch o blob_path cache) (blob_ref line))
            (HolbuildKVCodec.lines text)
 
-(* GC snapshots the blobs live manifests reference, then sweeps unreferenced
-   blobs older than its cutoff. A build that reuses an old blob does not
-   rewrite it, so its manifest, if written after the snapshot, would not keep
-   the blob from the sweep. Refreshing each referenced blob first does. *)
+val action_commit_mutex = Mutex.mutex ()
+
+fun with_action_commit_lock acquire cache f =
+  let
+    val _ = Mutex.lock action_commit_mutex
+    fun run () =
+      let val lock = acquire {path = Path.concat(action_locks_dir cache, "commit.lock")}
+      in
+        (f () before HolbuildFileLock.release lock)
+        handle e => (HolbuildFileLock.release lock; raise e)
+      end
+  in
+    (run () before Mutex.unlock action_commit_mutex)
+    handle e => (Mutex.unlock action_commit_mutex; raise e)
+  end
+
+fun action_inventory_time cache =
+  with_action_commit_lock HolbuildFileLock.acquire_exclusive_path_wait cache Time.now
+
+(* A worker inventory must start before the blob refresh or after the manifest
+   rename, so it sees either a recent blob or the manifest's reference. *)
 fun write_action cache {key, text} =
-  (touch_manifest_blobs cache text;
-   write_text (action_manifest cache key) text;
-   add_growth cache manifest_growth_bytes)
+  let
+    val path = action_manifest cache key
+    val _ = ensure_parent path
+    val tmp = temp_near path
+    val output = TextIO.openOut tmp
+      handle e => raise Error ("could not write " ^ path ^ ": " ^ General.exnMessage e)
+    fun close_output () = TextIO.closeOut output handle _ => ()
+  in
+    (HolbuildBoundedOutput.text (output, text);
+     TextIO.closeOut output;
+     with_action_commit_lock HolbuildFileLock.acquire_shared_path_wait cache (fn () =>
+       (touch_manifest_blobs cache text; rename_replace {old = tmp, new = path})))
+    handle e => (close_output (); remove_file tmp; raise e)
+  end before add_growth cache manifest_growth_bytes
 
 fun remove_action cache key = remove_file (action_manifest cache key)
 
@@ -339,7 +354,6 @@ fun consume_verified_blob cache (request as {hash, src}) =
 (* One lock file per action key, in 256 shards: one flat directory of millions
    of names fills ext4's hash tree, and creating a name in a full leaf fails
    with ENOSPC. GC unlinks stale ones (remove_unheld_action_lock). *)
-fun action_locks_dir cache = Path.concat(root cache, "action-locks")
 fun action_lock cache key =
   Path.concat(Path.concat(action_locks_dir cache, String.substring(key, 0, Int.min(2, size key))),
               key ^ ".lock")

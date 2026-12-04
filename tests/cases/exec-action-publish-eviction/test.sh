@@ -11,7 +11,7 @@ source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() {
-  cleanup_pids TERM "${worker_pid:-}" "${server_pid:-}"
+  cleanup_pids TERM "${worker_pid:-}" "${lock_pid:-}" "${server_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -26,17 +26,36 @@ exec_action_client action-spec --upload ATheory > "$tmpdir/batch"
 key=$(action_field "$tmpdir/batch" worker:ATheory 2)
 remote_key=$(action_field "$tmpdir/batch" worker:ATheory 3)
 spec=$(action_field "$tmpdir/batch" worker:ATheory 4)
+cache=$tmpdir/worker-eviction
 
 # Evict the local entry after the server has stored the PUT and before the
 # worker gets its reply. The worker must compare against the manifest it sent.
 gate=$control/action-put-1-after
 touch "$gate-enable"
-(run_exec_action_in_worker_dir eviction "$spec"; exit "$worker_status") &
+worker_bin=$HOLBUILD_BIN
+if [[ $(uname -s) == Linux ]]; then
+  lock=$cache/action-locks/${key:0:2}/$key.lock
+  write_gate=$tmpdir/publication
+  trace=$tmpdir/worker.trace
+  hold_exec_action_lock "$lock" exclusive "$write_gate"
+  real_holbuild=$HOLBUILD_BIN
+  traced_holbuild() {
+    strace -f -qq -e trace=fcntl -P "$lock" -o "$trace" "$real_holbuild" "$@"
+  }
+  worker_bin=traced_holbuild
+fi
+(HOLBUILD_BIN=$worker_bin run_exec_action_in_worker_dir eviction "$spec"; exit "$worker_status") &
 worker_pid=$!
+if [[ -n ${lock_pid:-} ]]; then
+  wait_for_exec_action_lock_conflict "$trace" "$worker_pid" ||
+    { cat "$tmpdir/eviction.log" "$trace" >&2; exit 1; }
+  : > "$write_gate-release"
+  wait "$lock_pid"
+  lock_pid=""
+fi
 wait_for_exec_action_marker "$gate-event" "$worker_pid" ||
   { cat "$tmpdir/eviction.log" "$tmpdir/eviction.result" >&2; exit 1; }
 
-cache=$tmpdir/worker-eviction
 entry=$cache/actions/$key
 sed '1,/^manifest-text-v1$/d' "$remote_root/ac/$remote_key" | cmp "$entry/manifest" -
 truncate -s 2G "$entry/weight"

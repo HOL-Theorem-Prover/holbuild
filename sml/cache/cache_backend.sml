@@ -65,7 +65,9 @@ sig
   val consume_verified_blob : t -> {hash : string, src : string} -> HolbuildCacheBackend.publish_result
 
   val ensure_layout : t -> unit
-  (* Unlocked operations for callers holding with_action_publish_lock.
+  (* Waits for ongoing manifest commits before taking the worker inventory cutoff. *)
+  val action_inventory_time : t -> Time.time
+  (* Operations that do not acquire the per-key publication lock.
      put_action acquires that lock itself and must not be nested inside it. *)
   val write_action : t -> {key : string, text : string} -> unit
   val remove_action : t -> string -> unit

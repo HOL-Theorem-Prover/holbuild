@@ -58,7 +58,7 @@ fun toolchain_cache_families () =
    entries go in. *)
 fun local_cache_families cache =
   let
-    val scanned_at = Time.now ()
+    val scanned_at = HolbuildCache.action_inventory_time cache
     val blobs_dir = HolbuildCache.blobs_dir cache
     fun entry_stamp dir =
       case Stat.stat_ident (HolbuildCache.manifest_path dir) of
