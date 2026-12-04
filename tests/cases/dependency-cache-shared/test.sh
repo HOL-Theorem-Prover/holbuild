@@ -70,26 +70,8 @@ chmod +x "$out"
 SH
 chmod +x "$fakebin/polyc"
 
-write_manifest() {
-  cat > "$2/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
-
-[project]
-name = "dependency-cache-toolchain-test"
-
-[dependencies.hol]
-git = "$hol"
-rev = "$1"
-
-[build]
-members = ["src"]
-TOML
-}
-
-mkdir -p "$project/src"
-write_manifest "$first_rev" "$project"
+HOLBUILD_TEST_HOL_GIT=$hol HOLBUILD_TEST_HOL_REV=$first_rev \
+  write_simple_project "$project" dependency-cache-toolchain-test
 cat > "$project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
@@ -117,7 +99,6 @@ plan() {
   fi
 }
 
-# A copy of the project with no .holbuild of its own.
 fresh_copy() {
   rm -rf "$1"
   mkdir -p "$1"
@@ -153,7 +134,8 @@ require_analysed "a shared analysis from another extractor version was used"
 
 printf 'val changed_runtime = true\n' >> "$hol/src/runtime/Runtime.sml"
 git -C "$hol" commit -qam change
-write_manifest "$(git -C "$hol" rev-parse HEAD)" "$project"
+HOLBUILD_TEST_HOL_GIT=$hol HOLBUILD_TEST_HOL_REV=$(git -C "$hol" rev-parse HEAD) \
+  write_simple_project "$project" dependency-cache-toolchain-test
 
 plan new-hol
 require_analysed "a HOL pin change reused the dependency analysis made under the old HOL"
