@@ -10,9 +10,7 @@ tmpdir=$(make_temp_dir)
 watch_pid=""
 
 cleanup() {
-  if [[ -n "$watch_pid" ]] && kill -0 "$watch_pid" 2>/dev/null; then
-    cleanup_pids TERM "$watch_pid"
-  fi
+  cleanup_pids TERM "$watch_pid"
   rm -rf "$tmpdir"
 }
 trap cleanup EXIT
@@ -26,14 +24,9 @@ command -v inotifywait >/dev/null || {
 # declared in the source.  Changing any must trigger a rebuild, including
 # creating the missing directory of a glob whose parent exists.
 project=$tmpdir/project
-mkdir -p "$project/src" "$project/data" "$project/extra" "$project/more"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "watch-extra-deps"
-
-[build]
-members = ["src"]
+mkdir -p "$project/data" "$project/extra" "$project/more"
+write_simple_project "$project" watch-extra-deps
+cat >> "$project/holproject.toml" <<'TOML'
 
 [actions.ATheory]
 extra_deps = ["data/*.txt", "more/tables/*.txt"]
