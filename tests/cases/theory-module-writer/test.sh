@@ -161,22 +161,36 @@ val _ = check ("the trace of 15 missing modules: " ^ trace)
           (String.isSubstring " modules_expected=18 modules_neither=15 modules_base=unavailable" trace andalso
            String.isSuffix " modules_writer=none:threshold" trace);
 
+fun lock_store hol =
+  let val {infd, outfd} = Posix.IO.pipe ()
+  in
+    case Posix.Process.fork () of
+        NONE =>
+          (Posix.IO.close infd;
+           case HolbuildFileLock.try_acquire_path
+                  {path = OS.Path.concat (store hol, "writer.lock"), obsolete_kind = NONE} of
+               NONE => Posix.Process.exit 0w1
+             | SOME _ =>
+                 (ignore (Posix.IO.writeVec (outfd, Word8VectorSlice.full (Byte.stringToBytes "1")));
+                  Posix.IO.close outfd;
+                  OS.Process.sleep (Time.fromSeconds 60);
+                  Posix.Process.exit 0w0))
+      | SOME pid =>
+          (Posix.IO.close outfd;
+           check ("could not hold writer lock for " ^ hol)
+             (Word8Vector.length (Posix.IO.readVec (infd, 1) before Posix.IO.close infd) = 1);
+           pid)
+  end;
+fun unlock pid =
+  (Posix.Process.kill (Posix.Process.K_PROC pid, Posix.Signal.kill);
+   ignore (Posix.Process.waitpid (Posix.Process.W_CHILD pid, [])));
+
 (* No writer while another process writes to the store. *)
 val _ = remove [List.nth (ps, 14)];
-val holder = Posix.Process.fork ();
-val _ = case holder of
-            NONE => (ignore (HolbuildFileLock.try_acquire_path
-                               {path = OS.Path.concat (store "hol1", "writer.lock"), obsolete_kind = NONE});
-                     E.write_text "$tmpdir/locked" "";
-                     OS.Process.sleep (Time.fromSeconds 60);
-                     Posix.Process.exit 0w0)
-          | SOME _ => ();
-fun await () = if exists "$tmpdir/locked" then () else (OS.Process.sleep (Time.fromMilliseconds 50); await ());
-val _ = await ();
+val holder = lock_store "hol1";
 val _ = fill "hol1";
 val _ = check "a writer ran while another held the store's lock" (runs "hol1" = 1);
-val _ = Posix.Process.kill (Posix.Process.K_PROC (valOf holder), Posix.Signal.kill);
-val _ = Posix.Process.waitpid (Posix.Process.W_CHILD (valOf holder), []);
+val _ = unlock holder;
 
 (* 16 missing once B, which the first writer published, is fetched: the
    writer runs, without asking for the base theories again. *)
@@ -200,20 +214,6 @@ val _ = fill "hol2";
 val _ = check "a writer ran for an unsupported toolchain" (runs "hol2" = 1);
 
 (* The cache cap's sweep skips a store while its writer holds the lock. *)
-fun lock_store hol =
-  case Posix.Process.fork () of
-      NONE => (ignore (HolbuildFileLock.try_acquire_path
-                         {path = OS.Path.concat (store hol, "writer.lock"), obsolete_kind = NONE});
-               E.write_text ("$tmpdir/locked-" ^ hol) "";
-               OS.Process.sleep (Time.fromSeconds 60);
-               Posix.Process.exit 0w0)
-    | SOME pid =>
-        let fun await () = if exists ("$tmpdir/locked-" ^ hol) then ()
-                           else (OS.Process.sleep (Time.fromMilliseconds 50); await ())
-        in await (); pid end;
-fun unlock pid =
-  (Posix.Process.kill (Posix.Process.K_PROC pid, Posix.Signal.kill);
-   ignore (Posix.Process.waitpid (Posix.Process.W_CHILD pid, [])));
 fun sweep () = List.app (fn {evict, ...} => ignore (evict ())) (E.module_cache_families "$tmpdir/cache");
 val writer = lock_store "hol1";
 val _ = sweep ();
