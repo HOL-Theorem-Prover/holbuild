@@ -96,10 +96,13 @@ fun phase_line_milliseconds {name, status, ms, fields} =
       "status=" ^ timing_field status,
       "ms=" ^ LargeInt.toString ms] @ map timing_field fields) ^ "\n"
 
+val phase_observer = ref (fn (_ : string, _ : Time.time, _ : Time.time) => ())
+
 fun phase_line {name, status, start, finish} =
-  phase_line_milliseconds
+  (!phase_observer (name, start, finish);
+   phase_line_milliseconds
     {name = name, status = status,
-     ms = Time.toMilliseconds (Time.-(finish, start)), fields = []}
+     ms = Time.toMilliseconds (Time.-(finish, start)), fields = []})
 
 fun record_phase_detail level name elapsed fields =
   if timing_detail_at level then

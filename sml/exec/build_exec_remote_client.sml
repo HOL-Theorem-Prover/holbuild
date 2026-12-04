@@ -658,14 +658,14 @@ fun failing_on_pool remote jobs doing items_name pred items =
    out the remote cache's breaker stop, for the caller to fall back at once.  A file whose (path, sha256) known holds is taken as
    present; learn is told the (path, sha256) of each one uploaded or found
    present. *)
-fun upload_spec_files hash_file remote jobs {known, learn} files =
+fun upload_spec_files hash_file remote jobs {known, learn, stopped} files =
   let
     val upload_failed = ref false
     val failure_mutex = Mutex.mutex ()
     fun with_failure_lock f =
       (Mutex.lock failure_mutex; f () before Mutex.unlock failure_mutex)
       handle e => (Mutex.unlock failure_mutex; raise e)
-    fun failed () = with_failure_lock (fn () => !upload_failed)
+    fun failed () = stopped () orelse with_failure_lock (fn () => !upload_failed)
     fun uploaded remote path =
       failed () orelse
       (let val hash = hash_file path
@@ -962,7 +962,8 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
       (if upload then
          upload_spec_files hash_file remote jobs
            {known = fn (path, hash) => not (is_spec path) andalso known ("blob " ^ hash),
-            learn = fn (path, hash) => if is_spec path then () else learn ("blob " ^ hash)}
+            learn = fn (path, hash) => if is_spec path then () else learn ("blob " ^ hash),
+            stopped = fn () => false}
            upload_files
        else ())
       handle e => (remove_specs (); raise e)
@@ -1394,7 +1395,7 @@ fun plan_runs tc project planned jobs {keep_specs}
         fun remove_specs () =
           if keep_specs then ()
           else List.app (fn (_, {spec_sha256, ...}) => Base.remove_file (Path.concat (spec_dir, spec_sha256))) written
-        val _ = upload_spec_files hash_file remote jobs {known = fn _ => false, learn = fn _ => ()}
+        val _ = upload_spec_files hash_file remote jobs {known = fn _ => false, learn = fn _ => (), stopped = fn () => false}
                     (List.concat (map (#files o #2) written))
                 handle e => (remove_specs (); raise e)
         val _ = remove_specs ()

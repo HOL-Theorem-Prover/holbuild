@@ -209,7 +209,9 @@ for phase in plan.record.write build.execute; do
 done
 python3 - "$tmpdir/fast-fail.json" <<'PY'
 import json, sys
-[plan] = json.load(open(sys.argv[1]))["plans"]
+record = json.load(open(sys.argv[1]))
+assert {"resubmit.fast", "remote_exec.submit", "remote_exec.report"} <= {p["name"] for p in record["client_phases"]}, record
+[plan] = record["plans"]
 changed = [source["path"] for source in plan["changed_sources"]]
 assert changed == ["src/BScript.sml"], plan
 assert plan["source_hashes_complete"] and plan["selected_sources"] == 2, plan
@@ -356,6 +358,7 @@ check readable 0
 shadow readable state=declined "reason=an unreadable entry became readable in $project/src"
 write_b 15 'A bool'
 check deps 0
+key_b15=$(sed -n 's/^input_key=//p' "$project/.holbuild/dep/rr/src/BScript.sml.key")
 shadow deps state=declined "reason=the script's dependency facts changed"
 write_b 16 'A bool'
 check deps-done 0
@@ -414,6 +417,18 @@ echo "PASS fast path declines on each change it can't take"
 write_b 16 'A bool'
 check cached 0
 shadow cached state=declined "reason=a cache holds the action" matches=0
+# One only the remote cache holds: found while the fast path uploads.
+write_b 15 'A bool'
+rm -rf "${HOLBUILD_CACHE:?}/actions/$key_b15"
+batches_before=$(ls "$state"/*.batch | wc -l)
+check cached-remote 0
+shadow cached-remote state=declined "reason=a cache holds the action" matches=0
+[[ $(ls "$state"/*.batch | wc -l) -eq $batches_before ]] || { echo "a batch was sent for a remote hit" >&2; exit 1; }
+python3 - "$tmpdir/cached-remote.json" <<'PY'
+import json, sys
+record = json.load(open(sys.argv[1]))
+assert "remote_exec.lookup" in {p["name"] for p in record["client_phases"]}, record
+PY
 echo "PASS fast path declines on an action a cache holds"
 
 # With --json or a batch priority, as without them: neither changes the
