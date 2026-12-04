@@ -222,18 +222,18 @@ fun reuse_earlier_build known remote root (spec : WorkerInputs.action_spec) {ali
              verdict, or one whose dependencies aren't installed yet), no
              entry is written. *)
           (not alias orelse
-          case HolbuildCache.get_action cache old_key of
-               NONE => false
-             | SOME old_text =>
-                 (HolbuildCache.remove_action cache new_key;
-                  HolbuildCache.write_action cache
-                    {key = new_key,
-                     text = Base.replace_all ("\ninput_key=" ^ old_key ^ "\n") ("\ninput_key=" ^ new_key ^ "\n")
-                                        old_text};
-                  HolbuildStatus.message_stderr
-                    ("holbuild: early cutoff: " ^ #package spec ^ ":" ^ #logical spec ^
-                     " reuses the build of " ^ old_key ^ "\n");
-                  true))
+           HolbuildCache.with_action_publish_lock_wait cache new_key (fn () =>
+             case HolbuildCache.get_action cache old_key of
+                 NONE => false
+               | SOME old_text =>
+                   (HolbuildCache.write_action cache
+                      {key = new_key,
+                       text = Base.replace_all ("\ninput_key=" ^ old_key ^ "\n") ("\ninput_key=" ^ new_key ^ "\n")
+                                          old_text};
+                    HolbuildStatus.message_stderr
+                      ("holbuild: early cutoff: " ^ #package spec ^ ":" ^ #logical spec ^
+                       " reuses the build of " ^ old_key ^ "\n");
+                    true)))
         end
   handle e => (Base.warn ("early cutoff failed, building: " ^ General.exnMessage e); false)
 

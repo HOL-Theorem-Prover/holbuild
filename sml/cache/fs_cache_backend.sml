@@ -161,32 +161,43 @@ fun blob_ref line =
 
 fun touch path = FS.setTime(path, NONE) handle OS.SysErr _ => ()
 
-fun touch_manifest_blobs cache text =
-  List.app (fn line => Option.app (touch o blob_path cache) (blob_ref line))
-           (HolbuildKVCodec.lines text)
+fun app_manifest_blobs f text =
+  List.app (Option.app f o blob_ref) (HolbuildKVCodec.lines text)
+
+fun refresh_blob path =
+  (FS.setTime (path, NONE); true)
+  handle e as OS.SysErr (_, SOME err) => if err = Posix.Error.noent then false else raise e
 
 val action_commit_mutex = Mutex.mutex ()
+fun action_commit_path cache = Path.concat(action_locks_dir cache, "commit.lock")
+
+fun after_action_commit_mutex f =
+  (f () before Mutex.unlock action_commit_mutex)
+  handle e => (Mutex.unlock action_commit_mutex; raise e)
+
+fun use_commit_lock f lock =
+  (f () before HolbuildFileLock.release lock)
+  handle e => (HolbuildFileLock.release lock; raise e)
 
 fun with_action_commit_lock acquire cache f =
-  let
-    val _ = Mutex.lock action_commit_mutex
-    fun run () =
-      let val lock = acquire {path = Path.concat(action_locks_dir cache, "commit.lock")}
-      in
-        (f () before HolbuildFileLock.release lock)
-        handle e => (HolbuildFileLock.release lock; raise e)
-      end
-  in
-    (run () before Mutex.unlock action_commit_mutex)
-    handle e => (Mutex.unlock action_commit_mutex; raise e)
-  end
+  (Mutex.lock action_commit_mutex;
+   after_action_commit_mutex (fn () => use_commit_lock f (acquire {path = action_commit_path cache})))
 
 fun action_inventory_time cache =
   with_action_commit_lock HolbuildFileLock.acquire_exclusive_path_wait cache Time.now
 
+fun try_evict_action_blobs cache f =
+  if Mutex.trylock action_commit_mutex then
+    after_action_commit_mutex (fn () =>
+      Option.map (use_commit_lock f)
+        (HolbuildFileLock.try_acquire_path {path = action_commit_path cache, obsolete_kind = NONE}))
+  else NONE
+
+fun missing_blob hash = raise Error ("cache blob missing: " ^ hash)
+
 (* A worker inventory must start before the blob refresh or after the manifest
    rename, so it sees either a recent blob or the manifest's reference. *)
-fun write_action cache {key, text} =
+fun write_action_repair cache repair {key, text} =
   let
     val path = action_manifest cache key
     val _ = ensure_parent path
@@ -194,13 +205,21 @@ fun write_action cache {key, text} =
     val output = TextIO.openOut tmp
       handle e => raise Error ("could not write " ^ path ^ ": " ^ General.exnMessage e)
     fun close_output () = TextIO.closeOut output handle _ => ()
+    fun refresh hash =
+      let val blob = blob_path cache hash
+      in
+        if refresh_blob blob then ()
+        else (repair hash; if refresh_blob blob then () else missing_blob hash)
+      end
   in
     (HolbuildBoundedOutput.text (output, text);
      TextIO.closeOut output;
      with_action_commit_lock HolbuildFileLock.acquire_shared_path_wait cache (fn () =>
-       (touch_manifest_blobs cache text; rename_replace {old = tmp, new = path})))
+       (app_manifest_blobs refresh text; rename_replace {old = tmp, new = path})))
     handle e => (close_output (); remove_file tmp; raise e)
   end before add_growth cache manifest_growth_bytes
+
+fun write_action cache = write_action_repair cache missing_blob
 
 fun remove_action cache key = remove_file (action_manifest cache key)
 
@@ -208,7 +227,7 @@ fun get_action cache key =
   SOME (read_text (action_manifest cache key)) handle _ => NONE
 
 fun touch_action cache key =
-  (Option.app (touch_manifest_blobs cache) (get_action cache key);
+  (Option.app (app_manifest_blobs (touch o blob_path cache)) (get_action cache key);
    touch (action_manifest cache key))
 
 fun existing_action_result cache policy key expected actual =
@@ -325,7 +344,7 @@ fun publish_blob cache {hash, src} =
       if file_hash_matches src hash then ()
       else raise Error ("blob SHA256 mismatch: expected " ^ hash)
   in
-    if verify_blob cache hash then HolbuildCacheBackend.AlreadyPresent
+    if verify_blob cache hash andalso refresh_blob blob then HolbuildCacheBackend.AlreadyPresent
     else
       (copy_binary src blob;
        if verify_blob cache hash then

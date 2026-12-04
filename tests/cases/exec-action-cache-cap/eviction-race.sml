@@ -35,3 +35,28 @@ val checks =
    (Cache.path_exists orphan, "eviction removed a newly referenced orphan")];
 val failures = List.mapPartial (fn (ok, message) => if ok then NONE else SOME message) checks;
 val _ = if null failures then () else raise Fail (String.concatWith "\n" failures);
+
+val source = OS.Path.concat (cache, "staged.sig");
+val _ = HolbuildBuildExecBase.write_text source "staged output";
+val hash = HolbuildHash.file_sha256 source;
+fun publish () = Cache.publish_blob cache {hash = hash, src = source};
+val HolbuildCacheBackend.Published = publish ();
+val text = "blob sig " ^ hash ^ "\n";
+val _ = write_action "prior" text;
+val HolbuildCacheBackend.AlreadyPresent = publish ();
+(* The publisher accepted this blob before a later inventory started. *)
+val _ = FS.setTime (Cache.blob_path cache hash, SOME old);
+val _ = FS.setTime (Cache.action_manifest cache "prior", SOME old);
+val (families, _) = HolbuildBuildExecWorkerCache.local_cache_families cache;
+val [prior] = List.filter (fn family => #mtime family = old) families;
+val SOME _ = #evict prior ();
+val _ = if Cache.has_blob cache hash then raise Fail "cap did not evict the reused blob" else ();
+fun repair missing =
+  if missing <> hash then raise Fail ("unexpected missing blob: " ^ missing)
+  else case publish () of
+           HolbuildCacheBackend.Published => ()
+         | _ => raise Fail "commit did not republish the missing blob";
+val _ = Cache.with_action_publish_lock_wait cache "next" (fn () =>
+  Cache.write_action_repair cache repair {key = "next", text = text});
+val _ = if Cache.verify_blob cache hash andalso Cache.get_action cache "next" = SOME text then ()
+        else raise Fail "the repaired blob or its new manifest is missing";

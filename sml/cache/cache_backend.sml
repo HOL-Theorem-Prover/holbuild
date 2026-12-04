@@ -67,9 +67,11 @@ sig
   val ensure_layout : t -> unit
   (* Waits for ongoing manifest commits before taking the worker inventory cutoff. *)
   val action_inventory_time : t -> Time.time
+  val try_evict_action_blobs : t -> (unit -> 'a) -> 'a option
   (* Operations that do not acquire the per-key publication lock.
      put_action acquires that lock itself and must not be nested inside it. *)
   val write_action : t -> {key : string, text : string} -> unit
+  val write_action_repair : t -> (string -> unit) -> {key : string, text : string} -> unit
   val remove_action : t -> string -> unit
   val touch_action : t -> string -> unit
   val with_action_publish_lock : t -> string -> (unit -> 'a) -> (unit -> 'a) -> 'a
