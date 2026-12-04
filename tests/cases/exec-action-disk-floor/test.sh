@@ -16,11 +16,7 @@ source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 tmpdir=$(make_temp_dir)
 server_pid=""
-cleanup() {
-  cleanup_pids TERM "$server_pid"
-  cleanup_temp_dir "$tmpdir"
-}
-trap cleanup EXIT
+trap 'cleanup_test_server "$tmpdir" "$server_pid"' EXIT
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 use_case_cache "$tmpdir/cache"

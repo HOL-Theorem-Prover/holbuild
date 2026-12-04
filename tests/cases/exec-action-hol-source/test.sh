@@ -12,11 +12,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 # difference splits it into two families.
 
 tmpdir=$(make_temp_dir)
-cleanup() {
-  cleanup_pids TERM "${server_pid:-}"
-  cleanup_temp_dir "$tmpdir"
-}
-trap cleanup EXIT
+trap 'cleanup_test_server "$tmpdir" "${server_pid:-}"' EXIT
 unset HOLBUILD_REMOTE_CACHE_URL
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"

@@ -12,14 +12,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 server_pid=""
-cleanup() {
-  if [[ -n "$server_pid" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
-  cleanup_temp_dir "$tmpdir"
-}
-trap cleanup EXIT
+trap 'cleanup_test_server "$tmpdir" "$server_pid"' EXIT
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 use_case_cache "$tmpdir/cache"
 project=$tmpdir/project

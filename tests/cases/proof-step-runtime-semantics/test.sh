@@ -370,15 +370,7 @@ if (cd "$resume_project" && HOLBUILD_PIPELINE=off "$HOLBUILD_BIN" build --tactic
   exit 1
 fi
 require_grep 'seed failure' "$tmpdir/eager-resume-seed.out"
-python3 - "$resume_project/src/AScript.sml" <<'PY'
-import sys
-from pathlib import Path
-path = Path(sys.argv[1])
-text = path.read_text()
-old = 'FAIL_TAC "seed failure"'
-assert text.count(old) == 1
-path.write_text(text.replace(old, '(simp[] >> mp_tac (SPEC ``0:num`` TRUTH))'))
-PY
+replace_once "$resume_project/src/AScript.sml" 'FAIL_TAC "seed failure"' '(simp[] >> mp_tac (SPEC ``0:num`` TRUTH))'
 if (cd "$resume_project" && HOLBUILD_PIPELINE=off "$HOLBUILD_BIN" build --tactic-timeout 60) > "$tmpdir/eager-resume.out" 2>&1; then
   echo "expected the resumed build to fail" >&2
   cat "$tmpdir/eager-resume.out" >&2

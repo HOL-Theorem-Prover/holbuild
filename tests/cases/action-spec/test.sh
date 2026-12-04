@@ -319,7 +319,7 @@ expect_refusal() {
 }
 exec_action_client action-spec --force=theory CTheory > "$tmpdir/batch-forced.txt"
 require_grep '^action .* spec:CTheory$' "$tmpdir/batch-forced.txt"
-forced_spec=$(awk '$1 == "action" && $5 == "spec:CTheory" { print $4 }' "$tmpdir/batch-forced.txt")
+forced_spec=$(action_field "$tmpdir/batch-forced.txt" spec:CTheory 4)
 require_grep '^option force=true$' "$project/.holbuild/action-specs/$forced_spec"
 
 echo outside > "$tmpdir/outside.txt"

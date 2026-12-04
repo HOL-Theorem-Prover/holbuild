@@ -47,17 +47,6 @@ QED
 val _ = export_theory();
 SML
 
-edit() {
-  python3 - "$project/src/AScript.sml" "$1" "$2" <<'PY'
-import sys
-from pathlib import Path
-path = Path(sys.argv[1])
-text = path.read_text()
-assert text.count(sys.argv[2]) == 1, sys.argv[2]
-path.write_text(text.replace(sys.argv[2], sys.argv[3]))
-PY
-}
-
 count() { wc -c < "$counter" | tr -d ' '; }
 
 expect_failure() {
@@ -94,7 +83,7 @@ require_no_temporary_files() {
   fi
 }
 
-edit SUFFIX 'FAIL_TAC "unreached"'
+replace_once "$project/src/AScript.sml" SUFFIX 'FAIL_TAC "unreached"'
 expect_failure "$tmpdir/seed.log" "seed failure"
 expect_count 2 "seed"
 checkpoint=$(find "$project/.holbuild/checkpoints" -name 'advance_failed_prefix.save' -print -quit)
@@ -105,8 +94,8 @@ context=$(find "$project/.holbuild/checkpoints" -name 'before_advance_context.sa
 require_file "$context"
 context_sum=$(sha256sum "$context")
 
-edit 'FAIL_TAC "seed failure"' 'ACCEPT_TAC (REFL ``2``)'
-edit 'FAIL_TAC "unreached"' 'FAIL_TAC "first advance"'
+replace_once "$project/src/AScript.sml" 'FAIL_TAC "seed failure"' 'ACCEPT_TAC (REFL ``2``)'
+replace_once "$project/src/AScript.sml" 'FAIL_TAC "unreached"' 'FAIL_TAC "first advance"'
 expect_failure "$tmpdir/first.log" "first advance"
 require_grep "from: failed-prefix checkpoint in advance" "$tmpdir/first.log"
 require_grep "restoring proof-ir prefix with $seed_steps successful leaf steps" "$tmpdir/first.log"
@@ -118,7 +107,7 @@ require_no_temporary_files "first advance"
 # It moves forward again from the moved checkpoint: the earlier steps, the
 # ones in the CONJ_TAC branch included, aren't rerun, and the failure is on
 # the goal the last branch has.
-edit 'FAIL_TAC "first advance"' 'counted_tac >> FAIL_TAC "second advance"'
+replace_once "$project/src/AScript.sml" 'FAIL_TAC "first advance"' 'counted_tac >> FAIL_TAC "second advance"'
 expect_failure "$tmpdir/second.log" "second advance"
 require_grep "restoring proof-ir prefix with $first_steps successful leaf steps" "$tmpdir/second.log"
 require_grep "^ *3 = 3" "$tmpdir/second.log"
@@ -138,7 +127,7 @@ expect_count 4 "same-step resume"
 # old checkpoint stays in place, whole.
 failed_write() {
   local blocker="$checkpoint.new.$1.tmp"
-  edit "$2" "(fn g => (OS.FileSys.mkDir \"$blocker\"; ALL_TAC g)) >> FAIL_TAC \"failed $1 write\""
+  replace_once "$project/src/AScript.sml" "$2" "(fn g => (OS.FileSys.mkDir \"$blocker\"; ALL_TAC g)) >> FAIL_TAC \"failed $1 write\""
   if (cd "$project" && "$HOLBUILD_BIN" build ATheory) >"$tmpdir/failed-$1.log" 2>&1; then
     echo "expected the failed $1 write build to fail" >&2
     exit 1
@@ -153,7 +142,7 @@ failed_write() {
 failed_write ok 'FAIL_TAC "second advance"'
 failed_write meta "(fn g => (OS.FileSys.mkDir \"$checkpoint.new.ok.tmp\"; ALL_TAC g)) >> FAIL_TAC \"failed ok write\""
 
-edit "(fn g => (OS.FileSys.mkDir \"$checkpoint.new.meta.tmp\"; ALL_TAC g)) >> FAIL_TAC \"failed meta write\"" \
+replace_once "$project/src/AScript.sml" "(fn g => (OS.FileSys.mkDir \"$checkpoint.new.meta.tmp\"; ALL_TAC g)) >> FAIL_TAC \"failed meta write\"" \
   'ACCEPT_TAC (REFL ``3``)'
 if ! (cd "$project" && "$HOLBUILD_BIN" build ATheory) >"$tmpdir/fixed.log" 2>&1; then
   cat "$tmpdir/fixed.log" >&2

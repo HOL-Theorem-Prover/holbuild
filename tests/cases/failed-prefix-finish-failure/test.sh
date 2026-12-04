@@ -47,17 +47,6 @@ Finalise partial
 val _ = export_theory();
 SML
 
-edit() {
-  python3 - "$project/src/AScript.sml" "$1" "$2" <<'PY'
-import sys
-from pathlib import Path
-path = Path(sys.argv[1])
-text = path.read_text()
-assert text.count(sys.argv[2]) == 1, sys.argv[2]
-path.write_text(text.replace(sys.argv[2], sys.argv[3]))
-PY
-}
-
 expect_failure() {
   local log=$1 message=$2
   if (cd "$project" && "$HOLBUILD_BIN" build ATheory) >"$log" 2>&1; then
@@ -85,26 +74,26 @@ require_file "$(find "$project/.holbuild/checkpoints" -name 'finish_failed_prefi
 
 # A failing step appended to it resumes after the last step and fails on the
 # goal that step left.
-edit "$finish_end" $'counted_tac >> FAIL_TAC "after finish"\nQED\nTheorem partial'
+replace_once "$project/src/AScript.sml" "$finish_end" $'counted_tac >> FAIL_TAC "after finish"\nQED\nTheorem partial'
 expect_failure "$tmpdir/finish-step.log" "after finish"
 require_grep "from: failed-prefix checkpoint in finish" "$tmpdir/finish-step.log"
 require_grep "^ *2 = 2" "$tmpdir/finish-step.log"
 expect_count 2 "finish appended step"
 
-edit 'FAIL_TAC "after finish"' 'REWRITE_TAC []'
+replace_once "$project/src/AScript.sml" 'FAIL_TAC "after finish"' 'REWRITE_TAC []'
 expect_failure "$tmpdir/resume-seed.log" "partial"
 require_grep "from: failed-prefix checkpoint in finish" "$tmpdir/resume-seed.log"
 require_grep "^ *4 = 4" "$tmpdir/resume-seed.log"
 expect_count 4 "Resume seed"
 require_file "$(find "$project/.holbuild/checkpoints" -name 'partial_right_*failed_prefix.save.ok' -print -quit)"
 
-edit "$resume_end" $'counted_tac >> FAIL_TAC "after resume"\nQED\nFinalise'
+replace_once "$project/src/AScript.sml" "$resume_end" $'counted_tac >> FAIL_TAC "after resume"\nQED\nFinalise'
 expect_failure "$tmpdir/resume-step.log" "after resume"
 require_grep "from: failed-prefix checkpoint in partial_right_" "$tmpdir/resume-step.log"
 require_grep "^ *4 = 4" "$tmpdir/resume-step.log"
 expect_count 4 "Resume appended step"
 
-edit 'FAIL_TAC "after resume"' 'REWRITE_TAC []'
+replace_once "$project/src/AScript.sml" 'FAIL_TAC "after resume"' 'REWRITE_TAC []'
 if ! (cd "$project" && "$HOLBUILD_BIN" build ATheory) >"$tmpdir/fixed.log" 2>&1; then
   cat "$tmpdir/fixed.log" >&2
   echo "the proofs failed to finish from their checkpoints" >&2
@@ -137,15 +126,7 @@ fi
 require_grep "^ *1 = 1" "$tmpdir/branch-seed.log"
 expect_count 5 "branch seed"
 require_file "$(find "$project/.holbuild/checkpoints" -name 'branch_failed_prefix.save.ok' -print -quit)"
-python3 - "$project/src/BScript.sml" <<'PY'
-import sys
-from pathlib import Path
-path = Path(sys.argv[1])
-text = path.read_text()
-old = "counted_tac >> ALL_TAC"
-assert text.count(old) == 1
-path.write_text(text.replace(old, "counted_tac >> ACCEPT_TAC (REFL ``1``)"))
-PY
+replace_once "$project/src/BScript.sml" 'counted_tac >> ALL_TAC' 'counted_tac >> ACCEPT_TAC (REFL ``1``)'
 if ! (cd "$project" && "$HOLBUILD_BIN" build BTheory) >"$tmpdir/branch-fixed.log" 2>&1; then
   cat "$tmpdir/branch-fixed.log" >&2
   echo "the branch failed to finish from its checkpoint" >&2

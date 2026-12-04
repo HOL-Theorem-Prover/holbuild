@@ -3,11 +3,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
-cleanup() {
-  cleanup_pids TERM "${server_pid:-}"
-  cleanup_temp_dir "$tmpdir"
-}
-trap cleanup EXIT
+trap 'cleanup_test_server "$tmpdir" "${server_pid:-}"' EXIT
 python3 "$SCRIPT_DIR/server.py" "$tmpdir" &
 server_pid=$!
 for ((i=0; i<500; i++)); do

@@ -14,14 +14,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 server_pid=""
-cleanup() {
-  if [[ -n "$server_pid" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
-  cleanup_temp_dir "$tmpdir"
-}
-trap cleanup EXIT
+trap 'cleanup_test_server "$tmpdir" "$server_pid"' EXIT
 
 # Stand-in theories B -> A and a library ProbeLib, in HOL's .hol/objs.  ProbeLib
 # sleeps 0.2 s itself and uses a runtime file that sleeps 0.3 s more: ProbeLib's

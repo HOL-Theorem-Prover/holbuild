@@ -912,6 +912,7 @@ worker x2 "$shared_url" "$shared" "$spec_x" --share-heaps
 expect_exec_action x2 0 "status=built"
 require_grep "restored shared deps-loaded heap" "$tmpdir/x2.log"
 x2_log=$(result_log_hash "$tmpdir/x2.result")
+require_file "$tmpdir/remote/cas/$x2_log"
 if grep -q "dropping checkpoint\|restored shared theorem_context" "$tmpdir/x2.log" "$tmpdir/remote/cas/$x2_log"; then
   echo "the extra-output theory resumed into restored contexts" >&2
   cat "$tmpdir/x2.log" "$tmpdir/remote/cas/$x2_log" >&2

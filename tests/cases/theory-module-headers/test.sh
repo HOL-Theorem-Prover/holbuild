@@ -17,14 +17,7 @@ if [[ ${HOLBUILD_TEST_REQUIRE_THEORY_MODULES:-0} != 1 ]]; then
 fi
 
 tmpdir=$(make_temp_dir)
-cleanup() {
-  if [[ -n "${server_pid:-}" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
-  cleanup_temp_dir "$tmpdir"
-}
-trap cleanup EXIT
+trap 'cleanup_test_server "$tmpdir" "${server_pid:-}"' EXIT
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 use_case_cache "$tmpdir/cache"
@@ -84,7 +77,7 @@ opens_prefix=$(grep -bo 'structure TDB' "$generated/OpensTheory.sml" | head -1 |
 [[ $opens_prefix -gt 4096 ]] || { echo "OpensTheory.sml's header starts at byte $opens_prefix" >&2; exit 1; }
 
 exec_action_client action-spec --upload CTheory > "$tmpdir/batch.txt"
-spec_c=$(awk '$1 == "action" && $5 == "headers:CTheory" { print $4 }' "$tmpdir/batch.txt")
+spec_c=$(action_field "$tmpdir/batch.txt" headers:CTheory 4)
 [[ -n $spec_c ]] || { cat "$tmpdir/batch.txt" >&2; exit 1; }
 
 # Supply the split format independently of the HOL printer version.

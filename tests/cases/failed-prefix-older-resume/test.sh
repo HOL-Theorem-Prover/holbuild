@@ -45,17 +45,6 @@ QED
 val _ = export_theory();
 SML
 
-edit() {
-  python3 - "$project/src/AScript.sml" "$1" "$2" <<'PY'
-import sys
-from pathlib import Path
-path = Path(sys.argv[1])
-text = path.read_text()
-assert text.count(sys.argv[2]) == 1, sys.argv[2]
-path.write_text(text.replace(sys.argv[2], sys.argv[3]))
-PY
-}
-
 count() { wc -c < "$counter" | tr -d ' '; }
 
 build() {
@@ -79,7 +68,7 @@ cp -p $(prefix_files) "$tmpdir/older/"
 
 # The next check gets past it and moves the prefix forward to the last
 # branch: the newest prefix.
-edit 'FAIL_TAC "seed failure"' 'ACCEPT_TAC (REFL ``2``)'
+replace_once "$project/src/AScript.sml" 'FAIL_TAC "seed failure"' 'ACCEPT_TAC (REFL ``2``)'
 [[ "$(build "$tmpdir/newest.log")" = fail ]] || { cat "$tmpdir/newest.log" >&2; echo "newest passed" >&2; exit 1; }
 require_grep "newest failure" "$tmpdir/newest.log"
 require_grep "restoring proof-ir prefix with $older_steps successful leaf steps" "$tmpdir/newest.log"
@@ -151,10 +140,10 @@ compare() {
   echo "$name: verdict $verdict_newest; steps rerun from the newest prefix $newest_ran, from the older $older_ran"
 }
 
-edit 'FAIL_TAC "newest failure"' 'counted_tac >> FAIL_TAC "later failure"'
+replace_once "$project/src/AScript.sml" 'FAIL_TAC "newest failure"' 'counted_tac >> FAIL_TAC "later failure"'
 compare later fail
 require_grep "later failure" "$tmpdir/later-from-older.log"
 
-edit 'counted_tac >> FAIL_TAC "later failure"' 'ACCEPT_TAC (REFL ``3``)'
+replace_once "$project/src/AScript.sml" 'counted_tac >> FAIL_TAC "later failure"' 'ACCEPT_TAC (REFL ``3``)'
 compare passing pass
 require_grep "ATheory built" "$tmpdir/passing-from-older.log"

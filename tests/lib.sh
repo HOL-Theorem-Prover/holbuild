@@ -46,6 +46,17 @@ cleanup_temp_dir() {
   fi
 }
 
+replace_once() {
+  python3 - "$@" <<'PYTHON'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+text = path.read_text()
+assert text.count(sys.argv[2]) == 1, sys.argv[2]
+path.write_text(text.replace(sys.argv[2], sys.argv[3]))
+PYTHON
+}
+
 age_paths() {
   python3 - "$@" <<'PY'
 import os, sys, time
@@ -63,6 +74,11 @@ cleanup_pids() {
     kill "-$1" "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   done
+}
+
+cleanup_test_server() {
+  cleanup_pids TERM "$2"
+  cleanup_temp_dir "$1"
 }
 
 # Wait for EXPECTED matching lines while PID is alive, printing the log on failure.
@@ -160,7 +176,6 @@ rev = "$(holbuild_pinned_hol_rev)"
 TOML
 }
 
-# Create a schema-2 project with one src member and the pinned HOL dependency.
 write_action_theorem() {
   local project=$1 theory=$2 ancestors=$3 theorem=$4 proof=$5
   {
@@ -170,6 +185,7 @@ write_action_theorem() {
   } > "$project/src/${theory}Script.sml"
 }
 
+# Create a schema-2 project with one src member and the pinned HOL dependency.
 write_simple_project() {
   local project=$1 name=$2
   mkdir -p "$project/src"
@@ -211,6 +227,10 @@ use_case_cache() {
   local cache=$1
   link_hol_toolchain_cache "$cache"
   export HOLBUILD_CACHE="$cache"
+}
+
+fake_hol_build_count() {
+  wc -l < "$1" | tr -d ' '
 }
 
 # A fake HOL checkout whose bin/build produces a minimal toolchain without

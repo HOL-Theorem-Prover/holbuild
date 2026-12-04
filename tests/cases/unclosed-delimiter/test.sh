@@ -7,14 +7,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-cleanup() {
-  if [[ -n "${server_pid:-}" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
-  cleanup_temp_dir "$tmpdir"
-}
-trap cleanup EXIT
+trap 'cleanup_test_server "$tmpdir" "${server_pid:-}"' EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
@@ -218,7 +211,7 @@ SML
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload ATheory) \
   > "$tmpdir/batch"
-spec=$(awk '$1 == "action" && $5 == "unclosed-delimiter:ATheory" { print $4 }' "$tmpdir/batch")
+spec=$(action_field "$tmpdir/batch" unclosed-delimiter:ATheory 4)
 worker=$tmpdir/worker
 link_hol_toolchain_cache "$worker/cache"
 result=$worker/result
