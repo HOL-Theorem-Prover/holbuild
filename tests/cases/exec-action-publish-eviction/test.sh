@@ -31,9 +31,13 @@ cache=$tmpdir/worker-eviction
 # Evict the local entry after the server has stored the PUT and before the
 # worker gets its reply. The worker must compare against the manifest it sent.
 gate=$control/action-put-1-after
-touch "$gate-enable"
 worker_bin=$HOLBUILD_BIN
 if [[ $(uname -s) == Linux ]]; then
+  # Seed the output blobs so the next worker waits at manifest commit.
+  run_exec_action_in_worker_dir eviction "$spec"
+  expect_exec_action eviction 0 "status=built"
+  rm "$cache/actions/$key/manifest" "$remote_root/ac/$remote_key"
+  gate=$control/action-put-2-after
   lock=$cache/action-locks/${key:0:2}/$key.lock
   commit_lock=$cache/action-locks/commit.lock
   write_gate=$tmpdir/publication
@@ -47,6 +51,7 @@ if [[ $(uname -s) == Linux ]]; then
   }
   worker_bin=traced_holbuild
 fi
+touch "$gate-enable"
 (HOLBUILD_BIN=$worker_bin run_exec_action_in_worker_dir eviction "$spec"; exit "$worker_status") &
 worker_pid=$!
 if [[ -n ${lock_pid:-} ]]; then

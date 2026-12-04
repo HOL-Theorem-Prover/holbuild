@@ -28,7 +28,7 @@ val rename_replace = HolbuildFileUtil.rename_replace
 
 val read_text = HolbuildFileUtil.read_text
 
-fun copy_binary src dst =
+fun copy_binary_using install src dst =
   let
     val input = BinIO.openIn src
       handle e => raise Error ("could not read " ^ src ^ ": " ^ General.exnMessage e)
@@ -48,9 +48,11 @@ fun copy_binary src dst =
     (loop ();
      BinIO.closeIn input;
      BinIO.closeOut output;
-     rename_replace {old = tmp, new = dst})
+     install {old = tmp, new = dst})
     handle e => (close_input (); close_output (); remove_file tmp; raise e)
   end
+
+val copy_binary = copy_binary_using rename_replace
 
 fun link_or_copy {src, dst} =
   copy_binary src dst
@@ -159,14 +161,14 @@ fun blob_ref line =
       ["blob", _, hash] => SOME hash
     | _ => Option.map take_token (HolbuildKVCodec.value "blob" line)
 
-fun touch path = FS.setTime(path, NONE) handle OS.SysErr _ => ()
-
 fun app_manifest_blobs f text =
   List.app (Option.app f o blob_ref) (HolbuildKVCodec.lines text)
 
 fun refresh_mtime path =
   (Posix.FileSys.utime (path, NONE); true)
   handle e as OS.SysErr (_, SOME err) => if err = Posix.Error.noent then false else raise e
+
+fun touch path = ignore (refresh_mtime path) handle OS.SysErr _ => ()
 
 val action_commit_mutex = Mutex.mutex ()
 fun action_commit_path cache = Path.concat(action_locks_dir cache, "commit.lock")
@@ -183,6 +185,9 @@ fun with_action_commit_lock acquire cache f =
   (Mutex.lock action_commit_mutex;
    after_action_commit_mutex (fn () => use_commit_lock f (acquire {path = action_commit_path cache})))
 
+fun with_shared_action_commit cache f =
+  with_action_commit_lock HolbuildFileLock.acquire_shared_path_wait cache f
+
 fun action_inventory_time cache =
   with_action_commit_lock HolbuildFileLock.acquire_exclusive_path_wait cache (fn () =>
     let val dir = blobs_dir cache
@@ -198,7 +203,34 @@ fun try_evict_action_blobs cache f =
         (HolbuildFileLock.try_acquire_path {path = action_commit_path cache, obsolete_kind = NONE}))
   else NONE
 
-fun missing_blob hash = raise Error ("cache blob missing: " ^ hash)
+fun verify_blob cache hash = file_hash_matches (blob_path cache hash) hash
+
+(* A delayed rename must not replace a freshly referenced blob with an older timestamp. *)
+fun install_blob (request as {old, ...}) =
+  (Posix.FileSys.utime (old, NONE); FS.rename request)
+
+fun commit_blob cache request =
+  with_shared_action_commit cache (fn () => install_blob request)
+
+(* src is a local filesystem path containing bytes to store under hash. *)
+fun publish_blob_using install cache {hash, src} =
+  let
+    val blob = blob_path cache hash
+    val _ =
+      if file_hash_matches src hash then ()
+      else raise Error ("blob SHA256 mismatch: expected " ^ hash)
+  in
+    if verify_blob cache hash andalso refresh_mtime blob then HolbuildCacheBackend.AlreadyPresent
+    else
+      (copy_binary_using install src blob;
+       if verify_blob cache hash then
+         (add_growth cache (FS.fileSize blob); HolbuildCacheBackend.Published)
+       else HolbuildCacheBackend.Conflict blob)
+  end
+  handle Error msg => HolbuildCacheBackend.Conflict msg
+       | e => HolbuildCacheBackend.Conflict (General.exnMessage e)
+
+fun publish_blob cache = publish_blob_using (commit_blob cache) cache
 
 (* A worker inventory must start before the blob refresh or after the manifest
    rename, so it sees either a recent blob or the manifest's reference. *)
@@ -211,20 +243,23 @@ fun write_action_repair cache repair {key, text} =
       handle e => raise Error ("could not write " ^ path ^ ": " ^ General.exnMessage e)
     fun close_output () = TextIO.closeOut output handle _ => ()
     fun refresh hash =
-      let val blob = blob_path cache hash
-      in
-        if refresh_mtime blob then ()
-        else (repair hash; if refresh_mtime blob then () else missing_blob hash)
-      end
+      if refresh_mtime (blob_path cache hash) then ()
+      else
+        case repair hash of
+            NONE => raise Error ("cache blob missing: " ^ hash)
+          | SOME src =>
+              (case publish_blob_using install_blob cache {hash = hash, src = src} of
+                   HolbuildCacheBackend.Conflict msg => raise Error msg
+                 | _ => ())
   in
     (HolbuildBoundedOutput.text (output, text);
      TextIO.closeOut output;
-     with_action_commit_lock HolbuildFileLock.acquire_shared_path_wait cache (fn () =>
+     with_shared_action_commit cache (fn () =>
        (app_manifest_blobs refresh text; rename_replace {old = tmp, new = path})))
     handle e => (close_output (); remove_file tmp; raise e)
   end before add_growth cache manifest_growth_bytes
 
-fun write_action cache = write_action_repair cache missing_blob
+fun write_action cache = write_action_repair cache (fn _ => NONE)
 
 fun remove_action cache key = remove_file (action_manifest cache key)
 
@@ -261,8 +296,6 @@ fun existing_action_result cache policy key expected actual =
             HolbuildCacheBackend.Conflict (action_manifest cache key)
 
 fun has_blob cache hash = path_exists (blob_path cache hash)
-
-fun verify_blob cache hash = file_hash_matches (blob_path cache hash) hash
 
 (* Return only hashes whose resident bytes match, without a process per blob. *)
 fun verified_blobs cache hashes =
@@ -341,24 +374,6 @@ fun fetch_blob cache {hash, dst} =
   handle Error msg => HolbuildCacheBackend.Corrupt msg
        | e => HolbuildCacheBackend.Corrupt (General.exnMessage e)
 
-(* src is a local filesystem path containing bytes to store under hash. *)
-fun publish_blob cache {hash, src} =
-  let
-    val blob = blob_path cache hash
-    val _ =
-      if file_hash_matches src hash then ()
-      else raise Error ("blob SHA256 mismatch: expected " ^ hash)
-  in
-    if verify_blob cache hash andalso refresh_mtime blob then HolbuildCacheBackend.AlreadyPresent
-    else
-      (copy_binary src blob;
-       if verify_blob cache hash then
-         (add_growth cache (FS.fileSize blob); HolbuildCacheBackend.Published)
-       else HolbuildCacheBackend.Conflict blob)
-  end
-  handle Error msg => HolbuildCacheBackend.Conflict msg
-       | e => HolbuildCacheBackend.Conflict (General.exnMessage e)
-
 (* Transfer owns src and its source backend verified it before returning Hit.
    Rename preserves those bytes; a cross-filesystem copy uses the validating
    publisher instead. Concurrent publishers install the same content hash. *)
@@ -366,7 +381,7 @@ fun consume_verified_blob cache (request as {hash, src}) =
   let val blob = blob_path cache hash
   in
     (ensure_parent blob;
-     FS.rename {old = src, new = blob};
+     commit_blob cache {old = src, new = blob};
      add_growth cache (FS.fileSize blob);
      HolbuildCacheBackend.Published)
     handle e as OS.SysErr (_, SOME err) =>

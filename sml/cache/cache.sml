@@ -35,7 +35,7 @@ fun action_dir root key = HolbuildFSCacheBackend.action_dir (filesystem_cache ro
 fun action_manifest root key = HolbuildFSCacheBackend.action_manifest (filesystem_cache root) key
 fun blob_path root hash = HolbuildFSCacheBackend.blob_path (filesystem_cache root) hash
 
-fun touch path = FS.setTime(path, NONE) handle OS.SysErr _ => ()
+val touch = HolbuildFSCacheBackend.touch
 
 fun ensure_layout root = HolbuildFSCacheBackend.ensure_layout (filesystem_cache root)
 fun action_inventory_time root = HolbuildFSCacheBackend.action_inventory_time (filesystem_cache root)

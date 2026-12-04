@@ -897,8 +897,7 @@ fun publish_cache_manifest root cache_key subject staged_sig published_sml stage
     val extra_blobs = map (fn (path, staged) => (path, store staged)) staged_extras
     val blobs = [sig_blob, sml_blob, dat_blob] @ (case trace_blob of SOME blob => [blob] | NONE => []) @ map #2 extra_blobs
     fun repair hash =
-      Option.app (fn (_, source) => store_blob root hash source)
-        (List.find (fn (stored, _) => stored = hash) blobs)
+      Option.map #2 (List.find (fn (stored, _) => stored = hash) blobs)
     fun manifest_with timeout =
       cache_manifest_text {input_key = cache_key, sig_hash = #1 sig_blob,
                            sml_hash = #1 sml_blob,

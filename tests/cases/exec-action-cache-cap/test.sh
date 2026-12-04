@@ -264,6 +264,17 @@ evicted "$cache_sweep/actions/older" "the least recently used entry over the cap
 evicted "$cache_sweep/blobs/$own" "a blob only an evicted entry named"
 evicted "$cache_sweep/checkpoints/OldScript.deps" "an old checkpoint family"
 kept "$cache_sweep/actions/newer" "an entry once the cache fits"
+
+cache_blocked=$tmpdir/cache-blocked-commit
+mkdir -p "$cache_blocked/action-locks/commit.lock" "$cache_blocked/actions/older"
+sparse "$cache_blocked/checkpoints/OldScript.deps/key/deps_loaded.save" 2
+printf 'blob dat %s\n' "$own" > "$cache_blocked/actions/older/manifest"
+at 2001 "$cache_blocked/actions/older/manifest"
+at 2002 "$cache_blocked/checkpoints/OldScript.deps/key/deps_loaded.save"
+HOLBUILD_CACHE=$cache_blocked "$HOLBUILD_BIN" exec-action --sweep-only --cache-limit-gb 1 --cache-reserve-gb 0 +  > "$tmpdir/blocked-commit.log" 2>&1 || { cat "$tmpdir/blocked-commit.log" >&2; exit 1; }
+evicted "$cache_blocked/checkpoints/OldScript.deps" "a checkpoint family with the commit lock unavailable"
+kept "$cache_blocked/actions/older" "an action when the sweep could not start action inventory"
+
 if HOLBUILD_CACHE=$cache_sweep "$HOLBUILD_BIN" exec-action --sweep-only "$absent" --cache-limit-gb 1 \
      > "$tmpdir/sweep-only-spec.log" 2>&1; then
   echo "--sweep-only ran with a SPEC" >&2; exit 1

@@ -56,10 +56,10 @@ fun toolchain_cache_families () =
 (* Local cache entries, and a family of the blobs no entry names.  Evicting an
    entry removes the blobs no remaining entry names, whatever order the
    entries go in. *)
-fun local_cache_families cache =
+local
+fun local_cache_families_at cache action_scan_start scanned_at =
   let
-    val scanned_at = HolbuildCache.action_inventory_time cache
-    val action_cutoff_ns = Time.toNanoseconds (Time.now ()) - 1000000000
+    val action_cutoff_ns = Time.toNanoseconds action_scan_start - 1000000000
     val blobs_dir = HolbuildCache.blobs_dir cache
     fun entry_stamp dir =
       case Stat.stat_ident (HolbuildCache.manifest_path dir) of
@@ -116,6 +116,20 @@ fun local_cache_families cache =
   in
     (List.map orphan_family old @ List.map entry_family entries, List.map orphan_family young)
   end
+in
+fun local_cache_families cache action_scan_start =
+  let
+    fun unavailable e = (Base.warn ("could not inventory actions for eviction: " ^ General.exnMessage e); NONE)
+    val cutoff =
+      SOME (HolbuildCache.action_inventory_time cache)
+      handle e as HolbuildFileLock.Error _ => unavailable e
+           | e as OS.SysErr _ => unavailable e
+  in
+    case cutoff of
+        SOME scanned_at => local_cache_families_at cache action_scan_start scanned_at
+      | NONE => ([], [])
+  end
+end
 
 fun store_cache_families cache =
   List.map (fn dir => {mtime = Checkpoints.modified_time dir, evict = fn () => Checkpoints.evict_store_family dir})
@@ -409,7 +423,7 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
                                  sizes = #sizes shared}
                 val families =
                   timed "families" (fn () =>
-                    let val (local_families, young_orphans) = local_cache_families cache
+                    let val (local_families, young_orphans) = local_cache_families cache (Time.now ())
                     in
                       by_age ((if toolchains_owned_by_cache () then
                                  toolchain_trash_family () :: toolchain_cache_families () else []) @
