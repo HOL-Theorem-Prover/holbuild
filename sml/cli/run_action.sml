@@ -13,6 +13,22 @@ local
     \   or: holbuild run-action --fetch-only --outputs-dir D --script S ... TARGET...\n\
     \   or: holbuild run-action --export-only --script S ... TARGET..."
 
+  fun split_build_flags args =
+    let
+      val parsed as ({dry_run, watch, trace_steps, repl_on_failure, use_cache, check_only,
+                     tactic_timeout_set, heavy_tactic_timeout, proof_scope, new_ir, ...}, _) =
+        HolbuildCliBuildOptions.split_flags args
+    in
+      if dry_run orelse watch orelse trace_steps orelse repl_on_failure orelse check_only then
+        raise Error "run-action does not run builds: remove --dry-run, --watch, --trace-steps, --repl-on-failure and --check-only"
+      else if not use_cache then
+        raise Error "run-action: a run's context comes from the cache, so --no-cache can't apply"
+      else if tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse
+              proof_scope = HolbuildTacticTimeoutPolicy.ProofAll orelse new_ir then
+        raise Error "run-action does not check proof steps: remove --tactic-timeout, --heavy-tactic-timeout, --proof-scope=all and --new-ir"
+      else parsed
+    end
+
 in
 
 datatype mode =
@@ -20,7 +36,7 @@ datatype mode =
   | Remote of {request : Client.run_request, url : string option, fetch_only : bool,
                outputs_dir : string, profile : string option, held : string list}
 
-fun parse split_build_flags (tc : HolbuildToolchain.t) args =
+fun parse (tc : HolbuildToolchain.t) args =
   let
     val export_only = ref false
     val fetch_only = ref false

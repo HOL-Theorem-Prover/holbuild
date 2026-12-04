@@ -2,6 +2,7 @@ structure HolbuildCommands =
 struct
 
 structure Options = HolbuildCliOptions
+structure BuildOptions = HolbuildCliBuildOptions
 exception Error = Options.Error
 
 (* EX_TEMPFAIL, the exit status of a --remote-only build that stopped where
@@ -25,142 +26,10 @@ fun err_with_debug_artifacts msg artifacts =
 
 fun err msg = err_with_debug_artifacts msg HolbuildStatus.no_debug_artifacts
 
-fun warn msg = HolbuildStatus.message_stderr ("holbuild: warning: " ^ msg ^ "\n")
-
 val command_names = HolbuildNames.command_names
 
 fun known_command command =
   List.exists (fn name => name = command) command_names orelse command = "goalfrag-plan"
-
-fun nonnegative_real label text =
-  case HolbuildTheoryCacheManifest.parse_nonnegative_finite_real_text text of
-      SOME n => n
-    | NONE => raise Error (label ^ " must be a non-negative number, got " ^ HolbuildHash.quote text)
-
-fun tactic_timeout_value flag text =
-  let val seconds = nonnegative_real flag text
-  in if seconds <= 0.0 then NONE else SOME seconds end
-
-fun proof_scope_value text =
-  case text of
-      "root" => HolbuildTacticTimeoutPolicy.ProofRoot
-    | "all" => HolbuildTacticTimeoutPolicy.ProofAll
-    | _ => raise Error ("--proof-scope must be root or all, got " ^ HolbuildHash.quote text)
-
-fun force_level_value text =
-  case text of
-      "none" => HolbuildBuildExec.ForceNone
-    | "theory" => HolbuildBuildExec.ForceTargets
-    | "target" => HolbuildBuildExec.ForceTargets
-    | "project" => HolbuildBuildExec.ForceProject
-    | "full" => HolbuildBuildExec.ForceAll
-    | "all" => HolbuildBuildExec.ForceAll
-    | _ => raise Error "--force must be one of: theory, project, full"
-
-fun split_flags args =
-  let
-    val emit_output_hashes = ref false
-    val allow_cache_timeout_discrepancy = ref false
-    val all_checkpoints = ref false
-    val fail_fast = ref false
-    val check_only = ref false
-    val no_checkpoint_saves = ref false
-    val args = Options.split_switches
-      [("--emit-output-hashes", emit_output_hashes),
-       ("--allow-cache-timeout-discrepancy", allow_cache_timeout_discrepancy),
-       ("--all-checkpoints", all_checkpoints), ("--fail-fast", fail_fast),
-       ("--check-only", check_only), ("--no-checkpoint-saves", no_checkpoint_saves)] args
-    (* Early switches are removed even where a later scan would read a value. *)
-    val (checkpoint_seconds, args) =
-      Options.split_value "--checkpoint-seconds" "--checkpoint-seconds requires SECONDS"
-        (nonnegative_real "--checkpoint-seconds") HolbuildBuildExec.default_checkpoint_seconds args
-    val (heavy_tactic_timeout, args) =
-      Options.split_value "--heavy-tactic-timeout" "--heavy-tactic-timeout requires SECONDS"
-        (SOME o tactic_timeout_value "--heavy-tactic-timeout") NONE args
-
-    val dry_run = ref false
-    val watch = ref false
-    val force = ref HolbuildBuildExec.ForceNone
-    val use_cache = ref true
-    val no_stat_cache = ref false
-    val skip_checkpoints = ref false
-    val proof_steps = ref true
-    val new_ir = ref true
-    val proof_scope = ref HolbuildTacticTimeoutPolicy.ProofRoot
-    val tactic_timeout = ref NONE
-    val tactic_timeout_set = ref false
-    val trace_steps = ref false
-    val repl_on_failure = ref false
-    val retain_debug_artifacts = ref false
-    val warn_unreachable = ref false
-    fun skip_proof_steps () = (proof_steps := false; new_ir := false; Options.Consume ())
-    fun parse () (name, value, arg) =
-      case (name, value) of
-          ("--dry-run", NONE) => Options.set_flag dry_run
-        | ("--watch", NONE) => Options.set_flag watch
-        | ("--force", NONE) => (force := HolbuildBuildExec.ForceAll; Options.Consume ())
-        | ("--force", SOME level) => (force := force_level_value level; Options.Consume ())
-        | ("--force-theory", NONE) => (force := HolbuildBuildExec.ForceTargets; Options.Consume ())
-        | ("--force-project", NONE) => (force := HolbuildBuildExec.ForceProject; Options.Consume ())
-        | ("--force-full", NONE) => (force := HolbuildBuildExec.ForceAll; Options.Consume ())
-        | ("--no-cache", NONE) => (use_cache := false; Options.Consume ())
-        | ("--no-stat-cache", NONE) => Options.set_flag no_stat_cache
-        | ("--skip-checkpoints", NONE) => Options.set_flag skip_checkpoints
-        | ("--skip-proof-steps", NONE) => skip_proof_steps ()
-        | ("--skip-goalfrag", NONE) =>
-            (warn "--skip-goalfrag is deprecated; use --skip-proof-steps"; skip_proof_steps ())
-        | ("--goalfrag", NONE) =>
-            raise Error "--goalfrag has been removed; proof steps are enabled by default"
-        | ("--new-ir", NONE) =>
-            (warn "--new-ir is deprecated and has no effect; proof IR is the default"; Options.set_flag new_ir)
-        | ("--goalfrag-plan", _) =>
-            raise Error "--goalfrag-plan has been removed; use execution-plan THEORY:THEOREM"
-        | ("--trace-steps", NONE) => Options.set_flag trace_steps
-        | ("--trace-steps", SOME _) => raise Error "--trace-steps does not take an argument"
-        | ("--goalfrag-trace", NONE) =>
-            (warn "--goalfrag-trace is deprecated; use --trace-steps"; Options.set_flag trace_steps)
-        | ("--goalfrag-trace", SOME _) =>
-            raise Error "--goalfrag-trace has been replaced by --trace-steps and does not take an argument"
-        | ("--repl-on-failure", NONE) => Options.set_flag repl_on_failure
-        | ("--retain-debug-artifacts", NONE) => Options.set_flag retain_debug_artifacts
-        | ("--warn-unreachable", NONE) => Options.set_flag warn_unreachable
-        | ("--trknl", NONE) => Options.Consume ()
-        | ("--proof-scope", _) =>
-            Options.ReadValue ("--proof-scope requires root or all", fn scope => proof_scope := proof_scope_value scope)
-        | ("--tactic-timeout", _) =>
-            Options.ReadValue ("--tactic-timeout requires SECONDS", fn seconds =>
-              (tactic_timeout := tactic_timeout_value "--tactic-timeout" seconds; tactic_timeout_set := true))
-        | _ =>
-            if String.isPrefix "--" arg then raise Error ("unknown build option: " ^ arg)
-            else Options.Keep ()
-    val ((), targets) = Options.split_options parse () args
-  in
-    ({dry_run = !dry_run, watch = !watch, force = !force, use_cache = !use_cache,
-      verify_cache = true, no_stat_cache = !no_stat_cache, skip_checkpoints = !skip_checkpoints,
-      no_checkpoint_saves = !no_checkpoint_saves, checkpoint_seconds = checkpoint_seconds,
-      fail_fast = !fail_fast, all_checkpoints = !all_checkpoints,
-      proof_steps = !proof_steps, new_ir = !new_ir, proof_scope = !proof_scope,
-      tactic_timeout = !tactic_timeout, tactic_timeout_set = !tactic_timeout_set,
-      heavy_tactic_timeout = heavy_tactic_timeout, trace_steps = !trace_steps,
-      repl_on_failure = !repl_on_failure, retain_debug_artifacts = !retain_debug_artifacts,
-      warn_unreachable = !warn_unreachable, emit_output_hashes = !emit_output_hashes,
-      allow_cache_timeout_discrepancy = !allow_cache_timeout_discrepancy,
-      promote_preload = false, check_only = !check_only}, targets)
-  end
-
-(* All prebuilds reuse entries without proof steps. Check moves large preloads out of
-   the counted heap without keeping the checkpoints that session and heap commands use. *)
-fun prebuild_request {for_check} targets =
-  ({dry_run = false, watch = false, force = HolbuildBuildExecProofSetup.ForceNone,
-    use_cache = true, verify_cache = true, no_stat_cache = false,
-    skip_checkpoints = for_check, no_checkpoint_saves = false, checkpoint_seconds = HolbuildBuildExecProofSetup.default_checkpoint_seconds,
-    fail_fast = false, all_checkpoints = false, proof_steps = false, new_ir = false,
-    proof_scope = HolbuildTacticTimeoutPolicy.ProofRoot,
-    tactic_timeout = NONE, tactic_timeout_set = false, heavy_tactic_timeout = NONE,
-    trace_steps = false, repl_on_failure = false, retain_debug_artifacts = false,
-    warn_unreachable = false, emit_output_hashes = false,
-    allow_cache_timeout_discrepancy = false, promote_preload = for_check, check_only = false},
-   targets)
 
 fun has_suffix suffix s =
   let
@@ -233,12 +102,12 @@ fun warn_unreachable_root_scripts resolution project index plan =
     case unreachable of
         [] => ()
       | _ =>
-        (warn (Int.toString (length unreachable) ^
+        (HolbuildBuildExecBase.warn (Int.toString (length unreachable) ^
                " discoverable theory script(s) are not reachable from build.roots");
-         List.app (fn source => warn ("  unreachable: " ^ describe source))
+         List.app (fn source => HolbuildBuildExecBase.warn ("  unreachable: " ^ describe source))
                   (take (limit, unreachable));
          if length unreachable > limit then
-           warn ("  ... " ^ Int.toString (length unreachable - limit) ^ " more")
+           HolbuildBuildExecBase.warn ("  ... " ^ Int.toString (length unreachable - limit) ^ " more")
          else ())
   end
 
@@ -475,7 +344,7 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
     val _ =
       if proof_scope = HolbuildTacticTimeoutPolicy.ProofAll andalso
          (force <> HolbuildBuildExec.ForceAll orelse use_cache) then
-        warn "proof-scope=all only checks actions that execute; up-to-date and cache-restored actions are not checked; use --force=full --no-cache for a full audit"
+        HolbuildBuildExecBase.warn "proof-scope=all only checks actions that execute; up-to-date and cache-restored actions are not checked; use --force=full --no-cache for a full audit"
       else ()
     val stat_cache = begin_stat_cache project no_stat_cache
     fun build_options_for index entry_plan plan force_targets checkpoint_targets check_only_targets =
@@ -809,60 +678,12 @@ fun build_once_with_prepared tc = build_once_with_prepared_mode BuildTargets tc
 
 fun build_once tc cli_jobs parsed = build_once_with_prepared tc cli_jobs NONE parsed
 
-fun split_tool_cache_flag args =
-  let
-    fun set_up name =
-      if HolbuildBuildExec.plain_file_name name then
-        let val dir = OS.Path.concat (HolbuildBuildExec.cache_root (), "tool-cache/" ^ name)
-        in
-          HolbuildBuildExec.ensure_dir dir;
-          HolbuildBuildExec.tool_cache_name := SOME name;
-          HolbuildBuildExec.tool_cache_dir := SOME (OS.FileSys.fullPath dir)
-        end
-      else raise Error ("--tool-cache NAME takes letters, digits, '.', '_' and '-', not " ^
-                        HolbuildHash.quote name)
-    fun parse () ("--tool-cache", NONE, _) = Options.ReadValue ("--tool-cache requires NAME", set_up)
-      | parse () _ = Options.Keep ()
-  in
-    #2 (Options.split_options parse () args)
-  end
-
-fun split_scratch_input_flag args =
-  let
-    fun add file =
-      let val path = OS.FileSys.fullPath file
-                     handle OS.SysErr _ => raise Error ("--scratch-input: no file " ^ HolbuildHash.quote file)
-      in
-        (* A FIFO or device would read differently for the hash, the
-           upload and each child. *)
-        if not (Posix.FileSys.ST.isReg (Posix.FileSys.stat path)) then
-          raise Error ("--scratch-input takes a regular file, not " ^ HolbuildHash.quote file)
-        else
-          let val files = !HolbuildBuildExec.scratch_input_files @ [path]
-          in
-            (* Children get the paths joined by ":". *)
-            case List.find (fn file => CharVector.exists (fn c => c = #":") file) files of
-                SOME file =>
-                  if null (tl files) then ()
-                  else raise Error ("--scratch-input given more than once takes no path with \":\": " ^
-                                    HolbuildHash.quote file)
-              | NONE => ();
-            HolbuildBuildExec.scratch_input_files := files;
-            HolbuildBuildExec.scratch_input_paths := files
-          end
-      end
-    fun parse () ("--scratch-input", NONE, _) = Options.ReadValue ("--scratch-input requires FILE", add)
-      | parse () _ = Options.Keep ()
-  in
-    #2 (Options.split_options parse () args)
-  end
-
 fun action_spec_command tc cli_jobs args =
   let
     val upload = ref false
     val args = Options.split_switches [("--upload", upload), ("--remote-only", ref false)] args
     val parsed as ({dry_run, watch, repl_on_failure, ...}, _) =
-      split_flags (split_scratch_input_flag (split_tool_cache_flag args))
+      BuildOptions.split_flags (BuildOptions.split_action_operands args)
     val _ =
       if dry_run orelse watch orelse repl_on_failure then
         raise Error "action-spec does not run builds: remove --dry-run, --watch and --repl-on-failure"
@@ -871,24 +692,8 @@ fun action_spec_command tc cli_jobs args =
     build_once_with_prepared_mode (ExportActionSpecs {upload = !upload}) tc cli_jobs NONE parsed
   end
 
-fun run_action_build_flags args =
-  let
-    val parsed as ({dry_run, watch, trace_steps, repl_on_failure, use_cache, check_only,
-                   tactic_timeout_set, heavy_tactic_timeout, proof_scope, new_ir, ...}, _) =
-      split_flags args
-  in
-    if dry_run orelse watch orelse trace_steps orelse repl_on_failure orelse check_only then
-      raise Error "run-action does not run builds: remove --dry-run, --watch, --trace-steps, --repl-on-failure and --check-only"
-    else if not use_cache then
-      raise Error "run-action: a run's context comes from the cache, so --no-cache can't apply"
-    else if tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse
-            proof_scope = HolbuildTacticTimeoutPolicy.ProofAll orelse new_ir then
-      raise Error "run-action does not check proof steps: remove --tactic-timeout, --heavy-tactic-timeout, --proof-scope=all and --new-ir"
-    else parsed
-  end
-
 fun run_action_command tc cli_jobs args =
-  let val (mode, parsed) = HolbuildCliRunAction.parse run_action_build_flags tc args
+  let val (mode, parsed) = HolbuildCliRunAction.parse tc args
   in build_once_with_prepared_mode (RunAction mode) tc cli_jobs NONE parsed end
 
 fun build_iteration_error_message exn =
@@ -930,7 +735,7 @@ fun current_watch_state resolution previous_paths =
   handle exn =>
     case (build_iteration_error_message exn, previous_paths) of
         (SOME msg, SOME watch_set) =>
-          (warn ("could not recompute watch set: " ^ msg);
+          (HolbuildBuildExecBase.warn ("could not recompute watch set: " ^ msg);
            {prepared = NONE, watch_set = watch_set})
       | (SOME msg, NONE) => raise Error ("could not compute watch set: " ^ msg)
       | (NONE, _) => raise exn
@@ -945,7 +750,7 @@ fun build_watch tc cli_jobs parsed =
        build_once_with_prepared tc cli_jobs prepared parsed; ())
       handle exn =>
         case build_iteration_error_message exn of
-            SOME msg => warn ("build failed: " ^ msg)
+            SOME msg => HolbuildBuildExecBase.warn ("build failed: " ^ msg)
           | NONE => raise exn
     fun loop previous_paths =
       let
@@ -957,9 +762,9 @@ fun build_watch tc cli_jobs parsed =
         val {prepared = _, watch_set} = current_watch_state resolution (SOME previous)
         val _ =
           if HolbuildWatch.snapshot watch_set <> before then
-            warn "project inputs changed during the build; rebuilding"
+            HolbuildBuildExecBase.warn "project inputs changed during the build; rebuilding"
           else
-            (warn ("watching " ^ Int.toString (length (#paths watch_set)) ^
+            (HolbuildBuildExecBase.warn ("watching " ^ Int.toString (length (#paths watch_set)) ^
                    " project path(s); waiting for changes");
              HolbuildWatch.wait_for_change watch_set)
       in
@@ -969,63 +774,16 @@ fun build_watch tc cli_jobs parsed =
     loop NONE
   end
 
-fun split_remote_exec_flags args =
-  let
-    fun parse (state as (url, remote_only, detach, attach)) (name, value, _) =
-      case (name, value) of
-          ("--remote-exec", NONE) =>
-            Options.read_operand "--remote-exec requires URL" (fn text => (SOME text, remote_only, detach, attach))
-        | ("--remote-only", NONE) => Options.Consume (url, true, detach, attach)
-        | ("--detach", NONE) => Options.Consume (url, remote_only, true, attach)
-        | ("--attach", NONE) =>
-            Options.read_operand "--attach requires BATCH-ID" (fn text => (url, remote_only, detach, SOME text))
-        | _ => Options.Keep state
-    val ((url, remote_only, detach, attach), rest) =
-      Options.split_options parse (NONE, false, false, NONE) args
-  in
-    ({url = url, remote_only = remote_only, detach = detach, attach = attach}, rest)
-  end
-
-fun split_build_priority args =
-  let
-    fun parse value =
-      if size value > 0 andalso List.all Char.isDigit (String.explode value) then
-        (case Int.fromString value of
-             SOME n => if n <= 2147483647 then n else raise Error "--priority must be between 0 and 2147483647"
-           | NONE => raise Error "--priority must be between 0 and 2147483647")
-      else raise Error ("invalid --priority: " ^ value ^ "; expected an integer between 0 and 2147483647")
-  in
-    Options.split_value "--priority" "--priority requires an integer between 0 and 2147483647" (SOME o parse) NONE args
-  end
-
-(* --speculative-loading[=N]: how many theories of a batch may load ahead of
-   their parents at a time. *)
-fun split_speculative_loading args =
-  let
-    fun parse value =
-      (* Two digits at most, so Int.fromString can't overflow. *)
-      case if size value <= 2 andalso List.all Char.isDigit (String.explode value) then Int.fromString value else NONE of
-          SOME n =>
-            if n >= 1 andalso n <= 64 then n
-            else raise Error ("invalid --speculative-loading: " ^ value ^ "; expected an integer between 1 and 64")
-        | NONE => raise Error ("invalid --speculative-loading: " ^ value ^ "; expected an integer between 1 and 64")
-    fun option _ ("--speculative-loading", NONE, _) = Options.Consume (SOME 16)
-      | option _ ("--speculative-loading", SOME value, _) = Options.Consume (SOME (parse value))
-      | option cap _ = Options.Keep cap
-  in
-    Options.split_options option NONE args
-  end
-
 fun build tc cli_jobs args =
   let
     val _ = HolbuildDiagnosticLimits.validate ()
-    val (batch_priority, args) = split_build_priority args
+    val (batch_priority, args) = BuildOptions.split_build_priority args
     val priority = Option.getOpt (batch_priority, 0)
-    val (speculative_loading, args) = split_speculative_loading args
-    val args = split_scratch_input_flag (split_tool_cache_flag args)
-    val ({url, remote_only, detach, attach}, args) = split_remote_exec_flags args
+    val (speculative_loading, args) = BuildOptions.split_speculative_loading args
+    val args = BuildOptions.split_action_operands args
+    val ({url, remote_only, detach, attach}, args) = BuildOptions.split_remote_exec_flags args
     val parsed as ({dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves, ...}, _) =
-      split_flags args
+      BuildOptions.split_flags args
     (* Automatic GC evicts and reindexes checkpoints, which a build under
        --no-checkpoint-saves leaves as they were. *)
     val gc_after = not dry_run andalso not no_checkpoint_saves
@@ -1154,27 +912,6 @@ fun parse_export_args args =
 fun root_package_name project =
   HolbuildProject.package_name (HolbuildProject.project_package project)
 
-fun default_build_options trknl project index entry_plan plan =
-    {use_cache = true,
-     verify_cache = true,
-     force = HolbuildBuildExec.ForceNone,
-     force_targets = [], checkpoint_targets = [], check_only_targets = [],
-     skip_checkpoints = false, no_checkpoint_saves = false, checkpoint_seconds = HolbuildBuildExec.default_checkpoint_seconds,
-     proof_steps = true,
-     new_ir = true,
-     proof_scope = HolbuildTacticTimeoutPolicy.ProofRoot,
-     heavy_tactic_timeout = NONE,
-     node_tactic_timeouts =
-       HolbuildTacticTimeoutPolicy.replace_timeouts
-         (default_node_timeouts HolbuildTacticTimeoutPolicy.ProofRoot project index entry_plan plan)
-         (HolbuildTacticTimeoutPolicy.theory_timeouts project index plan),
-     trace_steps = false,
-     repl_on_failure = false,
-     emit_output_hashes = false,
-     allow_cache_timeout_discrepancy = false,
-     trknl = trknl,
-     restore_only = false, fail_fast = false, all_checkpoints = false, promote_preload = false}
-
 (* Input keys a plain `holbuild build` uses for PLAN's nodes; they name the
    cache entries and checkpoints that build leaves behind. *)
 fun default_build_input_keys tc project index components plan =
@@ -1186,31 +923,17 @@ fun default_build_input_keys tc project index components plan =
       else SOME (timed_phase "entry_timeout.plan"
                    (fn () => HolbuildBuildPlan.plan_targets components (#holdir tc) index explicit_entry_targets))
     val action_toolchain_key = HolbuildToolchain.action_toolchain_key tc HolbuildToolchain.toolchain_key
-    val options = default_build_options (HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc)) project index entry_plan plan
+    val trknl = HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc)
+    val node_tactic_timeouts =
+      HolbuildTacticTimeoutPolicy.replace_timeouts
+        (default_node_timeouts HolbuildTacticTimeoutPolicy.ProofRoot project index entry_plan plan)
+        (HolbuildTacticTimeoutPolicy.theory_timeouts project index plan)
+    val options = BuildOptions.execution_defaults
+      {proof_steps = true, node_tactic_timeouts = node_tactic_timeouts, trknl = trknl}
   in
-    HolbuildBuildPlan.input_keys (HolbuildBuildExec.build_config_lines_for_node options project) action_toolchain_key plan
+    HolbuildBuildPlan.input_keys (HolbuildBuildExecTheoryActions.build_config_lines_for_node options project)
+      action_toolchain_key plan
   end
-
-(* Heaps and executables build their ancestors plain: proof steps and their
-   tactic timeouts are checked by build, and a timeout-free request can reuse
-   any cached theory, including ones from build --skip-proof-steps. *)
-fun heap_build_options trknl =
-  {use_cache = true,
-   verify_cache = true,
-   force = HolbuildBuildExec.ForceNone,
-   force_targets = [], checkpoint_targets = [], check_only_targets = [],
-   skip_checkpoints = false, no_checkpoint_saves = false, checkpoint_seconds = HolbuildBuildExec.default_checkpoint_seconds,
-   proof_steps = false,
-   new_ir = false,
-   proof_scope = HolbuildTacticTimeoutPolicy.ProofRoot,
-   node_tactic_timeouts = HolbuildTacticTimeoutPolicy.no_timeouts,
-   heavy_tactic_timeout = NONE,
-   trace_steps = false,
-   repl_on_failure = false,
-   emit_output_hashes = false,
-   allow_cache_timeout_discrepancy = false,
-   trknl = trknl,
-   restore_only = false, fail_fast = false, all_checkpoints = false, promote_preload = false}
 
 fun theory_node node =
   #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript
@@ -1361,22 +1084,9 @@ fun write_export_metadata {path, archive_path, targets, action_count, metadata, 
                                               has_cache = has_cache,
                                               has_package = has_package})
 
-fun split_remote_prebuild_flags command args =
-  let
-    val ({url, remote_only, detach, attach}, rest) = split_remote_exec_flags args
-    val _ =
-      if detach orelse Option.isSome attach then
-        raise Error (command ^ " does not support --detach or --attach")
-      else if not (Option.isSome url) andalso remote_only then
-        raise Error "--remote-only needs --remote-exec URL"
-      else ()
-  in
-    ({url = url, remote_only = remote_only}, rest)
-  end
-
 fun export_archive tc jobs args =
   let
-    val ({url, remote_only}, args) = split_remote_prebuild_flags "export" args
+    val ({url, remote_only}, args) = BuildOptions.split_remote_prebuild_flags "export" args
     val ExportArgs {build_first, mode, output, metadata_out, targets = requested_targets} = parse_export_args args
     val _ =
       if Option.isSome url andalso not build_first then
@@ -1543,7 +1253,7 @@ fun heap_named project command target =
 
 fun build_heap_kind tc cli_jobs command args =
   let
-    val ({url, remote_only}, args) = split_remote_prebuild_flags command args
+    val ({url, remote_only}, args) = BuildOptions.split_remote_prebuild_flags command args
     val target =
       case args of
           [target] => target
@@ -1564,7 +1274,7 @@ fun build_heap_kind tc cli_jobs command args =
               build_once_with_prepared_mode
                 (RemoteExec {url = u, remote_only = remote_only, detach = false, attach = NONE, priority = 0,
                           speculative_loading = NONE})
-                tc cli_jobs NONE (prebuild_request {for_check = false} objects)
+                tc cli_jobs NONE (BuildOptions.prebuild_request {for_check = false} objects)
             end
     fun execute_heap () =
       let
@@ -1586,8 +1296,11 @@ fun build_heap_kind tc cli_jobs command args =
         val toolchain_key = timed_phase "toolchain.key" (fn () => HolbuildToolchain.toolchain_key tc)
         val output_path = HolbuildProject.abs_under (#root project) output
         fun build_plan plan =
-          HolbuildBuildExec.build (heap_build_options (HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc)))
-                                 tc project plan toolchain_key jobs
+          HolbuildBuildExecScheduling.build
+            (BuildOptions.execution_defaults
+               {proof_steps = false, node_tactic_timeouts = HolbuildTacticTimeoutPolicy.no_timeouts,
+                trknl = HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc)})
+            tc project plan toolchain_key jobs
         val {index, components, plan} = plan_heap ()
         fun observe plan = if Option.isSome url then () else HolbuildCommandSummary.observe_plan project plan
         val plan =
@@ -1836,7 +1549,7 @@ fun run_hol_with runner tc cli_jobs subcommand args =
                  [] => NoFrom
                | scripts => FromScripts scripts)
   in
-    if HolbuildToolchain.success (run_hol_status runner tc cli_jobs build_mode (prebuild_request {for_check = false}) true run_from subcommand user_args) then ()
+    if HolbuildToolchain.success (run_hol_status runner tc cli_jobs build_mode (BuildOptions.prebuild_request {for_check = false}) true run_from subcommand user_args) then ()
     else raise Error ("hol " ^ subcommand ^ " failed")
   end
 
@@ -2052,7 +1765,7 @@ fun with_check_targets tc cli_jobs build_mode theories inspect =
     val {index, ...} = prepare_source_index "check" (resolution_for_toolchain tc) project
     val logical_names = map (#logical_name o HolbuildCliExecutionPlan.find_theory_source "check" index) theories
     val targets = HolbuildBuildPlan.unique_strings logical_names
-    val _ = build_once_with_prepared_mode build_mode tc cli_jobs NONE (prebuild_request {for_check = true} targets)
+    val _ = build_once_with_prepared_mode build_mode tc cli_jobs NONE (BuildOptions.prebuild_request {for_check = true} targets)
     val project = timed_phase "check.project.rediscover" load_project
     val {index, components} = prepare_source_index "check" (resolution_for_toolchain tc) project
   in
@@ -2080,7 +1793,7 @@ fun run_check_script tc cli_jobs build_mode theories make_script =
     fun cleanup () = OS.FileSys.remove script_path handle OS.SysErr _ => ()
     val status =
       (* A run heap may hold an older copy of the theory, which load would keep. *)
-      run_hol_status HolbuildToolchain.run_reserved tc cli_jobs build_mode (prebuild_request {for_check = true}) false from "run" [script_path]
+      run_hol_status HolbuildToolchain.run_reserved tc cli_jobs build_mode (BuildOptions.prebuild_request {for_check = true}) false from "run" [script_path]
       handle e => (cleanup (); raise e)
   in
     cleanup ();
@@ -2162,7 +1875,7 @@ fun check_stored_data tc cli_jobs build_mode selections {project, index, compone
   let
     val run_loads = #run_loads project
     val _ = if null run_loads then () else
-      build_once_with_prepared_mode build_mode tc cli_jobs NONE (prebuild_request {for_check = true} run_loads)
+      build_once_with_prepared_mode build_mode tc cli_jobs NONE (BuildOptions.prebuild_request {for_check = true} run_loads)
     val hol = hol_package_id tc project
     val bypass_findings = kernel_bypass_findings tc hol components index logical_names
     val sources = List.filter HolbuildNames.is_theory_source index
@@ -2262,7 +1975,7 @@ fun check_fingerprint tc cli_jobs build_mode selectors =
 
 fun check_command tc cli_jobs args =
   let
-    val ({url, remote_only}, args) = split_remote_prebuild_flags "check" args
+    val ({url, remote_only}, args) = BuildOptions.split_remote_prebuild_flags "check" args
     val selectors =
       case args of
           "--fingerprint" :: rest => rest

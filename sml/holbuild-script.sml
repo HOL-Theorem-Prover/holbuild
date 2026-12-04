@@ -165,6 +165,7 @@ use "sml/remote/build_recovery.sml";
 use "sml/remote/build.sml";
 use "sml/cli/help.sml";
 use "sml/cli/options.sml";
+use "sml/cli/build_options.sml";
 use "sml/cli/gc.sml";
 use "sml/cli/exec_action.sml";
 use "sml/cli/execution_plan.sml";
