@@ -21,15 +21,14 @@ fun group_tokens package =
   map (fn group => "@" ^ HolbuildProject.group_name group)
     (HolbuildProject.package_groups package)
 
-fun heap_kind_matches "heap" HolbuildProject.HeapImage = true
-  | heap_kind_matches "executable" (HolbuildProject.ExecutableImage _) = true
-  | heap_kind_matches _ _ = false
+fun heap_kind_name HolbuildProject.HeapImage = "heap"
+  | heap_kind_name (HolbuildProject.ExecutableImage _) = "executable"
 
 (* The names of the heaps the heap or executable command builds. *)
 fun heap_names command heaps =
   List.mapPartial
     (fn HolbuildProject.Heap {name, kind, ...} =>
-        if heap_kind_matches command kind then SOME name else NONE)
+        if heap_kind_name kind = command then SOME name else NONE)
     heaps
 
 end

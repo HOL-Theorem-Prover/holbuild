@@ -418,8 +418,7 @@ fun run tc cli_jobs args =
         | NONE => ()
     val build_mode =
       case url of
-          SOME u => Build.RemoteExec {url = u, remote_only = remote_only, detach = false, attach = NONE, priority = 0,
-                          speculative_loading = NONE}
+          SOME u => Build.remote_prebuild_mode u remote_only
         | NONE => Build.BuildTargets
   in
     case args of

@@ -53,6 +53,10 @@ datatype build_mode =
   | RunAction of HolbuildCliRunAction.mode
   | RemoteExec of HolbuildRemoteBuild.request
 
+fun remote_prebuild_mode url remote_only =
+  RemoteExec {url = url, remote_only = remote_only, detach = false, attach = NONE, priority = 0,
+              speculative_loading = NONE}
+
 fun default_node_timeouts proof_scope (project : HolbuildProject.t) index entry_plan plan =
   let
     val timeout = Option.getOpt (#build_tactic_timeout project, SOME 2.5)

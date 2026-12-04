@@ -2,7 +2,6 @@ structure HolbuildCommands =
 struct
 
 structure Options = HolbuildCliOptions
-structure BuildOptions = HolbuildCliBuildOptions
 structure Build = HolbuildCliBuild
 structure Project = HolbuildCliProjectContext
 exception Error = Options.Error
@@ -77,128 +76,6 @@ fun context (tc : HolbuildToolchain.t) =
     HolbuildProject.describe_with resolution project
   end
 
-fun timed_phase name f = HolbuildToolchain.time_phase name f
-
-fun clean_targets args =
-  let
-    val project = timed_phase "project.discover" Project.load
-    val _ = if null args then raise Error "usage: holbuild clean THEORY..." else ()
-    val _ = Project.reject_object_targets args
-    fun execute_clean () =
-      let
-        val _ = Project.reset_extra_output_roots HolbuildProject.standard_resolution project
-        val {index, components} = Project.prepare_source_index "clean"
-                                  HolbuildProject.standard_resolution project
-        val args = HolbuildSourceIndex.resolve_path_targets index args
-        val plan = timed_phase "build.plan"
-                     (fn () => HolbuildBuildPlan.plan_targets components "" index args)
-        fun target_nodes target =
-          case HolbuildBuildPlan.lookup plan target of
-              [] => raise Error ("unknown clean target: " ^ target)
-            | matches => matches
-        fun require_theory node =
-          case #kind (HolbuildBuildPlan.source_of node) of
-              HolbuildSourceIndex.TheoryScript => node
-            | _ => raise Error ("clean only supports theory targets: " ^ HolbuildBuildPlan.logical_name node)
-        val nodes = List.concat (map target_nodes args)
-        val theory_nodes = map require_theory nodes
-        val _ = List.app (HolbuildBuildExec.clean_theory_node project plan) theory_nodes
-        val _ = List.app (fn node => print ("cleaned " ^ HolbuildBuildPlan.logical_name node ^ "\n")) theory_nodes
-        val _ = print "note: subsequent builds may restore cleaned targets from the global cache; use `holbuild build --no-cache TARGET...` to force a local rebuild\n"
-      in
-        ()
-      end
-  in
-    HolbuildBuildExec.with_project_lock project "clean" execute_clean
-  end
-
-fun heap_kind_name HolbuildProject.HeapImage = "heap"
-  | heap_kind_name (HolbuildProject.ExecutableImage _) = "executable"
-
-val heap_kind_matches = HolbuildNames.heap_kind_matches
-
-fun heap_named project command target =
-  let
-    fun matches (HolbuildProject.Heap {name, ...}) = name = target
-  in
-    case List.find matches (#heaps project) of
-        SOME (heap as HolbuildProject.Heap {kind, ...}) =>
-        if heap_kind_matches command kind then heap
-        else raise Error (target ^ " is a " ^ heap_kind_name kind ^ " target, not a " ^ command ^ " target")
-      | NONE =>
-          raise Error ("unknown " ^ command ^ " target: " ^ target ^
-                       HolbuildSuggest.did_you_mean target
-                         (HolbuildNames.heap_names command (#heaps project)))
-  end
-
-fun build_heap_kind tc cli_jobs command args =
-  let
-    val ({url, remote_only}, args) = BuildOptions.split_remote_prebuild_flags command args
-    val target =
-      case args of
-          [target] => target
-        | _ => raise Error ("usage: holbuild " ^ command ^ " NAME")
-    val project = timed_phase "project.discover" Project.load
-    val jobs = Project.effective_jobs project cli_jobs
-    val _ = HolbuildDependencies.set_analyser_jobs jobs
-    val _ =
-      case url of
-          NONE => ()
-        | SOME u =>
-            let
-              val HolbuildProject.Heap {objects, ...} = heap_named project command target
-              val {index, ...} = Project.prepare_source_index "heap" (Project.resolution_for_toolchain tc) project
-              val expanded = HolbuildSourceIndex.expand_group_tokens index (HolbuildProject.project_package project) objects
-              val _ = if null expanded then raise Error (command ^ " target has no objects: " ^ target) else ()
-            in
-              Build.prebuild
-                (Build.RemoteExec {url = u, remote_only = remote_only, detach = false, attach = NONE, priority = 0,
-                          speculative_loading = NONE})
-                tc cli_jobs (BuildOptions.prebuild_request {for_check = false} objects)
-            end
-    fun execute_heap () =
-      let
-        val HolbuildProject.Heap {output, objects, kind, ...} = heap_named project command target
-        fun plan_heap () =
-          let
-            val {index, components} = Project.prepare_source_index "heap"
-                                      (Project.resolution_for_toolchain tc) project
-            val objects = HolbuildSourceIndex.expand_group_tokens index (HolbuildProject.project_package project) objects
-            val _ = if null objects then raise Error (command ^ " target has no objects: " ^ target) else ()
-            val plan = timed_phase "build.plan" (fn () => HolbuildBuildPlan.plan_targets components (#holdir tc) index objects)
-            (* Unused without proof steps, but resolved so invalid configuration is
-               reported here as it is by build. *)
-            val _ = HolbuildTacticTimeoutPolicy.theory_timeouts project index plan
-          in
-            {index = index, components = components, plan = plan}
-          end
-        val _ = Project.reset_extra_output_roots (Project.resolution_for_toolchain tc) project
-        val toolchain_key = timed_phase "toolchain.key" (fn () => HolbuildToolchain.toolchain_key tc)
-        val output_path = HolbuildProject.abs_under (#root project) output
-        fun build_plan plan =
-          HolbuildBuildExecScheduling.build
-            (BuildOptions.execution_defaults
-               {proof_steps = false, node_tactic_timeouts = HolbuildTacticTimeoutPolicy.no_timeouts,
-                trknl = HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc)})
-            tc project plan toolchain_key jobs
-        val {index, components, plan} = plan_heap ()
-        fun observe plan = if Option.isSome url then () else HolbuildCommandSummary.observe_plan project plan
-        val plan =
-          (if Project.build_generated_source_owners build_plan components (#holdir tc) index plan then #plan (plan_heap ())
-           else plan) handle e => (observe plan; raise e)
-        val _ = observe plan
-      in
-        build_plan plan;
-        HolbuildBuildExec.export_heap tc project plan output_path kind
-      end
-  in
-    HolbuildBuildExec.with_project_lock project (command ^ " " ^ target) execute_heap;
-    HolbuildCliGc.automatic (fn () => SOME project)
-  end
-
-fun build_heap tc cli_jobs args = build_heap_kind tc cli_jobs "heap" args
-fun build_executable tc cli_jobs args = build_heap_kind tc cli_jobs "executable" args
-
 fun reject_json command =
   if HolbuildStatus.json_mode () then
     raise Error ("--json does not support " ^ command ^ " yet")
@@ -210,9 +87,9 @@ fun dispatch tc jobs args =
     | "execution-plan" :: rest => (reject_json "execution-plan"; HolbuildCliExecutionPlan.run Project.load tc rest)
     | "check" :: rest => (reject_json "check"; HolbuildCliCheck.run tc jobs rest)
     | "build" :: rest => Build.run tc jobs rest
-    | "clean" :: rest => (reject_json "clean"; clean_targets rest)
-    | "heap" :: rest => (reject_json "heap"; build_heap tc jobs rest)
-    | "executable" :: rest => (reject_json "executable"; build_executable tc jobs rest)
+    | "clean" :: rest => (reject_json "clean"; HolbuildCliArtifact.clean rest)
+    | "heap" :: rest => (reject_json "heap"; HolbuildCliArtifact.build_image tc jobs "heap" rest)
+    | "executable" :: rest => (reject_json "executable"; HolbuildCliArtifact.build_image tc jobs "executable" rest)
     | "run" :: rest => (reject_json "run"; HolbuildCliSession.run tc jobs rest)
     | "repl" :: rest => (reject_json "repl"; HolbuildCliSession.repl tc jobs rest)
     | "export" :: rest => (reject_json "export"; HolbuildCliArchive.export tc jobs rest)

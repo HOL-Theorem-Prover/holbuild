@@ -215,8 +215,7 @@ fun run_hol_with runner tc cli_jobs subcommand args =
     val ({from, url, remote_only}, user_args) = split_run_options args
     val build_mode =
       case url of
-          SOME url => Build.RemoteExec {url = url, remote_only = remote_only, detach = false, attach = NONE, priority = 0,
-                          speculative_loading = NONE}
+          SOME url => Build.remote_prebuild_mode url remote_only
         | NONE =>
             if remote_only then raise Error "--remote-only needs --remote-exec URL"
             else Build.BuildTargets

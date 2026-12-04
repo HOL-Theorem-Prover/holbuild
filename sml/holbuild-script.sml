@@ -175,6 +175,7 @@ use "sml/cli/build.sml";
 use "sml/cli/archive.sml";
 use "sml/cli/session.sml";
 use "sml/cli/check.sml";
+use "sml/cli/artifact.sml";
 use "sml/commands.sml";
 use "sml/cli/complete.sml";
 
