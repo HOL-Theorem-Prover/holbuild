@@ -37,7 +37,8 @@ if [[ $(uname -s) == Linux ]]; then
   run_exec_action_in_worker_dir eviction "$spec"
   expect_exec_action eviction 0 "status=built"
   rm "$cache/actions/$key/manifest" "$remote_root/ac/$remote_key"
-  gate=$control/action-put-2-after
+  prior_puts=$(grep -c '^PUT /ac/' "$tmpdir/server/requests.log")
+  gate=$control/action-put-$((prior_puts + 1))-after
   lock=$cache/action-locks/${key:0:2}/$key.lock
   commit_lock=$cache/action-locks/commit.lock
   write_gate=$tmpdir/publication
