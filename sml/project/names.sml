@@ -11,9 +11,10 @@ val command_names =
 fun target_names (sources : HolbuildSourceIndex.source list) =
   map #logical_name sources
 
-fun theory_names (sources : HolbuildSourceIndex.source list) =
-  map #logical_name
-    (List.filter (fn source => #kind source = HolbuildSourceIndex.TheoryScript) sources)
+fun is_theory_source (source : HolbuildSourceIndex.source) =
+  #kind source = HolbuildSourceIndex.TheoryScript
+
+fun theory_names sources = map #logical_name (List.filter is_theory_source sources)
 
 (* The @NAME tokens that select a group of package's sources. *)
 fun group_tokens package =
