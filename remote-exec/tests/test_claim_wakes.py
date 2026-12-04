@@ -1,15 +1,92 @@
 """Normal and ahead-only work have separate wake generations."""
 
 import asyncio
+from collections import Counter
 
 import httpx
 import pytest
+import sqlalchemy as sa
 
 from remote_exec import coordinator as coordinator_module
-from remote_exec.coordinator import ClaimCtx, Coordinator, _claim_rank
+from remote_exec.coordinator import Claim, ClaimCtx, Coordinator, _claim_rank
+from remote_exec.formats import parse_batch
 from helpers import (
-    FakeCache, ac_key, backdate_leases, claim_named, complete, complete_built, input_key, result, submit, wait_until,
+    FakeCache, ac_key, backdate_leases, batch_text, claim_named, complete, complete_built, input_key, result,
+    submit, wait_until,
 )
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("submit", {"first": 2, "second": 2}),
+        ("complete", {"first": 2, "second": 2}),
+        ("scale", {"first": 2, "second": 2}),
+        ("queue", {"first": 2, "second": 2}),
+        ("submit", {"first": 1}),
+    ],
+)
+async def test_a_ready_wave_wakes_only_the_hosts_needed_before_the_first_lease(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, monkeypatch: pytest.MonkeyPatch,
+    source: str, expected: dict[str, int],
+) -> None:
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
+    coordinator.settings.warm_workers = 0
+    coordinator.settings.run_slots = 0
+    coordinator.settings.claim_ranking_seconds = 3600
+    builds = [f"child-{i}" for i in range(sum(expected.values()))]
+    if source == "complete":
+        async with coordinator.engine.begin() as conn:
+            await conn.execute(
+                sa.text("INSERT INTO peak_hints (package, theory, profile, peak_rss_mb) "
+                        "SELECT 'pkg', t, 'default', 2000 FROM unnest(CAST(:builds AS text[])) t"),
+                {"builds": builds},
+            )
+        await submit(http, ["parent", *builds], [(name, "parent") for name in builds])
+        parent = await claim_named(http, "parent")
+    tiers = ["high", "standard"]
+    workers = [(host, f"{host}-{slot}") for host, slots in [("tail", 1), ("second", 2), ("first", 2)]
+               for slot in range(slots)]
+    for host, worker in workers:
+        coordinator.report_worker(host, worker, tiers)
+    tasks: list[asyncio.Task[Claim | None]] = []
+    try:
+        for host, worker in workers:
+            tasks.append(asyncio.create_task(coordinator.claim(tiers, worker, 30, host_id=host)))
+            await wait_until(lambda: len(coordinator.claim_waiters) == len(tasks), 5)
+        waiters = coordinator.claim_waiters.copy()
+        claim = coordinator._claim
+        let_claim = asyncio.Event()
+
+        # A lease can itself forward a wake. Hold claims until we have observed initial dispatch.
+        async def parked_claim(tiers: list[str], ctx: ClaimCtx, *rest: object) -> tuple[Claim | None, float | None]:
+            await let_claim.wait()
+            return await claim(tiers, ctx, *rest)
+
+        monkeypatch.setattr(coordinator, "_claim", parked_claim)
+        ahead_changes = coordinator.ahead_changes
+        if source == "complete":
+            await complete_built(http, cache, parent, "parent")
+        elif source == "submit":
+            await submit(http, builds)
+        else:
+            peer = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+            await peer.submit(parse_batch(batch_text(builds)), "default")
+            assert not any(wake.done() for _, _, wake, _ in waiters)
+            if source == "scale":
+                await coordinator.scale()
+            else:
+                await coordinator.queue()
+        assert Counter(rank.host_id for _, rank, wake, _ in waiters if wake.done()) == expected
+        assert coordinator.ahead_changes == ahead_changes
+        let_claim.set()
+        dispatched = [task for task, (_, _, wake, _) in zip(tasks, waiters, strict=True) if wake.done()]
+        claims = await asyncio.wait_for(asyncio.gather(*dispatched), 5)
+        assert {claimed.theory for claimed in claims if claimed is not None} == {f"pkg:{name}" for name in builds}
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @pytest.mark.parametrize("ahead", [False, True])

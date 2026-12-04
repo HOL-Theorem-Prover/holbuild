@@ -1855,15 +1855,13 @@ class Coordinator:
         self.no_runs.clear()
         self.runs_changed += 1
 
-    def _forget_rankings(self, batch_id: UUID, tiers: set[str]) -> None:
-        """Drop the rankings that would pass over actions of ``tiers`` made ready in ``batch_id``: those that didn't
-        have it with a ready action of one of them, or have since found it without one. Rankings being read then,
-        may predate those actions. Keep the in-flight read shared; later callers require a post-release read
-        after it finishes, and _keep_ranking discards its stale result."""
+    def _forget_rankings(self, batch_id: UUID | None, tiers: set[str]) -> None:
+        """Drop rankings missing newly ready work. A count has no batch ID, so drop all rankings for its tiers.
+        Discard stale in-flight results without starting another read until they finish."""
         keys = {key for key in [*self.rankings, *self.ranking_reads] if tiers.intersection(key)}
         stale = {
             key for key in keys
-            if key in self.ranking_reads
+            if batch_id is None or key in self.ranking_reads
             or (ranking := self.rankings.get(key)) is None or not all(
                 (batch_id, tier) in ranking.ranked and (batch_id, tier) not in ranking.exhausted
                 for tier in tiers if tier in key
@@ -1875,10 +1873,11 @@ class Coordinator:
                 self.rankings.pop(key, None)
 
     def _wake_claim(
-        self, tier: str, *, ahead: bool = False, batch_id: UUID | None = None, theory: str | None = None
-    ) -> None:
+        self, tier: str, *, ahead: bool = False, batch_id: UUID | None = None, theory: str | None = None,
+        ready: int = 1, new_ready: bool = True,
+    ) -> bool:
         """Wake the best compatible waiter, using locality only inside the scale-in line."""
-        if not ahead:
+        if new_ready and not ahead:
             self.made_ready += 1
         compatible = [
             w for w in self.claim_waiters
@@ -1889,7 +1888,7 @@ class Coordinator:
         # With stale ahead counts, let the woken claim refresh the scale-in line.
         outdated = ahead and (self.ahead_read is None or self.ahead_read.changes != self.ahead_changes)
         if not outdated and any(self._known_burst(w[1]) for w in compatible):
-            kept = self._kept_hosts(1, tier, ahead=ahead)
+            kept = self._kept_hosts(ready, tier, ahead=ahead)
             compatible = [w for w in compatible if not self._tail_host(w[1], kept)]
         waiter = min(compatible, key=lambda w: w[1], default=None)
         if waiter is not None and theory is not None and self.settings.locality:
@@ -1897,7 +1896,7 @@ class Coordinator:
             level = holder_level(waiter[1].host_id, theory)
             holders = [w for w in compatible if holder_level(w[1].host_id, theory) > level]
             if holders and kept is None:
-                kept = self._kept_hosts(1, tier, ahead=ahead)
+                kept = self._kept_hosts(ready, tier, ahead=ahead)
             holders = [w for w in holders if kept is not None and w[1].host_id in kept]
             best = max((holder_level(w[1].host_id, theory) for w in holders), default=0)
             local = min(
@@ -1906,9 +1905,11 @@ class Coordinator:
             if local is not None:
                 waiter = local
                 self.locality.wakes += 1
-        if waiter is not None:
-            waiter[2].set_result((tier, ahead, batch_id, theory))
-            self.claim_waiters.remove(waiter)
+        if waiter is None:
+            return False
+        waiter[2].set_result((tier, ahead, batch_id, theory))
+        self.claim_waiters.remove(waiter)
+        return True
 
     def _defers(self, tier: str, rank: ClaimRank, *, ahead_only: bool) -> bool:
         """A burst host past the scale-in line defers even if kept workers are between claims."""
@@ -1987,10 +1988,19 @@ class Coordinator:
         since = self.leased - leased
         self.ready_builds = max(0, counts.ready_standard + counts.ready_high - counts.ready_run - since.total())
         self.ready_high = max(0, counts.ready_high - counts.ready_high_run - since["high"])
+        previous = self.claimable
         self.claimable = {
-            "standard": max(0, counts.claimable_standard - since["standard"]),
             "high": max(0, counts.claimable_high - since["high"]),
+            "standard": max(0, counts.claimable_standard - since["standard"]),
         }
+        woken = set()
+        for tier, ready in self.claimable.items():
+            for _ in range(ready - previous.get(tier, 0)):
+                if not self._wake_claim(tier, new_ready=False):
+                    break
+                woken.add(tier)
+        if woken:
+            self._forget_rankings(None, woken)
 
     def _leased_build(self, ranking: "Ranking", tier: str) -> None:
         # The last lease may wake a waiter for a batch whose cached ranking still has an entry.
@@ -2009,16 +2019,13 @@ class Coordinator:
             and self.holds.builds.get(e.key, (0.0, now))[1] <= now
         ]
         if left:
-            self.made_ready -= 1  # _wake_claim counts it
-            self._wake_claim(min(left).tier)
+            self._wake_claim(min(left).tier, new_ready=False)
 
     def _pass_wake(self, woken: asyncio.Future[Wake]) -> None:
         """Hand the wake of a claim leaving without trying, if it got one, to the next claim it was for."""
         if woken.done() and not woken.cancelled():
             tier, ahead, batch_id, theory = woken.result()
-            if not ahead:
-                self.made_ready -= 1
-            self._wake_claim(tier, ahead=ahead, batch_id=batch_id, theory=theory)
+            self._wake_claim(tier, ahead=ahead, batch_id=batch_id, theory=theory, new_ready=False)
 
     async def _peers(self, batch_id: UUID, action: sa.Row[Any]) -> list[sa.Row[Any]]:
         """The waiting and ready copies of build ``action`` of ``batch_id``, whose lease just ended, in other
@@ -2565,9 +2572,12 @@ class Coordinator:
             self._forget_rankings(batch_id, {row.tier for row in made_ready})
             if any(row.action_class == "run" for row in made_ready):
                 self._runs_changed()
+            builds = Counter(row.tier for row in made_ready if row.action_class == "build")
+            ready_standard, ready_high = max(1, builds.total()), max(1, builds["high"])
             for row in made_ready:
                 theory = self.locality_index.theory_key(batch_id, row.theory)
-                self._wake_claim(row.tier, batch_id=batch_id, theory=theory)
+                ready = ready_high if row.tier == "high" else ready_standard
+                self._wake_claim(row.tier, batch_id=batch_id, theory=theory, ready=ready)
         requeued = False
         for parents in candidates.values():
             for parent, ac_key in parents:
