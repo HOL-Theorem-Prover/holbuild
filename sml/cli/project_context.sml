@@ -1,0 +1,112 @@
+structure HolbuildCliProjectContext =
+struct
+
+exception Error = HolbuildCliOptions.Error
+
+val time = HolbuildToolchain.time_phase
+
+fun detected_processors () =
+  let
+    fun count ins n =
+      case TextIO.inputLine ins of
+          NONE => n
+        | SOME line =>
+            if String.isPrefix "processor" line then count ins (n + 1)
+            else count ins n
+    val n = HolbuildFileUtil.with_input "/proc/cpuinfo" (fn ins => count ins 0)
+  in
+    if n > 0 then n else 2
+  end
+  handle _ => 2
+
+fun default_jobs () = Int.max (1, detected_processors () div 2)
+
+fun effective_jobs (project : HolbuildProject.t) cli_jobs =
+  case cli_jobs of
+      SOME jobs => jobs
+    | NONE => Option.getOpt (#local_build_jobs project, default_jobs ())
+
+fun load () =
+  let
+    val project = HolbuildProject.discover ()
+    val _ = HolbuildRemoteCacheConfig.set_local_url (HolbuildProject.remote_cache_url project)
+    val _ = HolbuildRemoteCacheConfig.set_local_curl_config (HolbuildProject.remote_cache_curl_config project)
+    val _ = HolbuildRemoteCacheConfig.setup_client ()
+  in
+    project
+  end
+  handle HolbuildProject.Error msg => raise Error msg
+
+fun reject_object_target target =
+  if List.exists (fn suffix => String.isSuffix suffix target) [".uo", ".ui", ".dat", ".art"] then
+    raise Error ("build targets are logical names, not object files: " ^ target)
+  else ()
+
+fun reject_object_targets targets = List.app reject_object_target targets
+
+fun resolved_packages resolution project =
+  HolbuildProjectGraph.packages
+    (HolbuildProjectGraph.resolve {project = project, resolution = resolution})
+
+fun project_has_default_targets resolution project =
+  List.exists HolbuildSourceIndex.package_has_default_targets
+    (resolved_packages resolution project)
+
+fun default_build_targets resolution project index targets =
+  if null targets then HolbuildSourceIndex.default_targets_with resolution index project
+  else
+    (reject_object_targets targets;
+     HolbuildSourceIndex.expand_group_tokens index (HolbuildProject.project_package project)
+       (HolbuildSourceIndex.resolve_path_targets index targets))
+
+fun build_target_plan resolution components holdir project index requested_targets targets =
+  if null requested_targets andalso null targets andalso not (project_has_default_targets resolution project) then
+    HolbuildBuildPlan.plan_targets components holdir index (HolbuildSourceIndex.root_package_targets index project)
+  else
+    HolbuildBuildPlan.plan_targets components holdir index targets
+
+fun prepare_targets resolution components holdir project index requested =
+  let
+    val targets = time "targets.default" (fn () => default_build_targets resolution project index requested)
+    val _ = reject_object_targets targets
+    val plan = time "build.plan" (fn () => build_target_plan resolution components holdir project index requested targets)
+  in
+    {targets = targets, plan = plan}
+  end
+
+fun resolution_for_toolchain (tc : HolbuildToolchain.t) =
+  {kernel_variant = #kernel_variant tc}
+
+fun prepare_source_index phase_prefix resolution project =
+  let
+    val graph = time (phase_prefix ^ ".graph.resolve")
+                  (fn () => HolbuildProjectGraph.resolve
+                    {project = project, resolution = resolution})
+    val scans = time (phase_prefix ^ ".policies.prevalidate")
+                  (fn () => HolbuildSourceIndex.prevalidate_graph graph)
+    val preparation = time (phase_prefix ^ ".generators.prepare")
+                        (fn () => HolbuildPackagePrepare.prepare graph)
+    val discovery = time (phase_prefix ^ ".inventory.construct")
+                      (fn () => HolbuildSourceIndex.discover_prepared_with_inventories scans preparation)
+    val components = time (phase_prefix ^ ".components.load")
+                       (fn () => HolbuildComponentProvider.load
+                         HolbuildComponentProvider.LiveProvider
+                         {preparation = preparation, discovery = discovery})
+  in
+    {index = HolbuildComponentProvider.sources components,
+     components = components}
+  end
+
+(* A reset invalidates any source index prepared before taking the lock. *)
+fun reset_extra_output_roots resolution project =
+  time "extra_outputs.reset"
+    (fn () => not (null (HolbuildBuildExecBase.reset_extra_output_roots project
+                           (HolbuildProjectGraph.resolve {project = project, resolution = resolution}))))
+
+(* Plan again after an owner runs so dependencies and keys use the generated sources. *)
+fun build_generated_source_owners build components holdir index plan =
+  case HolbuildBuildPlan.generated_source_owners plan of
+      [] => false
+    | owners => (build (HolbuildBuildPlan.plan_targets components holdir index owners); true)
+
+end
