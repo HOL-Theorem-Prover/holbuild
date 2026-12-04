@@ -31,7 +31,24 @@ local
       | "all" => ProofSetup.ForceAll
       | _ => raise Error "--force must be one of: theory, project, full"
 
+  val removed_goalfrag = "--goalfrag has been removed; proof steps are enabled by default"
+  val removed_goalfrag_plan = "--goalfrag-plan has been removed; use execution-plan THEORY:THEOREM"
 in
+
+fun check_before_toolchain args =
+  let
+    fun removed arg =
+      arg = "--goalfrag" orelse arg = "--goalfrag-plan" orelse String.isPrefix "--goalfrag-plan=" arg
+    fun traced arg = arg = "--trace-steps" orelse arg = "--goalfrag-trace"
+  in
+    case List.find removed args of
+        SOME "--goalfrag" => raise Error removed_goalfrag
+      | SOME _ => raise Error removed_goalfrag_plan
+      | NONE =>
+          if HolbuildStatus.json_mode () andalso List.exists traced args then
+            raise Error "--json does not support --trace-steps until structured proof-step trace events exist"
+          else ()
+  end
 
 fun split_flags args =
   let
@@ -86,11 +103,11 @@ fun split_flags args =
         | ("--skip-goalfrag", NONE) =>
             (HolbuildBuildExecBase.warn "--skip-goalfrag is deprecated; use --skip-proof-steps"; skip_proof_steps ())
         | ("--goalfrag", NONE) =>
-            raise Error "--goalfrag has been removed; proof steps are enabled by default"
+            raise Error removed_goalfrag
         | ("--new-ir", NONE) =>
             (HolbuildBuildExecBase.warn "--new-ir is deprecated and has no effect; proof IR is the default"; Options.set_flag new_ir)
         | ("--goalfrag-plan", _) =>
-            raise Error "--goalfrag-plan has been removed; use execution-plan THEORY:THEOREM"
+            raise Error removed_goalfrag_plan
         | ("--trace-steps", NONE) => Options.set_flag trace_steps
         | ("--trace-steps", SOME _) => raise Error "--trace-steps does not take an argument"
         | ("--goalfrag-trace", NONE) =>
