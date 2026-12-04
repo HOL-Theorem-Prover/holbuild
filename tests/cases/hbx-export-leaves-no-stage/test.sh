@@ -12,8 +12,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 source "$SCRIPT_DIR/../../lib/hbx.sh"
 
 tmpdir=$(make_temp_dir)
-cleanup() { cleanup_temp_dir "$tmpdir"; }
-trap cleanup EXIT
+trap 'cleanup_temp_dir "$tmpdir"' EXIT
 
 source_cache=$tmpdir/source-cache
 link_hol_toolchain_cache "$source_cache"

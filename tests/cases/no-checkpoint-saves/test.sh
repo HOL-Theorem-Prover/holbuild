@@ -12,8 +12,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 # deps heap store: whatever it builds, both stay as they were.
 
 tmpdir=$(make_temp_dir)
-cleanup() { cleanup_temp_dir "$tmpdir"; }
-trap cleanup EXIT
+trap 'cleanup_temp_dir "$tmpdir"' EXIT
 # A pipelined theory saves no deps_loaded checkpoint.
 export HOLBUILD_PIPELINE=off
 use_case_cache "$tmpdir/cache"

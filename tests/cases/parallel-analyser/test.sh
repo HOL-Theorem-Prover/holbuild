@@ -14,8 +14,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 # does with one process.
 
 tmpdir=$(make_temp_dir)
-cleanup() { cleanup_temp_dir "$tmpdir"; }
-trap cleanup EXIT
+trap 'cleanup_temp_dir "$tmpdir"' EXIT
 
 hol=$tmpdir/hol
 fakebin=$tmpdir/fakebin

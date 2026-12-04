@@ -15,8 +15,7 @@ if ! grep -q "val TAC_PROOF_in" "$HOLDIR/src/1/Tactical.sig"; then
 fi
 
 tmpdir=$(make_temp_dir)
-cleanup() { cleanup_temp_dir "$tmpdir"; }
-trap cleanup EXIT
+trap 'cleanup_temp_dir "$tmpdir"' EXIT
 use_case_cache "$tmpdir/cache"
 
 make_project() {

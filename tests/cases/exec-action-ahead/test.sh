@@ -229,7 +229,14 @@ for name in ahead ahead-lib ahead-order ahead2; do
   }
 done
 # holload leaves out the wait for the late parent, seconds here.
-if (( $(exec_action_phase_ms ahead-order holload) >= $(exec_action_phase_ms ahead-order aheadwait) )); then
+holload_ms=$(exec_action_phase_ms ahead-order holload)
+aheadwait_ms=$(exec_action_phase_ms ahead-order aheadwait)
+if [[ ! $holload_ms =~ ^[0-9]+$ || ! $aheadwait_ms =~ ^[0-9]+$ ]]; then
+  echo "expected numeric holload and aheadwait timings:" >&2
+  cat "$tmpdir/ahead-order.result" >&2
+  exit 1
+fi
+if (( 10#$holload_ms >= 10#$aheadwait_ms )); then
   echo "holload counts the wait for the late parent:" >&2; cat "$tmpdir/ahead-order.result" >&2; exit 1
 fi
 # A preload that stops after its parents arrived gives the run up, whatever
