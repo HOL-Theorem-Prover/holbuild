@@ -106,22 +106,17 @@ def test_an_ecs_enable_sets_a_window_from_its_request_that_refused_renewals_keep
     assert protection.on and protection.until == until
 
 
-def test_a_renewal_refused_after_its_window_lapsed_in_flight_counts_as_lapsed(
-    server: Server, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("in_flight", [pytest.param(False, id="already-lapsed"), pytest.param(True, id="in-flight")])
+def test_a_refused_protection_renewal_after_its_window_lapses(
+    server: Server, monkeypatch: pytest.MonkeyPatch, in_flight: bool
 ) -> None:
     protection = Protection(None, server.url)
     assert protection.set(enabled=True)
-    clock = iter((protection.until - 1, protection.until - 1, protection.until))
-    monkeypatch.setattr(protection_module, "time", SimpleNamespace(monotonic=lambda: next(clock)))
-    server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
-    assert not protection.set(enabled=True)
-    assert protection.on is False
-
-
-def test_protection_ecs_held_past_its_window_counts_as_lapsed(server: Server) -> None:
-    protection = Protection(None, server.url)
-    assert protection.set(enabled=True)
-    protection.until = time.monotonic() - 1  # renewals refused for the whole window
+    if in_flight:
+        clock = iter((protection.until - 1, protection.until - 1, protection.until))
+        monkeypatch.setattr(protection_module, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    else:
+        protection.until = time.monotonic() - 1
     server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
     assert not protection.set(enabled=True)
     assert protection.on is False

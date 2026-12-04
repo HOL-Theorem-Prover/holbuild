@@ -17,14 +17,7 @@ trap 'cleanup_temp_dir "$tmpdir"' EXIT
 use_case_cache "$tmpdir/cache"
 module_cache=$HOLBUILD_CACHE/theory-modules
 project=$tmpdir/project
-mkdir -p "$project/src"
-write_schema2_prelude > "$project/holproject.toml"
-cat >> "$project/holproject.toml" <<'TOML'
-[project]
-name = "promote-modules"
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" promote-modules
 cat > "$project/src/AScript.sml" <<'SML'
 Theory A
 Ancestors bool

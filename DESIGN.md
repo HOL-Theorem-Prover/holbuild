@@ -1306,9 +1306,10 @@ structural repeat. Tactic-level `REPEAT`/`rpt` is an opaque leaf (see above), so
 timed as one step and fails like any other leaf.
 
 `holbuild execution-plan THEORY:NAME` prints the proof-step plan for a theorem
-or an explicit termination proof. If both have the same name, it selects the
-theorem. Use `THEORY:termination:NAME` to select the termination proof or
-`THEORY:theorem:NAME` to select the theorem explicitly.
+or an explicit termination proof. For a shared name, it looks for a top-level
+theorem, a top-level termination proof, a theorem in a `local` block, then a
+termination proof in a `local` block. Use `THEORY:termination:NAME` to select the
+termination proof or `THEORY:theorem:NAME` to select the theorem explicitly.
 
 The command discovers sources and reads the selected proof from the theory
 script. It prints the executable proof-IR plan without taking the project

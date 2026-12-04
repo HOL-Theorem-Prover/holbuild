@@ -261,255 +261,6 @@ fun warn_unreachable_root_scripts resolution project index plan =
          else ())
   end
 
-fun read_text path =
-  let val ins = TextIO.openIn path
-  in TextIO.inputAll ins before TextIO.closeIn ins end
-
-fun theory_source source = #kind source = HolbuildSourceIndex.TheoryScript
-
-fun describe_source source =
-  #package source ^ ":" ^ #relative_path source ^ " (" ^ #logical_name source ^ ")"
-
-fun parse_execution_plan_selector selector =
-  let
-    fun invalid () =
-      raise Error ("invalid execution-plan selector: " ^ selector ^
-                   "; expected THEORY:NAME, THEORY:theorem:NAME or THEORY:termination:NAME")
-    val fields = String.fields (fn c => c = #":") selector
-  in
-    if List.exists (fn s => s = "") fields then invalid ()
-    else
-      case fields of
-          [theory, theorem] => {theory = theory, theorem = theorem, kind = NONE}
-        | [theory, kind, theorem] =>
-            if kind = "theorem" orelse kind = "termination" then
-              {theory = theory, theorem = theorem, kind = SOME kind}
-            else invalid ()
-        | _ => invalid ()
-  end
-
-type execution_plan_unit = {kind : string, name : string, tactic_start : int,
-                            tactic_end : int, tactic_text : string}
-
-fun theorem_match kind theorem source =
-  let
-    val text = read_text (#source_path source)
-    val boundaries =
-      if kind = SOME "termination" then []
-      else HolbuildBuildExec.discover_theorem_boundaries (#source_path source) text
-    val theorem_units =
-      map (fn ({name, tactic_start, tactic_end, tactic_text, ...} : HolbuildTheoryCheckpoints.boundary) =>
-             {kind = "theorem", name = name, tactic_start = tactic_start,
-              tactic_end = tactic_end, tactic_text = tactic_text}) boundaries
-    val theorem_matches =
-      List.filter (fn ({name, ...} : execution_plan_unit) => name = theorem) theorem_units
-    fun termination_match () =
-      let
-        val terminations =
-          HolbuildBuildExec.discover_termination_diagnostics_strict (#source_path source) text
-        val termination_units =
-          map (fn ({name, tactic_start, tactic_end, tactic_text, ...} : HolbuildTheoryCheckpoints.termination) =>
-                 {kind = "termination", name = name, tactic_start = tactic_start,
-                  tactic_end = tactic_end, tactic_text = tactic_text}) terminations
-      in
-        case List.filter (fn ({name, ...} : execution_plan_unit) => name = theorem)
-                         termination_units of
-            [] => NONE
-          | [unit] => SOME (source, unit)
-          | _ => raise Error ("duplicate termination proof in " ^ describe_source source ^ ": " ^ theorem)
-      end
-  in
-    case theorem_matches of
-        [] => if kind = SOME "theorem" then NONE else termination_match ()
-      | [unit] => SOME (source, unit)
-      | _ => raise Error ("duplicate theorem in " ^ describe_source source ^ ": " ^ theorem)
-  end
-
-(* The theorem and termination names theorem_match accepts for source. *)
-fun proof_unit_names kind source =
-  let
-    val path = #source_path source
-    val text = read_text path
-  in
-    (if kind = SOME "termination" then [] else
-       map (fn ({name, ...} : HolbuildTheoryCheckpoints.boundary) => name)
-           (HolbuildBuildExec.discover_theorem_boundaries path text)) @
-    (if kind = SOME "theorem" then [] else
-       map (fn ({name, ...} : HolbuildTheoryCheckpoints.termination) => name)
-           (HolbuildBuildExec.discover_termination_diagnostics_strict path text))
-  end
-
-fun write_text_file path text =
-  let val out = TextIO.openOut path
-  in HolbuildBoundedOutput.text (out, text); TextIO.closeOut out end
-
-fun run_analyser_for_proof_ir_text {name, tactic_start, tactic_end, tactic_text} =
-  case HolbuildDependencies.current_analyser_path () of
-      NONE => raise Error "internal error: HOL analyser is not configured"
-    | SOME analyser =>
-        let
-          val request = String.concatWith "\n"
-            [HolbuildAnalysisProtocol.join ["version", HolbuildAnalysisProtocol.protocol_version],
-             HolbuildAnalysisProtocol.join ["command", "proof-ir-plan"],
-             HolbuildAnalysisProtocol.join ["theorem", "0", name, Int.toString tactic_start, Int.toString tactic_end, tactic_text],
-             HolbuildAnalysisProtocol.join ["end"]] ^ "\n"
-          val text = case HolbuildDependencies.analyser_response analyser request of
-                         SOME text => text
-                       | NONE => raise Error "holbuild-hol-analyser failed"
-        in text end
-
-fun int_field s =
-  case Int.fromString s of SOME n => n | NONE => raise Error ("bad proof-ir integer field: " ^ s)
-
-fun parse_selector ["first"] = HolbuildProofIr.SelectFirst
-  | parse_selector ["matching-first", pats] = HolbuildProofIr.SelectMatchingFirst pats
-  | parse_selector ["matching-all", pats] = HolbuildProofIr.SelectMatchingAll pats
-  | parse_selector _ = raise Error "bad proof-ir selector"
-
-fun parse_mode "solve" = HolbuildProofIr.SelectSolve
-  | parse_mode "keep" = HolbuildProofIr.SelectKeep
-  | parse_mode s = raise Error ("bad proof-ir select mode: " ^ s)
-
-fun parse_proof_steps fieldss =
-  let
-    fun parse_body stops rest acc =
-      case rest of
-          [] => if List.exists (fn s => s = "end") stops then raise Error "unterminated proof-ir block" else (rev acc, [])
-        | fields :: more =>
-            (case fields of
-                 ["proof-step", "end"] =>
-                   if List.exists (fn s => s = "end") stops then
-                     if List.exists (fn s => s = "case" orelse s = "alternative") stops then (rev acc, rest)
-                     else (rev acc, more)
-                   else raise Error "proof-ir end outside block"
-               | ["proof-step", "case", _] =>
-                   if List.exists (fn s => s = "case") stops then (rev acc, rest)
-                   else raise Error "proof-ir case outside cases"
-               | ["proof-step", "alternative", _] =>
-                   if List.exists (fn s => s = "alternative") stops then (rev acc, rest)
-                   else raise Error "proof-ir alternative outside choice"
-               | ["proof-step", "step", a, b, label, program] =>
-                   parse_body stops more (HolbuildProofIr.StepTactic {start_pos = int_field a, end_pos = int_field b, label = label, program = program} :: acc)
-               | ["proof-step", "list-step", a, b, label, program] =>
-                   parse_body stops more (HolbuildProofIr.StepList {start_pos = int_field a, end_pos = int_field b, label = label, program = program} :: acc)
-               | ["proof-step", "each", a, b] =>
-                   let val (body, rest') = parse_body ["end"] more []
-                   in parse_body stops rest' (HolbuildProofIr.StepEach {start_pos = int_field a, end_pos = int_field b, body = body} :: acc) end
-               | "proof-step" :: "select" :: a :: b :: restfields =>
-                   let
-                     val (sel_fields, mode_text) =
-                       case restfields of
-                           [sel, mode] => ([sel], mode)
-                         | [sel, pats, mode] => ([sel, pats], mode)
-                         | _ => raise Error "bad proof-ir select response"
-                     val (body, rest') = parse_body ["end"] more []
-                   in parse_body stops rest' (HolbuildProofIr.StepSelect {start_pos = int_field a, end_pos = int_field b, selector = parse_selector sel_fields, mode = parse_mode mode_text, body = body} :: acc) end
-               | ["proof-step", "cases", a, b] =>
-                   let
-                     fun parse_cases n rest cases =
-                       (case rest of
-                            ["proof-step", "end"] :: more' => (rev cases, more')
-                          | ["proof-step", "case", k] :: more' =>
-                              if int_field k <> n then raise Error "proof-ir case ordering error"
-                              else let val (body, rest'') = parse_body ["case", "end"] more' []
-                                   in parse_cases (n + 1) rest'' (body :: cases) end
-                          | _ => raise Error "bad proof-ir cases block")
-                     val (cases, rest') = parse_cases 1 more []
-                   in parse_body stops rest' (HolbuildProofIr.StepCases {start_pos = int_field a, end_pos = int_field b, cases = cases} :: acc) end
-               | ["proof-step", "choice", a, b, label] =>
-                   let
-                     fun parse_alts n rest alts =
-                       (case rest of
-                            ["proof-step", "end"] :: more' => (rev alts, more')
-                          | ["proof-step", "alternative", k] :: more' =>
-                              if int_field k <> n then raise Error "proof-ir alternative ordering error"
-                              else let val (body, rest'') = parse_body ["alternative", "end"] more' []
-                                   in parse_alts (n + 1) rest'' (body :: alts) end
-                          | _ => raise Error "bad proof-ir choice block")
-                     val (alts, rest') = parse_alts 1 more []
-                   in parse_body stops rest' (HolbuildProofIr.StepChoice {start_pos = int_field a, end_pos = int_field b, label = label, alternatives = alts} :: acc) end
-               | ["proof-step", "repeat", a, b] =>
-                   let val (body, rest') = parse_body ["end"] more []
-                   in parse_body stops rest' (HolbuildProofIr.StepRepeat {start_pos = int_field a, end_pos = int_field b, body = body} :: acc) end
-               | ["proof-step", "try", a, b] =>
-                   let val (body, rest') = parse_body ["end"] more []
-                   in parse_body stops rest' (HolbuildProofIr.StepTry {start_pos = int_field a, end_pos = int_field b, body = body} :: acc) end
-               | _ => raise Error "bad proof-ir step response")
-    val (steps, rest) = parse_body [] fieldss []
-  in
-    case rest of [] => steps | _ => raise Error "unexpected proof-ir parser residue"
-  end
-
-fun analyser_proof_ir_plan_for_unit (unit : execution_plan_unit) =
-  let
-    val {name, tactic_start, tactic_end, tactic_text, ...} = unit
-    val lines = String.tokens (fn c => c = #"\n")
-      (run_analyser_for_proof_ir_text {name = name, tactic_start = tactic_start,
-                                       tactic_end = tactic_end, tactic_text = tactic_text})
-    fun loop rest active acc found =
-      case rest of
-          [] => found
-        | line :: more =>
-            (case HolbuildAnalysisProtocol.split line of
-                 ["begin-proof-ir", "0", _, _, _, _, _] => loop more true [] found
-               | ["end-proof-ir", "0"] => loop more false [] (SOME (parse_proof_steps (rev acc)))
-               | fields as "proof-step" :: _ =>
-                   if active then loop more active (fields :: acc) found
-                   else loop more active acc found
-               | _ => loop more active acc found)
-  in
-    case loop lines false [] NONE of
-        SOME steps => steps
-      | NONE => raise Error ("proof-IR plan missing for execution-plan proof unit: " ^ name)
-  end
-
-fun print_static_execution_plan project new_ir source theorem unit_opt =
-  (HolbuildBoundedOutput.print (let
-            val unit = case unit_opt of SOME value => value | NONE => raise Error "internal error: missing proof-IR unit"
-            val plan = analyser_proof_ir_plan_for_unit unit
-          in
-            "holbuild proof-ir plan " ^
-            (if #kind unit = "theorem" then "" else #kind unit ^ " ") ^
-            #logical_name source ^ ":" ^ theorem ^ " source=" ^ #relative_path source ^
-            " (" ^ Int.toString (HolbuildProofIr.display_step_count plan) ^ " steps)\n" ^
-            HolbuildProofIr.format_plan_lines plan
-          end);
-   TextIO.flushOut TextIO.stdOut)
-
-fun find_theory_source command index theory =
-  case List.filter (fn source => theory_source source andalso #logical_name source = theory) index of
-      [source] => source
-    | [] =>
-        raise Error ("theory not found for " ^ command ^ ": " ^ theory ^
-                     HolbuildSuggest.did_you_mean theory (HolbuildNames.theory_names index))
-    | matches =>
-        raise Error ("ambiguous theory for " ^ command ^ ": " ^ theory ^ " in " ^
-                     String.concatWith ", " (map describe_source matches))
-
-fun find_theorem_in_source kind theorem source =
-  case theorem_match kind theorem source of
-      SOME (_, unit) => unit
-    | NONE =>
-        raise Error ("proof unit not found for execution-plan: " ^ #logical_name source ^ ":" ^
-                     (case kind of NONE => "" | SOME k => k ^ ":") ^ theorem ^
-                     HolbuildSuggest.did_you_mean theorem (proof_unit_names kind source))
-
-fun print_execution_plan_selector new_ir project selector =
-  let
-    val {theory, theorem, kind} = parse_execution_plan_selector selector
-    val graph = HolbuildProjectGraph.resolve
-                  {project = project,
-                   resolution = HolbuildProject.standard_resolution}
-    val preparation = HolbuildPackagePrepare.prepare graph
-    val discovery = HolbuildSourceIndex.discover_prepared_with_inventories [] preparation
-    val components = HolbuildComponentProvider.load HolbuildComponentProvider.LiveProvider
-                       {preparation = preparation, discovery = discovery}
-    val index = HolbuildComponentProvider.sources components
-    val source = find_theory_source "execution-plan" index theory
-  in
-    print_static_execution_plan project new_ir source theorem (SOME (find_theorem_in_source kind theorem source))
-  end
-
 fun configure_cooperation dir budget_mb charge_mb maxheap =
   let
     val dir =
@@ -1388,7 +1139,7 @@ fun run_action_command tc cli_jobs args =
                    held = case !held of
                               NONE => []
                             | SOME path =>
-                                String.tokens Char.isSpace (read_text path)
+                                String.tokens Char.isSpace (HolbuildFileUtil.read_text path)
                                 handle IO.Io _ => raise Error ("run-action: could not read --held " ^ path)}
   in
     build_once_with_prepared_mode mode tc cli_jobs NONE
@@ -1586,7 +1337,7 @@ fun command_output command =
   let
     val output = HolbuildTempPath.temporary "command-output"
     val status = OS.Process.system (command ^ " > " ^ HolbuildHash.quote output ^ " 2>/dev/null")
-    val text = if OS.Process.isSuccess status then chomp (read_text output) else ""
+    val text = if OS.Process.isSuccess status then chomp (HolbuildFileUtil.read_text output) else ""
     val _ = OS.FileSys.remove output handle OS.SysErr _ => ()
   in
     if text = "" then NONE else SOME text
@@ -1857,7 +1608,7 @@ fun export_metadata_json {archive_path, targets, action_count, metadata, package
   end
 
 fun write_export_metadata {path, archive_path, targets, action_count, metadata, package, has_cache, has_package} =
-  write_text_file path (export_metadata_json {archive_path = archive_path,
+  HolbuildFileUtil.write_text path (export_metadata_json {archive_path = archive_path,
                                               targets = targets,
                                               action_count = action_count,
                                               metadata = metadata,
@@ -2380,7 +2131,7 @@ fun hol_package_id tc project =
 fun project_theory_names hol index =
   let
     fun project_theory source =
-      theory_source source andalso #package_id (#node source) <> hol
+      HolbuildNames.is_theory_source source andalso #package_id (#node source) <> hol
   in
     map (HolbuildBuildExec.theory_name_from_logical o #logical_name)
         (List.filter project_theory index)
@@ -2437,7 +2188,7 @@ fun kernel_bypass_findings tc hol components index logical_names =
                 map (fn (line, name) =>
                         #package source ^ ":" ^ #relative_path source ^ ":" ^ Int.toString line ^
                         ": kernel bypass: " ^ name)
-                    (kernel_bypass_uses (read_text (#source_path source)))
+                    (kernel_bypass_uses (HolbuildFileUtil.read_text (#source_path source)))
             in scanned := Redblackmap.insert (!scanned, #source_path source, found); found end
   in
     fn logical_name =>
@@ -2554,7 +2305,7 @@ fun with_check_targets tc cli_jobs build_mode theories inspect =
   let
     val project = timed_phase "project.discover" load_project
     val {index, ...} = prepare_source_index "check" (resolution_for_toolchain tc) project
-    val logical_names = map (#logical_name o find_theory_source "check" index) theories
+    val logical_names = map (#logical_name o HolbuildCliExecutionPlan.find_theory_source "check" index) theories
     val targets = HolbuildBuildPlan.unique_strings logical_names
     val _ = build_once_with_prepared_mode build_mode tc cli_jobs NONE (plain_build_request targets)
     val project = timed_phase "check.project.rediscover" load_project
@@ -2579,7 +2330,7 @@ fun run_check_script tc cli_jobs build_mode theories make_script =
                  SOME target => FromTheory target
                | NONE => NoFrom)
     val script_path = HolbuildToolchain.invocation_sml_file project "holbuild-check"
-    val _ = write_text_file script_path
+    val _ = HolbuildFileUtil.write_text script_path
               (make_script context)
     fun cleanup () = OS.FileSys.remove script_path handle OS.SysErr _ => ()
     val status =
@@ -2612,7 +2363,7 @@ fun read_check_data path theory : check_data =
              | NONE => raise BadTheoryData)
       | string _ = raise BadTheoryData
     val (header, core) =
-      case items (parse_sexp (read_text path)) of
+      case items (parse_sexp (HolbuildFileUtil.read_text path)) of
           [SSymbol "theory", header, core, _, _] => (header, core)
         | _ => raise BadTheoryData
     val parents =
@@ -2669,7 +2420,7 @@ fun check_stored_data tc cli_jobs build_mode selections {project, index, compone
       build_once_with_prepared_mode build_mode tc cli_jobs NONE (plain_build_request run_loads)
     val hol = hol_package_id tc project
     val bypass_findings = kernel_bypass_findings tc hol components index logical_names
-    val sources = List.filter theory_source index
+    val sources = List.filter HolbuildNames.is_theory_source index
     val project_theories = Redblackset.addList
       (Redblackset.empty String.compare, project_theory_names hol index)
     val paths = List.foldl (fn (source, acc) =>
@@ -2792,12 +2543,6 @@ fun check_command tc cli_jobs args =
       | selectors => check_selectors tc cli_jobs build_mode {with_fingerprints = false} selectors
   end
 
-fun execution_plan_command tc args =
-  (configure_analyser_for_toolchain tc;
-   case args of
-       [selector] => print_execution_plan_selector true (load_project ()) selector
-     | _ => raise Error "usage: holbuild execution-plan THEORY:[theorem:|termination:]NAME")
-
 fun reject_json command =
   if HolbuildStatus.json_mode () then
     raise Error ("--json does not support " ^ command ^ " yet")
@@ -2806,7 +2551,7 @@ fun reject_json command =
 fun dispatch tc jobs args =
   case args of
       [] => build tc jobs []
-    | "execution-plan" :: rest => (reject_json "execution-plan"; execution_plan_command tc rest)
+    | "execution-plan" :: rest => (reject_json "execution-plan"; HolbuildCliExecutionPlan.run load_project tc rest)
     | "check" :: rest => (reject_json "check"; check_command tc jobs rest)
     | "build" :: rest => build tc jobs rest
     | "clean" :: rest => (reject_json "clean"; clean_targets rest)
@@ -2881,122 +2626,6 @@ fun buildhol holdir maxheap jobs args =
     print (holdir ^ "\n")
   end
 
-fun exec_action_command maxheap jobs args =
-  let
-    fun gb label text =
-      case Int.fromString text of
-          SOME n => if n >= 0 then IntInf.fromInt n * 1073741824
-                    else raise Error (label ^ " must be a non-negative integer")
-        | NONE => raise Error (label ^ " must be a non-negative integer")
-    val sweep_only = ref false
-    val pipeline = ref false
-    val last_host = ref false
-    val answer_before_upload = ref false
-    val deps_heap_only = ref false
-    val args = Options.split_switches
-      [("--sweep-only", sweep_only), ("--pipeline", pipeline), ("--last-host", last_host),
-       ("--answer-before-upload", answer_before_upload), ("--share-deps-heap", deps_heap_only)] args
-    val ahead_parents = ref []
-    val checkout = ref (NONE : string option)
-    fun ahead_parent text =
-      case String.fields (fn c => c = #":") text of
-          [input_key, spec_sha256] =>
-            if input_key <> "" andalso spec_sha256 <> "" then {input_key = input_key, spec_sha256 = spec_sha256}
-            else raise Error ("--ahead-parent takes INPUT_KEY:SPEC-SHA256, not " ^ text)
-        | _ => raise Error ("--ahead-parent takes INPUT_KEY:SPEC-SHA256, not " ^ text)
-    fun take_ahead () (name, value, _) =
-      case (name, value) of
-          ("--ahead-parent", NONE) =>
-            Options.ReadValue ("--ahead-parent requires INPUT_KEY:SPEC-SHA256", fn text =>
-              let val parent = ahead_parent text
-              in
-                if List.exists (fn {input_key, ...} => input_key = #input_key parent) (!ahead_parents)
-                then raise Error ("--ahead-parent names " ^ #input_key parent ^ " twice")
-                else ahead_parents := parent :: !ahead_parents
-              end)
-        | ("--ahead-wait-seconds", NONE) =>
-            Options.ReadValue ("--ahead-wait-seconds requires N", fn n =>
-              HolbuildBuildExec.ahead_wait_limit :=
-                Time.fromSeconds (IntInf.fromInt (Options.positive_int "--ahead-wait-seconds" n)))
-        | ("--checkout", NONE) => Options.ReadValue ("--checkout requires ID", fn id => checkout := SOME id)
-        | _ => Options.Keep ()
-    val (_, remaining) = Options.split_options take_ahead () args
-
-    val spec = ref NONE
-    val result = ref NONE
-    val spec_file = ref NONE
-    val limit = ref NONE
-    val reserve = ref NONE
-    val floor = ref 0
-    val share = ref (!deps_heap_only)
-    fun parse () (name, value, arg) =
-      case (name, value) of
-          ("--result", NONE) => Options.ReadValue ("--result requires FILE", fn file => result := SOME file)
-        | ("--spec-file", NONE) => Options.ReadValue ("--spec-file requires FILE", fn file => spec_file := SOME file)
-        | ("--cache-limit-gb", NONE) =>
-            Options.ReadValue ("--cache-limit-gb requires N", fn n => limit := SOME (gb "--cache-limit-gb" n))
-        | ("--cache-reserve-gb", NONE) =>
-            Options.ReadValue ("--cache-reserve-gb requires N", fn n => reserve := SOME (gb "--cache-reserve-gb" n))
-        | ("--cache-min-free-gb", NONE) =>
-            Options.ReadValue ("--cache-min-free-gb requires N", fn n => floor := gb "--cache-min-free-gb" n)
-        | ("--share-heaps", NONE) => Options.set_flag share
-        | _ =>
-            if String.isPrefix "-" arg then raise Error ("unknown exec-action option: " ^ arg)
-            else if Option.isSome (!spec) then raise Error "exec-action takes one SPEC-SHA256"
-            else (spec := SOME arg; Options.Consume ())
-    val _ = Options.split_options parse () remaining
-
-    val _ =
-      if !deps_heap_only andalso List.exists (fn arg => arg = "--share-heaps") args then
-        raise Error "exec-action takes --share-heaps or --share-deps-heap, not both"
-      else ()
-    val cache_cap =
-      case !limit of
-          SOME limit =>
-            {limit_bytes = limit, reserve_bytes = Option.getOpt (!reserve, limit div 10), min_free_bytes = !floor}
-        | NONE => raise Error "exec-action requires --cache-limit-gb N"
-    val _ =
-      if not (!sweep_only) then ()
-      else if Option.isSome (!spec) then raise Error "exec-action --sweep-only takes no SPEC-SHA256"
-      else
-        (HolbuildBuildExec.sweep_worker_cache cache_cap;
-         TextIO.flushOut TextIO.stdErr;
-         Posix.Process.exit 0w0)
-    val spec = case !spec of SOME s => s | NONE => raise Error "exec-action requires SPEC-SHA256"
-    fun toolchain {git, rev, kernel = _} =
-      let
-        val _ = HolbuildActionSandbox.require_trusted_repository {git = git, rev = rev}
-                handle HolbuildActionSandbox.Rejected msg =>
-                  raise HolbuildBuildExec.ActionFailed (HolbuildBuildExec.SpecRejected, msg)
-        (* Every worker must run the published archive's bytes, so a build
-           whose own publish lost is replaced by the stored archive. *)
-        val _ = HolbuildHolSharedCache.adopt_published_archive := true
-        val kernel_variant = HolbuildHolToolchainConfig.StandardKernel
-        val holdir = HolbuildHolSharedCache.ensure_built_with_kernel jobs
-                       {git = git, rev = rev, kernel_variant = kernel_variant}
-        val tc = {holdir = holdir, maxheap = maxheap, kernel_variant = kernel_variant}
-      in
-        configure_analyser_for_toolchain tc; tc
-      end
-    (* Errors outside the action must remain retryable. *)
-    val code =
-      (HolbuildRemoteCacheConfig.setup_client ();
-       HolbuildBuildExec.exec_action
-         {spec_sha256 = spec, spec_file = !spec_file, result_file = !result, cache_cap = cache_cap, share_heaps = !share,
-          deps_heap_only = !deps_heap_only,
-          toolchain = toolchain, ahead_parents = rev (!ahead_parents), pipeline = !pipeline,
-          last_host = !last_host, checkout = !checkout, answer_before_upload = !answer_before_upload})
-      handle e =>
-        (HolbuildStatus.message_stderr
-           ("holbuild: exec-action failed: " ^
-            Option.getOpt (build_iteration_error_message e, General.exnMessage e) ^ "\n");
-         3)
-  in
-    TextIO.flushOut TextIO.stdOut;
-    TextIO.flushOut TextIO.stdErr;
-    Posix.Process.exit (Word8.fromInt code)
-  end
-
 fun removed_legacy_proof_step_build_arg arg =
   arg = "--goalfrag" orelse arg = "--goalfrag-plan" orelse String.isPrefix "--goalfrag-plan=" arg
 
@@ -3023,7 +2652,7 @@ fun dispatch_with_options {holdir, source_dir, cache_dir, remote_cache, jobs, ma
      | "buildhol" :: rest => buildhol holdir maxheap jobs rest
      | "exec-action" :: rest =>
          (reject_json "exec-action"; reject_holdir holdir;
-          exec_action_command maxheap jobs rest)
+          HolbuildCliExecAction.run build_iteration_error_message maxheap jobs rest)
      | "goalfrag-plan" :: _ => raise Error "goalfrag-plan has been removed; use execution-plan THEORY:THEOREM"
      | "context" :: rest =>
          let val tc = context_toolchain_for (parse_kernel_variant "context" rest) holdir maxheap

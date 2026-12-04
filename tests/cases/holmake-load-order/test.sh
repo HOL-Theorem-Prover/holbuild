@@ -80,13 +80,8 @@ SML
 
 project=$tmpdir/project
 mkdir -p "$project/src/a" "$project/src/b" "$project/src/top" "$project/shims"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "order"
-
-[build]
-members = ["src"]
+write_simple_project "$project" order
+cat >> "$project/holproject.toml" <<'TOML'
 
 [dependencies.dep]
 git = "https://example.invalid/dep.git"

@@ -6,19 +6,14 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() {
   touch "$tmpdir/control/action-get-release" 2>/dev/null || true
   touch "$tmpdir/control/cas-put-release" 2>/dev/null || true
-  if [[ -n "${export_pid:-}" ]]; then
-    kill "$export_pid" 2>/dev/null || true
-    wait "$export_pid" 2>/dev/null || true
-  fi
-  if [[ -n "${server_pid:-}" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
+  cleanup_pids TERM "${export_pid:-}" "${server_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -28,25 +23,8 @@ start_remote_cache_server "$remote_root" "$tmpdir/server" "$tmpdir/control"
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "spec"
-
-[build]
-members = ["src"]
-TOML
-cat > "$project/src/AScript.sml" <<'SML'
-Theory A
-Ancestors bool
-
-Theorem a_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+write_simple_project "$project" spec
+write_action_theorem "$project" A bool a_thm 'simp[]'
 cat > "$project/src/helperLib.sml" <<'SML'
 structure helperLib = struct val helper_value = 1 end
 SML
@@ -65,16 +43,7 @@ Proof
   simp[]
 QED
 SML
-cat > "$project/src/CScript.sml" <<'SML'
-Theory C
-Ancestors B
-
-Theorem c_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+write_action_theorem "$project" C B c_thm 'simp[]'
 
 hb() {
   (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" "$@")

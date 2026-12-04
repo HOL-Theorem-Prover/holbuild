@@ -13,17 +13,8 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
+write_simple_project "$project" headerdeps
 printf 'HEADERDEPS\n' > "$project/.holpath"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "headerdeps"
-
-[build]
-members = ["src"]
-TOML
 cat > "$project/src/AScript.sml" <<'SML'
 Theory A
 Ancestors arithmetic[qualified, ignore_grammar] list

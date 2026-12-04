@@ -88,22 +88,8 @@ chmod +x "$out"
 SH
 chmod +x "$fakebin/polyc"
 
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
-
-[project]
-name = "analyser-heap-floor-test"
-
-[dependencies.hol]
-git = "$hol"
-rev = "$hol_rev"
-
-[build]
-members = ["src"]
-TOML
+HOLBUILD_TEST_HOL_GIT=$hol HOLBUILD_TEST_HOL_REV=$hol_rev \
+  write_simple_project "$project" analyser-heap-floor-test
 cat > "$project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";

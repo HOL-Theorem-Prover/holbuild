@@ -12,18 +12,6 @@ cleanup() { rm -rf "$tmpdir"; }
 trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
-git_identity() {
-  git -C "$1" config user.email test@example.com
-  git -C "$1" config user.name 'Holbuild Test'
-  git -C "$1" config commit.gpgsign false
-}
-
-commit_repo() {
-  git -C "$1" add .
-  git -C "$1" commit -q -m initial
-  git -C "$1" rev-parse HEAD
-}
-
 make_project_dir() {
   local dir=$1 name=$2 extra=${3:-}
   mkdir -p "$dir/src"
@@ -48,10 +36,8 @@ SML
 
 hol=$tmpdir/hol
 mkdir -p "$hol"
-git -C "$hol" init -q
-git_identity "$hol"
 echo upstream-hol-without-holproject > "$hol/README"
-hol_rev=$(commit_repo "$hol")
+hol_rev=$(init_git_repo "$hol")
 
 leaf=$tmpdir/leaf
 make_project_dir "$leaf" leaf "
@@ -93,15 +79,12 @@ if [ -e "$project/.holbuild/src/leaf" ]; then
 fi
 
 git_leaf=$tmpdir/git-leaf
-mkdir -p "$git_leaf"
-git -C "$git_leaf" init -q
-git_identity "$git_leaf"
 make_project_dir "$git_leaf" git_leaf "
 [dependencies.hol]
 git = \"$hol\"
 rev = \"$hol_rev\"
 "
-git_leaf_rev=$(commit_repo "$git_leaf")
+git_leaf_rev=$(init_git_repo "$git_leaf")
 
 git_project=$tmpdir/git-project
 mkdir -p "$git_project"
@@ -138,15 +121,12 @@ rev = \"$hol_rev\"
 "
 
 mid=$tmpdir/mid-repo
-mkdir -p "$mid"
-git -C "$mid" init -q
-git_identity "$mid"
 make_project_dir "$mid" mid "
 [dependencies.transitive]
 git = \"https://example.invalid/transitive.git\"
 rev = \"2222222222222222222222222222222222222222\"
 "
-mid_rev=$(commit_repo "$mid")
+mid_rev=$(init_git_repo "$mid")
 
 recursive_project=$tmpdir/recursive-project
 mkdir -p "$recursive_project"
@@ -178,26 +158,20 @@ if [ -e "$recursive_project/.holbuild/src/transitive" ]; then
 fi
 
 transitive_git=$tmpdir/transitive-git
-mkdir -p "$transitive_git"
-git -C "$transitive_git" init -q
-git_identity "$transitive_git"
 make_project_dir "$transitive_git" transitive_git "
 [dependencies.hol]
 git = \"$hol\"
 rev = \"$hol_rev\"
 "
-transitive_git_rev=$(commit_repo "$transitive_git")
+transitive_git_rev=$(init_git_repo "$transitive_git")
 
 mid_git=$tmpdir/mid-git-repo
-mkdir -p "$mid_git"
-git -C "$mid_git" init -q
-git_identity "$mid_git"
 make_project_dir "$mid_git" mid_git "
 [dependencies.transitive_git]
 git = \"https://example.invalid/transitive-git.git\"
 rev = \"$transitive_git_rev\"
 "
-mid_git_rev=$(commit_repo "$mid_git")
+mid_git_rev=$(init_git_repo "$mid_git")
 
 recursive_git_project=$tmpdir/recursive-git-project
 mkdir -p "$recursive_git_project"
@@ -248,9 +222,7 @@ val _ = new_theory "shimLib";
 val shim_thm = store_thm("shim_thm", ``T``, ACCEPT_TAC TRUTH);
 val _ = export_theory();
 SML
-git -C "$shim_foo" init -q
-git_identity "$shim_foo"
-shim_foo_rev=$(commit_repo "$shim_foo")
+shim_foo_rev=$(init_git_repo "$shim_foo")
 
 shim_project=$tmpdir/shim-project
 mkdir -p "$shim_project/shims"

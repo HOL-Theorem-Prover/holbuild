@@ -219,17 +219,8 @@ assert_json_field() {
 }
 
 project=$tmpdir/project
-mkdir -p "$project/src"
 use_case_cache "$tmpdir/cache"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "statcache"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" statcache
 cat > "$project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";

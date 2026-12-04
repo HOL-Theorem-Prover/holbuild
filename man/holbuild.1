@@ -134,7 +134,12 @@ Use
 or
 .B termination
 to select the proof by kind.
-When the kind is omitted and both proofs have the same name, the theorem takes precedence.
+When the kind is omitted and proofs share a name, look for a top-level theorem,
+a top-level termination proof, a theorem in a
+.B local
+block, then a termination proof in a
+.B local
+block.
 .TP
 .B check \fITHEORY\fR[:\fITHEOREM\fR] ...
 Build each theory if needed, read its restored Theory.dat metadata without

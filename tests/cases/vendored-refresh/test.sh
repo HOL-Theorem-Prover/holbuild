@@ -26,13 +26,7 @@ cat > "$source_checkout/src/portableML/Redblackmap.sml" <<'SML'
                             insertWith (fn (x,y) => y) (m', k, x)) pairs m
 SML
 
-git -C "$source_checkout" init -q
-git -C "$source_checkout" config user.email test@example.invalid
-git -C "$source_checkout" config user.name test
-git -C "$source_checkout" config commit.gpgsign false
-git -C "$source_checkout" add .
-git -C "$source_checkout" commit -qm fixture
-rev=$(git -C "$source_checkout" rev-parse HEAD)
+rev=$(init_git_repo "$source_checkout")
 
 "$fixture/tools/update-vendored-hol.sh" --from "$source_checkout" "$rev"
 binaryset=$fixture/vendor/hol/tools-poly/poly/Binaryset.sml
