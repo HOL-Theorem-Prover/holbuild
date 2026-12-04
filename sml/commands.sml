@@ -79,9 +79,6 @@ fun context (tc : HolbuildToolchain.t) =
 
 fun timed_phase name f = HolbuildToolchain.time_phase name f
 
-fun configure_analyser_for_toolchain ({holdir, ...} : HolbuildToolchain.t) =
-  HolbuildDependencies.configure_analyser_for_holdir holdir
-
 fun clean_targets args =
   let
     val project = timed_phase "project.discover" Project.load
@@ -201,248 +198,6 @@ fun build_heap_kind tc cli_jobs command args =
 
 fun build_heap tc cli_jobs args = build_heap_kind tc cli_jobs "heap" args
 fun build_executable tc cli_jobs args = build_heap_kind tc cli_jobs "executable" args
-
-(* `--from THEORY` leads the HOL arguments; `--remote-exec URL` and
-   `--remote-only` may appear before or after the HOL arguments, and everything
-   else after `--from` is passed to HOL unchanged. *)
-fun split_run_options args =
-  let
-    fun select NONE theory =
-          if theory = "" then raise Error "--from requires THEORY" else SOME theory
-      | select (SOME _) _ = raise Error "--from given more than once"
-    (* Remote options can follow operands. After the first operand all
-       spellings of the context selector pass through to HOL. *)
-    fun parse (leading, from, url, remote_only) (name, value, _) =
-      case (name, value, leading) of
-          ("--from", NONE, true) =>
-            Options.read_operand "--from requires THEORY" (fn theory => (true, select from theory, url, remote_only))
-        | ("--from", SOME theory, true) => Options.Consume (true, select from theory, url, remote_only)
-        | ("--remote-exec", NONE, _) =>
-            Options.read_operand "--remote-exec requires URL" (fn text => (leading, from, SOME text, remote_only))
-        | ("--remote-only", NONE, _) => Options.Consume (leading, from, url, true)
-        | _ => Options.Keep (false, from, url, remote_only)
-    val ((_, from, url, remote_only), rest) = Options.split_options parse (true, NONE, NONE, false) args
-  in
-    ({from = from, url = url, remote_only = remote_only}, rest)
-  end
-
-(* A .sig/.sml pair shares a logical name; a theory's name is unique. *)
-fun from_theory_node plan theory =
-  let
-    val nodes = HolbuildBuildPlan.lookup plan theory
-  in
-    case (List.filter (HolbuildNames.is_theory_source o HolbuildBuildPlan.source_of) nodes, nodes) of
-        (node :: _, _) => node
-      | ([], node :: _) =>
-          raise Error ("--from requires a theory target, not " ^ HolbuildBuildPlan.logical_name node)
-      | ([], []) => raise Error ("--from " ^ theory ^ ": unknown build target: " ^ theory)
-  end
-
-fun resolve_from_theory tc project theory =
-  let
-    val {index, components} = Project.prepare_source_index "run.from" (Project.resolution_for_toolchain tc) project
-    val target = hd (HolbuildSourceIndex.resolve_path_targets index [theory])
-                 handle HolbuildSourceIndex.Error msg => raise Error ("--from " ^ theory ^ ": " ^ msg)
-    val plan = timed_phase "run.from.plan"
-                 (fn () => HolbuildBuildPlan.plan_targets components (#holdir tc) index [target])
-                 handle HolbuildBuildPlan.Error msg => raise Error ("--from " ^ theory ^ ": " ^ msg)
-                      | HolbuildBuildPlan.UnknownTarget unknown =>
-                          raise Error ("--from " ^ theory ^ ": " ^ HolbuildBuildPlan.unknown_target_message unknown)
-    val node = from_theory_node plan target
-  in
-    {index = index, components = components, plan = plan, node = node}
-  end
-
-fun from_theory_state tc project theory =
-  let
-    val {index, components, plan, node} = resolve_from_theory tc project theory
-    val keys = Build.default_build_input_keys tc project index components plan
-  in
-    HolbuildBuildExec.run_from_state tc project plan keys node
-  end
-
-(* The state HOL starts from, the lines the run context runs first, and the
-   modules it loads before [run].loads. *)
-type run_start = {holstate : string, context_lines : string list, loads : string list}
-
-fun checkpoint_start path loads =
-  {holstate = path, context_lines = HolbuildBuildExec.child_policy_reset_lines, loads = loads}
-
-(* Where run and repl start: an explicit --from theory, the theory inferred
-   from the script files HOL is given, or the fallback state (check). *)
-datatype run_from = FromTheory of string | FromScripts of string list | NoFrom
-
-(* The arguments HOL loads as scripts. *)
-fun script_args args =
-  List.filter
-    (fn arg => String.isSuffix ".sml" arg andalso
-               (OS.FileSys.access (arg, [OS.FileSys.A_READ]) handle OS.SysErr _ => false))
-    args
-
-(* Of the root-package targets and their ancestors, pick the theory with
-   the most ancestors. *)
-fun infer_from_targets tc project {index, components} targets =
-  let
-    val root = HolbuildProject.root_package_name project
-    fun root_source name =
-      List.exists (fn (source : HolbuildSourceIndex.source) =>
-                     #logical_name source = name andalso #package source = root)
-                  index
-    val targets =
-      List.foldr (fn (name, kept) => if List.exists (fn k => k = name) kept then kept else name :: kept)
-        [] (List.filter root_source targets)
-  in
-    if null targets then NONE
-    else
-      let
-        val plan = timed_phase "run.infer.plan"
-                     (fn () => HolbuildBuildPlan.plan_targets components (#holdir tc) index targets)
-        val theories =
-          List.filter (fn node => HolbuildNames.is_theory_source (HolbuildBuildPlan.source_of node) andalso
-                                 HolbuildBuildPlan.package node = root)
-            (HolbuildBuildPlan.selected_nodes plan)
-        fun ancestors node =
-          length (List.filter (HolbuildNames.is_theory_source o HolbuildBuildPlan.source_of)
-                              (HolbuildBuildPlan.transitive_project_deps plan node))
-        fun deeper (node, NONE) = SOME node
-          | deeper (node, SOME best) = SOME (if ancestors node > ancestors best then node else best)
-      in
-        Option.map HolbuildBuildPlan.logical_name (List.foldl deeper NONE theories)
-      end
-  end
-
-(* Infer targets from scripts using the same dependency analysis as builds. *)
-fun infer_from_theory tc project scripts =
-  let
-    val _ = configure_analyser_for_toolchain tc
-    val prepared = Project.prepare_source_index "run.infer" (Project.resolution_for_toolchain tc) project
-    fun referenced script =
-      let val {loads, holdep_mentions, ...} = HolbuildDependencies.extract script
-      in loads @ holdep_mentions end
-  in
-    infer_from_targets tc project prepared (List.concat (map referenced scripts))
-  end
-
-(* A usable --from checkpoint takes precedence over [run].heap; without one,
-   run starts from [run].heap when RUN_HEAP and it is configured, and from the
-   base state otherwise. *)
-fun run_start tc project run_heap from : run_start =
-  let
-    val (fallback, fallback_name) =
-      case (run_heap, HolbuildProject.abs_run_heap project) of
-          (true, SOME heap) => (heap, "[run].heap " ^ heap)
-        | _ => (HolbuildToolchain.base_state tc, "the HOL base state")
-    val fallback_start = {holstate = fallback, context_lines = [], loads = []}
-    fun start label theory =
-      let
-        fun note text =
-          if run_heap then HolbuildStatus.message_stderr ("holbuild: " ^ label ^ ": " ^ text ^ "\n")
-          else ()
-      in
-        case from_theory_state tc project theory of
-            HolbuildBuildExec.DepsLoadedState {path, load = SOME stem} =>
-              (note ("starting from its deps_loaded checkpoint and loading " ^ OS.Path.file stem);
-               checkpoint_start path [stem])
-          | HolbuildBuildExec.DepsLoadedState {path, load = NONE} =>
-              (note ("it is not built for its current source; starting from its deps_loaded " ^
-                     "checkpoint, which has only its ancestors loaded");
-               checkpoint_start path [])
-          | HolbuildBuildExec.NoRunFromState reason =>
-              (note (reason ^ "; starting from " ^ fallback_name); fallback_start)
-      end
-  in
-    case from of
-        NoFrom => fallback_start
-      | FromTheory theory => start ("--from " ^ theory) theory
-      | FromScripts scripts =>
-          (* Nobody asked for a theory, so a script or project the analysis or
-             checkpoint lookup cannot handle starts HOL as it would without
-             inference. *)
-          (case infer_from_theory tc project scripts of
-               NONE => fallback_start
-             | SOME theory => start ("--from " ^ theory ^ " (inferred from the scripts' dependencies)") theory)
-          handle exn =>
-            case Build.build_iteration_error_message exn of
-                SOME msg =>
-                  (HolbuildStatus.message_stderr
-                     ("holbuild: could not infer --from from the scripts' dependencies: " ^ msg ^
-                      "; starting from " ^ fallback_name ^ "\n");
-                   fallback_start)
-              | NONE => raise exn
-  end
-
-fun hol_run_argv tc holstate subcommand context user_args =
-  HolbuildToolchain.hol_subcommand_argv tc subcommand @ ["--holstate", holstate, context] @ user_args
-
-fun remote_from_targets tc project from =
-  case from of
-      NoFrom => []
-    | FromTheory theory => [HolbuildBuildPlan.logical_name (#node (resolve_from_theory tc project theory))]
-    | FromScripts scripts =>
-        ((case infer_from_theory tc project scripts of
-              NONE => []
-            | SOME theory => [theory])
-         handle exn =>
-           case Build.build_iteration_error_message exn of
-               SOME _ => []
-             | NONE => raise exn)
-
-(* With run_heap false, HOL starts from a valid deps_loaded checkpoint or the
-   toolchain's base state even when [run].heap is configured. build_request
-   builds the [run].loads targets (and on RemoteExec with run_heap true, any
-   --from or inferred theory) in build_mode. *)
-fun run_hol_status runner tc cli_jobs build_mode build_request run_heap from subcommand user_args =
-  let
-    val configured_project = timed_phase "project.discover" Project.load
-    val run_loads = #run_loads configured_project
-    val extra_targets =
-      case (run_heap, build_mode) of
-          (true, Build.RemoteExec _) =>
-            List.filter (fn t => not (List.exists (fn l => l = t) run_loads))
-              (remote_from_targets tc configured_project from)
-        | _ => []
-    val prebuild_targets = run_loads @ extra_targets
-    val _ =
-      if null prebuild_targets then ()
-      else Build.prebuild build_mode tc cli_jobs (build_request prebuild_targets)
-    val project =
-      if null prebuild_targets then configured_project
-      else timed_phase "run.project.rediscover" Project.load
-    val {holstate, context_lines, loads} = run_start tc project run_heap from
-    val packages = Project.resolved_packages (Project.resolution_for_toolchain tc) project
-    fun invoke context =
-      runner (hol_run_argv tc holstate subcommand context user_args)
-  in
-    HolbuildToolchain.with_run_context project packages context_lines loads invoke
-  end
-
-fun run_hol_with runner tc cli_jobs subcommand args =
-  let
-    val ({from, url, remote_only}, user_args) = split_run_options args
-    val build_mode =
-      case url of
-          SOME url => Build.RemoteExec {url = url, remote_only = remote_only, detach = false, attach = NONE, priority = 0,
-                          speculative_loading = NONE}
-        | NONE =>
-            if remote_only then raise Error "--remote-only needs --remote-exec URL"
-            else Build.BuildTargets
-    val run_from =
-      case from of
-          SOME theory => FromTheory theory
-        | NONE =>
-            (case script_args user_args of
-                 [] => NoFrom
-               | scripts => FromScripts scripts)
-  in
-    if HolbuildToolchain.success (run_hol_status runner tc cli_jobs build_mode (BuildOptions.prebuild_request {for_check = false}) true run_from subcommand user_args) then ()
-    else raise Error ("hol " ^ subcommand ^ " failed")
-  end
-
-fun run_hol tc cli_jobs subcommand user_args =
-  run_hol_with HolbuildToolchain.run_reserved tc cli_jobs subcommand user_args
-
-fun repl_hol tc cli_jobs user_args =
-  run_hol_with HolbuildToolchain.run_interactive tc cli_jobs "repl" user_args
 
 fun parse_check_selector selector =
   case String.fields (fn c => c = #":") selector of
@@ -666,19 +421,14 @@ fun run_check_script tc cli_jobs build_mode theories make_script =
     val targets = HolbuildBuildPlan.unique_strings logical_names
     val from =
       case targets of
-          [target] => FromTheory target
-        | _ =>
-            (* These targets were just built, so their plan needs no script-analysis fallback. *)
-            (case infer_from_targets tc project {index = index, components = components} targets of
-                 SOME target => FromTheory target
-               | NONE => NoFrom)
+          [target] => SOME target
+        | _ => HolbuildCliSession.infer_from_targets tc project {index = index, components = components} targets
     val script_path = HolbuildToolchain.invocation_sml_file project "holbuild-check"
     val _ = HolbuildFileUtil.write_text script_path
               (make_script context)
     fun cleanup () = OS.FileSys.remove script_path handle OS.SysErr _ => ()
     val status =
-      (* A run heap may hold an older copy of the theory, which load would keep. *)
-      run_hol_status HolbuildToolchain.run_reserved tc cli_jobs build_mode (BuildOptions.prebuild_request {for_check = true}) false from "run" [script_path]
+      HolbuildCliSession.run_check tc cli_jobs build_mode from script_path
       handle e => (cleanup (); raise e)
   in
     cleanup ();
@@ -900,8 +650,8 @@ fun dispatch tc jobs args =
     | "clean" :: rest => (reject_json "clean"; clean_targets rest)
     | "heap" :: rest => (reject_json "heap"; build_heap tc jobs rest)
     | "executable" :: rest => (reject_json "executable"; build_executable tc jobs rest)
-    | "run" :: rest => (reject_json "run"; run_hol tc jobs "run" rest)
-    | "repl" :: rest => (reject_json "repl"; repl_hol tc jobs rest)
+    | "run" :: rest => (reject_json "run"; HolbuildCliSession.run tc jobs rest)
+    | "repl" :: rest => (reject_json "repl"; HolbuildCliSession.repl tc jobs rest)
     | "export" :: rest => (reject_json "export"; HolbuildCliArchive.export tc jobs rest)
     | "action-spec" :: rest => (reject_json "action-spec"; Build.action_spec_command tc jobs rest)
     | "run-action" :: rest => (reject_json "run-action"; Build.run_action_command tc jobs rest)
