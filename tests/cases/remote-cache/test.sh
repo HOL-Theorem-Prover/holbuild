@@ -236,11 +236,11 @@ SH
 chmod +x "$zstd_shim/zstd"
 
 first_log=$tmpdir/first.log
-PATH="$zstd_shim:$PATH" run_traced_build "$first" "$first_cache" \
+HOLBUILD_TEST_LIBZSTD="$tmpdir/missing-libzstd" PATH="$zstd_shim:$PATH" run_traced_build "$first" "$first_cache" \
   --remote-cache "$remote_url" build --tactic-timeout 0 ATheory > "$first_log" 2>&1
 require_grep "^-1 -vv " "$zstd_args"
-if grep -v "^-1 " "$zstd_args"; then
-  echo "remote cache ran zstd without -1" >&2
+if grep -Ev "^-1 .* -T1 " "$zstd_args"; then
+  echo "remote cache ran fallback zstd without -1 -T1" >&2
   exit 1
 fi
 require_grep "ATheory built" "$first_log"
@@ -255,7 +255,8 @@ weak_action=$tmpdir/weak-action
 cp "$(remote_theory_action_path)" "$weak_action"
 
 second_log=$tmpdir/second.log
-run_traced_build "$second" "$second_cache" \
+: > "$zstd_args"
+PATH="$zstd_shim:$PATH" run_traced_build "$second" "$second_cache" \
   --remote-cache "$remote_url" build --tactic-timeout 180 ATheory > "$second_log" 2>&1
 require_grep "entry passed over" "$second_log"
 if grep -q "remote cache \(hydrated\|prefetched\):\|insufficient tactic-timeout contract" "$second_log"; then
@@ -265,6 +266,8 @@ if grep -q "remote cache \(hydrated\|prefetched\):\|insufficient tactic-timeout 
 fi
 require_grep "ATheory built" "$second_log"
 require_grep "remote cache published:" "$second_log"
+require_grep "remote cache zstd .*/cas/[0-9a-f]* libzstd" "$second_log"
+[[ ! -s "$zstd_args" ]] || { cat "$zstd_args" >&2; exit 1; }
 assert_remote_proof_timeout 180.0
 
 # The cache still serves the weak entry after the store has replaced it.
@@ -619,10 +622,11 @@ for i in range(32):
 assert owners == set(nodes)
 pathlib.Path(sys.argv[1]).write_text("\n".join(vectors))
 PY
+listed_hash=$(printf 'listed restore payload' | sha256sum | cut -d' ' -f1)
 for transport in libcurl cli; do
   # Remove only this test's objects between runs, retaining the live servers.
   find "$ring_dir/one/store" "$ring_dir/two/store" "$ring_dir/three/store" "$ring_dir/four/store" -type f -delete
-  RING_DIR="$ring_dir" RING_TRANSPORT="$transport" \
+  HOLBUILD_CACHE_TRACE=1 RING_DIR="$ring_dir" RING_TRANSPORT="$transport" \
     RING_ONE="${ring_urls[0]}" RING_TWO="${ring_urls[1]}" \
     RING_THREE="${ring_urls[2]}" RING_FOUR="${ring_urls[3]}" \
     poly --script "$SCRIPT_DIR/ring.sml" > "$ring_dir/$transport.log" 2>&1 || {
@@ -631,4 +635,7 @@ for transport in libcurl cli; do
     }
   require_grep 'cache ring passed' "$ring_dir/$transport.log"
   require_grep 'remote cache entry unusable for replica-timeout-contract: .*source cache blob missing:' "$ring_dir/$transport.log"
+  if [[ "$transport" == libcurl ]]; then
+    require_grep "remote cache decode .*/cas/$listed_hash zstd threads=4" "$ring_dir/$transport.log"
+  fi
 done

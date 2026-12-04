@@ -9,8 +9,6 @@ struct
    for a restore's deps heap of hundreds of MB takes several times as long as
    the transfer. *)
 
-(* The file can't be decoded here: libzstd is missing, or a frame is not
-   valid zstd or doesn't give its content size. *)
 exception Error of string
 
 local
@@ -48,6 +46,11 @@ local
     buildCall2 (zstd "ZSTD_getFrameContentSize", (cPointer, cSize), cUint64Large)
   val decompress =
     buildCall4 (zstd "ZSTD_decompress", (cPointer, cSize, cPointer, cSize), cUint64Large)
+  val compress_bound = buildCall1 (zstd "ZSTD_compressBound", cSize, cUint64Large)
+  val create_compressor = buildCall0 (zstd "ZSTD_createCCtx", (), cPointer)
+  val free_compressor = buildCall1 (zstd "ZSTD_freeCCtx", cPointer, cUint64Large)
+  val compress =
+    buildCall6 (zstd "ZSTD_compressCCtx", (cPointer, cPointer, cSize, cPointer, cSize, cInt), cUint64Large)
   val is_error = buildCall1 (zstd "ZSTD_isError", cUint64Large, cUint)
   val read = buildCall3 (libc "read", (cInt, cPointer, cSize), cSsize)
   val pwrite = buildCall4 (libc "pwrite", (cInt, cPointer, cSize, cInt64), cSsize)
@@ -79,6 +82,11 @@ local
   fun with_fd fd f = f (fd_number fd) before Posix.IO.close fd
                      handle e => (Posix.IO.close fd; raise e)
 
+  fun open_output path =
+    Posix.FileSys.createf (path, Posix.FileSys.O_WRONLY, Posix.FileSys.O.trunc,
+      Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.iwusr, Posix.FileSys.S.irgrp,
+                             Posix.FileSys.S.iwgrp, Posix.FileSys.S.iroth, Posix.FileSys.S.iwoth])
+
   fun read_into fd buffer size =
     let
       fun loop done =
@@ -99,7 +107,7 @@ local
           let val n = pwrite (fd, at (buffer, done), Int.min (HolbuildBoundedOutput.max_write, size - done), offset + done)
           in
             if n > 0 then loop (done + n)
-            else raise OS.SysErr ("could not write the decoded zstd output", NONE)
+            else raise OS.SysErr ("could not write the zstd output", NONE)
           end
     in loop 0 end
 
@@ -178,6 +186,15 @@ local
     List.tabulate (count, fn g =>
       #2 (List.foldr (fn (item, (i, acc)) => (i - 1, if i mod count = g then item :: acc else acc))
                      (length items - 1, []) items))
+
+  fun with_compressor f =
+    let
+      val context = create_compressor ()
+      fun close () = ignore (free_compressor context)
+    in
+      if context = Memory.null then raise Error "could not allocate a zstd compressor"
+      else (f context before close ()) handle e => (close (); raise e)
+    end
 in
   (* Whether libzstd could be loaded.  The lock also makes another thread's
      load visible to this one. *)
@@ -203,20 +220,48 @@ in
       let
         val size = Position.toInt (OS.FileSys.fileSize src)
         val input = Posix.FileSys.openf (src, Posix.FileSys.O_RDONLY, Posix.FileSys.O.flags [])
-        val mode = Posix.FileSys.S.flags
-          [Posix.FileSys.S.irusr, Posix.FileSys.S.iwusr, Posix.FileSys.S.irgrp,
-           Posix.FileSys.S.iwgrp, Posix.FileSys.S.iroth, Posix.FileSys.S.iwoth]
       in
         with_memory size (fn buffer =>
           (with_fd input (fn fd => read_into fd buffer size);
            let
              val frames = frames buffer size
-             val output = Posix.FileSys.createf (dst, Posix.FileSys.O_WRONLY, Posix.FileSys.O.trunc, mode)
+             val output = open_output dst
              val count = Int.max (1, Int.min (threads, length frames))
            in
              with_fd output (fn out =>
                run_all (map (decode_group buffer out) (List.filter (not o null) (deal count frames))))
            end))
+      end
+
+  (* Independent frames bound memory per concurrent upload, including very large blobs. *)
+  fun encode_file {src, dst} =
+    if not (available ()) then raise Error "libzstd is not available"
+    else
+      let
+        val size = Position.toInt (OS.FileSys.fileSize src)
+        val block = Int.min (size, 1024 * 1024)
+        val capacity = checked "could not size a zstd output buffer" (compress_bound block)
+        fun encode context input output from to =
+          let
+            fun loop remaining offset =
+              let
+                val count = Int.min (remaining, block)
+                val _ = read_into from input count
+                val written = checked "could not compress a zstd frame"
+                  (compress (context, output, capacity, input, count, 1))
+              in
+                write_at to output written offset;
+                if remaining = count then () else loop (remaining - count) (offset + written)
+              end
+          in
+            loop size 0
+          end
+      in
+        with_compressor (fn context =>
+          with_memory block (fn input =>
+            with_memory capacity (fn output =>
+              with_fd (Posix.FileSys.openf (src, Posix.FileSys.O_RDONLY, Posix.FileSys.O.flags [])) (fn from =>
+                with_fd (open_output dst) (encode context input output from)))))
       end
 end
 

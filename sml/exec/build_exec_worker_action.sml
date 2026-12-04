@@ -952,10 +952,14 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         HolbuildCache.remove_action cache key;
         publish_theory_cache (cache_warning_subject logical (#source_file action)) key (tactic_timeout policy)
           (file (logical ^ ".sig")) published_sml (file (logical ^ ".dat")) NONE [] metadata;
-        (case HolbuildRemoteCache.replace_action_unconditionally remote {key = key, text = upload_entry_blobs remote key} of
-             HolbuildCacheBackend.Published => ()
-           | HolbuildCacheBackend.AlreadyPresent => ()
-           | _ => raise Error "the remote cache refused its entry");
+        let val manifest = local_entry_manifest key
+        in
+          ignore (upload_entry_blobs remote (fn _ => false) manifest);
+          case HolbuildRemoteCache.replace_action_unconditionally remote {key = key, text = manifest} of
+              HolbuildCacheBackend.Published => ()
+            | HolbuildCacheBackend.AlreadyPresent => ()
+            | _ => raise Error "the remote cache refused its entry"
+        end;
         HolbuildStatus.message_stderr "holbuild: pipeline: published the outline\n";
         (* The worker tells the coordinator, which then lets the theory's
            children be claimed ahead beyond the batch's cap. *)

@@ -126,6 +126,14 @@ if ! grep -qx 'status=cached' "$tmpdir/swap.result"; then
 fi
 require_grep "remote cache GET .* got no answer: .*; retrying in 2 s" "$tmpdir/swap.log"
 
+# A matching resident may have lost a blob while another node is down.
+missing_dat=$(sed -n 's/^blob dat //p' "$remote_root/ac/$ac")
+require_file "$remote_root/cas/$missing_dat"
+rm "$remote_root/cas/$missing_dat"
+worker w "$remote_url,http://127.0.0.1:1"
+grep -qx 'status=cached' "$tmpdir/w.result" || { cat "$tmpdir/w.result" "$tmpdir/w.log" >&2; exit 1; }
+require_file "$remote_root/cas/$missing_dat"
+
 # Two builds of one action can record different proof dependencies, as when
 # their proofs took different paths.  The .dat files then differ only in what
 # the digest in the .sml leaves out.  dep_only_resident TIMEOUT makes the

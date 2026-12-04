@@ -22,14 +22,14 @@ type destination =
 
 fun unique_blobs manifest_text =
   let
-    fun add (hash, hashes) =
-      if List.exists (fn existing => existing = hash) hashes then hashes else hash :: hashes
-    fun line (text, hashes) =
+    fun line (text, acc as (seen, hashes)) =
       case HolbuildFSCacheBackend.blob_ref text of
-          SOME hash => add (hash, hashes)
-        | NONE => hashes
+          SOME hash =>
+            if Binaryset.member (seen, hash) then acc
+            else (Binaryset.add (seen, hash), hash :: hashes)
+        | NONE => acc
   in
-    rev (List.foldl line [] (HolbuildKVCodec.lines manifest_text))
+    rev (#2 (List.foldl line (Binaryset.empty String.compare, []) (HolbuildKVCodec.lines manifest_text)))
   end
 
 val ensure_dir = HolbuildFileUtil.ensure_dir
