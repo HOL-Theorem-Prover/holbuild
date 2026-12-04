@@ -271,7 +271,8 @@ sparse "$cache_blocked/checkpoints/OldScript.deps/key/deps_loaded.save" 2
 printf 'blob dat %s\n' "$own" > "$cache_blocked/actions/older/manifest"
 at 2001 "$cache_blocked/actions/older/manifest"
 at 2002 "$cache_blocked/checkpoints/OldScript.deps/key/deps_loaded.save"
-HOLBUILD_CACHE=$cache_blocked "$HOLBUILD_BIN" exec-action --sweep-only --cache-limit-gb 1 --cache-reserve-gb 0 +  > "$tmpdir/blocked-commit.log" 2>&1 || { cat "$tmpdir/blocked-commit.log" >&2; exit 1; }
+HOLBUILD_CACHE=$cache_blocked "$HOLBUILD_BIN" exec-action --sweep-only --cache-limit-gb 1 --cache-reserve-gb 0 \
+  > "$tmpdir/blocked-commit.log" 2>&1 || { cat "$tmpdir/blocked-commit.log" >&2; exit 1; }
 evicted "$cache_blocked/checkpoints/OldScript.deps" "a checkpoint family with the commit lock unavailable"
 kept "$cache_blocked/actions/older" "an action when the sweep could not start action inventory"
 
