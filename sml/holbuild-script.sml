@@ -168,6 +168,7 @@ use "sml/cli/options.sml";
 use "sml/cli/gc.sml";
 use "sml/cli/exec_action.sml";
 use "sml/cli/execution_plan.sml";
+use "sml/cli/run_action.sml";
 use "sml/commands.sml";
 use "sml/cli/complete.sml";
 
