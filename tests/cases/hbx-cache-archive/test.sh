@@ -6,6 +6,7 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+source "$SCRIPT_DIR/../../lib/hbx.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() { rm -rf "$tmpdir"; }
@@ -175,6 +176,16 @@ for pid in "${import_pids[@]}"; do
   wait "$pid"
 done
 assert_strong_timeout "$concurrent_cache"
+
+bad_key=$(awk '$1 == "action" { key = $2 } END { print key }' "$tmpdir/archive.manifest")
+bad_cache=$tmpdir/bad-cache
+bad_archive=$tmpdir/missing-action.hbx
+rm "$tmpdir/strong-archive/holbuild-cache/actions/$bad_key/manifest"
+tar -cf "$bad_archive" -C "$tmpdir/strong-archive" holbuild-cache
+expect_failure missing-action "archive action missing: $bad_key" \
+  env HOLBUILD_CACHE="$bad_cache" "$HOLBUILD_BIN" import "$bad_archive"
+copied=$(find "$bad_cache"/{actions,blobs} -type f -print -quit)
+[[ -z $copied ]] || { echo "invalid archive published $copied" >&2; exit 1; }
 
 # Offline, from the imported archive alone: every build output goes. The
 # dependency's shared checkout lives in the cache, and `--offline` cannot make
