@@ -243,9 +243,13 @@ class ClaimRank(NamedTuple):
     host_id: str
 
 
-# A wake handed to a waiting claim: its tier, whether it was for a claim ahead, and the batch and theory made ready,
-# if it was for one.
-Wake = tuple[str, bool, UUID | None, str | None]
+class Wake(NamedTuple):
+    tier: str
+    ahead: bool
+    batch_id: UUID | None = None
+    theory: str | None = None
+    ready: int = 1
+    leases_at_dispatch: int = 0
 
 
 def _claim_rank(tiers: list[str], host_id: str | None, host_rank: int = 0, workers: int = 0) -> ClaimRank:
@@ -653,10 +657,8 @@ class Coordinator:
         hint, held_tiers = None, frozenset[str]()
         if wake is None:
             held_tiers = self._held_for(tiers, host_id)
-        else:
-            tier, woken_ahead, batch_id, theory = wake
-            if not woken_ahead and batch_id is not None and theory is not None:
-                hint = (batch_id, tier, theory)
+        elif not wake.ahead and wake.batch_id is not None and wake.theory is not None:
+            hint = (wake.batch_id, wake.tier, wake.theory)
         # Deferred tiers can take only the build held for this host.
         hint_only = held_tiers.difference(eligible)
         claim_tiers = [tier for tier in tiers if tier in eligible or tier in hint_only]
@@ -667,11 +669,11 @@ class Coordinator:
         return claim_tiers, ahead_tiers, ctx
 
     def _eligible_tiers(self, tiers: list[str], rank: ClaimRank, wake: Wake | None, *, ahead_only: bool) -> list[str]:
-        if wake is None or (wake[1] and not ahead_only):
+        if wake is None or (wake.ahead and not ahead_only):
             return [tier for tier in tiers if not self._defers(tier, rank, ahead_only=ahead_only)]
         if ahead_only:
             return [tier for tier in tiers if not self._above_line(rank, tier, ahead=True)]
-        return [tier for tier in tiers if tier == wake[0] or not self._above_line(rank, tier)]
+        return [tier for tier in tiers if tier == wake.tier or not self._above_line(rank, tier)]
 
     async def _answer_claim(
         self, claimed: Claim | None, disconnected: Callable[[], Awaitable[bool]] | None,
@@ -1515,7 +1517,7 @@ class Coordinator:
             compatible = [w for w in compatible if not self._tail_host(w[1], kept)]
         waiter = min(compatible, key=lambda w: w[1], default=None)
         if waiter is not None:
-            waiter[2].set_result((tier, False, batch_id, hold[2]))
+            waiter[2].set_result(Wake(tier, False, batch_id, hold[2]))
             self.claim_waiters.remove(waiter)
 
     def _put_back_hold(self, key: tuple[UUID, str], hold: Hold) -> None:
@@ -1552,7 +1554,7 @@ class Coordinator:
             default=None,
         )
         if waiter is not None:
-            waiter[2].set_result((tier, False, batch_id, theory))
+            waiter[2].set_result(Wake(tier, False, batch_id, theory))
             self.claim_waiters.remove(waiter)
             self.locality.wakes += 1
 
@@ -1907,7 +1909,8 @@ class Coordinator:
                 self.locality.wakes += 1
         if waiter is None:
             return False
-        waiter[2].set_result((tier, ahead, batch_id, theory))
+        leased = self._build_leases(tier) if ready > 1 else 0
+        waiter[2].set_result(Wake(tier, ahead, batch_id, theory, ready, leased))
         self.claim_waiters.remove(waiter)
         return True
 
@@ -1993,14 +1996,14 @@ class Coordinator:
             "high": max(0, counts.claimable_high - since["high"]),
             "standard": max(0, counts.claimable_standard - since["standard"]),
         }
-        woken = set()
-        for tier, ready in self.claimable.items():
-            for _ in range(ready - previous.get(tier, 0)):
+        increases = Counter(self.claimable) - Counter(previous)
+        if increases:
+            self.made_ready += 1
+            self._forget_rankings(None, set(increases))
+        for tier, increase in increases.items():
+            for _ in range(increase):
                 if not self._wake_claim(tier, new_ready=False):
                     break
-                woken.add(tier)
-        if woken:
-            self._forget_rankings(None, woken)
 
     def _leased_build(self, ranking: "Ranking", tier: str) -> None:
         # The last lease may wake a waiter for a batch whose cached ranking still has an entry.
@@ -2021,11 +2024,18 @@ class Coordinator:
         if left:
             self._wake_claim(min(left).tier, new_ready=False)
 
+    def _build_leases(self, tier: str) -> int:
+        return self.leased["high"] if tier == "high" else self.leased.total()
+
     def _pass_wake(self, woken: asyncio.Future[Wake]) -> None:
         """Hand the wake of a claim leaving without trying, if it got one, to the next claim it was for."""
         if woken.done() and not woken.cancelled():
-            tier, ahead, batch_id, theory = woken.result()
-            self._wake_claim(tier, ahead=ahead, batch_id=batch_id, theory=theory, new_ready=False)
+            wake = woken.result()
+            taken = self._build_leases(wake.tier) - wake.leases_at_dispatch
+            self._wake_claim(
+                wake.tier, ahead=wake.ahead, batch_id=wake.batch_id, theory=wake.theory,
+                ready=max(1, wake.ready - taken), new_ready=False,
+            )
 
     async def _peers(self, batch_id: UUID, action: sa.Row[Any]) -> list[sa.Row[Any]]:
         """The waiting and ready copies of build ``action`` of ``batch_id``, whose lease just ended, in other
@@ -2574,7 +2584,7 @@ class Coordinator:
                 self._runs_changed()
             builds = Counter(row.tier for row in made_ready if row.action_class == "build")
             ready_standard, ready_high = max(1, builds.total()), max(1, builds["high"])
-            for row in made_ready:
+            for row in sorted(made_ready, key=lambda row: row.tier != "high"):
                 theory = self.locality_index.theory_key(batch_id, row.theory)
                 ready = ready_high if row.tier == "high" else ready_standard
                 self._wake_claim(row.tier, batch_id=batch_id, theory=theory, ready=ready)

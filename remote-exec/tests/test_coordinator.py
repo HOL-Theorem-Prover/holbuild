@@ -24,7 +24,7 @@ from remote_exec import coordinator as coordinator_module
 from remote_exec.coordinator import hosts as hosts_module
 from remote_exec.app import CountResponses, create_app, summary_line
 from remote_exec.coordinator import models, sql
-from remote_exec.coordinator import Claim, ClaimCtx, Coordinator, _claim_rank
+from remote_exec.coordinator import Claim, ClaimCtx, Coordinator, Wake, _claim_rank
 from remote_exec.formats import DISK_FLOOR, FormatError, parse_batch, parse_result
 from helpers import (
     CLIENT,
@@ -1418,7 +1418,7 @@ async def test_wakes_pack_compatible_hosts_with_fifo_ties(
     coordinator.claim_waiters.insert(0, ([tier], _claim_rank([tier], "host-0"), cancelled, False))
     for index in order:
         coordinator._wake_claim(tier)
-        assert wakes[index].result() == (tier, False, None, None)
+        assert wakes[index].result() == Wake(tier, False)
         assert all(wake.done() == (i in order[:order.index(index) + 1]) for i, wake in enumerate(wakes))
     coordinator._wake_claim(tier)
     assert coordinator.made_ready == len(order) + 1
@@ -1813,7 +1813,7 @@ async def test_a_tail_host_claims_while_more_builds_are_ready_than_better_waiter
     coordinator.claim_waiters.append((["standard"], _claim_rank(["standard"], "host-a"), wake, False))
     claimed = await coordinator.claim(["standard"], "tail", host_id="host-b")
     # The lease wakes the better waiter for the build left.
-    assert claimed is not None and wake.result()[0] == "standard"
+    assert claimed is not None and wake.result().tier == "standard"
     # Another better waiter can take that build, though no count ran since.
     wake = asyncio.get_running_loop().create_future()
     coordinator.claim_waiters.append((["standard"], _claim_rank(["standard"], "host-a"), wake, False))
