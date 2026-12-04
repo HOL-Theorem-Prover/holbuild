@@ -8,7 +8,7 @@ trace_action() {
   HOLBUILD_CACHE=$cache "$HOLBUILD_BIN" exec-action --sweep-only --cache-limit-gb 1000 \
     > "$tmpdir/$name.primer" 2>&1 || { cat "$tmpdir/$name.primer" >&2; return 2; }
   HOLBUILD_CACHE=$cache strace -f -ff -qq -ttt -s 0 -y \
-    -e trace=open,openat,openat2,getdents64,rename,renameat,renameat2 -o "$tmpdir/$name.trace" \
+    -e trace=open,openat,openat2,getdents64,rename,renameat,renameat2,link,linkat,execve -o "$tmpdir/$name.trace" \
     "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" exec-action "$spec" \
     --cache-limit-gb 1000 --result "$tmpdir/$name.result" "$@" > "$tmpdir/$name.log" 2>&1 || status=$?
   if grep -Fq 'holbuild: worker cache sweep (ms):' "$tmpdir/$name.log"; then
