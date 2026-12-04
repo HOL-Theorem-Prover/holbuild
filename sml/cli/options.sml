@@ -10,10 +10,10 @@ datatype 'a flag_action =
 
 (* Keep the original argument for pass-through and diagnostics. Each scan
    decides which spellings it accepts and runs its handlers in argument order. *)
-fun split_options parse initial args =
+fun split_options_with_taken parse initial args =
   let
-    fun loop state kept [] = (state, rev kept)
-      | loop state kept (arg :: rest) =
+    fun loop state kept taken [] = (state, rev kept, rev taken)
+      | loop state kept taken (arg :: rest) =
           let
             val (name, value) =
               if String.isPrefix "--" arg then
@@ -27,17 +27,21 @@ fun split_options parse initial args =
               else (arg, NONE)
           in
             case parse state (name, value, arg) of
-                Keep next => loop next (arg :: kept) rest
-              | Consume next => loop next kept rest
+                Keep next => loop next (arg :: kept) taken rest
+              | Consume next => loop next kept ([arg] :: taken) rest
               | ReadValue (missing, read) =>
                   (case (value, rest) of
-                       (SOME text, _) => loop (read text) kept rest
-                     | (NONE, text :: tail) => loop (read text) kept tail
+                       (SOME text, _) => loop (read text) kept ([arg] :: taken) rest
+                     | (NONE, text :: tail) => loop (read text) kept ([arg, text] :: taken) tail
                      | (NONE, []) => raise Error missing)
           end
   in
-    loop initial [] args
+    loop initial [] [] args
   end
+
+fun split_options parse initial args =
+  let val (state, kept, _) = split_options_with_taken parse initial args
+  in (state, kept) end
 
 fun split_value flag missing read =
   split_options (fn state => fn (name, _, _) =>
@@ -102,11 +106,12 @@ fun parse_global_options args =
             if String.isPrefix "-j" arg andalso size arg > 2 then
               (jobs := SOME (positive_int "-j" (String.extract (arg, 2, NONE))); Consume ())
             else Keep ()
-    val ((), rest) = split_options parse () args
+    val ((), rest, taken) = split_options_with_taken parse () args
   in
     ({holdir = !holdir, source_dir = !source_dir, cache_dir = !cache_dir,
       remote_cache = !remote_cache, jobs = !jobs, maxheap = !maxheap,
-      prefetch_concurrency = !prefetch_concurrency, json = !json, verbosity = !verbosity}, rest)
+      prefetch_concurrency = !prefetch_concurrency, json = !json, verbosity = !verbosity},
+     rest, List.concat (List.filter (fn group => group <> ["--json"]) taken))
   end
 
 fun parse_cooperation_options args =
@@ -122,7 +127,8 @@ fun parse_cooperation_options args =
             ReadValue ("--child-charge requires MB", fn n => (dir, mem, SOME (positive_int "--child-charge" n)))
         | _ => Keep (dir, mem, charge)
   in
-    split_options parse (NONE, NONE, NONE) args
+    let val (options, rest, taken) = split_options_with_taken parse (NONE, NONE, NONE) args
+    in (options, rest, List.concat taken) end
   end
 
 fun configure_cooperation dir budget_mb charge_mb maxheap =

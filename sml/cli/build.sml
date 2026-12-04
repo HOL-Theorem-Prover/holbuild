@@ -56,7 +56,7 @@ datatype build_mode =
 
 fun remote_prebuild_mode url remote_only =
   RemoteExec {url = url, remote_only = remote_only, detach = false, attach = NONE, priority = 0,
-              speculative_loading = NONE, resubmit_args = CommandLine.arguments ()}
+              speculative_loading = NONE, resubmit_args = "prebuild" :: CommandLine.arguments ()}
 
 fun default_node_timeouts proof_scope (project : HolbuildProject.t) index entry_plan plan =
   let
@@ -570,15 +570,13 @@ fun build_watch tc cli_jobs parsed =
     loop NONE
   end
 
-fun run tc cli_jobs args =
+fun run identity_prefix tc cli_jobs args =
   let
     val _ = HolbuildDiagnosticLimits.validate ()
     val (batch_priority, args) = BuildOptions.split_build_priority args
     val priority = Option.getOpt (batch_priority, 0)
-    val (speculative_loading, build_args) = BuildOptions.split_speculative_loading args
-    val resubmit_args =
-      BuildOptions.resubmit_arguments (length args - length build_args) (CommandLine.arguments ())
-    val args = build_args
+    val (speculative_loading, args) = BuildOptions.split_speculative_loading args
+    val resubmit_args = identity_prefix @ args
     val args = BuildOptions.split_action_operands args
     val ({url, remote_only, detach, attach}, args) = BuildOptions.split_remote_exec_flags args
     val parsed as ({dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves, ...}, _) =

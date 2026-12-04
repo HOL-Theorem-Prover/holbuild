@@ -564,6 +564,26 @@ shadow before-plan state=submitted sampled=True matches=0 mismatches=0 fields.ac
 held_cancelled before-plan
 echo "PASS a check stopped while planning leaves the outcomes uncompared"
 
+ln -s -- "$HOLBUILD_CACHE" "$project/--priority"
+write_b operand-prime 'A bool'
+check operand-prime 0 --cache-dir --priority --speculative-loading --tactic-timeout=2
+write_b operand-seed 'A bool'
+check operand-seed 0 --cache-dir --priority --speculative-loading --tactic-timeout=2
+write_b operand-cap 'A bool'
+check operand-cap 0 --cache-dir --priority --speculative-loading=5 --tactic-timeout=2
+shadow operand-cap state=submitted matches=4 mismatches=0 "${all_fields[@]}"
+write_b operand-timeout 'A bool'
+check operand-timeout 0 --cache-dir --priority --speculative-loading=5 --tactic-timeout=4
+shadow operand-timeout state=declined "reason=the execution options changed"
+write_b operand-timeout-seed 'A bool'
+check operand-timeout-seed 0 --cache-dir --priority --cache-dir "$HOLBUILD_CACHE" --speculative-loading=5 --tactic-timeout=4
+write_b operand-changed 'A bool'
+check operand-changed 0 --cache-dir --speculative-loading --cache-dir "$HOLBUILD_CACHE" --speculative-loading=5 --tactic-timeout=4
+shadow operand-changed state=declined "reason=the execution options changed"
+write_b operand-cap-again 'A bool'
+check operand-cap-again 0 --cache-dir --speculative-loading --cache-dir "$HOLBUILD_CACHE" --speculative-loading --tactic-timeout=4
+shadow operand-cap-again state=submitted matches=4 mismatches=0 "${all_fields[@]}"
+
 # With a generator whose output B loads: once the generator has run and
 # the plan settled, an edit check takes the fast path; a change to the
 # generator's input or output declines before anything is sent.

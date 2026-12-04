@@ -2439,8 +2439,10 @@ build restored the batch's outputs: the stats
 and hashes of the files and directories its plan read, the script's
 dependency facts, and the parts of its action that the script's text doesn't
 decide. Records are kept per command line and toolchain, keyed on the
-build's inputs and its identity; `--json` and `--priority` don't change
-which record a build uses. The next such build first computes from the record alone the action
+build's inputs and its identity. The parsed `--json`, `--priority` and
+`--speculative-loading` flags don't change which record a build uses.
+The batch still uses the current priority and speculative-loading cap.
+The next such build first computes from the record alone the action
 it would send, checking the record's files and directories with `stat` as the
 plan record does, hashing the script, and analysing it again when its hash
 moved. When it can, this fast path uploads the action's spec, script and

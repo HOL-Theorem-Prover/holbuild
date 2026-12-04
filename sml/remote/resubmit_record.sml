@@ -69,21 +69,11 @@ type record =
    timing, which the plan record's fingerprint leaves out, and the scratch
    inputs), the runtime the worker loads and the toolchain the action keys
    on. *)
-(* The command line without what doesn't change the action: --json and a
-   batch's --priority. *)
-fun action_arguments args =
-  case args of
-      [] => []
-    | "--json" :: rest => action_arguments rest
-    | "--priority" :: _ :: rest => action_arguments rest
-    | arg :: rest =>
-        if String.isPrefix "--priority=" arg then action_arguments rest else arg :: action_arguments rest
-
 fun identity argv {runtime, action_toolchain_key} =
   ["version=" ^ HolbuildVersion.version,
    (* A digest: the command line may name credentials, as in a remote
       cache URL's userinfo. *)
-   "argv=" ^ HolbuildHash.string_sha256 (String.concatWith "\003" (action_arguments argv)),
+   "argv=" ^ HolbuildHash.string_sha256 (String.concatWith "\000" argv),
    "source-load-timing=" ^ Bool.toString (BE.timing_source_loads ()),
    (* As resolved this run: one argument may name another file each time. *)
    "scratch-inputs=" ^ String.concatWith "\003" (!BE.scratch_input_files),
