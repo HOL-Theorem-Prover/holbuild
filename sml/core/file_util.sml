@@ -14,6 +14,12 @@ fun is_dir path = FS.isDir path handle OS.SysErr _ => false
 
 val has_suffix = String.isSuffix
 
+fun with_input path f =
+  let val input = TextIO.openIn path
+  in (f input before TextIO.closeIn input)
+     handle e => (TextIO.closeIn input; raise e)
+  end
+
 fun read_text path =
   let val input = TextIO.openIn path
   in TextIO.inputAll input before TextIO.closeIn input end
