@@ -441,16 +441,10 @@ fun proof_timeout_field_satisfies allow_discrepancy requested field =
         cache_timeout_satisfies allow_discrepancy requested built
     | ProofTimeoutInvalid => false
 
-fun cache_blob root path =
-  let
-    val hash = Storage.file_hash path
-  in
-    case HolbuildCache.publish_blob root {hash = hash, src = path} of
-        HolbuildCacheBackend.Published => hash
-      | HolbuildCacheBackend.AlreadyPresent => hash
-      | HolbuildCacheBackend.Conflict detail => raise Base.Error ("could not publish cache blob " ^ hash ^ ": " ^ detail)
-      | HolbuildCacheBackend.Skipped => hash
-  end
+fun store_blob root hash path =
+  case HolbuildCache.publish_blob root {hash = hash, src = path} of
+      HolbuildCacheBackend.Conflict detail => raise Base.Error ("could not publish cache blob " ^ hash ^ ": " ^ detail)
+    | _ => ()
 
 fun extra_blob_role path = "extra:" ^ HolbuildAnalysisProtocol.escape path
 
@@ -893,23 +887,29 @@ fun publish_cache_manifest root cache_key subject staged_sig published_sml stage
                            staged_extras cache_parents cache_mldeps proof_timeout =
   let
     val manifest_path = HolbuildCache.action_manifest root cache_key
-    val sig_hash = cache_blob root staged_sig
-    val sml_hash = cache_blob root published_sml
-    val dat_hash = cache_blob root staged_dat
-    val trace_hash = Option.map (cache_blob root) staged_trace
-    val extra_hashes = map (fn (path, staged) => (path, cache_blob root staged)) staged_extras
+    fun store path =
+      let val hash = Storage.file_hash path
+      in store_blob root hash path; (hash, path) end
+    val sig_blob = store staged_sig
+    val sml_blob = store published_sml
+    val dat_blob = store staged_dat
+    val trace_blob = Option.map store staged_trace
+    val extra_blobs = map (fn (path, staged) => (path, store staged)) staged_extras
+    val blobs = [sig_blob, sml_blob, dat_blob] @ (case trace_blob of SOME blob => [blob] | NONE => []) @ map #2 extra_blobs
+    fun repair hash =
+      Option.map #2 (List.find (fn (stored, _) => stored = hash) blobs)
     fun manifest_with timeout =
-      cache_manifest_text {input_key = cache_key, sig_hash = sig_hash,
-                           sml_hash = sml_hash,
-                           dat_hash = dat_hash,
-                           trace_hash = trace_hash,
-                           extra_hashes = extra_hashes,
+      cache_manifest_text {input_key = cache_key, sig_hash = #1 sig_blob,
+                           sml_hash = #1 sml_blob,
+                           dat_hash = #1 dat_blob,
+                           trace_hash = Option.map #1 trace_blob,
+                           extra_hashes = map (fn (path, (hash, _)) => (path, hash)) extra_blobs,
                            parents = cache_parents,
                            mldeps = cache_mldeps,
                            proof_timeout = timeout}
     val manifest = manifest_with proof_timeout
     val existing = HolbuildCache.get_action root cache_key
-    fun write_manifest text = HolbuildCache.write_action root {key = cache_key, text = text}
+    fun write_manifest text = HolbuildCache.write_action_repair root repair {key = cache_key, text = text}
     fun publish_same_outputs old =
       let
         val old_timeout =
@@ -933,7 +933,7 @@ fun publish_cache_manifest root cache_key subject staged_sig published_sml stage
       | NONE => write_manifest manifest
   end
 
-(* exec-action disables this and publishes after checking the entry itself. *)
+(* exec-action needs a local entry even if a sweep holds the publish lock. *)
 val publish_builds_remotely = ref true
 
 fun publish_theory_cache subject input_key proof_timeout staged_sig published_sml staged_dat
@@ -945,10 +945,11 @@ fun publish_theory_cache subject input_key proof_timeout staged_sig published_sm
     fun publish () =
       publish_cache_manifest root input_key subject staged_sig published_sml staged_dat staged_trace
                              staged_extras parents cache_mldeps proof_timeout
-    fun skip_locked_publish () = ()
   in
-    (HolbuildCache.with_action_publish_lock root input_key publish skip_locked_publish;
-     if !publish_builds_remotely then publish_remote_cache_key_if_usable root input_key else ())
+    (if !publish_builds_remotely then
+       (HolbuildCache.with_action_publish_lock root input_key publish (fn () => ());
+        publish_remote_cache_key_if_usable root input_key)
+     else HolbuildCache.with_action_publish_lock_wait root input_key publish)
     handle e => Base.warn ("could not publish cache entry: " ^ General.exnMessage e)
   end
 

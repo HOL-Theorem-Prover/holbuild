@@ -42,6 +42,21 @@ val _ =
       HolbuildCacheBackend.Published => ()
     | result => fail "could not seed filesystem cache";
 
+val blob = HolbuildFSCacheBackend.blob_path cache hash;
+val old = Time.fromSeconds 10000000;
+val _ = OS.FileSys.setTime (blob, SOME old);
+val reused = HolbuildFSCacheBackend.publish_blob cache {hash = hash, src = source};
+val refreshed = reused = HolbuildCacheBackend.AlreadyPresent andalso
+                Time.> (OS.FileSys.modTime blob, old);
+val probe_key = "missing-blob";
+val _ = HolbuildFSCacheBackend.write_action cache {key = probe_key, text = "resident\n"};
+val refused =
+  ((HolbuildFSCacheBackend.write_action cache {key = probe_key, text = "blob sig missing\n"}; false)
+   handle HolbuildFSCacheBackend.Error _ => true);
+val _ = assert "filesystem publication did not refresh a reused blob" refreshed;
+val _ = assert "action referencing a missing blob replaced the resident manifest"
+  (refused andalso HolbuildFSCacheBackend.get_action cache probe_key = SOME "resident\n");
+
 (* A fetch result is trusted by generic cache transfer callers, so a corrupt
    content-addressed source must not be reported as Hit. *)
 val _ = write_text (HolbuildFSCacheBackend.blob_path cache hash) "corrupt\n";
@@ -122,6 +137,9 @@ val _ = assert "corrupt transfer source was accepted"
 val _ = assert "failed transfer published a blob" (not (HolbuildFSCacheBackend.has_blob cache hash));
 
 val key = HolbuildHash.string_sha256 "timeout theory";
+val _ = write_text source "valid cache blob\n";
+val _ = assert "could not seed the theory output"
+  (HolbuildFSCacheBackend.publish_blob cache {hash = hash, src = source} = HolbuildCacheBackend.Published);
 fun manifest timeout =
   HolbuildBuildExec.cache_manifest_text
     {input_key = key, sig_hash = hash, sml_hash = hash, dat_hash = hash,
@@ -173,18 +191,21 @@ fun replace_line prefix replacement text =
       (String.fields (fn c => c = #"\n") text));
 fun check_conflict_pair (old, incoming) =
   let
-    val _ = HolbuildFSCacheBackend.write_action cache {key = key, text = old}
+    val path = HolbuildFSCacheBackend.action_manifest cache key
+    val _ = write_text path old
     val _ = case put incoming of HolbuildCacheBackend.Conflict _ => ()
               | _ => fail "incompatible theory manifest was accepted"
     val _ = resident_is old
-    val _ = HolbuildFSCacheBackend.write_action cache {key = key, text = incoming}
+    val _ = write_text path incoming
     val _ = case put old of HolbuildCacheBackend.Conflict _ => ()
               | _ => fail "incompatible resident theory manifest was accepted"
   in resident_is incoming end;
 fun check_conflict incoming = check_conflict_pair (strong, incoming);
 (* A manifest differing only in its .dat is the same entry ranked by its
    contract: a stronger one replaces it, a weaker one does not. *)
-val other_dat_weak = replace_line "blob dat " ("blob dat " ^ HolbuildHash.string_sha256 "different output") weak;
+val other_dat = HolbuildHash.string_sha256 "different output";
+val _ = write_text (HolbuildFSCacheBackend.blob_path cache other_dat) "different output";
+val other_dat_weak = replace_line "blob dat " ("blob dat " ^ other_dat) weak;
 val _ = HolbuildFSCacheBackend.write_action cache {key = key, text = strong};
 val _ = case put other_dat_weak of HolbuildCacheBackend.Conflict _ => ()
           | _ => fail "a weaker manifest with another .dat replaced a stronger one";

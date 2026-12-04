@@ -6,6 +6,8 @@ _HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 # exec-action's worker cache cap, over a cache root of its own (never the
 # suite's shared toolchains): fake HOL toolchains, checkpoint families and
@@ -14,11 +16,15 @@ source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
 background=()
 cleanup() {
+  cleanup_pids TERM "${lock_pid:-}" "${sweep_pid:-}"
   cleanup_pids KILL ${background[@]+"${background[@]}"}
   cleanup_pids TERM "${server_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
+
+HOLBUILD_CACHE="$tmpdir/eviction-race" poly --script "$SCRIPT_DIR/eviction-race.sml" \
+  > "$tmpdir/eviction-race.log" 2>&1 || { cat "$tmpdir/eviction-race.log" >&2; exit 1; }
 
 hol=$tmpdir/hol
 fakebin=$tmpdir/fakebin
@@ -78,6 +84,38 @@ with open(sys.argv[1], "wb") as f:
     f.truncate(int(sys.argv[2]) * 1024 ** 3)
 PY
 }
+
+if [[ $(uname -s) == Linux ]]; then
+  overlap=$tmpdir/manifest-overlap
+  old=$overlap/actions/old
+  fresh=$overlap/actions/fresh
+  blob=$(printf shared | sha256sum | cut -d' ' -f1)
+  mkdir -p "$fresh" "$overlap/blobs"
+  sparse "$old/weight" 2
+  printf 'blob sig %s\n' "$blob" > "$old/manifest"
+  at 2000 "$old/manifest"
+  lock=$overlap/action-locks/commit.lock
+  gate=$tmpdir/commit
+  hold_exec_action_lock "$lock" shared "$gate"
+  printf shared > "$overlap/blobs/$blob"
+  trace=$tmpdir/sweep.trace
+  HOLBUILD_CACHE="$overlap" strace -f -qq -e trace=fcntl -P "$lock" -o "$trace" \
+    "$HOLBUILD_BIN" exec-action --sweep-only --cache-limit-gb 1 --cache-reserve-gb 0 &
+  sweep_pid=$!
+  # A sweep without the barrier can finish before the manifest is installed.
+  if ! wait_for_exec_action_lock_conflict "$trace" "$sweep_pid" && kill -0 "$sweep_pid" 2>/dev/null; then
+    echo "sweep did not try the manifest commit lock" >&2
+    exit 1
+  fi
+  printf 'blob sig %s\n' "$blob" > "$fresh/manifest"
+  : > "$gate-release"
+  wait "$lock_pid"
+  lock_pid=""
+  wait "$sweep_pid"
+  sweep_pid=""
+  [[ ! -e "$old/manifest" && -e "$fresh/manifest" && -e "$overlap/blobs/$blob" ]] ||
+    { echo "sweep lost a blob whose manifest commit overlapped inventory" >&2; exit 1; }
+fi
 
 toolchain_project idle "$rev_idle"
 toolchain_project pinned "$rev_pinned"
@@ -226,6 +264,18 @@ evicted "$cache_sweep/actions/older" "the least recently used entry over the cap
 evicted "$cache_sweep/blobs/$own" "a blob only an evicted entry named"
 evicted "$cache_sweep/checkpoints/OldScript.deps" "an old checkpoint family"
 kept "$cache_sweep/actions/newer" "an entry once the cache fits"
+
+cache_blocked=$tmpdir/cache-blocked-commit
+mkdir -p "$cache_blocked/action-locks/commit.lock" "$cache_blocked/actions/older"
+sparse "$cache_blocked/checkpoints/OldScript.deps/key/deps_loaded.save" 2
+printf 'blob dat %s\n' "$own" > "$cache_blocked/actions/older/manifest"
+at 2001 "$cache_blocked/actions/older/manifest"
+at 2002 "$cache_blocked/checkpoints/OldScript.deps/key/deps_loaded.save"
+HOLBUILD_CACHE=$cache_blocked "$HOLBUILD_BIN" exec-action --sweep-only --cache-limit-gb 1 --cache-reserve-gb 0 \
+  > "$tmpdir/blocked-commit.log" 2>&1 || { cat "$tmpdir/blocked-commit.log" >&2; exit 1; }
+evicted "$cache_blocked/checkpoints/OldScript.deps" "a checkpoint family with the commit lock unavailable"
+kept "$cache_blocked/actions/older" "an action when the sweep could not start action inventory"
+
 if HOLBUILD_CACHE=$cache_sweep "$HOLBUILD_BIN" exec-action --sweep-only "$absent" --cache-limit-gb 1 \
      > "$tmpdir/sweep-only-spec.log" 2>&1; then
   echo "--sweep-only ran with a SPEC" >&2; exit 1
@@ -241,6 +291,7 @@ sparse "$cache3/blobs/$young" 1
 sparse "$cache3/blobs/$referenced" 2
 mkdir -p "$cache3/actions/newer"
 printf 'blob dat %s\n' "$referenced" > "$cache3/actions/newer/manifest"
+at 2000 "$cache3/actions/newer/manifest"
 python3 - "$cache3/blobs/$young" <<'YOUNG'
 import os, sys, time
 when = time.time() - 10

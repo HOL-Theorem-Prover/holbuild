@@ -212,28 +212,25 @@ fun reuse_earlier_build known remote root (spec : WorkerInputs.action_spec) {ali
           val cache = HolbuildCache.cache_root ()
           val new_key = #input_key spec
           val data_path = #data_path (#outputs spec)
+          val {manifest_text, ...} =
+            WorkerInputs.restore_spec_theory remote root (WorkerInputs.spec_resolver (WorkerInputs.theory_spec_deps spec))
+              {key = old_key, subject = #package spec ^ ":" ^ #logical spec,
+               stem = Base.drop_suffix ".dat" data_path, extra_outputs = SOME (#extra_outputs spec),
+               requested_timeout = #tactic_timeout spec}
         in
-          (WorkerInputs.restore_spec_theory remote root (WorkerInputs.spec_resolver (WorkerInputs.theory_spec_deps spec))
-             {key = old_key, subject = #package spec ^ ":" ^ #logical spec,
-              stem = Base.drop_suffix ".dat" data_path, extra_outputs = SOME (#extra_outputs spec),
-              requested_timeout = #tactic_timeout spec};
-           WorkerInputs.spec_parent_hashes_match known root (WorkerInputs.theory_spec_deps spec) (Base.in_root root data_path)) andalso
+          WorkerInputs.spec_parent_hashes_match known root (WorkerInputs.theory_spec_deps spec) (Base.in_root root data_path) andalso
           (* Without ALIAS (a check-only action, which needs only the
              verdict, or one whose dependencies aren't installed yet), no
              entry is written. *)
           (not alias orelse
-          case HolbuildCache.get_action cache old_key of
-               NONE => false
-             | SOME old_text =>
-                 (HolbuildCache.remove_action cache new_key;
-                  HolbuildCache.write_action cache
-                    {key = new_key,
-                     text = Base.replace_all ("\ninput_key=" ^ old_key ^ "\n") ("\ninput_key=" ^ new_key ^ "\n")
-                                        old_text};
-                  HolbuildStatus.message_stderr
-                    ("holbuild: early cutoff: " ^ #package spec ^ ":" ^ #logical spec ^
-                     " reuses the build of " ^ old_key ^ "\n");
-                  true))
+           HolbuildCache.with_action_publish_lock_wait cache new_key (fn () =>
+             (HolbuildCache.write_action cache
+                {key = new_key,
+                 text = Base.replace_all ("\ninput_key=" ^ old_key ^ "\n") ("\ninput_key=" ^ new_key ^ "\n") manifest_text};
+              HolbuildStatus.message_stderr
+                ("holbuild: early cutoff: " ^ #package spec ^ ":" ^ #logical spec ^
+                 " reuses the build of " ^ old_key ^ "\n");
+              true)))
         end
   handle e => (Base.warn ("early cutoff failed, building: " ^ General.exnMessage e); false)
 

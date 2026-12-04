@@ -271,6 +271,10 @@ JSON parsing once the pinned HOL revision provides valid Holmake JSON output.
 $HOME/.cache/holbuild
 ```
 
+When workers share a writable cache across user IDs, grant each worker write
+access to the shared cache files and directories so it can refresh their
+timestamps.
+
 Project builds do not use `HOLDIR`, `HOLBUILD_HOLDIR`, or `--holdir` to select
 HOL. If a command needs HOL, it uses `[dependencies.hol]` from the manifest.
 
