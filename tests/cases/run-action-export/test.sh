@@ -6,18 +6,13 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() {
   touch "$tmpdir/control/action-get-release" 2>/dev/null || true
-  if [[ -n "${mutation_pid:-}" ]]; then
-    kill "$mutation_pid" 2>/dev/null || true
-    wait "$mutation_pid" 2>/dev/null || true
-  fi
-  if [[ -n "${server_pid:-}" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
+  cleanup_pids TERM "${mutation_pid:-}" "${server_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -29,26 +24,10 @@ start_remote_cache_server "$remote_root" "$tmpdir/server" "$control" 2> "$tmpdir
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src" "$project/testdata"
+write_simple_project "$project" spec
+mkdir -p "$project/testdata"
 printf 'input\n' > "$project/testdata/value.txt"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "spec"
-
-[build]
-members = ["src"]
-TOML
-cat > "$project/src/AScript.sml" <<'SML'
-Theory A
-Ancestors bool
-
-Theorem a_thm:
-  T
-Proof
-  simp[]
-QED
-SML
+write_action_theorem "$project" A bool a_thm 'simp[]'
 cat > "$project/src/helperLib.sml" <<'SML'
 structure helperLib = struct val helper_value = 1 end
 SML
@@ -89,11 +68,8 @@ echo 'val _ = print "run\n";' > "$runner/run.sml"
 echo conf > "$runner/data/conf.txt"
 echo outside > "$tmpdir/outside.txt"
 
-hb() {
-  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" "$@")
-}
 run_export() {
-  hb run-action --export-only --script "$runner/run.sml" "$@"
+  exec_action_client run-action --export-only --script "$runner/run.sml" "$@"
 }
 
 wait_for_availability() {
@@ -146,19 +122,19 @@ require_grep 'child exited with status 7' "$tmpdir/wait-failed.log"
 require_grep 'controlled export failure' "$tmpdir/wait-failed.log"
 
 # The ActionSpec of C while nothing is built, for its context lines.
-hb action-spec CTheory > "$tmpdir/batch.txt"
-c_action_spec=$(awk '$1 == "action" && $5 == "spec:CTheory" { print $4 }' "$tmpdir/batch.txt")
+exec_action_client action-spec CTheory > "$tmpdir/batch.txt"
+c_action_spec=$(action_field "$tmpdir/batch.txt" spec:CTheory 4)
 [[ -n "$c_action_spec" ]] || { cat "$tmpdir/batch.txt" >&2; exit 1; }
 cp "$project/.holbuild/action-specs/$c_action_spec" "$tmpdir/c-action-spec"
 
 # Without --export-only, a run needs a coordinator: runs never execute here.
-if hb run-action --script "$runner/run.sml" --output o spec:CTheory > "$tmpdir/no-export.out" 2> "$tmpdir/no-export.err"; then
+if exec_action_client run-action --script "$runner/run.sml" --output o spec:CTheory > "$tmpdir/no-export.out" 2> "$tmpdir/no-export.err"; then
   echo "run-action without --export-only or --remote-exec succeeded" >&2
   exit 1
 fi
 require_grep 'pass --remote-exec URL' "$tmpdir/no-export.err"
 require_grep 'usage: holbuild run-action' "$tmpdir/no-export.err"
-hb run-action --help > "$tmpdir/help.out"
+exec_action_client run-action --help > "$tmpdir/help.out"
 require_grep 'run-action --export-only --script S' "$tmpdir/help.out"
 "$HOLBUILD_BIN" --help | grep -q '^  run-action '
 
@@ -195,10 +171,10 @@ if grep -q '^spec:CTheory ' "$tmpdir/unbuilt.out"; then
   exit 1
 fi
 
-hb build --skip-proof-steps CTheory > /dev/null
+exec_action_client build --skip-proof-steps CTheory > /dev/null
 metadata=$project/.holbuild/dep/spec/src/CScript.sml.key
 require_grep '^proof_timeout=none$' "$metadata"
-hb build --dry-run CTheory > "$tmpdir/plan.txt"
+exec_action_client build --dry-run CTheory > "$tmpdir/plan.txt"
 plan_key() {
   awk -v want="$1" '/^[^ ]/ { name = $1 } $1 == "input_key:" && name == want { print $2 }' "$tmpdir/plan.txt"
 }
@@ -309,7 +285,7 @@ chmod +x "$tmpdir/bin/sha256sum"
 : > "$tmpdir/library-hashes"
 # sha256sum calls count the library hashes, so libcrypto is kept out.
 export HOLBUILD_TEST_LIBCRYPTO=libholbuild-test-no-such-crypto.so
-PATH="$tmpdir/bin:$PATH" hb run-action --fetch-only --closure \
+PATH="$tmpdir/bin:$PATH" exec_action_client run-action --fetch-only --closure \
   --script "$runner/run.sml" --load helperLib --output result \
   --outputs-dir "$tmpdir/fetched" spec:CTheory spec:BTheory spec:CTheory spec:ATheory \
   > "$tmpdir/fetch.txt"
@@ -359,13 +335,13 @@ Proof
   simp[]
 QED
 SML
-hb build CTheory > /dev/null
+exec_action_client build CTheory > /dev/null
 run_export --support "$runner/data/conf.txt" --load helperLib --load bossLib \
   --output result --output manifest spec:CTheory > "$tmpdir/export4.txt"
 [[ $(key_of spec:CTheory "$tmpdir/export4.txt") != "$c_run_key" ]]
 
 # hol:* is every theory of the toolchain.
-hb run-action --export-only --script "$runner/run.sml" \
+exec_action_client run-action --export-only --script "$runner/run.sml" \
   --output o 'hol:*' > "$tmpdir/all.txt"
 grep -q '^HOL:boolTheory ' "$tmpdir/all.txt"
 grep -q '^HOL:arithmeticTheory ' "$tmpdir/all.txt"
@@ -382,7 +358,7 @@ if run_export --load sortingSyntax --output o hol:bool > /dev/null 2> "$tmpdir/s
   exit 1
 fi
 require_grep 'HOL:boolTheory needs hol:sortingTheory, which is not in the local or remote cache' "$tmpdir/sorting-unbuilt.err"
-hb build sortingTheory > /dev/null
+exec_action_client build sortingTheory > /dev/null
 run_export --load sortingSyntax --output o hol:bool > "$tmpdir/sorting.txt"
 sorting_spec=$project/.holbuild/run-specs/$(awk '{ print $3 }' "$tmpdir/sorting.txt")
 sed -n '/^run-text$/,$p' "$sorting_spec" | grep -qx 'load=sortingSyntax'
