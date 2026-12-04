@@ -7,11 +7,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-cleanup() {
-  cleanup_pids TERM "${server_pid:-}"
-  cleanup_temp_dir "$tmpdir"
-}
-trap cleanup EXIT
+trap 'cleanup_test_server "$tmpdir" "${server_pid:-}"' EXIT
 unset HOLBUILD_OFFLINE HOLBUILD_REMOTE_CACHE_URL HOLBUILD_REMOTE_CACHE_CURL_CONFIG
 use_case_cache "$tmpdir/cache"
 

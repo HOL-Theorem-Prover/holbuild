@@ -477,7 +477,7 @@ fi
 # against the local ATheory.  A build that copied it from there and finds it
 # doesn't fit its parents asks the cache to check its copy with the store
 # (the fixture then stops serving it) and restores the store's.
-ac_b=$(printf 'holbuild-remote-ac-v1\n%s\n' "$b_key" | sha256sum | cut -d' ' -f1)
+ac_b=$(exec_action_cache_key "$b_key")
 cp "$tmpdir/stale-b" "$remote_control/ac-stale-$ac_b"
 fresh_cache=$tmpdir/fallback-fresh-cache
 link_hol_toolchain_cache "$fresh_cache"

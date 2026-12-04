@@ -8,8 +8,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-cleanup() { cleanup_temp_dir "$tmpdir"; }
-trap cleanup EXIT
+trap 'cleanup_temp_dir "$tmpdir"' EXIT
 use_case_cache "$tmpdir/cache"
 
 dep=$tmpdir/dep
@@ -133,15 +132,6 @@ run_check() {
   if [[ $status -ne $expected ]]; then
     echo "check ${selectors[*]} exited $status, expected $expected" >&2
     cat "$log" >&2
-    exit 1
-  fi
-}
-
-require_no_grep() {
-  local pattern=$1 path=$2
-  if grep -q "$pattern" "$path"; then
-    echo "unexpected pattern '$pattern' in $path" >&2
-    cat "$path" >&2
     exit 1
   fi
 }

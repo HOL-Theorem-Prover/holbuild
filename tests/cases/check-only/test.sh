@@ -14,14 +14,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 server_pid=""
-cleanup() {
-  if [[ -n "$server_pid" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
-  cleanup_temp_dir "$tmpdir"
-}
-trap cleanup EXIT
+trap 'cleanup_test_server "$tmpdir" "$server_pid"' EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
@@ -194,7 +187,6 @@ done
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 url=$remote_url
 worker_cache=$tmpdir/worker
-field() { awk -v want="$2" -v col="$3" '$1 == "action" && $5 == want { print $col }' "$1"; }
 # worker NAME [plain|keep]: runs T's check-only action (its plain one with
 # plain) on a fresh worker cache (the last one with keep).
 worker() {
@@ -202,8 +194,8 @@ worker() {
   [[ ${2:-} == plain ]] && check=()
   (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "${check[@]}" TTheory) \
     > "$tmpdir/$name.batch"
-  spec=$(field "$tmpdir/$name.batch" checkonly:TTheory 4)
-  remote_key=$(field "$tmpdir/$name.batch" checkonly:TTheory 3)
+  spec=$(action_field "$tmpdir/$name.batch" checkonly:TTheory 4)
+  remote_key=$(action_field "$tmpdir/$name.batch" checkonly:TTheory 3)
   [[ -n "$spec" ]] || { cat "$tmpdir/$name.batch" >&2; exit 1; }
   if [[ ${2:-} != keep ]]; then
     rm -rf "$worker_cache"
@@ -233,7 +225,7 @@ published() { grep -lx "$1" "$tmpdir"/remote/ac/* 2>/dev/null || true; }
 # dependencies uninstalled, and installed INSTALLED (0: none).
 hydrated() {
   local phases
-  phases=$(sed -n 's/^phase-ms=//p' "$tmpdir/$1.result" | tr , '\n')
+  phases=$(exec_action_phases "$1")
   grep -qx "hydlightn:$2" <<<"$phases" || {
     echo "worker $1 left not $2 dependencies uninstalled:" >&2; cat "$tmpdir/$1.result" >&2; exit 1; }
   if [[ $3 == 0 ]]; then

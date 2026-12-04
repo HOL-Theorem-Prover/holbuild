@@ -41,9 +41,6 @@ for top, dirs, files in os.walk(root):
 PY
 }
 
-# age DAYS PATH: set the modification time DAYS days back.
-age() { python3 -c 'import os, sys, time; t = time.time() - float(sys.argv[1]) * 86400; os.utime(sys.argv[2], (t, t))' "$1" "$2"; }
-
 checkout_of() { printf '%s/git/checkouts/%s-%s-v2' "$HOLBUILD_CACHE" "$(printf %s "$1" | sha1sum | cut -d' ' -f1)" "$2"; }
 
 # Overlapping dependency members let discovery reach the generated source twice.
@@ -403,7 +400,7 @@ gc() { "$HOLBUILD_BIN" gc --cache-only > "$tmpdir/gc.log" 2>&1 || { cat "$tmpdir
 # 1. Every use rewrites the checkout's last-used marker.
 context "$gc_project"
 require_file "$lib_checkout.last-used"
-age 30 "$lib_checkout.last-used"
+age_paths 30 "$lib_checkout.last-used"
 context "$gc_project"
 [[ -n $(find "$lib_checkout.last-used" -mtime -1) ]] || fail "use did not refresh the last-used marker"
 
@@ -436,7 +433,7 @@ for _ in {1..600}; do
   sleep 0.05
 done
 require_file "$tmpdir/blocker.ready"
-age 30 "$lib_checkout.last-used"
+age_paths 30 "$lib_checkout.last-used"
 gc
 require_grep "checkouts=0 checkouts-busy=1" "$tmpdir/gc.log"
 require_file "$lib_checkout/holproject.toml"
@@ -446,7 +443,7 @@ holder=
 
 # 3. Once no process uses it, GC removes a checkout unused for the retention
 # period; a recently used one stays, and so do the mirrors.
-age 6 "$lib_checkout.last-used"
+age_paths 6 "$lib_checkout.last-used"
 gc
 require_grep "checkouts=0 checkouts-busy=0" "$tmpdir/gc.log"
 require_file "$lib_checkout/holproject.toml"
@@ -455,12 +452,12 @@ require_file "$lib_checkout/holproject.toml"
 legacy_checkout=${lib_checkout%-v2}
 mkdir -p "$legacy_checkout"
 touch "$legacy_checkout.last-used"
-age 8 "$lib_checkout.last-used"
+age_paths 8 "$lib_checkout.last-used"
 gc
 require_grep "checkouts=1 checkouts-busy=0" "$tmpdir/gc.log"
 [[ ! -e $lib_checkout && ! -e $lib_checkout.last-used ]] || fail "GC left the stale checkout"
 [[ -d $legacy_checkout ]] || fail "GC removed a recently used legacy checkout"
-age 8 "$legacy_checkout.last-used"
+age_paths 8 "$legacy_checkout.last-used"
 gc
 require_grep "checkouts=1 checkouts-busy=0" "$tmpdir/gc.log"
 [[ ! -e $legacy_checkout && ! -e $legacy_checkout.last-used ]] || fail "GC left the legacy checkout"

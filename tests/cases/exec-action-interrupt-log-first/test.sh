@@ -102,7 +102,7 @@ interrupted() {
   grep -qx 'status=failed' "$result"
   grep -qx 'failure=unavailable' "$result"
   if grep -q '^publication=' "$result"; then echo "the interrupted action said an upload is pending ($name)" >&2; exit 1; fi
-  log=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$result")
+  log=$(result_log_hash "$result")
   [[ -n "$log" ]] || { echo "the interrupted action's result has no log ($name)" >&2; cat "$result" >&2; exit 1; }
   [[ -f "$tmpdir/remote/cas/$log" ]] || { echo "the result's log $log was not uploaded ($name)" >&2; exit 1; }
   kill -0 "$action_pid" 2>/dev/null || { echo "exec-action did not wait on its checkpoint upload ($name)" >&2; exit 1; }

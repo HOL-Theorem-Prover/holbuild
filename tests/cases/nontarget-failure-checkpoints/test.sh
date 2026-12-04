@@ -15,14 +15,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 server_pid=""
-cleanup() {
-  if [[ -n "$server_pid" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
-  cleanup_temp_dir "$tmpdir"
-}
-trap cleanup EXIT
+trap 'cleanup_test_server "$tmpdir" "$server_pid"' EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
@@ -181,7 +174,7 @@ worker_cache=$tmpdir/worker
 worker() {
   local name=$1 target=${2:-TTheory} spec
   (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "$target") > "$tmpdir/$name.batch"
-  spec=$(awk '$1 == "action" && $5 == "nontarget:ATheory" { print $4 }' "$tmpdir/$name.batch")
+  spec=$(action_field "$tmpdir/$name.batch" nontarget:ATheory 4)
   [[ -n "$spec" ]] || { cat "$tmpdir/$name.batch" >&2; exit 1; }
   rm -rf "$worker_cache"
   link_hol_toolchain_cache "$worker_cache"

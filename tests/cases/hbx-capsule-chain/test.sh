@@ -15,8 +15,7 @@ source "$SCRIPT_DIR/../../lib/hbx.sh"
 # is cloned), and the builds must share action keys and cache entries.
 
 tmpdir=$(make_temp_dir)
-cleanup() { cleanup_temp_dir "$tmpdir"; }
-trap cleanup EXIT
+trap 'cleanup_temp_dir "$tmpdir"' EXIT
 
 new_cache() {
   link_hol_toolchain_cache "$tmpdir/cache-$1"

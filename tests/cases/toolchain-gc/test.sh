@@ -42,18 +42,6 @@ export HOLBUILD_POLYC=$fakebin/polyc
 export HOLBUILD_TEST_BUILD_COUNT=$build_count
 export HOLBUILD_CACHE=$cache
 
-builds() { wc -l < "$build_count" | tr -d ' '; }
-
-# age DAYS PATH...: set modification times without GNU touch -d.
-age() {
-  python3 - "$@" <<'PY'
-import os, sys, time
-when = time.time() - float(sys.argv[1]) * 86400
-for path in sys.argv[2:]:
-    os.utime(path, (when, when))
-PY
-}
-
 buildhol() {
   (cd "$project" && "$HOLBUILD_BIN" "$@" buildhol) > "$tmpdir/buildhol.log" 2>&1 ||
     { cat "$tmpdir/buildhol.log" >&2; exit 1; }
@@ -109,15 +97,15 @@ require_entry "a freshly built toolchain"
 # Retention: every acquisition refreshes last-used, so a toolchain in use is
 # kept; one unused for longer than the retention period is removed and is
 # rebuilt on next use.
-age 10 "$entry/last-used"
+age_paths 10 "$entry/last-used"
 buildhol
 expect_gc 0 0
 require_entry "a toolchain used within the retention period"
-age 10 "$entry/last-used"
+age_paths 10 "$entry/last-used"
 expect_gc 1 0
 require_no_entry "a toolchain unused for the retention period"
 buildhol
-[[ $(builds) -eq 2 ]] || { echo "removed toolchain was not rebuilt" >&2; exit 1; }
+[[ $(fake_hol_build_count "$build_count") -eq 2 ]] || { echo "removed toolchain was not rebuilt" >&2; exit 1; }
 
 # An active consumer keeps its toolchain even with zero-day retention.
 start_paused consumer HOLBUILD_TEST_FAKE_HOL_EVENT HOLBUILD_TEST_FAKE_HOL_GATE run
@@ -155,11 +143,11 @@ require_no_entry "an abandoned toolchain once its orphaned build child exited"
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 buildhol --remote-cache "$remote_url"
 expect_gc 1 0 --retention-days 0
-builds_before_restore=$(builds)
+builds_before_restore=$(fake_hol_build_count "$build_count")
 start_paused restorer HOLBUILD_TEST_TOOLCHAIN_RENAMED HOLBUILD_TEST_TOOLCHAIN_RENAMED_GATE \
   --remote-cache "$remote_url" buildhol
 expect_gc 0 1 --retention-days 0
 require_entry_dir "a toolchain being restored"
 finish_paused "toolchain restore"
 require_entry "a toolchain whose restore overlapped GC"
-[[ $(builds) -eq $builds_before_restore ]] || { echo "toolchain was rebuilt instead of restored" >&2; exit 1; }
+[[ $(fake_hol_build_count "$build_count") -eq $builds_before_restore ]] || { echo "toolchain was rebuilt instead of restored" >&2; exit 1; }

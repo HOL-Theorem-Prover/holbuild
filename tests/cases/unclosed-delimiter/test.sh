@@ -7,14 +7,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-cleanup() {
-  if [[ -n "${server_pid:-}" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
-  cleanup_temp_dir "$tmpdir"
-}
-trap cleanup EXIT
+trap 'cleanup_test_server "$tmpdir" "${server_pid:-}"' EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
@@ -218,7 +211,7 @@ SML
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload ATheory) \
   > "$tmpdir/batch"
-spec=$(awk '$1 == "action" && $5 == "unclosed-delimiter:ATheory" { print $4 }' "$tmpdir/batch")
+spec=$(action_field "$tmpdir/batch" unclosed-delimiter:ATheory 4)
 worker=$tmpdir/worker
 link_hol_toolchain_cache "$worker/cache"
 result=$worker/result
@@ -229,9 +222,9 @@ require_grep '^status=failed$' "$result"
 require_grep '^failure=proof$' "$result"
 [[ "$status" == 1 ]]
 input_key=$(sed -n 's/^input-key=//p' "$result")
-cache_entry=$(printf 'holbuild-remote-ac-v1\n%s\n' "$input_key" | sha256sum | cut -d' ' -f1)
+cache_entry=$(exec_action_cache_key "$input_key")
 require_no_file "$tmpdir/remote/ac/$cache_entry"
-log_sha=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$result")
+log_sha=$(result_log_hash "$result")
 curl -fsS "$remote_url/cas/$log_sha" > "$worker/child.log"
 require_grep 'parse error: expected closing parenthesis' "$worker/child.log"
 require_grep "note: unclosed '(' opened at .*AScript.sml:7:3$" "$worker/child.log"

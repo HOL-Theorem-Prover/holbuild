@@ -73,7 +73,7 @@ worker() {
   run_exec_action_worker "$name" "$cache" "$spec" "$PWD" ${4+"${@:4}"}
   mv "$cache" "$saved"
   local log_sha
-  log_sha=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/$name.result")
+  log_sha=$(result_log_hash "$tmpdir/$name.result")
   [[ -n "$log_sha" ]] || { echo "worker $name uploaded no log" >&2; cat "$tmpdir/$name.log" >&2; exit 1; }
   curl -fsS "$remote_url/cas/$log_sha" > "$tmpdir/$name.hol"
 }

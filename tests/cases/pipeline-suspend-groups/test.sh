@@ -29,15 +29,6 @@ else
   groups=0
 fi
 
-require_no_grep() {
-  local pattern=$1 file=$2
-  if grep -q -- "$pattern" "$file"; then
-    echo "unexpected '$pattern' in $file" >&2
-    cat "$file" >&2
-    exit 1
-  fi
-}
-
 # Requires the first line matching FIRST to come before the first matching
 # SECOND.
 require_before() {

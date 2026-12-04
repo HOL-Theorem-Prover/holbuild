@@ -6,8 +6,6 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
-# shellcheck source=../../lib/exec_action.sh
-source "$SCRIPT_DIR/../../lib/exec_action.sh"
 # shellcheck source=../../lib/remote_exec.sh
 source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 
@@ -380,7 +378,7 @@ require_grep "resubmitting" "$tmpdir/missing-unsampled.log"
 # nothing is rebuilt or dropped from the local cache.
 key_a=$(sed -n 's/^input_key=//p' "$project/.holbuild/dep/rr/src/AScript.sml.key")
 [[ -d "$HOLBUILD_CACHE/actions/$key_a" ]] || { echo "A has no local cache entry" >&2; exit 1; }
-remote_a=$tmpdir/remote/ac/$(printf 'holbuild-remote-ac-v1\n%s\n' "$key_a" | sha256sum | cut -d' ' -f1)
+remote_a=$tmpdir/remote/ac/$(exec_action_cache_key "$key_a")
 [[ -f "$remote_a" ]] || { echo "A has no remote cache entry" >&2; exit 1; }
 rm "$remote_a"
 echo "rr:BTheory theory $key_a" > "$state/fail-missing"

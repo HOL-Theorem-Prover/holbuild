@@ -25,8 +25,9 @@ require_grep() {
 
 require_no_grep() {
   local pattern=$1 path=$2
-  if grep -q "$pattern" "$path"; then
+  if grep -q -- "$pattern" "$path"; then
     echo "unexpected pattern '$pattern' in $path" >&2
+    cat "$path" >&2
     exit 1
   fi
 }
@@ -45,6 +46,26 @@ cleanup_temp_dir() {
   fi
 }
 
+replace_once() {
+  python3 - "$@" <<'PYTHON'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+text = path.read_text()
+assert text.count(sys.argv[2]) == 1, sys.argv[2]
+path.write_text(text.replace(sys.argv[2], sys.argv[3]))
+PYTHON
+}
+
+age_paths() {
+  python3 - "$@" <<'PY'
+import os, sys, time
+when = time.time() - float(sys.argv[1]) * 86400
+for path in sys.argv[2:]:
+    os.utime(path, (when, when))
+PY
+}
+
 # cleanup_pids SIGNAL [PID...]; pass arrays as ${pids[@]+"${pids[@]}"} under Bash 3.2 with set -u.
 cleanup_pids() {
   local pid
@@ -53,6 +74,11 @@ cleanup_pids() {
     kill "-$1" "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   done
+}
+
+cleanup_test_server() {
+  cleanup_pids TERM "$2"
+  cleanup_temp_dir "$1"
 }
 
 # Wait for EXPECTED matching lines while PID is alive, printing the log on failure.
@@ -85,6 +111,22 @@ action_field() {
 # Read the log blob hash from an exec-action result.
 result_log_hash() {
   sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$1"
+}
+
+exec_action_phases() {
+  sed -n 's/^phase-ms=//p' "$tmpdir/$1.result" | tr ',' '\n'
+}
+
+plan_input_key() {
+  awk -v want="$2" '/^[^ ]/ { name = $1 } $1 == "input_key:" && name == want { print $2 }' "$1"
+}
+
+exec_action_client() {
+  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" "$@")
+}
+
+exec_action_cache_key() {
+  printf 'holbuild-remote-ac-v1\n%s\n' "$1" | sha256sum | cut -d' ' -f1
 }
 
 start_remote_cache_server() {
@@ -134,6 +176,15 @@ rev = "$(holbuild_pinned_hol_rev)"
 TOML
 }
 
+write_action_theorem() {
+  local project=$1 theory=$2 ancestors=$3 theorem=$4 proof=$5
+  {
+    printf 'Theory %s\n' "$theory"
+    if [[ -n "$ancestors" ]]; then printf 'Ancestors %s\n' "$ancestors"; fi
+    printf '\nTheorem %s:\n  T\nProof\n  %s\nQED\n' "$theorem" "$proof"
+  } > "$project/src/${theory}Script.sml"
+}
+
 # Create a schema-2 project with one src member and the pinned HOL dependency.
 write_simple_project() {
   local project=$1 name=$2
@@ -176,6 +227,10 @@ use_case_cache() {
   local cache=$1
   link_hol_toolchain_cache "$cache"
   export HOLBUILD_CACHE="$cache"
+}
+
+fake_hol_build_count() {
+  wc -l < "$1" | tr -d ' '
 }
 
 # A fake HOL checkout whose bin/build produces a minimal toolchain without

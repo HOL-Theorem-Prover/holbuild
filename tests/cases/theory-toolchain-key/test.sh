@@ -12,8 +12,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 # on them. Uses the fake HOL toolchain from lib.sh.
 
 tmpdir=$(make_temp_dir)
-cleanup() { cleanup_temp_dir "$tmpdir"; }
-trap cleanup EXIT
+trap 'cleanup_temp_dir "$tmpdir"' EXIT
 
 hol=$tmpdir/hol
 fakebin=$tmpdir/fakebin
@@ -93,8 +92,6 @@ export HOLBUILD_POLY=$fakebin/poly
 export HOLBUILD_POLYC=$fakebin/polyc
 export HOLBUILD_TEST_BUILD_COUNT=$build_count
 
-builds() { wc -l < "$build_count" | tr -d ' '; }
-
 holdir_for_root() {
   (cd "$project" && HOLBUILD_CACHE=$1 "$HOLBUILD_BIN" buildhol "${@:2}") > "$tmpdir/buildhol.log" 2>&1 ||
     { cat "$tmpdir/buildhol.log" >&2; exit 1; }
@@ -115,8 +112,8 @@ root_a=$tmpdir/a
 root_b=$tmpdir/cache-root-with-a-longer-path-b
 holdir_a=$(holdir_for_root "$root_a")
 holdir_b=$(holdir_for_root "$root_b")
-if [[ "$(builds)" != 2 ]]; then
-  echo "expected one toolchain build per cache root, got $(builds)" >&2
+if [[ "$(fake_hol_build_count "$build_count")" != 2 ]]; then
+  echo "expected one toolchain build per cache root, got $(fake_hol_build_count "$build_count")" >&2
   exit 1
 fi
 if cmp -s "$holdir_a/bin/hol.state" "$holdir_b/bin/hol.state" ||
@@ -151,7 +148,7 @@ if [[ "$(theory_toolchain_key "$holdir_a")" != "$key_a" ]]; then
   echo "recovered theory toolchain file differs from the original" >&2
   exit 1
 fi
-if [[ "$(builds)" != 2 ]]; then
+if [[ "$(fake_hol_build_count "$build_count")" != 2 ]]; then
   echo "recovering the theory toolchain identity rebuilt the toolchain" >&2
   exit 1
 fi
@@ -195,14 +192,14 @@ done
 exec "$real_git" "\$@"
 SH
 chmod +x "$status_git/git"
-builds_before=$(builds)
+builds_before=$(fake_hol_build_count "$build_count")
 if (cd "$project" && PATH="$status_git:$PATH" HOLBUILD_CACHE="$root_a" "$HOLBUILD_BIN" buildhol) > "$tmpdir/status-failed.log" 2>&1; then
   echo "failing git status unexpectedly accepted" >&2
   exit 1
 fi
 require_grep 'git status fixture failure' "$tmpdir/status-failed.log"
 require_file "$holdir_c/.git/HEAD"
-if [[ "$(builds)" != "$builds_before" ]]; then
+if [[ "$(fake_hol_build_count "$build_count")" != "$builds_before" ]]; then
   echo "failing git status rebuilt the existing toolchain" >&2
   exit 1
 fi
@@ -213,12 +210,12 @@ key_c=$(theory_toolchain_key "$holdir_c")
 input_c=$(input_key_for_root "$root_a")
 rm "$(dirname "$holdir_c")/theory-toolchain"
 rm -rf "$holdir_c/.git"
-builds_before=$(builds)
+builds_before=$(fake_hol_build_count "$build_count")
 if [[ "$(input_key_for_root "$root_a")" != "$input_c" ]]; then
   echo "rebuilt legacy entry gives a different ATheory input key" >&2
   exit 1
 fi
-if [[ "$(builds)" != $((builds_before + 1)) ]]; then
+if [[ "$(fake_hol_build_count "$build_count")" != $((builds_before + 1)) ]]; then
   echo "legacy entry without a git checkout was not rebuilt" >&2
   exit 1
 fi

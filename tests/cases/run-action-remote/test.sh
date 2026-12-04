@@ -6,8 +6,6 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
-# shellcheck source=../../lib/exec_action.sh
-source "$SCRIPT_DIR/../../lib/exec_action.sh"
 # shellcheck source=../../lib/remote_exec.sh
 source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 
@@ -37,6 +35,7 @@ mkdir -p "$tmpdir/worker-cwd"
 cat > "$tmpdir/run-batch" <<SH
 #!/usr/bin/env bash
 set -eu
+source "$SCRIPT_DIR/../../lib.sh"
 cd "$tmpdir/worker-cwd"
 # A worker that trusts no HOL repository rejects every spec.
 untrusted=()
@@ -47,7 +46,7 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
     exec-action "\$spec" --cache-limit-gb 1000 --result "$state/result-\$key" \
     >> "$tmpdir/worker.log" 2>&1 || true
   if [[ -e "$state/drop-log" ]]; then
-    rm -f "$remote_root/cas/\$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$state/result-\$key")"
+    rm -f "$remote_root/cas/\$(result_log_hash "$state/result-\$key")"
   fi
 done
 SH
@@ -108,7 +107,7 @@ line() {
 posts() { grep -c '^POST /v1/batches?' "$state/requests.log" || true; }
 ac_file() {
   printf '%s/ac/%s' "$remote_root" \
-    "$(printf 'holbuild-remote-ac-v1\n%s\n' "$1" | sha256sum | awk '{ print $1 }')"
+    "$(exec_action_cache_key "$1")"
 }
 
 # Untimed root artifacts are valid run contexts. C is built here only:
@@ -117,7 +116,7 @@ ac_file() {
 metadata=$project/.holbuild/dep/rr/src/CScript.sml.key
 require_grep '^proof_timeout=none$' "$metadata"
 (cd "$project" && "$HOLBUILD_BIN" build --dry-run CTheory) > "$tmpdir/plan.txt"
-key_c=$(awk '/^[^ ]/ { name = $1 } $1 == "input_key:" && name == "CTheory" { print $2 }' "$tmpdir/plan.txt")
+key_c=$(plan_input_key "$tmpdir/plan.txt" CTheory)
 [[ -n "$key_c" ]] || { cat "$tmpdir/plan.txt" >&2; exit 1; }
 require_grep "^input_key=$key_c$" "$metadata"
 require_no_file "$(ac_file "$key_c")"

@@ -234,9 +234,8 @@ fi
 b2_entries=$(heap_entries)
 # Its record counts the preload's module loads: A's from its module, C's
 # and C2's refused, loaded from their .dat files with the rest.
-phase() { sed -n "s/^phase-ms=\(.*,\)\?$2:\([0-9]*\)\(,.*\)\?\$/\2/p" "$tmpdir/$1.result"; }
-hits=$(phase released holmodhitn) misses=$(phase released holmodmissn) refused=$(phase released holmodrefusedn)
-[[ ${hits:-0} -ge 1 && ${misses:-0} -ge 2 && $refused == 2 && -n $(phase released holmodwriten) ]] ||
+hits=$(exec_action_phase_ms released holmodhitn) misses=$(exec_action_phase_ms released holmodmissn) refused=$(exec_action_phase_ms released holmodrefusedn)
+[[ ${hits:-0} -ge 1 && ${misses:-0} -ge 2 && $refused == 2 && -n $(exec_action_phase_ms released holmodwriten) ]] ||
   { echo "released's module counts: hits=$hits misses=$misses refused=$refused" >&2; cat "$tmpdir/released.result" >&2; exit 1; }
 
 # Back on the first branch, a worker whose store lacks A's module, which

@@ -15,14 +15,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 # order as the local build.
 
 tmpdir=$(make_temp_dir)
-cleanup() {
-  if [[ -n "${server_pid:-}" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
-  cleanup_temp_dir "$tmpdir"
-}
-trap cleanup EXIT
+trap 'cleanup_test_server "$tmpdir" "${server_pid:-}"' EXIT
 unset HOLBUILD_REMOTE_CACHE_URL
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
@@ -220,7 +213,7 @@ check_order "the preload" "$(loaded_names 'HolbuildRuntime.load "[^"]*"' "$prelo
 link_hol_toolchain_cache "$tmpdir/client"
 (cd "$project" && HOLBUILD_CACHE=$tmpdir/client "$HOLBUILD_BIN" --remote-cache "$remote_url" \
    action-spec --upload useTheory) > "$tmpdir/batch.txt"
-spec=$(awk '$1 == "action" && $5 == "order:useTheory" { print $4 }' "$tmpdir/batch.txt")
+spec=$(action_field "$tmpdir/batch.txt" order:useTheory 4)
 spec_path=$project/.holbuild/action-specs/$spec
 require_file "$spec_path"
 check_order "the spec's preload" "$(loaded_names '^load [a-z]* .*' "$spec_path")"

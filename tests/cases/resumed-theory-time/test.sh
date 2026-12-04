@@ -15,8 +15,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 # its first checkpoint, which every report does.
 
 tmpdir=$(make_temp_dir)
-cleanup() { cleanup_temp_dir "$tmpdir"; }
-trap cleanup EXIT
+trap 'cleanup_temp_dir "$tmpdir"' EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
@@ -51,17 +50,6 @@ val _ = TAIL;
 val _ = export_theory();
 SML
 
-edit() {
-  python3 - "$project/src/AScript.sml" "$1" "$2" <<'PY'
-import sys
-from pathlib import Path
-path = Path(sys.argv[1])
-text = path.read_text()
-assert text.count(sys.argv[2]) == 1, sys.argv[2]
-path.write_text(text.replace(sys.argv[2], sys.argv[3]))
-PY
-}
-
 build_log=$project/.holbuild/logs/current/resumed-theory-time/ATheory/build.log
 
 build() {
@@ -95,8 +83,8 @@ check_theory_time() {
 }
 
 # A build from the start: HOL's own report.
-edit SECOND_TAC 'ACCEPT_TAC first'
-edit TAIL '()'
+replace_once "$project/src/AScript.sml" SECOND_TAC 'ACCEPT_TAC first'
+replace_once "$project/src/AScript.sml" TAIL '()'
 build "$tmpdir/fresh.log"
 check_theory_time "fresh build" 9.5
 # A resumed build's time counts no more than the fresh build's did, but for
@@ -105,7 +93,7 @@ resumed_max=$(python3 -c 'import sys; print(float(sys.argv[1]) + 4)' "$theory_ti
 
 # A failure in the second proof resumes from the first theorem's checkpoint
 # and saves a failed-prefix checkpoint.
-edit 'ACCEPT_TAC first' 'FAIL_TAC "seed failure"'
+replace_once "$project/src/AScript.sml" 'ACCEPT_TAC first' 'FAIL_TAC "seed failure"'
 if (cd "$project" && "$HOLBUILD_BIN" build ATheory) >"$tmpdir/seed.log" 2>&1; then
   cat "$tmpdir/seed.log" >&2
   echo "expected the seed build to fail" >&2
@@ -116,13 +104,13 @@ require_grep "seed failure" "$tmpdir/seed.log"
 
 # Resumed from the failed-prefix checkpoint, a process whose clock started
 # after the theory began.
-edit 'FAIL_TAC "seed failure"' 'ACCEPT_TAC first'
+replace_once "$project/src/AScript.sml" 'FAIL_TAC "seed failure"' 'ACCEPT_TAC first'
 build "$tmpdir/failed-prefix.log"
 require_grep "from: failed-prefix checkpoint in second" "$tmpdir/failed-prefix.log"
 check_theory_time "failed-prefix resume" "$resumed_max"
 
 # Resumed from the last theorem's checkpoint, with no checkpoint left to save.
-edit 'val _ = ();' 'val _ = ignore 1;'
+replace_once "$project/src/AScript.sml" 'val _ = ();' 'val _ = ignore 1;'
 build "$tmpdir/context.log"
 require_grep "checkpoint after second" "$tmpdir/context.log"
 check_theory_time "theorem checkpoint resume" "$resumed_max"

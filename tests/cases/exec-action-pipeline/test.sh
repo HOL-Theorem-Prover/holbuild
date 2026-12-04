@@ -212,7 +212,7 @@ expect r 0 "status=built"
 require_grep 'pipeline: building plain' "$tmpdir/r.log"
 phase r fallback || { echo "no fallback phase:" >&2; cat "$tmpdir/r.result" >&2; exit 1; }
 require_grep '^detail=pipelined attempt failed, built plain: .*deferred proofs depend on each other' "$tmpdir/r.result"
-read -r r_log _ < <(sed -n 's/^log=//p' "$tmpdir/r.result")
+r_log=$(result_log_hash "$tmpdir/r.result")
 require_grep '^holbuild: pipeline: building plain: ' "$tmpdir/remote/cas/$r_log"
 require_grep 'deferred proofs depend on each other' "$tmpdir/remote/cas/$r_log"
 run_exec_action_in_worker_dir s "$spec_S" --pipeline

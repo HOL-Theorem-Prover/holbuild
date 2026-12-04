@@ -299,7 +299,7 @@ require_file "$built_worker/action-resident"
 
 require_grep '^peak-rss-mb=[1-9][0-9]*$' "$built"
 require_grep '^log=[0-9a-f]\{64\} [0-9][0-9]*$' "$built"
-log_sha=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$built")
+log_sha=$(result_log_hash "$built")
 curl -fsS "$remote_url/cas/$log_sha" > "$tmpdir/a-build.log"
 [[ -s "$tmpdir/a-build.log" ]] || { echo "the uploaded log is empty" >&2; exit 1; }
 
@@ -844,7 +844,7 @@ SML
 exec_action_client action-spec --upload InlineTheory > "$tmpdir/batch-inline.txt"
 worker inline "$(action_field "$tmpdir/batch-inline.txt" worker:InlineTheory 4)"
 expect inline 1 "status=failed" "failure=proof"
-log_sha=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/inline.result")
+log_sha=$(result_log_hash "$tmpdir/inline.result")
 [[ -n "$log_sha" ]] || { echo "malformed source has no action log" >&2; exit 1; }
 curl -fsS "$remote_url/cas/$log_sha" > "$tmpdir/inline-action.log"
 require_grep "unclosed quotation" "$tmpdir/inline-action.log"
@@ -856,7 +856,7 @@ fi
 
 worker d "$spec_d"
 expect d 1 "status=failed" "failure=proof"
-log_sha=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/d.result")
+log_sha=$(result_log_hash "$tmpdir/d.result")
 curl -fsS "$remote_url/cas/$log_sha" > "$tmpdir/d-action.log"
 require_grep "d_bad" "$tmpdir/d-action.log"
 require_grep 'Saved theorem .*"d_continued"' "$tmpdir/d-action.log"
@@ -898,7 +898,7 @@ cp "$HOLBUILD_ROOT/tests/fixtures/TerminalFailureScript.sml" "$project/src/Termi
 exec_action_client action-spec --upload TerminalFailureTheory > "$tmpdir/batch-terminal.txt"
 worker terminal "$(action_field "$tmpdir/batch-terminal.txt" worker:TerminalFailureTheory 4)"
 expect terminal 1 "status=failed" "failure=proof"
-log_sha=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/terminal.result")
+log_sha=$(result_log_hash "$tmpdir/terminal.result")
 curl -fsS "$remote_url/cas/$log_sha" > "$tmpdir/terminal-action.log"
 python3 - "$tmpdir/terminal-action.log" <<'PY'
 import sys
@@ -928,7 +928,7 @@ SML
 exec_action_client action-spec --upload KilledTheory > "$tmpdir/batch-killed.txt"
 worker killed "$(action_field "$tmpdir/batch-killed.txt" worker:KilledTheory 4)"
 expect killed 3 "status=failed" "failure=internal"
-log_sha=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/killed.result")
+log_sha=$(result_log_hash "$tmpdir/killed.result")
 [[ -n "$log_sha" ]] || { echo "the killed action has no log" >&2; cat "$tmpdir/killed.result" >&2; exit 1; }
 curl -fsS "$remote_url/cas/$log_sha" > "$tmpdir/killed-action.log"
 require_grep "HOL was killed by signal 9 (SIGKILL)" "$tmpdir/killed-action.log"

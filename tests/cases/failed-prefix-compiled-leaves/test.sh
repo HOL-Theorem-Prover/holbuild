@@ -14,8 +14,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 # its compilations in its "holbuild hol-phases" line (holcompiledn).
 
 tmpdir=$(make_temp_dir)
-cleanup() { cleanup_temp_dir "$tmpdir"; }
-trap cleanup EXIT
+trap 'cleanup_temp_dir "$tmpdir"' EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project

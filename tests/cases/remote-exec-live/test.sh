@@ -6,7 +6,6 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
-source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 # run --remote-exec --remote-only against a real coordinator and the remote
 # cache its workers use: a run of theories no cache holds builds nothing

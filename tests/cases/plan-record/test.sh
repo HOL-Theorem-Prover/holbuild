@@ -13,8 +13,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 # edge, fact or key fails the build.
 
 tmpdir=$(make_temp_dir)
-cleanup() { cleanup_temp_dir "$tmpdir"; }
-trap cleanup EXIT
+trap 'cleanup_temp_dir "$tmpdir"' EXIT
 use_case_cache "$tmpdir/cache"
 export HOLBUILD_PLAN_RECORD=check
 

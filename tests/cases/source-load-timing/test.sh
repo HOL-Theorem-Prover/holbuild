@@ -14,14 +14,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 server_pid=""
-cleanup() {
-  if [[ -n "$server_pid" ]]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
-  cleanup_temp_dir "$tmpdir"
-}
-trap cleanup EXIT
+trap 'cleanup_test_server "$tmpdir" "$server_pid"' EXIT
 
 # Stand-in theories B -> A and a library ProbeLib, in HOL's .hol/objs.  ProbeLib
 # sleeps 0.2 s itself and uses a runtime file that sleeps 0.3 s more: ProbeLib's
@@ -237,23 +230,8 @@ control=$tmpdir/control
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$control"
 project=$tmpdir/project
 write_simple_project "$project" timing
-# write_theory NAME ANCESTOR THEOREM
-write_theory() {
-  cat > "$project/src/$1Script.sml" <<SML
-Theory $1
-Ancestors $2
-
-Theorem $3:
-  T
-Proof
-  simp[]
-QED
-SML
-}
-write_theory A bool a_thm
-write_theory T A t_v1
-
-field() { awk -v want="$2" -v col="$3" '$1 == "action" && $5 == want { print $col }' "$1"; }
+write_action_theorem "$project" A bool a_thm 'simp[]'
+write_action_theorem "$project" T A t_v1 'simp[]'
 
 # worker NAME SPEC: exec-action of SPEC on its own cache root; the record goes
 # to $tmpdir/NAME.result and HOL's log to $tmpdir/NAME.hol.
@@ -264,7 +242,7 @@ worker() {
     exec-action "$spec" --cache-limit-gb 1000 --result "$tmpdir/$name.result" > "$tmpdir/$name.log" 2>&1 || {
     cat "$tmpdir/$name.log" "$tmpdir/$name.result" >&2; exit 1; }
   local log_sha
-  log_sha=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/$name.result")
+  log_sha=$(result_log_hash "$tmpdir/$name.result")
   [[ -n "$log_sha" ]] || { echo "worker $name uploaded no log" >&2; exit 1; }
   curl -fsS "$remote_url/cas/$log_sha" > "$tmpdir/$name.hol"
 }
@@ -273,16 +251,16 @@ worker() {
 (cd "$project" && HOLBUILD_TIMING_SOURCE_LOADS=1 "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload TTheory) \
   > "$tmpdir/timed.txt"
 specs=$project/.holbuild/action-specs
-plain_t=$(field "$tmpdir/plain.txt" timing:TTheory 4)
-timed_t=$(field "$tmpdir/timed.txt" timing:TTheory 4)
-timed_a=$(field "$tmpdir/timed.txt" timing:ATheory 4)
+plain_t=$(action_field "$tmpdir/plain.txt" timing:TTheory 4)
+timed_t=$(action_field "$tmpdir/timed.txt" timing:TTheory 4)
+timed_a=$(action_field "$tmpdir/timed.txt" timing:ATheory 4)
 [[ -n "$plain_t" && -n "$timed_t" && -n "$timed_a" ]] || { cat "$tmpdir/plain.txt" "$tmpdir/timed.txt" >&2; exit 1; }
 if diff "$specs/$plain_t" "$specs/$timed_t" > "$tmpdir/spec.diff"; then
   echo "the flag did not reach the spec" >&2; exit 1
 fi
 [[ "$(grep -c '^[<>]' "$tmpdir/spec.diff")" == 1 ]] && grep -qx '> option source-load-timing=true' "$tmpdir/spec.diff" || {
   echo "the flag changed more of the spec than its option:" >&2; cat "$tmpdir/spec.diff" >&2; exit 1; }
-[[ "$(field "$tmpdir/plain.txt" timing:TTheory 3)" == "$(field "$tmpdir/timed.txt" timing:TTheory 3)" ]] || {
+[[ "$(action_field "$tmpdir/plain.txt" timing:TTheory 3)" == "$(action_field "$tmpdir/timed.txt" timing:TTheory 3)" ]] || {
   echo "the flag changed the action's input key" >&2; exit 1; }
 
 # A spec without the option times nothing.
@@ -293,10 +271,10 @@ if grep -q '^holbuild source-load' "$tmpdir/plain.hol" || grep -q 'srclib' "$tmp
 fi
 
 # T is cached now: a new version of it is a new action.
-write_theory T A t_v2
+write_action_theorem "$project" T A t_v2 'simp[]'
 (cd "$project" && HOLBUILD_TIMING_SOURCE_LOADS=1 "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload TTheory) \
   > "$tmpdir/timed2.txt"
-timed_t=$(field "$tmpdir/timed2.txt" timing:TTheory 4)
+timed_t=$(action_field "$tmpdir/timed2.txt" timing:TTheory 4)
 worker t "$timed_t"
 grep -qE '^holbuild source-load ctx=target-cold kind=theory name=\* n=[1-9]' "$tmpdir/t.hol" || {
   echo "T's child did not report its theory loads as a target's cold start:" >&2; cat "$tmpdir/t.hol" >&2; exit 1; }

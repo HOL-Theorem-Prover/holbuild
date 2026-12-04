@@ -6,8 +6,6 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
-# shellcheck source=../../lib/exec_action.sh
-source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() {
@@ -45,18 +43,11 @@ QED
 SML
 write_action_theorem "$project" C B c_thm 'simp[]'
 
-hb() {
-  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" "$@")
-}
-
 # Input keys as the build plan computes them.
-hb build --dry-run CTheory > "$tmpdir/plan.txt"
-plan_key() {
-  awk -v want="$1" '/^[^ ]/ { name = $1 } $1 == "input_key:" && name == want { print $2 }' "$tmpdir/plan.txt"
-}
-key_a=$(plan_key ATheory)
-key_b=$(plan_key BTheory)
-key_c=$(plan_key CTheory)
+exec_action_client build --dry-run CTheory > "$tmpdir/plan.txt"
+key_a=$(plan_input_key "$tmpdir/plan.txt" ATheory)
+key_b=$(plan_input_key "$tmpdir/plan.txt" BTheory)
+key_c=$(plan_input_key "$tmpdir/plan.txt" CTheory)
 [[ -n "$key_a" && -n "$key_b" && -n "$key_c" ]] || { cat "$tmpdir/plan.txt" >&2; exit 1; }
 
 # Checks one spec against its batch line: its name is its hash, its action
@@ -93,9 +84,9 @@ PY
 }
 
 # Nothing is cached: every theory is exported, each waiting for its parent.
-hb action-spec CTheory > "$tmpdir/batch1.txt"
+exec_action_client action-spec CTheory > "$tmpdir/batch1.txt"
 check_specs "$tmpdir/batch1.txt"
-hb action-spec --remote-only CTheory > "$tmpdir/batch-remote-only.txt"
+exec_action_client action-spec --remote-only CTheory > "$tmpdir/batch-remote-only.txt"
 diff -u "$tmpdir/batch1.txt" "$tmpdir/batch-remote-only.txt"
 grep '^edge' "$tmpdir/batch1.txt" | sort > "$tmpdir/edges1.txt"
 printf 'edge %s %s\nedge %s %s\n' "$key_b" "$key_a" "$key_c" "$key_b" | sort > "$tmpdir/edges1.expected"
@@ -104,7 +95,7 @@ diff -u "$tmpdir/edges1.expected" "$tmpdir/edges1.txt"
 
 # Serial and concurrent checks emit identical ordered batches. Hold AC GETs
 # until two are in flight: a serial exporter cannot reach the release.
-hb --prefetch-concurrency 1 action-spec CTheory > "$tmpdir/batch-serial.txt"
+exec_action_client --prefetch-concurrency 1 action-spec CTheory > "$tmpdir/batch-serial.txt"
 diff -u "$tmpdir/batch1.txt" "$tmpdir/batch-serial.txt"
 touch "$tmpdir/control/action-get-enable"
 (cd "$project" && exec "$HOLBUILD_BIN" --remote-cache "$remote_url" \
@@ -128,7 +119,7 @@ rm "$tmpdir/control/action-get-enable"
 diff -u "$tmpdir/batch1.txt" "$tmpdir/batch-parallel.txt"
 require_grep '^checking remote cache: 0/3 theories$' "$tmpdir/check-progress.log"
 require_grep '^checking remote cache: 3/3 theories$' "$tmpdir/check-progress.log"
-hb --quiet action-spec CTheory > "$tmpdir/batch-quiet.txt" 2> "$tmpdir/quiet.log"
+exec_action_client --quiet action-spec CTheory > "$tmpdir/batch-quiet.txt" 2> "$tmpdir/quiet.log"
 diff -u "$tmpdir/batch1.txt" "$tmpdir/batch-quiet.txt"
 if grep -q 'checking remote cache:' "$tmpdir/quiet.log"; then
   echo "quiet export printed progress" >&2
@@ -150,7 +141,7 @@ if grep -q "$project" "$spec_b_path"; then
 fi
 
 # --upload puts every spec and source in the CAS.
-hb action-spec --upload CTheory > "$tmpdir/batch-upload.txt"
+exec_action_client action-spec --upload CTheory > "$tmpdir/batch-upload.txt"
 diff -u "$tmpdir/batch1.txt" "$tmpdir/batch-upload.txt"
 for spec in $(awk '$1 == "action" { print $4 }' "$tmpdir/batch1.txt"); do
   cmp "$project/.holbuild/action-specs/$spec" "$remote_root/cas/$spec"
@@ -197,7 +188,7 @@ for client in libcurl cli; do
     export HOLBUILD_TEST_LIBCURL=libholbuild-test-no-such-curl.so
   fi
   : > "$request_log"
-  hb action-spec --upload CTheory > "$tmpdir/batch-resident.txt"
+  exec_action_client action-spec --upload CTheory > "$tmpdir/batch-resident.txt"
   diff -u "$tmpdir/batch1.txt" "$tmpdir/batch-resident.txt"
   ! grep -q '^HEAD /cas/' "$request_log" || { echo "the export asked before uploading" >&2; exit 1; }
   [[ $(grep -c '^PUT /cas/' "$request_log") -eq 8 ]]
@@ -209,7 +200,7 @@ missing_spec=$(awk '$1 == "action" { print $4; exit }' "$tmpdir/batch1.txt")
 rm "$remote_root/cas/$missing_spec"
 echo 502 > "$tmpdir/control/cas-put-fail-once"
 : > "$request_log"
-hb --prefetch-concurrency 1 action-spec --upload CTheory > "$tmpdir/batch-retried.txt"
+exec_action_client --prefetch-concurrency 1 action-spec --upload CTheory > "$tmpdir/batch-retried.txt"
 diff -u "$tmpdir/batch1.txt" "$tmpdir/batch-retried.txt"
 [[ ! -e "$tmpdir/control/cas-put-fail-once" ]] || { echo "the upload was not refused once" >&2; exit 1; }
 cmp "$project/.holbuild/action-specs/$missing_spec" "$remote_root/cas/$missing_spec"
@@ -228,7 +219,7 @@ first_put=$(grep -m 1 '^PUT /cas/' "$request_log")
 rm "$remote_root/cas/$missing_spec"
 printf '%s\n' 503 429 drop 500 500 drop > "$tmpdir/control/cas-put-fail-once"
 : > "$request_log"
-if ! hb --prefetch-concurrency 1 action-spec --upload CTheory \
+if ! exec_action_client --prefetch-concurrency 1 action-spec --upload CTheory \
     > "$tmpdir/batch-transient.txt" 2> "$tmpdir/upload-transient.log"; then
   cat "$tmpdir/upload-transient.log" >&2
   exit 1
@@ -253,7 +244,7 @@ first_put=$(grep -m 1 '^PUT /cas/' "$request_log")
 rm "$remote_root/cas/$missing_spec"
 echo 403 > "$tmpdir/control/cas-put-status"
 : > "$request_log"
-if HOLBUILD_TIMING_LOG="$tmpdir/failed-upload.timing" hb --prefetch-concurrency 1 action-spec --upload CTheory > /dev/null 2> "$tmpdir/upload-failure.log"; then
+if HOLBUILD_TIMING_LOG="$tmpdir/failed-upload.timing" exec_action_client --prefetch-concurrency 1 action-spec --upload CTheory > /dev/null 2> "$tmpdir/upload-failure.log"; then
   echo "an export whose upload failed succeeded" >&2
   exit 1
 fi
@@ -271,7 +262,7 @@ require_grep 'name=action_spec.upload.*status=fail' "$tmpdir/failed-upload.timin
 # recovery probe, an upload, gets no answer either, then go through, so the
 # export still succeeds.
 touch "$tmpdir/control/ac-get-drop" "$tmpdir/control/cas-put-drop-once"
-if ! hb --prefetch-concurrency 1 action-spec --upload CTheory \
+if ! exec_action_client --prefetch-concurrency 1 action-spec --upload CTheory \
     > "$tmpdir/batch-outage.txt" 2> "$tmpdir/upload-outage.log"; then
   cat "$tmpdir/upload-outage.log" >&2
   exit 1
@@ -285,10 +276,10 @@ require_grep 'remote cache available again' "$tmpdir/upload-outage.log"
 cmp "$project/.holbuild/action-specs/$missing_spec" "$remote_root/cas/$missing_spec"
 
 # Once A is in the remote cache, only B and C are left, and B waits for nothing.
-hb build ATheory > "$tmpdir/build-a.log" 2>&1
-hb action-spec CTheory > "$tmpdir/batch2.txt"
+exec_action_client build ATheory > "$tmpdir/build-a.log" 2>&1
+exec_action_client action-spec CTheory > "$tmpdir/batch2.txt"
 check_specs "$tmpdir/batch2.txt"
-hb --prefetch-concurrency 1 action-spec CTheory > "$tmpdir/batch2-serial.txt"
+exec_action_client --prefetch-concurrency 1 action-spec CTheory > "$tmpdir/batch2-serial.txt"
 diff -u "$tmpdir/batch2.txt" "$tmpdir/batch2-serial.txt"
 awk '$1 == "action" { print $2 }' "$tmpdir/batch2.txt" | sort > "$tmpdir/actions2.txt"
 printf '%s\n%s\n' "$key_b" "$key_c" | sort > "$tmpdir/actions2.expected"
@@ -299,36 +290,36 @@ diff -u "$tmpdir/edges2.expected" "$tmpdir/edges2.txt"
 
 # A's entry whose blobs expired from the remote cache counts as uncached,
 # through libcurl where the host has it and through the curl CLI.
-ac_a=$(printf 'holbuild-remote-ac-v1\n%s\n' "$key_a" | sha256sum | cut -d' ' -f1)
+ac_a=$(exec_action_cache_key "$key_a")
 blob_a=$(awk '$1 == "blob" { print $2; exit }' "$remote_root/ac/$ac_a")
 [[ -n "$blob_a" ]] || { cat "$remote_root/ac/$ac_a" >&2; exit 1; }
 mv "$remote_root/cas/$blob_a" "$tmpdir/blob-a"
-hb action-spec CTheory > "$tmpdir/batch-expired.txt" 2> "$tmpdir/batch-expired.err"
+exec_action_client action-spec CTheory > "$tmpdir/batch-expired.txt" 2> "$tmpdir/batch-expired.err"
 [[ $(grep -c '^action' "$tmpdir/batch-expired.txt") -eq 3 ]] || { cat "$tmpdir/batch-expired.txt" >&2; exit 1; }
 if grep -q "using the curl command" "$tmpdir/batch-expired.err"; then cat "$tmpdir/batch-expired.err" >&2; exit 1; fi
-HOLBUILD_TEST_LIBCURL=libholbuild-test-no-such-curl.so hb action-spec CTheory > "$tmpdir/batch-expired-cli.txt"
+HOLBUILD_TEST_LIBCURL=libholbuild-test-no-such-curl.so exec_action_client action-spec CTheory > "$tmpdir/batch-expired-cli.txt"
 [[ $(grep -c '^action' "$tmpdir/batch-expired-cli.txt") -eq 3 ]] || { cat "$tmpdir/batch-expired-cli.txt" >&2; exit 1; }
-hb --prefetch-concurrency 1 action-spec CTheory > "$tmpdir/batch-expired-serial.txt"
+exec_action_client --prefetch-concurrency 1 action-spec CTheory > "$tmpdir/batch-expired-serial.txt"
 diff -u "$tmpdir/batch-expired.txt" "$tmpdir/batch-expired-serial.txt"
 mv "$tmpdir/blob-a" "$remote_root/cas/$blob_a"
 
 # A stricter timeout than A's entry was built with makes A uncached again.
-hb action-spec --tactic-timeout 1 ATheory > "$tmpdir/batch-strict.txt"
+exec_action_client action-spec --tactic-timeout 1 ATheory > "$tmpdir/batch-strict.txt"
 [[ $(grep -c '^action' "$tmpdir/batch-strict.txt") -eq 1 ]] || { cat "$tmpdir/batch-strict.txt" >&2; exit 1; }
 
 # Excluded actions are refused with their name and reason.
 expect_refusal() {
   local pattern=$1
   shift
-  if hb action-spec "$@" > "$tmpdir/refused.log" 2>&1; then
+  if exec_action_client action-spec "$@" > "$tmpdir/refused.log" 2>&1; then
     echo "action-spec unexpectedly succeeded: $*" >&2
     exit 1
   fi
   grep -q -- "$pattern" "$tmpdir/refused.log" || { cat "$tmpdir/refused.log" >&2; require_grep "$pattern" "$tmpdir/refused.log"; }
 }
-hb action-spec --force=theory CTheory > "$tmpdir/batch-forced.txt"
+exec_action_client action-spec --force=theory CTheory > "$tmpdir/batch-forced.txt"
 require_grep '^action .* spec:CTheory$' "$tmpdir/batch-forced.txt"
-forced_spec=$(awk '$1 == "action" && $5 == "spec:CTheory" { print $4 }' "$tmpdir/batch-forced.txt")
+forced_spec=$(action_field "$tmpdir/batch-forced.txt" spec:CTheory 4)
 require_grep '^option force=true$' "$project/.holbuild/action-specs/$forced_spec"
 
 echo outside > "$tmpdir/outside.txt"

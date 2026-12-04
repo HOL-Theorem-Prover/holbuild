@@ -8,11 +8,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-cleanup() {
-  cleanup_pids TERM "${server_pid:-}"
-  cleanup_temp_dir "$tmpdir"
-}
-trap cleanup EXIT
+trap 'cleanup_test_server "$tmpdir" "${server_pid:-}"' EXIT
 use_case_cache "$tmpdir/cache"
 unset HOLBUILD_REMOTE_CACHE_URL
 
@@ -103,15 +99,6 @@ require_before() {
   b=$(grep -n -m1 -- "$second" "$file" | cut -d: -f1)
   if [[ -z "$a" || -z "$b" || "$a" -ge "$b" ]]; then
     echo "expected '$first' before '$second' in $file" >&2
-    cat "$file" >&2
-    exit 1
-  fi
-}
-
-require_no_grep() {
-  local pattern=$1 file=$2
-  if grep -q -- "$pattern" "$file"; then
-    echo "unexpected '$pattern' in $file" >&2
     cat "$file" >&2
     exit 1
   fi
