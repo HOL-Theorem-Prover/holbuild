@@ -258,6 +258,20 @@ run_spec resume-cached
 expect_exec_action resume-cached 0 "status=cached"
 hydrated resume-cached 2 2
 c_manifest_read_once resume-cached
+if exec_action_phases resume-cached | grep -q '^hydcutofffull:'; then
+  echo "worker recalculated the cutoff for unchanged dependency outputs" >&2
+  exit 1
+fi
+
+# An unrecorded preload uses the full cutoff check even if its file is absent.
+sed '/^action-text$/i load object .holbuild/obj/src/UnrecordedTheory' \
+  "$tmpdir/remote/cas/$spec" > "$tmpdir/unrecorded.spec"
+spec=$(sha256sum "$tmpdir/unrecorded.spec" | cut -d' ' -f1)
+cp "$tmpdir/unrecorded.spec" "$tmpdir/remote/cas/$spec"
+run_spec resume-unrecorded keep
+expect_exec_action resume-unrecorded 0 "status=cached"
+exec_action_phases resume-unrecorded | grep -q '^hydcutofffull:'
+
 forget_t
 write_toml "install_dependencies_first = true"
 worker full-pass

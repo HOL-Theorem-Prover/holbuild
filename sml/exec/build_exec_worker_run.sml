@@ -193,9 +193,9 @@ fun spec_early_cutoff_with {dat_hash, file_hashes, skip_loaded} root (spec : Wor
    cover a file (a light hydrate's records come before the action root's,
    which may still describe an earlier copy); a file none covers is
    hashed. *)
-fun resident_hashes records =
+fun resident_hashes snapshots =
   let
-    val lookups = map (Resident.theory_file_hash o Resident.snapshot) records
+    val lookups = map Resident.theory_file_hash snapshots
     fun hash compute path =
       let fun find [] = compute path
             | find (lookup :: rest) =
@@ -203,6 +203,22 @@ fun resident_hashes records =
       in find lookups end
   in
     {dat_hash = hash Storage.hol_dat_hash, file_hashes = map (hash HolbuildHash.file_sha256)}
+  end
+
+fun same_resident_outputs root (spec : WorkerInputs.action_spec) initial installed =
+  let
+    fun hashes (SOME {dat_hash, hashes = [sig_hash, sml_hash, ui_hash, uo_hash], ...} : Resident.theory option) =
+          SOME (dat_hash, sig_hash, sml_hash, ui_hash, uo_hash)
+      | hashes _ = NONE
+    fun same {stem, target = _, key = _} =
+      let val path = Base.in_root root stem
+      in
+        case hashes (HolbuildStatus.first_some (fn find => find path) initial) of
+            SOME original => hashes (installed path) = SOME original
+          | NONE => false
+      end
+  in
+    List.all same (#deps spec)
   end
 
 fun earlier_build_key (spec : WorkerInputs.action_spec) text =
