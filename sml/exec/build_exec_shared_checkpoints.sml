@@ -171,6 +171,7 @@ val shared_sidecar_suffixes = [".ok", ".meta", ".prefix"]
 fun shared_candidates policy base {theorem_checkpoints, declaration_checkpoints, termination_diagnostics = _} =
   let
     val timeout = ProofSetup.tactic_timeout policy
+    val theorem_checkpoints = List.filter (not o #in_local) theorem_checkpoints
     fun theorem (cp : HolbuildTheoryCheckpoints.checkpoint) : shared_candidate =
       {kind = "theorem_context", key = #checkpoint_key cp, boundary = #boundary cp,
        path = #context_path cp, sidecars = [".ok"], proof_span = NONE,

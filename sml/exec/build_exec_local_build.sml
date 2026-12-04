@@ -173,16 +173,16 @@ fun termination_proof_plans_for_action policy (action : Base.theory_action) plan
                        terminations))
       fun attach (termination, plan) =
         let
-          val {name, safe_name, definition_start, definition_stop, boundary,
+          val {name, safe_name, in_local, definition_start, definition_stop, boundary,
                quote_start, quote_end, quote_text, tactic_start, tactic_end,
                tactic_text, ...} = termination
         in
-          {name = name, safe_name = safe_name,
+          {name = name, safe_name = safe_name, in_local = in_local,
            definition_start = definition_start, definition_stop = definition_stop,
            boundary = boundary, quote_start = quote_start, quote_end = quote_end,
            quote_text = quote_text, tactic_start = tactic_start,
            tactic_end = tactic_end, tactic_text = tactic_text,
-           proof_ir_plan = Option.map #1 plan}
+           proof_ir_plan = plan}
         end
     in
       if length plans = length terminations then ListPair.map attach (terminations, plans)
@@ -231,7 +231,8 @@ fun declaration_checkpoints_for_action policy checkpoint_root (action : Base.the
   else
     ProofSetup.declaration_checkpoint_specs (TheoryActions.proof_engine policy) (ProofSetup.tactic_timeout policy)
       (TheoryActions.action_checkpoint_base checkpoint_root action) (#deps_key action)
-      (#inputs_key action) (ProofSetup.nondefault_source_name action) source_text terminations
+       (#inputs_key action) (ProofSetup.nondefault_source_name action) source_text
+       (List.filter (not o #in_local) terminations)
     handle Base.Error msg =>
       (Base.warn ("could not safely create termination-definition checkpoints for " ^ #logical action ^
              "; building without termination-definition checkpoints for this theory\n" ^ msg);
@@ -1232,9 +1233,9 @@ fun deferred_source groups source_text (boundaries : HolbuildTheoryCheckpoints.b
   let
     val deferral =
       ProofSetup.proof_deferrals groups source_text
-        (map (fn {kind, name, theorem_start, tactic_start, tactic_text, ...} =>
+         (map (fn {kind, name, theorem_start, tactic_start, tactic_text, in_local, ...} =>
                  {kind = kind, name = name, theorem_start = theorem_start, tactic_start = tactic_start,
-                  tactic_text = tactic_text, ok = true})
+                  tactic_text = tactic_text, in_local = in_local, ok = not in_local})
              boundaries)
     fun str s = HolbuildToolchain.sml_string s
     fun splice [] _ pos acc = String.concat (rev (String.extract (source_text, pos, NONE) :: acc))

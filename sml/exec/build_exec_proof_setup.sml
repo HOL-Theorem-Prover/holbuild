@@ -176,7 +176,7 @@ fun theorem_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key
         (map (fn ({theorem_start, ...} : HolbuildTheoryCheckpoints.boundary) => theorem_start) boundaries)
     fun pair ((boundary, proof_ir_plan), pre_theorem_hash) =
       let
-        val {kind, name, safe_name, theorem_start, theorem_stop, boundary = boundary_pos, tactic_start,
+        val {kind, name, safe_name, in_local, theorem_start, theorem_stop, boundary = boundary_pos, tactic_start,
              tactic_end, tactic_text, proof_attrs, prefix_hash = source_prefix_hash} = boundary
         val prefix_hash = script_prefix_key inputs_key source_name source_prefix_hash
         val checkpoint_key = theorem_checkpoint_key {kind = kind, name = name, safe_name = safe_name,
@@ -187,7 +187,7 @@ fun theorem_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key
           HolbuildToolchain.hash_text (String.substring(source, theorem_start, tactic_start - theorem_start))
         val pre_hash = script_prefix_key inputs_key source_name pre_theorem_hash
       in
-        {kind = kind, name = name, safe_name = safe_name, theorem_start = theorem_start,
+        {kind = kind, name = name, safe_name = safe_name, in_local = in_local, theorem_start = theorem_start,
          theorem_stop = theorem_stop, boundary = boundary_pos,
          tactic_start = tactic_start, tactic_end = tactic_end,
          tactic_text = tactic_text, proof_attrs = proof_attrs,
@@ -289,6 +289,7 @@ fun checkpoint_timeout_satisfies requested_timeout path =
 fun theorem_context_checkpoint_exists requested_timeout base (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
   let val deps_loaded = Storage.deps_loaded_path base (#deps_key checkpoint)
   in
+    not (#in_local checkpoint) andalso
     deps_checkpoint_exists deps_loaded (#deps_key checkpoint) andalso
     HolbuildCheckpointStore.ok_matches Base.warn (#context_path checkpoint)
       [("kind", "theorem_context"),
@@ -372,7 +373,7 @@ fun checkpoint_ok_text_matches_ordered requested_timeout path expected_text =
      | NONE => false)
 
 fun failed_prefix_checkpoint requested_timeout (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
-  if not (null (#proof_attrs checkpoint)) then NONE
+  if #in_local checkpoint orelse not (null (#proof_attrs checkpoint)) then NONE
   else if checkpoint_ok_text_matches_ordered requested_timeout (#failed_prefix_path checkpoint) (#failed_prefix_ok checkpoint) then
     case failed_prefix_metadata (#failed_prefix_path checkpoint) of
         SOME step_count => SOME {checkpoint = checkpoint, step_count = step_count}
@@ -380,7 +381,8 @@ fun failed_prefix_checkpoint requested_timeout (checkpoint : HolbuildTheoryCheck
   else NONE
 
 fun remove_failed_prefix_checkpoints (checkpoints : HolbuildTheoryCheckpoints.checkpoint list) =
-  List.app (Base.remove_checkpoint o #failed_prefix_path) checkpoints
+  List.app (fn {in_local, failed_prefix_path, ...} =>
+    if in_local then () else Base.remove_checkpoint failed_prefix_path) checkpoints
 
 fun later_failed_prefix_candidate (a, b) =
   if #boundary (#checkpoint a) >= #boundary (#checkpoint b) then a else b
@@ -928,7 +930,7 @@ fun has_suspension_pruning (tc : HolbuildToolchain.t) =
    block would lose. *)
 fun proof_deferrals groups source_text
       (blocks : {kind : string, name : string, theorem_start : int, tactic_start : int,
-                 tactic_text : string, ok : bool} list) =
+                 tactic_text : string, in_local : bool, ok : bool} list) =
   let
     val resumed = resumed_theorems (map (fn {kind, name, ...} => (kind, name)) blocks)
     fun names_smlname {kind, theorem_start, tactic_start, ...} =
@@ -987,6 +989,10 @@ fun proof_deferrals groups source_text
         (fn body => mentions_at_identifier_start body "suspend" orelse mentions_at_identifier_start body "cheat")
         source_text
     fun theorem_of {kind, name, ...} = if kind = "resume" then base name else name
+    val local_groups =
+      Binaryset.addList (Binaryset.empty String.compare,
+        List.filter (fn name => List.exists (fn r => r = name) resumed)
+          (map theorem_of (List.filter #in_local blocks)))
     (* Drops the groups whose span, outside the proofs of the groups kept,
        mentions `suspend` or a helper that may suspend, or holds a theorem
        the script resumes, until none does. *)
@@ -1019,12 +1025,14 @@ fun proof_deferrals groups source_text
       if not groups then []
       else separate (List.mapPartial (fn b => if #kind b = "theorem" andalso List.exists (fn r => r = #name b) resumed then group b else NONE) blocks)
     fun deferral (b as {kind, name, tactic_text, ok, ...}) =
-      case List.find (fn g => #name g = theorem_of b) grouped of
+      if not ok orelse Binaryset.member (local_groups, theorem_of b)
+      then HolbuildTheoryCheckpoints.Inline
+      else case List.find (fn g => #name g = theorem_of b) grouped of
           SOME {name = g, labels, resumes, ...} =>
             if kind = "theorem" then HolbuildTheoryCheckpoints.DeferGroup {labels = labels, resumes = resumes}
             else HolbuildTheoryCheckpoints.DeferResume {theorem = g, label = valOf (label name)}
         | NONE =>
-            if ok andalso deferrable_proof resumed kind name (names_smlname b) tactic_text andalso
+            if deferrable_proof resumed kind name (names_smlname b) tactic_text andalso
                not (kind = "resume" andalso List.exists (mentions_identifier tactic_text) helpers)
             then HolbuildTheoryCheckpoints.Defer
             else HolbuildTheoryCheckpoints.Inline
@@ -1044,9 +1052,10 @@ fun checkpoint_deferral groups source_text (checkpoints : HolbuildTheoryCheckpoi
   let
     val deferral =
       proof_deferrals groups source_text
-        (map (fn {kind, name, theorem_start, tactic_start, tactic_text, proof_ir_factories, ...} =>
+        (map (fn {kind, name, theorem_start, tactic_start, tactic_text, in_local, proof_ir_factories, ...} =>
                  {kind = kind, name = name, theorem_start = theorem_start, tactic_start = tactic_start,
-                  tactic_text = tactic_text, ok = Option.isSome proof_ir_factories})
+                  tactic_text = tactic_text, in_local = in_local,
+                  ok = not in_local andalso Option.isSome proof_ir_factories})
              checkpoints)
   in
     fn ({theorem_start, ...} : HolbuildTheoryCheckpoints.checkpoint) => deferral theorem_start
@@ -1109,6 +1118,7 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
       String.concat
         ["HolbuildProofRuntime.finish_failed_prefix ",
          HolbuildToolchain.sml_string (#name checkpoint), " ",
+         Int.toString (#theorem_start checkpoint), " ",
          HolbuildToolchain.sml_string (#tactic_text checkpoint),
          " " ^ HolbuildToolchain.sml_string (#failed_prefix_path checkpoint) ^
          " " ^ HolbuildToolchain.sml_string (#failed_prefix_ok checkpoint)]

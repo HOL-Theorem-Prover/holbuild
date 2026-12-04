@@ -232,6 +232,11 @@ val rejected_heap_modules = ref 0
 (* A retry must bypass a deps heap the child gave up loading. *)
 val discarded_deps_heap = ref false
 
+fun ensure_theorem_checkpoint_parents (checkpoints : HolbuildTheoryCheckpoints.checkpoint list) =
+  List.app (fn {in_local, context_path, failed_prefix_path, ...} =>
+    if in_local then () else (Base.ensure_parent context_path; Base.ensure_parent failed_prefix_path))
+    checkpoints
+
 fun write_theory_script capture defer_proofs policy root checkpoint_root base_context (action : Base.theory_action) source_text checkpoints declaration_checkpoints terminations script_start preload timeout_marker =
   let
     val _ = resume_steps := []
@@ -253,9 +258,7 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
       fun ensure_source_checkpoint_parents () =
         if not (ProofSetup.theorem_saves_enabled policy) then ()
         else
-          (List.app (fn {context_path, failed_prefix_path, ...} =>
-                       (Base.ensure_parent context_path; Base.ensure_parent failed_prefix_path))
-                    checkpoints;
+          (ensure_theorem_checkpoint_parents checkpoints;
            List.app (fn {context_path, ...} => Base.ensure_parent context_path) declaration_checkpoints)
       fun run_from_deps_checkpoint () =
         (ensure_source_checkpoint_parents ();
@@ -686,9 +689,7 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
     val _ = if ProofSetup.checkpoint_enabled policy andalso ProofSetup.checkpoint_saves_enabled policy then Base.ensure_parent deps_loaded else ()
     val _ =
       if ProofSetup.theorem_saves_enabled policy then
-        List.app (fn {context_path, failed_prefix_path, ...} =>
-                    (Base.ensure_parent context_path; Base.ensure_parent failed_prefix_path))
-                 theorem_checkpoints
+        ensure_theorem_checkpoint_parents theorem_checkpoints
       else ()
     val _ = Base.remove_file timeout_marker
     val _ = List.app (Base.ensure_parent o #2) staged_extra_outputs

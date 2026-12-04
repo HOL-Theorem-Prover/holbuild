@@ -1160,8 +1160,9 @@ holbuild build --skip-checkpoints MyTheory
 ```
 
 - `execution-plan THEORY:NAME` prints the proof-step plan for one theorem or
-  explicit termination proof. If a theorem and terminating definition have the
-  same name, the theorem takes precedence. Use `THEORY:termination:NAME` to
+  explicit termination proof. For a shared name, it looks for a top-level
+  theorem, a top-level termination proof, a theorem in a `local` block, then a
+  termination proof in a `local` block. Use `THEORY:termination:NAME` to
   select the termination proof, or `THEORY:theorem:NAME` to select only a theorem.
   Both explicit forms restrict name suggestions to the selected kind.
 - `--tactic-timeout SECONDS` changes the per-step timeout; `0` disables it.
@@ -1361,8 +1362,9 @@ each block run in order and are put together as `Finalise` does. As in place,
 a block whose label the theorem's proof (or an earlier block) never
 suspended, because its `suspend` ran on no goal, doesn't run; a theorem whose
 proof suspends no goal at all builds plain, since a plain build saves it at
-its statement, with its attributes. The group
-runs in place instead if one of its blocks uses `cheat` or `smlname`, a
+its statement, with its attributes. A group with a block inside
+`local ... in ... end` runs in place. The group also runs in place if one
+of its blocks uses `cheat` or `smlname`, a
 `Resume X` names no label or comes after the `Finalise`, or the source from
 the theorem to its `Finalise` calls markerLib's `lookup_suspension`, `lookup_resumption`,
 `resume`, `prim_resume`, `set_suspended_goal`, `prim_set_suspended_goal` or
