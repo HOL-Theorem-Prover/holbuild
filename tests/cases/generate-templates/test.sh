@@ -123,6 +123,7 @@ require_file "$project/gen/Beta.sml"
 
 expect_error() {
   local expected=$1 command=${2:-context}
+  write_manifest -
   local args=(context)
   if [[ $command == build ]]; then args=(build --dry-run Alpha); fi
   if (cd "$project" && "$HOLBUILD_BIN" "${args[@]}") > "$tmpdir/error.log" 2>&1; then
@@ -131,67 +132,55 @@ expect_error() {
   fi
   require_grep "$expected" "$tmpdir/error.log"
 }
-cat > "$tmpdir/invalid" <<'TOML'
+expect_error "unknown generate template: missing" <<'TOML'
 [[generate]]
 name = "unknown"
 template = "missing"
 TOML
-write_manifest "$tmpdir/invalid"
-expect_error "unknown generate template: missing"
 
 for files in '[]' '[""]' '"Alpha"'; do
-  cat > "$tmpdir/invalid" <<TOML
+  expect_error "files.*must" <<TOML
 [[generate]]
 name = "bad-files"
 command = ["unused"]
 outputs = ["gen/Alpha.sml"]
 files = $files
 TOML
-  write_manifest "$tmpdir/invalid"
-  expect_error "files.*must"
 done
 
-cat > "$tmpdir/invalid" <<'TOML'
+expect_error "command must be a string array" <<'TOML'
 [generate_templates.bad]
 command = "not-an-array"
 TOML
-write_manifest "$tmpdir/invalid"
-expect_error "command must be a string array"
-cat > "$tmpdir/invalid" <<'TOML'
+
+expect_error "unknown field in generate_templates.bad: template" <<'TOML'
 [generate_templates.bad]
 template = "packet"
 TOML
-write_manifest "$tmpdir/invalid"
-expect_error "unknown field in generate_templates.bad: template"
 
-cat > "$tmpdir/invalid" <<'TOML'
+expect_error "must be package-root-relative" <<'TOML'
 [[generate]]
 name = "escape"
 files = ["../escape"]
 command = ["unused"]
 outputs = ["{file}.sml"]
 TOML
-write_manifest "$tmpdir/invalid"
-expect_error "must be package-root-relative"
 
-cat > "$tmpdir/invalid" <<'TOML'
+expect_error "is produced by both duplicate and duplicate" build <<'TOML'
 [[generate]]
 name = "duplicate"
 files = ["Alpha", "Alpha"]
 command = ["unused"]
 outputs = ["gen/{file}.sml"]
 TOML
-write_manifest "$tmpdir/invalid"
-expect_error "is produced by both duplicate and duplicate" build
 
-cat > "$tmpdir/invalid" <<'TOML'
+write_manifest - <<'TOML'
 [[generate]]
 name = "missing"
 files = ["Absent"]
 command = ["true"]
 outputs = ["gen/{file}.sml"]
 TOML
-write_manifest "$tmpdir/invalid"
 if (cd "$project" && "$HOLBUILD_BIN" build --dry-run Absent) > "$tmpdir/error.log" 2>&1; then
   echo "missing expanded output was accepted" >&2
   exit 1
