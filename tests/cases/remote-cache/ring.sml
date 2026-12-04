@@ -463,4 +463,18 @@ val _ = RC.remember_blob heap_cache {sha256 = listed_hash, size = Int.toString (
 val _ = assert "listed restore returns decoded content" (fetch_listed () = CB.Hit andalso RC.read_text dst = listed);
 val _ = RC.write_text (stored one "cas" listed_hash) (CharVector.map (fn _ => #"x") listed);
 val _ = assert "listed restore checks the decoded digest" (corrupt "SHA256 mismatch" (fetch_listed ()));
+
+val _ =
+  if env "RING_TRANSPORT" = "libcurl" then
+    let
+      val src = dir ^ "/large-listed"
+      val hash = env "RING_LARGE_LISTED_HASH"
+      val _ = Posix.FileSys.link {old = src, new = stored one "cas" hash}
+      val _ = RC.remember_blob heap_cache {sha256 = hash, size = Position.toString (OS.FileSys.fileSize src)}
+    in
+      assert "large listed restore returns decoded content"
+        (RC.fetch_blob heap_cache {hash = hash, dst = dst} = CB.Hit andalso
+         HolbuildHash.file_sha256 dst = hash)
+    end
+  else ();
 val _ = print "cache ring passed\n";

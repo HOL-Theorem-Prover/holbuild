@@ -130,9 +130,19 @@ require_grep "remote cache GET .* got no answer: .*; retrying in 2 s" "$tmpdir/s
 missing_dat=$(sed -n 's/^blob dat //p' "$remote_root/ac/$ac")
 require_file "$remote_root/cas/$missing_dat"
 rm "$remote_root/cas/$missing_dat"
+: > "$request_log"
 worker w "$remote_url,http://127.0.0.1:1"
 grep -qx 'status=cached' "$tmpdir/w.result" || { cat "$tmpdir/w.result" "$tmpdir/w.log" >&2; exit 1; }
 require_file "$remote_root/cas/$missing_dat"
+require_grep "^PUT /cas/$missing_dat$" "$request_log"
+entry_blobs=$(sed -n 's/^blob [^ ]* \([0-9a-f]\{64\}\)$/\1/p' "$remote_root/ac/$ac")
+[[ -n "$entry_blobs" ]]
+for hash in $entry_blobs; do
+  if [[ "$hash" != "$missing_dat" ]] && grep -Fqx "PUT /cas/$hash" "$request_log"; then
+    echo "repair with a node down re-uploaded a healthy output $hash" >&2
+    exit 1
+  fi
+done
 
 # Two builds of one action can record different proof dependencies, as when
 # their proofs took different paths.  The .dat files then differ only in what

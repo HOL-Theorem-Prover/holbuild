@@ -606,7 +606,7 @@ for node in one two three four; do
   background_pids+=("$server_pid")
   server_pid=
 done
-python3 - "$ring_dir/vectors" "${ring_urls[@]:0:2}" <<'PY'
+python3 - "$ring_dir" "${ring_urls[@]:0:2}" <<'PY'
 import hashlib
 import pathlib
 import sys
@@ -620,13 +620,17 @@ for i in range(32):
     owners.add(ranked[0])
     vectors.append(" ".join([digest, *ranked]))
 assert owners == set(nodes)
-pathlib.Path(sys.argv[1]).write_text("\n".join(vectors))
+ring_dir = pathlib.Path(sys.argv[1])
+(ring_dir / "vectors").write_text("\n".join(vectors))
+with (ring_dir / "large-listed").open("wb") as blob:
+    blob.truncate(64 * 1024 * 1024)
 PY
-listed_hash=$(printf 'listed restore payload' | sha256sum | cut -d' ' -f1)
+large_listed_hash=$(sha256sum "$ring_dir/large-listed" | cut -d' ' -f1)
 for transport in libcurl cli; do
   # Remove only this test's objects between runs, retaining the live servers.
   find "$ring_dir/one/store" "$ring_dir/two/store" "$ring_dir/three/store" "$ring_dir/four/store" -type f -delete
   HOLBUILD_CACHE_TRACE=1 RING_DIR="$ring_dir" RING_TRANSPORT="$transport" \
+    RING_LARGE_LISTED_HASH="$large_listed_hash" \
     RING_ONE="${ring_urls[0]}" RING_TWO="${ring_urls[1]}" \
     RING_THREE="${ring_urls[2]}" RING_FOUR="${ring_urls[3]}" \
     poly --script "$SCRIPT_DIR/ring.sml" > "$ring_dir/$transport.log" 2>&1 || {
@@ -636,6 +640,6 @@ for transport in libcurl cli; do
   require_grep 'cache ring passed' "$ring_dir/$transport.log"
   require_grep 'remote cache entry unusable for replica-timeout-contract: .*source cache blob missing:' "$ring_dir/$transport.log"
   if [[ "$transport" == libcurl ]]; then
-    require_grep "remote cache decode .*/cas/$listed_hash zstd threads=4" "$ring_dir/$transport.log"
+    require_grep "remote cache decode .*/cas/$large_listed_hash zstd threads=4" "$ring_dir/$transport.log"
   fi
 done
