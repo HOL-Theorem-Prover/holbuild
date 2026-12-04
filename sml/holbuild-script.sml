@@ -174,6 +174,7 @@ use "sml/cli/project_context.sml";
 use "sml/cli/build.sml";
 use "sml/cli/archive.sml";
 use "sml/cli/session.sml";
+use "sml/cli/check.sml";
 use "sml/commands.sml";
 use "sml/cli/complete.sml";
 
