@@ -434,4 +434,47 @@ val _ = hydrate_case "stale-manifest" (fn f => f ()) true (theory_ac ^ "\n");
 val _ = RC.write_text (stored one "ac" theory_ac) broken_action;
 val _ = hydrate_case "blob-still-missing" (fn f => f ()) false (theory_ac ^ "\n");
 val _ = hydrate_case "already-revalidating" RC.revalidating false (theory_ac ^ "\n");
+
+val heap_key = "many-module-heap";
+val heap_refs = List.tabulate (8192, HolbuildHash.string_sha256 o Int.toString);
+val heap_manifest = String.concat
+  (map (fn hash => "blob=" ^ hash ^ " file module.pmo\n") heap_refs) ^
+  "blob=" ^ hd heap_refs ^ " file duplicate.pmo\n";
+val _ = assert "heap blobs keep first occurrence order"
+  (HolbuildCacheTransfer.unique_blobs heap_manifest = heap_refs);
+val heap_metadata = RC.metadata_text heap_manifest
+  (map (fn hash => {sha256 = hash, size = "1"}) heap_refs);
+val heap_ac = RC.remote_action_key heap_key;
+val _ = RC.write_text (stored one "ac" heap_ac) heap_metadata;
+val heap_cache = RC.remote one;
+val _ = assert "read an action wrapper with thousands of module records"
+  (RC.get_action heap_cache heap_key = SOME heap_manifest andalso RC.has_blob heap_cache (List.last heap_refs));
+val _ = RC.write_text (stored one "ac" heap_ac) (heap_metadata ^ "stale");
+val _ = assert "reject a corrupt action wrapper" (RC.get_action heap_cache heap_key = NONE);
+
+val listed = "listed restore payload";
+val listed_hash = HolbuildHash.string_sha256 listed;
+val _ = RC.write_text (stored one "cas" listed_hash) listed;
+val _ = RC.remember_blob heap_cache {sha256 = listed_hash, size = Int.toString RC.large_blob_bytes};
+fun fetch_listed () = RC.fetch_blob heap_cache {hash = listed_hash, dst = dst};
+fun corrupt what (CB.Corrupt message) = String.isSubstring what message | corrupt _ _ = false;
+val _ = assert "listed restore checks the decoded size" (corrupt "size mismatch" (fetch_listed ()));
+val _ = RC.remember_blob heap_cache {sha256 = listed_hash, size = Int.toString (size listed)};
+val _ = assert "listed restore returns decoded content" (fetch_listed () = CB.Hit andalso RC.read_text dst = listed);
+val _ = RC.write_text (stored one "cas" listed_hash) (CharVector.map (fn _ => #"x") listed);
+val _ = assert "listed restore checks the decoded digest" (corrupt "SHA256 mismatch" (fetch_listed ()));
+
+val _ =
+  if env "RING_TRANSPORT" = "libcurl" then
+    let
+      val src = dir ^ "/large-listed"
+      val hash = env "RING_LARGE_LISTED_HASH"
+      val _ = Posix.FileSys.link {old = src, new = stored one "cas" hash}
+      val _ = RC.remember_blob heap_cache {sha256 = hash, size = Position.toString (OS.FileSys.fileSize src)}
+    in
+      assert "large listed restore returns decoded content"
+        (RC.fetch_blob heap_cache {hash = hash, dst = dst} = CB.Hit andalso
+         HolbuildHash.file_sha256 dst = hash)
+    end
+  else ();
 val _ = print "cache ring passed\n";

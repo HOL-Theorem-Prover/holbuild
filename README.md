@@ -1627,11 +1627,18 @@ The remote endpoint stores content blobs under `/cas/<sha256>` and holbuild
 cache metadata under `/ac/<sha256>`; a blob's CAS digest is the same one
 holbuild uses locally. CAS transfers use zstd compression when
 supported by the server; action metadata stays small and is sent uncompressed.
-A blob fetched by digest alone (a remote worker's spec, sources and checkpoint
-chain) is downloaded still zstd-encoded and decoded on 4 threads through
-libzstd (`libzstd.so.1`; Homebrew's on macOS) when the body is a series of
-frames that each give their content size, as bazel-remote's zstd storage serves
-it; otherwise, or without libzstd, libcurl decodes it as for other transfers.
+Blobs fetched by digest alone (a remote worker's spec, sources and checkpoint
+chain) and blobs listed at 64 MiB or larger are downloaded still zstd-encoded.
+When the frames each give their content size, as in bazel-remote's zstd storage,
+libzstd (`libzstd.so.1` or Homebrew's library on macOS) decodes them on 4 threads.
+Other framing, smaller listed blobs and systems without libzstd use curl's
+decoder. Uploads use single-threaded libzstd level 1, with automatic fallback to
+`zstd -1 -T1` and then to an uncompressed upload.
+
+When a worker finds a matching remote result and a GET confirms an output
+blob, the worker skips re-uploading that blob. The backing store's expiry
+still runs from the last write. A subsequent worker that finds an output blob
+missing uploads it again.
 This is a live accelerator, not remote execution and not an immutable release
 registry. Remote cache contents are trusted build inputs: cache hits can load
 Poly/ML objects, and restored toolchains execute cached binaries. Use an

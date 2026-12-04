@@ -337,8 +337,17 @@ if grep -qE '^phase-ms=(.*,)?(holtactics|holscriptstart|holscriptend|holexporten
   echo "the plain script's record has a proof runtime phase or a raw mark:" >&2; cat "$tmpdir/plain.result" >&2; exit 1
 fi
 
+: > "$request_log"
 worker again "$spec_a"
 expect again 0 "status=cached"
+entry_blobs=$(sed -n 's/^blob [^ ]* \([0-9a-f]\{64\}\)$/\1/p' "$remote_root/ac/$ac_a")
+[[ -n "$entry_blobs" ]]
+for hash in $entry_blobs; do
+  if grep -Fqx "PUT /cas/$hash" "$request_log"; then
+    echo "a cached action re-uploaded its output $hash" >&2
+    exit 1
+  fi
+done
 
 # A worker that still holds an entry the remote lost publishes it again
 # before reporting it cached.
@@ -352,9 +361,18 @@ lost_blob=$(grep -oE '[0-9a-f]{64}' "$remote_root/ac/$ac_a" | while read -r h; d
               [[ -f "$remote_root/cas/$h" ]] && { echo "$h"; break; }; done)
 [[ -n "$lost_blob" ]] || { echo "no blob of A's entry in the remote" >&2; exit 1; }
 rm "$remote_root/cas/$lost_blob"
+echo 200 > "$control/cas-head-status-$lost_blob"
+: > "$request_log"
 worker "$(basename "$built_worker" | sed 's/^worker-//')" "$spec_a"
 expect "$(basename "$built_worker" | sed 's/^worker-//')" 0 "status=cached"
 require_file "$remote_root/cas/$lost_blob"
+rm "$control/cas-head-status-$lost_blob"
+for hash in $entry_blobs; do
+  if [[ "$hash" != "$lost_blob" ]] && grep -Fqx "PUT /cas/$hash" "$request_log"; then
+    echo "repair of $lost_blob re-uploaded a healthy output $hash" >&2
+    exit 1
+  fi
+done
 
 # An input the remote lost fails the action as missing, with its blob named,
 # though the worker fetches inputs in parallel.
@@ -452,7 +470,7 @@ open(sys.argv[3], "w").close()' "$tmpdir/worker-c/post-result.lock" "$tmpdir/pre
   previous=$!
   until [[ -e "$tmpdir/previous-holds" ]]; do sleep 0.05; done
   requests_before_c=$(wc -l < "$request_log")
-  PATH="$zstd_shim:$PATH" worker c "$spec_c"
+  HOLBUILD_TEST_LIBZSTD="$tmpdir/missing-libzstd" PATH="$zstd_shim:$PATH" worker c "$spec_c"
   wait "$previous"
 else
   worker c "$spec_c"

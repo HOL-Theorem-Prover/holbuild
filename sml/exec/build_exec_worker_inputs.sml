@@ -1271,34 +1271,49 @@ fun remote_entry_lost_blob remote entry =
   not (List.all (fn sha => HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.blob_served remote sha))
                 (HolbuildCacheTransfer.unique_blobs entry))
 
-(* Uploads every blob of the local cache entry KEY, raising if one fails,
-   and returns the entry. *)
-fun upload_entry_blobs remote key =
+fun local_entry_manifest key =
+  case HolbuildCache.get_action (cache_root ()) key of
+      SOME text => text
+    | NONE => raise ActionFailed (PublishFailure, "the build published no local cache entry")
+
+fun upload_entry_blobs remote already_served manifest =
   let
     val local_cache = HolbuildFSCacheBackend.filesystem (cache_root ())
     val source = fs_cache_source local_cache
     val destination = remote_cache_destination remote
     val stage_dir = HolbuildFSCacheBackend.blobs_dir local_cache
-    val manifest =
-      case #get_action source key of
-          SOME text => text
-        | NONE => raise ActionFailed (PublishFailure, "the build published no local cache entry")
+    val uploaded = ref false
+    fun upload hash =
+      if already_served hash then ()
+      else
+        let val (count, _) = HolbuildCacheTransfer.copy_blob source destination stage_dir hash (0, 0)
+        in if count > 0 then uploaded := true else () end
   in
     ensure_dir stage_dir;
-    (transfer_all (fn hash => ignore (HolbuildCacheTransfer.copy_blob source destination stage_dir hash (0, 0)))
-       (HolbuildCacheTransfer.unique_blobs manifest)
-     handle e as HolbuildRemoteCache.Unavailable _ => raise e
-          | e => raise action_failed PublishFailure ("could not publish the entry: " ^ General.exnMessage e));
-    manifest
+    (transfer_all upload (HolbuildCacheTransfer.unique_blobs manifest);
+     !uploaded)
+    handle e as HolbuildRemoteCache.Unavailable _ => raise e
+         | e => raise action_failed PublishFailure ("could not publish the entry: " ^ General.exnMessage e)
   end
 
 fun publish_action_entry remote root (spec : action_spec) =
   let
     val key = #input_key spec
-    val manifest = upload_entry_blobs remote key
+    val manifest = local_entry_manifest key
+    val resident = HolbuildRemoteCache.get_action remote key
+    fun matches text = cache_manifest_outputs_equal key text manifest handle _ => false
+    val same_outputs = Option.getOpt (Option.map matches resident, false)
+    val uploaded =
+      upload_entry_blobs remote
+        (fn hash => same_outputs andalso HolbuildRemoteCache.has_blob remote hash andalso
+                    HolbuildRemoteCache.blob_confirmed_by_get remote hash) manifest
+    (* Another worker may publish while the CAS transfers are in flight. *)
+    val resident =
+      if uploaded orelse resident <> SOME manifest then HolbuildRemoteCache.get_action remote key
+      else resident
     val (_, published) =
         publish_theory_action true remote
-          (case HolbuildRemoteCache.get_action remote key of
+          (case resident of
                SOME resident =>
                  let
                    fun replace why =
@@ -1308,7 +1323,7 @@ fun publish_action_entry remote root (spec : action_spec) =
                    fun lost_blob text =
                      remote_entry_lost_blob remote text handle HolbuildRemoteCache.Unavailable _ => false
                  in
-                   if (cache_manifest_outputs_equal key resident manifest handle _ => false) then SOME resident
+                   if matches resident then SOME resident
                    else if remote_entry_lost_blob remote resident then
                      (* Written only to the nodes whose entry lost a blob: another
                         may hold a restorable entry, which must stay.  The

@@ -108,7 +108,7 @@ fun completed_line text =
    level 3 for about the same ratio on build artifacts.  Under
    HOLBUILD_CACHE_TRACE, zstd runs verbosely so its wall time and CPU load
    show how it competes with the build. *)
-fun zstd_compress url src dst =
+fun zstd_compress_cli url src dst =
   if HolbuildStatus.cache_trace_enabled () then
     let
       val result = HolbuildSpawn.run {program = "zstd", args = ["-1", "-vv", "-f", "-T1", "-o", dst, src],
@@ -122,6 +122,17 @@ fun zstd_compress url src dst =
     end
   else
     HolbuildSpawn.succeeded (run "zstd" ["-1", "-q", "-f", "-T1", "-o", dst, src])
+
+fun zstd_compress url src dst =
+  let
+    fun fallback () = zstd_compress_cli url src dst
+  in
+    (HolbuildZstd.encode_file {src = src, dst = dst};
+     HolbuildStatus.cache_trace ("remote cache zstd " ^ redact_userinfo url ^ " libzstd");
+     true)
+    handle HolbuildZstd.Error _ => fallback ()
+         | OS.SysErr _ => fallback ()
+  end
 
 fun zstd_content_headers size =
   ["Content-Encoding: zstd", "X-Digest-SizeBytes: " ^ size]
@@ -708,11 +719,14 @@ fun cas_urls cache sha256 = request_urls cache "cas" sha256
 fun lookup_blob cache sha256 =
   Redblackmap.peek (!(blob_map cache), sha256)
 
+fun large_blob size =
+  case Position.fromString size of
+      SOME bytes => bytes >= Position.fromInt large_blob_bytes
+    | NONE => false
+
 fun blob_stall_timeout cache sha256 =
-  case Option.mapPartial (Position.fromString o #size) (lookup_blob cache sha256) of
-      SOME size =>
-        if size >= Position.fromInt large_blob_bytes then large_blob_stall_timeout_seconds
-        else stall_timeout_seconds
+  case lookup_blob cache sha256 of
+      SOME {size, ...} => if large_blob size then large_blob_stall_timeout_seconds else stall_timeout_seconds
     | NONE => stall_timeout_seconds
 
 (* A worker's transfer threads share one handle. *)
@@ -730,15 +744,10 @@ fun remember_blob cache entry =
 
 fun split_at_marker text =
   let
-    val marker_len = size manifest_marker
-    val text_len = size text
-    fun loop i =
-      if i + marker_len > text_len then NONE
-      else if String.substring(text, i, marker_len) = manifest_marker then
-        SOME (String.substring(text, 0, i), String.extract(text, i + marker_len, NONE))
-      else loop (i + 1)
+    val (header, tail) = Substring.position manifest_marker (Substring.full text)
   in
-    loop 0
+    if Substring.isEmpty tail then NONE
+    else SOME (Substring.string header, Substring.string (Substring.triml (size manifest_marker) tail))
   end
 
 fun parse_blob_line line =
@@ -803,23 +812,29 @@ fun fetch_action_using usable cache key =
     val tmp = temp_path "action"
     fun cleanup () = remove_file tmp
     val passed_over = ref false
+    val parsed = ref NONE
     fun usable_body path =
-      let val ok = usable (#manifest (metadata_manifest (read_text path))) handle _ => true
-      in if ok then () else passed_over := true; ok end
+      (parsed := NONE;
+       (let
+          val action = metadata_manifest (read_text path)
+          val _ = parsed := SOME action
+        in
+          if usable (#manifest action) then true
+          else (passed_over := true; false)
+        end handle _ => true))
     val get = action_get ()
     fun again () = !passed_over andalso not (reads_revalidate ())
     fun revalidated () = revalidating (fn () => fetch_action_using usable cache key)
+    val result =
+      curl_get_urls_by get usable_body {urls = action_urls cache key, dst = tmp, timeout = stall_timeout_seconds}
+      before cleanup ()
+      handle e => (cleanup (); raise e)
   in
-    case curl_get_urls_by get usable_body {urls = action_urls cache key, dst = tmp, timeout = stall_timeout_seconds} of
-        HolbuildCacheBackend.Hit =>
-          let val action = metadata_manifest (read_text tmp)
-          in
-            cleanup ();
-            SOME action
-          end
-      | HolbuildCacheBackend.Miss => (cleanup (); if again () then revalidated () else NONE)
+    case result of
+        HolbuildCacheBackend.Hit => !parsed
+      | HolbuildCacheBackend.Miss => if again () then revalidated () else NONE
       | HolbuildCacheBackend.Corrupt message =>
-          (cleanup (); if again () then revalidated () else (warn_restore_once message; NONE))
+          if again () then revalidated () else (warn_restore_once message; NONE)
   end
   handle e as Unavailable _ => raise e
        | _ => NONE
@@ -1043,59 +1058,59 @@ fun blob_probe cache sha256 =
   end
   handle _ => BlobUnknown
 
-(* blob_present, by a GET: a node can answer HEAD for a blob its store lost. *)
-fun blob_served cache sha256 =
-  let
-    val tmp = temp_path "blob-check"
-    val result =
-      send_urls "GET" (cas_urls cache sha256) tmp
-        (fn url => get_status {url = url, dst = tmp, timeout = blob_stall_timeout cache sha256})
-      handle e => (remove_file tmp; raise e)
+(* A node can answer HEAD for a blob its store lost. *)
+fun blob_get_status cache sha256 =
+  let val timeout = blob_stall_timeout cache sha256
   in
-    remove_file tmp;
-    case result of
-        SOME (_, HolbuildHttp.Response 404) => false
-      | _ => true
+    send_urls "GET" (cas_urls cache sha256) "" (fn url =>
+      if HolbuildRemoteCacheConfig.uses_libcurl () then
+        #1 (HolbuildHttp.get_zstd {url = url, dst = "/dev/null", timeout = timeout})
+      else
+        cli_status timeout ["-H", "Accept-Encoding: zstd", "-o", "/dev/null"] url)
   end
+
+fun blob_served cache sha256 =
+  (case blob_get_status cache sha256 of
+       SOME (_, HolbuildHttp.Response 404) => false
+     | _ => true)
   handle e as Unavailable _ => raise e
        | _ => true
 
-fun verify_downloaded_blob path ({sha256, size} : blob_entry) =
-  if Position.toString (FS.fileSize path) <> size then
-    HolbuildCacheBackend.Corrupt ("downloaded blob size mismatch: " ^ sha256)
-  else if HolbuildHash.file_sha256 path <> sha256 then
-    HolbuildCacheBackend.Corrupt ("downloaded blob SHA256 mismatch: " ^ sha256)
-  else
-    HolbuildCacheBackend.Hit
+fun blob_confirmed_by_get cache sha256 =
+  (case blob_get_status cache sha256 of
+       SOME (_, HolbuildHttp.Response 200) => true
+     | _ => false)
+  handle Unavailable _ => false
+
+fun fetch_cas_blob get cache {hash, dst, timeout, size} =
+  (case curl_get_urls_by get (fn _ => true)
+                         {urls = cas_urls cache hash, dst = dst, timeout = timeout} of
+       HolbuildCacheBackend.Hit =>
+         if Option.isSome size andalso SOME (Position.toString (FS.fileSize dst)) <> size then
+           HolbuildCacheBackend.Corrupt ("downloaded blob size mismatch: " ^ hash)
+         else if HolbuildHash.file_sha256 dst <> hash then
+           HolbuildCacheBackend.Corrupt ("downloaded blob SHA256 mismatch: " ^ hash)
+         else HolbuildCacheBackend.Hit
+     | result as HolbuildCacheBackend.Corrupt message =>
+         (Option.app (fn _ => warn_restore_once message) size; result)
+     | other => other)
+  handle e as Unavailable _ => raise e
+       | e => HolbuildCacheBackend.Corrupt (General.exnMessage e)
 
 fun fetch_blob cache {hash, dst} =
   case lookup_blob cache hash of
       NONE => HolbuildCacheBackend.Miss
-    | SOME entry =>
+    | SOME {size, ...} =>
         let
-          val {sha256, ...} = entry
-          val result = curl_get_urls_by get_status (fn _ => true)
-                         {urls = cas_urls cache sha256, dst = dst,
-                          timeout = blob_stall_timeout cache sha256}
+          val large = large_blob size
+          val get = if large then get_status_parallel_decode else get_status
+          val timeout = if large then large_blob_stall_timeout_seconds else stall_timeout_seconds
         in
-          case result of
-              HolbuildCacheBackend.Hit => verify_downloaded_blob dst entry
-            | HolbuildCacheBackend.Corrupt message =>
-                (warn_restore_once message; result)
-            | other => other
+          fetch_cas_blob get cache {hash = hash, dst = dst, timeout = timeout, size = SOME size}
         end
-        handle e as Unavailable _ => raise e
-             | e => HolbuildCacheBackend.Corrupt (General.exnMessage e)
 
 fun fetch_unlisted_blob_within timeout cache {hash, dst} =
-  (case curl_get_urls_by get_status_parallel_decode (fn _ => true)
-                         {urls = cas_urls cache hash, dst = dst, timeout = timeout} of
-       HolbuildCacheBackend.Hit =>
-         if HolbuildHash.file_sha256 dst = hash then HolbuildCacheBackend.Hit
-         else HolbuildCacheBackend.Corrupt ("downloaded blob SHA256 mismatch: " ^ hash)
-     | other => other)
-  handle e as Unavailable _ => raise e
-       | e => HolbuildCacheBackend.Corrupt (General.exnMessage e)
+  fetch_cas_blob get_status_parallel_decode cache {hash = hash, dst = dst, timeout = timeout, size = NONE}
 
 fun fetch_unlisted_blob cache (request as {hash, ...}) =
   fetch_unlisted_blob_within (blob_stall_timeout cache hash) cache request
