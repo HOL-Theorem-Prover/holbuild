@@ -69,21 +69,11 @@ type record =
    timing, which the plan record's fingerprint leaves out, and the scratch
    inputs), the runtime the worker loads and the toolchain the action keys
    on. *)
-(* The command line without what doesn't change the action: --json and a
-   batch's --priority. *)
-fun action_arguments args =
-  case args of
-      [] => []
-    | "--json" :: rest => action_arguments rest
-    | "--priority" :: _ :: rest => action_arguments rest
-    | arg :: rest =>
-        if String.isPrefix "--priority=" arg then action_arguments rest else arg :: action_arguments rest
-
-fun identity {runtime, action_toolchain_key} =
+fun identity argv {runtime, action_toolchain_key} =
   ["version=" ^ HolbuildVersion.version,
    (* A digest: the command line may name credentials, as in a remote
       cache URL's userinfo. *)
-   "argv=" ^ HolbuildHash.string_sha256 (String.concatWith "\003" (action_arguments (CommandLine.arguments ()))),
+   "argv=" ^ HolbuildHash.string_sha256 (String.concatWith "\000" argv),
    "source-load-timing=" ^ Bool.toString (BE.timing_source_loads ()),
    (* As resolved this run: one argument may name another file each time. *)
    "scratch-inputs=" ^ String.concatWith "\003" (!BE.scratch_input_files),
@@ -186,7 +176,7 @@ fun decode text : record =
 (* The record of a check whose batch held only the action EXPORTED, of the
    plan whose plan record is PLAN_RECORD and that selected PLAN_SIZE's
    sources. *)
-fun write project (plan_record : PR.t) plan_size {runtime, action_toolchain_key}
+fun write project argv (plan_record : PR.t) plan_size {runtime, action_toolchain_key}
           ({node, blobs, action_parts, spec_parts, ...} : BE.exported_spec) =
   let
     val source = BP.source_of node
@@ -206,7 +196,7 @@ fun write project (plan_record : PR.t) plan_size {runtime, action_toolchain_key}
     val scratch = !BE.scratch_input_files
     (* The source and the scratch inputs are hashed afresh. *)
     val kept = List.filter (fn (file, _) => file <> path andalso not (List.exists (fn s => s = file) scratch)) blobs
-    val identity = identity {runtime = runtime, action_toolchain_key = action_toolchain_key}
+    val identity = identity argv {runtime = runtime, action_toolchain_key = action_toolchain_key}
     val record =
       {fingerprint = #fingerprint plan_record,
        identity = identity,
@@ -253,13 +243,13 @@ fun mark name = mark_at marked name
 
 (* The action the record says a check of FINGERPRINT would send now, or why
    it can't say. *)
-fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint} =
+fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint, argv} =
   let
     val _ = mark "inputs"
     val action_toolchain_key =
       HolbuildToolchain.action_toolchain_key tc (fn _ => decline "a tracing kernel keys on the exact toolchain")
     val runtime = BE.runtime_identity ()
-    val current = identity {runtime = runtime, action_toolchain_key = action_toolchain_key}
+    val current = identity argv {runtime = runtime, action_toolchain_key = action_toolchain_key}
     val dir = record_dir project
     (* Without a record for this identity, the newest for these inputs says
        which part of the identity changed. *)
@@ -354,10 +344,11 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint} =
                      then NONE
                      else decline ("files added, removed or renamed in " ^ path))
             (#dirs record)
+        val kept = Binaryset.addList (Binaryset.empty String.compare, map #path (#files record))
       in
         List.app
           (fn dir =>
-             case PR.mode_change (fn path => List.exists (fn {path = kept, ...} => kept = path) (#files record)) dir of
+             case PR.mode_change (fn path => Binaryset.member (kept, path)) dir of
                  SOME reason => decline reason
                | NONE => ())
           held;

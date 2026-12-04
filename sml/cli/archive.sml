@@ -1,5 +1,5 @@
 structure HolbuildCliArchive : sig
-  val export : HolbuildToolchain.t -> int option -> string list -> unit
+  val export : string list -> HolbuildToolchain.t -> int option -> string list -> unit
   val import : string list -> unit
 end =
 struct
@@ -224,7 +224,7 @@ fun export_metadata_json {archive_path, targets, action_count, metadata, package
     "{\n  " ^ String.concatWith ",\n  " fields ^ "\n}\n"
   end
 
-fun export tc jobs args =
+fun export identity_prefix tc jobs args =
   let
     val ({url, remote_only}, args) = BuildOptions.split_remote_prebuild_flags "export" args
     val {build_first, mode, output, metadata_out, targets = requested_targets} = parse_export_args args
@@ -236,7 +236,7 @@ fun export tc jobs args =
       case url of
           NONE => []
         | SOME u => "--remote-exec" :: u :: (if remote_only then ["--remote-only"] else [])
-    val _ = if build_first then Build.run tc jobs (remote_args @ requested_targets) else ()
+    val _ = if build_first then Build.run identity_prefix tc jobs (remote_args @ requested_targets) else ()
     val project = HolbuildToolchain.time_phase "project.discover" Project.load
     val package_info =
       {name = HolbuildProject.root_package_name project,

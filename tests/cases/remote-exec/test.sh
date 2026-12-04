@@ -3014,6 +3014,18 @@ holbuild: remote rxcheck:BTheory: held by batch holder since 2026-01-01T00:00:00
 holbuild: remote rxcheck:BTheory: held by batch holder since 2026-01-01T01:00:00+00:00
 LINES
 
+: > "$state/failure-order.batch"
+cat > "$state/failure-order.events" <<'EVENTS'
+{"type":"action","input_key":"first","theory":"FirstTheory","state":"failed","last_failure":"memory"}
+{"type":"action","input_key":"second","theory":"SecondTheory","state":"failed","last_failure":"memory"}
+{"type":"action","input_key":"first","theory":"FirstTheory","state":"failed","last_failure":"memory","failure_detail":"updated"}
+{"type":"batch","state":"failed"}
+EVENTS
+run failure-order 75 build --remote-exec "$coordinator" --remote-only --attach failure-order BTheory
+grep '^holbuild: remote .*Theory: failed (memory), no worker log$' "$tmpdir/failure-order.log" |
+  diff -u - <(printf '%s\n' 'holbuild: remote SecondTheory: failed (memory), no worker log' \
+                           'holbuild: remote FirstTheory: failed (memory), no worker log')
+
 # A batch is submitted and followed through libcurl, with the curl config's
 # headers, when libcurl is loaded, and through the curl command when it
 # isn't or the config holds more than headers, or a header file (libcurl

@@ -4,6 +4,7 @@ struct
 structure Options = HolbuildCliOptions
 structure BuildOptions = HolbuildCliBuildOptions
 structure Project = HolbuildCliProjectContext
+structure BP = HolbuildBuildPlan
 exception Error = Options.Error
 
 val time = HolbuildToolchain.time_phase
@@ -55,7 +56,7 @@ datatype build_mode =
 
 fun remote_prebuild_mode url remote_only =
   RemoteExec {url = url, remote_only = remote_only, detach = false, attach = NONE, priority = 0,
-              speculative_loading = NONE}
+              speculative_loading = NONE, resubmit_args = "prebuild" :: CommandLine.arguments ()}
 
 fun default_node_timeouts proof_scope (project : HolbuildProject.t) index entry_plan plan =
   let
@@ -216,13 +217,14 @@ fun run_once mode tc cli_jobs prepared
       else
         let
           val targets = checkpoint_targets_for index targets
-          fun selected node = List.exists (fn target => target = HolbuildBuildPlan.logical_name node) targets
+          val named = Binaryset.addList (Binaryset.empty String.compare, targets)
+          fun selected node = Binaryset.member (named, BP.logical_name node)
+          val deps = List.concat (map (BP.direct_project_deps plan)
+                                      (List.filter selected (BP.selected_nodes plan)))
           val needed =
-            List.concat (map (HolbuildBuildPlan.transitive_project_deps plan)
-                             (List.filter selected (HolbuildBuildPlan.selected_nodes plan)))
+            Binaryset.addList (Binaryset.empty String.compare, map BP.logical_name (BP.selected_closure plan deps))
         in
-          List.filter (fn target => not (List.exists (fn dep => HolbuildBuildPlan.logical_name dep = target) needed))
-            targets
+          List.filter (fn target => not (Binaryset.member (needed, target))) targets
         end
     (* Generated extra inputs may be missing until their owners build. *)
     fun with_options (planned as {index, targets, entry_plan, plan, toolchain_key, ...} : HolbuildRemoteBuild.planned) =
@@ -568,12 +570,13 @@ fun build_watch tc cli_jobs parsed =
     loop NONE
   end
 
-fun run tc cli_jobs args =
+fun run identity_prefix tc cli_jobs args =
   let
     val _ = HolbuildDiagnosticLimits.validate ()
     val (batch_priority, args) = BuildOptions.split_build_priority args
     val priority = Option.getOpt (batch_priority, 0)
     val (speculative_loading, args) = BuildOptions.split_speculative_loading args
+    val resubmit_args = identity_prefix @ args
     val args = BuildOptions.split_action_operands args
     val ({url, remote_only, detach, attach}, args) = BuildOptions.split_remote_exec_flags args
     val parsed as ({dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves, ...}, _) =
@@ -611,7 +614,8 @@ fun run tc cli_jobs args =
     case url of
         SOME url =>
           execute (RemoteExec {url = url, remote_only = remote_only, detach = detach, attach = attach,
-                               priority = priority, speculative_loading = speculative_loading})
+                               priority = priority, speculative_loading = speculative_loading,
+                               resubmit_args = resubmit_args})
       | NONE => if watch then build_watch tc cli_jobs parsed else execute BuildTargets
   end
 
