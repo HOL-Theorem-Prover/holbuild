@@ -2,6 +2,8 @@
 
 import asyncio
 from collections import Counter
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 import httpx
 import pytest
@@ -9,11 +11,36 @@ import sqlalchemy as sa
 
 from remote_exec import coordinator as coordinator_module
 from remote_exec.coordinator import Claim, ClaimCtx, Coordinator, Ranking, Wake, _claim_rank
+from remote_exec.coordinator.hosts import HostReport
 from remote_exec.formats import parse_batch
 from helpers import (
     FakeCache, ac_key, backdate_leases, batch_text, claim_named, complete, complete_built, input_key, result,
     submit, wait_until,
 )
+
+
+@asynccontextmanager
+async def parked_burst_claims(
+    coordinator: Coordinator, *, short: bool = False,
+) -> AsyncIterator[dict[str, asyncio.Task[Claim | None]]]:
+    tiers = ["high", "standard"]
+    workers: dict[str, str] = {}
+    for host, slots in [("tail", 1), ("second", 2), ("first", 2)]:
+        coordinator.report_host(HostReport(id=host, rank=1, memory_short=short and host != "tail", leases=0))
+        for slot in range(slots):
+            worker = f"{host}-{slot}"
+            coordinator.report_worker(host, worker, tiers)
+            workers[worker] = host
+    tasks: dict[str, asyncio.Task[Claim | None]] = {}
+    try:
+        for worker, host in workers.items():
+            tasks[worker] = asyncio.create_task(coordinator.claim(tiers, worker, 30, host_id=host, host_rank=1))
+            await wait_until(lambda: len(coordinator.claim_waiters) == len(tasks), 5)
+        yield tasks
+    finally:
+        for task in tasks.values():
+            task.cancel()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
 
 
 @pytest.mark.parametrize(
@@ -22,6 +49,7 @@ from helpers import (
         pytest.param("submit", 0, {"first": 2, "second": 2}, id="submit"),
         pytest.param("complete", 4, {"first": 2, "second": 2}, id="complete-high"),
         pytest.param("submit", 2, {"first": 2, "second": 2}, id="submit-mixed"),
+        pytest.param("short", 2, {"first": 2, "second": 1}, id="submit-mixed-memory-short"),
         pytest.param("scale", 0, {"first": 2, "second": 2}, id="scale"),
         pytest.param("queue", 0, {"first": 2, "second": 2}, id="queue"),
         pytest.param("submit", 0, {"first": 1}, id="small-wave"),
@@ -47,16 +75,12 @@ async def test_a_ready_wave_wakes_only_the_hosts_needed_before_the_first_lease(
     if source == "complete":
         await submit(http, ["parent", *builds], [(name, "parent") for name in builds])
         parent = await claim_named(http, "parent")
-    tiers = ["high", "standard"]
-    workers = [(host, f"{host}-{slot}") for host, slots in [("tail", 1), ("second", 2), ("first", 2)]
-               for slot in range(slots)]
-    for host, worker in workers:
-        coordinator.report_worker(host, worker, tiers)
-    tasks: list[asyncio.Task[Claim | None]] = []
-    try:
-        for host, worker in workers:
-            tasks.append(asyncio.create_task(coordinator.claim(tiers, worker, 30, host_id=host)))
-            await wait_until(lambda: len(coordinator.claim_waiters) == len(tasks), 5)
+    if source == "short":
+        coordinator.locality_index.host_keys = {
+            "second": {f"pkg:{name}": None for name in builds[-high:]},
+            "tail": {f"pkg:{builds[0]}": None},
+        }
+    async with parked_burst_claims(coordinator, short=source == "short") as tasks:
         waiters = coordinator.claim_waiters.copy()
         claim = coordinator._claim
         let_claim = asyncio.Event()
@@ -78,7 +102,7 @@ async def test_a_ready_wave_wakes_only_the_hosts_needed_before_the_first_lease(
             await complete_built(http, cache, parent, "parent")
         else:
             await submit(http, builds)
-        requests = list(zip(tasks, waiters, strict=True))
+        requests = list(zip(tasks.values(), waiters, strict=True))
         if source == "handoff":
             lost = next(task for task, (_, rank, wake, _) in requests if rank.host_id == "second" and wake.done())
             generation = coordinator.made_ready
@@ -93,10 +117,35 @@ async def test_a_ready_wave_wakes_only_the_hosts_needed_before_the_first_lease(
         let_claim.set()
         claims = await asyncio.wait_for(asyncio.gather(*(task for task, _ in dispatched)), 5)
         assert {claimed.theory for claimed in claims if claimed is not None} == {f"pkg:{name}" for name in builds}
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.parametrize("short", [False, True])
+async def test_handoff_after_a_sibling_leases_counts_remaining_builds_and_slots(
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, short: bool,
+) -> None:
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
+    coordinator.settings.warm_workers = 0
+    async with parked_burst_claims(coordinator, short=short) as tasks:
+        tail, *kept = [wake for _, _, wake, _ in coordinator.claim_waiters]
+        claim = coordinator._claim
+        let_claim = asyncio.Event()
+
+        async def parked_claim(tiers: list[str], ctx: ClaimCtx, *rest: object) -> tuple[Claim | None, float | None]:
+            if ctx.worker != "first-0":
+                await let_claim.wait()
+            return await claim(tiers, ctx, *rest)
+
+        monkeypatch.setattr(coordinator, "_claim", parked_claim)
+        await submit(http, ["a", "b", "c", "d"])
+        assert all(wake.done() for wake in kept)
+        assert not tail.done()
+        assert await asyncio.wait_for(tasks["first-0"], 5) is not None
+        assert coordinator.leased["standard"] == 1
+        assert not tail.done()
+        lost = tasks["second-0"]
+        lost.cancel()
+        await asyncio.gather(lost, return_exceptions=True)
+        assert tail.done() == short
 
 
 async def test_a_recount_retries_a_claim_reading_an_old_ranking(

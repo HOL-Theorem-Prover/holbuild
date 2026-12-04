@@ -569,7 +569,7 @@ class Coordinator:
         """Lease work or poll until the deadline, including work another replica released."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait_s
-        woken: asyncio.Future[Wake] = loop.create_future()
+        woken: asyncio.Future[Wake] | None = loop.create_future()
 
         # Keep the host's slot on the scale-in line during both attempts and waits.
         claiming = (host_id or "", worker)
@@ -595,7 +595,6 @@ class Coordinator:
                 # Refresh ahead candidates before evaluating the scale-in line.
                 read = await self._ahead_candidates() if ahead else None
                 if ahead and disconnected is not None and await disconnected():
-                    self._pass_wake(woken)
                     return None
                 rank = self._waiter_rank(tiers, host_id, host_rank)
                 wake = woken.result() if woken.done() else None
@@ -615,14 +614,13 @@ class Coordinator:
                 # Builds left for their holders still rank before claims ahead.
                 if claimed is None and read is not None and ahead_tiers and held_until is None:
                     if disconnected is not None and await disconnected():
-                        self._pass_wake(woken)
                         return None
                     claimed = await self._claim_ahead(read, ahead_tiers, ctx, kept=kept)
                 if claimed is None and disconnected is not None and await disconnected():
-                    self._pass_wake(woken)
                     return None
                 remaining = deadline - loop.time()
                 if claimed is not None or remaining <= 0:
+                    woken = None
                     return await self._answer_claim(claimed, disconnected, host_id, worker, tiers)
                 woken = loop.create_future()
                 if (self.made_ready, self.ahead_changes if ahead else 0) == seen:
@@ -638,15 +636,13 @@ class Coordinator:
                         with contextlib.suppress(ValueError):
                             self.claim_waiters.remove(waiter)
                 if disconnected is not None and await disconnected():
-                    self._pass_wake(woken)
                     return None
-        except asyncio.CancelledError:
-            self._pass_wake(woken)
-            raise
         finally:
             self.claiming[claiming] -= 1
             if not self.claiming[claiming]:
                 del self.claiming[claiming]
+            if woken is not None:
+                self._pass_wake(woken)
 
     def _claim_eligibility(
         self, tiers: list[str], rank: ClaimRank, wake: Wake | None, worker: str, host_id: str | None,
@@ -1752,11 +1748,12 @@ class Coordinator:
                     tier in w_tiers and (not burst_only or "high" in w_tiers) and (host_id, worker) not in leased
                     and (not ahead or (host_id, worker) in self.ahead_workers)
                 ):
-                    claiming += (host_id, worker) in self.claiming
-                    free += (host_id, worker) in self.claiming or (now - seen).total_seconds() < TURNAROUND_SECONDS
-            # Only workers already past the memory wait can reserve a slot for ahead work.
+                    active = (host_id, worker) in self.claiming
+                    claiming += active
+                    free += active or (now - seen).total_seconds() < TURNAROUND_SECONDS
+            # Claims already past the memory wait keep their slots between wake and lease.
             if short:
-                slots = max(reported, busy, leases[host_id] + claiming if ahead else 1)
+                slots = max(reported, busy, leases[host_id] + claiming, int(not ahead))
             else:
                 slots = max(leases[host_id] + free, busy)
             if not slots:
