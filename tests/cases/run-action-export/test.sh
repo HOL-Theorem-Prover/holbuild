@@ -6,8 +6,6 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
-# shellcheck source=../../lib/exec_action.sh
-source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() {
@@ -175,11 +173,8 @@ exec_action_client build --skip-proof-steps CTheory > /dev/null
 metadata=$project/.holbuild/dep/spec/src/CScript.sml.key
 require_grep '^proof_timeout=none$' "$metadata"
 exec_action_client build --dry-run CTheory > "$tmpdir/plan.txt"
-plan_key() {
-  awk -v want="$1" '/^[^ ]/ { name = $1 } $1 == "input_key:" && name == want { print $2 }' "$tmpdir/plan.txt"
-}
-key_c=$(plan_key CTheory)
-key_helper=$(plan_key helperLib)
+key_c=$(plan_input_key "$tmpdir/plan.txt" CTheory)
+key_helper=$(plan_input_key "$tmpdir/plan.txt" helperLib)
 [[ -n "$key_c" && -n "$key_helper" ]] || { cat "$tmpdir/plan.txt" >&2; exit 1; }
 require_grep "^input_key=$key_c$" "$metadata"
 

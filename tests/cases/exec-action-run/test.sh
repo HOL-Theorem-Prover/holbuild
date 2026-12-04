@@ -162,7 +162,7 @@ output_blob() {
 
 exec_action_client build CTheory > /dev/null
 exec_action_client build --dry-run CTheory > "$tmpdir/plan.txt"
-key_c=$(awk '/^[^ ]/ { name = $1 } $1 == "input_key:" && name == "CTheory" { print $2 }' "$tmpdir/plan.txt")
+key_c=$(plan_input_key "$tmpdir/plan.txt" CTheory)
 [[ -n "$key_c" ]] || { cat "$tmpdir/plan.txt" >&2; exit 1; }
 
 # A run in a project context: its entry names the context as its parent and
@@ -177,7 +177,7 @@ expect_exec_action run 0 status=built "input-key=$run_key"
 # Only a theory action's root keeps its dependencies for the next one.
 [[ ! -e "$tmpdir/worker-run/action" ]] || { echo "a run left its action root" >&2; exit 1; }
 require_grep '^log=[0-9a-f]\{64\} [0-9]*$' "$tmpdir/run.result"
-log_hash=$(sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$tmpdir/run.result")
+log_hash=$(result_log_hash "$tmpdir/run.result")
 require_file "$remote_root/cas/$log_hash"
 entry=$(ac_file "$run_key")
 require_grep '^kind=run$' "$entry"

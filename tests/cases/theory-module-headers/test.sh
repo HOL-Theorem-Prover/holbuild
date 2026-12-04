@@ -78,16 +78,12 @@ Proof
 QED
 SML
 
-hb() {
-  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" "$@")
-}
-
-hb build OpensTheory LegacyHeaderTheory > "$tmpdir/build.log" 2>&1 || { cat "$tmpdir/build.log" >&2; exit 1; }
+exec_action_client build OpensTheory LegacyHeaderTheory > "$tmpdir/build.log" 2>&1 || { cat "$tmpdir/build.log" >&2; exit 1; }
 generated=$project/.holbuild/obj/src
 opens_prefix=$(grep -bo 'structure TDB' "$generated/OpensTheory.sml" | head -1 | cut -d: -f1)
 [[ $opens_prefix -gt 4096 ]] || { echo "OpensTheory.sml's header starts at byte $opens_prefix" >&2; exit 1; }
 
-hb action-spec --upload CTheory > "$tmpdir/batch.txt"
+exec_action_client action-spec --upload CTheory > "$tmpdir/batch.txt"
 spec_c=$(awk '$1 == "action" && $5 == "headers:CTheory" { print $4 }' "$tmpdir/batch.txt")
 [[ -n $spec_c ]] || { cat "$tmpdir/batch.txt" >&2; exit 1; }
 

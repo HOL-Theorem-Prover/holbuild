@@ -6,7 +6,6 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
-source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 tmpdir=$(make_temp_dir)
 gate=$tmpdir/gate
@@ -78,16 +77,6 @@ theory_key() {
   awk -F '\t' -v theory="$theory" '$1 ~ theory { print $2 }' "$tmpdir/keys"
 }
 
-remote_action_path() {
-  python3 - "$remote_root" "$1" <<'PY'
-import hashlib
-import sys
-
-root, key = sys.argv[1:]
-print(f"{root}/ac/" + hashlib.sha256(f"holbuild-remote-ac-v1\n{key}\n".encode()).hexdigest())
-PY
-}
-
 corrupt_remote_dat_blob() {
   python3 - "$remote_root" "$1" <<'PY'
 import pathlib
@@ -121,8 +110,8 @@ absent_key=$(theory_key AbsentScript)
   cat "$tmpdir/keys" >&2
   exit 1
 }
-corrupt_remote_dat_blob "$(remote_action_path "$broken_key")"
-rm "$(remote_action_path "$absent_key")"
+corrupt_remote_dat_blob "$remote_root/ac/$(exec_action_cache_key "$broken_key")"
+rm "$remote_root/ac/$(exec_action_cache_key "$absent_key")"
 
 consumer=$tmpdir/consumer
 consumer_cache=$tmpdir/consumer-cache

@@ -65,7 +65,7 @@ require_grep '^status=built$' "$tmpdir/locked.result"
   --remote-cache "$remote_url" exec-action "$spec" --cache-limit-gb 1000 --result "$tmpdir/result") \
   > "$tmpdir/worker.log" 2>&1 || { cat "$tmpdir/worker.log" "$tmpdir/result" >&2; exit 1; }
 require_grep '^status=built$' "$tmpdir/result"
-log=$(sed -n 's/^log=\([^ ]*\) .*/\1/p' "$tmpdir/result")
+log=$(result_log_hash "$tmpdir/result")
 root=$(realpath "$tmpdir/worker/action")
 home=$root/.holbuild/sandbox-home
 require_grep "^action env: HOLBUILD_ACTION_ROOT=$root HOME=$home TMPDIR=$home/tmp TMP=$home/tmp TEMP=$home/tmp\$" \

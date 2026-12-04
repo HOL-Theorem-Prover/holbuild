@@ -25,8 +25,9 @@ require_grep() {
 
 require_no_grep() {
   local pattern=$1 path=$2
-  if grep -q "$pattern" "$path"; then
+  if grep -q -- "$pattern" "$path"; then
     echo "unexpected pattern '$pattern' in $path" >&2
+    cat "$path" >&2
     exit 1
   fi
 }
@@ -43,6 +44,15 @@ cleanup_temp_dir() {
   else
     rm -rf "$dir"
   fi
+}
+
+age_paths() {
+  python3 - "$@" <<'PY'
+import os, sys, time
+when = time.time() - float(sys.argv[1]) * 86400
+for path in sys.argv[2:]:
+    os.utime(path, (when, when))
+PY
 }
 
 # cleanup_pids SIGNAL [PID...]; pass arrays as ${pids[@]+"${pids[@]}"} under Bash 3.2 with set -u.
@@ -85,6 +95,22 @@ action_field() {
 # Read the log blob hash from an exec-action result.
 result_log_hash() {
   sed -n 's/^log=\([0-9a-f]*\) .*/\1/p' "$1"
+}
+
+exec_action_phases() {
+  sed -n 's/^phase-ms=//p' "$tmpdir/$1.result" | tr ',' '\n'
+}
+
+plan_input_key() {
+  awk -v want="$2" '/^[^ ]/ { name = $1 } $1 == "input_key:" && name == want { print $2 }' "$1"
+}
+
+exec_action_client() {
+  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" "$@")
+}
+
+exec_action_cache_key() {
+  printf 'holbuild-remote-ac-v1\n%s\n' "$1" | sha256sum | cut -d' ' -f1
 }
 
 start_remote_cache_server() {
@@ -135,6 +161,15 @@ TOML
 }
 
 # Create a schema-2 project with one src member and the pinned HOL dependency.
+write_action_theorem() {
+  local project=$1 theory=$2 ancestors=$3 theorem=$4 proof=$5
+  {
+    printf 'Theory %s\n' "$theory"
+    if [[ -n "$ancestors" ]]; then printf 'Ancestors %s\n' "$ancestors"; fi
+    printf '\nTheorem %s:\n  T\nProof\n  %s\nQED\n' "$theorem" "$proof"
+  } > "$project/src/${theory}Script.sml"
+}
+
 write_simple_project() {
   local project=$1 name=$2
   mkdir -p "$project/src"

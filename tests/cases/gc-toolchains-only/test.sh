@@ -49,16 +49,6 @@ export HOLBUILD_CACHE=$env_cache
 
 builds() { wc -l < "$build_count" | tr -d ' '; }
 
-# age DAYS PATH...: set modification times without GNU touch -d.
-age() {
-  python3 - "$@" <<'PY'
-import os, sys, time
-when = time.time() - float(sys.argv[1]) * 86400
-for path in sys.argv[2:]:
-    os.utime(path, (when, when))
-PY
-}
-
 buildhol() {
   (cd "$project" && "$HOLBUILD_BIN" --cache-dir "$cache" buildhol) > "$tmpdir/buildhol.log" 2>&1 ||
     { cat "$tmpdir/buildhol.log" >&2; exit 1; }
@@ -101,12 +91,12 @@ printf 'holbuild-cache-action-v2\nblob dat deadbeef\n' > "$cache/actions/old/man
 printf 'blob\n' > "$cache/blobs/deadbeef"
 printf 'stage residue\n' > "$project/.holbuild/stage/old-stage/file"
 printf 'old log\n' > "$project/.holbuild/logs/old.log"
-age 10 "$cache/tmp/old" "$cache/actions/old/manifest" "$cache/actions/old" "$cache/blobs/deadbeef" \
+age_paths 10 "$cache/tmp/old" "$cache/actions/old/manifest" "$cache/actions/old" "$cache/blobs/deadbeef" \
   "$cache/locks/action-stale.lock" "$project/.holbuild/stage/old-stage" "$project/.holbuild/logs/old.log"
 
 # Retention, from outside any project: only the stale toolchain goes, and
 # nothing is provisioned.
-age 10 "$stale_entry/last-used"
+age_paths 10 "$stale_entry/last-used"
 expect_gc "$outside" 1 0
 require_no_entry "$stale_entry" "a toolchain unused for the retention period"
 require_entry "$recent_entry" "a toolchain used within the retention period"
@@ -152,7 +142,7 @@ done
 # A running cache GC holds locks/gc.lock; toolchain-only GC must not overlap it.
 write_manifest "$old_rev"
 locked_entry=$(buildhol)
-age 10 "$locked_entry/last-used"
+age_paths 10 "$locked_entry/last-used"
 python3 - "$cache/locks/gc.lock" "$tmpdir/held" <<'PY' &
 import fcntl
 import os

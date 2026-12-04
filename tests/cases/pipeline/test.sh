@@ -108,15 +108,6 @@ require_before() {
   fi
 }
 
-require_no_grep() {
-  local pattern=$1 file=$2
-  if grep -q -- "$pattern" "$file"; then
-    echo "unexpected '$pattern' in $file" >&2
-    cat "$file" >&2
-    exit 1
-  fi
-}
-
 # The gate passes: B and C are committed from their speculative attempts.
 # A's suspended theorem, and its Resume block that suspends again, keep
 # their proofs in the outline, so its Finalise still saves it in place, with

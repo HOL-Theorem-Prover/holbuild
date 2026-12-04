@@ -229,8 +229,7 @@ for name in ahead ahead-lib ahead-order ahead2; do
   }
 done
 # holload leaves out the wait for the late parent, seconds here.
-phase_ms() { sed -n "s/^phase-ms=\(.*,\)\?$2:\([0-9]*\).*/\2/p" "$tmpdir/$1.result"; }
-if (( $(phase_ms ahead-order holload) >= $(phase_ms ahead-order aheadwait) )); then
+if (( $(exec_action_phase_ms ahead-order holload) >= $(exec_action_phase_ms ahead-order aheadwait) )); then
   echo "holload counts the wait for the late parent:" >&2; cat "$tmpdir/ahead-order.result" >&2; exit 1
 fi
 # A preload that stops after its parents arrived gives the run up, whatever

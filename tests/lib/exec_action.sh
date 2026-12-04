@@ -1,9 +1,5 @@
 #!/usr/bin/env bash
 
-exec_action_client() {
-  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" "$@")
-}
-
 exec_action_worker() {
   local name=$1 cache=$2 spec=$3
   shift 3
@@ -91,19 +87,8 @@ expect_exec_action() {
   done
 }
 
-write_action_theorem() {
-  local project=$1 theory=$2 ancestors=$3 theorem=$4 proof=$5
-  {
-    printf 'Theory %s\n' "$theory"
-    if [[ -n "$ancestors" ]]; then printf 'Ancestors %s\n' "$ancestors"; fi
-    printf '\nTheorem %s:\n  T\nProof\n  %s\nQED\n' "$theorem" "$proof"
-  } > "$project/src/${theory}Script.sml"
-}
-
-exec_action_cache_key() {
-  printf 'holbuild-remote-ac-v1\n%s\n' "$1" | sha256sum | cut -d' ' -f1
-}
-
-exec_action_phases() {
-  sed -n 's/^phase-ms=//p' "$tmpdir/$1.result" | tr ',' '\n'
+exec_action_phase_ms() {
+  local phases
+  phases=$(exec_action_phases "$1") && [[ -n "$phases" ]] || return 1
+  sed -n "s/^$2:\([0-9]*\)\$/\1/p" <<< "$phases"
 }

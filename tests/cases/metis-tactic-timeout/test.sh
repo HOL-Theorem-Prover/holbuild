@@ -135,19 +135,18 @@ check_passes huge_timeout "$over_budget" --tactic-timeout 1e308
 # A default spec has no heavy-tactic-timeout line; the option adds just that
 # line, keeps the input key, and the worker gives metis steps its budget.
 write_slow "$over_budget" Remote
-field() { awk -v want="$2" -v col="$3" '$1 == "action" && $5 == want { print $col }' "$1"; }
 export_slow() {
   local name=$1
   shift
   (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload "$@" RemoteTheory) \
     > "$tmpdir/batch-$name.txt"
-  [[ -n "$(field "$tmpdir/batch-$name.txt" metis-timeout:RemoteTheory 4)" ]] || { cat "$tmpdir/batch-$name.txt" >&2; exit 1; }
+  [[ -n "$(action_field "$tmpdir/batch-$name.txt" metis-timeout:RemoteTheory 4)" ]] || { cat "$tmpdir/batch-$name.txt" >&2; exit 1; }
 }
 worker() {
   local name=$1 cache=$tmpdir/worker-$1
   link_hol_toolchain_cache "$cache"
   HOLBUILD_CACHE=$cache "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action \
-    "$(field "$tmpdir/batch-$name.txt" metis-timeout:RemoteTheory 4)" \
+    "$(action_field "$tmpdir/batch-$name.txt" metis-timeout:RemoteTheory 4)" \
     --cache-limit-gb 1000 --result "$tmpdir/$name.result" > "$tmpdir/worker-$name.log" 2>&1 || true
   grep -qx "status=$2" "$tmpdir/$name.result" || {
     echo "worker on $name: wanted status=$2" >&2
@@ -158,12 +157,12 @@ worker() {
 export_slow default
 export_slow heavy --heavy-tactic-timeout 4
 specs=$project/.holbuild/action-specs
-diff "$specs/$(field "$tmpdir/batch-default.txt" metis-timeout:RemoteTheory 4)" \
-     "$specs/$(field "$tmpdir/batch-heavy.txt" metis-timeout:RemoteTheory 4)" > "$tmpdir/spec.diff" && {
+diff "$specs/$(action_field "$tmpdir/batch-default.txt" metis-timeout:RemoteTheory 4)" \
+     "$specs/$(action_field "$tmpdir/batch-heavy.txt" metis-timeout:RemoteTheory 4)" > "$tmpdir/spec.diff" && {
   echo "the spec does not carry --heavy-tactic-timeout" >&2; exit 1; }
 [[ "$(grep -c '^[<>]' "$tmpdir/spec.diff")" == 1 ]] && grep -qx '> option heavy-tactic-timeout=4.0' "$tmpdir/spec.diff" || {
   echo "--heavy-tactic-timeout changed more of the spec than its option:" >&2; cat "$tmpdir/spec.diff" >&2; exit 1; }
-[[ "$(field "$tmpdir/batch-default.txt" metis-timeout:RemoteTheory 3)" == "$(field "$tmpdir/batch-heavy.txt" metis-timeout:RemoteTheory 3)" ]] || {
+[[ "$(action_field "$tmpdir/batch-default.txt" metis-timeout:RemoteTheory 3)" == "$(action_field "$tmpdir/batch-heavy.txt" metis-timeout:RemoteTheory 3)" ]] || {
   echo "--heavy-tactic-timeout changed the action's input key" >&2; exit 1; }
 worker default failed
 require_grep "tactic timed out after 2.0s" "$tmpdir/worker-default.log"
@@ -172,6 +171,6 @@ worker heavy built
 # (a changed source, so the built entry above doesn't serve it).
 write_slow '(fn g => (X.metis_tac [] g; sleep_tac 3.2 g))' Remote
 export_slow untimed --heavy-tactic-timeout 0
-grep -qx 'option heavy-tactic-timeout=none' "$specs/$(field "$tmpdir/batch-untimed.txt" metis-timeout:RemoteTheory 4)" || {
+grep -qx 'option heavy-tactic-timeout=none' "$specs/$(action_field "$tmpdir/batch-untimed.txt" metis-timeout:RemoteTheory 4)" || {
   echo "--heavy-tactic-timeout 0 did not reach the spec as none" >&2; exit 1; }
 worker untimed built

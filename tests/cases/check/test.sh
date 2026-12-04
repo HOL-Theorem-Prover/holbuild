@@ -137,15 +137,6 @@ run_check() {
   fi
 }
 
-require_no_grep() {
-  local pattern=$1 path=$2
-  if grep -q "$pattern" "$path"; then
-    echo "unexpected pattern '$pattern' in $path" >&2
-    cat "$path" >&2
-    exit 1
-  fi
-}
-
 # HOL's own axioms (bool's ETA_AX, SELECT_AX, ...) are not findings.
 run_check CleanTheory 0
 require_grep "CleanTheory built" "$log"

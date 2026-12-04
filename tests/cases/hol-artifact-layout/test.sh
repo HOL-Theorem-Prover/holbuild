@@ -15,20 +15,6 @@ tmpdir=$(make_temp_dir)
 cleanup() { cleanup_temp_dir "$tmpdir"; }
 trap cleanup EXIT
 
-write_theory() {
-  local project=$1 name=$2 parent=$3
-  cat > "$project/src/${name}Script.sml" <<SML
-Theory $name
-Ancestors $parent
-
-Theorem ${name}_thm:
-  T
-Proof
-  simp[]
-QED
-SML
-}
-
 # Builds A and B, restores both from the cache into an empty project, then
 # builds C, whose child loads the restored theories.
 check_layout() {
@@ -40,14 +26,14 @@ check_layout() {
   if [[ $label == toml ]]; then
     printf 'objroot = "%s"\n' "$objroot" > "$project/holproject.local.toml"
   fi
-  write_theory "$project" A bool
-  write_theory "$project" B A
+  write_action_theorem "$project" A bool A_thm 'simp[]'
+  write_action_theorem "$project" B A B_thm 'simp[]'
   (cd "$project" && env "$@" "$HOLBUILD_BIN" build BTheory) > "$tmpdir/$label-first.log" 2>&1
   rm -rf "$project/.holbuild"
   (cd "$project" && env "$@" "$HOLBUILD_BIN" build BTheory) > "$tmpdir/$label-restore.log" 2>&1
   require_grep "ATheory restored from cache" "$tmpdir/$label-restore.log"
   require_grep "BTheory restored from cache" "$tmpdir/$label-restore.log"
-  write_theory "$project" C B
+  write_action_theorem "$project" C B C_thm 'simp[]'
   (cd "$project" && env "$@" "$HOLBUILD_BIN" build CTheory) > "$tmpdir/$label-dependent.log" 2>&1
   if grep -q "CTheory restored from cache" "$tmpdir/$label-dependent.log"; then
     echo "$label: CTheory was not built" >&2
