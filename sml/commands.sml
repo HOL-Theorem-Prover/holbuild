@@ -148,37 +148,18 @@ fun split_flags args =
       promote_preload = false, check_only = !check_only}, targets)
   end
 
-(* check builds plain: step timeouts are build's check, and a timeout-free
-   request reuses any built or cached theory, including ones from build
-   --skip-proof-steps --skip-checkpoints. It saves no checkpoints, so a
-   theory it builds moves a large preload out of the heap --max-heap
-   limits itself (promote_preload). *)
-fun plain_build_request targets =
-  ({dry_run = false, watch = false, force = HolbuildBuildExec.ForceNone,
+(* All prebuilds reuse entries without proof steps. Check moves large preloads out of
+   the counted heap without keeping the checkpoints that session and heap commands use. *)
+fun prebuild_request {for_check} targets =
+  ({dry_run = false, watch = false, force = HolbuildBuildExecProofSetup.ForceNone,
     use_cache = true, verify_cache = true, no_stat_cache = false,
-    skip_checkpoints = true, no_checkpoint_saves = false, checkpoint_seconds = HolbuildBuildExec.default_checkpoint_seconds,
+    skip_checkpoints = for_check, no_checkpoint_saves = false, checkpoint_seconds = HolbuildBuildExecProofSetup.default_checkpoint_seconds,
     fail_fast = false, all_checkpoints = false, proof_steps = false, new_ir = false,
     proof_scope = HolbuildTacticTimeoutPolicy.ProofRoot,
     tactic_timeout = NONE, tactic_timeout_set = false, heavy_tactic_timeout = NONE,
     trace_steps = false, repl_on_failure = false, retain_debug_artifacts = false,
     warn_unreachable = false, emit_output_hashes = false,
-    allow_cache_timeout_discrepancy = false, promote_preload = true, check_only = false},
-   targets)
-
-(* heap, executable, run and repl build without proof steps, so no step
-   timeout applies and they reuse any built or cached theory, including ones
-   from build --skip-proof-steps. Unlike check they keep deps_loaded
-   checkpoints. *)
-fun heap_build_request targets =
-  ({dry_run = false, watch = false, force = HolbuildBuildExec.ForceNone,
-    use_cache = true, verify_cache = true, no_stat_cache = false,
-    skip_checkpoints = false, no_checkpoint_saves = false, checkpoint_seconds = HolbuildBuildExec.default_checkpoint_seconds,
-    fail_fast = false, all_checkpoints = false, proof_steps = false, new_ir = false,
-    proof_scope = HolbuildTacticTimeoutPolicy.ProofRoot,
-    tactic_timeout = NONE, tactic_timeout_set = false, heavy_tactic_timeout = NONE,
-    trace_steps = false, repl_on_failure = false, retain_debug_artifacts = false,
-    warn_unreachable = false, emit_output_hashes = false,
-    allow_cache_timeout_discrepancy = false, promote_preload = false, check_only = false},
+    allow_cache_timeout_discrepancy = false, promote_preload = for_check, check_only = false},
    targets)
 
 fun has_suffix suffix s =
@@ -421,9 +402,7 @@ fun build_generated_source_owners build components holdir index plan =
 datatype build_mode =
     BuildTargets
   | ExportActionSpecs of {upload : bool}
-  | ExportRunSpecs of HolbuildBuildExec.run_request
-  | RemoteRun of {request : HolbuildBuildExec.run_request, url : string option, fetch_only : bool,
-                  outputs_dir : string, profile : string option, held : string list}
+  | RunAction of HolbuildCliRunAction.mode
   | RemoteExec of HolbuildRemoteBuild.request
 
 fun default_node_timeouts proof_scope (project : HolbuildProject.t) index entry_plan plan =
@@ -803,155 +782,14 @@ fun build_once_with_prepared_mode mode tc cli_jobs prepared ({dry_run, watch, fo
       else
         let val ({plan, toolchain_key, ...}, options, _) = plan_build_with false
         in SOME {options = options, plan = plan, toolchain_key = toolchain_key} end
-    fun export_run_specs request () =
-      let
-        val {lines, refused} =
-          timed_phase "run_action.export"
-            (fn () => HolbuildBuildExec.export_run_specs tc project (planned_runs ()) jobs request)
-      in
-        List.app (fn line => print (line ^ "\n")) lines;
-        if refused then raise Error "run-action: some targets aren't built; see above" else ()
-      end
-    fun remote_run {request, url, fetch_only, outputs_dir, profile, held} () =
-      let
-        val outputs = #outputs request
-        fun run_keys runs = Binaryset.addList (Binaryset.empty String.compare,
-                                               map (fn ({run_key, ...} : HolbuildBuildExec.run) => run_key) runs)
-        fun has keys ({run_key, ...} : HolbuildBuildExec.run) = Binaryset.member (keys, run_key)
-        val held_keys = Binaryset.addList (Binaryset.empty String.compare, held)
-        val stopped : (string * bool) option ref = ref NONE
-        val (remote, runs, uncached, {exported, refused}) =
-          with_locked_stat_cache "run-action"
-            (fn () =>
-              let
-                val {remote, runs, export} =
-                  timed_phase "run_action.plan"
-                    (fn () => HolbuildBuildExec.plan_runs tc project (planned_runs ()) jobs {keep_specs = false} request)
-                val uncached =
-                  if fetch_only then []
-                  else
-                    HolbuildBuildExec.failing_on_pool remote jobs "checking remote cache" "runs"
-                      (fn remote => fn ({run_key, ...} : HolbuildBuildExec.run) =>
-                          HolbuildBuildExec.run_already_done remote run_key outputs)
-                      (List.filter (not o has held_keys) runs)
-                val exported =
-                  case (uncached, url) of
-                      ([], _) => {exported = [], refused = []}
-                    | (_, NONE) => raise Error "internal error: run-action has runs to submit but no coordinator"
-                    | (_, SOME _) =>
-                        timed_phase "run_action.export" (fn () => export uncached)
-                        handle HolbuildBuildExec.Error reason =>
-                          (stopped := SOME (reason, true); {exported = [], refused = []})
-              in (remote, runs, uncached, exported) end)
-        val uncached_keys = run_keys uncached
-        val refused_keys = run_keys refused
-        val states = ref (Redblackmap.mkDict String.compare)
-        fun submit_and_follow url exported =
-          let
-            val batch =
-              String.concatWith "\n"
-                (HolbuildBuildExec.action_batch_header ::
-                 map (fn ({name, run_key, ...} : HolbuildBuildExec.run, spec_sha256) =>
-                         String.concatWith " "
-                           ["action", run_key, HolbuildRemoteCache.remote_action_key run_key, spec_sha256, name])
-                     exported) ^ "\n"
-            val query = "?class=run" ^ (case profile of SOME p => "&profile=" ^ p | NONE => "")
-            fun on_change (key, state, failure, log, _) = states := Redblackmap.insert (!states, key, (state, failure, log))
-          in
-            (* A run never runs here, so an unreachable coordinator is waited for. *)
-            case HolbuildRemoteExec.submit_with_query true url query (#maxheap tc) NONE batch of
-                HolbuildRemoteExec.Refused reason => stopped := SOME (reason, true)
-              | HolbuildRemoteExec.Ok batch_id =>
-                  HolbuildRemoteExec.while_followed url batch_id (fn () =>
-                  let
-                    val _ = HolbuildStatus.message_stderr ("holbuild: remote batch " ^ batch_id ^ "\n")
-                    val batch = "batch " ^ batch_id
-                    val (outcome, _) = HolbuildRemoteExec.follow url batch_id on_change
-                  in
-                    case outcome of
-                        HolbuildRemoteExec.Done => ()
-                      | HolbuildRemoteExec.Failed (reason, _) => stopped := SOME (batch ^ " " ^ reason, true)
-                      | HolbuildRemoteExec.Cancelled _ => stopped := SOME (batch ^ " cancelled", false)
-                      | HolbuildRemoteExec.Unfollowable reason =>
-                          stopped := SOME (batch ^ " " ^ reason ^
-                                           (if HolbuildRemoteExec.cancel url batch_id then ", cancelled the batch"
-                                            else ""),
-                                           true)
-                      | HolbuildRemoteExec.Unreachable reason =>
-                          stopped := SOME (reason ^ "; " ^ batch ^ " is left running", true)
-                  end)
-          end
-        val _ =
-          case (exported, url) of
-              ([], _) => ()
-            | (_, SOME url) => submit_and_follow url exported
-            | (_, NONE) => raise Error "internal error: run-action has runs to submit but no coordinator"
-        fun ended_as ({run_key, ...} : HolbuildBuildExec.run) =
-          case Redblackmap.peek (!states, run_key) of
-              SOME ("done", _, _) => "done"
-            | SOME ("failed", failure, _) => "failed " ^ Option.getOpt (failure, "unknown")
-            | _ => "missing"
-        val ended =
-          map (fn run =>
-                  (run,
-                   if has held_keys run then "held"
-                   else if fetch_only orelse not (has uncached_keys run) then "cached"
-                   else if has refused_keys run then "missing"
-                   else ended_as run))
-              runs
-        val to_fetch = List.mapPartial (fn (run, status) =>
-                                           if status <> "missing" andalso status <> "held" then SOME run
-                                           else NONE)
-                                       ended
-        (* A fetch that raises (an output directory it can't write, say)
-           counts as not fetched; its error is raised once every line is out. *)
-        val fetches = map (fn run => (run, ref NONE)) to_fetch
-        val not_fetched =
-          map #1 (HolbuildBuildExec.failing_on_pool remote jobs "fetching from remote cache" "runs"
-                    (fn remote => fn (run, error) =>
-                        (case Redblackmap.peek (!states, #run_key run) of
-                             SOME ("failed", _, log) =>
-                               (HolbuildBuildExec.fetch_failed_run remote outputs_dir run log; true)
-                           | SOME ("done", _, _) =>
-                               (* A worker just put it, maybe on its own node only. *)
-                               HolbuildRemoteCache.required (fn () =>
-                                 HolbuildBuildExec.fetch_run remote outputs_dir outputs run)
-                           | _ => HolbuildBuildExec.fetch_run remote outputs_dir outputs run)
-                        handle e => (error := SOME e; false))
-                    fetches)
-        val not_fetched_keys = run_keys not_fetched
-        val fetch_error = List.find Option.isSome (map (! o #2) fetches)
-        (* Without --fetch-only every run listed ended, so one that didn't
-           fetch was lost on the way, which a later try may not lose. *)
-        val _ =
-          case (not_fetched, !stopped) of
-              (_ :: _, NONE) =>
-                if fetch_only then ()
-                else stopped := SOME ("could not fetch the outputs of " ^ Int.toString (length not_fetched) ^
-                                      " runs from the remote cache", true)
-            | _ => ()
-      in
-        List.app (fn (run as {name, run_key, ...} : HolbuildBuildExec.run, status) =>
-                     print (String.concatWith " "
-                              [name, run_key, if has not_fetched_keys run then "missing" else status] ^ "\n"))
-                 ended;
-        (case fetch_error of SOME (SOME e) => raise e | _ => ());
-        case !stopped of
-            SOME (reason, true) =>
-              (HolbuildHolSharedCache.local_build_needed := true;
-               raise Error ("remote execution: " ^ reason))
-          | SOME (reason, false) => raise Error ("remote execution: " ^ reason)
-          | NONE =>
-              if null refused then ()
-              else raise Error "run-action: some targets aren't built; see above"
-      end
   in
     case mode of
         ExportActionSpecs {upload} =>
           with_locked_stat_cache "action-spec" (export_action_specs upload)
-      | ExportRunSpecs request =>
-          with_locked_stat_cache "run-action" (export_run_specs request)
-      | RemoteRun run => remote_run run ()
+      | RunAction (HolbuildCliRunAction.Export request) =>
+          with_locked_stat_cache "run-action" (HolbuildCliRunAction.export tc project jobs planned_runs request)
+      | RunAction (HolbuildCliRunAction.Remote request) =>
+          HolbuildCliRunAction.remote tc project jobs planned_runs (with_locked_stat_cache "run-action") request
       | BuildTargets =>
           with_locked_stat_cache (if dry_run then "dry-run" else "build")
             (if dry_run then describe_dry_run else execute_build)
@@ -1033,118 +871,25 @@ fun action_spec_command tc cli_jobs args =
     build_once_with_prepared_mode (ExportActionSpecs {upload = !upload}) tc cli_jobs NONE parsed
   end
 
-val run_action_usage =
-  "usage: holbuild run-action --remote-exec URL [--remote-only] --outputs-dir D [--profile P]\n\
-  \       --script S [--support F]... [--load L]... --output N... [--option timeout=SECONDS]\n\
-  \       [--closure] TARGET...\n\
-  \   or: holbuild run-action --fetch-only --outputs-dir D --script S ... TARGET...\n\
-  \   or: holbuild run-action --export-only --script S ... TARGET..."
+fun run_action_build_flags args =
+  let
+    val parsed as ({dry_run, watch, trace_steps, repl_on_failure, use_cache, check_only,
+                   tactic_timeout_set, heavy_tactic_timeout, proof_scope, new_ir, ...}, _) =
+      split_flags args
+  in
+    if dry_run orelse watch orelse trace_steps orelse repl_on_failure orelse check_only then
+      raise Error "run-action does not run builds: remove --dry-run, --watch, --trace-steps, --repl-on-failure and --check-only"
+    else if not use_cache then
+      raise Error "run-action: a run's context comes from the cache, so --no-cache can't apply"
+    else if tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse
+            proof_scope = HolbuildTacticTimeoutPolicy.ProofAll orelse new_ir then
+      raise Error "run-action does not check proof steps: remove --tactic-timeout, --heavy-tactic-timeout, --proof-scope=all and --new-ir"
+    else parsed
+  end
 
 fun run_action_command tc cli_jobs args =
-  let
-    val export_only = ref false
-    val fetch_only = ref false
-    val closure = ref false
-    val remote_only = ref false
-    val url = ref NONE
-    val outputs_dir = ref NONE
-    val profile = ref NONE
-    val script = ref NONE
-    val supports = ref []
-    val loads = ref []
-    val outputs = ref []
-    val timeout = ref NONE
-    val held = ref NONE
-    fun push r x = r := !r @ [x]
-    fun once flag r value =
-      case !r of
-          NONE => r := SOME value
-        | SOME _ => raise Error ("run-action takes one " ^ flag)
-    fun timeout_option text =
-      let
-        val value = if String.isPrefix "timeout=" text then String.extract (text, size "timeout=", NONE) else ""
-        val bad = Error ("run-action: expected --option timeout=SECONDS, a positive integer, got " ^ text)
-      in
-        case Int.fromString value of
-            SOME seconds => if seconds > 0 andalso Int.toString seconds = value then seconds else raise bad
-          | NONE => raise bad
-      end
-    (* A profile goes into the batch's URL as it is. *)
-    fun profile_name text =
-      if text <> "" andalso
-         CharVector.all (fn c => Char.isAlphaNum c orelse c = #"." orelse c = #"_" orelse c = #"-") text
-      then text
-      else raise Error ("run-action: --profile takes letters, digits, '.', '_' and '-', got " ^
-                        HolbuildHash.quote text)
-    fun parse () (flag, value, _) =
-      let fun read action = Options.read_operand ("run-action: " ^ flag ^ " requires a value") action
-      in
-        case (flag, value) of
-            ("--export-only", NONE) => Options.set_flag export_only
-          | ("--fetch-only", NONE) => Options.set_flag fetch_only
-          | ("--closure", NONE) => Options.set_flag closure
-          | ("--remote-only", NONE) => Options.set_flag remote_only
-          | ("--script", NONE) => read (once flag script)
-          | ("--support", NONE) => read (push supports)
-          | ("--load", NONE) => read (push loads)
-          | ("--output", NONE) => read (push outputs)
-          | ("--option", NONE) => read (fn value => timeout := SOME (timeout_option value))
-          | ("--remote-exec", NONE) => read (once flag url)
-          | ("--outputs-dir", NONE) => read (once flag outputs_dir)
-          | ("--held", NONE) => read (once flag held)
-          | ("--profile", NONE) => read (fn value => once flag profile (profile_name value))
-          | _ => Options.Keep ()
-      end
-    val ((), rest) = Options.split_options parse () args
-
-    val (flags as {dry_run, watch, trace_steps, repl_on_failure, use_cache, check_only,
-                   tactic_timeout_set, heavy_tactic_timeout, proof_scope, new_ir, ...}, targets) =
-      split_flags ("--skip-proof-steps" :: rest)
-    val _ =
-      if dry_run orelse watch orelse trace_steps orelse repl_on_failure orelse check_only then
-        raise Error "run-action does not run builds: remove --dry-run, --watch, --trace-steps, --repl-on-failure and --check-only"
-      else if not use_cache then
-        raise Error "run-action: a run's context comes from the cache, so --no-cache can't apply"
-      else if tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse
-              proof_scope = HolbuildTacticTimeoutPolicy.ProofAll orelse new_ir then
-        raise Error "run-action does not check proof steps: remove --tactic-timeout, --heavy-tactic-timeout, --proof-scope=all and --new-ir"
-      else if !export_only andalso
-              (!fetch_only orelse !remote_only orelse Option.isSome (!url) orelse
-               Option.isSome (!outputs_dir) orelse Option.isSome (!profile) orelse Option.isSome (!held)) then
-        raise Error "run-action --export-only takes none of --fetch-only, --remote-exec, --remote-only, --outputs-dir, --profile and --held"
-      else if not (!export_only orelse !fetch_only orelse Option.isSome (!url)) then
-        if !remote_only then
-          (HolbuildHolSharedCache.local_build_needed := true;
-           raise Error "run-action --remote-only: no coordinator to run on; pass --remote-exec URL")
-        else
-          raise Error ("run-action runs scripts only on remote workers: pass --remote-exec URL\n" ^
-                       run_action_usage)
-      else if not (!export_only) andalso not (Option.isSome (!outputs_dir)) then
-        raise Error ("run-action needs --outputs-dir\n" ^ run_action_usage)
-      else ()
-    val script =
-      case !script of
-          SOME path => path
-        | NONE => raise Error ("run-action needs --script\n" ^ run_action_usage)
-    val request =
-      HolbuildBuildExec.run_request (#holdir tc)
-        {targets = targets, script = script, supports = !supports, loads = !loads,
-         outputs = !outputs, timeout = !timeout, closure = !closure}
-    val mode =
-      if !export_only then ExportRunSpecs request
-      else
-        RemoteRun {request = request, url = !url, fetch_only = !fetch_only,
-                   outputs_dir = OS.Path.mkAbsolute {path = valOf (!outputs_dir), relativeTo = OS.FileSys.getDir ()},
-                   profile = !profile,
-                   held = case !held of
-                              NONE => []
-                            | SOME path =>
-                                String.tokens Char.isSpace (HolbuildFileUtil.read_text path)
-                                handle IO.Io _ => raise Error ("run-action: could not read --held " ^ path)}
-  in
-    build_once_with_prepared_mode mode tc cli_jobs NONE
-      (flags, HolbuildBuildExec.run_planning_targets request)
-  end
+  let val (mode, parsed) = HolbuildCliRunAction.parse run_action_build_flags tc args
+  in build_once_with_prepared_mode (RunAction mode) tc cli_jobs NONE parsed end
 
 fun build_iteration_error_message exn =
   case exn of
@@ -1819,7 +1564,7 @@ fun build_heap_kind tc cli_jobs command args =
               build_once_with_prepared_mode
                 (RemoteExec {url = u, remote_only = remote_only, detach = false, attach = NONE, priority = 0,
                           speculative_loading = NONE})
-                tc cli_jobs NONE (heap_build_request objects)
+                tc cli_jobs NONE (prebuild_request {for_check = false} objects)
             end
     fun execute_heap () =
       let
@@ -2091,7 +1836,7 @@ fun run_hol_with runner tc cli_jobs subcommand args =
                  [] => NoFrom
                | scripts => FromScripts scripts)
   in
-    if HolbuildToolchain.success (run_hol_status runner tc cli_jobs build_mode heap_build_request true run_from subcommand user_args) then ()
+    if HolbuildToolchain.success (run_hol_status runner tc cli_jobs build_mode (prebuild_request {for_check = false}) true run_from subcommand user_args) then ()
     else raise Error ("hol " ^ subcommand ^ " failed")
   end
 
@@ -2307,7 +2052,7 @@ fun with_check_targets tc cli_jobs build_mode theories inspect =
     val {index, ...} = prepare_source_index "check" (resolution_for_toolchain tc) project
     val logical_names = map (#logical_name o HolbuildCliExecutionPlan.find_theory_source "check" index) theories
     val targets = HolbuildBuildPlan.unique_strings logical_names
-    val _ = build_once_with_prepared_mode build_mode tc cli_jobs NONE (plain_build_request targets)
+    val _ = build_once_with_prepared_mode build_mode tc cli_jobs NONE (prebuild_request {for_check = true} targets)
     val project = timed_phase "check.project.rediscover" load_project
     val {index, components} = prepare_source_index "check" (resolution_for_toolchain tc) project
   in
@@ -2335,7 +2080,7 @@ fun run_check_script tc cli_jobs build_mode theories make_script =
     fun cleanup () = OS.FileSys.remove script_path handle OS.SysErr _ => ()
     val status =
       (* A run heap may hold an older copy of the theory, which load would keep. *)
-      run_hol_status HolbuildToolchain.run_reserved tc cli_jobs build_mode plain_build_request false from "run" [script_path]
+      run_hol_status HolbuildToolchain.run_reserved tc cli_jobs build_mode (prebuild_request {for_check = true}) false from "run" [script_path]
       handle e => (cleanup (); raise e)
   in
     cleanup ();
@@ -2417,7 +2162,7 @@ fun check_stored_data tc cli_jobs build_mode selections {project, index, compone
   let
     val run_loads = #run_loads project
     val _ = if null run_loads then () else
-      build_once_with_prepared_mode build_mode tc cli_jobs NONE (plain_build_request run_loads)
+      build_once_with_prepared_mode build_mode tc cli_jobs NONE (prebuild_request {for_check = true} run_loads)
     val hol = hol_package_id tc project
     val bypass_findings = kernel_bypass_findings tc hol components index logical_names
     val sources = List.filter HolbuildNames.is_theory_source index
