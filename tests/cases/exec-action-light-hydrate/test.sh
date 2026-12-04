@@ -109,7 +109,7 @@ load_c() {
   printf '\nval _ = load ("../../../obj/src/C" ^ "Theory");\n\nTheorem t3:\n  T\nProof\n  %s\nQED\n' "$1"
 }
 
-start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
+start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 url=$remote_url
 worker_cache=$tmpdir/worker
 # worker NAME [keep|fresh] [unnamed]: runs T's action on a fresh worker cache
@@ -137,6 +137,7 @@ run_spec() {
     rm -rf "$worker_cache"
     link_hol_toolchain_cache "$worker_cache"
   fi
+  : > "$request_log"
   remote_url=$url run_exec_action_worker "$name" "$worker_cache" "$spec" "$PWD" --share-heaps --answer-before-upload
 }
 # hydrated NAME LIGHT INSTALLED: the worker's hydrate left LIGHT dependencies
@@ -186,6 +187,13 @@ asks_dependencies_first() { grep -rqx "option install-dependencies-first=true" "
 write_t 'FAIL_TAC "first failure"'
 (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" build --force-theory ATheory CTheory) \
   > "$tmpdir/publish.log" 2>&1 || { cat "$tmpdir/publish.log" >&2; exit 1; }
+c_key=$(cd "$project" && "$HOLBUILD_BIN" build --dry-run CTheory | awk '/input_key:/ {print $2; exit}')
+c_remote=$(exec_action_cache_key "$c_key")
+c_manifest_read_once() {
+  [[ $(awk -v path="/ac/$c_remote" '$1 == "GET" && $2 == path { n++ } END { print n+0 }' "$request_log") == 1 ]] ||
+    { echo "$1 fetched C's manifest more than once or missed it" >&2; cat "$request_log" >&2; exit 1; }
+  require_file "$worker_cache/actions/$c_key/manifest"
+}
 
 # A failing target, with no checkpoint to resume from, starts from a fresh
 # preload: its dependencies are installed first.  It shares its prefix.
@@ -193,6 +201,7 @@ worker first
 expect_exec_action first 1 "status=failed" "failure=proof"
 asks_dependencies_first && { echo "a named target's spec asks for the dependencies first" >&2; exit 1; }
 hydrated first 2 2
+c_manifest_read_once first
 
 # Resuming from it on a fresh host, a failing check installs nothing.
 write_t 'ALL_TAC >> FAIL_TAC "resumed failure"'
@@ -241,12 +250,14 @@ worker resume-pass
 expect_exec_action resume-pass 0 "status=built"
 require_grep "from: failed-prefix checkpoint in t2" "$tmpdir/resume-pass.log"
 hydrated resume-pass 2 2
+c_manifest_read_once resume-pass
 outputs resume-pass
 # Run again on a fresh host, it restores its published entry, installs the
 # dependencies and restores it again against them.
 run_spec resume-cached
 expect_exec_action resume-cached 0 "status=cached"
 hydrated resume-cached 2 2
+c_manifest_read_once resume-cached
 forget_t
 write_toml "install_dependencies_first = true"
 worker full-pass
@@ -369,6 +380,7 @@ expect_exec_action kept-pass 0 "status=built"
 a_key=$(cd "$project" && "$HOLBUILD_BIN" build --dry-run ATheory | awk '/input_key:/ {print $2; exit}')
 a_entry=$tmpdir/remote/ac/$(exec_action_cache_key "$a_key")
 require_file "$a_entry"
+cp "$a_entry" "$tmpdir/a-before"
 # The client's own cache keeps A's first outputs, which a rebuild publishes
 # again: drop it too.
 rm -r "$a_entry" "$tmpdir/cache/actions/$a_key"
@@ -405,6 +417,17 @@ cat "$tmpdir/kept-stale.result" "$tmpdir/kept-stale.log" > "$tmpdir/kept-stale.b
 require_grep "the dependencies installed differ from the records the build started from" "$tmpdir/kept-stale.both"
 worker kept-retry keep
 expect_exec_action kept-retry 0 "status=built"
+
+# A direct dependency changed on the remote after the light pass read it.
+write_t "ALL_TAC >> ALL_TAC >> ALL_TAC >> ALL_TAC >> ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH"
+export_spec remote-changed ""
+cp "$a_entry" "$tmpdir/control/ac-then-${a_entry##*/}"
+cp "$tmpdir/a-before" "$a_entry"
+run_spec remote-changed
+expect_exec_action remote-changed 3 "status=failed" "failure=internal"
+require_grep "the dependencies installed differ from the records the build started from" "$tmpdir/remote-changed.log"
+run_spec remote-changed-retry keep
+expect_exec_action remote-changed-retry 0 "status=built"
 
 # A light check leaves what an earlier action installed in the worker's
 # root, though its spec doesn't name it: a failing one never prunes the root;

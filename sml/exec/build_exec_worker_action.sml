@@ -154,7 +154,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
     val fallback = ref NONE
     (* The records of the dependencies a light hydrate didn't install,
        until they are. *)
-    val light_records = ref (NONE : HolbuildActionResident.t option)
+    val light_records = ref (NONE : light_hydration option)
     (* A light build that passed though HOL found no file it asked for. *)
     exception LightRerun
     (* The analyser's scan of the action's script, started alongside the
@@ -693,8 +693,9 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         val light_hydrate =
           not forced andalso not pipelined andalso not (#install_dependencies_first spec) andalso
           (#check_only spec orelse (#checkpoint_target spec andalso not (#skip_checkpoints spec) andalso share_heaps))
-        val light = hydrate_phase (fn () => hydrate_action_root remote root (!resident) spec light_hydrate)
-        val _ = light_records := Option.map #records light
+        val light = hydrate_phase (fn () => hydrate_action_root remote root (!resident) spec
+                                            (if light_hydrate then Light else Full))
+        val _ = light_records := light
         val _ =
           if not last_host orelse not share_heaps orelse deps_heap_only orelse not (isSome light) orelse
              #skip_checkpoints spec
@@ -790,16 +791,18 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                or no thread started, the build scans after the lookups, and
                says what is wrong. *)
             handle _ => ()
-        fun known path = Option.mapPartial (fn records => Resident.file_hash records path) (!light_records)
+        fun known path = Option.mapPartial (fn {records, ...} => Resident.file_hash records path) (!light_records)
         val (done, cutoff, earlier) =
           phase "cutoff" (fn () =>
             let
-              val {dat_hash, file_hashes} = resident_hashes ((case light of SOME {records, ...} => [records] | NONE => []) @ [!resident])
+              val records = (case light of SOME {records, ...} => [records] | NONE => []) @ [!resident]
+              val {dat_hash, file_hashes} = resident_hashes records
               val cutoff =
                 spec_early_cutoff_with
                   {dat_hash = dat_hash, file_hashes = file_hashes,
                    skip_loaded = {base_loaded = !base_loaded, follow = true,
-                                  known_manifest = case light of SOME {manifest, ...} => manifest | NONE => (fn _ => NONE)}}
+                                  known_manifest = resident_manifests root (theory_spec_deps spec)
+                                                                       (map Resident.snapshot records)}}
                   root spec
               (* The action's own entry and the earlier build's are looked up
                  side by side. *)
@@ -909,28 +912,33 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
        give the records' hashes, and forgets the cone's modules found
        before they were installed. *)
     and install_light spec tc cutoff =
-      if not (Option.isSome (!light_records)) then ()
-      else
-        let
-          val _ = light_records := NONE
-          val _ = hydrate_steps := []
-          fun install () =
+      case !light_records of
+          NONE => ()
+        | SOME {hints, ...} =>
             let
-              val _ = hydrate_action_root remote root (!resident) spec false
-              val {dat_hash, file_hashes} = resident_hashes [!resident]
+              val _ = light_records := NONE
+              val _ = hydrate_steps := []
+              fun install () =
+                let
+                  val _ = hydrate_action_root remote root (!resident) spec (Install hints)
+                  val records = [!resident]
+                  val {dat_hash, file_hashes} = resident_hashes records
+                in
+                  hydrate_step "hydcutoff" (fn () =>
+                    spec_early_cutoff_with
+                      {dat_hash = dat_hash, file_hashes = file_hashes,
+                       skip_loaded = {base_loaded = !base_loaded, follow = true,
+                                      known_manifest = resident_manifests root (theory_spec_deps spec)
+                                                                           (map Resident.snapshot records)}}
+                      root spec)
+                end
+              val installed = hydrate_phase install
             in
-              spec_early_cutoff_with
-                {dat_hash = dat_hash, file_hashes = file_hashes,
-                 skip_loaded = {base_loaded = !base_loaded, follow = true, known_manifest = fn _ => NONE}}
-                root spec
+              if Option.map #deps_key installed = Option.map #deps_key cutoff then ()
+              else raise action_failed InternalFailure "the dependencies installed differ from the records the build started from";
+              cone_modules := NONE;
+              store_missing_modules := NONE
             end
-          val installed = hydrate_phase install
-        in
-          if Option.map #deps_key installed = Option.map #deps_key cutoff then ()
-          else raise action_failed InternalFailure "the dependencies installed differ from the records the build started from";
-          cone_modules := NONE;
-          store_missing_modules := NONE
-        end
     (* Publishes the outline the pipelined theory child in STAGE published
        there, for children loading ahead of the theory.  A failure costs
        them only the wait for its entry. *)
@@ -976,7 +984,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                 val path = in_root root stem
                 val installed = Resident.theory (!resident) path
                 val record = if isSome installed then installed
-                             else Option.mapPartial (fn records => Resident.theory records path) (!light_records)
+                             else Option.mapPartial (fn {records, ...} => Resident.theory records path) (!light_records)
               in
                 Option.map (fn {source, ...} => stem ^ " " ^ target ^ " " ^ source) record
               end
@@ -987,7 +995,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
             else NONE
           end
         fun resident_cone () =
-          if Option.getOpt (Option.map (null o Resident.keys) (!light_records), true)
+          if Option.getOpt (Option.map (null o Resident.keys o #records) (!light_records), true)
           then cone_module_names root tc wanted
           else NONE
         fun infer_missing (ctx : shared_context) =
@@ -1376,7 +1384,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
             (own_scratch spec :: map (fn ({stem, key, ...}, _) => (stem, key)) late)
             (map file (#source spec :: #inputs spec))
             {libraries = #libraries spec, deps = present, libs = #libs spec, orders = #orders spec}
-            (fn {stem, ...} => List.exists (fn loaded => loaded = stem) (spec_loaded_stems spec)) false)
+            (fn () => spec_direct_dep spec) Full)
         (* A dependency built on an earlier build of a late parent names it
            in its manifest; its parents are checked by a plain build. *)
         val _ =
