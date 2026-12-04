@@ -31,16 +31,10 @@ write_fake_poly "$fakebin"
 mkdir -p "$project"
 # file:// clones over git's transport; a plain path would copy every object.
 cat > "$project/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
+$(HOLBUILD_TEST_HOL_GIT="file://$hol" HOLBUILD_TEST_HOL_REV="$rev" write_schema2_prelude)
 
 [project]
 name = "hol-rev-fetch-test"
-
-[dependencies.hol]
-git = "file://$hol"
-rev = "$rev"
 TOML
 
 unset HOLDIR HOLBUILD_HOLDIR HOLBUILD_REMOTE_CACHE_URL

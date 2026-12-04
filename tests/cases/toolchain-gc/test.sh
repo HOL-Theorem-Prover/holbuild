@@ -30,16 +30,10 @@ hol_rev=$(init_git_repo "$hol")
 write_fake_poly "$fakebin"
 mkdir -p "$project"
 cat > "$project/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.10.0"
+$(HOLBUILD_TEST_HOL_GIT="$hol" HOLBUILD_TEST_HOL_REV="$hol_rev" write_schema2_prelude)
 
 [project]
 name = "toolchain-gc-test"
-
-[dependencies.hol]
-git = "$hol"
-rev = "$hol_rev"
 TOML
 
 unset HOLDIR HOLBUILD_HOLDIR
@@ -65,7 +59,6 @@ buildhol() {
     { cat "$tmpdir/buildhol.log" >&2; exit 1; }
 }
 
-# expect_gc REMOVED BUSY [GC OPTION...]
 expect_gc() {
   local removed=$1 busy=$2
   shift 2
