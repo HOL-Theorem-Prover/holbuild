@@ -64,14 +64,13 @@ fun write_text path text =
   in TextIO.output(out, text); TextIO.closeOut out end
 
 fun response_text lines = String.concatWith "\n" lines ^ "\n"
+val response_header = [P.join ["version", P.protocol_version], P.join ["ok"]]
 
 val response_path = join(tmp, "response.txt")
 val _ =
   write_text response_path
-    (response_text
-       [P.join ["version", P.protocol_version],
-        P.join ["ok"],
-        P.join ["begin-file", "1"],
+    (response_text (response_header @
+       [P.join ["begin-file", "1"],
         P.join ["load", "Z"],
         P.join ["load", "A"],
         P.join ["load", "A"],
@@ -85,7 +84,7 @@ val _ =
         P.join ["begin-file", "3"],
         P.join ["load", "B"],
         P.join ["end-file", "3"],
-        P.join ["end"]])
+        P.join ["end"]]))
 
 val parsed =
   parse_response response_path
@@ -109,12 +108,10 @@ val _ =
 val missing_end_path = join(tmp, "missing-end.txt")
 val _ =
   write_text missing_end_path
-    (response_text
-       [P.join ["version", P.protocol_version],
-        P.join ["ok"],
-        P.join ["begin-file", "1"],
+    (response_text (response_header @
+       [P.join ["begin-file", "1"],
         P.join ["load", "A"],
-        P.join ["end-file", "1"]])
+        P.join ["end-file", "1"]]))
 
 val _ =
   (parse_response missing_end_path [("1", "AScript.sml")];
@@ -125,12 +122,10 @@ val _ =
 val truncated_file_path = join(tmp, "truncated-file.txt")
 val _ =
   write_text truncated_file_path
-    (response_text
-       [P.join ["version", P.protocol_version],
-        P.join ["ok"],
-        P.join ["begin-file", "1"],
+    (response_text (response_header @
+       [P.join ["begin-file", "1"],
         P.join ["load", "A"],
-        P.join ["end"]])
+        P.join ["end"]]))
 val _ =
   (parse_response truncated_file_path [("1", "AScript.sml")];
    fail "truncated analyser response was accepted")
@@ -158,27 +153,26 @@ val _ =
     "missing ok header"
 val _ =
   malformed_response "trailing-record.txt" [("1", "AScript.sml")]
-    [P.join ["version", P.protocol_version], P.join ["ok"], P.join ["begin-file", "1"],
-     P.join ["end-file", "1"], P.join ["end"], P.join ["begin-file", "1"]]
+    (response_header @
+     [P.join ["begin-file", "1"], P.join ["end-file", "1"], P.join ["end"], P.join ["begin-file", "1"]])
     "trailing records"
 val _ =
   malformed_response "missing-file.txt" [("1", "AScript.sml"), ("2", "BScript.sml")]
-    [P.join ["version", P.protocol_version], P.join ["ok"], P.join ["begin-file", "1"],
-     P.join ["end-file", "1"], P.join ["end"]]
+    (response_header @ [P.join ["begin-file", "1"], P.join ["end-file", "1"], P.join ["end"]])
     "missing file"
 val _ =
   malformed_response "unknown-file.txt" [("1", "AScript.sml")]
-    [P.join ["version", P.protocol_version], P.join ["ok"], P.join ["begin-file", "2"], P.join ["end-file", "2"],
-     P.join ["end"]]
+    (response_header @ [P.join ["begin-file", "2"], P.join ["end-file", "2"], P.join ["end"]])
     "unknown file id"
 val _ =
   malformed_response "duplicate-file.txt" [("1", "AScript.sml")]
-    [P.join ["version", P.protocol_version], P.join ["ok"], P.join ["begin-file", "1"], P.join ["end-file", "1"],
-     P.join ["begin-file", "1"], P.join ["end-file", "1"], P.join ["end"]]
+    (response_header @
+     [P.join ["begin-file", "1"], P.join ["end-file", "1"],
+      P.join ["begin-file", "1"], P.join ["end-file", "1"], P.join ["end"]])
     "duplicate file id"
 val _ =
   malformed_response "orphan-end-file.txt" [("1", "AScript.sml")]
-    [P.join ["version", P.protocol_version], P.join ["ok"], P.join ["end-file", "1"], P.join ["end"]]
+    (response_header @ [P.join ["end-file", "1"], P.join ["end"]])
     "without begin-file"
 
 val _ = print "analyser response parser unit tests passed\n"
@@ -193,16 +187,7 @@ ANALYSER_RESPONSE_TEST_TMP="$tmpdir" "${HOLBUILD_POLY:-poly}" \
 grep -q "analyser response parser unit tests passed" "$tmpdir/analyser-response-parser-test.log"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "analyser-response-parser"
-
-[build]
-members = ["src"]
-TOML
+write_simple_project "$project" analyser-response-parser
 
 cat > "$project/src/AScript.sml" <<'SML'
 Theory A
