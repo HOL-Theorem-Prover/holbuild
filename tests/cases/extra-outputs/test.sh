@@ -12,29 +12,24 @@ cleanup() { cleanup_temp_dir "$tmpdir"; }
 trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
-write_manifest() {
-  local project=$1
-  local name=$2
-  mkdir -p "$project/src"
-  cat > "$project/holproject.toml" <<TOML
-[holbuild]
-schema = 2
-minimum_version = "0.11.0"
-
-[dependencies.hol]
-git = "https://github.com/HOL-Theorem-Prover/HOL.git"
-rev = "$(holbuild_pinned_hol_rev)"
-
-[project]
-name = "$name"
-
-[build]
-members = ["src"]
-TOML
+write_output_theory() {
+  local project=$1 theory=$2 output=$3
+  {
+    cat <<SML
+fun holbuild_extra_outputs (_ : string list) = ()
+val _ = holbuild_extra_outputs ["$output"]
+SML
+    cat
+    cat <<SML
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "$theory";
+val _ = export_theory();
+SML
+  } > "$project/src/${theory}Script.sml"
 }
 
 project=$tmpdir/project
-write_manifest "$project" extra-outputs
+write_simple_project "$project" extra-outputs
 cat > "$project/src/AScript.sml" <<'SML'
 fun holbuild_extra_outputs (_ : string list) = ()
 val _ = holbuild_extra_outputs ["results/A.nsv"]
@@ -87,7 +82,6 @@ require_file "$output"
 require_grep "deterministic result" "$output"
 require_grep "restored from cache" "$tmpdir/restore-import.log"
 
-# Changing a declaration removes the formerly owned output and releases its claim.
 python3 - "$project/src/AScript.sml" <<'PY'
 import pathlib, sys
 path = pathlib.Path(sys.argv[1])
@@ -98,7 +92,6 @@ new_output=$project/src/results/B.nsv
 require_no_file "$output"
 require_file "$new_output"
 
-# Cleaning still uses the recorded ownership after the source declaration is removed.
 python3 - "$project/src/AScript.sml" <<'PY'
 import pathlib, sys
 path = pathlib.Path(sys.argv[1])
@@ -110,14 +103,8 @@ PY
 require_no_file "$new_output"
 
 missing=$tmpdir/missing
-write_manifest "$missing" missing-extra-output
-cat > "$missing/src/AScript.sml" <<'SML'
-fun holbuild_extra_outputs (_ : string list) = ()
-val _ = holbuild_extra_outputs ["missing.nsv"]
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "A";
-val _ = export_theory();
-SML
+write_simple_project "$missing" missing-extra-output
+write_output_theory "$missing" A missing.nsv < /dev/null
 if (cd "$missing" && "$HOLBUILD_BIN" build ATheory) > "$tmpdir/missing.log" 2>&1; then
   echo "action that omitted a declared extra output unexpectedly succeeded" >&2
   exit 1
@@ -125,14 +112,8 @@ fi
 require_grep "did not produce declared extra output: missing.nsv" "$tmpdir/missing.log"
 
 invalid=$tmpdir/invalid
-write_manifest "$invalid" invalid-extra-output
-cat > "$invalid/src/AScript.sml" <<'SML'
-fun holbuild_extra_outputs (_ : string list) = ()
-val _ = holbuild_extra_outputs ["../outside.nsv"]
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "A";
-val _ = export_theory();
-SML
+write_simple_project "$invalid" invalid-extra-output
+write_output_theory "$invalid" A ../outside.nsv < /dev/null
 if (cd "$invalid" && "$HOLBUILD_BIN" build ATheory) > "$tmpdir/invalid.log" 2>&1; then
   echo "parent-relative extra output unexpectedly succeeded" >&2
   exit 1
@@ -140,25 +121,13 @@ fi
 require_grep "must not contain . or .. components" "$tmpdir/invalid.log"
 
 conflict=$tmpdir/conflict
-write_manifest "$conflict" conflicting-extra-outputs
-cat > "$conflict/src/AScript.sml" <<'SML'
-fun holbuild_extra_outputs (_ : string list) = ()
-val _ = holbuild_extra_outputs ["owned.nsv"]
+write_simple_project "$conflict" conflicting-extra-outputs
+for owner in A B; do
+  write_output_theory "$conflict" "$owner" owned.nsv <<SML
 val _ = let val out = TextIO.openOut "owned.nsv"
-        in TextIO.output(out, "A\n"); TextIO.closeOut out end
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "A";
-val _ = export_theory();
+        in TextIO.output(out, "$owner\n"); TextIO.closeOut out end
 SML
-cat > "$conflict/src/BScript.sml" <<'SML'
-fun holbuild_extra_outputs (_ : string list) = ()
-val _ = holbuild_extra_outputs ["owned.nsv"]
-val _ = let val out = TextIO.openOut "owned.nsv"
-        in TextIO.output(out, "B\n"); TextIO.closeOut out end
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "B";
-val _ = export_theory();
-SML
+done
 (cd "$conflict" && "$HOLBUILD_BIN" build ATheory) > "$tmpdir/owner-a.log" 2>&1
 require_grep "A" "$conflict/src/owned.nsv"
 if (cd "$conflict" && "$HOLBUILD_BIN" build BTheory) > "$tmpdir/owner-b-conflict.log" 2>&1; then
@@ -195,7 +164,7 @@ require_grep "extra output has multiple owners" "$tmpdir/conflict.log"
 # a fresh checkout the source does not exist when the build is planned, so the
 # theory that writes it must run before its users are planned.
 generated=$tmpdir/generated-source
-write_manifest "$generated" generated-source
+write_simple_project "$generated" generated-source
 cat >> "$generated/holproject.toml" <<TOML
 
 [actions.UseLib]
