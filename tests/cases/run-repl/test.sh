@@ -21,15 +21,8 @@ trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "runrepl"
-
-[build]
-members = ["src"]
+write_simple_project "$project" runrepl
+cat >> "$project/holproject.toml" <<'TOML'
 
 [run]
 loads = ["ATheory", "ProjectLib"]
@@ -178,21 +171,13 @@ require_grep "LEGACY_LAYOUT_LOAD_OK" "$legacy_run_log"
 # build --skip-proof-steps is reused, not rebuilt under a step timeout its
 # slow tactic exceeds.
 slow=$tmpdir/slow
-mkdir -p "$slow/src"
-{
-  write_schema2_prelude
-  cat <<'TOML'
-[project]
-name = "slowrun"
-
-[build]
-members = ["src"]
+write_simple_project "$slow" slowrun
+cat >> "$slow/holproject.toml" <<'TOML'
 tactic_timeout = 0.1
 
 [run]
 loads = ["SlowTheory"]
 TOML
-} > "$slow/holproject.toml"
 cat > "$slow/src/SlowScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Slow";

@@ -12,15 +12,8 @@ cleanup() { cleanup_temp_dir "$tmpdir"; }
 trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 project=$tmpdir/project
-mkdir -p "$project/src"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "smt-timeout"
-
-[build]
-members = ["src"]
+write_simple_project "$project" smt-timeout
+cat >> "$project/holproject.toml" <<'TOML'
 tactic_timeout = 0.2
 TOML
 

@@ -14,14 +14,8 @@ use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
 mkdir -p "$project/src/a" "$project/src/b" "$project/deprecated/src/a"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "exclude"
-
-[build]
-members = ["src"]
+write_simple_project "$project" exclude
+cat >> "$project/holproject.toml" <<'TOML'
 exclude = ["src/generated"]
 exclude_globs = ["*/selftest.sml"]
 TOML
@@ -76,14 +70,8 @@ if grep -q "selftest\|Generated\|MachineOnly" "$tmpdir/local-glob-dry.log"; then
   exit 1
 fi
 
-cat > "$project/deprecated/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "deprecated-exclude"
-
-[build]
-members = ["src"]
+write_simple_project "$project/deprecated" deprecated-exclude
+cat >> "$project/deprecated/holproject.toml" <<'TOML'
 exclude = ["src/Skipped.sml", "*/selftest.sml", "src/a/*.sig"]
 TOML
 cat > "$project/deprecated/src/a/selftest.sml" <<'SML'

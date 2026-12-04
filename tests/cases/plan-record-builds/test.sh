@@ -19,15 +19,8 @@ export HOLBUILD_PLAN_RECORD=check
 
 make_project() {
   local dir=$1 extra=${2:-}
-  mkdir -p "$dir/src"
-  cat > "$dir/holproject.toml" <<TOML
-$(write_schema2_prelude)
-
-[project]
-name = "record_builds"
-
-[build]
-members = ["src"]
+  write_simple_project "$dir" record_builds
+  cat >> "$dir/holproject.toml" <<TOML
 $extra
 TOML
   cat > "$dir/src/AScript.sml" <<'SML'
