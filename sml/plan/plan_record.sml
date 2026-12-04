@@ -564,14 +564,16 @@ fun records_newest_first dir =
 fun mode_change kept (path, entries) =
   let
     fun changed entry =
-      let val entry_path = SI.join path (SI.entry_name entry)
-      in
-        if SI.unreadable_entry entry then
-          if SI.is_readable entry_path then SOME ("an unreadable entry became readable in " ^ path) else NONE
-        else if String.isPrefix "f" entry andalso not (kept entry_path) andalso not (SI.is_readable entry_path)
-        then SOME ("a source became unreadable in " ^ path)
-        else NONE
-      end
+      if SI.unreadable_entry entry then
+        if SI.is_readable (SI.join path (SI.entry_name entry))
+        then SOME ("an unreadable entry became readable in " ^ path) else NONE
+      else if String.isPrefix "f" entry then
+        let val entry_path = SI.join path (SI.entry_name entry)
+        in
+          if not (kept entry_path) andalso not (SI.is_readable entry_path)
+          then SOME ("a source became unreadable in " ^ path) else NONE
+        end
+      else NONE
   in
     List.foldl (fn (entry, NONE) => changed entry | (_, found) => found) NONE entries
   end

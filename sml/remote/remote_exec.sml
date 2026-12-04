@@ -354,23 +354,29 @@ fun follow url batch_id (on_change : string * string * string option * string op
   let
     val followed_at = Time.now ()
     val _ = HolbuildOffline.require_online "follow a remote batch"
-    val states : (string * (string * string option * string option)) list ref = ref []
-    val names = ref ([] : (string * string) list)
-    (* Each action's last failure detail: a new one is a change too. *)
-    val details = ref ([] : (string * string option) list)
-    (* Actions that ran more than once: an earlier attempt failed. *)
-    val retried : string list ref = ref []
-    (* The hold last printed for each action: the batch whose build of the
-       same key and spec holds it back, and when that batch claimed it. *)
-    val holds : (string * (string * string option)) list ref = ref []
-    fun name key = Option.getOpt (Option.map #2 (List.find (fn (k, _) => k = key) (!names)), key)
+    val states = ref (Binarymap.mkDict String.compare)
+    val sequence = ref 0
+    val names = ref (Binarymap.mkDict String.compare)
+    val retried = ref (Binaryset.empty String.compare)
+    val ran = ref (Binaryset.empty String.compare)
+    val holds = ref (Binarymap.mkDict String.compare)
+    fun name key = Option.getOpt (Binarymap.peek (!names, key), key)
     fun report key suffix = HolbuildStatus.message_stderr ("holbuild: remote " ^ name key ^ ": " ^ suffix ^ "\n")
+    fun ordered_actions select =
+      let
+        fun add (key, (position, status, _), results) =
+          case select (key, status) of
+              NONE => results
+            | SOME value => Binarymap.insert (results, position, value)
+      in
+        map #2 (Binarymap.listItems (Binarymap.foldl add (Binarymap.mkDict Int.compare) (!states)))
+      end
     (* An action the deadline stopped failed with its batch. *)
     fun failed_actions include_deadline =
-      List.mapPartial (fn (key, (state, kind, log)) =>
+      ordered_actions (fn (key, (state, kind, log)) =>
         if state = "failed" orelse (include_deadline andalso state = "cancelled" andalso kind = SOME "deadline") then
           SOME {input_key = key, theory = name key, kind = Option.getOpt (kind, "internal"), log_sha256 = log}
-        else NONE) (rev (!states))
+        else NONE)
     (* An action stopped by a cancel, or by the batch deadline before a cancel
        ended the batch, with the log its worker uploaded as it stopped it:
        what it printed up to then.  After an earlier attempt failed, the log
@@ -381,7 +387,7 @@ fun follow url batch_id (on_change : string * string * string option * string op
             case kind of
                 NONE => action "cancelled"
               | SOME "deadline" =>
-                  action (if List.exists (fn k => k = key) (!retried)
+                  action (if Binaryset.member (!retried, key)
                           then "stopped at the batch deadline after an earlier attempt failed; the log below may be that attempt's"
                           else "stopped at the batch deadline")
               | SOME earlier =>
@@ -389,8 +395,6 @@ fun follow url batch_id (on_change : string * string * string option * string op
                   else action ("cancelled after an attempt that failed (" ^ earlier ^ "); the log below may be that attempt's")
           end
       | stopped_action _ = NONE
-    (* Actions a worker ran, whose log may arrive after their cancellation. *)
-    val ran : string list ref = ref []
     (* A line cut off by a dropped connection, perhaps with curl's error
        after it, is no event. *)
     fun complete line = Substring.isSuffix "}" (Substring.dropr Char.isSpace (Substring.full line))
@@ -404,25 +408,24 @@ fun follow url batch_id (on_change : string * string * string option * string op
               val state = Option.getOpt (raw_state, "")
               val failure = json_string_field "last_failure" line
               val log = json_string_field "log_sha256" line
-              val previous = List.find (fn (k, _) => k = key) (!states)
+              val previous = Binarymap.peek (!states, key)
               val status = (state, failure, log)
               val detail = json_string_field "failure_detail" line
-              val previous_detail = Option.map #2 (List.find (fn (k, _) => k = key) (!details))
               val attempts = json_int_field "attempts" line
               val _ = if state = "running" orelse Option.getOpt (attempts, 0) > 0
-                      then ran := key :: List.filter (fn k => k <> key) (!ran) else ()
+                      then ran := Binaryset.add (!ran, key) else ()
               val _ = if Option.getOpt (attempts, 0) > 1
-                      then retried := key :: List.filter (fn k => k <> key) (!retried) else ()
+                      then retried := Binaryset.add (!retried, key) else ()
               val theory = json_string_field "theory" line
             in
-              names := (key, Option.getOpt (theory, key)) :: List.filter (fn (k, _) => k <> key) (!names);
-              if previous = SOME (key, status) andalso previous_detail = SOME detail then ()
+              names := Binarymap.insert (!names, key, Option.getOpt (theory, key));
+              if Option.map (fn (_, status, detail) => (status, detail)) previous = SOME (status, detail) then ()
               else
-                (states := (key, status) :: List.filter (fn (k, _) => k <> key) (!states);
-                 details := (key, detail) :: List.filter (fn (k, _) => k <> key) (!details);
+                (sequence := !sequence + 1;
+                 states := Binarymap.insert (!states, key, (!sequence, status, detail));
                  (* A new log can arrive in a repeated done snapshot after a
                     missed requeue. Only state progress resets stream retries. *)
-                 if Option.map (fn (_, (s, _, _)) => s) previous = SOME state then ()
+                 if Option.map (fn (_, (s, _, _), _) => s) previous = SOME state then ()
                  else (changed := true; report_action line (theory, raw_state, failure, detail, attempts, log));
                  on_change (key, state, failure, log, detail));
               (* A hold starts or its holder claims again without a state
@@ -431,9 +434,9 @@ fun follow url batch_id (on_change : string * string * string option * string op
                   ("ready", SOME holder) =>
                     let val hold = (holder, json_string_field "held_since" line)
                     in
-                      if List.exists (fn h => h = (key, hold)) (!holds) then ()
+                      if Binarymap.peek (!holds, key) = SOME hold then ()
                       else
-                        (holds := (key, hold) :: List.filter (fn (k, _) => k <> key) (!holds);
+                        (holds := Binarymap.insert (!holds, key, hold);
                          report key ("held by batch " ^ holder ^
                            (case #2 hold of SOME since => " since " ^ since | NONE => "")))
                     end
@@ -443,7 +446,7 @@ fun follow url batch_id (on_change : string * string * string option * string op
             outcome :=
               SOME (case json_string_field "state" line of
                         SOME "done" => Done
-                      | SOME "cancelled" => Cancelled (List.mapPartial stopped_action (rev (!states)), failed_actions false)
+                      | SOME "cancelled" => Cancelled (ordered_actions stopped_action, failed_actions false)
                       | SOME state =>
                           Failed (state ^ (case json_string_field "failure" line of
                                                SOME failure => ": " ^ failure
@@ -493,20 +496,22 @@ fun follow url batch_id (on_change : string * string * string option * string op
     val outcome = attach (retry_delays_seconds ())
                   handle e => (!command_follow (batch_id, followed_at, Time.now ()); raise e)
     val _ = !command_follow (batch_id, followed_at, Time.now ())
-    val skipped = List.filter (fn (_, (state, reason, _)) =>
-      state = "cancelled" andalso String.isPrefix "skipped because of " (Option.getOpt (reason, ""))) (!states)
+    val skipped = ordered_actions (fn (key, (state, reason, _)) =>
+      if state = "cancelled" andalso String.isPrefix "skipped because of " (Option.getOpt (reason, ""))
+      then SOME (key, reason) else NONE)
     (* A cancel doesn't wait for a stopped worker's log, which a later
        follow of the batch fetches. *)
     val _ =
       case outcome of
           Cancelled _ =>
-            List.app (fn (key, _) =>
+            List.app (fn key =>
               report key ("stopped with no worker log yet; if its worker uploads one, holbuild build --attach " ^
                 batch_id ^ " shows it"))
-              (List.filter (fn (key, (state, kind, log)) =>
-                 state = "cancelled" andalso log = NONE andalso List.exists (fn k => k = key) (!ran) andalso
+              (ordered_actions (fn (key, (state, kind, log)) =>
+                 if state = "cancelled" andalso log = NONE andalso Binaryset.member (!ran, key) andalso
                  (* A skipped action's lease is gone, so no log can follow. *)
-                 not (String.isPrefix "skipped because of " (Option.getOpt (kind, "")))) (rev (!states)))
+                 not (String.isPrefix "skipped because of " (Option.getOpt (kind, "")))
+                 then SOME key else NONE))
         | _ => ()
     val failures = failed_actions true
     val _ =
@@ -517,11 +522,12 @@ fun follow url batch_id (on_change : string * string * string option * string op
          List.app (fn {input_key, kind, log_sha256, ...} : action_failure =>
            report input_key ("failed (" ^ kind ^ ")" ^
              (case log_sha256 of SOME sha => ", log /cas/" ^ sha | NONE => ", no worker log"))) failures;
-         List.app (fn (key, (_, reason, _)) => report key (Option.getOpt (reason, "skipped"))) (rev skipped))
+         List.app (fn (key, reason) => report key (Option.getOpt (reason, "skipped"))) skipped)
   in
     (outcome,
-     {built = length (List.filter (fn (_, (state, _, _)) => state = "done") (!states)),
-      total = length (!states)})
+     {built = Binarymap.foldl (fn (_, (_, (state, _, _), _), count) =>
+                 if state = "done" then count + 1 else count) 0 (!states),
+      total = Binarymap.numItems (!states)})
   end
 
 (* Asks the coordinator to cancel a batch; true when it did.  It answers

@@ -248,5 +248,16 @@ fun split_speculative_loading args =
   in
     Options.split_options option NONE args
   end
+
+fun resubmit_arguments consumed argv =
+  if consumed = 0 then argv
+  else
+    let
+      val kept = List.filter (fn arg => arg <> "--speculative-loading" andalso
+                                        not (String.isPrefix "--speculative-loading=" arg)) argv
+    in
+      (* A global option may have consumed one of these tokens as an operand. *)
+      if length argv - length kept = consumed then kept else argv
+    end
 end
 end

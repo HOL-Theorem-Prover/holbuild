@@ -349,12 +349,6 @@ fun bootstrap_holdep_project_deps analysis lookup node =
 
 val readable_path = HolbuildFileUtil.readable
 
-fun external_load_available node name =
-  List.exists
-    (fn dir => readable_path (Path.concat(dir, name ^ ".uo")) orelse
-               readable_path (Path.concat(dir, name ^ ".ui")))
-    (external_dirs_of node)
-
 fun signature_companion_deps_with lookup node =
   case #kind (source_of node) of
       HolbuildSourceIndex.Sml =>
@@ -639,6 +633,21 @@ fun reverse_dependency_pairs nodes resolved =
 
 fun build_resolved_dependency_graph components analysis lookup selected =
   let
+    fun compare_external ((dir, name), (dir', name')) =
+      case String.compare (dir, dir') of
+          EQUAL => String.compare (name, name')
+        | order => order
+    val available = ref (Binarymap.mkDict compare_external)
+    fun external_load_available node name =
+      List.exists
+        (fn dir =>
+           case Binarymap.peek (!available, (dir, name)) of
+               SOME found => found
+             | NONE =>
+                 let val found = readable_path (Path.concat (dir, name ^ ".uo")) orelse
+                                 readable_path (Path.concat (dir, name ^ ".ui"))
+                 in available := Binarymap.insert (!available, (dir, name), found); found end)
+        (external_dirs_of node)
     fun symbolic_for node =
       let
         val from = key node
@@ -680,9 +689,9 @@ fun build_resolved_dependency_graph components analysis lookup selected =
         {from_node = from_node, to_node = key target,
          symbolic_name = name, reason = reason})
         (candidates node reason name)
-    fun resolved_for node = List.concat (map (resolve_fact node) (symbolic_for node))
+    fun resolved_for node facts = List.concat (map (resolve_fact node) facts)
     fun no_candidate node reason name = null (candidates node reason name)
-    fun external_for node =
+    fun external_for node facts =
       let
         fun one (SymbolicDependency {from_node, name, reason}) =
           case reason of
@@ -713,8 +722,8 @@ fun build_resolved_dependency_graph components analysis lookup selected =
                       reason = reason}]
                   else []
               | _ => []
-      in List.concat (map one (symbolic_for node)) end
-    fun unresolved_for node =
+      in List.concat (map one facts) end
+    fun unresolved_for node facts =
       let
         fun one (SymbolicDependency {from_node, name, reason}) =
           if not (no_candidate node reason name) then []
@@ -734,11 +743,14 @@ fun build_resolved_dependency_graph components analysis lookup selected =
                   then [{from_node = from_node, name = name, reason = reason}]
                   else []
               | _ => []
-      in List.concat (map one (symbolic_for node)) end
-    val symbolic = dependency_pairs selected symbolic_for
-    val resolved = dependency_pairs selected resolved_for
-    val external = dependency_pairs selected external_for
-    val unresolved = dependency_pairs selected unresolved_for
+      in List.concat (map one facts) end
+    val node_facts = map (fn node => (node, symbolic_for node)) selected
+    fun pairs values =
+      dependency_pairs_from (map (fn (node, facts) => (key node, values node facts)) node_facts)
+    val symbolic = pairs (fn _ => fn facts => facts)
+    val resolved = pairs resolved_for
+    val external = pairs external_for
+    val unresolved = pairs unresolved_for
     val reverse = reverse_dependency_pairs selected resolved
   in
     {symbolic = symbolic, resolved = resolved, external = external,

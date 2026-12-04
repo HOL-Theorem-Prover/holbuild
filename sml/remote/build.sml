@@ -5,7 +5,7 @@ exception Error of string
 
 type request =
   {url : string, remote_only : bool, detach : bool, attach : string option, priority : int,
-   speculative_loading : int option}
+   speculative_loading : int option, resubmit_args : string list}
 
 type planned =
   {index : HolbuildSourceIndex.t, targets : string list, entry_plan : HolbuildBuildPlan.t option,
@@ -183,7 +183,7 @@ fun build_input_keys tc project options plan key =
 fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, prepared_or_watch,
            planning_ahead, plan_dropped, pending_plan_write, last_plan_record, write_pending_plan,
            plan_build_with, plan_after_source_owners, build_theory_locally, execute_build}
-          ({url, remote_only, detach, attach, priority, speculative_loading} : request) =
+          ({url, remote_only, detach, attach, priority, speculative_loading, resubmit_args} : request) =
   let
     val _ =
       if Option.isSome (HolbuildRemoteCacheConfig.url ()) then ()
@@ -198,7 +198,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, prepar
         HolbuildResubmit.start (fn () =>
           let val graph = HolbuildProjectGraph.resolve {project = project, resolution = resolution}
           in
-            {project = project, graph = graph, tc = tc,
+            {project = project, graph = graph, tc = tc, argv = resubmit_args,
              fingerprint = HolbuildPlanRecord.fingerprint
                              {project = project, graph = graph, holdir = #holdir tc,
                               kernel_variant = #kernel_variant tc, targets = targets}}
@@ -245,7 +245,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, prepar
                             plan_build_with = plan_build_with, planning_ahead = planning_ahead,
                             plan_dropped = plan_dropped} presubmitted
     fun write_resubmit_record plan plan_record exported =
-      HolbuildResubmit.write project plan_record
+      HolbuildResubmit.write project resubmit_args plan_record
         {selected = length (HolbuildBuildPlan.selected_nodes plan), universe = length (HolbuildBuildPlan.universe_nodes plan)}
         {runtime = HolbuildBuildExec.runtime_identity (), action_toolchain_key = action_toolchain_key tc toolchain_key}
         exported

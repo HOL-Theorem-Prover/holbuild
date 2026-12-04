@@ -382,3 +382,9 @@ expect_worker transient 3 "status=failed" "failure=input-missing" "missing=theor
 worker transient-retry keep
 expect_worker transient-retry 0 "status=built"
 hydrated transient-retry 2 2
+
+rm "$obj/ATheory.dat"
+build transitive --check-only ATheory TTheory
+expect_build transitive 0
+require_file "$obj/ATheory.dat"
+no_t_outputs transitive

@@ -43,7 +43,6 @@ type package_inventory =
     package_name : string,
     nodes : source_node list,
     by_relative_path : (string * source_node) list,
-    by_logical_name : (string * source_node list) list,
     generated_outputs : (string * source_node) list,
     extra_inputs : (string * source_node) list }
 
@@ -363,7 +362,8 @@ fun classified_entry path name =
       else if is_dir path' then
         if name = "_build" then NONE
         else SOME ((if is_readable path' then "d" else "D") ^ name)
-      else if source_or_manifest name then SOME ((if is_readable path' then "f" else "F") ^ name)
+      else if source_or_manifest name andalso not (generated_theory_artifact name)
+      then SOME ((if is_readable path' then "f" else "F") ^ name)
       else NONE
     end
 
@@ -779,16 +779,6 @@ fun discover_package scans package =
     sources
   end
 
-fun add_logical_node (node : source_node, entries) =
-  let val logical = #logical_name node
-  in
-    case List.find (fn (name, _) => name = logical) entries of
-        NONE => (logical, [node]) :: entries
-      | SOME (_, existing) =>
-          (logical, existing @ [node]) ::
-          List.filter (fn (name, _) => name <> logical) entries
-  end
-
 fun package_inventory package sources : package_inventory =
   let
     val package_id = source_graph_package_id package
@@ -802,7 +792,6 @@ fun package_inventory package sources : package_inventory =
      package_name = HolbuildProject.package_name package,
      nodes = nodes,
      by_relative_path = map (fn node => (#relative_path node, node)) nodes,
-     by_logical_name = List.foldl add_logical_node [] nodes,
      generated_outputs =
        map (fn node => (#relative_path node, node)) (List.filter is_generated nodes),
      extra_inputs = List.concat (map node_extra_inputs nodes)}

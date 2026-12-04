@@ -442,6 +442,23 @@ check priority 0 --priority 3
 shadow priority state=submitted matches=4 mismatches=0 "${all_fields[@]}"
 echo "PASS fast path matches the full path with --json and --priority"
 
+write_b cap-default 'A bool'
+check cap-default 0 --speculative-loading
+shadow cap-default state=submitted matches=4 mismatches=0 "${all_fields[@]}"
+write_b cap-explicit 'A bool'
+check cap-explicit 0 --speculative-loading=5
+shadow cap-explicit state=submitted matches=4 mismatches=0 "${all_fields[@]}"
+
+write_b generated 'A bool'
+touch "$project/src/ScratchTheory.sml" "$project/src/ScratchTheory.sig"
+check generated 0
+shadow generated state=submitted matches=4 mismatches=0 "${all_fields[@]}"
+rm "$project/src/ScratchTheory.sml" "$project/src/ScratchTheory.sig"
+write_b generated-removed 'A bool'
+check generated-removed 0
+shadow generated-removed state=submitted matches=4 mismatches=0 "${all_fields[@]}"
+echo "PASS speculative loading and generated theory files preserve re-submit equivalence"
+
 # The script unchanged since a passing check: its outputs are current, and
 # the full path sends nothing.
 batches_before=$(ls "$state"/*.batch | wc -l)
@@ -449,6 +466,10 @@ check current 0 --json
 shadow current state=declined "reason=the theory's outputs are current" matches=0
 [[ $(ls "$state"/*.batch | wc -l) -eq $batches_before ]] || { echo "a batch was sent" >&2; exit 1; }
 echo "PASS fast path declines on current outputs"
+
+write_b timeout-changed 'A bool'
+check timeout-changed 0 --tactic-timeout 4
+shadow timeout-changed state=declined "reason=the execution options changed"
 
 # An interrupted check has no answer from its batch to compare, whether the
 # client is killed before the sampled export (held at a gate) or after it,
