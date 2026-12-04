@@ -66,11 +66,11 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                     case previous of
                         SOME _ => previous
                       | NONE =>
-                          Option.mapPartial (fn sha =>
+                          Option.mapPartial (fn sha => HolbuildToolchain.time_phase "remote_exec.report" (fn () =>
                             if is_proof then diagnose_proof node (spans node) kind sha
                             else Option.map (fn path => HolbuildBuildExec.error_with_captured_output
                                        (worker_failure name kind) (SOME (HolbuildBuildExec.RetainedLog path)))
-                                   (HolbuildBuildExec.fetch_remote_build_log project node sha)) log_sha256
+                                   (HolbuildBuildExec.fetch_remote_build_log project node sha))) log_sha256
                   fun without_log () =
                     let val e = HolbuildBuildExec.Error (missing_log ^ ": " ^ name ^ " (" ^ kind ^ ")")
                     in
@@ -104,7 +104,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
       end
 
     fun report_failed_log ({input_key, theory, log_sha256, ...} : HolbuildRemoteExec.action_failure) =
-      Option.app (fn sha =>
+      Option.app (fn sha => HolbuildToolchain.time_phase "remote_exec.report" (fn () =>
         let fun warn reason = warn_log (": " ^ input_key ^ ": " ^ reason)
         in
           (case node_with_input_key input_key of
@@ -117,7 +117,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                | HolbuildBuildExec.Error reason => warn reason
                | OS.SysErr (reason, _) => warn reason
                | e as IO.Io _ => warn (General.exnMessage e)
-        end) log_sha256
+        end)) log_sha256
 
     fun report_failed_theory ({input_key, kind, ...} : HolbuildRemoteExec.action_failure) =
       Option.app (fn node =>
@@ -203,7 +203,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                on_failure = queue_failure}
           val settled = HolbuildToolchain.time_phase "remote_exec.settled" stop_all
         in
-          #drain early_pool ();
+          HolbuildToolchain.time_phase "remote_exec.report" (#drain early_pool);
           (result, logs, seen, misfit, settled, failure_spans, early)
         end
         handle e => stop_on_error e

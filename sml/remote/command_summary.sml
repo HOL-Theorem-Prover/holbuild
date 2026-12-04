@@ -12,6 +12,7 @@ val plans = ref ([] : string list)
 val follows = ref ([] : string list)
 (* Each batch the coordinator accepted, and when. *)
 val submissions = ref ([] : string list)
+val client_phases = ref ([] : string list)
 val batches = ref (Binaryset.empty String.compare)
 val actions = ref (Binarymap.mkDict String.compare : (string, string) Binarymap.dict)
 val counts = Array.array (4, 0)
@@ -261,17 +262,24 @@ fun observe_submission batch =
   (batches := Binaryset.add (!batches, batch);
    submissions := object [J.json_string_field "batch_id" batch, timestamp "submitted_at_ms" (Time.now ())] :: !submissions)
 
+fun observe_phase (name, start, finish) = locked (fn () =>
+  client_phases := object [J.json_string_field "name" name,
+    timestamp "started_at_ms" start, timestamp "ended_at_ms" finish] :: !client_phases)
+
 fun finish () = best_effort (fn () =>
   case !destination of
       NONE => ()
     | SOME path =>
+        let val (ended, phases) = locked (fn () => (Time.now (), rev (!client_phases)))
+        in
         PR.write_record path (object
           ([J.json_string_field "schema" "holbuild-command-v1",
            J.json_string_field "version" HolbuildVersion.version,
-           timestamp "started_at_ms" (!started), timestamp "ended_at_ms" (Time.now ()),
+           timestamp "started_at_ms" (!started), timestamp "ended_at_ms" ended,
            J.json_int_field "exit_code" (!exit_code),
            "\"plans\":" ^ array (rev (!plans)),
            "\"fleet_submissions\":" ^ array (rev (!submissions)),
+           "\"client_phases\":" ^ array phases,
            "\"fleet_follows\":" ^ array (rev (!follows)),
            "\"fleet_batches\":" ^ array (map (fn id => "\"" ^ J.json_escape id ^ "\"") (Binaryset.listItems (!batches))),
            J.json_bool_field "fleet_history_complete" (fleet_history_complete ()),
@@ -281,13 +289,15 @@ fun finish () = best_effort (fn () =>
           [J.json_object_field "local_outcomes"
              (ListPair.mapEq (fn (name, i) => J.json_int_field name (Array.sub (counts, i)))
                (["built", "restored_local", "restored_remote", "up_to_date"], [0, 1, 2, 3]))] @
-          !extra_fields ()) ^ "\n"))
+          !extra_fields ()) ^ "\n")
+        end)
 
 fun initialize () =
   (started := Time.now ();
    destination := (case (OS.Process.getEnv "HOLBUILD_COMMAND_RECORD", OS.Process.getEnv "HOLBUILD_COMMAND_RECORD_PID") of
        (SOME path, SOME expected) => if expected = pid () then SOME path else NONE
      | _ => NONE);
+   HolbuildToolchain.phase_observer := observe_phase;
    J.command_outcome := outcome;
    J.command_failure := observe_failure;
    HolbuildRemoteExec.command_action := observe_action;

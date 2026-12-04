@@ -94,8 +94,9 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
                 else
                   let
                     val error =
-                      HolbuildBuildExec.spec_proof_failure project spec (#script ready) (fn () => #1 (#wait spans ()))
-                        {kind = kind, log_sha256 = sha}
+                      HolbuildToolchain.time_phase "remote_exec.report" (fn () =>
+                        HolbuildBuildExec.spec_proof_failure project spec (#script ready) (fn () => #1 (#wait spans ()))
+                          {kind = kind, log_sha256 = sha})
                       handle Thread.Interrupt => raise Thread.Interrupt | _ => NONE
                     val package = #package spec
                     val path = #path (#source spec)
@@ -369,7 +370,9 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, prepar
                 let
                   val _ = batch_done := true
                   val log_error =
-                    (HolbuildBuildExec.restore_remote_build_logs build_options tc project plan keys toolchain_key logs; NONE)
+                    (HolbuildToolchain.time_phase "remote_exec.logs" (fn () =>
+                       HolbuildBuildExec.restore_remote_build_logs build_options tc project plan keys toolchain_key logs);
+                     NONE)
                     handle HolbuildBuildExec.Error reason => SOME reason
                          | HolbuildRemoteCache.Unavailable reason => SOME reason
                 in
@@ -394,8 +397,8 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, prepar
                         val build_deferred = not fail_fast andalso not (null (!deferred))
                         val _ = if build_deferred then () else restore_after_failures settled skip
                         val _ = HolbuildHolSharedCache.local_build_needed := false
-                        fun restore_finished_logs () =
-                          HolbuildBuildExec.restore_finished_build_logs build_options tc project plan keys toolchain_key logs
+                        fun restore_finished_logs () = HolbuildToolchain.time_phase "remote_exec.logs" (fn () =>
+                          HolbuildBuildExec.restore_finished_build_logs build_options tc project plan keys toolchain_key logs)
                         fun deferred_errors () =
                           if not build_deferred then []
                           else (submit_deferred settled skip; [])

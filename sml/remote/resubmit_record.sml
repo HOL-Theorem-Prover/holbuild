@@ -325,19 +325,13 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint} =
              source_size = Position.fromInt size, scratch_hashes = map #2 scratch}
         val _ = mark_at at "assemble"
         (* The full path sends no action whose outputs are current here, nor
-           one a cache holds: it restores it. *)
+           one a cache holds: it restores it.  `send` asks the remote cache. *)
         val _ =
           if (case BE.current_metadata (#metadata record) of
                   SOME text => BE.metadata_input_key_matches input_key text
                 | NONE => false)
           then decline "the theory's outputs are current"
-          else if (Option.isSome (HolbuildCache.get_action (HolbuildCache.cache_root ()) input_key) orelse
-             (case HolbuildRemoteCacheConfig.url () of
-                  SOME url => Option.isSome (HolbuildRemoteCache.get_action (HolbuildRemoteCache.remote url) input_key)
-                | NONE => decline "no remote cache"))
-             handle Decline reason => raise Decline reason
-                  | Thread.Interrupt => raise Thread.Interrupt
-                  | e => decline ("cannot look the action up in the caches: " ^ General.exnMessage e)
+          else if Option.isSome (HolbuildCache.get_action (HolbuildCache.cache_root ()) input_key)
           then decline "a cache holds the action"
           else ()
         val _ = mark_at at "caches"
@@ -463,13 +457,13 @@ fun start inputs =
     val attempt = attempt (inputs ())
                   handle Thread.Interrupt => raise Thread.Interrupt
                        | e => Declined ("internal error: " ^ General.exnMessage e)
-    val ms = Time.toMilliseconds (Time.- (Time.now (), began))
+    val finished = Time.now ()
   in
     HolbuildToolchain.append_timing
-      (HolbuildToolchain.phase_line_milliseconds
+      (HolbuildToolchain.phase_line
          {name = "resubmit.fast", status = case attempt of Ready _ => "ok" | Declined _ => "declined",
-          ms = ms, fields = []});
-    fast := Fast {attempt = attempt, ms = ms}
+          start = began, finish = finished});
+    fast := Fast {attempt = attempt, ms = Time.toMilliseconds (Time.- (finished, began))}
   end
 
 fun stop () = fast := Off
@@ -494,9 +488,20 @@ fun send {spec_dir, jobs} submit =
                | NONE => raise Fail ("no hash for " ^ path)
            fun remove () = HolbuildFileUtil.remove_file spec
            val _ = (BE.ensure_dir spec_dir; BE.write_text spec text)
-           val _ = BE.upload_spec_files hash_of remote jobs {known = fn _ => false, learn = fn _ => ()} (map #1 hashes)
-                   handle e => (remove (); raise e)
+           (* The lookup overlaps the upload, which a hit stops: blobs uploaded for a cached action are harmless. *)
+           val hit = ref false
+           val cached = BE.start_in_background (fn () =>
+             Option.isSome (HolbuildRemoteCache.get_action remote input_key) andalso (hit := true; true))
+           val _ = BE.upload_spec_files hash_of remote jobs {known = fn _ => false, learn = fn _ => (), stopped = fn () => !hit}
+                     (map #1 hashes)
+                   handle e => (remove (); #stop cached (); raise e)
            val _ = remove ()
+           val _ =
+             if #1 (HolbuildToolchain.time_phase "remote_exec.lookup" (#wait cached))
+                handle Thread.Interrupt => raise Thread.Interrupt
+                     | e => decline ("cannot look the action up in the caches: " ^ General.exnMessage e)
+             then decline "a cache holds the action"
+             else ()
            val batch =
              BE.action_batch_header ^ "\n" ^
              String.concatWith " " ["action", input_key, HolbuildRemoteCache.remote_action_key input_key, spec_sha256, name] ^
