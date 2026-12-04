@@ -120,12 +120,20 @@ fun start (t as {wanted, ...} : t) = locked t (fn () => wanted := Binaryset.empt
 
 fun want (t as {wanted, ...} : t) path = locked t (fn () => wanted := Binaryset.add (!wanted, path))
 
+fun want_all (t as {wanted, ...} : t) paths = locked t (fn () => wanted := Binaryset.addList (!wanted, paths))
+
 fun find (t as {entries, ...} : t) path = locked t (fn () => Binarymap.peek (!entries, path))
 
 fun put (t as {entries, wanted, ...} : t) path entry =
   locked t (fn () => (entries := Binarymap.insert (!entries, path, entry); wanted := Binaryset.add (!wanted, path)))
 
-fun theory t path = case find t path of SOME (Theory theory) => SOME theory | _ => NONE
+fun find_theory find path = case find path of SOME (Theory theory) => SOME theory | _ => NONE
+
+fun theory t = find_theory (find t)
+
+fun snapshot (t as {entries, ...} : t) =
+  let val entries = locked t (fn () => !entries)
+  in find_theory (fn path => Binarymap.peek (entries, path)) end
 
 (* Drops the record at PATH, whose files are gone. *)
 fun forget (t as {entries, ...} : t) path =
@@ -138,9 +146,9 @@ fun keys (t as {entries, ...} : t) =
 
 (* The hash the record of a theory's file at PATH holds, the .dat by the
    hash its children record. *)
-fun file_hash t path =
+fun theory_file_hash lookup path =
   let
-    fun record suffix = theory t (String.substring (path, 0, size path - size suffix))
+    fun record suffix = lookup (String.substring (path, 0, size path - size suffix))
     fun nth (x :: _, 0) = SOME x
       | nth (_ :: rest, n) = nth (rest, n - 1)
       | nth ([], _) = NONE
@@ -152,6 +160,8 @@ fun file_hash t path =
     if String.isSuffix ".dat" path then Option.map #dat_hash (record ".dat")
     else by_suffix 0 hashed_suffixes
   end
+
+fun file_hash t = theory_file_hash (theory t)
 
 (* Removes, with REMOVE, every entry the hydrate didn't want that SELECT
    picks. *)

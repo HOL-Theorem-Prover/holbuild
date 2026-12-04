@@ -785,9 +785,8 @@ fun with_demand_key key f =
   end
 
 (* A remote miss or skipped put returns false. Errors on unusable entries propagate. *)
-fun copy_remote_cache_entry_if fits usable root url key =
+fun copy_remote_cache_entry_with preferred fits usable root remote key =
   let
-    val remote = HolbuildRemoteCache.remote url
     val local_cache = HolbuildFSCacheBackend.filesystem root
     fun lookup () = HolbuildRemoteCache.get_action_using usable remote key
     fun copy_manifest manifest =
@@ -802,8 +801,12 @@ fun copy_remote_cache_entry_if fits usable root url key =
                        key) of
            HolbuildCacheBackend.Skipped => false
          | _ => true)
+    fun first () =
+      case preferred of
+          SOME manifest => if usable manifest then preferred else lookup ()
+        | NONE => lookup ()
     fun copy () =
-      case lookup () of
+      case first () of
           NONE => false
         | SOME manifest =>
             (copy_manifest manifest
@@ -818,19 +821,29 @@ fun copy_remote_cache_entry_if fits usable root url key =
     if remote_entry_expected key then HolbuildRemoteCache.required copy else copy ()
   end
 
+fun copy_remote_cache_entry_if fits usable root url key =
+  copy_remote_cache_entry_with NONE fits usable root (HolbuildRemoteCache.remote url) key
+
 fun copy_remote_cache_entry_using usable root url key =
   copy_remote_cache_entry_if (fn () => true) usable root url key
 
 fun copy_remote_cache_entry root url key = copy_remote_cache_entry_using (fn _ => true) root url key
 
-fun hydrate_remote_cache_key_using usable root key =
+fun hydrate_remote_cache_key_with preferred usable root key =
   case HolbuildRemoteCacheConfig.url () of
       NONE => false
     | SOME url =>
-        (if copy_remote_cache_entry_using usable root url key then
-           (cache_trace ("remote cache hydrated: " ^ key); true)
-         else
-           (cache_trace ("remote cache miss: " ^ key); false))
+        (let
+           (* The remote that read the manifest also recorded its blob sizes. *)
+           val (remote, manifest) =
+             case preferred of
+                 SOME (remote, text) => (remote, SOME text)
+               | NONE => (HolbuildRemoteCache.remote url, NONE)
+         in
+           if copy_remote_cache_entry_with manifest (fn () => true) usable root remote key then
+             (cache_trace ("remote cache hydrated: " ^ key); true)
+           else (cache_trace ("remote cache miss: " ^ key); false)
+         end)
         handle e as HolbuildRemoteCache.Unavailable _ => raise e
              | e =>
           (* A full disk is not a miss: the entry would be unusable for any
@@ -849,13 +862,17 @@ fun prefetch_remote_cache_key usable root url key =
     cache_trace ("remote cache prefetched: " ^ key)
   else ()
 
-fun ensure_local_cache_entry_using usable root key =
+val hydrate_remote_cache_key_using = hydrate_remote_cache_key_with NONE
+
+fun ensure_local_cache_entry_with preferred usable root key =
   case HolbuildCache.get_action root key of
       SOME text =>
         if usable text then SOME text
-        else if hydrate_remote_cache_key_using usable root key then HolbuildCache.get_action root key
+        else if hydrate_remote_cache_key_with preferred usable root key then HolbuildCache.get_action root key
         else SOME text
-    | NONE => if hydrate_remote_cache_key_using usable root key then HolbuildCache.get_action root key else NONE
+    | NONE => if hydrate_remote_cache_key_with preferred usable root key then HolbuildCache.get_action root key else NONE
+
+val ensure_local_cache_entry_using = ensure_local_cache_entry_with NONE
 
 fun publish_remote_cache_key root key =
   case HolbuildRemoteCacheConfig.url () of
@@ -1029,12 +1046,12 @@ val cache_key_role = "source/dependency key"
    the declared extra outputs (any, given NONE), a trace when one is required, and a timeout
    contract at least as strict as the one requested.  Raises
    `Error "cache entry not found"` on a miss. *)
-fun checked_cache_entry allow_timeout_discrepancy {root, input_key, subject, expected_extra_outputs,
+fun checked_cache_entry_with preferred allow_timeout_discrepancy {root, input_key, subject, expected_extra_outputs,
                                                   requested_timeout, require_trace} =
   let
     val manifest = HolbuildCache.action_manifest root input_key
     val manifest_text =
-      case ensure_local_cache_entry_using
+      case ensure_local_cache_entry_with preferred
              (manifest_timeout_satisfies allow_timeout_discrepancy requested_timeout) root input_key of
           SOME text => text
         | NONE => (cache_trace ("cache miss: " ^ subject ^ " " ^ cache_key_role ^ "=" ^ input_key ^ " (no manifest)");
@@ -1063,6 +1080,8 @@ fun checked_cache_entry allow_timeout_discrepancy {root, input_key, subject, exp
   in
     {blobs = blobs, proof_timeout = proof_timeout, manifest_text = manifest_text}
   end
+
+val checked_cache_entry = checked_cache_entry_with NONE
 
 (* Installs a checked cache entry's outputs at the given paths, its extra
    outputs where `extra_destination` puts each declaration, and its load

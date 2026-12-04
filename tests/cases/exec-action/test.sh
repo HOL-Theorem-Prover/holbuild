@@ -218,7 +218,7 @@ require_grep "a file's SHA-256 is malformed" "$tmpdir/blob-path.log"
 # Or one that writes where the worker keeps a dependency other than as
 # that dependency: a library manifest over its object, a library file or
 # an output at its script, or a path spelled two ways.
-for edit in manifest library output dot; do
+for edit in manifest alias library output dot; do
   python3 - "$project/.holbuild/action-specs/$spec_b" "$tmpdir/overlap" "$edit" <<'PY'
 import sys
 head, text = open(sys.argv[1], "rb").read().split(b"\naction-text\n", 1)
@@ -228,6 +228,9 @@ target, stem = dep[2], dep[3]
 edit = sys.argv[3]
 if edit == "manifest":
     lines.append(b"lib " + target + b" " + stem + b" .ui")
+elif edit == "alias":
+    directory, name = stem.rsplit(b"/", 1)
+    lines.append(b"lib " + target + b" " + directory + b"/.hol/objs/" + name + b" .ui")
 elif edit == "library":
     lines.append(b"file library " + stem + b".sml " + b"0" * 64 + b" 24")
 elif edit == "output":
@@ -241,7 +244,7 @@ PY
   worker overlap "$spec_overlap"
   expect overlap 4 "status=failed" "failure=spec-rejected"
   case $edit in
-    manifest) require_grep "two items of the spec write" "$tmpdir/overlap.log" ;;
+    manifest|alias) require_grep "two items of the spec write" "$tmpdir/overlap.log" ;;
     library|dot) require_grep "a library file is not a canonical action-src path" "$tmpdir/overlap.log" ;;
     output) require_grep "the outputs are not one theory's" "$tmpdir/overlap.log" ;;
   esac
@@ -594,6 +597,13 @@ done
 inode_a=$(stat -c %i "$stem_a.dat")
 # Held, so that a reinstall can't get the same inode back.
 ln "$stem_a.dat" "$tmpdir/a-held.dat"
+key_b=$(action_field "$tmpdir/batch.txt" worker:BTheory 2)
+manifest_stats=$tmpdir/worker-c/action-manifest-stats
+sleep 1.1
+worker c "$spec_c"
+expect c 0
+require_grep "$tmpdir/worker-c/actions/$key_b/manifest" "$manifest_stats"
+ln "$manifest_stats" "$tmpdir/stats-held"
 worker c "$spec_a2"
 expect c 0
 [[ $(stat -c %i "$stem_a.dat") == "$inode_a" ]] || { echo "worker c installed A again" >&2; exit 1; }
@@ -601,9 +611,8 @@ expect c 0
 # A kept dependency's manifest hash is recorded by the manifest's stat once
 # the manifest is more than a second older than the hydrate, and trusted
 # while the stat is unchanged; a change to the manifest still shows.
-sleep 1.1
-worker c "$spec_a2"
-expect c 0
+[[ "$manifest_stats" -ef "$tmpdir/stats-held" ]] || {
+  echo "worker c rewrote unchanged manifest stats after a smaller action" >&2; exit 1; }
 grep -qF "$tmpdir/worker-c/actions/$key_a/manifest" "$tmpdir/worker-c/action-manifest-stats" || {
   echo "worker c recorded no stat of A's manifest" >&2; cat "$tmpdir/worker-c/action-manifest-stats" >&2; exit 1; }
 worker c "$spec_a2"
@@ -659,7 +668,6 @@ expect c 0
 require_file "$tmpdir/worker-c/action/.holbuild/action-extra/$key_a/results/A.nsv"
 # Two dependencies in one directory, both replaced in one hydrate: each
 # install's directory must survive the removal of the other's old copy.
-key_b=$(action_field "$tmpdir/batch.txt" worker:BTheory 2)
 worker c "$spec_c"
 expect c 0
 stem_a=$(resident_stem 'ATheory$')

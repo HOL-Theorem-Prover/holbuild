@@ -96,10 +96,12 @@ fun skipped_preloads {base_loaded, follow, known_manifest} root (spec : WorkerIn
   let
     fun lib_load load = if CharVector.exists (fn c => c = #"/") load then Base.in_root root load else load
     val lib_manifests =
-      map (fn {stem, suffix, loads, ...} => (Base.in_root root stem ^ suffix, map lib_load loads)) (#libs spec)
+      List.foldr (fn ({stem, suffix, loads, ...}, dict) =>
+                    Binarymap.insert (dict, Base.in_root root stem ^ suffix, map lib_load loads))
+                 (Binarymap.mkDict String.compare) (#libs spec)
     fun manifest file =
-      case List.find (fn (path, _) => path = file) lib_manifests of
-          SOME (_, lines) => lines
+      case Binarymap.peek (lib_manifests, file) of
+          SOME lines => lines
         | NONE =>
             case known_manifest file of
                 SOME lines => lines
@@ -126,15 +128,9 @@ fun skipped_preloads {base_loaded, follow, known_manifest} root (spec : WorkerIn
     handle IO.Io _ => []
   end
 
-fun preload_dep_lines (spec : WorkerInputs.action_spec) load =
-  case load of
-      Base.LoadTheory name => ["dep=HOL:" ^ name]
-    | Base.LoadLibrary name => ["dep=HOLLIB:" ^ name]
-    | Base.LoadObject stem =>
-        map (fn {target, ...} => "dep=" ^ target)
-          (List.filter (fn {stem = s, ...} => s = stem)
-             (map (fn {target, stem, ...} => {target = target, stem = stem}) (#deps spec) @
-              map (fn {target, stem, ...} => {target = target, stem = stem}) (#libs spec)))
+fun load_id (Base.LoadTheory name) = "theory " ^ name
+  | load_id (Base.LoadLibrary name) = "library " ^ name
+  | load_id (Base.LoadObject stem) = "object " ^ stem
 
 (* The context omits preloads skipped by HOL. Following manifests requires
    the dependencies' own manifests. *)
@@ -162,9 +158,21 @@ fun spec_early_cutoff_with {dat_hash, file_hashes, skip_loaded} root (spec : Wor
       HolbuildHash.string_sha256
         (KV.render ("holbuild-remote-deps-output-v1" :: theory_lines @ library_lines @ lib_lines))
     val skipped = skipped_preloads skip_loaded root spec
-    val skipped_lines = List.concat (map (preload_dep_lines spec) skipped)
+    val empty_set = Binaryset.empty String.compare
+    val skipped_loads = Binaryset.addList (empty_set, map load_id skipped)
+    fun collect (Base.LoadTheory name, (stems, lines)) = (stems, Binaryset.add (lines, "dep=HOL:" ^ name))
+      | collect (Base.LoadLibrary name, (stems, lines)) = (stems, Binaryset.add (lines, "dep=HOLLIB:" ^ name))
+      | collect (Base.LoadObject stem, (stems, lines)) = (Binaryset.add (stems, stem), lines)
+    val (skipped_stems, hol_lines) = List.foldl collect (empty_set, empty_set) skipped
+    fun add_target (stem, target, lines) =
+      if Binaryset.member (skipped_stems, stem) then Binaryset.add (lines, "dep=" ^ target) else lines
+    val skipped_lines =
+      if Binaryset.isEmpty skipped_stems then hol_lines
+      else List.foldl (fn ({stem, target, ...}, lines) => add_target (stem, target, lines))
+             (List.foldl (fn ({stem, target, ...}, lines) => add_target (stem, target, lines))
+                         hol_lines (#deps spec)) (#libs spec)
     val dep_lines =
-      List.filter (fn line => not (List.exists (fn s => s = line) skipped_lines))
+      List.filter (fn line => not (Binaryset.member (skipped_lines, line)))
         (map unkeyed_dep_line (List.filter (String.isPrefix "dep=") text_lines))
   in
     SOME {pair_key =
@@ -177,7 +185,7 @@ fun spec_early_cutoff_with {dat_hash, file_hashes, skip_loaded} root (spec : Wor
                  (["holbuild-remote-dependency-context-v2",
                    "toolchain=" ^ WorkerInputs.action_text_value spec "toolchain",
                    "deps-output=" ^ deps_output_key] @ dep_lines)),
-          loads = List.filter (fn load => not (List.exists (fn s => s = load) skipped)) (#loads spec)}
+          loads = List.filter (fn load => not (Binaryset.member (skipped_loads, load_id load))) (#loads spec)}
   end
   handle e => (Base.warn ("no early cutoff: " ^ General.exnMessage e); NONE)
 
@@ -185,14 +193,32 @@ fun spec_early_cutoff_with {dat_hash, file_hashes, skip_loaded} root (spec : Wor
    cover a file (a light hydrate's records come before the action root's,
    which may still describe an earlier copy); a file none covers is
    hashed. *)
-fun resident_hashes records =
+fun resident_hashes snapshots =
   let
+    val lookups = map Resident.theory_file_hash snapshots
     fun hash compute path =
-      case List.mapPartial (fn resident => Resident.file_hash resident path) records of
-          hash :: _ => hash
-        | [] => compute path
+      let fun find [] = compute path
+            | find (lookup :: rest) =
+                case lookup path of SOME sha => sha | NONE => find rest
+      in find lookups end
   in
     {dat_hash = hash Storage.hol_dat_hash, file_hashes = map (hash HolbuildHash.file_sha256)}
+  end
+
+fun same_resident_outputs root (spec : WorkerInputs.action_spec) initial installed =
+  let
+    fun hashes (SOME {dat_hash, hashes = [sig_hash, sml_hash, ui_hash, uo_hash], ...} : Resident.theory option) =
+          SOME (dat_hash, sig_hash, sml_hash, ui_hash, uo_hash)
+      | hashes _ = NONE
+    fun same {stem, target = _, key = _} =
+      let val path = Base.in_root root stem
+      in
+        case hashes (HolbuildStatus.first_some (fn find => find path) initial) of
+            SOME original => hashes (installed path) = SOME original
+          | NONE => false
+      end
+  in
+    List.all same (#deps spec)
   end
 
 fun earlier_build_key (spec : WorkerInputs.action_spec) text =
@@ -453,7 +479,7 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
     val deps = {libraries = libraries, libs = libs, orders = orders,
                 deps = deps @ (case #context_theory spec of SOME theory => [theory] | NONE => [])}
     val _ = check_cancelled ()
-    val _ = WorkerInputs.hydrate_spec_deps remote root (Resident.empty ()) [] files deps (fn _ => false) false
+    val _ = WorkerInputs.hydrate_spec_deps remote root (Resident.empty ()) [] files deps (fn () => fn _ => false) WorkerInputs.Full
     val _ = check_cancelled ()
     val _ = (Base.ensure_dir output_dir; Base.ensure_dir scratch)
     fun load name =

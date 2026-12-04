@@ -559,23 +559,28 @@ fun fetch_spec_text remote {hash, dst} =
    the action root NAMED, where its files are loaded from.  Returns the
    local cache manifest it restored, what its .uo was generated from, its
    .sig blob's hash and the .sml text written. *)
-fun restore_spec_theory_in remote {files, named} resolver {key, subject, stem, extra_outputs, requested_timeout} =
+fun resolve_under root resolver name = Option.map (fn (stem, order) => (in_root root stem, order)) (resolver name)
+
+fun theory_uo resolve path metadata = generated_theory_loads resolve metadata @ [path ^ ".sml"]
+
+fun restore_spec_theory_using preferred remote {files, named} resolver
+                              {key, subject, stem, extra_outputs, requested_timeout} =
   let
     val cache = cache_root ()
     val entry =
-      checked_cache_entry false
+      checked_cache_entry_with (Option.map (fn text => (remote, text)) preferred) false
         {root = cache, input_key = key, subject = subject,
          expected_extra_outputs = extra_outputs,
          requested_timeout = requested_timeout, require_trace = false}
     val manifest_text = #manifest_text entry
-    fun resolve name = Option.map (fn (s, order) => (in_root named s, order)) (resolver name)
+    val resolve = resolve_under named resolver
     val stem_path = in_root files stem
     val written = ref {parents = [] : string list, mldeps = [] : string list}
     fun write_manifests metadata =
       (written := metadata;
        write_root_object_manifest (stem_path ^ ".ui") [in_root named stem ^ ".sig"];
        write_root_object_manifest (stem_path ^ ".uo")
-         (generated_theory_loads resolve metadata @ [in_root named stem ^ ".sml"]))
+         (theory_uo resolve (in_root named stem) metadata))
     val {sml_text, ...} =
       install_cache_entry
         {copy = fn hash => fn dst => fetch_spec_blob remote {hash = hash, dst = dst},
@@ -598,6 +603,8 @@ fun restore_spec_theory_in remote {files, named} resolver {key, subject, stem, e
     {manifest_text = manifest_text, metadata = !written,
      sig_hash = #sig_hash (#blobs entry), sml_text = sml_text}
   end
+
+val restore_spec_theory_in = restore_spec_theory_using NONE
 
 fun restore_spec_theory remote root = restore_spec_theory_in remote {files = root, named = root}
 
@@ -681,6 +688,30 @@ structure Resident = HolbuildActionResident
 
 val theory_suffixes = [".sig", ".sml", ".dat", ".tr.gz", ".ui", ".uo"]
 
+type manifest_hints = (string, string) Binarymap.dict
+type light_hydration = {records : Resident.t, hints : manifest_hints}
+datatype hydration = Light | Install of manifest_hints | Full
+
+fun resident_manifests root (spec : spec_deps) (lookups : (string -> Resident.theory option) list) =
+  let
+    val resolve = resolve_under root (spec_resolver spec)
+    val stems = Binaryset.addList (Binaryset.empty String.compare, map (in_root root o #stem) (#deps spec))
+    fun lines path suffix render =
+      let val stem = drop_suffix suffix path
+          fun lookup [] = NONE
+            | lookup (find :: rest) =
+                case find stem of SOME record => SOME (render stem record) | NONE => lookup rest
+      in
+        if Binaryset.member (stems, stem) then lookup lookups else NONE
+      end
+  in
+    fn path =>
+      if has_suffix ".ui" path then lines path ".ui" (fn stem => fn _ => [stem ^ ".sig"])
+      else if has_suffix ".uo" path then
+        lines path ".uo" (fn stem => fn {parents, mldeps, ...} => theory_uo resolve stem {parents = parents, mldeps = mldeps})
+      else NONE
+  end
+
 (* Removes what an entry of the action root's records stands for, and the
    directories that leaves empty, which a cold root wouldn't have. *)
 (* The files an entry of the action root's records stands for, its extra
@@ -734,8 +765,9 @@ fun remove_resident root (entry as (_, kind)) =
    cutoff and the parent checks; or, when one's .dat hash isn't known
    without its .dat, all are installed and NONE returned, as it is without
    LIGHT. *)
-fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) direct light =
+fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) direct mode =
   let
+    val light = case mode of Light => true | _ => false
     val cache = cache_root ()
     fun library {path, sha256, ...} = {hash = sha256, dst = in_root root path}
     (* A path listed twice gets its last hash, as fetching in order would
@@ -768,8 +800,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
         else (ensure_parent path; write_root_object_manifest path lines; Resident.put resident path (Resident.Manifest sha))
       end
     val resolver = spec_resolver spec
-    fun resolve name = Option.map (fn (s, order) => (in_root root s, order)) (resolver name)
-    fun uo_lines stem metadata = generated_theory_loads resolve metadata @ [in_root root stem ^ ".sml"]
+    val uo_lines = theory_uo (resolve_under root resolver)
     (* The hashes of the cache manifests the kept dependencies came from, by
        the manifests' stat: holbuild's stat cache never returns a source's
        hash from its stat, as a same-size write in one timestamp tick can
@@ -779,33 +810,32 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
        a second, so any later replacement shows in the stat. *)
     val manifest_stats_file = Path.concat (cache, "action-manifest-stats")
     val scan_ns = Time.toNanoseconds (Time.now ())
-    val known = ref NONE
-    (* Read when the first check starts; a damaged record only means the
-       manifests are hashed again. *)
+    val stats = ref (NONE : HolbuildStatCache.instance option)
     fun load_known () =
-      if Option.isSome (!known) then ()
-      else known := SOME (!(#entries (HolbuildStatCache.load {path = manifest_stats_file}))
-                          handle _ => HolbuildStatCache.empty_entries ())
-    val seen = HolbuildStatCache.new_instance true (SOME manifest_stats_file) (HolbuildStatCache.empty_entries ())
-    fun see path entry =
-      HolbuildStatCache.with_lock seen (fn () => #entries seen := Binarymap.insert (!(#entries seen), path, entry))
-    fun trusted path entry =
+      case !stats of
+          SOME seen => seen
+        | NONE =>
+            let val seen = HolbuildStatCache.load {path = manifest_stats_file}
+                           handle _ => HolbuildStatCache.new_instance true (SOME manifest_stats_file)
+                                         (HolbuildStatCache.empty_entries ())
+            in stats := SOME seen; seen end
+    fun see seen path entry =
       HolbuildStatCache.with_lock seen (fn () =>
         (#entries seen := Binarymap.insert (!(#entries seen), path, entry);
-         #hits seen := !(#hits seen) + 1))
-    fun source_sha key =
+         #recomputes seen := !(#recomputes seen) + 1))
+    fun source_sha seen known key hit =
       let val path = HolbuildCache.action_manifest cache key
       in
         case HolbuildStatCache.stat_ident path of
             NONE => NONE
           | SOME ident =>
-              case Option.mapPartial (fn entries => Binarymap.peek (entries, path)) (!known) of
-                  SOME (entry as (recorded, hash)) =>
-                    if HolbuildStatCache.same_ident (recorded, ident) then (trusted path entry; SOME hash)
-                    else hash_manifest key path ident
-                | NONE => hash_manifest key path ident
+              case Binarymap.peek (known, path) of
+                  SOME (recorded, hash) =>
+                    if HolbuildStatCache.same_ident (recorded, ident) then (hit := true; SOME hash)
+                    else hash_manifest seen key path ident
+                | NONE => hash_manifest seen key path ident
       end
-    and hash_manifest key path ident =
+    and hash_manifest seen key path ident =
       Option.map
         (fn text =>
             let val hash = HolbuildHash.string_sha256 text
@@ -813,7 +843,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
               case HolbuildStatCache.stat_ident path of
                   SOME after =>
                     if HolbuildStatCache.same_ident (ident, after) andalso not (HolbuildPlanRecord.racy_at scan_ns ident)
-                    then see path (ident, hash)
+                    then see seen path (ident, hash)
                     else ()
                 | NONE => ();
               hash
@@ -821,34 +851,28 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
         (HolbuildCache.get_action cache key)
     (* A dependency installed from the local cache's current entry for its
        key, with the .uo this spec would write, stays. *)
-    fun kept {target, stem, key} =
-      let val path = in_root root stem
-      in
-        case Resident.theory resident path of
-            SOME {target = t, key = k, source, parents, mldeps, ...} =>
-              t = target andalso k = key andalso source_sha key = SOME source andalso
-              Resident.file_hash resident (path ^ ".uo") =
-                SOME (HolbuildHash.string_sha256 (manifest_text (uo_lines stem {parents = parents, mldeps = mldeps}))) andalso
-              present (List.concat (map (fn suffix => objects (path ^ suffix)) [".sig", ".sml", ".dat", ".ui", ".uo"])) andalso
-              (Resident.want resident path; true)
-          | NONE => false
+    fun kept seen known hit (path, key, source, parents, mldeps, uo) =
+      source_sha seen known key hit = SOME source andalso
+      uo = HolbuildHash.string_sha256 (manifest_text (uo_lines path {parents = parents, mldeps = mldeps})) andalso
+      let val remapped = hfs_remapped_path path
+      in present (List.concat (map (fn suffix => [path ^ suffix, remapped ^ suffix]) [".sig", ".sml", ".dat", ".ui", ".uo"]))
       end
     fun remove_old {stem, ...} =
       let val path = in_root root stem
       in Option.app (fn entry => remove_resident root (path, entry)) (Resident.find resident path) end
-    fun install {target, stem, key} =
+    fun install hint {target, stem, key} =
       let
         val path = in_root root stem
         val _ = ensure_parent path
         val {manifest_text = source_text, metadata = metadata as {parents, mldeps}, sig_hash, sml_text} =
-          restore_spec_theory remote root resolver
+          restore_spec_theory_using (hint key) remote {files = root, named = root} resolver
             {key = key, subject = target, stem = stem, extra_outputs = NONE, requested_timeout = NONE}
         (* Those of Resident.hashed_suffixes: the .sml has its .dat path
            written in, and the .ui and .uo are the manifests just written. *)
         val hashes =
           [sig_hash, HolbuildHash.string_sha256 sml_text,
            HolbuildHash.string_sha256 (manifest_text [path ^ ".sig"]),
-           HolbuildHash.string_sha256 (manifest_text (uo_lines stem metadata))]
+           HolbuildHash.string_sha256 (manifest_text (uo_lines path metadata))]
       in
         Resident.put resident path
           (Resident.Theory {target = target, key = key, source = HolbuildHash.string_sha256 source_text,
@@ -880,38 +904,63 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
                                   if null rest then msg else msg ^ " (and " ^ Int.toString (length rest) ^ " more)")
       end
     fun stale_deps () =
-      let val checks = map (fn dep => (dep, ref false)) (#deps spec)
-      in
-        hydrate_step "hydcheck" (fn () =>
-          (load_known (); transfer_all (fn (dep, stale) => stale := not (restorable kept dep)) checks));
-        map #1 (List.filter (! o #2) checks)
-      end
+      hydrate_step "hydcheck" (fn () =>
+        let
+          val find = Resident.snapshot resident
+          fun candidate {target, stem, key} =
+            let val path = in_root root stem
+            in
+              case find path of
+                  SOME {target = t, key = k, source, parents, mldeps, hashes = [_, _, _, uo], ...} =>
+                    if t = target andalso k = key then SOME (path, key, source, parents, mldeps, uo) else NONE
+                | _ => NONE
+            end
+          val checks = map (fn dep => (dep, candidate dep, ref false, ref false)) (#deps spec)
+          fun collect ((dep, _, keep, hit), (stale, hits)) =
+            (if !keep then stale else dep :: stale, if !hit then hits + 1 else hits)
+        in
+          if List.exists (Option.isSome o #2) checks then
+            let
+              val seen = load_known ()
+              val known = !(#entries seen)
+              fun check (dep, candidate, keep, hit) =
+                case candidate of
+                    SOME input => keep := restorable (fn _ => kept seen known hit input) dep
+                  | NONE => ()
+              val _ = transfer_all check checks
+              val (stale, hits) = List.foldr collect ([], 0) checks
+            in
+              hydrate_count "hydstatn" hits;
+              stale
+            end
+          else #deps spec
+        end)
     (* Remove old copies before parallel installs. Removing one may prune an empty parent directory. *)
-    fun restore_deps_now () =
+    fun restore_deps_now hint =
       let val stale = stale_deps ()
       in
-        hydrate_count "hydstatn" (HolbuildStatCache.with_lock seen (fn () => !(#hits seen) before #hits seen := 0));
         hydrate_count "hydinstn" (length stale);
         hydrate_step "hydinst" (fn () =>
           (List.app (restorable remove_old) stale;
-           restorable_all install stale))
+           restorable_all (install hint) stale))
       end
     (* The dependencies whose .dat doesn't fit their parents', from the records. *)
     fun misfits () =
       hydrate_step "hydmisfit" (fn () =>
         let
           val by_name = deps_by_parent_name spec
-          fun dat_hash stem = Option.map #dat_hash (Resident.theory resident (in_root root stem))
+          val find = Resident.snapshot resident
+          fun dat_hash stem = Option.map #dat_hash (find (in_root root stem))
         in
           List.filter
             (fn {stem, ...} =>
                 not (parent_hashes_match by_name dat_hash
-                       (case Resident.theory resident (in_root root stem) of
+                       (case find (in_root root stem) of
                             SOME {dat_parents, ...} => dat_parents
                           | NONE => raise Error ("no record of dependency " ^ stem))))
             (#deps spec)
         end)
-    fun restore_deps () = hydrate_step "hyddeps" restore_deps_now
+    fun restore_deps hint = hydrate_step "hyddeps" (fn () => restore_deps_now hint)
     (* Kept local copies are trusted by their records here: the install
        (install_light) checks them against the remote's entries, and its
        records against these. *)
@@ -920,12 +969,12 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
         val stale = stale_deps ()
         val records = Resident.empty ()
         val unknown = ref false
-        val manifests = ref (Binarymap.mkDict String.compare)
-        val manifests_lock = Mutex.mutex ()
-        fun add_manifest (file, lines) =
-          (Mutex.lock manifests_lock;
-           manifests := Binarymap.insert (!manifests, file, lines);
-           Mutex.unlock manifests_lock)
+        val hints = ref (Binarymap.mkDict String.compare)
+        val hints_lock = Mutex.mutex ()
+        fun remember key text =
+          (Mutex.lock hints_lock;
+           hints := Binarymap.insert (!hints, key, text);
+           Mutex.unlock hints_lock)
         fun record {target, stem, key} =
           let
             val path = in_root root stem
@@ -936,7 +985,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
                   SOME text => text
                 | NONE =>
                     case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key) of
-                        SOME text => text
+                        SOME text => (remember key text; text)
                       | NONE => raise Error ("cache entry " ^ key ^ " not found")
             (* As checked_cache_entry does, a manifest with a transient stage
                mldep is dropped, so a retry finds the remote's entry. *)
@@ -956,31 +1005,29 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
               handle e as ActionFailed (InputMissing _, _) =>
                 (ignore (drop_cache_manifest_if_unchanged cache key source_text); raise e)
             val ui = [path ^ ".sig"]
-            val uo = uo_lines stem {parents = parents, mldeps = mldeps}
+            val uo = uo_lines path {parents = parents, mldeps = mldeps}
           in
             case theory_sml_hash_literal sml_text of
                 NONE => unknown := true
               | SOME dat_hash =>
-                  (Resident.put records path
+                  Resident.put records path
                      (Resident.Theory {target = target, key = key, source = HolbuildHash.string_sha256 source_text,
                                        parents = parents, mldeps = mldeps, dat_hash = dat_hash, dat_parents = [],
                                        hashes = [sig_hash, HolbuildHash.string_sha256 sml_text,
                                                  HolbuildHash.string_sha256 (manifest_text ui),
-                                                 HolbuildHash.string_sha256 (manifest_text uo)]});
-                   add_manifest (path ^ ".ui", ui);
-                   add_manifest (path ^ ".uo", uo))
+                                                 HolbuildHash.string_sha256 (manifest_text uo)]})
           end
-        fun manifest file = Binarymap.peek (!manifests, file)
       in
         hydrate_count "hydlightn" (length stale);
         List.app (fn dep as {stem, ...} =>
                     (restorable remove_old dep; Resident.forget resident (in_root root stem)))
                  stale;
         hydrate_step "hydlight" (fn () => restorable_all record stale);
-        if !unknown then NONE else SOME {records = records, manifest = manifest}
+        (if !unknown then NONE else SOME records, !hints)
       end
     fun refresh revalidate wanted =
-      hydrate_step "hydstale" (fn () => drop_stale_dep_copies revalidate remote spec wanted) andalso (restore_deps (); true)
+      hydrate_step "hydstale" (fn () => drop_stale_dep_copies revalidate remote spec wanted) andalso
+      (restore_deps (fn _ => NONE); true)
     (* A light hydrate leaves what earlier actions installed in place: the
        resumed HOL reads none of it, and install_light prunes. *)
     fun prune () =
@@ -1007,18 +1054,27 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
          List.app write_lib (#libs spec)))
     (* Every path an item writes: two items sharing one would let a kept
        item stand for files another replaced or removed. *)
-    fun theory_files stem = List.concat (map (fn suffix => objects (in_root root stem ^ suffix)) theory_suffixes)
+    fun claim (path, seen) =
+      if Binaryset.member (seen, path) then reject_spec ("two items of the spec write " ^ path)
+      else Binaryset.add (seen, path)
+    fun claim_stem (stem, seen) =
+      List.foldl (fn (path, stems) =>
+                    if Binaryset.member (stems, path) then reject_spec ("two items of the spec write " ^ path ^ ".sig")
+                    else Binaryset.add (stems, path))
+                 seen (objects (in_root root stem))
     val written =
       map #dst files @
       List.concat (map (fn {stem, suffix, ...} => objects (in_root root (stem ^ suffix))) (#libs spec))
-    val claims =
-      written @
-      List.concat (map (theory_files o #stem) (#deps spec) @ map (theory_files o #1) scratch)
+    val theory_stems =
+      List.foldl claim_stem (Binaryset.empty String.compare) (map #stem (#deps spec) @ map #1 scratch)
+    fun claim_file (path, seen) =
+      case List.find (fn suffix => has_suffix suffix path) theory_suffixes of
+          SOME suffix =>
+            if Binaryset.member (theory_stems, drop_suffix suffix path)
+            then reject_spec ("two items of the spec write " ^ path) else claim (path, seen)
+        | NONE => claim (path, seen)
     val _ =
-      List.foldl (fn (path, seen) =>
-                    if Binaryset.member (seen, path) then reject_spec ("two items of the spec write " ^ path)
-                    else Binaryset.add (seen, path))
-                 (Binaryset.empty String.compare) claims
+      List.foldl claim_file (Binaryset.empty String.compare) written
     (* A light hydrate keeps what it doesn't want, but not where it would
        stand in the way of a file it writes before HOL: at it, at a
        directory above it, or under it.  Dependencies are written only by
@@ -1039,9 +1095,9 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
   in
     Resident.discard resident;
     Resident.start resident;
-    List.app (fn {dst, ...} => Resident.want resident dst) files;
-    List.app (fn {stem, suffix, ...} => Resident.want resident (in_root root (stem ^ suffix))) (#libs spec);
-    List.app (fn {stem, ...} => Resident.want resident (in_root root stem)) (#deps spec);
+    Resident.want_all resident
+      (map #dst files @ map (fn {stem, suffix, ...} => in_root root (stem ^ suffix)) (#libs spec) @
+       map (in_root root o #stem) (#deps spec));
     List.app (fn (stem, key) =>
                 let val path = in_root root stem
                 in remove_resident root (path, getOpt (Resident.find resident path, Resident.Scratch key));
@@ -1051,14 +1107,18 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
     if light then clear_conflicts () else prune ();
     write_files ();
     let
-      val light_records = if light then hydrate_step "hyddeps" light_deps_now else NONE
+      val (records, hints) =
+        case mode of
+            Light => hydrate_step "hyddeps" light_deps_now
+          | Install hints => (NONE, hints)
+          | Full => (NONE, Binarymap.mkDict String.compare)
     in
-    if Option.isSome light_records then () else
+    if Option.isSome records then () else
     (* The prune may remove an earlier entry that shared a path the files
        were just written to. *)
     ((if light then (prune (); write_files ()) else ());
-    restore_deps ();
-    ignore (refresh false direct);
+    restore_deps (fn key => Binarymap.peek (hints, key));
+    ignore (refresh false (direct ()));
     case misfits () of
         [] => ()
       | first =>
@@ -1073,8 +1133,10 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
                                     (if null rest then "" else " (and " ^ Int.toString (length rest) ^ " more)")));
     Resident.save resident;
     (* A stale or missing record only means a manifest is hashed again. *)
-    hydrate_step "hydcheck" (fn () => HolbuildStatCache.flush seen handle _ => ());
-    light_records
+    Option.app (fn seen =>
+        if !(#recomputes seen) = 0 then ()
+        else hydrate_step "hydcheck" (fn () => HolbuildStatCache.flush seen handle _ => ())) (!stats);
+    Option.map (fn records => {records = records, hints = hints} : light_hydration) records
     end
   end
 
@@ -1083,28 +1145,35 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
    has a manifest for each), the ones those load. *)
 fun spec_loaded_stems (spec : action_spec) =
   let
+    val libs =
+      List.foldr (fn ({stem, loads, ...}, dict) =>
+                    Binarymap.insert (dict, stem,
+                      List.filter (CharVector.exists (fn c => c = #"/")) loads @
+                      getOpt (Binarymap.peek (dict, stem), [])))
+                 (Binarymap.mkDict String.compare) (#libs spec)
     fun visit (stem, seen) =
-      if List.exists (fn s => s = stem) seen then seen
-      else
-        List.foldl visit (stem :: seen)
-          (List.concat (map (fn {loads, ...} => List.filter (CharVector.exists (fn c => c = #"/")) loads)
-                            (List.filter (fn lib => #stem lib = stem) (#libs spec))))
+      if Binaryset.member (seen, stem) then seen
+      else List.foldl visit (Binaryset.add (seen, stem)) (getOpt (Binarymap.peek (libs, stem), []))
   in
-    List.foldl visit [] (List.mapPartial (fn LoadObject stem => SOME stem | _ => NONE) (#loads spec))
+    List.foldl visit (Binaryset.empty String.compare)
+      (List.mapPartial (fn LoadObject stem => SOME stem | _ => NONE) (#loads spec))
   end
+
+fun spec_direct_dep spec =
+  let val loaded = spec_loaded_stems spec
+  in fn {stem, target = _, key = _} => Binaryset.member (loaded, stem) end
 
 (* The stem of the action's own outputs, with its key, for hydrate_spec_deps. *)
 fun own_scratch (spec : action_spec) = (drop_suffix ".dat" (#data_path (#outputs spec)), #input_key spec)
 
-fun hydrate_action_root remote root resident (spec : action_spec) light =
+fun hydrate_action_root remote root resident (spec : action_spec) mode =
   let
     val package = #package spec
     fun file {path, sha256, ...} = {hash = sha256, dst = in_root root (action_source_path package path)}
   in
     hydrate_spec_deps remote root resident [own_scratch spec]
       (map file (#source spec :: #inputs spec)) (theory_spec_deps spec)
-      (fn {stem, ...} => List.exists (fn loaded => loaded = stem) (spec_loaded_stems spec))
-      light
+      (fn () => spec_direct_dep spec) mode
   end
 
 (* Whether the remote holds an entry for the action that its restore would
