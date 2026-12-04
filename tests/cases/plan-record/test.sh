@@ -71,6 +71,28 @@ expect_plan() {
   fi
 }
 
+expect_plan_with_racy_file() {
+  local expected=$1 dir=$2 file=$3
+  shift 3
+  local gate=$tmpdir/racy-gate prior=/dev/null
+  # Opening the pipe waits for planning to start. Touch before closing
+  # it so the planner records the new stamp, even if it started late.
+  if [[ -d "$dir/.holbuild/plan" ]]; then
+    local records=("$dir"/.holbuild/plan/*)
+    gate=${records[0]}
+    prior=$tmpdir/prior-plan
+    mv "$gate" "$prior"
+  else
+    local -x HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE=$gate
+  fi
+  mkfifo "$gate"
+  expect_plan "$expected" "$dir" "$@" &
+  local planning=$!
+  timeout 120 bash -ec 'exec > "$1"; touch "$2"; cat "$3"' _ "$gate" "$file" "$prior" ||
+    { echo "the planner did not complete the rendezvous at $gate" >&2; exit 1; }
+  wait "$planning"
+}
+
 recorded_project() {
   local dir=$1
   make_project "$@"
@@ -97,10 +119,7 @@ noop() {
 racy_entries_are_rehashed() {
   local p=$tmpdir/racy
   make_project "$p"
-  touch "$p/src/Lib.sml"
-  expect_plan "full (no plan record" "$p"
-  # Lib.sml was recorded within a second of its change: its stat proves
-  # nothing, so the next build hashes it again.
+  expect_plan_with_racy_file "full (no plan record" "$p" "$p/src/Lib.sml"
   expect_plan "from record (1 files rehashed, 0 keys changed)" "$p"
 }
 
@@ -127,8 +146,7 @@ mention_added() {
   local p=$tmpdir/mention-added
   recorded_project "$p"
   sed -i 's/^open BTheory;/open BTheory ATheory;/' "$p/src/CScript.sml"
-  expect_plan "from record (1 files rehashed, 2 keys changed, dependencies re-resolved)" "$p"
-  # CScript.sml changed within a second of that build, so it is hashed again.
+  expect_plan_with_racy_file "from record (1 files rehashed, 2 keys changed, dependencies re-resolved)" "$p" "$p/src/CScript.sml"
   expect_plan "from record (1 files rehashed, 0 keys changed)" "$p"
 }
 
@@ -136,7 +154,7 @@ mention_removed() {
   local p=$tmpdir/mention-removed
   recorded_project "$p"
   sed -i 's/^open BTheory;//' "$p/src/CScript.sml"
-  expect_plan "from record (1 files rehashed, 2 keys changed, dependencies re-resolved)" "$p"
+  expect_plan_with_racy_file "from record (1 files rehashed, 2 keys changed, dependencies re-resolved)" "$p" "$p/src/CScript.sml"
   expect_plan "from record (1 files rehashed, 0 keys changed)" "$p"
 }
 
@@ -146,7 +164,7 @@ mention_selects_source() {
   make_project "$p"
   expect_plan "full (no plan record for these inputs)" "$p" CTheory
   echo 'val _ = Lib.x;' >> "$p/src/CScript.sml"
-  expect_plan "from record (1 files rehashed, 2 keys changed, dependencies re-resolved)" "$p" CTheory
+  expect_plan_with_racy_file "from record (1 files rehashed, 2 keys changed, dependencies re-resolved)" "$p" "$p/src/CScript.sml" CTheory
   expect_plan "from record (1 files rehashed, 0 keys changed)" "$p" CTheory
 }
 
@@ -415,9 +433,8 @@ deep_downstream_edit() {
   local p=$tmpdir/deep
   recorded_project "$p"
   printf '\n(* comment *)\n' >> "$p/src/AScript.sml"
-  expect_plan "from record (1 files rehashed, 4 keys changed)" "$p"
-  # That build recorded AScript.sml within a second of its change, so the
-  # next one hashes it again; once it has aged, the stat suffices.
+  expect_plan_with_racy_file "from record (1 files rehashed, 4 keys changed)" "$p" "$p/src/AScript.sml"
+  # After rehashing the aged file, its recorded stamp can be reused.
   sleep 1.1
   expect_plan "from record (1 files rehashed, 0 keys changed)" "$p"
   expect_plan "from record (0 files rehashed, 0 keys changed)" "$p"
