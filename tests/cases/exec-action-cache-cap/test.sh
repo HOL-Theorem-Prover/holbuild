@@ -279,6 +279,7 @@ sparse "$cache3/blobs/$young" 1
 sparse "$cache3/blobs/$referenced" 2
 mkdir -p "$cache3/actions/newer"
 printf 'blob dat %s\n' "$referenced" > "$cache3/actions/newer/manifest"
+at 2000 "$cache3/actions/newer/manifest"
 python3 - "$cache3/blobs/$young" <<'YOUNG'
 import os, sys, time
 when = time.time() - 10

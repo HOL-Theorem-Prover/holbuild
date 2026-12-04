@@ -530,7 +530,6 @@ fun fetch_spec_blob remote {hash, dst} =
           HolbuildCacheBackend.Hit =>
             (case HolbuildCache.publish_blob cache {hash = hash, src = dst} of
                  HolbuildCacheBackend.Conflict msg => warn ("could not keep blob " ^ hash ^ ": " ^ msg)
-               | HolbuildCacheBackend.AlreadyPresent => HolbuildCache.touch (HolbuildCache.blob_path cache hash)
                | _ => ())
         | HolbuildCacheBackend.Miss => raise ActionFailed (InputMissing ["blob " ^ hash], "blob " ^ hash ^ " is not in the cache")
         | HolbuildCacheBackend.Corrupt msg => raise action_failed InternalFailure ("cannot fetch blob " ^ hash ^ ": " ^ msg)

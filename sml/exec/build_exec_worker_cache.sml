@@ -59,6 +59,7 @@ fun toolchain_cache_families () =
 fun local_cache_families cache =
   let
     val scanned_at = HolbuildCache.action_inventory_time cache
+    val action_cutoff_ns = Time.toNanoseconds (Time.now ()) - 1000000000
     val blobs_dir = HolbuildCache.blobs_dir cache
     fun entry_stamp dir =
       case Stat.stat_ident (HolbuildCache.manifest_path dir) of
@@ -93,9 +94,12 @@ fun local_cache_families cache =
               (fn freed => freed + evict_blobs (List.concat (map release (Redblackset.listItems blobs))))
               (evict_path HolbuildRemoveTree.remove dir)
         fun evict () =
-          case HolbuildCache.with_action_publish_lock cache key (SOME o evict_locked) (fn () => NONE) of
-              NONE => NONE
-            | SOME result => (ignore (HolbuildCache.remove_unheld_action_lock cache key); result)
+          (* An in-place refresh in the same timestamp tick may keep its stamp. *)
+          if mtime_ns >= action_cutoff_ns then NONE
+          else
+            case HolbuildCache.with_action_publish_lock cache key (SOME o evict_locked) (fn () => NONE) of
+                NONE => NONE
+              | SOME result => (ignore (HolbuildCache.remove_unheld_action_lock cache key); result)
       in
         {mtime = Time.fromNanoseconds mtime_ns, evict = evict}
       end

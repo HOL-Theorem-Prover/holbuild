@@ -165,7 +165,7 @@ fun app_manifest_blobs f text =
   List.app (Option.app f o blob_ref) (HolbuildKVCodec.lines text)
 
 fun refresh_mtime path =
-  (FS.setTime (path, NONE); true)
+  (Posix.FileSys.utime (path, NONE); true)
   handle e as OS.SysErr (_, SOME err) => if err = Posix.Error.noent then false else raise e
 
 val action_commit_mutex = Mutex.mutex ()

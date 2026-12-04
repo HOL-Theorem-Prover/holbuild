@@ -49,9 +49,10 @@ PY
 }
 
 wait_for_exec_action_lock_conflict() {
-  local trace=$1 pid=$2
+  local trace=$1 pid=$2 type=${3:-'F_(RDLCK|WRLCK)'}
   for _ in {1..1200}; do
-    [[ -e "$trace" ]] && grep -Eq 'F_SETLK(64)?, .* = -1 (EAGAIN|EACCES)' "$trace" && return 0
+    [[ -e "$trace" ]] &&
+      grep -Eq "F_SETLK(64)?, .*l_type=$type.* = -1 (EAGAIN|EACCES)" "$trace" && return 0
     kill -0 "$pid" 2>/dev/null || return 1
     sleep 0.1
   done

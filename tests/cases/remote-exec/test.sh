@@ -79,9 +79,30 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
   fi
   echo "\$theory" >> "$state/ran"
   status=0
-  env "\${untrusted[@]}" HOLBUILD_CACHE="$tmpdir/worker-cache" "$HOLBUILD_BIN" --remote-cache "$remote_url" "\${heap[@]}" \
-    exec-action "\$spec" --cache-limit-gb 1000 --result "$tmpdir/worker.result" \$share \$pipeline \
-    >> "$tmpdir/worker.log" 2>&1 || status=\$?
+  worker=(env "\${untrusted[@]}" HOLBUILD_CACHE="$tmpdir/worker-cache" "$HOLBUILD_BIN"
+    --remote-cache "$remote_url" "\${heap[@]}" exec-action "\$spec" --cache-limit-gb 1000
+    --result "$tmpdir/worker.result" \$share \$pipeline)
+  if [[ -e "$state/hold-cutoff-lock" && \$theory == rxc:BTheory ]]; then
+    (
+      source "$SCRIPT_DIR/../../lib.sh"
+      source "$SCRIPT_DIR/../../lib/exec_action.sh"
+      trap 'cleanup_pids TERM "\${worker_pid:-}" "\${lock_pid:-}"' EXIT
+      lock="$tmpdir/worker-cache/action-locks/\${key:0:2}/\$key.lock"
+      gate="$tmpdir/cutoff-lock"
+      trace="$tmpdir/cutoff.trace"
+      hold_exec_action_lock "\$lock" exclusive "\$gate" || exit 1
+      strace -f -qq -e trace=fcntl -P "\$lock" -o "\$trace" "\${worker[@]}" &
+      worker_pid=\$!
+      wait_for_exec_action_lock_conflict "\$trace" "\$worker_pid" ||
+        { echo "early-cutoff worker did not wait for the destination lock"; cat "\$trace"; exit 1; }
+      : > "\$gate-release"
+      wait "\$lock_pid"
+      lock_pid=
+      wait "\$worker_pid"
+    ) >> "$tmpdir/worker.log" 2>&1 || status=\$?
+  else
+    "\${worker[@]}" >> "$tmpdir/worker.log" 2>&1 || status=\$?
+  fi
   echo "\$theory \$(grep '^status=' "$tmpdir/worker.result")" >> "$state/results"
   cp "$tmpdir/worker.result" "$state/result-\$key"
   [[ "\$(cat "$state/memory-failure" 2>/dev/null)" != "\$theory" ]] ||
@@ -890,7 +911,11 @@ results built built built
 
 write_cutoff two one
 rm -r "$project/.holbuild/dep"
+if [[ $(uname -s) == Linux ]]; then
+  touch "$state/hold-cutoff-lock"
+fi
 run cutoff-proof 0 build --remote-exec "$coordinator" CTheory
+rm -f "$state/hold-cutoff-lock"
 require_grep "remote workers finished 3 of 3 theories" "$tmpdir/cutoff-proof.log"
 refute_grep "Theory built" "$tmpdir/cutoff-proof.log"
 require_grep "early cutoff: rxc:BTheory reuses" "$tmpdir/worker.log"

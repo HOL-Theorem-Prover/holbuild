@@ -68,3 +68,14 @@ val _ = Cache.with_action_publish_lock_wait cache "next" (fn () =>
   Cache.write_action_repair cache repair {key = "next", text = text});
 val _ = if Cache.verify_blob cache hash andalso Cache.get_action cache "next" = SOME text then ()
         else raise Fail "the repaired blob or its new manifest is missing";
+
+val next_manifest = Cache.action_manifest cache "next";
+val racy_time = Time.+ (Time.now (), Time.fromSeconds 10);
+val _ = FS.setTime (next_manifest, SOME racy_time);
+val tick = FS.modTime next_manifest;
+val (families, _) = HolbuildBuildExecWorkerCache.local_cache_families cache;
+val [racy] = List.filter (fn family => #mtime family = tick) families;
+val _ =
+  if Option.isSome (#evict racy ()) orelse not (Cache.path_exists next_manifest)
+  then raise Fail "eviction removed a manifest with a racy timestamp"
+  else ();
