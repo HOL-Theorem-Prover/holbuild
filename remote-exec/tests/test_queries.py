@@ -190,7 +190,8 @@ async def insert(
     await connection.execute(
         sa.text(
             "INSERT INTO leases (attempt_token, batch_id, input_key, worker, expires_at) "
-            "SELECT gen_random_uuid(), :id, k, 'w', now() + interval '1 hour' FROM unnest(CAST(:keys AS text[])) k"
+            "SELECT gen_random_uuid(), :id, k, 'worker-' || k, now() + interval '1 hour' "
+            "FROM unnest(CAST(:keys AS text[])) k"
         ),
         {"id": batch_id, "keys": [key(i, build) for i, state in enumerate(arrival.state) if state == "running"]},
     )
@@ -571,8 +572,11 @@ STATEMENTS = [
     Statement("UPDATE actions SET attempts = attempts - 1, interruptions = interruptions + 1 WHERE", lease, 10_000),
     Statement("UPDATE actions SET attempts = attempts - 1 WHERE", lease, 10_000),
     # leases a worker never got
-    # No index on the worker: it reads the leases, one per running action.
-    Statement(sql.UNHELD_LEASES, lambda f: {"worker": "w9", "held": None, "before": datetime.now(UTC)}, 1_200),
+    Statement(
+        sql.UNHELD_LEASES,
+        lambda f: {"worker": "worker-" + f.arrival.keys("running")[0], "held": None, "before": datetime.now(UTC)},
+        8,
+    ),
     Statement(
         "DELETE FROM leases WHERE attempt_token = :token AND expires_at > now() RETURNING input_key, worker",
         lambda f: {"token": f.token},

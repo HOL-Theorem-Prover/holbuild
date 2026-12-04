@@ -1283,6 +1283,10 @@ coordinator and use this image to run `alembic downgrade 0015` first. This
 drops only the diagnostic columns and the index; result and scheduling state
 are kept.
 
+Migration `0017` builds an index on `leases(worker)` concurrently for idle
+claims and heartbeats. To start an older image whose migration command
+predates `0017`, run `alembic downgrade 0016` with the new image first.
+
 ## Local test fleet
 
 `local-fleet` runs a command against a private fleet built from one holbuild

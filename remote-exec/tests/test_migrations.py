@@ -1,4 +1,4 @@
-"""The additive action columns must be usable by, and removable for, the runtime that predates them."""
+"""Additive migrations preserve existing data and can be rolled back."""
 
 import asyncio
 
@@ -27,12 +27,11 @@ async def actions_columns(engine: AsyncEngine) -> set[str]:
         )))
 
 
-async def running_index_valid(engine: AsyncEngine) -> bool | None:
-    """Whether ``batches_running`` is valid; None when it doesn't exist."""
+async def index_valid(engine: AsyncEngine, name: str) -> bool | None:
     async with engine.connect() as connection:
         return await connection.scalar(sa.text(
-            "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'batches_running'"
-        ))
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:name)"
+        ), {"name": name})
 
 
 async def version(engine: AsyncEngine) -> str:
@@ -46,11 +45,11 @@ async def test_action_column_baseline_preserves_existing_actions_and_downgrades(
     await asyncio.to_thread(migrate, remote_exec_engine, "0015", downgrade=True)
     try:
         batch_id = await submit(http, ["a"])
-        await asyncio.to_thread(migrate, remote_exec_engine, "head")
-        await asyncio.to_thread(migrate, remote_exec_engine, "head")
+        await asyncio.to_thread(migrate, remote_exec_engine, "0016")
+        await asyncio.to_thread(migrate, remote_exec_engine, "0016")
         assert await version(remote_exec_engine) == "0016"
         assert NEW_COLUMNS <= await actions_columns(remote_exec_engine)
-        assert await running_index_valid(remote_exec_engine) is True
+        assert await index_valid(remote_exec_engine, "batches_running") is True
         async with remote_exec_engine.connect() as connection:
             row = (await connection.execute(sa.text("SELECT finished_at, worker FROM actions"))).one()
         assert tuple(row) == (None, None)
@@ -63,9 +62,26 @@ async def test_action_column_baseline_preserves_existing_actions_and_downgrades(
         await asyncio.to_thread(migrate, remote_exec_engine, "0015", downgrade=True)
         assert await version(remote_exec_engine) == "0015"
         assert not NEW_COLUMNS & await actions_columns(remote_exec_engine)
-        assert await running_index_valid(remote_exec_engine) is None
+        assert await index_valid(remote_exec_engine, "batches_running") is None
         # This coordinator reads the dropped columns, so the older one's view is checked in the database.
         async with remote_exec_engine.connect() as connection:
             assert await connection.scalar(sa.text("SELECT state FROM actions")) == "done"
+    finally:
+        await asyncio.to_thread(migrate, remote_exec_engine, "head")
+
+
+async def test_worker_lease_index_can_be_added_and_removed(remote_exec_engine: AsyncEngine) -> None:
+    await asyncio.to_thread(migrate, remote_exec_engine, "0016", downgrade=True)
+    try:
+        assert await index_valid(remote_exec_engine, "leases_worker") is None
+        # A previous attempt can leave the index without recording the revision.
+        async with remote_exec_engine.begin() as connection:
+            await connection.execute(sa.text("CREATE INDEX leases_worker ON leases (worker)"))
+        await asyncio.to_thread(migrate, remote_exec_engine, "0017")
+        assert await version(remote_exec_engine) == "0017"
+        assert await index_valid(remote_exec_engine, "leases_worker") is True
+        await asyncio.to_thread(migrate, remote_exec_engine, "0016", downgrade=True)
+        assert await version(remote_exec_engine) == "0016"
+        assert await index_valid(remote_exec_engine, "leases_worker") is None
     finally:
         await asyncio.to_thread(migrate, remote_exec_engine, "head")

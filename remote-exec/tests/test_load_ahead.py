@@ -37,7 +37,7 @@ from helpers import (
 
 from remote_exec import coordinator as coordinator_module
 from remote_exec.coordinator import sql
-from remote_exec.coordinator import CLAIM_RECHECK_SECONDS, Coordinator, RankEntry, Ranking, _claim_rank
+from remote_exec.coordinator import CLAIM_RECHECK_SECONDS, Coordinator, RankEntry, Ranking, Wake, _claim_rank
 
 
 async def claim_ahead(
@@ -1109,7 +1109,7 @@ async def test_a_better_ranked_waiter_that_cant_claim_ahead_leaves_the_claims_ah
 
     # A change that may make actions claimable ahead wakes the claim that can take them.
     coordinator._ahead_changed()
-    assert not plain.done() and capable.result() == ("standard", True, None, None)
+    assert not plain.done() and capable.result() == Wake("standard", True)
     claimed = await coordinator.claim(["high", "standard"], "burst", host_id="host-c", ahead=True)
     assert claimed is not None and claimed.theory == "pkg:b"
 
