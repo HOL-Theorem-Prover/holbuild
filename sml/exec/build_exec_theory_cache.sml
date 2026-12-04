@@ -933,7 +933,7 @@ fun publish_cache_manifest root cache_key subject staged_sig published_sml stage
       | NONE => write_manifest manifest
   end
 
-(* exec-action disables this and publishes after checking the entry itself. *)
+(* exec-action needs a local entry even if a sweep holds the publish lock. *)
 val publish_builds_remotely = ref true
 
 fun publish_theory_cache subject input_key proof_timeout staged_sig published_sml staged_dat
@@ -945,10 +945,11 @@ fun publish_theory_cache subject input_key proof_timeout staged_sig published_sm
     fun publish () =
       publish_cache_manifest root input_key subject staged_sig published_sml staged_dat staged_trace
                              staged_extras parents cache_mldeps proof_timeout
-    fun skip_locked_publish () = ()
   in
-    (HolbuildCache.with_action_publish_lock root input_key publish skip_locked_publish;
-     if !publish_builds_remotely then publish_remote_cache_key_if_usable root input_key else ())
+    (if !publish_builds_remotely then
+       (HolbuildCache.with_action_publish_lock root input_key publish (fn () => ());
+        publish_remote_cache_key_if_usable root input_key)
+     else HolbuildCache.with_action_publish_lock_wait root input_key publish)
     handle e => Base.warn ("could not publish cache entry: " ^ General.exnMessage e)
   end
 

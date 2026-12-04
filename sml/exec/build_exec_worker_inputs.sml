@@ -1203,14 +1203,6 @@ fun remote_entry_lost_blob remote entry =
   not (List.all (fn sha => HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.blob_served remote sha))
                 (HolbuildCacheTransfer.unique_blobs entry))
 
-(* Uploads every blob of the local entry for the action, raising if one fails
-   (the build's own publish only warns), then puts the action.  A different
-   entry already there is replaced, on each node holding one, when the cache
-   lost one of its blobs; and replaced when it records parents other than the
-   restored ones; and, on each node holding one, when only its .dat differs
-   and its timeout contract is weaker (publish_theory_action); and otherwise
-   left for check_remote_publication to judge.  Returns the entry
-   read after putting a new one, which saves that check a read. *)
 (* Uploads every blob of the local cache entry KEY, raising if one fails,
    and returns the entry. *)
 fun upload_entry_blobs remote key =
@@ -1236,8 +1228,8 @@ fun publish_action_entry remote root (spec : action_spec) =
   let
     val key = #input_key spec
     val manifest = upload_entry_blobs remote key
-  in
-    #2 (publish_theory_action true remote
+    val (_, published) =
+        publish_theory_action true remote
           (case HolbuildRemoteCache.get_action remote key of
                SOME resident =>
                  let
@@ -1270,7 +1262,9 @@ fun publish_action_entry remote root (spec : action_spec) =
                    else SOME resident
                  end
              | NONE => NONE)
-          {key = key, text = manifest})
+          {key = key, text = manifest}
+  in
+    (manifest, published)
   end
 
 (* Step 6: publish the entry, then check that the remote holds an entry for
@@ -1279,18 +1273,16 @@ fun publish_action_entry remote root (spec : action_spec) =
 fun check_remote_publication remote root (spec : action_spec) =
   let
     val key = #input_key spec
-    val published = publish_action_entry remote root spec
-    val local_manifest = HolbuildCache.get_action (cache_root ()) key
+    val (mine, published) = publish_action_entry remote root spec
     val remote_manifest =
       case published of
           NONE => HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key)
         | SOME _ => published
     fun fail msg = raise ActionFailed (PublishFailure, msg)
   in
-    case (local_manifest, remote_manifest) of
-        (NONE, _) => fail "the build published no local cache entry"
-      | (_, NONE) => fail "the remote cache holds no entry for the action after publishing"
-      | (SOME mine, SOME theirs) =>
+    case remote_manifest of
+        NONE => fail "the remote cache holds no entry for the action after publishing"
+      | SOME theirs =>
           if not (cache_manifest_outputs_equal key mine theirs) andalso
              not (resident_differs_only_in_dat remote root spec mine theirs) then
             (* The retry then restores the remote's entry, not this one. *)

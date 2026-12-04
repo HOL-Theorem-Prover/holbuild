@@ -20,6 +20,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+HOLBUILD_CACHE="$tmpdir/eviction-race" poly --script "$SCRIPT_DIR/eviction-race.sml" \
+  > "$tmpdir/eviction-race.log" 2>&1 || { cat "$tmpdir/eviction-race.log" >&2; exit 1; }
+
 hol=$tmpdir/hol
 fakebin=$tmpdir/fakebin
 cache=$tmpdir/cache

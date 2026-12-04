@@ -4,6 +4,7 @@ local
   structure Base = HolbuildBuildExecBase
   structure Checkpoints = HolbuildBuildExecCheckpointStorage
   structure File = HolbuildFileUtil
+  structure Stat = HolbuildStatCache
   structure FS = OS.FileSys
   structure KV = HolbuildKVCodec
   structure Path = OS.Path
@@ -57,33 +58,47 @@ fun toolchain_cache_families () =
    entries go in. *)
 fun local_cache_families cache =
   let
+    val scanned_at = Time.now ()
     val blobs_dir = HolbuildCache.blobs_dir cache
+    fun entry_stamp dir =
+      case Stat.stat_ident (HolbuildCache.manifest_path dir) of
+          SOME stamp => SOME (true, stamp)
+        | NONE => Option.map (fn stamp => (false, stamp)) (Stat.stat_ident dir)
     val entries =
-      List.map (fn dir => (dir, HolbuildCache.action_live_blobs dir))
-               (HolbuildCache.children (HolbuildCache.actions_dir cache))
+      List.mapPartial
+        (fn dir => Option.map (fn stamp => (dir, stamp, HolbuildCache.action_live_blobs dir)) (entry_stamp dir))
+        (HolbuildCache.children (HolbuildCache.actions_dir cache))
     fun count_blob (blob, users) =
       Redblackmap.insert (users, blob, 1 + Option.getOpt (Redblackmap.peek (users, blob), 0))
-    val users = ref (List.foldl (fn ((_, blobs), users) => Redblackset.foldl count_blob users blobs)
+    val users = ref (List.foldl (fn ((_, _, blobs), users) => Redblackset.foldl count_blob users blobs)
                                 (Redblackmap.mkDict String.compare) entries)
-    val remove_paths = evict_paths HolbuildRemoveTree.remove
+    (* Publication touches referenced blobs before writing the manifest. *)
+    fun remove_blob path =
+      if HolbuildCache.stale scanned_at path then HolbuildRemoveTree.remove path else ()
     fun release blob =
       case Redblackmap.peek (!users, blob) of
           SOME 1 => (users := #1 (Redblackmap.remove (!users, blob)); [Path.concat(blobs_dir, blob)])
         | SOME n => (users := Redblackmap.insert (!users, blob, n - 1); [])
         | NONE => []
-    fun entry_family (dir, blobs) =
-      {mtime = Checkpoints.modified_time (HolbuildCache.manifest_path dir),
-       evict = fn () =>
-         let val freed = remove_paths [dir]
-         in
-           if File.path_exists dir then NONE
-           else
-             (ignore (HolbuildCache.remove_unheld_action_lock cache (Path.file dir));
-              SOME (freed + remove_paths (List.concat (map release (Redblackset.listItems blobs)))))
-         end}
+    fun entry_family (dir, stamp as (_, {mtime_ns, ...} : Stat.ident), blobs) =
+      let
+        val key = Path.file dir
+        fun evict_locked () =
+          if entry_stamp dir <> SOME stamp then NONE
+          else
+            Option.map
+              (fn freed => freed + evict_paths remove_blob (List.concat (map release (Redblackset.listItems blobs))))
+              (evict_path HolbuildRemoveTree.remove dir)
+        fun evict () =
+          case HolbuildCache.with_action_publish_lock cache key evict_locked (fn () => NONE) of
+              NONE => NONE
+            | result => (ignore (HolbuildCache.remove_unheld_action_lock cache key); result)
+      in
+        {mtime = Time.fromNanoseconds mtime_ns, evict = evict}
+      end
     (* An unpublished blob may belong to a sibling's in-flight transfer.
        Prefer all other families until its five-minute grace has elapsed. *)
-    fun orphan_family path = {mtime = Checkpoints.modified_time path, evict = fn () => SOME (remove_paths [path])}
+    fun orphan_family path = {mtime = Checkpoints.modified_time path, evict = fn () => evict_path remove_blob path}
     val orphans =
       List.filter (fn path => not (Option.isSome (Redblackmap.peek (!users, Path.file path))))
                   (HolbuildCache.children blobs_dir)
