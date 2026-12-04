@@ -3,6 +3,7 @@ struct
 
 structure Options = HolbuildCliOptions
 structure Build = HolbuildCliBuild
+structure BuildOptions = HolbuildCliBuildOptions
 structure Project = HolbuildCliProjectContext
 exception Error = Options.Error
 
@@ -29,53 +30,6 @@ fun err msg = err_with_debug_artifacts msg HolbuildStatus.no_debug_artifacts
 
 val command_names = HolbuildNames.command_names
 
-fun known_command command =
-  List.exists (fn name => name = command) command_names orelse command = "goalfrag-plan"
-
-fun configure_cooperation dir budget_mb charge_mb maxheap =
-  let
-    val dir =
-      case dir of
-          SOME _ => dir
-        | NONE =>
-            (case OS.Process.getEnv "HOLBUILD_COOPERATE_DIR" of
-                 SOME "" => NONE
-               | env => env)
-  in
-    case (dir, budget_mb, charge_mb) of
-        (SOME dir, _, _) =>
-          let
-            val default = HolbuildMachineMemory.default_charge_mb
-            (* The flat default leans on the MemAvailable check; without it a
-               child is charged all it may reach, as before that check. *)
-            fun default_charge () =
-              if HolbuildMachineMemory.has_mem_available () then
-                Int.min (Option.getOpt (maxheap, default), default)
-              else
-                case maxheap of
-                    SOME mb => mb + 1024
-                  | NONE => raise Error ("--cooperate-dir requires --max-heap MB or --child-charge MB " ^
-                                         "where MemAvailable cannot be read")
-          in
-            HolbuildMachineMemory.configure
-              {dir = dir, budget_mb = budget_mb,
-               charge_mb = case charge_mb of SOME mb => mb | NONE => default_charge ()}
-          end
-      | (NONE, SOME _, _) => raise Error "--machine-max-mem requires --cooperate-dir DIR"
-      | (NONE, NONE, SOME _) => raise Error "--child-charge requires --cooperate-dir DIR"
-      | (NONE, NONE, NONE) => ()
-  end
-
-fun context (tc : HolbuildToolchain.t) =
-  let
-    val project = Project.load ()
-    val resolution = Project.resolution_for_toolchain tc
-    val _ = HolbuildProjectGraph.resolve
-              {project = project, resolution = resolution}
-  in
-    HolbuildProject.describe_with resolution project
-  end
-
 fun reject_json command =
   if HolbuildStatus.json_mode () then
     raise Error ("--json does not support " ^ command ^ " yet")
@@ -96,73 +50,13 @@ fun dispatch tc jobs args =
     | "action-spec" :: rest => (reject_json "action-spec"; Build.action_spec_command tc jobs rest)
     | "run-action" :: rest => (reject_json "run-action"; Build.run_action_command tc jobs rest)
     | cmd :: _ =>
-        if known_command cmd then raise Error ("unknown command: " ^ cmd)
+        if List.exists (fn name => name = cmd) command_names then raise Error ("unknown command: " ^ cmd)
         else
           (* A first word that is no target may be a mistyped command. *)
           Build.run tc jobs args
           handle HolbuildBuildPlan.UnknownTarget (target, candidates) =>
             raise HolbuildBuildPlan.UnknownTarget
                     (target, if target = cmd then command_names @ candidates else candidates)
-
-fun reject_holdir holdir =
-  case holdir of
-      SOME _ => raise Error "--holdir is no longer supported; declare dependencies.hol"
-    | NONE => ()
-
-fun project_hol_holdir kernel_variant jobs project =
-  let val resolution = {kernel_variant = kernel_variant}
-  in
-    (ignore (HolbuildProjectGraph.resolve {project = project, resolution = resolution});
-     case HolbuildProject.resolved_hol_dependency_with resolution project of
-         SOME (HolbuildProject.Dependency {source = HolbuildProject.GitSource {git, rev}, ...}) =>
-           HolbuildHolSharedCache.ensure_built_with_kernel jobs
-             {git = git, rev = rev, kernel_variant = kernel_variant}
-       | _ => raise Error "schema 2 project has no dependencies.hol")
-  end
-
-fun effective_toolchain_for kernel_variant holdir maxheap jobs =
-  let
-    val project = Project.load ()
-    val _ = reject_holdir holdir
-  in
-    {holdir = project_hol_holdir kernel_variant jobs project, maxheap = maxheap,
-     kernel_variant = kernel_variant}
-  end
-
-fun effective_toolchain holdir maxheap jobs =
-  effective_toolchain_for HolbuildHolToolchainConfig.StandardKernel holdir maxheap jobs
-
-fun tracing_toolchain holdir maxheap jobs =
-  effective_toolchain_for HolbuildHolToolchainConfig.TracingKernel holdir maxheap jobs
-
-fun context_toolchain_for kernel_variant holdir maxheap =
-  let
-    val _ = Project.load ()
-    val _ = reject_holdir holdir
-  in
-    {holdir = "", maxheap = maxheap, kernel_variant = kernel_variant}
-  end
-
-fun parse_kernel_variant command args =
-  case args of
-      [] => HolbuildHolToolchainConfig.StandardKernel
-    | ["--trknl"] => HolbuildHolToolchainConfig.TracingKernel
-    | _ => raise Error ("usage: holbuild " ^ command ^ " [--trknl]")
-
-fun buildhol holdir maxheap jobs args =
-  let
-    val kernel_variant = parse_kernel_variant "buildhol" args
-    val project = Project.load ()
-    val _ = reject_holdir holdir
-    val holdir = project_hol_holdir kernel_variant jobs project
-  in
-    print (holdir ^ "\n")
-  end
-
-fun removed_legacy_proof_step_build_arg arg =
-  arg = "--goalfrag" orelse arg = "--goalfrag-plan" orelse String.isPrefix "--goalfrag-plan=" arg
-
-fun trace_steps_build_arg arg = arg = "--trace-steps" orelse arg = "--goalfrag-trace"
 
 fun dispatch_with_options {holdir, source_dir, cache_dir, remote_cache, jobs, maxheap, prefetch_concurrency, json, verbosity} args =
   (HolbuildStatus.set_json_mode json;
@@ -172,9 +66,7 @@ fun dispatch_with_options {holdir, source_dir, cache_dir, remote_cache, jobs, ma
    Option.app HolbuildCacheConfig.set_cache_root cache_dir;
    Option.app HolbuildRemoteCacheConfig.set_url remote_cache;
    Option.app HolbuildRemoteCacheConfig.set_prefetch_concurrency prefetch_concurrency;
-   if args = ["--version"] then print ("holbuild " ^ HolbuildVersion.version ^ "\n")
-   else if HolbuildHelp.is_global args then HolbuildHelp.show_global ()
-   else if HolbuildHelp.handle_command args then () else
+   if HolbuildHelp.handle_global args orelse HolbuildHelp.handle_command args then () else
    (HolbuildHolSharedCache.restore_only := List.exists (fn arg => arg = "--remote-only") args;
    case args of
        (* Workers use this to check trust before a release's first action. *)
@@ -182,30 +74,23 @@ fun dispatch_with_options {holdir, source_dir, cache_dir, remote_cache, jobs, ma
      | "gc" :: rest => (reject_json "gc"; HolbuildCliGc.run Project.load rest)
      | "cache" :: rest => (reject_json "cache"; HolbuildCliGc.cache rest)
      | "import" :: rest => (reject_json "import"; HolbuildCliArchive.import rest)
-     | "buildhol" :: rest => buildhol holdir maxheap jobs rest
+     | "buildhol" :: rest => Project.buildhol holdir jobs rest
      | "exec-action" :: rest =>
-         (reject_json "exec-action"; reject_holdir holdir;
+         (reject_json "exec-action"; Project.reject_holdir holdir;
           HolbuildCliExecAction.run Build.build_iteration_error_message maxheap jobs rest)
      | "goalfrag-plan" :: _ => raise Error "goalfrag-plan has been removed; use execution-plan THEORY:THEOREM"
      | "context" :: rest =>
-         let val tc = context_toolchain_for (parse_kernel_variant "context" rest) holdir maxheap
-         in reject_json "context"; context tc end
+         let val kernel = Project.context_kernel holdir rest
+         in reject_json "context"; Project.context kernel end
      | _ =>
          let
            val _ =
              case args of
-                 "build" :: rest =>
-                   (case List.find removed_legacy_proof_step_build_arg rest of
-                        SOME "--goalfrag" => raise Error "--goalfrag has been removed; proof steps are enabled by default"
-                      | SOME _ => raise Error "--goalfrag-plan has been removed; use execution-plan THEORY:THEOREM"
-                      | NONE =>
-                          if json andalso List.exists trace_steps_build_arg rest then
-                            raise Error "--json does not support --trace-steps until structured proof-step trace events exist"
-                          else ())
+                 "build" :: rest => BuildOptions.check_before_toolchain rest
                | _ => ()
-           val toolchain = if List.exists (fn arg => arg = "--trknl") args then tracing_toolchain
-                           else effective_toolchain
-         in dispatch (toolchain holdir maxheap jobs) jobs args end))
+         in
+           dispatch (Project.toolchain_for_command holdir maxheap jobs args) jobs args
+         end))
 
 fun is_broken_pipe (IO.Io {cause = OS.SysErr (msg, _), ...}) = msg = "Broken pipe"
   | is_broken_pipe _ = false
@@ -223,46 +108,6 @@ fun install_signal_handlers () =
     ()
   end
 
-(* The process's own command line, without argv[0], or [] where /proc is
-   unavailable. Each argument ends in a NUL, so the last field is empty. *)
-fun process_arguments () =
-  (case String.fields (fn c => c = #"\000")
-          (HolbuildFileUtil.with_input "/proc/self/cmdline" TextIO.inputAll) of
-       [] => []
-     | _ :: args => (case rev args of "" :: rest => rev rest | _ => args))
-  handle IO.Io _ => []
-
-(* The Poly/ML runtime removes its own options (--maxheap, --gcthreads, -H,
-   ...) and their values from the command line before CommandLine.arguments,
-   so they set holbuild's own runtime and never reach HOL. The process's own
-   arguments, readable where /proc exists, still hold them: those that
-   CommandLine.arguments lacks and that start with "-", as every runtime
-   option does, are such options. Others (an option's value; the program
-   path, when a dynamic loader started holbuild) are skipped. *)
-fun runtime_options args =
-  let
-    fun consumed [] _ = []
-      | consumed (x :: xs) (y :: ys) = if x = y then consumed xs ys else missing x xs (y :: ys)
-      | consumed (x :: xs) [] = missing x xs []
-    and missing x xs ys = if String.isPrefix "-" x then x :: consumed xs ys else consumed xs ys
-  in
-    consumed (process_arguments ()) args
-  end
-
-(* --maxheap would cap holbuild's own heap, never HOL's, so it is always an
-   error. Other runtime options may tune holbuild's own runtime on purpose,
-   except with run and repl, whose extra arguments are meant for HOL. *)
-fun reject_runtime_options options args =
-  let
-    val consumed = " is consumed by holbuild's Poly/ML runtime and does not reach child HOL processes"
-  in
-    case (List.find (String.isPrefix "--maxheap") options, options, args) of
-        (SOME arg, _, _) => raise Error (arg ^ consumed ^ "; use --max-heap MB")
-      | (NONE, arg :: _, command :: _) =>
-          if command = "run" orelse command = "repl" then raise Error (arg ^ consumed) else ()
-      | _ => ()
-  end
-
 fun main raw_args =
   (let
      val _ = HolbuildCommandSummary.initialize ()
@@ -272,12 +117,10 @@ fun main raw_args =
         fleet workers, whose cache their cap sweep bounds, keep no journal. *)
      val _ = OS.Process.atExit HolbuildFSCacheBackend.flush_growth
      val _ = HolbuildStatus.set_json_mode (List.exists (fn s => s = "--json") raw_args)
-     val runtime_options = runtime_options raw_args
+     val runtime_options = Options.runtime_options raw_args
      val _ =
-       if raw_args = ["--version"] then
-         (print ("holbuild " ^ HolbuildVersion.version ^ "\n"); HolbuildCommandSummary.exit_code := 0; OS.Process.exit OS.Process.success)
-       else if HolbuildHelp.is_global raw_args
-       then (HolbuildHelp.show_global (); HolbuildCommandSummary.exit_code := 0; OS.Process.exit OS.Process.success)
+       if HolbuildHelp.handle_global raw_args then
+         (HolbuildCommandSummary.exit_code := 0; OS.Process.exit OS.Process.success)
        else ()
      val ((cooperate_dir, machine_max_mem, child_charge), raw_args) = Options.parse_cooperation_options raw_args
      val (options, args) = Options.parse_global_options raw_args
@@ -294,9 +137,9 @@ fun main raw_args =
                   HolbuildOffline.require_online "upload action specs" else ()
             | _ => ())
        else ()
-     val _ = reject_runtime_options runtime_options args
+     val _ = Options.reject_runtime_options runtime_options args
    in
-     configure_cooperation cooperate_dir machine_max_mem child_charge (#maxheap options);
+     Options.configure_cooperation cooperate_dir machine_max_mem child_charge (#maxheap options);
      dispatch_with_options options args;
      HolbuildCommandSummary.exit_code := 0
    end)
@@ -320,8 +163,8 @@ fun main raw_args =
        | HolbuildBuildPlan.Error msg => err msg
        | HolbuildPlanRecord.Error msg => err msg
        | HolbuildBuildPlan.UnknownTarget unknown => err (HolbuildBuildPlan.unknown_target_message unknown)
-       | HolbuildBuildExec.Error msg => err msg
-       | HolbuildBuildExec.ErrorWithDebugArtifacts (msg, artifacts) => err_with_debug_artifacts msg artifacts
+       | HolbuildBuildExecBase.Error msg => err msg
+       | HolbuildBuildExecBase.ErrorWithDebugArtifacts (msg, artifacts) => err_with_debug_artifacts msg artifacts
        | HolbuildHolSharedCache.Error msg => err msg
        | HolbuildProcessGroup.Error msg => err msg
        | HolbuildCache.Error msg => err msg

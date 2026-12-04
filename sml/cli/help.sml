@@ -1,8 +1,7 @@
 structure HolbuildHelp : sig
   exception Error of string
-  val is_global : string list -> bool
+  val handle_global : string list -> bool
   val has_flag : string list -> bool
-  val show_global : unit -> unit
   val handle_command : string list -> bool
 end =
 struct
@@ -11,8 +10,6 @@ exception Error of string
 
 fun is_flag arg = arg = "--help" orelse arg = "-h"
 fun has_flag args = List.exists is_flag args
-fun is_global [arg] = is_flag arg
-  | is_global _ = false
 
 fun show_global () = print
   "holbuild: experimental project-aware build frontend for HOL4\n\n\
@@ -77,6 +74,10 @@ fun show_global () = print
   \(default 600; 0 for no limit).\n\n\
   \Use `holbuild COMMAND --help` for command-specific help.\n\
   \Full reference: man holbuild.\n"
+
+fun handle_global ["--version"] = (print ("holbuild " ^ HolbuildVersion.version ^ "\n"); true)
+  | handle_global [arg] = is_flag arg andalso (show_global (); true)
+  | handle_global _ = false
 
 fun hol_session_text command intro =
   "Usage:\n\

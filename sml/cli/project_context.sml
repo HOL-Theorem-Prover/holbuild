@@ -37,6 +37,63 @@ fun load () =
   end
   handle HolbuildProject.Error msg => raise Error msg
 
+fun reject_holdir holdir =
+  case holdir of
+      SOME _ => raise Error "--holdir is no longer supported; declare dependencies.hol"
+    | NONE => ()
+
+fun load_without_holdir holdir =
+  let val project = load ()
+  in reject_holdir holdir; project end
+
+fun project_hol_holdir kernel_variant jobs project =
+  let val resolution = {kernel_variant = kernel_variant}
+  in
+    (ignore (HolbuildProjectGraph.resolve {project = project, resolution = resolution});
+     case HolbuildProject.resolved_hol_dependency_with resolution project of
+         SOME (HolbuildProject.Dependency {source = HolbuildProject.GitSource {git, rev}, ...}) =>
+           HolbuildHolSharedCache.ensure_built_with_kernel jobs
+             {git = git, rev = rev, kernel_variant = kernel_variant}
+       | _ => raise Error "schema 2 project has no dependencies.hol")
+  end
+
+fun effective_toolchain kernel_variant holdir maxheap jobs : HolbuildToolchain.t =
+  {holdir = project_hol_holdir kernel_variant jobs (load_without_holdir holdir),
+   maxheap = maxheap, kernel_variant = kernel_variant}
+
+fun toolchain_for_command holdir maxheap jobs args =
+  let
+    val kernel = if List.exists (fn arg => arg = "--trknl") args
+                 then HolbuildHolToolchainConfig.TracingKernel
+                 else HolbuildHolToolchainConfig.StandardKernel
+  in
+    effective_toolchain kernel holdir maxheap jobs
+  end
+
+fun parse_kernel_variant command args =
+  case args of
+      [] => HolbuildHolToolchainConfig.StandardKernel
+    | ["--trknl"] => HolbuildHolToolchainConfig.TracingKernel
+    | _ => raise Error ("usage: holbuild " ^ command ^ " [--trknl]")
+
+fun context_kernel holdir args =
+  let val kernel = parse_kernel_variant "context" args
+  in ignore (load_without_holdir holdir); kernel end
+
+fun context kernel_variant =
+  let
+    val project = load ()
+    val resolution = {kernel_variant = kernel_variant}
+    val _ = HolbuildProjectGraph.resolve
+              {project = project, resolution = resolution}
+  in
+    HolbuildProject.describe_with resolution project
+  end
+
+fun buildhol holdir jobs args =
+  let val tc = effective_toolchain (parse_kernel_variant "buildhol" args) holdir NONE jobs
+  in print (#holdir tc ^ "\n") end
+
 fun reject_object_target target =
   if List.exists (fn suffix => String.isSuffix suffix target) [".uo", ".ui", ".dat", ".art"] then
     raise Error ("build targets are logical names, not object files: " ^ target)

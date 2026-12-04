@@ -125,4 +125,77 @@ fun parse_cooperation_options args =
     split_options parse (NONE, NONE, NONE) args
   end
 
+fun configure_cooperation dir budget_mb charge_mb maxheap =
+  let
+    val dir =
+      case dir of
+          SOME _ => dir
+        | NONE =>
+            (case OS.Process.getEnv "HOLBUILD_COOPERATE_DIR" of
+                 SOME "" => NONE
+               | env => env)
+  in
+    case (dir, budget_mb, charge_mb) of
+        (SOME dir, _, _) =>
+          let
+            val default = HolbuildMachineMemory.default_charge_mb
+            (* Without MemAvailable, charge the full child limit and its overhead. *)
+            fun default_charge () =
+              if HolbuildMachineMemory.has_mem_available () then
+                Int.min (Option.getOpt (maxheap, default), default)
+              else
+                case maxheap of
+                    SOME mb => mb + 1024
+                  | NONE => raise Error ("--cooperate-dir requires --max-heap MB or --child-charge MB " ^
+                                         "where MemAvailable cannot be read")
+          in
+            HolbuildMachineMemory.configure
+              {dir = dir, budget_mb = budget_mb,
+               charge_mb = case charge_mb of SOME mb => mb | NONE => default_charge ()}
+          end
+      | (NONE, SOME _, _) => raise Error "--machine-max-mem requires --cooperate-dir DIR"
+      | (NONE, NONE, SOME _) => raise Error "--child-charge requires --cooperate-dir DIR"
+      | (NONE, NONE, NONE) => ()
+  end
+
+(* The process's own command line, without argv[0], or [] where /proc is
+   unavailable. Each argument ends in a NUL, so the last field is empty. *)
+fun process_arguments () =
+  (case String.fields (fn c => c = #"\000")
+          (HolbuildFileUtil.with_input "/proc/self/cmdline" TextIO.inputAll) of
+       [] => []
+     | _ :: args => (case rev args of "" :: rest => rev rest | _ => args))
+  handle IO.Io _ => []
+
+(* The Poly/ML runtime removes its own options (--maxheap, --gcthreads, -H,
+   ...) and their values from the command line before CommandLine.arguments,
+   so they set holbuild's own runtime and never reach HOL. The process's own
+   arguments, readable where /proc exists, still hold them: those that
+   CommandLine.arguments lacks and that start with "-", as every runtime
+   option does, are such options. Others (an option's value; the program
+   path, when a dynamic loader started holbuild) are skipped. *)
+fun runtime_options args =
+  let
+    fun consumed [] _ = []
+      | consumed (x :: xs) (y :: ys) = if x = y then consumed xs ys else missing x xs (y :: ys)
+      | consumed (x :: xs) [] = missing x xs []
+    and missing x xs ys = if String.isPrefix "-" x then x :: consumed xs ys else consumed xs ys
+  in
+    consumed (process_arguments ()) args
+  end
+
+(* --maxheap would cap holbuild's own heap, never HOL's, so it is always an
+   error. Other runtime options may tune holbuild's own runtime on purpose,
+   except with run and repl, whose extra arguments are meant for HOL. *)
+fun reject_runtime_options options args =
+  let
+    val consumed = " is consumed by holbuild's Poly/ML runtime and does not reach child HOL processes"
+  in
+    case (List.find (String.isPrefix "--maxheap") options, options, args) of
+        (SOME arg, _, _) => raise Error (arg ^ consumed ^ "; use --max-heap MB")
+      | (NONE, arg :: _, command :: _) =>
+          if command = "run" orelse command = "repl" then raise Error (arg ^ consumed) else ()
+      | _ => ()
+  end
+
 end
