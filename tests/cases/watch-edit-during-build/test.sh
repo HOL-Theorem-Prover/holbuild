@@ -15,10 +15,7 @@ tmpdir=$(make_temp_dir)
 watch_pid=""
 
 cleanup() {
-  if [[ -n "$watch_pid" ]] && kill -0 "$watch_pid" 2>/dev/null; then
-    kill -TERM "$watch_pid" 2>/dev/null || true
-    wait "$watch_pid" 2>/dev/null || true
-  fi
+  cleanup_pids TERM "$watch_pid"
   rm -rf "$tmpdir"
 }
 trap cleanup EXIT
@@ -33,13 +30,8 @@ runs=$tmpdir/runs
 mkdir -p "$project/src" "$project/data"
 echo 1 > "$project/data/value.txt"
 echo 1 > "$project/src/table.txt"
-cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "watch-edit-during-build"
-
-[build]
-members = ["src"]
+write_simple_project "$project" watch-edit-during-build
+cat >> "$project/holproject.toml" <<'TOML'
 
 [actions.ATheory]
 extra_inputs = ["data"]

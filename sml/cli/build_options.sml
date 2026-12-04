@@ -1,0 +1,253 @@
+structure HolbuildCliBuildOptions =
+struct
+local
+  structure Options = HolbuildCliOptions
+  structure ProofSetup = HolbuildBuildExecProofSetup
+  structure TheoryCache = HolbuildBuildExecTheoryCache
+  exception Error = Options.Error
+
+  fun nonnegative_real label text =
+    case HolbuildTheoryCacheManifest.parse_nonnegative_finite_real_text text of
+        SOME n => n
+      | NONE => raise Error (label ^ " must be a non-negative number, got " ^ HolbuildHash.quote text)
+
+  fun tactic_timeout_value flag text =
+    let val seconds = nonnegative_real flag text
+    in if seconds <= 0.0 then NONE else SOME seconds end
+
+  fun proof_scope_value text =
+    case text of
+        "root" => HolbuildTacticTimeoutPolicy.ProofRoot
+      | "all" => HolbuildTacticTimeoutPolicy.ProofAll
+      | _ => raise Error ("--proof-scope must be root or all, got " ^ HolbuildHash.quote text)
+
+  fun force_level_value text =
+    case text of
+        "none" => ProofSetup.ForceNone
+      | "theory" => ProofSetup.ForceTargets
+      | "target" => ProofSetup.ForceTargets
+      | "project" => ProofSetup.ForceProject
+      | "full" => ProofSetup.ForceAll
+      | "all" => ProofSetup.ForceAll
+      | _ => raise Error "--force must be one of: theory, project, full"
+
+in
+
+fun split_flags args =
+  let
+    val emit_output_hashes = ref false
+    val allow_cache_timeout_discrepancy = ref false
+    val all_checkpoints = ref false
+    val fail_fast = ref false
+    val check_only = ref false
+    val no_checkpoint_saves = ref false
+    val args = Options.split_switches
+      [("--emit-output-hashes", emit_output_hashes),
+       ("--allow-cache-timeout-discrepancy", allow_cache_timeout_discrepancy),
+       ("--all-checkpoints", all_checkpoints), ("--fail-fast", fail_fast),
+       ("--check-only", check_only), ("--no-checkpoint-saves", no_checkpoint_saves)] args
+    (* Early switches are removed even where a later scan would read a value. *)
+    val (checkpoint_seconds, args) =
+      Options.split_value "--checkpoint-seconds" "--checkpoint-seconds requires SECONDS"
+        (nonnegative_real "--checkpoint-seconds") ProofSetup.default_checkpoint_seconds args
+    val (heavy_tactic_timeout, args) =
+      Options.split_value "--heavy-tactic-timeout" "--heavy-tactic-timeout requires SECONDS"
+        (SOME o tactic_timeout_value "--heavy-tactic-timeout") NONE args
+
+    val dry_run = ref false
+    val watch = ref false
+    val force = ref ProofSetup.ForceNone
+    val use_cache = ref true
+    val no_stat_cache = ref false
+    val skip_checkpoints = ref false
+    val proof_steps = ref true
+    val new_ir = ref true
+    val proof_scope = ref HolbuildTacticTimeoutPolicy.ProofRoot
+    val tactic_timeout = ref NONE
+    val tactic_timeout_set = ref false
+    val trace_steps = ref false
+    val repl_on_failure = ref false
+    val retain_debug_artifacts = ref false
+    val warn_unreachable = ref false
+    fun set_force level = (force := level; Options.Consume ())
+    fun skip_proof_steps () = (proof_steps := false; new_ir := false; Options.Consume ())
+    fun parse () (name, value, arg) =
+      case (name, value) of
+          ("--dry-run", NONE) => Options.set_flag dry_run
+        | ("--watch", NONE) => Options.set_flag watch
+        | ("--force", NONE) => set_force ProofSetup.ForceAll
+        | ("--force", SOME level) => set_force (force_level_value level)
+        | ("--force-theory", NONE) => set_force ProofSetup.ForceTargets
+        | ("--force-project", NONE) => set_force ProofSetup.ForceProject
+        | ("--force-full", NONE) => set_force ProofSetup.ForceAll
+        | ("--no-cache", NONE) => (use_cache := false; Options.Consume ())
+        | ("--no-stat-cache", NONE) => Options.set_flag no_stat_cache
+        | ("--skip-checkpoints", NONE) => Options.set_flag skip_checkpoints
+        | ("--skip-proof-steps", NONE) => skip_proof_steps ()
+        | ("--skip-goalfrag", NONE) =>
+            (HolbuildBuildExecBase.warn "--skip-goalfrag is deprecated; use --skip-proof-steps"; skip_proof_steps ())
+        | ("--goalfrag", NONE) =>
+            raise Error "--goalfrag has been removed; proof steps are enabled by default"
+        | ("--new-ir", NONE) =>
+            (HolbuildBuildExecBase.warn "--new-ir is deprecated and has no effect; proof IR is the default"; Options.set_flag new_ir)
+        | ("--goalfrag-plan", _) =>
+            raise Error "--goalfrag-plan has been removed; use execution-plan THEORY:THEOREM"
+        | ("--trace-steps", NONE) => Options.set_flag trace_steps
+        | ("--trace-steps", SOME _) => raise Error "--trace-steps does not take an argument"
+        | ("--goalfrag-trace", NONE) =>
+            (HolbuildBuildExecBase.warn "--goalfrag-trace is deprecated; use --trace-steps"; Options.set_flag trace_steps)
+        | ("--goalfrag-trace", SOME _) =>
+            raise Error "--goalfrag-trace has been replaced by --trace-steps and does not take an argument"
+        | ("--repl-on-failure", NONE) => Options.set_flag repl_on_failure
+        | ("--retain-debug-artifacts", NONE) => Options.set_flag retain_debug_artifacts
+        | ("--warn-unreachable", NONE) => Options.set_flag warn_unreachable
+        | ("--trknl", NONE) => Options.Consume ()
+        | ("--proof-scope", _) =>
+            Options.ReadValue ("--proof-scope requires root or all", fn scope => proof_scope := proof_scope_value scope)
+        | ("--tactic-timeout", _) =>
+            Options.ReadValue ("--tactic-timeout requires SECONDS", fn seconds =>
+              (tactic_timeout := tactic_timeout_value "--tactic-timeout" seconds; tactic_timeout_set := true))
+        | _ =>
+            if String.isPrefix "--" arg then raise Error ("unknown build option: " ^ arg)
+            else Options.Keep ()
+    val ((), targets) = Options.split_options parse () args
+  in
+    ({dry_run = !dry_run, watch = !watch, force = !force, use_cache = !use_cache,
+      verify_cache = true, no_stat_cache = !no_stat_cache, skip_checkpoints = !skip_checkpoints,
+      no_checkpoint_saves = !no_checkpoint_saves, checkpoint_seconds = checkpoint_seconds,
+      fail_fast = !fail_fast, all_checkpoints = !all_checkpoints,
+      proof_steps = !proof_steps, new_ir = !new_ir, proof_scope = !proof_scope,
+      tactic_timeout = !tactic_timeout, tactic_timeout_set = !tactic_timeout_set,
+      heavy_tactic_timeout = heavy_tactic_timeout, trace_steps = !trace_steps,
+      repl_on_failure = !repl_on_failure, retain_debug_artifacts = !retain_debug_artifacts,
+      warn_unreachable = !warn_unreachable, emit_output_hashes = !emit_output_hashes,
+      allow_cache_timeout_discrepancy = !allow_cache_timeout_discrepancy,
+      promote_preload = false, check_only = !check_only}, targets)
+  end
+
+(* All prebuilds reuse entries without proof steps. Check moves large preloads out of
+   the counted heap without keeping the checkpoints that session and heap commands use. *)
+fun prebuild_request {for_check} targets =
+  ({dry_run = false, watch = false, force = ProofSetup.ForceNone,
+    use_cache = true, verify_cache = true, no_stat_cache = false,
+    skip_checkpoints = for_check, no_checkpoint_saves = false, checkpoint_seconds = ProofSetup.default_checkpoint_seconds,
+    fail_fast = false, all_checkpoints = false, proof_steps = false, new_ir = false,
+    proof_scope = HolbuildTacticTimeoutPolicy.ProofRoot,
+    tactic_timeout = NONE, tactic_timeout_set = false, heavy_tactic_timeout = NONE,
+    trace_steps = false, repl_on_failure = false, retain_debug_artifacts = false,
+    warn_unreachable = false, emit_output_hashes = false,
+    allow_cache_timeout_discrepancy = false, promote_preload = for_check, check_only = false},
+   targets)
+
+fun execution_defaults {proof_steps, node_tactic_timeouts, trknl} =
+  {use_cache = true, verify_cache = true, force = ProofSetup.ForceNone,
+   force_targets = [], checkpoint_targets = [], check_only_targets = [],
+   skip_checkpoints = false, no_checkpoint_saves = false, checkpoint_seconds = ProofSetup.default_checkpoint_seconds,
+   proof_steps = proof_steps, new_ir = proof_steps, proof_scope = HolbuildTacticTimeoutPolicy.ProofRoot,
+   node_tactic_timeouts = node_tactic_timeouts, heavy_tactic_timeout = NONE,
+   trace_steps = false, repl_on_failure = false, emit_output_hashes = false,
+   allow_cache_timeout_discrepancy = false, trknl = trknl,
+   restore_only = false, fail_fast = false, all_checkpoints = false, promote_preload = false}
+
+fun split_action_operands args =
+  let
+    fun scan flag missing action = #2 o Options.split_options
+      (fn () => fn (name, value, _) =>
+        if name = flag andalso not (isSome value) then Options.ReadValue (missing, action)
+        else Options.Keep ()) ()
+    fun tool_cache name =
+      if TheoryCache.plain_file_name name then
+        let val dir = OS.Path.concat (HolbuildCache.cache_root (), "tool-cache/" ^ name)
+        in
+          HolbuildFileUtil.ensure_dir dir;
+          TheoryCache.tool_cache_name := SOME name;
+          TheoryCache.tool_cache_dir := SOME (OS.FileSys.fullPath dir)
+        end
+      else raise Error ("--tool-cache NAME takes letters, digits, '.', '_' and '-', not " ^
+                        HolbuildHash.quote name)
+    fun scratch_input file =
+      let val path = OS.FileSys.fullPath file
+                     handle OS.SysErr _ => raise Error ("--scratch-input: no file " ^ HolbuildHash.quote file)
+      in
+        (* A FIFO or device would read differently for the hash, the
+           upload and each child. *)
+        if not (Posix.FileSys.ST.isReg (Posix.FileSys.stat path)) then
+          raise Error ("--scratch-input takes a regular file, not " ^ HolbuildHash.quote file)
+        else
+          let val files = !TheoryCache.scratch_input_files @ [path]
+          in
+            (* Children get the paths joined by ":". *)
+            case List.find (fn file => CharVector.exists (fn c => c = #":") file) files of
+                SOME file =>
+                  if null (tl files) then ()
+                  else raise Error ("--scratch-input given more than once takes no path with \":\": " ^
+                                    HolbuildHash.quote file)
+              | NONE => ();
+            TheoryCache.scratch_input_files := files;
+            TheoryCache.scratch_input_paths := files
+          end
+      end
+  in
+    scan "--scratch-input" "--scratch-input requires FILE" scratch_input
+      (scan "--tool-cache" "--tool-cache requires NAME" tool_cache args)
+  end
+
+fun split_remote_exec_flags args =
+  let
+    fun parse (state as (url, remote_only, detach, attach)) (name, value, _) =
+      case (name, value) of
+          ("--remote-exec", NONE) =>
+            Options.read_operand "--remote-exec requires URL" (fn text => (SOME text, remote_only, detach, attach))
+        | ("--remote-only", NONE) => Options.Consume (url, true, detach, attach)
+        | ("--detach", NONE) => Options.Consume (url, remote_only, true, attach)
+        | ("--attach", NONE) =>
+            Options.read_operand "--attach requires BATCH-ID" (fn text => (url, remote_only, detach, SOME text))
+        | _ => Options.Keep state
+    val ((url, remote_only, detach, attach), rest) =
+      Options.split_options parse (NONE, false, false, NONE) args
+  in
+    ({url = url, remote_only = remote_only, detach = detach, attach = attach}, rest)
+  end
+
+fun split_remote_prebuild_flags command args =
+  let
+    val ({url, remote_only, detach, attach}, rest) = split_remote_exec_flags args
+    val _ =
+      if detach orelse Option.isSome attach then
+        raise Error (command ^ " does not support --detach or --attach")
+      else if not (Option.isSome url) andalso remote_only then
+        raise Error "--remote-only needs --remote-exec URL"
+      else ()
+  in
+    ({url = url, remote_only = remote_only}, rest)
+  end
+
+fun split_build_priority args =
+  let
+    fun out_of_range () = raise Error "--priority must be between 0 and 2147483647"
+    fun parse value =
+      if size value > 0 andalso CharVector.all Char.isDigit value then
+        (case Int.fromString value of
+             SOME n => if n <= 2147483647 then n else out_of_range ()
+           | NONE => out_of_range ())
+      else raise Error ("invalid --priority: " ^ value ^ "; expected an integer between 0 and 2147483647")
+  in
+    Options.split_value "--priority" "--priority requires an integer between 0 and 2147483647" (SOME o parse) NONE args
+  end
+
+fun split_speculative_loading args =
+  let
+    fun invalid value =
+      raise Error ("invalid --speculative-loading: " ^ value ^ "; expected an integer between 1 and 64")
+    fun parse value =
+      case if size value <= 2 andalso CharVector.all Char.isDigit value then Int.fromString value else NONE of
+          SOME n => if n >= 1 andalso n <= 64 then n else invalid value
+        | NONE => invalid value
+    fun option _ ("--speculative-loading", NONE, _) = Options.Consume (SOME 16)
+      | option _ ("--speculative-loading", SOME value, _) = Options.Consume (SOME (parse value))
+      | option cap _ = Options.Keep cap
+  in
+    Options.split_options option NONE args
+  end
+end
+end

@@ -11,15 +11,8 @@ cleanup() { cleanup_temp_dir "$tmpdir"; }
 trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
-mkdir -p "$tmpdir/project/src"
-cat > "$tmpdir/project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "slow"
-[build]
-members = ["src"]
-tactic_timeout = 1.0
-TOML
+write_simple_project "$tmpdir/project" slow
+printf 'tactic_timeout = 1.0\n' >> "$tmpdir/project/holproject.toml"
 cat > "$tmpdir/project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";

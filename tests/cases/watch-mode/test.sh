@@ -11,9 +11,7 @@ watch_pid=""
 watch_status=""
 
 cleanup() {
-  if [[ -n "$watch_pid" ]] && kill -0 "$watch_pid" 2>/dev/null; then
-    cleanup_pids TERM "$watch_pid"
-  fi
+  cleanup_pids TERM "$watch_pid"
   rm -rf "$tmpdir"
 }
 trap cleanup EXIT
@@ -39,17 +37,8 @@ members = ["src", "lib", "lib/.hidden"]
 TOML
 }
 
-write_bad_project_file() {
-  cat > "$project/holproject.toml" <<TOML
-$(write_schema2_prelude)
-[project]
-name = "watch-mode"
-unknown = "invalid"
-TOML
-}
-
-write_bad_holbuild_file() {
-  cat > "$project/holbuild.toml" <<TOML
+write_bad_manifest() {
+  cat > "$1" <<TOML
 $(write_schema2_prelude)
 [project]
 name = "watch-mode"
@@ -116,8 +105,6 @@ wait_for_exit() {
 
 write_project_file
 write_good_source
-# holbuild's own directories below a watched one: writes there must
-# not trigger a rebuild.
 mkdir -p "$project/src/.holbuild" "$project/src/_build"
 # Residue that would trigger an automatic project GC, which watch never runs.
 printf '[gc]\nproject_builds = 1\n' > "$project/.holconfig.toml"
@@ -151,7 +138,7 @@ echo "(* edit one *)" >> "$project/src/AScript.sml"
 wait_for_log_count "waiting for changes" "$watch_log" 2 45 "$watch_pid"
 sleep 1
 
-write_bad_project_file
+write_bad_manifest "$project/holproject.toml"
 wait_for_log_count "waiting for changes" "$watch_log" 3 45 "$watch_pid"
 require_grep "build failed:" "$watch_log"
 sleep 1
@@ -170,7 +157,7 @@ sleep 1
 
 # A holbuild.toml appearing beside the manifest in use takes precedence and is
 # noticed without any watched path changing; so are fixing and removing it.
-write_bad_holbuild_file
+write_bad_manifest "$project/holbuild.toml"
 wait_for_log_count "waiting for changes" "$watch_log" 7 45 "$watch_pid"
 require_grep "holbuild.toml: unknown field in project: unknown" "$watch_log"
 sleep 1
