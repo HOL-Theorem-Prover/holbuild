@@ -36,7 +36,7 @@ from remote_exec import coordinator as coordinator_module
 from remote_exec.coordinator import holds as holds_module
 from remote_exec.coordinator import hosts as hosts_module
 from remote_exec.coordinator import locality as locality_module
-from remote_exec.coordinator import ClaimCtx, Coordinator, Hold, HostReport, _claim_rank
+from remote_exec.coordinator import ClaimCtx, Coordinator, Hold, HostReport, Wake, _claim_rank
 from remote_exec.formats import FormatError, parse_result
 
 pytestmark = pytest.mark.usefixtures("fresh_rankings")
@@ -198,8 +198,8 @@ async def test_a_wake_goes_to_a_waiter_below_the_scale_in_line_that_holds_the_co
     coordinator._wake_claim("standard", theory="pkg:b")
     coordinator._wake_claim("standard", theory="pkg:c")  # held only above the line: the canonical waiter
 
-    assert waiters["host-1"].result() == ("standard", False, None, "pkg:b")
-    assert waiters["host-0"].result() == ("standard", False, None, "pkg:c")
+    assert waiters["host-1"].result() == Wake("standard", False, None, "pkg:b")
+    assert waiters["host-0"].result() == Wake("standard", False, None, "pkg:c")
     assert not waiters["host-9"].done()
     assert coordinator.locality.wakes == 1
 
@@ -208,7 +208,7 @@ async def test_a_wake_passed_on_keeps_its_theory(coordinator: Coordinator) -> No
     coordinator.settings.warm_workers = 2
     loop = asyncio.get_running_loop()
     left, cold, warm = loop.create_future(), loop.create_future(), loop.create_future()
-    left.set_result(("standard", False, None, "pkg:b"))
+    left.set_result(Wake("standard", False, None, "pkg:b"))
     coordinator.made_ready = 1
     coordinator.claim_waiters = [
         (["standard"], _claim_rank(["standard"], "host-0"), cold, False),
@@ -220,7 +220,7 @@ async def test_a_wake_passed_on_keeps_its_theory(coordinator: Coordinator) -> No
 
     coordinator._pass_wake(left)
 
-    assert warm.result() == ("standard", False, None, "pkg:b") and not cold.done()
+    assert warm.result() == Wake("standard", False, None, "pkg:b") and not cold.done()
 
 
 async def test_hosts_learn_contexts_and_forget_those_of_their_infrastructure_failures(
@@ -407,7 +407,7 @@ async def test_a_hold_wakes_only_a_waiter_that_holds_the_theory(
     assert await claim_on(http, "a") is None
 
     if holder_waiting:
-        assert waiters["c"].result() == ("standard", False, batch_id, "pkg:b")
+        assert waiters["c"].result() == Wake("standard", False, batch_id, "pkg:b")
         assert not waiters["b"].done() and coordinator.made_ready == made_ready
     else:
         assert not waiters["b"].done()
@@ -609,7 +609,7 @@ async def test_a_claim_passing_over_a_held_build_wakes_a_holder_that_began_waiti
 
     assert await claim_on(http, "a") is None
 
-    assert wake.result() == ("standard", False, batch_id, "pkg:b")
+    assert wake.result() == Wake("standard", False, batch_id, "pkg:b")
 
 
 async def test_the_end_of_a_hold_wakes_a_waiting_claim_for_the_build_left(
@@ -626,7 +626,7 @@ async def test_the_end_of_a_hold_wakes_a_waiting_claim_for_the_build_left(
     made_ready = coordinator.made_ready
     claimed = await claim_on(http, "host-3")
     assert claimed is not None and claimed["theory"] == "pkg:a"
-    assert passed_on.result() == ("standard", False, None, None)
+    assert passed_on.result() == Wake("standard", False)
 
     # Expire the hold after the lease wake, regardless of how long the claim took.
     loop = asyncio.get_running_loop()
@@ -635,7 +635,7 @@ async def test_the_end_of_a_hold_wakes_a_waiting_claim_for_the_build_left(
         clock.setattr(loop, "time", lambda: now() + hold_seconds)
         await asyncio.wait_for(asyncio.shield(wake), 5)
 
-    assert wake.result() == ("standard", False, batch_id, "pkg:b") and coordinator.made_ready == made_ready
+    assert wake.result() == Wake("standard", False, batch_id, "pkg:b") and coordinator.made_ready == made_ready
 
 
 @pytest.mark.parametrize("hinted", [False, True])
@@ -760,7 +760,7 @@ async def test_a_claim_passing_a_held_build_wakes_its_best_current_holder(
 
     assert await claim_on(http, "a") is None
 
-    assert waiters.pop(expected).result() == ("standard", False, UUID(batch_id), theory)
+    assert waiters.pop(expected).result() == Wake("standard", False, UUID(batch_id), theory)
     assert all(not wake.done() for wake in waiters.values())
 
 
@@ -986,7 +986,7 @@ async def test_a_claim_swapping_past_a_held_build_wakes_a_holder_that_began_wait
     claimed = await claim_on(http, "host-4")
 
     assert claimed is not None and claimed["theory"] == "pkg:a"
-    assert wake.result() == ("standard", False, held, "pkg:b")
+    assert wake.result() == Wake("standard", False, held, "pkg:b")
 
 
 async def test_a_claim_swapping_within_its_band_to_a_build_held_for_its_host_takes_no_other_build_of_its_batch(
