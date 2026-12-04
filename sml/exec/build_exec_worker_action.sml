@@ -16,18 +16,6 @@ local
        HolbuildBuildExecWorkerRun
        HolbuildBuildExecWorkerModules
 
-  fun module_writer remote tc (wanted as {deps, loads = _}) =
-    let
-      (* holbuild and HOL use different names for the same theory outputs. *)
-      fun inputs stem =
-        let val dat = stem ^ ".dat"
-            val sml = stem ^ ".sml"
-        in [dat, hfs_remapped_path dat, sml, hfs_remapped_path sml] end
-    in
-      {inputs = List.concat (map (inputs o #stem) deps),
-       write = fn writer_root => fill_module_store remote writer_root tc wanted}
-    end
-
   fun deps_heap_phases {captured, captured_missing : unit -> int option, restored_missing,
                        discarded, preloaded, deps_loaded}
                        ({heap, entry, ...} : shared_restore) =
@@ -105,6 +93,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         | NONE => raise Error "exec-action needs a remote cache: pass --remote-cache URL"
     val cache = cache_root ()
     val root = Path.concat(cache, "action")
+    val cone_modules = ref NONE
     val checkpoint_root = Path.concat(cache, "checkpoints")
     val _ = HolbuildActionSandbox.enable (root, checkpoint_root)
     val _ = HolbuildActionSandbox.result_file :=
@@ -235,6 +224,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
        around its actions. *)
     val resident_marker = Path.concat(root, ".holbuild/resident")
     val resident = ref (Resident.empty ())
+    fun installed_parents stem = Option.map (map #1 o #dat_parents) (Resident.theory (!resident) stem)
+    fun action_cone tc wanted = cached_module_cone cone_modules installed_parents root tc wanted
     (* What the theory child starts with (base_loaded_modules), found
        before any child runs: a load-ahead child holds the memory
        reservation the probe would wait for. *)
@@ -269,7 +260,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
     (* Links the writer's INPUTS from the action root into the writer root,
        before empty_root, and removes the roots of writers killed before
        they removed their own: SOME WRITE once they are there. *)
-    fun stage_writer {inputs, write} =
+    fun stage_writer prepare =
       let
         fun stale path =
           let val name = Path.file path
@@ -282,10 +273,13 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
           in ensure_parent dst; Posix.FileSys.link {old = src, new = dst} handle OS.SysErr _ => copy_binary src dst end
       in
         List.app HolbuildRemoveTree.remove_untrusted (List.filter stale (HolbuildCache.children cache));
-        HolbuildRemoveTree.remove_untrusted writer_root;
-        ensure_dir (Path.concat (writer_root, ".holbuild"));
-        List.app stage inputs;
-        SOME write
+        case prepare () of
+            {inputs = NONE, write} => SOME (false, write)
+          | {inputs = SOME inputs, write} =>
+              (HolbuildRemoveTree.remove_untrusted writer_root;
+               ensure_dir (Path.concat (writer_root, ".holbuild"));
+               List.app stage inputs;
+               SOME (true, write))
       end
       handle e =>
         (warn ("theory modules not written: " ^ General.exnMessage e);
@@ -867,7 +861,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
           (install_light spec tc cutoff;
            report_missing_loads := false;
            if #check_only spec then ()
-           else prefetch_modules remote root tc {deps = #deps spec, loads = #loads spec})
+           else prefetch_modules remote root tc (action_cone tc {deps = #deps spec, loads = #loads spec}))
         (* A file a full install gives: one of a dependency's, by its
            stem's name, wherever the script looked for it.  A file no
            dependency has stays missing on a full install. *)
@@ -969,6 +963,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
     and build spec tc forced cutoff ahead pipelined =
       let
         val wanted = {deps = #deps spec, loads = #loads spec}
+        val cone = action_cone tc wanted
         fun module_count_inputs () =
           let
             fun source {stem, target, ...} =
@@ -988,13 +983,13 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
           end
         fun resident_cone () =
           if Option.getOpt (Option.map (null o Resident.keys) (!light_records), true)
-          then cone_module_names root tc wanted
+          then cone_module_names tc cone
           else NONE
         fun infer_missing (ctx : shared_context) =
           inferred_heap_missing tc (#heap_key ctx) module_count_inputs resident_cone
         fun set_write_modules () =
           if !HolbuildActionSandbox.child_completed andalso module_writer_supported tc
-          then write_modules := SOME (module_writer remote tc wanted) else ()
+          then write_modules := SOME (fn () => prepare_module_writer remote tc cone) else ()
         val action = spec_theory_action root spec (cutoff_context spec cutoff)
         val _ = note_heap_key_inputs tc spec cutoff action
         val _ = (cone_modules := NONE; store_missing_modules := NONE)
@@ -1086,7 +1081,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                               (fetch_heap_modules remote tc)
                               (fn found =>
                                  not (#check_only spec) andalso saves_progress policy andalso
-                                 declines_short_heap root tc wanted install (infer_missing ctx) found))
+                                 declines_short_heap tc cone install (infer_missing ctx) found))
                           before add_restore_steps ())
                          handle e => (add_restore_steps (); release_heap_decline (); raise e))
                     in
@@ -1122,7 +1117,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
             val _ =
               if not (Option.isSome ahead) andalso not (Option.isSome (#heap restored)) andalso
                  not (#check_only spec) andalso not (Option.isSome (!light_records))
-              then release_decline_on_error (fn () => prefetch_modules remote root tc wanted)
+              then release_decline_on_error (fn () => prefetch_modules remote root tc cone)
               else ()
             (* Under --no-checkpoint-saves the action restores shared
                checkpoints but publishes none, nor refreshes an index. *)
@@ -1447,7 +1442,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         val outcome : exn option option ref = ref NONE
         val started = Time.now ()
         val admission_before = !HolbuildMachineMemory.admission_ms
-        val _ = prefetch_modules remote root tc {deps = #deps spec, loads = #loads spec}
+        val _ = prefetch_modules remote root tc
+          (cached_module_cone (ref NONE) installed_parents root tc {deps = #deps spec, loads = #loads spec})
 
         val _ =
           Thread.fork
@@ -1916,15 +1912,15 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
       (sweep writer_checkpoints true;
        if !cancelled then none "cancelled" else
        case writer of
-           SOME write =>
-             (HolbuildActionSandbox.enable (writer_root, writer_checkpoints);
+           SOME (staged, write) =>
+             (if staged then HolbuildActionSandbox.enable (writer_root, writer_checkpoints) else ();
               write writer_root (deadline ()))
          | NONE => none "unscheduled")
     val {ms, installed, missing, probed, fetched, published, trace} =
       case post_result of
           SOME _ => sweep_and_write ()
         | NONE => none (if !cancelled then "cancelled" else "busy")
-    val _ = if Option.isSome writer then HolbuildRemoveTree.remove_untrusted writer_root else ()
+    val _ = case writer of SOME (true, _) => HolbuildRemoveTree.remove_untrusted writer_root | _ => ()
     val _ = Option.app HolbuildFileLock.release post_result
     val _ =
       HolbuildStatus.message_stderr

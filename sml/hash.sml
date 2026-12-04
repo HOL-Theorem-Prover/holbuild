@@ -120,15 +120,15 @@ local
 
   fun check result = if result = 1 then () else raise Native
 
-  fun hex_digest out =
-    CharVector.tabulate (64, fn i =>
+  fun hex_digest bytes out =
+    CharVector.tabulate (2 * bytes, fn i =>
       let val byte = Word8.toInt (Memory.get8 (out, Word.fromInt (i div 2)))
       in String.sub ("0123456789abcdef", if i mod 2 = 0 then byte div 16 else byte mod 16) end)
 
-  fun finish f = with_memory 0w32 (fn out => (f out; hex_digest out))
+  fun finish bytes f = with_memory (Word.fromInt bytes) (fn out => (f out; hex_digest bytes out))
 
-  fun string_digest md text =
-    finish (fn out =>
+  fun string_digest bytes md text =
+    finish bytes (fn out =>
       check (evp_digest (Byte.stringToBytes text, size text, out, Memory.null, md, Memory.null)))
 
   val chunk_size = 1048576
@@ -155,21 +155,21 @@ local
               feed (from + n) stop
             end
         fun prefix (position, (done, acc)) =
-          if position < done then (done, string_digest md (String.substring (text, 0, position)) :: acc)
+          if position < done then (done, string_digest 32 md (String.substring (text, 0, position)) :: acc)
           else
             (if position > size text then raise Subscript else ();
              feed done position;
              (position,
               with_ctx (fn copy =>
                 (check (ctx_copy (copy, ctx));
-                 finish (fn out => check (digest_final (copy, out, Memory.null))))) :: acc))
+                 finish 32 (fn out => check (digest_final (copy, out, Memory.null))))) :: acc))
       in
         check (digest_init (ctx, md, Memory.null));
         rev (#2 (List.foldl prefix (0, []) positions))
       end)
 
   (* The file is read into C memory a chunk at a time, never into the heap. *)
-  fun file_digests md path lengths =
+  fun file_digests bytes md path lengths =
     let
       val fd = Posix.FileSys.openf (path, Posix.FileSys.O_RDONLY, Posix.FileSys.O.flags [])
                handle OS.SysErr _ => raise Native
@@ -187,7 +187,7 @@ local
         in
           check (digest_init (ctx, md, Memory.null));
           loop length;
-          finish (fn out => check (digest_final (ctx, out, Memory.null)))
+          finish bytes (fn out => check (digest_final (ctx, out, Memory.null)))
         end
     in
       with_ctx (fn ctx => with_memory (Word.fromInt chunk_size) (fn buffer => map (hash ctx buffer) lengths))
@@ -195,7 +195,7 @@ local
       handle e => (Posix.IO.close fd; raise e)
     end
 
-  (* Fetching SHA256 once also fills OpenSSL's method store for it before
+  (* Fetching the digests once also fills OpenSSL's method store before
      any thread hashes; OpenSSL 3 before 3.0.15 adds to that store without
      a lock against readers (see HolbuildHttp). *)
   fun load () =
@@ -204,16 +204,25 @@ local
       val md = md_fetch (Memory.null, "SHA256", Memory.null)
       val abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     in
-      if md <> Memory.null andalso string_digest md "abc" = abc
-      then SOME {string = string_digest md, file = fn path => hd (file_digests md path [NONE]),
-                 slices = fn path => file_digests md path o map SOME, prefixes = prefix_digests md}
+      if md <> Memory.null andalso string_digest 32 md "abc" = abc then
+        let
+          val sha1 = md_fetch (Memory.null, "SHA1", Memory.null)
+          val file_sha1 =
+            if sha1 <> Memory.null andalso
+               (string_digest 20 sha1 "abc" = "a9993e364706816aba3e25717850c26c9cd0d89d" handle Native => false)
+            then SOME (fn path => hd (file_digests 20 sha1 path [NONE])) else NONE
+        in
+          SOME {string = string_digest 32 md, file = fn path => hd (file_digests 32 md path [NONE]),
+                file_sha1 = file_sha1, slices = fn path => file_digests 32 md path o map SOME,
+                prefixes = prefix_digests md}
+        end
       else NONE
     end
     handle Foreign _ => NONE
          | Native => NONE
 
   val lock = Mutex.mutex ()
-  val state : {string : string -> string, file : string -> string,
+  val state : {string : string -> string, file : string -> string, file_sha1 : (string -> string) option,
                slices : string -> int list -> string list,
                prefixes : string -> int list -> string list} option option ref = ref NONE
 in
@@ -388,16 +397,21 @@ fun files_hash {command, digits, fallback} paths =
       case external_files_hash command digits chunk of
           SOME digests => digests
         | NONE => map fallback chunk
+    fun take 0 rest chunk = (rev chunk, rest)
+      | take _ [] chunk = (rev chunk, [])
+      | take n (path :: rest) chunk = take (n - 1) rest (path :: chunk)
     fun loop [] acc = List.concat (rev acc)
       | loop paths acc =
-          let
-            val n = Int.min(chunk_size, length paths)
-          in
-            loop (List.drop(paths, n)) (hash_chunk (List.take(paths, n)) :: acc)
-          end
+          let val (chunk, rest) = take chunk_size paths []
+          in loop rest (hash_chunk chunk :: acc) end
   in
     loop paths []
   end
+
+fun files_sha1 fallback paths =
+  case Option.mapPartial #file_sha1 (native ()) of
+      SOME hash => map (fn path => hash path handle Native => fallback path) paths
+    | NONE => files_hash {command = "sha1sum", digits = 40, fallback = fallback} paths
 
 fun files_sha256 paths =
   if uses_libcrypto () then map file_sha256 paths

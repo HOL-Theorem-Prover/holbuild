@@ -455,11 +455,11 @@ fun converge_modules remote {store, staging, modules, deadline} =
 
 (* The remote keys of the MISSING modules (expected_modules); the
    toolchain is hashed only when some are missing. *)
-fun module_remote_keys tc [] = []
-  | module_remote_keys tc missing =
+fun module_remote_keys _ _ [] = []
+  | module_remote_keys root tc missing =
       let
         val toolchain = exact_toolchain_key tc
-        val shas = HolbuildHash.files_sha256 (map #2 missing)
+        val shas = HolbuildHash.files_sha256 (map (in_root root o #2) missing)
       in
         ListPair.mapEq
           (fn ((wanted, _), sha) =>
@@ -515,14 +515,23 @@ fun fetch_heap_modules remote tc wanted =
    `<theory>-<.dat SHA-1>.pmo` names, each with its theory's base path,
    parents first; and the store's base theories, once a writer recorded
    them. *)
-fun expected_modules root tc {deps, loads} =
+type module_expectations =
+  {expected : (string * string) list, theories : (string * string) list, base_theories : string list option}
+
+fun base_theories_path tc = Path.concat (module_store tc, module_store_base_theories)
+
+fun read_base_theories tc =
+  let val file = base_theories_path tc
+  in if file_exists file then SOME (String.tokens Char.isSpace (read_text file)) else NONE end
+
+fun expected_modules installed_parents root tc {deps, loads} : module_expectations =
   let
-    val store = module_store tc
-    val base_theories_file = Path.concat (store, module_store_base_theories)
     val project =
       map (fn {target, stem, ...} =>
-              (theory_name_from_logical (#2 (target_name target)), in_root root stem))
+              (theory_name_from_logical (#2 (target_name target)), stem))
           deps
+    val by_name = List.foldl (fn ((name, stem), d) => insert_first_string_dict (d, name, stem))
+                             (Binarymap.mkDict String.compare) project
     fun toolchain_base name =
       let val uo = Path.concat (Path.concat (#holdir tc, "sigobj"), name ^ "Theory.uo")
       in SOME (Path.concat (Path.dir (FS.realPath uo), name ^ "Theory"))
@@ -530,14 +539,11 @@ fun expected_modules root tc {deps, loads} =
       handle OS.SysErr _ => NONE
     (* A late parent loading ahead waits for has no .dat yet. *)
     fun base name =
-      case List.find (fn (n, _) => n = name) project of
-          SOME (_, stem) => if file_exists (stem ^ ".dat") then SOME stem else NONE
+      case Binarymap.peek (by_name, name) of
+          SOME stem => if file_exists (in_root root (stem ^ ".dat")) then SOME stem else NONE
         | NONE => toolchain_base name
     (* The base state's theories have no modules, so they count as seen. *)
-    val base_theories =
-      if file_exists base_theories_file
-      then SOME (String.tokens Char.isSpace (read_text base_theories_file))
-      else NONE
+    val base_theories = read_base_theories tc
     (* Parents first; a name with no files is no theory of this build. *)
     fun visit (name, (seen, order)) =
       if Binaryset.member (seen, name) then (seen, order)
@@ -547,7 +553,9 @@ fun expected_modules root tc {deps, loads} =
           | SOME b =>
               let
                 val parents =
-                  map #1 (Binarymap.listItems (parse_dat_parent_hashes (read_dat_header (b ^ ".dat"))))
+                  case installed_parents (in_root root b) of
+                      SOME names => names
+                    | NONE => map #1 (Binarymap.listItems (parse_dat_parent_hashes (read_dat_header (in_root root (b ^ ".dat")))))
                 val (seen', order') = List.foldl visit (Binaryset.add (seen, name), order) parents
               in
                 (seen', (name, b) :: order')
@@ -563,7 +571,7 @@ fun expected_modules root tc {deps, loads} =
     val theories = rev (#2 (List.foldl visit (seen0, []) roots))
     val expected =
       ListPair.mapEq (fn ((name, b), sha1) => (name ^ "-" ^ sha1 ^ ".pmo", b ^ ".dat"))
-        (theories, hol_files_sha1 (map (fn (_, b) => b ^ ".dat") theories))
+        (theories, HolbuildHash.files_sha1 hol_file_sha1 (map (fn (_, b) => in_root root (b ^ ".dat")) theories))
   in
     {expected = expected, theories = theories, base_theories = base_theories}
   end
@@ -579,26 +587,31 @@ fun unstored_modules listing expected =
 fun heap_modules_missing names text =
   length (unstored_modules (shared_manifest_files "module" #2 (shared_manifest_entries text)) names)
 
-(* The expected module names (expected_modules) of the action's theories,
-   once found, by a restore's look at a short heap (declines_short_heap) or
-   a published heap's count (captured_missing); and how many of
-
-   them the host's store lacks, for the action's modstoremissn. *)
-val cone_modules = ref (NONE : string list option)
 val store_missing_modules = ref (NONE : int option)
 
-fun store_lists_base_theories tc =
-  file_exists (Path.concat (module_store tc, module_store_base_theories))
+fun store_lists_base_theories tc = file_exists (base_theories_path tc)
 
-(* NONE while the store doesn't list its base theories: the names would
-   include theories the base state has, for which no module exists. *)
-fun cone_module_names root tc wanted =
-  case !cone_modules of
-      SOME names => SOME names
-    | NONE =>
-        if store_lists_base_theories tc
-        then (cone_modules := SOME (map #1 (#expected (expected_modules root tc wanted))); !cone_modules)
-        else NONE
+fun refresh_base_theories tc (cone as {theories, expected, base_theories} : module_expectations) =
+  if isSome base_theories then cone
+  else
+    case read_base_theories tc of
+        NONE => cone
+      | base_theories as SOME names =>
+          let
+            val base = Binaryset.addList (Binaryset.empty String.compare, names)
+            val (theories, expected) = ListPair.unzip
+              (List.filter (fn ((name, _), _) => not (Binaryset.member (base, name))) (ListPair.zip (theories, expected)))
+          in {theories = theories, expected = expected, base_theories = base_theories} end
+
+fun cached_module_cone saved installed_parents root tc wanted () =
+  let
+    val cone = case !saved of
+                   NONE => expected_modules installed_parents root tc wanted
+                 | SOME cone => refresh_base_theories tc cone
+  in saved := SOME cone; cone end
+
+fun cone_module_names tc cone =
+  if store_lists_base_theories tc then SOME (map #1 (#expected (cone () : module_expectations))) else NONE
 
 fun inferred_heap_missing tc key dependency_identity cone_names text =
   if not (store_lists_base_theories tc) then NONE
@@ -672,7 +685,7 @@ fun may_decline_short_heap tc found =
   not (path_exists (heap_decline_record tc found)) andalso
   List.exists (Option.isSome o module_file_theory_part o Path.file) (HolbuildCache.children (module_store tc))
 
-fun declines_short_heap root tc wanted install infer (found as {entry, ...}) =
+fun declines_short_heap tc cone install infer (found as {entry, ...}) =
   let
     val explicit = heap_entry_missing entry
     fun missing () = case explicit of SOME _ => explicit | NONE => infer entry
@@ -684,7 +697,7 @@ fun declines_short_heap root tc wanted install infer (found as {entry, ...}) =
         if short_heap_entry true count andalso may_decline_short_heap tc found then SOME count else NONE
       end
     fun decline () =
-      case cone_module_names root tc wanted of
+      case cone_module_names tc cone of
           NONE => false
         | SOME names =>
             let
@@ -831,25 +844,25 @@ fun module_store_trace {files, expected, run} =
     ids_field ^ store_fields ^ writer_fields
   end
 
-fun write_missing_modules remote root tc wanted deadline =
+fun missing_modules listing expected =
+  let val names = stored_parts listing
+  in List.filter (fn (part, _) => not (Binaryset.member (names, part))) expected end
+
+fun worth_writing base_theories missing =
+  not (null missing) andalso
+  not (isSome base_theories andalso length missing < module_writer_min_missing ())
+
+fun not_worth missing = WriterNotRun (if null missing then "covered" else "threshold")
+
+fun write_missing_modules remote root tc ({expected, theories, base_theories} : module_expectations) deadline =
   let
     val store = module_store tc
-    val {expected, theories, base_theories} = expected_modules root tc wanted
     (* The store's files when the writer's gate last listed them, and
        what the writer did, for module_store_trace. *)
     val listing = ref []
     val run = ref (WriterNotRun "failed")
-    fun missing_modules () =
-      let
-        val _ = listing := map Path.file (HolbuildCache.children store)
-        val names = stored_parts (!listing)
-      in
-        List.filter (fn (part, _) => not (Binaryset.member (names, part))) expected
-      end
-    fun worth_writing missing =
-      not (null missing) andalso
-      not (isSome base_theories andalso length missing < module_writer_min_missing ())
-    fun not_worth missing = WriterNotRun (if null missing then "covered" else "threshold")
+    fun missing_now () =
+      (listing := map Path.file (HolbuildCache.children store); missing_modules (!listing) expected)
     (* HOL maps <dir>/xTheory.sml to <dir>/.hol/objs/xTheory.sml itself,
        so it is given the unmapped name of a toolchain theory. *)
     fun hol_name b =
@@ -873,7 +886,7 @@ fun write_missing_modules remote root tc wanted deadline =
     val call =
       "val _ = Meta.writeTheoryModules {theories = [" ^
       String.concatWith ", " (map HolbuildToolchain.sml_string
-                                (test_theories @ map (fn (_, b) => hol_name b ^ ".sml") theories)) ^
+                                (test_theories @ map (fn (_, b) => hol_name (in_root root b) ^ ".sml") theories)) ^
       "], directory = " ^ HolbuildToolchain.sml_string store ^
       ", base_state = " ^ HolbuildToolchain.sml_string (HolbuildToolchain.base_state tc) ^
       ", output = " ^ HolbuildToolchain.sml_string output ^
@@ -933,7 +946,7 @@ fun write_missing_modules remote root tc wanted deadline =
           ran
         end
 
-    val missing = missing_modules ()
+    val missing = missing_now ()
     val probed = ref 0
     val fetched = ref 0
     val published = ref 0
@@ -942,7 +955,7 @@ fun write_missing_modules remote root tc wanted deadline =
        again a module it refused; the store keeps the one it has. *)
     fun fill () =
       let
-        val keys = module_remote_keys tc missing
+        val keys = module_remote_keys root tc missing
           handle e => (warn ("theory modules not fetched: " ^ General.exnMessage e); [])
         val _ =
           let
@@ -955,7 +968,7 @@ fun write_missing_modules remote root tc wanted deadline =
             fetched := installed
           end
           handle e => warn ("theory modules not fetched: " ^ General.exnMessage e)
-        val still = missing_modules ()
+        val still = missing_now ()
         fun store_written () =
           let
             val report_file = Path.concat (output, module_writer_report)
@@ -1010,7 +1023,7 @@ fun write_missing_modules remote root tc wanted deadline =
                               other = length other, absent = map #1 absent, won = length (#won result)}
           end
       in
-        if worth_writing still then
+        if worth_writing base_theories still then
           (* Tests hold the writer (HOLBUILD_TEST_WRITER_PAUSE) past its
              check for missing modules, for a restore to store one. *)
           ((if write () then (test_pause "HOLBUILD_TEST_WRITER_PAUSE"; store_written ()) else ()) before clean ())
@@ -1018,7 +1031,7 @@ fun write_missing_modules remote root tc wanted deadline =
         else run := not_worth still
       end
   in
-    if not (worth_writing missing) then run := not_worth missing
+    if not (worth_writing base_theories missing) then run := not_worth missing
     else
       (case HolbuildFileLock.try_acquire_path
               {path = Path.concat (store, module_store_writer_lock), obsolete_kind = NONE} of
@@ -1059,23 +1072,51 @@ fun seed_module_store tc =
   end
   handle e => warn ("theory module store not seeded: " ^ General.exnMessage e)
 
-(* The writer for an action's theories, given until DEADLINE: how long it
-   took, how many modules it stored of how many missing, how many entries it
-   looked up in the remote cache, and how many modules it fetched and
-   published. *)
-fun fill_module_store remote root tc wanted deadline =
+fun no_module_write why =
+  {installed = 0, missing = 0, probed = 0, fetched = 0, published = 0,
+   trace = " modules_writer=none:" ^ why}
+
+fun module_write_result preparation_ms f =
   let
-    val t0 = Time.now ()
-    fun none why = {installed = 0, missing = 0, probed = 0, fetched = 0, published = 0,
-                    trace = " modules_writer=none:" ^ why}
+    val started = Time.now ()
     val {installed, missing, probed, fetched, published, trace} =
-      (if module_writer_supported tc
-       then (seed_module_store tc; write_missing_modules remote root tc wanted deadline)
-       else none "unsupported")
-      handle e => (warn ("theory modules not written: " ^ General.exnMessage e); none "failed")
+      f () handle e =>
+        (warn ("theory modules not written: " ^ General.exnMessage e); no_module_write "failed")
   in
-    {ms = Time.toMilliseconds (Time.- (Time.now (), t0)), installed = installed, missing = missing,
+    {ms = preparation_ms + Time.toMilliseconds (Time.- (Time.now (), started)),
+     installed = installed, missing = missing,
      probed = probed, fetched = fetched, published = published, trace = trace}
+  end
+
+fun fill_module_store remote root tc wanted deadline =
+  module_write_result 0 (fn () =>
+    if module_writer_supported tc then
+      (seed_module_store tc; write_missing_modules remote root tc (expected_modules (fn _ => NONE) root tc wanted) deadline)
+    else no_module_write "unsupported")
+
+fun prepare_module_writer remote tc cone =
+  let
+    val started = Time.now ()
+    val _ = seed_module_store tc
+    val expectations as {expected, theories, base_theories} : module_expectations = cone ()
+    val files = map Path.file (HolbuildCache.children (module_store tc))
+    val missing = missing_modules files expected
+    val preparation_ms = Time.toMilliseconds (Time.- (Time.now (), started))
+    val stage = worth_writing base_theories missing
+    fun sources (_, stem) =
+      if Path.isAbsolute stem then NONE
+      else
+        let val dat = stem ^ ".dat"
+            val sml = stem ^ ".sml"
+        in SOME [dat, hfs_remapped_path dat, sml, hfs_remapped_path sml] end
+    fun write root deadline =
+      module_write_result preparation_ms (fn () =>
+        if not (module_writer_supported tc) then no_module_write "unsupported"
+        else if stage then write_missing_modules remote root tc (refresh_base_theories tc expectations) deadline
+        else {installed = 0, missing = length missing, probed = 0, fetched = 0, published = 0,
+              trace = module_store_trace {files = files, expected = map #1 expected, run = not_worth missing}})
+  in
+    {inputs = if stage then SOME (List.concat (List.mapPartial sources theories)) else NONE, write = write}
   end
 
 (* Writing modules costs more than loading them saves on this run. The remote cache spreads that cost across later runs. *)
@@ -1124,13 +1165,13 @@ val module_prefetch_time = Time.fromSeconds (Int.toLarge HolbuildRemoteCache.sta
 
 (* Wait briefly for a concurrent writer before fetching to avoid duplicate work.
    Installs are first-wins if the writer still holds the lock. *)
-fun prefetch_modules remote root tc wanted =
+fun prefetch_modules remote root tc cone =
   if not (module_writer_supported tc) then ()
   else
     let
       val store = module_store tc
       val _ = seed_module_store tc
-      val {expected, base_theories, ...} = expected_modules root tc wanted
+      val {expected, base_theories, ...} : module_expectations = cone ()
       val probed_file = Path.concat (store, module_store_probed_missing)
       fun probed () =
         if file_exists probed_file then probed_missing_lines (Time.now ()) (read_text probed_file) else []
@@ -1155,7 +1196,7 @@ fun prefetch_modules remote root tc wanted =
       fun fetch () =
         case unprobed
                (if not (isSome base_theories) andalso store_lists_base_theories tc
-                then #expected (expected_modules root tc wanted)
+                then #expected (cone ())
                 else expected) of
             [] => ()
           | missing =>
@@ -1163,7 +1204,7 @@ fun prefetch_modules remote root tc wanted =
                 val {unpublished, ...} =
                   fetch_published_modules remote
                     {store = store, staging = store_temp (Path.concat (store, ".prefetch")),
-                     wanted = module_remote_keys tc missing,
+                     wanted = module_remote_keys root tc missing,
                      deadline = Time.+ (Time.now (), module_prefetch_time)}
                 val now = LargeInt.toString (Time.toSeconds (Time.now ()))
                 val tmp = store_temp probed_file

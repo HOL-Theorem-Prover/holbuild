@@ -19,7 +19,7 @@ start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 server_pids+=("$server_pid")
 
 sha() { sha1sum "$1" | cut -d' ' -f1; }
-for hol in hol1 hol2 hol3 hol4 hol5 hol6 hol7 hol8 hol9 hol10; do
+for hol in hol1 hol2 hol3 hol4 hol5 hol6 hol7 hol8 hol9 hol10 hol11; do
   mkdir -p "$tmpdir/$hol/bin" "$tmpdir/$hol/sigobj" "$tmpdir/$hol/tools-poly/poly"
   : > "$tmpdir/$hol/bin/hol.state"
   : > "$tmpdir/$hol/sigobj/boolTheory.uo"
@@ -122,6 +122,18 @@ fun detach script =
   "setsid bash -c 'touch $tmpdir/helper-started; exec bash $tmpdir/" ^ script ^ "' </dev/null >/dev/null 2>&1 &\n" ^
   "for _ in \$(seq 3000); do [[ -e $tmpdir/helper-started ]] && break; sleep 0.01; done\n";
 fun script_has hol text = String.isSubstring text (E.read_text ("$tmpdir/" ^ hol ^ ".script"));
+
+(* The cone keeps the raw digest even when base-state metadata appears later. *)
+val cone = E.cached_module_cone (ref NONE) (fn _ => NONE) "$tmpdir/root" (tc "hol11") wanted;
+val initial = #expected (cone ());
+val dat = "$tmpdir/root/src/ATheory.dat";
+val _ = OS.FileSys.rename {old = dat, new = dat ^ ".saved"};
+val _ = E.ensure_dir (store "hol11");
+val _ = E.write_text (OS.Path.concat (store "hol11", "base-theories")) "bool\n";
+val _ = check "refreshing base theories re-read the installed cone"
+  (#expected (cone ()) = List.filter (not o String.isPrefix "bool-" o #1) initial andalso
+   List.exists (fn (part, _) => part = "A-$a_sha.pmo") initial);
+val _ = OS.FileSys.rename {old = dat ^ ".saved", new = dat};
 
 (* A HOL without the module helper. *)
 val _ = writes [a, b];
@@ -501,7 +513,8 @@ val a7_bytes = E.read_text a7_blob;
 val _ = OS.FileSys.remove a7_blob;
 val _ = remove_store "hol7";
 fun requests () = length (String.tokens (fn c => c = #"\n") (E.read_text "$tmpdir/server/requests.log"));
-fun prefetch () = E.prefetch_modules remote "$tmpdir/root" (tc "hol7") wanted;
+fun prefetch () = E.prefetch_modules remote "$tmpdir/root" (tc "hol7")
+  (E.cached_module_cone (ref NONE) (fn _ => NONE) "$tmpdir/root" (tc "hol7") wanted);
 val _ = prefetch ();
 val probed = OS.Path.concat (store "hol7", ".probed-missing");
 fun probed_lines () = String.tokens (fn c => c = #"\n") (E.read_text probed);
@@ -629,7 +642,7 @@ val _ = check ("the trace with no writer: " ^ trace) (String.isSuffix " modules_
 
 (* The remote key of a module is the v1 store's. *)
 val _ = check "a module's remote key changed"
-          (E.module_remote_keys (tc "hol1") [("w", "$tmpdir/root/src/ATheory.dat")] =
+          (E.module_remote_keys "$tmpdir/root" (tc "hol1") [("w", "src/ATheory.dat")] =
            [("w", HolbuildHash.string_sha256
                     ("holbuild-theory-module-v2\ntoolchain=" ^ HolbuildToolchain.toolchain_key (tc "hol1") ^
                      "\nstore=" ^ HolbuildHash.string_sha256 "$tmpdir/hol1" ^ "\nmodule=w\ndat-sha256=" ^

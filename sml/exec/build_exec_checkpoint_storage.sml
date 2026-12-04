@@ -862,9 +862,6 @@ fun hol_file_sha1 path =
       | NONE => SHA1_ML.sha1_file {filename = path}
   else SHA1_ML.sha1_file {filename = path}
 
-fun hol_files_sha1 paths =
-  HolbuildHash.files_hash {command = "sha1sum", digits = 40, fallback = hol_file_sha1} paths
-
 (* The hash literal of a generated Theory.sml: `hash =` and a quoted
    SHA-1, the only such literal in the file. *)
 fun theory_sml_hash_literal text =
