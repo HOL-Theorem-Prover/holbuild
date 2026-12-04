@@ -16,14 +16,7 @@ tmpdir=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmpdir"' EXIT
 use_case_cache "$tmpdir/cache"
 project="$tmpdir/project"
-mkdir -p "$project/src"
-{ write_schema2_prelude; cat <<'TOML'
-[project]
-name = "local-proof-steps"
-[build]
-members = ["src"]
-TOML
-} > "$project/holproject.toml"
+write_simple_project "$project" local-proof-steps
 
 cat > "$project/src/AScript.sml" <<'SML'
 Theory A
