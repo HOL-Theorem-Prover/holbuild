@@ -9,6 +9,7 @@ type boundary = {kind : string, name : string, safe_name : string, in_local : bo
                  proof_attrs : (string * string list) list, prefix_hash : string}
 
 type termination = {name : string, safe_name : string, in_local : bool, definition_start : int,
+                    induction : string, scope : string list,
                     definition_stop : int, boundary : int,
                     quote_start : int, quote_end : int, quote_text : string,
                     tactic_start : int, tactic_end : int, tactic_text : string}
@@ -103,14 +104,31 @@ fun qdecl_stop (HOLSourceAST.QuoteLiteral (pos, value)) = pos + size value
   | qdecl_stop (HOLSourceAST.DefinitionLabel {stop, ...}) = stop
 fun first_qdecl_start [] fallback = fallback | first_qdecl_start (q :: _) _ = qdecl_start q
 fun last_qdecl_stop [] fallback = fallback | last_qdecl_stop [q] _ = qdecl_stop q | last_qdecl_stop (_ :: rest) fallback = last_qdecl_stop rest fallback
-fun termination_diagnostic source in_local {definition_, name, colon, quote, termination_, tac, stop} =
+fun termination_bindings name (attrs : HOLSourceAST.kvals HOLSourceAST.attrs) =
+  let
+    val args = case attrs of NONE => [] | SOME v => #args (#attrs v)
+    val default =
+      if String.isSuffix "_def" name then String.substring(name, 0, size name - 4) ^ "_ind"
+      else if String.isSuffix "_DEF" name then String.substring(name, 0, size name - 4) ^ "_IND"
+      else name ^ "_ind"
+    val induction =
+      case List.filter (fn {key = (_, k), ...} => k = "induction") args of
+          [] => default
+        | [{bind = SOME {vals = [(_, target)], ...}, ...}] => target
+        | _ => ""
+    val scope = List.filter (fn k => List.exists (fn {key = (_, key), ...} => k = key) args)
+                 ["nocompute", "schematic", "allow_rebind"]
+  in (induction, scope) end
+
+fun termination_diagnostic source in_local {definition_, name, attrs, colon, quote, termination_, tac, stop} =
   let fun quote_start (SOME colon) _ _ = colon + 1 | quote_start NONE quote fallback = first_qdecl_start quote fallback
       val qstart = quote_start colon quote definition_
       val qend = Int.min(termination_, last_qdecl_stop quote termination_)
       val (ts, te) = HOLSourceAST.expSpan tac
       val b = statement_boundary source stop
+      val (induction, scope) = termination_bindings name attrs
   in {name = name, safe_name = safe_name name, in_local = in_local,
-      definition_start = definition_, definition_stop = stop,
+      definition_start = definition_, definition_stop = stop, induction = induction, scope = scope,
       boundary = b, quote_start = qstart, quote_end = qend, quote_text = slice source qstart qend,
       tactic_start = ts, tactic_end = te, tactic_text = slice source ts te} end
 
@@ -161,11 +179,11 @@ fun scan_spans source_path source {boundaries = mode, terminations = want_termin
                 let val (s, e) = HOLSourceAST.expSpan tac
                     val {name, proof_attrs} = resume_label_and_attrs id_name attrs
                 in (boundary in_local "resume" name resume_ stop s e proof_attrs :: bs, ts) end
-          | HOLSourceAST.HOLDefinition {definition_, id = (_, name), colon, quote, termination = SOME {termination_, tac}, stop, ...} =>
+          | HOLSourceAST.HOLDefinition {definition_, id = (_, name), attrs, colon, quote, termination = SOME {termination_, tac}, end_ = SOME _, stop} =>
               if not want_terminations orelse !error_count > 0 then acc
               else
                 (bs, termination_diagnostic source in_local
-                       {definition_ = definition_, name = name, colon = colon, quote = quote,
+                       {definition_ = definition_, name = name, attrs = attrs, colon = colon, quote = quote,
                         termination_ = termination_, tac = tac, stop = stop} :: ts)
           | _ => acc
       fun loop (acc as (bs, ts)) =

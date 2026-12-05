@@ -276,8 +276,25 @@ Termination
   WF_REL_TAC `measure I` >> simp[]
 End
 
-Definition second_def:
-  second n = if n = 0 then 0 else second (n - 1)
+val registrations = ref 0;
+fun record_registration _ = registrations := !registrations + 1;
+val _ = ThmAttribute.register_attribute
+  ("resume_test", {localf = record_registration, storedf = record_registration});
+
+val finish_second = CONJ_TAC >- TotalDefn.WF_TAC >> simp [];
+fun check_second (equations, induction) =
+  if !registrations = 1 andalso
+     Term.aconv (Thm.concl equations) (Thm.concl (DB.fetch "-" "second_def")) andalso
+     Term.aconv (Thm.concl induction) (Thm.concl (DB.fetch "-" "second_steps")) andalso
+     Option.isSome (DefnBase.lookup_userdef ``second``) andalso
+     Option.isSome (DefnBase.lookup_indn ``second``) andalso
+     not (DB.Unknown = #loc (#2 (valOf (DB.lookup {Thy="-", Name="second_def"})))) andalso
+     Term.aconv (boolSyntax.rhs (Thm.concl
+       (computeLib.CBV_CONV (computeLib.the_compset ()) ``second 2``))) ``second 2``
+  then () else raise Fail "incorrect definition registration";
+
+Definition second_def[nocompute,induction=second_steps,resume_test]:
+  second n = if n = 0 then ^(print "second preparation ran\n"; numSyntax.zero_tm) else second (n - 1)
 Termination
   (fn g => (print "second termination prefix ran\n"; ALL_TAC g)) >>
   FAIL_TAC "expected second termination failure"
@@ -295,7 +312,15 @@ require_grep "termination: second_def (line " "$resume_first_log"
 require_grep "expected second termination failure" "$resume_first_log"
 resume_child_log="$resume_project/.holbuild/logs/current/termination-diagnostics/ATheory/build.log"
 require_grep "second termination prefix ran" "$resume_child_log"
+require_grep "second preparation ran" "$resume_child_log"
 require_file "$(find "$resume_project/.holbuild/checkpoints" -path '*.decls/*/proof_ir_v3*/*/first_def_context.save' -print -quit)"
+staged=false
+if grep -q 'val complete_definition' "$HOLDIR/src/num/termination/TotalDefn.sig"; then
+  staged=true
+  failed_heap=$(find "$resume_project/.holbuild/checkpoints" -name 'termination-second_def_failed_prefix.save' -print -quit)
+  require_file "$failed_heap"
+  rm "$failed_heap.meta"
+fi
 rm -rf "$resume_project/.holbuild/checkpoints/termination-diagnostics/src/AScript.sml.decls"
 
 resume_missing_decl_log=$tmpdir/resume-missing-decl-dir.log
@@ -316,10 +341,69 @@ if (cd "$resume_project" && "$HOLBUILD_BIN" build ATheory) > "$resume_second_log
   echo "expected repeated second termination proof failure" >&2
   exit 1
 fi
-require_grep "from: definition-context checkpoint after first_def" "$resume_second_log"
-if grep -q "from: failed-prefix checkpoint in second_def" "$resume_second_log"; then
-  echo "termination proof unexpectedly used intra-proof failed-prefix replay" >&2
+require_grep "termination: second_def (line " "$resume_second_log"
+if ! $staged; then
+  require_grep "from: definition-context checkpoint after first_def" "$resume_second_log"
+  require_no_grep "from: failed-prefix checkpoint in second_def" "$resume_second_log"
+  require_grep "second termination prefix ran" "$resume_child_log"
+  exit 0
+fi
+require_grep "from: failed-prefix checkpoint in second_def" "$resume_second_log"
+require_no_grep "second termination prefix ran" "$resume_child_log"
+require_no_grep "second preparation ran" "$resume_child_log"
+
+resume_source=$resume_project/src/AScript.sml
+sed -i 's/FAIL_TAC "expected second termination failure"/qexists_tac `measure I` >>\n  FAIL_TAC "expected advanced termination failure"/' "$resume_source"
+advanced_log=$tmpdir/resume-advanced.log
+if (cd "$resume_project" && "$HOLBUILD_BIN" build ATheory) > "$advanced_log" 2>&1; then
+  echo "expected the advanced termination step to fail" >&2
   exit 1
 fi
-require_grep "second termination prefix ran" "$resume_child_log"
-require_grep "termination: second_def (line " "$resume_second_log"
+require_grep "restoring proof-ir prefix with 1 successful leaf steps" "$advanced_log"
+require_grep "expected advanced termination failure" "$advanced_log"
+require_no_grep "second termination prefix ran" "$resume_child_log"
+require_no_grep "second preparation ran" "$resume_child_log"
+
+repl_log=$tmpdir/resume-repl.log
+if (cd "$resume_project" && "$HOLBUILD_BIN" build --repl-on-failure ATheory) > "$repl_log" 2>&1 <<'SML'
+val _ = if boolSyntax.is_exists (snd (proofManagerLib.top_goal ())) then raise Fail "initial goal" else print "RESUMED_GOAL\n";
+val _ = proofManagerLib.e finish_second;
+val _ = (check_second (second_def, second_steps); print "REGISTERED_ONCE\n");
+val _ = proofManagerLib.b ();
+val _ = ((proofManagerLib.e finish_second; raise Fail "completed twice")
+         handle Fail "termination definition is already complete" => print "SECOND_COMPLETION_REJECTED\n");
+val _ = OS.Process.exit OS.Process.success;
+SML
+then
+  echo "expected the build exit status to retain its failure" >&2
+  exit 1
+fi
+require_grep "restoring proof-ir prefix with 2 successful leaf steps" "$repl_log"
+require_grep "starting HOL repl from failed-prefix checkpoint" "$repl_log"
+require_grep "RESUMED_GOAL" "$repl_log"
+require_grep "REGISTERED_ONCE" "$repl_log"
+require_grep "SECOND_COMPLETION_REJECTED" "$repl_log"
+
+sed -i 's/FAIL_TAC "expected advanced termination failure"/finish_second/' "$resume_source"
+sed -i '/^val _ = export_theory();$/d' "$resume_source"
+cat >> "$resume_source" <<'SML'
+val _ = check_second (second_def, second_steps);
+val _ = export_theory();
+SML
+resumed_log=$tmpdir/resumed-success.log
+(cd "$resume_project" && "$HOLBUILD_BIN" build ATheory) > "$resumed_log" 2>&1
+require_grep "restoring proof-ir prefix with 2 successful leaf steps" "$resumed_log"
+require_no_grep "second termination prefix ran" "$resume_child_log"
+require_no_grep "second preparation ran" "$resume_child_log"
+
+resumed_dat=$tmpdir/resumed-ATheory.dat
+cp "$resume_project/.holbuild/obj/src/ATheory.dat" "$resumed_dat"
+for mode in stepped native; do
+  flags=()
+  if [[ $mode == native ]]; then
+    flags+=(--skip-proof-steps)
+  fi
+  (cd "$resume_project" && "$HOLBUILD_BIN" build --force=full --no-cache "${flags[@]}" ATheory) > "$tmpdir/$mode.log" 2>&1
+  require_grep "ATheory built" "$tmpdir/$mode.log"
+  cmp "$resumed_dat" "$resume_project/.holbuild/obj/src/ATheory.dat"
+done

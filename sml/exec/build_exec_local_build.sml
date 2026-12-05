@@ -173,11 +173,11 @@ fun termination_proof_plans_for_action policy (action : Base.theory_action) plan
                        terminations))
       fun attach (termination, plan) =
         let
-          val {name, safe_name, in_local, definition_start, definition_stop, boundary,
+          val {name, safe_name, in_local, definition_start, definition_stop, boundary, induction, scope,
                quote_start, quote_end, quote_text, tactic_start, tactic_end,
                tactic_text, ...} = termination
         in
-          {name = name, safe_name = safe_name, in_local = in_local,
+          {name = name, safe_name = safe_name, in_local = in_local, induction = induction, scope = scope,
            definition_start = definition_start, definition_stop = definition_stop,
            boundary = boundary, quote_start = quote_start, quote_end = quote_end,
            quote_text = quote_text, tactic_start = tactic_start,
@@ -240,7 +240,7 @@ fun declaration_checkpoints_for_action policy checkpoint_root (action : Base.the
 
 fun scans_with_proof_ir_plans policy = ProofSetup.proof_steps_enabled policy andalso ProofSetup.proof_ir_enabled policy
 
-fun action_checkpoints_with early policy checkpoint_root (action : Base.theory_action) source_text =
+fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theory_action) source_text =
   let
     (* On a failed combined scan, retrying either request would reread the same source. *)
     val (scanned, source_spans) =
@@ -274,14 +274,19 @@ fun action_checkpoints_with early policy checkpoint_root (action : Base.theory_a
         (#termination_diagnostics source_spans)
     val declaration_checkpoints =
       declaration_checkpoints_for_action policy checkpoint_root action source_text termination_diagnostics
+    val termination_checkpoints =
+      if null declaration_checkpoints orelse not (ProofSetup.has_staged_termination tc) then []
+      else ProofSetup.termination_checkpoint_specs (TheoryActions.proof_engine policy) (ProofSetup.tactic_timeout policy)
+        (TheoryActions.action_checkpoint_base checkpoint_root action) (#deps_key action)
+        (#inputs_key action) (ProofSetup.nondefault_source_name action) source_text termination_diagnostics
   in
-    {theorem_checkpoints = theorem_checkpoints,
+    {theorem_checkpoints = theorem_checkpoints @ termination_checkpoints,
      declaration_checkpoints = declaration_checkpoints,
      termination_diagnostics = termination_diagnostics}
   end
 
-fun action_checkpoints policy checkpoint_root action source_text =
-  action_checkpoints_with NONE policy checkpoint_root action source_text
+fun action_checkpoints tc policy checkpoint_root action source_text =
+  action_checkpoints_with NONE tc policy checkpoint_root action source_text
 
 (* Failed-prefix checkpoints can have descendants created by a successful resume. *)
 fun run_theory_action_checkpoints check_cancelled retrying early_failure speculative_log cache_allowed policy
@@ -307,7 +312,7 @@ fun run_theory_action_checkpoints check_cancelled retrying early_failure specula
 fun build_theory_action cache_allowed policy tc root checkpoint_root base_context (action : Base.theory_action) =
   let
     val source_text = Base.read_text (#source_file action)
-    val checkpoints = action_checkpoints policy checkpoint_root action source_text
+    val checkpoints = action_checkpoints tc policy checkpoint_root action source_text
     val generated_metadata =
       run_theory_action_checkpoints (fn () => ()) (fn () => ()) NONE NONE cache_allowed policy tc root checkpoint_root base_context action
         {original_source = source_text, script_source = source_text} checkpoints

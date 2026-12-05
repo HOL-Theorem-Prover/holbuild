@@ -234,7 +234,9 @@ val discarded_deps_heap = ref false
 
 fun ensure_theorem_checkpoint_parents (checkpoints : HolbuildTheoryCheckpoints.checkpoint list) =
   List.app (fn {in_local, context_path, failed_prefix_path, ...} =>
-    if in_local then () else (Base.ensure_parent context_path; Base.ensure_parent failed_prefix_path))
+    if in_local then () else
+      (if context_path = "" then () else Base.ensure_parent context_path;
+       Base.ensure_parent failed_prefix_path))
     checkpoints
 
 fun write_theory_script capture defer_proofs policy root checkpoint_root base_context (action : Base.theory_action) source_text checkpoints declaration_checkpoints terminations script_start preload timeout_marker =
@@ -727,7 +729,8 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
         val source_context =
           Option.mapPartial
             (HolbuildTheoryDiagnostics.summarize_failed_fragment_source
-               source_file source_text (map HolbuildTheoryCheckpoints.checkpoint_boundary theorem_checkpoints)
+               source_file source_text (map HolbuildTheoryCheckpoints.checkpoint_boundary
+               (List.filter (fn cp => #kind cp <> "termination") theorem_checkpoints))
                termination_diagnostics)
             failure_output_path
         val goal_state =
@@ -798,6 +801,7 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
                     "failed-prefix checkpoint history does not match metadata",
                     "failed-prefix proof path is not present in current proof-ir plan",
                     "invalid proof-ir failed-prefix metadata",
+                    "termination checkpoint cannot complete in native scope",
                     "proof-ir dynamic replay mismatch"]
               then SOME path else NONE
             end
@@ -814,7 +818,8 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
       in
         TheoryCache.error_with_captured_output
           (failure_detail policy source_file source_text
-             (map HolbuildTheoryCheckpoints.checkpoint_boundary theorem_checkpoints) termination_diagnostics
+             (map HolbuildTheoryCheckpoints.checkpoint_boundary
+               (List.filter (fn cp => #kind cp <> "termination") theorem_checkpoints)) termination_diagnostics
              failure_output msg)
           failure_output
       end
@@ -936,6 +941,7 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
           let
             val failure_error = describe_failure msg
             val _ = ProofSetup.run_failure_repl tc policy theorem_checkpoints (#failure_checkpoints run_spec) deps_loaded stage
+                      (TheoryCache.checkpoint_failure_output log_dir stage)
             val _ = if HolbuildStatus.json_mode () then Base.remove_tree stage_root else ()
           in
             raise failure_error

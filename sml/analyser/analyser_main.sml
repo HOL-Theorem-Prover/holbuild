@@ -72,11 +72,12 @@ fun emit_boundary ({kind, name, safe_name, in_local, theorem_start, theorem_stop
           Int.toString boundary, Int.toString tactic_start, Int.toString tactic_end,
           P.encode_proof_attrs proof_attrs, prefix_hash, Bool.toString in_local, tactic_text]
 
-fun emit_termination ({name, safe_name, in_local, definition_start, definition_stop, boundary, quote_start,
+fun emit_termination ({name, safe_name, in_local, definition_start, definition_stop, boundary, induction, scope, quote_start,
                        quote_end, quote_text, tactic_start, tactic_end, tactic_text} : S.termination) =
   P.join ["termination", name, safe_name, Int.toString definition_start, Int.toString definition_stop,
           Int.toString boundary, Int.toString quote_start, Int.toString quote_end,
-          Int.toString tactic_start, Int.toString tactic_end, quote_text, Bool.toString in_local, tactic_text]
+          Int.toString tactic_start, Int.toString tactic_end, quote_text, Bool.toString in_local, tactic_text,
+          induction, String.concatWith "," scope]
 
 fun sml_string s = "\"" ^ String.toString s ^ "\""
 fun sml_int n = Int.toString n

@@ -8,6 +8,7 @@ type boundary = {kind : string, name : string, safe_name : string, in_local : bo
                  tactic_end : int, tactic_text : string,
                  proof_attrs : (string * string list) list, prefix_hash : string}
 type checkpoint = {kind : string, name : string, safe_name : string, in_local : bool, theorem_start : int,
+                   termination_induction : string option,
                    theorem_stop : int, boundary : int, tactic_start : int,
                    tactic_end : int, tactic_text : string,
                    proof_attrs : (string * string list) list, prefix_hash : string,
@@ -25,6 +26,7 @@ fun checkpoint_boundary ({kind, name, safe_name, in_local, theorem_start, theore
    prefix_hash = prefix_hash}
 
 type termination = {name : string, safe_name : string, in_local : bool, definition_start : int,
+                    induction : string, scope : string list,
                     definition_stop : int, boundary : int,
                     quote_start : int, quote_end : int, quote_text : string,
                     tactic_start : int, tactic_end : int, tactic_text : string,
@@ -279,7 +281,7 @@ fun generated_code_pragma source =
 datatype instrument_event =
   CheckpointEvent of checkpoint
 | DeclarationCheckpointEvent of declaration_checkpoint
-| TerminationEvent of termination
+| TerminationEvent of termination * checkpoint option
 
 (* How a pipelined build runs a theorem's or `Resume` block's proof (see
    HolbuildDeferred): in place, deferred alone, or deferred with the
@@ -317,12 +319,17 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
     fun active_checkpoint ({boundary, ...} : checkpoint) = boundary > start_offset
     fun active_declaration_checkpoint ({boundary, ...} : declaration_checkpoint) = boundary > start_offset
     fun active_termination ({definition_start, ...} : termination) = definition_start >= start_offset
-    val active_checkpoints = List.filter active_checkpoint checkpoints
+    val (termination_checkpoints, proof_checkpoints) =
+      List.partition (fn cp => #kind cp = "termination") (List.filter active_checkpoint checkpoints)
+    val active_checkpoints = proof_checkpoints
+    val terminations_by_start = List.foldl
+      (fn (cp, table) => Redblackmap.insert (table, #theorem_start cp, cp))
+      (Redblackmap.mkDict Int.compare) termination_checkpoints
     val active_declaration_checkpoints = List.filter active_declaration_checkpoint declaration_checkpoints
     val active_terminations = List.filter active_termination terminations
     fun event_start (CheckpointEvent ({theorem_start, ...} : checkpoint)) = theorem_start
       | event_start (DeclarationCheckpointEvent ({boundary, ...} : declaration_checkpoint)) = boundary
-      | event_start (TerminationEvent ({definition_start, ...} : termination)) = definition_start
+      | event_start (TerminationEvent ({definition_start, ...}, _)) = definition_start
     fun insert_event event [] = [event]
       | insert_event event (current :: rest) =
           if event_start event <= event_start current then event :: current :: rest
@@ -331,7 +338,8 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
       List.foldl (fn (event, events) => insert_event event events) []
         (map CheckpointEvent active_checkpoints @
          map DeclarationCheckpointEvent active_declaration_checkpoints @
-         map TerminationEvent active_terminations)
+         map (fn t => TerminationEvent (t, Redblackmap.peek (terminations_by_start, #definition_start t)))
+             active_terminations)
     fun runtime_config () =
       {checkpoint_enabled = save_checkpoints,
        context_checkpoints = context_checkpoints,
@@ -357,11 +365,28 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
       (position := advance_position source (!position) offset;
        line_pragma (!position))
     fun factories_arg factories = " (let\n" ^ code_pragma ^ "in " ^ factories_sml factories ^ " end)"
-    fun termination_tactic_suffix ({in_local, proof_ir_plan, ...} : termination) =
+    fun staged_checkpoint_arg NONE _ = " NONE"
+      | staged_checkpoint_arg (SOME cp) ({name, scope, ...} : termination) =
+          " (SOME (" ^ HolbuildToolchain.sml_string (#failed_prefix_path cp) ^ ", " ^
+          HolbuildToolchain.sml_string (#failed_prefix_ok cp) ^
+          ", HolbuildTerminationCheckpointRuntime.prepare " ^ HolbuildToolchain.sml_string name ^
+          " [" ^ String.concatWith ", " (map HolbuildToolchain.sml_string scope) ^ "]))"
+
+    fun termination_tactic_suffix checkpoint (termination as {in_local, proof_ir_plan, ...} : termination) =
       case proof_ir_plan of
           NONE => "))"
         | SOME (_, factories) =>
-            ")))" ^ factories_arg (if in_local then SOME factories else NONE) ^ ")))"
+            ")))" ^ factories_arg (if in_local then SOME factories else NONE) ^
+            staged_checkpoint_arg checkpoint termination ^ ")))"
+    val staged_runtime_emitted = ref false
+    fun staged_runtime NONE = ""
+      | staged_runtime (SOME _) =
+          if !staged_runtime_emitted then ""
+          else
+            (staged_runtime_emitted := true;
+             runtime_lines
+               ["val _ = " ^ if_structure_missing "HolbuildTerminationCheckpointRuntime"
+                 (use_runtime_source "sml/termination_checkpoint_runtime.sml") ^ ";"])
     fun loop pos events acc =
       case events of
           [] => String.concat (rev (source_slice pos n :: acc))
@@ -436,7 +461,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                  save_declaration_context_line proof_runtime declaration_checkpoint ::
                  source_slice pos boundary ::
                  acc)
-        | TerminationEvent (termination as {definition_start, boundary, tactic_start, tactic_end, ...}) :: rest =>
+        | TerminationEvent (termination as {definition_start, boundary, tactic_start, tactic_end, ...}, checkpoint) :: rest =>
             if definition_start < pos then loop pos rest acc
             else
               let
@@ -447,12 +472,13 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                 (boundary_pragma ::
                  end_termination_line termination ::
                  source_slice tactic_end boundary ::
-                 termination_tactic_suffix termination ::
+                 termination_tactic_suffix checkpoint termination ::
                  source_slice tactic_start tactic_end ::
                  termination_tactic_prefix termination ::
                  source_slice definition_start tactic_start ::
                  definition_pragma ::
                  begin_termination_line termination ::
+                 staged_runtime checkpoint ::
                  source_slice pos definition_start ::
                  acc)
               end
