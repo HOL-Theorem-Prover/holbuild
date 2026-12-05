@@ -352,6 +352,7 @@ if ! $staged; then
   exit 0
 fi
 require_grep "from: failed-prefix checkpoint in second_def" "$resume_second_log"
+require_grep "termination condition goal:" "$resume_second_log"
 require_no_grep "second termination prefix ran" "$resume_child_log"
 require_no_grep "second preparation ran" "$resume_child_log"
 
@@ -450,6 +451,7 @@ fallback_source=$fallback_project/src/AScript.sml
 cat > "$fallback_source" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
+val original_ind_suffix = !Defn.ind_suffix;
 
 Theorem before_termination:
   T
@@ -461,6 +463,7 @@ Definition fallback_def[nocompute]:
   fallback n = if n = 0 then 0 else fallback (n - 1)
 Termination
   (fn g => (Defn.ind_suffix := "_ineligible_ind"; ALL_TAC g)) >>
+  (fn g => (Defn.ind_suffix := original_ind_suffix; ALL_TAC g)) >>
   FAIL_TAC "expected termination failure after the theorem resume"
 End
 SML
@@ -480,5 +483,18 @@ then
 fi
 require_grep "from: failed-prefix checkpoint in before_termination" "$fallback_log"
 require_grep "expected termination failure after the theorem resume" "$fallback_log"
+require_grep "checkpoint: .*deps_loaded.save" "$fallback_log"
+require_grep "loaded checkpoint has no active proof state" "$fallback_log"
+
+sed -i 's/fallback_def\[nocompute\]/fallback_def[holbuild_no_such_attribute]/' "$fallback_source"
+if (cd "$fallback_project" && "$HOLBUILD_BIN" build --repl-on-failure ATheory) > "$fallback_log" 2>&1 <<'SML'
+val _ = OS.Process.exit OS.Process.success;
+SML
+then
+  echo "expected a definition preparation failure after completing the theorem" >&2
+  exit 1
+fi
+require_grep "from: failed-prefix checkpoint in before_termination" "$fallback_log"
+require_grep "holbuild_no_such_attribute" "$fallback_log"
 require_grep "checkpoint: .*deps_loaded.save" "$fallback_log"
 require_grep "loaded checkpoint has no active proof state" "$fallback_log"

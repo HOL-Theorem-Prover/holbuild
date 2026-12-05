@@ -504,11 +504,11 @@ val has_suffix = HolbuildFileUtil.has_suffix
 fun drop_suffix suffix text =
   if has_suffix suffix text then String.substring(text, 0, size text - size suffix) else text
 
-fun parse_termination_goal_marker line =
-  if not (String.isPrefix termination_goal_prefix line) then NONE
+fun parse_termination_marker prefix line =
+  if not (String.isPrefix prefix line) then NONE
   else
     let
-      val rest = drop_suffix ":" (String.extract(line, size termination_goal_prefix, NONE))
+      val rest = drop_suffix ":" (String.extract(line, size prefix, NONE))
     in
       case find_substring " at " rest of
           NONE => NONE
@@ -521,6 +521,13 @@ fun parse_termination_goal_marker line =
                          (Int.fromString start_text)
             end
     end
+
+fun open_termination_start lines =
+  List.foldl (fn (line, start) =>
+    if String.isPrefix termination_definition_end_prefix line then NONE
+    else case parse_termination_marker termination_definition_start_prefix line of
+             SOME {definition_start, ...} => SOME definition_start
+           | NONE => start) NONE lines
 
 datatype termination_goal_record =
   TerminationGoal of {name : string, definition_start : int, lines : string list}
@@ -540,7 +547,7 @@ fun last_termination_goal lines =
                   loop rest NONE (SOME (TerminationGoal {name = name, definition_start = definition_start, lines = rev lines}))
                 else loop rest (SOME {name = name, definition_start = definition_start, lines = line :: lines}) best
             | NONE =>
-                case parse_termination_goal_marker line of
+                case parse_termination_marker termination_goal_prefix line of
                     SOME {name, definition_start} =>
                       loop rest (SOME {name = name, definition_start = definition_start, lines = []}) best
                   | NONE => loop rest NONE best

@@ -36,7 +36,8 @@ val theorem_epoch_ref = ref 0
 val theorem_info_ref = ref NONE : (string * string * string * string * string * string * string * (string * string list) list * int * int) option ref
 val context_info_ref = ref NONE : (string * string * int) option ref
 val termination_completion_ref =
-  ref (NONE : {ready : unit -> bool, finish : {interactive : bool} -> Thm.thm -> Thm.thm} option)
+  ref (NONE : {ready : unit -> bool, observe : unit -> unit,
+               finish : {interactive : bool} -> Thm.thm -> Thm.thm} option)
 val termination_repl_bind_ref = ref (NONE : (Thm.thm -> unit) option)
 
 val failed_prefix_resume_active_ref = ref false
@@ -1988,6 +1989,7 @@ fun run_built_steps resume_after_path display_index steps =
         successful_path_ref := path;
         successful_frames_ref := !current_frames_ref;
         successful_branch_tail_counts_ref := !branch_tail_count_ref;
+        Option.app (fn {observe, ...} => observe ()) (!termination_completion_ref);
         if !checkpoint_enabled_ref then
           let
             val focus = !branch_tail_count_ref

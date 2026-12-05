@@ -41,9 +41,12 @@ fun prepare name attrs =
         val restore_inner = save_scope flags
         val inner_settings = settings ()
         val traces = if List.null flags then NONE else SOME (HOLFlags.traces ())
-        fun ready () =
+        fun unchanged () =
           settings () = inner_settings andalso
           (case traces of NONE => true | SOME ts => HOLFlags.traces () = ts)
+        val reusable = ref true
+        fun ready () = !reusable andalso unchanged ()
+        fun observe () = reusable := ready ()
         val completed = ref false
         (* The REPL can change display traces while inspecting goals. Only
            build replay continues the source and needs the full trace check. *)
@@ -60,7 +63,7 @@ fun prepare name attrs =
                 handle e => (restore_inner (); raise e)
               val _ = completed := true
             in equations end
-      in {ready = ready, finish = finish} end
+      in {ready = ready, observe = observe, finish = finish} end
   end
 
 fun induction name = DB.fetch "-" name handle Feedback.HOL_ERR _ => boolTheory.TRUTH

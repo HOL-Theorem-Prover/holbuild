@@ -1190,6 +1190,7 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
     fun termination_replay induction =
       let
         val name = #name checkpoint
+        val location_args = HolbuildToolchain.sml_string name ^ " " ^ Int.toString (#theorem_start checkpoint)
         val saved_context =
           if contexts andalso context_checkpoints_enabled policy then
             case List.find (fn c => #definition_start c = #theorem_start checkpoint) declaration_checkpoints of
@@ -1199,11 +1200,14 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
       in
         String.concat
           [HolbuildTheoryCheckpoints.source_line_pragma source (#theorem_start checkpoint),
+           "val _ = HolbuildTerminationDiagnosticsRuntime.begin_definition ", location_args, ";\n",
+           "val _ = HolbuildTerminationDiagnosticsRuntime.print_goal ", location_args,
+           " (HolbuildTerminationDiagnosticsRuntime.goal_text (HolbuildProofRuntime.project_history goalStack.initial_goal));\n",
            "val ", name, " = ", finish_failed_prefix_call, ";\n",
            "val ", induction, " = HolbuildTerminationCheckpointRuntime.induction ",
            HolbuildToolchain.sml_string induction, ";\n",
            "\nval _ = HolbuildTerminationDiagnosticsRuntime.end_definition ",
-           HolbuildToolchain.sml_string name, " ", Int.toString (#theorem_start checkpoint), ";\n",
+           location_args, ";\n",
            saved_context]
       end
     val plan_line =
@@ -1251,15 +1255,16 @@ datatype failure_repl_checkpoint =
 fun failure_repl_checkpoint policy checkpoints failure_checkpoints deps_loaded termination_heap failed_start =
   let
     val (terminations, proofs) = List.partition (fn cp => #kind cp = "termination") checkpoints
+    fun failed cp = failed_start = SOME (#theorem_start (cp : HolbuildTheoryCheckpoints.checkpoint))
     val prefix =
-      case List.find (fn cp => failed_start = SOME (#theorem_start cp)) terminations of
+      case List.find failed terminations of
           SOME cp =>
             if Storage.checkpoint_exists termination_heap andalso
                Option.mapPartial Int.fromString (Storage.current_metadata (Base.checkpoint_ok_path termination_heap)) = failed_start
             then SOME (FailedPrefixRepl (cp, termination_heap)) else NONE
         | NONE =>
             Option.map (fn {checkpoint, ...} => FailedPrefixRepl (checkpoint, #failed_prefix_path checkpoint))
-              (best_failed_prefix_checkpoint (tactic_timeout policy) proofs)
+              (best_failed_prefix_checkpoint (tactic_timeout policy) (List.filter failed proofs))
     fun clean path =
       Storage.checkpoint_exists path andalso
       not (List.exists (fn cp => #failed_prefix_path cp = path) checkpoints)
@@ -1313,12 +1318,16 @@ fun run_failure_repl tc policy theorem_checkpoints failure_checkpoints deps_load
     let
       val termination_heap = termination_repl_path stage
       val failed_start =
-        if List.exists (fn cp => #kind cp = "termination") theorem_checkpoints then
+        if null theorem_checkpoints then NONE
+        else
           Option.mapPartial (fn path =>
-            HolbuildTheoryDiagnostics.find_failed_declaration_start
-              (String.tokens (fn c => c = #"\n") (Base.read_text path handle Base.Error _ => "")))
+            let val lines = String.tokens (fn c => c = #"\n") (Base.read_text path handle Base.Error _ => "")
+            in
+              case HolbuildTheoryDiagnostics.open_termination_start lines of
+                  SOME start => SOME start
+                | NONE => HolbuildTheoryDiagnostics.find_failed_declaration_start lines
+            end)
             (TheoryCache.captured_output_path_option failure_output)
-        else NONE
     in
     case failure_repl_checkpoint policy theorem_checkpoints failure_checkpoints deps_loaded termination_heap failed_start of
         NONE => HolbuildStatus.message_stderr "holbuild: --repl-on-failure requested, but no valid checkpoint is available\n"
