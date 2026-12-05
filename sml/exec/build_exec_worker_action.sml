@@ -246,6 +246,21 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
           (checkpoint_root :: ahead_staging :: outline_staging :: outline_snapshot ::
            List.filter (fn path => not (List.exists (fn k => k = path) kept)) (entries root @ entries holbuild))
       end
+    fun reset_build_dirs () =
+      (empty_writable true; List.app Base.ensure_dir (checkpoint_root :: writable_dirs))
+    fun discard_build () =
+      (deferred := (fn () => ());
+       stage_failed := (fn _ => NONE);
+       tools_first := (fn () => ());
+       write_modules := NONE;
+       Actions.drop_heap_snapshot ();
+       Diagnostics.memory_cause := NONE;
+       peak := NONE;
+       HolbuildActionSandbox.child_completed := false;
+       Cache.last_child_status := NONE;
+       Cache.last_child_start := NONE;
+       Cache.last_child_end := NONE;
+       preload_timing := NONE)
     val theory_action = ref false
     (* After the result: only a theory action's root keeps anything. *)
     fun empty_root () =
@@ -656,19 +671,24 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
       in
         if forced orelse null ahead_parents then run_plain spec tc forced pipelined else run_ahead spec tc pipelined
       end
-    (* ATTEMPT, a pipelined build with every dependency built; PLAIN if it
-       fails in a way a plain build might not.  A deferred proof runs after
-       the script's later top-level code, which can slow its tactic past the
-       step timeout though it ran in time in place. *)
+    (* Deferred proofs run after the script's later declarations. They can
+       time out or exhaust the heap even when they fit in place. *)
     and or_plain attempt plain =
       attempt ()
       handle Inputs.ActionFailed (kind, msg) =>
-        if kind = Inputs.ProofFailure orelse kind = Inputs.TacticTimeoutFailure orelse kind = Inputs.ScriptFailure then
-          (HolbuildStatus.message_stderr ("holbuild: pipeline: building plain: " ^ msg ^ "\n");
-           phases := ("fallback", 1) :: !phases;
-           fallback := SOME msg;
-           plain ())
-        else raise Inputs.ActionFailed (kind, msg)
+        let
+          val heap_exhaustion = kind = Inputs.MemoryFailure andalso !Diagnostics.memory_cause = SOME "poly-out-of-store"
+        in
+          if heap_exhaustion orelse kind = Inputs.ProofFailure orelse
+             kind = Inputs.TacticTimeoutFailure orelse kind = Inputs.ScriptFailure then
+            (HolbuildStatus.message_stderr ("holbuild: pipeline: building plain: " ^ msg ^ "\n");
+             phases := ("fallback", 1) :: !phases;
+             if heap_exhaustion then phases := ("fallbackmemory", 1) :: !phases else ();
+             fallback := SOME msg;
+             discard_build ();
+             plain ())
+          else raise Inputs.ActionFailed (kind, msg)
+        end
     and run_plain spec tc forced pipelined =
       let
         fun stop () = (stop_early_scan (); stop_preloaded (); Actions.set_preloaded_child NONE; saved_preload := NONE)
@@ -863,7 +883,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
               "cached")
            else build spec tc forced cutoff NONE false)
         else if pipelined then
-          or_plain (fn () => build spec tc forced cutoff NONE true) (fn () => build spec tc forced cutoff NONE false)
+          or_plain (fn () => build spec tc forced cutoff NONE true)
+                   (fn () => (reset_build_dirs (); build spec tc forced cutoff NONE false))
         else if Option.isSome light then build_light spec tc forced cutoff
         else build spec tc forced cutoff NONE false
       end
@@ -904,14 +925,9 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         (* Nothing of the light run is kept: its failure, checkpoints and
            publications were of a script that lacked a file. *)
         fun rerun () =
-          (stop_preloaded (); saved_preload := NONE; Actions.set_preloaded_child NONE; preload_timing := NONE;
-           deferred := (fn () => ());
-           stage_failed := (fn _ => NONE);
-           tools_first := (fn () => ());
-           write_modules := NONE;
-           Actions.drop_heap_snapshot ();
-           empty_writable true;
-           List.app Base.ensure_dir (checkpoint_root :: writable_dirs);
+          (stop_preloaded (); saved_preload := NONE; Actions.set_preloaded_child NONE;
+           discard_build ();
+           reset_build_dirs ();
            install_light spec tc cutoff;
            phases := ("lightrerun", 1) :: !phases;
            build spec tc forced cutoff NONE false)
@@ -1757,8 +1773,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                and the stems written here are the hydrate's scratch. *)
             fun restart () =
               (stop_child ();
-               empty_writable true;
-               List.app Base.ensure_dir (checkpoint_root :: writable_dirs);
+               reset_build_dirs ();
                run_plain spec tc false false)
             fun joined () =
               (record_timings ();
