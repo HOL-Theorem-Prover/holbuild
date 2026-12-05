@@ -770,7 +770,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
                          if Binaryset.member (seen, dst) then (seen, kept)
                          else (Binaryset.add (seen, dst), item :: kept))
                      (Binaryset.empty String.compare, []) items)
-    val files = last_per_dst (files @ map library (#libraries spec))
+    val files = hydrate_step "hydclaim" (fn () => last_per_dst (files @ map library (#libraries spec)))
     (* Whether the files an entry stands for are all there.  The records
        alone can't tell: a file they keep may have gone since. *)
     fun present paths =
@@ -1012,9 +1012,10 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
           end
       in
         hydrate_count "hydlightn" (length stale);
-        List.app (fn dep as {stem, ...} =>
-                    (restorable remove_old dep; Resident.forget resident (Base.in_root root stem)))
-                 stale;
+        hydrate_step "hydforget" (fn () =>
+          List.app (fn dep as {stem, ...} =>
+                      (restorable remove_old dep; Resident.forget resident (Base.in_root root stem)))
+                   stale);
         hydrate_step "hydlight" (fn () => restorable_all record stale);
         (if !unknown then NONE else SOME records, !hints)
       end
@@ -1058,16 +1059,16 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
     val written =
       map #dst files @
       List.concat (map (fn {stem, suffix, ...} => objects (Base.in_root root (stem ^ suffix))) (#libs spec))
-    val theory_stems =
-      List.foldl claim_stem (Binaryset.empty String.compare) (map #stem (#deps spec) @ map #1 scratch)
+    val theory_stems = hydrate_step "hydclaim" (fn () =>
+      List.foldl claim_stem (Binaryset.empty String.compare) (map #stem (#deps spec) @ map #1 scratch))
     fun claim_file (path, seen) =
       case List.find (fn suffix => Base.has_suffix suffix path) theory_suffixes of
           SOME suffix =>
             if Binaryset.member (theory_stems, Base.drop_suffix suffix path)
             then reject_spec ("two items of the spec write " ^ path) else claim (path, seen)
         | NONE => claim (path, seen)
-    val _ =
-      List.foldl claim_file (Binaryset.empty String.compare) written
+    val _ = hydrate_step "hydclaim" (fn () =>
+      List.foldl claim_file (Binaryset.empty String.compare) written)
     (* A light hydrate keeps what it doesn't want, but not where it would
        stand in the way of a file it writes before HOL: at it, at a
        directory above it, or under it.  Dependencies are written only by
@@ -1086,18 +1087,19 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
         Resident.prune_where resident (List.exists conflicts o resident_files) (remove_resident root)
       end
   in
-    Resident.discard resident;
-    Resident.start resident;
-    Resident.want_all resident
-      (map #dst files @ map (fn {stem, suffix, ...} => Base.in_root root (stem ^ suffix)) (#libs spec) @
-       map (Base.in_root root o #stem) (#deps spec));
-    List.app (fn (stem, key) =>
-                let val path = Base.in_root root stem
-                in remove_resident root (path, getOpt (Resident.find resident path, Resident.Scratch key));
-                   Resident.put resident path (Resident.Scratch key)
-                end)
-             scratch;
-    if light then clear_conflicts () else prune ();
+    hydrate_step "hydsetup" (fn () =>
+      (Resident.discard resident;
+       Resident.start resident;
+       Resident.want_all resident
+         (map #dst files @ map (fn {stem, suffix, ...} => Base.in_root root (stem ^ suffix)) (#libs spec) @
+          map (Base.in_root root o #stem) (#deps spec));
+       List.app (fn (stem, key) =>
+                   let val path = Base.in_root root stem
+                   in remove_resident root (path, getOpt (Resident.find resident path, Resident.Scratch key));
+                      Resident.put resident path (Resident.Scratch key)
+                   end)
+                scratch));
+    if light then hydrate_step "hydconflict" clear_conflicts else prune ();
     write_files ();
     let
       val (records, hints) =
@@ -1124,11 +1126,11 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
                 raise ActionFailed (InputMissing (map (fn {key, ...} => "theory " ^ key) found),
                                     "dependency " ^ target ^ " does not match its parents in the cache" ^
                                     (if null rest then "" else " (and " ^ Int.toString (length rest) ^ " more)")));
-    Resident.save resident;
+    hydrate_step "hydsave" (fn () => Resident.save resident);
     (* A stale or missing record only means a manifest is hashed again. *)
     Option.app (fn seen =>
         if !(#recomputes seen) = 0 then ()
-        else hydrate_step "hydcheck" (fn () => HolbuildStatCache.flush seen handle _ => ())) (!stats);
+        else hydrate_step "hydstatsave" (fn () => HolbuildStatCache.flush seen handle _ => ())) (!stats);
     Option.map (fn records => {records = records, hints = hints} : light_hydration) records
     end
   end

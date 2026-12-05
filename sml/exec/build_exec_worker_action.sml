@@ -792,18 +792,21 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
             let
               val records = (case light of SOME {records, ...} => [records] | NONE => []) @ [!resident]
               val snapshots = map Resident.snapshot records
-              val {dat_hash, file_hashes} = resident_hashes snapshots
               val disk_manifest = ref false
-              val manifest = resident_manifests root (theory_spec_deps spec) snapshots
-              fun known_manifest path =
-                case manifest path of
-                    NONE => (disk_manifest := true; NONE)
-                  | lines => lines
-              val cutoff =
-                spec_early_cutoff_with
-                  {dat_hash = dat_hash, file_hashes = file_hashes,
-                   skip_loaded = {base_loaded = !base_loaded, follow = true, known_manifest = known_manifest}}
-                  root spec
+              val cutoff = phase "cutofflocal" (fn () =>
+                let
+                  val {dat_hash, file_hashes} = resident_hashes snapshots
+                  val manifest = resident_manifests root (theory_spec_deps spec) snapshots
+                  fun known_manifest path =
+                    case manifest path of
+                        NONE => (disk_manifest := true; NONE)
+                      | lines => lines
+                in
+                  spec_early_cutoff_with
+                    {dat_hash = dat_hash, file_hashes = file_hashes,
+                     skip_loaded = {base_loaded = !base_loaded, follow = true, known_manifest = known_manifest}}
+                    root spec
+                end)
               val cutoff_inputs =
                 if !disk_manifest then NONE
                 else Option.map (fn {deps_key, ...} => (deps_key, snapshots)) cutoff
@@ -817,17 +820,26 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                 let val entry = HolbuildRemoteCache.get_action remote pair_key
                 in earlier := (fn () => entry) end
                 handle e => earlier := (fn () => raise e)
+              (* Each lookup's own time, besides their span. *)
+              val done_ms = ref 0 and pair_ms = ref 0
+              fun timed took f =
+                let val t0 = Time.now ()
+                in f () before took := Time.toMilliseconds (Time.- (Time.now (), t0)) end
               val _ =
                 if forced then ()
                 else
-                  parallel_all 2 (fn look_up => look_up ())
-                    [fn () => done := action_already_done known remote root spec,
-                     fn () => Option.app look_up_earlier cutoff]
+                  (phase "cutoffremote" (fn () =>
+                     parallel_all 2 (fn look_up => look_up ())
+                       [fn () => timed done_ms (fn () => done := action_already_done known remote root spec),
+                        fn () => timed pair_ms (fn () => Option.app look_up_earlier cutoff)]);
+                   phases := ("cutoffdone", !done_ms) :: ("cutoffpair", !pair_ms) :: !phases)
               val alias = not (#check_only spec) andalso not (Option.isSome light)
             in
               (* A failed pair lookup raises here, as it did inside
                  reuse_earlier_build, whose handler covers only its last case. *)
-              (!done orelse (not forced andalso reuse_earlier_build known remote root spec {alias = alias} (!earlier ())),
+              (!done orelse
+               (not forced andalso
+                phase "cutoffreuse" (fn () => reuse_earlier_build known remote root spec {alias = alias} (!earlier ()))),
                cutoff, !earlier)
             end)
         (* After a light hydrate's install, which empties the action's own
