@@ -815,18 +815,23 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                 let val entry = HolbuildRemoteCache.get_action remote pair_key
                 in earlier := (fn () => entry) end
                 handle e => earlier := (fn () => raise e)
-              val done_ms = ref 0 and pair_ms = ref 0
+              val done_ms = ref NONE and pair_ms = ref NONE
               fun timed took f =
                 let val t0 = Time.now ()
-                in f () before took := Time.toMilliseconds (Time.- (Time.now (), t0)) end
+                    fun record () = took := SOME (Time.toMilliseconds (Time.- (Time.now (), t0)))
+                in (f () before record ()) handle e => (record (); raise e) end
+              fun record_lookups () =
+                phases := List.mapPartial (fn (name, took) => Option.map (fn ms => (name, ms)) (!took))
+                                          [("cutoffdone", done_ms), ("cutoffpair", pair_ms)] @ !phases
               val _ =
                 if forced then ()
                 else
-                  (phase "cutoffremote" (fn () =>
-                     ProofSetup.parallel_all 2 (fn look_up => look_up ())
-                       [fn () => timed done_ms (fn () => done := Inputs.action_already_done known remote root spec),
-                        fn () => timed pair_ms (fn () => Option.app look_up_earlier cutoff)]);
-                   phases := ("cutoffdone", !done_ms) :: ("cutoffpair", !pair_ms) :: !phases)
+                  ((phase "cutoffremote" (fn () =>
+                      ProofSetup.parallel_all 2 (fn look_up => look_up ())
+                        [fn () => timed done_ms (fn () => done := Inputs.action_already_done known remote root spec),
+                         fn () => Option.app (fn c => timed pair_ms (fn () => look_up_earlier c)) cutoff])
+                    handle e => (record_lookups (); raise e));
+                   record_lookups ())
               val alias = not (#check_only spec) andalso not (Option.isSome light)
             in
               (* A failed pair lookup raises here, as it did inside
