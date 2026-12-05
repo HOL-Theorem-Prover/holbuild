@@ -55,7 +55,7 @@ val _ = reject_invalid_in_local HolbuildTheorySpans.parse_boundary
    P.encode_proof_attrs [], "prefix", "truex", ""]
 val _ = reject_invalid_in_local HolbuildTheorySpans.parse_termination
   ["termination", "marker", "marker", "1", "64", "64", "5", "20", "30",
-   "50", "marker n = n", "truex", "simp []"]
+   "50", "marker n = n", "truex", "simp []", "marker_ind", ""]
 
 fun join (a, b) = OS.Path.concat(a, b)
 

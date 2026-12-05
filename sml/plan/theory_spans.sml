@@ -52,9 +52,10 @@ fun parse_boundary fields =
 fun parse_termination fields =
   case fields of
       ["termination", name, safe_name, definition_start, definition_stop, boundary,
-       quote_start, quote_end, tactic_start, tactic_end, quote_text, in_local, tactic_text] =>
+       quote_start, quote_end, tactic_start, tactic_end, quote_text, in_local, tactic_text, induction, scope] =>
         {name = name, safe_name = safe_name, in_local = parse_in_local in_local,
          definition_start = int "definition_start" definition_start,
+         induction = induction, scope = String.tokens (fn c => c = #",") scope,
          definition_stop = int "definition_stop" definition_stop,
          boundary = int "boundary" boundary,
          quote_start = int "quote_start" quote_start,

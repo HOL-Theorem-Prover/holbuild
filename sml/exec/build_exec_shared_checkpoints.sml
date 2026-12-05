@@ -200,7 +200,8 @@ fun shared_candidates policy base {theorem_checkpoints, declaration_checkpoints,
     if not (ProofSetup.theorem_checkpoints_enabled policy) then [] else
     List.foldl (fn (c, sorted) => insert c sorted) []
       ((if ProofSetup.proof_steps_enabled policy then map failed theorem_checkpoints else []) @
-       map theorem theorem_checkpoints @ map declaration declaration_checkpoints)
+       map theorem (List.filter (fn cp => #context_path cp <> "") theorem_checkpoints) @
+       map declaration declaration_checkpoints)
   end
 
 type shared_manifest_entry = string * string * string

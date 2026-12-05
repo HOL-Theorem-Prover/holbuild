@@ -1099,8 +1099,17 @@ proofs in the root package and executes them as proof steps. This gives better
 failure locations, per-step tactic timeouts, and optional traces. Theorem proofs
 without proof execution attributes also support failed-prefix checkpoints.
 When a failed proof changes the HOL theory, holbuild keeps only its previously
-accepted failed prefix, if there is one. Termination proofs currently replay
-from the preceding clean definition/theorem/dependency checkpoint.
+accepted failed prefix, if there is one.
+
+With HOL versions that support staged definition completion, a failed
+`Termination` proof can save the prepared definition and its successful proof
+steps. A build after a suffix edit reuses compatible steps. On older HOL
+versions, or when the saved state is missing or incompatible, the build starts
+the termination proof from the preceding clean checkpoint or from source.
+Termination proofs that suspend before `Finalise` also use native replay.
+`--repl-on-failure` opens the remaining goals when a termination prefix is
+available. Finish them in the proof manager to register the definition and its
+induction theorem in that session. Edit the script to keep the fix.
 
 A failed termination proof reports its definition, proof source and termination
 goal. Once the definition succeeds, that goal is cleared so a later error in the

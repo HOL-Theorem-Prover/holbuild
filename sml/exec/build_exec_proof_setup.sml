@@ -24,6 +24,11 @@ fun theorem_failed_prefix_path base deps_key proof_engine safe_name =
                             Path.concat(Path.concat(deps_key, proof_engine), ".failed"))
   in Path.concat(dir, safe_name ^ "_failed_prefix.save") end
 
+fun has_staged_termination (tc : HolbuildToolchain.t) =
+  String.isSubstring "val complete_definition"
+    (Base.read_text (Path.concat(#holdir tc, "src/num/termination/TotalDefn.sig")))
+  handle Base.Error _ => false | IO.Io _ => false
+
 fun discover_theorem_boundaries source_path source_text =
   HolbuildTheorySpans.scan source_path source_text
 
@@ -66,7 +71,7 @@ val heap_runtime_source_files =
    exported by holbuild with the same sources. *)
 val runtime_source_files =
   heap_runtime_source_files @
-  ["sml/proof_runtime.sml", "sml/tactic_compat_runtime.sml", "sml/diagnostic_limits.sml", "sml/deferred_proofs_runtime.sml"] @
+  ["sml/proof_runtime.sml", "sml/termination_checkpoint_runtime.sml", "sml/tactic_compat_runtime.sml", "sml/diagnostic_limits.sml", "sml/deferred_proofs_runtime.sml"] @
   map (fn file => Base.normalize_path (Path.concat("sml/analyser", file)))
       HolbuildHolSharedCache.analyser_source_files
 
@@ -150,63 +155,85 @@ fun script_prefix_key NONE NONE source_prefix_hash = source_prefix_hash
             (case source_name of SOME name => ["source_name=" ^ name] | NONE => [])))
 
 (* Failed-prefix heaps retain the proof runtime and its compiled tactic refs. *)
-fun failed_prefix_ok proof_engine proof_timeout deps_key safe_name pre_hash header_hash =
+fun failed_prefix_ok kind proof_engine proof_timeout deps_key safe_name pre_hash header_hash =
   Base.checkpoint_ok_text "failed_prefix"
-    [("deps_key", deps_key),
-     ("proof_engine", proof_engine),
-     proof_timeout_field proof_timeout,
-     ("safe_name", safe_name),
+    ([("deps_key", deps_key),
+      ("proof_engine", proof_engine),
+      proof_timeout_field proof_timeout,
+      ("safe_name", safe_name),
      ("pre_theorem_key", pre_hash),
      ("header_key", header_hash),
      ("failure_diagnostic_key", proof_engine ^ ":finish_goal_state_v3"),
      ("resume_schema_key", proof_engine ^ ":dependency_prefix_history_v4"),
      ("theorem_locations", theorem_location_schema),
      ("termination_goals", termination_goal_schema),
-     ("runtime", runtime_identity ())]
+     ("runtime", runtime_identity ())] @
+     (if kind = "termination" then [("proof_kind", kind), ("termination_resume", "staged_v1")] else []))
 
 fun nondefault_source_name (action : Base.theory_action) =
   if #source_name action = HolbuildBuildPlan.default_source_name (#package action) (#relative_path action)
   then NONE
   else SOME (#source_name action)
 
-fun theorem_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key source_name source (proof_ir_plans : (string * string) option list) (boundaries : HolbuildTheoryCheckpoints.boundary list) =
+fun proof_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key source_name source
+                           (proofs : (HolbuildTheoryCheckpoints.boundary * string option * (string * string) option) list) =
   let
-    val pre_theorem_hashes =
-      HolbuildHash.prefix_sha256s source
-        (map (fn ({theorem_start, ...} : HolbuildTheoryCheckpoints.boundary) => theorem_start) boundaries)
-    fun pair ((boundary, proof_ir_plan), pre_theorem_hash) =
+    val hashes = HolbuildHash.prefix_sha256s source (map (fn (b, _, _) => #theorem_start b) proofs)
+    fun spec ((boundary, termination_induction, proof_ir_plan), pre_theorem_hash) =
       let
-        val {kind, name, safe_name, in_local, theorem_start, theorem_stop, boundary = boundary_pos, tactic_start,
-             tactic_end, tactic_text, proof_attrs, prefix_hash = source_prefix_hash} = boundary
+        val {kind, name, safe_name, in_local, theorem_start, theorem_stop, boundary = boundary_pos,
+             tactic_start, tactic_end, tactic_text, proof_attrs, prefix_hash = source_prefix_hash} = boundary
         val prefix_hash = script_prefix_key inputs_key source_name source_prefix_hash
-        val checkpoint_key = theorem_checkpoint_key {kind = kind, name = name, safe_name = safe_name,
-                                                     boundary = boundary_pos, deps_key = deps_key,
-                                                     proof_engine = proof_engine,
-                                                     prefix_hash = prefix_hash}
+        val (context_path, context_ok, checkpoint_key) =
+          if kind = "termination" then ("", "", "")
+          else
+            let
+              val key = theorem_checkpoint_key {kind = kind, name = name, safe_name = safe_name,
+                                                boundary = boundary_pos, deps_key = deps_key,
+                                                proof_engine = proof_engine, prefix_hash = prefix_hash}
+            in
+              (checkpoint_context_path (Storage.theorem_checkpoints_for_deps_root base deps_key)
+                 proof_engine prefix_hash safe_name,
+               checkpoint_context_ok "theorem_context" deps_key proof_engine proof_timeout prefix_hash key,
+               key)
+            end
         val header_hash =
           HolbuildToolchain.hash_text (String.substring(source, theorem_start, tactic_start - theorem_start))
         val pre_hash = script_prefix_key inputs_key source_name pre_theorem_hash
+        val path_name = if kind = "termination" then "termination-" ^ safe_name else safe_name
       in
-        {kind = kind, name = name, safe_name = safe_name, in_local = in_local, theorem_start = theorem_start,
+        {kind = kind, name = name, safe_name = safe_name, in_local = in_local,
+         termination_induction = termination_induction, theorem_start = theorem_start,
          theorem_stop = theorem_stop, boundary = boundary_pos,
          tactic_start = tactic_start, tactic_end = tactic_end,
          tactic_text = tactic_text, proof_attrs = proof_attrs,
-         prefix_hash = prefix_hash,
-         context_path = checkpoint_context_path (Storage.theorem_checkpoints_for_deps_root base deps_key)
-                                                proof_engine prefix_hash safe_name,
-         context_ok = checkpoint_context_ok "theorem_context" deps_key proof_engine
-                                            proof_timeout prefix_hash checkpoint_key,
-         failed_prefix_path = theorem_failed_prefix_path base deps_key proof_engine safe_name,
-         failed_prefix_ok = failed_prefix_ok proof_engine proof_timeout deps_key safe_name pre_hash header_hash,
-         deps_key = deps_key,
-         checkpoint_key = checkpoint_key,
+         prefix_hash = prefix_hash, context_path = context_path, context_ok = context_ok,
+         failed_prefix_path = theorem_failed_prefix_path base deps_key proof_engine path_name,
+         failed_prefix_ok = failed_prefix_ok kind proof_engine proof_timeout deps_key safe_name pre_hash header_hash,
+         deps_key = deps_key, checkpoint_key = checkpoint_key,
          proof_ir_plan = Option.map #1 proof_ir_plan,
          proof_ir_factories = Option.map #2 proof_ir_plan}
       end
+  in ListPair.map spec (proofs, hashes) end
+
+fun theorem_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key source_name source plans boundaries =
+  if length plans = length boundaries then
+    proof_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key source_name source
+      (ListPair.map (fn (boundary, plan) => (boundary, NONE, plan)) (boundaries, plans))
+  else raise Base.Error "internal error: proof-IR plan count does not match theorem boundary count"
+
+fun termination_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key source_name source terminations =
+  let
+    fun proof ({name, safe_name, in_local, induction, definition_start, definition_stop, boundary,
+                tactic_start, tactic_end, tactic_text, proof_ir_plan, ...} : HolbuildTheoryCheckpoints.termination) =
+      if in_local orelse induction = "" orelse not (Option.isSome proof_ir_plan) then NONE
+      else SOME ({kind = "termination", name = name, safe_name = safe_name, in_local = in_local,
+                  theorem_start = definition_start, theorem_stop = definition_stop, boundary = boundary,
+                  tactic_start = tactic_start, tactic_end = tactic_end, tactic_text = tactic_text,
+                  proof_attrs = [], prefix_hash = ""}, SOME induction, proof_ir_plan)
   in
-    if length proof_ir_plans = length boundaries
-    then ListPair.map pair (ListPair.zip (boundaries, proof_ir_plans), pre_theorem_hashes)
-    else raise Base.Error "internal error: proof-IR plan count does not match theorem boundary count"
+    proof_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key source_name source
+      (List.mapPartial proof terminations)
   end
 
 fun declaration_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key source_name source terminations =
@@ -289,7 +316,7 @@ fun checkpoint_timeout_satisfies requested_timeout path =
 fun theorem_context_checkpoint_exists requested_timeout base (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
   let val deps_loaded = Storage.deps_loaded_path base (#deps_key checkpoint)
   in
-    not (#in_local checkpoint) andalso
+    #context_path checkpoint <> "" andalso not (#in_local checkpoint) andalso
     deps_checkpoint_exists deps_loaded (#deps_key checkpoint) andalso
     HolbuildCheckpointStore.ok_matches Base.warn (#context_path checkpoint)
       [("kind", "theorem_context"),
@@ -1056,10 +1083,16 @@ fun checkpoint_deferral groups source_text (checkpoints : HolbuildTheoryCheckpoi
                  {kind = kind, name = name, theorem_start = theorem_start, tactic_start = tactic_start,
                   tactic_text = tactic_text, in_local = in_local,
                   ok = not in_local andalso Option.isSome proof_ir_factories})
-             checkpoints)
+             (List.filter (fn cp => #kind cp <> "termination") checkpoints))
   in
     fn ({theorem_start, ...} : HolbuildTheoryCheckpoints.checkpoint) => deferral theorem_start
   end
+
+fun termination_repl_path stage = Path.concat(stage, "holbuild-termination-repl.save")
+
+fun termination_repl_output policy timeout_marker =
+  if repl_on_failure policy then Option.map (termination_repl_path o Path.dir) timeout_marker
+  else NONE
 
 (* SHARE_FAILED_PREFIX: the script runs from the toolchain's base state with
    no deps heap (proof_runtime.sml). *)
@@ -1076,6 +1109,7 @@ fun instrumented_source defer_proofs policy share_failed_prefix timeout_marker s
        tactic_timeout = tactic_timeout policy,
        heavy_tactic_timeout = heavy_tactic_timeout policy,
        timeout_marker = timeout_marker,
+       termination_repl = termination_repl_output policy timeout_marker,
        trace_all = trace_steps policy,
        new_ir = proof_ir_enabled policy,
        runtime_installed = false,
@@ -1110,6 +1144,7 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
        tactic_timeout = tactic_timeout policy,
        heavy_tactic_timeout = heavy_tactic_timeout policy,
        timeout_marker = SOME timeout_marker,
+       termination_repl = termination_repl_output policy (SOME timeout_marker),
        trace_all = trace_steps policy,
        new_ir = proof_ir_enabled policy}
     val prelude = HolbuildTheoryCheckpoints.runtime_reinstall_prelude runtime_config
@@ -1117,6 +1152,7 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
     val finish_failed_prefix_call =
       String.concat
         ["HolbuildProofRuntime.finish_failed_prefix ",
+         HolbuildToolchain.sml_string (#kind checkpoint), " ",
          HolbuildToolchain.sml_string (#name checkpoint), " ",
          Int.toString (#theorem_start checkpoint), " ",
          HolbuildToolchain.sml_string (#tactic_text checkpoint),
@@ -1151,6 +1187,29 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
          "(ACCEPT_TAC (", finish_failed_prefix_call, "))",
          source_slice (#tactic_end checkpoint) (#boundary checkpoint),
          "\n"]
+    fun termination_replay induction =
+      let
+        val name = #name checkpoint
+        val location_args = HolbuildToolchain.sml_string name ^ " " ^ Int.toString (#theorem_start checkpoint)
+        val saved_context =
+          if contexts andalso context_checkpoints_enabled policy then
+            case List.find (fn c => #definition_start c = #theorem_start checkpoint) declaration_checkpoints of
+                SOME cp => HolbuildTheoryCheckpoints.save_declaration_context_line true cp
+              | NONE => ""
+          else ""
+      in
+        String.concat
+          [HolbuildTheoryCheckpoints.source_line_pragma source (#theorem_start checkpoint),
+           "val _ = HolbuildTerminationDiagnosticsRuntime.begin_definition ", location_args, ";\n",
+           "val _ = HolbuildTerminationDiagnosticsRuntime.print_goal ", location_args,
+           " (HolbuildTerminationDiagnosticsRuntime.goal_text (HolbuildProofRuntime.project_history goalStack.initial_goal));\n",
+           "val ", name, " = ", finish_failed_prefix_call, ";\n",
+           "val ", induction, " = HolbuildTerminationCheckpointRuntime.induction ",
+           HolbuildToolchain.sml_string induction, ";\n",
+           "\nval _ = HolbuildTerminationDiagnosticsRuntime.end_definition ",
+           location_args, ";\n",
+           saved_context]
+      end
     val plan_line =
       case #proof_ir_plan checkpoint of
           SOME expr => "val _ = HolbuildProofRuntime.set_theorem_plan (SOME (" ^ expr ^ "));\n"
@@ -1158,7 +1217,10 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
     (* The holplan gap starts when the proof runtime is installed. *)
     val plan_line = plan_line ^ "val _ = HolbuildProofRuntime.end_gap \"holplan\";\n"
     val replay_block =
-      plan_line ^ (if #kind checkpoint = "resume" then resume_replay () else theorem_replay ())
+      plan_line ^
+      (case #termination_induction checkpoint of
+           SOME induction => termination_replay induction
+         | NONE => if #kind checkpoint = "resume" then resume_replay () else theorem_replay ())
     val suffix =
       HolbuildTheoryCheckpoints.instrument
         {source = source,
@@ -1174,6 +1236,7 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
          tactic_timeout = tactic_timeout policy,
          heavy_tactic_timeout = heavy_tactic_timeout policy,
          timeout_marker = SOME timeout_marker,
+         termination_repl = NONE,
          trace_all = trace_steps policy,
          new_ir = proof_ir_enabled policy,
          (* The resumed theorem and the suffix share the prelude's runtime. *)
@@ -1189,13 +1252,30 @@ datatype failure_repl_checkpoint =
   FailedPrefixRepl of HolbuildTheoryCheckpoints.checkpoint * string
 | OtherReplCheckpoint of string * string
 
-fun failure_repl_checkpoint policy theorem_checkpoints failure_checkpoints deps_loaded =
-  case best_failed_prefix_checkpoint (tactic_timeout policy) theorem_checkpoints of
-      SOME {checkpoint, ...} => SOME (FailedPrefixRepl (checkpoint, #failed_prefix_path checkpoint))
+fun failure_repl_checkpoint policy checkpoints failure_checkpoints deps_loaded termination_heap failed_start =
+  let
+    val (terminations, proofs) = List.partition (fn cp => #kind cp = "termination") checkpoints
+    fun failed cp = failed_start = SOME (#theorem_start (cp : HolbuildTheoryCheckpoints.checkpoint))
+    val prefix =
+      case List.find failed terminations of
+          SOME cp =>
+            if Storage.checkpoint_exists termination_heap andalso
+               Option.mapPartial Int.fromString (Storage.current_metadata (Base.checkpoint_ok_path termination_heap)) = failed_start
+            then SOME (FailedPrefixRepl (cp, termination_heap)) else NONE
+        | NONE =>
+            Option.map (fn {checkpoint, ...} => FailedPrefixRepl (checkpoint, #failed_prefix_path checkpoint))
+              (best_failed_prefix_checkpoint (tactic_timeout policy) (List.filter failed proofs))
+    fun clean path =
+      Storage.checkpoint_exists path andalso
+      not (List.exists (fn cp => #failed_prefix_path cp = path) checkpoints)
+  in
+  case prefix of
+      SOME _ => prefix
     | NONE =>
-        case List.find Storage.checkpoint_exists failure_checkpoints of
+        case List.find clean failure_checkpoints of
             SOME path => SOME (OtherReplCheckpoint ("checkpoint", path))
           | NONE => if Storage.checkpoint_exists deps_loaded then SOME (OtherReplCheckpoint ("deps-loaded", deps_loaded)) else NONE
+  end
 
 fun failure_repl_checkpoint_kind (FailedPrefixRepl _) = "failed-prefix"
   | failure_repl_checkpoint_kind (OtherReplCheckpoint (kind, _)) = kind
@@ -1203,17 +1283,25 @@ fun failure_repl_checkpoint_kind (FailedPrefixRepl _) = "failed-prefix"
 fun failure_repl_checkpoint_path (FailedPrefixRepl (_, path)) = path
   | failure_repl_checkpoint_path (OtherReplCheckpoint (_, path)) = path
 
-fun proof_ir_failed_prefix_repl_bootstrap () =
-  String.concatWith "\n"
+fun proof_ir_failed_prefix_repl_bootstrap (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
+  let
+    val bind =
+      case #termination_induction checkpoint of
+          SOME induction =>
+            "(SOME (HolbuildTerminationCheckpointRuntime.bind_repl " ^
+            HolbuildToolchain.sml_string (#name checkpoint) ^ " " ^
+            HolbuildToolchain.sml_string induction ^ "))"
+        | NONE => "NONE"
+  in String.concatWith "\n"
     ["val _ =",
-     "  (HolbuildProofRuntime.install_repl_proof_state();",
+     "  (HolbuildProofRuntime.install_repl_proof_state " ^ bind ^ ";",
      "   HolbuildRuntime.print \"holbuild: failed proof state loaded; run p(); or proofManagerLib.p(); to inspect it.\\n\")",
      "  handle e =>",
-     "    HolbuildRuntime.print (\"holbuild: could not install failed proof state in proof manager: \" ^ General.exnMessage e ^ \"\\n\");"] ^ "\n"
+     "    HolbuildRuntime.print (\"holbuild: could not install failed proof state in proof manager: \" ^ General.exnMessage e ^ \"\\n\");"] ^ "\n" end
 
 fun failure_repl_bootstrap_source policy checkpoint =
   case checkpoint of
-      FailedPrefixRepl _ => proof_ir_failed_prefix_repl_bootstrap ()
+      FailedPrefixRepl (cp, _) => proof_ir_failed_prefix_repl_bootstrap cp
     | OtherReplCheckpoint _ =>
         "val _ = HolbuildRuntime.print \"holbuild: loaded checkpoint has no active proof state.\\n\";\n"
 
@@ -1224,10 +1312,24 @@ fun write_failure_repl_bootstrap stage policy checkpoint =
     path
   end
 
-fun run_failure_repl tc policy theorem_checkpoints failure_checkpoints deps_loaded stage =
+fun run_failure_repl tc policy theorem_checkpoints failure_checkpoints deps_loaded stage failure_output =
   if not (repl_on_failure policy) then ()
   else
-    case failure_repl_checkpoint policy theorem_checkpoints failure_checkpoints deps_loaded of
+    let
+      val termination_heap = termination_repl_path stage
+      val failed_start =
+        if null theorem_checkpoints then NONE
+        else
+          Option.mapPartial (fn path =>
+            let val lines = String.tokens (fn c => c = #"\n") (Base.read_text path handle Base.Error _ => "")
+            in
+              case HolbuildTheoryDiagnostics.open_termination_start lines of
+                  SOME start => SOME start
+                | NONE => HolbuildTheoryDiagnostics.find_failed_declaration_start lines
+            end)
+            (TheoryCache.captured_output_path_option failure_output)
+    in
+    case failure_repl_checkpoint policy theorem_checkpoints failure_checkpoints deps_loaded termination_heap failed_start of
         NONE => HolbuildStatus.message_stderr "holbuild: --repl-on-failure requested, but no valid checkpoint is available\n"
       | SOME checkpoint =>
           let
@@ -1241,6 +1343,7 @@ fun run_failure_repl tc policy theorem_checkpoints failure_checkpoints deps_load
           in
             ignore (HolbuildToolchain.run_interactive argv)
           end
+    end
 
 end
 end

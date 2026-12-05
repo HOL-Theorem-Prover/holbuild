@@ -1088,7 +1088,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                 handle Base.Error msg => raise Inputs.ActionFailed (Inputs.ScriptFailure, "cannot defer the proofs: " ^ msg)
             val early = take_early_scan policy (#source_file action) source_text
             val checkpoints =
-              phase "analyse" (fn () => LocalBuild.action_checkpoints_with early policy checkpoint_root action source_text)
+              phase "analyse" (fn () => LocalBuild.action_checkpoints_with early tc policy checkpoint_root action source_text)
             val _ = Actions.test_pause "HOLBUILD_TEST_BUILD_PAUSE"
             val shared =
               if not share_heaps orelse not (ProofSetup.checkpoint_enabled policy) then NONE

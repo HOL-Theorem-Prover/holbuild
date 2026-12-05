@@ -188,7 +188,7 @@ fun build_speculative options tc project base_context plan keys toolchain_key ru
             (fn () =>
                 LocalBuild.run_theory_action_checkpoints (fn () => ()) (fn () => ()) NONE (SOME log_dir) false policy tc root checkpoint_root base_context
                   action {original_source = source_text, script_source = deferred}
-                  (LocalBuild.action_checkpoints policy checkpoint_root action deferred))
+                  (LocalBuild.action_checkpoints tc policy checkpoint_root action deferred))
         val _ =
           if Checkpoints.path_exists (Base.stage_finalized_marker stage) then ()
           else raise Base.Error (Base.logical_name node ^ ": the pipelined build ended before its deferred proofs were finalized")
