@@ -23,8 +23,6 @@ val is_dir = HolbuildFileUtil.is_dir
 val remove_file = HolbuildFileUtil.remove_file
 (* Extracted archives are untrusted: a directory may lack owner access. *)
 fun remove_tree path = HolbuildRemoveTree.remove_untrusted path handle HolbuildRemoveTree.Error msg => raise Error msg
-val read_text = HolbuildFileLock.read_text
-val write_text = HolbuildFileLock.write_text
 
 fun tar_operation operation =
   operation () handle HolbuildTar.Error msg => die msg
@@ -46,7 +44,7 @@ fun validate_extracted_manifest {staging_dir, identity} =
     else if FS.fileSize path > Position.fromInt max_manifest_size then
       die "toolchain archive manifest is too large"
     else
-      (require_manifest identity (read_text path);
+      (require_manifest identity (HolbuildFileUtil.read_text path);
        remove_file path)
   end
 
@@ -153,7 +151,7 @@ fun stage_git_config entry_dir stage_dir =
               else
                 (FS.mkDir (Path.concat(stage_dir, "hol"));
                  FS.mkDir (Path.dir dest);
-                 write_text dest "";
+                 HolbuildFileUtil.write_text dest "";
                  List.app write_setting settings;
                  Posix.FileSys.chmod (dest, config_mode);
                  [(stage_dir, [git_config_path])])
@@ -169,7 +167,7 @@ fun create_archive {entry_dir, identity, archive_path} =
     val _ = if path_exists collision then die ("toolchain entry contains reserved archive path: " ^ collision) else ()
   in
     (FS.mkDir manifest_dir;
-     write_text manifest_path (manifest_text identity);
+     HolbuildFileUtil.write_text manifest_path (manifest_text identity);
      let val git_sources = stage_git_config entry_dir manifest_dir
      in
        tar_operation

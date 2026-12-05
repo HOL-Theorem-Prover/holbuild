@@ -12,11 +12,15 @@ val header = "holbuild-cache-members-v1\n";
 val snapshot = header ^ String.concatWith "\n" identities ^ "\n";
 val cache = RC.remote (String.concatWith "," defaults);
 val _ = RC.write_text (dir ^ "/body") snapshot;
+val blocked_path = dir ^ "/body/child";
+val _ = assert "failed open reports the remote-cache diagnostic"
+  ((RC.write_text blocked_path ""; false)
+   handle RC.Error message => String.isPrefix ("could not write " ^ blocked_path ^ ": ") message);
 val nodes = D.urls defaults;
 val _ = assert "discovered all six members" (length nodes = 6);
 val _ = assert "credentials come from local config" (List.all (String.isSubstring "ci:password@") nodes);
 val _ = assert "one snapshot per thirty seconds" (D.urls defaults = nodes andalso
-  RC.read_text (dir ^ "/requests") = "Bearer fixture-token\n");
+  HolbuildFileUtil.read_text (dir ^ "/requests") = "Bearer fixture-token\n");
 val _ = assert "reject a new credential recipient"
   ((ignore (D.parse defaults (D.allowed defaults) (snapshot ^ "https://attacker.example\n")); false)
    handle D.Error _ => true);

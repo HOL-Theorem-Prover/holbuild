@@ -26,7 +26,7 @@ local
            | NONE => NONE)
 
   fun load record stamp =
-    let val text = Stat.read_text record
+    let val text = HolbuildFileUtil.read_text record
         val prefix = Stat.ident_text stamp ^ "\t"
     in
       if not (String.isPrefix prefix text) then NONE
@@ -43,7 +43,7 @@ local
     (* Never recreate the module store if cache eviction removed it. *)
     ((FS.mkDir directory
       handle e as OS.SysErr (_, SOME code) => if code = Posix.Error.exist then () else raise e);
-     Stat.write_text_atomically record (Stat.ident_text stamp ^ "\t" ^ sha256 ^ "\t" ^ id_text id))
+     HolbuildFileUtil.write_text_atomic record (Stat.ident_text stamp ^ "\t" ^ sha256 ^ "\t" ^ id_text id))
     handle IO.Io _ => () | OS.SysErr _ => ()
 in
   (* Read the ID from the same header the saved state's loader checks. *)

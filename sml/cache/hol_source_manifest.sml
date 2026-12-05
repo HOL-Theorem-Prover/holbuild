@@ -2,14 +2,12 @@ structure HolbuildHolSourceManifest =
 struct
 
 structure Path = OS.Path
-structure FS = OS.FileSys
+structure File = HolbuildFileUtil
 
 exception Error of string
 
 fun die msg = raise Error msg
 fun quote s = HolbuildHash.quote s
-fun readable path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
-fun is_dir path = FS.isDir path handle OS.SysErr _ => false
 
 fun trim text =
   let
@@ -20,11 +18,6 @@ fun trim text =
     val l = left 0
     val r = right (n - 1)
   in if r < l then "" else String.substring(text, l, r - l + 1) end
-
-fun has_prefix prefix s = size s >= size prefix andalso String.substring(s, 0, size prefix) = prefix
-fun has_suffix suffix s =
-  let val n = size s val m = size suffix
-  in n >= m andalso String.substring(s, n - m, m) = suffix end
 
 fun strip_comment s =
   case Substring.position "#" (Substring.full s) of
@@ -39,10 +32,6 @@ fun read_lines path =
         | SOME line => loop (line :: acc)
   in loop [] handle e => (TextIO.closeIn input; raise e) end
   handle IO.Io _ => die ("could not read HOL build sequence file: " ^ path)
-
-fun write_file path text =
-  let val out = TextIO.openOut path
-  in HolbuildBoundedOutput.text (out, text); TextIO.closeOut out end
 
 fun command_output run_command command =
   let
@@ -100,9 +89,9 @@ fun sequence_dirs holdir seq_rel =
           let val line0 = trim line
           in
             if line0 = "" then acc
-            else if has_prefix "#include " line0 then
+            else if File.has_prefix "#include " line0 then
               parse_file visited (abs_include (trim (String.extract(line0, size "#include ", NONE)))) acc
-            else if has_prefix "#" line0 then acc
+            else if File.has_prefix "#" line0 then acc
             else
               let val body = trim (strip_comment line0)
               in
@@ -117,7 +106,7 @@ fun sequence_dirs holdir seq_rel =
                   in
                     if (mlsys = "" orelse mlsys = "poly") andalso
                        (kernel = "" orelse kernel = "stdknl") andalso
-                       selftest = 0 andalso dir0 <> "**KERNEL**" andalso is_dir (Path.concat(holdir, dir0)) then
+                       selftest = 0 andalso dir0 <> "**KERNEL**" andalso File.is_dir (Path.concat(holdir, dir0)) then
                       insert_unique dir0 acc
                     else acc
                   end
@@ -131,7 +120,7 @@ fun toolchain_dirs holdir =
     val toolchain_rel = HolbuildHolToolchainConfig.sequence_file (#sequence HolbuildHolToolchainConfig.default)
     val toolchain_path = Path.concat(holdir, toolchain_rel)
   in
-    if readable toolchain_path then SOME (sequence_dirs holdir toolchain_rel)
+    if File.readable toolchain_path then SOME (sequence_dirs holdir toolchain_rel)
     else NONE
   end
 
@@ -142,7 +131,7 @@ fun post_toolchain_roots holdir =
        build sequence, but HOLSource's `Libs sortingLib` header form requires
        its source to be buildable when using the reduced upto-hol toolchain. *)
     val optional_roots =
-      if is_dir (Path.concat(holdir, "src/sort")) then ["src/sort"] else []
+      if File.is_dir (Path.concat(holdir, "src/sort")) then ["src/sort"] else []
   in
     case toolchain_dirs holdir of
         SOME toolchain =>
@@ -160,7 +149,7 @@ fun json_target_value line =
   let val s = trim line
       val prefix = "\"target\" : \""
   in
-    if not (has_prefix prefix s) then NONE
+    if not (File.has_prefix prefix s) then NONE
     else
       let
         fun find i =
@@ -171,9 +160,9 @@ fun json_target_value line =
   end
 
 fun rel_under root path =
-  let val root' = if has_suffix "/" root then root else root ^ "/"
+  let val root' = if File.has_suffix "/" root then root else root ^ "/"
   in
-    if not (has_prefix root' path) then NONE
+    if not (File.has_prefix root' path) then NONE
     else
       let val rel = String.extract(path, size root', NONE)
       in if escapes rel then die ("HOL target leaves the HOL tree: " ^ path) else SOME rel end
@@ -192,7 +181,7 @@ fun holdir_spelling holdir =
   end
 
 fun source_target path =
-  (has_suffix ".sml" path orelse has_suffix ".sig" path) andalso
+  (File.has_suffix ".sml" path orelse File.has_suffix ".sig" path) andalso
   not (String.isSubstring "/.hol/" path) andalso
   not (String.isSubstring "/sigobj/" path)
 
@@ -212,7 +201,7 @@ fun graph_nodes text =
       let val prefix = "\"" ^ name ^ "\" : "
           val line = trim line
       in
-        if has_prefix prefix line then SOME (String.extract(line, size prefix, NONE))
+        if File.has_prefix prefix line then SOME (String.extract(line, size prefix, NONE))
         else NONE
       end
     fun integers value =
@@ -224,7 +213,7 @@ fun graph_nodes text =
         | SOME value =>
             let val words = String.tokens Char.isSpace value
             in
-              has_prefix "\"%%MOSCOWML_INDICATOR%% " value andalso
+              File.has_prefix "\"%%MOSCOWML_INDICATOR%% " value andalso
               member "-c" words andalso member "-toplevel" words
             end
     fun loop [] _ _ _ _ acc = rev acc
@@ -263,13 +252,13 @@ fun compile_loads holdir toolchain_dirs members (nodes : graph_node list) =
             let val base = #base (Path.splitBaseExt path)
                 val source = base ^ ".sml"
                 val script =
-                  if has_suffix "Theory" base then
+                  if File.has_suffix "Theory" base then
                     String.substring(base, 0, size base - size "Theory") ^ "Script.sml"
                   else source
             in
-              has_suffix ".uo" rel andalso
+              File.has_suffix ".uo" rel andalso
               member (#dir (Path.splitDirFile rel)) dirs andalso
-              (readable source orelse readable script)
+              (File.readable source orelse File.readable script)
             end
     val source_object = dir_object members
     val toolchain_object = dir_object toolchain_dirs
@@ -279,7 +268,7 @@ fun compile_loads holdir toolchain_dirs members (nodes : graph_node list) =
           NONE => NONE
         | SOME {target, ...} =>
             if source_object target orelse toolchain_object target orelse
-               (has_suffix ".uo" target andalso
+               (File.has_suffix ".uo" target andalso
                 #dir (Path.splitDirFile target) = Path.concat(holdir, "sigobj")) then
               SOME (logical target)
             else NONE
@@ -331,8 +320,8 @@ fun generate {holdir, manifest_path, members_path, run_command} =
     val manifest = HolbuildBuiltinManifests.manifest_text members ^
                    String.concat (map policy loads)
   in
-    write_file members_path member_text;
-    write_file manifest_path manifest
+    File.write_text members_path member_text;
+    File.write_text manifest_path manifest
   end
 
 end

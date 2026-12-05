@@ -38,19 +38,19 @@ val _ = write_action "rebuild" ("blob sig shared\nblob dat orphan\n" ^ transfer_
 val HolbuildCacheBackend.Published = HolbuildFSCacheBackend.consume_verified_blob (Cache.filesystem_cache cache)
   {hash = transfer_hash, src = staged_transfer};
 val _ = List.app (fn blob => FS.setTime (blob, SOME scan_tick)) [shared, orphan];
-val _ = if Cache.path_exists rebuild_lock then () else raise Fail "publisher left no lock to reclaim";
+val _ = if HolbuildFileUtil.path_exists rebuild_lock then () else raise Fail "publisher left no lock to reclaim";
 val evicted_rebuild = #evict rebuilding ();
 val _ = List.app (fn family => ignore (#evict family ())) [old_owner, old_orphan];
 val checks =
   [(#mtime rebuilding = later, "manifest-less action did not use its directory mtime"),
    (Time.> (scan_tick, old), "inventory did not sample the blob filesystem clock"),
-   (not (Option.isSome evicted_rebuild) andalso Cache.path_exists (Cache.manifest_path rebuild),
+   (not (Option.isSome evicted_rebuild) andalso HolbuildFileUtil.path_exists (Cache.manifest_path rebuild),
     "eviction removed a manifest published after the snapshot"),
-   (not (Cache.path_exists rebuild_lock), "eviction left the skipped action's lock"),
-   (not (Cache.path_exists owner), "eviction kept the unchanged old action"),
-   (Cache.path_exists shared, "eviction removed a blob refreshed at the inventory timestamp"),
+   (not (HolbuildFileUtil.path_exists rebuild_lock), "eviction left the skipped action's lock"),
+   (not (HolbuildFileUtil.path_exists owner), "eviction kept the unchanged old action"),
+   (HolbuildFileUtil.path_exists shared, "eviction removed a blob refreshed at the inventory timestamp"),
    (Cache.verify_blob cache transfer_hash, "delayed install made a referenced blob stale"),
-   (Cache.path_exists orphan, "eviction removed an orphan refreshed at the inventory timestamp")];
+   (HolbuildFileUtil.path_exists orphan, "eviction removed an orphan refreshed at the inventory timestamp")];
 val failures = List.mapPartial (fn (ok, message) => if ok then NONE else SOME message) checks;
 val _ = if null failures then () else raise Fail (String.concatWith "\n" failures);
 
@@ -81,6 +81,6 @@ val scan_start = Time.+ (tick, Time.fromMilliseconds 500);
 val (families, _) = HolbuildBuildExecWorkerCache.local_cache_families cache scan_start;
 val [racy] = List.filter (fn family => #mtime family = tick) families;
 val _ =
-  if Option.isSome (#evict racy ()) orelse not (Cache.path_exists next_manifest)
+  if Option.isSome (#evict racy ()) orelse not (HolbuildFileUtil.path_exists next_manifest)
   then raise Fail "eviction removed a manifest with a racy timestamp"
   else ();

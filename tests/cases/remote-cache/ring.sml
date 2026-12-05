@@ -30,14 +30,14 @@ fun node_dir node =
 fun control node name = node_dir node ^ "/control/" ^ name;
 fun stored node kind digest = node_dir node ^ "/store/" ^ kind ^ "/" ^ digest;
 fun put node name text = RC.write_text (control node name) text;
-fun clear node name = RC.remove_file (control node name);
+fun clear node name = HolbuildFileUtil.remove_file (control node name);
 val src = dir ^ "/source";
 val dst = dir ^ "/download";
 fun fetch remote digest = RC.fetch_unlisted_blob remote {hash = digest, dst = dst};
 fun publish remote digest = RC.put_blob remote {hash = digest, src = src};
 
 (* Expectations come from Python's hashlib against actual node URLs. *)
-val vectors = String.tokens (fn c => c = #"\n") (RC.read_text (dir ^ "/vectors"));
+val vectors = String.tokens (fn c => c = #"\n") (HolbuildFileUtil.read_text (dir ^ "/vectors"));
 fun check_vector line =
   let
     val [digest, primary, backup] = String.tokens Char.isSpace line
@@ -49,13 +49,13 @@ fun check_vector line =
     (* curl PUT takes arbitrary digest paths; publish a real digest below. *)
     val _ = assert "CAS primary PUT"
       (RC.curl_put_urls [] {urls = RC.cas_urls cache digest, src = src} = CB.Published)
-    val _ = assert "CAS sharding" (RC.path_exists (stored primary "cas" digest) andalso
-                                  not (RC.path_exists (stored backup "cas" digest)))
+    val _ = assert "CAS sharding" (HolbuildFileUtil.path_exists (stored primary "cas" digest) andalso
+                                  not (HolbuildFileUtil.path_exists (stored backup "cas" digest)))
     val _ = assert "AC primary PUT"
       (RC.publish_action_metadata cache digest (RC.metadata_text digest []) = CB.Published)
     val ac = RC.remote_action_key digest
     val owner = hd (RC.ranked_urls cache ac)
-    val _ = assert "AC sharding" (RC.path_exists (stored owner "ac" ac))
+    val _ = assert "AC sharding" (HolbuildFileUtil.path_exists (stored owner "ac" ac))
   in () end;
 val _ = List.app check_vector vectors;
 
@@ -69,7 +69,7 @@ val _ = assert "request keeps inline credentials" (RC.required (fn () => fetch a
 val _ = clear backup "authorization";
 val _ = assert "an optional GET ends at the primary's 404" (fetch cache digest = CB.Miss);
 val _ = assert "an optional HEAD ends at the primary's 404" (not (RC.blob_present cache digest));
-val _ = assert "GET 404 handoff" (RC.required (fn () => fetch cache digest) = CB.Hit andalso RC.read_text dst = text);
+val _ = assert "GET 404 handoff" (RC.required (fn () => fetch cache digest) = CB.Hit andalso HolbuildFileUtil.read_text dst = text);
 val _ = assert "HEAD 404 handoff"
   (RC.required (fn () => RC.blob_present cache digest));
 (* blob_probe asks each node to check its store: only a 404 the answering
@@ -83,12 +83,12 @@ val _ = assert "a probe's marked 404" (RC.blob_probe cache digest = RC.BlobMissi
 val _ = put primary ("cas-head-status-" ^ digest) "503";
 val _ = assert "a probe past a failed check" (RC.blob_probe cache digest = RC.BlobPresent);
 val _ = put backup "refresh-checks" "";
-val _ = RC.remove_file (stored backup "cas" digest);
+val _ = HolbuildFileUtil.remove_file (stored backup "cas" digest);
 val _ = assert "a probe's marked 404 past a failed check" (RC.blob_probe cache digest = RC.BlobMissing);
 val _ = clear primary ("cas-head-status-" ^ digest);
 val _ = RC.write_text (stored primary "cas" digest) text;
 val _ = assert "a probe's 200" (RC.blob_probe cache digest = RC.BlobPresent);
-val _ = RC.remove_file (stored primary "cas" digest);
+val _ = HolbuildFileUtil.remove_file (stored primary "cas" digest);
 val _ = RC.write_text (stored backup "cas" digest) text;
 val _ = clear primary "refresh-checks";
 val _ = clear backup "refresh-checks";
@@ -114,7 +114,7 @@ val _ = put primary "get-status" "401";
 val _ = assert "authorization error is not retried"
   (case fetch cache digest of CB.Corrupt _ => true | _ => false);
 val _ = clear primary "get-status";
-val _ = RC.remove_file (stored backup "cas" digest);
+val _ = HolbuildFileUtil.remove_file (stored backup "cas" digest);
 val _ = assert "both missing" (fetch cache digest = CB.Miss);
 fun unavailable f = (ignore (f ()); false) handle RC.Unavailable _ => true;
 val _ = put primary "get-status" "503";
@@ -157,7 +157,7 @@ val (down_text, down_hash) = down_digest 0;
 val _ = RC.write_text src down_text;
 (* More than three successful failovers must not trip the transport breaker. *)
 val _ = List.app (fn _ => assert "PUT down-primary fallback" (publish degraded down_hash = CB.Published)) [1,2,3,4];
-val _ = assert "GET down-primary fallback" (fetch degraded down_hash = CB.Hit andalso RC.read_text dst = down_text);
+val _ = assert "GET down-primary fallback" (fetch degraded down_hash = CB.Hit andalso HolbuildFileUtil.read_text dst = down_text);
 val _ = assert "HEAD down-primary fallback" (RC.blob_present degraded down_hash);
 val _ = assert "healthy backup keeps ring enabled" (not (RC.disabled ()));
 
@@ -172,26 +172,26 @@ fun theory_manifest timeout =
      "blob sig " ^ digest, "blob sml " ^ digest, "blob dat " ^ digest, ""];
 val blob = {sha256 = digest, size = Int.toString (size text)};
 fun seed node manifest = RC.write_text (stored node "ac" theory_ac) (RC.metadata_text manifest [blob]);
-fun manifest_at node = #manifest (RC.metadata_manifest (RC.read_text (stored node "ac" theory_ac)));
+fun manifest_at node = #manifest (RC.metadata_manifest (HolbuildFileUtil.read_text (stored node "ac" theory_ac)));
 fun timed manifest = HolbuildBuildExec.manifest_timeout_satisfies false (SOME 10.0) manifest;
 val _ = seed first (theory_manifest "none");
 val _ = seed second (theory_manifest "none");
 val _ = seed third (theory_manifest "10.0");
 val _ = assert "two weak replicas do not hide a strict third"
   (RC.get_action_using timed replicas theory_key = SOME (theory_manifest "10.0"));
-val _ = RC.remove_file (stored first "ac" theory_ac);
-val _ = RC.remove_file (stored second "ac" theory_ac);
+val _ = HolbuildFileUtil.remove_file (stored first "ac" theory_ac);
+val _ = HolbuildFileUtil.remove_file (stored second "ac" theory_ac);
 val _ = assert "an optional miss ends at the first node" (RC.get_action replicas theory_key = NONE);
 val _ = assert "a required miss walks the whole ring"
   (RC.required (fn () => RC.get_action replicas theory_key) = SOME (theory_manifest "10.0"));
-val _ = RC.remove_file (stored third "ac" theory_ac);
+val _ = HolbuildFileUtil.remove_file (stored third "ac" theory_ac);
 val _ = assert "missing everywhere is a miss" (RC.get_action replicas theory_key = NONE);
 
 (* Past two 404s a read probes the rest of the ring with HEAD, then GETs
    only from the nodes whose probe found the entry, in rank order. *)
 val quad = RC.remote (String.concatWith "," [one, two, three, four]);
 fun requests node =
-  String.tokens (fn c => c = #"\n") (RC.read_text (node_dir node ^ "/state/requests.log"));
+  String.tokens (fn c => c = #"\n") (HolbuildFileUtil.read_text (node_dir node ^ "/state/requests.log"));
 fun asked_during f =
   let
     val nodes = RC.ranked_urls quad theory_ac
@@ -219,12 +219,12 @@ val _ = seed q3 (theory_manifest "none");
 val _ = assert "probes pass a weaker copy over for a stronger later one"
   (asked_during (fn () => required (fn () => RC.get_action_using timed quad theory_key)) =
    (SOME (theory_manifest "10.0"), [["GET"], ["GET"], ["HEAD", "GET"], ["HEAD", "GET"]]));
-val _ = RC.remove_file (stored q3 "ac" theory_ac);
+val _ = HolbuildFileUtil.remove_file (stored q3 "ac" theory_ac);
 val _ = seed q1 (theory_manifest "none");
 val _ = assert "an optional read past a weaker copy looks on for a stronger one"
   (asked_during (fn () => RC.get_action_using timed quad theory_key) =
    (SOME (theory_manifest "10.0"), [["GET"], ["GET"], ["GET"], ["HEAD", "GET"]]));
-val _ = RC.remove_file (stored q1 "ac" theory_ac);
+val _ = HolbuildFileUtil.remove_file (stored q1 "ac" theory_ac);
 (* A client restoring what a remote batch reported done reads it as
    required, on whichever thread copies it. *)
 val local_root = dir ^ "/local-cache";
@@ -235,11 +235,11 @@ val _ = assert "a client reads a key no batch reported done as optional"
 (* The blobs a found entry names are read as required, as the entry can
    reach the store before them. *)
 val _ = seed q1 (theory_manifest "10.0");
-val _ = List.app (fn node => RC.remove_file (stored node "cas" digest)) (List.take (RC.ranked_urls quad digest, 3));
+val _ = List.app (fn node => HolbuildFileUtil.remove_file (stored node "cas" digest)) (List.take (RC.ranked_urls quad digest, 3));
 val _ = assert "a client restores an entry whose blob only the last node holds"
   (HolbuildBuildExec.copy_remote_cache_entry (dir ^ "/local-cache-2") (RC.base_url quad) theory_key andalso
    HolbuildCache.get_action (dir ^ "/local-cache-2") theory_key = SOME (theory_manifest "10.0"));
-val _ = RC.remove_file (stored q1 "ac" theory_ac);
+val _ = HolbuildFileUtil.remove_file (stored q1 "ac" theory_ac);
 val _ = List.app (fn node => RC.write_text (stored node "cas" digest) text) (RC.ranked_urls quad digest);
 val _ = HolbuildBuildExec.expect_remote_entry theory_key;
 val _ = assert "a client reads a key a batch reported done as required"
@@ -248,12 +248,12 @@ val _ = assert "a client reads a key a batch reported done as required"
 (* A shared-checkpoint blob is read as required: the manifest naming it can
    reach the store before the blob does. *)
 val blob_nodes = RC.ranked_urls quad digest;
-val _ = List.app (fn node => RC.remove_file (stored node "cas" digest)) (List.take (blob_nodes, 3));
+val _ = List.app (fn node => HolbuildFileUtil.remove_file (stored node "cas" digest)) (List.take (blob_nodes, 3));
 val placed = dir ^ "/placed-blob";
 val _ = HolbuildBuildExec.place_shared_blob quad (dir ^ "/shared-store") "family"
           {sha = digest, dst = placed, save = false};
-val _ = assert "a shared blob only the last node holds is placed" (RC.read_text placed = text);
-val _ = RC.remove_file (stored q4 "ac" theory_ac);
+val _ = assert "a shared blob only the last node holds is placed" (HolbuildFileUtil.read_text placed = text);
+val _ = HolbuildFileUtil.remove_file (stored q4 "ac" theory_ac);
 val _ = assert "a required miss asks two nodes, then probes the rest"
   (asked_during (fn () => required (fn () => RC.get_action quad theory_key)) =
    (NONE, [["GET"], ["GET"], ["HEAD"], ["HEAD"]]));
@@ -268,7 +268,7 @@ val _ = seed q4 (theory_manifest "10.0");
 val _ = assert "a probe's 503 does not hide a later hit"
   (#1 (asked_during (fn () => required (fn () => RC.get_action quad theory_key))) = SOME (theory_manifest "10.0"));
 val _ = clear q3 "head-status";
-val _ = RC.remove_file (stored q4 "ac" theory_ac);
+val _ = HolbuildFileUtil.remove_file (stored q4 "ac" theory_ac);
 
 (* A preferred node takes writes and is read first; the rest keep rendezvous order. *)
 val _ = HolbuildRemoteCacheConfig.set_preferred_urls (authenticated third);
@@ -279,14 +279,14 @@ val preferred_hash = HolbuildHash.string_sha256 preferred_text;
 val _ = RC.write_text src preferred_text;
 val _ = assert "PUT goes to the preferred node"
   (publish replicas preferred_hash = CB.Published andalso
-   RC.path_exists (stored third "cas" preferred_hash) andalso
-   not (RC.path_exists (stored first "cas" preferred_hash)) andalso
-   not (RC.path_exists (stored second "cas" preferred_hash)));
+   HolbuildFileUtil.path_exists (stored third "cas" preferred_hash) andalso
+   not (HolbuildFileUtil.path_exists (stored first "cas" preferred_hash)) andalso
+   not (HolbuildFileUtil.path_exists (stored second "cas" preferred_hash)));
 val _ = HolbuildRemoteCacheConfig.set_preferred_urls (authenticated first ^ "," ^ authenticated second);
 val _ = assert "an optional reader preferring other nodes misses a fresh write"
   (fetch replicas preferred_hash = CB.Miss);
 val _ = assert "a required reader preferring other nodes still finds it"
-  (RC.required (fn () => fetch replicas preferred_hash) = CB.Hit andalso RC.read_text dst = preferred_text);
+  (RC.required (fn () => fetch replicas preferred_hash) = CB.Hit andalso HolbuildFileUtil.read_text dst = preferred_text);
 val _ = HolbuildRemoteCacheConfig.set_preferred_urls "";
 val _ = assert "no preference keeps rendezvous order"
   (RC.ranked_urls replicas theory_ac = [first, second, third]);
@@ -300,9 +300,9 @@ fun publish_timed () = HolbuildBuildExec.put_remote_theory_action replicas CB.Pu
 val _ = assert "strict primary repairs weaker secondary" (publish_timed () = CB.AlreadyPresent);
 val _ = assert "weak secondary strengthened" (manifest_at second = theory_manifest "10.0");
 val _ = assert "stronger secondary preserved" (manifest_at third = theory_manifest "2.5");
-val _ = RC.remove_file (stored second "ac" theory_ac);
+val _ = HolbuildFileUtil.remove_file (stored second "ac" theory_ac);
 val _ = publish_timed ();
-val _ = assert "repair does not replicate absent entries" (not (RC.path_exists (stored second "ac" theory_ac)));
+val _ = assert "repair does not replicate absent entries" (not (HolbuildFileUtil.path_exists (stored second "ac" theory_ac)));
 val different = theory_manifest "none" ^ "parent different\n";
 val _ = seed second different;
 val _ = assert "conflicting secondary does not fail primary" (publish_timed () = CB.AlreadyPresent);
@@ -346,18 +346,18 @@ val _ = assert "a worker repairs a weaker replica with another .dat"
 val _ = assert "a stronger replica with another .dat stays" (manifest_at third = other_dat_manifest "2.5");
 val _ = seed first (other_dat_manifest "none");
 val _ = seed second (other_dat_manifest "none");
-val _ = RC.remove_file (stored third "ac" theory_ac);
+val _ = HolbuildFileUtil.remove_file (stored third "ac" theory_ac);
 val _ = assert "a worker replaces weaker replicas with another .dat on every node"
   (publish_worker () = CB.Published andalso
    manifest_at first = theory_manifest "10.0" andalso manifest_at second = theory_manifest "10.0" andalso
-   not (RC.path_exists (stored third "ac" theory_ac)));
+   not (HolbuildFileUtil.path_exists (stored third "ac" theory_ac)));
 val _ = seed first (other_dat_manifest "2.5");
 val _ = seed second (other_dat_manifest "none");
 val _ = assert "a worker leaves a stronger primary with another .dat"
   (publish_worker () = CB.AlreadyPresent andalso manifest_at first = other_dat_manifest "2.5" andalso
    manifest_at second = theory_manifest "10.0");
-val _ = RC.remove_file (stored first "ac" theory_ac);
-val _ = RC.remove_file (stored second "ac" theory_ac);
+val _ = HolbuildFileUtil.remove_file (stored first "ac" theory_ac);
+val _ = HolbuildFileUtil.remove_file (stored second "ac" theory_ac);
 
 (* An entry replaced in place (a checkpoint index) goes to every node: a node
    answers from its own disk, so one still holding the old entry would serve
@@ -366,7 +366,7 @@ val _ = RC.remove_file (stored second "ac" theory_ac);
 val index_key = "replica-checkpoint-index";
 val index_ac = RC.remote_action_key index_key;
 fun index_text n = "holbuild-shared-checkpoint-index-v1\ncheckpoint=" ^ Int.toString n ^ "\n";
-fun index_at node = #manifest (RC.metadata_manifest (RC.read_text (stored node "ac" index_ac)));
+fun index_at node = #manifest (RC.metadata_manifest (HolbuildFileUtil.read_text (stored node "ac" index_ac)));
 fun seed_index node text = RC.write_text (stored node "ac" index_ac) (RC.metadata_text text []);
 val _ = List.app (fn node => seed_index node (index_text 1)) [first, second, third];
 val _ = assert "replace everywhere publishes"
@@ -418,7 +418,7 @@ fun hydrate_case name run expected revalidations =
   let
     val local_root = dir ^ "/hydrate-" ^ env "RING_TRANSPORT" ^ "-" ^ name
     val log = control one "no-cache-gets"
-    val _ = RC.remove_file log
+    val _ = HolbuildFileUtil.remove_file log
     val hydrated = run (fn () => HolbuildBuildExec.hydrate_remote_cache_key_using timed local_root theory_key)
   in
     assert (name ^ ": hydration") (hydrated = expected);
@@ -426,7 +426,7 @@ fun hydrate_case name run expected revalidations =
       (HolbuildCache.get_action local_root theory_key =
        (if expected then SOME (theory_manifest "10.0") else NONE));
     assert (name ^ ": action revalidations")
-      ((if RC.path_exists log then RC.read_text log else "") = revalidations)
+      ((if HolbuildFileUtil.path_exists log then HolbuildFileUtil.read_text log else "") = revalidations)
   end;
 val _ = hydrate_case "normal-hit" (fn f => f ()) true "";
 val _ = put one ("ac-stale-" ^ theory_ac) broken_action;
@@ -460,7 +460,7 @@ fun fetch_listed () = RC.fetch_blob heap_cache {hash = listed_hash, dst = dst};
 fun corrupt what (CB.Corrupt message) = String.isSubstring what message | corrupt _ _ = false;
 val _ = assert "listed restore checks the decoded size" (corrupt "size mismatch" (fetch_listed ()));
 val _ = RC.remember_blob heap_cache {sha256 = listed_hash, size = Int.toString (size listed)};
-val _ = assert "listed restore returns decoded content" (fetch_listed () = CB.Hit andalso RC.read_text dst = listed);
+val _ = assert "listed restore returns decoded content" (fetch_listed () = CB.Hit andalso HolbuildFileUtil.read_text dst = listed);
 val _ = RC.write_text (stored one "cas" listed_hash) (CharVector.map (fn _ => #"x") listed);
 val _ = assert "listed restore checks the decoded digest" (corrupt "SHA256 mismatch" (fetch_listed ()));
 

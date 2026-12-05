@@ -134,7 +134,7 @@ fun discard_growth cache = ignore (take_growth (root cache))
    run there. A lost reset only makes the next automatic GC come early. *)
 fun reset_growth cache =
   (ignore (take_growth (root cache));
-   HolbuildFileLock.write_text (growth_journal cache) "0\n"
+   HolbuildFileUtil.write_text (growth_journal cache) "0\n"
    handle IO.Io _ => () | OS.SysErr _ => ())
 
 val manifest_growth_bytes : Position.int = 1048576
