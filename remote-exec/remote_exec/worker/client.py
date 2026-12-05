@@ -5,8 +5,8 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from dataclasses import asdict
-from typing import Any, Literal
+from dataclasses import asdict, dataclass
+from typing import Any
 
 from remote_exec.membership import REFRESH_SECONDS, Membership
 
@@ -20,8 +20,10 @@ COORDINATOR_ERRORS = (OSError, RuntimeError, http.client.HTTPException, ValueErr
 COMPLETE_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
 
 
-class ClaimRefused(RuntimeError):
-    """The coordinator answered a claim with an error status."""
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ClaimResult:
+    action: dict[str, Any] | None = None
+    timed_out: bool = False
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -80,17 +82,27 @@ class Coordinator:
             host = {"id": self.host.id, "rank": self.host.rank} if report is None else asdict(report)
         return self.post(path, json.dumps({**body, "host": host}).encode(), "application/json", timeout)
 
-    def claim(self, tiers: list[str], worker: str, wait_s: float, phases: dict[str, float]) -> dict[str, Any] | None:
+    def claim(self, tiers: list[str], worker: str, wait_s: float, phases: Phases) -> ClaimResult:
+        report = phases.take()
         body = {
-            "tier": tiers[0], "also_claim": tiers[1:], "worker": worker, "wait_s": wait_s, "phases": phases,
+            "tier": tiers[0], "also_claim": tiers[1:], "worker": worker, "wait_s": wait_s, "phases": report,
         } | ({"ahead": True} if self.load_ahead else {})
         self.spilled = False
-        status, response = self.post_reporting("/v1/work/claim", body, 30 + wait_s)
-        if status == 204:
-            return None
-        if status != 200:
-            raise ClaimRefused(f"claim answered {status}: {response}")
-        return response
+        try:
+            with phases.timed("claim"):
+                status, response = self.post_reporting("/v1/work/claim", body, 30 + wait_s)
+                match status, response:
+                    case 204, _:
+                        return ClaimResult(timed_out=True)
+                    case 200, {} as action:
+                        return ClaimResult(action=action)
+                print(f"claim failed: claim answered {status}: {response}", file=sys.stderr)
+        except COORDINATOR_ERRORS as error:
+            phases.put_back(report)
+            print(f"claim failed: {error}", file=sys.stderr)
+        except DrainStopped:
+            pass
+        return ClaimResult()
 
     def report(self, tiers: list[str], worker: str) -> None:
         body = {"tier": tiers[0], "also_claim": tiers[1:], "worker": worker}
@@ -159,21 +171,6 @@ class Coordinator:
             else:
                 self.drain.stop.wait(delay)
 
-def claim_reporting(
-    coordinator: Coordinator, tiers: list[str], worker: str, wait_s: float, phases: Phases
-) -> dict[str, Any] | Literal[False] | None:
-    # An error from the coordinator also acknowledges the phases it received.
-    report = phases.take()
-    try:
-        with phases.timed("claim"):
-            return coordinator.claim(tiers, worker, wait_s, report)
-    except COORDINATOR_ERRORS as error:
-        print(f"claim failed: {error}", file=sys.stderr)
-        if not isinstance(error, ClaimRefused):
-            phases.put_back(report)
-        return False
-    except DrainStopped:
-        return False
 
 def refresh_cache_members(coordinator: Coordinator, membership: Membership, url: str, now: float) -> list[str]:
     """Fetch one bounded, nonredirecting snapshot, retaining static cache access when discovery fails."""

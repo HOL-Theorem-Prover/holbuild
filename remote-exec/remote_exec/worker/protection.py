@@ -63,14 +63,14 @@ class Protection:
                     payload = json.load(error)  # the agent's failure or error object
                     payload.setdefault("error", str(error))
                 if failure := payload.get("failure") or payload.get("error"):
-                    blocked = isinstance(failure, dict) and failure.get("Reason") == "DEPLOYMENT_BLOCKED"
                     if self.on and time.monotonic() >= self.until:
                         self.on = False  # the window lapsed while this renewal was in flight
-                    if blocked and enabled:
-                        self.blocked = True
-                        if not self.on:
-                            print(f"ECS refused scale-in protection: {failure}", file=sys.stderr)
-                            return False
+                    match failure:
+                        case {"Reason": "DEPLOYMENT_BLOCKED"} if enabled:
+                            self.blocked = True
+                            if not self.on:
+                                print(f"ECS refused scale-in protection: {failure}", file=sys.stderr)
+                                return False
                     raise ProtectionRefused(str(failure))
         except Exception as error:  # noqa: BLE001  # protection is best effort and must never stop an action
             print(f"setting scale-in protection to {enabled} failed: {error}", file=sys.stderr)
