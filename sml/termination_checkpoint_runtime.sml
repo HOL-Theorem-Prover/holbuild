@@ -5,9 +5,9 @@ fun suffixes () = (!Defn.def_suffix, !Defn.ind_suffix)
 
 fun scoped_flags attrs =
   List.mapPartial
-    (fn "nocompute" => SOME computeLib.auto_import_definitions
-      | "schematic" => SOME TotalDefn.allow_schema_definition
-      | "allow_rebind" => SOME Theory.allow_rebinds
+    (fn "nocompute" => SOME (computeLib.auto_import_definitions, false)
+      | "schematic" => SOME (TotalDefn.allow_schema_definition, true)
+      | "allow_rebind" => SOME (Theory.allow_rebinds, true)
       | _ => NONE)
     attrs
 
@@ -33,14 +33,16 @@ fun save_scope flags =
    after preparation. Keep the two scopes so replay can unwind the native one. *)
 fun prepare name attrs =
   let
-    val flags = scoped_flags attrs
+    val scoped = scoped_flags attrs
+    val flags = map #1 scoped
     val restore_outer = save_scope flags
+    val traces = if List.null scoped then NONE
+                 else SOME (HOLFlags.with_bflags scoped HOLFlags.traces ())
   in
     fn () =>
       let
         val restore_inner = save_scope flags
         val inner_settings = settings ()
-        val traces = if List.null flags then NONE else SOME (HOLFlags.traces ())
         fun unchanged () =
           settings () = inner_settings andalso
           (case traces of NONE => true | SOME ts => HOLFlags.traces () = ts)
