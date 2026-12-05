@@ -32,7 +32,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from remote_exec import coordinator as coordinator_module
-from remote_exec.coordinator import sql
+from remote_exec.coordinator import leases, sql
 
 # The shape of a gate batch: its actions, the first ROOTS of which have no parents, and each later one up to FAN
 # parents among those before it (about 85,000 edges).
@@ -311,7 +311,7 @@ async def fleet() -> AsyncIterator[Fleet]:
 
 def module_statements() -> dict[str, sa.TextClause]:
     statements: dict[str, sa.TextClause] = {}
-    for source in (coordinator_module, sql):
+    for source in (coordinator_module, leases, sql):
         for name, value in vars(source).items():
             if isinstance(value, sa.TextClause):
                 assert name not in statements, f"duplicate module statement {source.__name__}.{name}"
@@ -324,7 +324,7 @@ def inline_statements() -> set[str]:
     whose text isn't a literal fails, as does a module-level assignment of one that isn't a module statement: their
     statements can't be matched to a budget."""
     texts = set()
-    for source in (coordinator_module, sql):
+    for source in (coordinator_module, leases, sql):
         path = Path(source.__file__)
         for top in ast.parse(path.read_text()).body:
             calls = [
@@ -546,18 +546,18 @@ STATEMENTS = [
     # complete
     Statement(sql.LEASE_BATCH, lambda f: {"token": f.token}, 100),
     Statement("SELECT failure IS NOT NULL FROM batches WHERE id = :id", lambda f: {"id": f.fresh}, 100),
-    Statement("DELETE FROM leases WHERE attempt_token = :token RETURNING input_key", lambda f: {"token": f.token}, 100),
+    Statement(leases.DELETE_REVOKED_LEASE, lambda f: {"token": f.token}, 100),
     Statement(
         "UPDATE actions SET log_sha256 = COALESCE(:log, log_sha256) WHERE",
         lambda f: {**lease(f), "log": "b" * 64, "spec": "s"},
         10_000,
     ),
     Statement(
-        "DELETE FROM leases WHERE attempt_token = :token AND expires_at > now() RETURNING input_key",
+        leases.DELETE_LIVE_LEASE,
         lambda f: {"token": f.token},
         100,
     ),
-    Statement("SELECT a.input_key, a.spec_sha256, a.theory, a.tier, a.attempts, a.interruptions", lease, 11_000),
+    Statement(leases.RESULT_ACTION, lease, 11_000),
     Statement(
         "UPDATE actions SET log_sha256 = CASE WHEN CAST(:failed AS boolean)",
         lambda f: {**lease(f), "failed": False, "log": "log", "failure": None, "detail": None, "timings": json.dumps({"total": 1.0})},
@@ -577,7 +577,7 @@ STATEMENTS = [
         8,
     ),
     Statement(
-        "DELETE FROM leases WHERE attempt_token = :token AND expires_at > now() RETURNING input_key, worker",
+        leases.DELETE_LIVE_LEASE_WITH_WORKER,
         lambda f: {"token": f.token},
         100,
     ),
@@ -595,9 +595,9 @@ STATEMENTS = [
     # expiry
     Statement("SELECT l.attempt_token, l.batch_id FROM leases l WHERE", lambda f: {"lease": 120}, 1_500),
     Statement(
-        "DELETE FROM leases WHERE attempt_token = :token AND expires_at <= now()", lambda f: {"token": f.expired}, 100
+        leases.DELETE_EXPIRED_LEASE, lambda f: {"token": f.expired}, 100
     ),
-    Statement("SELECT a.input_key, a.spec_sha256, a.theory, a.state, a.attempts", lease, 11_000),
+    Statement(leases.ENDED_ACTION, lease, 11_000),
     Statement(
         "UPDATE actions SET last_failure = CASE",
         lambda f: {**lease(f), "failure": "lease expired", "final": False, "worker": "w1"},

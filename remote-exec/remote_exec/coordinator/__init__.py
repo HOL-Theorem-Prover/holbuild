@@ -32,6 +32,7 @@ from remote_exec.formats import PHASE_FIELDS, Batch, Result
 from . import sql
 from .holds import Holds, publication_cap
 from .hosts import HOST_REPORT_SECONDS, HostTracker
+from .leases import LeaseLifecycle, ResultMismatch as ResultMismatch
 from .locality import LocalityIndex
 from .models import (
     INFRA_FAILURES, MAX_LEASE_HOSTS, RAN_FAILURES,
@@ -101,10 +102,6 @@ class ScaleCommandError(RuntimeError):
 # What a read raises while the database is out of reach or overloaded: no pooled connection came free, a statement
 # timed out or lost its connection (wrapped by SQLAlchemy), or a new connection failed to open (not wrapped).
 DATABASE_UNAVAILABLE = (sa.exc.TimeoutError, sa.exc.DBAPIError, asyncpg.PostgresError, asyncpg.InterfaceError, OSError)
-
-
-class ResultMismatch(ValueError):
-    """A result record for another action than the one its attempt token leases."""
 
 
 def burst_demand(counts: QueueCounts, warm_workers: int, max_burst_workers: int, run_slots: int = 30) -> int:
@@ -305,12 +302,11 @@ class Coordinator:
         # builder's log and whether the copy's batch loads ahead; see complete. Claims here pass over them meanwhile.
         self.peers_done: dict[UUID, dict[str, tuple[str | None, bool]]] = {}
         self.hosts = HostTracker()
+        self.lease_lifecycle = LeaseLifecycle(self.hosts)
         # Also in memory, oldest first: each action's latest attempt that failed for memory, while it is retried, and
         # how many retries the shadow rule would have withheld (see _log_memory). Only logged: no retry depends on them.
         self.memory_attempts: dict[tuple[UUID, str], tuple[int, MemoryAttempt]] = {}
         self.memory_withheld = 0
-        # The attempt tokens of the leases whose action published its outline (see outlined), oldest first.
-        self.outlined_tokens: dict[UUID, None] = {}
         # Per running batch, oldest first, the inputs each of its actions last found missing that the batch doesn't
         # rebuild itself, for a resubmission to name those of its unfinished ones (see _also_missing). Ones lost to a
         # restart or another replica only leave that resubmission naming fewer.
@@ -682,7 +678,7 @@ class Coordinator:
         async with self.engine.connect() as conn:
             batch_id = await conn.scalar(sql.LEASE_BATCH, {"token": claimed.attempt_token})
         if batch_id is not None:
-            await self._end_lease(claimed.attempt_token, batch_id, given_back=True)
+            await self.end_lease(claimed.attempt_token, batch_id, given_back=True)
             self.request_release(batch_id)
 
     def _outranked_by_ahead(
@@ -974,7 +970,7 @@ class Coordinator:
                 row = None
                 depth = self.settings.ahead_depth_limit
                 waiting = 0
-                outlined = list(self.outlined_tokens)
+                outlined = self.lease_lifecycle.outlined_tokens()
                 if batch is not None:
                     # Counted after the lock, in a snapshot that sees every claim ahead committed before it.
                     waiting = await conn.scalar(sql.COUNT_WAITING_AHEAD, {"batch_id": batch_id, "outlined": outlined})
@@ -1061,7 +1057,7 @@ class Coordinator:
             async with self.engine.connect() as conn:
                 rows = (await conn.execute(
                     sql.AHEAD_CANDIDATES,
-                    {"depth": self.settings.ahead_depth_limit, "outlined": list(self.outlined_tokens)},
+                    {"depth": self.settings.ahead_depth_limit, "outlined": self.lease_lifecycle.outlined_tokens()},
                 )).all()
             self.ahead_read = AheadRead(
                 at, changes,
@@ -1333,7 +1329,7 @@ class Coordinator:
 
     async def _log_counted(self, contention: Contention) -> None:
         batches = [contention.winner[0]] + ([] if contention.competitor is None else [contention.competitor[0]])
-        outlined = list(self.outlined_tokens)
+        outlined = self.lease_lifecycle.outlined_tokens()
         try:
             async with self.engine.connect() as conn:
                 ahead = [
@@ -2091,7 +2087,7 @@ class Coordinator:
         """An idle worker's recorded leases ended without a result, for example on cancellation."""
         if idle:
             for token in [t for t, (h, w, _) in self.hosts.leases.items() if h == host_id and w == worker]:
-                self._forget_lease(token)
+                self.lease_lifecycle.forget(token)
         if self.hosts.seen(host_id, worker, tiers, self.clock):
             if ahead:
                 self.ahead_workers.add((host_id, worker))
@@ -2166,41 +2162,8 @@ class Coordinator:
             )
         if not live:
             return
-        self.outlined_tokens[token] = None
-        if len(self.outlined_tokens) > MAX_LEASE_HOSTS:
-            del self.outlined_tokens[next(iter(self.outlined_tokens))]
+        self.lease_lifecycle.remember_outline(token)
         self._ahead_changed()
-
-    def _forget_outlined(self, tokens: Iterable[UUID]) -> None:
-        """Drop the outline records of the leases with ``tokens``, which a statement ended."""
-        for token in tokens:
-            self.outlined_tokens.pop(token, None)
-
-    def _forget_lease(self, token: UUID) -> None:
-        self.hosts.leases.pop(token, None)
-        self.outlined_tokens.pop(token, None)
-
-    async def _keep_revoked_log(self, conn: AsyncConnection, batch_id: UUID, token: UUID, result: Result) -> bool:
-        revoked = (
-            await conn.execute(
-                sa.text("DELETE FROM leases WHERE attempt_token = :token RETURNING input_key"), {"token": token}
-            )
-        ).first()
-        if revoked is None:
-            return False
-        kept = await conn.execute(
-            sa.text(
-                "UPDATE actions SET log_sha256 = COALESCE(:log, log_sha256) "
-                "WHERE batch_id = :batch_id AND input_key = :input_key AND spec_sha256 = :spec"
-            ),
-            {"log": result.log_sha256, "batch_id": batch_id, "input_key": revoked.input_key, "spec": result.spec_sha256},
-        )
-        if kept.rowcount != 1 or result.input_key not in (None, revoked.input_key):
-            raise ResultMismatch(
-                f"result for {result.input_key} (spec {result.spec_sha256}) does not match the lease's "
-                f"action {revoked.input_key}"
-            )
-        return True
 
     async def complete(self, token: UUID, result: Result) -> bool:
         """Apply a worker's result record; False when its lease is stale, and the record is dropped.
@@ -2209,8 +2172,7 @@ class Coordinator:
         """
         # Forgotten only once the result is applied or dropped: a worker retries a completion that failed.
         leased = self.hosts.leases.get(token)
-        # Builds can finish concurrently. A failure, cancel, deadline or batch end takes its batch lock alone.
-        # Raise peak hints outside the batch locks: concurrent builds of the same theory raise the same hint.
+        # Builds share the batch lock before taking key-ordered action locks (#731).
         built = result.status != "failed"
         failure = result.failure
         input_refunded = False
@@ -2218,44 +2180,15 @@ class Coordinator:
         async with self.engine.begin() as conn:
             batch_id = await conn.scalar(sql.LEASE_BATCH, {"token": token})
             if batch_id is None:
-                self._forget_lease(token)
+                self.lease_lifecycle.forget(token)
                 return False
             if await self._lock_batch(conn, batch_id, shared=built) != "running" or await conn.scalar(
                 sa.text("SELECT failure IS NOT NULL FROM batches WHERE id = :id"), {"id": batch_id}
             ):
-                kept = await self._keep_revoked_log(conn, batch_id, token, result)
-                self._forget_lease(token)
-                return kept
-            lease = (
-                await conn.execute(
-                    sa.text(
-                        "DELETE FROM leases WHERE attempt_token = :token AND expires_at > now() RETURNING input_key"
-                    ),
-                    {"token": token},
-                )
-            ).first()
-            if lease is None:
-                self._forget_lease(token)
+                return await self.lease_lifecycle.keep_revoked_log(conn, batch_id, token, result)
+            action = await self.lease_lifecycle.consume_for_result(conn, batch_id, token, result, built=built)
+            if action is None:
                 return False
-            if built:
-                await conn.execute(sql.LOCK_BUILT, {"batch_id": batch_id, "key": lease.input_key})
-            action = (
-                await conn.execute(
-                    sa.text(
-                        "SELECT a.input_key, a.spec_sha256, a.theory, a.tier, a.attempts, a.interruptions, a.last_failure, "
-                        "a.class AS action_class, a.ahead, a.remaining_deps, b.profile, b.ahead_cap IS NOT NULL AS ahead_batch, "
-                        "b.max_heap_mb "
-                        "FROM actions a JOIN batches b ON b.id = a.batch_id "
-                        "WHERE a.batch_id = :batch_id AND a.input_key = :input_key"
-                    ),
-                    {"batch_id": batch_id, "input_key": lease.input_key},
-                )
-            ).one()
-            if result.spec_sha256 != action.spec_sha256 or result.input_key not in (None, action.input_key):
-                raise ResultMismatch(
-                    f"result for {result.input_key} (spec {result.spec_sha256}) does not match the lease's action "
-                    f"{action.input_key} (spec {action.spec_sha256})"
-                )
             # A failure without a log, such as an interruption, keeps the log an earlier attempt left, the only
             # evidence of why that one failed. A declined claim ran nothing, so it leaves the last attempt's record,
             # which the retry rules read, as it was.
@@ -2274,7 +2207,7 @@ class Coordinator:
                         "detail": result.detail,
                         "timings": json.dumps(result.timings) if result.timings is not None else None,
                         "batch_id": batch_id,
-                        "input_key": lease.input_key,
+                        "input_key": action.input_key,
                     },
                 )
             package, theory = action.theory.split(":", 1)
@@ -2344,7 +2277,7 @@ class Coordinator:
             await self._record_peak(*peak, lower=lower)
         if built:
             await self._finish_when_done(batch_id)
-        self._forget_lease(token)
+        self.lease_lifecycle.forget(token)
         if leased is not None:
             # Seen now, so its host keeps the worker's slot on the scale-in line until it claims again.
             self.report_worker(*leased)
@@ -2602,7 +2535,7 @@ class Coordinator:
                 )
             )
         for token, batch_id in expired:
-            await self._end_lease(token, batch_id)
+            await self.end_lease(token, batch_id)
 
     async def release_unheld(self, worker: str, held: str | None, before: datetime) -> None:
         """End the live leases of ``worker`` claimed ``before`` the claim that just ``held`` one arrived: it claims
@@ -2616,64 +2549,38 @@ class Coordinator:
 
     async def _end_unheld(self, unheld: list[sa.Row[Any]]) -> None:
         for token, batch_id in unheld:
-            await self._end_lease(token, batch_id, unheld=True)
+            await self.end_lease(token, batch_id, unheld=True)
             self.request_release(batch_id)
 
-    async def _end_lease(
+    async def end_lease(
         self, token: UUID, batch_id: UUID, *, unheld: bool = False, given_back: bool = False
     ) -> None:
-        """Only an unheld or unanswered claim can end a lease that is still live."""
+        """End a selected expired lease, or a live lease the worker did not keep."""
         async with self.engine.begin() as conn:
             await self._lock_batch(conn, batch_id)
-            lease = (
-                await conn.execute(
-                    sa.text(
-                        "DELETE FROM leases WHERE attempt_token = :token AND expires_at > now() "
-                        "RETURNING input_key, worker"
-                    )
-                    if unheld or given_back
-                    else sa.text(
-                        "DELETE FROM leases WHERE attempt_token = :token AND expires_at <= now() "
-                        "RETURNING input_key, worker"
-                    ),
-                    {"token": token},
-                )
-            ).first()
-            if lease is None:
+            ended = await self.lease_lifecycle.consume_for_end(conn, batch_id, token, live=unheld or given_back)
+            if ended is None:
                 return
-            self._forget_lease(token)
-            action = (
-                await conn.execute(
-                    sa.text(
-                        "SELECT a.input_key, a.spec_sha256, a.theory, a.state, a.attempts, a.interruptions, "
-                        "a.class AS action_class, a.ahead, a.remaining_deps, b.ahead_cap IS NOT NULL AS ahead_batch "
-                        "FROM actions a JOIN batches b ON b.id = a.batch_id "
-                        "WHERE a.batch_id = :batch_id AND a.input_key = :input_key FOR UPDATE OF a"
-                    ),
-                    {"batch_id": batch_id, "input_key": lease.input_key},
-                )
-            ).one()
+            action, worker = ended
             if action.state != "running":
                 return
+            key = action.input_key
             ahead_freed = action.ahead_batch
             if given_back:
-                await self._retry(conn, batch_id, lease.input_key, ahead_batch=action.ahead_batch, refund="attempt")
+                await self._retry(conn, batch_id, key, ahead_batch=action.ahead_batch, refund="attempt")
             elif unheld and action.interruptions < self.settings.max_interruptions:
                 await self._retry(
-                    conn, batch_id, lease.input_key, ahead_batch=action.ahead_batch, refund="unavailable",
-                    unheld_detail=f"{lease.worker} went on without this lease: its claim's answer or its result was lost",
+                    conn, batch_id, key, ahead_batch=action.ahead_batch, refund="unavailable",
+                    unheld_detail=f"{worker} went on without this lease: its claim's answer or its result was lost",
                 )
             elif action.ahead == "ahead" and action.remaining_deps > 0:
                 # Only a lease lost while still waiting on parents abandons loading ahead.
-                await self._retry(conn, batch_id, lease.input_key, ahead_batch=True, refund="ahead-abandoned")
+                await self._retry(conn, batch_id, key, ahead_batch=True, refund="ahead-abandoned")
                 ahead_freed = True
             else:
-                # The worker never reported, so all there is to go on is which workers lost it: the detail lists
-                # those of the expiries in a row.
-                self._log_memory_outcome(
-                    batch_id, lease.input_key, action.theory, action.attempts, "failed", "lease-expired"
-                )
+                self._log_memory_outcome(batch_id, key, action.theory, action.attempts, "failed", "lease-expired")
                 final = action.attempts >= self.settings.max_attempts
+                failure = f"lease expired {action.attempts} times" if final else "lease expired"
                 detail = await conn.scalar(
                     sa.text(
                         "UPDATE actions SET last_failure = CASE WHEN class = 'run' AND CAST(:final AS boolean) "
@@ -2682,19 +2589,12 @@ class Coordinator:
                         "THEN failure_detail || ', ' || :worker ELSE :worker END "
                         "WHERE batch_id = :batch_id AND input_key = :input_key RETURNING failure_detail"
                     ),
-                    {"batch_id": batch_id, "input_key": lease.input_key, "worker": lease.worker, "final": final,
-                     "failure": f"lease expired {action.attempts} times" if final else "lease expired"},
+                    {"batch_id": batch_id, "input_key": key, "worker": worker, "final": final, "failure": failure},
                 )
                 if final:
-                    await self._fail(
-                        conn,
-                        batch_id,
-                        lease.input_key,
-                        action.action_class,
-                        f"{action.theory}: lease expired {action.attempts} times: {detail}",
-                    )
+                    await self._fail(conn, batch_id, key, action.action_class, f"{action.theory}: {failure}: {detail}")
                 else:
-                    await self._retry(conn, batch_id, lease.input_key, ahead_batch=action.ahead_batch)
+                    await self._retry(conn, batch_id, key, ahead_batch=action.ahead_batch)
         # After the commit, so the claims woken see the slots of the cap this freed.
         if action.action_class == "run":
             self._runs_changed()
@@ -2824,7 +2724,7 @@ class Coordinator:
         ready_high_run = 0
         priorities: defaultdict[str, int] = defaultdict(int)
         for state, tier, action_class, prioritized, n in await conn.execute(
-            statement, {"outlined": list(self.outlined_tokens)}
+            statement, {"outlined": self.lease_lifecycle.outlined_tokens()}
         ):
             if state in ("ahead", "claimable"):
                 count[state, tier] += n
@@ -3245,7 +3145,7 @@ class Coordinator:
             {"batch_id": batch_id, "input_key": input_key},
         )
         if ahead_batch and requeued.rowcount:
-            self._forget_outlined(await conn.scalars(sql.REVOKE_AHEAD, {"batch_id": batch_id, "keys": [input_key]}))
+            self.lease_lifecycle.forget_outlines(await conn.scalars(sql.REVOKE_AHEAD, {"batch_id": batch_id, "keys": [input_key]}))
         await conn.execute(sql.REFRESH_KEYS, {"batch_id": batch_id, "keys": [input_key]})
         await conn.execute(sql.REFRESH_CHILDREN, {"batch_id": batch_id, "keys": [input_key]})
 
@@ -3293,7 +3193,7 @@ class Coordinator:
         waits for a running parent, so it is revoked (REVOKE_AHEAD), and the action, if it was claimed
         ahead itself, is no longer one ahead (an abandoned one stays abandoned)."""
         if ahead_batch:
-            self._forget_outlined(await conn.scalars(sql.REVOKE_AHEAD, {"batch_id": batch_id, "keys": [input_key]}))
+            self.lease_lifecycle.forget_outlines(await conn.scalars(sql.REVOKE_AHEAD, {"batch_id": batch_id, "keys": [input_key]}))
             await conn.execute(
                 sa.text(
                     "UPDATE actions SET ahead = 'no' "
@@ -3360,7 +3260,7 @@ class Coordinator:
 
     async def _skip(self, conn: AsyncConnection, batch_id: UUID, input_key: str, reason: str) -> None:
         """Skip a blocked action and its descendants, revoking any leases left by a requeued parent."""
-        self._forget_outlined(
+        self.lease_lifecycle.forget_outlines(
             await conn.scalars(sql.SKIP_DESCENDANTS, {"id": batch_id, "key": input_key, "reason": reason})
         )
 

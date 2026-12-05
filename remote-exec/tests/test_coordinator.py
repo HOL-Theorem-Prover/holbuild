@@ -1588,26 +1588,20 @@ async def test_a_probe_that_ran_its_action_to_a_failure_of_its_own_ends_the_quar
 
 
 async def test_a_completion_retried_after_a_failed_attempt_still_counts_for_its_host(
-    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
+    http: httpx.AsyncClient, coordinator: Coordinator
 ) -> None:
     coordinator.hosts.infra_streak["host-a"] = (hosts_module.QUARANTINE_FAILURES, None)
     await submit(http, ["a"])
     coordinator.hosts.probe_at["host-a"] = coordinator.clock() - timedelta(seconds=hosts_module.PROBE_SECONDS)
     claimed = await coordinator.claim(["standard"], "w", host_id="host-a")
     assert claimed is not None
-    lock_batch = coordinator._lock_batch
-    calls = 0
+    def lose_completion(_: object, __: object, statement: str, *args: object) -> None:
+        if statement.startswith("DELETE FROM leases"):
+            raise TimeoutError("connection lost after deleting the lease")
 
-    async def flaky(*args: Any, **kwargs: Any) -> str | None:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise TimeoutError("pool timeout")
-        return await lock_batch(*args, **kwargs)
-
-    monkeypatch.setattr(coordinator, "_lock_batch", flaky)
-    with pytest.raises(TimeoutError):
-        await coordinator.complete(claimed.attempt_token, parse_result(result("a", "built")))
+    with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", lose_completion):
+        with pytest.raises(TimeoutError, match="connection lost"):
+            await coordinator.complete(claimed.attempt_token, parse_result(result("a", "built")))
     assert await coordinator.complete(claimed.attempt_token, parse_result(result("a", "built")))
     assert coordinator.hosts.quarantine("host-a", coordinator.clock) is None and coordinator.hosts.leases == {}
 

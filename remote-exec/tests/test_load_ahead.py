@@ -123,13 +123,13 @@ async def test_an_action_that_published_its_outline_frees_its_slot_of_the_cap_fo
     assert response.status_code == 204
     c = await claim_ahead(http)
     assert c is not None and (c["theory"], c["ahead_parents"]) == ("pkg:c", parents("a") + parents("b"))
-    assert list(coordinator.outlined_tokens) == [UUID(b["attempt_token"])]
+    assert coordinator.lease_lifecycle.outlined_tokens() == [UUID(b["attempt_token"])]
 
     await complete_built(http, cache, a, "a")
     await complete_built(http, cache, b["attempt_token"], "b")
-    assert coordinator.outlined_tokens == {}
+    assert not coordinator.lease_lifecycle.outlined_tokens()
     assert (await http.post(f"/v1/work/{b['attempt_token']}/outlined", headers=WORKER)).status_code == 204
-    assert coordinator.outlined_tokens == {}
+    assert not coordinator.lease_lifecycle.outlined_tokens()
 
 
 async def test_a_claim_ahead_past_an_outline_makes_its_children_candidates_at_once(
@@ -690,7 +690,7 @@ async def test_at_its_cap_a_batch_claims_ahead_only_a_child_whose_parents_all_pu
         active = await coordinator._counts(conn, sql.COUNT_ACTIVE)
         waiting = await conn.scalar(
             sql.COUNT_WAITING_AHEAD,
-            {"batch_id": batch_id, "outlined": list(coordinator.outlined_tokens)},
+            {"batch_id": batch_id, "outlined": coordinator.lease_lifecycle.outlined_tokens()},
         )
     assert (active.waiting_ahead_standard, waiting) == (16, 16)
 
@@ -810,7 +810,7 @@ async def test_a_parent_back_to_waiting_revokes_what_was_claimed_ahead_of_it_and
     assert (await complete(http, b["attempt_token"], result("b", "failed", "ahead-abandoned"))).status_code == 200
     assert await ahead_state(remote_exec_engine, "c") == ("waiting", "no", 0, 1)
     assert (await http.post(f"/v1/work/{c['attempt_token']}/heartbeat", headers=WORKER)).status_code == 409
-    assert coordinator.outlined_tokens == {}
+    assert not coordinator.lease_lifecycle.outlined_tokens()
 
 
 async def test_a_chain_revoked_by_its_root_s_retry_is_claimed_ahead_again_once_the_root_runs_again(
@@ -914,7 +914,7 @@ async def test_a_parent_lease_expired_first_revokes_its_child_s_expired_lease_ah
 
     # The reaper ends the parent's lease first (``expire_leases`` reaps in no set order), and its retry revokes the
     # child's lease, though that has expired too.
-    await coordinator._end_lease(UUID(a), UUID(batch_id))
+    await coordinator.end_lease(UUID(a), UUID(batch_id))
     async with remote_exec_engine.connect() as connection:
         leases = await connection.scalar(
             sa.text("SELECT count(*) FROM leases WHERE input_key = :key"), {"key": input_key("b")}

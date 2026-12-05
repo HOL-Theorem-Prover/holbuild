@@ -13,7 +13,7 @@ Wrappers around the coordinator's methods set the writer of what each one writes
 
 - ``{"w": "worker", "tok": t}``: a worker's request with attempt token ``t`` (``heartbeat``, ``complete``,
   ``outlined``); ``{"w": "claim"}``: a claim, whose token is that of the lease it inserts;
-- ``{"w": "reaper", "tok": t}``: ``_end_lease`` of lease ``t`` that was neither unheld nor given back;
+- ``{"w": "reaper", "tok": t}``: ``end_lease`` of lease ``t`` that was neither unheld nor given back;
 - ``{"w": "coord"}``: every other method that opens a transaction;
 - ``"sub": "coord"`` added to the writer of each statement of a cross-action helper (``_requeue``, ``_skip``,
   ``_end_batch``, ``_cancel_unfinished``, ``_finish_if_done``, ``_add_edge``) and of ``REVOKE_AHEAD``.
@@ -66,8 +66,8 @@ NESTED = {
     ("_claim", "claim"),
     ("_claim_run", "claim"),
     ("_claim_ahead_in", "claim"),
-    ("_end_lease", "give_back"),
-    ("_end_lease", "_end_unheld"),
+    ("end_lease", "give_back"),
+    ("end_lease", "_end_unheld"),
 }
 CROSS_ACTION_HELPERS = ("_requeue", "_skip", "_end_batch", "_cancel_unfinished", "_finish_if_done", "_add_edge")
 WORKER_REQUESTS = ("heartbeat", "complete", "outlined")
@@ -365,7 +365,7 @@ def pytest_configure(config: pytest.Config) -> None:
         _wrap(name, lambda self, call: {"w": "worker", "tok": str(call.arguments["token"])})
     _wrap("expire_leases", lambda self, call: {"w": "reaper"})
     _wrap(
-        "_end_lease",
+        "end_lease",
         lambda self, call: None
         if call.arguments.get("unheld") or call.arguments.get("given_back")
         else {"w": "reaper", "tok": str(call.arguments["token"])},
