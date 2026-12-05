@@ -1292,10 +1292,10 @@ b_key=$(action_field "$state/$first.batch" rxp:BTheory 2)
   { echo "wanted two batches of one action, got $first and $second" >&2; exit 1; }
 seed_worker_log() {
   local file=$1 message=$2 sha
-  printf '%s\n' "$message" > "$file"
-  sha=$(sha256sum < "$file" | cut -d' ' -f1)
-  cp "$file" "$remote_root/cas/$sha"
-  printf '%s\n' "$sha"
+  printf '%s\n' "$message" > "$file" &&
+    sha=$(sha256sum < "$file" | cut -d' ' -f1) &&
+    cp "$file" "$remote_root/cas/$sha" &&
+    printf '%s\n' "$sha"
 }
 
 record_action() {
@@ -1306,12 +1306,11 @@ record_action() {
 
 recorded() {
   local sha
-  sha=$(seed_worker_log "$tmpdir/$2.log" "$2")
+  sha=$(seed_worker_log "$tmpdir/$2.log" "$2") || return
   {
-    record_action "$b_key" rxp:BTheory cancelled null "$sha"
-    printf '%s\n' '{"type": "batch", "state": "cancelled", "failure": null}'
-  } > "$state/$1.events"
-  echo "$sha"
+    record_action "$b_key" rxp:BTheory cancelled null "$sha" &&
+      printf '%s\n' '{"type": "batch", "state": "cancelled", "failure": null}'
+  } > "$state/$1.events" && printf '%s\n' "$sha"
 }
 first_sha=$(recorded "$first" "the first batch's worker log")
 recorded "$second" "the second batch's worker log" > /dev/null
