@@ -795,7 +795,6 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
               val disk_manifest = ref false
               val cutoff = phase "cutofflocal" (fn () =>
                 let
-                  val {dat_hash, file_hashes} = resident_hashes snapshots
                   val manifest = resident_manifests root (theory_spec_deps spec) snapshots
                   fun known_manifest path =
                     case manifest path of
@@ -803,7 +802,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                       | lines => lines
                 in
                   spec_early_cutoff_with
-                    {dat_hash = dat_hash, file_hashes = file_hashes,
+                    {dep_hashes = resident_hashes snapshots,
                      skip_loaded = {base_loaded = !base_loaded, follow = true, known_manifest = known_manifest}}
                     root spec
                 end)
@@ -941,14 +940,11 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                   val _ = hydrate_action_root remote root (!resident) spec (Install hints)
                   val installed = Resident.snapshot (!resident)
                   fun recompute () =
-                    let val {dat_hash, file_hashes} = resident_hashes [installed]
-                    in
-                      Option.map #deps_key (spec_early_cutoff_with
-                        {dat_hash = dat_hash, file_hashes = file_hashes,
-                         skip_loaded = {base_loaded = !base_loaded, follow = true,
-                           known_manifest = resident_manifests root (theory_spec_deps spec) [installed]}}
-                        root spec)
-                    end
+                    Option.map #deps_key (spec_early_cutoff_with
+                      {dep_hashes = resident_hashes [installed],
+                       skip_loaded = {base_loaded = !base_loaded, follow = true,
+                         known_manifest = resident_manifests root (theory_spec_deps spec) [installed]}}
+                      root spec)
                   fun same_context () =
                     (* With no disk manifest reads, the context is a function
                        of the spec, base modules and these output hashes. *)
@@ -1703,7 +1699,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
              handle e => (phases := ("finalswait", !finals_waited) :: !phases; raise e);
              phases := ("finalswait", !finals_waited) :: ("outlined", LargeInt.fromInt (length (!outlined))) :: !phases;
              spec_early_cutoff_with
-               {dat_hash = hash_of, file_hashes = map hash_of,
+               {dep_hashes = dep_hashes_with hash_of hash_of,
                 skip_loaded = {base_loaded = !base_loaded, follow = false, known_manifest = fn _ => NONE}}
                root spec)
         fun continue_ahead () =
@@ -1714,7 +1710,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                wait_until poll ahead_poll_interval;
                (* The late parents' manifests in the root are stand-ins. *)
                spec_early_cutoff_with
-                 {dat_hash = hash_of, file_hashes = map hash_of,
+                 {dep_hashes = dep_hashes_with hash_of hash_of,
                   skip_loaded = {base_loaded = !base_loaded, follow = false, known_manifest = fn _ => NONE}}
                  root spec)
             val built_action =

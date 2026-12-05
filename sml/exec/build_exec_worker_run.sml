@@ -134,22 +134,27 @@ fun load_id (Base.LoadTheory name) = "theory " ^ name
 
 (* The context omits preloads skipped by HOL. Following manifests requires
    the dependencies' own manifests. *)
-fun spec_early_cutoff_with {dat_hash, file_hashes, skip_loaded} root (spec : WorkerInputs.action_spec) : early_cutoff option =
+(* A dependency's .dat by the hash its children record, and the hashes of
+   its Resident.hashed_suffixes files. *)
+type dep_hashes = {dat : string, files : string list}
+
+fun spec_early_cutoff_with {dep_hashes : string -> dep_hashes, skip_loaded} root (spec : WorkerInputs.action_spec)
+    : early_cutoff option =
   let
     (* Empty lines and a trailing newline are part of the self key. *)
     val text_lines = String.fields (fn c => c = #"\n") (#action_text spec)
     val self_key =
       HolbuildHash.string_sha256
         (KV.join ("holbuild-remote-self-input-v1" :: map unkeyed_dep_line text_lines))
-    (* Each .dat by the hash its children record (hol_dat_hash), the rest by content. *)
-    val dat_files = map (fn {stem, ...} => Base.in_root root stem ^ ".dat") (#deps spec)
-    val other_files =
-      List.concat
-        (map (fn {stem, ...} => map (fn suffix => Base.in_root root stem ^ suffix) [".sig", ".sml", ".ui", ".uo"])
-             (#deps spec))
+    val stems = map (fn {stem, ...} => Base.in_root root stem) (#deps spec)
+    val hashes = map dep_hashes stems
+    fun line (path, hash) = "theory-file " ^ path ^ " " ^ hash
     val theory_lines =
-      ListPair.map (fn (path, hash) => "theory-file " ^ path ^ " " ^ hash)
-        (dat_files @ other_files, map dat_hash dat_files @ file_hashes other_files)
+      ListPair.map (fn (stem, {dat, ...}) => line (stem ^ ".dat", dat)) (stems, hashes) @
+      List.concat (ListPair.map (fn (stem, {files, ...}) =>
+                                    ListPair.map (fn (suffix, hash) => line (stem ^ suffix, hash))
+                                                 (Resident.hashed_suffixes, files))
+                                (stems, hashes))
     val library_lines = map (fn {path, sha256, ...} => "library " ^ path ^ " " ^ sha256) (#libraries spec)
     val lib_lines =
       map (fn {target, stem, suffix, loads} => String.concatWith " " ("lib" :: target :: stem :: suffix :: loads))
@@ -189,21 +194,16 @@ fun spec_early_cutoff_with {dat_hash, file_hashes, skip_loaded} root (spec : Wor
   end
   handle e => (Base.warn ("no early cutoff: " ^ General.exnMessage e); NONE)
 
-(* The hashes spec_early_cutoff_with reads, from the first of RECORDS to
-   cover a file (a light hydrate's records come before the action root's,
-   which may still describe an earlier copy); a file none covers is
-   hashed. *)
-fun resident_hashes snapshots =
-  let
-    val lookups = map Resident.theory_file_hash snapshots
-    fun hash compute path =
-      let fun find [] = compute path
-            | find (lookup :: rest) =
-                case lookup path of SOME sha => sha | NONE => find rest
-      in find lookups end
-  in
-    {dat_hash = hash Storage.hol_dat_hash, file_hashes = map (hash HolbuildHash.file_sha256)}
-  end
+fun dep_hashes_with dat file stem : dep_hashes =
+  {dat = dat (stem ^ ".dat"), files = map (fn suffix => file (stem ^ suffix)) Resident.hashed_suffixes}
+
+(* From the first of SNAPSHOTS to record a dependency (a light hydrate's
+   records come before the action root's, which may still describe an
+   earlier copy); one none records is hashed. *)
+fun resident_hashes snapshots stem : dep_hashes =
+  case HolbuildStatus.first_some (fn find => find stem) snapshots : Resident.theory option of
+      SOME {dat_hash, hashes = hashes as [_, _, _, _], ...} => {dat = dat_hash, files = hashes}
+    | _ => dep_hashes_with Storage.hol_dat_hash HolbuildHash.file_sha256 stem
 
 fun same_resident_outputs root (spec : WorkerInputs.action_spec) initial installed =
   let
