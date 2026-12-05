@@ -2254,8 +2254,8 @@ The fleet carries these fields in the action's `timings`.
 Under `--cooperate-dir`, `holadmit` is the time the theory's HOL children
 waited for their machine memory reservations, which their start-up time
 (`holload`, and a load ahead's `aheadload`) leaves out.
-`peak-rss-mb` is the final attempt's HOL process peak resident memory,
-reported when the attempt writes its peak after exporting the theory.
+`peak-rss-mb` is the final attempt's HOL process peak resident memory.
+The child records it after export or at the end of a check-only run.
 `log` is the build log, or the run's HOL output, uploaded to `/cas/`. `memory` means Poly/ML ran out
 of heap or the container's cgroup `memory.events` counted an OOM kill during
 a failed run, whether the OOM killer took the HOL process or a process it
