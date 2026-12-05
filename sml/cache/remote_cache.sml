@@ -61,10 +61,11 @@ fun request_urls cache kind digest =
 fun blob_map (RemoteCache {blobs, ...}) = blobs
 
 fun write_text path text =
-  (File.ensure_parent path;
-   File.write_text path text
-   handle e as IO.Io {function = "openOut", ...} =>
-     raise Error ("could not write " ^ path ^ ": " ^ General.exnMessage e))
+  let
+    val _ = File.ensure_parent path
+    val output = TextIO.openOut path
+      handle e => raise Error ("could not write " ^ path ^ ": " ^ General.exnMessage e)
+  in File.write_text_and_close (output, text) end
 
 fun temp_path label =
   HolbuildTempPath.temporary ("remote-cache-" ^ label)

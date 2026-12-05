@@ -44,12 +44,11 @@ fun read_text_by_line path =
     (loop [] before close ()) handle e => (close (); raise e)
   end
 
-fun write_text path text =
-  let val out = TextIO.openOut path
-  in
-    (HolbuildBoundedOutput.text (out, text); TextIO.closeOut out)
-    handle e => ((TextIO.closeOut out handle _ => ()); raise e)
-  end
+fun write_text_and_close (out, text) =
+  (HolbuildBoundedOutput.text (out, text); TextIO.closeOut out)
+  handle e => ((TextIO.closeOut out handle _ => ()); raise e)
+
+fun write_text path text = write_text_and_close (TextIO.openOut path, text)
 
 fun ensure_dir path =
   if path = "" orelse path = "." orelse is_dir path then ()
