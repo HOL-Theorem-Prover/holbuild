@@ -1191,12 +1191,6 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
       let
         val name = #name checkpoint
         val location_args = HolbuildToolchain.sml_string name ^ " " ^ Int.toString (#theorem_start checkpoint)
-        val saved_context =
-          if contexts andalso context_checkpoints_enabled policy then
-            case List.find (fn c => #definition_start c = #theorem_start checkpoint) declaration_checkpoints of
-                SOME cp => HolbuildTheoryCheckpoints.save_declaration_context_line true cp
-              | NONE => ""
-          else ""
       in
         String.concat
           [HolbuildTheoryCheckpoints.source_line_pragma source (#theorem_start checkpoint),
@@ -1207,8 +1201,7 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
            "val ", induction, " = HolbuildTerminationCheckpointRuntime.induction ",
            HolbuildToolchain.sml_string induction, ";\n",
            "\nval _ = HolbuildTerminationDiagnosticsRuntime.end_definition ",
-           location_args, ";\n",
-           saved_context]
+           location_args, ";\n"]
       end
     val plan_line =
       case #proof_ir_plan checkpoint of

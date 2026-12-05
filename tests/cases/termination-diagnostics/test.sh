@@ -409,6 +409,7 @@ resumed_log=$tmpdir/resumed-success.log
 require_grep "restoring proof-ir prefix with 2 successful leaf steps" "$resumed_log"
 require_no_grep "second termination prefix ran" "$resume_child_log"
 require_no_grep "second preparation ran" "$resume_child_log"
+require_no_file "$(find "$resume_project/.holbuild/checkpoints" -name 'second_def_context.save' -print -quit)"
 
 resumed_dat=$tmpdir/resumed-ATheory.dat
 cp "$resume_project/.holbuild/obj/src/ATheory.dat" "$resumed_dat"
@@ -498,3 +499,41 @@ require_grep "from: failed-prefix checkpoint in before_termination" "$fallback_l
 require_grep "holbuild_no_such_attribute" "$fallback_log"
 require_grep "checkpoint: .*deps_loaded.save" "$fallback_log"
 require_grep "loaded checkpoint has no active proof state" "$fallback_log"
+
+scope_project=$tmpdir/scope-project
+write_simple_project "$scope_project" termination-diagnostics
+scope_source=$scope_project/src/AScript.sml
+cat > "$scope_source" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "A";
+val _ = HOLFlags.set_bflag (Parse.show_types, false);
+val _ = Theory.register_hook ("termination_test_scope", fn
+    TheoryDelta.NewConstant {Name = "scoped", ...} =>
+      (print "scoped definition prepared\n";
+       HOLFlags.set_bflag (Parse.show_types, true))
+  | _ => ());
+
+Definition scoped_def[nocompute]:
+  scoped n = if n = 0 then 0 else scoped (n - 1)
+Termination
+  (fn g => if HOLFlags.get_bflag Parse.show_types then ALL_TAC g
+           else raise Fail "expected scoped preparation trace") >>
+  FAIL_TAC "expected scoped termination failure"
+End
+
+val _ = if HOLFlags.get_bflag Parse.show_types then
+          raise Fail "scoped preparation trace leaked past End"
+        else ();
+val _ = export_theory();
+SML
+scope_log=$tmpdir/scope.log
+if (cd "$scope_project" && "$HOLBUILD_BIN" build ATheory) > "$scope_log" 2>&1; then
+  echo "expected a scoped termination failure" >&2
+  exit 1
+fi
+require_grep "expected scoped termination failure" "$scope_log"
+
+sed -i 's/FAIL_TAC "expected scoped termination failure"/(WF_REL_TAC `measure I` >> simp [])/' "$scope_source"
+(cd "$scope_project" && "$HOLBUILD_BIN" build ATheory) > "$scope_log" 2>&1 || { cat "$scope_log" >&2; exit 1; }
+require_no_grep "from: failed-prefix checkpoint in scoped_def" "$scope_log"
+require_grep "scoped definition prepared" "$scope_project/.holbuild/logs/current/termination-diagnostics/ATheory/build.log"
