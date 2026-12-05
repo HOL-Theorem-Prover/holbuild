@@ -42,7 +42,7 @@ fun check (before_message, expected) =
     TextIO.output (out, CharVector.tabulate (1048576 - 4096 - 1, fn _ => #"x"));
     TextIO.output (out, before_message ^ message ^ CharVector.tabulate (8192, fn _ => #"y"));
     TextIO.closeOut out;
-    if HolbuildBuildExec.log_names_missing_file (fn name => name = "CTheory.ui") log = expected then ()
+    if HolbuildBuildExecWorkerDiagnostics.log_names_missing_file (fn name => name = "CTheory.ui") log = expected then ()
     else (TextIO.output (TextIO.stdErr, "wrong answer after " ^ String.toString before_message ^ "\n");
           OS.Process.exit OS.Process.failure)
   end;

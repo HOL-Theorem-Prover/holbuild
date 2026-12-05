@@ -74,7 +74,7 @@ val _ =
 val _ =
   ListPair.appEq
     (fn (path, (b, e)) => if b = e then () else fail ("sha1 mismatch for " ^ path ^ ": " ^ b ^ " vs " ^ e))
-    (paths, ListPair.zipEq (HolbuildHash.files_sha1 HolbuildBuildExec.hol_file_sha1 paths,
+    (paths, ListPair.zipEq (HolbuildHash.files_sha1 HolbuildBuildExecCheckpointStorage.hol_file_sha1 paths,
                             map (fn path => SHA1_ML.sha1_file {filename = path}) paths))
 val _ = print "batch file hash test passed\n"
 SML

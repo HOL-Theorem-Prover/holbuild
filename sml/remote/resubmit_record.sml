@@ -33,7 +33,10 @@ structure HolbuildResubmit =
 struct
 
 structure PR = HolbuildPlanRecord
-structure BE = HolbuildBuildExec
+structure Base = HolbuildBuildExecBase
+structure RemoteClient = HolbuildBuildExecRemoteClient
+structure TheoryActions = HolbuildBuildExecTheoryActions
+structure TheoryCache = HolbuildBuildExecTheoryCache
 structure BP = HolbuildBuildPlan
 structure SI = HolbuildSourceIndex
 structure J = HolbuildStatus
@@ -57,7 +60,7 @@ type record =
    (* The theory's output metadata. *)
    metadata : string,
    action : {head : string list, tail : string list},
-   spec : BE.spec_parts,
+   spec : RemoteClient.spec_parts,
    scratch : string list,
    blobs : (string * string) list,
    (* How many sources the plan selected, of how many: for the command
@@ -74,9 +77,9 @@ fun identity argv {runtime, action_toolchain_key} =
    (* A digest: the command line may name credentials, as in a remote
       cache URL's userinfo. *)
    "argv=" ^ HolbuildHash.string_sha256 (String.concatWith "\000" argv),
-   "source-load-timing=" ^ Bool.toString (BE.timing_source_loads ()),
+   "source-load-timing=" ^ Bool.toString (Base.timing_source_loads ()),
    (* As resolved this run: one argument may name another file each time. *)
-   "scratch-inputs=" ^ String.concatWith "\003" (!BE.scratch_input_files),
+   "scratch-inputs=" ^ String.concatWith "\003" (!TheoryCache.scratch_input_files),
    "runtime=" ^ runtime,
    "action-toolchain=" ^ action_toolchain_key]
 
@@ -177,7 +180,7 @@ fun decode text : record =
    plan whose plan record is PLAN_RECORD and that selected PLAN_SIZE's
    sources. *)
 fun write project argv (plan_record : PR.t) plan_size {runtime, action_toolchain_key}
-          ({node, blobs, action_parts, spec_parts, ...} : BE.exported_spec) =
+          ({node, blobs, action_parts, spec_parts, ...} : RemoteClient.exported_spec) =
   let
     val source = BP.source_of node
     val path = #source_path source
@@ -193,7 +196,7 @@ fun write project argv (plan_record : PR.t) plan_size {runtime, action_toolchain
             then raise PR.Unrecordable ("the script is a generator's file: " ^ path)
             else ()
     val {hol, state, racy, ...} = #toolchain plan_record
-    val scratch = !BE.scratch_input_files
+    val scratch = !TheoryCache.scratch_input_files
     (* The source and the scratch inputs are hashed afresh. *)
     val kept = List.filter (fn (file, _) => file <> path andalso not (List.exists (fn s => s = file) scratch)) blobs
     val identity = identity argv {runtime = runtime, action_toolchain_key = action_toolchain_key}
@@ -204,7 +207,7 @@ fun write project argv (plan_record : PR.t) plan_size {runtime, action_toolchain
        members = #members plan_record, dirs = #dirs plan_record, files = #files plan_record,
        input_dirs = #input_dirs plan_record,
        script = {path = path, cache_path = BP.dependency_cache_path source, deps = deps},
-       name = BP.package node ^ ":" ^ BP.logical_name node, metadata = BE.metadata_path project node,
+       name = BP.package node ^ ":" ^ BP.logical_name node, metadata = TheoryCache.metadata_path project node,
        action = action_parts, spec = spec_parts, scratch = scratch, blobs = kept, plan_size = plan_size}
   in
     PR.write_record (OS.Path.concat (record_dir project, record_name (#fingerprint plan_record) identity))
@@ -248,7 +251,7 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint, argv} =
     val _ = mark "inputs"
     val action_toolchain_key =
       HolbuildToolchain.action_toolchain_key tc (fn _ => decline "a tracing kernel keys on the exact toolchain")
-    val runtime = BE.runtime_identity ()
+    val runtime = HolbuildBuildExecProofSetup.runtime_identity ()
     val current = identity argv {runtime = runtime, action_toolchain_key = action_toolchain_key}
     val dir = record_dir project
     (* Without a record for this identity, the newest for these inputs says
@@ -310,15 +313,15 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint, argv} =
         val scratch = map (fn path => (path, HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)))
                         (#scratch record)
         val text =
-          BE.action_spec_assemble (#spec record)
+          RemoteClient.action_spec_assemble (#spec record)
             {input_key = input_key, action_text = action_text, source_hash = hash,
              source_size = Position.fromInt size, scratch_hashes = map #2 scratch}
         val _ = mark_at at "assemble"
         (* The full path sends no action whose outputs are current here, nor
            one a cache holds: it restores it.  `send` asks the remote cache. *)
         val _ =
-          if (case BE.current_metadata (#metadata record) of
-                  SOME text => BE.metadata_input_key_matches input_key text
+          if (case HolbuildBuildExecCheckpointStorage.current_metadata (#metadata record) of
+                  SOME text => TheoryActions.metadata_input_key_matches input_key text
                 | NONE => false)
           then decline "the theory's outputs are current"
           else if Option.isSome (HolbuildCache.get_action (HolbuildCache.cache_root ()) input_key)
@@ -328,7 +331,7 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint, argv} =
       in
         {input_key = input_key, hash = hash, scratch = scratch, text = text}
       end
-    val action = BE.start_in_background action
+    val action = TheoryActions.start_in_background action
     (* The directories whose stat held, whose entries' modes are checked
        as the plan record's are. *)
     fun cone () =
@@ -478,12 +481,12 @@ fun send {spec_dir, jobs} submit =
                  SOME (_, hash) => hash
                | NONE => raise Fail ("no hash for " ^ path)
            fun remove () = HolbuildFileUtil.remove_file spec
-           val _ = (BE.ensure_dir spec_dir; BE.write_text spec text)
+           val _ = (Base.ensure_dir spec_dir; Base.write_text spec text)
            (* The lookup overlaps the upload, which a hit stops: blobs uploaded for a cached action are harmless. *)
            val hit = ref false
-           val cached = BE.start_in_background (fn () =>
+           val cached = TheoryActions.start_in_background (fn () =>
              Option.isSome (HolbuildRemoteCache.get_action remote input_key) andalso (hit := true; true))
-           val _ = BE.upload_spec_files hash_of remote jobs {known = fn _ => false, learn = fn _ => (), stopped = fn () => !hit}
+           val _ = RemoteClient.upload_spec_files hash_of remote jobs {known = fn _ => false, learn = fn _ => (), stopped = fn () => !hit}
                      (map #1 hashes)
                    handle e => (remove (); #stop cached (); raise e)
            val _ = remove ()
@@ -494,7 +497,7 @@ fun send {spec_dir, jobs} submit =
              then decline "a cache holds the action"
              else ()
            val batch =
-             BE.action_batch_header ^ "\n" ^
+             RemoteClient.action_batch_header ^ "\n" ^
              String.concatWith " " ["action", input_key, HolbuildRemoteCache.remote_action_key input_key, spec_sha256, name] ^
              "\n"
          in
@@ -524,8 +527,8 @@ fun confirm_plan root_key =
 (* Whether ROOT's outputs are current here for INPUT_KEY, or a cache holds
    its action: the fast path's own declines once it decides. *)
 fun nothing_to_send project root input_key =
-  (case BE.current_metadata (BE.metadata_path project root) of
-       SOME text => BE.metadata_input_key_matches input_key text
+  (case HolbuildBuildExecCheckpointStorage.current_metadata (TheoryCache.metadata_path project root) of
+       SOME text => TheoryActions.metadata_input_key_matches input_key text
      | NONE => false) orelse
   Option.isSome (HolbuildCache.get_action (HolbuildCache.cache_root ()) input_key) orelse
   (case HolbuildRemoteCacheConfig.url () of
@@ -539,7 +542,7 @@ fun nothing_to_send project root input_key =
    the full path's key for ROOT, ROOT_KEY, is the fast path's and its
    outputs are current or a cache holds its action, which the fast path
    declines as well. *)
-fun compare_export project root root_key ({count, lone} : {count : int, lone : BE.exported_spec option}) =
+fun compare_export project root root_key ({count, lone} : {count : int, lone : RemoteClient.exported_spec option}) =
   if not (active ()) orelse !exported_once then false
   else
     let

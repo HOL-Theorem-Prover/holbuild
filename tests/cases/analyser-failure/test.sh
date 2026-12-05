@@ -247,16 +247,13 @@ ANALYSER_FAILURE_TEST_TMP="$tmpdir" HOLBUILD_TEST_CGROUP= REMOTE_EXEC_WORKER_TOK
   }
 require_grep 'analyser failure tests passed' "$tmpdir/test.log"
 
-# The build's span planning: once the combined span request fails or is
-# killed, it starts no further full-source analysis for the theory.  Run
-# against the real HolbuildBuildExec, counting the helper's launches.
+# A failed or killed span request must stop further full-source analysis for the theory.
 cat > "$tmpdir/spans.sml" <<'SML'
 val root = valOf (OS.Process.getEnv "HOLBUILD_ROOT");
 val tmp = valOf (OS.Process.getEnv "ANALYSER_FAILURE_TEST_TMP");
 val _ = OS.FileSys.chDir root;
 use "sml/holbuild-script.sml";
 structure D = HolbuildDependencies;
-structure B = HolbuildBuildExec;
 
 fun assert name condition = if condition then () else raise Fail name;
 fun path name = OS.Path.concat (tmp, name);
@@ -264,7 +261,7 @@ fun write name text = D.write_file (path name) text;
 fun attempts () = length (String.tokens (fn c => c = #"\n") (D.read_all (path "attempts")));
 fun reset mode = (write "mode" mode; write "attempts" "");
 fun policy new_ir =
-  B.CheckpointPolicy {checkpoint = false, theorem_checkpoints = false, checkpoint_saves = true, checkpoint_target = false,
+  HolbuildBuildExecProofSetup.CheckpointPolicy {checkpoint = false, theorem_checkpoints = false, checkpoint_saves = true, checkpoint_target = false,
                       checkpoint_seconds = 2.0, proof_steps = true, new_ir = new_ir, tactic_timeout = NONE, heavy_tactic_timeout = NONE,
                       trace_steps = false, repl_on_failure = false, trknl = false,
                       promote_preload = false, check_only = false};
@@ -272,13 +269,13 @@ val action =
   {input_key = "", deps_key = "", inputs_key = NONE, package = "p", logical = "A",
    relative_path = "AScript.sml", source_file = path "AScript.sml", source_name = "AScript.sml",
    script_dir = tmp, inputs = [], loads = [],
-   outputs = {sig_path = "", sml_path = "", data_path = ""}, extra_outputs = []} : B.theory_action;
+   outputs = {sig_path = "", sml_path = "", data_path = ""}, extra_outputs = []} : HolbuildBuildExecBase.theory_action;
 val _ = D.set_analyser {path = path "bin/analyser", identity = "test"};
 
 fun spans mode =
-  (reset mode; B.source_spans_for_action (policy false) action "");
+  (reset mode; HolbuildBuildExecLocalBuild.source_spans_for_action (policy false) action "");
 fun checkpoints mode =
-  (reset mode; B.action_checkpoints (policy true) "" action "");
+  (reset mode; HolbuildBuildExecLocalBuild.action_checkpoints (policy true) "" action "");
 
 val killed = spans "killed";
 val _ = assert "killed combined request: no boundaries" (not (isSome (#source_boundaries killed)));

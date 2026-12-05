@@ -16,7 +16,7 @@ val _ = OS.FileSys.chDir (valOf (OS.Process.getEnv "HOLBUILD_ROOT"));
 use "sml/holbuild-script.sml";
 
 structure Resident = HolbuildActionResident;
-structure E = HolbuildBuildExec;
+structure Diagnostics = HolbuildBuildExecWorkerDiagnostics;
 val root = "/w/action";
 val log = valOf (OS.Process.getEnv "HOLBUILD_FAILURE_LOG");
 val resident : Resident.t = Resident.empty ();
@@ -25,7 +25,7 @@ val _ = Resident.put resident "/w/action/src/fooTheory"
                             dat_hash = "d", dat_parents = [], hashes = []});
 val _ = Resident.put resident "/w/action/lib/barLib.sml" (Resident.File "h");
 fun check (text, expected) =
-  if E.lost_restored_file resident root text log = expected then ()
+  if Diagnostics.lost_restored_file resident root text log = expected then ()
   else (TextIO.output (TextIO.stdErr, "wrong answer for: " ^ text ^ "\n");
         OS.Process.exit OS.Process.failure);
 val _ = List.app check
@@ -45,19 +45,19 @@ fun padding n = CharVector.tabulate (n, fn _ => #"x");
 fun write text =
   let val output = TextIO.openOut log
   in TextIO.output (output, text); TextIO.closeOut output end;
-val chunk = E.failure_log_chunk_size;
+val chunk = Diagnostics.failure_log_chunk_size;
 val missing = "Cannot find file /w/action/src/fooTheory.uo";
 val _ = write (padding (chunk - 10) ^ missing);
-val _ = assert "lost file crosses a chunk boundary" (E.lost_restored_file resident root "" log);
+val _ = assert "lost file crosses a chunk boundary" (Diagnostics.lost_restored_file resident root "" log);
 val _ = write (padding (chunk - size missing) ^ missing ^ "x\n");
-val _ = assert "truncated name is not a match" (not (E.lost_restored_file resident root "" log));
+val _ = assert "truncated name is not a match" (not (Diagnostics.lost_restored_file resident root "" log));
 
 val no_space = "No space left on device";
 val warning = "holbuild: warning: dropping checkpoint ";
 val _ = write (warning ^ padding (3 * chunk - size warning - 5) ^ no_space ^ "\n");
-val _ = assert "checkpoint warning remains ignored across chunks" (not (E.child_reports_no_space log));
+val _ = assert "checkpoint warning remains ignored across chunks" (not (Diagnostics.child_reports_no_space log));
 val _ = write (warning ^ no_space ^ "\n" ^ padding (chunk - size warning - size no_space - 6) ^ no_space);
-val _ = assert "disk failure crosses a chunk boundary" (E.child_reports_no_space log);
+val _ = assert "disk failure crosses a chunk boundary" (Diagnostics.child_reports_no_space log);
 val _ = OS.Process.exit OS.Process.success;
 SML
 HOLBUILD_FAILURE_LOG="$tmpdir/build.log" "${HOLBUILD_POLY:-poly}" --script "$tmpdir/check.sml" > "$tmpdir/check.log" 2>&1 || {

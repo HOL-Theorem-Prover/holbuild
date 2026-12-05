@@ -1,6 +1,8 @@
 structure HolbuildRemoteBuildRecovery =
 struct
 
+structure RemoteClient = HolbuildBuildExecRemoteClient
+
 datatype missing_input = Theory of string | Blob
 
 fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
@@ -12,7 +14,7 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
     (* An expired dependency cone can take one retry per layer. *)
     fun can_retry () = length (!attempts) < 32
     fun force missing =
-      HolbuildBuildExec.theory_keys_depending_on build_options tc project plan keys toolchain_key
+      RemoteClient.theory_keys_depending_on build_options tc project plan keys toolchain_key
         {missing = List.mapPartial (fn Theory key => SOME key | Blob => NONE) missing, misfits = !misfits}
     fun note_decline () = HolbuildResubmit.note_decline "the batch came back for missing inputs"
     fun novel [] = NONE
@@ -21,8 +23,8 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
           in if List.exists (fn item => not (List.exists (fn old => old = item) tried)) missing
              then SOME (missing @ tried) else NONE end
     fun remember_retry logs forced =
-      (HolbuildBuildExec.forget_remote_ledger ();
-       HolbuildBuildExec.drop_local_cache_entries forced;
+      (RemoteClient.forget_remote_ledger ();
+       RemoteClient.drop_local_cache_entries forced;
        resubmitted_logs := logs)
 
     fun carried_logs () =
@@ -47,7 +49,7 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
     fun restore_carried () =
       let val logs = carried_logs ()
       in logs before (if null logs then () else
-           (HolbuildBuildExec.restore_remote_build_logs build_options tc project plan keys toolchain_key logs;
+           (HolbuildBuildExecScheduling.restore_remote_build_logs build_options tc project plan keys toolchain_key logs;
             resubmitted_logs := []))
       end
 
