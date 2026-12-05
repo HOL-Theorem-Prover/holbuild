@@ -270,12 +270,13 @@ val action =
    relative_path = "AScript.sml", source_file = path "AScript.sml", source_name = "AScript.sml",
    script_dir = tmp, inputs = [], loads = [],
    outputs = {sig_path = "", sml_path = "", data_path = ""}, extra_outputs = []} : HolbuildBuildExecBase.theory_action;
+val tc : HolbuildToolchain.t = {holdir = tmp, maxheap = NONE, kernel_variant = HolbuildToolchain.StandardKernel};
 val _ = D.set_analyser {path = path "bin/analyser", identity = "test"};
 
 fun spans mode =
   (reset mode; HolbuildBuildExecLocalBuild.source_spans_for_action (policy false) action "");
 fun checkpoints mode =
-  (reset mode; HolbuildBuildExecLocalBuild.action_checkpoints (policy true) "" action "");
+  (reset mode; HolbuildBuildExecLocalBuild.action_checkpoints tc (policy true) "" action "");
 
 val killed = spans "killed";
 val _ = assert "killed combined request: no boundaries" (not (isSome (#source_boundaries killed)));
