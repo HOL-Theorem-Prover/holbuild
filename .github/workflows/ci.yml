@@ -199,6 +199,7 @@ jobs:
           HOLBUILD_TEST_HOL_REV: ${{ steps.module-hol4-pin.outputs.hol4-ref }}
           HOLBUILD_TEST_REQUIRE_THEORY_MODULES: '1'
           HOLBUILD_TEST_REQUIRE_MODULE_HEAPS: '1'
+          HOLBUILD_TEST_REQUIRE_STAGED_TERMINATION: '1'
         run: >-
           tests/run.sh theory-modules basic-theory checkpoint-extra-inputs termination-diagnostics
           checkpoint-recovery exec-action exec-action-share-heaps exec-action-share-heaps-forged exec-action-last-host-record exec-action-answer-before-upload

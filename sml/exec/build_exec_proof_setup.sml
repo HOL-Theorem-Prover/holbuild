@@ -1262,7 +1262,7 @@ fun failure_repl_checkpoint policy checkpoints failure_checkpoints deps_loaded t
               (best_failed_prefix_checkpoint (tactic_timeout policy) proofs)
     fun clean path =
       Storage.checkpoint_exists path andalso
-      not (List.exists (fn cp => #failed_prefix_path cp = path) terminations)
+      not (List.exists (fn cp => #failed_prefix_path cp = path) checkpoints)
   in
   case prefix of
       SOME _ => prefix

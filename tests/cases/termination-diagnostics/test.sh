@@ -267,7 +267,7 @@ require_grep "plan position:" "$timeout_log"
 resume_project=$tmpdir/resume-project
 write_simple_project "$resume_project" termination-diagnostics
 cat > "$resume_project/src/AScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
+open HolKernel Parse boolLib bossLib markerLib;
 val _ = new_theory "A";
 
 Definition first_def:
@@ -320,6 +320,9 @@ if grep -q 'val complete_definition' "$HOLDIR/src/num/termination/TotalDefn.sig"
   failed_heap=$(find "$resume_project/.holbuild/checkpoints" -name 'termination-second_def_failed_prefix.save' -print -quit)
   require_file "$failed_heap"
   rm "$failed_heap.meta"
+elif [[ ${HOLBUILD_TEST_REQUIRE_STAGED_TERMINATION:-0} == 1 ]]; then
+  echo "the HOL test toolchain does not support staged termination" >&2
+  exit 1
 fi
 rm -rf "$resume_project/.holbuild/checkpoints/termination-diagnostics/src/AScript.sml.decls"
 
@@ -417,3 +420,65 @@ for mode in stepped native; do
   require_grep "ATheory built" "$tmpdir/$mode.log"
   cmp "$resumed_dat" "$resume_project/.holbuild/obj/src/ATheory.dat"
 done
+
+cp "$tmpdir/advanced.sml" "$resume_source"
+suspended_log=$tmpdir/suspended-termination.log
+if (cd "$resume_project" && "$HOLBUILD_BIN" build ATheory) > "$suspended_log" 2>&1; then
+  echo "expected a failed prefix before the suspension edit" >&2
+  exit 1
+fi
+require_grep "expected advanced termination failure" "$suspended_log"
+sed -i 's/FAIL_TAC "expected advanced termination failure"/suspend "termination_tc"/; /^val _ = export_theory();$/d' "$resume_source"
+cat >> "$resume_source" <<'SML'
+Resume second_def[termination_tc]:
+  markerLib.RESUME_TAC >> finish_second
+QED
+
+Finalise second_def
+
+val _ = check_second (second_def, second_steps);
+val _ = export_theory();
+SML
+(cd "$resume_project" && "$HOLBUILD_BIN" build ATheory) > "$suspended_log" 2>&1 || { cat "$suspended_log" >&2; exit 1; }
+require_grep "from: failed-prefix checkpoint in second_def" "$suspended_log"
+require_grep "discarding failed-prefix checkpoint after failed resume" "$suspended_log"
+require_grep "ATheory built" "$suspended_log"
+
+fallback_project=$tmpdir/fallback-project
+write_simple_project "$fallback_project" termination-diagnostics
+fallback_source=$fallback_project/src/AScript.sml
+cat > "$fallback_source" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "A";
+
+Theorem before_termination:
+  T
+Proof
+  ALL_TAC >> FAIL_TAC "expected theorem failure"
+QED
+
+Definition fallback_def[nocompute]:
+  fallback n = if n = 0 then 0 else fallback (n - 1)
+Termination
+  (fn g => (Defn.ind_suffix := "_ineligible_ind"; ALL_TAC g)) >>
+  FAIL_TAC "expected termination failure after the theorem resume"
+End
+SML
+fallback_log=$tmpdir/fallback-repl.log
+if (cd "$fallback_project" && "$HOLBUILD_BIN" build ATheory) > "$fallback_log" 2>&1; then
+  echo "expected an earlier theorem checkpoint" >&2
+  exit 1
+fi
+require_grep "expected theorem failure" "$fallback_log"
+sed -i 's/FAIL_TAC "expected theorem failure"/ACCEPT_TAC TRUTH/' "$fallback_source"
+if (cd "$fallback_project" && "$HOLBUILD_BIN" build --repl-on-failure ATheory) > "$fallback_log" 2>&1 <<'SML'
+val _ = OS.Process.exit OS.Process.success;
+SML
+then
+  echo "expected a termination failure after completing the theorem" >&2
+  exit 1
+fi
+require_grep "from: failed-prefix checkpoint in before_termination" "$fallback_log"
+require_grep "expected termination failure after the theorem resume" "$fallback_log"
+require_grep "checkpoint: .*deps_loaded.save" "$fallback_log"
+require_grep "loaded checkpoint has no active proof state" "$fallback_log"
