@@ -134,8 +134,7 @@ fun load_id (Base.LoadTheory name) = "theory " ^ name
 
 (* The context omits preloads skipped by HOL. Following manifests requires
    the dependencies' own manifests. *)
-(* A dependency's .dat by the hash its children record, and the hashes of
-   its Resident.hashed_suffixes files. *)
+(* A dependency's .dat by the hash its children record. *)
 type dep_hashes = {dat : string, files : string list}
 
 fun spec_early_cutoff_with {dep_hashes : string -> dep_hashes, skip_loaded} root (spec : WorkerInputs.action_spec)

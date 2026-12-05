@@ -819,7 +819,6 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                 let val entry = HolbuildRemoteCache.get_action remote pair_key
                 in earlier := (fn () => entry) end
                 handle e => earlier := (fn () => raise e)
-              (* Each lookup's own time, besides their span. *)
               val done_ms = ref 0 and pair_ms = ref 0
               fun timed took f =
                 let val t0 = Time.now ()
