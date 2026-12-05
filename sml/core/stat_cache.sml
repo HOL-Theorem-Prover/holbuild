@@ -72,9 +72,6 @@ fun same_ident ({dev = dev1, ino = ino1, size = size1,
   dev1 = dev2 andalso ino1 = ino2 andalso size1 = size2 andalso
   mtime1 = mtime2 andalso ctime1 = ctime2
 
-val read_text = HolbuildFileUtil.read_text
-val write_text_atomically = HolbuildFileUtil.write_text_atomic
-
 fun tmp_path_for path = HolbuildTempPath.near path ".tmp"
 
 fun drop_trailing_cr text =

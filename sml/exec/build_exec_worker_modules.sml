@@ -626,14 +626,14 @@ fun inferred_heap_missing tc key dependency_identity cone_names text =
               val path = OS.Path.concat (directory, key)
               val stamp = HolbuildHash.string_sha256 (KV.render (HolbuildHash.string_sha256 text :: inputs))
               fun read () =
-                (case KV.lines (HolbuildStatCache.read_text path) of
+                (case KV.lines (HolbuildFileUtil.read_text path) of
                     [recorded, count] => if recorded = stamp then Int.fromString count else NONE
                   | _ => NONE)
                 handle IO.Io _ => NONE | OS.SysErr _ => NONE
               fun save count =
                 ((OS.FileSys.mkDir directory
                     handle e as OS.SysErr (_, SOME code) => if code = Posix.Error.exist then () else raise e);
-                 HolbuildStatCache.write_text_atomically path (KV.render [stamp, Int.toString count]))
+                 HolbuildFileUtil.write_text_atomic path (KV.render [stamp, Int.toString count]))
                 handle IO.Io _ => () | OS.SysErr _ => ()
             in
               case read () of

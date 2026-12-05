@@ -14,8 +14,6 @@ fun die_with_debug_artifacts msg artifacts =
 
 fun member x xs = List.exists (fn y => x = y) xs
 
-val ensure_dir = File.ensure_dir
-
 fun read_lines path = HolbuildKVCodec.lines (File.read_text_by_line path)
 
 fun write_text path text =

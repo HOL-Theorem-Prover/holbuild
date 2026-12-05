@@ -171,10 +171,18 @@ fun parse_action_spec text : action_spec =
         | [single] => push values (key_value single)
         | _ => reject_spec ("unknown spec line: " ^ text)
     val _ = List.app line lines
+    fun find_value key =
+      Option.map #2 (List.find (fn (k, _) => k = key) (!values))
     fun value key =
-      case List.find (fn (k, _) => k = key) (!values) of
-          SOME (_, v) => v
+      case find_value key of
+          SOME v => v
         | NONE => reject_spec ("spec has no " ^ key)
+    fun find_option name = find_value ("option " ^ name)
+    fun required_bool name = spec_bool name (value ("option " ^ name))
+    fun optional_bool name default =
+      case find_option name of
+          SOME v => spec_bool name v
+        | NONE => default
     fun output role =
       case List.find (fn (r, _) => r = role) (!outputs) of
           SOME (_, path) => path
@@ -185,19 +193,15 @@ fun parse_action_spec text : action_spec =
       case !source of SOME s => s | NONE => reject_spec "spec has no source"
     val _ = if source_package = package then ()
             else reject_spec "the source's package is not the target's"
-    val tactic_timeout =
-      case Cache.parse_timeout_text (value "option tactic-timeout") of
+    fun parse_timeout name text =
+      case Cache.parse_timeout_text text of
           SOME timeout => timeout
-        | NONE => reject_spec "malformed option tactic-timeout"
+        | NONE => reject_spec ("malformed option " ^ name)
+    val tactic_timeout = parse_timeout "tactic-timeout" (value "option tactic-timeout")
     (* A spec without the line, as default builds and older clients write,
        means the default heavy budget (heavy_budget). *)
     val heavy_tactic_timeout =
-      case List.find (fn (k, _) => k = "option heavy-tactic-timeout") (!values) of
-          NONE => NONE
-        | SOME (_, v) =>
-            (case Cache.parse_timeout_text v of
-                 SOME timeout => SOME timeout
-               | NONE => reject_spec "malformed option heavy-tactic-timeout")
+      Option.map (parse_timeout "heavy-tactic-timeout") (find_option "heavy-tactic-timeout")
   in
     {version = value "holbuild-version", runtime = value "holbuild-runtime",
      toolchain = (case !toolchain of SOME t => t | NONE => reject_spec "spec has no toolchain"),
@@ -207,69 +211,36 @@ fun parse_action_spec text : action_spec =
      deps = rev (!deps), libs = rev (!libs), orders = rev (!orders), loads = rev (!loads),
      outputs = {sig_path = output "sig", sml_path = output "sml", data_path = output "dat"},
      extra_outputs = rev (!extra_outputs),
-     proof_steps = spec_bool "proof-steps" (value "option proof-steps"),
+     proof_steps = required_bool "proof-steps",
      tactic_timeout = tactic_timeout,
      heavy_tactic_timeout = heavy_tactic_timeout,
-     new_ir = spec_bool "new-ir" (value "option new-ir"),
-     theorem_checkpoints =
-       (case List.find (fn (k, _) => k = "option theorem-checkpoints") (!values) of
-            SOME (_, v) => spec_bool "theorem-checkpoints" v
-          | NONE => true),
-     checkpoint_target =
-       (case List.find (fn (k, _) => k = "option checkpoint-target") (!values) of
-            SOME (_, v) => spec_bool "checkpoint-target" v
-          | NONE => false),
-     skip_checkpoints =
-       (case List.find (fn (k, _) => k = "option skip-checkpoints") (!values) of
-            SOME (_, v) => spec_bool "skip-checkpoints" v
-          | NONE => false),
-     promote_preload =
-       (case List.find (fn (k, _) => k = "option promote-preload") (!values) of
-            SOME (_, v) => spec_bool "promote-preload" v
-          | NONE => false),
-     check_only =
-       (case List.find (fn (k, _) => k = "option check-only") (!values) of
-            SOME (_, v) => spec_bool "check-only" v
-          | NONE => false),
-     no_checkpoint_saves =
-       (case List.find (fn (k, _) => k = "option no-checkpoint-saves") (!values) of
-            SOME (_, v) => spec_bool "no-checkpoint-saves" v
-          | NONE => false),
+     new_ir = required_bool "new-ir",
+     theorem_checkpoints = optional_bool "theorem-checkpoints" true,
+     checkpoint_target = optional_bool "checkpoint-target" false,
+     skip_checkpoints = optional_bool "skip-checkpoints" false,
+     promote_preload = optional_bool "promote-preload" false,
+     check_only = optional_bool "check-only" false,
+     no_checkpoint_saves = optional_bool "no-checkpoint-saves" false,
      checkpoint_seconds =
-       (case List.find (fn (k, _) => k = "option checkpoint-seconds") (!values) of
-            SOME (_, v) =>
+       (case find_option "checkpoint-seconds" of
+            SOME v =>
               (case HolbuildTheoryCacheManifest.parse_nonnegative_finite_real_text v of
                    SOME seconds => seconds
                  | NONE => reject_spec ("malformed option checkpoint-seconds: " ^ v))
           | NONE => ProofSetup.default_checkpoint_seconds),
-     force =
-       (case List.find (fn (k, _) => k = "option force") (!values) of
-            SOME (_, v) => spec_bool "force" v
-          | NONE => false),
-     trace_steps =
-       (case List.find (fn (k, _) => k = "option trace-steps") (!values) of
-            SOME (_, v) => spec_bool "trace-steps" v
-          | NONE => false),
-     pipeline =
-       (case List.find (fn (k, _) => k = "option pipeline") (!values) of
-            SOME (_, v) => spec_bool "pipeline" v
-          | NONE => false),
+     force = optional_bool "force" false,
+     trace_steps = optional_bool "trace-steps" false,
+     pipeline = optional_bool "pipeline" false,
      tool_cache =
-       (case List.find (fn (k, _) => k = "option tool-cache") (!values) of
-            SOME (_, name) =>
+       (case find_option "tool-cache" of
+            SOME name =>
               if Cache.plain_file_name name then SOME name
               else reject_spec ("malformed option tool-cache: " ^ HolbuildHash.quote name)
           | NONE => NONE),
      (* In the order the client gave them: values holds the lines reversed. *)
      scratch_inputs = rev (List.mapPartial (fn (k, v) => if k = "option scratch-input" then SOME v else NONE) (!values)),
-     source_load_timing =
-       (case List.find (fn (k, _) => k = "option source-load-timing") (!values) of
-            SOME (_, v) => spec_bool "source-load-timing" v
-          | NONE => false),
-     install_dependencies_first =
-       (case List.find (fn (k, _) => k = "option install-dependencies-first") (!values) of
-            SOME (_, v) => spec_bool "install-dependencies-first" v
-          | NONE => false),
+     source_load_timing = optional_bool "source-load-timing" false,
+     install_dependencies_first = optional_bool "install-dependencies-first" false,
      action_text = action_text}
   end
 
