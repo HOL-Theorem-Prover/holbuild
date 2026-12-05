@@ -67,7 +67,7 @@ fun check_size size =
     val sha256 = command_hash "sha256sum" path
     val text = HolbuildHash.read_binary_all path
   in
-    assert ("HOL .dat sha1 mismatch at " ^ Int.toString size) (HolbuildBuildExec.hol_dat_hash path = sha1);
+    assert ("HOL .dat sha1 mismatch at " ^ Int.toString size) (HolbuildBuildExecCheckpointStorage.hol_dat_hash path = sha1);
     assert ("sha256 mismatch at " ^ Int.toString size) (HolbuildHash.file_sha256 path = sha256);
     assert ("string sha256 mismatch at " ^ Int.toString size) (HolbuildHash.string_sha256 text = sha256);
     assert ("large string sha256 mismatch at " ^ Int.toString size) (HolbuildHash.string_sha256_large text = sha256)

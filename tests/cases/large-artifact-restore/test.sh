@@ -21,8 +21,8 @@ fun probe () =
   case CommandLine.arguments () of
       ["read", path] =>
         let
-          val text = HolbuildBuildExec.read_text path
-          val hashes = HolbuildBuildExec.parse_dat_parent_hashes text
+          val text = HolbuildBuildExecBase.read_text path
+          val hashes = HolbuildBuildExecTheoryActions.parse_dat_parent_hashes text
         in
           check "large data file truncated" (size text = 3200000 orelse size text = 3500000);
           check "parent hash lost across a read boundary"
@@ -30,13 +30,13 @@ fun probe () =
         end
     | ["rewrite", src, dst] =>
         let
-          val replace = HolbuildBuildExec.replace_all
+          val replace = HolbuildBuildExecBase.replace_all
           val _ = check "empty needle" (replace "" "x" "abc" = "abc")
           val _ = check "no match" (replace "z" "x" "abc" = "abc")
           val _ = check "adjacent matches" (replace "aa" "b" "aaaaa" = "bba")
           val _ = check "delete matches" (replace "aa" "" "aaaaa" = "a")
           val _ = check "replacement rescanned" (replace "a" "aa" "a" = "aa")
-          val _ = HolbuildBuildExec.copy_rewriting_path
+          val _ = HolbuildBuildExecBase.copy_rewriting_path
             {src = src, dst = dst, replacements = [("TOKEN", "relocated/path")]}
           (* An 8 MB initializer must not retain hundreds of MB of character
              list cells while concatenating the relocated result. *)

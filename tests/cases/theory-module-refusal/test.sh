@@ -124,21 +124,22 @@ start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 find "$store" -name '*-D-*.pmo' -delete
 cat > "$tmpdir/check.sml" <<SML
 use "sml/holbuild-script.sml";
-structure E = HolbuildBuildExec;
+structure Base = HolbuildBuildExecBase;
+structure TheoryActions = HolbuildBuildExecTheoryActions;
 fun check message condition = if condition then () else raise Fail message;
 fun exists path = OS.FileSys.access (path, []);
 fun dep name = {target = "module-refusal:" ^ name ^ "Theory", stem = "src/" ^ name ^ "Theory", key = ""};
 fun toolchain holdir : HolbuildToolchain.t = {holdir = holdir, maxheap = NONE, kernel_variant = HolbuildToolchain.StandardKernel};
 val store = "$store";
 val tc =
-  case List.find (fn holdir => E.module_store (toolchain holdir) = store) [$holdirs] of
+  case List.find (fn holdir => Base.module_store (toolchain holdir) = store) [$holdirs] of
       SOME holdir => toolchain holdir
     | NONE => raise Fail "no toolchain has the store $store";
 fun modules part = List.filter (String.isSubstring part) (map OS.Path.file (HolbuildCache.children store));
 
 (* The writer, allowed one module, writes D's after the refused ones. *)
 val {installed, trace, ...} =
-  E.fill_module_store (HolbuildRemoteCache.remote "$remote_url") "$project/.holbuild/obj" tc
+  HolbuildBuildExecWorkerModules.fill_module_store (HolbuildRemoteCache.remote "$remote_url") "$project/.holbuild/obj" tc
     {deps = map dep ["A", "B", "C", "C2", "D"], loads = []} (Time.+ (Time.now (), Time.fromSeconds 120));
 val _ = check "the writer didn't store D's module after the refused ones"
           (installed = 1 andalso length (modules "-D-") = 1);
@@ -151,8 +152,8 @@ val _ = check ("the trace doesn't show the refused modules and D's: " ^ trace)
    modules HOL refused, and then waits. *)
 val heap = "$tmpdir/heap/deps_loaded.save";
 val _ = OS.FileSys.mkDir "$tmpdir/heap";
-val _ = E.copy_binary "$d_heap" heap;
-val ids = E.saved_module_ids heap;
+val _ = Base.copy_binary "$d_heap" heap;
+val ids = TheoryActions.saved_module_ids heap;
 fun child refused () =
   let
     val give_up = Time.+ (Time.now (), Time.fromSeconds 30)
@@ -161,28 +162,28 @@ fun child refused () =
       else if Time.> (Time.now (), give_up) then raise Fail "the child was left waiting"
       else (OS.Process.sleep (Time.fromMilliseconds 10); wait ())
   in
-    if null refused then () else E.write_text (heap ^ ".refused") (String.concat (map (fn id => id ^ "\n") refused));
-    E.write_text (heap ^ ".capture") "";
+    if null refused then () else Base.write_text (heap ^ ".refused") (String.concat (map (fn id => id ^ "\n") refused));
+    Base.write_text (heap ^ ".capture") "";
     wait ()
   end;
 fun capture refused =
-  (E.with_deps_heap_capture store heap (child refused);
+  (TheoryActions.with_deps_heap_capture store heap (child refused);
    check "the refused modules' list stayed" (not (exists (heap ^ ".refused")));
-   Option.isSome (!E.captured_deps_heap));
+   Option.isSome (!TheoryActions.captured_deps_heap));
 fun snapshots () = modules ".heap-snapshot";
-fun dropped () = (E.drop_heap_snapshot (); check "a snapshot of the heap's modules stayed" (null (snapshots ())));
+fun dropped () = (TheoryActions.drop_heap_snapshot (); check "a snapshot of the heap's modules stayed" (null (snapshots ())));
 val _ = check "the heap wasn't taken" (capture ["0000000000000000"]);
 val _ = check "the heap's modules weren't linked"
-          (case !E.captured_heap_modules of SOME {modules, ...} => length modules = length ids | NONE => false);
+          (case !TheoryActions.captured_heap_modules of SOME {modules, ...} => length modules = length ids | NONE => false);
 val _ = dropped ();
-val _ = check "a heap requiring a module HOL refused was taken" (not (capture [E.module_id_hex (#1 (hd ids))]));
+val _ = check "a heap requiring a module HOL refused was taken" (not (capture [TheoryActions.module_id_hex (#1 (hd ids))]));
 val _ = dropped ();
 (* A module the heap requires is gone, or has another id, when it's taken. *)
 val a = hd (List.filter (String.isSubstring "-A-") (map #2 ids));
 val _ = OS.FileSys.rename {old = a, new = "$tmpdir/A.pmo"};
 val _ = check "a heap whose module is gone was taken" (not (capture []));
 val _ = dropped ();
-val _ = E.copy_binary "$c_path" a;
+val _ = Base.copy_binary "$c_path" a;
 val _ = check "a heap whose module has another id was taken" (not (capture []));
 val _ = dropped ();
 val _ = OS.FileSys.rename {old = "$tmpdir/A.pmo", new = a};

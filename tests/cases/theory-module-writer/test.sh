@@ -85,7 +85,10 @@ for entry in \$new; do rm -f "$tmpdir/remote/ac/\$entry" "$tmpdir/remote2/ac/\$e
 SH
 
 writer_prelude='use "sml/holbuild-script.sml";
-structure E = HolbuildBuildExec;
+structure Base = HolbuildBuildExecBase;
+structure Storage = HolbuildBuildExecCheckpointStorage;
+structure ProofSetup = HolbuildBuildExecProofSetup;
+structure Modules = HolbuildBuildExecWorkerModules;
 fun check message condition = if condition then () else raise Fail message;
 fun exists path = OS.FileSys.access (path, []);
 fun deadline seconds = Time.+ (Time.now (), Time.fromSeconds seconds);'
@@ -99,19 +102,19 @@ cat > "$tmpdir/writer.sml" <<SML
 $writer_prelude
 fun runs hol =
   let val path = "$tmpdir/" ^ hol ^ ".runs"
-  in if exists path then length (String.tokens Char.isSpace (E.read_text path)) else 0 end;
-fun writes files = E.write_text "$tmpdir/writes" (String.concat (map (fn f => f ^ "\n") files));
+  in if exists path then length (String.tokens Char.isSpace (Base.read_text path)) else 0 end;
+fun writes files = Base.write_text "$tmpdir/writes" (String.concat (map (fn f => f ^ "\n") files));
 fun dep name = {target = "p:" ^ name ^ "Theory", stem = "src/" ^ name ^ "Theory", key = ""};
 val ps = [$(cat "$tmpdir/p-modules")];
 val wanted = {deps = [dep "A", dep "B"] @ List.tabulate (16, fn i => dep ("P" ^ Int.toString (i + 1))),
-              loads = [E.LoadTheory "boolTheory"]};
+              loads = [Base.LoadTheory "boolTheory"]};
 fun tc hol = {holdir = "$tmpdir/" ^ hol, maxheap = NONE,
               kernel_variant = HolbuildToolchain.StandardKernel};
 val remote = HolbuildRemoteCache.remote "$remote_url";
 fun fill_by hol seconds =
-  E.fill_module_store remote "$tmpdir/root" (tc hol) wanted (deadline seconds);
+  Modules.fill_module_store remote "$tmpdir/root" (tc hol) wanted (deadline seconds);
 fun fill hol = ignore (fill_by hol 100);
-fun store hol = E.module_store (tc hol);
+fun store hol = Base.module_store (tc hol);
 fun stored hol file = exists (OS.Path.concat (store hol, file));
 val a = "ab12-A-$a_sha.pmo";
 val b = "ab12-B-$b_sha.pmo";
@@ -121,15 +124,15 @@ fun detach script =
   "rm -f $tmpdir/helper-started\n" ^
   "setsid bash -c 'touch $tmpdir/helper-started; exec bash $tmpdir/" ^ script ^ "' </dev/null >/dev/null 2>&1 &\n" ^
   "for _ in \$(seq 3000); do [[ -e $tmpdir/helper-started ]] && break; sleep 0.01; done\n";
-fun script_has hol text = String.isSubstring text (E.read_text ("$tmpdir/" ^ hol ^ ".script"));
+fun script_has hol text = String.isSubstring text (Base.read_text ("$tmpdir/" ^ hol ^ ".script"));
 
 (* The cone keeps the raw digest even when base-state metadata appears later. *)
-val cone = E.cached_module_cone (ref NONE) (fn _ => NONE) "$tmpdir/root" (tc "hol11") wanted;
+val cone = Modules.cached_module_cone (ref NONE) (fn _ => NONE) "$tmpdir/root" (tc "hol11") wanted;
 val initial = #expected (cone ());
 val dat = "$tmpdir/root/src/ATheory.dat";
 val _ = OS.FileSys.rename {old = dat, new = dat ^ ".saved"};
-val _ = E.ensure_dir (store "hol11");
-val _ = E.write_text (OS.Path.concat (store "hol11", "base-theories")) "bool\n";
+val _ = Base.ensure_dir (store "hol11");
+val _ = Base.write_text (OS.Path.concat (store "hol11", "base-theories")) "bool\n";
 val _ = check "refreshing base theories re-read the installed cone"
   (#expected (cone ()) = List.filter (not o String.isPrefix "bool-" o #1) initial andalso
    List.exists (fn (part, _) => part = "A-$a_sha.pmo") initial);
@@ -143,10 +146,10 @@ val _ = check "a HOL without the module helper got a store" (not (exists (store 
 
 (* The first writer also records the base state's theories, and runs
    for however few modules are missing. *)
-val _ = E.write_text "$tmpdir/hol1/tools-poly/poly/theory_modules.ML" "";
-val _ = OS.FileSys.mkDir (E.module_stores ()) handle OS.SysErr _ => ();
+val _ = Base.write_text "$tmpdir/hol1/tools-poly/poly/theory_modules.ML" "";
+val _ = OS.FileSys.mkDir (Base.module_stores ()) handle OS.SysErr _ => ();
 val _ = OS.FileSys.mkDir (store "hol1");
-val _ = List.app (fn p => E.write_text (OS.Path.concat (store "hol1", p)) "") ps;
+val _ = List.app (fn p => Base.write_text (OS.Path.concat (store "hol1", p)) "") ps;
 val _ = writes [a, b, "base-theories", "ab12-C-$b_sha.pmo", "other"];
 val _ = fill "hol1";
 val _ = check "no writer ran for an empty store" (runs "hol1" = 1);
@@ -159,7 +162,7 @@ val _ = check "an unwanted file was stored"
           (not (stored "hol1" "ab12-C-$b_sha.pmo") andalso not (stored "hol1" "other"));
 
 (* Every module stored: bool is a base theory. *)
-val _ = E.write_text (OS.Path.concat (store "hol1", "base-theories")) "min\nbool\n";
+val _ = Base.write_text (OS.Path.concat (store "hol1", "base-theories")) "min\nbool\n";
 val {trace, ...} = fill_by "hol1" 100;
 val _ = check "a writer ran for a filled store" (runs "hol1" = 1);
 val _ = check ("the trace of a filled store: " ^ trace) (String.isSuffix " modules_writer=none:covered" trace);
@@ -208,17 +211,17 @@ val _ = unlock holder;
    writer runs, without asking for the base theories again. *)
 val _ = remove [List.nth (ps, 15)];
 val _ = writes (ps @ ["base-theories"]);
-val _ = E.write_text (OS.Path.concat (store "hol1", "base-theories")) "bool\n";
+val _ = Base.write_text (OS.Path.concat (store "hol1", "base-theories")) "bool\n";
 val {installed, fetched, ...} = fill_by "hol1" 100;
 val _ = check "B was not fetched" (fetched = 1);
 val _ = check "no writer ran for 16 missing modules" (runs "hol1" = 2 andalso installed = 16);
 val _ = check "the missing modules were not stored" (List.all (stored "hol1") (b :: ps));
 val _ = check "the base theories were asked for again" (not (script_has "hol1" "Theory.ancestry"));
 val _ = check "the base theories were replaced"
-          (E.read_text (OS.Path.concat (store "hol1", "base-theories")) = "bool\n");
+          (Base.read_text (OS.Path.concat (store "hol1", "base-theories")) = "bool\n");
 
 (* A toolchain that can't write modules is not asked again. *)
-val _ = E.write_text "$tmpdir/hol2/tools-poly/poly/theory_modules.ML" "";
+val _ = Base.write_text "$tmpdir/hol2/tools-poly/poly/theory_modules.ML" "";
 val _ = writes ["unsupported"];
 val _ = fill "hol2";
 val _ = check "the unsupported marker was not stored" (runs "hol2" = 1 andalso stored "hol2" "unsupported");
@@ -226,7 +229,7 @@ val _ = fill "hol2";
 val _ = check "a writer ran for an unsupported toolchain" (runs "hol2" = 1);
 
 (* The cache cap's sweep skips a store while its writer holds the lock. *)
-fun sweep () = List.app (fn {evict, ...} => ignore (evict ())) (E.module_cache_families "$tmpdir/cache");
+fun sweep () = List.app (fn {evict, ...} => ignore (evict ())) (HolbuildBuildExecWorkerCache.module_cache_families "$tmpdir/cache");
 val writer = lock_store "hol1";
 val _ = sweep ();
 val _ = check "the sweep evicted a store its writer was filling" (stored "hol1" b);
@@ -235,14 +238,14 @@ val _ = unlock writer;
 val _ = sweep ();
 val _ = check "the sweep kept an idle store once its writer finished" (not (exists (store "hol1")));
 val _ = check "the sweep left an evicted store behind"
-          (null (HolbuildCache.children (E.module_stores ())));
+          (null (HolbuildCache.children (Base.module_stores ())));
 
 (* Too close to its deadline, no writer starts; one that runs past it is
    killed there, and the modules it finished are stored. *)
-val _ = E.write_text "$tmpdir/hol4/tools-poly/poly/theory_modules.ML" "";
+val _ = Base.write_text "$tmpdir/hol4/tools-poly/poly/theory_modules.ML" "";
 val _ = writes [a, b];
 val _ = check "a writer started with 3 s left" (#installed (fill_by "hol4" 3) = 0 andalso runs "hol4" = 0);
-val _ = E.write_text "$tmpdir/hang" "";
+val _ = Base.write_text "$tmpdir/hang" "";
 val t0 = Time.now ();
 val {installed, missing, published, trace, ...} = fill_by "hol4" 6;
 val _ = OS.FileSys.remove "$tmpdir/hang";
@@ -291,11 +294,11 @@ val _ = check "A's replaced entry was not fetched" (fetched = 2);
 (* The cache loses A's blob again, and another host puts it back while
    this writer runs: the module is fetched, and the entry stays. *)
 val a_blob_path = blob_path "hol4" a;
-val _ = E.copy_binary a_blob_path "$tmpdir/a-blob";
+val _ = Base.copy_binary a_blob_path "$tmpdir/a-blob";
 val _ = OS.FileSys.remove a_blob_path;
 val _ = remove_store "hol4";
 val _ = writes [a];
-val _ = E.write_text "$tmpdir/plant" ("cp $tmpdir/a-blob " ^ a_blob_path ^ "\n");
+val _ = Base.write_text "$tmpdir/plant" ("cp $tmpdir/a-blob " ^ a_blob_path ^ "\n");
 val {fetched, published, ...} = fill_by "hol4" 100;
 val _ = check "an entry healed while the writer ran was replaced" (fetched = 2 andalso published = 0);
 
@@ -303,8 +306,8 @@ val _ = check "an entry healed while the writer ran was replaced" (fetched = 2 a
    holds, stays, and the module the writer wrote for it isn't uploaded. *)
 fun cas_puts () =
   length (List.filter (String.isPrefix "PUT /cas/")
-            (String.tokens (fn c => c = #"\n") (E.read_text "$tmpdir/server/requests.log")));
-val _ = E.write_text (blob_path "hol4" b) "corrupt\n";
+            (String.tokens (fn c => c = #"\n") (Base.read_text "$tmpdir/server/requests.log")));
+val _ = Base.write_text (blob_path "hol4" b) "corrupt\n";
 val _ = remove_store "hol4";
 val _ = writes [a, b];
 val puts = cas_puts ();
@@ -314,36 +317,36 @@ val _ = check "a module of a present entry was published"
 
 (* Another host published A while this writer ran, with other bytes:
    its module is stored, not this writer's, which isn't uploaded. *)
-val _ = E.write_text "$tmpdir/hol5/tools-poly/poly/theory_modules.ML" "";
-fun entries dir = E.sort_strings (map OS.Path.file (HolbuildCache.children dir));
+val _ = Base.write_text "$tmpdir/hol5/tools-poly/poly/theory_modules.ML" "";
+fun entries dir = Storage.sort_strings (map OS.Path.file (HolbuildCache.children dir));
 val earlier = entries "$tmpdir/remote/ac";
 val _ = writes [a];
 val _ = fill_by "hol5" 100;
 val a_entry = hd (List.filter (fn e => not (List.exists (fn x => x = e) earlier)) (entries "$tmpdir/remote/ac"));
-val winner = E.read_text (OS.Path.concat (store "hol5", a));
-val _ = E.copy_binary ("$tmpdir/remote/ac/" ^ a_entry) "$tmpdir/a-entry-saved";
+val winner = Base.read_text (OS.Path.concat (store "hol5", a));
+val _ = Base.copy_binary ("$tmpdir/remote/ac/" ^ a_entry) "$tmpdir/a-entry-saved";
 val _ = OS.FileSys.rename {old = "$tmpdir/remote/ac/" ^ a_entry, new = "$tmpdir/a-entry"};
 val _ = remove_store "hol5";
-val _ = E.write_text "$tmpdir/plant" ("mv $tmpdir/a-entry $tmpdir/remote/ac/" ^ a_entry ^ "\n");
+val _ = Base.write_text "$tmpdir/plant" ("mv $tmpdir/a-entry $tmpdir/remote/ac/" ^ a_entry ^ "\n");
 val puts = cas_puts ();
 val {installed, fetched, published, ...} = fill_by "hol5" 100;
 val _ = check "the writer's module was stored over the published one"
           (runs "hol5" = 2 andalso installed = 0 andalso fetched = 1 andalso published = 0 andalso
-           E.read_text (OS.Path.concat (store "hol5", a)) = winner);
+           Base.read_text (OS.Path.concat (store "hol5", a)) = winner);
 val _ = check "a module another host published was uploaded" (cas_puts () = puts);
 
 (* A module a restore put in the store while the writer ran stays. *)
 val _ = remove_store "hol5";
 val _ = OS.FileSys.remove ("$tmpdir/remote/ac/" ^ a_entry);
-val _ = E.write_text "$tmpdir/plant" ("printf restored > " ^ OS.Path.concat (store "hol5", a) ^ "\n");
+val _ = Base.write_text "$tmpdir/plant" ("printf restored > " ^ OS.Path.concat (store "hol5", a) ^ "\n");
 val {installed, published, ...} = fill_by "hol5" 100;
 val _ = check "a module in the store was replaced"
-          (installed = 0 andalso published = 1 andalso E.read_text (OS.Path.concat (store "hol5", a)) = "restored");
+          (installed = 0 andalso published = 1 andalso Base.read_text (OS.Path.concat (store "hol5", a)) = "restored");
 (* On a cache of one node too, an entry put is read back before its
    module is stored: another host can have put one at the same time. *)
 val requests_after_put =
   List.foldl (fn (line, after) => if line = "PUT /ac/" ^ a_entry then [] else line :: after) []
-    (String.tokens (fn c => c = #"\n") (E.read_text "$tmpdir/server/requests.log"));
+    (String.tokens (fn c => c = #"\n") (Base.read_text "$tmpdir/server/requests.log"));
 val _ = check "an entry put on a cache of one node was not read back"
           (List.exists (fn line => line = "GET /ac/" ^ a_entry) requests_after_put);
 
@@ -352,12 +355,12 @@ val _ = check "an entry put on a cache of one node was not read back"
 val _ = OS.FileSys.rename {old = "$tmpdir/remote/ac/" ^ a_entry, new = "$tmpdir/a-aside"};
 val _ = remove_store "hol5";
 val _ = writes [a];
-val _ = E.write_text "$tmpdir/plant"
+val _ = Base.write_text "$tmpdir/plant"
           ("mv $tmpdir/a-aside $tmpdir/remote/ac/" ^ a_entry ^ "\n" ^
            "printf restored > " ^ OS.Path.concat (store "hol5", a) ^ "\n");
 val {installed, fetched, trace, ...} = fill_by "hol5" 100;
 val _ = check "a published module was stored over one a restore put in the store"
-          (installed = 0 andalso fetched = 0 andalso E.read_text (OS.Path.concat (store "hol5", a)) = "restored");
+          (installed = 0 andalso fetched = 0 andalso Base.read_text (OS.Path.concat (store "hol5", a)) = "restored");
 val _ = check ("a published module the store had was not traced as existing: " ^ trace)
           (String.isSubstring
              " modules_outputs=files:1,discarded:0,installed:0,existing:1,other:0,absent:0 modules_won=0" trace);
@@ -366,16 +369,16 @@ val _ = check ("a published module the store had was not traced as existing: " ^
    put conflicts, and the other host's module is stored. *)
 val _ = OS.FileSys.rename {old = "$tmpdir/remote/ac/" ^ a_entry, new = "$tmpdir/a-mine"};
 val _ = remove_store "hol5";
-val _ = E.write_text "$tmpdir/plant"
+val _ = Base.write_text "$tmpdir/plant"
           ("touch $tmpdir/control/cas-put-enable\n" ^
            detach ("put-during-upload " ^ a_entry ^ " $tmpdir/a-entry-winner"));
-val _ = E.copy_binary "$tmpdir/a-entry-saved" "$tmpdir/a-entry-winner";
+val _ = Base.copy_binary "$tmpdir/a-entry-saved" "$tmpdir/a-entry-winner";
 val {installed, fetched, published, ...} = fill_by "hol5" 100;
 val _ = List.app (fn f => OS.FileSys.remove ("$tmpdir/control/" ^ f) handle OS.SysErr _ => ())
           ["cas-put-enable", "cas-put-count", "cas-put-release"];
 val _ = check "a module whose put conflicted was stored over the published one"
           (installed = 0 andalso fetched = 1 andalso published = 0 andalso
-           E.read_text (OS.Path.concat (store "hol5", a)) = winner);
+           Base.read_text (OS.Path.concat (store "hol5", a)) = winner);
 
 (* A malformed entry holds A's key: nothing is stored or uploaded. *)
 val _ = OS.FileSys.remove ("$tmpdir/remote/ac/" ^ a_entry);
@@ -385,7 +388,7 @@ val a_blob =
         (fn line => if String.isPrefix "blob=" line andalso String.isSubstring " file " line
                     then SOME (hd (String.tokens (fn c => c = #" ") (String.extract (line, 5, NONE))))
                     else NONE)
-        (String.tokens (fn c => c = #"\n") (E.read_text "$tmpdir/a-entry-saved")));
+        (String.tokens (fn c => c = #"\n") (Base.read_text "$tmpdir/a-entry-saved")));
 val earlier = entries "$tmpdir/remote/ac";
 val _ = check "a malformed entry was not put"
           (HolbuildRemoteCache.put_action remote HolbuildCacheBackend.PutIfAbsent
@@ -406,7 +409,7 @@ val _ = check ("an unwritten module was not traced as absent: " ^ trace)
 (* A restore stores the missing module under another base ID. *)
 val _ = remove_store "hol5";
 val other_a = "beef-A-$a_sha.pmo";
-val _ = E.write_text "$tmpdir/plant" ("printf restored > " ^ OS.Path.concat (store "hol5", other_a) ^ "\n");
+val _ = Base.write_text "$tmpdir/plant" ("printf restored > " ^ OS.Path.concat (store "hol5", other_a) ^ "\n");
 val {installed, trace, ...} = fill_by "hol5" 100;
 val _ = check ("a module under another base ID was not traced as other: " ^ trace)
           (installed = 0 andalso not (stored "hol5" a) andalso stored "hol5" other_a andalso
@@ -414,20 +417,20 @@ val _ = check ("a module under another base ID was not traced as other: " ^ trac
 (* A restore stores A's own name while the malformed entry keeps the
    writer's module out: A counts as existing. *)
 val _ = remove_store "hol5";
-val _ = E.write_text "$tmpdir/plant" ("printf restored > " ^ OS.Path.concat (store "hol5", a) ^ "\n");
+val _ = Base.write_text "$tmpdir/plant" ("printf restored > " ^ OS.Path.concat (store "hol5", a) ^ "\n");
 val {installed, trace, ...} = fill_by "hol5" 100;
 val _ = check ("a module stored under its own name was not traced as existing: " ^ trace)
-          (installed = 0 andalso E.read_text (OS.Path.concat (store "hol5", a)) = "restored" andalso
+          (installed = 0 andalso Base.read_text (OS.Path.concat (store "hol5", a)) = "restored" andalso
            String.isSubstring ",installed:0,existing:1,other:0,absent:0 " trace);
-val _ = E.copy_binary "$tmpdir/a-entry-saved" ("$tmpdir/remote/ac/" ^ a_entry);
+val _ = Base.copy_binary "$tmpdir/a-entry-saved" ("$tmpdir/remote/ac/" ^ a_entry);
 
 (* On a cache of two nodes, a writer stores the modules it published once
    it reads their entries back, and puts them on the other node too. *)
 val remote2 = HolbuildRemoteCache.remote "$remote_url,$remote2_url";
-val _ = E.write_text "$tmpdir/hol6/tools-poly/poly/theory_modules.ML" "";
+val _ = Base.write_text "$tmpdir/hol6/tools-poly/poly/theory_modules.ML" "";
 val _ = writes [a, b];
 val {installed, published, ...} =
-  E.fill_module_store remote2 "$tmpdir/root" (tc "hol6") wanted (Time.+ (Time.now (), Time.fromSeconds 100));
+  Modules.fill_module_store remote2 "$tmpdir/root" (tc "hol6") wanted (Time.+ (Time.now (), Time.fromSeconds 100));
 val _ = check "a writer on two nodes did not store or publish its modules"
           (installed = 2 andalso published = 2 andalso List.all (stored "hol6") [a, b]);
 val _ = check "an entry is not on both nodes"
@@ -439,19 +442,19 @@ val _ = check "an entry is not on both nodes"
    entry is on neither node. *)
 val p16 = List.nth (ps, 15);
 fun fill6 () =
-  E.fill_module_store remote2 "$tmpdir/root" (tc "hol6") wanted (Time.+ (Time.now (), Time.fromSeconds 100));
+  Modules.fill_module_store remote2 "$tmpdir/root" (tc "hol6") wanted (Time.+ (Time.now (), Time.fromSeconds 100));
 val earlier = entries "$tmpdir/remote/ac";
 val _ = writes [p16];
 val _ = fill6 ();
 val p16_entry = hd (List.filter (fn e => not (List.exists (fn x => x = e) earlier)) (entries "$tmpdir/remote/ac"));
-val winner = E.read_text (OS.Path.concat (store "hol6", p16));
+val winner = Base.read_text (OS.Path.concat (store "hol6", p16));
 val _ = OS.FileSys.rename {old = "$tmpdir/remote/ac/" ^ p16_entry, new = "$tmpdir/p16-entry"};
 val _ = OS.FileSys.remove ("$tmpdir/remote2/ac/" ^ p16_entry);
 val _ = OS.FileSys.remove (OS.Path.concat (store "hol6", p16));
-val _ = E.write_text "$tmpdir/plant" (detach ("replace-entry " ^ p16_entry ^ " $tmpdir/p16-entry"));
+val _ = Base.write_text "$tmpdir/plant" (detach ("replace-entry " ^ p16_entry ^ " $tmpdir/p16-entry"));
 fun entry_puts () =
   length (List.filter (fn line => line = "PUT /ac/" ^ p16_entry)
-            (List.concat (map (fn log => String.tokens (fn c => c = #"\n") (E.read_text log))
+            (List.concat (map (fn log => String.tokens (fn c => c = #"\n") (Base.read_text log))
                               ["$tmpdir/server/requests.log", "$tmpdir/server2/requests.log"])));
 val puts_before = entry_puts ();
 val {installed, fetched, published, trace, ...} = fill6 ();
@@ -461,9 +464,9 @@ val _ = check ("the trace doesn't show the module published first stored: " ^ tr
                               trace);
 val _ = check "the writer's module was stored over the one published before its read back"
           (installed = 0 andalso fetched = 1 andalso published = 0 andalso
-           E.read_text (OS.Path.concat (store "hol6", p16)) = winner);
+           Base.read_text (OS.Path.concat (store "hol6", p16)) = winner);
 val _ = check "the writer's entry was put on a node over the one published before its read back"
-          (List.all (fn node => E.read_text ("$tmpdir/" ^ node ^ "/ac/" ^ p16_entry) = E.read_text "$tmpdir/p16-entry")
+          (List.all (fn node => Base.read_text ("$tmpdir/" ^ node ^ "/ac/" ^ p16_entry) = Base.read_text "$tmpdir/p16-entry")
                     ["remote", "remote2"]);
 (* Its entry gone at the read back, the writer stores its module. *)
 val p15 = List.nth (ps, 14);
@@ -472,7 +475,7 @@ val _ = List.app (fn node => OS.FileSys.remove ("$tmpdir/" ^ node ^ "/ac/" ^ p16
 val earlier = entries "$tmpdir/remote/ac" @ entries "$tmpdir/remote2/ac";
 fun fresh dir = List.filter (fn e => not (List.exists (fn x => x = e) earlier)) (entries dir);
 val _ = writes [p15];
-val _ = E.write_text "$tmpdir/plant" ("bash $tmpdir/drop-new-entry baseline\n" ^ detach "drop-new-entry");
+val _ = Base.write_text "$tmpdir/plant" ("bash $tmpdir/drop-new-entry baseline\n" ^ detach "drop-new-entry");
 val {installed, fetched, published, ...} = fill6 ();
 val _ = check "a writer whose entry was gone at its read back did not store its module"
           (installed = 1 andalso fetched = 0 andalso published = 1 andalso stored "hol6" p15 andalso
@@ -483,49 +486,49 @@ val _ = check "a writer whose entry was gone at its read back did not store its 
 val p14 = List.nth (ps, 13);
 val _ = writes [p14];
 val _ = check "a writer on two nodes did not publish P14" (#published (fill6 ()) = 1);
-val p14_bytes = E.read_text (OS.Path.concat (store "hol6", p14));
+val p14_bytes = Base.read_text (OS.Path.concat (store "hol6", p14));
 val p14_sha = HolbuildHash.file_sha256 (OS.Path.concat (store "hol6", p14));
 val (first_node, second_node) =
   if String.isPrefix "$remote2_url/cas/" (hd (HolbuildRemoteCache.cas_urls remote2 p14_sha))
   then ("remote2", "remote") else ("remote", "remote2");
-val _ = E.write_text ("$tmpdir/" ^ second_node ^ "/cas/" ^ p14_sha) p14_bytes;
+val _ = Base.write_text ("$tmpdir/" ^ second_node ^ "/cas/" ^ p14_sha) p14_bytes;
 val _ = OS.FileSys.remove ("$tmpdir/" ^ first_node ^ "/cas/" ^ p14_sha) handle OS.SysErr _ => ();
 val _ = OS.FileSys.remove (OS.Path.concat (store "hol6", p14));
 val {installed, fetched, published, ...} = fill6 ();
 val _ = check "a module whose blob one node lacks was not fetched from the other"
           (installed = 0 andalso fetched = 1 andalso published = 0 andalso
-           E.read_text (OS.Path.concat (store "hol6", p14)) = p14_bytes);
+           Base.read_text (OS.Path.concat (store "hol6", p14)) = p14_bytes);
 
 (* Before an action's first child, a new store fetches what another host
    published, when it lacks 16 or more modules not found unpublished
    before; it records those found unpublished, and stops waiting for the
    store's lock after a while. *)
-val _ = E.write_text "$tmpdir/hol7/tools-poly/poly/theory_modules.ML" "";
-val _ = OS.FileSys.mkDir (E.module_store_v2 "$tmpdir/hol7");
-val _ = E.write_text (OS.Path.concat (E.module_store_v2 "$tmpdir/hol7", "base-theories")) "bool\n";
+val _ = Base.write_text "$tmpdir/hol7/tools-poly/poly/theory_modules.ML" "";
+val _ = OS.FileSys.mkDir (Base.module_store_v2 "$tmpdir/hol7");
+val _ = Base.write_text (OS.Path.concat (Base.module_store_v2 "$tmpdir/hol7", "base-theories")) "bool\n";
 val published16 = a :: b :: List.take (ps, 14);
 val _ = writes published16;
 val {published, ...} = fill_by "hol7" 100;
 val _ = check "the first writer did not publish 16 modules" (published = 16 andalso runs "hol7" = 1);
 (* A's entry outlives its blob. *)
 val a7_blob = blob_path "hol7" a;
-val a7_bytes = E.read_text a7_blob;
+val a7_bytes = Base.read_text a7_blob;
 val _ = OS.FileSys.remove a7_blob;
 val _ = remove_store "hol7";
-fun requests () = length (String.tokens (fn c => c = #"\n") (E.read_text "$tmpdir/server/requests.log"));
-fun prefetch () = E.prefetch_modules remote "$tmpdir/root" (tc "hol7")
-  (E.cached_module_cone (ref NONE) (fn _ => NONE) "$tmpdir/root" (tc "hol7") wanted);
+fun requests () = length (String.tokens (fn c => c = #"\n") (Base.read_text "$tmpdir/server/requests.log"));
+fun prefetch () = Modules.prefetch_modules remote "$tmpdir/root" (tc "hol7")
+  (Modules.cached_module_cone (ref NONE) (fn _ => NONE) "$tmpdir/root" (tc "hol7") wanted);
 val _ = prefetch ();
 val probed = OS.Path.concat (store "hol7", ".probed-missing");
-fun probed_lines () = String.tokens (fn c => c = #"\n") (E.read_text probed);
+fun probed_lines () = String.tokens (fn c => c = #"\n") (Base.read_text probed);
 val _ = check "published modules were not prefetched" (List.all (stored "hol7") (tl published16));
 val _ = check "a module whose blob is gone was stored" (not (stored "hol7" a));
 val _ = check "the unpublished modules were not recorded, or one whose blob is gone was"
           (exists probed andalso
-           E.sort_strings (map (hd o String.tokens Char.isSpace) (probed_lines ())) =
-           E.sort_strings (List.mapPartial E.module_file_theory_part (List.drop (ps, 14))));
-val _ = E.write_text a7_blob a7_bytes;
-val _ = E.write_text (OS.Path.concat (store "hol7", a)) a7_bytes;
+           Storage.sort_strings (map (hd o String.tokens Char.isSpace) (probed_lines ())) =
+           Storage.sort_strings (List.mapPartial Modules.module_file_theory_part (List.drop (ps, 14))));
+val _ = Base.write_text a7_blob a7_bytes;
+val _ = Base.write_text (OS.Path.concat (store "hol7", a)) a7_bytes;
 val _ = check "a writer ran to prefetch" (runs "hol7" = 1);
 fun remove7 files = List.app (fn f => OS.FileSys.remove (OS.Path.concat (store "hol7", f))) files;
 val _ = remove7 (List.take (published16, 15));
@@ -538,15 +541,15 @@ val _ = check "a store lacking 15 modules, besides 2 unpublished, was prefetched
    unpublished is fetched, and the two still unpublished are recorded
    again with their time. *)
 val late = List.nth (published16, 14);
-val _ = E.write_text probed
-          (valOf (E.module_file_theory_part late) ^ "\n" ^
-           String.concat (map (fn file => valOf (E.module_file_theory_part file) ^ " 0\n") (List.drop (ps, 14))));
+val _ = Base.write_text probed
+          (valOf (Modules.module_file_theory_part late) ^ "\n" ^
+           String.concat (map (fn file => valOf (Modules.module_file_theory_part file) ^ " 0\n") (List.drop (ps, 14))));
 val _ = prefetch ();
 val _ = check "modules found unpublished long ago were not looked up again" (requests () > before_requests);
 val _ = check "a module published since it was found unpublished long ago was not fetched" (stored "hol7" late);
 val _ = check "the unpublished modules weren't recorded again, alone, with their time"
-          (E.sort_strings (map (hd o String.tokens Char.isSpace) (probed_lines ())) =
-           E.sort_strings (List.mapPartial E.module_file_theory_part (List.drop (ps, 14))) andalso
+          (Storage.sort_strings (map (hd o String.tokens Char.isSpace) (probed_lines ())) =
+           Storage.sort_strings (List.mapPartial Modules.module_file_theory_part (List.drop (ps, 14))) andalso
            List.all (fn line => case String.tokens Char.isSpace line of [_, t] => t <> "0" | _ => false)
                     (probed_lines ()));
 val _ = remove7 (List.take (published16, 15));
@@ -562,14 +565,14 @@ val _ = prefetch ();
 val _ = check "16 missing modules were not prefetched" (List.all (stored "hol7") published16);
 (* Another writer fills the store while a prefetch waits for its lock:
    with the lock, the prefetch finds nothing left to fetch. *)
-val saved16 = map (fn f => (f, E.read_text (OS.Path.concat (store "hol7", f)))) published16;
+val saved16 = map (fn f => (f, Base.read_text (OS.Path.concat (store "hol7", f)))) published16;
 val _ = remove7 published16;
 val holder = lock_store "hol7";
 val before_requests = requests ();
 val t0 = Time.now ();
 val _ = Thread.fork (fn () =>
           (OS.Process.sleep (Time.fromSeconds 2);
-           List.app (fn (f, bytes) => E.write_text (OS.Path.concat (store "hol7", f)) bytes) saved16;
+           List.app (fn (f, bytes) => Base.write_text (OS.Path.concat (store "hol7", f)) bytes) saved16;
            unlock holder), []);
 val _ = prefetch ();
 val _ = check "a prefetch didn't wait for the lock" (Time.>= (Time.- (Time.now (), t0), Time.fromSeconds 2));
@@ -577,15 +580,15 @@ val _ = check "a prefetch fetched modules another writer stored while it waited"
           (requests () = before_requests);
 (* A store whose base theories no writer has recorded yet (a host's first
    action for a toolchain) fetches too. *)
-val _ = OS.FileSys.remove (OS.Path.concat (E.module_store_v2 "$tmpdir/hol7", "base-theories"));
+val _ = OS.FileSys.remove (OS.Path.concat (Base.module_store_v2 "$tmpdir/hol7", "base-theories"));
 val _ = remove_store "hol7";
 val _ = prefetch ();
 val _ = check "a store without its base theories was not prefetched" (List.all (stored "hol7") published16);
 
 (* The worker must kill the child before its 20 s sleep ends and still publish. *)
-val _ = E.write_text "$tmpdir/hol8/tools-poly/poly/theory_modules.ML" "";
+val _ = Base.write_text "$tmpdir/hol8/tools-poly/poly/theory_modules.ML" "";
 val _ = writes [a, b];
-val _ = E.write_text "$tmpdir/hang" "";
+val _ = Base.write_text "$tmpdir/hang" "";
 val _ = HolbuildRemoteCache.fail_closed := true;
 val {installed, published, trace, ...} = fill_by "hol8" 40 before HolbuildRemoteCache.fail_closed := false;
 val _ = OS.FileSys.remove "$tmpdir/hang";
@@ -594,7 +597,7 @@ val _ = check ("a writer's child ran past the time to publish its modules: " ^ t
 (* A lookup that ends with no time left for an upload: the module is
    stored, and not uploaded. *)
 val _ = writes [List.nth (ps, 0)];
-val _ = E.write_text "$tmpdir/plant"
+val _ = Base.write_text "$tmpdir/plant"
           ("touch $tmpdir/control/action-get-enable\n" ^
            detach "hold-lookups");
 val puts = cas_puts ();
@@ -607,11 +610,11 @@ val _ = check "a module with no time left to publish was not stored, or was uplo
 (* The trace on the line after the result.  The store holds A's module
    only under another base id: the writer, of base id ab12, writes A and
    B, and only B, which the worker found missing, is stored. *)
-val _ = E.write_text "$tmpdir/hol9/tools-poly/poly/theory_modules.ML" "";
+val _ = Base.write_text "$tmpdir/hol9/tools-poly/poly/theory_modules.ML" "";
 val _ = OS.FileSys.mkDir (store "hol9");
-val _ = E.write_text (OS.Path.concat (store "hol9", "cd34-A-$a_sha.pmo")) "";
+val _ = Base.write_text (OS.Path.concat (store "hol9", "cd34-A-$a_sha.pmo")) "";
 val _ = writes [a, b];
-val _ = E.write_text "$tmpdir/report" "base ab12\nneeded 2\nwritten A\nwritten B\n";
+val _ = Base.write_text "$tmpdir/report" "base ab12\nneeded 2\nwritten A\nwritten B\n";
 val {installed, trace, ...} = fill_by "hol9" 100;
 val _ = OS.FileSys.remove "$tmpdir/report";
 val _ = check ("the trace of a store with another base id: " ^ trace)
@@ -628,7 +631,7 @@ val _ = check ("the trace of a writer with no report: " ^ trace)
           (String.isSubstring (" modules_base=unavailable modules_exact=? modules_foreign=?" ^
                                " modules_writer=noreport,needed:0,unvisited:0 modules_outputs=files:0,") trace);
 (* What the writer reports is checked before it is printed. *)
-val _ = E.write_text "$tmpdir/report" "base zz\nstatus weird\nneeded 1x\nerror A bad\tmessage\n";
+val _ = Base.write_text "$tmpdir/report" "base zz\nstatus weird\nneeded 1x\nerror A bad\tmessage\n";
 val {trace, ...} = fill_by "hol9" 100;
 val _ = OS.FileSys.remove "$tmpdir/report";
 val _ = check ("the trace of a malformed report: " ^ trace)
@@ -642,7 +645,7 @@ val _ = check ("the trace with no writer: " ^ trace) (String.isSuffix " modules_
 
 (* The remote key of a module is the v1 store's. *)
 val _ = check "a module's remote key changed"
-          (E.module_remote_keys "$tmpdir/root" (tc "hol1") [("w", "src/ATheory.dat")] =
+          (Modules.module_remote_keys "$tmpdir/root" (tc "hol1") [("w", "src/ATheory.dat")] =
            [("w", HolbuildHash.string_sha256
                     ("holbuild-theory-module-v2\ntoolchain=" ^ HolbuildToolchain.toolchain_key (tc "hol1") ^
                      "\nstore=" ^ HolbuildHash.string_sha256 "$tmpdir/hol1" ^ "\nmodule=w\ndat-sha256=" ^
@@ -653,7 +656,7 @@ val _ = check "a module's remote key changed"
 val stale = valOf (HolbuildFileLock.try_acquire_path {path = "$tmpdir/stale.lock", obsolete_kind = NONE});
 val _ = check "a fresh lock is not at its path" (HolbuildFileLock.at_path stale);
 val _ = OS.FileSys.remove "$tmpdir/stale.lock";
-val _ = E.write_text "$tmpdir/stale.lock" "";
+val _ = Base.write_text "$tmpdir/stale.lock" "";
 val _ = check "an unlinked lock is at its path" (not (HolbuildFileLock.at_path stale));
 val _ = HolbuildFileLock.release stale;
 SML
@@ -661,14 +664,14 @@ if [[ -d /dev/shm && -w /dev/shm && $(stat -c %d /dev/shm) != $(stat -c %d "$tmp
   other_fs=$(mktemp -d /dev/shm/holbuild-module-writer.XXXXXX)
   cat >> "$tmpdir/writer.sml" <<SML
 (* A store on another file system: rename can't reach it, so modules are copied in. *)
-val _ = E.write_text "$tmpdir/hol3/tools-poly/poly/theory_modules.ML" "";
+val _ = Base.write_text "$tmpdir/hol3/tools-poly/poly/theory_modules.ML" "";
 val _ = Posix.FileSys.symlink {old = "$other_fs", new = store "hol3"};
 val _ = writes [a, b, "base-theories"];
 val _ = fill "hol3";
 val _ = check "modules were not stored on another file system"
           (runs "hol3" = 1 andalso List.all (stored "hol3") [a, b, "base-theories"]);
 val _ = check "the writer wrote off the store's file system"
-          (E.read_text "$tmpdir/hol3.output-device" =
+          (Base.read_text "$tmpdir/hol3.output-device" =
            Int.toString (SysWord.toInt (Posix.FileSys.devToWord (Posix.FileSys.ST.dev
              (Posix.FileSys.stat "$other_fs")))) ^ "\n");
 SML
@@ -686,11 +689,11 @@ $writer_prelude
 val tc = {holdir = "$tmpdir/hol10", maxheap = NONE, kernel_variant = HolbuildToolchain.StandardKernel};
 val module = valOf (OS.Process.getEnv "MODULE");
 val {installed, ...} =
-  E.fill_module_store (HolbuildRemoteCache.remote "$remote_url") "$tmpdir/root" tc
+  Modules.fill_module_store (HolbuildRemoteCache.remote "$remote_url") "$tmpdir/root" tc
     {deps = [{target = "p:ATheory", stem = "src/ATheory", key = ""}], loads = []}
     (deadline 100);
 val _ = check ("the writer did not store " ^ module)
-          (installed = 1 andalso exists (OS.Path.concat (E.module_store tc, module)));
+          (installed = 1 andalso exists (OS.Path.concat (Base.module_store tc, module)));
 SML
 : > "$tmpdir/hol10/tools-poly/poly/theory_modules.ML"
 rm -f "$tmpdir/report"
@@ -731,9 +734,9 @@ val _ = HolbuildRemoteCacheConfig.set_url "$host1_url";
 val _ = HolbuildRemoteCacheConfig.setup_client ();
 val _ = Cache.fail_closed := true;
 
-fun dir name = let val path = "$tmpdir/" ^ name in E.ensure_dir path; path end;
+fun dir name = let val path = "$tmpdir/" ^ name in Base.ensure_dir path; path end;
 fun install remote store staging modules until =
-  E.converge_modules remote {store = store, staging = staging, modules = modules, deadline = until};
+  Modules.converge_modules remote {store = store, staging = staging, modules = modules, deadline = until};
 val store1 = dir "worker1-store";
 val store2 = dir "worker2-store";
 val reader_store = dir "reader-store";
@@ -749,52 +752,52 @@ val action = "$tmpdir/upstream/ac/" ^ key;
 val stale = control1 ^ "ac-stale-" ^ key;
 val first_action = "$tmpdir/first-module-action";
 val read_between_writes = "$tmpdir/read-between-writes";
-val _ = E.write_text (staged1 ^ "/" ^ file) "first module";
-val _ = E.write_text (staged2 ^ "/" ^ file) "second module";
-val _ = E.write_text (reader_stage ^ "/" ^ file) "reader module";
+val _ = Base.write_text (staged1 ^ "/" ^ file) "first module";
+val _ = Base.write_text (staged2 ^ "/" ^ file) "second module";
+val _ = Base.write_text (reader_stage ^ "/" ^ file) "reader module";
 fun put_gate control sequence phase = control ^ "action-put-" ^ Int.toString sequence ^ "-" ^ phase;
-fun enable control sequence phase = E.write_text (put_gate control sequence phase ^ "-enable") "";
-fun release control sequence phase = E.write_text (put_gate control sequence phase ^ "-release") "";
+fun enable control sequence phase = Base.write_text (put_gate control sequence phase ^ "-enable") "";
+fun release control sequence phase = Base.write_text (put_gate control sequence phase ^ "-release") "";
 val await_event = await_race_event "worker did not reach ";
 fun await control sequence phase = await_event (put_gate control sequence phase ^ "-event");
 val _ = List.app (fn control => (enable control 1 "before"; enable control 1 "after")) [control1, control2];
-val _ = E.write_text (control2 ^ "download-enable") "";
+val _ = Base.write_text (control2 ^ "download-enable") "";
 fun interleave () =
   (await control1 1 "before"; await control2 1 "before";
    release control1 1 "before"; await control1 1 "after";
-   E.copy_binary action first_action;
-   E.copy_binary action stale;
-   E.write_text read_between_writes "";
+   Base.copy_binary action first_action;
+   Base.copy_binary action stale;
+   Base.write_text read_between_writes "";
    await_event (control2 ^ "download-event");
    check "the third worker did not read the first module between writes"
      (String.isSubstring ("GET /cas/" ^ HolbuildHash.string_sha256 "first module" ^ "\n")
-       (E.read_text "$tmpdir/host2/requests.log"));
+       (Base.read_text "$tmpdir/host2/requests.log"));
    release control2 1 "before"; await control2 1 "after";
-   E.write_text (control2 ^ "download-release") "";
+   Base.write_text (control2 ^ "download-release") "";
    release control1 1 "after"; release control2 1 "after");
 val until = deadline 60;
 val interleaved = ref false;
-val _ = E.parallel_all 4 (fn f => f ()) [
+val _ = ProofSetup.parallel_all 4 (fn f => f ()) [
   fn () => ignore (install host1 store1 staged1 [(file, race)] until),
   fn () => ignore (install host2 store2 staged2 [(file, race)] until),
   fn () => (await_event read_between_writes; ignore (install host2 reader_store reader_stage [(file, race)] until)),
   fn () => (interleave (); interleaved := true)];
 val _ = check "the two host-cache writes did not overlap" (!interleaved);
 val _ = check "single-URL workers did not install the upstream winner"
-  (E.read_text (store1 ^ "/" ^ file) = "second module" andalso
-   E.read_text (store2 ^ "/" ^ file) = "second module" andalso not (exists stale));
+  (Base.read_text (store1 ^ "/" ^ file) = "second module" andalso
+   Base.read_text (store2 ^ "/" ^ file) = "second module" andalso not (exists stale));
 val _ = check "the reader installed the first module before confirming the upstream winner"
-  (E.read_text (reader_store ^ "/" ^ file) = "second module");
+  (Base.read_text (reader_store ^ "/" ^ file) = "second module");
 
 (* The first fill and prefetch use this path before the writer sees a
    missing module. A stale host action still points to an intact blob. *)
-val _ = E.copy_binary first_action stale;
+val _ = Base.copy_binary first_action stale;
 val prefetch_store = dir "prefetch-store";
-val {installed, ...} = E.fetch_published_modules host1
+val {installed, ...} = Modules.fetch_published_modules host1
   {store = prefetch_store, staging = dir "prefetch-stage",
-   wanted = [(valOf (E.module_file_theory_part file), race)], deadline = deadline 15};
+   wanted = [(valOf (Modules.module_file_theory_part file), race)], deadline = deadline 15};
 val _ = check "prefetch installed the stale host-cache module"
-  (installed = 1 andalso E.read_text (prefetch_store ^ "/" ^ file) = "second module" andalso not (exists stale));
+  (installed = 1 andalso Base.read_text (prefetch_store ^ "/" ^ file) = "second module" andalso not (exists stale));
 
 (* Both workers see a broken entry. The first confirms and installs its
    repair while the second's blob upload is still in flight. *)
@@ -802,22 +805,22 @@ val repair = HolbuildHash.string_sha256 "repairing module";
 val repair_action = "$tmpdir/upstream/ac/" ^ Cache.remote_action_key repair;
 val repair_store1 = dir "repair-store1";
 val repair_store2 = dir "repair-store2";
-val _ = E.copy_binary first_action repair_action;
+val _ = Base.copy_binary first_action repair_action;
 val _ = OS.FileSys.remove ("$tmpdir/upstream/cas/" ^ HolbuildHash.string_sha256 "first module");
-val _ = E.write_text (staged1 ^ "/" ^ file) "first repair";
-val _ = E.write_text (staged2 ^ "/" ^ file) "second repair";
-val _ = E.write_text (control2 ^ "cas-put-enable") "";
+val _ = Base.write_text (staged1 ^ "/" ^ file) "first repair";
+val _ = Base.write_text (staged2 ^ "/" ^ file) "second repair";
+val _ = Base.write_text (control2 ^ "cas-put-enable") "";
 val repair_until = deadline 60;
-val _ = E.parallel_all 2 (fn f => f ()) [
+val _ = ProofSetup.parallel_all 2 (fn f => f ()) [
   fn () => ignore (install host2 repair_store2 staged2 [(file, repair)] repair_until),
   fn () =>
     (await_event (control2 ^ "cas-put-count");
      check "the first worker did not confirm its repair"
        (#published (install host1 repair_store1 staged1 [(file, repair)] repair_until) = 1);
-     E.write_text (control2 ^ "cas-put-release") "")];
+     Base.write_text (control2 ^ "cas-put-release") "")];
 val _ = check "the second worker overwrote a confirmed repair"
-  (E.read_text (repair_store1 ^ "/" ^ file) = "first repair" andalso
-   E.read_text (repair_store2 ^ "/" ^ file) = "first repair");
+  (Base.read_text (repair_store1 ^ "/" ^ file) = "first repair" andalso
+   Base.read_text (repair_store2 ^ "/" ^ file) = "first repair");
 
 (* The action PUT has succeeded but becomes unreadable before the worker
    can confirm it. The published bytes alone do not permit installation. *)
@@ -825,11 +828,11 @@ val unconfirmed = HolbuildHash.string_sha256 "unconfirmed module";
 val unconfirmed_key = Cache.remote_action_key unconfirmed;
 val unconfirmed_store = dir "unconfirmed-store";
 val _ = enable control1 3 "after";
-val _ = E.parallel_all 2 (fn f => f ()) [
+val _ = ProofSetup.parallel_all 2 (fn f => f ()) [
   fn () => ignore (install host1 unconfirmed_store staged1 [(file, unconfirmed)] (deadline 15)),
   fn () =>
     (await control1 3 "after";
-     E.write_text (control1 ^ "ac-get-status-" ^ unconfirmed_key) "404";
+     Base.write_text (control1 ^ "ac-get-status-" ^ unconfirmed_key) "404";
      release control1 3 "after")];
 val _ = check "the worker stored a module after the read-back missed"
   (exists ("$tmpdir/upstream/ac/" ^ unconfirmed_key) andalso not (exists (unconfirmed_store ^ "/" ^ file)));
@@ -843,7 +846,7 @@ val batch = List.tabulate (512, fn i =>
     val name = "ab12-P" ^ Int.toString i ^ "-$a_sha.pmo"
     val key = HolbuildHash.string_sha256 name
   in
-    E.write_text (batch_stage ^ "/" ^ name) ("module " ^ name);
+    Base.write_text (batch_stage ^ "/" ^ name) ("module " ^ name);
     (name, key)
   end);
 val {installed, published, ...} = install host1 batch_store batch_stage batch (deadline 25);
@@ -856,8 +859,8 @@ val _ = check "the worker installed a module without its remote entry"
 (* A retryable failure within the short budget still allows publication. *)
 val retry_store = dir "retry-store";
 val retry = HolbuildHash.string_sha256 "module to retry";
-val _ = E.write_text (staged1 ^ "/" ^ file) "retry module upload";
-val _ = E.write_text (control1 ^ "cas-put-fail-once") "503\n";
+val _ = Base.write_text (staged1 ^ "/" ^ file) "retry module upload";
+val _ = Base.write_text (control1 ^ "cas-put-fail-once") "503\n";
 val {installed, published, ...} = install host1 retry_store staged1 [(file, retry)] (deadline 15);
 val _ = check "the worker did not retry publication within the deadline"
   (published = 1 andalso installed = [file] andalso not (exists (control1 ^ "cas-put-fail-once")));
@@ -869,18 +872,18 @@ fun check_stalled_lookups prefix =
     val modules = List.tabulate (4, fn i =>
       let val file = "ab12-" ^ prefix ^ Int.toString i ^ "-$b_sha.pmo"
       in
-        E.write_text (staged1 ^ "/" ^ file) "unpublished module";
+        Base.write_text (staged1 ^ "/" ^ file) "unpublished module";
         (file, HolbuildHash.string_sha256 file)
       end)
     val count = control1 ^ "action-get-count"
-    val _ = List.app (fn stem => E.remove_file (control1 ^ stem)) ["action-get-count", "action-get-release"]
-    val _ = E.write_text (control1 ^ "action-get-enable") ""
+    val _ = List.app (fn stem => Base.remove_file (control1 ^ stem)) ["action-get-count", "action-get-release"]
+    val _ = Base.write_text (control1 ^ "action-get-enable") ""
     val until = deadline 7
     val {installed, published, ...} = install host1 store1 staged1 modules until
-    val _ = E.write_text (control1 ^ "action-get-release") ""
+    val _ = Base.write_text (control1 ^ "action-get-release") ""
   in
     check "stalled module lookups were not bounded by the publish deadline"
-      (exists count andalso Int.fromString (E.read_text count) = SOME 4 andalso
+      (exists count andalso Int.fromString (Base.read_text count) = SOME 4 andalso
        Time.< (Time.now (), Time.+ (until, Time.fromSeconds 1)));
     check "a worker installed its unpublished module after a timeout"
       (null installed andalso published = 0 andalso List.all (fn (file, _) => not (exists (store1 ^ "/" ^ file))) modules);
@@ -889,7 +892,7 @@ fun check_stalled_lookups prefix =
   end;
 val _ = if HolbuildRemoteCacheConfig.uses_libcurl () then check_stalled_lookups "B" else ();
 val _ = HolbuildRemoteCacheConfig.libcurl_ready := SOME false;
-val _ = E.write_text "$tmpdir/writer.curl" "max-time = 30\n";
+val _ = Base.write_text "$tmpdir/writer.curl" "max-time = 30\n";
 val _ = HolbuildRemoteCacheConfig.local_curl_config := SOME "$tmpdir/writer.curl";
 val _ = check_stalled_lookups "C";
 SML
@@ -912,7 +915,7 @@ val host4 = Cache.remote "$host4_url";
 val _ = HolbuildRemoteCacheConfig.set_url "$host3_url";
 val _ = HolbuildRemoteCacheConfig.setup_client ();
 val _ = check "a local build's fill is fail-closed" (not (!Cache.fail_closed));
-fun dir name = let val path = "$tmpdir/local-" ^ name in E.ensure_dir path; path end;
+fun dir name = let val path = "$tmpdir/local-" ^ name in Base.ensure_dir path; path end;
 val store1 = dir "store1";
 val store2 = dir "store2";
 val reader_store = dir "reader-store";
@@ -925,35 +928,35 @@ val race = HolbuildHash.string_sha256 "racing local module";
 val key = Cache.remote_action_key race;
 val action = "$tmpdir/local-upstream/ac/" ^ key;
 val read_between_writes = "$tmpdir/local-read-between-writes";
-val _ = E.write_text (staged1 ^ "/" ^ file) "first local module";
-val _ = E.write_text (staged2 ^ "/" ^ file) "second local module";
+val _ = Base.write_text (staged1 ^ "/" ^ file) "first local module";
+val _ = Base.write_text (staged2 ^ "/" ^ file) "second local module";
 fun put_gate control phase = control ^ "action-put-1-" ^ phase;
 val await_event = await_race_event "a fill did not reach ";
 fun await control phase = await_event (put_gate control phase ^ "-event");
-fun release control phase = E.write_text (put_gate control phase ^ "-release") "";
-val _ = List.app (fn control => List.app (fn phase => E.write_text (put_gate control phase ^ "-enable") "")
+fun release control phase = Base.write_text (put_gate control phase ^ "-release") "";
+val _ = List.app (fn control => List.app (fn phase => Base.write_text (put_gate control phase ^ "-enable") "")
                                    ["before", "after"]) [control1, control2];
 fun interleave () =
   (await control1 "before"; await control2 "before";
    release control1 "before"; await control1 "after";
-   E.write_text read_between_writes "";
+   Base.write_text read_between_writes "";
    release control2 "before"; await control2 "after";
    release control1 "after"; release control2 "after");
 val until = deadline 60;
 fun install remote store staging =
-  ignore (E.converge_modules remote {store = store, staging = staging, modules = [(file, race)], deadline = until});
-val _ = E.parallel_all 4 (fn f => f ()) [
+  ignore (Modules.converge_modules remote {store = store, staging = staging, modules = [(file, race)], deadline = until});
+val _ = ProofSetup.parallel_all 4 (fn f => f ()) [
   fn () => install host3 store1 staged1,
   fn () => install host4 store2 staged2,
   fn () =>
     (await_event read_between_writes;
-     ignore (E.fetch_published_modules host4
-               {store = reader_store, staging = dir "reader-stage", wanted = [(valOf (E.module_file_theory_part file), race)],
+     ignore (Modules.fetch_published_modules host4
+               {store = reader_store, staging = dir "reader-stage", wanted = [(valOf (Modules.module_file_theory_part file), race)],
                 deadline = until})),
   interleave];
-val winner = E.read_text (reader_store ^ "/" ^ file) handle _ => "none";
+val winner = Base.read_text (reader_store ^ "/" ^ file) handle _ => "none";
 val _ = check ("local fills did not all keep the upstream's module, " ^ winner)
   (winner = "second local module" andalso
-   E.read_text (store1 ^ "/" ^ file) = winner andalso E.read_text (store2 ^ "/" ^ file) = winner);
+   Base.read_text (store1 ^ "/" ^ file) = winner andalso Base.read_text (store2 ^ "/" ^ file) = winner);
 SML
 run_writer local-writer

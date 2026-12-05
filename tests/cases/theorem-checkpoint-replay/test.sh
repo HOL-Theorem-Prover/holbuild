@@ -389,8 +389,8 @@ val _ = require_substring "failed tactic input goals: 1" summary;
 val _ = require_substring "showing first 4096 bytes" summary;
 val _ = require_substring "full top goal is in the instrumented log referenced below" summary;
 val log_reference =
-  HolbuildBuildExec.retained_log_reference
-    (SOME (HolbuildBuildExec.RetainedLog "$synthetic_large_goal_log"));
+  HolbuildBuildExecTheoryCache.retained_log_reference
+    (SOME (HolbuildBuildExecTheoryCache.RetainedLog "$synthetic_large_goal_log"));
 val _ = require_substring "instrumented log warning: log is " log_reference;
 val _ = require_substring "do not read the whole log" log_reference;
 val _ = require_substring "only read targeted ranges if explicitly needed" log_reference;

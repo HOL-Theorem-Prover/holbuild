@@ -141,7 +141,7 @@ val _ = write_text source "valid cache blob\n";
 val _ = assert "could not seed the theory output"
   (HolbuildFSCacheBackend.publish_blob cache {hash = hash, src = source} = HolbuildCacheBackend.Published);
 fun manifest timeout =
-  HolbuildBuildExec.cache_manifest_text
+  HolbuildBuildExecTheoryCache.cache_manifest_text
     {input_key = key, sig_hash = hash, sml_hash = hash, dat_hash = hash,
      trace_hash = NONE, extra_hashes = [], parents = ["bool"], mldeps = [],
      proof_timeout = timeout};

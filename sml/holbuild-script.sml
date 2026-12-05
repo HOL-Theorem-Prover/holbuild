@@ -155,7 +155,6 @@ use "sml/exec/build_exec_shared_checkpoints.sml";
 use "sml/exec/build_exec_worker_run.sml";
 use "sml/exec/build_exec_worker_modules.sml";
 use "sml/exec/build_exec_worker_action.sml";
-use "sml/exec/build_exec.sml";
 use "sml/proof_ir_types.sml";
 use "sml/cli/watch.sml";
 use "sml/remote/remote_exec.sml";

@@ -173,7 +173,7 @@ fun theory_manifest timeout =
 val blob = {sha256 = digest, size = Int.toString (size text)};
 fun seed node manifest = RC.write_text (stored node "ac" theory_ac) (RC.metadata_text manifest [blob]);
 fun manifest_at node = #manifest (RC.metadata_manifest (HolbuildFileUtil.read_text (stored node "ac" theory_ac)));
-fun timed manifest = HolbuildBuildExec.manifest_timeout_satisfies false (SOME 10.0) manifest;
+fun timed manifest = HolbuildBuildExecTheoryCache.manifest_timeout_satisfies false (SOME 10.0) manifest;
 val _ = seed first (theory_manifest "none");
 val _ = seed second (theory_manifest "none");
 val _ = seed third (theory_manifest "10.0");
@@ -229,7 +229,7 @@ val _ = HolbuildFileUtil.remove_file (stored q1 "ac" theory_ac);
    required, on whichever thread copies it. *)
 val local_root = dir ^ "/local-cache";
 val _ = List.app (fn node => RC.write_text (stored node "cas" digest) text) (RC.ranked_urls quad digest);
-fun copy () = HolbuildBuildExec.copy_remote_cache_entry local_root (RC.base_url quad) theory_key;
+fun copy () = HolbuildBuildExecTheoryCache.copy_remote_cache_entry local_root (RC.base_url quad) theory_key;
 val _ = assert "a client reads a key no batch reported done as optional"
   (asked_during copy = (false, [["GET"], [], [], []]));
 (* The blobs a found entry names are read as required, as the entry can
@@ -237,11 +237,11 @@ val _ = assert "a client reads a key no batch reported done as optional"
 val _ = seed q1 (theory_manifest "10.0");
 val _ = List.app (fn node => HolbuildFileUtil.remove_file (stored node "cas" digest)) (List.take (RC.ranked_urls quad digest, 3));
 val _ = assert "a client restores an entry whose blob only the last node holds"
-  (HolbuildBuildExec.copy_remote_cache_entry (dir ^ "/local-cache-2") (RC.base_url quad) theory_key andalso
+  (HolbuildBuildExecTheoryCache.copy_remote_cache_entry (dir ^ "/local-cache-2") (RC.base_url quad) theory_key andalso
    HolbuildCache.get_action (dir ^ "/local-cache-2") theory_key = SOME (theory_manifest "10.0"));
 val _ = HolbuildFileUtil.remove_file (stored q1 "ac" theory_ac);
 val _ = List.app (fn node => RC.write_text (stored node "cas" digest) text) (RC.ranked_urls quad digest);
-val _ = HolbuildBuildExec.expect_remote_entry theory_key;
+val _ = HolbuildBuildExecTheoryCache.expect_remote_entry theory_key;
 val _ = assert "a client reads a key a batch reported done as required"
   (#1 (asked_during copy) andalso
    HolbuildCache.get_action local_root theory_key = SOME (theory_manifest "10.0"));
@@ -250,7 +250,7 @@ val _ = assert "a client reads a key a batch reported done as required"
 val blob_nodes = RC.ranked_urls quad digest;
 val _ = List.app (fn node => HolbuildFileUtil.remove_file (stored node "cas" digest)) (List.take (blob_nodes, 3));
 val placed = dir ^ "/placed-blob";
-val _ = HolbuildBuildExec.place_shared_blob quad (dir ^ "/shared-store") "family"
+val _ = HolbuildBuildExecSharedCheckpoints.place_shared_blob quad (dir ^ "/shared-store") "family"
           {sha = digest, dst = placed, save = false};
 val _ = assert "a shared blob only the last node holds is placed" (HolbuildFileUtil.read_text placed = text);
 val _ = HolbuildFileUtil.remove_file (stored q4 "ac" theory_ac);
@@ -295,7 +295,7 @@ val _ = seed first (theory_manifest "10.0");
 val _ = seed second (theory_manifest "none");
 val _ = seed third (theory_manifest "2.5");
 val _ = RC.remember_blob replicas blob;
-fun publish_timed () = HolbuildBuildExec.put_remote_theory_action replicas CB.PutIfAbsentOrSame
+fun publish_timed () = HolbuildBuildExecTheoryCache.put_remote_theory_action replicas CB.PutIfAbsentOrSame
   {key = theory_key, text = theory_manifest "10.0"};
 val _ = assert "strict primary repairs weaker secondary" (publish_timed () = CB.AlreadyPresent);
 val _ = assert "weak secondary strengthened" (manifest_at second = theory_manifest "10.0");
@@ -334,7 +334,7 @@ fun other_dat_manifest timeout =
      "proof-timeout=" ^ timeout, "load-metadata-v1",
      "blob sig " ^ digest, "blob sml " ^ digest, "blob dat " ^ other_dat, ""];
 fun publish_worker () =
-  #1 (HolbuildBuildExec.publish_theory_action true replicas (RC.get_action replicas theory_key)
+  #1 (HolbuildBuildExecTheoryCache.publish_theory_action true replicas (RC.get_action replicas theory_key)
         {key = theory_key, text = theory_manifest "10.0"});
 val _ = seed first (theory_manifest "10.0");
 val _ = seed second (other_dat_manifest "none");
@@ -419,7 +419,7 @@ fun hydrate_case name run expected revalidations =
     val local_root = dir ^ "/hydrate-" ^ env "RING_TRANSPORT" ^ "-" ^ name
     val log = control one "no-cache-gets"
     val _ = HolbuildFileUtil.remove_file log
-    val hydrated = run (fn () => HolbuildBuildExec.hydrate_remote_cache_key_using timed local_root theory_key)
+    val hydrated = run (fn () => HolbuildBuildExecTheoryCache.hydrate_remote_cache_key_using timed local_root theory_key)
   in
     assert (name ^ ": hydration") (hydrated = expected);
     assert (name ^ ": local action")

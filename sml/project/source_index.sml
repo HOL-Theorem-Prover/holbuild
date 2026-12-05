@@ -704,7 +704,7 @@ fun discover_package scans package =
           NONE => []
         | SOME root =>
             (* Under the project lock the root is current
-               (HolbuildBuildExec.reset_extra_output_roots); outside it,
+               (HolbuildBuildExecBase.reset_extra_output_roots); outside it,
                one that isn't is as good as empty. *)
             if not (extra_output_root_current package root) then []
             else

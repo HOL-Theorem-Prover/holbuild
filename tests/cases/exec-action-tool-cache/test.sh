@@ -511,7 +511,7 @@ cat > "$tmpdir/fallback.sml" <<'SML'
 val _ = OS.FileSys.chDir (valOf (OS.Process.getEnv "HOLBUILD_ROOT"));
 use "sml/holbuild-script.sml";
 val _ =
-  if HolbuildBuildExec.tool_cache_deps_keys "spec-key" NONE = ("spec-key", NONE) then ()
+  if HolbuildBuildExecWorkerModules.tool_cache_deps_keys "spec-key" NONE = ("spec-key", NONE) then ()
   else raise Fail "tool cache did not fall back to the spec key";
 SML
 "${HOLBUILD_POLY:-poly}" --script "$tmpdir/fallback.sml" > "$tmpdir/fallback.log" 2>&1 ||

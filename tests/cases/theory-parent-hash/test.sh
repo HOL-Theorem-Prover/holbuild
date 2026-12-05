@@ -48,7 +48,7 @@ val crafted_dat =
      "(\"Dup\" . \"", hash_dup_second, "\") ",
      "noise after"]
 
-val hashes = HolbuildBuildExec.parse_dat_parent_hashes crafted_dat
+val hashes = HolbuildBuildExecTheoryActions.parse_dat_parent_hashes crafted_dat
 fun recorded name = Binarymap.peek (hashes, name)
 
 val _ = assert "A hash was not parsed" (recorded "A" = SOME hash_a)
@@ -61,9 +61,9 @@ val _ = assert "unexpected parser map size" (Binarymap.numItems hashes = 3)
 val cache = valOf (OS.Process.getEnv "HOLBUILD_CACHE")
 val ready = valOf (OS.Process.getEnv "HOLBUILD_TEST_LOCK_READY")
 val key = String.implode (List.tabulate (64, fn _ => #"a"))
-val _ = HolbuildBuildExec.write_text ready "ready"
+val _ = HolbuildBuildExecBase.write_text ready "ready"
 val _ = assert "busy publisher left the rejected manifest behind"
-  (HolbuildBuildExec.drop_cache_manifest_if_unchanged cache key "rejected\n")
+  (HolbuildBuildExecTheoryCache.drop_cache_manifest_if_unchanged cache key "rejected\n")
 
 val _ = print "parent-hash parser unit tests passed\n"
 SML
