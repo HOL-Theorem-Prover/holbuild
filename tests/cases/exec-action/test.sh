@@ -397,7 +397,7 @@ worker b "$spec_b"
 expect b 0 "status=built"
 cmp "$tmpdir/dep.dat" "$tmpdir/worker-b/blobs/$dep_dat"
 require_grep '^wall-ms=[0-9][0-9]*$' "$tmpdir/b.result"
-for phase in hydrate hydfiles hyddeps hydcheck hydinst hydstale hydmisfit analyse hol check holload holscript holexport holleaves holtactics; do
+for phase in hydrate hydclaim hydsetup hydfiles hyddeps hydcheck hydinst hydstale hydmisfit hydsave cutoff cutofflocal cutoffremote cutoffdone cutoffpair analyse hol check holload holscript holexport holleaves holtactics; do
   grep -qE "^phase-ms=(.*,)?$phase:[0-9]+(,|\$)" "$tmpdir/b.result" || {
     echo "b's record lacks phase $phase:" >&2; cat "$tmpdir/b.result" >&2; exit 1; }
 done
