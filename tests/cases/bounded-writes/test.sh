@@ -20,7 +20,7 @@ command -v strace > /dev/null || { echo "strace is required" >&2; exit 1; }
 tmpdir=$(make_temp_dir)
 cleanup() { rm -rf "$tmpdir"; }
 trap cleanup EXIT
-mkdir -p "$tmpdir"/out/{build-exec,build-exec-atomic,stat-cache,remote-cache,blob,zstd} "$tmpdir/cache"
+mkdir -p "$tmpdir"/out/{file-util,remote-cache,blob,zstd} "$tmpdir/cache"
 
 python3 - "$SCRIPT_DIR/../../fixtures" "$tmpdir" <<'PY'
 import os
@@ -48,9 +48,8 @@ fun fail message = (TextIO.output (TextIO.stdErr, message ^ "\n");
 
 val text = CharVector.tabulate (3 * 1048576 + 17, fn i => Char.chr (97 + i mod 26))
 val _ = HolbuildBuildExecBase.write_text (path "out/build-exec/file") text
-val _ = HolbuildBuildExecScheduling.write_text_atomic (path "out/build-exec-atomic/file") text
 val _ =
-  let val output = path "out/stat-cache/file"
+  let val output = path "out/file-util/file"
   in
     HolbuildFileUtil.write_text_atomic output text;
     if HolbuildFileUtil.read_text output = text then ()
@@ -60,7 +59,7 @@ val _ = HolbuildRemoteCache.write_text (path "out/remote-cache/file") text
 val _ = List.app (fn name =>
           if HolbuildBuildExecBase.read_text (path ("out/" ^ name ^ "/file")) = text then ()
           else fail (name ^ " wrote different text"))
-        ["build-exec", "build-exec-atomic", "stat-cache", "remote-cache"]
+        ["build-exec", "remote-cache"]
 
 (* Without libcrypto, fetch_blob links a blob this size instead of copying it. *)
 val _ = if HolbuildHash.uses_libcrypto () then ()
@@ -115,7 +114,7 @@ for line in open(log):
     largest[group] = max(largest.get(group, 0), size)
     written[group] = written.get(group, 0) + size
 failed = False
-for group in ["build-exec", "build-exec-atomic", "stat-cache", "remote-cache", "blob", "zstd"]:
+for group in ["build-exec", "file-util", "remote-cache", "blob", "zstd"]:
     if written.get(group, 0) < 3 << 20:
         print(f"{group}: traced only {written.get(group, 0)} bytes of writes", file=sys.stderr)
         failed = True

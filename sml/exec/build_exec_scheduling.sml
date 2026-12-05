@@ -1347,22 +1347,6 @@ fun build_parallel is_settled is_failed dat_hash_cache status options tc project
   end
 end
 
-fun write_text_atomic path text =
-  let
-    val tmp = path ^ ".tmp"
-    val out = TextIO.openOut tmp
-      handle e => raise Base.Error ("could not write " ^ tmp ^ ": " ^ General.exnMessage e)
-    fun close () = TextIO.closeOut out handle _ => ()
-    fun remove_tmp () = OS.FileSys.remove tmp handle _ => ()
-  in
-    (HolbuildBoundedOutput.text (out, text);
-     TextIO.closeOut out;
-     OS.FileSys.rename {old = tmp, new = path}
-       handle e => (remove_tmp ();
-                    raise Base.Error ("could not replace " ^ path ^ ": " ^ General.exnMessage e)))
-    handle e => (close (); remove_tmp (); raise e)
-  end
-
 fun dump_key_label key =
   String.translate (fn #"\000" => "\\0" | c => str c) key
 
@@ -1407,7 +1391,7 @@ fun dump_keys_if_requested config_lines_for_node toolchain_key plan keys =
                    (HolbuildBuildPlan.selected_nodes plan))
           val text = String.concat (map (fn (_, line) => line ^ "\n") rows)
         in
-          write_text_atomic path text
+          Base.write_text path text
         end
 
 (* A node whose metadata already records its input key is most likely up to

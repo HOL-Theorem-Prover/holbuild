@@ -468,8 +468,7 @@ fun stage_deps_heap ({store, heap_key, deps_key, deps_loaded, base_state, module
                    val text = sha ^ " " ^ LargeInt.toString (Time.toSeconds (Time.now ())) ^ "\n"
                  in
                    Base.rename_replace {old = tmp, new = file};
-                   Base.ensure_parent marker;
-                   Scheduling.write_text_atomic marker text;
+                   Base.write_text marker text;
                    SOME ({file = file, sha = sha}, fn () => Base.remove_file marker)
                  end
                else NONE)

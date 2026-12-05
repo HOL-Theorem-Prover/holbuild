@@ -36,13 +36,7 @@ fun detail_time_phase name f =
   if HolbuildToolchain.timing_detail_at 1 then HolbuildToolchain.time_phase name f
   else f ()
 
-fun has_suffix suffix s =
-  let
-    val n = size s
-    val m = size suffix
-  in
-    n >= m andalso String.substring(s, n - m, m) = suffix
-  end
+val has_suffix = HolbuildFileUtil.has_suffix
 
 val ensure_dir = HolbuildFileUtil.ensure_dir
 val ensure_parent = HolbuildFileUtil.ensure_parent
@@ -89,18 +83,7 @@ fun link_or_copy_file src dst =
    else Posix.FileSys.link {old = src, new = dst}
    handle OS.SysErr _ => copy_binary src dst)
 
-fun read_text path =
-  let
-    val input = TextIO.openIn path
-    (* inputAll can exhaust Poly/ML 5.9.2's small initial heap on a
-       multi-megabyte artifact; use the plan-record reader's chunk size. *)
-    fun loop pieces =
-      case TextIO.inputN (input, 65536) of
-          "" => String.concat (rev pieces)
-        | piece => loop (piece :: pieces)
-  in loop [] before TextIO.closeIn input
-     handle e => (TextIO.closeIn input; raise e)
-  end
+val read_text = HolbuildFileUtil.read_text
 
 (* Doubling keeps the total copied prefix length linear. *)
 fun read_prefix enough path =
@@ -117,18 +100,8 @@ fun read_prefix enough path =
   end
 
 fun write_text path text =
-  let
-    val _ = ensure_parent path
-    val tmp = temp_near path
-    val output = TextIO.openOut tmp
-      handle e => raise Error ("could not write " ^ path ^ ": " ^ General.exnMessage e)
-    fun close_output () = TextIO.closeOut output handle _ => ()
-  in
-    (HolbuildBoundedOutput.text (output, text);
-     TextIO.closeOut output;
-     rename_replace {old = tmp, new = path})
-    handle e => (close_output (); remove_file tmp; raise e)
-  end
+  (ensure_parent path; HolbuildFileUtil.write_text_atomic path text)
+  handle e => raise Error ("could not write " ^ path ^ ": " ^ General.exnMessage e)
 
 fun replace_all needle replacement text =
   let
@@ -1093,7 +1066,7 @@ fun reset_extra_output_roots project graph =
                    raise Error ("could not empty the extra-output directory " ^ root)
                  else ();
                  drop_extra_output_records project [name];
-                 HolbuildGenerators.ensure_dir root;
+                 ensure_dir root;
                  write_text (HolbuildSourceIndex.extra_output_root_marker root)
                    (HolbuildSourceIndex.extra_output_root_identity package);
                  SOME name
