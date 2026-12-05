@@ -85,6 +85,7 @@ use "sml/core/process_group.sml";
 use "sml/core/remove_tree.sml";
 use "sml/core/file_util.sml";
 use "sml/core/kv_codec.sml";
+use "sml/core/sync_set.sml";
 use "sml/core/stat_cache.sml";
 use "sml/core/module_verification.sml";
 use "sml/version.sml";

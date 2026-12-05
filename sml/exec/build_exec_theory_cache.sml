@@ -709,80 +709,37 @@ fun remote_cache_source_with_action remote key manifest : HolbuildCacheTransfer.
   {get_action = fn requested => if requested = key then SOME manifest else HolbuildRemoteCache.get_action remote requested,
    fetch_blob = fn request => HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.fetch_blob remote request)}
 
-val remote_copied_keys = ref (Redblackset.empty String.compare)
-val remote_copied_mutex = Mutex.mutex ()
-
-fun note_remote_copy key =
-  (Mutex.lock remote_copied_mutex;
-   remote_copied_keys := Redblackset.add (!remote_copied_keys, key);
-   Mutex.unlock remote_copied_mutex)
-
-fun copied_from_remote key =
-  (Mutex.lock remote_copied_mutex;
-   Redblackset.member (!remote_copied_keys, key)
-   before Mutex.unlock remote_copied_mutex)
+val remote_copied_keys = HolbuildSyncSet.create ()
+val note_remote_copy = HolbuildSyncSet.add remote_copied_keys
+val copied_from_remote = HolbuildSyncSet.member remote_copied_keys
 
 (* The keys of the actions a remote batch this process follows reported
    done: their entries must be in the remote cache, maybe on the finishing
    worker's node only, so they are read as required (HolbuildRemoteCache.
    required).  Kept here, as the threads that restore or prefetch them don't
    carry the caller's intent. *)
-val expected_remote_keys = ref (Redblackset.empty String.compare)
 val expected_remote_mutex = Mutex.mutex ()
-
-fun expect_remote_entry key =
-  (Mutex.lock expected_remote_mutex;
-   expected_remote_keys := Redblackset.add (!expected_remote_keys, key);
-   Mutex.unlock expected_remote_mutex)
-
-fun remote_entry_expected key =
-  (Mutex.lock expected_remote_mutex;
-   Redblackset.member (!expected_remote_keys, key)
-   before Mutex.unlock expected_remote_mutex)
+val expected_remote_keys = HolbuildSyncSet.create_with_mutex expected_remote_mutex
+val expect_remote_entry = HolbuildSyncSet.add expected_remote_keys
+val remote_entry_expected = HolbuildSyncSet.member expected_remote_keys
 
 (* The input keys of the check-only theories this process found to pass:
    those a remote batch it follows reported done, which left no entry to
    restore, and those a check passed here without building, which wrote
    nothing for a later export to find. *)
-val checked_verdict_keys = ref (Redblackset.empty String.compare)
-
-fun note_checked_verdict key =
-  (Mutex.lock expected_remote_mutex;
-   checked_verdict_keys := Redblackset.add (!checked_verdict_keys, key);
-   Mutex.unlock expected_remote_mutex)
-
-fun checked_verdict key =
-  (Mutex.lock expected_remote_mutex;
-   Redblackset.member (!checked_verdict_keys, key)
-   before Mutex.unlock expected_remote_mutex)
-
-fun forget_checked_verdicts () =
-  (Mutex.lock expected_remote_mutex;
-   checked_verdict_keys := Redblackset.empty String.compare;
-   Mutex.unlock expected_remote_mutex)
+val checked_verdict_keys = HolbuildSyncSet.create_with_mutex expected_remote_mutex
+val note_checked_verdict = HolbuildSyncSet.add checked_verdict_keys
+val checked_verdict = HolbuildSyncSet.member checked_verdict_keys
+fun forget_checked_verdicts () = HolbuildSyncSet.clear checked_verdict_keys
 
 (* The keys of the theories build workers are restoring or building.  A
    prefetch asks before it puts an entry into the local cache, under the
    action publication lock, the lock a restore drops an entry not fitting
    its parents under: a dropped entry put back by a prefetch still in flight
    would stand in the way of the copy the restore takes instead. *)
-val demand_keys = ref (Redblackset.empty String.compare)
-val demand_keys_mutex = Mutex.mutex ()
-
-fun demand_owns key =
-  (Mutex.lock demand_keys_mutex;
-   Redblackset.member (!demand_keys, key)
-   before Mutex.unlock demand_keys_mutex)
-
-fun with_demand_key key f =
-  let
-    fun update g = (Mutex.lock demand_keys_mutex; demand_keys := g (!demand_keys); Mutex.unlock demand_keys_mutex)
-    fun release () =
-      update (fn keys => if Redblackset.member (keys, key) then Redblackset.delete (keys, key) else keys)
-  in
-    update (fn keys => Redblackset.add (keys, key));
-    (f () before release ()) handle e => (release (); raise e)
-  end
+val demand_keys = HolbuildSyncSet.create ()
+val demand_owns = HolbuildSyncSet.member demand_keys
+fun with_demand_key key f = HolbuildSyncSet.with_member demand_keys key f
 
 (* A remote miss or skipped put returns false. Errors on unusable entries propagate. *)
 fun copy_remote_cache_entry_with preferred fits usable root remote key =
