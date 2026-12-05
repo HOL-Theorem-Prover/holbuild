@@ -788,18 +788,20 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
             let
               val records = (case light of SOME {records, ...} => [records] | NONE => []) @ [!resident]
               val snapshots = map Inputs.Resident.snapshot records
-              val {dat_hash, file_hashes} = Run.resident_hashes snapshots
               val disk_manifest = ref false
-              val manifest = Inputs.resident_manifests root (Inputs.theory_spec_deps spec) snapshots
-              fun known_manifest path =
-                case manifest path of
-                    NONE => (disk_manifest := true; NONE)
-                  | lines => lines
-              val cutoff =
-                Run.spec_early_cutoff_with
-                  {dat_hash = dat_hash, file_hashes = file_hashes,
-                   skip_loaded = {base_loaded = !base_loaded, follow = true, known_manifest = known_manifest}}
-                  root spec
+              val cutoff = phase "cutofflocal" (fn () =>
+                let
+                  val manifest = Inputs.resident_manifests root (Inputs.theory_spec_deps spec) snapshots
+                  fun known_manifest path =
+                    case manifest path of
+                        NONE => (disk_manifest := true; NONE)
+                      | lines => lines
+                in
+                  Run.spec_early_cutoff_with
+                    {dep_hashes = Run.resident_hashes snapshots,
+                     skip_loaded = {base_loaded = !base_loaded, follow = true, known_manifest = known_manifest}}
+                    root spec
+                end)
               val cutoff_inputs =
                 if !disk_manifest then NONE
                 else Option.map (fn {deps_key, ...} => (deps_key, snapshots)) cutoff
@@ -813,17 +815,30 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                 let val entry = HolbuildRemoteCache.get_action remote pair_key
                 in earlier := (fn () => entry) end
                 handle e => earlier := (fn () => raise e)
+              val done_ms = ref NONE and pair_ms = ref NONE
+              fun timed took f =
+                let val t0 = Time.now ()
+                    fun record () = took := SOME (Time.toMilliseconds (Time.- (Time.now (), t0)))
+                in (f () before record ()) handle e => (record (); raise e) end
+              fun record_lookups () =
+                phases := List.mapPartial (fn (name, took) => Option.map (fn ms => (name, ms)) (!took))
+                                          [("cutoffdone", done_ms), ("cutoffpair", pair_ms)] @ !phases
               val _ =
                 if forced then ()
                 else
-                  ProofSetup.parallel_all 2 (fn look_up => look_up ())
-                    [fn () => done := Inputs.action_already_done known remote root spec,
-                     fn () => Option.app look_up_earlier cutoff]
+                  ((phase "cutoffremote" (fn () =>
+                      ProofSetup.parallel_all 2 (fn look_up => look_up ())
+                        [fn () => timed done_ms (fn () => done := Inputs.action_already_done known remote root spec),
+                         fn () => Option.app (fn c => timed pair_ms (fn () => look_up_earlier c)) cutoff])
+                    handle e => (record_lookups (); raise e));
+                   record_lookups ())
               val alias = not (#check_only spec) andalso not (Option.isSome light)
             in
               (* A failed pair lookup raises here, as it did inside
                  reuse_earlier_build, whose handler covers only its last case. *)
-              (!done orelse (not forced andalso Run.reuse_earlier_build known remote root spec {alias = alias} (!earlier ())),
+              (!done orelse
+               (not forced andalso
+                phase "cutoffreuse" (fn () => Run.reuse_earlier_build known remote root spec {alias = alias} (!earlier ()))),
                cutoff, !earlier)
             end)
         (* After a light hydrate's install, which empties the action's own
@@ -925,14 +940,11 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                   val _ = Inputs.hydrate_action_root remote root (!resident) spec (Inputs.Install hints)
                   val installed = Inputs.Resident.snapshot (!resident)
                   fun recompute () =
-                    let val {dat_hash, file_hashes} = Run.resident_hashes [installed]
-                    in
-                      Option.map #deps_key (Run.spec_early_cutoff_with
-                        {dat_hash = dat_hash, file_hashes = file_hashes,
-                         skip_loaded = {base_loaded = !base_loaded, follow = true,
-                           known_manifest = Inputs.resident_manifests root (Inputs.theory_spec_deps spec) [installed]}}
-                        root spec)
-                    end
+                    Option.map #deps_key (Run.spec_early_cutoff_with
+                      {dep_hashes = Run.resident_hashes [installed],
+                       skip_loaded = {base_loaded = !base_loaded, follow = true,
+                         known_manifest = Inputs.resident_manifests root (Inputs.theory_spec_deps spec) [installed]}}
+                      root spec)
                   fun same_context () =
                     (* With no disk manifest reads, the context is a function
                        of the spec, base modules and these output hashes. *)
@@ -1687,7 +1699,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
              handle e => (phases := ("finalswait", !finals_waited) :: !phases; raise e);
              phases := ("finalswait", !finals_waited) :: ("outlined", LargeInt.fromInt (length (!outlined))) :: !phases;
              Run.spec_early_cutoff_with
-               {dat_hash = hash_of, file_hashes = map hash_of,
+               {dep_hashes = Run.dep_hashes_with hash_of hash_of,
                 skip_loaded = {base_loaded = !base_loaded, follow = false, known_manifest = fn _ => NONE}}
                root spec)
         fun continue_ahead () =
@@ -1698,7 +1710,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                wait_until poll Modules.ahead_poll_interval;
                (* The late parents' manifests in the root are stand-ins. *)
                Run.spec_early_cutoff_with
-                 {dat_hash = hash_of, file_hashes = map hash_of,
+                 {dep_hashes = Run.dep_hashes_with hash_of hash_of,
                   skip_loaded = {base_loaded = !base_loaded, follow = false, known_manifest = fn _ => NONE}}
                  root spec)
             val built_action =

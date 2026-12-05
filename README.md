@@ -2193,15 +2193,25 @@ with no `log` (a spec rejected before any HOL ran, say) gives its message in
 For a run, `input-key` is its run key and `built` means it ran.
 `phase-ms` gives the wall time of each phase that ran, in order: `cap` (the
 cache cap sweep), `spec`, `toolchain`, `hydrate` (sources, libraries and
-dependencies; its steps follow it, and are part of it: `hydfiles` the
-sources and libraries, `hyddeps` restoring the dependencies, `hydcheck`
-checking the dependencies already in the action root (with loading and
-saving the record of their cache manifests' stats), `hydinst` removing and
+dependencies; its steps follow it, and are part of it: `hydclaim` checking
+that no two items of the spec write the same file, `hydsetup` starting the
+action root's records and placing scratch inputs, `hydconflict` (light
+hydrate) removing kept entries in the way of files it writes, `hydfiles` the
+sources and libraries, `hyddeps` restoring the dependencies, which
+includes `hydcheck` checking the dependencies already in the action root
+(with loading the record of their cache manifests' stats), and on a light
+hydrate `hydforget` dropping the stale ones' records and `hydlight`
+recording the stale ones from the cache, `hydsave` saving the action root's
+records, `hydstatsave` saving the stat record, `hydinst` removing and
 installing the ones that fail the check, `hydstale` probing the remote cache
 for stale dependency copies, `hydmisfit` checking the dependencies against
 their parents; two of them are counts, not times: `hydstatn` the cache
 manifests trusted on their recorded stat, `hydinstn` the dependencies the
-check sent to `hydinst`), `cutoff` (whether an earlier build stands), `analyse`
+check sent to `hydinst`), `cutoff` (whether an earlier build stands; its steps: `cutofflocal`
+computing the dependency context key, `cutoffremote` the remote lookups, of
+which `cutoffdone` (whether the action is already done) and `cutoffpair`
+(the earlier build's entry, when there is a key to look up) run in parallel, so they overlap rather than add
+up to it, and `cutoffreuse` taking the earlier build), `analyse`
 (the script's proof steps and checkpoints; when the spec takes both, the scan
 starts with the `cutoff` lookups and `analyse` is the wait for it after them
 plus the checkpoint plan built from it, while `analyserun` is the scan's own
