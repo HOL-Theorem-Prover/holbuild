@@ -316,9 +316,9 @@ def main() -> None:
                         drain.stop.wait(CLAIM_RETRY_SECONDS)
                     continue
             started = time.monotonic()
-            claim = client.claim_reporting(coordinator, tiers, args.name, args.claim_wait_seconds, phases)
-            if not isinstance(claim, dict):
-                waited_out = claim is None and time.monotonic() - started >= args.claim_wait_seconds
+            claim = coordinator.claim(tiers, args.name, args.claim_wait_seconds, phases)
+            if claim.action is None:
+                waited_out = claim.timed_out and time.monotonic() - started >= args.claim_wait_seconds
                 protect_first = False
                 with phases.timed("lease"):
                     unprotect()
@@ -338,7 +338,7 @@ def main() -> None:
                 releases = replace(releases, remote_cache=",".join(nodes))
             try:
                 unavailable = runner.run_one(
-                    coordinator, args, releases, protection, claim, phases, claimed=started, reaper=reaper
+                    coordinator, args, releases, protection, claim.action, phases, claimed=started, reaper=reaper
                 )
             except Exception as error:  # noqa: BLE001
                 print(f"action failed in the worker: {error}", file=sys.stderr)

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from remote_exec.worker import client
-from remote_exec.worker.client import Coordinator, claim_reporting
+from remote_exec.worker.client import ClaimResult, Coordinator
 from remote_exec.worker.telemetry import HostTelemetry, Phases
 from worker_host import GIB, Host
 from worker_server import RECORD, Server
@@ -14,9 +14,9 @@ from worker_server import RECORD, Server
 def test_a_claim_that_finds_nothing_tells_whether_the_host_is_one_claims_fill_after_spot(server: Server) -> None:
     coordinator = Coordinator(server.url, "w")
     server.spilled = True
-    assert coordinator.claim(["high", "standard"], "w", 0, {}) is None and coordinator.spilled
+    assert coordinator.claim(["high", "standard"], "w", 0, Phases()).timed_out and coordinator.spilled
     server.spilled = False
-    assert coordinator.claim(["high", "standard"], "w", 0, {}) is None and not coordinator.spilled
+    assert coordinator.claim(["high", "standard"], "w", 0, Phases()).timed_out and not coordinator.spilled
 
 
 def test_retries_completion_during_coordinator_restart(server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -63,21 +63,24 @@ def test_a_result_the_coordinator_turns_down_is_not_reported_again(
 
 
 def test_claim_asks_the_coordinator_to_wait(server: Server) -> None:
-    assert Coordinator(server.url, "w").claim(["standard", "high"], "w", 20, {"hol": 1.5}) is None
+    phases = Phases()
+    report = phases.take() | {"hol": 1.5}
+    phases.add("hol", 1.5)
+    assert Coordinator(server.url, "w").claim(["standard", "high"], "w", 20, phases).timed_out
     assert server.claims == [{
-        "tier": "standard", "also_claim": ["high"], "worker": "w", "wait_s": 20, "phases": {"hol": 1.5}, "host": None,
+        "tier": "standard", "also_claim": ["high"], "worker": "w", "wait_s": 20, "phases": report, "host": None,
     }]
 
 
-def test_coordinator_redirects_are_not_followed(server: Server) -> None:
-    with pytest.raises(RuntimeError, match="claim answered 303"):
-        Coordinator(server.url + "/moved", "w").claim(["standard"], "w", 0, {})
+def test_coordinator_redirects_are_not_followed(server: Server, capsys: pytest.CaptureFixture[str]) -> None:
+    assert Coordinator(server.url + "/moved", "w").claim(["standard"], "w", 0, Phases()) == ClaimResult()
+    assert "claim answered 303" in capsys.readouterr().err
 
 
 def test_claims_and_heartbeats_carry_the_host_report(telemetry: tuple[HostTelemetry, Path], server: Server) -> None:
     reporter, _ = telemetry
     coordinator = Coordinator(server.url, "w", reporter)
-    assert coordinator.claim(["standard"], "w", 0, {}) is None
+    assert coordinator.claim(["standard"], "w", 0, Phases()).timed_out
     assert coordinator.heartbeat("t")
     claimed, beat = server.claims[0]["host"], server.heartbeats[0]["host"]
     assert isinstance(claimed, dict) and isinstance(beat, dict)
@@ -105,7 +108,7 @@ def test_only_the_host_id_and_rank_while_an_admission_holds_the_lock_or_the_host
 
 def test_a_worker_without_telemetry_sends_no_host(server: Server) -> None:
     coordinator = Coordinator(server.url, "w")
-    assert coordinator.claim(["standard"], "w", 0, {}) is None
+    assert coordinator.claim(["standard"], "w", 0, Phases()).timed_out
     assert coordinator.heartbeat("t")
     assert server.claims[0]["host"] is None and server.heartbeats[0]["host"] is None
 
@@ -122,5 +125,5 @@ def test_reported_phases_start_again_once_the_coordinator_answered_the_claim(
     monkeypatch.setattr(Coordinator, "post", post)
     phases = Phases()
     phases.add("hol", 2.0)
-    assert claim_reporting(Coordinator("http://127.0.0.1:9", "w"), ["standard"], "w", 0, phases) is False
+    assert Coordinator("http://127.0.0.1:9", "w").claim(["standard"], "w", 0, phases) == ClaimResult()
     assert phases.take()["hol"] == kept
