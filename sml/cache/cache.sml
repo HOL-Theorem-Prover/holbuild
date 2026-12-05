@@ -2,16 +2,12 @@ structure HolbuildCache =
 struct
 
 structure Path = OS.Path
+structure File = HolbuildFileUtil
 structure FS = OS.FileSys
 
 exception Error of string
 
 val default_retention_days = 7
-
-fun has_prefix prefix s =
-  size s >= size prefix andalso String.substring(s, 0, size prefix) = prefix
-
-val path_exists = HolbuildFileUtil.path_exists
 
 fun filesystem_cache root = HolbuildFSCacheBackend.filesystem root
 
@@ -56,7 +52,7 @@ fun publish_blob root request = HolbuildFSCacheBackend.publish_blob (filesystem_
 fun link_or_copy request = HolbuildFSCacheBackend.link_or_copy request
 
 fun children dir =
-  if not (path_exists dir) then []
+  if not (File.path_exists dir) then []
   else
     let
       val stream = FS.openDir dir
@@ -73,7 +69,6 @@ fun children dir =
     end
 
 fun is_link path = FS.isLink path handle OS.SysErr _ => false
-val is_dir = HolbuildFileUtil.is_dir
 
 fun missing_entry (OS.SysErr (_, SOME err)) = err = Posix.Error.noent
   | missing_entry _ = false
@@ -102,7 +97,7 @@ fun check_safe path =
     raise Error ("refusing to remove unsafe cache path: " ^ path)
   else ()
 
-fun is_dir_entry path = not (is_link path) andalso is_dir path
+fun is_dir_entry path = not (is_link path) andalso File.is_dir path
 
 (* Regular files and symlinks, which include every blob, are unlinked
    in-process, since spawning a process per entry dominated GC time on large
@@ -314,14 +309,14 @@ fun remove_obsolete_action_lock_dirs cutoff dir gc_lock_path mark_drained clear_
            removal. If the process stops between that flush and the next
            marker write, a surviving flat lock must still be scanned later. *)
         val _ = if drained then clear_marker () else ()
-        val paths = List.filter (fn path => has_prefix "action-" (Path.file path)) (children dir)
+        val paths = List.filter (fn path => File.has_prefix "action-" (Path.file path)) (children dir)
         fun step (path, (removed, survived)) =
           if is_regular_entry path then
             if HolbuildFileLock.remove_unheld {path = path} then
               ((removed + 1, survived), true)
             else
               ((removed, survived orelse entry_exists path), false)
-          else if is_dir path andalso stale cutoff path then
+          else if File.is_dir path andalso stale cutoff path then
             (defer_tree path; ((removed + 1, survived), true))
           else
             ((removed, survived orelse entry_exists path), false)
@@ -414,7 +409,7 @@ fun gc_lock_owner () =
      "started=" ^ Time.toString (Time.now ())]
 
 fun current_gc_lock_owner lock =
-  SOME (HolbuildFileLock.read_text (gc_lock_owner_path lock)) handle _ => NONE
+  SOME (File.read_text (gc_lock_owner_path lock)) handle _ => NONE
 
 fun unavailable_gc_lock_owner () =
   HolbuildKVCodec.render
@@ -435,7 +430,7 @@ fun try_acquire_lock root =
         SOME lock =>
           (* The owner note only names the holder in errors; a locks/ directory
              that refuses new names must not stop GC. *)
-          ((HolbuildFileLock.write_text (gc_lock_owner_path lock_path) (gc_lock_owner ())
+          ((File.write_text (gc_lock_owner_path lock_path) (gc_lock_owner ())
             handle IO.Io _ => () | OS.SysErr _ => ());
            SOME (GcLock lock))
       | NONE => NONE
@@ -452,7 +447,7 @@ fun acquire_lock root =
         in raise cache_gc_lock_error lock_path owner end
 
 fun release_gc_lock (GcLock lock) =
-  (HolbuildFileLock.remove_file (gc_lock_owner_path (HolbuildFileLock.path lock));
+  (File.remove_file (gc_lock_owner_path (HolbuildFileLock.path lock));
    HolbuildFileLock.release lock)
 
 fun with_gc_lock lock f =
@@ -527,7 +522,7 @@ fun gc_counts_text ({tmp, locks, actions, blobs, modules, analysis, toolchains, 
   " checkouts-busy=" ^ Int.toString checkouts_busy
 
 fun gc_root root days =
-  if not (path_exists root) then
+  if not (File.path_exists root) then
     print ("cache not found: " ^ root ^ "\n")
   else
     with_gc_lock_value (acquire_lock root)
@@ -536,7 +531,7 @@ fun gc_root root days =
 (* Toolchain-only GC: gc_root's lock and toolchain stages, without the tmp,
    locks, actions, or blobs stages. *)
 fun gc_toolchains_root root days =
-  if not (path_exists root) then
+  if not (File.path_exists root) then
     print ("cache not found: " ^ root ^ "\n")
   else
     with_lock root (fn () =>

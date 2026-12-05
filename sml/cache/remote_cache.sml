@@ -2,6 +2,7 @@ structure HolbuildRemoteCache =
 struct
 
 structure FS = OS.FileSys
+structure File = HolbuildFileUtil
 
 exception Error of string
 
@@ -59,23 +60,11 @@ fun request_urls cache kind digest =
 
 fun blob_map (RemoteCache {blobs, ...}) = blobs
 
-val path_exists = HolbuildFileUtil.path_exists
-val ensure_dir = HolbuildFileUtil.ensure_dir
-val ensure_parent = HolbuildFileUtil.ensure_parent
-val remove_file = HolbuildFileUtil.remove_file
-
-val read_text = HolbuildFileUtil.read_text
-
 fun write_text path text =
-  let
-    val _ = ensure_parent path
-    val output = TextIO.openOut path
-      handle e => raise Error ("could not write " ^ path ^ ": " ^ General.exnMessage e)
-    fun close () = TextIO.closeOut output handle _ => ()
-  in
-    (HolbuildBoundedOutput.text (output, text); TextIO.closeOut output)
-    handle e => (close (); raise e)
-  end
+  (File.ensure_parent path;
+   File.write_text path text
+   handle e as IO.Io {function = "openOut", ...} =>
+     raise Error ("could not write " ^ path ^ ": " ^ General.exnMessage e))
 
 fun temp_path label =
   HolbuildTempPath.temporary ("remote-cache-" ^ label)
@@ -92,7 +81,7 @@ fun first_token text =
       token :: _ => token
     | [] => ""
 
-fun remove_file_before result path = (remove_file path; result)
+fun remove_file_before result path = (File.remove_file path; result)
 
 fun run program args =
   HolbuildSpawn.run {program = program, args = args, stderr = HolbuildSpawn.Inherit}
@@ -193,7 +182,7 @@ fun get_status_parallel_decode (request as {url, dst, timeout}) =
   else
     let
       val encoded = HolbuildTempPath.near dst ".zstd-get"
-      fun remove () = remove_file encoded
+      fun remove () = File.remove_file encoded
       val (result, encoding) =
         HolbuildHttp.get_zstd {url = url, dst = encoded, timeout = timeout}
         handle e => (remove (); raise e)
@@ -328,7 +317,7 @@ fun traced method url path request =
             HolbuildHttp.Failed message => "failed: " ^ message
           | HolbuildHttp.Response code =>
               Int.toString code ^ " bytes=" ^
-              (if path_exists path then Position.toString (FS.fileSize path) else "0")
+              (if File.path_exists path then Position.toString (FS.fileSize path) else "0")
     in
       HolbuildStatus.cache_trace
         ("remote cache " ^ method ^ " " ^ redact_userinfo url ^ " wall=" ^ wall ^ "ms " ^ outcome);
@@ -401,13 +390,13 @@ fun head_refresh url =
       val result =
         cli_status stall_timeout_seconds
           ["-I", "--ignore-content-length", "-o", "/dev/null", "-D", headers_file, "-H", refresh_header] url
-        handle e => (remove_file headers_file; raise e)
-      val lines = String.fields (fn c => c = #"\n") (read_text headers_file) handle _ => []
+        handle e => (File.remove_file headers_file; raise e)
+      val lines = String.fields (fn c => c = #"\n") (File.read_text headers_file) handle _ => []
       fun last_response acc [] = acc
         | last_response acc (line :: rest) =
             last_response (if String.isPrefix "http/" (String.map Char.toLower line) then [] else line :: acc) rest
     in
-      remove_file headers_file;
+      File.remove_file headers_file;
       (result, List.exists HolbuildHttp.refresh_mark_line (last_response [] lines))
     end
 
@@ -705,7 +694,7 @@ fun curl_put_zstd {urls, src, size} =
   in
     if disabled () then HolbuildCacheBackend.Skipped
     else
-      remove_file_before (put () handle e => (remove_file compressed; raise e)) compressed
+      remove_file_before (put () handle e => (File.remove_file compressed; raise e)) compressed
   end
   handle e as Unavailable _ => raise e
        | e => HolbuildCacheBackend.Conflict (General.exnMessage e)
@@ -810,13 +799,13 @@ fun metadata_text manifest blobs =
 fun fetch_action_using usable cache key =
   let
     val tmp = temp_path "action"
-    fun cleanup () = remove_file tmp
+    fun cleanup () = File.remove_file tmp
     val passed_over = ref false
     val parsed = ref NONE
     fun usable_body path =
       (parsed := NONE;
        (let
-          val action = metadata_manifest (read_text path)
+          val action = metadata_manifest (File.read_text path)
           val _ = parsed := SOME action
         in
           if usable (#manifest action) then true
@@ -851,7 +840,7 @@ fun get_action cache key = get_action_using (fn _ => true) cache key
 fun probe_action cache key =
   let
     val tmp = temp_path "action"
-    fun found () = SOME (remember_action cache (metadata_manifest (read_text tmp))) handle _ => NONE
+    fun found () = SOME (remember_action cache (metadata_manifest (File.read_text tmp))) handle _ => NONE
     val get = action_get ()
     val result =
       case send_urls "GET" (action_urls cache key) tmp
@@ -860,7 +849,7 @@ fun probe_action cache key =
         | SOME (_, HolbuildHttp.Response 404) => {found = NONE, missing = true}
         | _ => {found = NONE, missing = false}
   in
-    remove_file tmp; result
+    File.remove_file tmp; result
   end
   handle e as Unavailable _ => raise e
        | _ => {found = NONE, missing = false}
@@ -884,7 +873,7 @@ fun repair_action_replicas cache {key, text, attempts, should_replace} =
     let
       val download = temp_path "action-repair-get"
       val upload = temp_path "action-repair-put"
-      fun cleanup () = (remove_file download; remove_file upload)
+      fun cleanup () = (File.remove_file download; File.remove_file upload)
       fun repair url =
         let
           fun warning detail =
@@ -894,7 +883,7 @@ fun repair_action_replicas cache {key, text, attempts, should_replace} =
             case request "GET" download (fn () => get_status {url = url, dst = download, timeout = stall_timeout_seconds}) of
                 HolbuildHttp.Response 404 => ()
               | HolbuildHttp.Response 200 =>
-                  if not (should_replace (#manifest (metadata_manifest (read_text download)))) then ()
+                  if not (should_replace (#manifest (metadata_manifest (File.read_text download)))) then ()
                   else if remaining = 0 then warning "weaker timeout contract remains after repair"
                   else
                     (case request "PUT" upload (fn () => put_status [] {url = url, src = upload}) of
@@ -927,7 +916,7 @@ fun publish_action_metadata_at cache key metadata =
   let
     val tmp = temp_path "action-put"
     val urls = action_urls cache key
-    fun cleanup () = remove_file tmp
+    fun cleanup () = File.remove_file tmp
     fun publish () =
       ((write_text tmp metadata; curl_put_urls_at [] {urls = urls, src = tmp} before cleanup ())
        handle e => (cleanup (); raise e))
@@ -966,8 +955,8 @@ fun refresh_action_replicas cache key metadata taken =
           in
             (write_text tmp metadata;
              ListPair.app report (urls, probe_all put urls);
-             remove_file tmp)
-            handle e => (remove_file tmp;
+             File.remove_file tmp)
+            handle e => (File.remove_file tmp;
                          HolbuildStatus.cache_trace ("cache replica refresh failed: " ^ General.exnMessage e))
           end
 

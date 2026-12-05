@@ -4,16 +4,12 @@ structure Path = OS.Path
 structure FS = OS.FileSys
 exception Error of string
 datatype t = FileLock of {fd : Posix.IO.file_desc, path : string}
-val exists = HolbuildFileUtil.path_exists
-fun read_text path = let val f = TextIO.openIn path fun close () = TextIO.closeIn f handle _ => () in (TextIO.inputAll f before close ()) handle e => (close (); raise e) end
-fun write_text path text = let val f = TextIO.openOut path fun close () = TextIO.closeOut f handle _ => () in (HolbuildBoundedOutput.text (f, text); close ()) handle e => (close (); raise e) end
 (* Write through an already-held descriptor. Opening and closing the path again
    would drop this process's fcntl lock. *)
 fun write_held (FileLock {fd, ...}) text =
   (ignore (Posix.IO.lseek (fd, Position.fromInt 0, Posix.IO.SEEK_SET));
    ignore (Posix.IO.writeVec (fd, Word8VectorSlice.full (Byte.stringToBytes text))))
 fun truncate_held (FileLock {fd, ...}) = Posix.FileSys.ftruncate (fd, Position.fromInt 0)
-val remove_file = HolbuildFileUtil.remove_file
 fun remove_tree path = HolbuildRemoveTree.remove path handle HolbuildRemoveTree.Error msg => raise Error msg
 fun remove_obsolete_lock_dir kind path =
   case HolbuildRemoveTree.lstat path of
@@ -37,13 +33,13 @@ fun remove_obsolete_lock_dir kind path =
 fun pid_text pid = LargeInt.toString (SysWord.toLargeInt (Posix.Process.pidToWord pid))
 fun current_pid_text () = pid_text (Posix.ProcEnv.getpid ())
 fun trim text = if size text > 0 andalso String.sub(text, size text - 1) = #"\n" then String.substring(text, 0, size text - 1) else text
-fun current_host () = trim (read_text "/proc/sys/kernel/hostname") handle _ => Option.getOpt(OS.Process.getEnv "HOSTNAME", "unknown")
+fun current_host () = trim (HolbuildFileUtil.read_text "/proc/sys/kernel/hostname") handle _ => Option.getOpt(OS.Process.getEnv "HOSTNAME", "unknown")
 fun current_pid_namespace () = FS.readLink "/proc/self/ns/pid" handle _ => "unknown"
-fun current_boot_id () = trim (read_text "/proc/sys/kernel/random/boot_id") handle _ => "unknown"
+fun current_boot_id () = trim (HolbuildFileUtil.read_text "/proc/sys/kernel/random/boot_id") handle _ => "unknown"
 fun proc_starttime pid =
   let
     fun after_comm [] = NONE | after_comm (#")" :: #" " :: rest) = SOME (String.implode rest) | after_comm (_ :: rest) = after_comm rest
-    val rest = Option.valOf (after_comm (String.explode (read_text (Path.concat(Path.concat("/proc", pid), "stat")))))
+    val rest = Option.valOf (after_comm (String.explode (HolbuildFileUtil.read_text (Path.concat(Path.concat("/proc", pid), "stat")))))
   in List.nth(String.tokens Char.isSpace rest, 19) end handle _ => "unknown"
 fun owner_value key owner = HolbuildKVCodec.find key (HolbuildKVCodec.lines owner)
 fun owner_summary owner =

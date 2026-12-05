@@ -9,8 +9,6 @@ exception Error of string
 datatype project_lock = ProjectLock of HolbuildFileLock.t
 
 val remove_file = HolbuildFileUtil.remove_file
-val read_text = HolbuildFileLock.read_text
-val write_text = HolbuildFileLock.write_text
 val current_pid_text = HolbuildFileLock.current_pid_text
 val current_host = HolbuildFileLock.current_host
 val current_pid_namespace = HolbuildFileLock.current_pid_namespace
@@ -35,7 +33,7 @@ fun project_lock_owner command =
      "started=" ^ Time.toString (Time.now ())]
 
 fun current_lock_owner lock =
-  SOME (read_text (project_lock_owner_path lock)) handle _ => NONE
+  SOME (HolbuildFileUtil.read_text (project_lock_owner_path lock)) handle _ => NONE
 
 fun project_lock_error lock owner =
   Error ("project is already being modified by another holbuild process\n" ^
@@ -55,7 +53,7 @@ fun try_acquire project command =
   in
     case HolbuildFileLock.try_acquire_path {path = lock_path, obsolete_kind = SOME "project"} of
         SOME lock =>
-          ((write_text (project_lock_owner_path lock_path) (project_lock_owner command);
+          ((HolbuildFileUtil.write_text (project_lock_owner_path lock_path) (project_lock_owner command);
             SOME (ProjectLock lock))
            handle e => (HolbuildFileLock.release lock; raise e))
       | NONE => NONE

@@ -72,36 +72,10 @@ fun same_ident ({dev = dev1, ino = ino1, size = size1,
   dev1 = dev2 andalso ino1 = ino2 andalso size1 = size2 andalso
   mtime1 = mtime2 andalso ctime1 = ctime2
 
-fun read_text path =
-  let val input = TextIO.openIn path
-      val text = TextIO.inputAll input handle e => (TextIO.closeIn input; raise e)
-  in
-    TextIO.closeIn input;
-    text
-  end
-
-val remove_file = HolbuildFileUtil.remove_file
-
-fun rename_replace {old, new} =
-  OS.FileSys.rename {old = old, new = new}
-  handle e =>
-    (remove_file new;
-     OS.FileSys.rename {old = old, new = new}
-     handle _ => raise e)
+val read_text = HolbuildFileUtil.read_text
+val write_text_atomically = HolbuildFileUtil.write_text_atomic
 
 fun tmp_path_for path = HolbuildTempPath.near path ".tmp"
-
-fun write_text_atomically path text =
-  let
-    val tmp = tmp_path_for path
-    val output = TextIO.openOut tmp
-    fun close_output () = TextIO.closeOut output handle _ => ()
-  in
-    (HolbuildBoundedOutput.text (output, text);
-     TextIO.closeOut output;
-     rename_replace {old = tmp, new = path})
-    handle e => (close_output (); remove_file tmp; raise e)
-  end
 
 fun drop_trailing_cr text =
   if size text > 0 andalso String.sub (text, size text - 1) = #"\r" then
@@ -143,7 +117,7 @@ fun parse_entries lines =
 fun load {path} =
   let
     val entries =
-      case (SOME (read_text path) handle _ => NONE) of
+      case (SOME (HolbuildFileUtil.read_text path) handle _ => NONE) of
           NONE => empty_entries ()
         | SOME text =>
             (case String.fields (fn c => c = #"\n") text of
@@ -196,7 +170,7 @@ fun flush (instance : instance) =
                 (fn () => Binarymap.listItems (!(#entries instance)))
             val text = version ^ "\n" ^ String.concat (map entry_line items)
           in
-            write_text_atomically path text
+            HolbuildFileUtil.write_text_atomic path text
           end
 
 fun file_sha256 (instance : instance) path =

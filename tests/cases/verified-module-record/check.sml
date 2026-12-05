@@ -64,7 +64,7 @@ val _ =
     | "racy-hit" =>
         let
           val path = OS.Path.concat (store, "fresh")
-          val _ = HolbuildFileUtil.write_text path (HolbuildStatCache.read_text (OS.Path.concat (store, "A")))
+          val _ = HolbuildFileUtil.write_text path (HolbuildFileUtil.read_text (OS.Path.concat (store, "A")))
           val stamp = valOf (HolbuildStatCache.stat_ident path)
           val digest = HolbuildHash.file_sha256 path
           val record = OS.Path.concat (store, ".verified-modules-v2/fresh.stamp")
@@ -78,15 +78,15 @@ val _ =
           val path = OS.Path.concat (store, "A")
           val stamp = OS.FileSys.modTime path
           val record = OS.Path.concat (store, ".verified-modules-v2/A.stamp")
-          val previous = HolbuildStatCache.read_text record
-          val data = HolbuildStatCache.read_text path
+          val previous = HolbuildFileUtil.read_text record
+          val data = HolbuildFileUtil.read_text path
           val output = BinIO.openOut path
           val _ = BinIO.output (output, Byte.stringToBytes (String.substring (data, 0, 44) ^ "B"))
           val _ = BinIO.closeOut output
           val _ = OS.FileSys.setTime (path, SOME stamp)
         in
           check "A" (SOME fake_id); check "B" NONE; count 1;
-          if HolbuildStatCache.read_text record = previous then ()
+          if HolbuildFileUtil.read_text record = previous then ()
           else raise Fail "recorded a racy rewrite"
         end
     | "evict" =>

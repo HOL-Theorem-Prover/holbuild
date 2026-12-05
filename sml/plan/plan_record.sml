@@ -297,18 +297,6 @@ fun encode ({fingerprint, toolchain, action_toolchain_key, packages, members, di
        ["E\n"])
   end
 
-(* TextIO.inputAll can abort on multi-MB records in a fresh Poly/ML 5.9.2 process. *)
-fun read_text path =
-  let
-    val input = TextIO.openIn path
-    fun loop pieces =
-      case TextIO.inputN (input, 65536) of
-          "" => String.concat (rev pieces)
-        | piece => loop (piece :: pieces)
-  in loop [] before TextIO.closeIn input
-     handle e => (TextIO.closeIn input; raise e)
-  end
-
 fun decode text : t =
   let
     val lines = lines_fields text
@@ -412,7 +400,7 @@ fun decode text : t =
   end
   handle Subscript => bad "short entry"
 
-fun read_optional path = SOME (read_text path) handle IO.Io _ => NONE
+fun read_optional path = SOME (HolbuildFileUtil.read_text path) handle IO.Io _ => NONE
 
 (* HOL and the packages inside it, which the toolchain's stamp covers. *)
 fun is_hol_package package =
@@ -540,7 +528,7 @@ type context =
 
 fun write_record path text =
   (HolbuildFileUtil.ensure_parent path;
-   SC.write_text_atomically path text)
+   HolbuildFileUtil.write_text_atomic path text)
 
 fun records_newest_first dir =
   let

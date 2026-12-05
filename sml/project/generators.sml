@@ -2,7 +2,7 @@ structure HolbuildGenerators =
 struct
 
 structure Path = OS.Path
-structure FS = OS.FileSys
+structure File = HolbuildFileUtil
 
 exception Error of string
 exception ErrorWithDebugArtifacts of string * HolbuildStatus.debug_artifacts
@@ -14,30 +14,16 @@ fun die_with_debug_artifacts msg artifacts =
 
 fun member x xs = List.exists (fn y => x = y) xs
 
-val ensure_dir = HolbuildFileUtil.ensure_dir
-val ensure_parent = HolbuildFileUtil.ensure_parent
+val ensure_dir = File.ensure_dir
 
-val readable = HolbuildFileUtil.readable
-
-fun read_text path =
-  let
-    val input = TextIO.openIn path
-    fun loop acc =
-      case TextIO.inputLine input of
-          NONE => String.concat (rev acc) before TextIO.closeIn input
-        | SOME line => loop (line :: acc)
-  in
-    loop [] handle e => (TextIO.closeIn input; raise e)
-  end
-
-fun read_lines path = HolbuildKVCodec.lines (read_text path)
+fun read_lines path = HolbuildKVCodec.lines (File.read_text_by_line path)
 
 fun write_text path text =
-  (ensure_parent path; HolbuildFileUtil.write_text path text)
+  (File.ensure_parent path; File.write_text path text)
   handle e => die ("could not write " ^ path ^ ": " ^ General.exnMessage e)
 
 fun file_hash label path =
-  if readable path then HolbuildHash.file_sha256 path
+  if File.readable path then HolbuildHash.file_sha256 path
   else die (label ^ " not found: " ^ path)
 
 fun hash_text text = HolbuildHash.string_sha256 text
@@ -57,8 +43,6 @@ fun generator_stem package generator =
 fun metadata_path package generator = generator_stem package generator ^ ".key"
 fun log_path package generator = generator_stem package generator ^ ".log"
 
-val remove_file = HolbuildFileUtil.remove_file
-
 fun retain_debug_artifacts () =
   HolbuildStatus.json_mode () andalso HolbuildStatus.retain_debug_artifacts ()
 
@@ -68,7 +52,7 @@ fun command_output_path package generator =
 
 fun generator_output_detail output =
   if HolbuildStatus.json_mode () then
-    let val text = read_text output handle _ => ""
+    let val text = File.read_text_by_line output handle _ => ""
     in
       if text = "" then ""
       else "\n--- generator output ---\n" ^ text ^ "--- end generator output ---\n"
@@ -77,10 +61,10 @@ fun generator_output_detail output =
     "; log: " ^ output
 
 fun cleanup_command_output output =
-  if HolbuildStatus.json_mode () andalso not (retain_debug_artifacts ()) then remove_file output else ()
+  if HolbuildStatus.json_mode () andalso not (retain_debug_artifacts ()) then File.remove_file output else ()
 
 fun command_debug_artifacts output =
-  if retain_debug_artifacts () andalso readable output then {log = SOME output}
+  if retain_debug_artifacts () andalso File.readable output then {log = SOME output}
   else HolbuildStatus.no_debug_artifacts
 
 fun dependency_result deps name =
@@ -143,17 +127,17 @@ fun metadata_lines_up_to_date hash_of package generator key lines =
 
 fun metadata_up_to_date package generator key =
   let val path = metadata_path package generator
-  in readable path andalso metadata_lines_up_to_date file_hash package generator key (read_lines path) end
+  in File.readable path andalso metadata_lines_up_to_date file_hash package generator key (read_lines path) end
   handle _ => false
 
 fun ensure_output_parents package generator =
   let val root = HolbuildProject.package_root package
-  in List.app (fn rel => ensure_parent (abs_under root rel)) (HolbuildProject.generator_outputs generator) end
+  in List.app (fn rel => File.ensure_parent (abs_under root rel)) (HolbuildProject.generator_outputs generator) end
 
 fun run_command package generator =
   let
     val output = command_output_path package generator
-    val _ = ensure_parent output
+    val _ = File.ensure_parent output
     val _ = ensure_output_parents package generator
     val status = HolbuildToolchain.run_in_dir_to_file
                    (HolbuildProject.package_root package)
@@ -179,7 +163,7 @@ fun verify_outputs package generator =
     val root = HolbuildProject.package_root package
     fun verify rel =
       let val path = abs_under root rel
-      in if readable path then ()
+      in if File.readable path then ()
          else die ("generator " ^ HolbuildProject.generator_name generator ^ " did not produce declared output: " ^ rel)
       end
   in
@@ -199,7 +183,7 @@ fun run_one package dep_results generator =
             run_command package generator;
             verify_outputs package generator;
             write_text (metadata_path package generator) (metadata_text package generator key))
-    val result = hash_text (read_text (metadata_path package generator))
+    val result = hash_text (File.read_text_by_line (metadata_path package generator))
   in
     (HolbuildProject.generator_name generator, result)
   end
@@ -374,7 +358,7 @@ fun settled_files package =
         fun not_settled () = (dep_results, settled, outputs @ unsettled)
       in
         let
-          val text = read_text metadata
+          val text = File.read_text_by_line metadata
           val hashes =
             map (fn path => (path, file_hash "generator file" path))
               (map (abs_under root) (HolbuildProject.generator_inputs generator) @ outputs)

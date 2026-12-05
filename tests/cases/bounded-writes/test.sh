@@ -49,7 +49,7 @@ fun fail message = (TextIO.output (TextIO.stdErr, message ^ "\n");
 val text = CharVector.tabulate (3 * 1048576 + 17, fn i => Char.chr (97 + i mod 26))
 val _ = HolbuildBuildExec.write_text (path "out/build-exec/file") text
 val _ = HolbuildBuildExec.write_text_atomic (path "out/build-exec-atomic/file") text
-val _ = HolbuildStatCache.write_text_atomically (path "out/stat-cache/file") text
+val _ = HolbuildFileUtil.write_text_atomic (path "out/stat-cache/file") text
 val _ = HolbuildRemoteCache.write_text (path "out/remote-cache/file") text
 val _ = List.app (fn name =>
           if HolbuildBuildExec.read_text (path ("out/" ^ name ^ "/file")) = text then ()

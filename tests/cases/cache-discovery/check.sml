@@ -16,7 +16,7 @@ val nodes = D.urls defaults;
 val _ = assert "discovered all six members" (length nodes = 6);
 val _ = assert "credentials come from local config" (List.all (String.isSubstring "ci:password@") nodes);
 val _ = assert "one snapshot per thirty seconds" (D.urls defaults = nodes andalso
-  RC.read_text (dir ^ "/requests") = "Bearer fixture-token\n");
+  HolbuildFileUtil.read_text (dir ^ "/requests") = "Bearer fixture-token\n");
 val _ = assert "reject a new credential recipient"
   ((ignore (D.parse defaults (D.allowed defaults) (snapshot ^ "https://attacker.example\n")); false)
    handle D.Error _ => true);

@@ -585,7 +585,7 @@ fun cache_text source_hash ({loads, uses, extra_deps, extra_outputs, holdep_ment
 
 fun write_cache cache_path source_hash deps =
   (ensure_parent cache_path;
-   HolbuildStatCache.write_text_atomically cache_path (cache_text source_hash deps))
+   HolbuildFileUtil.write_text_atomic cache_path (cache_text source_hash deps))
 
 (* Besides the project's own copy, each analysis is kept in the shared cache
    under a name derived from everything it depends on, so another checkout

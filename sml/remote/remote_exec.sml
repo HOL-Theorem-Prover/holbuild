@@ -160,10 +160,6 @@ fun split_status output =
       | last :: earlier => (rev earlier, Option.getOpt (Int.fromString last, 0))
   end
 
-fun write_text path text =
-  let val out = TextIO.openOut path
-  in (HolbuildBoundedOutput.text (out, text); TextIO.closeOut out) handle e => (TextIO.closeOut out; raise e) end
-
 (* A random batch id in UUID form, for the coordinator to store a batch under. *)
 fun new_batch_id () =
   let
@@ -205,7 +201,7 @@ fun submit_with_query wait_unreachable url query maxheap checkout batch_text : a
       ["Content-Type: text/plain", "Holbuild-Batch-Id: " ^ id] @
       (case checkout of SOME c => ["Holbuild-Checkout: " ^ c] | NONE => [])
     val body = HolbuildTempPath.temporary "remote-exec-batch"
-    val _ = write_text body batch_text
+    val _ = HolbuildFileUtil.write_text body batch_text
     (* Read curl configuration again on every attempt. *)
     fun send () =
       case libcurl_headers () of

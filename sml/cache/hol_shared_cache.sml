@@ -329,12 +329,12 @@ fun parse_theory_toolchain_key path text =
     | NONE => die ("missing theory toolchain key in " ^ path)
 
 fun theory_toolchain_built k =
-  (ignore (parse_theory_toolchain_key "" (HolbuildFileLock.read_text (theory_toolchain_for_key k))); true)
+  (ignore (parse_theory_toolchain_key "" (HolbuildFileUtil.read_text (theory_toolchain_for_key k))); true)
   handle _ => false
 
 fun theory_toolchain_key_for_holdir holdir =
   let val path = theory_toolchain_for_holdir holdir
-      val text = HolbuildFileLock.read_text path
+      val text = HolbuildFileUtil.read_text path
                  handle IO.Io _ => die ("HOL toolchain has no theory toolchain identity: " ^ path)
   in
     parse_theory_toolchain_key path text
@@ -365,7 +365,7 @@ fun validate_entry check_checkout req k =
 
 
 fun current_lock_owner lock =
-  SOME (HolbuildFileLock.read_text (lock_owner_path lock)) handle _ => NONE
+  SOME (HolbuildFileUtil.read_text (lock_owner_path lock)) handle _ => NONE
 
 fun lock_owner_for command =
   HolbuildKVCodec.render
@@ -392,7 +392,7 @@ fun try_acquire_lock_path lock =
 fun signal_test_lock_event variable =
   case OS.Process.getEnv variable of
       NONE => ()
-    | SOME path => HolbuildFileLock.write_text path "observed\n"
+    | SOME path => HolbuildFileUtil.write_text path "observed\n"
 
 (* Waiting for the toolchain lock has no deadline: a bootstrap holds it for as
    long as the HOL build takes, and the lock is an fcntl lock, which the kernel
@@ -418,7 +418,7 @@ fun acquire_lock k =
   let
     val lock_path = lock_dir k
     fun acquired lock =
-      ((HolbuildFileLock.write_text (lock_owner_path lock_path) (lock_owner ());
+      ((HolbuildFileUtil.write_text (lock_owner_path lock_path) (lock_owner ());
         ToolchainLock lock)
        handle e => (HolbuildFileLock.release lock; raise e))
     val started = Time.now ()
@@ -443,7 +443,7 @@ fun acquire_lock k =
   end
 
 fun release_lock (ToolchainLock lock) =
-  (HolbuildFileLock.remove_file (lock_owner_path (HolbuildFileLock.path lock));
+  (HolbuildFileUtil.remove_file (lock_owner_path (HolbuildFileLock.path lock));
    HolbuildFileLock.release lock)
 
 val write_file = HolbuildFileUtil.write_text
@@ -495,7 +495,7 @@ fun analyser_path_for_holdir holdir = analyser_path_for_toolchain_key (Path.file
    stdknl and trknl builds share a project's dependency caches. *)
 fun analyser_identity_for_holdir holdir =
   let val path = theory_toolchain_for_holdir holdir
-      val text = HolbuildFileLock.read_text path
+      val text = HolbuildFileUtil.read_text path
                  handle IO.Io _ => die ("HOL toolchain has no theory toolchain identity: " ^ path)
   in
     case HolbuildKVCodec.find "hol_source" (HolbuildKVCodec.lines text) of
@@ -683,7 +683,7 @@ fun build_entry jobs req k =
 fun wait_test_gate variable =
   case OS.Process.getEnv variable of
       NONE => ()
-    | SOME path => ignore (HolbuildFileLock.read_text path)
+    | SOME path => ignore (HolbuildFileUtil.read_text path)
 
 fun heap_loads k =
   let
@@ -740,7 +740,7 @@ datatype restore_outcome = Restored | NotRestored | Rejected
 fun record_archive_blob k hash = write_file (archive_blob_for_key k) (hash ^ "\n")
 
 fun recorded_archive_blob k =
-  SOME (trim (HolbuildFileLock.read_text (archive_blob_for_key k))) handle IO.Io _ => NONE
+  SOME (trim (HolbuildFileUtil.read_text (archive_blob_for_key k))) handle IO.Io _ => NONE
 
 fun check_installed k =
   (signal_test_lock_event "HOLBUILD_TEST_TOOLCHAIN_RENAMED";
@@ -892,7 +892,7 @@ fun with_toolchain_lock_now k f =
     | SOME lock =>
         let val build_lock = ToolchainLock lock
         in
-          (HolbuildFileLock.write_text (lock_owner_path (lock_dir k)) (lock_owner_for "replace HOL toolchain");
+          (HolbuildFileUtil.write_text (lock_owner_path (lock_dir k)) (lock_owner_for "replace HOL toolchain");
            SOME (f ()) before release_lock build_lock)
           handle e => (release_lock build_lock; raise e)
         end
@@ -1105,7 +1105,7 @@ fun gc_entry cutoff k =
           let
             val build_lock = ToolchainLock lock
             fun sweep () =
-              (HolbuildFileLock.write_text (lock_owner_path (lock_dir k)) (lock_owner_for "gc HOL toolchain");
+              (HolbuildFileUtil.write_text (lock_owner_path (lock_dir k)) (lock_owner_for "gc HOL toolchain");
                with_try_lock (usage_lease_path k)
                  (fn () =>
                      if not (entry_stale cutoff k) then GcKept
