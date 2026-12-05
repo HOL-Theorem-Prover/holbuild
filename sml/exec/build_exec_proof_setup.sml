@@ -1088,6 +1088,12 @@ fun checkpoint_deferral groups source_text (checkpoints : HolbuildTheoryCheckpoi
     fn ({theorem_start, ...} : HolbuildTheoryCheckpoints.checkpoint) => deferral theorem_start
   end
 
+fun termination_repl_path stage = Path.concat(stage, "holbuild-termination-repl.save")
+
+fun termination_repl_output policy timeout_marker =
+  if repl_on_failure policy then Option.map (termination_repl_path o Path.dir) timeout_marker
+  else NONE
+
 (* SHARE_FAILED_PREFIX: the script runs from the toolchain's base state with
    no deps heap (proof_runtime.sml). *)
 fun instrumented_source defer_proofs policy share_failed_prefix timeout_marker source_name source_text start_offset checkpoints declaration_checkpoints terminations =
@@ -1103,6 +1109,7 @@ fun instrumented_source defer_proofs policy share_failed_prefix timeout_marker s
        tactic_timeout = tactic_timeout policy,
        heavy_tactic_timeout = heavy_tactic_timeout policy,
        timeout_marker = timeout_marker,
+       termination_repl = termination_repl_output policy timeout_marker,
        trace_all = trace_steps policy,
        new_ir = proof_ir_enabled policy,
        runtime_installed = false,
@@ -1137,6 +1144,7 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
        tactic_timeout = tactic_timeout policy,
        heavy_tactic_timeout = heavy_tactic_timeout policy,
        timeout_marker = SOME timeout_marker,
+       termination_repl = termination_repl_output policy (SOME timeout_marker),
        trace_all = trace_steps policy,
        new_ir = proof_ir_enabled policy}
     val prelude = HolbuildTheoryCheckpoints.runtime_reinstall_prelude runtime_config
@@ -1224,6 +1232,7 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
          tactic_timeout = tactic_timeout policy,
          heavy_tactic_timeout = heavy_tactic_timeout policy,
          timeout_marker = SOME timeout_marker,
+         termination_repl = NONE,
          trace_all = trace_steps policy,
          new_ir = proof_ir_enabled policy,
          (* The resumed theorem and the suffix share the prelude's runtime. *)
@@ -1239,17 +1248,24 @@ datatype failure_repl_checkpoint =
   FailedPrefixRepl of HolbuildTheoryCheckpoints.checkpoint * string
 | OtherReplCheckpoint of string * string
 
-fun failure_repl_checkpoint policy checkpoints failure_checkpoints deps_loaded failed_start =
+fun failure_repl_checkpoint policy checkpoints failure_checkpoints deps_loaded termination_heap failed_start =
   let
-    val candidates =
-      List.filter (fn cp => #kind cp <> "termination" orelse failed_start = SOME (#theorem_start cp))
-        checkpoints
+    val (terminations, proofs) = List.partition (fn cp => #kind cp = "termination") checkpoints
+    val prefix =
+      case List.find (fn cp => failed_start = SOME (#theorem_start cp)) terminations of
+          SOME cp =>
+            if Storage.checkpoint_exists termination_heap andalso
+               Option.mapPartial Int.fromString (Storage.current_metadata (Base.checkpoint_ok_path termination_heap)) = failed_start
+            then SOME (FailedPrefixRepl (cp, termination_heap)) else NONE
+        | NONE =>
+            Option.map (fn {checkpoint, ...} => FailedPrefixRepl (checkpoint, #failed_prefix_path checkpoint))
+              (best_failed_prefix_checkpoint (tactic_timeout policy) proofs)
     fun clean path =
       Storage.checkpoint_exists path andalso
-      not (List.exists (fn cp => #kind cp = "termination" andalso #failed_prefix_path cp = path) checkpoints)
+      not (List.exists (fn cp => #failed_prefix_path cp = path) terminations)
   in
-  case best_failed_prefix_checkpoint (tactic_timeout policy) candidates of
-      SOME {checkpoint, ...} => SOME (FailedPrefixRepl (checkpoint, #failed_prefix_path checkpoint))
+  case prefix of
+      SOME _ => prefix
     | NONE =>
         case List.find clean failure_checkpoints of
             SOME path => SOME (OtherReplCheckpoint ("checkpoint", path))
@@ -1295,6 +1311,7 @@ fun run_failure_repl tc policy theorem_checkpoints failure_checkpoints deps_load
   if not (repl_on_failure policy) then ()
   else
     let
+      val termination_heap = termination_repl_path stage
       val failed_start =
         if List.exists (fn cp => #kind cp = "termination") theorem_checkpoints then
           Option.mapPartial (fn path =>
@@ -1303,7 +1320,7 @@ fun run_failure_repl tc policy theorem_checkpoints failure_checkpoints deps_load
             (TheoryCache.captured_output_path_option failure_output)
         else NONE
     in
-    case failure_repl_checkpoint policy theorem_checkpoints failure_checkpoints deps_loaded failed_start of
+    case failure_repl_checkpoint policy theorem_checkpoints failure_checkpoints deps_loaded termination_heap failed_start of
         NONE => HolbuildStatus.message_stderr "holbuild: --repl-on-failure requested, but no valid checkpoint is available\n"
       | SOME checkpoint =>
           let

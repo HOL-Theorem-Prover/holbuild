@@ -13,6 +13,7 @@ type config = {checkpoint_enabled : bool,
                tactic_timeout : real option,
                heavy_tactic_timeout : real option,
                timeout_marker : string option,
+               termination_repl : string option,
                plan_theorem : string option,
                trace_all : bool,
                plan_only_marker : string option}
@@ -23,6 +24,7 @@ val share_failed_prefix_ref = ref false
 val tactic_timeout_ref = ref (NONE : real option)
 val heavy_tactic_timeout_ref = ref (NONE : real option)
 val tactic_timeout_marker_ref = ref (NONE : string option)
+val termination_repl_ref = ref (NONE : string option)
 val plan_theorem_ref = ref (NONE : string option)
 val trace_all_ref = ref false
 val plan_only_marker_ref = ref (NONE : string option)
@@ -831,37 +833,48 @@ fun failed_prefix_save_eligible kind path attrs =
 fun save_failed_prefix_checkpoint () = timed_hol_phase "holsave" (fn () =>
   case !theorem_info_ref of
       NONE => ()
-    | SOME (kind, _, _, _, _, failed_prefix_path, failed_prefix_ok, proof_attrs, depth, _) =>
+    | SOME (kind, _, _, _, _, failed_prefix_path, failed_prefix_ok, proof_attrs, depth, start) =>
         if not (failed_prefix_save_eligible kind failed_prefix_path proof_attrs) then ()
         else if !theorem_epoch_ref <> !theory_epoch_ref then
           (* Rewinding proof history cannot undo theory deltas. *)
           (if !failed_prefix_resume_active_ref then ()
            else discard_failed_prefix failed_prefix_path)
-        else if !failed_prefix_resume_active_ref then
-          (case !failed_prefix_resumed_step_count_ref of
-               SOME resumed =>
-                 if !successful_step_count_ref > resumed andalso not (QUse.hadError ()) then
-                   advance_failed_prefix_checkpoint failed_prefix_path failed_prefix_ok (depth - 1)
-                 else ()
-             | NONE => ())
         else if QUse.hadError () then
           (* No checkpoint after a parse error: see HolbuildCheckpointSaveRuntime. *)
-          discard_failed_prefix failed_prefix_path
+          (if !failed_prefix_resume_active_ref then () else discard_failed_prefix failed_prefix_path)
         else
           let
-            val (meta_text, prefix_text) = failed_prefix_texts ()
-            (* Once compacted, the heap stays so for a later save here. *)
-            val share = !share_failed_prefix_ref
-            val _ = share_failed_prefix_ref := false
-            val _ = save_checkpoint "failed_prefix" share failed_prefix_path failed_prefix_ok depth
+            fun save_repl depth =
+              if kind = "termination" then
+                Option.app (fn path => save_checkpoint "termination_repl" false path (Int.toString start) depth)
+                  (!termination_repl_ref)
+              else ()
           in
-            (write_text_file (failed_prefix_path ^ ".meta") meta_text;
-             write_text_file (failed_prefix_path ^ ".prefix") prefix_text)
-            handle e =>
-              if HolbuildCheckpointSaveRuntime.checkpoint_io_failure e then
-                (HolbuildCheckpointSaveRuntime.warn_checkpoint_failure "failed_prefix" failed_prefix_path e;
-                 discard_failed_prefix failed_prefix_path)
-              else raise e
+            if !failed_prefix_resume_active_ref then
+              (case !failed_prefix_resumed_step_count_ref of
+                   SOME resumed =>
+                     (if !successful_step_count_ref > resumed then
+                        advance_failed_prefix_checkpoint failed_prefix_path failed_prefix_ok (depth - 1)
+                      else ();
+                      save_repl (depth - 1))
+                 | NONE => ())
+            else
+              let
+                val (meta_text, prefix_text) = failed_prefix_texts ()
+                (* Once compacted, the heap stays so for a later save here. *)
+                val share = !share_failed_prefix_ref
+                val _ = share_failed_prefix_ref := false
+                val _ = save_checkpoint "failed_prefix" share failed_prefix_path failed_prefix_ok depth
+              in
+                ((write_text_file (failed_prefix_path ^ ".meta") meta_text;
+                  write_text_file (failed_prefix_path ^ ".prefix") prefix_text)
+                 handle e =>
+                   if HolbuildCheckpointSaveRuntime.checkpoint_io_failure e then
+                     (HolbuildCheckpointSaveRuntime.warn_checkpoint_failure "failed_prefix" failed_prefix_path e;
+                      discard_failed_prefix failed_prefix_path)
+                   else raise e);
+                save_repl depth
+              end
           end)
 
 fun restore_failed_prefix_checkpoint_info (kind, name, start, tactic_text, failed_prefix_path, failed_prefix_ok) =
@@ -1089,6 +1102,7 @@ fun install_repl_proof_state bind_termination =
    theorem_info_ref := NONE;
    active_plan_ref := NONE;
    proving_with_proof_ir_ref := false;
+   termination_repl_ref := NONE;
    proof_factories_ref := NONE;
    plan_runner_ref := NONE;
    HolbuildRuntime.restore_prover ();
@@ -2872,7 +2886,7 @@ fun proof_ir_prover ctxt (g, tac) =
              drop_all();
              raise e)
 
-fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, plan_theorem, trace_all, plan_only_marker} : config) =
+fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, plan_theorem, trace_all, plan_only_marker} : config) =
   (General.ignore (Listener.remove_listener Theory.delta_hook "HolbuildProofRuntime.theory_epoch");
    Theory.register_hook ("HolbuildProofRuntime.theory_epoch",
                          fn _ => theory_epoch_ref := Int.+ (!theory_epoch_ref, 1));
@@ -2895,6 +2909,7 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
    tactic_timeout_ref := tactic_timeout;
    heavy_tactic_timeout_ref := heavy_tactic_timeout;
    tactic_timeout_marker_ref := timeout_marker;
+   termination_repl_ref := termination_repl;
    plan_theorem_ref := plan_theorem;
    trace_all_ref := trace_all;
    plan_only_marker_ref := plan_only_marker;

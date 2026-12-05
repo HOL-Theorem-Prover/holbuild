@@ -45,6 +45,8 @@ fun prepare name attrs =
           settings () = inner_settings andalso
           (case traces of NONE => true | SOME ts => HOLFlags.traces () = ts)
         val completed = ref false
+        (* The REPL can change display traces while inspecting goals. Only
+           build replay continues the source and needs the full trace check. *)
         fun finish {interactive} th =
           if !completed then raise Fail "termination definition is already complete"
           else if boolLib.has_suspended_subgoals th orelse

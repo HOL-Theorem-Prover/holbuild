@@ -354,19 +354,10 @@ require_no_grep "second preparation ran" "$resume_child_log"
 
 resume_source=$resume_project/src/AScript.sml
 sed -i 's/FAIL_TAC "expected second termination failure"/qexists_tac `measure I` >>\n  FAIL_TAC "expected advanced termination failure"/' "$resume_source"
-advanced_log=$tmpdir/resume-advanced.log
-if (cd "$resume_project" && "$HOLBUILD_BIN" build ATheory) > "$advanced_log" 2>&1; then
-  echo "expected the advanced termination step to fail" >&2
-  exit 1
-fi
-require_grep "restoring proof-ir prefix with 1 successful leaf steps" "$advanced_log"
-require_grep "expected advanced termination failure" "$advanced_log"
-require_no_grep "second termination prefix ran" "$resume_child_log"
-require_no_grep "second preparation ran" "$resume_child_log"
-
 repl_log=$tmpdir/resume-repl.log
 if (cd "$resume_project" && "$HOLBUILD_BIN" build --repl-on-failure ATheory) > "$repl_log" 2>&1 <<'SML'
 val _ = if boolSyntax.is_exists (snd (proofManagerLib.top_goal ())) then raise Fail "initial goal" else print "RESUMED_GOAL\n";
+val _ = HOLFlags.set_bflag (Parse.show_types, not (HOLFlags.get_bflag Parse.show_types));
 val _ = proofManagerLib.e finish_second;
 val _ = (check_second (second_def, second_steps); print "REGISTERED_ONCE\n");
 val _ = proofManagerLib.b ();
@@ -378,11 +369,30 @@ then
   echo "expected the build exit status to retain its failure" >&2
   exit 1
 fi
-require_grep "restoring proof-ir prefix with 2 successful leaf steps" "$repl_log"
+require_grep "restoring proof-ir prefix with 1 successful leaf steps" "$repl_log"
 require_grep "starting HOL repl from failed-prefix checkpoint" "$repl_log"
+require_grep "expected advanced termination failure" "$repl_log"
 require_grep "RESUMED_GOAL" "$repl_log"
 require_grep "REGISTERED_ONCE" "$repl_log"
 require_grep "SECOND_COMPLETION_REJECTED" "$repl_log"
+require_no_grep "second termination prefix ran" "$resume_child_log"
+require_no_grep "second preparation ran" "$resume_child_log"
+
+cp "$resume_source" "$tmpdir/advanced.sml"
+sed -i '/qexists_tac `measure I` >>/d' "$resume_source"
+rewound_log=$tmpdir/rewound-repl.log
+if (cd "$resume_project" && "$HOLBUILD_BIN" build --repl-on-failure ATheory) > "$rewound_log" 2>&1 <<'SML'
+val _ = if boolSyntax.is_exists (snd (proofManagerLib.top_goal ())) then print "REWOUND_GOAL\n" else raise Fail "stale termination goal";
+val _ = OS.Process.exit OS.Process.success;
+SML
+then
+  echo "expected the rewound termination proof to fail" >&2
+  exit 1
+fi
+require_grep "restoring proof-ir prefix with 2 successful leaf steps" "$rewound_log"
+require_grep "REWOUND_GOAL" "$rewound_log"
+require_no_grep "second termination prefix ran" "$resume_child_log"
+cp "$tmpdir/advanced.sml" "$resume_source"
 
 sed -i 's/FAIL_TAC "expected advanced termination failure"/finish_second/' "$resume_source"
 sed -i '/^val _ = export_theory();$/d' "$resume_source"

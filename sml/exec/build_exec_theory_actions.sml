@@ -694,6 +694,9 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
         ensure_theorem_checkpoint_parents theorem_checkpoints
       else ()
     val _ = Base.remove_file timeout_marker
+    val termination_repl = ProofSetup.termination_repl_output policy (SOME timeout_marker)
+    fun clear_termination_repl () = Option.app Base.remove_checkpoint termination_repl
+    val _ = clear_termination_repl ()
     val _ = List.app (Base.ensure_parent o #2) staged_extra_outputs
     val capture = !capture_deps_heap andalso ProofSetup.checkpoint_enabled policy andalso ProofSetup.saves_progress policy
     val run_spec = write_theory_script capture (if speculative andalso ProofSetup.proof_steps_enabled policy then SOME (ProofSetup.has_suspension_pruning tc) else NONE) policy root checkpoint_root base_context action source_text
@@ -940,8 +943,11 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
         else
           let
             val failure_error = describe_failure msg
-            val _ = ProofSetup.run_failure_repl tc policy theorem_checkpoints (#failure_checkpoints run_spec) deps_loaded stage
-                      (TheoryCache.checkpoint_failure_output log_dir stage)
+            val _ =
+              (ProofSetup.run_failure_repl tc policy theorem_checkpoints (#failure_checkpoints run_spec) deps_loaded stage
+                 (TheoryCache.checkpoint_failure_output log_dir stage)
+               before clear_termination_repl ())
+              handle e => (clear_termination_repl (); raise e)
             val _ = if HolbuildStatus.json_mode () then Base.remove_tree stage_root else ()
           in
             raise failure_error
