@@ -27,9 +27,7 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from remote_exec.cache import cache_nodes, node_identity, ranked_nodes
-from remote_exec.cache_pool import CachePool, CommandAdapter
 from remote_exec.formats import PHASE_FIELDS, Batch, Result
-from remote_exec.membership import REFRESH_SECONDS, Membership
 
 from . import sql
 from .holds import Holds, publication_cap
@@ -68,6 +66,9 @@ DATABASE_STATEMENT_TIMEOUT = "60s"
 
 # A scale command that runs longer than this is killed, so it can't stall the sweep.
 SCALE_CMD_TIMEOUT_S = 60
+
+# Preserve the default hold for older coordinators sharing the database.
+BURST_DEMAND_MIN_RETENTION_S = 900.0
 
 # A worker with no lease that isn't claiming counts as a free slot of its host on the scale-in line (see
 # Coordinator._kept_hosts) for this long after it was last seen, as one does between a result and its next claim.
@@ -266,19 +267,7 @@ class Coordinator:
         self.cache = cache
         self.settings = settings
         self.cache_nodes = cache_nodes(settings.cache_url)
-        self.membership = Membership(self.cache_nodes, [slot.url for slot in settings.cache_slots])
-        self.membership_lock = asyncio.Lock()
-        self.serving_lock = asyncio.Lock()
-        self.serving: tuple[float, list[str]] | None = None  # when the serving slots were last read, and them
         self.clock: Callable[[], datetime] = lambda: datetime.now(UTC)
-        self.cache_pool = (CachePool(engine, settings.cache_slots, CommandAdapter(settings.cache_pool_cmd),
-                                     drain_seconds=settings.cache_drain_seconds,
-                                     hold_seconds=settings.cache_scale_down_hold_s,
-                                     cpu_hold_seconds=settings.scale_down_hold_s,
-                                     workers_per_node=settings.cache_workers_per_node,
-                                     max_workers=settings.max_burst_workers,
-                                     launch_timeout_seconds=settings.cache_launch_timeout_seconds)
-                           if settings.cache_pool_cmd else None)
         self.scaler: ScaleRun | None = None  # the scale command's last run
         self.scale_lock = asyncio.Lock()
         self.scale_pending = False
@@ -2913,8 +2902,7 @@ class Coordinator:
             async with self.engine.begin() as conn:
                 await conn.execute(
                     sa.text("DELETE FROM burst_demand WHERE at < CAST(:now AS timestamptz) - make_interval(secs => :hold)"),
-                    # The cache pool reads these samples too, over its own hold.
-                    {"now": now, "hold": max(self._burst_demand_history_s, self.settings.cache_scale_down_hold_s)},
+                    {"now": now, "hold": max(self._burst_demand_history_s, BURST_DEMAND_MIN_RETENTION_S)},
                 )
                 await conn.execute(
                     sa.text("INSERT INTO burst_demand (at, workers) VALUES (:now, :workers)"),
@@ -3017,54 +3005,17 @@ class Coordinator:
         self.cache_checks.clear()
         self.cache_forgotten += 1
 
-    async def cache_members(self) -> list[str]:
-        """The cache nodes for clients: the permanent ones, then the serving slots'.
-
-        The slots read are reused for ``cache_members_ttl_seconds``, and concurrent calls wait for one read. While
-        the database can't answer, the slots last read are kept, so the endpoint answers rather than failing.
-        """
-        permanent = [node_identity(url) for url in cache_nodes(self.settings.cache_url)]
-        if self.cache_pool is None:
-            return permanent
-        loop = asyncio.get_running_loop()
-        async with self.serving_lock:
-            if self.serving is None or loop.time() - self.serving[0] >= self.settings.cache_members_ttl_seconds:
-                try:
-                    serving = await self.cache_pool.ready_urls()
-                except DATABASE_UNAVAILABLE as error:
-                    logger.warning("reading the serving cache slots failed; keeping the last read: %s", error)
-                    serving = [] if self.serving is None else self.serving[1]
-                # Stamped when the read ends, failed or not, so the callers that waited for it don't each wait out
-                # the pool in turn.
-                self.serving = (loop.time(), serving)
-        return list(dict.fromkeys(permanent + self.serving[1]))
-
-    async def cache_read_nodes(self, digest: str) -> list[str]:
-        """Refresh ready slots at most once per thirty seconds, retaining the permanent fallback."""
-        if self.cache_pool is None:
-            return ranked_nodes(self.cache_nodes, digest)
-        now = asyncio.get_running_loop().time()
-        if now - self.membership.attempted >= REFRESH_SECONDS:
-            async with self.membership_lock:
-                if now - self.membership.attempted >= REFRESH_SECONDS:
-                    self.membership.attempted = now
-                    try:
-                        members = self.cache_nodes + await self.cache_pool.ready_urls()
-                        text = "holbuild-cache-members-v1\n" + "\n".join(node_identity(url) for url in members)
-                        self.membership.update(text, now)
-                    except sa.exc.SQLAlchemyError:
-                        logger.warning("cache membership query failed; retaining the permanent fallback")
-        return ranked_nodes(self.membership.current(now), digest)
+    def cache_members(self) -> list[str]:
+        return [node_identity(url) for url in self.cache_nodes]
 
     async def _check_cache(self, ac_key: str, limit: asyncio.Semaphore) -> bool | None:
         forgotten = self.cache_forgotten
         missing = False
         failed = False
         failure: httpx.Response | None = None
-        # Every node is asked before a miss: a worker writes to the node nearest to it, and until that node has
-        # written the entry through to the shared store, no other node holds it.  The entry is a done parent's, so
-        # a node that failed may be the one holding it: only 404s from every node it asked say it's gone.
-        for node in await self.cache_read_nodes(ac_key):
+        # A parent entry may exist only on its writer's nearest node until it reaches shared storage.
+        # Only unanimous 404s establish a miss.
+        for node in ranked_nodes(self.cache_nodes, ac_key):
             try:
                 async with limit:
                     response = await self.cache.get(f"{node}/ac/{ac_key}")

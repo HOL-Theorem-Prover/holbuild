@@ -31,7 +31,7 @@ from conftest import upgrade
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from remote_exec import cache_pool, coordinator as coordinator_module
+from remote_exec import coordinator as coordinator_module
 from remote_exec.coordinator import sql
 
 # The shape of a gate batch: its actions, the first ROOTS of which have no parents, and each later one up to FAN
@@ -310,7 +310,7 @@ async def fleet() -> AsyncIterator[Fleet]:
 
 
 def module_statements() -> dict[str, sa.TextClause]:
-    statements = {"HELD_TARGET": cache_pool.HELD_TARGET}
+    statements: dict[str, sa.TextClause] = {}
     for source in (coordinator_module, sql):
         for name, value in vars(source).items():
             if isinstance(value, sa.TextClause):
@@ -465,7 +465,6 @@ STATEMENTS = [
     Statement(sql.COUNT_UNFINISHED, lambda f: {"outlined": f.outlined_plain()}, 93_000),
     Statement(sql.COUNT_ACTIVE, lambda f: {"outlined": f.outlined()}, 18_000),
     Statement(sql.COUNT_ACTIVE, lambda f: {"outlined": f.outlined_plain()}, 18_000),
-    Statement(cache_pool.HELD_TARGET, lambda f: {"now": now(), "hold": 900.0, "cap": 100}, 1_800),
     Statement(sql.BURST_DEMAND, lambda f: {"now": now(), "hold": 480.0}, 960),
     Statement(sql.BURST_DEMAND, lambda f: {"now": now(), "hold": 1800.0}, 7_200),
     # submit
