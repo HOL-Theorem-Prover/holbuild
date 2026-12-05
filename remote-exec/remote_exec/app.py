@@ -162,16 +162,6 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
                     logger.exception("sweep failed")
                 await asyncio.sleep(settings.sweep_seconds)
 
-        async def cache_pool_forever() -> None:
-            while True:
-                try:
-                    if coordinator.cache_pool is not None:
-                        await coordinator.cache_pool.reconcile(coordinator.clock())
-                except Exception as error:
-                    exit_on_auth_failure(error)
-                    logger.exception("cache pool reconciliation failed; keeping lifecycle ownership")
-                await asyncio.sleep(settings.sweep_seconds)
-
         async def summarize_forever() -> None:
             at, cpu = time.monotonic(), time.process_time()
             try:
@@ -184,7 +174,6 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
             finally:  # the part of a minute before a shutdown, so a restart loses none of its counts
                 summary_logger.info(summary_line(counts, time.monotonic() - at, time.process_time() - cpu))
 
-        pool_controller = asyncio.create_task(cache_pool_forever()) if coordinator.cache_pool is not None else None
         sweeper = asyncio.create_task(sweep_forever())
         summarizer = asyncio.create_task(summarize_forever())
         try:
@@ -196,10 +185,6 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
             sweeper.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await sweeper
-            if pool_controller is not None:
-                pool_controller.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await pool_controller
             await coordinator.aclose()
 
     counts: ResponseCounts = Counter()
@@ -220,13 +205,13 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
 
     @app.get("/v1/cache/members", dependencies=[Depends(cache_reader)], response_class=Response)
     async def cache_members() -> Response:
-        urls = await coordinator.cache_members()
+        urls = coordinator.cache_members()
         return Response("holbuild-cache-members-v1\n" + "\n".join(urls) + "\n", media_type="text/plain",
                         headers={"Cache-Control": "no-store"})
 
     @app.get("/v1/cache/slots", dependencies=client)
     async def cache_slots() -> list[dict[str, object]]:
-        return [asdict(slot) for slot in await coordinator.cache_pool.status()] if coordinator.cache_pool else []
+        return []
 
     # A refused login reaches requests as asyncpg's own error when a new connection opens, so check every error.
     @app.exception_handler(Exception)

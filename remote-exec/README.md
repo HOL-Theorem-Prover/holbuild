@@ -175,7 +175,6 @@ The coordinator reads its settings from the environment:
 | `REMOTE_EXEC_SCALE_DOWN_HOLD_S` | how long a higher burst worker count is kept after demand drops | 900 |
 | `REMOTE_EXEC_SCALE_UP_HOLD_S` | how long higher burst demand must persist before raising the target beyond the immediate allowance or the held count, whichever is greater. Set to 0 to disable the scale-up hold | 0 |
 | `REMOTE_EXEC_SCALE_UP_FREE_WORKERS` | burst workers that can be requested as soon as demand calls for them | 0 |
-| `REMOTE_EXEC_CACHE_SCALE_DOWN_HOLD_S` | how long the burst cache pool keeps the capacity a higher burst worker count needed (see "Temporary cache members") | 900 |
 | `REMOTE_EXEC_SCALE_CMD` | command run as `<command> <burst workers>` when that count changes | none |
 
 The database URL is read once, at start. When the database refuses the
@@ -855,8 +854,7 @@ window, which spans twice the sum of the two holds.
 Each scale check records raw demand in the database. A restarted coordinator
 replays those samples to compute the same target, except that until the
 workers running show it the live burst hosts' slots again, a target above the
-other limits waits for the scale-up hold. The cache pool keeps using raw
-demand over its own scale-down hold.
+other limits waits for the scale-up hold.
 
 Nonempty batch submissions request a background scale check immediately after
 making root actions ready. Concurrent requests are coalesced, and intake and
@@ -1374,11 +1372,10 @@ REMOTE_EXEC_LEASE_TRACE=trace.jsonl REMOTE_EXEC_TEST_DATABASE_URL=... uv run pyt
 
 Unset, the recorder isn't loaded.
 
-## Temporary cache members
+## Cache membership
 
-The coordinator can keep a stable permanent cache ring while adding temporary
-members with worker demand. `GET /v1/cache/members` accepts the client, worker,
-or derived read-only discovery bearer token and returns `text/plain`:
+`GET /v1/cache/members` accepts the client, worker, or derived read-only
+discovery bearer token and returns `text/plain`:
 
 ```text
 holbuild-cache-members-v1
@@ -1387,25 +1384,19 @@ https://cache-b.example
 https://cache-c.example
 ```
 
-The permanent configured URLs are always present. The API carries canonical
-identities without credentials. A temporary member appears only after its
-adapter has verified DNS, TLS and authenticated CAS write/read readiness.
-`GET /v1/cache/slots` (client token) lists each assigned slot, owner, lifecycle
-phase and last operation error; it omits provider operation tokens. A successful
-heartbeat clears a transient error even while a member is serving or waiting
-for its drain interval.
+The response lists the configured cache identities in order without credentials.
+`GET /v1/cache/slots` remains a client-authenticated compatibility endpoint
+and returns `[]`.
 
-The coordinator reuses the serving slots it read for
-`REMOTE_EXEC_CACHE_MEMBERS_TTL_SECONDS` (2 s), since workers ask about as often
-as they claim, and answers with the slots it last read while the database can't
-answer. Clients refresh membership every 30 seconds when the deployment sets
+Clients refresh membership every 30 seconds when the deployment sets
 `HOLBUILD_REMOTE_CACHE_DISCOVERY_URL`. Set `HOLBUILD_REMOTE_CACHE_ALLOWED_URLS`
 to the comma-separated identities allowed to receive the cache credential,
-including the permanent pair and every reserved temporary identity. Discovery
-can only select from that list. A response containing credentials, an unknown
-endpoint or an omitted permanent member is rejected. Existing inline cache
-credentials and `HOLBUILD_REMOTE_CACHE_CURL_CONFIG` continue to authenticate
-cache requests. Discovery uses `HOLBUILD_REMOTE_CACHE_DISCOVERY_CURL_CONFIG`
+including every configured cache and any temporary identities served by an
+older coordinator. Discovery can only select from that list. A response
+containing credentials, an unknown endpoint or an omitted permanent member is
+rejected. Existing inline cache credentials and `HOLBUILD_REMOTE_CACHE_CURL_CONFIG`
+continue to authenticate cache requests. Discovery uses
+`HOLBUILD_REMOTE_CACHE_DISCOVERY_CURL_CONFIG`
 (or `HOLBUILD_REMOTE_EXEC_CURL_CONFIG`), a curl config holding the coordinator
 bearer header. With credentials, inline or from a cache curl config, every
 allowed endpoint must be `https://`: otherwise clients skip discovery and
@@ -1433,75 +1424,8 @@ are always kept. If discovery fails, the last complete ring remains usable for
 60 seconds, after which requests use the permanent configuration.
 GET/HEAD, from clients, workers and the coordinator's completion check alike,
 ask every member before reporting a miss, so an object a node has not yet
-uploaded to the shared store is still found on that node, and stale readers
-can bypass concurrent drains. Writes keep the two-node bound unless neither
-node gave an HTTP response; then they go on until one does. A worker started
-with `HOLBUILD_REMOTE_CACHE_PREFERRED_URLS` (see the main README) passes it to
-its builds and uses it for its own spec downloads, so a deployment spread over
-several data centers can point each worker at its nearest members.
-
-### Capacity adapter
-
-`REMOTE_EXEC_CACHE_POOL_CMD` is a deployment-owned executable, not a shell
-snippet. The coordinator sends one JSON request on stdin, reads one JSON
-response from stdout, and limits each invocation to 20 seconds. Keep cloud
-SDKs and permissions in the deployment layer. The adapter protocol's typed
-request and response are `AdapterRequest` and `AdapterResponse` in
-`remote_exec/cache_pool.py`. Long operations return a token and are polled;
-commands must be idempotent across retries and coordinator crashes. Opaque
-provider ownership data is persisted separately from operation tokens, before
-any DNS publication.
-
-Configure one or more `REMOTE_EXEC_CACHE_SLOTS` as a JSON list of
-`{"name":"slot-c","url":"https://cache-c.example"}`. A slot may also name a
-`"zone"`: it then goes only to an instance whose inventory entry reports that
-`zone`, so workers in that zone can list the slot's URL among their preferred
-members. An instance in a zone whose slot is taken waits for it. A slot URL may be
-`http://` only for a credential-free cache on a private network: the
-coordinator then requires `REMOTE_EXEC_CACHE_URL` to be `http://` and carry no
-credentials, since discovery hands those to every slot. The existing Postgres
-database stores ownership; a dedicated advisory lock elects one controller,
-without holding a database transaction open during provider calls. The
-controller keeps reconciling and heartbeating hooks when capacity is disabled,
-so disabling scale-out can still drain existing instances.
-
-`REMOTE_EXEC_CACHE_WORKERS_PER_NODE` maps the burst-worker demand, held for
-`REMOTE_EXEC_CACHE_SCALE_DOWN_HOLD_S` seconds (default 900), to cache capacity
-by ceiling division, capped at the number of slots. That hold is separate from
-the workers' `REMOTE_EXEC_SCALE_DOWN_HOLD_S`, so a deployment whose worker hosts
-get a further scale-in delay elsewhere can keep the worker hold short without
-cache nodes, and their warm disks, following every dip in demand. Each
-controller rereads shared held demand while holding the capacity writer lock;
-a delayed replica cannot overwrite it with a local snapshot. The
-default is 15 worker tasks per added cache; zero requests no temporary capacity.
-This counts worker tasks rather than their hosts. Validate the configured ratio
-with deployment load before enabling it. Provider CPU scale-out recommendations
-are combined with the worker floor by the same capacity writer and held for
-`REMOTE_EXEC_SCALE_DOWN_HOLD_S`; they cannot lower the worker target.
-
-A retiring member leaves discovery, then its ingress stops gracefully. The
-adapter records when ingress actually finished stopping. Only after at least
-`REMOTE_EXEC_CACHE_DRAIN_SECONDS` (minimum and default 60) may the controller
-ask for durability verification. It stops the backend, withdraws only that
-owner's DNS, and completes termination only after positive durability proof.
-A timer alone is insufficient. Failed operations retain the slot and hook and
-are reported through the slot endpoint and coordinator logs. A finite provider
-hook timeout or a host crash remains a failure boundary, not a successful
-drain. Slot reuse waits for authoritative termination confirmation and DNS
-cleanup; missing inventory alone is not confirmation.
-
-Deploy the discovery-capable release to clients and every worker-selected
-release before enabling capacity. Exercise concurrent claims, failed boots,
-failed drains, stale readers, DNS ownership and a real scale-out/scale-in cycle
-in the deployment environment. Rollback requests zero temporary capacity and
-uses the same drain path while retaining the permanent ring and registry.
-
-Launch assignment time is persisted. `REMOTE_EXEC_CACHE_LAUNCH_TIMEOUT_SECONDS`
-(default 900) bounds configuration/readiness retries across coordinator restarts.
-An explicit adapter launch error or an expired deadline starts the same verified
-drain path, then the adapter abandons the unadmitted launch after backend stop
-and DNS withdrawal. Heartbeats continue during cleanup; a failed launch cannot
-become a serving member. A provider hook deadline remains a failure boundary.
-
-If provider inventory confirms that a launch was admitted but its acknowledgement
-was lost, reconciliation resumes admission even after the launch deadline.
+uploaded to the shared store is still found on that node. Writes keep the
+two-node bound unless neither node gave an HTTP response. Then they go on until
+one does. Workers pass `HOLBUILD_REMOTE_CACHE_PREFERRED_URLS` (see the main
+README) to their builds and use it for spec downloads, so a deployment spread
+over several data centers can point each worker at its nearest members.

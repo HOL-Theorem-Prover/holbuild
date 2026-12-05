@@ -5018,23 +5018,6 @@ def test_cache_ring_settings_accept_both_environment_names(monkeypatch: pytest.M
         make_settings()
 
 
-@pytest.mark.parametrize(("cache_url", "slot", "error"), [
-    ("http://ci:secret@one.test", "http://two.test", "without credentials"),
-    ("https://one.test", "http://two.test", "mix"),
-    ("http://one.test", "https://two.test", "mix"),
-])
-def test_plain_http_slots_refuse_credentials_and_mixed_schemes(cache_url: str, slot: str, error: str) -> None:
-    with pytest.raises(ValueError, match=error):
-        make_settings(cache_url=cache_url, cache_slots=[{"name": "two", "url": slot}])
-
-
-def test_plain_http_slots_accept_a_credential_free_http_pool() -> None:
-    assert make_settings(cache_url="http://one.test", cache_slots=[{"name": "two", "url": "http://two.test"}])
-    assert make_settings(cache_url="https://ci:secret@one.test",
-                    cache_slots=[{"name": "two", "url": "https://two.test"}])
-    assert make_settings(cache_url="http://ci:secret@one.test")
-
-
 def test_cache_ring_identity_ignores_credentials_but_preserves_request_urls() -> None:
     from remote_exec.cache import cache_nodes, node_identity, ranked_nodes
 

@@ -6,17 +6,14 @@ import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Annotated, Literal, NamedTuple, Self
-from urllib.parse import urlsplit
+from typing import Annotated, Literal, NamedTuple
 from uuid import UUID
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from remote_exec.cache import cache_nodes
-from remote_exec.cache_pool import CacheSlot
 from remote_exec.formats import MAX_HOST_RANK
-from remote_exec.membership import REFRESH_SECONDS
 
 
 INFRA_FAILURES = frozenset({"internal", "disk", "toolchain", "publish", "unavailable"})
@@ -62,9 +59,6 @@ class Settings(BaseSettings):
     # work of a heartbeat or completion its worker has already given up on and is retrying.
     database_pool_size: int = 50
     database_pool_timeout_s: float = 3.0
-    # /v1/cache/members reuses the serving slots it read for this long: workers ask about as often as they claim.
-    # Clients keep the list REFRESH_SECONDS more, which together stay under cache_drain_seconds.
-    cache_members_ttl_seconds: float = Field(default=2.0, ge=0, allow_inf_nan=False)
     # Build claims share one ranking of the batches for this long; see Coordinator._claim_build. With 0, only claims
     # that arrive while a ranking is being read share it.
     claim_ranking_seconds: float = Field(default=0.5, ge=0, allow_inf_nan=False)
@@ -91,43 +85,12 @@ class Settings(BaseSettings):
     scale_down_hold_s: float = 900.0
     scale_up_hold_s: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     scale_up_free_workers: int = Field(default=0, ge=0)
-    # The burst cache pool's own hold on the worker floor. Worker hosts get a further scale-in delay from their
-    # capacity provider, which lets scale_down_hold_s stay short; cache nodes get none, and each one terminated
-    # loses its warm disk.
-    cache_scale_down_hold_s: float = Field(default=900.0, ge=0, allow_inf_nan=False)
-    cache_pool_cmd: str | None = None
-    cache_slots: list[CacheSlot] = Field(default_factory=list)
-    cache_workers_per_node: int = Field(default=15, ge=0)
-    cache_drain_seconds: int = Field(default=60, ge=60)
-    cache_launch_timeout_seconds: int = Field(default=900, gt=0)
     scale_cmd: str | None = None  # run as `<scale_cmd> <desired burst workers>` when that number changes
 
     @field_validator("cache_url")
     @classmethod
     def normalize_cache_url(cls, value: str) -> str:
         return ",".join(cache_nodes(value))
-
-    @model_validator(mode="after")
-    def plain_http_slots(self) -> Self:
-        """Discovery hands the permanent nodes' credentials to slots, so plain-HTTP slots need a credential-free HTTP pool."""
-        urls = [*(self.cache_url.split(",") if self.cache_url else []), *(slot.url for slot in self.cache_slots)]
-        parts = [urlsplit(url) for url in urls]
-        if any(part.scheme == "http" for part in parts) and self.cache_slots:
-            if any(part.username or part.password for part in parts):
-                raise ValueError("http:// cache slots need a cache URL without credentials")
-            if len({part.scheme for part in parts}) > 1:
-                raise ValueError("cache slots and the cache URL must not mix http:// and https://")
-        return self
-
-    @model_validator(mode="after")
-    def members_kept_under_drain(self) -> Self:
-        """A slot's drain must outlast every list that still names it: the coordinator's and then a client's."""
-        if self.cache_members_ttl_seconds + REFRESH_SECONDS >= self.cache_drain_seconds:
-            raise ValueError(
-                f"cache_members_ttl_seconds plus the clients' {REFRESH_SECONDS} s refresh must stay under "
-                "cache_drain_seconds"
-            )
-        return self
 
     @property
     def ahead_depth_limit(self) -> int | None:
