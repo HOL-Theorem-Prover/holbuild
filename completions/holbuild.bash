@@ -34,7 +34,7 @@ _holbuild() {
   # COMP_WORDS also splits words at COMP_WORDBREAKS, `--from=THEORY` into
   # `--from`, `=` and `THEORY`, say. Join the pieces no blank separates,
   # up to the cursor, back into the words holbuild sees.
-  local rest=${COMP_LINE:0:COMP_POINT} word="" before="" piece trimmed i
+  local rest=${COMP_LINE:0:COMP_POINT} word="" before="" piece trimmed i candidate
   local -a words=()
   for ((i = 0; i <= COMP_CWORD; i++)); do
     trimmed=${rest#"${rest%%[![:blank:]]*}"}
@@ -50,8 +50,10 @@ _holbuild() {
   done
   _holbuild_dequote piece "$word"
   words+=("$piece")
-  local IFS=$'\n'
-  COMPREPLY=($("$1" __complete "${words[@]:1}" 2>/dev/null))
+  COMPREPLY=()
+  while IFS= read -r candidate; do
+    COMPREPLY+=("$candidate")
+  done < <("$1" __complete "${words[@]:1}" 2>/dev/null)
   # Bash replaces only its own current piece, so drop the pieces before it
   # from each candidate.
   if [[ -n $before ]]; then

@@ -55,6 +55,8 @@ for name in Alpha Alpine Beta; do echo "Theory $name" > "$project/src/${name}Scr
 
 expect_lines "$(bash_complete "$project" "holbuild b" holbuild b)" build buildhol
 expect_lines "$(bash_complete "$project" "holbuild B" holbuild B)" BetaTheory
+touch "$project/src/Util[1].sml" "$project/Util1"
+expect_lines "$(bash_complete "$project" "holbuild build Util" holbuild build Util)" 'Util[1]'
 expect_lines "$(bash_complete "$project" "holbuild clean " holbuild clean "")" \
   AlphaTheory AlpineTheory BetaTheory
 expect_lines "$(bash_complete "$project" "holbuild --verbosity q" holbuild --verbosity q)" quiet
