@@ -1342,7 +1342,9 @@ timeout included), leaves an extra hypothesis, changes the theory, or writes the
 theory build again with its proofs in place. So does one that runs past 600 s
 (`HOLBUILD_DEFERRED_PROOF_TIMEOUT` sets the bound in seconds): run after the
 script, a proof can read state that later top-level code changed in place
-(an EVAL compset's entries, say) and never end. "Changes the theory" means a
+(an EVAL compset's entries, say) and never end. A fleet worker also retries
+once with proofs in place when a pipelined build on final dependencies
+fails with `memory-cause=poly-out-of-store`. "Changes the theory" means a
 theory change HOL reports (a new constant, type or saved theorem) or a write
 to theory data of a type holbuild knows. A proof that changes some other ML
 state that a later declaration reads isn't caught, since the declaration
@@ -2230,6 +2232,9 @@ checkpoints), `toolrestore` (the tool cache), `scratch` (staging the
 0 when the worker's cache held each), `hol`, `publish` (shared
 checkpoints), `toolpublish` (the tool cache), `check` (the publication
 checks) and `log`; stderr ends with the same times and `wall`.
+`fallback:1` counts a pipelined build retried with proofs in place.
+`fallbackmemory:1` identifies such a retry after Poly/ML ran out of heap.
+Both counts appear even if the retry fails.
 The result also includes numbers from the worker's last tool-cache restore.
 `toolcachekey` is the first 12 hex
 digits of the tool-cache key as a decimal number. `toolcachefallback` is
@@ -2249,8 +2254,8 @@ The fleet carries these fields in the action's `timings`.
 Under `--cooperate-dir`, `holadmit` is the time the theory's HOL children
 waited for their machine memory reservations, which their start-up time
 (`holload`, and a load ahead's `aheadload`) leaves out.
-`peak-rss-mb` is the HOL process's peak resident memory, reported once the
-theory has been exported.
+`peak-rss-mb` is the final attempt's HOL process peak resident memory.
+The child records it after export or at the end of a check-only run.
 `log` is the build log, or the run's HOL output, uploaded to `/cas/`. `memory` means Poly/ML ran out
 of heap or the container's cgroup `memory.events` counted an OOM kill during
 a failed run, whether the OOM killer took the HOL process or a process it

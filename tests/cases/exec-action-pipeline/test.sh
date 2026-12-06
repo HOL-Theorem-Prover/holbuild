@@ -219,6 +219,76 @@ run_exec_action_in_worker_dir s "$spec_S" --pipeline
 expect s 0 "status=built"
 require_grep 'pipeline: building plain: tactic timed out' "$tmpdir/s.log"
 
+# Deferral makes M retain more arrays than the child's heap can hold.
+cat > "$project/src/MScript.sml" <<'SML'
+Theory M
+Ancestors bool
+
+val later = ref false;
+fun write_text path text =
+  let val out = TextIO.openOut path
+  in TextIO.output (out, text); TextIO.closeOut out end;
+fun simulate_oom () =
+  write_text (valOf (OS.Process.getEnv "HOLBUILD_TEST_MEMORY_EVENTS")) "oom_kill 1\n";
+fun exhaust 0 arrays = raise Fail (Int.toString (List.foldl
+      (fn (a, n) => Word8Array.length a + n) 0 arrays))
+  | exhaust n arrays =
+      (if n mod 4 = 0 then PolyML.fullGC () else ();
+       exhaust (n - 1) (Word8Array.array (4 * 1024 * 1024, 0w1) :: arrays));
+fun m_tac g =
+  let val mode = OS.Process.getEnv "HOLBUILD_TEST_PIPELINE_MEMORY"
+  in
+    if !later then
+      (if mode = SOME "both" then simulate_oom () else ();
+       (* Give the failed attempt a peak that the retry must discard. *)
+       write_text "holbuild-peak-rss.txt" "VmHWM: 786432 kB\n";
+       exhaust 128 [])
+    else if mode = SOME "plain-oom" then
+      (simulate_oom (); raise Fail "plain proof failed")
+    else ACCEPT_TAC TRUTH g
+  end;
+Theorem m_thm:
+  T
+Proof
+  m_tac
+QED
+val _ = later := true;
+SML
+write_action_theorem "$project" X M x_thm 'ACCEPT_TAC m_thm'
+# Turn off step timers for this allocation stress test.
+exec_action_client action-spec --skip-proof-steps --upload XTheory > "$tmpdir/m-batch.txt"
+spec_M=$(action_field "$tmpdir/m-batch.txt" pipe:MTheory 4)
+key_M=$(action_field "$tmpdir/m-batch.txt" pipe:MTheory 2)
+require_grep '^option pipeline=true$' "$tmpdir/remote/cas/$spec_M"
+events=$tmpdir/memory.events
+memory_action() {
+  printf 'oom_kill 0\n' > "$events"
+  HOLBUILD_TEST_MEMORY_EVENTS=$events HOLBUILD_TEST_PIPELINE_MEMORY=$2 \
+    run_exec_action_in_worker_dir "$1" "$spec_M" --pipeline --max-heap 256
+}
+
+# Run the failures before any attempt can populate M's final cache entry.
+memory_action both both
+expect both 2 status=failed failure=memory memory-cause=both peak-rss-mb=768
+require_no_grep '^phase-ms=\(.*,\)\?fallback\(memory\)\?:' "$tmpdir/both.result"
+require_no_file "$tmpdir/remote/ac/$(exec_action_cache_key "$key_M")"
+
+memory_action plain-oom plain-oom
+expect plain-oom 2 status=failed failure=memory memory-cause=kernel-oom
+require_grep '^phase-ms=.*fallback:1,fallbackmemory:1\(,\|$\)' "$tmpdir/plain-oom.result"
+require_no_grep '^peak-rss-mb=' "$tmpdir/plain-oom.result"
+require_grep 'plain proof failed' "$tmpdir/remote/cas/$(result_log_hash "$tmpdir/plain-oom.result")"
+require_no_file "$tmpdir/remote/ac/$(exec_action_cache_key "$key_M")"
+
+memory_action m ''
+expect m 0 status=built "input-key=$key_M"
+require_grep '^phase-ms=.*fallback:1,fallbackmemory:1\(,\|$\)' "$tmpdir/m.result"
+require_grep '^peak-rss-mb=[1-9][0-9]*$' "$tmpdir/m.result"
+require_grep 'Run out of store' "$tmpdir/remote/cas/$(result_log_hash "$tmpdir/m.result")"
+exec_action_client check MTheory > "$tmpdir/m-check.txt"
+require_grep '^MTheory restored from cache$' "$tmpdir/m-check.txt"
+require_grep '^MTheory: clean (1 theorem)$' "$tmpdir/m-check.txt"
+
 # Plain builds against a second cache publish the same entries, and a worker
 # not asked to pipeline publishes no outline.
 first_remote=$tmpdir/remote
@@ -233,7 +303,10 @@ for theory in A B O R; do
   require_no_grep 'published the outline' "$tmpdir/$name.log"
   [[ ! -e "$tmpdir/$name.result.outline" ]] || { echo "$name marked an outline" >&2; exit 1; }
 done
-for key in "$key_A" "$key_B" "$key_O" "$key_R"; do
+exec_action_client action-spec --skip-proof-steps --upload XTheory > /dev/null
+run_exec_action_in_worker_dir plain-m "$spec_M" --max-heap 256
+expect plain-m 0 status=built "input-key=$key_M"
+for key in "$key_A" "$key_B" "$key_O" "$key_R" "$key_M"; do
   cmp "$first_remote/ac/$(exec_action_cache_key "$key")" "$tmpdir/remote2/ac/$(exec_action_cache_key "$key")"
 done
 [[ ! -e "$tmpdir/remote2/ac/$(outline_ac_of "$key_A")" ]] || { echo "a plain build published an outline" >&2; exit 1; }
