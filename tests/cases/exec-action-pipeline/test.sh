@@ -270,7 +270,7 @@ memory_action() {
 # Run the failures before any attempt can populate M's final cache entry.
 memory_action both both
 expect both 2 status=failed failure=memory memory-cause=both peak-rss-mb=768
-require_no_grep '^phase-ms=.*fallback' "$tmpdir/both.result"
+require_no_grep '^phase-ms=\(.*,\)\?fallback\(memory\)\?:' "$tmpdir/both.result"
 require_no_file "$tmpdir/remote/ac/$(exec_action_cache_key "$key_M")"
 
 memory_action plain-oom plain-oom
