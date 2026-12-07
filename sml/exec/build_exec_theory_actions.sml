@@ -1162,7 +1162,8 @@ fun parent_hash_metadata_lines plan node =
   case #kind (HolbuildBuildPlan.source_of node) of
       HolbuildSourceIndex.TheoryScript =>
         let
-          val parent_hashes = parse_dat_parent_hashes (read_dat_header (#data_path (Base.theory_outputs node)))
+          val {data_path, ...} = Base.theory_outputs node
+          val parent_hashes = parse_dat_parent_hashes (read_dat_header data_path)
           fun parent_line dep =
             let val parent_name = theory_name_from_logical (Base.logical_name dep)
             in
@@ -1171,6 +1172,7 @@ fun parent_hash_metadata_lines plan node =
                 | SOME hash => SOME ("parent_dat=" ^ parent_name ^ " " ^ hash)
             end
         in
+          ("theory_dat=" ^ Storage.hol_dat_hash data_path) ::
           "parent_hashes=v1" :: List.mapPartial parent_line (project_theory_deps plan node)
         end
     | _ => []
@@ -1276,6 +1278,28 @@ fun write_metadata emit_output_hashes checkpoint_policy proof_timeout project pl
 
 fun metadata_has_parent_hashes lines =
   KV.find "parent_hashes" lines = SOME "v1"
+
+fun installed_output_matches dat_hash_cache node text =
+  case #kind (HolbuildBuildPlan.source_of node) of
+      HolbuildSourceIndex.TheoryScript =>
+        let val {data_path, script_uo, ...} = Base.theory_outputs node
+        in
+          case KV.find "theory_dat" (KV.lines text) of
+              SOME digest => Storage.cached_file_hash dat_hash_cache data_path = SOME digest
+            | NONE =>
+                (* Legacy metadata has no digest, but the script manifest still
+                   records the source that owns the installed output slot. *)
+                let
+                  val source_line = KV.render [Base.source_file node]
+                  fun from_source path =
+                    let val manifest = Base.read_text path
+                    in manifest = source_line orelse Base.has_suffix ("\n" ^ source_line) manifest end
+                    handle IO.Io _ => false
+                in
+                  from_source script_uo andalso from_source (Base.hfs_remapped_path script_uo)
+                end
+        end
+    | _ => true
 
 fun parse_parent_dat_metadata_line line =
   let val prefix = "parent_dat="
@@ -1384,6 +1408,7 @@ fun up_to_date_metadata dat_hash_cache allow_timeout_discrepancy checkpoint_poli
         SOME text =>
           if metadata_input_key_matches input_key text andalso
              metadata_timeout_satisfies allow_timeout_discrepancy checkpoint_policy node text andalso
+             installed_output_matches dat_hash_cache node text andalso
              theory_parent_hashes_match dat_hash_cache plan node (SOME text)
           then SOME text
           else NONE
@@ -1391,10 +1416,13 @@ fun up_to_date_metadata dat_hash_cache allow_timeout_discrepancy checkpoint_poli
   else NONE
 
 fun metadata_needs_rewrite emit_output_hashes node text =
-  (#kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript andalso
-   not (metadata_has_parent_hashes (KV.lines text))) orelse
-  emit_output_hashes orelse
-  List.exists (String.isPrefix "output-sha256=") (KV.lines text)
+  let val lines = KV.lines text
+  in
+    (#kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript andalso
+     (not (metadata_has_parent_hashes lines) orelse not (Option.isSome (KV.find "theory_dat" lines)))) orelse
+    emit_output_hashes orelse
+    List.exists (String.isPrefix "output-sha256=") lines
+  end
 
 fun up_to_date dat_hash_cache emit_output_hashes allow_timeout_discrepancy checkpoint_policy project plan keys input_key toolchain_key node =
   Base.detail_time_phase "build.exec.node.up_to_date"

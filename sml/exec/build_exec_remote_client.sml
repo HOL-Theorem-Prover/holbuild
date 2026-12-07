@@ -748,6 +748,7 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
               | NONE => ())
         actions
     val failing = failing_on_pool remote jobs
+    val dat_hash_cache = Storage.new_file_hash_cache ()
     (* Materialized theories and valid local cache entries need no worker.
        Dependencies of exported actions still go through the publication
        pass below: a worker cannot restore from the client's local cache. *)
@@ -767,7 +768,8 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
              SOME text =>
                TheoryActions.metadata_input_key_matches (#input_key action) text andalso
                TheoryActions.metadata_timeout_satisfies (#allow_cache_timeout_discrepancy options)
-                 (TheoryActions.checkpoint_policy_for_node options project node) node text
+                 (TheoryActions.checkpoint_policy_for_node options project node) node text andalso
+               TheoryActions.installed_output_matches dat_hash_cache node text
            | NONE => false)
       then SOME []
       else if check_only (node, action) then NONE
@@ -816,7 +818,7 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
     (* Early cutoff aliases the entry of the theory's last build, so one
        without a usable entry gains nothing from waiting. *)
     fun cutoff_candidate (node, _) =
-      case LocalBuild.early_cutoff_own_metadata (#allow_cache_timeout_discrepancy options)
+      case LocalBuild.early_cutoff_own_metadata dat_hash_cache (#allow_cache_timeout_discrepancy options)
              (TheoryActions.checkpoint_policy_for_node options project node) project plan toolchain_key node of
           SOME text =>
             let val lines = KV.lines text
