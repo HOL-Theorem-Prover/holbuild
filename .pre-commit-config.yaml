@@ -14,8 +14,8 @@ repos:
         files: ^remote-exec/
         types_or: [python, pyi]
       - id: type-suppressions
-        name: Reject type-checker suppressions
-        entry: '#\s*(?:pyright\s*:\s*ignore|type\s*:\s*ignore)\b'
+        name: Reject type-checker overrides
+        entry: '#\s*(?:pyright\s*:|type\s*:\s*ignore\b)'
         language: pygrep
         files: ^remote-exec/remote_exec/
         types_or: [python, pyi]
