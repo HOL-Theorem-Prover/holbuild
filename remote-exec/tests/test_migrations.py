@@ -1,7 +1,7 @@
 """Additive migrations preserve existing data and can be rolled back."""
 
 import asyncio
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import httpx
 import sqlalchemy as sa
@@ -10,7 +10,7 @@ from alembic.config import Config
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from conftest import REMOTE_EXEC_DIR
-from helpers import FakeCache, batch, build, submit
+from helpers import FakeCache, batch, build, submit, submit_as
 
 NEW_COLUMNS = {"finished_at", "worker"}
 
@@ -88,56 +88,81 @@ async def test_worker_lease_index_can_be_added_and_removed(remote_exec_engine: A
         await asyncio.to_thread(migrate, remote_exec_engine, "head")
 
 
-async def test_build_attempt_schema_upgrades_and_downgrades(
+async def test_attempt_schema_upgrades_and_downgrades(
     remote_exec_engine: AsyncEngine, http: httpx.AsyncClient,
 ) -> None:
     await asyncio.to_thread(migrate, remote_exec_engine, "0017", downgrade=True)
     try:
-        batch_id = UUID(await submit(http, ["a"]))
+        batch_id = await submit_as(http, "a", "a", action_class="run")
         await asyncio.to_thread(migrate, remote_exec_engine, "0018")
         assert await version(remote_exec_engine) == "0018"
-        for index in ("build_attempts_batch_id", "build_attempts_saved_locality", "batches_created_at_id"):
+        indexes = {
+            "attempts_batch_id": "(batch_id)",
+            "attempts_saved_locality": "(locality_key, ended_at) WHERE saved",
+            "attempts_leased_locality": "(locality_key, leased_at)",
+            "attempts_host_leased_at": "(host, leased_at)",
+            "action_events_batch_id_id": "(batch_id, id)",
+            "build_releases_released_at": "(released_at)",
+            "fleet_spans_started_at": "(started_at)",
+            "batches_ended_at": "(ended_at)",
+            "batches_created_at_id": "(created_at, id)",
+        }
+        for index in indexes:
             assert await index_valid(remote_exec_engine, index) is True
 
+        new_tables = {"attempts", "action_events", "build_releases", "fleet_spans"}
         metadata = sa.MetaData()
         actions = sa.table(
             "actions", sa.column("batch_id", sa.Uuid()), sa.column("input_key"),
-            sa.column("theory"), sa.column("ready_at"),
+            sa.column("spec_sha256"), sa.column("ready_at"),
         ).c
         async with remote_exec_engine.begin() as connection:
-            await connection.run_sync(metadata.reflect, only=("batches", "build_attempts"))
+            for index, suffix in indexes.items():
+                definition = await connection.scalar(sa.select(sa.func.pg_get_indexdef(sa.func.to_regclass(index))))
+                assert definition.endswith(suffix)
+            await connection.run_sync(metadata.reflect, only=("batches", *sorted(new_tables)))
             batches = metadata.tables["batches"]
-            attempts = metadata.tables["build_attempts"]
+            attempts = metadata.tables["attempts"]
+            events = metadata.tables["action_events"]
+            releases = metadata.tables["build_releases"]
+            assert list(releases.primary_key.columns.keys()) == ["input_key", "spec_sha256", "batch_id"]
             batch_row = (await connection.execute(
-                sa.select(batches.c.checkout, batches.c.check_mark).where(batches.c.id == batch_id)
+                sa.select(batches.c.checkout, batches.c.check_mark, batches.c.ended_at).where(batches.c.id == batch_id)
             )).one()
-            assert batch_row.checkout is None and batch_row.check_mark is None
+            assert batch_row.checkout is None and batch_row.check_mark is None and batch_row.ended_at is None
             action_row = (await connection.execute(
-                sa.select(actions.input_key, actions.theory, actions.ready_at).where(actions.batch_id == batch_id)
+                sa.select(actions.input_key, actions.spec_sha256, actions.ready_at).where(actions.batch_id == batch_id)
             )).one()
             assert action_row.ready_at is None
             token = uuid4()
-            await connection.execute(attempts.insert().values(
-                attempt_token=token, batch_id=batch_id, action_key=action_row.input_key, locality_key=action_row.theory,
+            await connection.execute(attempts.insert().values({attempts.c["class"]: "run"}).values(
+                attempt_token=token, batch_id=batch_id,
+                action_key=action_row.input_key, spec_sha256=action_row.spec_sha256,
                 worker="worker", tiers=["standard"], leased_at=sa.func.now(),
             ))
+            event_id = await connection.scalar(events.insert().values(
+                batch_id=batch_id, action_key=action_row.input_key, at=sa.func.now(), kind="ready", left_state="ready",
+            ).returning(events.c.id))
+            assert event_id is not None
             attempt = sa.select(attempts.c.attempt_token).where(attempts.c.attempt_token == token)
             assert await connection.scalar(attempt) == token
             deletion = await connection.begin_nested()
             await connection.execute(batches.delete().where(batches.c.id == batch_id))
             assert await connection.scalar(attempt) is None
+            assert await connection.scalar(sa.select(events.c.id).where(events.c.id == event_id)) is None
             await deletion.rollback()
 
         await asyncio.to_thread(migrate, remote_exec_engine, "0017", downgrade=True)
         assert await version(remote_exec_engine) == "0017"
-        assert await index_valid(remote_exec_engine, "batches_created_at_id") is None
+        for index in indexes:
+            assert await index_valid(remote_exec_engine, index) is None
         assert "ready_at" not in await actions_columns(remote_exec_engine)
         previous = sa.MetaData()
         async with remote_exec_engine.connect() as connection:
-            assert not await connection.run_sync(lambda sync: sa.inspect(sync).has_table("build_attempts"))
+            assert new_tables.isdisjoint(await connection.run_sync(lambda sync: sa.inspect(sync).get_table_names()))
             await connection.run_sync(previous.reflect, only=("batches",))
             old_batches = previous.tables["batches"].c
-            assert "checkout" not in old_batches and "check_mark" not in old_batches
+            assert {"checkout", "check_mark", "ended_at"}.isdisjoint(old_batches.keys())
             assert await connection.scalar(sa.select(old_batches.id).where(old_batches.id == batch_id)) == batch_id
     finally:
         await asyncio.to_thread(migrate, remote_exec_engine, "head")

@@ -80,7 +80,8 @@ async def cache() -> FakeCache:
 async def coordinator(remote_exec_engine: AsyncEngine, cache: FakeCache) -> AsyncIterator[Coordinator]:
     async with remote_exec_engine.begin() as connection:
         await connection.execute(sa.text(
-            "TRUNCATE batches, actions, edges, leases, peak_hints, burst_demand, build_attempts"
+            "TRUNCATE batches, actions, edges, leases, peak_hints, burst_demand, "
+            "attempts, action_events, build_releases, fleet_spans"
         ))
     settings = make_settings(
         cache_url="http://cache.test",
