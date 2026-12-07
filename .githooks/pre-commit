@@ -1,0 +1,9 @@
+#!/bin/sh
+if [ "${1:-}" = --check ]; then
+    set -- --all-files
+else
+    git diff --cached --quiet -- remote-exec/ .pre-commit-config.yaml .githooks/pre-commit && exit 0
+    set --
+fi
+
+exec uv run --frozen --project remote-exec --group lint pre-commit run "$@"

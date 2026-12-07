@@ -18,6 +18,14 @@ test = [
   "pytest==9.0.3",
   "pytest-asyncio==1.3.0",
 ]
+lint = [
+  "basedpyright<1.40",
+  "complexipy",
+  "pre-commit",
+  "pylint",
+  "ruff",
+  "tach",
+]
 
 [tool.uv]
 package = false
@@ -32,3 +40,100 @@ asyncio_default_test_loop_scope = "session"
 
 [tool.ruff]
 line-length = 120
+
+force-exclude = true
+
+[tool.ruff.format]
+# Existing formatting debt. New files are checked by default.
+exclude = [
+  "remote_exec/app.py",
+  "remote_exec/cache.py",
+  "remote_exec/coordinator/__init__.py",
+  "remote_exec/coordinator/holds.py",
+  "remote_exec/coordinator/hosts.py",
+  "remote_exec/coordinator/locality.py",
+  "remote_exec/coordinator/models.py",
+  "remote_exec/coordinator/sql.py",
+  "remote_exec/formats.py",
+  "remote_exec/membership.py",
+  "remote_exec/worker/cli.py",
+  "remote_exec/worker/client.py",
+  "remote_exec/worker/releases.py",
+  "remote_exec/worker/runner.py",
+  "remote_exec/worker/telemetry.py",
+  "tests/conftest.py",
+  "tests/helpers.py",
+  "tests/lease_trace.py",
+  "tests/test_claim_wakes.py",
+  "tests/test_contention.py",
+  "tests/test_coordinator.py",
+  "tests/test_http_liveness.py",
+  "tests/test_load_ahead.py",
+  "tests/test_locality.py",
+  "tests/test_membership.py",
+  "tests/test_migrations.py",
+  "tests/test_publication.py",
+  "tests/test_queries.py",
+  "tests/test_ranking_reads.py",
+  "tests/test_scaling.py",
+  "tests/test_shutdown.py",
+  "tests/test_worker.py",
+  "tests/test_worker_cli.py",
+  "tests/test_worker_client.py",
+  "tests/test_worker_protection.py",
+  "tests/test_worker_releases.py",
+  "tests/test_worker_runner.py",
+  "tests/test_worker_telemetry.py",
+  "tests/worker_server.py",
+]
+
+[tool.ruff.lint]
+select = ["F", "I", "B", "UP", "SIM", "SLF", "PGH", "ERA", "ARG", "S608"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["I", "B", "UP", "SIM", "SLF", "PGH", "ERA", "ARG", "S608"]
+"remote_exec/alembic/env.py" = ["I001"]
+"remote_exec/app.py" = ["B008"]
+"remote_exec/coordinator/__init__.py" = ["B023", "I001", "SIM102"]
+"remote_exec/coordinator/models.py" = ["I001"]
+# Only constant SQL fragments are interpolated. Values are bound parameters.
+"remote_exec/coordinator/sql.py" = ["I001", "S608"]
+"remote_exec/worker/__main__.py" = ["I001"]
+"remote_exec/worker/client.py" = ["ARG002", "I001", "SLF001"]
+"remote_exec/worker/releases.py" = ["I001"]
+"remote_exec/worker/runner.py" = ["I001", "SIM105"]
+
+[tool.basedpyright]
+include = ["remote_exec"]
+# Keep the type-suppressions hook in sync as these files are enrolled.
+exclude = [
+  "remote_exec/alembic",
+  "remote_exec/app.py",
+  "remote_exec/coordinator/__init__.py",
+  "remote_exec/formats.py",
+  "remote_exec/worker/cli.py",
+  "remote_exec/worker/client.py",
+  "remote_exec/worker/lifecycle.py",
+  "remote_exec/worker/protection.py",
+  "remote_exec/worker/releases.py",
+  "remote_exec/worker/runner.py",
+  "remote_exec/worker/telemetry.py",
+]
+typeCheckingMode = "strict"
+enableTypeIgnoreComments = false
+reportAny = "error"
+reportExplicitAny = "error"
+reportPrivateUsage = "error"
+reportUnnecessaryIsInstance = "error"
+
+[tool.complexipy]
+exclude = [
+  "remote_exec/alembic/**",
+  "remote_exec/app.py",
+  "remote_exec/coordinator/__init__.py",
+  "remote_exec/formats.py",
+  "remote_exec/worker/cli.py",
+  "remote_exec/worker/client.py",
+  "remote_exec/worker/protection.py",
+  "remote_exec/worker/runner.py",
+]

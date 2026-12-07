@@ -1,0 +1,59 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-format
+        name: Ruff format
+        entry: ruff format --check
+        language: system
+        files: ^remote-exec/
+        types_or: [python, pyi]
+      - id: ruff-check
+        name: Ruff lint
+        entry: ruff check --ignore-noqa
+        language: system
+        files: ^remote-exec/
+        types_or: [python, pyi]
+      - id: type-suppressions
+        name: Reject type-checker overrides
+        entry: '#\s*(?:pyright\s*:|type\s*:\s*ignore\b)'
+        language: pygrep
+        files: ^remote-exec/remote_exec/
+        types_or: [python, pyi]
+        # Match the basedpyright exclusions in remote-exec/pyproject.toml.
+        exclude: |
+          (?x)^remote-exec/remote_exec/(
+            alembic/.* |
+            (app|formats)\.py |
+            coordinator/__init__\.py |
+            worker/(cli|client|lifecycle|protection|releases|runner|telemetry)\.py
+          )$
+      # Project-wide checks still run for deletions and hook config changes.
+      # The tracked dispatcher scopes their invocation.
+      - id: basedpyright
+        name: Basedpyright
+        entry: uv run --frozen --directory remote-exec --group lint basedpyright --threads 4
+        language: system
+        files: ^remote-exec/
+        pass_filenames: false
+        always_run: true
+      - id: complexipy
+        name: Complexipy
+        entry: uv run --frozen --directory remote-exec --group lint complexipy remote_exec --max-complexity-allowed 15 --no-ignore --failed
+        language: system
+        files: ^remote-exec/
+        pass_filenames: false
+        always_run: true
+      - id: tach
+        name: Tach package boundaries
+        entry: uv run --frozen --directory remote-exec --group lint tach check --dependencies --interfaces
+        language: system
+        files: ^remote-exec/
+        pass_filenames: false
+        always_run: true
+      - id: pylint-duplicates
+        name: Pylint duplicate code
+        entry: uv run --frozen --directory remote-exec --group lint pylint --disable=all --enable=duplicate-code --min-similarity-lines=8 remote_exec
+        language: system
+        files: ^remote-exec/
+        pass_filenames: false
+        always_run: true

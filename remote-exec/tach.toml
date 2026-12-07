@@ -1,0 +1,48 @@
+exclude = ["tests", "remote_exec/alembic", "**/__pycache__"]
+root_module = "forbid"
+forbid_circular_dependencies = true
+ignore_type_checking_imports = false
+layers = ["app", "services", "shared"]
+
+[[modules]]
+path = "remote_exec.app"
+layer = "app"
+
+[[modules]]
+paths = ["remote_exec.coordinator", "remote_exec.worker"]
+layer = "services"
+depends_on = []
+
+[[modules]]
+paths = ["remote_exec.auth", "remote_exec.cache", "remote_exec.formats"]
+layer = "shared"
+depends_on = []
+
+[[modules]]
+path = "remote_exec.membership"
+layer = "shared"
+depends_on = ["remote_exec.cache"]
+
+[[interfaces]]
+from = ["remote_exec.auth"]
+expose = ["cache_discovery_token"]
+
+[[interfaces]]
+from = ["remote_exec.cache"]
+expose = ["blob_key", "cache_nodes", "node_identity", "preferred_identities", "ranked_nodes"]
+
+[[interfaces]]
+from = ["remote_exec.formats"]
+expose = ["Batch", "DISK_FLOOR", "FormatError", "MAX_HOST_RANK", "PHASE_FIELDS", "Result", "SHA256", "parse_batch", "parse_result", "sanitize_detail"]
+
+[[interfaces]]
+from = ["remote_exec.membership"]
+expose = ["Membership", "REFRESH_SECONDS", "check_plain_http"]
+
+[[interfaces]]
+from = ["remote_exec.coordinator"]
+expose = ["ActionStatus", "Coordinator", "DATABASE_UNAVAILABLE", "HostReport", "PhaseReport", "ResultMismatch", "Settings", "is_auth_failure"]
+
+[[interfaces]]
+from = ["remote_exec.worker"]
+expose = ["Releases", "SpecHead"]
