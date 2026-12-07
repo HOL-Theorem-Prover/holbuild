@@ -167,7 +167,8 @@ fun command_text "build" =
     \status 75. --detach submits the batch and exits; --attach follows a\n\
     \submitted batch and restores it. --probe marks remote builds as checks;\n\
     \--no-probe clears the mark. By default, holbuild marks the first wave\n\
-    \of a followed build with checkpoints enabled.\n\
+    \of a followed build with checkpoints enabled. A replacement batch\n\
+    \submitted by --attach defaults to --no-probe.\n\
     \The options have no effect on local builds.\n\
     \--speculative-loading starts loading a\n\
     \theory's ancestors on a worker before its parents are built, at most N\n\

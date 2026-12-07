@@ -963,6 +963,10 @@ The batch's priority with the coordinator (default 0).
 Set or clear the check mark on remote build submissions.
 By default, holbuild automatically marks the first wave of a followed build
 with checkpoints enabled.
+A replacement batch submitted by
+.B \-\-attach
+defaults to
+.BR \-\-no\-probe .
 The coordinator also requires a single action in the batch for check routing.
 Both flags have no effect on local builds.
 .TP

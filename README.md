@@ -2389,7 +2389,9 @@ same priority when reattaching; the recovery hint includes it.
 `build --no-probe` opts out. By default, holbuild marks the first wave of
 a followed build with checkpoints enabled. Batches submitted after
 generated sources are rebuilt or after early cutoff settles deferred work
-default to `probe=false`. Retries keep the mark for their wave.
+default to `probe=false`. Retries within a build keep the mark for their
+wave. A replacement batch submitted by `--attach` defaults to
+`probe=false` and uses an explicit override from the attaching command.
 The coordinator also requires a single action in the batch for check routing.
 Both options are accepted on local builds and have no effect there.
 

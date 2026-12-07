@@ -258,8 +258,9 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
            | e => if HolbuildStatus.verbose_mode ()
                   then HolbuildStatus.message_stderr ("holbuild: re-submit record not written: " ^ General.exnMessage e ^ "\n")
                   else ()
-    fun remote_build_plan (build_options, plan, keys, toolchain_key) later_wave attach fast =
+    fun remote_build_plan (build_options, plan, keys, toolchain_key) rebuilt attach fast =
       let
+        val later_wave = rebuilt orelse Option.isSome attach
         (* The theories the last export deferred: they wait for their
            dependencies' batch, then for early cutoff to settle them. *)
         val deferred = ref []

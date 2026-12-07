@@ -2490,7 +2490,7 @@ priority_batch=$(batch_ids priority-attach-detach)
 in_copy local-cas --remote-cache "$remote_url" build --remote-exec "$coordinator" \
   --remote-only --attach "$priority_batch" --priority 9 PriorityChildTheory > "$tmpdir/priority-attach.log" 2>&1
 require_grep "still missing blob $child_source after 3 attempts; .*; resubmitting$" "$tmpdir/priority-attach.log"
-require_grep_count 2 '^POST /v1/batches?priority=9&probe=' "$state/requests.log"
+require_grep_count 2 '^POST /v1/batches?priority=9&probe=false ' "$state/requests.log"
 require_grep 'remote rxlocalcas:PriorityChildTheory: done' "$tmpdir/priority-attach.log"
 
 # Timings are execution results, not deterministic cached outputs. A forced
