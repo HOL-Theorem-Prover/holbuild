@@ -9,14 +9,33 @@ struct
 
 fun str s = Int.toString (size s) ^ ":" ^ s
 
-fun type_parts ty acc =
-  if Type.is_vartype ty then str (Type.dest_vartype ty) :: "v" :: acc
-  else
-    let val {Thy, Tyop, Args} = Type.dest_thy_type ty
-    in
-      List.foldl (fn (arg, acc) => type_parts arg acc)
-                 (":" :: Int.toString (length Args) :: str Tyop :: str Thy :: "t" :: acc) Args
-    end
+datatype piece = Text of string | Parts of piece list | Visit of (string * Type.hol_type) list * Term.term
+
+(* Keep common types cheap to emit and preserve sharing in larger ones. *)
+fun type_pieces () =
+  let
+    val types = ref (Redblackmap.mkDict Type.compare)
+    fun join pieces =
+      let
+        fun small [] _ acc = Text (String.concat (rev acc))
+          | small (Text s :: rest) left acc =
+              if size s <= left then small rest (left - size s) (s :: acc)
+              else Parts pieces
+          | small _ _ _ = Parts pieces
+      in small pieces 65536 [] end
+    fun encode ty =
+      case Redblackmap.peek (!types, ty) of
+          SOME piece => piece
+        | NONE =>
+            let
+              val piece =
+                if Type.is_vartype ty then Text ("v" ^ str (Type.dest_vartype ty))
+                else
+                  let val {Thy, Tyop, Args} = Type.dest_thy_type ty
+                      val head = "t" ^ str Thy ^ str Tyop ^ Int.toString (length Args) ^ ":"
+                  in join (Text head :: map encode Args) end
+            in types := Redblackmap.insert (!types, ty, piece); piece end
+  in encode end
 
 (* dest_abs avoids capture when exposing the standard kernel's bound variables. *)
 fun index_of (name, ty) bound =
@@ -27,70 +46,76 @@ fun index_of (name, ty) bound =
           else find (i + 1) rest
   in find 0 bound end
 
-fun encode_term type_text emit tm =
-  let
-    fun visit bound tm =
-      case Term.dest_term tm of
-          Term.CONST {Thy, Name, Ty} => (emit "c"; emit (str Thy); emit (str Name); emit (type_text Ty))
-        | Term.VAR (name, ty) =>
-            (case index_of (name, ty) bound of
-                 SOME i => (emit "b"; emit (Int.toString i); emit ":")
-               | NONE => (emit "f"; emit (str name); emit (type_text ty)))
-        | Term.COMB (f, x) => (emit "a"; visit bound f; visit bound x)
-        | Term.LAMB (v, body) =>
-            let val (name, ty) = Term.dest_var v
-            in emit "l"; emit (type_text ty); visit ((name, ty) :: bound) body end
-  in visit [] tm end
-
-(* Compare the byte strings without joining shared pieces into separate copies. *)
-fun compare_pieces ([], []) = EQUAL
-  | compare_pieces ([], _ :: _) = LESS
-  | compare_pieces (_ :: _, []) = GREATER
-  | compare_pieces (left :: ls, right :: rs) =
-      let
-        val l = Substring.size left
-        val r = Substring.size right
-        val n = Int.min (l, r)
-      in
-        case Substring.compare (Substring.slice (left, 0, SOME n), Substring.slice (right, 0, SOME n)) of
-            EQUAL =>
-              (case Int.compare (l, r) of
-                   LESS => compare_pieces (ls, Substring.triml n right :: rs)
-                 | EQUAL => compare_pieces (ls, rs)
-                 | GREATER => compare_pieces (Substring.triml n left :: ls, rs))
-          | order => order
-      end
-
 fun sequent (hyps, concl) write =
   let
-    val types = ref (Redblackmap.mkDict Type.compare)
-    fun type_text ty =
-      case Redblackmap.peek (!types, ty) of
-          SOME text => text
-        | NONE =>
-            let val text = String.concat (rev (type_parts ty []))
-            in types := Redblackmap.insert (!types, ty, text); text end
-    fun hypothesis tm =
-      let val pieces = ref []
-      in encode_term type_text (fn s => pieces := Substring.full s :: !pieces) tm;
-         rev (!pieces)
-      end
+    val type_encoding = type_pieces ()
+    fun next [] = NONE
+      | next ([] :: rest) = next rest
+      | next ((Text s :: todo) :: rest) = SOME (s, todo :: rest)
+      | next ((Parts pieces :: todo) :: rest) = next (pieces :: todo :: rest)
+      | next ((Visit (bound, tm) :: todo) :: rest) =
+          let
+            val pieces =
+              case Term.dest_term tm of
+                  Term.CONST {Thy, Name, Ty} =>
+                    Text "c" :: Text (str Thy) :: Text (str Name) :: type_encoding Ty :: todo
+                | Term.VAR (name, ty) =>
+                    (case index_of (name, ty) bound of
+                         SOME i => Text "b" :: Text (Int.toString i) :: Text ":" :: todo
+                       | NONE => Text "f" :: Text (str name) :: type_encoding ty :: todo)
+                | Term.COMB (f, x) => Text "a" :: Visit (bound, f) :: Visit (bound, x) :: todo
+                | Term.LAMB (v, body) =>
+                    let val binder as (_, ty) = Term.dest_var v
+                    in Text "l" :: type_encoding ty :: Visit (binder :: bound, body) :: todo end
+          in next (pieces :: rest) end
+
+    fun start tm = [[Visit ([], tm)]]
+
+    fun slice_next todo = Option.map (fn (s, rest) => (Substring.full s, rest)) (next todo)
+
+    fun compare (NONE, NONE) = EQUAL
+      | compare (NONE, SOME _) = LESS
+      | compare (SOME _, NONE) = GREATER
+      | compare (SOME (left, ls), SOME (right, rs)) =
+          let
+            val l = Substring.size left
+            val r = Substring.size right
+            val n = Int.min (l, r)
+          in
+            case Substring.compare (Substring.slice (left, 0, SOME n), Substring.slice (right, 0, SOME n)) of
+                EQUAL =>
+                  (case Int.compare (l, r) of
+                       LESS => compare (slice_next ls, SOME (Substring.triml n right, rs))
+                     | EQUAL => compare (slice_next ls, slice_next rs)
+                     | GREATER => compare (SOME (Substring.triml n left, ls), slice_next rs))
+              | order => order
+          end
+
     val chunks = ref []
     val bytes = ref 0
     fun flush () =
       if null (!chunks) then ()
       else (write (String.concat (rev (!chunks))); chunks := []; bytes := 0)
     val chunk_limit = 1048576
+    fun write_slices s offset =
+      if size s - offset > chunk_limit then
+        (write (String.substring (s, offset, chunk_limit)); write_slices s (offset + chunk_limit))
+      else write (String.extract (s, offset, NONE))
     fun emit s =
-      (if !bytes + size s > chunk_limit then flush () else ();
-       if size s >= chunk_limit then write s
+      (if size s > chunk_limit - !bytes then flush () else ();
+       if size s > chunk_limit then write_slices s 0
        else (chunks := s :: !chunks; bytes := !bytes + size s))
+    fun encode todo =
+      case next todo of
+          NONE => ()
+        | SOME (s, rest) => (emit s; encode rest)
+    fun compare_hyp (left, right) = compare (slice_next (start left), slice_next (start right))
   in
     emit "holbuild-fingerprint-v1\n";
     emit (Int.toString (length hyps));
     emit ":";
-    List.app (List.app (emit o Substring.string)) (Listsort.sort compare_pieces (map hypothesis hyps));
-    encode_term type_text emit concl;
+    List.app (encode o start) (Listsort.sort compare_hyp hyps);
+    encode (start concl);
     flush ()
   end
 

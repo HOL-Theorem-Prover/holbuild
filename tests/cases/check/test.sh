@@ -63,7 +63,8 @@ SML
 cat > "$project/src/HypothesesScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Hypotheses";
-val _ = save_thm ("assumed_thm", ASSUME ``F``);
+val _ = save_thm ("assumed_thm",
+  CONJ (ASSUME ``aa:bool``) (CONJ (ASSUME ``za:bool``) (CONJ (ASSUME ``zb:bool``) (ASSUME ``z:bool``))));
 val _ = save_thm ("clean_thm", TRUTH);
 val _ = export_theory();
 SML
@@ -461,6 +462,10 @@ run_fingerprint CheatTheory 0
 require_grep "^fingerprint	CheatTheory	theorem	cheated_thm	[0-9a-f]*	cheat$" "$lines"
 require_grep "^fingerprint	CheatTheory	theorem	fine_thm	[0-9a-f]*	-$" "$lines"
 
+# v1 sorts by encoded bytes, including each free variable name's length.
+run_fingerprint HypothesesTheory 0
+require_grep '^fingerprint	HypothesesTheory	theorem	assumed_thm	7dd6e833cb22060009b85aa7488f6f08ccac832e33833caef3cd833ed7320e9e	-$' "$lines"
+
 run_fingerprint UsesTheory 0
 require_grep "^fingerprint	BaseTheory	axiom	magic_ax	[0-9a-f]*	-$" "$lines"
 
@@ -534,19 +539,23 @@ require_grep "^CheatTheory: clean (2 theorems)$" "$log"
 # hold, because every occurrence of a shared type contributes its full encoding.
 project=$tmpdir/wide-fingerprint
 write_simple_project "$project" wide-fingerprint
+cat > "$project/src/WideType.sml" <<'SML'
+structure WideType = struct
+fun make 0 = Type.bool
+  | make n =
+      let val child = make (n - 1)
+      in Type.mk_thy_type {Thy = "min", Tyop = "fun", Args = [child, child]} end
+end
+SML
 cat > "$project/src/WideFingerprintScript.sml" <<'SML'
 Theory WideFingerprint
 Ancestors bool
 open HolKernel boolSyntax
-fun wide_type 0 = Type.bool
-  | wide_type n =
-      let val child = wide_type (n - 1)
-      in Type.mk_thy_type {Thy = "min", Tyop = "fun", Args = [child, child]} end
 fun repeated t 0 = t
   | repeated t n =
       let val child = repeated t (n - 1)
       in mk_conj (child, child) end
-val t = mk_arb (wide_type 10)
+val t = mk_arb (WideType.make 10)
 val _ = save_thm ("wide_thm", REFL (repeated (mk_eq (t, t)) 9))
 SML
 wide_log=$tmpdir/wide-fingerprint.log
@@ -560,6 +569,30 @@ require_grep "$wide_row" "$wide_log"
 (cd "$project" && HOLBUILD_TEST_LIBCRYPTO=/nonexistent/libcrypto.so.3 \
   "$HOLBUILD_BIN" --max-heap 256 check --fingerprint WideFingerprintTheory) > "$wide_log" 2>&1
 require_grep "$wide_row" "$wide_log"
+
+cat > "$tmpdir/wide-sessions.sml" <<'SML'
+val root = valOf (OS.Process.getEnv "HOLBUILD_ROOT");
+List.app (fn name => use (OS.Path.concat (root, "sml/" ^ name ^ ".sml")))
+  ["spawn", "temp_path", "hash"];
+fun native produce =
+  case HolbuildHash.native_stream_sha256 produce of
+      SOME hash => SOME hash
+    | NONE => raise Fail "native streaming SHA-256 failed";
+val _ = if HolbuildHash.uses_libcrypto () then
+          print ("native digest: " ^
+            HolbuildFingerprint.thm_with_digest native WideFingerprintTheory.wide_thm ^ "\n")
+        else print "libcrypto unavailable\n";
+
+(* A single shared type expands to 452,984,819 canonical bytes. *)
+val term = Term.mk_var ("x", WideType.make 24);
+val _ = print ("wide type digest: " ^ HolbuildFingerprint.term term ^ "\n");
+SML
+(cd "$project" && "$HOLBUILD_BIN" --max-heap 256 run --from WideFingerprintTheory "$tmpdir/wide-sessions.sml") \
+  > "$wide_log" 2>&1
+if ! grep -Fxq 'libcrypto unavailable' "$wide_log"; then
+  require_grep "^native digest: ${wide_digest}$" "$wide_log"
+fi
+require_grep '^wide type digest: 3ffc00668b59a2dcfca0eddc3cfa5964662a477c90c82c44d5f62f20bb865cf6$' "$wide_log"
 
 # check builds plain, as heap does: no step timeout, no checkpoints, and it
 # reuses theories built by build --skip-proof-steps --skip-checkpoints.
