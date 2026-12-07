@@ -570,6 +570,32 @@ require_grep "$wide_row" "$wide_log"
   "$HOLBUILD_BIN" --max-heap 256 check --fingerprint WideFingerprintTheory) > "$wide_log" 2>&1
 require_grep "$wide_row" "$wide_log"
 
+expect_libcrypto=$(python3 - <<'PY'
+import ctypes
+import os
+import sys
+
+if sys.platform == "darwin":
+    paths = [
+        "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+        "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
+    ]
+    paths = [path for path in paths if os.path.isfile(path)]
+else:
+    paths = ["libcrypto.so.3"]
+
+for path in paths:
+    try:
+        ctypes.CDLL(path)
+    except OSError:
+        continue
+    print("yes")
+    break
+else:
+    print("no")
+PY
+)
+
 cat > "$tmpdir/wide-sessions.sml" <<'SML'
 val root = valOf (OS.Process.getEnv "HOLBUILD_ROOT");
 List.app (fn name => use (OS.Path.concat (root, "sml/" ^ name ^ ".sml")))
@@ -578,21 +604,32 @@ fun native produce =
   case HolbuildHash.native_stream_sha256 produce of
       SOME hash => SOME hash
     | NONE => raise Fail "native streaming SHA-256 failed";
-val _ = if HolbuildHash.uses_libcrypto () then
-          print ("native digest: " ^
-            HolbuildFingerprint.thm_with_digest native WideFingerprintTheory.wide_thm ^ "\n")
-        else print "libcrypto unavailable\n";
+val native_expected = OS.Process.getEnv "CHECK_EXPECT_LIBCRYPTO" = SOME "yes";
+fun digest th =
+  if native_expected then HolbuildFingerprint.thm_with_digest native th
+  else HolbuildFingerprint.thm th;
+val _ = if native_expected then
+          print ("native digest: " ^ digest WideFingerprintTheory.wide_thm ^ "\n")
+        else ();
 
-(* A single shared type expands to 452,984,819 canonical bytes. *)
-val term = Term.mk_var ("x", WideType.make 24);
-val _ = print ("wide type digest: " ^ HolbuildFingerprint.term term ^ "\n");
+(* The hypotheses agree through a type that expands to 452,984,819 bytes. *)
+val ty = WideType.make 24;
+fun hypothesis name =
+  let val v = Term.mk_var (name, ty)
+  in Term.mk_comb (Term.mk_abs (v, boolSyntax.T), v) end;
+val th = Drule.ADD_ASSUM (hypothesis "z") (Drule.ADD_ASSUM (hypothesis "aa") boolLib.TRUTH);
+val _ = print ("wide hypotheses digest: " ^ digest th ^ "\n");
 SML
-(cd "$project" && "$HOLBUILD_BIN" --max-heap 256 run --from WideFingerprintTheory "$tmpdir/wide-sessions.sml") \
-  > "$wide_log" 2>&1
-if ! grep -Fxq 'libcrypto unavailable' "$wide_log"; then
+(
+  cd "$project"
+  unset HOLBUILD_TEST_LIBCRYPTO
+  CHECK_EXPECT_LIBCRYPTO=$expect_libcrypto \
+    "$HOLBUILD_BIN" --max-heap 256 run --from WideFingerprintTheory "$tmpdir/wide-sessions.sml"
+) > "$wide_log" 2>&1
+if [[ $expect_libcrypto == yes ]]; then
   require_grep "^native digest: ${wide_digest}$" "$wide_log"
 fi
-require_grep '^wide type digest: 3ffc00668b59a2dcfca0eddc3cfa5964662a477c90c82c44d5f62f20bb865cf6$' "$wide_log"
+require_grep '^wide hypotheses digest: 57eeb7f7b27f84ca73f87d49e3ec438f23523e5e58240eb3840af2686203509a$' "$wide_log"
 
 # check builds plain, as heap does: no step timeout, no checkpoints, and it
 # reuses theories built by build --skip-proof-steps --skip-checkpoints.
