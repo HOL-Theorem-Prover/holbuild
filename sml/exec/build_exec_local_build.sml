@@ -6,6 +6,11 @@ local
   structure TheoryCache = HolbuildBuildExecTheoryCache
   structure ProofSetup = HolbuildBuildExecProofSetup
   structure TheoryActions = HolbuildBuildExecTheoryActions
+
+  fun current_input_metadata project node input_key =
+    case Checkpoints.current_metadata (TheoryCache.metadata_path project node) of
+        SOME text => if TheoryActions.metadata_input_key_matches input_key text then SOME text else NONE
+      | NONE => NONE
 in
 (* The session loads the current theory on top of its ancestor heap. *)
 datatype run_from_state =
@@ -13,35 +18,27 @@ datatype run_from_state =
 | NoRunFromState of string
 
 fun built_here_for project node input_key =
-  case Checkpoints.current_metadata (TheoryCache.metadata_path project node) of
-      SOME text => TheoryActions.metadata_input_key_matches input_key text
-    | NONE => false
-
-fun deps_built_for_current_sources project plan keys node =
-  List.all (fn dep => built_here_for project dep (HolbuildBuildPlan.input_key_for keys dep))
-           (HolbuildBuildPlan.transitive_project_deps plan node)
-
-(* The dependency key is valid only when the on-disk outputs match current sources. *)
-fun current_dependency_context_key toolchain_key project plan keys node =
-  if deps_built_for_current_sources project plan keys node
-  then ProofSetup.dependency_context_key toolchain_key plan keys node
-  else ProofSetup.dependency_input_context_key toolchain_key plan keys node
+  Option.isSome (current_input_metadata project node input_key)
 
 (* Run holds no project lock. If eviction wins, loading the chosen checkpoint fails safely. *)
 fun run_from_state tc project plan keys node =
   let
     val name = Base.logical_name node
     val toolchain_key = HolbuildToolchain.toolchain_key tc
-    val deps_key = current_dependency_context_key toolchain_key project plan keys node
+    val dat_hash_cache = Checkpoints.new_file_hash_cache ()
+    fun built_for_current_source dep =
+      case current_input_metadata project dep (HolbuildBuildPlan.input_key_for keys dep) of
+          SOME text => TheoryActions.installed_output_matches dat_hash_cache dep text
+        | NONE => false
+    val deps_key =
+      if List.all built_for_current_source (HolbuildBuildPlan.transitive_project_deps plan node)
+      then ProofSetup.dependency_context_key toolchain_key plan keys node
+      else ProofSetup.dependency_input_context_key toolchain_key plan keys node
     val base = Checkpoints.checkpoint_base project node
     fun deps_loaded_current dir =
       HolbuildCheckpointStore.ok_current (OS.Path.concat(dir, "deps_loaded.save"))
         [("kind", "deps_loaded"), ("deps_key", OS.Path.file dir)]
     val deps_dir = OS.Path.concat(Checkpoints.deps_checkpoint_root base, deps_key)
-    fun theory_built () =
-      case Checkpoints.current_metadata (TheoryCache.metadata_path project node) of
-          SOME text => TheoryActions.metadata_input_key_matches (HolbuildBuildPlan.input_key_for keys node) text
-        | NONE => false
     fun deps_changed () =
       List.exists (fn dir => dir <> deps_dir andalso deps_loaded_current dir)
         (Checkpoints.children (Checkpoints.deps_checkpoint_root base))
@@ -51,7 +48,7 @@ fun run_from_state tc project plan keys node =
                       "; holbuild keeps checkpoints only for root-package theories")
     else if deps_loaded_current deps_dir then
       DepsLoadedState {path = Checkpoints.deps_loaded_path base deps_key,
-                       load = if theory_built () then SOME (Base.load_stem node) else NONE}
+                       load = if built_for_current_source node then SOME (Base.load_stem node) else NONE}
     else if deps_changed () then
       NoRunFromState ("the dependencies or HOL toolchain of " ^ name ^
                       " changed since its checkpoints were saved")
@@ -606,7 +603,7 @@ fun commit_speculative dat_hash_cache (options : ProofSetup.build_options) proje
     TheoryCache.cache_trace ("pipeline: committed: " ^ logical)
   end
 
-fun early_cutoff_own_metadata allow_timeout_discrepancy policy project plan toolchain_key node =
+fun early_cutoff_own_metadata dat_hash_cache allow_timeout_discrepancy policy project plan toolchain_key node =
   if List.all (TheoryActions.output_exists_for_node node) (TheoryActions.output_paths policy plan node) andalso
      List.all Checkpoints.file_exists (Base.source_extra_output_paths plan node) then
     case Checkpoints.current_metadata (TheoryCache.metadata_path project node) of
@@ -615,13 +612,14 @@ fun early_cutoff_own_metadata allow_timeout_discrepancy policy project plan tool
           if TheoryActions.metadata_serves text andalso
              HolbuildKVCodec.find "self_input_key" (HolbuildKVCodec.lines text) =
                SOME (TheoryActions.node_self_input_key policy plan toolchain_key node) andalso
-             TheoryActions.metadata_timeout_satisfies allow_timeout_discrepancy policy node text
+             TheoryActions.metadata_timeout_satisfies allow_timeout_discrepancy policy node text andalso
+             TheoryActions.installed_output_matches dat_hash_cache node text
           then SOME text
           else NONE
   else NONE
 
 fun early_cutoff_metadata deps_key dat_hash_cache allow_timeout_discrepancy policy project plan toolchain_key node =
-  case early_cutoff_own_metadata allow_timeout_discrepancy policy project plan toolchain_key node of
+  case early_cutoff_own_metadata dat_hash_cache allow_timeout_discrepancy policy project plan toolchain_key node of
       NONE => NONE
     | SOME text =>
         if (case deps_key toolchain_key plan node of

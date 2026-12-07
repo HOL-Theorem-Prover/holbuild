@@ -3102,3 +3102,34 @@ mapfile -t checkouts < "$state/submitted-checkouts"
 [[ ${#checkouts[@]} == 3 && ${checkouts[0]} != - && ${checkouts[1]} == "${checkouts[0]}" &&
    ${checkouts[2]} != - && ${checkouts[2]} != "${checkouts[0]}" ]] || {
   echo "checkouts named (own, followed, copy's): ${checkouts[*]}" >&2; exit 1; }
+
+for metadata_format in current legacy; do
+  source_project="$tmpdir/owner-$metadata_format"
+  other_project="$tmpdir/other-$metadata_format"
+  write_simple_project "$source_project" "owner-$metadata_format"
+  write_simple_project "$other_project" "other-$metadata_format"
+  write_action_theorem "$source_project" A bool owned_thm 'ACCEPT_TAC TRUTH'
+  write_action_theorem "$source_project" B A child_thm 'ACCEPT_TAC owned_thm'
+  write_action_theorem "$other_project" A bool other_thm 'ACCEPT_TAC TRUTH'
+
+  project="$tmpdir/caller-$metadata_format"
+  source_args=(--source-dir "$source_project")
+  if [[ $metadata_format == legacy ]]; then
+    project="$source_project"
+    source_args=()
+  fi
+  mkdir -p "$project"
+  run "owner-$metadata_format" 0 "${source_args[@]}" build --remote-exec "$coordinator" --remote-only ATheory
+  if [[ $metadata_format == legacy ]]; then
+    metadata="$project/.holbuild/dep/owner-legacy/src/AScript.sml.key"
+    sed '/^theory_dat=/d' "$metadata" > "$tmpdir/legacy-metadata"
+    mv "$tmpdir/legacy-metadata" "$metadata"
+  fi
+  HOLBUILD_SOURCE_DIR=$other_project run "overwrite-$metadata_format" 0 build --remote-exec "$coordinator" --remote-only ATheory
+  require_grep 'other_thm' "$project/.holbuild/obj/src/ATheory.sml"
+
+  run "restore-owner-$metadata_format" 0 "${source_args[@]}" build --remote-exec "$coordinator" --remote-only BTheory
+  require_grep "remote owner-$metadata_format:BTheory: done" "$tmpdir/restore-owner-$metadata_format.log"
+  require_grep 'BTheory restored from cache' "$tmpdir/restore-owner-$metadata_format.log"
+  require_grep 'owned_thm' "$project/.holbuild/obj/src/ATheory.sml"
+done
