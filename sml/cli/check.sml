@@ -170,6 +170,15 @@ fun fingerprint_script logical_names =
     String.concatWith "\n"
       (["local"] @ map HolbuildToolchain.run_load_line logical_names @
       ["  val theories = " ^ HolbuildToolchain.sml_list theories,
+       "  val trace = OS.Process.getEnv \"HOLBUILD_TEST_FINGERPRINT_BACKENDS\" = SOME \"1\"",
+       "  val openssl = ref 0",
+       "  val portable = ref 0",
+       "  val digest =",
+       "    if trace then fn produce =>",
+       "      let val result = HolbuildHash.native_stream_sha256 produce",
+       "          val count = if Option.isSome result then openssl else portable",
+       "      in count := !count + 1; result end",
+       "    else HolbuildHash.native_stream_sha256",
        "  fun oracles th =",
        "    case Listsort.sort String.compare",
        "           (List.filter (fn s => s <> \"DISK_THM\") (#1 (Tag.dest_tag (Thm.tag th)))) of",
@@ -178,7 +187,8 @@ fun fingerprint_script logical_names =
        "  fun items thy (kind, stored) =",
        "    map (fn (name, th) =>",
        "            String.concatWith \"\\t\"",
-       "              [\"fingerprint\", thy ^ \"Theory\", kind, name, HolbuildFingerprint.thm th,",
+       "              [\"fingerprint\", thy ^ \"Theory\", kind, name,",
+       "               HolbuildFingerprint.thm_with_digest digest th,",
        "               oracles th] ^ \"\\n\")",
        "        (stored thy)",
        "  fun theory_items thy =",
@@ -192,6 +202,9 @@ fun fingerprint_script logical_names =
        "  val _ = List.app (fn line => TextIO.output (TextIO.stdOut, line))",
        "                   (Listsort.sort String.compare lines)",
        "  val _ = TextIO.flushOut TextIO.stdOut",
+       "  val _ = if trace then TextIO.output (TextIO.stdErr,",
+       "    \"holbuild: fingerprint backends: openssl=\" ^ Int.toString (!openssl) ^",
+       "    \" portable=\" ^ Int.toString (!portable) ^ \"\\n\") else ()",
        "end;",
        ""])
   end
@@ -221,8 +234,10 @@ fun run_check_script tc cli_jobs build_mode theories make_script =
           [target] => SOME target
         | _ => HolbuildCliSession.infer_from_targets tc project {index = index, components = components} targets
     val script_path = HolbuildToolchain.invocation_sml_file project "holbuild-check"
-    val _ = HolbuildFileUtil.write_text script_path
-              (make_script context)
+    val root = HolbuildRuntimePaths.runtime_root ()
+    fun load path = "use " ^ HolbuildToolchain.sml_string (OS.Path.concat (root, path)) ^ ";\n"
+    val hash_runtime = String.concat (map load ["sml/spawn.sml", "sml/temp_path.sml", "sml/hash.sml"])
+    val _ = HolbuildFileUtil.write_text script_path (hash_runtime ^ make_script context)
     fun cleanup () = OS.FileSys.remove script_path handle OS.SysErr _ => ()
     val status =
       HolbuildCliSession.run_check tc cli_jobs build_mode from script_path

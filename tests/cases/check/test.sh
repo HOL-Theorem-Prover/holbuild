@@ -63,7 +63,8 @@ SML
 cat > "$project/src/HypothesesScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Hypotheses";
-val _ = save_thm ("assumed_thm", ASSUME ``F``);
+val _ = save_thm ("assumed_thm",
+  CONJ (ASSUME ``aa:bool``) (CONJ (ASSUME ``za:bool``) (CONJ (ASSUME ``zb:bool``) (ASSUME ``z:bool``))));
 val _ = save_thm ("clean_thm", TRUTH);
 val _ = export_theory();
 SML
@@ -461,6 +462,10 @@ run_fingerprint CheatTheory 0
 require_grep "^fingerprint	CheatTheory	theorem	cheated_thm	[0-9a-f]*	cheat$" "$lines"
 require_grep "^fingerprint	CheatTheory	theorem	fine_thm	[0-9a-f]*	-$" "$lines"
 
+# v1 sorts by encoded bytes, including each free variable name's length.
+run_fingerprint HypothesesTheory 0
+require_grep '^fingerprint	HypothesesTheory	theorem	assumed_thm	7dd6e833cb22060009b85aa7488f6f08ccac832e33833caef3cd833ed7320e9e	-$' "$lines"
+
 run_fingerprint UsesTheory 0
 require_grep "^fingerprint	BaseTheory	axiom	magic_ax	[0-9a-f]*	-$" "$lines"
 
@@ -529,6 +534,106 @@ path.write_text(path.read_text().replace("  F\nProof\n  cheat\n", "  T\nProof\n 
 PY
 run_check CheatTheory 0
 require_grep "^CheatTheory: clean (2 theorems)$" "$log"
+
+# A compact stored term can expand to far more text than the HOL heap can
+# hold, because every occurrence of a shared type contributes its full encoding.
+project=$tmpdir/wide-fingerprint
+write_simple_project "$project" wide-fingerprint
+cat > "$project/src/WideType.sml" <<'SML'
+structure WideType = struct
+fun make 0 = Type.bool
+  | make n =
+      let val child = make (n - 1)
+      in Type.mk_thy_type {Thy = "min", Tyop = "fun", Args = [child, child]} end
+end
+SML
+cat > "$project/src/WideFingerprintScript.sml" <<'SML'
+Theory WideFingerprint
+Ancestors bool
+open HolKernel boolSyntax
+fun repeated t 0 = t
+  | repeated t n =
+      let val child = repeated t (n - 1)
+      in mk_conj (child, child) end
+val t = mk_arb (WideType.make 10)
+val _ = save_thm ("wide_thm", REFL (repeated (mk_eq (t, t)) 9))
+SML
+wide_log=$tmpdir/wide-fingerprint.log
+(cd "$project" && "$HOLBUILD_BIN" build WideFingerprintTheory) > "$wide_log" 2>&1
+wide_digest=cf2320b658b1d82610745f00f9249dbba3cf7b0e371d523c41661a7441815038
+wide_row=$'^fingerprint\tWideFingerprintTheory\ttheorem\twide_thm\t'"${wide_digest}"$'\t-$'
+expected_backend=$(python3 - <<'PY'
+import ctypes
+import os
+import sys
+
+if sys.platform == "darwin":
+    paths = [
+        "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+        "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
+    ]
+    paths = [path for path in paths if os.path.isfile(path)]
+else:
+    paths = ["libcrypto.so.3"]
+
+for path in paths:
+    try:
+        ctypes.CDLL(path)
+    except OSError:
+        continue
+    print("openssl")
+    break
+else:
+    print("portable")
+PY
+)
+
+run_wide_check() {
+  local backend=$1 count openssl=0 portable=0
+  (cd "$project" && HOLBUILD_TEST_FINGERPRINT_BACKENDS=1 \
+    "$HOLBUILD_BIN" --max-heap 256 check --with-fingerprints WideFingerprintTheory) \
+    > "$wide_log" 2> "$wide_log.err" || {
+    cat "$wide_log.err" >&2
+    return 1
+  }
+  require_grep '^WideFingerprintTheory: clean (1 theorem)$' "$wide_log"
+  require_grep "$wide_row" "$wide_log"
+  count=$(grep -c '^fingerprint[[:space:]]' "$wide_log")
+  case $backend in
+    openssl) openssl=$count ;;
+    portable) portable=$count ;;
+  esac
+  require_grep "^holbuild: fingerprint backends: openssl=$openssl portable=$portable$" "$wide_log.err"
+}
+(
+  unset HOLBUILD_TEST_LIBCRYPTO
+  run_wide_check "$expected_backend"
+)
+HOLBUILD_TEST_LIBCRYPTO=/nonexistent/libcrypto.so.3 run_wide_check portable
+
+cat > "$tmpdir/wide-sessions.sml" <<'SML'
+(* The hypotheses agree through a type that expands to 452,984,819 bytes. *)
+val ty = WideType.make 24;
+fun hypothesis name =
+  let val v = Term.mk_var (name, ty)
+  in Term.mk_comb (Term.mk_abs (v, boolSyntax.T), v) end;
+val th = Drule.ADD_ASSUM (hypothesis "z") (Drule.ADD_ASSUM (hypothesis "aa") boolLib.TRUTH);
+val _ = print ("wide hypotheses digest: " ^ HolbuildFingerprint.thm th ^ "\n");
+SML
+(cd "$project" && "$HOLBUILD_BIN" --max-heap 256 run --from WideFingerprintTheory "$tmpdir/wide-sessions.sml") \
+  > "$wide_log" 2>&1
+require_grep '^wide hypotheses digest: 57eeb7f7b27f84ca73f87d49e3ec438f23523e5e58240eb3840af2686203509a$' "$wide_log"
+
+cat > "$tmpdir/subtype-budget.sml" <<'SML'
+(* Each subtype fits in 64 KiB. Keeping a flat copy of every level exceeds the heap. *)
+fun chain 0 ty = ty
+  | chain n ty = chain (n - 1) (Type.mk_thy_type {Thy = "list", Tyop = "list", Args = [ty]});
+val term = Term.mk_var ("x", chain 4100 Type.bool);
+val _ = print ("subtype chain digest: " ^ HolbuildFingerprint.term term ^ "\n");
+SML
+(cd "$project" && "$HOLBUILD_BIN" --max-heap 96 run --from WideFingerprintTheory "$tmpdir/subtype-budget.sml") \
+  > "$wide_log" 2>&1
+require_grep '^subtype chain digest: f1ffa4ccb9f70e0f9c59ff1d8fc914ad8a888bd120007bd23b97c37bf5073953$' "$wide_log"
 
 # check builds plain, as heap does: no step timeout, no checkpoints, and it
 # reuses theories built by build --skip-proof-steps --skip-checkpoints.
