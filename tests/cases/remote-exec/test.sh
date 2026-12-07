@@ -265,7 +265,9 @@ require_grep "remote execution: nothing to build remotely" "$tmpdir/cached.log"
 
 write_theories two
 record_before=$(plan_digest)
+requests_before=$(wc -l < "$state/requests.log")
 HOLBUILD_PLAN_RECORD=on run detach 0 build --remote-exec "$coordinator" --detach BTheory
+require_submit_probes "$state/requests.log" "$requests_before" false
 require_grep "holbuild: remote batch b2" "$tmpdir/detach.log"
 rm "$state/watch"
 [[ $(< "$state/b2.watched") == "$record_before" ]] || { echo "plan record changed before the POST" >&2; exit 1; }
@@ -434,7 +436,7 @@ rm "$state/replay"
 printf 'header = "Authorization: Bearer stub-token"\n' > "$tmpdir/coordinator.curl"
 write_theories seven
 HOLBUILD_REMOTE_EXEC_CURL_CONFIG=$tmpdir/coordinator.curl run auth 0 build --remote-exec "$coordinator" BTheory
-require_grep "^POST /v1/batches Bearer stub-token$" "$state/requests.log"
+require_grep "^POST /v1/batches?probe=true Bearer stub-token$" "$state/requests.log"
 
 write_theories ledger
 run ledger-seed 0 build --remote-exec "$coordinator" --remote-only BTheory
@@ -977,8 +979,10 @@ run client-cutoff-restore 0 build CTheory
 require_grep "CTheory restored from cache" "$tmpdir/client-cutoff-restore.log"
 : > "$state/ran"
 write_cutoff two one
+requests_before=$(wc -l < "$state/requests.log")
 HOLBUILD_TIMING_DETAIL=fine HOLBUILD_TIMING_LOG=$tmpdir/client-cutoff-proof.timing \
   run client-cutoff-proof 0 build --remote-exec "$coordinator" CTheory
+require_submit_probes "$state/requests.log" "$requests_before" true
 require_grep "remote workers finished 1 of 1 theories" "$tmpdir/client-cutoff-proof.log"
 require_grep "early cutoff reused 2 of 2 deferred theories" "$tmpdir/client-cutoff-proof.log"
 require_no_grep "Theory built" "$tmpdir/client-cutoff-proof.log"
@@ -1009,7 +1013,9 @@ require_no_grep "Theory built" "$tmpdir/client-cutoff-cheat.log"
 
 : > "$state/ran"
 write_cutoff three one "$a2"
+requests_before=$(wc -l < "$state/requests.log")
 run client-cutoff-output 0 build --remote-exec "$coordinator" CTheory
+require_submit_probes "$state/requests.log" "$requests_before" "true false"
 require_grep "early cutoff reused 0 of 2 deferred theories" "$tmpdir/client-cutoff-output.log"
 require_grep_count 2 "^holbuild: remote batch " "$tmpdir/client-cutoff-output.log"
 require_no_grep "Theory built" "$tmpdir/client-cutoff-output.log"
@@ -2009,10 +2015,12 @@ Libs Use2Lib
 val _ = if Use2Lib.v = 8 then () else raise Fail "bad Use2Lib.v";
 val after_gen_thm = save_thm("after_gen_thm", TRUTH);
 SML
+requests_before=$(wc -l < "$state/requests.log")
 run_remote_copy gen2 generated-two-phase --remote-cache "$remote_url" build --remote-exec "$coordinator" \
   --remote-only --priority=3 AfterGenTheory
+require_submit_probes "$state/requests.log" "$requests_before" "true false"
 require_grep "Gen2Theory restored from cache" "$tmpdir/gen2.log"
-[[ $(grep -c '^POST /v1/batches?priority=3 ' "$state/requests.log") -ge 2 ]] || { cat "$state/requests.log" >&2; exit 1; }
+[[ $(grep -c '^POST /v1/batches?priority=3&probe=' "$state/requests.log") -ge 2 ]] || { cat "$state/requests.log" >&2; exit 1; }
 require_grep "Use2Lib built" "$tmpdir/gen2.log"
 require_grep "AfterGenTheory restored from cache" "$tmpdir/gen2.log"
 require_no_grep "Theory built" "$tmpdir/gen2.log"
@@ -2035,8 +2043,10 @@ Theory Chk
 Ancestors bool
 val chk_thm = save_thm("chk_thm", TRUTH);
 SML
+requests_before=$(wc -l < "$state/requests.log")
 run_remote_copy check-remote check-remote --remote-cache "$remote_url" check ChkTheory:chk_thm \
   --remote-exec "$coordinator" --remote-only
+require_submit_probes "$state/requests.log" "$requests_before" false
 require_grep "remote execution: remote workers finished 1 of 1 theories" "$tmpdir/check-remote.log"
 require_grep "ChkTheory restored from cache" "$tmpdir/check-remote.log"
 require_grep "^ChkTheory.chk_thm: clean (1 theorem)$" "$tmpdir/check-remote.log"
@@ -2071,8 +2081,10 @@ cat > "$tmpdir/run-from-remote/probe-from.sml" <<'SML'
 val _ = load "RunFromTheory";
 val _ = print ("RUN_FROM_THM=" ^ Int.toString (length (DB.thms "RunFrom")) ^ "\n");
 SML
+requests_before=$(wc -l < "$state/requests.log")
 run_remote_copy run-from-remote run-from-remote --remote-cache "$remote_url" run --from RunFromTheory \
   "$tmpdir/run-from-remote/probe-from.sml" --remote-exec "$coordinator" --remote-only
+require_submit_probes "$state/requests.log" "$requests_before" true
 require_grep "RunFromTheory restored from cache" "$tmpdir/run-from-remote.log"
 require_grep "RUN_FROM_THM=1" "$tmpdir/run-from-remote.log"
 require_no_grep "RunFromTheory built" "$tmpdir/run-from-remote.log"
@@ -2142,8 +2154,10 @@ SML
 cat > "$tmpdir/heap-remote/src/ExeMain.sml" <<'SML'
 fun main () = print "EXE_REMOTE_OK\n"
 SML
+requests_before=$(wc -l < "$state/requests.log")
 run_remote_copy heap-remote heap-remote --remote-cache "$remote_url" heap myheap \
   --remote-exec "$coordinator" --remote-only
+require_submit_probes "$state/requests.log" "$requests_before" true
 require_grep "HeapCmdTheory restored from cache" "$tmpdir/heap-remote.log"
 require_no_grep "HeapCmdTheory built" "$tmpdir/heap-remote.log"
 require_file "$tmpdir/heap-remote/myheap.heap"
@@ -2348,7 +2362,7 @@ require_no_grep 'Theory built\|building locally' "$tmpdir/multi-failure-memory-m
 
 in_copy multi-failure --remote-cache "$remote_url" build --remote-exec "$coordinator" \
   --remote-only --detach --fail-fast BadATheory > "$tmpdir/multi-fail-fast.log" 2>&1
-require_grep '^POST /v1/batches?fail_fast=true ' "$state/requests.log"
+require_grep '^POST /v1/batches?fail_fast=true&probe=' "$state/requests.log"
 
 # A theory whose pipelined attempt and plain build both fail: the client
 # diagnoses the plain build, not the attempt's report the worker appended to
@@ -2412,10 +2426,10 @@ QED
 SML
 in_copy local-cas --remote-cache "$remote_url" --max-heap 4096 build --remote-exec "$coordinator" \
   --remote-only --priority 7 --fail-fast PriorityTheory > "$tmpdir/priority.log" 2>&1
-require_grep '^POST /v1/batches?fail_fast=true&priority=7&max_heap_mb=4096 ' "$state/requests.log"
+require_grep '^POST /v1/batches?fail_fast=true&priority=7&max_heap_mb=4096&probe=' "$state/requests.log"
 in_copy local-cas --remote-cache "$remote_url" build --remote-exec "$coordinator" \
   --detach --priority=2147483647 LocalUntrustedTheory > "$tmpdir/priority-equals.log" 2>&1
-require_grep '^POST /v1/batches?priority=2147483647 ' "$state/requests.log"
+require_grep '^POST /v1/batches?priority=2147483647&probe=' "$state/requests.log"
 
 for value in -1 1.5 urgent 2147483648; do
   if in_copy local-cas build --remote-exec "$coordinator" --priority "$value" PriorityTheory > "$tmpdir/priority-invalid.log" 2>&1; then
@@ -2436,10 +2450,10 @@ require_grep 'priority needs --remote-exec URL' "$tmpdir/priority-no-exec.log"
 
 in_copy local-cas --remote-cache "$remote_url" build --remote-exec "$coordinator" \
   --detach --speculative-loading LocalUntrustedTheory > "$tmpdir/speculative-default.log" 2>&1
-require_grep '^POST /v1/batches?speculative_loading=16 ' "$state/requests.log"
+require_grep '^POST /v1/batches?speculative_loading=16&probe=' "$state/requests.log"
 in_copy local-cas --remote-cache "$remote_url" build --remote-exec "$coordinator" \
   --detach --priority 2 --speculative-loading=4 LocalUntrustedTheory > "$tmpdir/speculative.log" 2>&1
-require_grep '^POST /v1/batches?priority=2&speculative_loading=4 ' "$state/requests.log"
+require_grep '^POST /v1/batches?priority=2&speculative_loading=4&probe=' "$state/requests.log"
 for value in 0 65 1.5 x '' 999999999999999999999999999999; do
   if in_copy local-cas build --remote-exec "$coordinator" "--speculative-loading=$value" PriorityTheory \
        > "$tmpdir/speculative-invalid.log" 2>&1; then
@@ -2476,7 +2490,7 @@ priority_batch=$(batch_ids priority-attach-detach)
 in_copy local-cas --remote-cache "$remote_url" build --remote-exec "$coordinator" \
   --remote-only --attach "$priority_batch" --priority 9 PriorityChildTheory > "$tmpdir/priority-attach.log" 2>&1
 require_grep "still missing blob $child_source after 3 attempts; .*; resubmitting$" "$tmpdir/priority-attach.log"
-require_grep_count 2 '^POST /v1/batches?priority=9 ' "$state/requests.log"
+require_grep_count 2 '^POST /v1/batches?priority=9&probe=' "$state/requests.log"
 require_grep 'remote rxlocalcas:PriorityChildTheory: done' "$tmpdir/priority-attach.log"
 
 # Timings are execution results, not deterministic cached outputs. A forced
@@ -3006,15 +3020,15 @@ printf 'header = "@%s"\n' "$tmpdir/transport.headers" > "$tmpdir/transport-file.
 through() {
   local agent=$1 log=$2 batch
   batch=$(sed -n 's/^holbuild: remote batch \(b[0-9]*\)$/\1/p' "$tmpdir/$log.log")
-  grep -E "^(POST /v1/batches |GET /v1/batches/$batch/events )" "$state/agents.log" > "$tmpdir/$log.agents"
+  grep -E "^(POST /v1/batches[?][^ ]* |GET /v1/batches/$batch/events )" "$state/agents.log" > "$tmpdir/$log.agents"
   [[ -s "$tmpdir/$log.agents" ]] || { cat "$state/agents.log" >&2; exit 1; }
   if [[ $agent == libcurl ]]; then
     require_no_grep " curl/" "$tmpdir/$log.agents"
   else
     [[ $(grep -vc " curl/" "$tmpdir/$log.agents") -eq 0 ]] || { cat "$tmpdir/$log.agents" >&2; exit 1; }
   fi
-  [[ $(grep -Ec "^(POST /v1/batches |GET /v1/batches/$batch/events )" "$state/requests.log") -eq \
-     $(grep -Ec "^(POST /v1/batches |GET /v1/batches/$batch/events )Bearer stub-token$" "$state/requests.log") ]] ||
+  [[ $(grep -Ec "^(POST /v1/batches[?][^ ]* |GET /v1/batches/$batch/events )" "$state/requests.log") -eq \
+     $(grep -Ec "^(POST /v1/batches[?][^ ]* |GET /v1/batches/$batch/events )Bearer stub-token$" "$state/requests.log") ]] ||
     { cat "$state/requests.log" >&2; exit 1; }
 }
 # A run of the whole case forced to the curl command checks only that.
@@ -3059,12 +3073,12 @@ for agent in "${agents[@]}"; do
     HOLBUILD_REMOTE_EXEC_CURL_CONFIG=$tmpdir/rotate.curl \
       run "rotate-$refusal-$agent" 0 build --remote-exec "$coordinator" --remote-only BTheory
     batch=$(sed -n 's/^holbuild: remote batch \(b[0-9]*\)$/\1/p' "$tmpdir/rotate-$refusal-$agent.log")
-    grep -E "^(POST /v1/batches |GET /v1/batches/$batch/events )" "$state/requests.log" > "$tmpdir/rotate.requests"
+    grep -E "^(POST /v1/batches[?][^ ]* |GET /v1/batches/$batch/events )" "$state/requests.log" > "$tmpdir/rotate.requests"
     [[ ! -e $state/rotate && $(head -1 "$tmpdir/rotate.requests") == *" Bearer stub-token" &&
        $(tail -1 "$tmpdir/rotate.requests") == *" Bearer rotated-token" ]] ||
       { cat "$tmpdir/rotate.requests" >&2; exit 1; }
     [[ $refusal != unavailable ||
-       $(grep '^POST /v1/batches ' "$tmpdir/rotate.requests" | sed -n 2p) == *" Bearer rotated-token" ]] ||
+       $(grep '^POST /v1/batches?' "$tmpdir/rotate.requests" | sed -n 2p) == *" Bearer rotated-token" ]] ||
       { cat "$tmpdir/rotate.requests" >&2; exit 1; }
     rm "$state/$refusal"
   done
@@ -3132,4 +3146,30 @@ for metadata_format in current legacy; do
   require_grep "remote owner-$metadata_format:BTheory: done" "$tmpdir/restore-owner-$metadata_format.log"
   require_grep 'BTheory restored from cache' "$tmpdir/restore-owner-$metadata_format.log"
   require_grep 'owned_thm' "$project/.holbuild/obj/src/ATheory.sml"
+done
+
+project=$tmpdir/probes
+write_simple_project "$project" rxprobes
+run probe-help 0 build --help
+require_grep ' --probe ' "$tmpdir/probe-help.log"
+require_grep ' --no-probe' "$tmpdir/probe-help.log"
+write_action_theorem "$project" A bool a_thm 'simp[] (* local probe *)'
+run probe-conflict 1 build --probe --no-probe ATheory
+require_grep 'holbuild: --probe and --no-probe exclude each other' "$tmpdir/probe-conflict.log"
+run probe-local 0 build --probe ATheory
+require_grep 'ATheory built' "$tmpdir/probe-local.log"
+
+# The coordinator ignores probe while accepting and completing each build.
+for mark in automatic skip-checkpoints probe no-probe; do
+  flags=()
+  case "$mark" in
+    automatic) expected=true ;;
+    probe) flags=(--skip-checkpoints --probe); expected=true ;;
+    *) flags=(--"$mark"); expected=false ;;
+  esac
+  write_action_theorem "$project" A bool a_thm "simp[] (* $mark *)"
+  requests_before=$(wc -l < "$state/requests.log")
+  run "probe-$mark" 0 build --remote-exec "$coordinator" --remote-only "${flags[@]}" ATheory
+  require_submit_probes "$state/requests.log" "$requests_before" "$expected"
+  require_grep 'remote workers finished 1 of 1 theories' "$tmpdir/probe-$mark.log"
 done

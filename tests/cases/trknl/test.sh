@@ -6,9 +6,14 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/remote_exec.sh
+source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 
 tmpdir=$(make_temp_dir)
-cleanup() { rm -rf "$tmpdir"; }
+cleanup() {
+  cleanup_pids TERM "${server_pid:-}" "${coordinator_pid:-}"
+  cleanup_temp_dir "$tmpdir"
+}
 trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
@@ -43,6 +48,17 @@ if [[ "$traced_holdir" == "$HOLDIR" ]]; then
   echo "standard and tracing kernels resolved to the same toolchain: $traced_holdir" >&2
   exit 1
 fi
+
+start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
+state=$tmpdir/coordinator
+mkdir -p "$state"
+start_stub_coordinator "$state" /bin/false
+remote_status=0
+(cd "$project" && trknl_holbuild --remote-cache "$remote_url" build --trknl \
+  --remote-exec "$coordinator" --remote-only ATheory) > "$tmpdir/remote.log" 2>&1 || remote_status=$?
+[[ $remote_status == 75 ]] || { cat "$tmpdir/remote.log" >&2; exit 1; }
+require_grep 'tracing-kernel actions key on the exact HOL executable and stay local' "$tmpdir/remote.log"
+require_no_file "$state/requests.log"
 
 standard_graph=$tmpdir/standard.graph
 tracing_graph=$tmpdir/tracing.graph

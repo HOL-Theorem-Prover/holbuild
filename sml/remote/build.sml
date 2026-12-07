@@ -11,7 +11,7 @@ exception Error of string
 
 type request =
   {url : string, remote_only : bool, detach : bool, attach : string option, priority : int,
-   speculative_loading : int option, resubmit_args : string list}
+   speculative_loading : int option, probe : bool option, resubmit_args : string list}
 
 type planned =
   {index : HolbuildSourceIndex.t, targets : string list, entry_plan : HolbuildBuildPlan.t option,
@@ -186,10 +186,10 @@ fun build_input_keys tc project options plan key =
   HolbuildBuildPlan.input_keys (TheoryActions.build_config_lines_for_node options project)
     (action_toolchain_key tc key) plan
 
-fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, prepared_or_watch,
+fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_checkpoints, prepared_or_watch,
            planning_ahead, plan_dropped, pending_plan_write, last_plan_record, write_pending_plan,
            plan_build_with, plan_after_source_owners, build_theory_locally, execute_build}
-          ({url, remote_only, detach, attach, priority, speculative_loading, resubmit_args} : request) =
+          ({url, remote_only, detach, attach, priority, speculative_loading, probe, resubmit_args} : request) =
   let
     val _ =
       if Option.isSome (HolbuildRemoteCacheConfig.url ()) then ()
@@ -209,7 +209,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, prepar
                              {project = project, graph = graph, holdir = #holdir tc,
                               kernel_variant = #kernel_variant tc, targets = targets}}
           end)
-    fun submit_batch batch =
+    fun submit_batch later_wave batch =
       let
         val submit_start = Time.now ()
         fun submit_line status =
@@ -217,14 +217,13 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, prepar
             {name = "remote_exec.submit", status = status, start = submit_start, finish = Time.now ()}
         val response =
           HolbuildRemoteExec.submit_with_query (remote_only orelse detach) url
-            (case (if fail_fast then ["fail_fast=true"] else []) @
-                  (if priority = 0 then [] else ["priority=" ^ Int.toString priority]) @
-                  (case speculative_loading of
-                       SOME n => ["speculative_loading=" ^ Int.toString n]
-                     | NONE => []) of
-                 [] => ""
-               | params => "?" ^ String.concatWith "&" params)
-            (#maxheap tc) (SOME (HolbuildRemoteExec.checkout_id (checkout_root project))) batch
+            ((if fail_fast then ["fail_fast=true"] else []) @
+             (if priority = 0 then [] else ["priority=" ^ Int.toString priority]) @
+             (case speculative_loading of
+                  SOME n => ["speculative_loading=" ^ Int.toString n]
+                | NONE => []))
+            (#maxheap tc) (SOME (HolbuildRemoteExec.checkout_id (checkout_root project)))
+            (SOME (Option.getOpt (probe, not (skip_checkpoints orelse detach orelse later_wave)))) batch
           handle e => (HolbuildToolchain.append_timing (submit_line "fail"); raise e)
       in
         (response, submit_line (case response of HolbuildRemoteExec.Refused _ => "refused" | _ => "ok"))
@@ -233,7 +232,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, prepar
       HolbuildResubmit.send
         {spec_dir = OS.Path.concat (HolbuildProject.artifact_root project, ".holbuild/action-specs"), jobs = jobs}
         (fn batch =>
-           let val (response, timing) = submit_batch batch
+           let val (response, timing) = submit_batch false batch
            in
              (* An accepted batch stays registered even if its announcement fails. *)
              (case response of
@@ -259,7 +258,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, prepar
            | e => if HolbuildStatus.verbose_mode ()
                   then HolbuildStatus.message_stderr ("holbuild: re-submit record not written: " ^ General.exnMessage e ^ "\n")
                   else ()
-    fun remote_build_plan (build_options, plan, keys, toolchain_key) attach fast =
+    fun remote_build_plan (build_options, plan, keys, toolchain_key) later_wave attach fast =
       let
         (* The theories the last export deferred: they wait for their
            dependencies' batch, then for early cutoff to settle them. *)
@@ -489,7 +488,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, prepar
                       else build_locally ())
                  end)
             | action_keys =>
-                (case submit_batch batch of
+                (case submit_batch (later_wave orelse not (null (!held_back))) batch of
                      (HolbuildRemoteExec.Refused reason, timing) =>
                        (HolbuildToolchain.append_timing timing; record_pending (); fall_back reason)
                    | (HolbuildRemoteExec.Ok batch_id, timing) =>
@@ -566,7 +565,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, prepar
         pending_plan_write := ignore;
         after_remote_build (fn () => pending_plan_write := requested_write) (fn () =>
           remote_build_plan (options, owner_plan, build_input_keys tc project options owner_plan toolchain_key,
-                             toolchain_key) NONE NONE)
+                             toolchain_key) false NONE NONE)
       end
     val reason = "theories that write SML sources build before the rest is planned"
     (* The batch's keys cannot be matched until the generated sources exist. *)
@@ -599,15 +598,15 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, prepar
       | (_ :: _, false, SOME batch_id) => follow_then_build batch_id
       | _ =>
           let
-            val (arguments as (_, actual, _, _), attached) =
+            val (arguments as (_, actual, _, _), rebuilt) =
               (let
                  val (({plan, toolchain_key, ...} : planned, options, keys), rebuilt) =
                    plan_after_source_owners true build_owners initial
-               in ((options, plan, keys (), toolchain_key), if rebuilt then NONE else attach) end)
+               in ((options, plan, keys (), toolchain_key), rebuilt) end)
               handle e => (HolbuildCommandSummary.observe_plan project plan; raise e)
           in
             HolbuildCommandSummary.observe_plan project actual;
-            remote_build_plan arguments attached fast_batch
+            remote_build_plan arguments rebuilt (if rebuilt then NONE else attach) fast_batch
           end
   end
   (* The fast path's batch stays registered until its follow starts: a

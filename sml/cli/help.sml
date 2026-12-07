@@ -158,14 +158,18 @@ fun command_text "build" =
     \      Given more than once, HOLBUILD_SCRATCH_INPUT holds the paths in order,\n\
     \      separated by \":\".\n\
     \  --remote-exec URL [--remote-only] [--priority N] [--speculative-loading[=N]]\n\
-    \      [--detach | --attach BATCH-ID]\n\n\
+    \      [--probe | --no-probe] [--detach | --attach BATCH-ID]\n\n\
     \With --remote-exec, theories the remote cache lacks and that aren't\n\
     \built here for their current inputs (except with --detach) are built\n\
     \by the coordinator's workers and restored from the remote cache. Needs\n\
     \--remote-cache. A closure that can't run remotely or an unreachable\n\
     \coordinator builds locally; --remote-only fails instead, with exit\n\
     \status 75. --detach submits the batch and exits; --attach follows a\n\
-    \submitted batch and restores it. --speculative-loading starts loading a\n\
+    \submitted batch and restores it. --probe marks remote builds as checks;\n\
+    \--no-probe clears the mark. By default, holbuild marks the first wave\n\
+    \of a followed build with checkpoints enabled.\n\
+    \The options have no effect on local builds.\n\
+    \--speculative-loading starts loading a\n\
     \theory's ancestors on a worker before its parents are built, at most N\n\
     \theories of the batch at a time (1-64, default 16); it costs worker time\n\
     \when a parent fails. A batch names its checkout (the host and project\n\
