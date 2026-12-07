@@ -79,7 +79,9 @@ async def cache() -> FakeCache:
 @pytest_asyncio.fixture
 async def coordinator(remote_exec_engine: AsyncEngine, cache: FakeCache) -> AsyncIterator[Coordinator]:
     async with remote_exec_engine.begin() as connection:
-        await connection.execute(sa.text("TRUNCATE batches, actions, edges, leases, peak_hints, burst_demand"))
+        await connection.execute(sa.text(
+            "TRUNCATE batches, actions, edges, leases, peak_hints, burst_demand, build_attempts"
+        ))
     settings = make_settings(
         cache_url="http://cache.test",
         lease_seconds=60,

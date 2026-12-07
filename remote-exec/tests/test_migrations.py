@@ -1,6 +1,7 @@
 """Additive migrations preserve existing data and can be rolled back."""
 
 import asyncio
+from uuid import UUID, uuid4
 
 import httpx
 import sqlalchemy as sa
@@ -83,5 +84,60 @@ async def test_worker_lease_index_can_be_added_and_removed(remote_exec_engine: A
         await asyncio.to_thread(migrate, remote_exec_engine, "0016", downgrade=True)
         assert await version(remote_exec_engine) == "0016"
         assert await index_valid(remote_exec_engine, "leases_worker") is None
+    finally:
+        await asyncio.to_thread(migrate, remote_exec_engine, "head")
+
+
+async def test_build_attempt_schema_upgrades_and_downgrades(
+    remote_exec_engine: AsyncEngine, http: httpx.AsyncClient,
+) -> None:
+    await asyncio.to_thread(migrate, remote_exec_engine, "0017", downgrade=True)
+    try:
+        batch_id = UUID(await submit(http, ["a"]))
+        await asyncio.to_thread(migrate, remote_exec_engine, "0018")
+        assert await version(remote_exec_engine) == "0018"
+        for index in ("build_attempts_batch_id", "build_attempts_saved_locality", "batches_created_at_id"):
+            assert await index_valid(remote_exec_engine, index) is True
+
+        metadata = sa.MetaData()
+        actions = sa.table(
+            "actions", sa.column("batch_id", sa.Uuid()), sa.column("input_key"),
+            sa.column("theory"), sa.column("ready_at"),
+        ).c
+        async with remote_exec_engine.begin() as connection:
+            await connection.run_sync(metadata.reflect, only=("batches", "build_attempts"))
+            batches = metadata.tables["batches"]
+            attempts = metadata.tables["build_attempts"]
+            batch_row = (await connection.execute(
+                sa.select(batches.c.checkout, batches.c.check_mark).where(batches.c.id == batch_id)
+            )).one()
+            assert batch_row.checkout is None and batch_row.check_mark is None
+            action_row = (await connection.execute(
+                sa.select(actions.input_key, actions.theory, actions.ready_at).where(actions.batch_id == batch_id)
+            )).one()
+            assert action_row.ready_at is None
+            token = uuid4()
+            await connection.execute(attempts.insert().values(
+                attempt_token=token, batch_id=batch_id, action_key=action_row.input_key, locality_key=action_row.theory,
+                worker="worker", tiers=["standard"], leased_at=sa.func.now(),
+            ))
+            attempt = sa.select(attempts.c.attempt_token).where(attempts.c.attempt_token == token)
+            assert await connection.scalar(attempt) == token
+            deletion = await connection.begin_nested()
+            await connection.execute(batches.delete().where(batches.c.id == batch_id))
+            assert await connection.scalar(attempt) is None
+            await deletion.rollback()
+
+        await asyncio.to_thread(migrate, remote_exec_engine, "0017", downgrade=True)
+        assert await version(remote_exec_engine) == "0017"
+        assert await index_valid(remote_exec_engine, "batches_created_at_id") is None
+        assert "ready_at" not in await actions_columns(remote_exec_engine)
+        previous = sa.MetaData()
+        async with remote_exec_engine.connect() as connection:
+            assert not await connection.run_sync(lambda sync: sa.inspect(sync).has_table("build_attempts"))
+            await connection.run_sync(previous.reflect, only=("batches",))
+            old_batches = previous.tables["batches"].c
+            assert "checkout" not in old_batches and "check_mark" not in old_batches
+            assert await connection.scalar(sa.select(old_batches.id).where(old_batches.id == batch_id)) == batch_id
     finally:
         await asyncio.to_thread(migrate, remote_exec_engine, "head")
