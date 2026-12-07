@@ -178,7 +178,8 @@ fun fingerprint_script logical_names =
        "  fun items thy (kind, stored) =",
        "    map (fn (name, th) =>",
        "            String.concatWith \"\\t\"",
-       "              [\"fingerprint\", thy ^ \"Theory\", kind, name, HolbuildFingerprint.thm th,",
+       "              [\"fingerprint\", thy ^ \"Theory\", kind, name,",
+       "               HolbuildFingerprint.thm_with_digest HolbuildHash.native_stream_sha256 th,",
        "               oracles th] ^ \"\\n\")",
        "        (stored thy)",
        "  fun theory_items thy =",
@@ -221,8 +222,10 @@ fun run_check_script tc cli_jobs build_mode theories make_script =
           [target] => SOME target
         | _ => HolbuildCliSession.infer_from_targets tc project {index = index, components = components} targets
     val script_path = HolbuildToolchain.invocation_sml_file project "holbuild-check"
-    val _ = HolbuildFileUtil.write_text script_path
-              (make_script context)
+    val root = HolbuildRuntimePaths.runtime_root ()
+    fun load path = "use " ^ HolbuildToolchain.sml_string (OS.Path.concat (root, path)) ^ ";\n"
+    val hash_runtime = String.concat (map load ["sml/spawn.sml", "sml/temp_path.sml", "sml/hash.sml"])
+    val _ = HolbuildFileUtil.write_text script_path (hash_runtime ^ make_script context)
     fun cleanup () = OS.FileSys.remove script_path handle OS.SysErr _ => ()
     val status =
       HolbuildCliSession.run_check tc cli_jobs build_mode from script_path

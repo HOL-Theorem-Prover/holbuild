@@ -140,6 +140,12 @@ local
       else f ctx before ctx_free ctx handle e => (ctx_free ctx; raise e)
     end
 
+  fun stream_sha256 md produce =
+    with_ctx (fn ctx =>
+      (check (digest_init (ctx, md, Memory.null));
+       produce (fn chunk => check (digest_update_bytes (ctx, Byte.stringToBytes chunk, size chunk)));
+       finish 32 (fn out => check (digest_final (ctx, out, Memory.null)))))
+
   (* As sml_prefix_sha256s: one running digest over TEXT, fed a
      chunk at a time and copied to finish each position's digest, so no
      prefix is copied whole. *)
@@ -214,7 +220,7 @@ local
         in
           SOME {string = string_digest 32 md, file = fn path => hd (file_digests 32 md path [NONE]),
                 file_sha1 = file_sha1, slices = fn path => file_digests 32 md path o map SOME,
-                prefixes = prefix_digests md}
+                prefixes = prefix_digests md, stream = stream_sha256 md}
         end
       else NONE
     end
@@ -224,7 +230,8 @@ local
   val lock = Mutex.mutex ()
   val state : {string : string -> string, file : string -> string, file_sha1 : (string -> string) option,
                slices : string -> int list -> string list,
-               prefixes : string -> int list -> string list} option option ref = ref NONE
+               prefixes : string -> int list -> string list,
+               stream : ((string -> unit) -> unit) -> string} option option ref = ref NONE
 in
   (* The libcrypto hash functions, or NONE without libcrypto.  The lock also
      makes another thread's load visible to this one. *)
@@ -243,6 +250,11 @@ in
 end
 
 fun uses_libcrypto () = Option.isSome (native ())
+
+fun native_stream_sha256 produce =
+  case native () of
+      SOME {stream, ...} => (SOME (stream produce) handle Native => NONE)
+    | NONE => NONE
 
 fun string_sha256 text =
   case native () of

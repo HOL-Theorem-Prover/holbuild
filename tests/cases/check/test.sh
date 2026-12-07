@@ -530,6 +530,37 @@ PY
 run_check CheatTheory 0
 require_grep "^CheatTheory: clean (2 theorems)$" "$log"
 
+# A compact stored term can expand to far more text than the HOL heap can
+# hold, because every occurrence of a shared type contributes its full encoding.
+project=$tmpdir/wide-fingerprint
+write_simple_project "$project" wide-fingerprint
+cat > "$project/src/WideFingerprintScript.sml" <<'SML'
+Theory WideFingerprint
+Ancestors bool
+open HolKernel boolSyntax
+fun wide_type 0 = Type.bool
+  | wide_type n =
+      let val child = wide_type (n - 1)
+      in Type.mk_thy_type {Thy = "min", Tyop = "fun", Args = [child, child]} end
+fun repeated t 0 = t
+  | repeated t n =
+      let val child = repeated t (n - 1)
+      in mk_conj (child, child) end
+val t = mk_arb (wide_type 10)
+val _ = save_thm ("wide_thm", REFL (repeated (mk_eq (t, t)) 9))
+SML
+wide_log=$tmpdir/wide-fingerprint.log
+(cd "$project" && "$HOLBUILD_BIN" build WideFingerprintTheory) > "$wide_log" 2>&1
+wide_digest=cf2320b658b1d82610745f00f9249dbba3cf7b0e371d523c41661a7441815038
+wide_row=$'^fingerprint\tWideFingerprintTheory\ttheorem\twide_thm\t'"${wide_digest}"$'\t-$'
+(cd "$project" && "$HOLBUILD_BIN" --max-heap 256 check --with-fingerprints WideFingerprintTheory) \
+  > "$wide_log" 2>&1
+require_grep '^WideFingerprintTheory: clean (1 theorem)$' "$wide_log"
+require_grep "$wide_row" "$wide_log"
+(cd "$project" && HOLBUILD_TEST_LIBCRYPTO=/nonexistent/libcrypto.so.3 \
+  "$HOLBUILD_BIN" --max-heap 256 check --fingerprint WideFingerprintTheory) > "$wide_log" 2>&1
+require_grep "$wide_row" "$wide_log"
+
 # check builds plain, as heap does: no step timeout, no checkpoints, and it
 # reuses theories built by build --skip-proof-steps --skip-checkpoints.
 slow=$tmpdir/slow
