@@ -44,6 +44,17 @@ from .models import (
     Competitor, Contention,
 )
 
+__all__ = [
+    "ActionStatus",
+    "Coordinator",
+    "DATABASE_UNAVAILABLE",
+    "HostReport",
+    "PhaseReport",
+    "ResultMismatch",
+    "Settings",
+    "is_auth_failure",
+]
+
 logger = logging.getLogger(__name__)
 # Under uvicorn's own logger, which uvicorn sends to stderr at INFO, as app.py's request summary.
 claims_logger = logging.getLogger("uvicorn.claims")

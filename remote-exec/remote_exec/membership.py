@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 
 from remote_exec.cache import cache_nodes, node_identity
 
+__all__ = ["Membership", "REFRESH_SECONDS", "check_plain_http"]
+
 REFRESH_SECONDS = 30
 STALE_SECONDS = 60
 
