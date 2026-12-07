@@ -562,15 +562,7 @@ wide_log=$tmpdir/wide-fingerprint.log
 (cd "$project" && "$HOLBUILD_BIN" build WideFingerprintTheory) > "$wide_log" 2>&1
 wide_digest=cf2320b658b1d82610745f00f9249dbba3cf7b0e371d523c41661a7441815038
 wide_row=$'^fingerprint\tWideFingerprintTheory\ttheorem\twide_thm\t'"${wide_digest}"$'\t-$'
-(cd "$project" && "$HOLBUILD_BIN" --max-heap 256 check --with-fingerprints WideFingerprintTheory) \
-  > "$wide_log" 2>&1
-require_grep '^WideFingerprintTheory: clean (1 theorem)$' "$wide_log"
-require_grep "$wide_row" "$wide_log"
-(cd "$project" && HOLBUILD_TEST_LIBCRYPTO=/nonexistent/libcrypto.so.3 \
-  "$HOLBUILD_BIN" --max-heap 256 check --fingerprint WideFingerprintTheory) > "$wide_log" 2>&1
-require_grep "$wide_row" "$wide_log"
-
-expect_libcrypto=$(python3 - <<'PY'
+expected_backend=$(python3 - <<'PY'
 import ctypes
 import os
 import sys
@@ -589,46 +581,46 @@ for path in paths:
         ctypes.CDLL(path)
     except OSError:
         continue
-    print("yes")
+    print("openssl")
     break
 else:
-    print("no")
+    print("portable")
 PY
 )
 
-cat > "$tmpdir/wide-sessions.sml" <<'SML'
-val root = valOf (OS.Process.getEnv "HOLBUILD_ROOT");
-List.app (fn name => use (OS.Path.concat (root, "sml/" ^ name ^ ".sml")))
-  ["spawn", "temp_path", "hash"];
-fun native produce =
-  case HolbuildHash.native_stream_sha256 produce of
-      SOME hash => SOME hash
-    | NONE => raise Fail "native streaming SHA-256 failed";
-val native_expected = OS.Process.getEnv "CHECK_EXPECT_LIBCRYPTO" = SOME "yes";
-fun digest th =
-  if native_expected then HolbuildFingerprint.thm_with_digest native th
-  else HolbuildFingerprint.thm th;
-val _ = if native_expected then
-          print ("native digest: " ^ digest WideFingerprintTheory.wide_thm ^ "\n")
-        else ();
+run_wide_check() {
+  local mode=$1 backend=$2 count openssl=0 portable=0
+  (cd "$project" && HOLBUILD_TEST_FINGERPRINT_BACKENDS=1 \
+    "$HOLBUILD_BIN" --max-heap 256 check "$mode" WideFingerprintTheory) > "$wide_log" 2> "$wide_log.err" || {
+    cat "$wide_log.err" >&2
+    return 1
+  }
+  require_grep "$wide_row" "$wide_log"
+  count=$(grep -c '^fingerprint[[:space:]]' "$wide_log")
+  case $backend in
+    openssl) openssl=$count ;;
+    portable) portable=$count ;;
+  esac
+  require_grep "^holbuild: fingerprint backends: openssl=$openssl portable=$portable$" "$wide_log.err"
+}
+(
+  unset HOLBUILD_TEST_LIBCRYPTO
+  run_wide_check --with-fingerprints "$expected_backend"
+)
+require_grep '^WideFingerprintTheory: clean (1 theorem)$' "$wide_log"
+HOLBUILD_TEST_LIBCRYPTO=/nonexistent/libcrypto.so.3 run_wide_check --fingerprint portable
 
+cat > "$tmpdir/wide-sessions.sml" <<'SML'
 (* The hypotheses agree through a type that expands to 452,984,819 bytes. *)
 val ty = WideType.make 24;
 fun hypothesis name =
   let val v = Term.mk_var (name, ty)
   in Term.mk_comb (Term.mk_abs (v, boolSyntax.T), v) end;
 val th = Drule.ADD_ASSUM (hypothesis "z") (Drule.ADD_ASSUM (hypothesis "aa") boolLib.TRUTH);
-val _ = print ("wide hypotheses digest: " ^ digest th ^ "\n");
+val _ = print ("wide hypotheses digest: " ^ HolbuildFingerprint.thm th ^ "\n");
 SML
-(
-  cd "$project"
-  unset HOLBUILD_TEST_LIBCRYPTO
-  CHECK_EXPECT_LIBCRYPTO=$expect_libcrypto \
-    "$HOLBUILD_BIN" --max-heap 256 run --from WideFingerprintTheory "$tmpdir/wide-sessions.sml"
-) > "$wide_log" 2>&1
-if [[ $expect_libcrypto == yes ]]; then
-  require_grep "^native digest: ${wide_digest}$" "$wide_log"
-fi
+(cd "$project" && "$HOLBUILD_BIN" --max-heap 256 run --from WideFingerprintTheory "$tmpdir/wide-sessions.sml") \
+  > "$wide_log" 2>&1
 require_grep '^wide hypotheses digest: 57eeb7f7b27f84ca73f87d49e3ec438f23523e5e58240eb3840af2686203509a$' "$wide_log"
 
 # check builds plain, as heap does: no step timeout, no checkpoints, and it

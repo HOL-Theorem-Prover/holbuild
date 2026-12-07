@@ -15,14 +15,17 @@ datatype piece = Text of string | Parts of piece list | Visit of (string * Type.
 fun type_pieces () =
   let
     val types = ref (Redblackmap.mkDict Type.compare)
+    val flat_budget = ref 8388608
     fun join pieces =
       let
-        fun small [] _ acc = Text (String.concat (rev acc))
+        val quota = Int.min (65536, !flat_budget)
+        fun small [] left acc =
+              (flat_budget := !flat_budget - (quota - left); Text (String.concat (rev acc)))
           | small (Text s :: rest) left acc =
               if size s <= left then small rest (left - size s) (s :: acc)
               else Parts pieces
           | small _ _ _ = Parts pieces
-      in small pieces 65536 [] end
+      in small pieces quota [] end
     fun encode ty =
       case Redblackmap.peek (!types, ty) of
           SOME piece => piece
