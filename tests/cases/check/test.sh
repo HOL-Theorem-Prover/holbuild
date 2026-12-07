@@ -589,12 +589,14 @@ PY
 )
 
 run_wide_check() {
-  local mode=$1 backend=$2 count openssl=0 portable=0
+  local backend=$1 count openssl=0 portable=0
   (cd "$project" && HOLBUILD_TEST_FINGERPRINT_BACKENDS=1 \
-    "$HOLBUILD_BIN" --max-heap 256 check "$mode" WideFingerprintTheory) > "$wide_log" 2> "$wide_log.err" || {
+    "$HOLBUILD_BIN" --max-heap 256 check --with-fingerprints WideFingerprintTheory) \
+    > "$wide_log" 2> "$wide_log.err" || {
     cat "$wide_log.err" >&2
     return 1
   }
+  require_grep '^WideFingerprintTheory: clean (1 theorem)$' "$wide_log"
   require_grep "$wide_row" "$wide_log"
   count=$(grep -c '^fingerprint[[:space:]]' "$wide_log")
   case $backend in
@@ -605,10 +607,9 @@ run_wide_check() {
 }
 (
   unset HOLBUILD_TEST_LIBCRYPTO
-  run_wide_check --with-fingerprints "$expected_backend"
+  run_wide_check "$expected_backend"
 )
-require_grep '^WideFingerprintTheory: clean (1 theorem)$' "$wide_log"
-HOLBUILD_TEST_LIBCRYPTO=/nonexistent/libcrypto.so.3 run_wide_check --fingerprint portable
+HOLBUILD_TEST_LIBCRYPTO=/nonexistent/libcrypto.so.3 run_wide_check portable
 
 cat > "$tmpdir/wide-sessions.sml" <<'SML'
 (* The hypotheses agree through a type that expands to 452,984,819 bytes. *)
@@ -622,6 +623,17 @@ SML
 (cd "$project" && "$HOLBUILD_BIN" --max-heap 256 run --from WideFingerprintTheory "$tmpdir/wide-sessions.sml") \
   > "$wide_log" 2>&1
 require_grep '^wide hypotheses digest: 57eeb7f7b27f84ca73f87d49e3ec438f23523e5e58240eb3840af2686203509a$' "$wide_log"
+
+cat > "$tmpdir/subtype-budget.sml" <<'SML'
+(* Each subtype fits in 64 KiB. Keeping a flat copy of every level exceeds the heap. *)
+fun chain 0 ty = ty
+  | chain n ty = chain (n - 1) (Type.mk_thy_type {Thy = "list", Tyop = "list", Args = [ty]});
+val term = Term.mk_var ("x", chain 4100 Type.bool);
+val _ = print ("subtype chain digest: " ^ HolbuildFingerprint.term term ^ "\n");
+SML
+(cd "$project" && "$HOLBUILD_BIN" --max-heap 96 run --from WideFingerprintTheory "$tmpdir/subtype-budget.sml") \
+  > "$wide_log" 2>&1
+require_grep '^subtype chain digest: f1ffa4ccb9f70e0f9c59ff1d8fc914ad8a888bd120007bd23b97c37bf5073953$' "$wide_log"
 
 # check builds plain, as heap does: no step timeout, no checkpoints, and it
 # reuses theories built by build --skip-proof-steps --skip-checkpoints.
