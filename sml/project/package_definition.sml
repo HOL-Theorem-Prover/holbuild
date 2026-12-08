@@ -368,25 +368,6 @@ fun theory_tactic_timeouts_from_manifest build =
                                    ("build.theory_tactic_timeouts." ^ source) value})
                   entries
 
-fun glob_match pattern text =
-  let
-    val pn = size pattern
-    val tn = size text
-    fun match p t =
-      if p = pn then t = tn
-      else
-        case String.sub(pattern, p) of
-            #"*" => match (p + 1) t orelse (t < tn andalso match p (t + 1))
-          | #"?" => t < tn andalso match (p + 1) (t + 1)
-          | c => t < tn andalso c = String.sub(text, t) andalso match (p + 1) (t + 1)
-  in
-    match 0 0
-  end
-
-fun path_matches paths globs rel =
-  List.exists (fn path => rel = path orelse String.isPrefix (path ^ "/") rel) paths orelse
-  List.exists (fn pattern => glob_match pattern rel) globs
-
 fun group_matches_root root (Group {includes, include_globs, excludes, exclude_globs, ...}) =
   path_matches includes include_globs root andalso
   not (path_matches excludes exclude_globs root)
