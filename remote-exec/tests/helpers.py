@@ -97,12 +97,17 @@ def batch_text(
     return "\n".join(lines) + "\n"
 
 
+def inline_line(content: bytes) -> str:
+    """A batch line carrying ``content`` inline."""
+    return f"inline {hashlib.sha256(content).hexdigest()} {content.hex()}\n"
+
+
 def result(name: str, status: str, failure: str | None = None, **extra: str) -> str:
     lines = ["holbuild-action-result-v1", f"spec={spec(name)}", f"input-key={input_key(name)}", f"status={status}"]
     if failure:
         lines.append(f"failure={failure}")
     lines += [f"{k.replace('_', '-')}={v}" for k, v in extra.items()]
-    lines += ["wall-ms=10"] + ([] if "detail" in extra else [f"log={'a' * 64} 12"])
+    lines += ["wall-ms=10"] + ([] if "detail" in extra or "log" in extra else [f"log={'a' * 64} 12"])
     return "\n".join(lines) + "\n"
 
 

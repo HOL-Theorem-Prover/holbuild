@@ -2001,7 +2001,11 @@ HOLBUILD_CACHE=/var/cache/holbuild holbuild --remote-cache https://cache.example
 
 `--spec-file FILE` gives it a copy of the spec, from a worker that already
 fetched it: it refuses one that doesn't hash to `SPEC-SHA256` (`spec-rejected`)
-and doesn't fetch the spec again.
+and doesn't fetch the spec again. `--blob-file FILE`, repeatable, puts FILE
+in the local cache under its SHA-256 before the action looks for its inputs,
+as a worker does with the files a claim carried inline. With `--inline-log`,
+the result of a `proof`, `tactic-timeout`, `script` or `timeout` failure whose
+log is at most 64 KiB also carries the log (`log-inline`, below).
 
 It runs in `<cache root>/action`, which it locks. The dependencies it
 restores there stay for the next action, which keeps those it names again and
@@ -2204,6 +2208,7 @@ peak-rss-mb=<n>
 wall-ms=<n>
 phase-ms=<phase>:<n>,...
 log=<sha256> <size>
+log-inline=<lowercase hex of the log>
 ```
 
 `failure` appears on failure, and `missing` with `input-missing`: the first
@@ -2211,6 +2216,9 @@ input found missing, and in `missing-more` any others, since the worker tries
 every dependency before it fails. A failure
 with no `log` (a spec rejected before any HOL ran, say) gives its message in
 `detail`, on one line of printable ASCII of at most 500 characters.
+`log-inline`, only with `--inline-log`, is the log of a final `proof`,
+`tactic-timeout`, `script` or `timeout` failure of at most 64 KiB, after its
+upload, when the bytes read back still hash to `log`.
 For a run, `input-key` is its run key and `built` means it ran.
 `phase-ms` gives the wall time of each phase that ran, in order: `cap` (the
 cache cap sweep), `spec`, `toolchain`, `hydrate` (sources, libraries and
@@ -2499,6 +2507,10 @@ it would send, checking the record's files and directories with `stat` as the
 plan record does, hashing the script, and analysing it again when its hash
 moved. When it can, this fast path uploads the action's spec, script and
 scratch inputs and sends its batch before planning, and follows it at once.
+Up to four of those files of at most 64 KiB each also ride inline in the
+batch, and the worker takes them from the coordinator instead of the remote
+cache. A coordinator that refuses the batch with a client error, as an older
+one does, gets the batch sent again without them, once.
 When the theory's proof fails there, and the batch built nothing else, the
 build reports the failure from the record alone, as a local build would,
 without planning or restoring anything; it plans as usual when
@@ -2705,7 +2717,10 @@ The coordinator's protocol, in what holbuild uses of it:
   HOL, provided the worker can write and upload the log; a failure with no
   log, such as a spec the worker rejects, says why in `failure_detail`, which
   holbuild prints with the failure. A failure without a log, such as an
-  interrupted attempt, keeps the log an earlier attempt uploaded. An action
+  interrupted attempt, keeps the log an earlier attempt uploaded. A failed
+  action can also carry `log_inline`, its log as lowercase hex: holbuild keeps
+  it in its local cache under its SHA-256, where it looks for a log before the
+  remote cache. An action
   retried after a failure is printed as
   `waiting (<failure>), attempts <n>, tier <tier>, log /cas/<sha>`, and
   likewise when ready and running. A ready build that another batch's build of

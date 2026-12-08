@@ -14,11 +14,11 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from remote_exec.formats import DISK_FLOOR, sanitize_detail
+from remote_exec.formats import DISK_FLOOR, INLINE_HEX, InlineBlob, sanitize_detail
 from remote_exec.memory_shadow import StartSample
 
 from . import lifecycle, telemetry
@@ -39,6 +39,7 @@ MIN_LAST_HOST_RELEASE = (0, 15, 32)
 MIN_CHECKOUT_RELEASE = (0, 15, 34)
 MIN_ANSWER_BEFORE_UPLOAD_RELEASE = (0, 15, 41)
 MIN_CONE_RECORD_RELEASE = (0, 15, 53)
+MIN_INLINE_RELEASE = (0, 15, 55)
 DRAINING = "the worker is draining"
 DEFAULT_MAX_HEAP_MB = 12000
 CACHE_MIN_FREE_GB = 16
@@ -451,6 +452,7 @@ def exec_action_command(
     args: argparse.Namespace, holbuild: str, version: str, spec: str, result: str, max_heap_mb: int | None,
     ahead_parents: list[dict[str, str]], *, pipeline: bool = False, last_host: bool = False,
     spec_file: str | None = None, checkout: str | None = None, cone_records: bool = False,
+    blob_files: Sequence[str] = (),
 ) -> list[str]:
     release = tuple(map(int, version.split(".")))
     command = [holbuild, "--remote-cache", args.remote_cache]
@@ -477,6 +479,10 @@ def exec_action_command(
         command.append("--answer-before-upload")
     if cone_records and release >= MIN_CONE_RECORD_RELEASE:
         command.append("--cone-records")
+    if release >= MIN_INLINE_RELEASE:
+        for blob_file in blob_files:
+            command += ["--blob-file", blob_file]
+        command.append("--inline-log")
     for parent in ahead_parents:
         command += ["--ahead-parent", f"{parent['input_key']}:{parent['spec_sha256']}"]
     if ahead_parents and args.ahead_wait_seconds is not None:
@@ -500,6 +506,25 @@ def read_result(path: str) -> str | None:
         return None
 
 
+def inline_blobs(claim: dict[str, Any]) -> list[InlineBlob]:
+    """The claim's inline files that hash to their digests. The rest exec-action fetches from the remote cache."""
+    match claim:
+        case {"inline": list(entries)}:
+            pass
+        case _:
+            return []
+    blobs: list[InlineBlob] = []
+    for entry in entries:
+        match entry:
+            case {"sha256": str(sha256), "hex": str(content)} if (
+                INLINE_HEX.fullmatch(content) and hashlib.sha256(bytes.fromhex(content)).hexdigest() == sha256
+            ):
+                blobs.append(InlineBlob(sha256, content))
+            case _:
+                print("ignoring an inline file that does not match its digest", file=sys.stderr)
+    return blobs
+
+
 def execute(
     args: argparse.Namespace,
     releases: Releases,
@@ -519,9 +544,10 @@ def execute(
     if drain.stop.is_set():
         return failed_record(spec, "unavailable", DRAINING)
     ahead_parents = claim.get("ahead_parents", [])
+    inline = inline_blobs(claim)
     try:
         with phases.timed("release"):
-            head = releases.read_spec(spec)
+            head = releases.read_spec(spec, inline)
             version = head.version
             claim["deps_key"] = head.deps_key
             claim["checkpoint_saves"] = head.checkpoint_saves
@@ -543,7 +569,7 @@ def execute(
     if drain.stop.is_set():
         return failed_record(spec, "unavailable", DRAINING)
     with tempfile.TemporaryDirectory() as scratch:
-        action = _start_action(args, releases, lease, claim, holbuild, head, scratch, ahead_parents)
+        action = _start_action(args, releases, lease, claim, holbuild, head, scratch, ahead_parents, inline)
         return _watch_action(action, scratch, drain, lease, claim, phases, report, reaper=reaper)
 
 
@@ -558,7 +584,7 @@ class _StartedAction:
 
 def _start_action(
     args: argparse.Namespace, releases: Releases, lease: Lease, claim: dict[str, Any],
-    holbuild: str, head: SpecHead, scratch: str, ahead_parents: list[dict[str, str]],
+    holbuild: str, head: SpecHead, scratch: str, ahead_parents: list[dict[str, str]], inline: list[InlineBlob],
 ) -> _StartedAction:
     spec = claim["spec_sha256"]
     version = head.version
@@ -572,6 +598,18 @@ def _start_action(
         spec_file = os.path.join(scratch, "spec")
         with open(spec_file, "wb") as file:
             file.write(head.text)
+    # exec-action puts these in its blob store before it looks for them in the remote cache.
+    blob_files: list[str] = []
+    if tuple(map(int, version.split("."))) >= MIN_INLINE_RELEASE:
+        try:
+            for blob in inline:
+                if blob.sha256 != spec:
+                    blob_files.append(os.path.join(scratch, f"blob-{blob.sha256}"))
+                    with open(blob_files[-1], "wb") as file:
+                        file.write(bytes.fromhex(blob.hex))
+        except OSError as error:
+            print(f"exec-action fetches the inline files from the remote cache: {error}", file=sys.stderr)
+            blob_files = []
     cooperate_dir = None if args.cooperate_dir is None else os.path.realpath(args.cooperate_dir)
     max_heap_mb = claim.get("max_heap_mb")
     heap_mb = effective_max_heap(args, max_heap_mb) or args.max_heap or DEFAULT_MAX_HEAP_MB
@@ -590,7 +628,7 @@ def _start_action(
         exec_action_command(
             args, holbuild, version, spec, result, max_heap_mb, ahead_parents,
             pipeline=claim.get("pipeline", False), last_host=claim.get("last_host", False), spec_file=spec_file,
-            checkout=claim.get("checkout"),
+            checkout=claim.get("checkout"), blob_files=blob_files,
             cone_records=LEGACY_MANIFESTS.records(env.get("HOLBUILD_CACHE")) and args.cone_records,
         ),
         env=env, before_spawn=sample_memory,

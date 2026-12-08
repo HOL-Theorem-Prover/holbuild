@@ -493,7 +493,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                  end)
             | action_keys =>
                 (case submit_batch (later_wave orelse not (null (!held_back))) batch of
-                     (HolbuildRemoteExec.Refused reason, timing) =>
+                     (HolbuildRemoteExec.Refused {reason, ...}, timing) =>
                        (HolbuildToolchain.append_timing timing; record_pending (); fall_back reason)
                    | (HolbuildRemoteExec.Ok batch_id, timing) =>
                        let
@@ -527,9 +527,9 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
           end
         and export_and_submit defer settled skip forced =
           case HolbuildRemoteExec.Ok (export defer skip forced)
-               handle Base.Error reason => HolbuildRemoteExec.Refused reason of
+               handle Base.Error reason => HolbuildRemoteExec.Refused {reason = reason, http_status = NONE} of
               HolbuildRemoteExec.Ok batch => submit settled skip batch
-            | HolbuildRemoteExec.Refused reason => (record_pending (); fall_back reason)
+            | HolbuildRemoteExec.Refused {reason, ...} => (record_pending (); fall_back reason)
       in
         (* The outcomes a restore carried are this plan's alone. *)
         after_remote_build HolbuildStatus.forget_carried_outcomes (fn () =>

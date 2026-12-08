@@ -273,6 +273,8 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
                 raise HTTPException(
                     400, "run batches have no parents to load ahead of: speculative_loading is not allowed"
                 )
+            if action_class == "run" and batch.inline:
+                raise HTTPException(400, "run batches carry no inline files: send them to the cache instead")
             return {"batch_id": await coordinator.submit(
                 batch, profile, action_class, max_heap_mb, fail_fast=fail_fast, priority=priority,
                 ahead_cap=speculative_loading, batch_id=batch_id, checkout=checkout,

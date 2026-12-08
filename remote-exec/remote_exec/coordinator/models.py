@@ -15,7 +15,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from .records import ClaimReading
 
 from remote_exec.cache import cache_nodes
-from remote_exec.formats import MAX_HOST_RANK
+from remote_exec.formats import MAX_HOST_RANK, InlineBlob
 
 
 INFRA_FAILURES = frozenset({"internal", "disk", "toolchain", "publish", "unavailable"})
@@ -128,6 +128,7 @@ class Claim:
     pipeline: bool = False  # build pipelined where the spec allows it; see Settings.pipeline
     last_host: bool = False  # the claiming host ran the theory's latest action that saved checkpoints (level 3)
     checkout: str | None = None  # the checkout its batch named, if any; see LocalityIndex.theory_key
+    inline: tuple[InlineBlob, ...] = ()  # the files its batch carried inline; see Coordinator.submit
 
 
 @dataclass(frozen=True)
@@ -145,6 +146,7 @@ class ActionStatus:
     finished_at: datetime | None  # the latest accepted result's time; lease expiry and cancellation set none
     worker: str | None
     timings: dict[str, int] | None  # the last result's, in milliseconds and its *-mb peaks in MiB; see formats.Result
+    log_inline: str | None  # the last result's log, as hex, when it carried it; see formats.Result.log_inline
     # A ready build held back behind another batch's live lease of its key and spec (single-flight): that batch, and
     # when it claimed the key.
     held_by: UUID | None = None

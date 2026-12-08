@@ -35,12 +35,16 @@ use_case_cache "$tmpdir/cache"
 # fails; a theory named in fail-missing ("THEORY blob SHA256") is first
 # reported missing that blob, once, and one named in fail-kind ("THEORY
 # KIND") fails once with that kind and no log, as a worker out of memory.
+# With inline-log, exec-action puts a failed action's log in its result,
+# and the log then leaves the remote cache.
 state=$tmpdir/coordinator
 mkdir -p "$state" "$tmpdir/worker-cwd"
 link_hol_toolchain_cache "$tmpdir/worker-cache"
 cat > "$tmpdir/run-batch" <<SH
 #!/usr/bin/env bash
 set -eu
+source "$SCRIPT_DIR/../../lib/remote_exec.sh"
+mapfile -t blobs < <(inline_blob_args "\$1")
 cd "$tmpdir/worker-cwd"
 awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec theory; do
   if [[ -e "$state/fail-missing" && "\$(cut -d' ' -f1 "$state/fail-missing")" == "\$theory" ]]; then
@@ -55,8 +59,14 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
   fi
   status=0
   HOLBUILD_CACHE="$tmpdir/worker-cache" "$HOLBUILD_BIN" --remote-cache "$remote_url" \
-    exec-action "\$spec" --cache-limit-gb 1000 --result "$tmpdir/worker.result" >> "$tmpdir/worker.log" 2>&1 || status=\$?
+    exec-action "\$spec" --cache-limit-gb 1000 --result "$tmpdir/worker.result" "\${blobs[@]}" \
+    \$([[ ! -e "$state/inline-log" ]] || echo --inline-log) >> "$tmpdir/worker.log" 2>&1 || status=\$?
   cp "$tmpdir/worker.result" "$state/result-\$key"
+  log=\$(sed -n 's/^log=\([0-9a-f]*\).*/\1/p' "$tmpdir/worker.result")
+  if [[ -n \$log && -e "$state/inline-log" ]]; then
+    echo "\$log" > "$state/inlined"
+    rm "$tmpdir/remote/cas/\$log"
+  fi
   if grep -q '^failure=input-missing' "$tmpdir/worker.result"; then
     sed -n 's/^missing=//p' "$tmpdir/worker.result" > "$state/missing"
   fi
@@ -295,6 +305,55 @@ HOLBUILD_TEST_RESUBMIT_SAMPLE=0 HOLBUILD_TIMING_LOG="$tmpdir/fast-after-full-fai
 shadow fast-after-full-fail state=submitted sampled=False
 ! grep -q "name=build.execute" "$tmpdir/fast-after-full-fail.timing" || { echo "fast-after-full-fail restored" >&2; exit 1; }
 echo "PASS a fast proof failure is reported without planning or restoring"
+
+# The fast path's spec and script ride inline in its batch, as well as in
+# the remote cache before the submit.
+last_batch() { grep -o 'remote batch b[0-9]*' "$tmpdir/$1.log" | tail -1 | cut -d' ' -f3; }
+inline_shas() { awk '$1 == "inline" { print $2 }' "$state/$(last_batch "$1").batch"; }
+echo "ls '$tmpdir/remote/cas' > '$state/cas-at-submit'" > "$state/on-submit"
+write_b 3i
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check inline 0
+shadow inline state=submitted sampled=False
+script_sha=$(sha256sum "$project/src/BScript.sml" | cut -d' ' -f1)
+spec_sha=$(awk '$1 == "action" { print $4 }' "$state/$(last_batch inline).batch")
+[[ $(inline_shas inline | sort) == $(printf '%s\n' "$script_sha" "$spec_sha" | sort) ]] ||
+  { echo "inline files: $(inline_shas inline | tr '\n' ' '), wanted the script and the spec" >&2; exit 1; }
+require_grep "^$script_sha$" "$state/cas-at-submit"
+require_grep "^$spec_sha$" "$state/cas-at-submit"
+# A coordinator that refuses inline files gets the batch without them.
+touch "$state/refuse-inline"
+submits_before=$(wc -l < "$state/submitted-ids")
+write_b 3j
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check inline-refused 0
+rm "$state/refuse-inline"
+shadow inline-refused state=submitted sampled=False
+[[ $(wc -l < "$state/submitted-ids") -eq $((submits_before + 2)) ]] || { echo "not two submits" >&2; exit 1; }
+[[ -z $(inline_shas inline-refused) ]] || { echo "the retry sent inline files" >&2; exit 1; }
+# A script over 64 KiB is not inlined.
+write_b "3k $(head -c 70000 /dev/zero | tr '\0' x)"
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check inline-large 0
+shadow inline-large state=submitted sampled=False
+require_grep "^$(sha256sum "$project/src/BScript.sml" | cut -d' ' -f1)$" "$state/cas-at-submit"
+[[ $(inline_shas inline-large) == $(awk '$1 == "action" { print $4 }' "$state/$(last_batch inline-large).batch") ]] ||
+  { echo "inline files: $(inline_shas inline-large | tr '\n' ' '), wanted the spec alone" >&2; exit 1; }
+rm "$state/on-submit"
+echo "PASS small files ride inline in the fast path's batch"
+
+# A proof failure whose final event carries its log is reported from that
+# log, which the remote cache no longer holds, and the log stays in the
+# local blob store.
+touch "$state/inline-log"
+write_b 3d A 'FAIL_TAC "edit 3d"'
+HOLBUILD_TEST_RESUBMIT_SAMPLE=0 check inline-log-fast 1
+shadow inline-log-fast state=submitted sampled=False
+require_grep 'edit 3d' "$tmpdir/inline-log-fast.log"
+[[ -f $HOLBUILD_CACHE/blobs/$(< "$state/inlined") ]] || { echo "the inline log is not in the local blob store" >&2; exit 1; }
+# Followed live, as a sampled check follows it, too.
+write_b 3e A 'FAIL_TAC "edit 3e"'
+check inline-log-live 1
+require_grep 'edit 3e' "$tmpdir/inline-log-live.log"
+rm "$state/inline-log"
+echo "PASS a proof failure is reported from the log its final event carried"
 
 # Each outcome field, spoiled on the fast side, is counted as a mismatch.
 write_b 4

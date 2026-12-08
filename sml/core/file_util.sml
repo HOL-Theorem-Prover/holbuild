@@ -72,4 +72,29 @@ fun write_text_atomic path text =
     handle e => (remove_file tmp; raise e)
   end
 
+(* The largest file a fleet message carries inline. *)
+val inline_max_bytes = 65536
+
+fun bytes_to_hex bytes =
+  let
+    fun digit n = String.sub ("0123456789abcdef", n)
+  in
+    CharVector.tabulate (2 * size bytes, fn i =>
+      let val byte = Char.ord (String.sub (bytes, i div 2))
+      in digit (if i mod 2 = 0 then byte div 16 else byte mod 16) end)
+  end
+
+(* NONE unless HEX is lowercase hex of even length. *)
+fun hex_to_bytes hex =
+  let
+    fun nibble c =
+      if Char.isDigit c then Char.ord c - Char.ord #"0"
+      else if #"a" <= c andalso c <= #"f" then Char.ord c - Char.ord #"a" + 10
+      else raise Domain
+    fun byte i = Char.chr (16 * nibble (String.sub (hex, 2 * i)) + nibble (String.sub (hex, 2 * i + 1)))
+  in
+    if size hex mod 2 <> 0 then NONE
+    else SOME (CharVector.tabulate (size hex div 2, byte)) handle Domain => NONE
+  end
+
 end

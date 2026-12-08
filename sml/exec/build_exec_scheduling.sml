@@ -1733,17 +1733,23 @@ fun node_with_input_key plan keys =
       in Binarymap.peek (dict, input_key) end
   end
 
+(* A failure's log its batch event carried (log_inline) is in the local
+   blob store already. *)
 fun fetch_remote_log log log_sha256 =
   (Base.ensure_parent log;
    Base.remove_file log;
-   (case HolbuildRemoteCacheConfig.url () of
-        NONE => NONE
-      | SOME url =>
-          case HolbuildRemoteCache.required (fn () =>
-                 HolbuildRemoteCache.fetch_unlisted_blob (HolbuildRemoteCache.remote url)
-                   {hash = log_sha256, dst = log}) of
-              HolbuildCacheBackend.Hit => SOME log
-            | _ => (Base.remove_file log; NONE))
+   (if HolbuildHash.valid_sha256 log_sha256 andalso
+       HolbuildCache.fetch_blob (HolbuildCache.cache_root ()) {hash = log_sha256, dst = log} = HolbuildCacheBackend.Hit
+    then SOME log
+    else
+      case HolbuildRemoteCacheConfig.url () of
+          NONE => NONE
+        | SOME url =>
+            case HolbuildRemoteCache.required (fn () =>
+                   HolbuildRemoteCache.fetch_unlisted_blob (HolbuildRemoteCache.remote url)
+                     {hash = log_sha256, dst = log}) of
+                HolbuildCacheBackend.Hit => SOME log
+              | _ => (Base.remove_file log; NONE))
    handle e => (Base.remove_file log; raise e))
 
 fun fetch_remote_build_log project node log_sha256 =

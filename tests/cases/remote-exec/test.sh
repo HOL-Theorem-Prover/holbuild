@@ -36,7 +36,9 @@ cat > "$tmpdir/run-batch" <<SH
 #!/usr/bin/env bash
 set -eu
 source "$SCRIPT_DIR/../../lib.sh"
+source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 [[ ! -e "$state/fail" ]] || exit 1
+mapfile -t blobs < <(inline_blob_args "\$1")
 cd "$tmpdir/worker-cwd"
 heap=()
 [[ ! -e "\${1%.batch}.heap" ]] || heap=(--max-heap "\$(cat "\${1%.batch}.heap")")
@@ -85,7 +87,7 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
   status=0
   worker=(env "\${untrusted[@]}" HOLBUILD_CACHE="$tmpdir/worker-cache" "$HOLBUILD_BIN"
     --remote-cache "$remote_url" "\${heap[@]}" exec-action "\$spec" --cache-limit-gb 1000
-    --result "$tmpdir/worker.result" \$share \$pipeline)
+    --result "$tmpdir/worker.result" "\${blobs[@]}" \$share \$pipeline)
   if [[ \$theory == rxc:BTheory && ! -e "$state/cutoff-old-key" ]]; then
     printf '%s\n' "\$key" > "$state/cutoff-old-key"
   fi

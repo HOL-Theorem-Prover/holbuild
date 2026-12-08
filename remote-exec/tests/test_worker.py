@@ -16,7 +16,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import IO, Any
 
 import pytest
 
@@ -75,7 +75,11 @@ fi
 echo "$@" >> "$HOLBUILD_FAKE_LOG"
 env > "$HOLBUILD_FAKE_LOG.env"
 previous=
-for arg in "$@"; do [ "$previous" != --spec-file ] || cp "$arg" "$HOLBUILD_FAKE_LOG.spec"; previous=$arg; done
+for arg in "$@"; do
+  [ "$previous" != --spec-file ] || cp "$arg" "$HOLBUILD_FAKE_LOG.spec"
+  [ "$previous" != --blob-file ] || cat "$arg" >> "$HOLBUILD_FAKE_LOG.blobs"
+  previous=$arg
+done
 # HOLBUILD_FAKE_PUBLISH: on TERM, publish for 3 s, then write INTERRUPTED, as exec-action does when interrupted
 if [ -n "$HOLBUILD_FAKE_PUBLISH" ]; then
   result=; previous=
@@ -1261,6 +1265,7 @@ def test_worker_runs_the_action_on_the_release_that_exported_it(
         logs[1].read_text().split()[13],
         "--share-heaps",
         "--answer-before-upload",
+        "--inline-log",
     ]
     held = (tmp_path / "protection").read_text().split()
     assert set(held) == {"on"}  # still on, for the next claim: the worker loop clears it
@@ -1308,6 +1313,88 @@ def test_worker_hands_the_spec_it_fetched_to_releases_that_take_it_if_it_has_its
     spec = Path(f"{logs[1]}.spec")
     # Decompressed: as exec-action would have fetched it.
     assert (spec.read_text() if spec.exists() else None) == (text if handed else None)
+
+
+def inline(*contents: bytes) -> list[dict[str, str]]:
+    return [{"sha256": hashlib.sha256(content).hexdigest(), "hex": content.hex()} for content in contents]
+
+
+def test_a_claim_carrying_its_files_runs_without_fetching_its_spec_and_hands_exec_action_the_rest(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path]
+) -> None:
+    release_tarball(tmp_path / "holbuild-0.15.55.tar.gz", "0.15.55")
+    text = b"holbuild-action-spec-v1\nholbuild-version=0.15.55\n"
+    digest = hashlib.sha256(text).hexdigest()
+    corrupt = {"sha256": "8" * 64, "hex": "00"}
+    claimed = {**claim(), "spec_sha256": digest, "inline": [*inline(text, b"script"), corrupt]}
+
+    run_one(
+        Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+        Protection(None, None), claimed, Phases(),
+    )
+
+    assert server.completed == [RECORD] and server.spec_reads == 0
+    words = logs[1].read_text().split()
+    assert (words.count("--blob-file"), "--inline-log" in words) == (1, True)
+    assert Path(f"{logs[1]}.spec").read_bytes() == text
+    assert Path(f"{logs[1]}.blobs").read_bytes() == b"script"
+
+
+def test_an_inline_spec_that_does_not_match_its_digest_is_fetched(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path]
+) -> None:
+    release_tarball(tmp_path / "holbuild-0.15.55.tar.gz", "0.15.55")
+    text = "holbuild-action-spec-v1\nholbuild-version=0.15.55\n"
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    server.specs[digest] = text
+    claimed = {**claim(), "spec_sha256": digest, "inline": [{"sha256": digest, "hex": b"forged".hex()}]}
+
+    run_one(
+        Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+        Protection(None, None), claimed, Phases(),
+    )
+
+    assert server.completed == [RECORD] and server.spec_reads == 1
+    assert Path(f"{logs[1]}.spec").read_text() == text
+    assert "--blob-file" not in logs[1].read_text().split()
+
+
+@pytest.mark.parametrize("version", ["0.15.54", "0.15.55"])
+def test_inline_files_a_release_cannot_take_or_the_worker_cannot_write_are_left_to_the_remote_cache(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    release_tarball(tmp_path / f"holbuild-{version}.tar.gz", version)
+    text = f"holbuild-action-spec-v1\nholbuild-version={version}\n".encode()
+    claimed = {**claim(), "spec_sha256": hashlib.sha256(text).hexdigest(), "inline": inline(text, b"script")}
+    staged = []
+
+    def full_scratch(path: str, mode: str = "r") -> IO[bytes] | IO[str]:
+        if os.path.basename(path).startswith("blob-"):
+            staged.append(path)
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), path)
+        return open(path, mode)
+
+    monkeypatch.setattr(runner, "open", full_scratch, raising=False)
+    run_one(
+        Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+        Protection(None, None), claimed, Phases(),
+    )
+
+    assert server.completed == [RECORD]
+    assert "--blob-file" not in logs[1].read_text().split()
+    assert len(staged) == (version == "0.15.55")
+
+
+@pytest.mark.parametrize(
+    ("version", "inline_files"), [("0.15.53", False), ("0.15.54", False), ("0.15.55", True)]
+)
+def test_inline_files_and_inline_logs_go_only_to_releases_that_take_them(
+    tmp_path: Path, server: Server, version: str, inline_files: bool
+) -> None:
+    command = exec_action_command(
+        worker_args(tmp_path, server), "holbuild", version, SPEC, "result", None, [], blob_files=["a", "b"]
+    )
+    assert (command.count("--blob-file"), "--inline-log" in command) == ((2, True) if inline_files else (0, False))
 
 
 def run_in_background(target: Callable[[], object]) -> threading.Thread:
@@ -1459,8 +1546,8 @@ def test_worker_passes_an_ahead_claims_late_parents_to_exec_action(
     )
 
     assert server.completed == [RECORD]
-    assert logs[1].read_text().split()[-7:] == [
-        "--share-heaps", "--answer-before-upload", "--cone-records", "--ahead-parent", f"{'7' * 64}:{'8' * 64}", "--ahead-parent", f"{'9' * 64}:{'a' * 64}",
+    assert logs[1].read_text().split()[-8:] == [
+        "--share-heaps", "--answer-before-upload", "--cone-records", "--inline-log", "--ahead-parent", f"{'7' * 64}:{'8' * 64}", "--ahead-parent", f"{'9' * 64}:{'a' * 64}",
     ]
 
 

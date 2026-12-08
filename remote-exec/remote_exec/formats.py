@@ -1,6 +1,7 @@
 """Remote execution formats and shared wire constants."""
 
 import graphlib
+import hashlib
 import math
 import re
 from dataclasses import dataclass, field
@@ -11,6 +12,8 @@ __all__ = [
     "Batch",
     "DISK_FLOOR",
     "FormatError",
+    "INLINE_HEX",
+    "InlineBlob",
     "MAX_HOST_RANK",
     "PHASE_FIELDS",
     "Result",
@@ -21,6 +24,10 @@ __all__ = [
 ]
 
 SHA256 = re.compile(r"[0-9a-f]{64}")
+INLINE_MAX_BYTES = 64 * 1024
+INLINE_MAX_BLOBS = 4
+# A file of at most INLINE_MAX_BYTES carried in a message, as lowercase hex.
+INLINE_HEX = re.compile(rf"(?:[0-9a-f]{{2}}){{0,{INLINE_MAX_BYTES}}}")
 THEORY = re.compile(r"[^\s:]+:\S+")
 PHASE = re.compile(r"[a-z]+")
 MEMORY_CAUSE = re.compile(r"[a-z][a-z-]{0,31}")
@@ -51,6 +58,8 @@ FAILURES = frozenset(
     }
 )
 
+FINAL_FAILURES = frozenset({"proof", "tactic-timeout", "script", "timeout"})
+
 
 class FormatError(ValueError):
     """A batch or result record that doesn't follow holbuild's format."""
@@ -64,10 +73,19 @@ class BatchAction:
     theory: str
 
 
+@dataclass(frozen=True)
+class InlineBlob:
+    """A small file a client sent inline with a one-action batch, as lowercase hex of the bytes hashing to sha256."""
+
+    sha256: str
+    hex: str
+
+
 @dataclass
 class Batch:
     actions: list[BatchAction] = field(default_factory=list)
     edges: list[tuple[str, str]] = field(default_factory=list)  # (input_key, parent input_key)
+    inline: list[InlineBlob] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -110,6 +128,9 @@ class Result:
     # A pending upload of a new dependency heap, shared by more than this theory.
     publication_deps: bool = False
     start_memory: StartMemory | None = None
+    # The log of a final proof, tactic-timeout, script or timeout failure of at most INLINE_MAX_BYTES, hashing to
+    # log_sha256, which exec-action --inline-log adds.
+    log_inline: bytes | None = None
 
 
 def sanitize_detail(text: str) -> str:
@@ -149,8 +170,12 @@ def parse_batch(text: str) -> Batch:
                 )
             case ["edge", input_key, parent]:
                 batch.edges.append((input_key, parent))
+            case ["inline", sha256, content]:
+                batch.inline.append(_inline_blob(sha256, content, batch.inline))
             case _:
                 raise FormatError(f"bad batch line: {line!r}")
+    if batch.inline and len(batch.actions) != 1:
+        raise FormatError("inline files ride only with a batch of one action")
     for input_key, parent in batch.edges:
         if input_key not in keys or parent not in keys or input_key == parent:
             raise FormatError(f"edge {input_key} {parent} does not join two actions of the batch")
@@ -164,6 +189,18 @@ def parse_batch(text: str) -> Batch:
     except graphlib.CycleError as cycle:
         raise FormatError(f"the edges form a cycle: {' -> '.join(cycle.args[1])}") from None
     return batch
+
+
+def _inline_blob(sha256: str, content: str, earlier: list[InlineBlob]) -> InlineBlob:
+    _expect(SHA256, sha256, "inline sha256")
+    _expect(INLINE_HEX, content, "inline content")
+    if hashlib.sha256(bytes.fromhex(content)).hexdigest() != sha256:
+        raise FormatError(f"inline content does not hash to {sha256}")
+    if any(blob.sha256 == sha256 for blob in earlier):
+        raise FormatError(f"duplicate inline {sha256}")
+    if len(earlier) == INLINE_MAX_BLOBS:
+        raise FormatError(f"more than {INLINE_MAX_BLOBS} inline files")
+    return InlineBlob(sha256, content)
 
 
 def _merge_phase(name: str, old: int | None, ms: int) -> int:
@@ -186,6 +223,17 @@ def _missing(item: str) -> Missing:
             return Missing("blob", _expect(SHA256, key, "missing blob"))
         case _:
             raise FormatError(f"bad missing: {item!r}")
+
+
+def _log_inline(text: str, failure: str | None, log_sha256: str | None) -> bytes:
+    """A failure's log carried in its result: only a final failure's, which the coordinator doesn't retry, so the log
+    it keeps always belongs to the action's last log_sha256."""
+    if failure not in FINAL_FAILURES:
+        raise FormatError(f"log-inline with failure {failure!r}")
+    content = bytes.fromhex(_expect(INLINE_HEX, text, "log-inline"))
+    if hashlib.sha256(content).hexdigest() != log_sha256:
+        raise FormatError(f"log-inline does not hash to log {log_sha256}")
+    return content
 
 
 def parse_result(text: str) -> Result:
@@ -213,6 +261,8 @@ def parse_result(text: str) -> Result:
     if peak is not None and not peak.isdigit():
         raise FormatError(f"bad peak-rss-mb: {peak!r}")
     log = fields.get("log")
+    log_sha256 = _expect(SHA256, log.split(" ")[0], "log") if log else None
+    log_inline = _log_inline(fields["log-inline"], failure, log_sha256) if "log-inline" in fields else None
     max_heap = fields.get("max-heap-mb")
     if max_heap is not None and not (max_heap.isascii() and max_heap.isdigit()):
         raise FormatError(f"bad max-heap-mb: {max_heap!r}")
@@ -265,7 +315,7 @@ def parse_result(text: str) -> Result:
         missing=missing,
         missing_more=missing_more,
         peak_rss_mb=int(peak) if peak is not None else None,
-        log_sha256=_expect(SHA256, log.split(" ")[0], "log") if log else None,
+        log_sha256=log_sha256,
         timings=timings or None,
         detail=sanitize_detail(fields["detail"]) if fields.get("detail") else None,
         deps_key=_expect(SHA256, fields["deps-key"], "deps-key") if fields.get("deps-key") else None,
@@ -276,4 +326,5 @@ def parse_result(text: str) -> Result:
         publication_pending=publication == "pending",
         publication_deps=publication_scope == "deps",
         start_memory=start_memory,
+        log_inline=log_inline,
     )

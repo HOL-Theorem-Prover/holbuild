@@ -464,7 +464,19 @@ fun stop () = fast := Off
 
 fun active () = case !fast of Off => false | Fast _ => true
 
-(* NONE lets the full planning path take over. *)
+(* Besides uploading them, the batch carries up to inline_files of the
+   files its action needs, of at most HolbuildFileUtil.inline_max_bytes
+   each, for its worker to take from the coordinator. *)
+val inline_files = 4
+
+fun small_file path =
+  HolbuildFileUtil.with_input path (fn input =>
+    let val bytes = TextIO.inputN (input, HolbuildFileUtil.inline_max_bytes + 1)
+    in if size bytes > HolbuildFileUtil.inline_max_bytes then NONE else SOME bytes end)
+
+(* NONE lets the full planning path take over.  A coordinator that refuses
+   the batch with inline files as a request it won't take (a 4xx other than
+   429), as an older one does, gets it again without them. *)
 fun send {spec_dir, jobs} submit =
   case ready () of
       NONE => NONE
@@ -475,7 +487,8 @@ fun send {spec_dir, jobs} submit =
                  SOME url => HolbuildRemoteCache.remote url
                | NONE => decline "no remote cache"
            val spec = OS.Path.concat (spec_dir, spec_sha256)
-           val hashes = (spec, spec_sha256) :: (script, hash) :: scratch
+           val files = (script, hash) :: scratch
+           val hashes = (spec, spec_sha256) :: files
            fun hash_of path =
              case List.find (fn (file, _) => file = path) hashes of
                  SOME (_, hash) => hash
@@ -496,14 +509,33 @@ fun send {spec_dir, jobs} submit =
                      | e => decline ("cannot look the action up in the caches: " ^ General.exnMessage e)
              then decline "a cache holds the action"
              else ()
-           val batch =
-             RemoteClient.action_batch_header ^ "\n" ^
-             String.concatWith " " ["action", input_key, HolbuildRemoteCache.remote_action_key input_key, spec_sha256, name] ^
-             "\n"
+           (* The bytes uploaded: a file edited since then declines. *)
+           val inline =
+             List.foldl
+               (fn ((path, hash), inline) =>
+                  if length inline = inline_files orelse List.exists (fn (h, _) => h = hash) inline then inline
+                  else
+                    case small_file path of
+                        NONE => inline
+                      | SOME bytes =>
+                          if HolbuildHash.string_sha256 bytes = hash then inline @ [(hash, bytes)]
+                          else decline "an edit landed while the check was sent")
+               (if size text <= HolbuildFileUtil.inline_max_bytes then [(spec_sha256, text)] else [])
+               files
+           fun batch inline =
+             String.concatWith "\n"
+               (RemoteClient.action_batch_header ::
+                String.concatWith " " ["action", input_key, HolbuildRemoteCache.remote_action_key input_key, spec_sha256, name] ::
+                map RemoteClient.inline_batch_line inline) ^ "\n"
+           fun answered (HolbuildRemoteExec.Ok batch_id) = (submitted := SOME batch_id; sampled := sample (); SOME batch_id)
+             | answered (HolbuildRemoteExec.Refused {reason, ...}) =
+                 decline ("the coordinator refused the fast path's batch: " ^ reason)
+           val response = submit (batch inline)
          in
-           case submit batch of
-               HolbuildRemoteExec.Ok batch_id => (submitted := SOME batch_id; sampled := sample (); SOME batch_id)
-             | HolbuildRemoteExec.Refused reason => decline ("the coordinator refused the fast path's batch: " ^ reason)
+           case (response, inline) of
+               (HolbuildRemoteExec.Refused {http_status = SOME status, ...}, _ :: _) =>
+                 answered (if status >= 400 andalso status < 500 andalso status <> 429 then submit (batch []) else response)
+             | _ => answered response
          end
          handle Decline reason => (note_decline reason; NONE)
               | Thread.Interrupt => raise Thread.Interrupt

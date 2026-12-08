@@ -15,10 +15,11 @@ fun run error_message maxheap jobs args =
     val answer_before_upload = ref false
     val cone_records = ref false
     val deps_heap_only = ref false
+    val inline_log = ref false
     val args = split_switches
       [("--sweep-only", sweep_only), ("--pipeline", pipeline), ("--last-host", last_host),
        ("--answer-before-upload", answer_before_upload), ("--share-deps-heap", deps_heap_only),
-       ("--cone-records", cone_records)] args
+       ("--cone-records", cone_records), ("--inline-log", inline_log)] args
     val ahead_parents = ref []
     val checkout = ref (NONE : string option)
     fun add_ahead_parent text =
@@ -46,6 +47,7 @@ fun run error_message maxheap jobs args =
     val spec = ref NONE
     val result = ref NONE
     val spec_file = ref NONE
+    val blob_files = ref []
     val limit = ref NONE
     val reserve = ref NONE
     val floor = ref 0
@@ -54,6 +56,7 @@ fun run error_message maxheap jobs args =
       case (name, value) of
           ("--result", NONE) => ReadValue ("--result requires FILE", fn file => result := SOME file)
         | ("--spec-file", NONE) => ReadValue ("--spec-file requires FILE", fn file => spec_file := SOME file)
+        | ("--blob-file", NONE) => ReadValue ("--blob-file requires FILE", fn file => blob_files := file :: !blob_files)
         | ("--cache-limit-gb", NONE) => read_gb name (fn n => limit := SOME n)
         | ("--cache-reserve-gb", NONE) => read_gb name (fn n => reserve := SOME n)
         | ("--cache-min-free-gb", NONE) => read_gb name (fn n => floor := n)
@@ -97,7 +100,8 @@ fun run error_message maxheap jobs args =
     val code =
       (HolbuildRemoteCacheConfig.setup_client ();
        HolbuildBuildExecWorkerAction.exec_action
-         {spec_sha256 = spec, spec_file = !spec_file, result_file = !result, cache_cap = cache_cap, share_heaps = !share,
+         {spec_sha256 = spec, spec_file = !spec_file, blob_files = !blob_files, result_file = !result,
+          inline_log = !inline_log, cache_cap = cache_cap, share_heaps = !share,
           deps_heap_only = !deps_heap_only,
           toolchain = toolchain, ahead_parents = rev (!ahead_parents), pipeline = !pipeline,
           last_host = !last_host, checkout = !checkout, answer_before_upload = !answer_before_upload,

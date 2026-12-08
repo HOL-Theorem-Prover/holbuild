@@ -10,8 +10,9 @@ struct
    and the config holds only headers; otherwise, and for every other request,
    through the curl command.  See README, "Building on remote workers". *)
 
-(* A step that yields text (a batch, a batch id) or says why it couldn't. *)
-datatype attempt = Ok of string | Refused of string
+(* A step that yields text (a batch, a batch id) or says why it couldn't,
+   with the coordinator's HTTP status when it answered one. *)
+datatype attempt = Ok of string | Refused of {reason : string, http_status : int option}
 
 (* A final action failure and its worker log, when one was uploaded.  THEORY
    is the action's `package:theory`, as the coordinator names it. *)
@@ -116,11 +117,18 @@ fun endpoint base path =
 fun json_string_field name text =
   let
     val key = "\"" ^ name ^ "\""
-    fun unescape (#"\\" :: c :: rest) acc =
-          unescape rest ((case c of #"n" => #"\n" | #"t" => #"\t" | c => c) :: acc)
-      | unescape (#"\"" :: _) acc = SOME (String.implode (rev acc))
-      | unescape (c :: rest) acc = unescape rest (c :: acc)
-      | unescape [] _ = NONE
+    (* A value can be an inline log of 128 KiB: unescaped runs are taken whole. *)
+    fun unescape value acc =
+      case Substring.getc value of
+          SOME (#"\\", rest) =>
+            (case Substring.getc rest of
+                 SOME (c, rest) => unescape rest (str (case c of #"n" => #"\n" | #"t" => #"\t" | c => c) :: acc)
+               | NONE => NONE)
+        | SOME (#"\"", _) => SOME (String.concat (rev acc))
+        | SOME _ =>
+            let val (run, rest) = Substring.splitl (fn c => c <> #"\\" andalso c <> #"\"") value
+            in unescape rest (Substring.string run :: acc) end
+        | NONE => NONE
     val skip_space = Substring.dropl Char.isSpace
   in
     case HolbuildStatus.find_substring key text of
@@ -131,7 +139,7 @@ fun json_string_field name text =
             case Substring.getc after_key of
                 SOME (#":", value) =>
                   (case Substring.getc (skip_space value) of
-                       SOME (#"\"", rest) => unescape (Substring.explode rest) []
+                       SOME (#"\"", rest) => unescape rest []
                      | _ => NONE)
               | _ => NONE
           end
@@ -233,19 +241,20 @@ fun submit_with_query wait_unreachable url params maxheap checkout probe batch_t
             "could not reach the coordinator at " ^ HolbuildRemoteCache.redact_userinfo url ^
             (if text = "" then "" else ": " ^ text)
           else "coordinator refused the batch (HTTP " ^ Int.toString status ^ "): " ^ text
+        val refused = Refused {reason = refusal, http_status = if status = 0 then NONE else SOME status}
       in
         if status = 201 then
           case json_string_field "batch_id" text of
               SOME id => (!command_batch id; Ok id)
-            | NONE => Refused ("coordinator answered without a batch_id: " ^ text)
+            | NONE => Refused {reason = "coordinator answered without a batch_id: " ^ text, http_status = SOME status}
         else if (status = 0 andalso wait_unreachable) orelse status = 429 orelse status >= 500 then
           case delays of
-              [] => Refused refusal
+              [] => refused
             | delay :: rest =>
                 (HolbuildStatus.message_stderr ("holbuild: " ^ refusal ^ "; retrying\n");
                  retry_after delay;
                  post rest)
-        else Refused refusal
+        else refused
       end
     val outcome = post (retry_delays_seconds ())
                   handle e => (HolbuildFileUtil.remove_file body; raise e)
@@ -334,9 +343,26 @@ fun report_action line (theory, raw_state, failure, detail, attempts, log) =
     HolbuildStatus.message_stderr ("holbuild: remote " ^ Option.getOpt (theory, "?") ^ ": " ^ state ^ failure_text ^ attempt ^ log_text ^ "\n")
   end
 
+(* Puts a failure's log its event carried into the local blob store, where
+   log fetches look first; publish_blob refuses bytes that don't hash to SHA. *)
+fun keep_inline_log sha hex =
+  case HolbuildFileUtil.hex_to_bytes hex of
+      NONE => ()
+    | SOME bytes =>
+        let val tmp = HolbuildTempPath.temporary "inline-log"
+        in
+          ((HolbuildFileUtil.write_text tmp bytes;
+            ignore (HolbuildCache.publish_blob (HolbuildCache.cache_root ()) {hash = sha, src = tmp}))
+           handle IO.Io _ => ())
+          before HolbuildFileUtil.remove_file tmp
+        end
+
 (* Follows a batch's event stream until the batch finishes, printing each
    action whose state changes, and passing on_change the input key, the
-   new state, last failure, log hash and failure detail, if any, of each.  A stream that breaks (the connection drops,
+   new state, last failure, log hash and failure detail, if any, of each.
+   A failed action's log its event carries (log_inline) goes into the local
+   blob store first, so a report of the failure needn't fetch it.  A stream
+   that breaks (the connection drops,
    or the coordinator answers 5xx while it restarts) is reattached: after a
    second when it delivered a state change, and after each of
    retry_delays_seconds in a row when it delivered none.  Every stream
@@ -424,6 +450,9 @@ fun follow url batch_id (on_change : string * string * string option * string op
                     missed requeue. Only state progress resets stream retries. *)
                  if Option.map (fn (_, (s, _, _), _) => s) previous = SOME state then ()
                  else (changed := true; report_action line (theory, raw_state, failure, detail, attempts, log));
+                 (case (state, log, json_string_field "log_inline" line) of
+                      ("failed", SOME sha, SOME hex) => keep_inline_log sha hex
+                    | _ => ());
                  on_change (key, state, failure, log, detail));
               (* A hold starts or its holder claims again without a state
                  change, so it isn't one for the stream retries. *)

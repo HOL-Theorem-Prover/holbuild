@@ -12,6 +12,19 @@ start_stub_coordinator() {
   coordinator="http://127.0.0.1:$(< "$state_dir/port")"
 }
 
+# inline_blob_args BATCH: exec-action's arguments for the stub coordinator's
+# copies of BATCH's inline files, as a worker passes them from its claim:
+# the spec with --spec-file, the others with --blob-file.
+inline_blob_args() {
+  local inline=${1%.batch}.inline file spec
+  [[ -d $inline ]] || return 0
+  spec=$(awk '$1 == "action" { print $4 }' "$1")
+  for file in "$inline"/*; do
+    if [[ ${file##*/} == "$spec" ]]; then printf -- '--spec-file\n%s\n' "$file"
+    else printf -- '--blob-file\n%s\n' "$file"; fi
+  done
+}
+
 require_submit_probes() {
   local requests=$1 previous_lines=$2 expected=$3 actual
   actual=$(awk -v start="$previous_lines" '

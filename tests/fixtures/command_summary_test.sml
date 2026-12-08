@@ -133,3 +133,21 @@ val _ = assert (failures () =
   "an unknown diagnostic downgraded the fleet failure kind";
 val _ = List.app (fn i => observe (failed ("T" ^ Int.toString i ^ "Theory"))) (List.tabulate (30, fn i => i));
 val _ = assert (length (failures ()) = HolbuildCommandSummary.max_failures) "failures not capped";
+
+(* An inline log, up to 128 KiB of hex, is read whole but not kept in the
+   summary; the other fields are. *)
+val long_log = CharVector.tabulate (131072, fn i => String.sub ("0123456789abcdef", i mod 16));
+val failed_inline =
+  "{\"input_key\": \"key\", \"state\": \"failed\", \"attempts\": 1, \"last_failure\": \"proof\", " ^
+  "\"log_sha256\": \"" ^ String.implode (List.tabulate (64, fn _ => #"a")) ^ "\", " ^
+  "\"timings\": {\"wall\": 7}, \"log_inline\": \"" ^ long_log ^ "\", \"theory\": \"pkg:T\\\"x\"}";
+val _ = assert (HolbuildRemoteExec.json_string_field "log_inline" failed_inline = SOME long_log andalso
+                HolbuildRemoteExec.json_string_field "theory" failed_inline = SOME "pkg:T\"x")
+  "a long or escaped field was not read whole";
+val _ = reset ();
+val _ = observe failed_inline;
+val kept = map #2 (Binarymap.listItems (!HolbuildCommandSummary.actions));
+val _ = assert (List.all (fn line => not (Option.isSome (HolbuildStatus.find_substring long_log line))) kept andalso
+                List.exists (fn line => Option.isSome (HolbuildStatus.find_substring "\"timings\": {\"wall\": 7}" line))
+                  kept)
+  "kept the inline log or dropped its timings";

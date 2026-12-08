@@ -325,7 +325,7 @@ Sweep the worker cache only, as
 .B \-\-sweep\-only
 below says, and run no action.
 .TP
-.B exec\-action \fISPEC\-SHA256\fR \fB\-\-cache\-limit\-gb \fIN\fR [\fB\-\-cache\-reserve\-gb \fIN\fR] [\fB\-\-cache\-min\-free\-gb \fIN\fR] [\fB\-\-share\-heaps\fR | \fB\-\-share\-deps\-heap\fR] [\fB\-\-pipeline\fR] [\fB\-\-last\-host\fR] [\fB\-\-checkout \fIID\fR] [\fB\-\-answer\-before\-upload\fR] [\fB\-\-cone\-records\fR] [\fB\-\-result \fIFILE\fR] [\fB\-\-spec\-file \fIFILE\fR] [\fB\-\-ahead\-parent \fIINPUT_KEY\fB:\fISPEC\-SHA256\fR ... [\fB\-\-ahead\-wait\-seconds \fIN\fR]]
+.B exec\-action \fISPEC\-SHA256\fR \fB\-\-cache\-limit\-gb \fIN\fR [\fB\-\-cache\-reserve\-gb \fIN\fR] [\fB\-\-cache\-min\-free\-gb \fIN\fR] [\fB\-\-share\-heaps\fR | \fB\-\-share\-deps\-heap\fR] [\fB\-\-pipeline\fR] [\fB\-\-last\-host\fR] [\fB\-\-checkout \fIID\fR] [\fB\-\-answer\-before\-upload\fR] [\fB\-\-cone\-records\fR] [\fB\-\-inline\-log\fR] [\fB\-\-result \fIFILE\fR] [\fB\-\-spec\-file \fIFILE\fR] [\fB\-\-blob\-file \fIFILE\fR ...] [\fB\-\-ahead\-parent \fIINPUT_KEY\fB:\fISPEC\-SHA256\fR ... [\fB\-\-ahead\-wait\-seconds \fIN\fR]]
 Run the action specification stored in the remote cache as
 .I SPEC\-SHA256
 (see
@@ -479,6 +479,21 @@ instead of fetching it, as a worker that fetched it already does; a file that
 doesn't hash to
 .I SPEC\-SHA256
 is refused (spec-rejected, exit status 4).
+.TP
+.BI \-\-blob\-file " FILE"
+Put
+.I FILE
+in the local cache under its SHA-256 before the action fetches its inputs, so
+they need not come from the remote cache, as a worker whose claim carried the
+file does.
+Repeat for each file.
+.TP
+.B \-\-inline\-log
+With
+.BR \-\-result " FILE" ,
+the result of a proof, tactic-timeout, script or timeout failure whose log is
+at most 64 KiB also carries the log as
+.BR log\-inline=\fIHEX\fR .
 .TP
 .BI \-\-ahead\-parent " INPUT_KEY" : SPEC\-SHA256
 Load ahead of this parent, a dependency of the theory that another worker is

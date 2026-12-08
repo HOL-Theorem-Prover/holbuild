@@ -7,11 +7,13 @@ from uuid import UUID
 
 import sqlalchemy as sa
 from pydantic import BaseModel
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.dialects.postgresql import aggregate_order_by, insert
 from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlalchemy.sql.dml import Insert, ReturningInsert, ReturningUpdate, Update
 from sqlalchemy.sql.elements import ColumnClause
 from sqlalchemy.sql.selectable import FromClause
+
+from remote_exec.formats import InlineBlob
 
 
 def alias_column[T](source: FromClause, column: ColumnClause[T]) -> sa.ColumnElement[T]:
@@ -76,6 +78,11 @@ actions = sa.table(
     sa.column("worker", string),
     sa.column("descendant_count", integer),
 )
+
+blob_batch = sa.column("batch_id", uuid)
+blob_sha256 = sa.column("sha256", string)
+blob_content = sa.column("content", sa.LargeBinary())
+batch_blobs = sa.table("batch_blobs", blob_batch, blob_sha256, blob_content)
 
 lease_token = sa.column("attempt_token", uuid)
 lease_batch = sa.column("batch_id", uuid)
@@ -235,6 +242,7 @@ class ActionGrant(BaseModel):
     check_mark: str | None
     pipelined: bool
     started_at: datetime
+    inline: list[InlineBlob] | None
 
 
 def lease_action(
@@ -243,7 +251,7 @@ def lease_action(
     worker: str,
     *,
     ahead: bool,
-) -> ReturningUpdate[tuple[str, datetime, str, str, bool, datetime]]:
+) -> ReturningUpdate[tuple[str, datetime, str, str, bool, datetime, list[dict[str, str]] | None]]:
     ahead_status = sa.literal("ahead") if ahead else sa.case((action_ahead == "abandoned", action_ahead), else_="no")
     pipeline = sa.and_(
         action_class == "build", sa.or_(action_depth > 0, sa.literal(ahead)), batch_ahead_cap.is_not(None)
@@ -266,6 +274,18 @@ def lease_action(
             batch_mark,
             pipeline.label("pipelined"),
             sa.func.now().label("started_at"),
+            sa.select(
+                sa.func.json_agg(
+                    aggregate_order_by(
+                        sa.func.json_build_object("sha256", blob_sha256, "hex", sa.func.encode(blob_content, "hex")),
+                        blob_sha256,
+                    ),
+                    type_=sa.JSON,
+                )
+            )
+            .where(blob_batch == action_batch)
+            .scalar_subquery()
+            .label("inline"),
         )
     )
 
@@ -645,6 +665,14 @@ async def sweep(conn: AsyncConnection, retention_hours: int) -> None:
     cutoff = sa.func.now() - timedelta(hours=retention_hours)
     await conn.execute(build_releases.delete().where(release_at < cutoff))
     await conn.execute(expired_spans(cutoff))
+
+
+async def store_inline(conn: AsyncConnection, batch: UUID, inline: list[InlineBlob]) -> None:
+    if inline:
+        await conn.execute(
+            batch_blobs.insert(),
+            [{"batch_id": batch, "sha256": blob.sha256, "content": bytes.fromhex(blob.hex)} for blob in inline],
+        )
 
 
 def store_batch(

@@ -191,7 +191,7 @@ fun remote (tc : HolbuildToolchain.t) project jobs planned_runs with_project_loc
       in
         (* A run never runs here, so an unreachable coordinator is waited for. *)
         case HolbuildRemoteExec.submit_with_query true url query (#maxheap tc) NONE NONE batch of
-            HolbuildRemoteExec.Refused reason => stopped := SOME (reason, true)
+            HolbuildRemoteExec.Refused {reason, ...} => stopped := SOME (reason, true)
           | HolbuildRemoteExec.Ok batch_id =>
               HolbuildRemoteExec.while_followed url batch_id (fn () =>
               let

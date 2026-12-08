@@ -673,6 +673,9 @@ fun run_streaming easy key pending on_data =
         with_pool_lock (fn () =>
           (List.app (fn (k, (_, aborted)) => if k = key then aborted := true else ()) (!streams);
            aborting := easy :: !aborting;
+           (* Only a wakeup cuts the pump's curl_multi_poll short; if it
+              fails, the poll's timeout still takes the stop. *)
+           ignore (multi_wakeup (current_multi ()));
            ConditionVar.signal pump_wake))
       (* Once the transfer is handed back, a stop the pump hasn't taken
          must not reach a later handle at the same address. *)

@@ -787,7 +787,7 @@ printf 'MemTotal: 67108864 kB\nMemAvailable: 67108864 kB\n' > "$tmpdir/meminfo"
 mkdir "$tmpdir/saving-publish.pause"
 HOLBUILD_COOPERATE_DIR=$tmpdir/coop HOLBUILD_TEST_MEMINFO=$tmpdir/meminfo HOLBUILD_TEST_CGROUP= \
   HOLBUILD_TEST_PUBLISH_LOCK_PAUSE=$tmpdir/saving-publish.pause \
-  pause_env=HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE start saving a1 --last-host
+  pause_env=HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE start saving a1 --last-host --inline-log
 [[ -e "$tmpdir/saving.pause/reached" ]] || { cat "$tmpdir/saving.log" >&2; exit 1; }
 pending saving
 failed saving 25
@@ -798,6 +798,7 @@ saving_log=$(result_log_hash "$tmpdir/saving.result")
 require_grep 'holbuild failed tactic top input goal:' "$tmpdir/remote/cas/$saving_log"
 require_grep '^holbuild failure-ready: Uncaught exception.*25 failure' "$tmpdir/remote/cas/$saving_log"
 require_grep '^holbuild hol-phases .*failure-ready=1' "$tmpdir/remote/cas/$saving_log"
+expect_exec_action_inline_log saving
 
 waits_for_save() {
   local name=$1
