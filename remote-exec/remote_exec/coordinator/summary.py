@@ -1,6 +1,5 @@
 """Counts derived from persisted checks and the two admission observations."""
 
-import heapq
 from collections import defaultdict, deque
 from contextlib import aclosing
 from dataclasses import dataclass, field
@@ -16,6 +15,7 @@ from remote_exec.memory_shadow import MEMORY_WINDOW, MemoryDecision, MemoryReadi
 
 from . import records as r
 from .export import CHECK_WINDOW, check_attempt_before, peer_checks, read_rows, saving_attempt_before
+from .holds import LOCALITY_HOLD_SECONDS
 
 RESULTLESS = (
     "give_back",
@@ -45,7 +45,13 @@ class CheckRow(BaseModel):
     refused_before: bool
 
     @property
+    def held(self) -> bool:
+        return self.ready_at is not None and (self.leased_at - self.ready_at).total_seconds() > LOCALITY_HOLD_SECONDS
+
+    @property
     def miss(self) -> str:
+        if self.saver is not None and self.saver == self.host and self.held:
+            return "memory_refused" if self.refused_before else "held"
         if not self.ran:
             return "no_result"
         if self.refused_before:
@@ -325,18 +331,14 @@ def resume_counts(since: datetime, until: datetime) -> sa.Select[tuple[str, int]
 @dataclass
 class HostStarts:
     recent: deque[datetime] = field(default_factory=deque)
-    running: list[datetime] = field(default_factory=list)
 
-    def evaluate(self, row: MemoryGrant, reading: MemoryReading | None, workers: int) -> MemoryDecision:
+    def evaluate(self, row: MemoryGrant, reading: MemoryReading | None) -> MemoryDecision:
         at = row.leased_at
         while self.recent and self.recent[0] <= at - MEMORY_WINDOW:
             self.recent.popleft()
-        while self.running and self.running[0] <= at:
-            heapq.heappop(self.running)
         decision = memory_gate(at, reading, len(self.recent))
-        if decision == "pass" and len(self.running) < workers // 16:
+        if decision == "pass":
             self.recent.append(at)
-            heapq.heappush(self.running, row.ended_at or datetime.max.replace(tzinfo=at.tzinfo))
         return decision
 
 
@@ -360,7 +362,7 @@ class Observation:
     def observe_grant(self, row: MemoryGrant) -> None:
         saver = row.prior_saver
         workers = self.workers.get(saver, 0)
-        decision = self.starts[saver].evaluate(row, self.readings.get(saver), workers)
+        decision = self.starts[saver].evaluate(row, self.readings.get(saver))
         if row.leased_at >= self.since:
             self.memory[row.attempt_token] = workers, decision
 
@@ -378,7 +380,7 @@ class Observation:
             result.rechecks += 1
             if not row.has_save:
                 result.no_saved_state += 1
-            elif row.saver is not None and row.saver == row.host:
+            elif row.saver is not None and row.saver == row.host and not row.held:
                 result.hits += 1
             else:
                 cause = row.miss

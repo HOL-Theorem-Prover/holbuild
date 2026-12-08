@@ -76,7 +76,7 @@ worker() {
   tail -n +"$((before + 1))" "$requests" > "$tmpdir/$name.requests"
 }
 
-host_a=$tmpdir/host-a
+host_a=${HOLBUILD_TEST_CHECK_CACHE_ROOT:-$tmpdir/host-a}
 host_b=$tmpdir/host-b
 
 # export_t VERSION [OPTION...]: T's spec in the cache as $spec, and A built
@@ -227,6 +227,35 @@ done < <(sed -n 's/^blob=\([0-9a-f]*\) .*/\1/p' "$tmpdir/v1.record")
 rec=$(record "$host_a")
 [[ -n "$rec" ]] || { echo "v2-last left no record" >&2; exit 1; }
 cp "$rec" "$tmpdir/v2.record"
+
+if [[ -n ${HOLBUILD_TEST_CHECK_CACHE_ROOT:-} ]]; then
+  for i in 0 1; do
+    check=$host_a/check-$i
+    cp "$tmpdir/v1.record" "$rec"
+    HOLBUILD_CACHE=$host_a "$HOLBUILD_BIN" exec-action --sweep-only --cache-limit-gb 1000 \
+      --cache-min-free-gb 0 > "$tmpdir/layout-sweep.log" 2>&1 &
+    sweep=$!
+    server_pids+=("$sweep")
+    worker "check-$i" "$check" --last-host
+    wait "$sweep"
+    unset 'server_pids[${#server_pids[@]}-1]'
+    from_record "check-$i"
+    same_failure "check-$i"
+    [[ -f "$check/action.lock" && ! "$check/action.lock" -ef "$host_a/action.lock" ]]
+    [[ -d "$check/checkpoints" && ! -L "$check/checkpoints" ]]
+    [[ "$check/checkpoint-store" -ef "$host_a/checkpoint-store" ]]
+    HOLBUILD_CACHE=$check "$HOLBUILD_BIN" exec-action --sweep-only --cache-limit-gb 1000 \
+      --cache-min-free-gb 0 > "$tmpdir/layout-sweep.log" 2>&1 &
+    sweep=$!
+    server_pids+=("$sweep")
+    worker "ordinary-$i" "$host_a" --last-host
+    wait "$sweep"
+    unset 'server_pids[${#server_pids[@]}-1]'
+    from_record "ordinary-$i"
+    same_failure "ordinary-$i"
+  done
+  exit 0
+fi
 
 # Planted records: each is refused, counted and deleted, and the check
 # fails as the clean run did.

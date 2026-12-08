@@ -15,7 +15,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from .records import ClaimReading
 
 from remote_exec.cache import cache_nodes
-from remote_exec.formats import MAX_HOST_RANK, InlineBlob
+from remote_exec.formats import MAX_HOST_RANK, InlineBlob, WorkerKind
 
 
 INFRA_FAILURES = frozenset({"internal", "disk", "toolchain", "publish", "unavailable"})
@@ -86,6 +86,7 @@ class Settings(BaseSettings):
     # Steer builds to hosts below the scale-in line that hold their theory's checkpoints or dependency context; see
     # Coordinator._local_entry and _held. False claims and wakes as without it.
     locality: bool = True
+    checks_above_base_per_32: int = Field(default=2, ge=0)
     warm_workers: int = 0
     # Burst hosts of rank 0 (On-Demand) that keep it; the others, which took workers Spot (rank 1) couldn't launch
     # hosts for, rank 2, behind Spot, so they empty once Spot is back. See Coordinator._burst_ranks.
@@ -267,6 +268,14 @@ class HostStatus:
     age_s: float
     quarantined: Quarantine | None
     workers: int
+    check_workers: list["CheckWorkerStatus"] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class CheckWorkerStatus:
+    worker: str
+    draining: bool
+    kind: WorkerKind = "check"
 
 
 @dataclass(frozen=True)
@@ -426,6 +435,7 @@ class Ranking:
     theories: dict[tuple[UUID, str], str]
     depths: dict[tuple[UUID, str], tuple[int, int]]
     capped: bool = False
+    checks: dict[tuple[UUID, str], "ReadyCheck"] = field(default_factory=dict)
 
     def replace_entry(self, entry: RankEntry, by: RankEntry) -> None:
         if self.capped:
@@ -490,7 +500,26 @@ class Claimed:
     hold: "tuple[tuple[UUID, str], Hold] | None" = None
     tier: str = ""  # a build's, claimed from a shared ranking
     checkout: str | None = field(default=None, kw_only=True)
+    claimable_at: datetime | None = field(default=None, kw_only=True)
+    check: "ReadyCheck | None" = field(default=None, kw_only=True)
     contention: "Contention | None" = None  # logged once its lease commits; see Coordinator._contention
+
+
+@dataclass(frozen=True)
+class ReadyCheck:
+    batch_id: UUID
+    tier: str
+    input_key: str
+    theory: str
+    at: datetime | None
+
+    @property
+    def key(self) -> tuple[UUID, str]:
+        return self.batch_id, self.input_key
+
+    @property
+    def head(self) -> tuple[UUID, str]:
+        return self.batch_id, self.tier
 
 
 # The batch, tier and theory of a build a claim was woken for.
@@ -531,6 +560,7 @@ class ClaimCtx:
     worker_tiers: list[str] | None = None
     disconnected: Callable[[], Awaitable[bool]] | None = None
     observation: ClaimObservation | None = None
+    kind: WorkerKind = "ordinary"
 
 
 class Competitor(NamedTuple):

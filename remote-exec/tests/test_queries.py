@@ -324,11 +324,11 @@ async def observations() -> AsyncIterator[AsyncEngine]:
         yield engine
 
 
-def module_statements() -> dict[str, sa.TextClause]:
-    statements: dict[str, sa.TextClause] = {}
+def module_statements() -> dict[str, sa.Executable]:
+    statements: dict[str, sa.Executable] = {}
     for source in (coordinator_module, sql):
         for name, value in vars(source).items():
-            if isinstance(value, sa.TextClause):
+            if name.isupper() and not name.startswith('_') and isinstance(value, sa.Executable):
                 assert name not in statements, f"duplicate module statement {source.__name__}.{name}"
                 statements[name] = value
     return statements
@@ -371,7 +371,7 @@ class Statement:
     """A statement of the coordinator, a module-level one or the one an inline ``sa.text`` whose text is or starts
     with ``statement``; parameters with which it does real work on the fleet; and the most rows it may handle."""
 
-    statement: sa.TextClause | str
+    statement: sa.Executable | str
     parameters: Callable[[Fleet], dict[str, object]]
     budget: int
 
@@ -381,11 +381,11 @@ class Statement:
             return self.statement
         return next(name for name, value in module_statements().items() if value is self.statement)
 
-    def text(self) -> str:
-        if isinstance(self.statement, sa.TextClause):
-            return self.statement.text
-        (text,) = matching(self.statement, inline_statements())
-        return text
+    def executable(self) -> sa.Executable:
+        if isinstance(self.statement, str):
+            (text,) = matching(self.statement, inline_statements())
+            return sa.text(text)
+        return self.statement
 
 
 def now() -> datetime:
@@ -570,8 +570,8 @@ STATEMENTS = [
     ),
     # releases
     Statement(
-        "UPDATE actions SET state = 'ready', ready_at = COALESCE(ready_at,",
-        lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("waiting")},
+        sql.MAKE_READY,
+        lambda f: {"of_batch": f.fresh, "keys": f.arrival.keys("waiting")},
         11_000,
     ),
     # expiry
@@ -674,9 +674,16 @@ async def rows_handled(fleet: Fleet, statement: Statement, *, nested_loops: bool
         if nested_loops:
             await connection.execute(sa.text("SET LOCAL enable_hashjoin = off"))
             await connection.execute(sa.text("SET LOCAL enable_mergejoin = off"))
-        plan = await connection.scalar(
-            sa.text(f"EXPLAIN (ANALYZE, FORMAT JSON) {statement.text()}"), statement.parameters(fleet)
-        )
+        query = statement.executable()
+        parameters = statement.parameters(fleet)
+        if isinstance(query, sa.TextClause):
+            plan = await connection.scalar(sa.text(f"EXPLAIN (ANALYZE, FORMAT JSON) {query.text}"), parameters)
+        else:
+            compiled = query.compile(dialect=connection.dialect)
+            expanded = compiled.construct_expanded_state(parameters)
+            plan = (await connection.exec_driver_sql(
+                f"EXPLAIN (ANALYZE, FORMAT JSON) {expanded.statement}", expanded.positional_parameters,
+            )).scalar_one()
         await connection.rollback()
     return round(handled(plan[0]["Plan"]))
 
@@ -725,7 +732,7 @@ async def test_below_its_cap_with_no_outlines_the_fresh_batch_s_candidates_handl
 def test_every_statement_has_a_budget() -> None:
     """Each statement of the coordinator is in STATEMENTS once, and each entry of STATEMENTS is one statement."""
     module, inline = module_statements(), inline_statements()
-    covered = {s.statement for s in STATEMENTS if isinstance(s.statement, sa.TextClause)}
+    covered = {s.statement for s in STATEMENTS if not isinstance(s.statement, str)}
     assert [name for name, value in module.items() if value not in covered] == [], "module statements with no budget"
     fragments = [s.statement for s in STATEMENTS if isinstance(s.statement, str)]
     matches = {fragment: matching(fragment, inline) for fragment in fragments}
@@ -833,7 +840,7 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
     grant = r.Grant(
         token, batch, input_key("grant"), spec("grant"), "build", "worker",
         r.ClaimReading("host0", 0, ["standard"], until, 9 << 30),
-        since, False, "pkg:grant checkout", None, None, None, r.Room(32, 31, 0),
+        until, False, "pkg:grant checkout", None, None, None, r.Room(32, 31, 0),
     )
     ids = [UUID(hashlib.md5(str(i).encode()).hexdigest()) for i in range(604000, 604512)]
     page = export.batch_page(since, until)
@@ -864,9 +871,18 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
             batch, "default", None, 0, None, None, None, fail_fast=False, running=True,
         ))
         await conn.execute(sa.text(
-            "INSERT INTO actions (batch_id, input_key, spec_sha256, ac_key, theory, remaining_deps, state, tier) "
-            "VALUES (:id, :key, :spec, :ac, 'pkg:grant', 0, 'ready', 'standard')"
-        ), {"id": batch, "key": grant.key, "spec": grant.spec, "ac": ac_key("grant")})
+            "INSERT INTO actions (batch_id, input_key, spec_sha256, ac_key, theory, remaining_deps, state, tier, ready_at) "
+            "VALUES (:id, :key, :spec, :ac, 'pkg:grant', 0, 'ready', 'standard', :since)"
+        ), {"id": batch, "key": grant.key, "spec": grant.spec, "ac": ac_key("grant"), "since": since})
+        await conn.execute(sa.update(r.batches).where(r.batch_id == batch).values(check_mark="client"))
+        candidates = await conn.execute(
+            sql.CLAIM_CANDIDATES, {"tiers": ["standard"], "classes": ["build"], "run_slots": 30},
+        )
+        assert next(row.claimable_at for row in candidates if row.batch_id == batch) == until
+        locked = await conn.execute(
+            sql.CLAIM_ACTION, {"batch_id": batch, "class": "build", "tier": "standard", "taken": []},
+        )
+        assert locked.one().claimable_at == until
         timeout = coordinator_module.DATABASE_STATEMENT_TIMEOUT
         await conn.execute(sa.select(sa.func.set_config("statement_timeout", timeout, True)))
         await conn.execute(r.attempts.update().where(r.attempt_token.in_(ids[-2:])).values(ended_at=None))

@@ -14,6 +14,7 @@ __all__ = [
     "StartMemory",
     "StartSample",
     "memory_gate",
+    "start_memory_decision",
 ]
 
 # Keep the worker's values aligned with the HOL action memory reservation.
@@ -49,6 +50,12 @@ class StartSample:
 def memory_gate(at: datetime, reading: MemoryReading | None, recent_starts: int) -> MemoryDecision:
     if reading is None or not at - MEMORY_WINDOW <= reading.read_at <= at:
         return "no_evidence"
-    if reading.available < MEMORY_FLOOR:
+    return start_memory_decision(reading.available, recent_starts * START_CHARGE)
+
+
+def start_memory_decision(available: int | None, starting_bytes: int) -> MemoryDecision:
+    if available is None:
+        return "no_evidence"
+    if available < MEMORY_FLOOR:
         return "under_floor"
-    return "starting_charges" if reading.available - recent_starts * START_CHARGE < MEMORY_FLOOR else "pass"
+    return "starting_charges" if available - starting_bytes < MEMORY_FLOOR else "pass"

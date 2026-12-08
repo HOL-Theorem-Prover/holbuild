@@ -13,7 +13,7 @@ from sqlalchemy.sql.dml import Insert, ReturningInsert, ReturningUpdate, Update
 from sqlalchemy.sql.elements import ColumnClause
 from sqlalchemy.sql.selectable import FromClause
 
-from remote_exec.formats import InlineBlob
+from remote_exec.formats import InlineBlob, WorkerKind
 
 
 def alias_column[T](source: FromClause, column: ColumnClause[T]) -> sa.ColumnElement[T]:
@@ -59,6 +59,9 @@ action_state = sa.column("state", string)
 action_attempts = sa.column("attempts", integer)
 action_ahead = sa.column("ahead", string)
 action_depth = sa.column("critical_depth", integer)
+action_remaining = sa.column("remaining_deps", integer)
+action_theory = sa.column("theory", string)
+action_tier = sa.column("tier", string)
 actions = sa.table(
     "actions",
     action_batch,
@@ -68,8 +71,9 @@ actions = sa.table(
     action_ready,
     action_state,
     sa.column("ac_key", string),
-    sa.column("theory", string),
-    sa.column("tier", string),
+    action_theory,
+    action_tier,
+    action_remaining,
     action_attempts,
     action_ahead,
     action_depth,
@@ -202,10 +206,11 @@ class Room:
     workers: int
     children: int
     checks: int
+    limit: int | None = None
 
     @property
     def refused(self) -> bool:
-        return self.children + self.checks >= self.workers
+        return self.children + self.checks >= (self.workers if self.limit is None else self.limit)
 
 
 @dataclass(frozen=True)
@@ -233,6 +238,7 @@ class Grant:
     target: str | None
     dispatch: str | None
     room: Room | None
+    kind: WorkerKind = "ordinary"
 
 
 class ActionGrant(BaseModel):
@@ -290,31 +296,6 @@ def lease_action(
     )
 
 
-def claimable(grant: Grant) -> sa.ColumnElement[datetime]:
-    ready = sa.literal(grant.ready, ts)
-    if grant.action_class != "build":
-        return ready
-    released = (
-        sa.select(sa.func.max(release_at))
-        .where(release_key == grant.key, release_spec == grant.spec, release_batch != grant.batch)
-        .scalar_subquery()
-    )
-    peer_spec = (
-        sa.select(action_spec)
-        .where(action_batch == lease_batch, action_key == lease_key)
-        .correlate(leases)
-        .scalar_subquery()
-    )
-    expired = (
-        sa.select(sa.func.max(lease_expiry))
-        .where(
-            lease_key == grant.key, lease_batch != grant.batch, lease_expiry <= sa.func.now(), peer_spec == grant.spec
-        )
-        .scalar_subquery()
-    )
-    return sa.func.greatest(ready, released, expired, type_=ts)
-
-
 def grant_statement(grant: Grant, lease_seconds: int) -> Insert:
     reading, room = grant.reading, grant.room
     lease = (
@@ -343,9 +324,9 @@ def grant_statement(grant: Grant, lease_seconds: int) -> Insert:
             host=reading.host,
             worker=grant.worker,
             tiers=reading.tiers,
-            kind="ordinary",
+            kind=grant.kind,
             rank=reading.rank,
-            ready_at=claimable(grant),
+            ready_at=grant.ready,
             leased_at=sa.func.clock_timestamp(),
             claim_read_at=None if reading.available is None else reading.at,
             claim_mem_available=reading.available,
@@ -498,12 +479,13 @@ class RestoredLease(BaseModel):
     attempt_token: UUID
     worker: str
     host: str | None
-    kind: str | None
+    kind: WorkerKind | None
     saver: str | None
     expires_at: datetime
+    host_workers: int | None
 
 
-def live_room_leases() -> sa.Select[tuple[UUID, str, str, str, str, datetime]]:
+def live_room_leases() -> sa.Select[tuple[UUID, str, str, str, str, datetime, int]]:
     return (
         sa.select(
             lease_token,
@@ -512,6 +494,7 @@ def live_room_leases() -> sa.Select[tuple[UUID, str, str, str, str, datetime]]:
             sa.column("kind", string),
             sa.column("target", string).label("saver"),
             lease_expiry,
+            attempt_workers,
         )
         .select_from(
             leases.outerjoin(attempts, lease_token == attempt_token),
@@ -691,6 +674,7 @@ def store_batch(
         insert(batches)
         .values(
             id=batch,
+            created_at=sa.func.now(),
             state="running" if running else "done",
             profile=profile,
             max_heap_mb=max_heap_mb,

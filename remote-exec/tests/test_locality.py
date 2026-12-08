@@ -37,7 +37,8 @@ from remote_exec.coordinator.hosts import HostLease
 from remote_exec.coordinator import holds as holds_module
 from remote_exec.coordinator import hosts as hosts_module
 from remote_exec.coordinator import locality as locality_module
-from remote_exec.coordinator import ClaimCtx, Coordinator, Hold, HostReport, Wake, _claim_rank
+from remote_exec.coordinator.hosts import WorkerSighting
+from remote_exec.coordinator import ClaimCtx, ClaimWaiter, Coordinator, Hold, HostReport, Wake, _claim_rank
 from remote_exec.formats import FormatError, parse_result
 
 pytestmark = pytest.mark.usefixtures("fresh_rankings")
@@ -49,7 +50,7 @@ def standard_waiters(coordinator: Coordinator, *hosts: str) -> dict[str, asyncio
     loop = asyncio.get_running_loop()
     waiters = {host: loop.create_future() for host in hosts}
     coordinator.claim_waiters = [
-        (["standard"], _claim_rank(["standard"], host), wake, False) for host, wake in waiters.items()
+        ClaimWaiter(["standard"], _claim_rank(["standard"], host), wake, False) for host, wake in waiters.items()
     ]
     return waiters
 
@@ -188,7 +189,7 @@ async def test_a_wake_goes_to_a_waiter_below_the_scale_in_line_that_holds_the_co
     loop = asyncio.get_running_loop()
     waiters = {host: loop.create_future() for host in ["host-0", "host-1", "host-9"]}
     coordinator.claim_waiters = [
-        (["standard"], _claim_rank(["standard"], host, 1 if host == "host-9" else 0), wake, False)
+        ClaimWaiter(["standard"], _claim_rank(["standard"], host, 1 if host == "host-9" else 0), wake, False)
         for host, wake in waiters.items()
     ]
     for host in waiters:
@@ -212,8 +213,8 @@ async def test_a_wake_passed_on_keeps_its_theory(coordinator: Coordinator) -> No
     left.set_result(Wake("standard", False, None, "pkg:b"))
     coordinator.made_ready = 1
     coordinator.claim_waiters = [
-        (["standard"], _claim_rank(["standard"], "host-0"), cold, False),
-        (["standard"], _claim_rank(["standard"], "host-1"), warm, False),
+        ClaimWaiter(["standard"], _claim_rank(["standard"], "host-0"), cold, False),
+        ClaimWaiter(["standard"], _claim_rank(["standard"], "host-1"), warm, False),
     ]
     for host in ["host-0", "host-1"]:
         coordinator.report_worker(host, f"{host}-w", ["standard"])
@@ -249,7 +250,7 @@ async def test_hosts_keep_their_contexts_through_a_quiet_spell_and_count_those_n
         coordinator.report_worker(host, f"{host}-w", ["standard"])
     coordinator.locality_index.host_keys = {"host-0": {D1: None}, "host-9": {D1: None, D2: None}}
     gone = coordinator.clock() - timedelta(seconds=hosts_module.HOST_REPORT_SECONDS + 1)
-    coordinator.hosts.workers["host-9"] = {"host-9-w": (gone, ("high", "standard"))}
+    coordinator.hosts.workers["host-9"] = {"host-9-w": WorkerSighting(gone, ("high", "standard"))}
 
     queue = (await http.get("/v1/queue", headers=CLIENT)).json()
 
@@ -687,7 +688,7 @@ async def held_in_a_busier_batch(
 def wait_on_host_0(coordinator: Coordinator) -> None:
     """A claim waits on host-0, which ranks before host-1: an unwoken claim from host-1 defers to it."""
     coordinator.claim_waiters = [
-        (["standard"], _claim_rank(["standard"], "host-0"), asyncio.get_running_loop().create_future(), False)
+        ClaimWaiter(["standard"], _claim_rank(["standard"], "host-0"), asyncio.get_running_loop().create_future(), False)
     ]
     coordinator.report_worker("host-0", "host-0-w", ["standard"])
 
@@ -1041,7 +1042,7 @@ async def test_a_holder_claiming_unwoken_tries_each_tier_with_a_held_build(
     _, theory = await held_in_a_busier_batch(http, coordinator, monkeypatch)
     coordinator.locality_index.host_keys["host-1"]["pkg:h"] = None
     coordinator.claim_waiters = [
-        (
+        ClaimWaiter(
             ["high", "standard"], _claim_rank(["high", "standard"], "host-0", 0, 1),  # its one worker below
             asyncio.get_running_loop().create_future(), False,
         )

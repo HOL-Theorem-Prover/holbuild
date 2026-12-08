@@ -14,6 +14,7 @@ import urllib.request
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from remote_exec.formats import WorkerKind
 from remote_exec.membership import REFRESH_SECONDS, Membership
 
 from remote_exec.memory_shadow import StartSample
@@ -95,7 +96,7 @@ class Coordinator:
 
     def __init__(
         self, url: str, token: str, host: HostTelemetry | None = None, drain: Drain | None = None,
-        *, load_ahead: bool = False,
+        *, load_ahead: bool = False, host_workers: int | None = None, kind: WorkerKind = "ordinary",
     ) -> None:
         self.url = url.rstrip("/")
         self.token = token
@@ -107,6 +108,8 @@ class Coordinator:
         self.host = host
         self.drain = drain or Drain()
         self.load_ahead = load_ahead
+        self.host_workers = host_workers
+        self.kind = kind
         # This On-Demand host fills after Spot and should empty on an idle claim.
         self.spilled = False
 
@@ -165,6 +168,7 @@ class Coordinator:
         report = phases.take()
         body = {
             "tier": tiers[0], "also_claim": tiers[1:], "worker": worker, "wait_s": wait_s, "phases": report,
+            "kind": self.kind, "host_workers": self.host_workers,
         } | ({"ahead": True} if self.load_ahead else {})
         self.spilled = False
         try:
@@ -184,13 +188,19 @@ class Coordinator:
         return ClaimResult()
 
     def report(self, tiers: list[str], worker: str) -> None:
-        body = {"tier": tiers[0], "also_claim": tiers[1:], "worker": worker}
-        status, response = self.post_reporting("/v1/work/report", body, timeout=REQUEST_TIMEOUT_S)
+        draining = self.drain.stop.is_set()
+        body = {
+            "tier": tiers[0], "also_claim": tiers[1:], "worker": worker,
+            "kind": self.kind, "host_workers": self.host_workers, "draining": draining,
+        }
+        status, response = self.post_reporting("/v1/work/report", body, timeout=2 if draining else REQUEST_TIMEOUT_S)
         if status not in (204, 404):
             raise RuntimeError(f"host report answered {status}: {response}")
 
     def heartbeat(self, token: str) -> bool:
-        status, body = self.post_reporting(f"/v1/work/{token}/heartbeat", {}, timeout=REQUEST_TIMEOUT_S)
+        status, body = self.post_reporting(
+            f"/v1/work/{token}/heartbeat", {"draining": self.drain.stop.is_set()}, timeout=REQUEST_TIMEOUT_S,
+        )
         if status not in (200, 409):
             raise RuntimeError(f"heartbeat answered {status}: {body}")
         return status == 200

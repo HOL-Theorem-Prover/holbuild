@@ -6,7 +6,6 @@ import os
 import sys
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -17,6 +16,8 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlalchemy.engine.interfaces import DBAPICursor
+
+from replay_queue import Queue, QueueAction, rebuild
 
 from helpers import (
     CLIENT,
@@ -47,7 +48,6 @@ from remote_exec.coordinator.export import (
     AttemptRow,
     BatchRow,
     CoordinatorCoverage,
-    EdgeRow,
     ExportRow,
     FleetSpanRow,
     ObservationGapRow,
@@ -605,109 +605,6 @@ async def test_app_does_not_serve_until_its_startup_marker_commits(coordinator: 
             await conn.execute(sa.text("ALTER TABLE fleet_spans DROP CONSTRAINT blocked_start"))
 
 
-@dataclass
-class QueueAction:
-    state: str
-    tier: str
-    attempts: int = 0
-    interruptions: int = 0
-    parents: int = 0
-
-
-@dataclass
-class Queue:
-    actions: dict[tuple[UUID, str], QueueAction]
-    leases: set[UUID]
-    outlined: set[UUID]
-    edges: set[tuple[UUID, str, str]]
-
-
-def rebuild(rows: list[ExportRow], at: datetime) -> Queue:
-    cohort = [row for row in rows if isinstance(row, BatchRow) and row.created_at <= at]
-    assert all(row.recorded_from_submission for row in cohort)
-    batches = {row.id for row in cohort}
-    events = [row for row in rows if isinstance(row, ActionEventRow)]
-    retiered = {(row.batch_id, row.action_key) for row in events if row.kind == "tier_high"}
-    actions = {
-        (row.batch_id, row.input_key): QueueAction(
-            "waiting", "standard" if (row.batch_id, row.input_key) in retiered else row.tier
-        )
-        for row in rows
-        if isinstance(row, ActionRow) and row.batch_id in batches
-    }
-    added = {(row.batch_id, row.action_key, row.parent_key) for row in events if row.kind == "edge_added"}
-    edges = {
-        (row.batch_id, row.input_key, row.parent_key)
-        for row in rows
-        if isinstance(row, EdgeRow)
-        and row.batch_id in batches
-        and (row.batch_id, row.input_key, row.parent_key) not in added
-    }
-    leased = [row for row in rows if isinstance(row, AttemptRow) and row.type == "attempt" and row.leased_at <= at]
-    changes = [(row.at, 0, row.id, row) for row in events if row.at <= at]
-    changes += [(row.leased_at, 1, row.attempt_token.int, row) for row in leased]
-    changes += [
-        (row.ended_at, 2, row.attempt_token.int, row)
-        for row in leased
-        if row.ended_at is not None and row.ended_at <= at
-    ]
-    for _, phase, _, row in sorted(changes):
-        action = actions[row.batch_id, row.action_key]
-        if isinstance(row, ActionEventRow):
-            if row.kind == "edge_added":
-                assert row.parent_key is not None
-                edges.add((row.batch_id, row.action_key, row.parent_key))
-            elif row.kind == "tier_high":
-                action.tier = "high"
-            else:
-                action.state = row.left_state
-        elif phase == 1:
-            action.attempts += 1
-            action.state = "running"
-        else:
-            assert row.left_state is not None
-            action.state = row.left_state
-            action.attempts -= row.counted != "attempt"
-            action.interruptions += row.counted == "interruption"
-    ahead_actions = {
-        (row.batch_id, row.action_key)
-        for row in leased
-        if row.leased_ahead and (row.ended_at is None or row.ended_at > at)
-    }
-    for batch, child, parent in edges:
-        if actions[batch, child].state in ("ready", "waiting") or (batch, child) in ahead_actions:
-            actions[batch, child].parents += actions[batch, parent].state != "done"
-    open_leases = {
-        row.attempt_token
-        for row in leased
-        if (row.ended_at is None or row.ended_at > at) and (row.expired_at is None or row.expired_at > at)
-    }
-    certified = [row for row in rows if isinstance(row, ProcessEpochRow) and row.started_at <= at <= row.last_alive_at]
-    coverage = next(row for row in rows if isinstance(row, CoordinatorCoverage))
-    assert not coverage.incomplete and len(certified) == 1, "uncertified replay time"
-    epoch = certified[0]
-    startup = epoch.started_at
-    assert not any(
-        isinstance(row, ObservationGapRow)
-        and row.reason != "publish"
-        and row.process_id == epoch.process_id
-        and row.at <= at
-        and row.attempt_token in open_leases
-        for row in rows
-    ), "uncertain outline"
-    outlines = {
-        row.attempt_token
-        for row in leased
-        if row.attempt_token in open_leases and row.outlined_at is not None and startup <= row.outlined_at <= at
-    }
-    outlines.update(
-        row.attempt_token
-        for row in events
-        if row.kind == "outlined" and startup <= row.at <= at and row.attempt_token in open_leases
-    )
-    return Queue(actions, open_leases, outlines, edges)
-
-
 async def queue_at(coordinator: Coordinator) -> tuple[datetime, Queue]:
     async with coordinator.engine.begin() as conn:
         now = await conn.scalar(sa.select(sa.func.now()))
@@ -850,7 +747,7 @@ async def test_room_shadow_counts_only_the_running_children_it_would_need_to_adm
     grant = await claim(http, worker=worker, host={"id": "home"})
     assert grant is not None
     observed = (await attempts(coordinator))[UUID(grant["attempt_token"])]
-    assert (observed.host_workers, observed.host_children, observed.host_checks) == (32, other_children, min(2, checks))
+    assert (observed.host_workers, observed.host_children, observed.host_checks) == (32, other_children, checks)
     assert observed.room_refused is refused
 
 
@@ -1046,7 +943,7 @@ async def test_release_record_is_committed_before_the_peer_wake(
         _executemany: bool,
     ) -> None:
         nonlocal checked
-        if statement.lstrip().startswith("SELECT batch_id, tier, state,"):
+        if statement.lstrip().startswith("SELECT actions.batch_id, actions.tier, actions.state,"):
             with coordinator.engine.sync_engine.connect() as reader:
                 assert (
                     reader.scalar(
@@ -1443,15 +1340,15 @@ async def test_memory_shadow_replays_the_same_slots_across_windows(
     refused = int(occupied_mib == 5120)
     assert counts["checks"] == 1
     assert counts["memory"]["16"] == {
-        "passed": 1 - refused,
+        "passed": 0,
         "under_floor": 0,
-        "starting_charges": refused,
+        "starting_charges": 1,
         "no_evidence": 0,
     }
     assert broad["memory"]["16"] == {
-        "passed": 3 - 2 * refused,
+        "passed": 2 - refused,
         "under_floor": refused,
-        "starting_charges": refused,
+        "starting_charges": 1,
         "no_evidence": 0,
     }
 
@@ -1547,7 +1444,7 @@ async def test_summary_observes_host_size_at_grant_even_when_memory_was_read_ear
     counts = (await summary(http, at)).json()
     assert counts["checks"] == 2
     passed = {"passed": 1, "under_floor": 0, "starting_charges": 0, "no_evidence": 0}
-    assert counts["memory"] == {"15": passed, "16": passed}
+    assert counts["memory"] == {"15": passed, "16": {**passed, "passed": 0, "starting_charges": 1}}
 
 
 async def test_oversized_start_memory_is_a_bad_result(http: httpx.AsyncClient) -> None:

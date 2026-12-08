@@ -19,6 +19,7 @@ class Drain:
         self.seconds = seconds
         self.stop = threading.Event()
         self.wake = threading.Event()
+        self.heartbeat_wake = threading.Event()
         self.deadline: float | None = None
         self.interrupt = False
         self.publish_seconds = 0.0
@@ -28,6 +29,7 @@ class Drain:
             return
         self.deadline = time.monotonic() + self.seconds
         self.stop.set()
+        self.heartbeat_wake.set()
         self.wake.set()
         if self.interrupt:
             self.interrupt = False

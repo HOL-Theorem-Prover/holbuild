@@ -90,6 +90,7 @@ class Lease:
             yield self
         finally:
             self.done.set()
+            self.coordinator.drain.heartbeat_wake.set()
             with phases.timed("lease"):
                 deadline = self.coordinator.drain.deadline
                 self.thread.join(timeout=None if deadline is None else max(
@@ -115,10 +116,17 @@ class Lease:
         self.enabled.set()
         wait = self.interval
         retry = HEARTBEAT_RETRY_SECONDS
+        drain = self.coordinator.drain
+        draining = False
         while not self.check():
             left = self.expires - time.monotonic()
-            if self.done.wait(wait if left <= 0 or self.completing.is_set() else min(wait, left)):
+            delay = wait if left <= 0 or self.completing.is_set() else min(wait, left)
+            if draining or not drain.stop.is_set():
+                drain.heartbeat_wake.wait(delay)
+            drain.heartbeat_wake.clear()
+            if self.done.is_set():
                 return
+            draining = drain.stop.is_set()
             if self.check():
                 return
             sent = time.monotonic()
@@ -569,8 +577,15 @@ def execute(
     if drain.stop.is_set():
         return failed_record(spec, "unavailable", DRAINING)
     with tempfile.TemporaryDirectory() as scratch:
-        action = _start_action(args, releases, lease, claim, holbuild, head, scratch, ahead_parents, inline)
+        try:
+            action = _start_action(args, releases, lease, claim, holbuild, head, scratch, ahead_parents, inline)
+        except _CheckMemoryRefused as refusal:
+            return failed_record(spec, "memory_refused", str(refusal))
         return _watch_action(action, scratch, drain, lease, claim, phases, report, reaper=reaper)
+
+
+class _CheckMemoryRefused(Exception):
+    pass
 
 
 @dataclass
@@ -616,23 +631,39 @@ def _start_action(
     stepped = time.monotonic()
     env = exec_action_env(version=version, discovery_config=releases.discovery_config)
 
-    def sample_memory() -> None:
-        with contextlib.suppress(OSError):
-            available = telemetry.HostMemory.read(None).available
-            if available is not None:
-                lease.start_sample = StartSample(available, time.monotonic())
+    pending: telemetry.PendingStart | None = None
 
-    # A separate session lets the worker stop holbuild's whole process tree.
-    process = LEGACY_MANIFESTS.spawn(
-        version,
-        exec_action_command(
-            args, holbuild, version, spec, result, max_heap_mb, ahead_parents,
-            pipeline=claim.get("pipeline", False), last_host=claim.get("last_host", False), spec_file=spec_file,
-            checkout=claim.get("checkout"), blob_files=blob_files,
-            cone_records=LEGACY_MANIFESTS.records(env.get("HOLBUILD_CACHE")) and args.cone_records,
-        ),
-        env=env, before_spawn=sample_memory,
-    )
+    def before_spawn() -> None:
+        nonlocal pending
+        if args.checks_only and cooperate_dir is not None:
+            pending = telemetry.CheckMemory(cooperate_dir).reserve()
+            if pending.available is not None:
+                lease.start_sample = StartSample(pending.available, time.monotonic())
+            if pending.refusal is not None:
+                raise _CheckMemoryRefused(pending.refusal)
+        else:
+            with contextlib.suppress(OSError):
+                available = HostMemory.read(None).available
+                if available is not None:
+                    lease.start_sample = StartSample(available, time.monotonic())
+
+    try:
+        process = LEGACY_MANIFESTS.spawn(
+            version,
+            exec_action_command(
+                args, holbuild, version, spec, result, max_heap_mb, ahead_parents,
+                pipeline=claim.get("pipeline", False), last_host=claim.get("last_host", False), spec_file=spec_file,
+                checkout=claim.get("checkout"), blob_files=blob_files,
+                cone_records=LEGACY_MANIFESTS.records(env.get("HOLBUILD_CACHE")) and args.cone_records,
+            ),
+            env=env, before_spawn=before_spawn,
+        )
+    except BaseException:
+        if pending is not None:
+            pending.close()
+        raise
+    if pending is not None:
+        pending.track(process)
     try:
         memory = lease.memory = telemetry.ActionMemory(process, heap_mb + ANON_HEADROOM_MIB, claim["theory"])
     except BaseException:
@@ -818,14 +849,18 @@ def _late_result(
 
 
 def wait_for_memory(
-    directory: str, charge: int, drain: Drain | None = None, *, while_waiting: Callable[[], None] | None = None
+    directory: str, charge: int, drain: Drain | None = None, *, while_waiting: Callable[[], None] | None = None,
+    check_memory: telemetry.CheckMemory | None = None,
 ) -> None:
     """Wait for local HOL admission. exec-action still reserves the charge itself."""
     logged = False
     called = 0.0
     if drain is not None and drain.stop.is_set():
         return
-    while (why := HostMemory.read(directory).shortfall(charge)) is not None:
+    def shortfall() -> str | None:
+        return HostMemory.read(directory).shortfall(charge) if check_memory is None else check_memory.shortfall()
+
+    while (why := shortfall()) is not None:
         if not logged:
             print(f"waiting for memory before claiming: {why}", file=sys.stderr, flush=True)
             logged = True
