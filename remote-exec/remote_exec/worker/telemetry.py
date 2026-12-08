@@ -14,12 +14,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from remote_exec.formats import PHASE_FIELDS, sanitize_detail
+from remote_exec.memory_shadow import DEFAULT_CHARGE_MIB, STARTUP_SECONDS
 
 from . import lifecycle
 
-# The charge and startup window mirror sml/machine_memory.sml.
-DEFAULT_CHARGE_MIB = 3072
-STARTUP_SECONDS = 30
 BOOT_ID = "/proc/sys/kernel/random/boot_id"
 PROC_STAT = "/proc/stat"
 CPU_SAMPLE_SECONDS = 1.0

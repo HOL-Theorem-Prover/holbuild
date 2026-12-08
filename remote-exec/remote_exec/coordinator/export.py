@@ -1,7 +1,8 @@
 """Read-only JSON lines export of the inputs needed to replay a fleet window."""
 
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID
 
@@ -12,6 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from . import records as r
 
 PAGE_SIZE = 512
+CHECK_WINDOW = timedelta(minutes=30)
+PEER_END_PAD = timedelta(minutes=2)
 
 
 class BatchRow(BaseModel):
@@ -66,7 +69,7 @@ class ActionEventRow(BaseModel):
 
 
 class AttemptRow(BaseModel):
-    type: Literal["attempt", "saving_seed", "check_seed"] = "attempt"
+    type: Literal["attempt", "saving_seed"] = "attempt"
     attempt_token: UUID
     batch_id: UUID
     action_key: str
@@ -104,6 +107,16 @@ class AttemptRow(BaseModel):
     room_refused: bool | None
 
 
+class CheckSeedRow(BaseModel):
+    type: Literal["check_seed"] = "check_seed"
+    locality_key: str
+    batch_id: UUID
+    action_key: str
+    at: datetime
+    source: Literal["attempt", "peer"]
+    attempt_token: UUID | None
+
+
 class FleetSpanRow(BaseModel):
     type: Literal["fleet_span"] = "fleet_span"
     host: str
@@ -131,12 +144,13 @@ class ObservationGapRow(BaseModel):
     process_id: UUID
     attempt_token: UUID
     at: datetime
-    reason: r.GapReason
+    reason: r.GapReason | Literal["outline_overlap"]
 
 
 class CoordinatorCoverage(BaseModel):
     type: Literal["coordinator_coverage"] = "coordinator_coverage"
     incomplete: bool
+    uncertified_prior: list[UUID] = Field(default_factory=list)
 
 
 type ExportRow = (
@@ -145,6 +159,7 @@ type ExportRow = (
     | EdgeRow
     | ActionEventRow
     | AttemptRow
+    | CheckSeedRow
     | FleetSpanRow
     | ProcessEpochRow
     | ObservationGapRow
@@ -240,6 +255,28 @@ def check_attempt_before(
     return statement.order_by(r.attempt_leased.desc(), r.attempt_token.desc()).limit(1)
 
 
+def peer_checks(lower: datetime, upper: datetime) -> sa.Select[tuple[str, UUID, str, datetime]]:
+    action = sa.column("action_key", r.string)
+    key = sa.func.concat_ws(" ", sa.column("theory", r.string), r.batch_checkout, type_=r.string)
+    leased = sa.exists(sa.select(r.attempt_token).where(r.attempt_batch == r.batch_id))
+    return (
+        sa.select(key.label("locality_key"), r.event_batch, action, r.event_at)
+        .select_from(
+            r.batches.join(r.action_events, r.event_batch == r.batch_id).join(
+                r.actions, sa.and_(r.action_batch == r.batch_id, r.action_key == action)
+            )
+        )
+        .where(
+            r.batch_end.between(lower, upper + PEER_END_PAD),
+            r.batch_mark.is_not(None),
+            r.event_kind == "finished_by_peer",
+            r.event_at >= lower,
+            r.event_at < upper,
+            ~leased,
+        )
+    )
+
+
 async def export_attempts(engine: AsyncEngine, since: datetime, until: datetime) -> AsyncIterator[ExportRow]:
     async with engine.connect() as conn:
         await conn.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
@@ -248,49 +285,124 @@ async def export_attempts(engine: AsyncEngine, since: datetime, until: datetime)
                 yield row
 
 
+@dataclass(frozen=True)
+class ReplayWindow:
+    since: datetime
+    until: datetime
+    epochs: dict[UUID, ProcessEpochRow]
+    covering: ProcessEpochRow | None
+
+    @classmethod
+    async def read(cls, conn: AsyncConnection, since: datetime, until: datetime) -> "ReplayWindow":
+        epochs = {epoch.process_id: epoch async for epoch in read_rows(conn, epoch_page(until), ProcessEpochRow)}
+        covering = next(
+            (epoch for epoch in epochs.values() if epoch.started_at <= since and epoch.last_alive_at >= until), None
+        )
+        return cls(since, until, epochs, covering)
+
+    def coverage(self) -> CoordinatorCoverage:
+        others = [epoch for epoch in self.epochs.values() if epoch is not self.covering]
+        uncertified = [
+            epoch.process_id for epoch in others if not epoch.stopped_cleanly and epoch.last_alive_at < self.since
+        ]
+        incomplete = self.covering is None or any(
+            not epoch.stopped_cleanly or epoch.last_alive_at > self.since for epoch in others
+        )
+        return CoordinatorCoverage(incomplete=incomplete, uncertified_prior=uncertified)
+
+    def inherited_outlines(self) -> "InheritedOutlines | None":
+        covering = self.covering
+        if covering is None or self.coverage().incomplete:
+            return None
+        overlap = [
+            epoch
+            for epoch in self.epochs.values()
+            if epoch is not covering and epoch.last_alive_at > covering.started_at
+        ]
+        return InheritedOutlines(covering, self.since, overlap) if overlap else None
+
+
+@dataclass
+class InheritedOutlines:
+    process: ProcessEpochRow
+    since: datetime
+    overlap: list[ProcessEpochRow]
+    uncertain: set[UUID] = field(default_factory=set)
+    confirmed: set[UUID] = field(default_factory=set)
+
+    def observe(self, token: UUID, at: datetime) -> None:
+        if self.process.started_at <= at <= self.since:
+            if any(epoch.started_at <= at < epoch.last_alive_at for epoch in self.overlap):
+                self.uncertain.add(token)
+            else:
+                self.confirmed.add(token)
+
+    def gap(self, row: AttemptRow) -> ObservationGapRow | None:
+        if (row.ended_at is not None and row.ended_at <= self.since) or (
+            row.expired_at is not None and row.expired_at <= self.since
+        ):
+            return None
+        if row.outlined_at is not None:
+            self.observe(row.attempt_token, row.outlined_at)
+        if row.attempt_token in self.uncertain and row.attempt_token not in self.confirmed:
+            return ObservationGapRow(
+                process_id=self.process.process_id,
+                attempt_token=row.attempt_token,
+                at=self.since,
+                reason="outline_overlap",
+            )
+        return None
+
+
+async def export_batch_page(
+    conn: AsyncConnection, batches: list[BatchRow], window: ReplayWindow
+) -> AsyncIterator[BatchRow | ActionRow | EdgeRow | ActionEventRow | AttemptRow | ObservationGapRow]:
+    for batch in batches:
+        yield batch
+    ids = [row.id for row in batches]
+    async for action in read_rows(conn, action_page(ids), ActionRow):
+        yield action
+    async for edge in read_rows(conn, edge_page(ids), EdgeRow):
+        yield edge
+    outlines = window.inherited_outlines()
+    async for event in read_rows(conn, event_page(ids), ActionEventRow):
+        if outlines is not None and event.kind == "outlined" and event.attempt_token is not None:
+            outlines.observe(event.attempt_token, event.at)
+        yield event
+    async for attempt in read_rows(conn, attempt_page(ids, window.until), AttemptRow):
+        if outlines is not None and (gap := outlines.gap(attempt)) is not None:
+            yield gap
+        yield attempt
+
+
 async def _export(conn: AsyncConnection, since: datetime, until: datetime) -> AsyncIterator[ExportRow]:
+    window = await ReplayWindow.read(conn, since, until)
     cohort = batch_page(since, until)
     page = cohort
     while batches := [row async for row in read_rows(conn, page, BatchRow)]:
-        for batch in batches:
-            yield batch
-        ids = [row.id for row in batches]
-        async for row in read_rows(conn, action_page(ids), ActionRow):
-            yield row
-        async for row in read_rows(conn, edge_page(ids), EdgeRow):
-            yield row
-        async for row in read_rows(conn, event_page(ids), ActionEventRow):
-            yield row
-        async for row in read_rows(conn, attempt_page(ids, until), AttemptRow):
-            yield row
+        async for record in export_batch_page(conn, batches, window):
+            yield record
         last = batches[-1]
         page = cohort.where(sa.tuple_(r.batch_created, r.batch_id) > (last.created_at, last.id))
-    async for row in export_observations(conn, since, until):
-        yield row
-    for kind in ("saving_seed", "check_seed"):
-        async for seed in read_rows(conn, seed_page(since, until, kind), AttemptRow):
-            yield seed
+    async for observation in export_observations(conn, window):
+        yield observation
+    async for saving in read_rows(conn, saving_seed_page(since, until), AttemptRow):
+        yield saving
+    async for check in read_rows(conn, check_seed_page(since, until), CheckSeedRow):
+        yield check
 
 
 async def export_observations(
-    conn: AsyncConnection, since: datetime, until: datetime
+    conn: AsyncConnection, window: ReplayWindow
 ) -> AsyncIterator[ProcessEpochRow | CoordinatorCoverage | FleetSpanRow | ObservationGapRow]:
-    epochs = {epoch.process_id: epoch async for epoch in read_rows(conn, epoch_page(until), ProcessEpochRow)}
-    for epoch in epochs.values():
+    for epoch in window.epochs.values():
         yield epoch
-    covering = next(
-        (epoch for epoch in epochs.values() if epoch.started_at <= since and epoch.last_alive_at >= until), None
-    )
-    incomplete = covering is None or any(
-        epoch is not covering and (not epoch.stopped_cleanly or epoch.last_alive_at > covering.started_at)
-        for epoch in epochs.values()
-    )
-    yield CoordinatorCoverage(incomplete=incomplete)
-    async for span in read_rows(conn, span_page(since, until), FleetSpanRow):
-        epoch = epochs.get(span.process_id)
-        span.cut = span.ended_at is None and (epoch is None or epoch.last_alive_at < until)
+    yield window.coverage()
+    async for span in read_rows(conn, span_page(window.since, window.until), FleetSpanRow):
+        epoch = window.epochs.get(span.process_id)
+        span.cut = span.ended_at is None and (epoch is None or epoch.last_alive_at < window.until)
         yield span
-    async for gap in read_rows(conn, observation_gap_page(until), ObservationGapRow):
+    async for gap in read_rows(conn, observation_gap_page(window.until), ObservationGapRow):
         yield gap
 
 
@@ -349,35 +461,65 @@ def observation_gap_page(until: datetime) -> sa.Select[tuple[str, str, datetime,
     )
 
 
-def seed_page(
-    since: datetime,
-    until: datetime,
-    kind: Literal["saving_seed", "check_seed"],
-) -> sa.Select[tuple[str, str]]:
+def replay_keys(since: datetime, until: datetime) -> sa.Select[tuple[str]]:
     key = sa.func.concat_ws(" ", sa.column("theory", r.string), r.batch_checkout, type_=r.string)
-    keys = (
-        sa.select(key.label("key"))
+    return (
+        sa.select(key.label("locality_key"))
         .select_from(r.batches.join(r.actions, r.batch_id == r.action_batch))
         .where(batches_in(since, until), r.action_class == "build")
         .distinct()
-        .subquery()
     )
-    locality_key = sa.column("key", r.string)
+
+
+def saving_seed_page(since: datetime, until: datetime) -> sa.Select[tuple[str, str]]:
+    keys = replay_keys(since, until).subquery()
+    key = r.alias_column(keys, r.attempt_locality)
     before = sa.literal(since, r.ts)
-    chosen = (
-        saving_attempt_before(locality_key, before).with_only_columns(r.attempt_token)
-        if kind == "saving_seed"
-        else check_attempt_before(
-            locality_key,
-            before,
-            exclude=batches_in(since, until),
-        )
-    )
-    token = chosen.correlate(keys).scalar_subquery()
+    chosen = saving_attempt_before(key, before).with_only_columns(r.attempt_token).correlate(keys)
     return (
-        sa.select(r.attempts, sa.literal(kind).label("type"))
-        .select_from(
-            keys.join(r.attempts, r.attempt_token == token),
+        sa.select(r.attempts, sa.literal("saving_seed").label("type"))
+        .select_from(keys.join(r.attempts, r.attempt_token == chosen.scalar_subquery()))
+        .order_by(key)
+    )
+
+
+def check_seed_page(since: datetime, until: datetime) -> sa.Select[tuple[str, UUID, str, datetime, str, UUID]]:
+    keys = replay_keys(since, until).cte("replay_keys")
+    locality = r.alias_column(keys, r.attempt_locality)
+    before = sa.literal(since, r.ts)
+    end = batches_in(since, until)
+    token = check_attempt_before(locality, before, exclude=end).correlate(keys).scalar_subquery()
+    leased = sa.select(
+        r.attempt_locality,
+        r.attempt_batch,
+        r.attempt_key,
+        r.attempt_leased.label("at"),
+        sa.literal("attempt").label("source"),
+        r.attempt_token,
+    ).select_from(keys.join(r.attempts, r.attempt_token == token))
+    peer = peer_checks(since - CHECK_WINDOW, since).where(~end).subquery()
+    peer_key = r.alias_column(peer, r.attempt_locality)
+    no_token = sa.literal(None, r.uuid)
+    satisfied = sa.select(
+        peer_key,
+        r.alias_column(peer, r.attempt_batch),
+        r.alias_column(peer, r.attempt_key),
+        r.alias_column(peer, r.event_at),
+        sa.literal("peer"),
+        no_token,
+    ).select_from(peer.join(keys, peer_key == locality))
+    candidates = leased.union_all(satisfied).subquery()
+    key = r.alias_column(candidates, r.attempt_locality)
+    at = r.alias_column(candidates, r.event_at)
+    return (
+        sa.select(
+            key,
+            r.alias_column(candidates, r.attempt_batch),
+            r.alias_column(candidates, r.attempt_key),
+            at,
+            r.alias_column(candidates, sa.column("source", r.string)),
+            r.alias_column(candidates, r.attempt_token),
         )
-        .order_by(locality_key)
+        .distinct(key)
+        .order_by(key, at.desc(), candidates.c.batch_id)
     )

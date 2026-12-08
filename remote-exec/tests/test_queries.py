@@ -774,7 +774,8 @@ async def seed_observation_week(engine: AsyncEngine, until: datetime) -> None:
             "b.created_at, b.created_at, b.ended_at, true, 'built', 'done', 'attempt', "
             "'host' || mod(extract(epoch from b.created_at - CAST(:start AS timestamptz))::int, 32), "
             "b.created_at, 9000000000, b.created_at + interval '0.2 second', 9000000000, 32, false "
-            "FROM batches b JOIN actions a ON a.batch_id = b.id AND a.input_key = 'key'"
+            "FROM batches b JOIN actions a ON a.batch_id = b.id AND a.input_key = 'key' "
+            "WHERE b.check_mark IS NULL OR mod(extract(epoch from b.created_at)::int, 8) <> 2"
         ), {"start": start})
         await conn.execute(sa.text(
             "INSERT INTO leases (attempt_token, batch_id, input_key, worker, expires_at) "
@@ -787,7 +788,9 @@ async def seed_observation_week(engine: AsyncEngine, until: datetime) -> None:
         await conn.execute(sa.text(
             "INSERT INTO action_events (batch_id, action_key, at, kind, left_state) "
             "SELECT id, 'key', created_at, 'batch_submitted', 'waiting' FROM batches "
-            "UNION ALL SELECT id, 'key', created_at, 'ready', 'ready' FROM batches"
+            "UNION ALL SELECT id, 'key', created_at, 'ready', 'ready' FROM batches "
+            "UNION ALL SELECT id, 'key', ended_at - interval '1 millisecond', 'finished_by_peer', 'done' "
+            "FROM batches WHERE check_mark IS NOT NULL AND mod(extract(epoch from created_at)::int, 8) = 2"
         ))
         await conn.execute(sa.text(
             "INSERT INTO build_releases (input_key, spec_sha256, batch_id, released_at) "
@@ -842,8 +845,10 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
         r.remove_skipped_leases(batch, (grant.key,)),
         page, export.action_page(ids), export.edge_page(ids), export.event_page(ids), export.attempt_page(ids, until),
         export.span_page(since, until), export.epoch_page(until), export.observation_gap_page(until),
-        r.epoch_update(r.ProcessEpoch(UUID(int=1), until - timedelta(days=7)), until, stopping=False), export.seed_page(since, until, "saving_seed"),
-        export.seed_page(since, until, "check_seed"),
+        r.epoch_update(r.ProcessEpoch(UUID(int=1), until - timedelta(days=7)), until, stopping=False),
+        r.live_room_leases(), r.expired_spans(sa.literal(since)),
+        export.saving_seed_page(since, until), export.check_seed_page(since, until),
+        export.peer_checks(since - export.CHECK_WINDOW, until),
         summary.totals(since, until), summary.judged_checks(since, until),
         summary.host_observations(until), summary.memory_grants(until),
         summary.room_counts(since, until), summary.resume_counts(since, until),
@@ -859,6 +864,7 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
         timeout = coordinator_module.DATABASE_STATEMENT_TIMEOUT
         await conn.execute(sa.select(sa.func.set_config("statement_timeout", timeout, True)))
         await conn.execute(r.attempts.update().where(r.attempt_token.in_(ids[-2:])).values(ended_at=None))
+        await conn.execute(r.leases.update().values(expires_at=sa.func.now() + timedelta(minutes=5)))
         for statement in statements:
             compiled = statement.compile(dialect=conn.dialect, compile_kwargs={"render_postcompile": True})
             args = tuple(compiled.params[name] for name in compiled.positiontup or ())
@@ -875,4 +881,9 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
             await conn.execute(sa.select(sa.func.set_config("statement_timeout", timeout, True)))
             report = await summary.summarize(conn, since, until)
     memory = report.memory[32]
-    assert memory.passed + memory.under_floor + memory.starting_charges + memory.no_evidence == report.checks == 1801
+    assert report.checks == 1801
+    assert report.satisfied_by_peer == 450
+    assert (
+        memory.passed + memory.under_floor + memory.starting_charges + memory.no_evidence
+        == report.checks - report.satisfied_by_peer
+    )

@@ -25,7 +25,7 @@ depends_on = ["remote_exec.memory_shadow"]
 
 [[interfaces]]
 from = ["remote_exec.memory_shadow"]
-expose = ["MEMORY_FLOOR", "MEMORY_WINDOW", "MemoryDecision", "MemoryReading", "StartMemory", "StartSample", "memory_gate"]
+expose = ["DEFAULT_CHARGE_MIB", "STARTUP_SECONDS", "MEMORY_FLOOR", "MEMORY_WINDOW", "MemoryDecision", "MemoryReading", "StartMemory", "StartSample", "memory_gate"]
 
 [[modules]]
 path = "remote_exec.membership"

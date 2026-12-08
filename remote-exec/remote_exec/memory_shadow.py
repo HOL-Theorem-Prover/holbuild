@@ -5,8 +5,10 @@ from datetime import datetime, timedelta
 from typing import Literal
 
 __all__ = [
+    "DEFAULT_CHARGE_MIB",
     "MEMORY_FLOOR",
     "MEMORY_WINDOW",
+    "STARTUP_SECONDS",
     "MemoryDecision",
     "MemoryReading",
     "StartMemory",
@@ -14,8 +16,11 @@ __all__ = [
     "memory_gate",
 ]
 
-MEMORY_WINDOW = timedelta(seconds=30)
-START_CHARGE = 3072 << 20
+# Keep the worker's values aligned with the HOL action memory reservation.
+DEFAULT_CHARGE_MIB = 3072
+STARTUP_SECONDS = 30
+MEMORY_WINDOW = timedelta(seconds=STARTUP_SECONDS)
+START_CHARGE = DEFAULT_CHARGE_MIB << 20
 MEMORY_FLOOR = 6144 << 20
 MemoryDecision = Literal["pass", "under_floor", "starting_charges", "no_evidence"]
 

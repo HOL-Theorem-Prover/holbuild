@@ -9,7 +9,7 @@ from remote_exec.formats import DISK_FLOOR, Result
 from remote_exec.memory_shadow import MEMORY_FLOOR
 
 from .models import INFRA_FAILURES, MAX_LEASE_HOSTS, RAN_FAILURES, HostReport, Quarantine
-from .records import Room
+from .records import RestoredLease, Room
 from .spans import TURNAROUND_SECONDS, FleetSpans
 
 HOST_REPORT_SECONDS = 120
@@ -41,6 +41,7 @@ class HostTracker:
         self.reports: dict[str, tuple[datetime, HostReport]] = {}
         self.workers: dict[str, dict[str, tuple[datetime, tuple[str, ...]]]] = {}
         self.leases: dict[UUID, HostLease] = {}
+        self.restored_leases: dict[UUID, RestoredLease] = {}
         self.pending: dict[UUID, HostLease] = {}
         self.revoked: set[UUID] = set()
         self.activity: dict[tuple[str, str], WorkerActivity] = {}
@@ -90,18 +91,29 @@ class HostTracker:
 
     def mark_revoked(self, tokens: list[UUID]) -> None:
         self.revoked.update(token for token in tokens if token in self.leases or token in self.pending)
+        for token in tokens:
+            self.restored_leases.pop(token, None)
 
     def observe_grant(
         self, token: UUID, grant: HostLease, now: datetime,
-    ) -> Room:
+    ) -> Room | None:
         host = grant.host
-        active = [*self.live_leases(now), *(lease for tok, lease in self.pending.items() if tok not in self.revoked)]
-        workers = self.workers.get(host, {})
-        count = len(workers) + (grant.worker not in workers)
-        children = sum(lease.host == host and lease.saver != host for lease in active)
-        checks = min(count // 16, sum(lease.saver == host for lease in active))
+        self.restored_leases = {
+            key: lease for key, lease in self.restored_leases.items() if lease.expires_at > now
+        }
+        active = [
+            *self.live_leases(now),
+            *self.restored_leases.values(),
+            *(lease for key, lease in self.pending.items() if key not in self.revoked),
+        ]
         self.pending[token] = grant
-        return Room(count, children, checks)
+        if any(lease.host is None for lease in self.restored_leases.values()):
+            return None
+        workers = self.workers.get(host, {}).keys() | {grant.worker}
+        workers.update(lease.worker for lease in active if lease.host == host and lease.kind == "ordinary")
+        children = sum(lease.host == host and lease.saver != host for lease in active)
+        checks = min(len(workers) // 16, sum(lease.saver == host for lease in active))
+        return Room(len(workers), children, checks)
 
     def live_leases(self, now: datetime) -> Iterator[HostLease]:
         return (

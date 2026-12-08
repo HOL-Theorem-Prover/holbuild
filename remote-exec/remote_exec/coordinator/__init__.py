@@ -2204,6 +2204,10 @@ class Coordinator:
             )
         if renewed is not None and (lease := self.hosts.leases.get(token)) is not None:
             self.hosts.leases[token] = replace(lease, expires_at=renewed.expires_at)
+        if renewed is None:
+            self.hosts.restored_leases.pop(token, None)
+        elif (restored := self.hosts.restored_leases.get(token)) is not None:
+            restored.expires_at = renewed.expires_at
         await self._end_unheld(unheld)
         # A worker running one long action claims nothing meanwhile: its heartbeats keep it counted on its host.
         if renewed is not None and (lease := self.hosts.leases.get(token)) is not None:
@@ -2241,6 +2245,7 @@ class Coordinator:
 
     def _forget_lease(self, token: UUID) -> None:
         self.hosts.leases.pop(token, None)
+        self.hosts.restored_leases.pop(token, None)
         self.hosts.revoked.discard(token)
         self.hosts.pending.pop(token, None)
         self.outlined_tokens.pop(token, None)
@@ -2895,6 +2900,9 @@ class Coordinator:
                 return await summarize(conn, since, until)
 
     async def record_startup(self) -> None:
+        async with self.engine.connect() as conn:
+            restored = await records.restore_room_leases(conn)
+        self.hosts.restored_leases = {lease.attempt_token: lease for lease in restored}
         await self.hosts.spans.record_startup(self.engine, self.clock())
 
     async def flush_spans(self, *, stopping: bool = False) -> None:

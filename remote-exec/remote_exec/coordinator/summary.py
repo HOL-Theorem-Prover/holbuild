@@ -4,23 +4,19 @@ import heapq
 from collections import defaultdict, deque
 from contextlib import aclosing
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 from statistics import median, quantiles
-from typing import cast
 from uuid import UUID
 
 import sqlalchemy as sa
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncConnection
-from sqlalchemy.sql import FromClause
-from sqlalchemy.sql.elements import ColumnClause
 
 from remote_exec.memory_shadow import MEMORY_WINDOW, MemoryDecision, MemoryReading, memory_gate
 
 from . import records as r
-from .export import check_attempt_before, read_rows, saving_attempt_before
+from .export import CHECK_WINDOW, check_attempt_before, peer_checks, read_rows, saving_attempt_before
 
-CHECK_WINDOW = timedelta(minutes=30)
 RESULTLESS = (
     "give_back",
     "declined",
@@ -66,7 +62,7 @@ class CheckCounts(BaseModel):
 
 
 class RoomCounts(BaseModel):
-    host_workers: int
+    host_workers: int | None
     grants: int
     refused: int
 
@@ -200,10 +196,6 @@ def memory_grants(until: datetime) -> sa.Select[tuple[UUID, str, datetime, datet
     )
 
 
-def alias_column[T](source: FromClause, column: ColumnClause[T]) -> sa.ColumnElement[T]:
-    return cast(sa.ColumnElement[T], source.c[column.name])
-
-
 def judged_checks(
     since: datetime, until: datetime
 ) -> sa.Select[
@@ -244,18 +236,28 @@ def judged_checks(
         .order_by(r.attempt_batch, sa.desc("ran"), r.attempt_leased.desc(), r.attempt_token.desc())
         .subquery("judged")
     )
-    batch = alias_column(choices, r.attempt_batch)
-    host = alias_column(choices, r.attempt_host)
-    key = alias_column(choices, r.attempt_locality)
-    prior = alias_column(choices, sa.column("prior_saver", r.string))
-    ready = alias_column(choices, sa.column("ready_at", r.ts))
-    at = alias_column(choices, r.attempt_leased)
+    batch = r.alias_column(choices, r.attempt_batch)
+    host = r.alias_column(choices, r.attempt_host)
+    key = r.alias_column(choices, r.attempt_locality)
+    prior = r.alias_column(choices, sa.column("prior_saver", r.string))
+    ready = r.alias_column(choices, sa.column("ready_at", r.ts))
+    at = r.alias_column(choices, r.attempt_leased)
     saving = saving_attempt_before(key, at).correlate(choices).lateral("saving")
     previous = check_attempt_before(key, at, other=batch).correlate(choices).scalar_subquery()
     covered = sa.exists(
         sa.select(r.attempt_token).where(
             r.attempt_token == previous,
             r.attempt_leased >= at - CHECK_WINDOW,
+        )
+    )
+    peers = peer_checks(since - CHECK_WINDOW, until).cte("peer_checks").prefix_with("MATERIALIZED")
+    peer_at = r.alias_column(peers, r.event_at)
+    peer_covered = sa.exists(
+        sa.select(r.alias_column(peers, r.event_batch)).where(
+            r.alias_column(peers, r.attempt_locality) == key,
+            r.alias_column(peers, r.event_batch) != batch,
+            peer_at >= at - CHECK_WINDOW,
+            peer_at < at,
         )
     )
     refused_before = sa.exists(
@@ -267,18 +269,18 @@ def judged_checks(
     )
     return (
         sa.select(
-            alias_column(choices, r.attempt_token),
+            r.alias_column(choices, r.attempt_token),
             host,
             prior,
-            alias_column(choices, sa.column("target", r.string)),
-            alias_column(choices, sa.column("dispatch", r.string)),
+            r.alias_column(choices, sa.column("target", r.string)),
+            r.alias_column(choices, sa.column("dispatch", r.string)),
             ready,
             at,
-            alias_column(choices, sa.column("finished", r.boolean)),
-            alias_column(choices, sa.column("ran", r.boolean)),
-            covered.label("covered"),
-            alias_column(saving, r.attempt_host).label("saver"),
-            alias_column(saving, r.attempt_token).is_not(None).label("has_save"),
+            r.alias_column(choices, sa.column("finished", r.boolean)),
+            r.alias_column(choices, sa.column("ran", r.boolean)),
+            (covered | peer_covered).label("covered"),
+            r.alias_column(saving, r.attempt_host).label("saver"),
+            r.alias_column(saving, r.attempt_token).is_not(None).label("has_save"),
             refused_before.label("refused_before"),
         )
         .select_from(choices.outerjoin(saving, sa.true()))
@@ -299,7 +301,7 @@ def room_counts(since: datetime, until: datetime) -> sa.Select[tuple[int, int, i
         .where(
             r.attempt_leased.between(since, until),
             sa.column("kind", r.string) == "ordinary",
-            refused.is_not(None),
+            r.attempt_host.is_not(None),
         )
         .group_by(workers)
         .order_by(workers)

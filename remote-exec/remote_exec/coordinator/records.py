@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Literal, cast
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -10,6 +10,13 @@ from pydantic import BaseModel
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlalchemy.sql.dml import Insert, ReturningInsert, ReturningUpdate, Update
+from sqlalchemy.sql.elements import ColumnClause
+from sqlalchemy.sql.selectable import FromClause
+
+
+def alias_column[T](source: FromClause, column: ColumnClause[T]) -> sa.ColumnElement[T]:
+    return cast(sa.ColumnElement[T], source.c[column.name])
+
 
 ts = sa.DateTime(timezone=True)
 uuid = sa.Uuid()
@@ -74,7 +81,8 @@ lease_token = sa.column("attempt_token", uuid)
 lease_batch = sa.column("batch_id", uuid)
 lease_key = sa.column("input_key", string)
 lease_expiry = sa.column("expires_at", ts)
-leases = sa.table("leases", lease_token, lease_batch, lease_key, lease_expiry, sa.column("worker", string))
+lease_worker = sa.column("worker", string)
+leases = sa.table("leases", lease_token, lease_batch, lease_key, lease_expiry, lease_worker)
 
 attempt_token = sa.column("attempt_token", uuid)
 attempt_batch = sa.column("batch_id", uuid)
@@ -466,6 +474,39 @@ class LeaseRevocation(BaseModel):
     expired_at: datetime | None
 
 
+class RestoredLease(BaseModel):
+    attempt_token: UUID
+    worker: str
+    host: str | None
+    kind: str | None
+    saver: str | None
+    expires_at: datetime
+
+
+def live_room_leases() -> sa.Select[tuple[UUID, str, str, str, str, datetime]]:
+    return (
+        sa.select(
+            lease_token,
+            lease_worker,
+            attempt_host,
+            sa.column("kind", string),
+            sa.column("target", string).label("saver"),
+            lease_expiry,
+        )
+        .select_from(
+            leases.outerjoin(attempts, lease_token == attempt_token),
+        )
+        .where(
+            lease_expiry > sa.func.now(),
+            sa.or_(attempt_host.is_not(None), attempt_token.is_(None)),
+        )
+    )
+
+
+async def restore_room_leases(conn: AsyncConnection) -> list[RestoredLease]:
+    return [RestoredLease.model_validate(row) for row in (await conn.execute(live_room_leases())).mappings()]
+
+
 class LeaseHeartbeat(BaseModel):
     worker: str
     expires_at: datetime
@@ -581,10 +622,29 @@ async def queue_changes(
         )
 
 
+def expired_spans(cutoff: sa.ColumnElement[datetime]) -> sa.Delete:
+    process = fleet_spans.alias("process_epoch")
+    owner = sa.func.split_part(span_kind, SPAN_SEPARATOR, 2, type_=string)
+    retained = sa.exists(
+        sa.select(sa.literal(1))
+        .select_from(process)
+        .where(
+            process.c.kind == COORDINATOR_EPOCH,
+            process.c.worker == owner,
+            process.c.ended_at >= cutoff,
+        )
+        .correlate(fleet_spans)
+    )
+    return fleet_spans.delete().where(
+        span_start < cutoff,
+        sa.or_(span_end < cutoff, sa.and_(span_end.is_(None), ~retained)),
+    )
+
+
 async def sweep(conn: AsyncConnection, retention_hours: int) -> None:
     cutoff = sa.func.now() - timedelta(hours=retention_hours)
     await conn.execute(build_releases.delete().where(release_at < cutoff))
-    await conn.execute(fleet_spans.delete().where(span_start < cutoff, sa.func.coalesce(span_end, span_start) < cutoff))
+    await conn.execute(expired_spans(cutoff))
 
 
 def store_batch(

@@ -1025,6 +1025,11 @@ so checkouts building the same theory at once each follow their own. A
 theory's dependency context is shared by every checkout. The coordinator
 stores the checkout on the batch.
 
+A single-action build with `probe=true` is marked as a client check. With
+no `probe` parameter, a single-action build is marked as a check by shape.
+`probe=false` leaves it unmarked. Multi-action builds and run batches
+remain unmarked regardless of the parameter.
+
 - 201 `{"batch_id": "<uuid>"}`
 - 400 when the batch is malformed (bad header or line, duplicate action, an
   edge to a theory outside the batch), or is a run batch with edges or
@@ -1393,10 +1398,24 @@ the process stopped cleanly. Worker and host spans name their process.
 An open span with `cut` set has an unknown tail after its process's last
 flush. A different coordinator starting supplies no evidence about when
 that span ended. A `coordinator_coverage` row flags windows without a
-single certified coordinator history, including overlapping replicas.
-An `observation_gap` row identifies the affected attempt and the missing
-observation. Exact replay requires a certified interval and complete
-records for the affected batches and attempts.
+single certified coordinator history. A clean stop ends the replica's
+overlap. Earlier processes without a clean stop are listed in
+`uncertified_prior` because their outline reports cannot be attributed to
+a replica. An `observation_gap` row identifies the affected attempt and
+why its history is incomplete, including an outline reported during an
+earlier overlap while that lease still lives. Exact replay requires a
+certified interval and complete records for the affected batches and
+attempts.
+
+The `saving_seed` gives the newest pre-window save for a theory and
+checkout. The `check_seed` supplies the previous check outside the
+exported batches. Its source is either a lease handout or a check that
+finished by reusing a peer's result.
+
+`GET /v1/checks/summary?since=<timestamp>&until=<timestamp>` uses the client
+token. It reports aggregate check, locality and shadow counts and wait
+times. Room observations with a null worker count have unknown placement
+because one or more leases were granted before attempt recording began.
 
 ## Tests
 
