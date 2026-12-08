@@ -13,10 +13,27 @@ branch_labels = None
 depends_on = None
 
 
+# The serving coordinator locks batches and actions in both orders, so the revision never waits on one while holding
+# the other past a lock timeout below the deadlock check's 1 s: it gives the held lock back and tries again rather
+# than deadlocking with a claim or a completion.
+LOCK_TABLES = """
+DO $$
+BEGIN
+    SET LOCAL lock_timeout = '100ms';
+    FOR attempt IN 1..3000 LOOP
+        BEGIN
+            LOCK TABLE batches, actions IN ACCESS EXCLUSIVE MODE;
+            RETURN;
+        EXCEPTION WHEN lock_not_available THEN
+        END;
+    END LOOP;
+    RAISE EXCEPTION 'could not lock batches and actions';
+END $$
+"""
+
+
 def upgrade() -> None:
-    # Both locks first, batches before actions as the coordinator takes them: the foreign key alone would take a
-    # weaker lock on batches that a completion's later write to batches waits on while it holds actions.
-    op.execute(sa.text("LOCK TABLE batches, actions IN ACCESS EXCLUSIVE MODE"))
+    op.execute(sa.text(LOCK_TABLES))
     op.create_table(
         "batch_blobs",
         sa.Column("batch_id", sa.Uuid(), sa.ForeignKey("batches.id", ondelete="CASCADE"), primary_key=True),

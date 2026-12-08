@@ -211,3 +211,27 @@ async def test_inline_payload_schema_upgrades_and_downgrades(
         assert await states(http, batch_id) == {"a": "ready"}
     finally:
         await asyncio.to_thread(migrate, remote_exec_engine, "head")
+
+
+async def test_inline_payload_upgrade_overlapping_a_transaction_gives_way_to_it(
+    remote_exec_engine: AsyncEngine, http: httpx.AsyncClient,
+) -> None:
+    await asyncio.to_thread(migrate, remote_exec_engine, "0018", downgrade=True)
+    try:
+        batch_id = await submit(http, ["a"])
+        async with remote_exec_engine.connect() as claim:
+            # A claim's first read, of actions only, then the upgrade, then the claim's read of batches.
+            await claim.execute(sa.text("SELECT count(*) FROM actions"))
+            upgrade = asyncio.create_task(asyncio.to_thread(migrate, remote_exec_engine, "0019"))
+            async with remote_exec_engine.connect() as watch:
+                while not await watch.scalar(sa.text(
+                    "SELECT count(*) FROM pg_locks WHERE relation = 'actions'::regclass AND NOT granted"
+                )):
+                    pass
+            await claim.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
+            assert await claim.scalar(sa.text("SELECT count(*) FROM batches WHERE id = :id"), {"id": batch_id}) == 1
+            await claim.commit()
+            await upgrade
+        assert await version(remote_exec_engine) == "0019"
+    finally:
+        await asyncio.to_thread(migrate, remote_exec_engine, "head")
