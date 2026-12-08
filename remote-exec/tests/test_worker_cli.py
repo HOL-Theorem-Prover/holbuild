@@ -26,6 +26,14 @@ def test_the_upload_setting_comes_from_the_environment(monkeypatch: pytest.Monke
     assert not parse_args([*ARGS, "--no-upload-before-result"]).upload_before_result
 
 
+def test_cone_records_are_off_unless_the_environment_turns_them_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("REMOTE_EXEC_CONE_RECORDS", raising=False)
+    assert not parse_args(ARGS).cone_records
+    monkeypatch.setenv("REMOTE_EXEC_CONE_RECORDS", "1")
+    assert parse_args(ARGS).cone_records
+    assert not parse_args([*ARGS, "--no-cone-records"]).cone_records
+
+
 @pytest.mark.parametrize("text", ["-1", "nan", "inf"])
 def test_drain_seconds_must_be_finite_and_nonnegative(text: str) -> None:
     with pytest.raises(SystemExit):

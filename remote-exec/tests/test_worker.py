@@ -585,6 +585,18 @@ def test_an_exec_action_gone_between_its_result_and_its_upload_end_reports_the_u
 
 
 @pytest.mark.parametrize(
+    ("version", "allowed", "records"), [("0.15.53", True, True), ("0.15.52", True, False), ("0.15.53", False, False)]
+)
+def test_only_releases_that_know_the_legacy_manifests_lock_keep_cone_records_and_only_when_allowed(
+    tmp_path: Path, server: Server, version: str, allowed: bool, records: bool,
+) -> None:
+    command = exec_action_command(
+        worker_args(tmp_path, server), "holbuild", version, SPEC, "result", None, [], cone_records=allowed
+    )
+    assert ("--cone-records" in command) == records
+
+
+@pytest.mark.parametrize(
     ("version", "extra", "answers_first"),
     [("0.15.41", (), True), ("0.15.40", (), False), ("0.15.41", ("--upload-before-result",), False)],
 )
@@ -1373,6 +1385,27 @@ def test_worker_logs_the_action_it_runs_with_its_batch(
     assert line in capsys.readouterr().err.splitlines()
 
 
+def test_an_action_with_cone_records_off_still_retries_an_owed_generation_bump(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage_release(tmp_path, server, "1.2.3")
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("HOLBUILD_CACHE", str(cache))
+    blocked = cache / "action-locks" / "manifests.generation"
+    blocked.mkdir(parents=True)  # os.replace onto a directory fails, as a write to a full disk would
+    legacy = runner.LegacyManifests()
+    monkeypatch.setattr(runner, "LEGACY_MANIFESTS", legacy)
+    legacy.retire_records(str(cache))
+    blocked.rmdir()
+
+    run_one(
+        Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+        Protection(None, None), claim(), Phases(),
+    )
+
+    assert legacy.records(None)
+
+
 AHEAD_PARENTS = [{"input_key": "7" * 64, "spec_sha256": "8" * 64}, {"input_key": "9" * 64, "spec_sha256": "a" * 64}]
 
 
@@ -1383,7 +1416,7 @@ def test_worker_passes_an_ahead_claims_late_parents_to_exec_action(
 
     run_one(
         Coordinator(server.url, "w"),
-        worker_args(tmp_path, server),
+        worker_args(tmp_path, server, "--cone-records"),
         releases(tmp_path, server),
         Protection(None, None),
         {**claim(), "ahead_parents": AHEAD_PARENTS},
@@ -1391,8 +1424,8 @@ def test_worker_passes_an_ahead_claims_late_parents_to_exec_action(
     )
 
     assert server.completed == [RECORD]
-    assert logs[1].read_text().split()[-6:] == [
-        "--share-heaps", "--answer-before-upload", "--ahead-parent", f"{'7' * 64}:{'8' * 64}", "--ahead-parent", f"{'9' * 64}:{'a' * 64}",
+    assert logs[1].read_text().split()[-7:] == [
+        "--share-heaps", "--answer-before-upload", "--cone-records", "--ahead-parent", f"{'7' * 64}:{'8' * 64}", "--ahead-parent", f"{'9' * 64}:{'a' * 64}",
     ]
 
 
@@ -1689,7 +1722,7 @@ def test_a_worker_on_a_full_disk_hands_the_action_back_and_claims_again_only_onc
 ) -> None:
     stage_release(tmp_path, server, "1.2.3")
     monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "w")
-    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))  # not made yet: the disk it would be on is read
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     source = f"file://{tmp_path}/holbuild-{{version}}.tar.gz"
     monkeypatch.setattr(cli, "parse_args", lambda: worker_args(tmp_path, server, "--holbuild-source-url", source))
     full = False
@@ -1748,7 +1781,7 @@ def test_a_worker_on_a_full_disk_hands_the_action_back_and_claims_again_only_onc
         RECORD,
     ]
     assert events == ["claim", f"wait {cli.CLAIM_RETRY_SECONDS}", f"wait {runner.DISK_POLL_SECONDS}", "claim", "claim"]
-    assert str(tmp_path) in read
+    assert str(tmp_path / "cache") in read
     [report] = server.reports
     assert report["host"]["disk_free"] == GIB  # type: ignore[index]
 

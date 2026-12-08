@@ -232,6 +232,60 @@ fun publish_blob_using install cache {hash, src} =
 
 fun publish_blob cache = publish_blob_using (commit_blob cache) cache
 
+(* Replacing, dropping or evicting an action manifest first bumps the host's
+   manifest generation under one host-wide lock, so that what a reader
+   derived from manifests (a worker's cone record) holds while the lock is
+   free and the generation unchanged.  A first write needs no bump: nothing
+   derived rests on a manifest that wasn't there.  fcntl locks don't show
+   this process's own holder, and probing one drops it, so this process's
+   mutations also hold manifest_mutex, which a probe takes too. *)
+val manifest_mutex = Mutex.mutex ()
+(* Beside commit.lock: a full flat locks directory must not stop publication. *)
+fun manifest_lock_path cache = Path.concat(action_locks_dir cache, "manifests.lock")
+fun manifest_generation_path cache = Path.concat(action_locks_dir cache, "manifests.generation")
+(* Held shared by a fleet worker while an older release that doesn't bump the generation runs. *)
+fun legacy_manifest_lock_path cache = Path.concat(action_locks_dir cache, "legacy-manifests.lock")
+
+fun manifest_generation cache = SOME (read_text (manifest_generation_path cache)) handle IO.Io _ => NONE
+
+(* With no space for a new token, dropping the old one leaves readers unsettled. *)
+fun bump_generation cache =
+  let val path = manifest_generation_path cache
+  in
+    HolbuildFileUtil.write_text_atomic path (HolbuildTempPath.suffix ())
+    handle e => (FS.remove path handle OS.SysErr (_, SOME err) => if err = Posix.Error.noent then () else raise e)
+  end
+
+fun test_gate variable =
+  case OS.Process.getEnv variable of
+      SOME path => ignore (read_text path)
+    | NONE => ()
+
+fun with_manifest_mutation cache f =
+  let
+    val _ = Mutex.lock manifest_mutex
+    fun unlock () = Mutex.unlock manifest_mutex
+    val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = manifest_lock_path cache}
+      handle e => (unlock (); raise e)
+    fun release () = (HolbuildFileLock.release lock; unlock ())
+  in
+    (bump_generation cache;
+     test_gate "HOLBUILD_TEST_MANIFEST_BUMPED_GATE";
+     f () before test_gate "HOLBUILD_TEST_MANIFEST_MUTATED_GATE")
+    before release ()
+    handle e => (release (); raise e)
+  end
+
+fun manifests_settled cache =
+  Mutex.trylock manifest_mutex andalso
+  (not (List.exists (fn path => HolbuildFileLock.is_locked {path = path})
+                     [manifest_lock_path cache, legacy_manifest_lock_path cache])
+   before Mutex.unlock manifest_mutex)
+
+fun install_manifest cache {old, new} =
+  (Posix.FileSys.link {old = old, new = new}; remove_file old)
+  handle OS.SysErr _ => with_manifest_mutation cache (fn () => rename_replace {old = old, new = new})
+
 (* A worker inventory must start before the blob refresh or after the manifest
    rename, so it sees either a recent blob or the manifest's reference. *)
 fun write_action_repair cache repair {key, text} =
@@ -255,13 +309,13 @@ fun write_action_repair cache repair {key, text} =
     (HolbuildBoundedOutput.text (output, text);
      TextIO.closeOut output;
      with_shared_action_commit cache (fn () =>
-       (app_manifest_blobs refresh text; rename_replace {old = tmp, new = path})))
+       (app_manifest_blobs refresh text; install_manifest cache {old = tmp, new = path})))
     handle e => (close_output (); remove_file tmp; raise e)
   end before add_growth cache manifest_growth_bytes
 
 fun write_action cache = write_action_repair cache (fn _ => NONE)
 
-fun remove_action cache key = remove_file (action_manifest cache key)
+fun remove_action cache key = with_manifest_mutation cache (fn () => remove_file (action_manifest cache key))
 
 fun get_action cache key =
   SOME (read_text (action_manifest cache key)) handle _ => NONE

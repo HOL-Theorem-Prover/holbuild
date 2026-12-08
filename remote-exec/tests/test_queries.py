@@ -569,7 +569,7 @@ STATEMENTS = [
     ),
     # releases
     Statement(
-        "UPDATE actions SET state = 'ready', ready_at = COALESCE(ready_at, now()) WHERE batch_id = :batch_id",
+        "UPDATE actions SET state = 'ready', ready_at = COALESCE(ready_at,",
         lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("waiting")},
         11_000,
     ),

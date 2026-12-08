@@ -19,7 +19,6 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from remote_exec.formats import DISK_FLOOR, sanitize_detail
-
 from remote_exec.memory_shadow import StartSample
 
 from . import lifecycle, telemetry
@@ -39,6 +38,7 @@ MIN_SPEC_FILE_RELEASE = (0, 15, 27)
 MIN_LAST_HOST_RELEASE = (0, 15, 32)
 MIN_CHECKOUT_RELEASE = (0, 15, 34)
 MIN_ANSWER_BEFORE_UPLOAD_RELEASE = (0, 15, 41)
+MIN_CONE_RECORD_RELEASE = (0, 15, 53)
 DRAINING = "the worker is draining"
 DEFAULT_MAX_HEAP_MB = 12000
 CACHE_MIN_FREE_GB = 16
@@ -175,6 +175,134 @@ def released(lock: str) -> bool:
     finally:
         os.close(fd)
     return True
+
+
+class LegacyManifests:
+    """Keep cone records unused while a release that replaces manifests without bumping their generation runs.
+
+    While such a process or the rest of its session runs, and until the generation bump owed as the first one starts,
+    after the last one exits and as the worker starts succeeds, the worker holds a shared lock on the cache's
+    legacy-manifests.lock. A bump with no space for a new token removes the old one; one that can't do either is
+    retried before the next action and the next older release, which isn't started until it succeeds. One descriptor per process, since closing
+    any other descriptor of the file would drop the process's lock.
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.running = 0
+        self.owed = False
+        self.fd: int | None = None
+
+    @staticmethod
+    def _bump(locks: str) -> None:
+        fd = os.open(os.path.join(locks, "manifests.lock"), os.O_RDWR | os.O_CREAT, 0o666)
+        try:
+            fcntl.lockf(fd, fcntl.LOCK_EX)
+            generation = os.path.join(locks, "manifests.generation")
+            try:
+                # Removed on the way out unless the replace took it.
+                with tempfile.NamedTemporaryFile("w", dir=locks, prefix=".generation-", delete_on_close=False) as file:
+                    file.write(os.urandom(16).hex())
+                    file.close()
+                    os.replace(file.name, generation)
+            except OSError:
+                # With no space for a new token, dropping the old one leaves readers unsettled.
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(generation)
+        finally:
+            os.close(fd)
+
+    def _hold(self, locks: str) -> None:
+        if self.fd is not None:
+            return
+        os.makedirs(locks, exist_ok=True)
+        fd = os.open(os.path.join(locks, "legacy-manifests.lock"), os.O_RDWR | os.O_CREAT, 0o666)
+        try:
+            fcntl.lockf(fd, fcntl.LOCK_SH)
+        except BaseException:
+            os.close(fd)
+            raise
+        self.fd = fd
+
+    def _settle(self, locks: str) -> None:
+        if self.owed:
+            try:
+                self._bump(locks)
+                self.owed = False
+            except OSError as error:
+                print(f"cone records stay off: {error}", file=sys.stderr)
+        if self.running == 0 and not self.owed and self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def retire_records(self, cache: str) -> None:
+        """Bump the generation as the worker starts, since an earlier worker without this guard may have run older releases."""
+        locks = os.path.join(cache, "action-locks")
+        with self.lock:
+            self.owed = True
+            try:
+                self._hold(locks)
+            except OSError as error:
+                print(f"not holding the legacy manifests lock: {error}", file=sys.stderr)
+            self._settle(locks)
+
+    def records(self, cache: str | None) -> bool:
+        """Whether an action may use cone records: no generation bump is owed, once one more try is made."""
+        with self.lock:
+            if cache:
+                self._settle(os.path.join(cache, "action-locks"))
+            return not self.owed
+
+    def _leave(self, locks: str) -> None:
+        with self.lock:
+            self.running -= 1
+            if self.running == 0:
+                self.owed = True
+            self._settle(locks)
+
+    def _leave_after(self, process: subprocess.Popen[Any], locks: str) -> None:
+        process.wait()
+        # The rest of its session, such as an older GC's batched removal, can still change manifests.
+        with contextlib.suppress(ProcessLookupError):
+            while True:
+                os.killpg(process.pid, 0)
+                time.sleep(0.05)
+        self._leave(locks)
+
+    def spawn(
+        self, version: str, command: list[str], *, env: dict[str, str], stdout: int | None = None,
+        before_spawn: Callable[[], None] | None = None,
+    ) -> subprocess.Popen[Any]:
+        """Start holbuild in a session of its own; an older release only once the legacy manifests lock is held and
+        the generation changed."""
+        def launch() -> subprocess.Popen[Any]:
+            if before_spawn is not None:
+                before_spawn()
+            return subprocess.Popen(command, env=env, stdout=stdout, start_new_session=True)
+
+        cache = env.get("HOLBUILD_CACHE")
+        if not cache or tuple(map(int, version.split("."))) >= MIN_CONE_RECORD_RELEASE:
+            return launch()
+        locks = os.path.join(cache, "action-locks")
+        with self.lock:
+            self._hold(locks)
+            if self.running == 0:
+                self.owed = True  # a worker killed before the last one's exit leaves no records of before it valid
+            self.running += 1
+            self._settle(locks)
+            if self.owed:
+                self.running -= 1
+                raise OSError(f"not starting holbuild {version}: the manifest generation can't be changed")
+        try:
+            process = launch()
+        except BaseException:
+            self._leave(locks)
+            raise
+        threading.Thread(target=self._leave_after, args=(process, locks), daemon=True).start()
+        return process
+
+
+LEGACY_MANIFESTS = LegacyManifests()
 
 
 class Reaper:
@@ -322,7 +450,7 @@ def recordless_failure(returncode: int, draining: bool) -> tuple[str, str] | Non
 def exec_action_command(
     args: argparse.Namespace, holbuild: str, version: str, spec: str, result: str, max_heap_mb: int | None,
     ahead_parents: list[dict[str, str]], *, pipeline: bool = False, last_host: bool = False,
-    spec_file: str | None = None, checkout: str | None = None,
+    spec_file: str | None = None, checkout: str | None = None, cone_records: bool = False,
 ) -> list[str]:
     release = tuple(map(int, version.split(".")))
     command = [holbuild, "--remote-cache", args.remote_cache]
@@ -347,6 +475,8 @@ def exec_action_command(
         command += ["--checkout", checkout]
     if not args.upload_before_result and release >= MIN_ANSWER_BEFORE_UPLOAD_RELEASE:
         command.append("--answer-before-upload")
+    if cone_records and release >= MIN_CONE_RECORD_RELEASE:
+        command.append("--cone-records")
     for parent in ahead_parents:
         command += ["--ahead-parent", f"{parent['input_key']}:{parent['spec_sha256']}"]
     if ahead_parents and args.ahead_wait_seconds is not None:
@@ -446,19 +576,25 @@ def _start_action(
     max_heap_mb = claim.get("max_heap_mb")
     heap_mb = effective_max_heap(args, max_heap_mb) or args.max_heap or DEFAULT_MAX_HEAP_MB
     stepped = time.monotonic()
-    # A separate session lets the worker stop holbuild's whole process tree.
-    command = exec_action_command(
-        args, holbuild, version, spec, result, max_heap_mb, ahead_parents,
-        pipeline=claim.get("pipeline", False), last_host=claim.get("last_host", False), spec_file=spec_file,
-        checkout=claim.get("checkout"),
-    )
     env = exec_action_env(version=version, discovery_config=releases.discovery_config)
-    start_available = None
-    with contextlib.suppress(OSError):
-        start_available = telemetry.HostMemory.read(None).available
-    if start_available is not None:
-        lease.start_sample = StartSample(start_available, time.monotonic())
-    process = subprocess.Popen(command, env=env, start_new_session=True)
+
+    def sample_memory() -> None:
+        with contextlib.suppress(OSError):
+            available = telemetry.HostMemory.read(None).available
+            if available is not None:
+                lease.start_sample = StartSample(available, time.monotonic())
+
+    # A separate session lets the worker stop holbuild's whole process tree.
+    process = LEGACY_MANIFESTS.spawn(
+        version,
+        exec_action_command(
+            args, holbuild, version, spec, result, max_heap_mb, ahead_parents,
+            pipeline=claim.get("pipeline", False), last_host=claim.get("last_host", False), spec_file=spec_file,
+            checkout=claim.get("checkout"),
+            cone_records=LEGACY_MANIFESTS.records(env.get("HOLBUILD_CACHE")) and args.cone_records,
+        ),
+        env=env, before_spawn=sample_memory,
+    )
     try:
         memory = lease.memory = telemetry.ActionMemory(process, heap_mb + ANON_HEADROOM_MIB, claim["theory"])
     except BaseException:
@@ -706,7 +842,11 @@ def sweep_cache(releases: Releases, cache_limit_gb: int, cache_min_free_gb: int 
     version, holbuild = release
     command = [holbuild, "exec-action", "--sweep-only", "--cache-limit-gb", str(cache_limit_gb),
                "--cache-min-free-gb", str(cache_min_free_gb)]
-    process = subprocess.Popen(command, env=exec_action_env(version=version), stdout=2, start_new_session=True)
+    try:
+        process = LEGACY_MANIFESTS.spawn(version, command, env=exec_action_env(version=version), stdout=2)
+    except OSError as error:
+        print(f"not sweeping the cache for disk space: {error}", file=sys.stderr)
+        return
     try:
         with releases.drain.interruptible():
             returncode = process.wait(timeout=900)

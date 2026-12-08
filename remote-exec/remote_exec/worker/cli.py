@@ -149,6 +149,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "(default: $REMOTE_EXEC_UPLOAD_BEFORE_RESULT, else off)",
     )
     parser.add_argument(
+        "--cone-records",
+        action=argparse.BooleanOptionalAction,
+        default=os.environ.get("REMOTE_EXEC_CONE_RECORDS", "").lower() in ("1", "true", "yes"),
+        help="holbuild exec-action --cone-records, for releases from 0.15.53 on: keep a per-cone record of a light "
+        "check's dependency cutoff in the shared cache; only once every worker sharing it runs this guard "
+        "(default: $REMOTE_EXEC_CONE_RECORDS, else off)",
+    )
+    parser.add_argument(
         "--load-ahead",
         action="store_true",
         help="also claim theories of batches that load ahead while their parents still build, and wait for them; "
@@ -246,6 +254,7 @@ def main() -> None:
         sys.exit("worker token must not contain a newline")
     if not os.environ.get("HOLBUILD_CACHE"):
         sys.exit("HOLBUILD_CACHE is not set; give the worker its own cache root")
+    runner.LEGACY_MANIFESTS.retire_records(os.environ["HOLBUILD_CACHE"])
     charge = child_charge(args.max_heap)
     try:
         host: telemetry.HostTelemetry | None = telemetry.HostTelemetry(args.cooperate_dir, charge, args.host_rank)
