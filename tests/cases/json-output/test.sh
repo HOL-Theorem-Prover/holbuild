@@ -175,9 +175,10 @@ val _ = export_theory();
 ''')
 PY
 
+write_action_theorem "$bad_project" Blocked Bad blocked_truth 'ACCEPT_TAC TRUTH'
 fail_stdout=$tmpdir/fail.stdout
 fail_stderr=$tmpdir/fail.stderr
-if (cd "$bad_project" && "$HOLBUILD_BIN" --json build BadTheory) > "$fail_stdout" 2> "$fail_stderr"; then
+if (cd "$bad_project" && "$HOLBUILD_BIN" --json build BlockedTheory) > "$fail_stdout" 2> "$fail_stderr"; then
   echo "expected json failure build to fail" >&2
   exit 1
 fi
@@ -220,6 +221,9 @@ if 'instrumented log:' in message or 'child log:' in message:
 failed = [e for e in events if e.get('event') == 'node_failed' and e.get('target') == 'BadTheory']
 if not failed:
     raise SystemExit('missing node_failed event')
+skipped, = [event for event in events if event['event'] == 'node_skipped']
+assert skipped['target'] == 'BlockedTheory', skipped
+assert skipped['source_path'] == str((project / 'src/BlockedScript.sml').resolve()), skipped
 for event in failed:
     if event.get('package') != 'json-output' or event.get('source') != 'src/BadScript.sml':
         raise SystemExit(f'node_failed lost source metadata: {event!r}')
