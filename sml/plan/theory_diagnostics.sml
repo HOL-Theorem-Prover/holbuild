@@ -941,13 +941,55 @@ fun child_failure_excerpt lines =
       | (failure, NONE) => Option.map (fn rest => raw_excerpt (take_n 12 rest [])) failure
   end
 
-fun child_failure_summary path =
+fun statement_error_source source_path source_text boundaries excerpt =
+  let
+    fun offsets column_base ("line" :: line :: column_kind :: col :: rest) =
+          if String.isPrefix "character" column_kind then
+            (case (decimal line, decimal col) of
+                 (SOME l, SOME c) => source_offset source_text l (c + column_base) :: offsets column_base rest
+               | _ => NONE :: offsets column_base rest)
+          else offsets column_base rest
+      | offsets column_base (_ :: rest) = offsets column_base rest
+      | offsets _ [] = []
+    fun within positions ({kind, theorem_start, tactic_start, ...} : HolbuildTheoryCheckpoints.boundary) =
+      kind = "theorem" andalso
+      List.all (fn SOME i => theorem_start <= i andalso i < tactic_start | NONE => false) positions
+    fun locate location =
+      let
+        (* HOL numbers absolute columns from zero except in ranges with a
+           fragment-relative endpoint, where the absolute column is one-based. *)
+        val column_base = if String.isSubstring "frag " location then 0 else 1
+        val words = String.tokens (fn c => Char.isSpace c orelse c = #"," orelse c = #"-") location
+      in
+        case offsets column_base words of
+            [] => ""
+          | positions =>
+              (case List.filter (within positions) boundaries of
+                   [{name, theorem_start, ...}] =>
+                     let val line = line_number_at source_text theorem_start
+                     in "theorem: " ^ name ^ " (line " ^ Int.toString line ^ ")\n" ^
+                        "source: " ^ source_path ^ ":" ^ Int.toString line ^ "\n" ^
+                        source_context_text source_text line
+                     end
+                 | _ => "")
+      end
+  in
+    case excerpt of
+        "Exception raised at Q.store_thm_at:" :: origin :: _ =>
+          (case String.fields (fn c => c = #":") origin of
+               _ :: location :: _ => locate location
+             | _ => "")
+      | _ => ""
+  end
+
+fun child_failure_summary source_path source_text boundaries path =
   let val lines = String.fields (fn c => c = #"\n") (read_text path)
   in
     case child_failure_excerpt lines of
         NONE => NONE
       | SOME excerpt =>
-          SOME ("child failure:\n" ^ String.concat (map (fn line => line ^ "\n") excerpt))
+          SOME ((if null boundaries then "" else statement_error_source source_path source_text boundaries excerpt) ^
+                "child failure:\n" ^ String.concat (map (fn line => line ^ "\n") excerpt))
   end
   handle _ => NONE
 

@@ -485,7 +485,7 @@ val _ = new_theory "StatementTypeError";
 Theorem ill_typed:
   (0:num) = T
 Proof
-  cheat
+  simp[]
 QED
 val _ = export_theory();
 SML
@@ -502,6 +502,18 @@ from pathlib import Path
 events = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()]
 failure = next(e for e in events if e.get('event') == 'node_failed')
 assert failure['target'] == 'StatementTypeErrorTheory' and failure['failure']['kind'] == 'type_error', failure
+assert (failure['failure'].get('theorem'), failure['failure'].get('source_line')) == ('ill_typed', 3), failure
 message = next(e['message'] for e in events if e.get('event') == 'error')
 assert 'Preterm.type-analysis' in message, message
 PY
+
+# Term parser locations also survive a plain build.
+sed -i 's|(0:num) = T|T /\\|' "$project/src/StatementTypeErrorScript.sml"
+if (cd "$project" && "$HOLBUILD_BIN" build --skip-checkpoints --skip-proof-steps StatementTypeErrorTheory) \
+    > "$tmpdir/statement-parse.log" 2>&1; then
+  echo "expected malformed statement build to fail" >&2
+  exit 1
+fi
+require_grep 'theorem: ill_typed (line 3)' "$tmpdir/statement-parse.log"
+require_grep 'source: .*StatementTypeErrorScript.sml:3$' "$tmpdir/statement-parse.log"
+require_grep 'at Absyn.Absyn:' "$tmpdir/statement-parse.log"

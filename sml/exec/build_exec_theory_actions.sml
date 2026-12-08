@@ -351,7 +351,10 @@ fun failure_detail policy source_file source_text boundaries termination_diagnos
         failure_output_path
     val child_failure =
       if Option.isSome static_error then NONE
-      else Option.mapPartial HolbuildTheoryDiagnostics.child_failure_summary failure_output_path
+      else Option.mapPartial
+        (HolbuildTheoryDiagnostics.child_failure_summary source_file source_text
+           (if Option.isSome source_context orelse Option.isSome termination_context then [] else boundaries))
+        failure_output_path
     val fallback =
       if Option.isSome child_failure then ""
       else
@@ -657,7 +660,7 @@ fun start_in_background f =
    speculative_log and leaves all outputs staged for the caller. It produces
    no theory module. *)
 fun run_theory_action check_cancelled early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context (action : Base.theory_action)
-      {original_source, script_source = source_text} theorem_checkpoints declaration_checkpoints termination_diagnostics =
+      {original_source, script_source = source_text} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics =
   let
     val _ = check_cancelled ()
     val speculative = Option.isSome speculative_log
@@ -732,9 +735,7 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
         val source_context =
           Option.mapPartial
             (HolbuildTheoryDiagnostics.summarize_failed_fragment_source
-               source_file source_text (map HolbuildTheoryCheckpoints.checkpoint_boundary
-               (List.filter (fn cp => #kind cp <> "termination") theorem_checkpoints))
-               termination_diagnostics)
+               source_file source_text boundaries termination_diagnostics)
             failure_output_path
         val goal_state =
           Option.mapPartial
@@ -742,7 +743,8 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
                (TheoryCache.captured_output_has_retained_log failure_output))
             failure_output_path
         val plan_position = Option.mapPartial HolbuildTheoryDiagnostics.plan_position_summary failure_output_path
-        val child_failure = Option.mapPartial HolbuildTheoryDiagnostics.child_failure_summary failure_output_path
+        val child_failure = Option.mapPartial
+          (HolbuildTheoryDiagnostics.child_failure_summary source_file source_text []) failure_output_path
         val detail =
           String.concat
             [case source_context of NONE => "" | SOME text => text,
@@ -820,17 +822,14 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
       let val failure_output = TheoryCache.checkpoint_failure_output log_dir stage
       in
         TheoryCache.error_with_captured_output
-          (failure_detail policy source_file source_text
-             (map HolbuildTheoryCheckpoints.checkpoint_boundary
-               (List.filter (fn cp => #kind cp <> "termination") theorem_checkpoints)) termination_diagnostics
-             failure_output msg)
+          (failure_detail policy source_file source_text boundaries termination_diagnostics failure_output msg)
           failure_output
       end
     val build_log = Path.concat(stage, "holbuild-build.log")
     val failure_message = "hol run failed while building theory script"
     fun describe_failure msg =
       if Storage.file_exists timeout_marker then tactic_timeout_error ()
-      else if null theorem_checkpoints andalso null termination_diagnostics andalso
+      else if null boundaries andalso null termination_diagnostics andalso
               not (HolbuildTheoryDiagnostics.has_child_parse_error source_file msg)
       then Base.Error msg
       else checkpoint_failure_error msg

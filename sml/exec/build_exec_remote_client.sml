@@ -27,8 +27,7 @@ fun action_failure_spans policy (action : Base.theory_action) : failure_spans =
     {source_text = source_text,
      boundaries =
        case source_boundaries of
-           SOME {boundaries, ...} =>
-             if ProofSetup.proof_steps_enabled policy orelse ProofSetup.checkpoint_enabled policy then boundaries else []
+           SOME {boundaries, ...} => boundaries
          | NONE => [],
      terminations = termination_diagnostics}
   end
