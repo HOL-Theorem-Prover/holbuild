@@ -3015,20 +3015,21 @@ printf 'header == "Authorization: Bearer stub-token"\n' > "$tmpdir/transport.cur
 printf 'header = "Authorization: Bearer stub-token"\nconnect-timeout = 10\n' > "$tmpdir/transport-more.curl"
 printf 'Authorization: Bearer stub-token\n' > "$tmpdir/transport.headers"
 printf 'header = "@%s"\n' "$tmpdir/transport.headers" > "$tmpdir/transport-file.curl"
+submit_request='POST /v1/batches([?][^ ]*)? '
 # through AGENT LOG: the last run's submissions and event streams all went
 # through AGENT (libcurl or curl) with the stub's token.
 through() {
   local agent=$1 log=$2 batch
   batch=$(sed -n 's/^holbuild: remote batch \(b[0-9]*\)$/\1/p' "$tmpdir/$log.log")
-  grep -E "^(POST /v1/batches[?][^ ]* |GET /v1/batches/$batch/events )" "$state/agents.log" > "$tmpdir/$log.agents"
+  grep -E "^($submit_request|GET /v1/batches/$batch/events )" "$state/agents.log" > "$tmpdir/$log.agents"
   [[ -s "$tmpdir/$log.agents" ]] || { cat "$state/agents.log" >&2; exit 1; }
   if [[ $agent == libcurl ]]; then
     require_no_grep " curl/" "$tmpdir/$log.agents"
   else
     [[ $(grep -vc " curl/" "$tmpdir/$log.agents") -eq 0 ]] || { cat "$tmpdir/$log.agents" >&2; exit 1; }
   fi
-  [[ $(grep -Ec "^(POST /v1/batches[?][^ ]* |GET /v1/batches/$batch/events )" "$state/requests.log") -eq \
-     $(grep -Ec "^(POST /v1/batches[?][^ ]* |GET /v1/batches/$batch/events )Bearer stub-token$" "$state/requests.log") ]] ||
+  [[ $(grep -Ec "^($submit_request|GET /v1/batches/$batch/events )" "$state/requests.log") -eq \
+     $(grep -Ec "^($submit_request|GET /v1/batches/$batch/events )Bearer stub-token$" "$state/requests.log") ]] ||
     { cat "$state/requests.log" >&2; exit 1; }
 }
 # A run of the whole case forced to the curl command checks only that.
@@ -3073,12 +3074,12 @@ for agent in "${agents[@]}"; do
     HOLBUILD_REMOTE_EXEC_CURL_CONFIG=$tmpdir/rotate.curl \
       run "rotate-$refusal-$agent" 0 build --remote-exec "$coordinator" --remote-only BTheory
     batch=$(sed -n 's/^holbuild: remote batch \(b[0-9]*\)$/\1/p' "$tmpdir/rotate-$refusal-$agent.log")
-    grep -E "^(POST /v1/batches[?][^ ]* |GET /v1/batches/$batch/events )" "$state/requests.log" > "$tmpdir/rotate.requests"
+    grep -E "^($submit_request|GET /v1/batches/$batch/events )" "$state/requests.log" > "$tmpdir/rotate.requests"
     [[ ! -e $state/rotate && $(head -1 "$tmpdir/rotate.requests") == *" Bearer stub-token" &&
        $(tail -1 "$tmpdir/rotate.requests") == *" Bearer rotated-token" ]] ||
       { cat "$tmpdir/rotate.requests" >&2; exit 1; }
     [[ $refusal != unavailable ||
-       $(grep '^POST /v1/batches?' "$tmpdir/rotate.requests" | sed -n 2p) == *" Bearer rotated-token" ]] ||
+       $(grep -E "^$submit_request" "$tmpdir/rotate.requests" | sed -n 2p) == *" Bearer rotated-token" ]] ||
       { cat "$tmpdir/rotate.requests" >&2; exit 1; }
     rm "$state/$refusal"
   done
@@ -3158,6 +3159,8 @@ run probe-conflict 1 build --probe --no-probe ATheory
 require_grep 'holbuild: --probe and --no-probe exclude each other' "$tmpdir/probe-conflict.log"
 run probe-local 0 build --probe ATheory
 require_grep 'ATheory built' "$tmpdir/probe-local.log"
+: > "$project/--no-probe"
+run probe-local-operands 0 build --probe --scratch-input --no-probe --tool-cache --probe ATheory
 
 # The coordinator ignores probe while accepting and completing each build.
 for mark in automatic skip-checkpoints probe no-probe; do
