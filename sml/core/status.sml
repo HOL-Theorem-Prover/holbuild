@@ -8,7 +8,9 @@ datatype outcome = Built | UpToDate | Restored | RestoredRemote
 val command_outcome = ref (fn (_ : outcome) => ())
 val command_failure = ref (fn (_ : string, _ : string) => ())
 
-type active_node = {key : string, label : string, started_at : Time.time,
+type node_identity = {key : string, label : string, source_path : string}
+
+type active_node = {identity : node_identity, started_at : Time.time,
                     thread : Thread.thread, waiting : bool}
 
 type t = {
@@ -142,10 +144,11 @@ fun json_node_metadata key =
 
 fun json_node_source key = Option.map #source (json_node_package_source key)
 
-fun json_node_fields key label =
+fun json_node_fields ({key, label, source_path} : node_identity) =
   [json_string_field "key" (json_node_key key label),
    json_string_field "target" label] @
-  json_node_metadata key
+  json_node_metadata key @
+  [json_string_field "source_path" source_path]
 
 fun find_substring needle haystack =
   let
@@ -493,12 +496,15 @@ fun elapsed_seconds_text status = Real.fmt (StringCvt.FIX (SOME 3)) (Time.toReal
 
 fun elapsed_ms status = Real.round (Time.toReal (elapsed status) * 1000.0)
 
-fun remove_active key active = List.filter (fn {key = k, ...} => k <> key) active
+fun remove_active key (active : active_node list) =
+  List.filter (fn {identity, ...} => #key identity <> key) active
 
-fun find_active key active = List.find (fn {key = k, ...} => k = key) active
+fun find_active key (active : active_node list) =
+  List.find (fn {identity, ...} => #key identity = key) active
 
 fun active_labels active =
-  map (fn {label, waiting, ...} => if waiting then label ^ " (waiting for memory)" else label) active
+  map (fn {identity = {label, ...}, waiting, ...} =>
+    if waiting then label ^ " (waiting for memory)" else label) active
 
 fun active_elapsed_text NONE = ""
   | active_elapsed_text (SOME {started_at, ...}) =
@@ -581,18 +587,18 @@ fun create {total, jobs} =
     status
   end
 
-fun start_node status key label =
+fun start_node status (identity as {key, label, ...} : node_identity) =
   with_lock status
     (fn () =>
         let val {enabled, active, ended, ...} = status
         in
           if !ended orelse carried key then ()
           else
-            (active := {key = key, label = label, started_at = Time.now (),
+            (active := {identity = identity, started_at = Time.now (),
                         thread = Thread.self (), waiting = false} :: remove_active key (!active);
              if finished_only () orelse !suppress_failures_ref then ()
              else if json_mode () then
-               emit_json "node_started" (json_node_fields key label)
+               emit_json "node_started" (json_node_fields identity)
              else if enabled then redraw status
              else if verbose_mode () then
                (HolbuildBoundedOutput.text (TextIO.stdOut, label ^ " started\n");
@@ -600,7 +606,7 @@ fun start_node status key label =
              else ())
         end)
 
-fun finish_node status key label outcome =
+fun finish_node status (identity as {key, label, ...} : node_identity) outcome =
   with_lock status
     (fn () =>
         let
@@ -614,14 +620,14 @@ fun finish_node status key label outcome =
              count_outcome status outcome;
              if !suppress_failures_ref then
                (carried_outcomes := Binarymap.insert (!carried_outcomes, key, outcome);
-                if json_mode () then emit_json "node_started" (json_node_fields key label)
+                if json_mode () then emit_json "node_started" (json_node_fields identity)
                 else if verbose_mode () andalso not enabled then
                   HolbuildBoundedOutput.text (TextIO.stdOut, label ^ " started\n")
                 else ())
              else ();
              if json_mode () then
                emit_json "node_finished"
-                 (json_node_fields key label @
+                 (json_node_fields identity @
                   [json_string_field "outcome" (outcome_text outcome),
                    json_int_field "finished" (!finished),
                    json_int_field "total" total])
@@ -689,22 +695,22 @@ fun set_waiting_for_memory detail =
   let
     val self = Thread.self ()
     val waiting = Option.isSome detail
-    fun mark (node as {key, label, started_at, thread, ...} : active_node) =
+    fun mark (node as {identity, started_at, thread, ...} : active_node) =
       if Thread.equal (thread, self) then
-        {key = key, label = label, started_at = started_at, thread = thread, waiting = waiting}
+        {identity = identity, started_at = started_at, thread = thread, waiting = waiting}
       else node
-    fun announce label =
+    fun announce (identity : node_identity option) =
       case detail of
           NONE => ()
         | SOME text =>
             if json_mode () then
               emit_json "waiting_for_memory"
-                ((case label of SOME (key, name) => json_node_fields key name | NONE => []) @
+                ((case identity of SOME node => json_node_fields node | NONE => []) @
                  [json_string_field "detail" text])
             else if quiet_mode () then ()
             else
               (HolbuildBoundedOutput.text (TextIO.stdOut,
-                 Option.getOpt (Option.map #2 label, "holbuild") ^
+                 Option.getOpt (Option.map #label identity, "holbuild") ^
                  " waiting for machine memory: " ^ text ^ "\n");
                TextIO.flushOut TextIO.stdOut)
   in
@@ -720,7 +726,7 @@ fun set_waiting_for_memory detail =
               else
                 (active := map mark (!active);
                  if enabled andalso not (json_mode ()) then redraw status
-                 else announce (Option.map (fn {key, label, ...} => (key, label)) own))
+                 else announce (Option.map #identity own))
             end)
   end
 
@@ -738,13 +744,13 @@ fun cache_trace line =
 
 fun failure_printed () = not (json_mode () orelse failures_suppressed ())
 
-fun emit_node_failure key label msg artifacts =
+fun emit_node_failure (identity : node_identity) msg artifacts =
   emit_json "node_failed"
-    (json_node_fields key label @
-     json_failure_field_for_node key msg @
+    (json_node_fields identity @
+     json_failure_field_for_node (#key identity) msg @
      json_debug_artifacts_fields artifacts)
 
-fun fail_with_debug_artifacts status key label msg artifacts =
+fun fail_with_debug_artifacts status (identity as {key, label, ...} : node_identity) msg artifacts =
   (with_lock status
      (fn () =>
          let val {enabled, active, ended, finished, failed, ...} = status
@@ -757,7 +763,7 @@ fun fail_with_debug_artifacts status key label msg artifacts =
               failed := true;
               if failures_suppressed () then ()
               else if json_mode () then
-                emit_node_failure key label msg artifacts
+                emit_node_failure identity msg artifacts
               else if enabled then
                 (HolbuildBoundedOutput.text (TextIO.stdOut, "\r" ^ clear_to_eol);
                  TextIO.flushOut TextIO.stdOut)
@@ -770,20 +776,20 @@ fun fail_with_debug_artifacts status key label msg artifacts =
      message_stderr (label ^ " failed:" ^ (if CharVector.exists (fn c => c = #"\n") msg then "\n" else " ") ^ msg ^ "\n")
    else ())
 
-fun report_remote_failure key label msg artifacts =
+fun report_remote_failure (identity as {label, ...} : node_identity) msg artifacts =
   (!command_failure (label, msg);
    if json_mode () then
-     emit_node_failure key label msg artifacts
+     emit_node_failure identity msg artifacts
    else ())
 
-fun fail status key label msg =
-  fail_with_debug_artifacts status key label msg no_debug_artifacts
+fun fail status identity msg =
+  fail_with_debug_artifacts status identity msg no_debug_artifacts
 
-fun skip status key label reason =
+fun skip status (identity as {label, ...} : node_identity) reason =
   (with_lock status (fn () => if !suppress_failures_ref then () else #finished status := !(#finished status) + 1);
    if failures_suppressed () then ()
    else if json_mode () then
-     emit_json "node_skipped" (json_node_fields key label @ [json_string_field "reason" reason])
+     emit_json "node_skipped" (json_node_fields identity @ [json_string_field "reason" reason])
    else message_stderr (label ^ " skipped because of " ^ reason ^ "\n"))
 
 end

@@ -435,6 +435,9 @@ Common global options:
   configurable with `HOLBUILD_REMOTE_CACHE_URL` or project-local
   `.holconfig.toml`.
 - `--json`: emit newline-delimited JSON where supported.
+  Build node events include `source_path`, the absolute path of the selected
+  source file in the client project, including dependency roots and generated
+  overlays. The `source` field is relative to the source's package.
 - `--quiet`, `--verbose`, `--verbosity LEVEL`: adjust status output.
 - `-j N`, `-jN`, `--jobs N`: build parallelism. When holbuild builds a HOL
   toolchain, it also passes `-j N` to HOL's `bin/build`; without it, `bin/build`

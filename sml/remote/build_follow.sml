@@ -87,15 +87,15 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                       else e
                     end
                 in
-                  (SOME (HolbuildBuildPlan.key node), name,
+                  (SOME (Base.status_identity node), name,
                    case error of SOME e => e | NONE => without_log (),
                    Option.isSome previous andalso not (HolbuildStatus.json_mode ()))
                 end
         val diagnosed = map diagnose failures
         val later_errors = later ()
         val _ = restore_finished_logs ()
-        fun report (SOME key, name, e, _) =
-              HolbuildStatus.report_remote_failure key name (Scheduling.build_error_message e)
+        fun report (SOME identity, _, e, _) =
+              HolbuildStatus.report_remote_failure identity (Scheduling.build_error_message e)
                 (Scheduling.build_error_debug_artifacts e)
           | report (NONE, _, _, _) = ()
         fun final_error (_, name, e, printed) =
@@ -126,7 +126,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
     fun report_failed_theory ({input_key, kind, ...} : HolbuildRemoteExec.action_failure) =
       Option.app (fn node =>
         let val name = HolbuildBuildPlan.logical_name node
-        in HolbuildStatus.report_remote_failure (HolbuildBuildPlan.key node) name
+        in HolbuildStatus.report_remote_failure (Base.status_identity node)
              (worker_failure name kind) HolbuildStatus.no_debug_artifacts
         end) (node_with_input_key input_key)
 
