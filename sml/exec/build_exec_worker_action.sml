@@ -718,12 +718,10 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
               (SOME path, SOME settled) => Run.read_cone_record cache path settled
             | _ => NONE
         val _ = if isSome known_cone then phases := ("conehit", 1) :: !phases else ()
-        val light = hydrate_phase (fn () => Inputs.hydrate_action_root remote root (!resident) spec
-                                            (if isSome known_cone then Inputs.LightKnown
-                                             else if light_hydrate then Inputs.Light else Inputs.Full))
-        val _ =
-          if not last_host orelse not share_heaps orelse deps_heap_only orelse not (isSome light) orelse
-             #skip_checkpoints spec
+        (* The saved state starts loading once the source is in place: on a
+           recorded cone, before the light hydrate's dependency walk. *)
+        fun start_preload () =
+          if not last_host orelse not share_heaps orelse deps_heap_only orelse #skip_checkpoints spec
           then ()
           else
             let val action = Inputs.spec_theory_action root spec (Run.cutoff_context spec NONE)
@@ -797,6 +795,10 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                     in () end
                     handle _ => (discard_unselected states []; saved_preload := NONE))
             end
+        val light = hydrate_phase (fn () => Inputs.hydrate_action_root remote root (!resident) spec
+                                            (if isSome known_cone then Inputs.LightKnown start_preload
+                                             else if light_hydrate then Inputs.Light else Inputs.Full))
+        val _ = if isSome known_cone orelse not (isSome light) then () else start_preload ()
         (* The script's analysis with proof steps, which the build needs
            before it restores, runs while the lookups below do; one nobody
            takes is stopped.  Without proof steps the boundary scan runs

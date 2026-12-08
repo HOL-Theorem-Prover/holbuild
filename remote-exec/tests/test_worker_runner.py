@@ -482,6 +482,14 @@ def test_an_older_release_runs_under_the_legacy_manifests_lock_with_the_generati
     assert generation(cache) not in ("", started)
 
 
+def test_a_worker_start_retires_every_cone_record_on_its_host(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    runner.LegacyManifests.retire_records(str(cache))
+    first = generation(cache)
+    runner.LegacyManifests.retire_records(str(cache))
+    assert first != "" and generation(cache) not in ("", first)
+
+
 def test_a_cache_sweep_by_an_older_release_runs_under_the_legacy_manifests_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

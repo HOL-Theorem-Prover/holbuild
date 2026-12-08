@@ -226,7 +226,10 @@ fun cone_record_path cache root tc bundle =
 
 fun settled_generation cache =
   let val generation = HolbuildCache.manifest_generation cache
-  in if HolbuildCache.manifests_settled cache then SOME generation else NONE end
+  in
+    if HolbuildCache.manifests_settled cache andalso HolbuildCache.manifest_generation cache = generation
+    then SOME generation else NONE
+  end
 
 fun parse_cone_record generation text : cone_cutoff option =
   case KV.lines text of

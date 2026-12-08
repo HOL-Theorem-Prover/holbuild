@@ -246,6 +246,7 @@ def main() -> None:
         sys.exit("worker token must not contain a newline")
     if not os.environ.get("HOLBUILD_CACHE"):
         sys.exit("HOLBUILD_CACHE is not set; give the worker its own cache root")
+    runner.LegacyManifests.retire_records(os.environ["HOLBUILD_CACHE"])
     charge = child_charge(args.max_heap)
     try:
         host: telemetry.HostTelemetry | None = telemetry.HostTelemetry(args.cooperate_dir, charge, args.host_rank)

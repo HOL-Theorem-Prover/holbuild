@@ -917,7 +917,9 @@ manifest replacements and evictions change. Older releases change manifests
 without it, so while one runs (an action, or the cache sweep) the worker holds
 `<HOLBUILD_CACHE>/action-locks/legacy-manifests.lock` shared and changes the
 generation when the first such process starts and after the last one exits;
-no record is read or written meanwhile.
+no record is read or written meanwhile. The worker also changes the
+generation as it starts, since one without this guard may have run older
+releases on the cache.
 
 ### Scale-in protection
 

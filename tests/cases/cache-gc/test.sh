@@ -385,3 +385,24 @@ mkdir -p "$progress_cache/hol-toolchains/.trash/interrupted/hol"
 run_gc_progress "$progress_cache" > "$tmpdir/trash.out" 2> "$tmpdir/trash.err"
 require_grep "cache gc: toolchain-trash: 1/1 scanned, 1 removed" "$tmpdir/trash.err"
 [[ ! -e "$progress_cache/hol-toolchains/.trash/interrupted" ]] || { echo "toolchain trash survived GC" >&2; exit 1; }
+
+# A stale action's key is vacated while GC holds the manifest lock, so a
+# first manifest written there before the batched removal survives it.
+race_cache=$tmpdir/race-cache
+mkdir -p "$race_cache/tmp" "$race_cache/blobs" "$race_cache/actions/stale"
+printf 'holbuild-cache-action-v2\n' > "$race_cache/actions/stale/manifest"
+touch -d '10 days ago' "$race_cache/actions/stale/manifest" "$race_cache/actions/stale"
+mkfifo "$tmpdir/gc.gate"
+HOLBUILD_TEST_MANIFEST_MUTATED_GATE=$tmpdir/gc.gate run_gc_progress "$race_cache" > "$tmpdir/race-gc.log" 2>&1 &
+holder=$!
+for _ in {1..100}; do
+  [[ -e "$race_cache/actions/stale" ]] || break
+  sleep 0.1
+done
+[[ ! -e "$race_cache/actions/stale" ]] || { echo "GC kept the stale action's key under the manifest lock" >&2; exit 1; }
+mkdir "$race_cache/actions/stale"
+printf 'holbuild-cache-action-v2\nfresh\n' > "$race_cache/actions/stale/manifest"
+: > "$tmpdir/gc.gate"
+wait "$holder" || { cat "$tmpdir/race-gc.log" >&2; exit 1; }
+holder=
+require_grep fresh "$race_cache/actions/stale/manifest"

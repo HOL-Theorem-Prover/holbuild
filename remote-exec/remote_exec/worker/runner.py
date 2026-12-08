@@ -199,6 +199,13 @@ class LegacyManifests:
         finally:
             os.close(fd)
 
+    @classmethod
+    def retire_records(cls, cache: str) -> None:
+        """Bump the generation once as the worker starts, since an earlier worker without this guard may have run older releases."""
+        locks = os.path.join(cache, "action-locks")
+        os.makedirs(locks, exist_ok=True)
+        cls._bump(locks)
+
     def _enter(self, locks: str) -> None:
         with self.lock:
             if self.running == 0:

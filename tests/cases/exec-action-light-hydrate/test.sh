@@ -21,13 +21,13 @@ tmpdir=$(make_temp_dir)
 server_pid=""
 preload_pid=""
 replace_pid=""
-in_flight_pid=""
+writer_pid=""
 legacy_pid=""
 cleanup() {
   if [[ -d "$tmpdir/preload.pause" ]]; then touch "$tmpdir/preload.pause/release"; fi
   if [[ -d "$tmpdir/cone.pause" ]]; then touch "$tmpdir/cone.pause/release"; fi
   cleanup_pids KILL "$replace_pid"
-  cleanup_pids TERM "$in_flight_pid" "$preload_pid" "$server_pid" "$legacy_pid"
+  cleanup_pids TERM "$writer_pid" "$preload_pid" "$server_pid" "$legacy_pid"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -562,8 +562,30 @@ replace_c() {
     sleep 0.1
   done
   [[ $(generation) != "$before" ]] || { echo "the replacement did not change the generation" >&2; exit 1; }
+  [[ $1 == HOLBUILD_TEST_MANIFEST_BUMPED_GATE ||
+     $(stat -c %i "$worker_cache/actions/$c_key/manifest") != "$inode" ]] ||
+    { echo "the replacement did not replace the manifest" >&2; exit 1; }
 }
 kill_replace() { kill -9 "$replace_pid"; wait "$replace_pid" || true; replace_pid=""; }
+# A check that walks, paused before it would write its record.
+pause_writer() {
+  replace_c
+  mkdir "$tmpdir/cone.pause"
+  write_t "ALL_TAC >> FAIL_TAC \"$1\""
+  export_spec "$1" ""
+  (HOLBUILD_TEST_CONE_WRITE_PAUSE=$tmpdir/cone.pause run_spec "$1" keep; echo "$worker_status" > "$tmpdir/$1.status") &
+  writer_pid=$!
+  wait_for_exec_action_marker "$tmpdir/cone.pause/reached" "$writer_pid"
+}
+# Releases the paused check, which records nothing.
+release_writer() {
+  touch "$tmpdir/cone.pause/release"
+  wait "$writer_pid"
+  rm -rf "$tmpdir/cone.pause"
+  worker_status=$(cat "$tmpdir/$1.status")
+  expect_exec_action "$1" 1 "status=failed" "failure=proof"
+  coned "$1" ""
+}
 
 # A passing check installs the dependencies, whose manifests the worker
 # then holds.
@@ -579,25 +601,17 @@ cone_check cone-hit-again hit
 
 # Killed after the generation changed: a check that walked before records
 # nothing.
-replace_c
-mkdir "$tmpdir/cone.pause"
-write_t 'ALL_TAC >> FAIL_TAC "cone-in-flight"'
-export_spec cone-in-flight ""
-(HOLBUILD_TEST_CONE_WRITE_PAUSE=$tmpdir/cone.pause run_spec cone-in-flight keep; echo "$worker_status" > "$tmpdir/cone-in-flight.status") &
-in_flight_pid=$!
-wait_for_exec_action_marker "$tmpdir/cone.pause/reached" "$in_flight_pid"
+pause_writer cone-in-flight
 replace_c HOLBUILD_TEST_MANIFEST_BUMPED_GATE
 kill_replace
-touch "$tmpdir/cone.pause/release"
-wait "$in_flight_pid"
-worker_status=$(cat "$tmpdir/cone-in-flight.status")
-expect_exec_action cone-in-flight 1 "status=failed" "failure=proof"
-coned cone-in-flight ""
+release_writer cone-in-flight
 cone_check cone-after-bump write
 
-# Killed after it replaced the file: a check while the lock is held neither
-# reads nor writes a record.
+# Killed after it replaced the file: a check that walked before, and a check
+# while the lock is held, neither read nor write a record.
+pause_writer cone-in-flight-mutated
 replace_c HOLBUILD_TEST_MANIFEST_MUTATED_GATE
+release_writer cone-in-flight-mutated
 cone_check cone-held ""
 kill_replace
 cone_check cone-after-mutation write

@@ -269,12 +269,20 @@ fun collect_live_actions cutoff root candidates =
         (* Heal old blobs kept alive by clients that only touched manifests. *)
         (touch (blob_path root blob); Redblackset.delete (candidates, blob))
       else candidates
+    (* The key's path is vacated under the manifest lock, so the batched
+       removal can't take a manifest written there afterwards. *)
+    fun vacate action_dir =
+      let val tombstone = Path.concat(tmp_dir root, Path.file action_dir ^ "." ^ HolbuildTempPath.suffix ())
+      in
+        (with_manifest_mutation root (fn () => FS.rename {old = action_dir, new = tombstone});
+         defer_tree tombstone)
+        handle e => if missing_entry e then () else raise e
+      end
     fun one (action_dir, (candidates, removed)) =
       case action_modified action_dir of
           SOME time =>
             if Time.< (time, cutoff) then
-              (with_manifest_mutation root (fn () => remove_file (manifest_path action_dir));
-               defer_tree action_dir; ((candidates, removed + 1), true))
+              (vacate action_dir; ((candidates, removed + 1), true))
             else
               ((if Redblackset.isEmpty candidates then candidates
                 else fold_manifest_blobs keep_blob (action_dir, candidates), removed), false)
