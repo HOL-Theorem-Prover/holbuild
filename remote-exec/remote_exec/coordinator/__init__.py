@@ -1751,6 +1751,7 @@ class Coordinator:
             async with self.engine.begin() as conn:
                 await records.published(conn, token, at, ok=ok)
         except DATABASE_UNAVAILABLE:
+            self.hosts.spans.gap(token, "publication", self.clock())
             logger.warning("could not record publication for attempt %s", token, exc_info=True)
 
     def _kept_hosts(self, ready: int = 0, tier: str = "standard", *, ahead: bool = False) -> set[str]:
@@ -2222,11 +2223,15 @@ class Coordinator:
             logger.warning("could not record outline for attempt %s", token, exc_info=True)
             async with self.engine.connect() as conn:
                 live = await conn.scalar(records.live_lease(token)) is not None
+            if live and token not in self.outlined_tokens:
+                self.hosts.spans.gap(token, "outline", self.clock())
         if not live:
             return
         self.outlined_tokens[token] = None
         if len(self.outlined_tokens) > MAX_LEASE_HOSTS:
-            del self.outlined_tokens[next(iter(self.outlined_tokens))]
+            evicted = next(iter(self.outlined_tokens))
+            del self.outlined_tokens[evicted]
+            self.hosts.spans.gap(evicted, "outline_evicted", self.clock())
         self._ahead_changed()
 
     def _forget_outlined(self, tokens: Iterable[UUID]) -> None:
@@ -2644,7 +2649,7 @@ class Coordinator:
                 made_ready = list(
                     await conn.execute(
                         sa.text(
-                            "UPDATE actions SET state = 'ready', ready_at = COALESCE(ready_at, now()) WHERE batch_id = :batch_id "
+                            "UPDATE actions SET state = 'ready', ready_at = COALESCE(ready_at, statement_timestamp()) WHERE batch_id = :batch_id "
                             "AND input_key = ANY(:keys) AND state = 'waiting' AND remaining_deps = 0 "
                             "RETURNING input_key, tier, theory, class AS action_class, "
                             "(SELECT checkout FROM batches WHERE id = actions.batch_id) AS checkout"
@@ -2890,15 +2895,13 @@ class Coordinator:
                 return await summarize(conn, since, until)
 
     async def record_startup(self) -> None:
-        self.hosts.spans.record_startup(self.clock())
-        await self.hosts.spans.flush(self.engine)
+        await self.hosts.spans.record_startup(self.engine, self.clock())
 
     async def flush_spans(self, *, stopping: bool = False) -> None:
-        if stopping:
-            self.hosts.spans.finish(self.clock())
-        else:
-            self.hosts.observe_states(self.clock())
-        await self.hosts.spans.flush(self.engine)
+        through = self.clock()
+        if not stopping:
+            self.hosts.observe_states(through)
+        await self.hosts.spans.flush(self.engine, through, stopping=stopping)
 
     async def queue(self) -> QueueStatus:
         """Unfinished actions, the burst target including current demand, recent hosts, and the last scale run."""
@@ -3200,14 +3203,13 @@ class Coordinator:
                 await self._requeue(conn, batch_id, parent, ahead_batch=batch.ahead_cap is not None)
             else:
                 first = f"theory {parent}"
-                await self._fail_batch(
+                await self._fail_evicted_parent(
                     conn,
                     batch_id,
                     parent,
                     f"resubmit: {action.theory} ({first}) is not in the cache after it built"
                     f"{await self._also_missing(conn, batch_id, first)}",
                 )
-                await records.queue_changes(conn, batch_id, "cache_lost", [records.QueueChange(parent, "failed")])
         self._batch_changed(batch_id)
         return requeued
 
@@ -3528,9 +3530,10 @@ class Coordinator:
             rows = (await conn.execute(records.remove_skipped_leases(batch_id, cancelled))).mappings()
             await self._record_revocations(conn, batch_id, rows, "cancelled", "attempt", cancelled=cancelled)
 
-    async def _fail_batch(self, conn: AsyncConnection, batch_id: UUID, input_key: str, failure: str) -> None:
-        """Fail ``input_key`` finally and with it the batch; its other unfinished actions are cancelled."""
+    async def _fail_evicted_parent(self, conn: AsyncConnection, batch_id: UUID, input_key: str, failure: str) -> None:
+        """Fail a batch whose evicted parent used all its attempts."""
         await self._set_state(conn, batch_id, input_key, "failed")
+        await records.queue_changes(conn, batch_id, "cache_lost", [records.QueueChange(input_key, "failed")])
         await self._end_batch(conn, batch_id, "failed", failure)
 
     async def _end_batch(self, conn: AsyncConnection, batch_id: UUID, state: str, failure: str | None) -> None:

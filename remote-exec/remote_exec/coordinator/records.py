@@ -164,7 +164,9 @@ span_host = sa.column("host", string)
 span_worker = sa.column("worker", string)
 span_state = sa.column("state", string)
 span_kind = sa.column("kind", string)
-COORDINATOR_START = "started"
+COORDINATOR_EPOCH = "coordinator"
+SPAN_SEPARATOR = "@"
+type GapReason = Literal["outline", "publication", "outline_evicted"]
 fleet_spans = sa.table(
     "fleet_spans",
     span_host,
@@ -628,6 +630,29 @@ class FleetSpan:
     kind: str = "ordinary"
 
 
+@dataclass(frozen=True)
+class ProcessEpoch:
+    process_id: UUID
+    started: datetime
+
+    def span(self) -> FleetSpan:
+        return FleetSpan(
+            "coordinator", str(self.process_id), None, 0, "running", self.started, self.started, COORDINATOR_EPOCH
+        )
+
+
+def epoch_update(epoch: ProcessEpoch, through: datetime, *, stopping: bool) -> Update:
+    return (
+        fleet_spans.update()
+        .where(
+            span_kind == COORDINATOR_EPOCH,
+            span_start == epoch.started,
+            span_worker == str(epoch.process_id),
+        )
+        .values(ended_at=through, state="stopped" if stopping else "running")
+    )
+
+
 async def write_spans(conn: AsyncConnection, opened: list[FleetSpan], closed: list[FleetSpan]) -> None:
     if opened:
         await conn.execute(
@@ -654,6 +679,7 @@ async def write_spans(conn: AsyncConnection, opened: list[FleetSpan], closed: li
                 span_worker.is_not_distinct_from(sa.bindparam("worker_id")),
                 span_start == sa.bindparam("start"),
                 span_state == sa.bindparam("span_state"),
+                span_kind == sa.bindparam("span_kind"),
                 span_end.is_(None),
             )
             .values(ended_at=sa.bindparam("end")),
@@ -663,6 +689,7 @@ async def write_spans(conn: AsyncConnection, opened: list[FleetSpan], closed: li
                     "worker_id": entry.worker,
                     "start": entry.started,
                     "span_state": entry.state,
+                    "span_kind": entry.kind,
                     "end": entry.ended,
                 }
                 for entry in closed

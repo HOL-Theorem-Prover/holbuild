@@ -797,13 +797,14 @@ async def seed_observation_week(engine: AsyncEngine, until: datetime) -> None:
         ), {"since": until - timedelta(hours=1), "key": input_key("grant"), "spec": spec("grant")})
         await conn.execute(sa.text(
             "INSERT INTO fleet_spans (host, worker, rank, kind, state, started_at, ended_at) "
-            "SELECT 'host', 'worker', 0, 'ordinary', 'waiting', created_at, ended_at "
+            "SELECT 'host', 'worker', 0, 'ordinary@' || CAST(:process AS text), 'waiting', created_at, ended_at "
             "FROM batches WHERE check_mark IS NULL"
-        ))
+        ), {"process": str(UUID(int=1))})
         await conn.execute(sa.text(
-            "INSERT INTO fleet_spans (host, kind, state, started_at, ended_at) "
-            "SELECT 'coordinator', 'coordinator', 'started', at, at FROM unnest(CAST(:starts AS timestamptz[])) t(at)"
-        ), {"starts": [start, until - timedelta(minutes=45)]})
+            "INSERT INTO fleet_spans (host, worker, kind, state, started_at, ended_at) "
+            "VALUES ('coordinator', CAST(:process AS text), 'coordinator', 'running', :start, :until), "
+            "('coordinator', CAST(:token AS text), 'gap@' || CAST(:process AS text), 'outline', :fault, :fault)"
+        ), {"process": str(UUID(int=1)), "token": str(uuid4()), "start": start, "until": until, "fault": until - timedelta(minutes=45)})
         await conn.execute(sa.text("ANALYZE"))
 
 
@@ -840,7 +841,8 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
         r.action_events.insert().values(batch_id=batch, action_key=input_key("grant"), at=until, kind="ready", left_state="ready"),
         r.remove_skipped_leases(batch, (grant.key,)),
         page, export.action_page(ids), export.edge_page(ids), export.event_page(ids), export.attempt_page(ids, until),
-        export.span_page(since, until), export.seed_page(since, until, "saving_seed"),
+        export.span_page(since, until), export.epoch_page(until), export.observation_gap_page(until),
+        r.epoch_update(r.ProcessEpoch(UUID(int=1), until - timedelta(days=7)), until, stopping=False), export.seed_page(since, until, "saving_seed"),
         export.seed_page(since, until, "check_seed"),
         summary.totals(since, until), summary.judged_checks(since, until),
         summary.host_observations(until), summary.memory_grants(until),

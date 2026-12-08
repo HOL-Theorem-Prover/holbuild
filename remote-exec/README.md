@@ -1362,6 +1362,17 @@ read-only database transaction. A batch row with
 `"recorded_from_submission": false` has partial history because it was submitted
 before recording began. That history cannot reconstruct the batch's queue.
 
+Each `process_epoch` row identifies a coordinator process, its start and
+the last time through which it flushed observations. It also says whether
+the process stopped cleanly. Worker and host spans name their process.
+An open span with `cut` set has an unknown tail after its process's last
+flush. A different coordinator starting supplies no evidence about when
+that span ended. A `coordinator_coverage` row flags windows without a
+single certified coordinator history, including overlapping replicas.
+An `observation_gap` row identifies the affected attempt and the missing
+observation. Exact replay requires a certified interval and complete
+records for the affected batches and attempts.
+
 ## Tests
 
 The tests need a Postgres role that may create databases:

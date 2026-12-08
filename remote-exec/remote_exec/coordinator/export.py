@@ -1,6 +1,6 @@
 """Read-only JSON lines export of the inputs needed to replay a fleet window."""
 
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
@@ -109,15 +109,47 @@ class FleetSpanRow(BaseModel):
     host: str
     worker: str | None
     tiers: list[str] | None
-    kind: str | None
+    kind: str
     rank: int | None
     state: str
     started_at: datetime
     ended_at: datetime | None
-    cut: bool
+    process_id: UUID
+    cut: bool = False
 
 
-type ExportRow = BatchRow | ActionRow | EdgeRow | ActionEventRow | AttemptRow | FleetSpanRow
+class ProcessEpochRow(BaseModel):
+    type: Literal["process_epoch"] = "process_epoch"
+    process_id: UUID
+    started_at: datetime
+    last_alive_at: datetime
+    stopped_cleanly: bool
+
+
+class ObservationGapRow(BaseModel):
+    type: Literal["observation_gap"] = "observation_gap"
+    process_id: UUID
+    attempt_token: UUID
+    at: datetime
+    reason: r.GapReason
+
+
+class CoordinatorCoverage(BaseModel):
+    type: Literal["coordinator_coverage"] = "coordinator_coverage"
+    incomplete: bool
+
+
+type ExportRow = (
+    BatchRow
+    | ActionRow
+    | EdgeRow
+    | ActionEventRow
+    | AttemptRow
+    | FleetSpanRow
+    | ProcessEpochRow
+    | ObservationGapRow
+    | CoordinatorCoverage
+)
 
 
 async def read_rows[T: BaseModel](
@@ -193,12 +225,15 @@ def check_attempt_before(
     before: sa.ColumnElement[datetime],
     *,
     other: sa.ColumnElement[UUID] | None = None,
+    exclude: sa.ColumnElement[bool] | None = None,
 ) -> sa.Select[tuple[UUID]]:
-    check = sa.select(r.batch_mark).where(r.batch_id == r.attempt_batch).correlate(r.attempts).scalar_subquery()
+    check = sa.select(r.batch_mark).where(r.batch_id == r.attempt_batch).correlate(r.attempts)
+    if exclude is not None:
+        check = check.where(~exclude)
     statement = sa.select(r.attempt_token).where(
         r.attempt_locality == key,
         r.attempt_leased < before,
-        check.is_not(None),
+        check.scalar_subquery().is_not(None),
     )
     if other is not None:
         statement = statement.where(r.attempt_batch != other)
@@ -230,32 +265,87 @@ async def _export(conn: AsyncConnection, since: datetime, until: datetime) -> As
             yield row
         last = batches[-1]
         page = cohort.where(sa.tuple_(r.batch_created, r.batch_id) > (last.created_at, last.id))
-    async for span in read_rows(conn, span_page(since, until), FleetSpanRow):
-        yield span
+    async for row in export_observations(conn, since, until):
+        yield row
     for kind in ("saving_seed", "check_seed"):
         async for seed in read_rows(conn, seed_page(since, until, kind), AttemptRow):
             yield seed
 
 
-def span_page(since: datetime, until: datetime) -> sa.Select[tuple[str, bool]]:
-    startup = sa.select(sa.func.max(r.span_start)).where(
-        r.span_kind == "coordinator", r.span_state == r.COORDINATOR_START
+async def export_observations(
+    conn: AsyncConnection, since: datetime, until: datetime
+) -> AsyncIterator[ProcessEpochRow | CoordinatorCoverage | FleetSpanRow | ObservationGapRow]:
+    epochs = {epoch.process_id: epoch async for epoch in read_rows(conn, epoch_page(until), ProcessEpochRow)}
+    for epoch in epochs.values():
+        yield epoch
+    covering = next(
+        (epoch for epoch in epochs.values() if epoch.started_at <= since and epoch.last_alive_at >= until), None
     )
-    before = startup.where(r.span_start < since).scalar_subquery()
-    latest = startup.where(r.span_start <= until).scalar_subquery()
-    open_span = r.span_end.is_(None)
-    cut = (open_span & (r.span_start < latest)).is_(True)
+    incomplete = covering is None or any(
+        epoch is not covering and (not epoch.stopped_cleanly or epoch.last_alive_at > covering.started_at)
+        for epoch in epochs.values()
+    )
+    yield CoordinatorCoverage(incomplete=incomplete)
+    async for span in read_rows(conn, span_page(since, until), FleetSpanRow):
+        epoch = epochs.get(span.process_id)
+        span.cut = span.ended_at is None and (epoch is None or epoch.last_alive_at < until)
+        yield span
+    async for gap in read_rows(conn, observation_gap_page(until), ObservationGapRow):
+        yield gap
+
+
+def epoch_page(until: datetime) -> sa.Select[tuple[str, datetime, datetime, bool]]:
     return (
-        sa.select(r.fleet_spans, cut.label("cut"))
+        sa.select(
+            r.span_worker.label("process_id"),
+            r.span_start,
+            r.span_end.label("last_alive_at"),
+            (r.span_state == "stopped").label("stopped_cleanly"),
+        )
+        .where(r.span_kind == r.COORDINATOR_EPOCH, r.span_start <= until)
+        .order_by(r.span_start, r.span_worker)
+    )
+
+
+def span_page(
+    since: datetime, until: datetime
+) -> sa.Select[tuple[str, str, Sequence[str], str, int, str, datetime, datetime, str]]:
+    kind = sa.func.split_part(r.span_kind, r.SPAN_SEPARATOR, 1, type_=r.string)
+    process = sa.func.split_part(r.span_kind, r.SPAN_SEPARATOR, 2, type_=r.string)
+    return (
+        sa.select(
+            r.span_host,
+            r.span_worker,
+            sa.column("tiers", r.tiers),
+            kind.label("kind"),
+            sa.column("rank", r.integer),
+            r.span_state,
+            r.span_start,
+            r.span_end,
+            process.label("process_id"),
+        )
+        .select_from(r.fleet_spans)
         .where(
+            r.span_kind.contains(r.SPAN_SEPARATOR),
+            ~r.span_kind.startswith(f"gap{r.SPAN_SEPARATOR}"),
             r.span_start <= until,
-            sa.or_(
-                sa.and_(open_span, sa.or_(before.is_(None), r.span_start >= before)),
-                r.span_end >= since,
-                sa.and_(r.span_kind == "coordinator", r.span_state == r.COORDINATOR_START, r.span_start == before),
-            ),
+            sa.or_(r.span_end.is_(None), r.span_end >= since),
         )
         .order_by(r.span_start, r.span_host, r.span_worker)
+    )
+
+
+def observation_gap_page(until: datetime) -> sa.Select[tuple[str, str, datetime, str]]:
+    process = sa.func.split_part(r.span_kind, r.SPAN_SEPARATOR, 2, type_=r.string)
+    return (
+        sa.select(
+            process.label("process_id"),
+            r.span_worker.label("attempt_token"),
+            r.span_start.label("at"),
+            r.span_state.label("reason"),
+        )
+        .where(r.span_kind.startswith(f"gap{r.SPAN_SEPARATOR}"), r.span_start <= until)
+        .order_by(r.span_start, r.span_worker)
     )
 
 
@@ -280,6 +370,7 @@ def seed_page(
         else check_attempt_before(
             locality_key,
             before,
+            exclude=batches_in(since, until),
         )
     )
     token = chosen.correlate(keys).scalar_subquery()
