@@ -1,5 +1,5 @@
 #!/bin/sh
-# entrypoint.sh coordinator [uvicorn options] | migrate | worker [options] | COMMAND...
+# entrypoint.sh coordinator [uvicorn options] | migrate | export-attempts | worker [options] | COMMAND...
 set -eu
 
 # A remote cache credential given as the curl config's text goes to a file only this user can read.
@@ -18,6 +18,9 @@ case "${1:-}" in
     exec uvicorn --factory remote_exec.app:app --host 0.0.0.0 --port 8090 --timeout-graceful-shutdown 2 "$@" ;;
   migrate)
     exec alembic upgrade head ;;
+  export-attempts)
+    shift
+    exec python3 -m remote_exec.coordinator "$@" ;;
   worker)
     shift
     exec python3 -m remote_exec.worker "$@" ;;

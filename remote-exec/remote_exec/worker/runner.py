@@ -20,6 +20,8 @@ from typing import Any
 
 from remote_exec.formats import DISK_FLOOR, sanitize_detail
 
+from remote_exec.memory_shadow import StartSample
+
 from . import lifecycle, telemetry
 from .client import COORDINATOR_ERRORS, Coordinator
 from .lifecycle import Drain, DrainStopped, stop_group
@@ -74,6 +76,7 @@ class Lease:
         self.done = threading.Event()
         self.refused = False  # ECS refused to protect the task for the action: it is being scaled in or replaced
         self.memory: ActionMemory | None = None  # exec-action's, once it started
+        self.start_sample: StartSample | None = None
         self.enabled = threading.Event()  # the enable at the lease's start has its answer: ``refused`` is final
         self.thread = threading.Thread(target=self._beat, daemon=True)
 
@@ -444,15 +447,18 @@ def _start_action(
     heap_mb = effective_max_heap(args, max_heap_mb) or args.max_heap or DEFAULT_MAX_HEAP_MB
     stepped = time.monotonic()
     # A separate session lets the worker stop holbuild's whole process tree.
-    process = subprocess.Popen(
-        exec_action_command(
-            args, holbuild, version, spec, result, max_heap_mb, ahead_parents,
-            pipeline=claim.get("pipeline", False), last_host=claim.get("last_host", False), spec_file=spec_file,
-            checkout=claim.get("checkout"),
-        ),
-        env=exec_action_env(version=version, discovery_config=releases.discovery_config),
-        start_new_session=True,
+    command = exec_action_command(
+        args, holbuild, version, spec, result, max_heap_mb, ahead_parents,
+        pipeline=claim.get("pipeline", False), last_host=claim.get("last_host", False), spec_file=spec_file,
+        checkout=claim.get("checkout"),
     )
+    env = exec_action_env(version=version, discovery_config=releases.discovery_config)
+    start_available = None
+    with contextlib.suppress(OSError):
+        start_available = telemetry.HostMemory.read(None).available
+    if start_available is not None:
+        lease.start_sample = StartSample(start_available, time.monotonic())
+    process = subprocess.Popen(command, env=env, start_new_session=True)
     try:
         memory = lease.memory = telemetry.ActionMemory(process, heap_mb + ANON_HEADROOM_MIB, claim["theory"])
     except BaseException:
@@ -821,7 +827,7 @@ def run_one(
                             checkpoint_saves=claim.get("checkpoint_saves", True),
                             checkpoint_target=claim.get("checkpoint_target", False), memory=lease.memory,
                         ),
-                        claim["lease_s"],
+                        claim["lease_s"], start_sample=lease.start_sample,
                     )
             finally:
                 lease.done.set()

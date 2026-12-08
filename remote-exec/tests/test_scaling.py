@@ -467,7 +467,10 @@ async def test_claim_forwards_optional_host_id_and_rank(
     assert response.status_code == 204
     assert claim.await_args is not None
     assert claim.await_args.args[:3] == (["high", "standard"], "w1", 0)
-    assert claim.await_args.kwargs == {"host_id": host_id, "host_rank": host_rank, "ahead": False}
+    forwarded = claim.await_args.kwargs
+    assert forwarded["host_id"] == host_id and forwarded["host_rank"] == host_rank and not forwarded["ahead"]
+    assert forwarded["arrived"].tzinfo is not None
+    assert forwarded["claim_mem_available"] == (None if host_id is None else body["host"]["mem_available"])
 
 
 async def test_queue_lists_the_hosts_workers_reported(http: httpx.AsyncClient, coordinator: Coordinator) -> None:

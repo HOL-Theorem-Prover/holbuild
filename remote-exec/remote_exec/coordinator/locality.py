@@ -1,6 +1,5 @@
 from collections.abc import Iterable
 from datetime import datetime
-from uuid import UUID
 
 HOST_LOCALITY_KEYS = 2048
 HOST_KEYS_SECONDS = 1800
@@ -20,13 +19,7 @@ class LocalityIndex:
         self.theory_deps: dict[str, str] = {}
         self.host_keys: dict[str, dict[str, None]] = {}
         self.last_host: dict[str, str] = {}
-        self.batch_checkout: dict[UUID, str] = {}
         self.keys_seen: dict[str, datetime] = {}
-
-    def theory_key(self, batch_id: UUID, theory: str) -> str:
-        """Checkouts distinguish saved checkpoints, while dependency contexts are shared."""
-        checkout = self.batch_checkout.get(batch_id)
-        return theory if checkout is None else f"{theory} {checkout}"
 
     def level(self, host_id: str, theory: str) -> int:
         """Score the last saver 3, other hosts that ran the theory 2, shared dependencies 1 and a cold host 0."""
@@ -37,9 +30,6 @@ class LocalityIndex:
             return 3 if self.last_host.get(theory) == host_id else 2
         deps = self.deps_key(theory)
         return 1 if deps is not None and deps in keys else 0
-
-    def remember_checkout(self, batch_id: UUID, checkout: str) -> None:
-        _remember_recent(self.batch_checkout, batch_id, checkout)
 
     def deps_key(self, theory: str) -> str | None:
         return self.theory_deps.get(theory.split(" ", 1)[0])
@@ -84,3 +74,7 @@ class LocalityIndex:
     def forget_host(self, host_id: str) -> dict[str, None]:
         del self.keys_seen[host_id]
         return self.host_keys.pop(host_id)
+
+
+def theory_key(theory: str, checkout: str | None) -> str:
+    return theory if checkout is None else f"{theory} {checkout}"

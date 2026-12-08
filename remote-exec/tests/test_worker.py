@@ -487,11 +487,16 @@ def test_a_failed_check_answering_before_its_upload_holds_the_slot_until_the_upl
 def test_a_result_with_nothing_pending_reports_no_upload(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal: 10485760 kB\nMemAvailable: 8388608 kB\n")
+    monkeypatch.setenv("HOLBUILD_TEST_MEMINFO", str(meminfo))
     stage_release(tmp_path, server, "0.15.41")
     run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
             Protection(None, None), {**claim(), "lease_s": 30}, Phases())
     assert server.completed == [RECORD]
     assert server.published == []
+    reading, age = server.start_memory[0].split(",")
+    assert len(server.start_memory) == 1 and int(reading) == 8 << 30 and float(age) >= 0
 
 
 def test_a_stalled_upload_is_stopped_at_the_post_result_bound_and_reported_failed(

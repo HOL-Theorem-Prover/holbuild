@@ -1,8 +1,11 @@
 """Remote execution formats and shared wire constants."""
 
 import graphlib
+import math
 import re
 from dataclasses import dataclass, field
+
+from remote_exec.memory_shadow import StartMemory
 
 __all__ = [
     "Batch",
@@ -106,6 +109,7 @@ class Result:
     publication_pending: bool = False
     # A pending upload of a new dependency heap, shared by more than this theory.
     publication_deps: bool = False
+    start_memory: StartMemory | None = None
 
 
 def sanitize_detail(text: str) -> str:
@@ -242,6 +246,17 @@ def parse_result(text: str) -> Result:
         if not (wall.isascii() and wall.isdigit()) or "wall" in timings:
             raise FormatError(f"bad wall-ms: {wall!r}")
         timings["wall"] = int(wall)
+    start_memory = None
+    if "start-memory" in fields:
+        available, sep, age = fields["start-memory"].partition(",")
+        try:
+            age_seconds = float(age)
+        except ValueError as error:
+            raise FormatError("bad start-memory age") from error
+        if not (sep and available.isascii() and available.isdigit() and math.isfinite(age_seconds)
+                and 0 <= age_seconds <= 1e9 and int(available) < 1 << 63):
+            raise FormatError("bad start-memory reading")
+        start_memory = StartMemory(int(available), age_seconds)
     return Result(
         spec_sha256=_expect(SHA256, fields.get("spec", ""), "spec"),
         input_key=_expect(SHA256, fields["input-key"], "input-key") if fields.get("input-key") else None,
@@ -260,4 +275,5 @@ def parse_result(text: str) -> Result:
         checkpoint_target=target == "true",
         publication_pending=publication == "pending",
         publication_deps=publication_scope == "deps",
+        start_memory=start_memory,
     )

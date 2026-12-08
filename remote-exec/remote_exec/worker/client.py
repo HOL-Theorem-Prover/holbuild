@@ -10,6 +10,8 @@ from typing import Any
 
 from remote_exec.membership import REFRESH_SECONDS, Membership
 
+from remote_exec.memory_shadow import StartSample
+
 from .lifecycle import Drain, DrainStopped
 from .telemetry import HostTelemetry, Phases
 
@@ -138,7 +140,9 @@ class Coordinator:
         if status not in (204, 404):
             print(f"upload report answered {status}: {body}", file=sys.stderr)
 
-    def complete(self, token: str, record: str, retry_s: float) -> None:
+    def complete(
+        self, token: str, record: str, retry_s: float, *, start_sample: StartSample | None = None,
+    ) -> None:
         # Retry outages only while the lease and drain deadlines permit it.
         deadline = time.monotonic() + retry_s
         delays = itertools.chain(COMPLETE_RETRY_DELAYS, itertools.repeat(COMPLETE_RETRY_DELAYS[-1]))
@@ -146,9 +150,10 @@ class Coordinator:
             effective = deadline if self.drain.deadline is None else min(
                 deadline, self.drain.deadline + self.drain.publish_seconds + 7
             )
+            payload = record if start_sample is None else start_sample.report(record, time.monotonic())
             try:
                 status, body = self.post(
-                    f"/v1/work/{token}/complete", record.encode(), "text/plain",
+                    f"/v1/work/{token}/complete", payload.encode(), "text/plain",
                     min(REQUEST_TIMEOUT_S, max(0.1, effective - time.monotonic())),
                 )
             except COORDINATOR_ERRORS as error:

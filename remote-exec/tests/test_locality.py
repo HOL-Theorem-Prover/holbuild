@@ -33,6 +33,7 @@ from helpers import (
 )
 
 from remote_exec import coordinator as coordinator_module
+from remote_exec.coordinator.hosts import HostLease
 from remote_exec.coordinator import holds as holds_module
 from remote_exec.coordinator import hosts as hosts_module
 from remote_exec.coordinator import locality as locality_module
@@ -486,7 +487,7 @@ def test_the_scale_in_line_counts_ready_builds_and_not_workers_waiting_for_memor
         coordinator.report_worker("host-0", f"host-0-w{i}", ["standard"])
     coordinator.report_worker("host-1", "host-1-w", ["standard"])
     coordinator.report_host(HostReport(id="host-0", memory_short=short, leases=1))
-    coordinator.hosts.leases[uuid4()] = ("host-0", "host-0-w0", ["standard"])
+    coordinator.hosts.leases[uuid4()] = HostLease("host-0", "host-0-w0", ["standard"])
     coordinator.ready_builds = ready
 
     assert ("host-1" in coordinator._kept_hosts()) == kept
@@ -517,7 +518,7 @@ async def test_a_release_wake_counts_the_build_it_made_ready_in_the_scale_in_lin
     waiters = standard_waiters(coordinator, "host-0", "host-1")
     for host in waiters:
         coordinator.report_worker(host, f"{host}-w", ["standard"])
-    coordinator.hosts.leases[uuid4()] = ("host-1", "host-1-w9", ["standard"])
+    coordinator.hosts.leases[uuid4()] = HostLease("host-1", "host-1-w9", ["standard"])
     coordinator.locality_index.host_keys = {"host-1": {"pkg:b": None}}
 
     coordinator._wake_claim("standard", theory="pkg:b")
@@ -578,7 +579,7 @@ def test_the_high_line_counts_high_work_and_burst_workers_only(coordinator: Coor
         coordinator.report_worker("host-8", f"host-8-s{i}", ["standard"])
 
     assert coordinator._kept_hosts(1, "high") == {"host-8"}
-    coordinator.hosts.leases[uuid4()] = ("host-8", "host-8-w", ["high", "standard"])
+    coordinator.hosts.leases[uuid4()] = HostLease("host-8", "host-8-w", ["high", "standard"])
     assert coordinator._kept_hosts(1, "high") == {"host-8", "host-9"}
 
 
@@ -1328,7 +1329,7 @@ async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last
                 coordinator.locality_index.last_host = dict(last)
                 coordinator._register_publication(done_theory, done_host, token := uuid4())
                 if uploads == "finished":
-                    coordinator.published(token, True)
+                    await coordinator.published(token, True)
             elif pending and (upload := coordinator.holds.prefix_publication(done_theory)) is not None:
                 coordinator._end_publication(upload, "replaced")
         theory = f"pkg:{theory}"

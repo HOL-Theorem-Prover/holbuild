@@ -21,6 +21,7 @@ from starlette.requests import Request
 
 from remote_exec import app as app_module
 from remote_exec import coordinator as coordinator_module
+from remote_exec.coordinator.hosts import HostLease
 from remote_exec.coordinator import hosts as hosts_module
 from remote_exec.app import CountResponses, create_app, summary_line
 from remote_exec.coordinator import models, sql
@@ -2138,7 +2139,7 @@ async def test_the_line_for_claims_ahead_keeps_no_slot_of_idle_warm_workers(coor
         for i in range(32):
             coordinator.report_worker(host, f"{host}-w{i}", burst, ahead=True)
         for i in range(leases):
-            coordinator.hosts.leases[uuid4()] = (host, f"{host}-w{i}", burst)
+            coordinator.hosts.leases[uuid4()] = HostLease(host, f"{host}-w{i}", burst)
 
     assert "host-2" not in coordinator._kept_hosts(1)
     assert coordinator._kept_hosts(1, ahead=True) == {"host-1", "host-2"}
@@ -2153,7 +2154,7 @@ def report_burst_hosts(coordinator: Coordinator, hosts: dict[str, tuple[int, int
         for i in range(workers):
             coordinator.report_worker(host, f"{host}-w{i}", burst, ahead=True)
         for i in range(leases):
-            coordinator.hosts.leases[uuid4()] = (host, f"{host}-w{i}", burst)
+            coordinator.hosts.leases[uuid4()] = HostLease(host, f"{host}-w{i}", burst)
 
 
 async def test_on_demand_burst_hosts_past_the_fullest_rank_behind_spot(coordinator: Coordinator) -> None:
@@ -2220,7 +2221,7 @@ async def test_a_claim_that_finds_nothing_after_its_worker_gave_up_on_it_keeps_t
     waiting = asyncio.create_task(post_claim(http, body))
     await wait_until(lambda: bool(coordinator.claim_waiters), timeout=5)
     token = uuid4()
-    coordinator.hosts.leases[token] = ("spot", "w", ["high", "standard"])
+    coordinator.hosts.leases[token] = HostLease("spot", "w", ["high", "standard"])
     assert (await waiting).status_code == 204
     assert token in coordinator.hosts.leases
 

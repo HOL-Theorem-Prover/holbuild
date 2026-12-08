@@ -8,8 +8,9 @@ import sqlalchemy as sa
 # Recompute remaining_deps of the selected waiting or ready actions from their parents' states; an action with
 # a parent that isn't done goes back to waiting.
 REFRESH = """
-UPDATE actions c SET (remaining_deps, state) = (
-    SELECT n.remaining, CASE WHEN n.remaining > 0 THEN 'waiting' ELSE c.state END
+UPDATE actions c SET (remaining_deps, state, ready_at) = (
+    SELECT n.remaining, CASE WHEN n.remaining > 0 THEN 'waiting' ELSE c.state END,
+    CASE WHEN n.remaining > 0 AND c.state = 'ready' THEN NULL ELSE c.ready_at END
     FROM (
         SELECT count(*) AS remaining FROM edges e
         WHERE e.batch_id = c.batch_id AND e.input_key = c.input_key AND (
@@ -33,6 +34,13 @@ REFRESH_CHILDREN = sa.text(
         selected="ARRAY(SELECT input_key FROM edges WHERE batch_id = :batch_id AND parent_key = ANY(:keys))"
     )
 )
+
+REFRESH_REQUEUED_CHILDREN = sa.text(REFRESH_CHILDREN.text + """
+RETURNING c.input_key, c.state, (
+    SELECT old.state FROM actions old WHERE old.batch_id = c.batch_id AND old.input_key = c.input_key
+) AS old_state
+""")
+
 
 # The waiting actions whose parents are all done, with each parent's input and action-cache keys, of every batch
 # or of one; see Coordinator.release. Two statements, so the database plans the one-batch read by its batch.
@@ -120,7 +128,7 @@ WITH run_capacity AS MATERIALIZED (
         SELECT count(*) FROM actions WHERE state = 'running' AND class = 'run'
     ) < :run_slots AS available
 )
-SELECT b.id AS batch_id, c.class AS action_class, t.tier, b.max_heap_mb, b.priority, ready.theory,
+SELECT b.id AS batch_id, c.class AS action_class, t.tier, b.max_heap_mb, b.priority, b.checkout, ready.theory,
     ready.critical_depth, ready.descendant_count,
     (SELECT count(*) FROM actions r WHERE r.batch_id = b.id AND r.state = 'running') AS running,
     (SELECT max(l.last_claimed_at) FROM actions l WHERE l.batch_id = b.id) AS last_claimed_at,
@@ -161,6 +169,7 @@ ORDER BY
 # earlier attempt isn't.
 CLAIM_ACTION = sa.text(f"""
 SELECT input_key, spec_sha256, theory, critical_depth,
+(SELECT checkout FROM batches WHERE id = actions.batch_id) AS checkout,
 CASE WHEN class = 'build' AND critical_depth > 0 AND last_claimed_at IS NULL THEN (
     SELECT CAST(extract(epoch FROM now() - CASE
         WHEN count(*) = 0 THEN (SELECT created_at FROM batches WHERE id = actions.batch_id)
@@ -442,11 +451,13 @@ WITH RECURSIVE ahead_running AS MATERIALIZED (
     UNION
     SELECT c.input_key FROM revoked r CROSS JOIN ahead_running c WHERE r.input_key = ANY(c.parents)
 ), unleased AS (
-    UPDATE actions SET state = 'waiting', ahead = 'no', attempts = attempts - 1
-    WHERE batch_id = :batch_id AND input_key = ANY(ARRAY(SELECT input_key FROM revoked)) RETURNING input_key
+    UPDATE actions SET state = 'waiting', ahead = 'no', attempts = attempts - 1, ready_at = NULL
+    WHERE batch_id = :batch_id AND input_key = ANY(ARRAY(SELECT input_key FROM revoked)) RETURNING input_key, spec_sha256, class AS action_class
+), ended AS (
+    DELETE FROM leases WHERE batch_id = :batch_id AND input_key = ANY(ARRAY(SELECT input_key FROM unleased))
+    RETURNING input_key, attempt_token
 )
-DELETE FROM leases WHERE batch_id = :batch_id AND input_key = ANY(ARRAY(SELECT input_key FROM unleased))
-RETURNING attempt_token
+SELECT unleased.*, ended.attempt_token FROM unleased LEFT JOIN ended USING (input_key)
 """)
 # Cancel :key of batch :id and its unfinished descendants, with their leases. Each step reads one action's children
 # by key (edges_parent), and the actions and leases are matched by key: a join with edges was planned, for a batch
@@ -462,10 +473,24 @@ WITH RECURSIVE blocked(input_key) AS (
 ), skipped AS (
     UPDATE actions SET state = 'cancelled', last_failure = :reason, failure_detail = NULL
     WHERE batch_id = :id AND input_key = ANY(ARRAY(SELECT input_key FROM blocked))
-    AND state IN ('waiting', 'ready', 'running') RETURNING input_key
+    AND state IN ('waiting', 'ready', 'running') RETURNING input_key, spec_sha256, class AS action_class
+), ended AS (
+    DELETE FROM leases WHERE batch_id = :id AND input_key = ANY(ARRAY(SELECT input_key FROM skipped))
+    RETURNING input_key, attempt_token
 )
-DELETE FROM leases WHERE batch_id = :id AND input_key = ANY(ARRAY(SELECT input_key FROM skipped))
-RETURNING attempt_token
+SELECT skipped.*, ended.attempt_token FROM skipped LEFT JOIN ended USING (input_key)
+""")
+
+
+CANCEL_UNFINISHED = sa.text("""
+WITH ended AS (
+    UPDATE leases SET expires_at = now() WHERE batch_id = :id AND expires_at > now()
+)
+UPDATE actions a SET state = 'cancelled'
+WHERE a.batch_id = :id AND a.state IN ('waiting', 'ready', 'running')
+RETURNING a.input_key, a.spec_sha256, a.class AS action_class, (
+    SELECT l.attempt_token FROM leases l WHERE l.batch_id = :id AND l.input_key = a.input_key
+) AS attempt_token
 """)
 
 
@@ -532,7 +557,7 @@ LOWER_PEAK = sa.text(
 # database scans the table for one whenever unfinished actions look common, and reads every row a batch near its end
 # finished. A batch the deadline failed (``fail_overdue``) waits for its workers' logs, not for this.
 FINISH_IF_DONE = sa.text(
-    "UPDATE batches SET (state, failure) = (SELECT "
+    "UPDATE batches SET ended_at = now(), (state, failure) = (SELECT "
     "CASE WHEN count(*) = 0 THEN 'done' ELSE 'failed' END, "
     "string_agg(theory || ': ' || COALESCE(last_failure, 'internal') || "
     "COALESCE(': ' || failure_detail, ''), '; ' ORDER BY theory, input_key) "

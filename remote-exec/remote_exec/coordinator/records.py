@@ -1,0 +1,593 @@
+"""Transactional records of fleet attempts and queue changes."""
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Literal
+from uuid import UUID
+
+import sqlalchemy as sa
+from pydantic import BaseModel
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncConnection
+from sqlalchemy.sql.dml import Insert, ReturningInsert, ReturningUpdate, Update
+
+ts = sa.DateTime(timezone=True)
+uuid = sa.Uuid()
+number = sa.BigInteger()
+string = sa.Text()
+integer = sa.Integer()
+boolean = sa.Boolean()
+tiers = sa.ARRAY(string)
+
+batch_id = sa.column("id", uuid)
+batch_checkout = sa.column("checkout", string)
+batch_mark = sa.column("check_mark", string)
+batch_end = sa.column("ended_at", ts)
+batch_created = sa.column("created_at", ts)
+batch_state = sa.column("state", string)
+batch_ahead_cap = sa.column("ahead_cap", integer)
+batches = sa.table(
+    "batches",
+    batch_id,
+    batch_checkout,
+    batch_mark,
+    batch_end,
+    batch_created,
+    batch_state,
+    sa.column("profile", string),
+    sa.column("priority", integer),
+    sa.column("max_heap_mb", integer),
+    sa.column("fail_fast", boolean),
+    batch_ahead_cap,
+)
+
+action_batch = sa.column("batch_id", uuid)
+action_key = sa.column("input_key", string)
+action_spec = sa.column("spec_sha256", string)
+action_class = sa.column("class", string)
+action_ready = sa.column("ready_at", ts)
+action_state = sa.column("state", string)
+action_attempts = sa.column("attempts", integer)
+action_ahead = sa.column("ahead", string)
+action_depth = sa.column("critical_depth", integer)
+actions = sa.table(
+    "actions",
+    action_batch,
+    action_key,
+    action_spec,
+    action_class,
+    action_ready,
+    action_state,
+    sa.column("ac_key", string),
+    sa.column("theory", string),
+    sa.column("tier", string),
+    action_attempts,
+    action_ahead,
+    action_depth,
+    sa.column("last_claimed_at", ts),
+    sa.column("finished_at", ts),
+    sa.column("worker", string),
+    sa.column("descendant_count", integer),
+)
+
+lease_token = sa.column("attempt_token", uuid)
+lease_batch = sa.column("batch_id", uuid)
+lease_key = sa.column("input_key", string)
+lease_expiry = sa.column("expires_at", ts)
+leases = sa.table("leases", lease_token, lease_batch, lease_key, lease_expiry, sa.column("worker", string))
+
+attempt_token = sa.column("attempt_token", uuid)
+attempt_batch = sa.column("batch_id", uuid)
+attempt_key = sa.column("action_key", string)
+attempt_spec = sa.column("spec_sha256", string)
+attempt_class = sa.column("class", string)
+attempt_end = sa.column("ended_at", ts)
+attempt_leased = sa.column("leased_at", ts)
+attempt_outline = sa.column("outlined_at", ts)
+attempt_locality = sa.column("locality_key", string)
+attempt_saved = sa.column("saved", boolean)
+attempt_host = sa.column("host", string)
+attempt_published = sa.column("published_at", ts)
+attempt_claim_read = sa.column("claim_read_at", ts)
+attempt_claim_mem = sa.column("claim_mem_available", number)
+attempt_start_read = sa.column("start_read_at", ts)
+attempt_start_mem = sa.column("start_mem_available", number)
+attempts = sa.table(
+    "attempts",
+    attempt_token,
+    attempt_batch,
+    attempt_key,
+    attempt_spec,
+    attempt_class,
+    attempt_end,
+    attempt_leased,
+    attempt_outline,
+    attempt_locality,
+    attempt_saved,
+    attempt_host,
+    attempt_published,
+    attempt_claim_read,
+    attempt_claim_mem,
+    attempt_start_read,
+    attempt_start_mem,
+    sa.column("leased_ahead", boolean),
+    sa.column("worker", string),
+    sa.column("tiers", tiers),
+    sa.column("kind", string),
+    sa.column("rank", integer),
+    sa.column("ready_at", ts),
+    sa.column("expired_at", ts),
+    sa.column("outcome", string),
+    sa.column("left_state", string),
+    sa.column("counted", string),
+    sa.column("resume_kind", string),
+    sa.column("published_ok", boolean),
+    sa.column("target", string),
+    sa.column("prior_saver", string),
+    sa.column("dispatch", string),
+    sa.column("host_workers", integer),
+    sa.column("host_children", integer),
+    sa.column("host_checks", integer),
+    sa.column("room_refused", boolean),
+)
+
+event_id = sa.column("id", number)
+event_batch = sa.column("batch_id", uuid)
+event_kind = sa.column("kind", string)
+event_at = sa.column("at", ts)
+action_events = sa.table(
+    "action_events",
+    event_id,
+    event_batch,
+    event_kind,
+    event_at,
+    sa.column("action_key", string),
+    sa.column("left_state", string),
+    sa.column("parent_key", string),
+    sa.column("attempt_token", uuid),
+)
+
+release_key = sa.column("input_key", string)
+release_spec = sa.column("spec_sha256", string)
+release_batch = sa.column("batch_id", uuid)
+release_at = sa.column("released_at", ts)
+build_releases = sa.table("build_releases", release_key, release_spec, release_batch, release_at)
+
+span_start = sa.column("started_at", ts)
+span_end = sa.column("ended_at", ts)
+span_host = sa.column("host", string)
+span_worker = sa.column("worker", string)
+span_state = sa.column("state", string)
+fleet_spans = sa.table(
+    "fleet_spans",
+    span_host,
+    span_worker,
+    span_state,
+    span_start,
+    span_end,
+    sa.column("tiers", tiers),
+    sa.column("kind", string),
+    sa.column("rank", integer),
+)
+
+Counted = Literal["attempt", "interruption", "none"]
+
+
+@dataclass(frozen=True)
+class Room:
+    workers: int
+    children: int
+    checks: int
+
+    @property
+    def refused(self) -> bool:
+        return self.children + self.checks >= self.workers
+
+
+@dataclass(frozen=True)
+class ClaimReading:
+    host: str | None
+    rank: int
+    tiers: list[str]
+    at: datetime
+    available: int | None
+
+
+@dataclass(frozen=True)
+class Grant:
+    token: UUID
+    batch: UUID
+    key: str
+    spec: str
+    action_class: str
+    worker: str
+    reading: ClaimReading
+    ready: datetime | None
+    ahead: bool
+    locality: str | None
+    saver: str | None
+    target: str | None
+    dispatch: str | None
+    room: Room | None
+
+
+class ActionGrant(BaseModel):
+    action_class: str
+    ready_at: datetime | None
+    checkout: str | None
+    check_mark: str | None
+    pipelined: bool
+
+
+def lease_action(
+    batch: UUID,
+    key: str,
+    worker: str,
+    *,
+    ahead: bool,
+) -> ReturningUpdate[tuple[str, datetime, str, str, bool]]:
+    ahead_status = sa.literal("ahead") if ahead else sa.case((action_ahead == "abandoned", action_ahead), else_="no")
+    pipeline = sa.and_(
+        action_class == "build", sa.or_(action_depth > 0, sa.literal(ahead)), batch_ahead_cap.is_not(None)
+    )
+    return (
+        actions.update()
+        .where(action_batch == batch_id, action_key == key, batch_id == batch)
+        .values(
+            state="running",
+            attempts=action_attempts + 1,
+            last_claimed_at=sa.func.now(),
+            finished_at=None,
+            worker=worker,
+            ahead=ahead_status,
+        )
+        .returning(
+            action_class.label("action_class"), action_ready, batch_checkout, batch_mark, pipeline.label("pipelined")
+        )
+    )
+
+
+def claimable(grant: Grant) -> sa.ColumnElement[datetime]:
+    ready = sa.literal(grant.ready, ts)
+    if grant.action_class != "build":
+        return ready
+    released = (
+        sa.select(sa.func.max(release_at))
+        .where(release_key == grant.key, release_spec == grant.spec, release_batch != grant.batch)
+        .scalar_subquery()
+    )
+    peer_spec = (
+        sa.select(action_spec)
+        .where(action_batch == lease_batch, action_key == lease_key)
+        .correlate(leases)
+        .scalar_subquery()
+    )
+    expired = (
+        sa.select(sa.func.max(lease_expiry))
+        .where(
+            lease_key == grant.key, lease_batch != grant.batch, lease_expiry <= sa.func.now(), peer_spec == grant.spec
+        )
+        .scalar_subquery()
+    )
+    return sa.func.greatest(ready, released, expired, type_=ts)
+
+
+def grant_statement(grant: Grant, lease_seconds: int) -> Insert:
+    reading, room = grant.reading, grant.room
+    lease = (
+        leases.insert()
+        .values(
+            attempt_token=grant.token,
+            batch_id=grant.batch,
+            input_key=grant.key,
+            worker=grant.worker,
+            expires_at=sa.func.now() + timedelta(seconds=lease_seconds),
+        )
+        .cte("new_lease")
+    )
+    return (
+        attempts.insert()
+        .values(
+            attempt_token=grant.token,
+            batch_id=grant.batch,
+            action_key=grant.key,
+            spec_sha256=grant.spec,
+            leased_ahead=grant.ahead,
+            locality_key=grant.locality,
+            prior_saver=grant.saver,
+            target=grant.target,
+            dispatch=grant.dispatch,
+            host=reading.host,
+            worker=grant.worker,
+            tiers=reading.tiers,
+            kind="ordinary",
+            rank=reading.rank,
+            ready_at=claimable(grant),
+            leased_at=sa.func.now(),
+            claim_read_at=None if reading.available is None else reading.at,
+            claim_mem_available=reading.available,
+            host_workers=None if room is None else room.workers,
+            host_children=None if room is None else room.children,
+            host_checks=None if room is None else room.checks,
+            room_refused=None if room is None else room.refused,
+            **{"class": grant.action_class},
+        )
+        .add_cte(lease)
+    )
+
+
+async def record_grant(conn: AsyncConnection, grant: Grant, lease_seconds: int) -> None:
+    await conn.execute(grant_statement(grant, lease_seconds))
+
+
+@dataclass(frozen=True)
+class AttemptEnd:
+    outcome: str
+    counted: Counted
+    state: str
+    expired: datetime | None = None
+    saved: bool = False
+    resume: str | None = None
+    start_at: datetime | None = None
+    start_available: int | None = None
+
+
+def end_statement(tokens: list[UUID], end: AttemptEnd, *, release: bool) -> Insert | Update:
+    closed = (
+        attempts.update()
+        .where(attempt_token.in_(tokens), attempt_end.is_(None))
+        .values(
+            ended_at=sa.func.now(),
+            outcome=end.outcome,
+            counted=end.counted,
+            left_state=end.state,
+            expired_at=end.expired,
+            saved=end.saved,
+            resume_kind=end.resume,
+            start_read_at=end.start_at,
+            start_mem_available=end.start_available,
+        )
+    )
+    if not release:
+        return closed
+    rows = closed.returning(attempt_key, attempt_spec, attempt_batch, attempt_class).cte("closed")
+    # Group by lease identity in case a batch's still-present leases include a previously revoked token.
+    key = sa.column("action_key", string)
+    spec = sa.column("spec_sha256", string)
+    batch = sa.column("batch_id", uuid)
+    from_closed = (
+        sa.select(key, spec, batch, sa.func.coalesce(sa.literal(end.expired, ts), sa.func.now()))
+        .select_from(rows)
+        .where(sa.column("class", string) == "build")
+        .distinct()
+        .order_by(key, spec, batch)
+    )
+    write = insert(build_releases).from_select([release_key, release_spec, release_batch, release_at], from_closed)
+    return write.on_conflict_do_update(
+        index_elements=[release_key, release_spec, release_batch],
+        set_={
+            "released_at": sa.func.greatest(release_at, sa.func.coalesce(sa.literal(end.expired, ts), sa.func.now()))
+        },
+    )
+
+
+async def close_attempts(conn: AsyncConnection, tokens: list[UUID], end: AttemptEnd, *, release: bool) -> None:
+    if tokens:
+        await conn.execute(end_statement(tokens, end, release=release))
+
+
+async def published(conn: AsyncConnection, token: UUID, *, ok: bool) -> None:
+    await conn.execute(
+        attempts.update()
+        .where(attempt_token == token, attempt_published.is_(None))
+        .values(
+            published_at=sa.func.now(),
+            published_ok=ok,
+        )
+    )
+
+
+async def outlined(conn: AsyncConnection, token: UUID) -> bool:
+    live = sa.select(lease_token).where(lease_token == token, lease_expiry > sa.func.now())
+    stamped = (
+        attempts.update()
+        .where(attempt_token.in_(live), attempt_outline.is_(None))
+        .values(outlined_at=sa.func.now())
+        .cte("stamped")
+    )
+    return await conn.scalar(live.add_cte(stamped)) is not None
+
+
+class LeaseRevocation(BaseModel):
+    input_key: str
+    spec_sha256: str
+    attempt_token: UUID | None
+    action_class: str
+
+
+@dataclass(frozen=True)
+class BuildRelease:
+    batch: UUID
+    key: str
+    spec: str
+
+
+def release_statement(at: datetime | None = None) -> Insert:
+    written_at = sa.func.coalesce(sa.literal(at, ts), sa.func.now())
+    statement = insert(build_releases).values(released_at=written_at)
+    return statement.on_conflict_do_update(
+        index_elements=[release_key, release_spec, release_batch],
+        set_={"released_at": sa.func.greatest(release_at, written_at)},
+    )
+
+
+async def release_keys(conn: AsyncConnection, keys: list[BuildRelease], at: datetime | None = None) -> None:
+    if keys:
+        await conn.execute(
+            release_statement(at),
+            [
+                {"batch_id": key.batch, "input_key": key.key, "spec_sha256": key.spec}
+                for key in sorted(keys, key=lambda key: (key.key, key.spec, key.batch))
+            ],
+        )
+
+
+@dataclass(frozen=True)
+class QueueChange:
+    key: str
+    state: str
+    parent: str | None = None
+    token: UUID | None = None
+
+
+async def queue_changes(
+    conn: AsyncConnection,
+    batch: UUID,
+    kind: str,
+    changes: list[QueueChange],
+) -> None:
+    if changes:
+        await conn.execute(
+            action_events.insert().values(at=sa.func.now()),
+            [
+                {
+                    "batch_id": batch,
+                    "action_key": row.key,
+                    "kind": kind,
+                    "left_state": row.state,
+                    "parent_key": row.parent,
+                    "attempt_token": row.token,
+                }
+                for row in changes
+            ],
+        )
+
+
+async def sweep(conn: AsyncConnection, retention_hours: int) -> None:
+    cutoff = sa.func.now() - timedelta(hours=retention_hours)
+    await conn.execute(build_releases.delete().where(release_at < cutoff))
+    await conn.execute(fleet_spans.delete().where(span_start < cutoff, sa.func.coalesce(span_end, span_start) < cutoff))
+
+
+def store_batch(
+    batch: UUID,
+    profile: str,
+    max_heap_mb: int | None,
+    priority: int,
+    ahead_cap: int | None,
+    checkout: str | None,
+    mark: str | None,
+    *,
+    fail_fast: bool,
+    running: bool,
+) -> ReturningInsert[tuple[UUID]]:
+    return (
+        insert(batches)
+        .values(
+            id=batch,
+            state="running" if running else "done",
+            profile=profile,
+            max_heap_mb=max_heap_mb,
+            priority=priority,
+            ahead_cap=ahead_cap,
+            checkout=checkout,
+            check_mark=mark,
+            fail_fast=fail_fast,
+            ended_at=None if running else sa.func.now(),
+        )
+        .on_conflict_do_nothing(index_elements=[batch_id])
+        .returning(batch_id)
+    )
+
+
+@dataclass(frozen=True)
+class FleetSpan:
+    host: str
+    worker: str | None
+    tiers: tuple[str, ...] | None
+    rank: int
+    state: str
+    started: datetime
+    ended: datetime | None = None
+
+
+async def write_spans(conn: AsyncConnection, opened: list[FleetSpan], closed: list[FleetSpan]) -> None:
+    if opened:
+        await conn.execute(
+            fleet_spans.insert().values(kind="ordinary"),
+            [
+                {
+                    "host": entry.host,
+                    "worker": entry.worker,
+                    "tiers": entry.tiers,
+                    "rank": entry.rank,
+                    "state": entry.state,
+                    "started_at": entry.started,
+                    "ended_at": entry.ended,
+                }
+                for entry in opened
+            ],
+        )
+    if closed:
+        await conn.execute(
+            fleet_spans.update()
+            .where(
+                span_host == sa.bindparam("host_id"),
+                span_worker.is_not_distinct_from(sa.bindparam("worker_id")),
+                span_start == sa.bindparam("start"),
+                span_state == sa.bindparam("span_state"),
+                span_end.is_(None),
+            )
+            .values(ended_at=sa.bindparam("end")),
+            [
+                {
+                    "host_id": entry.host,
+                    "worker_id": entry.worker,
+                    "start": entry.started,
+                    "span_state": entry.state,
+                    "end": entry.ended,
+                }
+                for entry in closed
+            ],
+        )
+
+
+def set_action_state(batch: UUID, key: str, state: str, *, preserve_ready: bool) -> Update:
+    return (
+        actions.update()
+        .where(action_batch == batch, action_key == key)
+        .values(state=state, ready_at=action_ready if preserve_ready or state != "waiting" else None)
+    )
+
+
+edge_batch = sa.column("batch_id", uuid)
+edge_child = sa.column("input_key", string)
+edge_parent = sa.column("parent_key", string)
+edges = sa.table("edges", edge_batch, edge_child, edge_parent)
+
+
+async def add_edge(conn: AsyncConnection, batch: UUID, child: str, parent: str) -> None:
+    added = (
+        insert(edges)
+        .values(batch_id=batch, input_key=child, parent_key=parent)
+        .on_conflict_do_nothing()
+        .returning(
+            edge_batch,
+            edge_child,
+            edge_parent,
+        )
+        .cte("added")
+    )
+    await conn.execute(
+        action_events.insert().from_select(
+            ["batch_id", "action_key", "at", "kind", "left_state", "parent_key"],
+            sa.select(
+                sa.column("batch_id", uuid),
+                sa.column("input_key", string),
+                sa.func.now(),
+                sa.literal("edge_added"),
+                sa.literal("running"),
+                sa.column("parent_key", string),
+            ).select_from(added),
+        )
+    )

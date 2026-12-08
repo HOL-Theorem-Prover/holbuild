@@ -1,0 +1,625 @@
+"""Fleet records preserve the observable queue and check outcomes."""
+
+import asyncio
+import json
+import os
+import sys
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import UUID
+
+import httpx
+import pytest
+import sqlalchemy as sa
+
+from helpers import (
+    CLIENT,
+    WORKER,
+    FakeCache,
+    ac_key,
+    batch_text,
+    claim,
+    claim_named,
+    claim_on,
+    complete,
+    complete_built,
+    input_key,
+    make_host_report,
+    published,
+    result,
+    run_on,
+    submit,
+    submit_text,
+)
+from remote_exec.app import create_app
+from remote_exec.coordinator import Coordinator
+from remote_exec.coordinator.export import (
+    ActionEventRow,
+    ActionRow,
+    AttemptRow,
+    BatchRow,
+    EdgeRow,
+    ExportRow,
+    FleetSpanRow,
+    export_attempts,
+)
+from remote_exec.memory_shadow import MemoryReading, memory_gate
+
+CHECKOUT = "b" * 64
+NOW = datetime(2026, 12, 1, tzinfo=UTC)
+GIB = 1 << 30
+
+
+async def export(coordinator: Coordinator, since: datetime = NOW) -> list[ExportRow]:
+    return [row async for row in export_attempts(coordinator.engine, since, datetime.now(UTC))]
+
+
+async def attempts(coordinator: Coordinator) -> dict[UUID, AttemptRow]:
+    return {row.attempt_token: row for row in await export(coordinator) if isinstance(row, AttemptRow)}
+
+
+async def summary(http: httpx.AsyncClient, since: datetime) -> httpx.Response:
+    return await http.get(
+        "/v1/checks/summary",
+        params={"since": since.isoformat(), "until": datetime.now(UTC).isoformat()},
+        headers=CLIENT,
+    )
+
+
+@pytest.mark.parametrize("size", (1, 2))
+@pytest.mark.parametrize("probe", ("true", "false", None))
+@pytest.mark.parametrize("action_class", ("build", "run"))
+async def test_probe_mark_is_resolved_once(
+    http: httpx.AsyncClient, coordinator: Coordinator, size: int, probe: str | None, action_class: str
+) -> None:
+    params = {"class": action_class}
+    if probe is not None:
+        params["probe"] = probe
+    batch_id = await submit_text(http, batch_text([str(i) for i in range(size)]), params=params, checkout=CHECKOUT)
+    expected = (
+        {"true": "client", "false": None, None: "shape"}[probe] if size == 1 and action_class == "build" else None
+    )
+    batch = next(item for item in await export(coordinator) if isinstance(item, BatchRow))
+    assert str(batch.id) == batch_id
+    assert (batch.check_mark, batch.checkout) == (expected, CHECKOUT)
+
+
+@pytest.mark.parametrize("away", (False, True))
+@pytest.mark.parametrize("restart", ("never", "before_save", "after_save"))
+@pytest.mark.parametrize("marked_saver", (False, True))
+async def test_summary_uses_persistent_saver_and_check_seeds_after_restart(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, away: bool, restart: str, marked_saver: bool
+) -> None:
+    first = await run_on(http, cache, "saver", "first", "theory", None, saves=False, checkout=CHECKOUT)
+    await submit_text(
+        http,
+        batch_text(["save"], theories={"save": "theory"}),
+        params={"probe": "true" if marked_saver else "false"},
+        checkout=CHECKOUT,
+    )
+    saving = await claim_on(http, "saver")
+    saver = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    transport = httpx.ASGITransport(app=create_app(saver, saver.settings))
+    async with httpx.AsyncClient(transport=transport, base_url="http://coordinator.test") as restarted:
+        writer = restarted if restart == "before_save" else http
+        token = saving["attempt_token"]
+        cache.keys.add(ac_key("save"))
+        record = result("save", "built", checkpoint_target="true", phase_ms="resctxn:1", start_memory=f"{8 * GIB},0.1")
+        assert (await complete(writer, token, record)).status_code == 200
+        await saver.released()
+        since = datetime.now(UTC)
+        await submit_text(http, batch_text(["repeat"], theories={"repeat": "theory"}), checkout=CHECKOUT)
+        claimant = restarted if restart != "never" else http
+        leased = await claim_on(claimant, "away" if away else "saver")
+        assert leased["checkout"] == CHECKOUT
+        await complete_built(claimant, cache, leased["attempt_token"], "repeat")
+        await saver.released()
+        data = await summary(http, since)
+
+    assert data.status_code == 200, data.text
+    report = data.json()
+    assert report["checks"] == report["shape_checks"] == report["rechecks"] == 1
+    assert report["hits"] == int(not away)
+    assert sum(report["misses"].values()) == int(away)
+    assert CHECKOUT not in data.text and "saver" not in data.text and "pkg:theory" not in data.text
+    assert (await http.get("/v1/checks/summary", headers=WORKER)).status_code in (401, 403)
+    assert (await http.get("/v1/checks/export", headers=CLIENT)).status_code == 404
+
+    rows = await export(coordinator, since)
+    seeds = {row.type: str(row.attempt_token) for row in rows if isinstance(row, AttemptRow) and row.type != "attempt"}
+    assert seeds == {"saving_seed": token, "check_seed": token if marked_saver else first}
+    saved = (await attempts(coordinator))[UUID(token)]
+    assert saved.saved and saved.resume_kind == "context" and saved.start_mem_available == 8 * GIB
+    assert saved.start_read_at < saved.ended_at
+
+
+@pytest.mark.parametrize("end", ("done", "cancelled", "failed"))
+async def test_batch_end_and_revocations_survive_lease_cleanup(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, end: str
+) -> None:
+    batch_id = await submit(http, ["a", "b"], fail_fast="true")
+    a = await claim(http)
+    b = await claim(http)
+    a, b = sorted((a, b), key=lambda row: row["theory"])
+    if end == "cancelled":
+        assert (await http.post(f"/v1/batches/{batch_id}/cancel", headers=CLIENT)).is_success
+    elif end == "failed":
+        assert (await complete(http, a["attempt_token"], result("a", "failed", "proof"))).is_success
+    else:
+        await complete_built(http, cache, a["attempt_token"], "a")
+        await complete_built(http, cache, b["attempt_token"], "b")
+
+    rows = await export(coordinator)
+    batch = next(row for row in rows if isinstance(row, BatchRow))
+    assert batch.state == end and batch.ended_at is not None
+    before = next(row for row in rows if isinstance(row, AttemptRow) and str(row.attempt_token) == b["attempt_token"])
+    if end != "done":
+        await expire(coordinator, before.attempt_token, seconds=1000)
+        await coordinator.expire_leases()
+        after = (await attempts(coordinator))[before.attempt_token]
+        assert before == after
+        assert before.outcome == "revoked" and before.left_state == "cancelled"
+
+
+async def expire(coordinator: Coordinator, token: UUID, *, seconds: float = 0) -> datetime:
+    async with coordinator.engine.begin() as conn:
+        return await conn.scalar(
+            sa.text(
+                "UPDATE leases SET expires_at = now() - CAST(:age AS interval) WHERE attempt_token = :token RETURNING expires_at"
+            ),
+            {"age": timedelta(seconds=seconds), "token": token},
+        )
+
+
+@pytest.mark.parametrize("sweep", (False, True))
+async def test_release_time_for_an_identical_peer_includes_unswept_expiry(
+    http: httpx.AsyncClient, coordinator: Coordinator, sweep: bool
+) -> None:
+    await submit(http, ["a"])
+    first = UUID(await claim_named(http, "a"))
+    peer = await submit(http, ["a"], priority=10)
+    ended = await expire(coordinator, first)
+    if sweep:
+        await coordinator.expire_leases()
+    claimed = await claim(http)
+    assert claimed["batch_id"] == peer
+    recorded = (await attempts(coordinator))[UUID(claimed["attempt_token"])]
+    assert recorded.ready_at == ended
+
+
+async def test_worker_decline_keeps_own_ready_time_and_releases_peers(
+    http: httpx.AsyncClient, coordinator: Coordinator
+) -> None:
+    owner = await submit(http, ["a"], priority=2)
+    first = await claim_named(http, "a")
+    peer = await submit(http, ["a"])
+    assert (await complete(http, first, result("a", "failed", "declined"))).is_success
+    own = await claim(http)
+    assert own["batch_id"] == owner
+    rows = await attempts(coordinator)
+    assert rows[UUID(own["attempt_token"])].ready_at == rows[UUID(first)].ready_at
+    assert rows[UUID(first)].counted == "none"
+    assert (await http.post(f"/v1/batches/{owner}/cancel", headers=CLIENT)).is_success
+    other = await claim(http)
+    assert other["batch_id"] == peer
+    rows = await attempts(coordinator)
+    assert rows[UUID(other["attempt_token"])].ready_at == rows[UUID(own["attempt_token"])].ended_at
+
+
+@pytest.mark.parametrize(
+    ("available", "age", "starts", "want"),
+    [
+        (5 * GIB, 10, 0, "under_floor"),
+        (8 * GIB, 10, 1, "starting_charges"),
+        (9 * GIB, 30, 1, "pass"),
+        (9 * GIB, 31, 0, "no_evidence"),
+        (9 * GIB, -1, 0, "no_evidence"),
+    ],
+)
+def test_memory_shadow_uses_only_readings_at_or_before_the_gate(
+    available: int, age: int, starts: int, want: str
+) -> None:
+    assert memory_gate(NOW, MemoryReading(NOW - timedelta(seconds=age), available), starts) == want
+
+
+async def test_start_reading_and_publication_are_independent(
+    http: httpx.AsyncClient,
+    cache: FakeCache,
+    coordinator: Coordinator,
+) -> None:
+    await submit(http, ["check"])
+    before = datetime.now(UTC)
+    assigned = await claim(http, host={"id": "h", "mem_available": 10 * GIB})
+    just_claimed = (await attempts(coordinator))[UUID(assigned["attempt_token"])]
+    assert (
+        just_claimed.claim_mem_available == 10 * GIB and before <= just_claimed.claim_read_at <= just_claimed.leased_at
+    )
+    assert just_claimed.start_read_at is None
+    cache.keys.add(ac_key("check"))
+    record = result("check", "built", checkpoint_target="true", start_memory=f"{9 * GIB},0.25")
+    assert (await complete(http, assigned["attempt_token"], record)).is_success
+    await published(http, assigned["attempt_token"], False)
+    finished = (await attempts(coordinator))[just_claimed.attempt_token]
+    assert finished.saved and finished.published_ok is False
+    assert finished.start_mem_available == 9 * GIB
+    assert finished.ended_at > finished.start_read_at and finished.published_at >= finished.ended_at
+
+
+async def test_wait_quiet_gone_and_cut_spans(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+) -> None:
+    now = datetime.now(UTC)
+    coordinator.clock = lambda: now
+    coordinator.report_host(make_host_report("h", disk_free=1))
+    await coordinator.flush_spans()
+    coordinator.report_host(make_host_report("h"))
+    assert await claim(http, worker="w", host={"id": "h"}) is None
+    now += timedelta(seconds=16)
+    await coordinator.flush_spans()
+    now += timedelta(seconds=120)
+    await coordinator.flush_spans()
+    restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    await restarted.flush_spans()
+    dumped = [row async for row in export_attempts(restarted.engine, NOW, now) if isinstance(row, FleetSpanRow)]
+    assert {row.state: row.cut for row in dumped} == {
+        "quarantined": False,
+        "waiting": False,
+        "quiet": False,
+        "gone": True,
+    }
+
+    await coordinator.flush_spans(stopping=True)
+    dumped = [row async for row in export_attempts(restarted.engine, NOW, now) if isinstance(row, FleetSpanRow)]
+    assert not any(row.cut for row in dumped)
+
+
+@dataclass
+class QueueAction:
+    state: str
+    tier: str
+    attempts: int = 0
+    interruptions: int = 0
+    parents: int = 0
+
+
+@dataclass
+class Queue:
+    actions: dict[tuple[UUID, str], QueueAction]
+    leases: set[UUID]
+    outlined: set[UUID]
+    edges: set[tuple[UUID, str, str]]
+
+
+def rebuild(rows: list[ExportRow], at: datetime) -> Queue:
+    batches = {row.id for row in rows if isinstance(row, BatchRow) and row.created_at <= at}
+    events = [row for row in rows if isinstance(row, ActionEventRow)]
+    retiered = {(row.batch_id, row.action_key) for row in events if row.kind == "tier_high"}
+    actions = {
+        (row.batch_id, row.input_key): QueueAction(
+            "waiting", "standard" if (row.batch_id, row.input_key) in retiered else row.tier
+        )
+        for row in rows
+        if isinstance(row, ActionRow) and row.batch_id in batches
+    }
+    added = {(row.batch_id, row.action_key, row.parent_key) for row in events if row.kind == "edge_added"}
+    edges = {
+        (row.batch_id, row.input_key, row.parent_key)
+        for row in rows
+        if isinstance(row, EdgeRow)
+        and row.batch_id in batches
+        and (row.batch_id, row.input_key, row.parent_key) not in added
+    }
+    leased = [row for row in rows if isinstance(row, AttemptRow) and row.type == "attempt" and row.leased_at <= at]
+    changes = [(row.at, 0, row.id, row) for row in events if row.at <= at]
+    changes += [(row.leased_at, 1, row.attempt_token.int, row) for row in leased]
+    changes += [
+        (row.ended_at, 2, row.attempt_token.int, row)
+        for row in leased
+        if row.ended_at is not None and row.ended_at <= at
+    ]
+    for _, phase, _, row in sorted(changes):
+        action = actions[row.batch_id, row.action_key]
+        if isinstance(row, ActionEventRow):
+            if row.kind == "edge_added":
+                assert row.parent_key is not None
+                edges.add((row.batch_id, row.action_key, row.parent_key))
+            elif row.kind == "tier_high":
+                action.tier = "high"
+            else:
+                action.state = row.left_state
+        elif phase == 1:
+            action.attempts += 1
+            action.state = "running"
+        else:
+            assert row.left_state is not None
+            action.state = row.left_state
+            action.attempts -= row.counted != "attempt"
+            action.interruptions += row.counted == "interruption"
+    for batch, child, parent in edges:
+        if actions[batch, child].state in ("ready", "waiting"):
+            actions[batch, child].parents += actions[batch, parent].state != "done"
+    open_leases = {
+        row.attempt_token
+        for row in leased
+        if (row.ended_at is None or row.ended_at > at) and (row.expired_at is None or row.expired_at > at)
+    }
+    outlines = {
+        row.attempt_token
+        for row in leased
+        if row.attempt_token in open_leases and row.outlined_at is not None and row.outlined_at <= at
+    }
+    return Queue(actions, open_leases, outlines, edges)
+
+
+async def queue_at(coordinator: Coordinator) -> tuple[datetime, Queue]:
+    async with coordinator.engine.begin() as conn:
+        now = await conn.scalar(sa.select(sa.func.now()))
+        actions = {
+            (row.batch_id, row.input_key): QueueAction(
+                row.state,
+                row.tier,
+                row.attempts,
+                row.interruptions,
+                row.remaining_deps if row.state in ("ready", "waiting") else 0,
+            )
+            for row in await conn.execute(
+                sa.text("SELECT batch_id,input_key,state,tier,attempts,interruptions,remaining_deps FROM actions")
+            )
+        }
+        live = set(await conn.scalars(sa.text("SELECT attempt_token FROM leases WHERE expires_at > now()")))
+        edges = {tuple(row) for row in await conn.execute(sa.text("SELECT batch_id,input_key,parent_key FROM edges"))}
+        return now, Queue(actions, live, live.intersection(coordinator.outlined_tokens), edges)
+
+
+async def test_export_rebuilds_queue_between_cache_outline_and_expiry_transitions(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
+) -> None:
+    since = datetime.now(UTC)
+    await submit(http, ["parent", "child", "independent"], [("child", "parent")], speculative_loading=2)
+    snapshots = [await queue_at(coordinator)]
+    parent = await claim_named(http, "parent")
+    independent = await claim_named(http, "independent")
+    assert (await http.post(f"/v1/work/{parent}/outlined", headers=WORKER)).is_success
+    snapshots.append(await queue_at(coordinator))
+    ahead = await claim(http, ahead=True)
+    assert ahead["ahead_parents"]
+    snapshots.append(await queue_at(coordinator))
+    await expire(coordinator, UUID(ahead["attempt_token"]))
+    snapshots.append(await queue_at(coordinator))
+    await coordinator.expire_leases()
+    snapshots.append(await queue_at(coordinator))
+    cache.broken.add(ac_key("parent"))
+    await complete_built(http, cache, parent, "parent")
+    snapshots.append(await queue_at(coordinator))
+    cache.broken.clear()
+    await coordinator.release()
+    snapshots.append(await queue_at(coordinator))
+    cache.keys.discard(ac_key("parent"))
+    assert (
+        await complete(
+            http, independent, result("independent", "failed", "input-missing", missing=f"theory {input_key('parent')}")
+        )
+    ).is_success
+    snapshots.append(await queue_at(coordinator))
+    parent = await claim_named(http, "parent")
+    await complete_built(http, cache, parent, "parent")
+    snapshots.append(await queue_at(coordinator))
+    await submit(http, ["run"], **{"class": "run"})
+    coordinator.settings.run_floor = 1
+    await claim_named(http, "run")
+    snapshots.append(await queue_at(coordinator))
+
+    rows = await export(coordinator, since)
+    for at, live in snapshots:
+        assert rebuild(rows, at) == live
+
+
+@pytest.mark.parametrize(("other_children", "checks", "refused"), [(31, 1, True), (30, 1, False), (30, 3, True)])
+async def test_room_shadow_counts_only_the_running_children_it_would_need_to_admit(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+    cache: FakeCache,
+    other_children: int,
+    checks: int,
+    refused: bool,
+) -> None:
+    coordinator.settings.locality = False
+    for i in range(checks):
+        name = f"seed{i}"
+        await submit_text(http, batch_text([name], theories={name: f"check{i}"}))
+        saved = await claim(http, worker="last", host={"id": "home"})
+        cache.keys.add(ac_key(name))
+        assert (
+            await complete(http, saved["attempt_token"], result(name, "built", checkpoint_target="true"))
+        ).is_success
+    worker = "last"
+    report = make_host_report("home")
+    coordinator.report_host(report)
+    for i in range(31):
+        coordinator.report_worker("home", f"w{i}", ["standard"])
+    coordinator.report_worker("home", worker, ["standard"])
+    await submit(http, [f"child{i}" for i in range(other_children + 1)])
+    for i in range(other_children):
+        assert await claim(http, worker=f"w{i}", host={"id": "home"}) is not None
+    for i in range(checks):
+        await submit_text(http, batch_text([f"check{i}"]), params={"priority": 1})
+        repeat = await claim_on(http, "elsewhere")
+        assert repeat["theory"] == f"pkg:check{i}"
+    grant = await claim(http, worker=worker, host={"id": "home"})
+    assert grant is not None
+    observed = (await attempts(coordinator))[UUID(grant["attempt_token"])]
+    assert (observed.host_workers, observed.host_children, observed.host_checks) == (32, other_children, min(2, checks))
+    assert observed.room_refused is refused
+
+
+@pytest.mark.parametrize("with_saver", (False, True))
+@pytest.mark.parametrize("same_host", (False, True))
+@pytest.mark.parametrize("expired", (False, True))
+async def test_failed_or_expired_attempts_do_not_hide_a_recheck(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+    cache: FakeCache,
+    with_saver: bool,
+    same_host: bool,
+    expired: bool,
+) -> None:
+    await run_on(http, cache, "home", "first", "check", None, saves=with_saver)
+    since = datetime.now(UTC)
+    await submit_text(http, batch_text(["repeat"], theories={"repeat": "check"}))
+    first = await claim_on(http, "away" if same_host else "home")
+    assert (await complete(http, first["attempt_token"], result("repeat", "failed", "unavailable"))).is_success
+    last = await claim_on(http, "home" if same_host else "away")
+    if expired:
+        coordinator.settings.max_attempts = 1
+        await expire(coordinator, UUID(last["attempt_token"]))
+        await coordinator.expire_leases()
+    else:
+        await complete_built(http, cache, last["attempt_token"], "repeat")
+    counts = (await summary(http, since)).json()
+    assert counts["checks"] == counts["rechecks"] == 1
+    assert counts["no_saved_state"] == int(not with_saver)
+    assert counts["hits"] == int(with_saver and same_host)
+    assert sum(counts["misses"].values()) == int(with_saver and not same_host)
+    if expired and with_saver and not same_host:
+        assert counts["misses"] == {"no_result": 1}
+
+
+async def test_report_counts_a_peer_completion_separately(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+    cache: FakeCache,
+) -> None:
+    since = datetime.now(UTC)
+    await submit(http, ["a"])
+    owner = await claim_named(http, "a")
+    await submit(http, ["a"])
+    await complete_built(http, cache, owner, "a")
+    counts = (await summary(http, since)).json()
+    assert counts["checks"] == 2 and counts["satisfied_by_peer"] == 1
+    assert counts["rechecks"] == counts["hits"] == 0 and not counts["misses"]
+
+
+async def test_release_record_is_committed_before_the_peer_wake(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ahead = UUID(await submit(http, ["a"]))
+    token = await claim_named(http, "a")
+    ready_peer = UUID(await submit(http, ["a"]))
+    observed = []
+
+    async def peers(batch_id: UUID, action: sa.Row) -> list:
+        assert batch_id == ahead
+        async with coordinator.engine.connect() as conn:
+            observed.append(
+                await conn.scalar(
+                    sa.text("SELECT released_at FROM build_releases WHERE batch_id = :id AND input_key = :key"),
+                    {"id": batch_id, "key": action.input_key},
+                )
+            )
+        return []
+
+    monkeypatch.setattr(coordinator, "_peers", peers)
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(sa.text("SELECT id FROM batches WHERE id = :id FOR UPDATE"), {"id": ready_peer})
+        assert (await complete(http, token, result("a", "failed", "proof"))).is_success
+    assert len(observed) == 1 and observed[0] is not None
+
+
+@pytest.mark.parametrize(
+    ("timing", "expected"),
+    (("parse:1", "none"), ("resdepsn:1", "deps"), ("resfpn:1,resctxn:1", "failed_prefix")),
+)
+async def test_attempt_records_the_resume_kind(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+    cache: FakeCache,
+    timing: str,
+    expected: str,
+) -> None:
+    await submit(http, ["a"])
+    token = await claim_named(http, "a")
+    cache.keys.add(ac_key("a"))
+    assert (await complete(http, token, result("a", "built", phase_ms=timing))).is_success
+    assert (await attempts(coordinator))[UUID(token)].resume_kind == expected
+
+
+async def test_simultaneous_lease_endings_do_not_take_each_others_batch_locks(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+) -> None:
+    await submit(http, ["a", "b"], [("b", "a")])
+    await submit(http, ["b", "a"], [("a", "b")])
+    first, second = sorted([await claim(http), await claim(http)], key=lambda row: row["theory"])
+    async with asyncio.timeout(5):
+        one, two = await asyncio.gather(
+            complete(http, first["attempt_token"], result("a", "failed", "proof")),
+            complete(http, second["attempt_token"], result("b", "failed", "proof")),
+        )
+    assert one.is_success and two.is_success
+    async with coordinator.engine.connect() as conn:
+        assert await conn.scalar(sa.text("SELECT count(*) FROM build_releases")) == 2
+
+
+async def test_saver_before_eviction_is_kept_until_the_second_attempt_saves(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+    cache: FakeCache,
+) -> None:
+    coordinator.settings.locality = False
+    await run_on(http, cache, "home", "first", "parent", None, saves=False)
+    await submit(http, ["parent", "child"], [("child", "parent")])
+    original = await claim_on(http, "home")
+    cache.keys.add(ac_key("parent"))
+    saving = result("parent", "built", checkpoint_target="true")
+    assert (await complete(http, original["attempt_token"], saving)).is_success
+    child = await claim_named(http, "child")
+    cache.keys.discard(ac_key("parent"))
+    assert (
+        await complete(http, child, result("child", "failed", "input-missing", missing=f"theory {input_key('parent')}"))
+    ).is_success
+
+    since = datetime.now(UTC)
+    await submit_text(http, batch_text(["repeat"], theories={"repeat": "parent"}), params={"priority": 2})
+    checked = await claim_on(http, "home")
+    assert checked["theory"] == "pkg:parent"
+    await complete_built(http, cache, checked["attempt_token"], "repeat")
+    assert (await summary(http, since)).json()["hits"] == 1
+
+    rerun = await claim_on(http, "away")
+    cache.keys.add(ac_key("parent"))
+    assert (await complete(http, rerun["attempt_token"], saving)).is_success
+    history = await attempts(coordinator)
+    assert history[UUID(original["attempt_token"])].host == "home"
+    assert history[UUID(rerun["attempt_token"])].host == "away"
+    assert history[UUID(original["attempt_token"])].saved and history[UUID(rerun["attempt_token"])].saved
+
+
+async def test_export_entrypoint_writes_json_lines(http: httpx.AsyncClient, coordinator: Coordinator) -> None:
+    batch = await submit(http, ["a"])
+    root = Path(__file__).resolve().parents[1]
+    command = await asyncio.create_subprocess_exec(
+        "sh",
+        str(root / "entrypoint.sh"),
+        "export-attempts",
+        "--since",
+        NOW.isoformat(),
+        "--until",
+        datetime.now(UTC).isoformat(),
+        cwd=root,
+        env={
+            **os.environ,
+            "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
+            "REMOTE_EXEC_DATABASE_URL": coordinator.engine.url.render_as_string(hide_password=False),
+        },
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await command.communicate()
+    assert command.returncode == 0, err.decode()
+    rows = [json.loads(line) for line in out.splitlines()]
+    assert rows[0]["id"] == batch
+    assert [row["type"] for row in rows] == ["batch", "action", "action_event"]
