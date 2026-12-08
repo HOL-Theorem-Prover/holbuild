@@ -1405,12 +1405,19 @@ a replica. An `observation_gap` row identifies the affected attempt and
 why its history is incomplete, including an outline reported during an
 earlier overlap while that lease still lives. Exact replay requires a
 certified interval and complete records for the affected batches and
-attempts.
+attempts. Use an observation window after every serving coordinator has
+been confirmed to run a version with attempt recording. Older versions
+leave no process epoch during a rolling upgrade or rollback.
 
 The `saving_seed` gives the newest pre-window save for a theory and
 checkout. The `check_seed` supplies the previous check outside the
 exported batches. Its source is either a lease handout or a check that
 finished by reusing a peer's result.
+
+Replay takes its memory readings from the exported records. A batch
+that finished before the window can have a recent reading used by the
+live summary but absent from the export. Replay counts a check without
+a usable reading as `no_evidence`.
 
 `GET /v1/checks/summary?since=<timestamp>&until=<timestamp>` uses the client
 token. It reports aggregate check, locality and shadow counts and wait

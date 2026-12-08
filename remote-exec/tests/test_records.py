@@ -1008,21 +1008,28 @@ async def test_attempt_records_the_resume_kind(
     assert (await attempts(coordinator))[UUID(token)].resume_kind == expected
 
 
-async def test_simultaneous_lease_endings_do_not_take_each_others_batch_locks(
+@pytest.mark.parametrize(("ending", "other"), (("a", "b"), ("b", "a")))
+async def test_a_lease_end_commits_while_the_other_leases_batch_is_locked(
     http: httpx.AsyncClient,
     coordinator: Coordinator,
+    ending: str,
+    other: str,
 ) -> None:
-    await submit(http, ["a", "b"], [("b", "a")])
-    await submit(http, ["b", "a"], [("a", "b")])
-    first, second = sorted([await claim(http), await claim(http)], key=lambda row: row["theory"])
-    async with asyncio.timeout(5):
-        one, two = await asyncio.gather(
-            complete(http, first["attempt_token"], result("a", "failed", "proof")),
-            complete(http, second["attempt_token"], result("b", "failed", "proof")),
-        )
-    assert one.is_success and two.is_success
-    async with coordinator.engine.connect() as conn:
-        assert await conn.scalar(sa.text("SELECT count(*) FROM build_releases")) == 2
+    owner = UUID(await submit(http, [ending, other], [(other, ending)]))
+    peer = UUID(await submit(http, [other, ending], [(ending, other)]))
+    leases = await claim_all(http, 2)
+    async with asyncio.timeout(5), coordinator.engine.begin() as hold:
+        await hold.execute(sa.text("SELECT id FROM batches WHERE id = :id FOR UPDATE"), {"id": peer})
+        completion = await complete(http, leases[ending], result(ending, "failed", "proof"))
+        assert completion.is_success, completion.text
+        async with coordinator.engine.connect() as observer:
+            assert (
+                await observer.scalar(
+                    sa.text("SELECT released_at FROM build_releases WHERE batch_id = :id AND input_key = :key"),
+                    {"id": owner, "key": input_key(ending)},
+                )
+                is not None
+            )
 
 
 async def test_saver_before_eviction_is_kept_until_the_second_attempt_saves(
