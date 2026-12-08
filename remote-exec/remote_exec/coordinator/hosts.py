@@ -58,7 +58,7 @@ class RoomAdmission:
 
 
 class HostTracker:
-    def __init__(self, checks_above_base_per_32: int = 2) -> None:
+    def __init__(self, checks_above_base_per_32: int = 3) -> None:
         self.reports: dict[str, tuple[datetime, HostReport]] = {}
         self.workers: dict[str, dict[str, WorkerSighting]] = {}
         self.check_workers: dict[str, dict[str, WorkerSighting]] = {}
