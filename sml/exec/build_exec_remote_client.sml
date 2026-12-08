@@ -25,10 +25,7 @@ fun action_failure_spans policy (action : Base.theory_action) : failure_spans =
       handle Base.Error _ => {source_boundaries = NONE, termination_diagnostics = []}
   in
     {source_text = source_text,
-     boundaries =
-       case source_boundaries of
-           SOME {boundaries, ...} => boundaries
-         | NONE => [],
+     boundaries = Option.getOpt (Option.map #boundaries source_boundaries, []),
      terminations = termination_diagnostics}
   end
 
