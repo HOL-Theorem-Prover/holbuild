@@ -1294,6 +1294,13 @@ Migration `0017` builds an index on `leases(worker)` concurrently for idle
 claims and heartbeats. To start an older image whose migration command
 predates `0017`, run `alembic downgrade 0016` with the new image first.
 
+Migration `0019` adds the table `batch_blobs`, small files a client sends
+inline with a batch, deleted with their batch, and nullable
+`actions.display_failure`, `actions.display_log` and `actions.display_timings`,
+a running action's early failure report. Like `0016`, it ships in an image of
+its own, ahead of the coordinator that uses it. To start an image predating
+`0019`, run `alembic downgrade 0018` with this image first.
+
 ## Local test fleet
 
 `local-fleet` runs a command against a private fleet built from one holbuild
