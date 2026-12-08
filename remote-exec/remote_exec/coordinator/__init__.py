@@ -1003,7 +1003,7 @@ class Coordinator:
                 batch = (
                     await conn.execute(
                         sa.text(
-                            "SELECT ahead_cap, max_heap_mb FROM batches WHERE id = :id AND state = 'running' FOR UPDATE"
+                            "SELECT ahead_cap, max_heap_mb FROM batches WHERE id = :id AND state = 'running' FOR NO KEY UPDATE"
                         ),
                         {"id": batch_id},
                     )
@@ -2201,7 +2201,7 @@ class Coordinator:
         ``HostTracker.leases`` is: a restart forgets it, and the action counts against the cap again until it ends. A stale
         token records nothing: its heartbeat stops the action."""
         async with self.engine.begin() as conn:
-            live = await records.outlined(conn, token)
+            live = await records.outlined(conn, token, reported=token in self.outlined_tokens)
         if not live:
             return
         self.outlined_tokens[token] = None
@@ -2387,14 +2387,14 @@ class Coordinator:
             if refund == "unavailable":
                 counted = "interruption"
             start = result.start_memory
-            await records.close_attempts(conn, [token], records.AttemptEnd(
+            ended = await records.close_attempts(conn, [token], records.AttemptEnd(
                 failure or result.status, counted, left_state, saved=action.action_class == "build" and saved_state(result),
                 resume=resume_kind(result),
                 start_at=None if start is None else arrived - timedelta(seconds=start.age_seconds),
                 start_available=None if start is None else start.mem_available,
             ), release=False)
             if not built and action.action_class == "build":
-                await records.release_keys(conn, [records.BuildRelease(batch_id, action.input_key, action.spec_sha256)])
+                await records.release_keys(conn, [records.BuildRelease(batch_id, action.input_key, action.spec_sha256)], ended)
         if action.action_class == "run":
             self._runs_changed()  # a run slot came free, or the run is ready again
         self._log_memory(
@@ -2775,11 +2775,13 @@ class Coordinator:
                 else:
                     await self._retry(conn, batch_id, lease.input_key, ahead_batch=action.ahead_batch)
             outcome = "give_back" if given_back else "unheld" if unheld else "expired"
-            await records.close_attempts(conn, [token], records.AttemptEnd(
+            ended = await records.close_attempts(conn, [token], records.AttemptEnd(
                 outcome, counted, left_state, expired=expired_at,
             ), release=False)
             if action.action_class == "build":
-                await records.release_keys(conn, [records.BuildRelease(batch_id, action.input_key, action.spec_sha256)], expired_at)
+                await records.release_keys(
+                    conn, [records.BuildRelease(batch_id, action.input_key, action.spec_sha256)], expired_at or ended,
+                )
         # After the commit, so the claims woken see the slots of the cap this freed.
         if action.action_class == "run":
             self._runs_changed()
@@ -2862,6 +2864,9 @@ class Coordinator:
             await conn.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
             async with conn.begin():
                 return await summarize(conn, since, until)
+
+    def record_startup(self) -> None:
+        self.hosts.spans.record_startup(self.clock())
 
     async def flush_spans(self, *, stopping: bool = False) -> None:
         if stopping:
@@ -3149,7 +3154,7 @@ class Coordinator:
         async with self.engine.begin() as conn:
             batch = (
                 await conn.execute(
-                    sa.text("SELECT state, ahead_cap FROM batches WHERE id = :id FOR UPDATE"), {"id": batch_id}
+                    sa.text("SELECT state, ahead_cap FROM batches WHERE id = :id FOR NO KEY UPDATE"), {"id": batch_id}
                 )
             ).first()
             if batch is None or batch.state != "running":
@@ -3415,6 +3420,7 @@ class Coordinator:
 
     async def _record_revocations(
         self, conn: AsyncConnection, batch_id: UUID, rows: sa.MappingResult, state: str, counted: records.Counted,
+        *, cancelled: tuple[str, ...] = (),
     ) -> None:
         revoked = [records.LeaseRevocation.model_validate(row) for row in rows]
         leased = [row for row in revoked if row.attempt_token is not None]
@@ -3422,21 +3428,23 @@ class Coordinator:
         releases = {
             records.BuildRelease(batch_id, row.input_key, row.spec_sha256) for row in leased if row.action_class == "build"
         }
-        await records.close_attempts(conn, tokens, records.AttemptEnd("revoked", counted, state), release=False)
-        await records.release_keys(conn, list(releases))
-        await records.queue_changes(conn, batch_id, "revoked", [
-            records.QueueChange(row.input_key, state, token=row.attempt_token) for row in revoked
-        ])
+        ended = await records.close_attempts(conn, tokens, records.AttemptEnd("revoked", counted, state), release=False)
+        await records.release_keys(conn, list(releases), ended)
+        changed = {row.input_key: records.QueueChange(row.input_key, state, token=row.attempt_token) for row in revoked}
+        for key in cancelled:
+            changed.setdefault(key, records.QueueChange(key, state))
+        await records.queue_changes(conn, batch_id, "revoked", list(changed.values()))
         self.hosts.mark_revoked(tokens)
         self._forget_outlined(tokens)
 
     async def _lock_batch(self, conn: AsyncConnection, batch_id: UUID, *, shared: bool = False) -> str | None:
         """The batch's state, its row locked to the end of the transaction; ``shared`` lets other shared holders in,
-        and only them."""
+        and only them. The exclusive lock allows the lease's foreign-key check on the batch while a writer
+        waits for the action. Batch identities are immutable."""
         statement = (
             sa.text("SELECT state FROM batches WHERE id = :id FOR SHARE")
             if shared
-            else sa.text("SELECT state FROM batches WHERE id = :id FOR UPDATE")
+            else sa.text("SELECT state FROM batches WHERE id = :id FOR NO KEY UPDATE")
         )
         return await conn.scalar(statement, {"id": batch_id})
 
@@ -3506,8 +3514,10 @@ class Coordinator:
     async def _cancel_unfinished(self, conn: AsyncConnection, batch_id: UUID) -> None:
         """Cancel the batch's unfinished actions and revoke their leases: expired, they free the key for another
         batch and stop the heartbeats, and ``complete`` takes only the log of the action stopped."""
-        rows = (await conn.execute(sql.CANCEL_UNFINISHED, {"id": batch_id})).mappings()
-        await self._record_revocations(conn, batch_id, rows, "cancelled", "attempt")
+        cancelled = tuple(await conn.scalars(sql.CANCEL_UNFINISHED, {"id": batch_id}))
+        # A grant we waited for on the action may have committed since that statement's snapshot.
+        rows = (await conn.execute(sql.REVOKE_BATCH_LEASES, {"id": batch_id})).mappings()
+        await self._record_revocations(conn, batch_id, rows, "cancelled", "attempt", cancelled=cancelled)
 
     def _demotes(self, action: sa.Row[Any], result: Result) -> bool:
         """Whether the peak of a build's result may lower its theory's peak hint below the high tier (see

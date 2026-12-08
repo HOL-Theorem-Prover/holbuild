@@ -92,6 +92,8 @@ attempt_claim_read = sa.column("claim_read_at", ts)
 attempt_claim_mem = sa.column("claim_mem_available", number)
 attempt_start_read = sa.column("start_read_at", ts)
 attempt_start_mem = sa.column("start_mem_available", number)
+attempt_prior = sa.column("prior_saver", string)
+attempt_workers = sa.column("host_workers", integer)
 attempts = sa.table(
     "attempts",
     attempt_token,
@@ -123,9 +125,9 @@ attempts = sa.table(
     sa.column("resume_kind", string),
     sa.column("published_ok", boolean),
     sa.column("target", string),
-    sa.column("prior_saver", string),
+    attempt_prior,
     sa.column("dispatch", string),
-    sa.column("host_workers", integer),
+    attempt_workers,
     sa.column("host_children", integer),
     sa.column("host_checks", integer),
     sa.column("room_refused", boolean),
@@ -158,6 +160,8 @@ span_end = sa.column("ended_at", ts)
 span_host = sa.column("host", string)
 span_worker = sa.column("worker", string)
 span_state = sa.column("state", string)
+span_kind = sa.column("kind", string)
+COORDINATOR_START = "started"
 fleet_spans = sa.table(
     "fleet_spans",
     span_host,
@@ -166,7 +170,7 @@ fleet_spans = sa.table(
     span_start,
     span_end,
     sa.column("tiers", tiers),
-    sa.column("kind", string),
+    span_kind,
     sa.column("rank", integer),
 )
 
@@ -303,7 +307,7 @@ def grant_statement(grant: Grant, lease_seconds: int) -> Insert:
             kind="ordinary",
             rank=reading.rank,
             ready_at=claimable(grant),
-            leased_at=sa.func.now(),
+            leased_at=sa.func.clock_timestamp(),
             claim_read_at=None if reading.available is None else reading.at,
             claim_mem_available=reading.available,
             host_workers=None if room is None else room.workers,
@@ -332,12 +336,12 @@ class AttemptEnd:
     start_available: int | None = None
 
 
-def end_statement(tokens: list[UUID], end: AttemptEnd, *, release: bool) -> Insert | Update:
-    closed = (
+def end_statement(tokens: list[UUID], end: AttemptEnd) -> Update:
+    return (
         attempts.update()
         .where(attempt_token.in_(tokens), attempt_end.is_(None))
         .values(
-            ended_at=sa.func.now(),
+            ended_at=sa.func.statement_timestamp(),
             outcome=end.outcome,
             counted=end.counted,
             left_state=end.state,
@@ -348,15 +352,25 @@ def end_statement(tokens: list[UUID], end: AttemptEnd, *, release: bool) -> Inse
             start_mem_available=end.start_available,
         )
     )
-    if not release:
-        return closed
-    rows = closed.returning(attempt_key, attempt_spec, attempt_batch, attempt_class).cte("closed")
-    # Group by lease identity in case a batch's still-present leases include a previously revoked token.
+
+
+def release_ended_statement(tokens: list[UUID], end: AttemptEnd) -> Insert:
+    rows = (
+        end_statement(tokens, end)
+        .returning(
+            attempt_key,
+            attempt_spec,
+            attempt_batch,
+            attempt_class,
+            attempt_end,
+        )
+        .cte("closed")
+    )
     key = sa.column("action_key", string)
     spec = sa.column("spec_sha256", string)
     batch = sa.column("batch_id", uuid)
     from_closed = (
-        sa.select(key, spec, batch, sa.func.coalesce(sa.literal(end.expired, ts), sa.func.now()))
+        sa.select(key, spec, batch, sa.func.coalesce(sa.literal(end.expired, ts), sa.column("ended_at", ts)))
         .select_from(rows)
         .where(sa.column("class", string) == "build")
         .distinct()
@@ -365,15 +379,23 @@ def end_statement(tokens: list[UUID], end: AttemptEnd, *, release: bool) -> Inse
     write = insert(build_releases).from_select([release_key, release_spec, release_batch, release_at], from_closed)
     return write.on_conflict_do_update(
         index_elements=[release_key, release_spec, release_batch],
-        set_={
-            "released_at": sa.func.greatest(release_at, sa.func.coalesce(sa.literal(end.expired, ts), sa.func.now()))
-        },
+        set_={"released_at": sa.func.greatest(release_at, write.excluded.released_at)},
     )
 
 
-async def close_attempts(conn: AsyncConnection, tokens: list[UUID], end: AttemptEnd, *, release: bool) -> None:
-    if tokens:
-        await conn.execute(end_statement(tokens, end, release=release))
+async def close_attempts(
+    conn: AsyncConnection,
+    tokens: list[UUID],
+    end: AttemptEnd,
+    *,
+    release: bool,
+) -> datetime | None:
+    if not tokens:
+        return None
+    if release:
+        await conn.execute(release_ended_statement(tokens, end))
+        return None
+    return await conn.scalar(end_statement(tokens, end).returning(attempt_end))
 
 
 async def published(conn: AsyncConnection, token: UUID, *, ok: bool) -> None:
@@ -387,15 +409,33 @@ async def published(conn: AsyncConnection, token: UUID, *, ok: bool) -> None:
     )
 
 
-async def outlined(conn: AsyncConnection, token: UUID) -> bool:
-    live = sa.select(lease_token).where(lease_token == token, lease_expiry > sa.func.now())
+def outline_statement(token: UUID, *, reported: bool) -> sa.Select[tuple[UUID]]:
+    live = sa.select(lease_token).where(lease_token == token, lease_expiry > sa.func.now()).cte("live")
     stamped = (
         attempts.update()
-        .where(attempt_token.in_(live), attempt_outline.is_(None))
+        .where(attempt_token.in_(sa.select(live.c.attempt_token)), attempt_outline.is_(None))
         .values(outlined_at=sa.func.now())
         .cte("stamped")
     )
-    return await conn.scalar(live.add_cte(stamped)) is not None
+    statement = sa.select(live.c.attempt_token).add_cte(stamped)
+    if reported:
+        return statement
+    # After restart a lease can publish its outline again. Keep the first stamp and record the new observation.
+    outlined_again = (
+        action_events.insert()
+        .from_select(
+            ["batch_id", "action_key", "at", "kind", "left_state", "attempt_token"],
+            sa.select(
+                attempt_batch, attempt_key, sa.func.now(), sa.literal("outlined"), sa.literal("running"), attempt_token
+            ).where(attempt_token.in_(sa.select(live.c.attempt_token)), attempt_outline.is_not(None)),
+        )
+        .cte("outlined_again")
+    )
+    return statement.add_cte(outlined_again)
+
+
+async def outlined(conn: AsyncConnection, token: UUID, *, reported: bool) -> bool:
+    return await conn.scalar(outline_statement(token, reported=reported)) is not None
 
 
 class LeaseRevocation(BaseModel):
@@ -509,12 +549,13 @@ class FleetSpan:
     state: str
     started: datetime
     ended: datetime | None = None
+    kind: str = "ordinary"
 
 
 async def write_spans(conn: AsyncConnection, opened: list[FleetSpan], closed: list[FleetSpan]) -> None:
     if opened:
         await conn.execute(
-            fleet_spans.insert().values(kind="ordinary"),
+            fleet_spans.insert(),
             [
                 {
                     "host": entry.host,
@@ -522,6 +563,7 @@ async def write_spans(conn: AsyncConnection, opened: list[FleetSpan], closed: li
                     "tiers": entry.tiers,
                     "rank": entry.rank,
                     "state": entry.state,
+                    "kind": entry.kind,
                     "started_at": entry.started,
                     "ended_at": entry.ended,
                 }

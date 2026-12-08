@@ -135,11 +135,12 @@ def totals(since: datetime, until: datetime) -> sa.Select[tuple[int, int, int]]:
             r.event_at <= until,
         )
     )
+    leased = sa.exists(sa.select(r.attempt_token).where(r.attempt_batch == r.batch_id, r.attempt_leased <= until))
     return (
         sa.select(
             sa.func.count().label("checks"),
             sa.func.count().filter(r.batch_mark == "shape").label("shape_checks"),
-            sa.func.count().filter(peer).label("satisfied_by_peer"),
+            sa.func.count().filter(peer, ~leased).label("satisfied_by_peer"),
         )
         .select_from(r.batches)
         .where(submitted_checks(since, until))
@@ -154,7 +155,7 @@ class HostReading(BaseModel):
 
 
 def host_readings(since: datetime, until: datetime) -> sa.CompoundSelect[tuple[str, datetime, int, int]]:
-    workers = sa.column("host_workers", r.integer)
+    workers = r.attempt_workers
     begin = since - 2 * MEMORY_WINDOW
     claim = sa.select(
         r.attempt_host,
@@ -176,17 +177,34 @@ class MemoryGrant(BaseModel):
     prior_saver: str
     leased_at: datetime
     ended_at: datetime | None
+    seed_workers: int | None
 
 
-def memory_grants(since: datetime, until: datetime) -> sa.Select[tuple[UUID, str, datetime, datetime]]:
-    prior = sa.column("prior_saver", r.string)
+def memory_grants(since: datetime, until: datetime) -> sa.Select[tuple[UUID, str, datetime, datetime, int]]:
+    begin = since - MEMORY_WINDOW
+    earlier = r.attempts.alias("earlier")
+    earlier_lease = alias_column(earlier, r.attempt_leased)
+    earlier_workers = alias_column(earlier, r.attempt_workers)
+    host_size = (
+        sa.select(earlier_workers)
+        .where(
+            alias_column(earlier, r.attempt_host) == r.attempt_prior,
+            earlier_lease <= begin,
+            earlier_workers.is_not(None),
+        )
+        .order_by(earlier_lease.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    seed_workers = sa.case((r.attempt_leased < begin, host_size)).label("seed_workers")
     return (
-        sa.select(r.attempt_token, prior, r.attempt_leased, r.attempt_end)
+        sa.select(r.attempt_token, r.attempt_prior, r.attempt_leased, r.attempt_end, seed_workers)
         .select_from(r.batches.join(r.attempts, r.attempt_batch == r.batch_id))
         .where(
             r.batch_mark.is_not(None),
-            r.attempt_leased.between(since - MEMORY_WINDOW, until),
-            prior.is_not(None),
+            r.attempt_leased <= until,
+            sa.or_(r.attempt_leased >= begin, r.attempt_end > begin, r.attempt_end.is_(None)),
+            r.attempt_prior.is_not(None),
         )
         .order_by(r.attempt_leased, r.attempt_token)
     )
@@ -278,7 +296,7 @@ def judged_checks(
 
 
 def room_counts(since: datetime, until: datetime) -> sa.Select[tuple[int, int, int]]:
-    workers = sa.column("host_workers", r.integer)
+    workers = r.attempt_workers
     refused = sa.column("room_refused", r.boolean)
     return (
         sa.select(
@@ -316,6 +334,9 @@ class HostStarts:
     recent: deque[datetime] = field(default_factory=deque)
     running: list[datetime] = field(default_factory=list)
 
+    def occupy(self, row: MemoryGrant) -> None:
+        heapq.heappush(self.running, row.ended_at or datetime.max.replace(tzinfo=row.leased_at.tzinfo))
+
     def evaluate(self, row: MemoryGrant, reading: HostReading | None) -> MemoryDecision:
         at = row.leased_at
         while self.recent and self.recent[0] < at - MEMORY_WINDOW:
@@ -327,12 +348,13 @@ class HostStarts:
         workers = 0 if reading is None else reading.workers or 0
         if decision == "pass" and len(self.running) < workers // 16:
             self.recent.append(at)
-            heapq.heappush(self.running, row.ended_at or datetime.max.replace(tzinfo=at.tzinfo))
+            self.occupy(row)
         return decision
 
 
 class Observation:
-    def __init__(self, checks: CheckCounts) -> None:
+    def __init__(self, checks: CheckCounts, since: datetime) -> None:
+        self.begin = since - MEMORY_WINDOW
         self.summary = CheckSummary(checks.checks, checks.shape_checks, checks.satisfied_by_peer)
         self.starts: defaultdict[str, HostStarts] = defaultdict(HostStarts)
         self.readings: defaultdict[str, list[HostReading]] = defaultdict(list)
@@ -341,11 +363,16 @@ class Observation:
         self.recheck: list[float] = []
 
     def observe_grant(self, row: MemoryGrant) -> None:
+        slots = self.starts[row.prior_saver]
+        if row.leased_at < self.begin:
+            if row.seed_workers is not None and len(slots.running) < row.seed_workers // 16:
+                slots.occupy(row)
+            return
         samples = self.readings[row.prior_saver]
         index = bisect_right(samples, row.leased_at, key=lambda sample: sample.read_at)
         reading = samples[index - 1] if index else None
         workers = 0 if reading is None else reading.workers or 0
-        decision = self.starts[row.prior_saver].evaluate(row, reading)
+        decision = slots.evaluate(row, reading)
         self.memory[row.attempt_token] = workers, decision
 
     def observe(self, row: CheckRow) -> None:
@@ -371,7 +398,7 @@ class Observation:
 
 async def summarize(conn: AsyncConnection, since: datetime, until: datetime) -> CheckSummary:
     total = CheckCounts.model_validate((await conn.execute(totals(since, until))).mappings().one())
-    observation = Observation(total)
+    observation = Observation(total, since)
     async for reading in read_rows(conn, host_readings(since, until), HostReading):
         observation.readings[reading.host].append(reading)
     async for grant in read_rows(conn, memory_grants(since, until), MemoryGrant):

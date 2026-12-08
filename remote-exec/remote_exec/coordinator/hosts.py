@@ -193,7 +193,7 @@ class HostTracker:
 
     def quarantined_workers(self, clock: Callable[[], datetime]) -> tuple[int, int]:
         """Leased workers still count toward capacity for their running actions."""
-        busy = {(lease.host, lease.worker) for token, lease in self.leases.items() if token not in self.revoked}
+        busy = {(lease.host, lease.worker) for lease in self.leases.values()}
         warm = burst = 0
         for host_id, workers in self.workers.items():
             if self.quarantine(host_id, clock) is not None:

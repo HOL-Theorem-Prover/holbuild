@@ -177,13 +177,14 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
 
         async def spans_forever() -> None:
             while True:
-                await asyncio.sleep(5)
                 try:
                     await coordinator.flush_spans()
                 except Exception as error:
                     exit_on_auth_failure(error)
                     logger.exception("fleet span flush failed")
+                await asyncio.sleep(5)
 
+        coordinator.record_startup()
         sweeper = asyncio.create_task(sweep_forever())
         spans = asyncio.create_task(spans_forever())
         summarizer = asyncio.create_task(summarize_forever())

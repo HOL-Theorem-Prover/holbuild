@@ -12,6 +12,7 @@ from uuid import UUID
 import httpx
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from helpers import (
     CLIENT,
@@ -337,19 +338,37 @@ def rebuild(rows: list[ExportRow], at: datetime) -> Queue:
             action.state = row.left_state
             action.attempts -= row.counted != "attempt"
             action.interruptions += row.counted == "interruption"
+    ahead_actions = {
+        (row.batch_id, row.action_key)
+        for row in leased
+        if row.leased_ahead and (row.ended_at is None or row.ended_at > at)
+    }
     for batch, child, parent in edges:
-        if actions[batch, child].state in ("ready", "waiting"):
+        if actions[batch, child].state in ("ready", "waiting") or (batch, child) in ahead_actions:
             actions[batch, child].parents += actions[batch, parent].state != "done"
     open_leases = {
         row.attempt_token
         for row in leased
         if (row.ended_at is None or row.ended_at > at) and (row.expired_at is None or row.expired_at > at)
     }
+    startup = max(
+        (
+            row.started_at
+            for row in rows
+            if isinstance(row, FleetSpanRow) and row.kind == "coordinator" and row.started_at <= at
+        ),
+        default=datetime.min.replace(tzinfo=UTC),
+    )
     outlines = {
         row.attempt_token
         for row in leased
-        if row.attempt_token in open_leases and row.outlined_at is not None and row.outlined_at <= at
+        if row.attempt_token in open_leases and row.outlined_at is not None and startup <= row.outlined_at <= at
     }
+    outlines.update(
+        row.attempt_token
+        for row in events
+        if row.kind == "outlined" and startup <= row.at <= at and row.attempt_token in open_leases
+    )
     return Queue(actions, open_leases, outlines, edges)
 
 
@@ -362,10 +381,12 @@ async def queue_at(coordinator: Coordinator) -> tuple[datetime, Queue]:
                 row.tier,
                 row.attempts,
                 row.interruptions,
-                row.remaining_deps if row.state in ("ready", "waiting") else 0,
+                row.remaining_deps
+                if row.state in ("ready", "waiting") or row.state == "running" and row.ahead == "ahead"
+                else 0,
             )
             for row in await conn.execute(
-                sa.text("SELECT batch_id,input_key,state,tier,attempts,interruptions,remaining_deps FROM actions")
+                sa.text("SELECT batch_id,input_key,state,tier,attempts,interruptions,remaining_deps,ahead FROM actions")
             )
         }
         live = set(await conn.scalars(sa.text("SELECT attempt_token FROM leases WHERE expires_at > now()")))
@@ -377,7 +398,12 @@ async def test_export_rebuilds_queue_between_cache_outline_and_expiry_transition
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
 ) -> None:
     since = datetime.now(UTC)
-    await submit(http, ["parent", "child", "independent"], [("child", "parent")], speculative_loading=2)
+    await submit(
+        http,
+        ["parent", "child", "grandchild", "independent"],
+        [("child", "parent"), ("grandchild", "child")],
+        speculative_loading=2,
+    )
     snapshots = [await queue_at(coordinator)]
     parent = await claim_named(http, "parent")
     independent = await claim_named(http, "independent")
@@ -385,6 +411,10 @@ async def test_export_rebuilds_queue_between_cache_outline_and_expiry_transition
     snapshots.append(await queue_at(coordinator))
     ahead = await claim(http, ahead=True)
     assert ahead["ahead_parents"]
+    await submit(http, ["run", "ready-run"], **{"class": "run"})
+    coordinator.settings.run_floor = 1
+    assert (await claim(http))["theory"] in {"pkg:run", "pkg:ready-run"}
+    in_flight = len(snapshots)
     snapshots.append(await queue_at(coordinator))
     await expire(coordinator, UUID(ahead["attempt_token"]))
     snapshots.append(await queue_at(coordinator))
@@ -406,14 +436,10 @@ async def test_export_rebuilds_queue_between_cache_outline_and_expiry_transition
     parent = await claim_named(http, "parent")
     await complete_built(http, cache, parent, "parent")
     snapshots.append(await queue_at(coordinator))
-    await submit(http, ["run"], **{"class": "run"})
-    coordinator.settings.run_floor = 1
-    await claim_named(http, "run")
-    snapshots.append(await queue_at(coordinator))
-
-    rows = await export(coordinator, since)
-    for at, live in snapshots:
-        assert rebuild(rows, at) == live
+    for start, expected in ((since, snapshots), (snapshots[in_flight][0], snapshots[in_flight:])):
+        rows = await export(coordinator, start)
+        for at, live in expected:
+            assert rebuild(rows, at) == live
 
 
 @pytest.mark.parametrize(("other_children", "checks", "refused"), [(31, 1, True), (30, 1, False), (30, 3, True)])
@@ -486,19 +512,27 @@ async def test_failed_or_expired_attempts_do_not_hide_a_recheck(
         assert counts["misses"] == {"no_result": 1}
 
 
+@pytest.mark.parametrize("already_leased", (False, True))
 async def test_report_counts_a_peer_completion_separately(
     http: httpx.AsyncClient,
-    coordinator: Coordinator,
     cache: FakeCache,
+    already_leased: bool,
 ) -> None:
     since = datetime.now(UTC)
-    await submit(http, ["a"])
-    owner = await claim_named(http, "a")
-    await submit(http, ["a"])
-    await complete_built(http, cache, owner, "a")
+    peer = await submit(http, ["a"])
+    first = await claim_named(http, "a") if already_leased else None
+    batch = await submit(http, ["a"], priority=1)
+    if first is not None:
+        assert (await complete(http, first, result("a", "failed", "declined"))).is_success
+    owner = await claim(http)
+    assert owner["batch_id"] == batch
+    await complete_built(http, cache, owner["attempt_token"], "a")
+    response = await http.get(f"/v1/batches/{peer}", headers=CLIENT)
+    assert response.json()["state"] == "done"
     counts = (await summary(http, since)).json()
-    assert counts["checks"] == 2 and counts["satisfied_by_peer"] == 1
-    assert counts["rechecks"] == counts["hits"] == 0 and not counts["misses"]
+    assert counts["checks"] == 2 and counts["satisfied_by_peer"] == int(not already_leased)
+    assert counts["rechecks"] == int(already_leased)
+    assert counts["hits"] == 0 and not counts["misses"]
 
 
 async def test_release_record_is_committed_before_the_peer_wake(
@@ -623,3 +657,131 @@ async def test_export_entrypoint_writes_json_lines(http: httpx.AsyncClient, coor
     rows = [json.loads(line) for line in out.splitlines()]
     assert rows[0]["id"] == batch
     assert [row["type"] for row in rows] == ["batch", "action", "action_event"]
+
+
+async def waiting_for_statement(conn: AsyncConnection, fragment: str) -> None:
+    while not await conn.scalar(
+        sa.text(
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() "
+            "AND wait_event_type = 'Lock' AND query LIKE :query AND pid <> pg_backend_pid())"
+        ),
+        {"query": f"%{fragment}%"},
+    ):
+        await asyncio.sleep(0.01)
+
+
+async def test_grant_can_commit_while_cancellation_waits_on_the_action(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+) -> None:
+    batch = await submit(http, ["a"])
+    async with asyncio.timeout(12), coordinator.engine.begin() as hold:
+        await hold.execute(sa.text("LOCK TABLE attempts IN SHARE MODE"))
+        grant = asyncio.create_task(claim(http))
+        cancel = None
+        try:
+            async with coordinator.engine.connect() as observer:
+                await observer.execution_options(isolation_level="AUTOCOMMIT")
+                await waiting_for_statement(observer, "INSERT INTO attempts")
+                cancel = asyncio.create_task(http.post(f"/v1/batches/{batch}/cancel", headers=CLIENT))
+                await waiting_for_statement(observer, "UPDATE actions SET state = 'cancelled'")
+            await hold.commit()
+            claimed, cancelled = await asyncio.gather(grant, cancel)
+            assert claimed is not None and cancelled.is_success
+        finally:
+            grant.cancel()
+            if cancel is not None:
+                cancel.cancel()
+    row = (await attempts(coordinator))[UUID(claimed["attempt_token"])]
+    assert row.outcome == "revoked" and row.left_state == "cancelled"
+
+
+async def test_quarantined_revoked_worker_still_has_a_child_until_cleanup(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+) -> None:
+    batch = await submit(http, ["a"])
+    granted = await claim(http, worker="w", host={"id": "h"}, also_claim=["high"])
+    coordinator.report_host(make_host_report("h", disk_free=1))
+    assert coordinator.hosts.quarantined_workers(coordinator.clock) == (0, 0)
+    assert (await http.post(f"/v1/batches/{batch}/cancel", headers=CLIENT)).is_success
+    assert coordinator.hosts.quarantined_workers(coordinator.clock) == (0, 0)
+    await expire(coordinator, UUID(granted["attempt_token"]), seconds=1000)
+    await coordinator.expire_leases()
+    assert coordinator.hosts.quarantined_workers(coordinator.clock) == (0, 1)
+
+
+async def test_memory_shadow_carries_occupied_slots_across_the_window(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+    cache: FakeCache,
+) -> None:
+    coordinator.settings.locality = False
+    await submit_text(http, batch_text(["first"], theories={"first": "check"}))
+    first = await claim(http, worker="w0", host={"id": "home"})
+    cache.keys.add(ac_key("first"))
+    assert (await complete(http, first["attempt_token"], result("first", "built", checkpoint_target="true"))).is_success
+    since = datetime.now(UTC) - timedelta(minutes=1)
+    reading = make_host_report("home", mem_available=8 * GIB)
+    coordinator.report_host(reading)
+    for i in range(16):
+        coordinator.report_worker("home", f"w{i}", ["standard"])
+    for i, name in enumerate(("occupied", "before", "after")):
+        await submit_text(http, batch_text([name], theories={name: "check"}))
+        assert await claim(http, worker=f"w{i}", host={"id": "home", "mem_available": 8 * GIB}) is not None
+    async with coordinator.engine.begin() as conn:
+        for name, shift in (("first", -70), ("occupied", -40), ("before", -5), ("after", 5)):
+            at = since + timedelta(seconds=shift)
+            await conn.execute(
+                sa.text(
+                    "UPDATE attempts SET leased_at = :at, claim_read_at = CASE WHEN claim_mem_available IS NOT NULL "
+                    "THEN CAST(:at AS timestamptz) END, ended_at = CASE WHEN ended_at IS NOT NULL "
+                    "THEN CAST(:end AS timestamptz) END WHERE action_key = :key"
+                ),
+                {"at": at, "end": at + timedelta(seconds=1), "key": input_key(name)},
+            )
+            await conn.execute(
+                sa.text(
+                    "UPDATE batches SET created_at = :at WHERE id = (SELECT batch_id FROM attempts WHERE action_key = :key)"
+                ),
+                {"at": at, "key": input_key(name)},
+            )
+    counts = (await summary(http, since)).json()
+    assert counts["checks"] == counts["rechecks"] == 1
+    assert counts["memory"]["16"] == {"passed": 1, "under_floor": 0, "starting_charges": 0, "no_evidence": 0}
+
+
+async def test_oversized_start_memory_is_a_bad_result(http: httpx.AsyncClient) -> None:
+    await submit(http, ["a"])
+    token = await claim_named(http, "a")
+    assert (await complete(http, token, result("a", "built", start_memory=f"{'9' * 4500},0"))).status_code == 400
+
+
+async def test_export_replays_a_coordinator_restart_with_an_open_outlined_lease(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+) -> None:
+    await submit(http, ["parent", "child"], [("child", "parent")], speculative_loading=2)
+    token = await claim_named(http, "parent")
+    assert (await http.post(f"/v1/work/{token}/outlined", headers=WORKER)).is_success
+    before, original = await queue_at(coordinator)
+    assert original.outlined == {UUID(token)}
+
+    restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    restarted.record_startup()
+    await restarted.flush_spans()
+    after, cleared = await queue_at(restarted)
+    assert cleared.leases == original.leases and not cleared.outlined
+
+    transport = httpx.ASGITransport(app=create_app(restarted, restarted.settings))
+    async with httpx.AsyncClient(transport=transport, base_url="http://coordinator.test") as new_http:
+        assert (await new_http.post(f"/v1/work/{token}/outlined", headers=WORKER)).is_success
+    again, restored = await queue_at(restarted)
+    assert restored == original
+
+    before_rows = await export(coordinator, before)
+    for at, live in ((before, original), (after, cleared), (again, restored)):
+        assert rebuild(before_rows, at) == live
+    after_rows = await export(coordinator, after)
+    assert rebuild(after_rows, after) == cleared
+    assert rebuild(after_rows, again) == restored

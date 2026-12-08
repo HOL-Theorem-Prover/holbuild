@@ -2471,7 +2471,7 @@ async def test_a_disconnected_claim_after_the_ahead_batch_lock_leases_nothing(
         return disconnected
 
     def before_execute(_: object, __: object, statement: str, *args: object) -> None:
-        if statement.startswith("SELECT ahead_cap, max_heap_mb") and "FOR UPDATE" in statement:
+        if statement.startswith("SELECT ahead_cap, max_heap_mb") and "FOR NO KEY UPDATE" in statement:
             acquiring.set()
 
     def unexpected_lease(*args: Any, **kwargs: Any) -> None:
@@ -2481,7 +2481,7 @@ async def test_a_disconnected_claim_after_the_ahead_batch_lock_leases_nothing(
     engine = coordinator.engine.sync_engine
     async with asyncio.TaskGroup() as claims, contextlib.AsyncExitStack() as listener:
         async with coordinator.engine.begin() as blocker:
-            await blocker.execute(sa.text("SELECT id FROM batches WHERE id = :id FOR UPDATE"), {"id": batch_id})
+            await blocker.execute(sa.text("SELECT id FROM batches WHERE id = :id FOR NO KEY UPDATE"), {"id": batch_id})
             listener.enter_context(sql_listener(engine, "before_cursor_execute", before_execute))
             waiting = claims.create_task(coordinator.claim(["standard"], "w", 30, gone, ahead=True))
             await asyncio.wait_for(acquiring.wait(), 5)

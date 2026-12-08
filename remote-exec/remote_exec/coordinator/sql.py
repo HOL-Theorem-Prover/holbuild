@@ -483,14 +483,19 @@ SELECT skipped.*, ended.attempt_token FROM skipped LEFT JOIN ended USING (input_
 
 
 CANCEL_UNFINISHED = sa.text("""
+UPDATE actions SET state = 'cancelled'
+WHERE batch_id = :id AND state IN ('waiting', 'ready', 'running')
+RETURNING input_key
+""")
+
+REVOKE_BATCH_LEASES = sa.text("""
 WITH ended AS (
     UPDATE leases SET expires_at = now() WHERE batch_id = :id AND expires_at > now()
 )
-UPDATE actions a SET state = 'cancelled'
-WHERE a.batch_id = :id AND a.state IN ('waiting', 'ready', 'running')
-RETURNING a.input_key, a.spec_sha256, a.class AS action_class, (
-    SELECT l.attempt_token FROM leases l WHERE l.batch_id = :id AND l.input_key = a.input_key
-) AS attempt_token
+SELECT l.input_key, l.attempt_token, a.spec_sha256, a.class AS action_class
+FROM leases l CROSS JOIN LATERAL (
+    SELECT spec_sha256, class FROM actions WHERE batch_id = l.batch_id AND input_key = l.input_key OFFSET 0
+) a WHERE l.batch_id = :id
 """)
 
 

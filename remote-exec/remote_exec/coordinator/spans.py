@@ -6,7 +6,7 @@ from typing import Literal
 
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from .records import FleetSpan, write_spans
+from .records import COORDINATOR_START, FleetSpan, write_spans
 
 WorkerState = Literal["waiting", "quiet", "gone"]
 
@@ -39,6 +39,9 @@ class FleetSpans:
             span = FleetSpan(host, worker, tiers, rank, state, now)
             self.active[key] = span
             self.opened.append(span)
+
+    def record_startup(self, now: datetime) -> None:
+        self.opened.append(FleetSpan("coordinator", None, None, 0, COORDINATOR_START, now, now, "coordinator"))
 
     def finish(self, now: datetime) -> None:
         self.closed.extend(replace(span, ended=now) for span in self.active.values())

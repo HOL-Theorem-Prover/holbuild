@@ -253,7 +253,7 @@ def parse_result(text: str) -> Result:
             age_seconds = float(age)
         except ValueError as error:
             raise FormatError("bad start-memory age") from error
-        if not (sep and available.isascii() and available.isdigit() and math.isfinite(age_seconds)
+        if not (sep and len(available) <= 19 and available.isascii() and available.isdigit() and math.isfinite(age_seconds)
                 and 0 <= age_seconds <= 1e9 and int(available) < 1 << 63):
             raise FormatError("bad start-memory reading")
         start_memory = StartMemory(int(available), age_seconds)

@@ -230,9 +230,21 @@ async def _export(conn: AsyncConnection, since: datetime, until: datetime) -> As
 
 
 def span_page(since: datetime, until: datetime) -> sa.Select[tuple[str, bool]]:
+    startup = (
+        sa.select(sa.func.max(r.span_start))
+        .where(r.span_kind == "coordinator", r.span_state == r.COORDINATOR_START, r.span_start < since)
+        .scalar_subquery()
+    )
     return (
         sa.select(r.fleet_spans, r.span_end.is_(None).label("cut"))
-        .where(r.span_start <= until, sa.or_(r.span_end.is_(None), r.span_end >= since))
+        .where(
+            r.span_start <= until,
+            sa.or_(
+                r.span_end.is_(None),
+                r.span_end >= since,
+                sa.and_(r.span_kind == "coordinator", r.span_start == startup),
+            ),
+        )
         .order_by(r.span_start, r.span_host, r.span_worker)
     )
 

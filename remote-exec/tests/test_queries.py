@@ -628,7 +628,7 @@ STATEMENTS = [
         lambda f: {"batch_id": f.fresh, "input_key": f.arrival.keys("running", "ahead")[0]},
         10_000,
     ),
-    Statement("SELECT state FROM batches WHERE id = :id FOR UPDATE", lambda f: {"id": f.fresh}, 100),
+    Statement("SELECT state FROM batches WHERE id = :id FOR NO KEY UPDATE", lambda f: {"id": f.fresh}, 100),
     Statement("SELECT state FROM batches WHERE id = :id FOR SHARE", lambda f: {"id": f.fresh}, 100),
     Statement("SELECT fail_fast FROM batches", lambda f: {"id": f.fresh}, 100),
     Statement(
@@ -641,7 +641,8 @@ STATEMENTS = [
         lambda f: {"id": f.fresh, "state": "failed", "failure": "x"},
         100,
     ),
-    Statement(sql.CANCEL_UNFINISHED, lambda f: {"id": f.fresh}, 20_000),
+    Statement(sql.CANCEL_UNFINISHED, lambda f: {"id": f.fresh}, 10_000),
+    Statement(sql.REVOKE_BATCH_LEASES, lambda f: {"id": f.fresh}, 5_000),
     Statement(sql.REFRESH_REQUEUED_CHILDREN, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("running")[:1]}, 14_000),
     # deadline
     Statement("SELECT EXISTS (SELECT 1 FROM leases WHERE batch_id = :id)", lambda f: {"id": f.fresh}, 100),
@@ -807,8 +808,10 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
     statements = [
         r.lease_action(batch, grant.key, grant.worker, ahead=False),
         r.grant_statement(grant, 60),
-        r.end_statement([token], r.AttemptEnd("proof", "attempt", "failed"), release=False),
-        r.end_statement([ids[-1]], r.AttemptEnd("expired", "attempt", "waiting"), release=True),
+        r.outline_statement(token, reported=False),
+        r.outline_statement(token, reported=False),
+        r.end_statement([token], r.AttemptEnd("proof", "attempt", "failed")).returning(r.attempt_end),
+        r.release_ended_statement([ids[-1]], r.AttemptEnd("expired", "attempt", "waiting")),
         r.release_statement(until).values(batch_id=batch, input_key=grant.key, spec_sha256=grant.spec),
         r.action_events.insert().values(batch_id=batch, action_key=input_key("grant"), at=until, kind="ready", left_state="ready"),
         page, export.action_page(ids), export.edge_page(ids), export.event_page(ids), export.attempt_page(ids),
