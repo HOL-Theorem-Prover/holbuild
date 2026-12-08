@@ -41,7 +41,7 @@ class CheckRow(BaseModel):
     dispatch: str | None
     ready_at: datetime | None
     leased_at: datetime
-    ended_at: datetime | None
+    finished: bool
     ran: bool
     covered: bool
     saver: str | None
@@ -197,13 +197,14 @@ def memory_grants(since: datetime, until: datetime) -> sa.Select[tuple[UUID, str
         .scalar_subquery()
     )
     seed_workers = sa.case((r.attempt_leased < begin, host_size)).label("seed_workers")
+    ended = sa.func.coalesce(r.attempt_lease_deadline(until), r.attempt_end, type_=r.ts)
     return (
-        sa.select(r.attempt_token, r.attempt_prior, r.attempt_leased, r.attempt_end, seed_workers)
+        sa.select(r.attempt_token, r.attempt_prior, r.attempt_leased, ended.label("ended_at"), seed_workers)
         .select_from(r.batches.join(r.attempts, r.attempt_batch == r.batch_id))
         .where(
             r.batch_mark.is_not(None),
             r.attempt_leased <= until,
-            sa.or_(r.attempt_leased >= begin, r.attempt_end > begin, r.attempt_end.is_(None)),
+            sa.or_(r.attempt_leased >= begin, ended > begin, ended.is_(None)),
             r.attempt_prior.is_not(None),
         )
         .order_by(r.attempt_leased, r.attempt_token)
@@ -225,7 +226,7 @@ def judged_checks(
         str,
         datetime,
         datetime,
-        datetime,
+        bool,
         bool,
         bool,
         str,
@@ -240,7 +241,7 @@ def judged_checks(
             r.attempt_host,
             r.attempt_locality,
             r.attempt_leased,
-            r.attempt_end,
+            sa.or_(r.attempt_end <= until, r.attempt_lease_deadline(until) <= until).is_(True).label("finished"),
             sa.column("prior_saver", r.string),
             sa.column("target", r.string),
             sa.column("dispatch", r.string),
@@ -284,7 +285,7 @@ def judged_checks(
             alias_column(choices, sa.column("dispatch", r.string)),
             ready,
             at,
-            alias_column(choices, r.attempt_end),
+            alias_column(choices, sa.column("finished", r.boolean)),
             alias_column(choices, sa.column("ran", r.boolean)),
             covered.label("covered"),
             saver.label("saver"),
@@ -377,15 +378,15 @@ class Observation:
 
     def observe(self, row: CheckRow) -> None:
         result = self.summary
-        if row.covered and (memory := self.memory.get(row.attempt_token)) is not None:
+        if (memory := self.memory.get(row.attempt_token)) is not None:
             workers, decision = memory
             result.memory.setdefault(workers, MemoryCounts()).add(decision)
         if row.dispatch is not None:
             result.dispatch[row.dispatch] = result.dispatch.get(row.dispatch, 0) + 1
         if row.ready_at is not None:
-            wait = self.recheck if row.covered else self.first
+            wait = self.recheck if row.prior_saver is not None else self.first
             wait.append((row.leased_at - row.ready_at).total_seconds())
-        if row.covered:
+        if row.covered and row.finished:
             result.rechecks += 1
             if row.saver is None:
                 result.no_saved_state += 1

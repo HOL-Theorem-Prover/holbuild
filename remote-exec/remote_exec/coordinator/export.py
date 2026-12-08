@@ -163,9 +163,12 @@ def event_page(ids: list[UUID]) -> sa.Select[tuple[str]]:
     return sa.select(r.action_events).where(r.event_batch.in_(ids)).order_by(r.event_batch, r.event_id)
 
 
-def attempt_page(ids: list[UUID]) -> sa.Select[tuple[str]]:
+def attempt_page(ids: list[UUID], until: datetime) -> sa.Select[tuple[str, datetime]]:
     return (
-        sa.select(r.attempts)
+        sa.select(
+            *(column for column in r.attempts.c if column is not r.attempt_expired),
+            r.attempt_lease_deadline(until).label("expired_at"),
+        )
         .where(r.attempt_batch.in_(ids))
         .order_by(r.attempt_batch, r.attempt_leased, r.attempt_token)
     )
@@ -218,7 +221,7 @@ async def _export(conn: AsyncConnection, since: datetime, until: datetime) -> As
             yield row
         async for row in read_rows(conn, event_page(ids), ActionEventRow):
             yield row
-        async for row in read_rows(conn, attempt_page(ids), AttemptRow):
+        async for row in read_rows(conn, attempt_page(ids, until), AttemptRow):
             yield row
         last = batches[-1]
         page = cohort.where(sa.tuple_(r.batch_created, r.batch_id) > (last.created_at, last.id))

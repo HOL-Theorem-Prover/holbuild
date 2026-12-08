@@ -82,6 +82,7 @@ attempt_key = sa.column("action_key", string)
 attempt_spec = sa.column("spec_sha256", string)
 attempt_class = sa.column("class", string)
 attempt_end = sa.column("ended_at", ts)
+attempt_expired = sa.column("expired_at", ts)
 attempt_leased = sa.column("leased_at", ts)
 attempt_outline = sa.column("outlined_at", ts)
 attempt_locality = sa.column("locality_key", string)
@@ -118,7 +119,7 @@ attempts = sa.table(
     sa.column("kind", string),
     sa.column("rank", integer),
     sa.column("ready_at", ts),
-    sa.column("expired_at", ts),
+    attempt_expired,
     sa.column("outcome", string),
     sa.column("left_state", string),
     sa.column("counted", string),
@@ -445,6 +446,34 @@ class LeaseRevocation(BaseModel):
     action_class: str
 
 
+def remove_skipped_leases(batch: UUID, keys: tuple[str, ...]) -> sa.Select[tuple[str, UUID, str, str]]:
+    ended = (
+        sa.delete(leases)
+        .where(lease_batch == batch, lease_key == sa.any_(sa.literal(list(keys), tiers)))
+        .returning(lease_batch, lease_key, lease_token)
+        .cte("ended")
+    )
+    action = (
+        sa.select(action_spec, action_class.label("action_class"))
+        .where(action_batch == ended.c.batch_id, action_key == ended.c.input_key)
+        .offset(0)
+        .lateral()
+    )
+    return sa.select(ended.c.input_key, ended.c.attempt_token, action.c.spec_sha256, action.c.action_class).select_from(
+        ended.join(action, sa.true())
+    )
+
+
+def attempt_lease_deadline(until: datetime) -> sa.ColumnElement[datetime]:
+    deadline = (
+        sa.select(lease_expiry)
+        .where(attempt_end.is_(None), lease_token == attempt_token, lease_expiry <= until)
+        .correlate(attempts)
+        .scalar_subquery()
+    )
+    return sa.func.coalesce(attempt_expired, deadline, type_=ts)
+
+
 @dataclass(frozen=True)
 class BuildRelease:
     batch: UUID
@@ -485,10 +514,12 @@ async def queue_changes(
     batch: UUID,
     kind: str,
     changes: list[QueueChange],
+    *,
+    at: datetime | None = None,
 ) -> None:
     if changes:
         await conn.execute(
-            action_events.insert().values(at=sa.func.now()),
+            action_events.insert().values(at=sa.func.coalesce(sa.literal(at, ts), sa.func.now())),
             [
                 {
                     "batch_id": batch,

@@ -3433,7 +3433,7 @@ class Coordinator:
         changed = {row.input_key: records.QueueChange(row.input_key, state, token=row.attempt_token) for row in revoked}
         for key in cancelled:
             changed.setdefault(key, records.QueueChange(key, state))
-        await records.queue_changes(conn, batch_id, "revoked", list(changed.values()))
+        await records.queue_changes(conn, batch_id, "revoked", list(changed.values()), at=ended)
         self.hosts.mark_revoked(tokens)
         self._forget_outlined(tokens)
 
@@ -3494,8 +3494,11 @@ class Coordinator:
 
     async def _skip(self, conn: AsyncConnection, batch_id: UUID, input_key: str, reason: str) -> None:
         """Skip a blocked action and its descendants, revoking any leases left by a requeued parent."""
-        rows = (await conn.execute(sql.SKIP_DESCENDANTS, {"id": batch_id, "key": input_key, "reason": reason})).mappings()
-        await self._record_revocations(conn, batch_id, rows, "cancelled", "attempt")
+        cancelled = tuple(await conn.scalars(sql.SKIP_DESCENDANTS, {"id": batch_id, "key": input_key, "reason": reason}))
+        if cancelled:
+            # A grant we waited for on the action may have committed since that statement's snapshot.
+            rows = (await conn.execute(records.remove_skipped_leases(batch_id, cancelled))).mappings()
+            await self._record_revocations(conn, batch_id, rows, "cancelled", "attempt", cancelled=cancelled)
 
     async def _fail_batch(self, conn: AsyncConnection, batch_id: UUID, input_key: str, failure: str) -> None:
         """Fail ``input_key`` finally and with it the batch; its other unfinished actions are cancelled."""
@@ -3505,11 +3508,11 @@ class Coordinator:
     async def _end_batch(self, conn: AsyncConnection, batch_id: UUID, state: str, failure: str | None) -> None:
         """Give a running batch its final state; its unfinished actions are cancelled and their leases revoked."""
         self.missing_inputs.pop(batch_id, None)
+        await self._cancel_unfinished(conn, batch_id)
         await conn.execute(
-            sa.text("UPDATE batches SET state = :state, failure = :failure, ended_at = now() WHERE id = :id"),
+            sa.text("UPDATE batches SET state = :state, failure = :failure, ended_at = statement_timestamp() WHERE id = :id"),
             {"id": batch_id, "state": state, "failure": failure},
         )
-        await self._cancel_unfinished(conn, batch_id)
 
     async def _cancel_unfinished(self, conn: AsyncConnection, batch_id: UUID) -> None:
         """Cancel the batch's unfinished actions and revoke their leases: expired, they free the key for another

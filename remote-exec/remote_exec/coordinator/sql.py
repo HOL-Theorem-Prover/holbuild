@@ -459,8 +459,8 @@ WITH RECURSIVE ahead_running AS MATERIALIZED (
 )
 SELECT unleased.*, ended.attempt_token FROM unleased LEFT JOIN ended USING (input_key)
 """)
-# Cancel :key of batch :id and its unfinished descendants, with their leases. Each step reads one action's children
-# by key (edges_parent), and the actions and leases are matched by key: a join with edges was planned, for a batch
+# Cancel :key of batch :id and its unfinished descendants. Each step reads one action's children
+# by key (edges_parent), and the actions are matched by key: a join with edges was planned, for a batch
 # inserted since the last statistics, as a scan of all of its edges per descendant, tens of seconds under the
 # batch's lock.
 SKIP_DESCENDANTS = sa.text("""
@@ -470,15 +470,10 @@ WITH RECURSIVE blocked(input_key) AS (
     SELECT e.input_key FROM blocked p CROSS JOIN LATERAL unnest(ARRAY(
         SELECT e.input_key FROM edges e WHERE e.batch_id = :id AND e.parent_key = p.input_key
     )) AS e(input_key)
-), skipped AS (
-    UPDATE actions SET state = 'cancelled', last_failure = :reason, failure_detail = NULL
-    WHERE batch_id = :id AND input_key = ANY(ARRAY(SELECT input_key FROM blocked))
-    AND state IN ('waiting', 'ready', 'running') RETURNING input_key, spec_sha256, class AS action_class
-), ended AS (
-    DELETE FROM leases WHERE batch_id = :id AND input_key = ANY(ARRAY(SELECT input_key FROM skipped))
-    RETURNING input_key, attempt_token
 )
-SELECT skipped.*, ended.attempt_token FROM skipped LEFT JOIN ended USING (input_key)
+UPDATE actions SET state = 'cancelled', last_failure = :reason, failure_detail = NULL
+WHERE batch_id = :id AND input_key = ANY(ARRAY(SELECT input_key FROM blocked))
+AND state IN ('waiting', 'ready', 'running') RETURNING input_key
 """)
 
 
@@ -490,7 +485,7 @@ RETURNING input_key
 
 REVOKE_BATCH_LEASES = sa.text("""
 WITH ended AS (
-    UPDATE leases SET expires_at = now() WHERE batch_id = :id AND expires_at > now()
+    UPDATE leases SET expires_at = statement_timestamp() WHERE batch_id = :id AND expires_at > statement_timestamp()
 )
 SELECT l.input_key, l.attempt_token, a.spec_sha256, a.class AS action_class
 FROM leases l CROSS JOIN LATERAL (

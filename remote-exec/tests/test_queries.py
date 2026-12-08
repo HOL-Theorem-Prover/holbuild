@@ -759,6 +759,13 @@ async def seed_observation_week(engine: AsyncEngine, until: datetime) -> None:
             "0, 'done', 'standard' FROM batches"
         ), {"start": start})
         await conn.execute(sa.text(
+            "INSERT INTO actions (batch_id, input_key, spec_sha256, ac_key, theory, remaining_deps, state, tier) "
+            "SELECT id, 'parent', 'spec', 'ac', 'pkg:parent', 0, 'done', 'standard' FROM batches WHERE check_mark IS NULL"
+        ))
+        await conn.execute(sa.text(
+            "INSERT INTO edges (batch_id, input_key, parent_key) SELECT id, 'key', 'parent' FROM batches WHERE check_mark IS NULL"
+        ))
+        await conn.execute(sa.text(
             "INSERT INTO attempts (attempt_token, batch_id, action_key, spec_sha256, class, locality_key, host, worker, "
             "tiers, kind, ready_at, leased_at, ended_at, saved, outcome, left_state, counted, prior_saver, "
             "claim_read_at, claim_mem_available, start_read_at, start_mem_available, host_workers, room_refused) "
@@ -767,16 +774,26 @@ async def seed_observation_week(engine: AsyncEngine, until: datetime) -> None:
             "b.created_at, b.created_at, b.ended_at, true, 'built', 'done', 'attempt', "
             "'host' || mod(extract(epoch from b.created_at - CAST(:start AS timestamptz))::int, 32), "
             "b.created_at, 9000000000, b.created_at + interval '0.2 second', 9000000000, 32, false "
-            "FROM batches b JOIN actions a ON a.batch_id = b.id"
+            "FROM batches b JOIN actions a ON a.batch_id = b.id AND a.input_key = 'key'"
         ), {"start": start})
+        await conn.execute(sa.text(
+            "INSERT INTO leases (attempt_token, batch_id, input_key, worker, expires_at) "
+            "SELECT attempt_token, batch_id, action_key, worker, leased_at + interval '1 minute' "
+            "FROM attempts WHERE leased_at >= :recent AND mod(extract(epoch from leased_at)::int, 4) = 0"
+        ), {"recent": until - timedelta(minutes=15)})
+        await conn.execute(sa.text(
+            "UPDATE attempts SET ended_at = NULL WHERE attempt_token IN (SELECT attempt_token FROM leases)"
+        ))
         await conn.execute(sa.text(
             "INSERT INTO action_events (batch_id, action_key, at, kind, left_state) "
             "SELECT id, 'key', created_at, 'ready', 'ready' FROM batches"
         ))
         await conn.execute(sa.text(
             "INSERT INTO build_releases (input_key, spec_sha256, batch_id, released_at) "
-            "SELECT id::text, 'spec', id, ended_at FROM batches WHERE check_mark IS NULL"
-        ))
+            "SELECT CASE WHEN created_at >= :since THEN :key ELSE id::text END, "
+            "CASE WHEN created_at >= :since THEN :spec ELSE 'spec' END, id, ended_at "
+            "FROM batches WHERE check_mark IS NULL"
+        ), {"since": until - timedelta(hours=1), "key": input_key("grant"), "spec": spec("grant")})
         await conn.execute(sa.text(
             "INSERT INTO fleet_spans (host, worker, rank, kind, state, started_at, ended_at) "
             "SELECT 'host', 'worker', 0, 'ordinary', 'waiting', created_at, ended_at "
@@ -801,7 +818,7 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
     grant = r.Grant(
         token, batch, input_key("grant"), spec("grant"), "build", "worker",
         r.ClaimReading("host0", 0, ["standard"], until, 9 << 30),
-        until, False, "pkg:grant checkout", None, None, None, r.Room(32, 31, 0),
+        since, False, "pkg:grant checkout", None, None, None, r.Room(32, 31, 0),
     )
     ids = [UUID(hashlib.md5(str(i).encode()).hexdigest()) for i in range(604000, 604512)]
     page = export.batch_page(since, until)
@@ -814,7 +831,8 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
         r.release_ended_statement([ids[-1]], r.AttemptEnd("expired", "attempt", "waiting")),
         r.release_statement(until).values(batch_id=batch, input_key=grant.key, spec_sha256=grant.spec),
         r.action_events.insert().values(batch_id=batch, action_key=input_key("grant"), at=until, kind="ready", left_state="ready"),
-        page, export.action_page(ids), export.edge_page(ids), export.event_page(ids), export.attempt_page(ids),
+        r.remove_skipped_leases(batch, (grant.key,)),
+        page, export.action_page(ids), export.edge_page(ids), export.event_page(ids), export.attempt_page(ids, until),
         export.span_page(since, until), export.seed_page(since, until, "saving_seed"),
         export.seed_page(since, until, "check_seed"),
         summary.totals(since, until), summary.judged_checks(since, until),
@@ -838,4 +856,7 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
             plan = await conn.exec_driver_sql(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {compiled}", args)
             result = plan.scalar_one()[0]
             assert result["Execution Time"] < float(timeout.removesuffix("s")) * 1000
+        assert await conn.scalar(
+            sa.select(r.attempts.c.ready_at).where(r.attempt_token == token)
+        ) == until
         await conn.rollback()
