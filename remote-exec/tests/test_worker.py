@@ -984,7 +984,7 @@ def scripted_main(
     monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "w")
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr(cli, "parse_args", lambda: worker_args(tmp_path, server, *args))
-    monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_: None)
+    monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_, **__: None)
     monkeypatch.setattr(runner, "wait_for_disk", lambda *_, **_kwargs: None)
     monkeypatch.setattr(cli, "CLAIM_RETRY_SECONDS", 0.01)
     monkeypatch.setattr(cli, "IDLE_EXIT_SECONDS", idle_exit)
@@ -2035,7 +2035,7 @@ def test_a_worker_reports_its_host_short_of_memory_as_it_starts_waiting_and_not_
     args = worker_args(tmp_path, server)
     args.cooperate_dir = str(host.dir)
     monkeypatch.setattr(cli, "parse_args", lambda: args)
-    monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_: reporter)
+    monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_, **__: reporter)
     host.available(10 * GIB)
     host.lease(3 * GIB)
 
@@ -2517,7 +2517,7 @@ def test_worker_refreshes_bootstrap_membership_after_memory_and_claim_waits(
     args = worker_args(tmp_path, server)
     args.cooperate_dir = str(tmp_path / "cooperate")
     monkeypatch.setattr(cli, "parse_args", lambda: args)
-    monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_: None)
+    monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_, **__: None)
     events: list[str] = []
     monkeypatch.setattr(runner, "wait_for_memory", lambda *_, **_kwargs: events.append("memory") or False)
     monkeypatch.setattr(Coordinator, "claim", lambda *_: events.append("claim") or ClaimResult(action=claim()))

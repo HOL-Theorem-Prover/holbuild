@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -904,3 +905,193 @@ async def test_a_target_admitted_for_live_burst_slots_holds_when_the_host_is_qua
         fleet.at(second)
         await fleet.heartbeat(disk_free=DISK_FLOOR - 1)
         assert await fleet.desired() == 4
+
+
+async def test_memory_refusal_skips_a_parked_sibling_even_after_room_frees(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    from helpers import wait_until
+
+    home = asdict(make_host_report("home", mem_available=18 << 30))
+    await submit_as(http, "seed", "repeat")
+    first = await claim(http, worker="home-ordinary", host=home)
+    cache.keys.add(ac_key("seed"))
+    assert (await complete(http, first["attempt_token"], result("seed", "built", checkpoint_target="true"))).is_success
+    await submit(http, ["other-child"], probe="false")
+    other = await claim(http, worker="home-ordinary", host=home)
+    check_fields = {"host": {"id": "home"}, "kind": "check", "host_workers": 16}
+    coordinator.report_worker("home", "check-0", ["standard"], kind="check", host_workers=16)
+    coordinator.report_worker("home", "check-1", ["standard"], kind="check", host_workers=16)
+    await submit_as(http, "edit", "repeat")
+    picked = await claim(http, worker="check-0", **check_fields)
+    assert picked["theory"] == "pkg:repeat" and picked["last_host"]
+
+    sibling = asyncio.create_task(claim(http, worker="check-1", wait_s=10, **check_fields))
+    try:
+        await wait_until(lambda: any(w.worker == "check-1" for w in coordinator.claim_waiters), 2)
+        waiter = next(w for w in coordinator.claim_waiters if w.worker == "check-1")
+        response = await complete(http, picked["attempt_token"], result("edit", "failed", "memory_refused"))
+        assert response.is_success
+        assert not waiter.wake.done()
+        cache.keys.add(ac_key("other-child"))
+        assert (await complete(http, other["attempt_token"], result("other-child", "built"))).is_success
+        assert not waiter.wake.done()
+        assert await claim(http, worker="check-2", **check_fields) is None
+        ordinary = await claim(http, worker="away", host=asdict(make_host_report("away")))
+        assert ordinary["theory"] == "pkg:repeat" and not ordinary["last_host"]
+    finally:
+        sibling.cancel()
+        await asyncio.gather(sibling, return_exceptions=True)
+
+
+@pytest.mark.parametrize(("n", "headroom"), [(2, (1, 2, 3, 4)), (3, (1, 3, 4, 6))])
+def test_room_counts_pending_checks_and_uses_independent_limits(n: int, headroom) -> None:
+    from uuid import uuid4
+
+    from remote_exec.coordinator.hosts import HostLease, HostTracker
+
+    for base, extra in zip((16, 32, 48, 65), headroom, strict=True):
+        host = f"host-{base}"
+        now = datetime.now(UTC)
+        tracker = HostTracker(n)
+        tracker.seen(host, "check", ["high", "standard"], lambda: now, kind="check", host_workers=base)
+        ordinary = HostLease(host, "ordinary", ["high", "standard"])
+        special = HostLease(host, "check", ["high", "standard"], kind="check")
+        for _ in range(base - 1):
+            assert tracker.admit(uuid4(), ordinary, now).allowed
+        assert tracker.admit(uuid4(), special, now).allowed
+        assert not tracker.admit(uuid4(), ordinary, now).allowed
+        for _ in range(extra):
+            assert tracker.admit(uuid4(), special, now).allowed
+        assert not tracker.admit(uuid4(), special, now).allowed
+
+
+@pytest.mark.parametrize("polls_again", [False, True])
+async def test_recheck_turnaround_hold_at_production_timer(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, polls_again: bool,
+) -> None:
+    from helpers import wait_until
+
+    home = asdict(make_host_report("home", mem_available=18 << 30))
+    away = asdict(make_host_report("away"))
+    await submit_as(http, "seed", "repeat")
+    source = await claim(http, worker="home-ordinary", host=home)
+    cache.keys.add(ac_key("seed"))
+    assert (await complete(http, source["attempt_token"], result("seed", "built", checkpoint_target="true"))).is_success
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    away_claim = asyncio.create_task(claim(http, worker="away", host=away, wait_s=2))
+    try:
+        await wait_until(lambda: any(w.worker == "away" for w in coordinator.claim_waiters), 2)
+        start = asyncio.get_running_loop().time()
+        await submit_as(http, "again", "repeat")
+        await asyncio.sleep(0.3)
+        assert not away_claim.done()
+        if polls_again:
+            picked = await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=16)
+            assert picked is not None and picked["last_host"]
+            assert not away_claim.done()
+        else:
+            assert (await away_claim)["theory"] == "pkg:repeat"
+            assert asyncio.get_running_loop().time() - start >= 0.5
+    finally:
+        away_claim.cancel()
+        await asyncio.gather(away_claim, return_exceptions=True)
+
+
+async def test_idle_check_workers_and_their_quarantine_leave_scale_calls_unchanged(
+    coordinator: Coordinator, cache: FakeCache, tmp_path: Path,
+) -> None:
+    from uuid import uuid4
+
+    from remote_exec.formats import Result
+
+    async def scale_trace(checks: bool) -> list[str]:
+        async with coordinator.engine.begin() as conn:
+            await conn.execute(sa.text("DELETE FROM burst_demand"))
+        subdir = tmp_path / str(checks)
+        subdir.mkdir()
+        scaled, calls = scaled_coordinator(coordinator, subdir, "")
+        transport = Settled(app_module.create_app(scaled, scaled.settings), scaled)
+        async with httpx.AsyncClient(transport=transport, base_url="http://coordinator.test") as http:
+            fleet = BurstHosts(http, scaled, cache)
+            scaled.settings.scale_down_hold_s = 60.0
+            scaled.settings.scale_up_hold_s = 180.0
+            await scaled.scale()
+            await submit_as(http, "seed", "again")
+            await fleet.run("home", "ordinary")
+            _, seed, _ = fleet.leases.pop("ordinary")
+            cache.keys.add(ac_key("seed"))
+            assert (await complete(http, seed, result("seed", "built", checkpoint_target="true"))).is_success
+            if checks:
+                for i in range(4):
+                    scaled.report_worker("home", f"check-{i}", ["high", "standard"], kind="check", host_workers=16)
+            await submit_as(http, "edit", "again")
+            await scaled.scale()
+            if checks:
+                bad = Result("unused", None, "failed", "internal", None, None, None)
+                for _ in range(hosts_module.QUARANTINE_FAILURES):
+                    scaled.hosts.record_result("home", uuid4(), bad, scaled.clock, kind="check")
+                scaled.report_worker("home", "check-0", ["high", "standard"], kind="check", draining=True)
+            await fleet.run("home", "ordinary")
+            _, edit, _ = fleet.leases.pop("ordinary")
+            cache.keys.add(ac_key("edit"))
+            assert (await complete(http, edit, result("edit", "built"))).is_success
+            for second in (59, 60, 179, 180):
+                fleet.at(second)
+                await scaled.scale()
+        return calls.read_text().split()
+
+    plain = await scale_trace(False)
+    cache.keys.clear()
+    enabled = await scale_trace(True)
+    assert enabled == plain
+
+
+@pytest.mark.parametrize("reason", ["target_full", "target_short", "target_busy"])
+async def test_released_recheck_returns_to_its_saver_when_it_recovers(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, reason: str,
+) -> None:
+    home = asdict(make_host_report("home", mem_available=18 << 30))
+    for key in ("seed", "seed-other"):
+        await submit_as(http, key, key)
+        source = await claim(http, worker="home-ordinary", host=home)
+        cache.keys.add(ac_key(key))
+        assert (await complete(http, source["attempt_token"], result(key, "built", checkpoint_target="true"))).is_success
+    busy = None
+    if reason == "target_full":
+        await submit(http, ["other-child"], probe="false")
+        busy = await claim(http, worker="home-ordinary", host=home)
+    fields = {"host": {"id": "home"}, "kind": "check", "host_workers": 1 if reason == "target_full" else 16}
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=fields["host_workers"])
+    if reason == "target_busy":
+        await submit_as(http, "other-child", "seed-other")
+        busy = await claim(http, worker="check", **fields)
+        assert busy["last_host"]
+    elif reason == "target_short":
+        coordinator.report_host(make_host_report("home", mem_available=5 << 30))
+
+    await submit_as(http, "edit", "seed")
+    route, = coordinator.check_routes.values()
+    assert route.unavailable == reason
+    assert not route.hosts
+
+    if busy is not None:
+        cache.keys.add(ac_key("other-child"))
+        assert (await complete(http, busy["attempt_token"], result("other-child", "built"))).is_success
+    else:
+        coordinator.report_host(make_host_report("home", mem_available=18 << 30))
+    edited = await claim(http, worker="check", **fields)
+    assert edited["theory"] == "pkg:seed" and edited["last_host"]
+
+
+async def test_ordinary_grants_share_one_last_place_at_base(
+    http: httpx.AsyncClient, coordinator: Coordinator,
+) -> None:
+    home = asdict(make_host_report("home"))
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=1)
+    await submit(http, ["a", "b"], probe="false")
+    claimed = await asyncio.gather(
+        claim(http, worker="first", host=home),
+        claim(http, worker="second", host=home),
+    )
+    assert sum(lease is not None for lease in claimed) == 1

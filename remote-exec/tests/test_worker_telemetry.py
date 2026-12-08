@@ -268,3 +268,40 @@ def test_an_exited_forked_child_is_no_longer_forked_before_exec() -> None:
         assert not telemetry_module.forked_before_exec(pid)
     finally:
         os.waitpid(pid, 0)
+
+
+def test_check_memory_counts_pending_starts_atomically(tmp_path, monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from remote_exec.worker.telemetry import CheckMemory
+
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal: 65536000 kB\nMemAvailable: 16777216 kB\n")
+    monkeypatch.setenv("HOLBUILD_TEST_MEMINFO", str(meminfo))
+    tracker = CheckMemory(str(tmp_path / "cooperate-check"))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        starts = list(pool.map(lambda _: tracker.reserve(), range(8)))
+    try:
+        assert sum(start.refusal is None for start in starts) == 4
+        assert tracker.shortfall() == "starting_charges"
+    finally:
+        for start in starts:
+            start.close()
+    assert tracker.shortfall() is None
+
+
+def test_worker_ignores_a_stale_pending_start_file(tmp_path, monkeypatch) -> None:
+    from remote_exec.worker.telemetry import CheckMemory
+
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal: 65536000 kB\nMemAvailable: 8388608 kB\n")
+    monkeypatch.setenv("HOLBUILD_TEST_MEMINFO", str(meminfo))
+    tracker = CheckMemory(str(tmp_path / "cooperate-check"))
+    (tracker.directory / "pending-start-stale").write_text(str(3072 << 20))
+    assert tracker.shortfall() is None
+    pending = tracker.reserve()
+    try:
+        assert pending.refusal is None
+        assert tracker.shortfall() == "starting_charges"
+    finally:
+        pending.close()

@@ -25,7 +25,7 @@ from remote_exec.coordinator.hosts import HostLease
 from remote_exec.coordinator import hosts as hosts_module
 from remote_exec.app import CountResponses, create_app, summary_line
 from remote_exec.coordinator import models, sql
-from remote_exec.coordinator import Claim, ClaimCtx, Coordinator, Wake, _claim_rank
+from remote_exec.coordinator import Claim, ClaimCtx, ClaimWaiter, Coordinator, Wake, _claim_rank
 from remote_exec.formats import DISK_FLOOR, FormatError, parse_batch, parse_result
 from helpers import (
     CLIENT,
@@ -1412,11 +1412,11 @@ async def test_wakes_pack_compatible_hosts_with_fifo_ties(
     loop = asyncio.get_running_loop()
     wakes = [loop.create_future() for _ in workers]
     coordinator.claim_waiters = [
-        (tiers, _claim_rank(tiers, host, rank), wake, False) for (tiers, host, rank), wake in zip(workers, wakes)
+        ClaimWaiter(tiers, _claim_rank(tiers, host, rank), wake, False) for (tiers, host, rank), wake in zip(workers, wakes)
     ]
     cancelled = loop.create_future()
     cancelled.cancel()
-    coordinator.claim_waiters.insert(0, ([tier], _claim_rank([tier], "host-0"), cancelled, False))
+    coordinator.claim_waiters.insert(0, ClaimWaiter([tier], _claim_rank([tier], "host-0"), cancelled, False))
     for index in order:
         coordinator._wake_claim(tier)
         assert wakes[index].result() == Wake(tier, False)
@@ -1676,7 +1676,7 @@ async def test_a_quarantined_hosts_claim_waits_apart_and_defers_nobody(
     assert coordinator.claim_waiters == []
     # A waiter parked before its host was quarantined neither defers a worse-ranked claim nor takes a wake.
     wake = asyncio.get_running_loop().create_future()
-    coordinator.claim_waiters.append((["high", "standard"], _claim_rank(["high", "standard"], "host-a"), wake, False))
+    coordinator.claim_waiters.append(ClaimWaiter(["high", "standard"], _claim_rank(["high", "standard"], "host-a"), wake, False))
     await submit(http, ["a"])
     assert not wake.done()
     assert await coordinator.claim(["high", "standard"], "tail", host_id="host-b", host_rank=1) is not None
@@ -1761,7 +1761,7 @@ async def test_new_tail_host_claim_defers_ready_work_to_a_better_waiter(
 ) -> None:
     batch_id = await submit(http, ["a"])
     wake = asyncio.get_running_loop().create_future()
-    waiter = (waiting_tiers, _claim_rank(waiting_tiers, "host-a"), wake, False)
+    waiter = ClaimWaiter(waiting_tiers, _claim_rank(waiting_tiers, "host-a"), wake, False)
     coordinator.claim_waiters.append(waiter)
     assert await coordinator.claim(["high", "standard"], "tail", host_id="host-b") is None
     assert await states(http, batch_id) == {"a": "ready"}
@@ -1779,7 +1779,7 @@ async def test_rechecking_tail_host_defers_ready_work_to_a_better_waiter(
     batch_id = ""
     claim_once = coordinator._claim
     wake = asyncio.get_running_loop().create_future()
-    waiter = (["high", "standard"], _claim_rank(["high", "standard"], "host-a"), wake, False)
+    waiter = ClaimWaiter(["high", "standard"], _claim_rank(["high", "standard"], "host-a"), wake, False)
 
     async def counted(tiers: list[str], ctx: ClaimCtx, *rest: Any) -> Any:
         nonlocal attempts, first_attempt_finished
@@ -1811,13 +1811,13 @@ async def test_a_tail_host_claims_while_more_builds_are_ready_than_better_waiter
     await submit(http, ["a", "b"])
     await coordinator.queue()  # counts the ready builds
     wake = asyncio.get_running_loop().create_future()
-    coordinator.claim_waiters.append((["standard"], _claim_rank(["standard"], "host-a"), wake, False))
+    coordinator.claim_waiters.append(ClaimWaiter(["standard"], _claim_rank(["standard"], "host-a"), wake, False))
     claimed = await coordinator.claim(["standard"], "tail", host_id="host-b")
     # The lease wakes the better waiter for the build left.
     assert claimed is not None and wake.result().tier == "standard"
     # Another better waiter can take that build, though no count ran since.
     wake = asyncio.get_running_loop().create_future()
-    coordinator.claim_waiters.append((["standard"], _claim_rank(["standard"], "host-a"), wake, False))
+    coordinator.claim_waiters.append(ClaimWaiter(["standard"], _claim_rank(["standard"], "host-a"), wake, False))
     assert await coordinator.claim(["standard"], "tail", host_id="host-b") is None
 
 
@@ -1831,7 +1831,7 @@ async def test_a_tail_host_defers_the_only_claimable_key_to_a_better_waiter(
     await submit(http, ["a", "b"] if leased else ["a"])
     await coordinator.queue()
     wake = asyncio.get_running_loop().create_future()
-    coordinator.claim_waiters.append((["standard"], _claim_rank(["standard"], "host-a"), wake, False))
+    coordinator.claim_waiters.append(ClaimWaiter(["standard"], _claim_rank(["standard"], "host-a"), wake, False))
     assert await coordinator.claim(["standard"], "tail", host_id="host-b") is None
 
 
@@ -1848,7 +1848,7 @@ async def test_a_burst_host_above_the_scale_in_line_takes_no_build_the_hosts_bel
     coordinator.report_worker("host-b", "b0", burst)
     await coordinator.queue()  # counts the ready builds
     wake = asyncio.get_running_loop().create_future()
-    coordinator.claim_waiters.append((burst, coordinator._waiter_rank(burst, "host-a", 0), wake, False))
+    coordinator.claim_waiters.append(ClaimWaiter(burst, coordinator._waiter_rank(burst, "host-a", 0), wake, False))
     assert await coordinator.claim(burst, "b0", host_id="host-b") is None
     await submit(http, ["c"])
     await coordinator.queue()
@@ -2343,7 +2343,7 @@ async def test_burst_can_claim_high_while_warm_waits_for_standard(
     async with coordinator.engine.begin() as conn:
         await conn.execute(sa.text("UPDATE actions SET tier = 'high' WHERE theory = 'pkg:b'"))
     wake = asyncio.get_running_loop().create_future()
-    coordinator.claim_waiters.append((["standard"], _claim_rank(["standard"], "warm"), wake, False))
+    coordinator.claim_waiters.append(ClaimWaiter(["standard"], _claim_rank(["standard"], "warm"), wake, False))
     claimed = await coordinator.claim(["high", "standard"], "burst", host_id="host-a")
     assert claimed is not None and claimed.theory == "pkg:b"
     assert not wake.done()
@@ -2370,7 +2370,7 @@ async def test_explicitly_woken_claim_is_not_blocked_by_a_new_better_waiter(
         coordinator._wake_claim("standard")
         # A new better waiter must not block the explicit wake before the tail host resumes.
         wake = asyncio.get_running_loop().create_future()
-        coordinator.claim_waiters.append((["standard"], _claim_rank(["standard"], "host-a"), wake, False))
+        coordinator.claim_waiters.append(ClaimWaiter(["standard"], _claim_rank(["standard"], "host-a"), wake, False))
         claimed = await asyncio.wait_for(waiting, 5)
         assert claimed is not None and claimed.theory == "pkg:a"
     finally:
@@ -2524,8 +2524,12 @@ async def test_a_claim_reads_no_finished_actions(
         """Pages read ranking the candidates and locking the first one's first ready action."""
         params = {"tiers": ["standard"], "classes": classes, "run_slots": 30}
 
-        async def explained(statement: sa.TextClause, values: dict[str, object]) -> int:
-            plan = await connection.scalar(sa.text(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {statement.text}"), values)
+        async def explained(statement: sa.Executable, values: dict[str, object]) -> int:
+            compiled = statement.compile(dialect=connection.dialect)
+            expanded = compiled.construct_expanded_state(values)
+            plan = (await connection.exec_driver_sql(
+                f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {expanded.statement}", expanded.positional_parameters,
+            )).scalar_one()
             return plan[0]["Plan"]["Shared Hit Blocks"] + plan[0]["Plan"]["Shared Read Blocks"]
 
         async with remote_exec_engine.begin() as connection:

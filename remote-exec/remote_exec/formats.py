@@ -5,6 +5,7 @@ import hashlib
 import math
 import re
 from dataclasses import dataclass, field
+from typing import Literal
 
 from remote_exec.memory_shadow import StartMemory
 
@@ -18,10 +19,13 @@ __all__ = [
     "PHASE_FIELDS",
     "Result",
     "SHA256",
+    "WorkerKind",
     "parse_batch",
     "parse_result",
     "sanitize_detail",
 ]
+
+WorkerKind = Literal["ordinary", "check"]
 
 SHA256 = re.compile(r"[0-9a-f]{64}")
 INLINE_MAX_BYTES = 64 * 1024
@@ -54,6 +58,7 @@ FAILURES = frozenset(
         "timeout",
         "unavailable",
         "ahead-abandoned",  # an action claimed ahead of its parents gave up; it is built once they are done
+        "memory_refused",
         "declined",  # a worker being scaled in gave the claim back before starting it
     }
 )

@@ -132,6 +132,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="default holbuild --max-heap MB (default: %(default)s)",
     )
     parser.add_argument("--cooperate-dir", help="holbuild --cooperate-dir, shared by a host's workers")
+    parser.add_argument("--checks-only", action="store_true", help="run re-checks saved on this host")
+    parser.add_argument("--host-workers", type=int, help="ordinary workers on this host")
     sharing = parser.add_mutually_exclusive_group()
     sharing.add_argument("--share-heaps", action="store_true", help="holbuild exec-action --share-heaps")
     sharing.add_argument(
@@ -213,6 +215,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="how long a claim waits at the coordinator for an action to become ready (at most 50)",
     )
     args = parser.parse_args(argv)
+    if args.checks_only and (not args.host_workers or args.host_workers < 1 or args.cooperate_dir is None):
+        parser.error("--checks-only requires a positive --host-workers and a --cooperate-dir")
     if not args.remote_cache:
         parser.error("--remote-cache or HOLBUILD_REMOTE_CACHE_URL is required")
     try:
@@ -257,12 +261,18 @@ def main() -> None:
     runner.LEGACY_MANIFESTS.retire_records(os.environ["HOLBUILD_CACHE"])
     charge = child_charge(args.max_heap)
     try:
-        host: telemetry.HostTelemetry | None = telemetry.HostTelemetry(args.cooperate_dir, charge, args.host_rank)
+        host: telemetry.HostTelemetry | None = telemetry.HostTelemetry(
+            args.cooperate_dir, charge, args.host_rank, checks_only=args.checks_only,
+        )
     except OSError as error:
         print(f"not reporting the host to the coordinator: {error}", file=sys.stderr)
         host = None
     drain = Drain(args.drain_seconds)
-    coordinator = Coordinator(args.coordinator, token, host, drain, load_ahead=args.load_ahead)
+    coordinator = Coordinator(
+        args.coordinator, token, host, drain, load_ahead=args.load_ahead and not args.checks_only,
+        host_workers=args.host_workers, kind="check" if args.checks_only else "ordinary",
+    )
+    check_memory = telemetry.CheckMemory(args.cooperate_dir) if args.checks_only else None
     releases = Releases(
         args.holbuild_releases_dir,
         args.holbuild_source_url,
@@ -272,7 +282,10 @@ def main() -> None:
         drain=drain,
         min_release=args.min_release,
     )
-    protection = Protection(args.protection_cmd, os.environ.get("ECS_AGENT_URI"))
+    protection = Protection(
+        None if args.checks_only else args.protection_cmd,
+        None if args.checks_only else os.environ.get("ECS_AGENT_URI"),
+    )
     tiers = list(dict.fromkeys([args.tier, *args.also_claim]))
     phases = Phases()
     discovery_url = os.environ.get("HOLBUILD_REMOTE_CACHE_DISCOVERY_URL")
@@ -293,13 +306,21 @@ def main() -> None:
 
         resources.callback(unprotect)
 
-        def waiting_for_memory() -> None:
-            # Report promptly so the coordinator holds no build for this host.
+        def report_host() -> None:
             try:
                 coordinator.report(tiers, args.name)
             except COORDINATOR_ERRORS as error:
                 print(f"reporting the host failed: {error}", file=sys.stderr)
+
+        def waiting_for_memory() -> None:
+            report_host()
             unprotect()
+
+        def report_drain() -> None:
+            if drain.stop.is_set():
+                report_host()
+
+        resources.callback(report_drain)
 
         # A stopping task must regain protection before claiming again.
         protect_first = False
@@ -311,7 +332,9 @@ def main() -> None:
             if args.cooperate_dir is not None:
                 try:
                     with phases.timed("memory_wait"), drain.interruptible():
-                        runner.wait_for_memory(args.cooperate_dir, charge, drain, while_waiting=waiting_for_memory)
+                        runner.wait_for_memory(
+                            args.cooperate_dir, charge, drain, while_waiting=waiting_for_memory, check_memory=check_memory,
+                        )
                 except DrainStopped:
                     break
             if drain.stop.is_set():

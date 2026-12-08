@@ -7,9 +7,11 @@ from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from remote_exec.formats import WorkerKind
+
 from .records import SPAN_SEPARATOR, FleetSpan, GapReason, ProcessEpoch, epoch_update, write_spans
 
-WorkerState = Literal["waiting", "quiet", "gone"]
+WorkerState = Literal["waiting", "quiet", "gone", "draining"]
 
 TURNAROUND_SECONDS = 15
 
@@ -30,6 +32,8 @@ class FleetSpans:
         rank: int,
         state: str | None,
         now: datetime,
+        *,
+        kind: WorkerKind = "ordinary",
     ) -> None:
         key = (host, worker)
         previous = self.active.get(key)
@@ -39,8 +43,7 @@ class FleetSpans:
             self.closed.append(replace(previous, ended=now))
             del self.active[key]
         if state is not None:
-            kind = f"ordinary{SPAN_SEPARATOR}{self.process_id}"
-            span = FleetSpan(host, worker, tiers, rank, state, now, kind=kind)
+            span = FleetSpan(host, worker, tiers, rank, state, now, kind=f"{kind}{SPAN_SEPARATOR}{self.process_id}")
             if state == "gone":
                 self.opened.append(replace(span, ended=now))
             else:

@@ -73,8 +73,25 @@ def test_claim_asks_the_coordinator_to_wait(server: Server) -> None:
     phases.add("hol", 1.5)
     assert Coordinator(server.url, "w").claim(["standard", "high"], "w", 20, phases).timed_out
     assert server.claims == [{
-        "tier": "standard", "also_claim": ["high"], "worker": "w", "wait_s": 20, "phases": report, "host": None,
+        "tier": "standard", "also_claim": ["high"], "worker": "w", "wait_s": 20, "phases": report, "host": None, "kind": "ordinary", "host_workers": None,
     }]
+
+
+def test_check_worker_claim_and_drain_have_typed_metadata(telemetry: tuple[HostTelemetry, Path], server: Server) -> None:
+    reporter, _ = telemetry
+    reporter.checks_only = True
+    worker = Coordinator(server.url, "w", reporter, kind="check", host_workers=32)
+    assert worker.claim(["high", "standard"], "checker", 0, Phases()).timed_out
+    claim = server.claims[0]
+    assert claim["kind"] == "check" and claim["host_workers"] == 32
+    assert claim["host"] == {"id": reporter.id, "rank": reporter.rank}
+    worker.drain.stop.set()
+    worker.report(["high", "standard"], "checker")
+    reported = server.reports[-1]
+    assert reported["kind"] == "check" and reported["host_workers"] == 32
+    assert reported["draining"] is True and reported["host"] == claim["host"]
+    assert worker.heartbeat("t")
+    assert server.heartbeats[-1]["draining"] is True
 
 
 def test_coordinator_redirects_are_not_followed(server: Server, capsys: pytest.CaptureFixture[str]) -> None:

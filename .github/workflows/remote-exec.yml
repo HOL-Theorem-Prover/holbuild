@@ -99,6 +99,16 @@ jobs:
             'import sys; from remote_exec.worker import Releases; print(Releases("/opt/holbuild-releases", "file:///source.tar.gz", "", None).holbuild(sys.argv[1]))' "$version"
           docker run --rm -v releases:/opt/holbuild-releases holbuild-remote-exec \
             "/opt/holbuild-releases/v$version/bin/holbuild" --version
+      - name: Check shared cache and drain with two check workers from the image
+        run: |
+          version=$(sed -n 's/.*version = "\([^"]*\)".*/\1/p' sml/version.sml)
+          docker run --rm --network host -v releases:/opt/holbuild-releases \
+            -e CHECK_LAYOUT_ENTRYPOINT=/opt/remote-exec/entrypoint.sh \
+            -e GIT_AUTHOR_NAME=holbuild -e GIT_AUTHOR_EMAIL=holbuild@example.com \
+            -e GIT_COMMITTER_NAME=holbuild -e GIT_COMMITTER_EMAIL=holbuild@example.com \
+            -v "$GITHUB_WORKSPACE:/src:ro" holbuild-remote-exec \
+            bash /src/remote-exec/tests/check-worker-layout.sh \
+            "/opt/holbuild-releases/v$version/bin/holbuild" http://127.0.0.1:8090
       - name: Bake the latest release into the image and find it the way a worker does
         run: |
           version=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/v||' | sort -V | tail -n 1)

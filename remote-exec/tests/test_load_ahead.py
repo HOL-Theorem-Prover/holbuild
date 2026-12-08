@@ -37,7 +37,7 @@ from helpers import (
 
 from remote_exec import coordinator as coordinator_module
 from remote_exec.coordinator import sql
-from remote_exec.coordinator import CLAIM_RECHECK_SECONDS, Coordinator, RankEntry, Ranking, Wake, _claim_rank
+from remote_exec.coordinator import CLAIM_RECHECK_SECONDS, ClaimWaiter, Coordinator, RankEntry, Ranking, Wake, _claim_rank
 
 
 async def claim_ahead(
@@ -1103,8 +1103,8 @@ async def test_a_better_ranked_waiter_that_cant_claim_ahead_leaves_the_claims_ah
     loop = asyncio.get_running_loop()
     plain, capable = loop.create_future(), loop.create_future()
     coordinator.claim_waiters += [
-        (["standard"], _claim_rank(["standard"], None), plain, False),  # a warm worker's, ranked first
-        (["high", "standard"], _claim_rank(["high", "standard"], "host-b"), capable, True),
+        ClaimWaiter(["standard"], _claim_rank(["standard"], None), plain, False),  # a warm worker's, ranked first
+        ClaimWaiter(["high", "standard"], _claim_rank(["high", "standard"], "host-b"), capable, True),
     ]
 
     # A change that may make actions claimable ahead wakes the claim that can take them.

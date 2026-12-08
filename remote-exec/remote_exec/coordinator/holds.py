@@ -1,7 +1,12 @@
 from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from uuid import UUID
 
-from .models import MAX_LEASE_HOSTS, Hold, Publication
+from remote_exec.formats import WorkerKind
+
+from .hosts import HostTracker, SaverUnavailable
+from .models import MAX_LEASE_HOSTS, Hold, Publication, ReadyCheck
 
 LOCALITY_HOLD_SECONDS = 0.5
 # The prefix cap rounds up the 10.3 s p99 share time from 2,048 failing builds in one release.
@@ -18,12 +23,88 @@ def _extend(hold: Hold, publication: Publication, cap: float) -> Hold:
     return Hold(hold.start, min(hold.start + cap, publication.deadline), hold.theory, publication)
 
 
+@dataclass(frozen=True)
+class CheckRouting:
+    saver: str | None
+    refusing_host: str | None
+    unavailable: SaverUnavailable | None = None
+    hosts: frozenset[str] = frozenset()
+    until: datetime | None = None
+
+    def offers(self, host: str | None, kind: WorkerKind) -> bool:
+        if kind == "check":
+            return host is not None and host == self.saver and host != self.refusing_host and self.unavailable is None
+        return not self.hosts or host in self.hosts
+
+    def dispatch(self, host: str | None) -> str | None:
+        if host is None:
+            return None
+        if self.saver is None:
+            return "first_placed" if host in self.hosts else "first_released"
+        if host == self.saver:
+            return "on_target"
+        if self.refusing_host == self.saver:
+            return "memory_refused"
+        return self.unavailable or "target_not_waiting"
+
+
 class Holds:
     def __init__(self) -> None:
         self.builds: dict[tuple[UUID, str], Hold] = {}
+        self.checks: dict[tuple[UUID, str], ReadyCheck] = {}
+        self.refusing_hosts: dict[tuple[UUID, str], str] = {}
         # The builds held for a pending publication during their current hold, counted once leased.
         self.extended: set[tuple[UUID, str]] = set()
         self.publications: dict[str, dict[UUID, Publication]] = {}
+
+    def route_check(
+        self, check: ReadyCheck, host_tracker: HostTracker, saver: str | None,
+        first_hosts: frozenset[str], now: datetime, tick: float, *,
+        turnaround_seconds: float, first_seconds: float, deps: str | None = None,
+    ) -> CheckRouting:
+        refused = self.refusing_hosts.get(check.key)
+        if saver is None:
+            return self._check_hold(check, first_hosts, now, first_seconds, CheckRouting(None, refused))
+        unavailable = host_tracker.saver_unavailable(saver, check.tier, now)
+        route = CheckRouting(saver, refused, unavailable)
+        if check.at is None or refused == saver:
+            return route
+        elapsed = (now - check.at).total_seconds()
+        pending = max(
+            (item for key in (check.theory, deps) if key is not None
+             for item in self.publications.get(key, {}).values() if item.host == saver and item.deadline > tick),
+            key=lambda item: min(item.deadline - tick, publication_cap(item.key) - elapsed),
+            default=None,
+        )
+        if pending is not None:
+            until = min(
+                check.at + timedelta(seconds=publication_cap(pending.key)),
+                now + timedelta(seconds=pending.deadline - tick),
+            )
+            if until > now:
+                return CheckRouting(saver, refused, unavailable, frozenset({saver}), until)
+        if unavailable is not None:
+            return route
+        return self._check_hold(check, frozenset({saver}), now, turnaround_seconds, route)
+
+    @staticmethod
+    def _check_hold(
+        check: ReadyCheck, hosts: frozenset[str], now: datetime, seconds: float, route: CheckRouting,
+    ) -> CheckRouting:
+        if hosts and check.at is not None:
+            until = check.at + timedelta(seconds=seconds)
+            if until > now:
+                return CheckRouting(route.saver, route.refusing_host, route.unavailable, hosts, until)
+        return route
+
+    def track_check(self, check: ReadyCheck) -> None:
+        current = self.checks.get(check.key)
+        if current is None or current.at is None or (check.at is not None and check.at >= current.at):
+            self.checks[check.key] = check
+
+    def check_leased(self, check: ReadyCheck) -> None:
+        self.checks.pop(check.key, None)
+        self.refusing_hosts.pop(check.key, None)
 
     def update(
         self, head: tuple[UUID, str], theory: str, now: float, pending: Publication | None

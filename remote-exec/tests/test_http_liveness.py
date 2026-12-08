@@ -15,7 +15,7 @@ import uvicorn
 
 from remote_exec.app import create_app
 from remote_exec.coordinator import Coordinator
-from helpers import CLIENT, WORKER, FakeCache, ac_key, input_key, make_settings, post_claim, result, submit
+from helpers import CLIENT, WORKER, FakeCache, ac_key, input_key, make_settings, post_claim, result, submit, submit_as
 
 
 async def test_400_claimers_keep_http_live(coordinator: Coordinator) -> None:
@@ -65,6 +65,10 @@ async def serve(url: str) -> None:
     async def publish(key: str) -> None:
         cache.keys.add(key)
 
+    @app.get("/_test/held-check")
+    async def held_check() -> bool:
+        return any(route.hosts == frozenset({"check-saver"}) for route in coordinator.check_routes.values())
+
     @app.post("/_test/arm")
     async def arm() -> None:
         while len(coordinator.claim_waiters) != 400:
@@ -88,6 +92,10 @@ async def serve(url: str) -> None:
         await server.serve(sockets=[sock])
 
 
+def host_report(host: str) -> dict:
+    return {"id": host, "mem_available": 18 << 30, "memory_short": False, "disk_free": 100 << 30}
+
+
 async def herd(http: httpx.AsyncClient) -> None:
     """Drain layered, shared-key batches while monitoring HTTP and a held lease."""
     published: defaultdict[str, asyncio.Event] = defaultdict(asyncio.Event)
@@ -102,22 +110,37 @@ async def herd(http: httpx.AsyncClient) -> None:
     # Warm OpenAPI generation before measuring latency under load.
     assert (await http.get("/openapi.json")).status_code == 200
 
-    await submit(http, ["held"])
-    response = await post_claim(http, {"tier": "standard", "worker": "held-probe"})
+    cap = host_report("at-base")
+    saver = host_report("check-saver")
+    await submit_as(http, "seed", "repeat")
+    source = await post_claim(http, {"tier": "standard", "worker": "seeder", "host": saver})
+    assert source.status_code == 200 and source.json()["theory"] == "pkg:repeat"
+    seed_token = source.json()["attempt_token"]
+    response = await http.post(f"/v1/work/{seed_token}/complete", headers=WORKER,
+                               content=result("seed", "failed", "proof", publication="pending"))
+    assert response.status_code == 200
+    await submit(http, ["held"], probe="false")
+    response = await post_claim(http, {"tier": "standard", "worker": "held-probe", "host": cap})
     assert response.status_code == 200 and response.json()["theory"] == "pkg:held", response.text
     held = response.json()["attempt_token"]
+    for host in (cap, saver):
+        registration = {"tier": "standard", "worker": f"check-{host['id']}", "kind": "check",
+                        "host_workers": 1 if host is cap else 16, "host": {"id": host["id"]}}
+        assert (await http.post("/v1/work/report", json=registration, headers=WORKER)).status_code == 204
 
     async def worker(index: int) -> None:
         nonlocal completed, ahead_claims
         while True:
+            identity = {"host": cap} if index >= 392 else {}
             response = await post_claim(http, {
-                "tier": "standard", "worker": f"load-{index}", "wait_s": 20, "ahead": bool(index % 2),
+                "tier": "standard", "worker": f"load-{index}", "wait_s": 20, "ahead": bool(index % 2), **identity,
             }, timeout=25)
             if response.status_code == 204:
                 continue
             assert response.status_code == 200, f"claim: {response.status_code} {response.text}"
             claim = response.json()
-            name = claim["theory"].removeprefix("pkg:")
+            theory = claim["theory"].removeprefix("pkg:")
+            name = "recheck" if theory == "repeat" else theory
             parents = claim["ahead_parents"]
             if parents:
                 assert index % 2, "plain worker received an ahead lease"
@@ -184,12 +207,15 @@ async def herd(http: httpx.AsyncClient) -> None:
             response = await http.post("/_test/arm", timeout=12)
             assert response.status_code == 200, response.text
             probes_before = probe_count
-            batches = []
+            recheck = await submit_as(http, "recheck", "repeat")
+            assert (await http.get("/_test/held-check")).json()
+            batches = [str(recheck)]
             for i in range(40):
                 root, child, retry = f"root-{i % 4}", f"child-{i}", f"retry-{i}"
                 batches.append(await submit(http, [root, child, retry], [(child, root)],
                                             **({"speculative_loading": "2"} if i % 2 else {})))
             submitted.set()
+            assert (await http.post(f"/v1/work/{seed_token}/published", json={"ok": True}, headers=WORKER)).status_code == 204
             for batch_id in batches:
                 while True:
                     response = await http.get(f"/v1/batches/{batch_id}", headers=CLIENT)

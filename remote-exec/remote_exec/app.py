@@ -19,7 +19,7 @@ import sqlalchemy as sa
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, model_validator
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from remote_exec.auth import cache_discovery_token
@@ -34,7 +34,7 @@ from remote_exec.coordinator import (
     Settings,
     is_auth_failure,
 )
-from remote_exec.formats import Batch, FormatError, parse_batch, parse_result
+from remote_exec.formats import Batch, FormatError, WorkerKind, parse_batch, parse_result
 
 logger = logging.getLogger(__name__)
 # Under uvicorn's own logger, which uvicorn sends to stderr at INFO; this module's would show only warnings.
@@ -45,18 +45,30 @@ SUBMIT_SLOW_SECONDS = 10.0  # a POST /v1/batches that takes this long is logged
 Tier = Literal["standard", "high"]
 
 
-class ClaimRequest(BaseModel):
+class WorkerRequest(BaseModel):
     tier: Tier
-    also_claim: list[Tier] = Field(default_factory=list)  # more tiers it takes, ranked together with `tier`
+    also_claim: list[Tier] = Field(default_factory=list)
     worker: str
-    wait_s: float = Field(default=0, ge=0, le=50)  # how long to wait for an action when none is ready
     host: HostReport | None = None
-    phases: PhaseReport | None = None  # where the worker's time went since its last claim
-    ahead: bool = False  # the worker can run an action claimed ahead of its parents
+    kind: WorkerKind = "ordinary"
+    host_workers: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def check_worker_host(self) -> "WorkerRequest":
+        if self.kind == "check" and (self.host is None or self.host_workers is None):
+            raise ValueError("check workers require a host and its ordinary worker count")
+        return self
+
+
+class ClaimRequest(WorkerRequest):
+    wait_s: float = Field(default=0, ge=0, le=50)
+    phases: PhaseReport | None = None
+    ahead: bool = False
 
 
 class HeartbeatRequest(BaseModel):
     host: HostReport | None = None
+    draining: bool = False
 
 
 class PublishedRequest(BaseModel):
@@ -66,13 +78,8 @@ class PublishedRequest(BaseModel):
     ok: bool
 
 
-class ReportRequest(BaseModel):
-    """A worker's report of its host while it doesn't claim, as while it waits for disk space."""
-
-    tier: Tier
-    also_claim: list[Tier] = Field(default_factory=list)
-    worker: str
-    host: HostReport | None = None
+class ReportRequest(WorkerRequest):
+    draining: bool = False
 
 
 def exit_on_auth_failure(error: BaseException) -> None:
@@ -394,7 +401,13 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
             "desired_burst_workers": status.desired_burst_workers,
             "max_burst_workers": settings.max_burst_workers,
             "hosts": [
-                {**asdict(host.report), "age_s": host.age_s, "quarantined": host.quarantined, "workers": host.workers}
+                {
+                    **asdict(host.report),
+                    "age_s": host.age_s,
+                    "quarantined": host.quarantined,
+                    "workers": host.workers,
+                    **({"check_workers": [asdict(worker) for worker in host.check_workers]} if host.check_workers else {}),
+                }
                 for host in status.hosts
             ],
             "phases": asdict(status.phases),
@@ -408,21 +421,26 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         tiers = [body.tier, *(t for t in body.also_claim if t != body.tier)]
         if body.host is not None:
             coordinator.report_host(body.host)
-            coordinator.report_worker(body.host.id, body.worker, tiers, idle=True, ahead=body.ahead)
+            coordinator.report_worker(
+                body.host.id, body.worker, tiers, idle=True, ahead=body.ahead,
+                kind=body.kind, host_workers=body.host_workers,
+            )
         if body.phases is not None:
             coordinator.report_phases(body.phases)
         claimed = await coordinator.claim(
             tiers, body.worker, body.wait_s, request.is_disconnected,
             host_id=None if body.host is None else body.host.id,
             host_rank=0 if body.host is None else body.host.rank,
-            ahead=body.ahead, arrived=arrived,
+            ahead=body.ahead, arrived=arrived, kind=body.kind,
             claim_mem_available=None if body.host is None else body.host.mem_available,
         )
         if claimed is None and body.host is not None and not await request.is_disconnected():
             # Seen again as the wait ends, so until its next claim the worker still counts as a free slot on the
             # scale-in line (see Coordinator._kept_hosts), as it did while it waited. Not idle: a claim its worker gave
             # up on can end after the worker's next claim took a lease, whose bookkeeping must stay.
-            coordinator.report_worker(body.host.id, body.worker, tiers, ahead=body.ahead)
+            coordinator.report_worker(
+                body.host.id, body.worker, tiers, ahead=body.ahead, kind=body.kind, host_workers=body.host_workers,
+            )
         # After the claim, so claims arriving together still share their reads. Its worker's next claim comes 30 s
         # after this one arrived at the soonest, which dwarfs any skew between this clock and the database's.
         await coordinator.release_unheld(body.worker, None if claimed is None else str(claimed.attempt_token), arrived)
@@ -434,7 +452,10 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         if claimed is None:
             # A burst worker on a host claims fill after Spot exits at once rather than after its idle time, so the
             # host empties (see worker/cli.py).
-            spilled = body.host is not None and tiers[0] != "standard" and coordinator.spilled(body.host.id)
+            spilled = (
+                body.kind == "ordinary" and body.host is not None and tiers[0] != "standard"
+                and coordinator.spilled(body.host.id)
+            )
             return Response(status_code=204, headers={"Holbuild-Spilled": "1"} if spilled else None)
         return asdict(claimed)
 
@@ -442,13 +463,16 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
     async def report(body: ReportRequest) -> None:
         if body.host is not None:
             coordinator.report_host(body.host)
-            coordinator.report_worker(body.host.id, body.worker, [body.tier, *body.also_claim], idle=True)
+            coordinator.report_worker(
+                body.host.id, body.worker, [body.tier, *body.also_claim], idle=True,
+                kind=body.kind, host_workers=body.host_workers, draining=body.draining,
+            )
 
     @app.post("/v1/work/{attempt_token}/heartbeat", dependencies=worker)
     async def heartbeat(attempt_token: UUID, body: HeartbeatRequest | None = None) -> dict[str, int]:
         if body is not None and body.host is not None:
             coordinator.report_host(body.host)
-        if not await coordinator.heartbeat(attempt_token):
+        if not await coordinator.heartbeat(attempt_token, draining=body is not None and body.draining):
             raise HTTPException(409, "lease expired or revoked; stop the action")
         return {"lease_s": settings.lease_seconds}
 
