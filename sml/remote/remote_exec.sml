@@ -189,12 +189,13 @@ fun checkout_id root =
    given, is an opaque id of the client checkout the batch comes from
    (Holbuild-Checkout), which the coordinator keeps its theories' locality
    per, so that one checkout's checks follow its own last host. *)
-fun submit_with_query wait_unreachable url query maxheap checkout batch_text : attempt =
+fun submit_with_query wait_unreachable url params maxheap checkout probe batch_text : attempt =
   let
     val _ = HolbuildOffline.require_online "submit a remote batch"
-    val query = query ^ (case maxheap of
-        NONE => ""
-      | SOME n => (if query = "" then "?" else "&") ^ "max_heap_mb=" ^ Int.toString n)
+    val params = params @
+                 (case maxheap of SOME n => ["max_heap_mb=" ^ Int.toString n] | NONE => []) @
+                 (case probe of SOME mark => ["probe=" ^ Bool.toString mark] | NONE => [])
+    val query = if null params then "" else "?" ^ String.concatWith "&" params
     val id = new_batch_id ()
     val target = endpoint url ("/v1/batches" ^ query)
     val request_headers =
@@ -254,7 +255,7 @@ fun submit_with_query wait_unreachable url query maxheap checkout batch_text : a
   end
 
 fun submit wait_unreachable url maxheap batch_text =
-  submit_with_query wait_unreachable url "" maxheap NONE batch_text
+  submit_with_query wait_unreachable url [] maxheap NONE NONE batch_text
 
 (* The input keys of the theories a failed batch's workers could not use,
    when the coordinator failed it for resubmission naming each as

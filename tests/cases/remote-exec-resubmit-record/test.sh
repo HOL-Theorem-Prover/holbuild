@@ -146,10 +146,14 @@ shadow second state=declined "reason=no re-submit record"
 echo "PASS record written for a batch of the target alone"
 
 write_b 2
-check match 0
+requests_before=$(wc -l < "$state/requests.log")
+check match 0 --probe
+require_submit_probes "$state/requests.log" "$requests_before" true
 shadow match state=submitted sampled=True matches=4 mismatches=0 "${all_fields[@]}"
 write_b 3 A 'FAIL_TAC "edit 3"'
-check match-fail 1
+requests_before=$(wc -l < "$state/requests.log")
+check match-fail 1 --no-probe
+require_submit_probes "$state/requests.log" "$requests_before" false
 shadow match-fail state=submitted sampled=True matches=4 mismatches=0 "${all_fields[@]}"
 # A failure the client can't report asks for a local build: exit 75 on
 # either path.
@@ -163,7 +167,9 @@ echo "PASS fast path matches the full path on a pass and a failure"
 # and no export runs; the plan's input key is still checked.
 batches_before=$(ls "$state"/*.batch | wc -l)
 write_b 2u
+requests_before=$(wc -l < "$state/requests.log")
 HOLBUILD_TEST_RESUBMIT_SAMPLE=0 HOLBUILD_TIMING_LOG="$tmpdir/fast.timing" check fast 0
+require_submit_probes "$state/requests.log" "$requests_before" true
 shadow fast state=submitted sampled=False matches=1 mismatches=0 fields.input_key=match
 ! grep -q "name=action_spec.export" "$tmpdir/fast.timing" || { echo "the full path exported" >&2; exit 1; }
 submit_at=$(grep -o 'name=[a-z_.]*' "$tmpdir/fast.timing" | grep -n -m1 -x 'name=remote_exec.submit' | cut -d: -f1 || true)
@@ -364,7 +370,9 @@ shadow deps-done state=submitted mismatches=0
 
 echo "rr:BTheory blob $(printf 'f%.0s' {1..64})" > "$state/fail-missing"
 write_b 17 'A bool'
+requests_before=$(wc -l < "$state/requests.log")
 check missing 0
+require_submit_probes "$state/requests.log" "$requests_before" "true true"
 shadow missing state=declined "reason=the batch came back for missing inputs" fields.action_bytes=match
 require_grep "resubmitting" "$tmpdir/missing.log"
 # Followed before planning, as unsampled, it falls back the same way.

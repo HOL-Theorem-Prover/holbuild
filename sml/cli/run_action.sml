@@ -186,11 +186,11 @@ fun remote (tc : HolbuildToolchain.t) project jobs planned_runs with_project_loc
                      String.concatWith " "
                        ["action", run_key, HolbuildRemoteCache.remote_action_key run_key, spec_sha256, name])
                  exported) ^ "\n"
-        val query = "?class=run" ^ (case profile of SOME p => "&profile=" ^ p | NONE => "")
+        val query = "class=run" :: (case profile of SOME p => ["profile=" ^ p] | NONE => [])
         fun on_change (key, state, failure, log, _) = states := Redblackmap.insert (!states, key, (state, failure, log))
       in
         (* A run never runs here, so an unreachable coordinator is waited for. *)
-        case HolbuildRemoteExec.submit_with_query true url query (#maxheap tc) NONE batch of
+        case HolbuildRemoteExec.submit_with_query true url query (#maxheap tc) NONE NONE batch of
             HolbuildRemoteExec.Refused reason => stopped := SOME (reason, true)
           | HolbuildRemoteExec.Ok batch_id =>
               HolbuildRemoteExec.while_followed url batch_id (fn () =>

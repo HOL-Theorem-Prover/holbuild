@@ -56,7 +56,7 @@ datatype build_mode =
 
 fun remote_prebuild_mode url remote_only =
   RemoteExec {url = url, remote_only = remote_only, detach = false, attach = NONE, priority = 0,
-              speculative_loading = NONE, resubmit_args = "prebuild" :: CommandLine.arguments ()}
+              speculative_loading = NONE, probe = NONE, resubmit_args = "prebuild" :: CommandLine.arguments ()}
 
 fun default_node_timeouts proof_scope (project : HolbuildProject.t) index entry_plan plan =
   let
@@ -466,7 +466,8 @@ fun run_once mode tc cli_jobs prepared
             HolbuildRemoteBuild.after_remote_build write_pending_plan (fn () =>
               HolbuildRemoteBuild.build
                 {tc = tc, project = project, resolution = resolution, jobs = jobs, targets = targets,
-                 fail_fast = fail_fast, check_only = check_only, prepared_or_watch = prepared_or_watch,
+                 fail_fast = fail_fast, check_only = check_only, skip_checkpoints = skip_checkpoints,
+                 prepared_or_watch = prepared_or_watch,
                  planning_ahead = planning_ahead, plan_dropped = plan_dropped, pending_plan_write = pending_plan_write,
                  last_plan_record = last_plan_record, plan_build_with = plan_build_with,
                  plan_after_source_owners = plan_after_source_owners, build_theory_locally = build_theory_locally,
@@ -576,6 +577,7 @@ fun run identity_prefix tc cli_jobs args =
     val (batch_priority, args) = BuildOptions.split_build_priority args
     val priority = Option.getOpt (batch_priority, 0)
     val (speculative_loading, args) = BuildOptions.split_speculative_loading args
+    val (probe, args) = BuildOptions.split_probe args
     val resubmit_args = identity_prefix @ args
     val args = BuildOptions.split_action_operands args
     val ({url, remote_only, detach, attach}, args) = BuildOptions.split_remote_exec_flags args
@@ -614,7 +616,7 @@ fun run identity_prefix tc cli_jobs args =
     case url of
         SOME url =>
           execute (RemoteExec {url = url, remote_only = remote_only, detach = detach, attach = attach,
-                               priority = priority, speculative_loading = speculative_loading,
+                               priority = priority, speculative_loading = speculative_loading, probe = probe,
                                resubmit_args = resubmit_args})
       | NONE => if watch then build_watch tc cli_jobs parsed else execute BuildTargets
   end
