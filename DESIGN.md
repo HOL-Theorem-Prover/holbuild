@@ -848,6 +848,22 @@ every `load` or `qload` that finds no file, a quiet one too (for which HOL
 writes nothing), and the log scan, a chunk at a time, takes a message for a
 line's start only after a line break.
 
+A spec whose dependency list comes as one blob (`deps-bundle`) lets the next
+check on that list skip reading the dependencies' records. When a light
+hydrate's early-cutoff inputs (the dependency-output hash and the preloads HOL
+skips) came from manifests the host's cache holds, the worker records them with
+the host's manifest generation, under a name keyed by the bundle, the action
+root and the exact toolchain (`action-locks/<xx>/cone-<hash>`; GC drops stale
+ones as it does action locks). Replacing, dropping or evicting a manifest
+changes that generation first, under `action-locks/manifests.lock`; a first
+write changes nothing, as no record rests on a manifest that wasn't there. A
+worker takes a record only while that lock is free and the generation is the
+recorded one, before and after reading it, and writes one only if the
+generation it read before the hydrate is still current, the lock free (phases
+`conehit`, `conewrite`). On a hit the hydrate still removes outdated copies,
+but reads a dependency's record only when a later step asks for one, and the
+install recomputes the context key from the installed files.
+
 ## Global cache
 
 The global cache is optional and immutable:
@@ -858,7 +874,8 @@ The global cache is optional and immutable:
   blobs/<content-hash>
   tmp/
   locks/                    gc.lock, GC bookkeeping
-  action-locks/<xx>/<action-key>.lock
+  action-locks/<xx>/<action-key>.lock, <xx>/cone-<hash> records
+  action-locks/             commit.lock, manifests.lock, manifests.generation
 ```
 
 Cache lookup happens only after resolution and action-key computation.

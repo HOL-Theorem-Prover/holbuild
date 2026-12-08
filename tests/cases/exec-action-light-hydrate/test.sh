@@ -20,9 +20,13 @@ source "$SCRIPT_DIR/../../lib/exec_action.sh"
 tmpdir=$(make_temp_dir)
 server_pid=""
 preload_pid=""
+replace_pid=""
+in_flight_pid=""
 cleanup() {
   if [[ -d "$tmpdir/preload.pause" ]]; then touch "$tmpdir/preload.pause/release"; fi
-  cleanup_pids TERM "$preload_pid" "$server_pid"
+  if [[ -d "$tmpdir/cone.pause" ]]; then touch "$tmpdir/cone.pause/release"; fi
+  cleanup_pids KILL "$replace_pid"
+  cleanup_pids TERM "$in_flight_pid" "$preload_pid" "$server_pid"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -496,3 +500,102 @@ write_toml
 printf 'extra_inputs = ["data/x"]\n' >> "$project/holproject.toml"
 worker input-back keep
 expect_exec_action input-back 1 "status=failed" "failure=proof"
+
+# A check of a theory on a bundled dependency list records its cone's cutoff
+# on the host, from the host's own manifests, and the next check there reads
+# no dependency's record.  Replacing a manifest, with the same key too, makes
+# the next check walk them again, as does a replacement killed after it
+# changed the host's manifest generation, before or after it replaced the
+# file; a check walking meanwhile records nothing.
+export HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0
+write_toml
+coned() {
+  local got
+  got=$(exec_action_phases "$1" | sed -n 's/^cone\(hit\|write\):1$/\1/p' | paste -sd,)
+  [[ "$got" == "$2" ]] ||
+    { echo "worker $1 cone record: '$got', wanted '$2'" >&2; cat "$tmpdir/$1.result" "$tmpdir/$1.log" >&2; exit 1; }
+}
+cone_check() {
+  write_t "ALL_TAC >> FAIL_TAC \"$1\""
+  export_spec "$1" ""
+  run_spec "$1" keep
+  expect_exec_action "$1" 1 "status=failed" "failure=proof"
+  require_grep "$1" "$tmpdir/$1.log"
+  coned "$1" "$2"
+}
+cat > "$tmpdir/replace.sml" <<'SML'
+val _ = OS.FileSys.chDir (valOf (OS.Process.getEnv "HOLBUILD_ROOT"));
+use "sml/holbuild-script.sml";
+val cache = valOf (OS.Process.getEnv "HOLBUILD_CACHE");
+val key = valOf (OS.Process.getEnv "REPLACE_KEY");
+val _ = HolbuildCache.write_action cache {key = key, text = HolbuildFileUtil.read_text (HolbuildCache.action_manifest cache key)};
+val _ = OS.Process.exit OS.Process.success;
+SML
+generation() { cat "$worker_cache/action-locks/manifests.generation" 2>/dev/null || true; }
+# replace_c [GATE]: replaces C's manifest on the worker with its own text;
+# with GATE, the replacement stops there and is killed.
+replace_c() {
+  local before inode
+  before=$(generation)
+  inode=$(stat -c %i "$worker_cache/actions/$c_key/manifest")
+  if [[ -z ${1:-} ]]; then
+    HOLBUILD_CACHE=$worker_cache REPLACE_KEY=$c_key "${HOLBUILD_POLY:-poly}" --script "$tmpdir/replace.sml" \
+      > "$tmpdir/replace.out" 2>&1 || { cat "$tmpdir/replace.out" >&2; exit 1; }
+    return
+  fi
+  rm -f "$tmpdir/replace.gate"
+  mkfifo "$tmpdir/replace.gate"
+  env "$1=$tmpdir/replace.gate" HOLBUILD_CACHE=$worker_cache REPLACE_KEY=$c_key \
+    "${HOLBUILD_POLY:-poly}" --script "$tmpdir/replace.sml" > "$tmpdir/replace.out" 2>&1 &
+  replace_pid=$!
+  for _ in {1..1200}; do
+    if [[ $(generation) != "$before" ]] &&
+       { [[ $1 == HOLBUILD_TEST_MANIFEST_BUMPED_GATE ]] ||
+         [[ $(stat -c %i "$worker_cache/actions/$c_key/manifest") != "$inode" ]]; }; then
+      break
+    fi
+    kill -0 "$replace_pid" 2>/dev/null || { cat "$tmpdir/replace.out" >&2; exit 1; }
+    sleep 0.1
+  done
+  [[ $(generation) != "$before" ]] || { echo "the replacement did not change the generation" >&2; exit 1; }
+}
+kill_replace() { kill -9 "$replace_pid"; wait "$replace_pid" || true; replace_pid=""; }
+
+# A passing check installs the dependencies, whose manifests the worker
+# then holds.
+write_t "ALL_TAC >> ACCEPT_TAC TRUTH" "(* cone-install *)"
+worker cone-install
+expect_exec_action cone-install 0 "status=built"
+coned cone-install ""
+cone_check cone-walk write
+cone_check cone-hit hit
+replace_c
+cone_check cone-replaced write
+cone_check cone-hit-again hit
+
+# Killed after the generation changed: a check that walked before records
+# nothing.
+replace_c
+mkdir "$tmpdir/cone.pause"
+write_t 'ALL_TAC >> FAIL_TAC "cone-in-flight"'
+export_spec cone-in-flight ""
+(HOLBUILD_TEST_CONE_WRITE_PAUSE=$tmpdir/cone.pause run_spec cone-in-flight keep; echo "$worker_status" > "$tmpdir/cone-in-flight.status") &
+in_flight_pid=$!
+wait_for_exec_action_marker "$tmpdir/cone.pause/reached" "$in_flight_pid"
+replace_c HOLBUILD_TEST_MANIFEST_BUMPED_GATE
+kill_replace
+touch "$tmpdir/cone.pause/release"
+wait "$in_flight_pid"
+worker_status=$(cat "$tmpdir/cone-in-flight.status")
+expect_exec_action cone-in-flight 1 "status=failed" "failure=proof"
+coned cone-in-flight ""
+cone_check cone-after-bump write
+
+# Killed after it replaced the file: a check while the lock is held neither
+# reads nor writes a record.
+replace_c HOLBUILD_TEST_MANIFEST_MUTATED_GATE
+cone_check cone-held ""
+kill_replace
+cone_check cone-after-mutation write
+cone_check cone-settled hit
+unset HOLBUILD_TEST_DEPS_BUNDLE_BYTES

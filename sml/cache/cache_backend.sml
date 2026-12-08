@@ -74,6 +74,14 @@ sig
   val write_action : t -> {key : string, text : string} -> unit
   val write_action_repair : t -> (string -> string option) -> {key : string, text : string} -> unit
   val remove_action : t -> string -> unit
+  (* The host's manifest generation, which every manifest replacement, drop
+     and eviction changes, under one host-wide lock, before it mutates. *)
+  val manifest_generation : t -> string
+  (* Whether no manifest mutation holds that lock, in any process. *)
+  val manifests_settled : t -> bool
+  (* Runs a manifest replacement, drop or eviction under that lock, the
+     generation changed first. *)
+  val with_manifest_mutation : t -> (unit -> 'a) -> 'a
   val touch_action : t -> string -> unit
   val with_action_publish_lock : t -> string -> (unit -> 'a) -> (unit -> 'a) -> 'a
   (* Waits for a concurrent publisher before running the callback. *)

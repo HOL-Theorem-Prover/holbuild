@@ -57,6 +57,20 @@ val _ = assert "filesystem publication did not refresh a reused blob" refreshed;
 val _ = assert "action referencing a missing blob replaced the resident manifest"
   (refused andalso HolbuildFSCacheBackend.get_action cache probe_key = SOME "resident\n");
 
+(* Only replacing or dropping a manifest changes the host's generation. *)
+val generation = HolbuildFSCacheBackend.manifest_generation;
+val initial = generation cache;
+val _ = HolbuildFSCacheBackend.write_action cache {key = "generation", text = "first\n"};
+val first = generation cache;
+val _ = HolbuildFSCacheBackend.write_action cache {key = "generation", text = "first\n"};
+val replaced = generation cache;
+val _ = HolbuildFSCacheBackend.remove_action cache "generation";
+val dropped = generation cache;
+val _ = assert "a first manifest write changed the generation" (first = initial);
+val _ = assert "a manifest replacement kept the generation" (replaced <> first);
+val _ = assert "a manifest drop kept the generation" (dropped <> replaced);
+val _ = assert "manifests stayed unsettled after a mutation" (HolbuildFSCacheBackend.manifests_settled cache);
+
 (* A fetch result is trusted by generic cache transfer callers, so a corrupt
    content-addressed source must not be reported as Hit. *)
 val _ = write_text (HolbuildFSCacheBackend.blob_path cache hash) "corrupt\n";
