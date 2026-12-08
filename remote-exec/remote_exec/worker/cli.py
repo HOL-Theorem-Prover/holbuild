@@ -278,6 +278,7 @@ def main() -> None:
     discovery_url = os.environ.get("HOLBUILD_REMOTE_CACHE_DISCOVERY_URL")
     membership = None
     with ExitStack() as resources:
+        resources.callback(coordinator.close)
         resources.enter_context(drain.installed())
         if discovery_url:
             membership, releases = _prepare_discovery(resources, coordinator, releases, discovery_url)

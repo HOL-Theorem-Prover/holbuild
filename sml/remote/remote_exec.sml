@@ -349,13 +349,14 @@ fun keep_inline_log sha hex =
   case HolbuildFileUtil.hex_to_bytes hex of
       NONE => ()
     | SOME bytes =>
-        let val tmp = HolbuildTempPath.temporary "inline-log"
-        in
-          ((HolbuildFileUtil.write_text tmp bytes;
-            ignore (HolbuildCache.publish_blob (HolbuildCache.cache_root ()) {hash = sha, src = tmp}))
-           handle IO.Io _ => ())
-          before HolbuildFileUtil.remove_file tmp
-        end
+        (let val tmp = HolbuildTempPath.temporary "inline-log"
+         in
+           ((HolbuildFileUtil.write_text tmp bytes;
+             ignore (HolbuildCache.publish_blob (HolbuildCache.cache_root ()) {hash = sha, src = tmp}))
+            handle IO.Io _ => () | OS.SysErr _ => ())
+           before HolbuildFileUtil.remove_file tmp
+         end
+         handle OS.SysErr _ => ())
 
 (* Follows a batch's event stream until the batch finishes, printing each
    action whose state changes, and passing on_change the input key, the

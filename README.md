@@ -2510,7 +2510,8 @@ scratch inputs and sends its batch before planning, and follows it at once.
 Up to four of those files of at most 64 KiB each also ride inline in the
 batch, and the worker takes them from the coordinator instead of the remote
 cache. A coordinator that refuses the batch with a client error, as an older
-one does, gets the batch sent again without them, once.
+one does, gets the batch sent again without them, once. A coordinator too busy
+to take it (429) gets no second send: the build takes the full path.
 When the theory's proof fails there, and the batch built nothing else, the
 build reports the failure from the record alone, as a local build would,
 without planning or restoring anything; it plans as usual when
