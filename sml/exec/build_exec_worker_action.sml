@@ -1484,7 +1484,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
             (dep, Inputs.parse_action_spec
                     (fn hash =>
                        Inputs.fetch_spec_text remote {hash = hash, dst = OS.Path.concat (staging, name ^ ".deps")}
-                       handle Inputs.ActionFailed (Inputs.InputMissing _, msg) =>
+                       handle Inputs.ActionFailed (_, msg) =>
                          abandon ("cannot fetch the dependencies of " ^ name ^ ": " ^ msg))
                     (Base.read_text parent_spec))
           end

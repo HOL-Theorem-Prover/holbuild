@@ -148,23 +148,29 @@ fun parse_action_spec bundle text : action_spec =
     val extra_outputs = ref []
     fun push r x = r := x :: !r
     val key_value = spec_key_value
+    fun tokens text = String.tokens (fn c => c = #" ") text
+    fun dep_line text =
+      case tokens text of
+          ["file", "library", path, sha256, size] => (push libraries {path = path, sha256 = sha256, size = size}; true)
+        | ["dep", "theory", t, stem, key] => (push deps {target = t, stem = stem, key = key}; true)
+        | "lib" :: t :: stem :: suffix :: lib_loads =>
+            (push libs {target = t, stem = stem, suffix = suffix, loads = lib_loads}; true)
+        | ["order", t, tier, package, dir] => (push orders (spec_load_order t (tier, package, dir)); true)
+        | ["load", "theory", name] => (push loads (Base.LoadTheory name); true)
+        | ["load", "library", name] => (push loads (Base.LoadLibrary name); true)
+        | ["load", "object", stem] => (push loads (Base.LoadObject stem); true)
+        | _ => false
+    fun bundled text = if dep_line text then () else reject_spec ("not a dependency line in deps-bundle: " ^ text)
     fun line text =
-      case String.tokens (fn c => c = #" ") text of
+      if dep_line text then () else
+      case tokens text of
           ["toolchain", git, rev, kernel] => toolchain := SOME (spec_toolchain text (git, rev, kernel))
         | ["target", t] => target := SOME t
         | ["source", package, path, sha256, size] =>
             source := SOME (package, {path = path, sha256 = sha256, size = size})
         | ["file", "input", path, sha256, size] => push inputs {path = path, sha256 = sha256, size = size}
-        | ["file", "library", path, sha256, size] => push libraries {path = path, sha256 = sha256, size = size}
-        | ["dep", "theory", t, stem, key] => push deps {target = t, stem = stem, key = key}
-        | "lib" :: t :: stem :: suffix :: lib_loads =>
-            push libs {target = t, stem = stem, suffix = suffix, loads = lib_loads}
-        | ["order", t, tier, package, dir] => push orders (spec_load_order t (tier, package, dir))
-        | ["load", "theory", name] => push loads (Base.LoadTheory name)
-        | ["load", "library", name] => push loads (Base.LoadLibrary name)
-        | ["load", "object", stem] => push loads (Base.LoadObject stem)
         | ["deps-bundle", hash] =>
-            if sha256_text hash then List.app line (KV.lines (bundle hash))
+            if sha256_text hash then List.app bundled (KV.lines (bundle hash))
             else reject_spec "deps-bundle is not a SHA-256"
         | ["output", "extra", decl] => push extra_outputs decl
         | ["output", role, path] => push outputs (role, path)

@@ -94,3 +94,9 @@ reject_spec_edit rejected 's|^toolchain git=[^ ]* |toolchain git=https://untrust
   'exec-action HOL repository is not trusted by this worker: https://untrusted.invalid/HOL.git'
 # A dependency blob is named by its hash, never by a path the worker would read.
 reject_spec_edit bundle-path '/^target /a deps-bundle ../../../../etc/passwd' 'deps-bundle is not a SHA-256'
+# A dependency blob holds dependency lines only.
+printf 'target other:XTheory\n' > "$tmpdir/target-deps"
+target_deps=$(sha256sum "$tmpdir/target-deps" | cut -d' ' -f1)
+cp "$tmpdir/target-deps" "$tmpdir/remote/cas/$target_deps"
+reject_spec_edit bundle-target "/^target /a deps-bundle $target_deps" \
+  'not a dependency line in deps-bundle: target other:XTheory'
