@@ -927,8 +927,11 @@ is read or written meanwhile, and changes the generation as the first one
 starts and after the last one exits. The worker also changes the generation as it starts, since one without
 this guard may have run older releases on the cache. A change that fails, say
 on a full disk, keeps the lock held and records off until a retry before a
-later action succeeds. An older release isn't started while the lock can't be
-held: its action fails, and its sweep is skipped. The worker, not the older
+later action succeeds; with no space for a new token it removes the old one
+instead, which leaves records off until a check starts a fresh one. An older
+release isn't started while the lock can't be held or the generation can't be
+changed: its action fails, and its sweep is skipped. The lock is held until
+the older release's whole session has exited. The worker, not the older
 release, holds the lock, so the guard relies on the worker's children dying
 with it, as they do in the image, whose init exits with the worker.
 

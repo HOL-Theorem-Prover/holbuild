@@ -240,7 +240,8 @@ fun cone_generation cache =
           ((HolbuildCache.with_manifest_mutation cache (fn () => ());
             settled_generation cache)
            handle e as IO.Io _ => (Base.warn ("no cone generation: " ^ General.exnMessage e); NONE)
-                | e as OS.SysErr _ => (Base.warn ("no cone generation: " ^ General.exnMessage e); NONE))
+                | e as OS.SysErr _ => (Base.warn ("no cone generation: " ^ General.exnMessage e); NONE)
+                | HolbuildFileLock.Error message => (Base.warn ("no cone generation: " ^ message); NONE))
     | settled => settled
 
 fun parse_cone_record generation text : cone_cutoff option =

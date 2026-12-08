@@ -1,3 +1,4 @@
+import errno
 import itertools
 import os
 import signal
@@ -6,6 +7,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
@@ -517,6 +519,50 @@ def test_an_older_release_is_not_started_while_the_legacy_manifests_lock_cant_be
     with pytest.raises(IsADirectoryError):
         runner.LegacyManifests().spawn("0.15.0", ["touch", str(started)], env={**os.environ, "HOLBUILD_CACHE": str(cache)})
     assert not started.exists()
+
+
+def test_a_bump_with_no_space_for_a_new_token_drops_the_old_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = tmp_path / "cache"
+    (cache / "action-locks").mkdir(parents=True)
+    (cache / "action-locks" / "manifests.generation").write_text("old")
+
+    def full(*_args: str, **_kwargs: str | bool) -> NoReturn:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(runner.tempfile, "NamedTemporaryFile", full)
+    legacy = runner.LegacyManifests()
+    legacy.retire_records(str(cache))
+
+    assert not (cache / "action-locks" / "manifests.generation").exists()
+    assert legacy.records(None) and legacy_lock_state(cache) == "free"
+
+
+def test_an_older_release_is_not_started_while_its_generation_bump_fails(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    (cache / "action-locks" / "manifests.generation").mkdir(parents=True)
+    started = tmp_path / "started"
+
+    with pytest.raises(OSError, match="manifest generation"):
+        runner.LegacyManifests().spawn("0.15.0", ["touch", str(started)], env={**os.environ, "HOLBUILD_CACHE": str(cache)})
+    assert not started.exists() and legacy_lock_state(cache) == "held"
+
+
+def test_the_legacy_manifests_lock_is_held_until_an_older_releases_whole_session_exits(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    gate = tmp_path / "gate"
+    os.mkfifo(gate)
+    legacy = runner.LegacyManifests()
+
+    process = legacy.spawn(
+        "0.15.0", ["sh", "-c", f"cat {gate} > /dev/null & exit 0"], env={**os.environ, "HOLBUILD_CACHE": str(cache)},
+    )
+    process.wait()
+    assert legacy_lock_state(cache) == "held"
+    before = generation(cache)
+    with open(gate, "w"):
+        pass
+    wait_for_free_legacy_lock(cache)
+    assert generation(cache) != before
 
 
 def test_a_cache_sweep_by_an_older_release_runs_under_the_legacy_manifests_lock(

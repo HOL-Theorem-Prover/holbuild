@@ -648,4 +648,39 @@ coned cone-contradicted hit
 run_spec cone-retried keep
 expect_exec_action cone-retried 0 "status=built"
 coned cone-retried write
+
+# A passing check-only run installs nothing, so a record it took is checked
+# against the dependencies' records instead: one they contradict fails the
+# run as internal, and the record goes.
+write_t "ALL_TAC >> ACCEPT_TAC TRUTH" "(* cone-check-only *)"
+export_spec cone-check-only "" --check-only
+run_spec cone-check-only keep
+expect_exec_action cone-check-only 0 "status=built"
+coned cone-check-only hit
+# The host's record of C's resident copy, not the cone record, changes,
+# so the record's saved state still restores.
+record=$(find "$worker_cache/action-locks" -name 'cone-*' -type f)
+sig=$(sed -n 's/^blob sig //p' "$worker_cache/actions/$c_key/manifest")
+grep -q "$sig" "$worker_cache/action-resident" || { echo "C's resident record has no $sig" >&2; exit 1; }
+cp "$worker_cache/action-resident" "$tmpdir/action-resident"
+sed -i "s/$sig/$(printf '0%.0s' {1..64})/" "$worker_cache/action-resident"
+write_t "ALL_TAC >> ACCEPT_TAC TRUTH" "(* cone-check-only-contradicted *)"
+export_spec cone-check-only-contradicted "" --check-only
+run_spec cone-check-only-contradicted keep
+expect_exec_action cone-check-only-contradicted 3 "status=failed" "failure=internal"
+coned cone-check-only-contradicted hit
+[[ ! -e "$record" ]] || { echo "the contradicted cone record survived a check-only run" >&2; exit 1; }
+cp "$tmpdir/action-resident" "$worker_cache/action-resident"
+
+# A host that can't start a generation, here for a lock it can't take,
+# walks; once it can, the next check starts one and writes.
+locks=$worker_cache/action-locks
+rm "$locks/manifests.generation"
+mv "$locks/manifests.lock" "$tmpdir/manifests.lock"
+mkdir "$locks/manifests.lock"
+cone_check cone-no-generation ""
+rmdir "$locks/manifests.lock"
+mv "$tmpdir/manifests.lock" "$locks/manifests.lock"
+cone_check cone-generation-started write
+[[ -n $(generation) ]] || { echo "no generation was started" >&2; exit 1; }
 unset HOLBUILD_TEST_DEPS_BUNDLE_BYTES

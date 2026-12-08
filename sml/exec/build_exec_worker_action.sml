@@ -827,19 +827,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                     SOME cone => (Run.known_early_cutoff spec cone, NONE)
                   | NONE =>
                       let
-                        val records = (case light of SOME {records, ...} => [records ()] | NONE => []) @ [!resident]
-                        val snapshots = map Inputs.Resident.snapshot records
-                        val disk_manifest = ref false
-                        val manifest = Inputs.resident_manifests root (Inputs.theory_spec_deps spec) snapshots
-                        fun known_manifest path =
-                          case manifest path of
-                              NONE => (disk_manifest := true; NONE)
-                            | lines => lines
-                        val cone =
-                          Run.spec_cone_cutoff
-                            {dep_hashes = Run.resident_hashes snapshots,
-                             skip_loaded = {base_loaded = !base_loaded, follow = true, known_manifest = known_manifest}}
-                            root spec
+                        val {snapshots, cone, disk_manifest} =
+                          walked_cone spec ((case light of SOME {records, ...} => [records ()] | NONE => []) @ [!resident])
                         val cutoff = Option.mapPartial (Run.known_early_cutoff spec) cone
                         (* Only from the host's own manifests, which the
                            generation covers. *)
@@ -847,14 +836,14 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                           case (cone_record, generation, cone, light) of
                               (SOME path, SOME settled, SOME cone, SOME {hints, ...}) =>
                                 (* An empty base list is the probe's fallback, not the toolchain's. *)
-                                if not (!disk_manifest) andalso Binarymap.numItems (hints ()) = 0 andalso
+                                if not disk_manifest andalso Binarymap.numItems (hints ()) = 0 andalso
                                    not (null (!base_loaded)) andalso
                                    (Actions.test_pause "HOLBUILD_TEST_CONE_WRITE_PAUSE";
                                     Run.write_cone_record cache path settled cone)
                                 then phases := ("conewrite", 1) :: !phases else ()
                             | _ => ()
                       in
-                        (cutoff, if !disk_manifest then NONE
+                        (cutoff, if disk_manifest then NONE
                                  else Option.map (fn {deps_key, ...} => (deps_key, snapshots)) cutoff)
                       end)
               val cone_hit =
@@ -950,7 +939,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
            dependency has stays missing on a full install. *)
         fun after_pass log =
           if light () andalso Diagnostics.log_names_missing_file (dependency_file spec) log then raise LightRerun
-          else if #check_only spec then ()
+          else if #check_only spec then check_cone_hit spec cutoff
           else install_light spec tc cutoff
         fun set_hooks preload passed report =
           (Base.before_fresh_preload := preload; Base.after_child_passed := passed; Base.report_missing_loads := report)
@@ -977,6 +966,40 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                  then rerun ()
                  else raise e
       end
+    (* The early cutoff from the dependencies' records in RECORDS, and
+       whether a manifest was read from disk for it. *)
+    and walked_cone spec records =
+      let
+        val snapshots = map Inputs.Resident.snapshot records
+        val disk_manifest = ref false
+        val manifest = Inputs.resident_manifests root (Inputs.theory_spec_deps spec) snapshots
+        fun known_manifest path =
+          case manifest path of
+              NONE => (disk_manifest := true; NONE)
+            | lines => lines
+        val cone =
+          Run.spec_cone_cutoff
+            {dep_hashes = Run.resident_hashes snapshots,
+             skip_loaded = {base_loaded = !base_loaded, follow = true, known_manifest = known_manifest}}
+            root spec
+      in
+        {snapshots = snapshots, cone = cone, disk_manifest = !disk_manifest}
+      end
+    (* A passing check-only run installs nothing, so a cone record it took
+       is checked against the dependencies' records instead, as an install
+       would check it. *)
+    and check_cone_hit spec cutoff =
+      case !light_records of
+          SOME {records, cone_hit = SOME hit, ...} =>
+            let val {cone, ...} = walked_cone spec [records (), !resident]
+            in
+              if Option.map #deps_key (Option.mapPartial (Run.known_early_cutoff spec) cone) = Option.map #deps_key cutoff
+              then ()
+              else (Run.forget_cone_record cache hit;
+                    raise Inputs.action_failed Inputs.InternalFailure
+                            "the dependencies' records differ from the cone record the build started from")
+            end
+        | _ => ()
     (* Installs the dependencies a light hydrate left out, whose files must
        give the records' hashes, and forgets the cone's modules found
        before they were installed. *)

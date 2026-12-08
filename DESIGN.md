@@ -872,9 +872,11 @@ records on; the fleet worker passes it once its operator sets
 On a hit the saved state starts loading once the spec's own files are in
 place, and the hydrate still removes outdated copies, but reads a
 dependency's record only when a later step asks for one,
-and the install recomputes the context key from the installed files; a record
-that key contradicts fails the check as internal and is removed, and when the
-generation didn't move it changes, so no other record of it is used again.
+and the install recomputes the context key from the installed files (a
+passing check-only run, which installs nothing, from the dependencies'
+records); a record that key contradicts fails the check as internal and is
+removed, and when the generation didn't move it changes, so no other record
+of it is used again.
 
 ## Global cache
 

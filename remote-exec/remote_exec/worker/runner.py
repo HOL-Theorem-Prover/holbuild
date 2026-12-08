@@ -178,9 +178,10 @@ def released(lock: str) -> bool:
 class LegacyManifests:
     """Keep cone records unused while a release that replaces manifests without bumping their generation runs.
 
-    While such a process runs, and until the generation bump owed as the first one starts, after the last one exits
-    and as the worker starts succeeds, the worker holds a shared lock on the cache's legacy-manifests.lock. A failed bump, say on a full
-    disk, is retried before the next action and the next older release. One descriptor per process, since closing
+    While such a process or the rest of its session runs, and until the generation bump owed as the first one starts,
+    after the last one exits and as the worker starts succeeds, the worker holds a shared lock on the cache's
+    legacy-manifests.lock. A bump with no space for a new token removes the old one; one that can't do either is
+    retried before the next action and the next older release, which isn't started until it succeeds. One descriptor per process, since closing
     any other descriptor of the file would drop the process's lock.
     """
 
@@ -195,11 +196,17 @@ class LegacyManifests:
         fd = os.open(os.path.join(locks, "manifests.lock"), os.O_RDWR | os.O_CREAT, 0o666)
         try:
             fcntl.lockf(fd, fcntl.LOCK_EX)
-            # Removed on the way out unless the replace took it.
-            with tempfile.NamedTemporaryFile("w", dir=locks, prefix=".generation-", delete_on_close=False) as file:
-                file.write(os.urandom(16).hex())
-                file.close()
-                os.replace(file.name, os.path.join(locks, "manifests.generation"))
+            generation = os.path.join(locks, "manifests.generation")
+            try:
+                # Removed on the way out unless the replace took it.
+                with tempfile.NamedTemporaryFile("w", dir=locks, prefix=".generation-", delete_on_close=False) as file:
+                    file.write(os.urandom(16).hex())
+                    file.close()
+                    os.replace(file.name, generation)
+            except OSError:
+                # With no space for a new token, dropping the old one leaves readers unsettled.
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(generation)
         finally:
             os.close(fd)
 
@@ -253,12 +260,18 @@ class LegacyManifests:
 
     def _leave_after(self, process: subprocess.Popen[Any], locks: str) -> None:
         process.wait()
+        # The rest of its session, such as an older GC's batched removal, can still change manifests.
+        with contextlib.suppress(ProcessLookupError):
+            while True:
+                os.killpg(process.pid, 0)
+                time.sleep(0.05)
         self._leave(locks)
 
     def spawn(
         self, version: str, command: list[str], *, env: dict[str, str], stdout: int | None = None,
     ) -> subprocess.Popen[Any]:
-        """Start holbuild in a session of its own; an older release only once the legacy manifests lock is held."""
+        """Start holbuild in a session of its own; an older release only once the legacy manifests lock is held and
+        the generation changed."""
         cache = env.get("HOLBUILD_CACHE")
         if not cache or tuple(map(int, version.split("."))) >= MIN_CONE_RECORD_RELEASE:
             return subprocess.Popen(command, env=env, stdout=stdout, start_new_session=True)
@@ -269,6 +282,9 @@ class LegacyManifests:
                 self.owed = True  # a worker killed before the last one's exit leaves no records of before it valid
             self.running += 1
             self._settle(locks)
+            if self.owed:
+                self.running -= 1
+                raise OSError(f"not starting holbuild {version}: the manifest generation can't be changed")
         try:
             process = subprocess.Popen(command, env=env, stdout=stdout, start_new_session=True)
         except BaseException:
