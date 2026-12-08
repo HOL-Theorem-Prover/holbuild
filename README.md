@@ -2392,6 +2392,16 @@ priority work can delay lower priority batches. `--priority` requires
 for missing inputs; it does not change the batch being followed. Retain the
 same priority when reattaching; the recovery hint includes it.
 
+`build --probe` marks remote submissions as eligible for check routing.
+`build --no-probe` opts out. By default, holbuild marks the first wave of
+a followed build with checkpoints enabled. Batches submitted after
+generated sources are rebuilt or after early cutoff settles deferred work
+default to `probe=false`. Retries within a build keep the mark for their
+wave. A replacement batch submitted by `--attach` defaults to
+`probe=false` and uses an explicit override from the attaching command.
+A coordinator that supports check routing also requires a single action in the batch.
+Both options are accepted on local builds and have no effect there.
+
 `build --remote-exec URL --speculative-loading[=N]` lets a theory load ahead
 of its parents. A worker with nothing ready to build at the batch's priority or
 higher (in the same tier or an earlier one) may take a theory whose
@@ -2477,9 +2487,10 @@ build restored the batch's outputs: the stats
 and hashes of the files and directories its plan read, the script's
 dependency facts, and the parts of its action that the script's text doesn't
 decide. Records are kept per command line and toolchain, keyed on the
-build's inputs and its identity. The parsed `--json`, `--priority` and
-`--speculative-loading` flags don't change which record a build uses.
-The batch still uses the current priority and speculative-loading cap.
+build's inputs and its identity. The parsed `--json`, `--priority`,
+`--speculative-loading`, `--probe` and `--no-probe` flags don't change
+which record a build uses. The batch uses the current priority,
+speculative-loading cap and probe mark.
 The next such build first computes from the record alone the action
 it would send, checking the record's files and directories with `stat` as the
 plan record does, hashing the script, and analysing it again when its hash
