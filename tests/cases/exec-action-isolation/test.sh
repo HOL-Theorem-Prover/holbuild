@@ -72,20 +72,25 @@ require_grep "^action env: HOLBUILD_ACTION_ROOT=$root HOME=$home TMPDIR=$home/tm
   "$tmpdir/remote/cas/$log"
 [[ ! -e "$home" ]] || { echo 'the action home survived the action' >&2; exit 1; }
 
-# Trust rejection is final, even for a warm/cached action. No source from an
-# unconfigured repository may reach toolchain bootstrap.
-sed 's|^toolchain git=[^ ]* |toolchain git=https://untrusted.invalid/HOL.git |' \
-  "$tmpdir/remote/cas/$spec" > "$tmpdir/rejected-spec"
-rejected=$(sha256sum "$tmpdir/rejected-spec" | cut -d' ' -f1)
-cp "$tmpdir/rejected-spec" "$tmpdir/remote/cas/$rejected"
-status=0
-exec_action_worker rejected "$tmpdir/worker" "$rejected" || status=$?
-[[ $status == 4 ]] || { cat "$tmpdir/rejected.log" "$tmpdir/rejected.result" >&2; exit 1; }
-require_grep '^failure=spec-rejected$' "$tmpdir/rejected.result"
-require_grep 'HOL repository is not trusted' "$tmpdir/rejected.log"
-require_grep '^detail=exec-action HOL repository is not trusted by this worker: https://untrusted.invalid/HOL.git$' \
-  "$tmpdir/rejected.result"
-if grep -q '^log=' "$tmpdir/rejected.result"; then
-  echo 'a rejected spec uploaded a log' >&2
-  exit 1
-fi
+# A rejected spec is final, even for a warm/cached action, and uploads no log.
+reject_spec_edit() {
+  local name=$1 edit=$2 detail=$3 status=0 hash
+  sed "$edit" "$tmpdir/remote/cas/$spec" > "$tmpdir/$name-spec"
+  hash=$(sha256sum "$tmpdir/$name-spec" | cut -d' ' -f1)
+  cp "$tmpdir/$name-spec" "$tmpdir/remote/cas/$hash"
+  exec_action_worker "$name" "$tmpdir/worker" "$hash" || status=$?
+  [[ $status == 4 ]] || { cat "$tmpdir/$name.log" "$tmpdir/$name.result" >&2; exit 1; }
+  require_grep '^failure=spec-rejected$' "$tmpdir/$name.result"
+  require_grep "^detail=exec-action $detail\$" "$tmpdir/$name.result"
+  require_grep "$detail" "$tmpdir/$name.log"
+  if grep -q '^log=' "$tmpdir/$name.result"; then
+    echo "a rejected spec uploaded a log: $name" >&2
+    exit 1
+  fi
+}
+
+# No source from an unconfigured repository may reach toolchain bootstrap.
+reject_spec_edit rejected 's|^toolchain git=[^ ]* |toolchain git=https://untrusted.invalid/HOL.git |' \
+  'HOL repository is not trusted by this worker: https://untrusted.invalid/HOL.git'
+# A dependency blob is named by its hash, never by a path the worker would read.
+reject_spec_edit bundle-path '/^target /a deps-bundle ../../../../etc/passwd' 'deps-bundle is not a SHA-256'

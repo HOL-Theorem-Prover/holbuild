@@ -127,6 +127,9 @@ fun spec_lines section format label text =
       | [] => reject_spec "empty spec"
   end
 
+fun sha256_text text =
+  size text = 64 andalso CharVector.all (fn c => Char.isDigit c orelse (c >= #"a" andalso c <= #"f")) text
+
 (* BUNDLE gives the text of the dependency blob a deps-bundle line names. *)
 fun parse_action_spec bundle text : action_spec =
   let
@@ -160,7 +163,9 @@ fun parse_action_spec bundle text : action_spec =
         | ["load", "theory", name] => push loads (Base.LoadTheory name)
         | ["load", "library", name] => push loads (Base.LoadLibrary name)
         | ["load", "object", stem] => push loads (Base.LoadObject stem)
-        | ["deps-bundle", hash] => List.app line (KV.lines (bundle hash))
+        | ["deps-bundle", hash] =>
+            if sha256_text hash then List.app line (KV.lines (bundle hash))
+            else reject_spec "deps-bundle is not a SHA-256"
         | ["output", "extra", decl] => push extra_outputs decl
         | ["output", role, path] => push outputs (role, path)
         | ["option", option] =>
@@ -260,9 +265,6 @@ fun action_text_value spec key =
    may run. *)
 fun escapes path =
   OS.Path.isAbsolute path orelse List.exists (fn c => c = "..") (String.fields (fn c => c = #"/") path)
-
-fun sha256_text text =
-  size text = 64 andalso CharVector.all (fn c => Char.isDigit c orelse (c >= #"a" andalso c <= #"f")) text
 
 fun verify_action_spec (spec : action_spec) =
   let
