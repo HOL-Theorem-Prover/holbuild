@@ -81,7 +81,7 @@ reject_spec_edit() {
   exec_action_worker "$name" "$tmpdir/worker" "$hash" || status=$?
   [[ $status == 4 ]] || { cat "$tmpdir/$name.log" "$tmpdir/$name.result" >&2; exit 1; }
   require_grep '^failure=spec-rejected$' "$tmpdir/$name.result"
-  require_grep "^detail=exec-action $detail\$" "$tmpdir/$name.result"
+  require_grep "^detail=$detail\$" "$tmpdir/$name.result"
   require_grep "$detail" "$tmpdir/$name.log"
   if grep -q '^log=' "$tmpdir/$name.result"; then
     echo "a rejected spec uploaded a log: $name" >&2
@@ -91,6 +91,6 @@ reject_spec_edit() {
 
 # No source from an unconfigured repository may reach toolchain bootstrap.
 reject_spec_edit rejected 's|^toolchain git=[^ ]* |toolchain git=https://untrusted.invalid/HOL.git |' \
-  'HOL repository is not trusted by this worker: https://untrusted.invalid/HOL.git'
+  'exec-action HOL repository is not trusted by this worker: https://untrusted.invalid/HOL.git'
 # A dependency blob is named by its hash, never by a path the worker would read.
 reject_spec_edit bundle-path '/^target /a deps-bundle ../../../../etc/passwd' 'deps-bundle is not a SHA-256'
