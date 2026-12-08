@@ -452,7 +452,18 @@ A batch is the text `holbuild action-spec --upload` prints:
 holbuild-action-batch-v1
 action <input_key> <ac-key> <spec-sha256> <package>:<theory>
 edge <input_key> <parent input_key>
+inline <sha256> <hex>
 ```
+
+A batch of exactly one action may carry up to 4 `inline` lines: a file the
+action needs (its spec, script or a scratch input) of at most 64 KiB, as the
+lowercase hex of its bytes, after their SHA-256. The coordinator checks each
+digest and refuses (400) a bad one, a repeated file, a fifth file, and inline
+files in a run batch or a batch of more than one action. It stores the files with the batch,
+deleted with it, and hands them to the worker in every claim, so the worker
+doesn't fetch them from the remote cache; an older worker ignores them.
+holbuild sends them only on its fast path (see the top-level README), after
+uploading them to the remote cache as well.
 
 The client sends its `--max-heap MB` as the optional positive integer query
 parameter `max_heap_mb` on `POST /v1/batches`. The coordinator stores it with
@@ -1032,8 +1043,8 @@ remain unmarked regardless of the parameter.
 
 - 201 `{"batch_id": "<uuid>"}`
 - 400 when the batch is malformed (bad header or line, duplicate action, an
-  edge to a theory outside the batch), or is a run batch with edges or
-  `speculative_loading`
+  edge to a theory outside the batch), or is a run batch with edges,
+  `speculative_loading` or inline files
 
 `GET /v1/batches/<batch_id>`
 
@@ -1058,6 +1069,7 @@ remain unmarked regardless of the parameter.
         "finished_at": "<ISO 8601 timestamp>|null",
         "worker": "<worker name>|null",
         "timings": {"<phase>": <ms>, ..., "wall": <ms>, "peak-rss-mb": <MiB>, "anon-cap-mb": <MiB>, "peak-anon-mb": <MiB>}|null,
+        "log_inline": "<lowercase hex of the log>|null",
         "held_by": "<batch_id>|null",
         "held_since": "<ISO 8601 timestamp>|null"
       }
@@ -1078,6 +1090,8 @@ included). Unclaimed actions have null fields; claims an older
 coordinator made have a timestamp without a worker or finish time. Worker
 names are supplied by the worker, defaulting to its hostname and process ID.
 These fields retain only the latest attempt, not its retry history.
+`log_inline` is the log `log_sha256` names, when the worker's result
+carried it (`log-inline`, below), else null.
 `held_by` and `held_since` are set while a ready build waits behind another
 batch's live lease of the same input key and spec (single-flight): that
 batch, and when it last claimed the key. Each status read and each event
@@ -1130,7 +1144,7 @@ nested phase durations. Do not add their totals to obtain elapsed wall time.
   stream with nothing to send for `REMOTE_EXEC_EVENTS_KEEPALIVE_SECONDS` sends
   an empty line, which clients skip, so a proxy doesn't close it as idle:
   ```json
-  {"type": "action", "input_key": "…", "theory": "…", "state": "…", "tier": "…", "attempts": 1, "interruptions": 0, "last_failure": null, "log_sha256": null, "failure_detail": null, "last_claimed_at": null, "finished_at": null, "worker": null, "timings": null, "held_by": null, "held_since": null}
+  {"type": "action", "input_key": "…", "theory": "…", "state": "…", "tier": "…", "attempts": 1, "interruptions": 0, "last_failure": null, "log_sha256": null, "failure_detail": null, "last_claimed_at": null, "finished_at": null, "worker": null, "timings": null, "log_inline": null, "held_by": null, "held_since": null}
   {"type": "batch", "state": "done|failed|cancelled", "failure": "<message>|null"}
   ```
   A client detaches by closing the connection and reattaches by opening the
@@ -1213,17 +1227,26 @@ the worker's report of its host, a host of `GET /v1/queue` without `age_s`, `qua
 with `cpu_idle_pct` measured since the worker's previous CPU sample, or null
 when that is under a second old)
 
-- 200 `{"attempt_token": "<uuid>", "batch_id": "<uuid>", "spec_sha256": "<sha256>", "input_key": "<sha256>", "theory": "<package>:<theory>", "lease_s": 120, "max_heap_mb": null, "ahead_parents": [{"input_key": "<sha256>", "spec_sha256": "<sha256>"}, …], "pipeline": false, "last_host": false, "checkout": null}`:
+- 200 `{"attempt_token": "<uuid>", "batch_id": "<uuid>", "spec_sha256": "<sha256>", "input_key": "<sha256>", "theory": "<package>:<theory>", "lease_s": 120, "max_heap_mb": null, "ahead_parents": [{"input_key": "<sha256>", "spec_sha256": "<sha256>"}, …], "pipeline": false, "last_host": false, "checkout": null, "inline": [{"sha256": "<sha256>", "hex": "<lowercase hex of the file>"}, …]}`:
   `batch_id` is the batch the action belongs to, which the worker names in its log; `ahead_parents` lists the ancestors still building when the action was claimed ahead of them, each after its
   own such ancestors, and is empty for any other claim; `pipeline` asks the worker to build the action
   pipelined (see "Pipelining"); `last_host` says the claiming host ran the theory's latest action that saved
   checkpoints, so its worker passes `exec-action --last-host` (releases 0.15.32 and later) to try the failed
   prefix it recorded before the remote cache's checkpoint index and candidate entries; `checkout` is the
   batch's `Holbuild-Checkout`, if any, which the worker passes as `exec-action --checkout` (releases
-  0.15.34 and later) so that the host keeps that record per checkout
+  0.15.34 and later) so that the host keeps that record per checkout; `inline` lists the batch's inline
+  files, empty when it has none
 - 204 when nothing became ready for the tier within `wait_s`, with
   `Holbuild-Spilled: 1` when the claim's first tier isn't `standard` and the
   host it reported is an On-Demand burst host that claims fill after Spot
+
+The worker checks each inline file against its digest and drops one that doesn't match, which
+`exec-action` then fetches from the remote cache. The file whose digest is
+the claim's `spec_sha256` is the spec, read without a fetch. The worker
+writes every other inline file into the action's private temporary directory
+and, for releases 0.15.55 and later, passes each as `exec-action --blob-file
+FILE`, which puts it in the worker's local cache before the action looks for
+its inputs, and passes `--inline-log` (see `complete`, below).
 
 `POST /v1/work/<attempt_token>/heartbeat`, with no body or `{"host": <report>}`
 
@@ -1261,7 +1284,13 @@ after their result either way. The worker posts `published` (below) when the
 upload ends. Workers ask for that order
 (`exec-action --answer-before-upload`, releases 0.15.41 and later) unless
 started with `--upload-before-result` (`REMOTE_EXEC_UPLOAD_BEFORE_RESULT=1`),
-which keeps the upload before the result
+which keeps the upload before the result.
+A `log-inline=<lowercase hex>` line, which `exec-action --inline-log`
+(releases 0.15.55 and later) writes, carries the log `log=` names, of at most
+64 KiB, for a final `proof`, `tactic-timeout`, `script` or `timeout` failure
+only. The coordinator refuses (400) one with bad hex, bytes that don't hash
+to `log=`, or another status or failure, and keeps it as the action's
+`log_inline` until the next result.
 
 - 200 `{"accepted": true}`; for a lease its batch revoked, only the record's
   log is kept
@@ -1321,6 +1350,12 @@ inline with a batch, deleted with their batch, and nullable
 a running action's early failure report. Like `0016`, it ships in an image of
 its own, ahead of the coordinator that uses it. To start an image predating
 `0019`, run `alembic downgrade 0018` with this image first.
+
+Upgrade in this order: apply `0019`, then deploy the coordinator that uses it,
+since it reads and writes those columns. Workers and clients can follow in
+either order. An older coordinator refuses a batch with `inline` lines, and
+holbuild sends the batch again without them, once; it ignores a result's
+`log-inline`, and an older worker ignores a claim's `inline`.
 
 ## Local test fleet
 

@@ -275,8 +275,8 @@ fun command_text "build" =
     \  holbuild --remote-cache URL [GLOBAL OPTIONS] exec-action SPEC-SHA256\n\
     \      --cache-limit-gb N [--cache-reserve-gb N] [--cache-min-free-gb N]\n\
     \      [--share-heaps | --share-deps-heap] [--pipeline] [--last-host] [--checkout ID]\n\
-    \      [--answer-before-upload] [--cone-records]\n\
-    \      [--result FILE] [--spec-file FILE]\n\
+    \      [--answer-before-upload] [--cone-records] [--inline-log]\n\
+    \      [--result FILE] [--spec-file FILE] [--blob-file FILE ...]\n\
     \      [--ahead-parent INPUT_KEY:SPEC-SHA256 ... [--ahead-wait-seconds N]]\n\
     \  holbuild [GLOBAL OPTIONS] exec-action --sweep-only\n\
     \      --cache-limit-gb N [--cache-reserve-gb N] [--cache-min-free-gb N]\n\n\
@@ -333,6 +333,12 @@ fun command_text "build" =
     \                     an older release runs on the cache.\n\
     \--spec-file FILE     Take the spec from FILE instead of fetching it; refuse\n\
     \                     it (exit status 4) unless it hashes to SPEC-SHA256.\n\
+    \--blob-file FILE     Put FILE in the local cache under its SHA-256 before\n\
+    \                     the action fetches its inputs, so they need not come\n\
+    \                     from the remote cache. Repeat for each file.\n\
+    \--inline-log         A proof, tactic-timeout, script or timeout failure\n\
+    \                     whose log is at most 64 KiB also carries the log, as\n\
+    \                     hex, in its result record (log-inline=).\n\
     \--ahead-parent INPUT_KEY:SPEC-SHA256\n\
     \                     Load ahead of this parent, a dependency of the theory\n\
     \                     that another worker is still building from SPEC-SHA256:\n\

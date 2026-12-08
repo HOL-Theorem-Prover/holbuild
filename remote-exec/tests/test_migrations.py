@@ -11,7 +11,7 @@ from alembic.config import Config
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from conftest import REMOTE_EXEC_DIR
-from helpers import FakeCache, ac_key, batch, build, input_key, spec, states, submit
+from helpers import FakeCache, ac_key, batch, build, input_key, spec, submit
 from remote_exec.coordinator import Coordinator
 
 NEW_COLUMNS = {"finished_at", "worker"}
@@ -224,7 +224,9 @@ async def test_inline_payload_schema_upgrades_and_downgrades(
         async with remote_exec_engine.connect() as connection:
             tables = await connection.run_sync(lambda sync: sa.inspect(sync).get_table_names())
         assert "batch_blobs" not in tables
-        assert await states(http, batch_id) == {"a": "ready"}
+        # This coordinator reads the dropped columns, so the older one's view is checked in the database.
+        async with remote_exec_engine.connect() as connection:
+            assert await connection.scalar(sa.text("SELECT state FROM actions")) == "ready"
     finally:
         await asyncio.to_thread(migrate, remote_exec_engine, "head")
 

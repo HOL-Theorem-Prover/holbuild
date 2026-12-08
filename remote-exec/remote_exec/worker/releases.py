@@ -10,10 +10,11 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from remote_exec.cache import blob_key, cache_nodes, preferred_identities, ranked_nodes
-from remote_exec.formats import SHA256
+from remote_exec.formats import SHA256, InlineBlob
 
 from .lifecycle import Drain, DrainStopped, stop_group
 
@@ -99,9 +100,12 @@ class Releases:
     drain: Drain = field(default_factory=Drain, kw_only=True, compare=False)
     min_release: tuple[int, int, int] = field(default=MIN_SANDBOX_RELEASE, kw_only=True)
 
-    def read_spec(self, spec_sha256: str) -> SpecHead:
+    def read_spec(self, spec_sha256: str, inline: Sequence[InlineBlob] = ()) -> SpecHead:
+        """Take the spec from the claim's verified inline files, else from the remote cache."""
+        spec = next((bytes.fromhex(blob.hex) for blob in inline if blob.sha256 == spec_sha256), None)
         # Older clients write to /cas/; since 0.15.0 they write compressed specs to /ac/.
-        spec = self._fetch_spec(spec_sha256, f"cas/{spec_sha256}", spec_sha256)
+        if spec is None:
+            spec = self._fetch_spec(spec_sha256, f"cas/{spec_sha256}", spec_sha256)
         if spec is None:
             compressed = self._fetch_spec(spec_sha256, f"ac/{blob_key(spec_sha256)}", blob_key(spec_sha256))
             if compressed is None:

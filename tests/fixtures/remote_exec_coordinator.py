@@ -47,7 +47,10 @@ final events are recorded as STATE/<id>.events for a later read.  Otherwise
 the cancel answers that it cancelled the batch.  Every request is logged to
 STATE/requests.log, with its User-Agent to STATE/agents.log, and each POST
 /v1/batches's Holbuild-Batch-Id header to STATE/submitted-ids, its Holbuild-Checkout header to
-STATE/submitted-checkouts.
+STATE/submitted-checkouts.  A batch's inline files are kept as STATE/<id>.inline/<sha256>, for RUN to hand
+its workers as a claim does; `refuse-inline` makes POST answer 400 to a batch with inline files, as a coordinator
+older than them does.  A failed action's result carrying its log (log-inline) puts it on the action's final
+event as log_inline.
 """
 
 import hashlib
@@ -104,7 +107,8 @@ class Handler(BaseHTTPRequestHandler):
             ids.write(f"{self.headers.get('Holbuild-Batch-Id', '-')}\n")
         with open(state / "submitted-checkouts", "a") as checkouts:
             checkouts.write(f"{self.headers.get('Holbuild-Checkout', '-')}\n")
-        if (state / "refuse").exists():
+        inline = [line.split(" ")[1:] for line in body.splitlines() if line.startswith("inline ")]
+        if (state / "refuse").exists() or (inline and (state / "refuse-inline").exists()):
             return self.answer(400, {"detail": "batch refused by the stub"})
         unavailable = state / "unavailable"
         if unavailable.exists() and int(unavailable.read_text()) > 0:
@@ -115,6 +119,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(status, {"detail": "restarting"})
         batch_id = f"b{len(list(state.glob('*.batch'))) + 1}"
         (state / f"{batch_id}.batch").write_text(body)
+        for sha256, content in inline:
+            (state / f"{batch_id}.inline").mkdir(exist_ok=True)
+            (state / f"{batch_id}.inline" / sha256).write_bytes(bytes.fromhex(content))
         watch = state / "watch"
         if watch.exists():
             files = sorted(p for p in pathlib.Path(watch.read_text().strip()).glob("*") if p.is_file())
@@ -230,6 +237,8 @@ class Handler(BaseHTTPRequestHandler):
                         event["last_failure"] = record["failure"]
                         event["log_sha256"] = record["log"].split()[0] if "log" in record else None
                         event["failure_detail"] = record.get("detail")
+                        if "log-inline" in record:
+                            event["log_inline"] = record["log-inline"]
                         if (state / "stopped").exists():
                             # As the coordinator sends an action someone's cancel stopped while it
                             # ran: cancelled, with the log its worker uploaded as it stopped.

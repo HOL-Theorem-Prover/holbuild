@@ -108,6 +108,10 @@ fun remote_proof_failure (options : ProofSetup.build_options) tc project plan ke
 val action_spec_header = "holbuild-action-spec-v1"
 val action_batch_header = "holbuild-action-batch-v1"
 
+(* A file sent with a one-action batch, for its worker to take from the
+   coordinator rather than the remote cache. *)
+fun inline_batch_line (hash, bytes) = "inline " ^ hash ^ " " ^ HolbuildFileUtil.bytes_to_hex bytes
+
 fun spec_token context text =
   if text <> "" andalso not (CharVector.exists (fn c => Char.isSpace c orelse Char.isCntrl c) text)
   then text

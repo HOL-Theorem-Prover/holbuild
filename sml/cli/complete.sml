@@ -68,9 +68,9 @@ fun command name : command =
     | "cache" => {flags = [], valued = [], operands = Nothing}
     | "exec-action" =>
         {flags = ["--share-heaps", "--share-deps-heap", "--sweep-only", "--last-host", "--answer-before-upload",
-                   "--cone-records"],
+                   "--cone-records", "--inline-log"],
          valued = [("--cache-limit-gb", Nothing), ("--cache-reserve-gb", Nothing), ("--cache-min-free-gb", Nothing),
-                   ("--result", Nothing), ("--spec-file", Nothing), ("--ahead-parent", Nothing),
+                   ("--result", Nothing), ("--spec-file", Nothing), ("--blob-file", Nothing), ("--ahead-parent", Nothing),
                    ("--ahead-wait-seconds", Nothing), ("--checkout", Nothing)],
          operands = Nothing}
     | "run-action" =>

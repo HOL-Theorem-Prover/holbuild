@@ -39,7 +39,7 @@ in
    lets the theory build pipelined if its spec allows it; CHECKOUT
    (--checkout) names the client checkout whose failed-prefix record the
    host keeps (local_record_key). *)
-fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, deps_heap_only, toolchain, ahead_parents, pipeline,
+fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, cache_cap, share_heaps, deps_heap_only, toolchain, ahead_parents, pipeline,
                  last_host, checkout, answer_before_upload, cone_records} =
   let
     val cancelled = ref false
@@ -486,6 +486,22 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
       Option.isSome (!light_records) andalso
       (Diagnostics.names_missing_file (dependency_file spec) msg orelse
        (Diagnostics.log_names_missing_file (dependency_file spec) log handle _ => false))
+    fun final_failure kind =
+      List.exists (fn final => kind = final)
+        [Inputs.ProofFailure, Inputs.TacticTimeoutFailure, Inputs.ScriptFailure, Inputs.TimeoutFailure]
+    (* A final failure's log, when small, rides in its result too, if it
+       still holds the bytes uploaded from LOG_PATH. *)
+    fun inline_log_hex failure log log_path =
+      case (inline_log, failure, log) of
+          (true, SOME (kind, _), SOME (sha, _)) =>
+            if not (final_failure kind) then NONE
+            else
+              ((if Checkpoints.file_size log_path > Position.fromInt HolbuildFileUtil.inline_max_bytes then NONE
+                else
+                  let val bytes = Base.read_text log_path
+                  in if HolbuildHash.string_sha256 bytes = sha then SOME (HolbuildFileUtil.bytes_to_hex bytes) else NONE end)
+               handle e => (Base.warn ("could not read the action log back: " ^ General.exnMessage e); NONE))
+        | _ => NONE
     fun report_result {status, failure, log, pending, early, log_path, child_start, elapsed,
                        admission = (admitted, admission_ms), extra_phases} =
       let
@@ -554,7 +570,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         val text =
           Diagnostics.result_text (spec_sha256, !input_key)
             {status = status, failure = failure, memory_cause = !Diagnostics.memory_cause, wall_ms = wall_ms, phases = phases,
-             peak = !peak, log = log, log_error = !log_error, fallback = !fallback, pending = pending}
+             peak = !peak, log = log, log_inline = inline_log_hex failure log log_path, log_error = !log_error,
+             fallback = !fallback, pending = pending}
       in
         (case failure of
              SOME (_, msg) => HolbuildStatus.message_stderr ("holbuild: exec-action failed: " ^ msg ^ "\n")
@@ -592,9 +609,14 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         if HolbuildToolchain.action_toolchain_key tc Base.exact_toolchain_key = expected () then tc
         else raise Inputs.ActionFailed (Inputs.ToolchainFailure, "the toolchain's identity does not match the " ^ kind ^ " text")
       end
+    fun keep_blob_file file =
+      case HolbuildCache.publish_blob cache {hash = HolbuildHash.file_sha256 file, src = file} of
+          HolbuildCacheBackend.Conflict msg => Base.warn ("could not keep blob file " ^ file ^ ": " ^ msg)
+        | _ => ()
     fun run () =
       let
         val _ = phase "reset" reset
+        val _ = List.app keep_blob_file blob_files
         val spec_path = OS.Path.concat(root, ".holbuild/action-spec")
         (* Only a spec the cache doesn't have is rejected; a failed fetch is
            retryable.  The worker hands over the spec it fetched already
@@ -1952,9 +1974,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
           if reported then failure else
           case (failure, log) of
               (SOME (kind, msg), NONE) =>
-                if List.exists (fn final => kind = final)
-                     [Inputs.ProofFailure, Inputs.TacticTimeoutFailure, Inputs.ScriptFailure, Inputs.TimeoutFailure] andalso
-                   Checkpoints.file_exists (build_log ()) then
+                if final_failure kind andalso Checkpoints.file_exists (build_log ()) then
                   SOME (log_failure_kind (), "could not upload the build log of a " ^ Inputs.failure_name kind ^ " failure: " ^ msg)
                 else failure
             | (NONE, NONE) =>

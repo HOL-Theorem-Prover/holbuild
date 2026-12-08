@@ -479,6 +479,7 @@ class Coordinator:
                     sa.text("INSERT INTO edges (batch_id, input_key, parent_key) VALUES (:batch_id, :child, :parent)"),
                     [{"batch_id": batch_id, "child": child, "parent": parent} for child, parent in batch.edges],
                 )
+            await records.store_inline(conn, batch_id, batch.inline)
             if batch.actions:
                 await records.queue_changes(
                     conn, batch_id, records.BATCH_SUBMITTED, [records.QueueChange(batch.actions[0].input_key, "waiting")]
@@ -529,8 +530,9 @@ class Coordinator:
                 rows.sort(key=lambda row: (row.theory, row.input_key))
             actions = [
                 ActionStatus(
-                    *row[:-1],
-                    json.loads(row[-1]) if row[-1] is not None else None,
+                    *row[:-2],
+                    json.loads(row.timings) if row.timings is not None else None,
+                    row.log_inline,
                     *held.get(row.input_key, (None, None)),
                 )
                 for row in rows
@@ -932,6 +934,7 @@ class Coordinator:
         return Claim(
             token, row.batch_id, row.spec_sha256, row.input_key, row.theory, self.settings.lease_seconds, row.max_heap_mb,
             ahead_parents, self.settings.pipeline and row_state.pipelined, last_host, checkout,
+            tuple(row_state.inline or ()),
         )
 
     def _track_grant(self, token: UUID) -> None:
@@ -2340,7 +2343,7 @@ class Coordinator:
                     sa.text(
                         "UPDATE actions SET log_sha256 = CASE WHEN CAST(:failed AS boolean) "
                         "THEN COALESCE(:log, log_sha256) ELSE :log END, last_failure = :failure, failure_detail = :detail, "
-                        "timings = CAST(CAST(:timings AS text) AS jsonb), finished_at = now() "
+                        "timings = CAST(CAST(:timings AS text) AS jsonb), finished_at = now(), display_log = :log_inline "
                         "WHERE batch_id = :batch_id AND input_key = :input_key"
                     ),
                     {
@@ -2349,6 +2352,7 @@ class Coordinator:
                         "failure": failure,
                         "detail": result.detail,
                         "timings": json.dumps(result.timings) if result.timings is not None else None,
+                        "log_inline": result.log_inline,
                         "batch_id": batch_id,
                         "input_key": lease.input_key,
                     },

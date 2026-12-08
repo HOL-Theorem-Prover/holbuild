@@ -215,6 +215,23 @@ fun observe_failure (label, message) =
        [J.json_string_field "error" (J.failure_error message)])
   end
 
+(* LINE with its inline log, up to 128 KiB of hex, made null. *)
+fun without_inline_log line =
+  let val key = "\"log_inline\""
+  in
+    case HolbuildStatus.find_substring key line of
+        NONE => line
+      | SOME start =>
+          let val value = Substring.dropl (fn c => Char.isSpace c orelse c = #":") (Substring.extract (line, start + size key, NONE))
+          in
+            case Substring.getc value of
+                SOME (#"\"", hex) =>
+                  String.substring (line, 0, start) ^ key ^ ":null" ^
+                  Substring.string (Substring.triml 1 (Substring.dropl (fn c => c <> #"\"") hex))
+              | _ => line
+          end
+  end
+
 fun observe_action (batch, line) =
   let
     val field = fn name => HolbuildRemoteExec.json_string_field name line
@@ -230,7 +247,7 @@ fun observe_action (batch, line) =
               J.json_string_field "observation" observation,
               "\"action\":" ^ action])
       end
-    val raw = Substring.string (Substring.dropr Char.isSpace (Substring.full line))
+    val raw = without_inline_log (Substring.string (Substring.dropr Char.isSpace (Substring.full line)))
     val marker = object [J.json_string_field "input_key" key,
       J.json_string_field "state" "running", number "attempts" attempt]
     val failure_fields = List.mapPartial (fn name =>
