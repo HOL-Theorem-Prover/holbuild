@@ -649,7 +649,10 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
       let
         val _ = theory_action := true
         val _ = HolbuildActionSandbox.action_write_dirs := SOME writable_dirs
-        val spec = Inputs.parse_action_spec spec_text
+        val spec =
+          Inputs.parse_action_spec
+            (fn hash => Inputs.fetch_spec_text remote {hash = hash, dst = OS.Path.concat(root, ".holbuild/action-spec-deps")})
+            spec_text
         val _ = input_key := #input_key spec
         val _ = Inputs.verify_action_spec spec
         (* Names the build log, so only once the names are known safe. *)
@@ -1478,7 +1481,12 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                    HolbuildRemoteCache.fetch_unlisted_blob remote {hash = parent_sha, dst = parent_spec}) of
                 HolbuildCacheBackend.Hit => ()
               | _ => abandon ("the cache has no spec " ^ parent_sha ^ " for " ^ name);
-            (dep, Inputs.parse_action_spec (Base.read_text parent_spec))
+            (dep, Inputs.parse_action_spec
+                    (fn hash =>
+                       Inputs.fetch_spec_text remote {hash = hash, dst = OS.Path.concat (staging, name ^ ".deps")}
+                       handle Inputs.ActionFailed (_, msg) =>
+                         abandon ("cannot fetch the dependencies of " ^ name ^ ": " ^ msg))
+                    (Base.read_text parent_spec))
           end
         val late = map fetch_spec late
         (* The late parents each late parent depends on.  Dependencies are

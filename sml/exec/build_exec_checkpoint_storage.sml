@@ -823,7 +823,9 @@ fun collect_project project days max_checkpoints_gb : project_gc_counts =
     val logs = remove_stale_children cutoff (project_state_dir project "logs")
     (* Specs left by action-spec, run-action --export-only, an interrupted
        remote build, or a holbuild that kept every spec it uploaded. *)
-    val action_specs = remove_stale_children cutoff (project_state_dir project "action-specs")
+    val action_specs =
+      remove_stale_children cutoff (project_state_dir project "action-specs") +
+      remove_stale_children cutoff (project_state_dir project "action-deps")
     val run_specs = remove_stale_children cutoff (project_state_dir project "run-specs")
     val checkpoints = remove_stale_checkpoint_families cutoff checkpoint_dir
     val (_, eviction) =

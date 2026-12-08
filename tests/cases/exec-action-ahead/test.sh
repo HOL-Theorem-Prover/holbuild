@@ -11,6 +11,8 @@ source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 # exec-action --ahead-parent: a theory loads ahead of a parent another worker
 # is still building, and builds what a plain run would once it arrives.
+# Each spec, a parent's too, names its dependency lines as a blob of their own.
+export HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0
 
 tmpdir=$(make_temp_dir)
 background=()
@@ -197,6 +199,16 @@ run_exec_action_in_worker_dir nosource "$spec_B" --ahead-parent "$key_A:$spec_A"
 expect nosource 3 "status=failed" "failure=ahead-abandoned"
 require_grep 'cannot fetch the source of ATheory' "$tmpdir/nosource.log"
 mv "$tmpdir/source-A" "$tmpdir/remote/cas/$source_A"
+
+# So does a late parent's dependency blob that comes back damaged.
+bundle_A=$(awk '$1 == "deps-bundle" { print $2 }' "$tmpdir/remote/cas/$spec_A")
+[[ -n "$bundle_A" ]] || { echo "A's spec names no dependency blob" >&2; exit 1; }
+mv "$tmpdir/remote/cas/$bundle_A" "$tmpdir/bundle-A"
+echo damaged > "$tmpdir/remote/cas/$bundle_A"
+run_exec_action_in_worker_dir badbundle "$spec_B" --ahead-parent "$key_A:$spec_A"
+expect badbundle 3 "status=failed" "failure=ahead-abandoned"
+require_grep 'cannot fetch the dependencies of ATheory' "$tmpdir/badbundle.log"
+mv "$tmpdir/bundle-A" "$tmpdir/remote/cas/$bundle_A"
 
 # The parent arrives while the children wait for it, and they build, also
 # the one that loads it through a library, the one that only waits for it,

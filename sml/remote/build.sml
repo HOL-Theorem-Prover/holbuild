@@ -72,7 +72,8 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
 
     fun follow_fast_batch batch_id (ready : HolbuildResubmit.ready) =
       let
-        val spec = WorkerInputs.parse_action_spec (#text ready)
+        (* Only the options and outputs are read here, none of the dependencies. *)
+        val spec = WorkerInputs.parse_action_spec (fn _ => "") (#text ready)
         val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
         val spans = TheoryActions.start_in_background
                       (fn () => WorkerInputs.spec_failure_spans spec (#script ready))
