@@ -127,7 +127,8 @@ fun spec_lines section format label text =
       | [] => reject_spec "empty spec"
   end
 
-fun parse_action_spec text : action_spec =
+(* BUNDLE gives the text of the dependency blob a deps-bundle line names. *)
+fun parse_action_spec bundle text : action_spec =
   let
     val (lines, action_text) = spec_lines "action-text" Remote.action_spec_header "an ActionSpec" text
     val values = ref ([] : (string * string) list)
@@ -159,6 +160,7 @@ fun parse_action_spec text : action_spec =
         | ["load", "theory", name] => push loads (Base.LoadTheory name)
         | ["load", "library", name] => push loads (Base.LoadLibrary name)
         | ["load", "object", stem] => push loads (Base.LoadObject stem)
+        | ["deps-bundle", hash] => List.app line (KV.lines (bundle hash))
         | ["output", "extra", decl] => push extra_outputs decl
         | ["output", role, path] => push outputs (role, path)
         | ["option", option] =>

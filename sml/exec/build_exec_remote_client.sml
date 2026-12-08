@@ -318,6 +318,31 @@ type spec_parts =
   {runtime : string, toolchain_line : string, deps_key : string, target : string list,
    body : string list, options : string list, timing : string list, files : string list}
 
+(* A theory's dependency lines, the same for each edit of it, go up once as
+   a blob of their own that its spec names; a short list stays inline, as
+   its blob would cost each worker a fetch more than it saves.  A test sets
+   HOLBUILD_TEST_DEPS_BUNDLE_BYTES to bundle smaller lists. *)
+fun deps_bundle_min_bytes () =
+  case Option.mapPartial Int.fromString (OS.Process.getEnv "HOLBUILD_TEST_DEPS_BUNDLE_BYTES") of
+      SOME bytes => bytes
+    | NONE => 16384
+
+fun deps_bundle_dir root = Path.concat (root, ".holbuild/action-deps")
+
+fun bundled_deps root lines =
+  let val text = KV.render lines
+  in
+    if size text < deps_bundle_min_bytes () then {lines = lines, files = []}
+    else
+      let
+        val hash = HolbuildHash.string_sha256 text
+        val path = Path.concat (deps_bundle_dir root, hash)
+      in
+        Base.write_text path text;
+        {lines = ["deps-bundle " ^ hash], files = [path]}
+      end
+  end
+
 fun action_spec_parts hash_file {root, plan, keys, action_toolchain_key, runtime, toolchain_line} policy
                       {theorem_checkpoints, forced, skip_checkpoints, pipeline, install_dependencies_first}
                       (action : Base.theory_action) node : spec_parts =
@@ -329,16 +354,16 @@ fun action_spec_parts hash_file {root, plan, keys, action_toolchain_key, runtime
       map (fn {path, from} => file_line hash_file "input" (token path) from) (#inputs action)
     val {library_lines, dep_lines, lib_lines, library_files} =
       dependency_spec_lines hash_file root plan keys token (HolbuildBuildPlan.transitive_project_deps plan node)
+    val deps =
+      bundled_deps root
+        (library_lines @ dep_lines @ lib_lines @ map (theory_load_spec_line token) (#loads action))
   in
     {runtime = runtime, toolchain_line = toolchain_line,
      deps_key = ProofSetup.dependency_input_context_key action_toolchain_key plan keys node,
      target = ["target " ^ token context, "source " ^ token (#package action) ^ " " ^ token (#relative_path action)],
      body =
        input_lines @
-       library_lines @
-       dep_lines @
-       lib_lines @
-       map (theory_load_spec_line token) (#loads action) @
+       #lines deps @
        ["output sig " ^ token sig_path,
         "output sml " ^ token sml_path,
         "output dat " ^ token data_path] @
@@ -364,7 +389,7 @@ fun action_spec_parts hash_file {root, plan, keys, action_toolchain_key, runtime
        (if install_dependencies_first then [bool_option "install-dependencies-first" true] else []) @
        (case !TheoryCache.tool_cache_name of SOME name => ["option tool-cache=" ^ name] | NONE => []),
      timing = if Base.timing_source_loads () then [bool_option "source-load-timing" true] else [],
-     files = map #from (#inputs action) @ library_files}
+     files = map #from (#inputs action) @ library_files @ #files deps}
   end
 
 type exported_spec =
@@ -959,7 +984,9 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
     fun is_spec path = String.isPrefix (spec_dir ^ "/") path
     (* Once uploaded, workers read a spec from the remote cache alone, so
        without keep_specs nothing reads the local copy again. *)
-    fun remove_specs () = if keep_specs then () else List.app Base.remove_file specs
+    fun remove_specs () =
+      if keep_specs then ()
+      else List.app Base.remove_file (specs @ List.filter (String.isPrefix (deps_bundle_dir root ^ "/")) upload_files)
     val _ =
       (if upload then
          upload_spec_files hash_file remote jobs

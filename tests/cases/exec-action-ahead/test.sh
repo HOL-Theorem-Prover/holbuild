@@ -11,6 +11,8 @@ source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 # exec-action --ahead-parent: a theory loads ahead of a parent another worker
 # is still building, and builds what a plain run would once it arrives.
+# Each spec, a parent's too, names its dependency lines as a blob of their own.
+export HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0
 
 tmpdir=$(make_temp_dir)
 background=()

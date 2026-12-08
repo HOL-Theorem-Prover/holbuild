@@ -1806,6 +1806,7 @@ dep theory <package>:<logical> <stem> <input_key>
 lib <package>:<logical> <stem> <suffix> <load>...
 order <package>:<logical> <tier> <package-or-.> <dir-or-.>
 load theory|library|object <name-or-stem>
+deps-bundle <sha256>              (in place of the file library through load lines, when they reach 16 KiB)
 output sig|sml|dat <relpath>
 output extra <declaration>
 option proof-steps=<bool>
@@ -1844,6 +1845,12 @@ action-text
   manifests it writes for restored theories by them. `.` stands for an empty
   package or directory. `load` lines and a `lib` line's loads are already in
   that order.
+- `deps-bundle` names a CAS blob holding the `file library`, `dep theory`,
+  `lib`, `order` and `load` lines, which stay the same from one edit of the
+  theory to the next. The spec reads as if those lines stood in its place. The
+  client writes the blob to `.holbuild/action-deps/<sha256>` and uploads it
+  once like a source. A worker that can't fetch it reports the blob missing,
+  and the client uploads it again and resubmits.
 - `deps-key` identifies the target's dependency context with the toolchain's
   semantic identity, for naming a saved dependency heap.
 - The `option` lines are how the theory is run, which the action key leaves
@@ -2745,8 +2752,8 @@ locking/discovery and does not require a HOL toolchain. Project checkpoint GC
 uses `.holconfig.toml`'s `[build].checkpoint_limit_gb` unless overridden with
 `--max-checkpoints-gb`.
 
-Project GC also removes the spec files in `.holbuild/action-specs` and
-`.holbuild/run-specs` written before the retention period, such as those
+Project GC also removes the spec files in `.holbuild/action-specs`,
+`.holbuild/action-deps` and `.holbuild/run-specs` written before the retention period, such as those
 `action-spec` and `run-action --export-only` keep.
 
 Cache GC removes the dependency analyses under `analysis/` that no build has

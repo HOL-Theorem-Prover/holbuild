@@ -15,6 +15,8 @@ source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 # with the full path's.  The command summary says what was sent, what
 # matched or why it declined.  Checks here are sampled unless they say not.
 export HOLBUILD_TEST_RESUBMIT_SAMPLE=1
+# Every spec names its dependency lines as a blob of their own.
+export HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0
 
 # check's own switch, never the caller's.
 unset REMOTE_ONLY
@@ -55,6 +57,9 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
   HOLBUILD_CACHE="$tmpdir/worker-cache" "$HOLBUILD_BIN" --remote-cache "$remote_url" \
     exec-action "\$spec" --cache-limit-gb 1000 --result "$tmpdir/worker.result" >> "$tmpdir/worker.log" 2>&1 || status=\$?
   cp "$tmpdir/worker.result" "$state/result-\$key"
+  if grep -q '^failure=input-missing' "$tmpdir/worker.result"; then
+    sed -n 's/^missing=//p' "$tmpdir/worker.result" > "$state/missing"
+  fi
   [[ \$status -eq 0 ]] || exit 1
 done
 SH
@@ -177,8 +182,16 @@ write_b 3u A 'FAIL_TAC "edit 3u"'
 # The plan, made while the batch runs, is held at a gate nobody opens: the
 # failure is reported without it.
 mkfifo "$tmpdir/fail-plan-gate"
+cp "$project/.holbuild/command-sources" "$tmpdir/sources-before"
 HOLBUILD_TEST_RESUBMIT_PLAN_GATE=$tmpdir/fail-plan-gate HOLBUILD_TEST_RESUBMIT_SAMPLE=0 \
   HOLBUILD_TIMING_LOG="$tmpdir/fast-fail.timing" check fast-fail 1
+# The edited script's hash is one line added to the planned sources' record.
+python3 - "$tmpdir/sources-before" "$project/.holbuild/command-sources" "$(sha256sum "$project/src/BScript.sml" | cut -d' ' -f1)" <<'PY'
+import sys
+before, after, hash = open(sys.argv[1]).read(), open(sys.argv[2]).read(), sys.argv[3]
+assert after.startswith(before) and after[len(before):].count("\n") == 1, (before, after)
+assert after[len(before):].rstrip("\n").endswith(hash), after[len(before):]
+PY
 shadow fast-fail state=submitted sampled=False matches=1 mismatches=0
 require_grep 'edit 3u' "$tmpdir/fast-fail.log"
 echo "PASS fast path's action is the one sent, on a pass and a failure"
@@ -389,6 +402,24 @@ require_grep "resubmitting" "$tmpdir/missing-ancestor.log"
 if grep -q "rebuilt or rechecked" "$tmpdir/missing-ancestor.log"; then cat "$tmpdir/missing-ancestor.log" >&2; exit 1; fi
 [[ -d "$HOLBUILD_CACHE/actions/$key_a" ]] || { echo "A's local cache entry was dropped" >&2; exit 1; }
 [[ -f "$remote_a" ]] || { echo "A was not republished" >&2; exit 1; }
+
+# B's dependency lines go up once: a check sending B again uploads its spec
+# alone.  A dependency blob the cache lost is reported missing by the worker,
+# uploaded again and the check resubmitted.
+bundle=$(grep -aoE 'deps-bundle [0-9a-f]{64}' "$(ls -td "$project"/.holbuild/resubmit/* | head -1)" | head -1 | cut -d' ' -f2)
+[[ -n "$bundle" && -f "$tmpdir/remote/cas/$bundle" ]] || { echo "B's spec names no uploaded dependency blob" >&2; exit 1; }
+: > "$request_log"
+write_b 17b 'A bool'
+check bundle-kept 0
+shadow bundle-kept state=submitted mismatches=0
+if grep -Fq "PUT /cas/$bundle" "$request_log"; then echo "B's dependency blob was uploaded again" >&2; exit 1; fi
+rm "$tmpdir/remote/cas/$bundle" "$tmpdir/worker-cache/blobs/$bundle"
+write_b 17c 'A bool'
+check missing-bundle 0
+shadow missing-bundle state=declined "reason=the batch came back for missing inputs"
+require_grep "resubmitting" "$tmpdir/missing-bundle.log"
+require_file "$tmpdir/remote/cas/$bundle"
+echo "PASS a lost dependency blob is uploaded again"
 
 # An edit landing after the batch ran, before the check reads its answer.
 gate=$tmpdir/followed-gate

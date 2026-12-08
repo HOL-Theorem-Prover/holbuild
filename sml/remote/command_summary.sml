@@ -135,10 +135,9 @@ fun observe_resubmit_plan project {root_key, package, path, name, hash, selected
     val root = HolbuildProject.artifact_root project
     val state = OS.Path.concat (root, ".holbuild/command-sources")
   in
-    case Option.mapPartial (fn known => Option.map (fn old => (known, old)) (Binarymap.peek (known, root_key)))
-           (read_sources state) of
+    case Option.mapPartial (fn known => Binarymap.peek (known, root_key)) (read_sources state) of
         NONE => false
-      | SOME (known, old_hash) =>
+      | SOME old_hash =>
           let
             val source = object
               [J.json_string_field "package" package,
@@ -156,10 +155,17 @@ fun observe_resubmit_plan project {root_key, package, path, name, hash, selected
                J.json_string_field "cone_scope" "requested_plan_including_self",
                "\"changed_sources\":" ^ array (if old_hash = hash then [] else [source]),
                "\"newly_observed_sources\":[]"]
-            val updated = Binarymap.insert (known, root_key, hash)
+            (* A later line overrides an earlier one (read_sources), so a
+               changed hash is one line more rather than the file rewritten. *)
+            fun append () =
+              let val out = TextIO.openAppend state
+              in
+                TextIO.output (out, PR.line "" [PR.check_text root_key, hash])
+                handle e => (TextIO.closeOut out; raise e);
+                TextIO.closeOut out
+              end
           in
-            PR.write_record state
-              (String.concat (map (fn (key, hash) => PR.line "" [PR.check_text key, hash]) (Binarymap.listItems updated)));
+            if old_hash = hash then () else append ();
             add_plan root entry;
             true
           end
