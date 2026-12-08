@@ -455,9 +455,10 @@ WITH RECURSIVE ahead_running AS MATERIALIZED (
     WHERE batch_id = :batch_id AND input_key = ANY(ARRAY(SELECT input_key FROM revoked)) RETURNING input_key, spec_sha256, class AS action_class
 ), ended AS (
     DELETE FROM leases WHERE batch_id = :batch_id AND input_key = ANY(ARRAY(SELECT input_key FROM unleased))
-    RETURNING input_key, attempt_token
+    RETURNING input_key, attempt_token,
+        CASE WHEN expires_at <= statement_timestamp() THEN expires_at END AS expired_at
 )
-SELECT unleased.*, ended.attempt_token FROM unleased LEFT JOIN ended USING (input_key)
+SELECT unleased.*, ended.attempt_token, ended.expired_at FROM unleased LEFT JOIN ended USING (input_key)
 """)
 # Cancel :key of batch :id and its unfinished descendants. Each step reads one action's children
 # by key (edges_parent), and the actions are matched by key: a join with edges was planned, for a batch
@@ -487,7 +488,8 @@ REVOKE_BATCH_LEASES = sa.text("""
 WITH ended AS (
     UPDATE leases SET expires_at = statement_timestamp() WHERE batch_id = :id AND expires_at > statement_timestamp()
 )
-SELECT l.input_key, l.attempt_token, a.spec_sha256, a.class AS action_class
+SELECT l.input_key, l.attempt_token, a.spec_sha256, a.class AS action_class,
+    CASE WHEN l.expires_at <= statement_timestamp() THEN l.expires_at END AS expired_at
 FROM leases l CROSS JOIN LATERAL (
     SELECT spec_sha256, class FROM actions WHERE batch_id = l.batch_id AND input_key = l.input_key OFFSET 0
 ) a WHERE l.batch_id = :id

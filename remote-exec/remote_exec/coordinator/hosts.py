@@ -1,6 +1,6 @@
 """Process-local host reports, worker sightings and quarantine state."""
 
-from collections.abc import Callable, Set
+from collections.abc import Callable, Iterator, Set
 from dataclasses import dataclass, replace
 from datetime import datetime
 from uuid import UUID
@@ -25,6 +25,7 @@ class HostLease:
     tiers: list[str]
     saver: str | None = None
     kind: str = "ordinary"
+    expires_at: datetime | None = None
 
 
 @dataclass
@@ -91,19 +92,22 @@ class HostTracker:
         self.revoked.update(token for token in tokens if token in self.leases or token in self.pending)
 
     def observe_grant(
-        self, token: UUID, host: str | None, worker: str, tiers: list[str], saver: str | None,
-    ) -> Room | None:
-        if host is None:
-            return None
-        active = [
-            lease for leases in (self.leases, self.pending) for token, lease in leases.items() if token not in self.revoked
-        ]
+        self, token: UUID, grant: HostLease, now: datetime,
+    ) -> Room:
+        host = grant.host
+        active = [*self.live_leases(now), *(lease for tok, lease in self.pending.items() if tok not in self.revoked)]
         workers = self.workers.get(host, {})
-        count = len(workers) + (worker not in workers)
+        count = len(workers) + (grant.worker not in workers)
         children = sum(lease.host == host and lease.saver != host for lease in active)
         checks = min(count // 16, sum(lease.saver == host for lease in active))
-        self.pending[token] = HostLease(host, worker, tiers, saver)
+        self.pending[token] = grant
         return Room(count, children, checks)
+
+    def live_leases(self, now: datetime) -> Iterator[HostLease]:
+        return (
+            lease for token, lease in self.leases.items()
+            if token not in self.revoked and (lease.expires_at is None or lease.expires_at > now)
+        )
 
     def claim_started(self, host: str | None, worker: str, rank: int, tiers: list[str], now: datetime) -> None:
         if host is not None:
@@ -121,7 +125,7 @@ class HostTracker:
                 self.spans.observe(host, worker, activity.tiers, activity.rank, None, now)
 
     def observe_states(self, now: datetime) -> None:
-        busy = {(lease.host, lease.worker) for token, lease in self.leases.items() if token not in self.revoked}
+        busy = {(lease.host, lease.worker) for lease in self.live_leases(now)}
         for (host, worker), activity in list(self.activity.items()):
             if activity.claims or (host, worker) in busy:
                 continue
@@ -141,7 +145,7 @@ class HostTracker:
 
     def observed_up(self, host: str, now: datetime) -> bool:
         return self.quarantine(host, lambda: now) is None and (
-            any(lease.host == host for token, lease in self.leases.items() if token not in self.revoked)
+            any(lease.host == host for lease in self.live_leases(now))
             or any(
                 (now - at).total_seconds() <= TURNAROUND_SECONDS for at, _ in self.workers.get(host, {}).values()
             )

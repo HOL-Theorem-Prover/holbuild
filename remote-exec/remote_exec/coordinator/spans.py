@@ -37,8 +37,11 @@ class FleetSpans:
             del self.active[key]
         if state is not None:
             span = FleetSpan(host, worker, tiers, rank, state, now)
-            self.active[key] = span
-            self.opened.append(span)
+            if state == "gone":
+                self.opened.append(replace(span, ended=now))
+            else:
+                self.active[key] = span
+                self.opened.append(span)
 
     def record_startup(self, now: datetime) -> None:
         self.opened.append(FleetSpan("coordinator", None, None, 0, COORDINATOR_START, now, now, "coordinator"))

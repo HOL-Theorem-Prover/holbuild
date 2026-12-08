@@ -1,8 +1,8 @@
 """Counts derived from persisted checks and the two admission observations."""
 
 import heapq
-from bisect import bisect_right
 from collections import defaultdict, deque
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from statistics import median, quantiles
@@ -150,25 +150,25 @@ def totals(since: datetime, until: datetime) -> sa.Select[tuple[int, int, int]]:
 class HostReading(BaseModel):
     host: str
     read_at: datetime
-    available: int
+    available: int | None
     workers: int | None
 
 
-def host_readings(since: datetime, until: datetime) -> sa.CompoundSelect[tuple[str, datetime, int, int]]:
+def host_readings(until: datetime) -> sa.CompoundSelect[tuple[str, datetime, int, int]]:
     workers = r.attempt_workers
-    begin = since - 2 * MEMORY_WINDOW
+    at = sa.func.coalesce(r.attempt_claim_read, r.attempt_leased, type_=r.ts)
     claim = sa.select(
         r.attempt_host,
-        r.attempt_claim_read.label("read_at"),
+        at.label("read_at"),
         r.attempt_claim_mem.label("available"),
         workers.label("workers"),
-    ).where(r.attempt_host.is_not(None), r.attempt_claim_read.between(begin, until), r.attempt_leased >= begin)
+    ).where(r.attempt_host.is_not(None), at <= until, sa.or_(r.attempt_claim_mem.is_not(None), workers.is_not(None)))
     start = sa.select(
         r.attempt_host,
         r.attempt_start_read.label("read_at"),
         r.attempt_start_mem.label("available"),
-        workers.label("workers"),
-    ).where(r.attempt_host.is_not(None), r.attempt_start_read.between(begin, until), r.attempt_leased <= until)
+        sa.literal(None, r.integer).label("workers"),
+    ).where(r.attempt_host.is_not(None), r.attempt_start_read <= until)
     return claim.union_all(start).order_by("read_at")
 
 
@@ -177,34 +177,16 @@ class MemoryGrant(BaseModel):
     prior_saver: str
     leased_at: datetime
     ended_at: datetime | None
-    seed_workers: int | None
 
 
-def memory_grants(since: datetime, until: datetime) -> sa.Select[tuple[UUID, str, datetime, datetime, int]]:
-    begin = since - MEMORY_WINDOW
-    earlier = r.attempts.alias("earlier")
-    earlier_lease = alias_column(earlier, r.attempt_leased)
-    earlier_workers = alias_column(earlier, r.attempt_workers)
-    host_size = (
-        sa.select(earlier_workers)
-        .where(
-            alias_column(earlier, r.attempt_host) == r.attempt_prior,
-            earlier_lease <= begin,
-            earlier_workers.is_not(None),
-        )
-        .order_by(earlier_lease.desc())
-        .limit(1)
-        .scalar_subquery()
-    )
-    seed_workers = sa.case((r.attempt_leased < begin, host_size)).label("seed_workers")
+def memory_grants(until: datetime) -> sa.Select[tuple[UUID, str, datetime, datetime]]:
     ended = sa.func.coalesce(r.attempt_lease_deadline(until), r.attempt_end, type_=r.ts)
     return (
-        sa.select(r.attempt_token, r.attempt_prior, r.attempt_leased, ended.label("ended_at"), seed_workers)
+        sa.select(r.attempt_token, r.attempt_prior, r.attempt_leased, ended.label("ended_at"))
         .select_from(r.batches.join(r.attempts, r.attempt_batch == r.batch_id))
         .where(
             r.batch_mark.is_not(None),
             r.attempt_leased <= until,
-            sa.or_(r.attempt_leased >= begin, ended > begin, ended.is_(None)),
             r.attempt_prior.is_not(None),
         )
         .order_by(r.attempt_leased, r.attempt_token)
@@ -335,46 +317,42 @@ class HostStarts:
     recent: deque[datetime] = field(default_factory=deque)
     running: list[datetime] = field(default_factory=list)
 
-    def occupy(self, row: MemoryGrant) -> None:
-        heapq.heappush(self.running, row.ended_at or datetime.max.replace(tzinfo=row.leased_at.tzinfo))
-
-    def evaluate(self, row: MemoryGrant, reading: HostReading | None) -> MemoryDecision:
+    def evaluate(self, row: MemoryGrant, reading: MemoryReading | None, workers: int) -> MemoryDecision:
         at = row.leased_at
-        while self.recent and self.recent[0] < at - MEMORY_WINDOW:
+        while self.recent and self.recent[0] <= at - MEMORY_WINDOW:
             self.recent.popleft()
         while self.running and self.running[0] <= at:
             heapq.heappop(self.running)
-        evidence = None if reading is None else MemoryReading(reading.read_at, reading.available)
-        decision = memory_gate(at, evidence, len(self.recent))
-        workers = 0 if reading is None else reading.workers or 0
+        decision = memory_gate(at, reading, len(self.recent))
         if decision == "pass" and len(self.running) < workers // 16:
             self.recent.append(at)
-            self.occupy(row)
+            heapq.heappush(self.running, row.ended_at or datetime.max.replace(tzinfo=at.tzinfo))
         return decision
 
 
 class Observation:
     def __init__(self, checks: CheckCounts, since: datetime) -> None:
-        self.begin = since - MEMORY_WINDOW
+        self.since = since
         self.summary = CheckSummary(checks.checks, checks.shape_checks, checks.satisfied_by_peer)
         self.starts: defaultdict[str, HostStarts] = defaultdict(HostStarts)
-        self.readings: defaultdict[str, list[HostReading]] = defaultdict(list)
+        self.readings: dict[str, MemoryReading] = {}
+        self.workers: dict[str, int] = {}
         self.memory: dict[UUID, tuple[int, MemoryDecision]] = {}
         self.first: list[float] = []
         self.recheck: list[float] = []
 
+    def observe_reading(self, row: HostReading) -> None:
+        if row.workers is not None:
+            self.workers[row.host] = row.workers
+        if row.available is not None:
+            self.readings[row.host] = MemoryReading(row.read_at, row.available)
+
     def observe_grant(self, row: MemoryGrant) -> None:
-        slots = self.starts[row.prior_saver]
-        if row.leased_at < self.begin:
-            if row.seed_workers is not None and len(slots.running) < row.seed_workers // 16:
-                slots.occupy(row)
-            return
-        samples = self.readings[row.prior_saver]
-        index = bisect_right(samples, row.leased_at, key=lambda sample: sample.read_at)
-        reading = samples[index - 1] if index else None
-        workers = 0 if reading is None else reading.workers or 0
-        decision = slots.evaluate(row, reading)
-        self.memory[row.attempt_token] = workers, decision
+        saver = row.prior_saver
+        workers = self.workers.get(saver, 0)
+        decision = self.starts[saver].evaluate(row, self.readings.get(saver), workers)
+        if row.leased_at >= self.since:
+            self.memory[row.attempt_token] = workers, decision
 
     def observe(self, row: CheckRow) -> None:
         result = self.summary
@@ -400,10 +378,17 @@ class Observation:
 async def summarize(conn: AsyncConnection, since: datetime, until: datetime) -> CheckSummary:
     total = CheckCounts.model_validate((await conn.execute(totals(since, until))).mappings().one())
     observation = Observation(total, since)
-    async for reading in read_rows(conn, host_readings(since, until), HostReading):
-        observation.readings[reading.host].append(reading)
-    async for grant in read_rows(conn, memory_grants(since, until), MemoryGrant):
-        observation.observe_grant(grant)
+    if total.checks:
+        async with (
+            aclosing(read_rows(conn, host_readings(until), HostReading)) as readings,
+            aclosing(read_rows(conn, memory_grants(until), MemoryGrant)) as grants,
+        ):
+            reading = await anext(readings, None)
+            async for grant in grants:
+                while reading is not None and reading.read_at <= grant.leased_at:
+                    observation.observe_reading(reading)
+                    reading = await anext(readings, None)
+                observation.observe_grant(grant)
     async for row in read_rows(conn, judged_checks(since, until), CheckRow):
         observation.observe(row)
     summary = observation.summary

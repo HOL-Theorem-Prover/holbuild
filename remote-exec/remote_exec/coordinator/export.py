@@ -1,6 +1,6 @@
 """Read-only JSON lines export of the inputs needed to replay a fleet window."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
@@ -123,7 +123,7 @@ async def read_rows[T: BaseModel](
     conn: AsyncConnection,
     query: sa.Executable,
     model: type[T],
-) -> AsyncIterator[T]:
+) -> AsyncGenerator[T]:
     async with conn.stream(query.execution_options(yield_per=PAGE_SIZE)) as result:
         async for page in result.mappings().partitions(PAGE_SIZE):
             for row in page:

@@ -912,7 +912,12 @@ class Coordinator:
             else records.ClaimReading(ctx.host_id, 0, ctx.worker_tiers or [], self.clock(), None)
         )
         target = saver if mark is not None else None
-        room = self.hosts.observe_grant(token, reading.host, ctx.worker, reading.tiers, target)
+        room = None
+        if reading.host is not None:
+            expiry = row_state.started_at + timedelta(seconds=self.settings.lease_seconds)
+            room = self.hosts.observe_grant(
+                token, HostLease(reading.host, ctx.worker, reading.tiers, saver=target, expires_at=expiry), self.clock(),
+            )
         if ctx.observation is not None:
             ctx.observation.token = token
         await records.record_grant(conn, records.Grant(
@@ -1734,11 +1739,15 @@ class Coordinator:
             self._end_publication(upload, "quarantined")
 
     async def published(self, token: UUID, ok: bool) -> None:
-        async with self.engine.begin() as conn:
-            await records.published(conn, token, ok=ok)
+        at = self.clock()
         upload = next((p for p in self.holds.publication_attempts() if p.token == token), None)
         if upload is not None:
             self._end_publication(upload, "finished" if ok else "failed")
+        try:
+            async with self.engine.begin() as conn:
+                await records.published(conn, token, at, ok=ok)
+        except DATABASE_UNAVAILABLE:
+            logger.warning("could not record publication for attempt %s", token, exc_info=True)
 
     def _kept_hosts(self, ready: int = 0, tier: str = "standard", *, ahead: bool = False) -> set[str]:
         """Pack enough hosts for the tier's live leases and ready work, leaving other burst hosts to drain.
@@ -2177,22 +2186,24 @@ class Coordinator:
         worker's wait for it and its result."""
         arrived = arrived or datetime.now(UTC)
         async with self.engine.begin() as conn:
-            worker = await conn.scalar(
+            row = (await conn.execute(
                 sa.text(
                     "UPDATE leases SET expires_at = now() + make_interval(secs => :lease) "
-                    "WHERE attempt_token = :token AND expires_at > now() RETURNING worker"
+                    "WHERE attempt_token = :token AND expires_at > now() RETURNING worker, expires_at"
                 ),
                 {"token": token, "lease": self.settings.lease_seconds},
+            )).mappings().one_or_none()
+            renewed = None if row is None else records.LeaseHeartbeat.model_validate(row)
+            unheld = [] if renewed is None else list(
+                await conn.execute(sql.UNHELD_LEASES, {"worker": renewed.worker, "held": token, "before": arrived})
             )
-            unheld = [] if worker is None else list(
-                await conn.execute(sql.UNHELD_LEASES, {"worker": worker, "held": token, "before": arrived})
-            )
+        if renewed is not None and (lease := self.hosts.leases.get(token)) is not None:
+            self.hosts.leases[token] = replace(lease, expires_at=renewed.expires_at)
         await self._end_unheld(unheld)
-        live = worker is not None
         # A worker running one long action claims nothing meanwhile: its heartbeats keep it counted on its host.
-        if live and (lease := self.hosts.leases.get(token)) is not None:
+        if renewed is not None and (lease := self.hosts.leases.get(token)) is not None:
             self.report_worker(lease.host, lease.worker, lease.tiers)
-        return live
+        return renewed is not None
 
     async def outlined(self, token: UUID) -> None:
         """Record that the action of a live lease published its outline. An action claimed ahead stops counting
@@ -2200,8 +2211,13 @@ class Coordinator:
         theirs, so that its children may be claimed ahead too. Kept in memory, as
         ``HostTracker.leases`` is: a restart forgets it, and the action counts against the cap again until it ends. A stale
         token records nothing: its heartbeat stops the action."""
-        async with self.engine.begin() as conn:
-            live = await records.outlined(conn, token, reported=token in self.outlined_tokens)
+        try:
+            async with self.engine.begin() as conn:
+                live = await records.outlined(conn, token, reported=token in self.outlined_tokens)
+        except DATABASE_UNAVAILABLE:
+            logger.warning("could not record outline for attempt %s", token, exc_info=True)
+            async with self.engine.connect() as conn:
+                live = await conn.scalar(records.live_lease(token)) is not None
         if not live:
             return
         self.outlined_tokens[token] = None
@@ -3423,19 +3439,19 @@ class Coordinator:
         *, cancelled: tuple[str, ...] = (),
     ) -> None:
         revoked = [records.LeaseRevocation.model_validate(row) for row in rows]
-        leased = [row for row in revoked if row.attempt_token is not None]
-        tokens = [row.attempt_token for row in leased if row.attempt_token is not None]
+        deadlines = {row.attempt_token: row.expired_at for row in revoked if row.attempt_token is not None}
         releases = {
-            records.BuildRelease(batch_id, row.input_key, row.spec_sha256) for row in leased if row.action_class == "build"
+            records.BuildRelease(batch_id, row.input_key, row.spec_sha256, row.expired_at)
+            for row in revoked if row.attempt_token is not None and row.action_class == "build"
         }
-        ended = await records.close_attempts(conn, tokens, records.AttemptEnd("revoked", counted, state), release=False)
+        ended = await conn.scalar(records.close_revocations_statement(deadlines, state, counted)) if deadlines else None
         await records.release_keys(conn, list(releases), ended)
         changed = {row.input_key: records.QueueChange(row.input_key, state, token=row.attempt_token) for row in revoked}
         for key in cancelled:
             changed.setdefault(key, records.QueueChange(key, state))
         await records.queue_changes(conn, batch_id, "revoked", list(changed.values()), at=ended)
-        self.hosts.mark_revoked(tokens)
-        self._forget_outlined(tokens)
+        self.hosts.mark_revoked(list(deadlines))
+        self._forget_outlined(deadlines)
 
     async def _lock_batch(self, conn: AsyncConnection, batch_id: UUID, *, shared: bool = False) -> str | None:
         """The batch's state, its row locked to the end of the transaction; ``shared`` lets other shared holders in,

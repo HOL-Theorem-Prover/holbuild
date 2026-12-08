@@ -222,6 +222,7 @@ class ActionGrant(BaseModel):
     checkout: str | None
     check_mark: str | None
     pipelined: bool
+    started_at: datetime
 
 
 def lease_action(
@@ -230,7 +231,7 @@ def lease_action(
     worker: str,
     *,
     ahead: bool,
-) -> ReturningUpdate[tuple[str, datetime, str, str, bool]]:
+) -> ReturningUpdate[tuple[str, datetime, str, str, bool, datetime]]:
     ahead_status = sa.literal("ahead") if ahead else sa.case((action_ahead == "abandoned", action_ahead), else_="no")
     pipeline = sa.and_(
         action_class == "build", sa.or_(action_depth > 0, sa.literal(ahead)), batch_ahead_cap.is_not(None)
@@ -247,7 +248,12 @@ def lease_action(
             ahead=ahead_status,
         )
         .returning(
-            action_class.label("action_class"), action_ready, batch_checkout, batch_mark, pipeline.label("pipelined")
+            action_class.label("action_class"),
+            action_ready,
+            batch_checkout,
+            batch_mark,
+            pipeline.label("pipelined"),
+            sa.func.now().label("started_at"),
         )
     )
 
@@ -399,19 +405,23 @@ async def close_attempts(
     return await conn.scalar(end_statement(tokens, end).returning(attempt_end))
 
 
-async def published(conn: AsyncConnection, token: UUID, *, ok: bool) -> None:
+async def published(conn: AsyncConnection, token: UUID, at: datetime, *, ok: bool) -> None:
     await conn.execute(
         attempts.update()
         .where(attempt_token == token, attempt_published.is_(None))
         .values(
-            published_at=sa.func.now(),
+            published_at=at,
             published_ok=ok,
         )
     )
 
 
+def live_lease(token: UUID) -> sa.Select[tuple[UUID]]:
+    return sa.select(lease_token).where(lease_token == token, lease_expiry > sa.func.now())
+
+
 def outline_statement(token: UUID, *, reported: bool) -> sa.Select[tuple[UUID]]:
-    live = sa.select(lease_token).where(lease_token == token, lease_expiry > sa.func.now()).cte("live")
+    live = live_lease(token).cte("live")
     stamped = (
         attempts.update()
         .where(attempt_token.in_(sa.select(live.c.attempt_token)), attempt_outline.is_(None))
@@ -444,13 +454,36 @@ class LeaseRevocation(BaseModel):
     spec_sha256: str
     attempt_token: UUID | None
     action_class: str
+    expired_at: datetime | None
 
 
-def remove_skipped_leases(batch: UUID, keys: tuple[str, ...]) -> sa.Select[tuple[str, UUID, str, str]]:
+class LeaseHeartbeat(BaseModel):
+    worker: str
+    expires_at: datetime
+
+
+def close_revocations_statement(
+    revocations: dict[UUID, datetime | None],
+    state: str,
+    counted: Counted,
+) -> ReturningUpdate[tuple[datetime]]:
+    expired = {token: sa.literal(deadline, ts) for token, deadline in revocations.items() if deadline is not None}
+    statement = end_statement(list(revocations), AttemptEnd("revoked", counted, state))
+    if expired:
+        statement = statement.values(expired_at=sa.case(expired, value=attempt_token))
+    return statement.returning(attempt_end)
+
+
+def remove_skipped_leases(batch: UUID, keys: tuple[str, ...]) -> sa.Select[tuple[str, UUID, str, str, datetime]]:
     ended = (
         sa.delete(leases)
         .where(lease_batch == batch, lease_key == sa.any_(sa.literal(list(keys), tiers)))
-        .returning(lease_batch, lease_key, lease_token)
+        .returning(
+            lease_batch,
+            lease_key,
+            lease_token,
+            sa.case((lease_expiry <= sa.func.statement_timestamp(), lease_expiry)).label("expired_at"),
+        )
         .cte("ended")
     )
     action = (
@@ -459,9 +492,13 @@ def remove_skipped_leases(batch: UUID, keys: tuple[str, ...]) -> sa.Select[tuple
         .offset(0)
         .lateral()
     )
-    return sa.select(ended.c.input_key, ended.c.attempt_token, action.c.spec_sha256, action.c.action_class).select_from(
-        ended.join(action, sa.true())
-    )
+    return sa.select(
+        ended.c.input_key,
+        ended.c.attempt_token,
+        action.c.spec_sha256,
+        action.c.action_class,
+        ended.c.expired_at,
+    ).select_from(ended.join(action, sa.true()))
 
 
 def attempt_lease_deadline(until: datetime) -> sa.ColumnElement[datetime]:
@@ -479,14 +516,15 @@ class BuildRelease:
     batch: UUID
     key: str
     spec: str
+    expired_at: datetime | None = None
 
 
 def release_statement(at: datetime | None = None) -> Insert:
-    written_at = sa.func.coalesce(sa.literal(at, ts), sa.func.now())
+    written_at = sa.func.coalesce(sa.bindparam("lease_expired", None, type_=ts), sa.literal(at, ts), sa.func.now())
     statement = insert(build_releases).values(released_at=written_at)
     return statement.on_conflict_do_update(
         index_elements=[release_key, release_spec, release_batch],
-        set_={"released_at": sa.func.greatest(release_at, written_at)},
+        set_={"released_at": sa.func.greatest(release_at, statement.excluded.released_at)},
     )
 
 
@@ -495,7 +533,7 @@ async def release_keys(conn: AsyncConnection, keys: list[BuildRelease], at: date
         await conn.execute(
             release_statement(at),
             [
-                {"batch_id": key.batch, "input_key": key.key, "spec_sha256": key.spec}
+                {"batch_id": key.batch, "input_key": key.key, "spec_sha256": key.spec, "lease_expired": key.expired_at}
                 for key in sorted(keys, key=lambda key: (key.key, key.spec, key.batch))
             ],
         )

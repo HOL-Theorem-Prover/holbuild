@@ -4,10 +4,12 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 from uuid import UUID
 
 import httpx
@@ -178,20 +180,24 @@ async def expire(coordinator: Coordinator, token: UUID, *, seconds: float = 0) -
         )
 
 
-@pytest.mark.parametrize("sweep", (False, True))
+@pytest.mark.parametrize("cleanup", ("none", "sweep", "cancel"))
 async def test_release_time_for_an_identical_peer_includes_unswept_expiry(
-    http: httpx.AsyncClient, coordinator: Coordinator, sweep: bool
+    http: httpx.AsyncClient, coordinator: Coordinator, cleanup: str
 ) -> None:
-    await submit(http, ["a"])
+    owner = await submit(http, ["a"])
     first = UUID(await claim_named(http, "a"))
     peer = await submit(http, ["a"], priority=10)
     ended = await expire(coordinator, first)
-    if sweep:
+    if cleanup == "cancel":
+        assert (await http.post(f"/v1/batches/{owner}/cancel", headers=CLIENT)).is_success
+    if cleanup != "none":
         await coordinator.expire_leases()
     claimed = await claim(http)
     assert claimed["batch_id"] == peer
     recorded = (await attempts(coordinator))[UUID(claimed["attempt_token"])]
     assert recorded.ready_at == ended
+    if cleanup != "none":
+        assert (await attempts(coordinator))[first].expired_at == ended
 
 
 async def test_worker_decline_keeps_own_ready_time_and_releases_peers(
@@ -252,6 +258,47 @@ async def test_start_reading_and_publication_are_independent(
     assert finished.ended_at > finished.start_read_at and finished.published_at >= finished.ended_at
 
 
+async def test_failed_publication_record_does_not_keep_the_upload_hold(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+    cache: FakeCache,
+) -> None:
+    token = await run_on(http, cache, "home", "save", "check", None, pending=True)
+    assert coordinator.locality.pending_registered == 1
+    async with reject_record_write(coordinator, "published_at"):
+        await published(http, token)
+        assert coordinator.locality.pending_finished == 1
+
+
+@asynccontextmanager
+async def reject_record_write(
+    coordinator: Coordinator,
+    column: Literal["published_at", "outlined_at"],
+) -> AsyncIterator[None]:
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(sa.text(f"ALTER TABLE attempts ADD CONSTRAINT blocked_record CHECK ({column} IS NULL)"))
+    try:
+        yield
+    finally:
+        async with coordinator.engine.begin() as conn:
+            await conn.execute(sa.text("ALTER TABLE attempts DROP CONSTRAINT blocked_record"))
+
+
+async def test_failed_outline_record_does_not_block_load_ahead(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+) -> None:
+    await submit(http, ["a", "b", "c"], [("b", "a"), ("c", "b")], speculative_loading=1)
+    await claim_named(http, "a")
+    b = await claim(http, ahead=True)
+    assert b is not None and b["theory"] == "pkg:b"
+    assert await claim(http, ahead=True) is None
+    async with reject_record_write(coordinator, "outlined_at"):
+        assert (await http.post(f"/v1/work/{b['attempt_token']}/outlined", headers=WORKER)).is_success
+        c = await claim(http, ahead=True)
+        assert c is not None and c["theory"] == "pkg:c"
+
+
 async def test_wait_quiet_gone_and_cut_spans(
     http: httpx.AsyncClient,
     coordinator: Coordinator,
@@ -265,16 +312,16 @@ async def test_wait_quiet_gone_and_cut_spans(
     now += timedelta(seconds=16)
     await coordinator.flush_spans()
     now += timedelta(seconds=120)
+    coordinator.report_worker("h", "still-here", ["standard"])
+    now += timedelta(seconds=16)
     await coordinator.flush_spans()
     restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
     await restarted.flush_spans()
     dumped = [row async for row in export_attempts(restarted.engine, NOW, now) if isinstance(row, FleetSpanRow)]
-    assert {row.state: row.cut for row in dumped} == {
-        "quarantined": False,
-        "waiting": False,
-        "quiet": False,
-        "gone": True,
-    }
+    assert {row.state for row in dumped} == {"quarantined", "waiting", "quiet", "gone"}
+    assert [row.worker for row in dumped if row.cut] == ["still-here"]
+    departure = next(row for row in dumped if row.state == "gone")
+    assert departure.worker == "w" and departure.ended_at == departure.started_at
 
     await coordinator.flush_spans(stopping=True)
     dumped = [row async for row in export_attempts(restarted.engine, NOW, now) if isinstance(row, FleetSpanRow)]
@@ -485,6 +532,27 @@ async def test_room_shadow_counts_only_the_running_children_it_would_need_to_adm
     observed = (await attempts(coordinator))[UUID(grant["attempt_token"])]
     assert (observed.host_workers, observed.host_children, observed.host_checks) == (32, other_children, min(2, checks))
     assert observed.room_refused is refused
+
+
+@pytest.mark.parametrize("heartbeat", (False, True))
+async def test_room_shadow_uses_the_lease_deadline_including_heartbeats(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+    heartbeat: bool,
+) -> None:
+    now = datetime.now(UTC)
+    coordinator.clock = lambda: now
+    coordinator.settings.lease_seconds = 10
+    await submit(http, ["a", "b"])
+    first = await claim(http, worker="w1", host={"id": "home"})
+    assert first is not None
+    if heartbeat:
+        coordinator.settings.lease_seconds = 120
+        assert (await http.post(f"/v1/work/{first['attempt_token']}/heartbeat", headers=WORKER)).is_success
+    now += timedelta(seconds=30)
+    second = await claim(http, worker="w2", host={"id": "home"})
+    assert second is not None
+    assert (await attempts(coordinator))[UUID(second["attempt_token"])].host_children == int(heartbeat)
 
 
 @pytest.mark.parametrize("with_saver", (False, True))
@@ -809,10 +877,12 @@ async def retime_grants(coordinator: Coordinator, base: datetime, shifts: dict[s
             )
 
 
-async def test_memory_shadow_carries_occupied_slots_across_the_window(
+@pytest.mark.parametrize("occupied_mib", (5120, 8192))
+async def test_memory_shadow_replays_the_same_slots_across_windows(
     http: httpx.AsyncClient,
     coordinator: Coordinator,
     cache: FakeCache,
+    occupied_mib: int,
 ) -> None:
     coordinator.settings.locality = False
     await submit_text(http, batch_text(["first"], theories={"first": "check"}))
@@ -826,20 +896,36 @@ async def test_memory_shadow_carries_occupied_slots_across_the_window(
         coordinator.report_worker("home", f"w{i}", ["standard"])
     for i, name in enumerate(("occupied", "before", "after")):
         await submit_text(http, batch_text([name], theories={name: "check"}))
-        assert await claim(http, worker=f"w{i}", host={"id": "home", "mem_available": 8 * GIB}) is not None
+        available = (occupied_mib << 20) if name == "occupied" else 8 * GIB
+        assert await claim(http, worker=f"w{i}", host={"id": "home", "mem_available": available}) is not None
     await retime_grants(coordinator, since, {"first": -70, "occupied": -40, "before": -5, "after": 5})
     counts = (await summary(http, since)).json()
+    broad = (await summary(http, since - timedelta(seconds=41))).json()
+    refused = int(occupied_mib == 5120)
     assert counts["checks"] == 1
-    assert counts["memory"]["16"] == {"passed": 1, "under_floor": 0, "starting_charges": 0, "no_evidence": 0}
+    assert counts["memory"]["16"] == {
+        "passed": 1 - refused,
+        "under_floor": 0,
+        "starting_charges": refused,
+        "no_evidence": 0,
+    }
+    assert broad["memory"]["16"] == {
+        "passed": 3 - 2 * refused,
+        "under_floor": refused,
+        "starting_charges": refused,
+        "no_evidence": 0,
+    }
 
 
 @pytest.mark.parametrize(
-    ("mib", "age", "prior_check", "decision"),
+    ("mib", "age", "prior_age", "decision"),
     [
-        (5120, 10, False, "under_floor"),
-        (8192, 10, True, "starting_charges"),
-        (9216, 10, True, "passed"),
-        (9216, 31, False, "no_evidence"),
+        (5120, 10, None, "under_floor"),
+        (8192, 10, 10, "starting_charges"),
+        (9216, 10, 10, "passed"),
+        (8192, 10, 30, "passed"),
+        (9216, 31, None, "no_evidence"),
+        (9216, 75, None, "no_evidence"),
     ],
 )
 async def test_summary_replays_memory_readings_and_same_saver_starts(
@@ -848,7 +934,7 @@ async def test_summary_replays_memory_readings_and_same_saver_starts(
     cache: FakeCache,
     mib: int,
     age: int,
-    prior_check: bool,
+    prior_age: int | None,
     decision: str,
 ) -> None:
     coordinator.settings.locality = False
@@ -862,18 +948,18 @@ async def test_summary_replays_memory_readings_and_same_saver_starts(
 
     await submit(http, ["reading"], probe="false")
     assert await claim(http, worker="w0", host={"id": "home", "mem_available": mib << 20}) is not None
-    if prior_check:
+    if prior_age is not None:
         await submit_text(http, batch_text(["prior"], theories={"prior": "check"}))
-        assert await claim_on(http, "away") is not None
+        assert await claim(http, worker="w2", host={"id": "home", "mem_available": mib << 20}) is not None
     await submit_text(http, batch_text(["observed"], theories={"observed": "check"}))
     assert await claim_on(http, "away") is not None
     await submit(http, ["future"], probe="false")
     assert await claim(http, worker="w1", host={"id": "home", "mem_available": 12 * GIB}) is not None
 
     at = datetime.now(UTC) - timedelta(minutes=1)
-    shifts = {"save": -70, "reading": -age, "observed": 0, "future": 1}
-    if prior_check:
-        shifts["prior"] = -10
+    shifts = {"save": -90, "reading": -age, "observed": 0, "future": 1}
+    if prior_age is not None:
+        shifts["prior"] = -prior_age
     await retime_grants(coordinator, at, shifts)
     counts = (await summary(http, at - timedelta(seconds=5))).json()
     assert counts["checks"] == 1

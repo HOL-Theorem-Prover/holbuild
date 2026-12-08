@@ -827,8 +827,10 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
         r.grant_statement(grant, 60),
         r.outline_statement(token, reported=False),
         r.outline_statement(token, reported=False),
+        r.live_lease(token),
         r.end_statement([token], r.AttemptEnd("proof", "attempt", "failed")).returning(r.attempt_end),
         r.release_ended_statement([ids[-1]], r.AttemptEnd("expired", "attempt", "waiting")),
+        r.close_revocations_statement({ids[-2]: until}, "cancelled", "attempt"),
         r.release_statement(until).values(batch_id=batch, input_key=grant.key, spec_sha256=grant.spec),
         r.action_events.insert().values(batch_id=batch, action_key=input_key("grant"), at=until, kind="ready", left_state="ready"),
         r.remove_skipped_leases(batch, (grant.key,)),
@@ -836,7 +838,7 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
         export.span_page(since, until), export.seed_page(since, until, "saving_seed"),
         export.seed_page(since, until, "check_seed"),
         summary.totals(since, until), summary.judged_checks(since, until),
-        summary.host_readings(since, until), summary.memory_grants(since, until),
+        summary.host_readings(until), summary.memory_grants(until),
         summary.room_counts(since, until), summary.resume_counts(since, until),
     ]
     async with observations.begin() as conn:
@@ -849,7 +851,7 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
         ), {"id": batch, "key": grant.key, "spec": grant.spec, "ac": ac_key("grant")})
         timeout = coordinator_module.DATABASE_STATEMENT_TIMEOUT
         await conn.execute(sa.select(sa.func.set_config("statement_timeout", timeout, True)))
-        await conn.execute(r.attempts.update().where(r.attempt_token == ids[-1]).values(ended_at=None))
+        await conn.execute(r.attempts.update().where(r.attempt_token.in_(ids[-2:])).values(ended_at=None))
         for statement in statements:
             compiled = statement.compile(dialect=conn.dialect, compile_kwargs={"render_postcompile": True})
             args = tuple(compiled.params[name] for name in compiled.positiontup or ())
@@ -860,3 +862,10 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
             sa.select(r.attempts.c.ready_at).where(r.attempt_token == token)
         ) == until
         await conn.rollback()
+    async with observations.connect() as conn:
+        await conn.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
+        async with conn.begin():
+            await conn.execute(sa.select(sa.func.set_config("statement_timeout", timeout, True)))
+            report = await summary.summarize(conn, since, until)
+    memory = report.memory[32]
+    assert memory.passed + memory.under_floor + memory.starting_charges + memory.no_evidence == report.checks == 1801
