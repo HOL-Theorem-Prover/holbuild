@@ -104,3 +104,33 @@ def test_the_default_worker_name_starts_with_its_host_s_boot_id(
     name = parse_args(ARGS).name
     assert name == f"1f2e3d4c/{socket.gethostname()}:{os.getpid()}@ab12ab12ab12"
     assert parse_args([*ARGS, "--name", "w1"]).name == "w1"
+
+
+@pytest.mark.parametrize(("vcpus", "workers"), [(16, 16), (32, 32), (48, 48), (64, 65)])
+def test_check_worker_resolves_its_host_size(monkeypatch: pytest.MonkeyPatch, vcpus: int, workers: int) -> None:
+    monkeypatch.setattr(os, "cpu_count", lambda: vcpus)
+    args = parse_args([
+        *ARGS, "--checks-only", "--host-workers-by-vcpu", "16:16,32:32,48:48,64:65",
+        "--cooperate-dir", "/checks", "--cooperate-margin-gib", "3",
+    ])
+    assert args.host_workers == workers
+    assert args.cooperate_margin_gib == 3
+
+
+@pytest.mark.parametrize("mapping", ["", "16", "16:4:2", "16:0", "-16:16", "16:16,16:17", "32:32", "16:16,"])
+def test_worker_rejects_an_invalid_or_unmapped_host_size(
+    monkeypatch: pytest.MonkeyPatch, mapping: str,
+) -> None:
+    monkeypatch.setattr(os, "cpu_count", lambda: 16)
+    with pytest.raises(SystemExit):
+        parse_args([*ARGS, "--host-workers-by-vcpu", mapping])
+
+
+def test_worker_options_require_one_host_size_and_a_directory_for_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "cpu_count", lambda: 16)
+    with pytest.raises(SystemExit):
+        parse_args([*ARGS, "--host-workers", "16", "--host-workers-by-vcpu", "16:16"])
+    with pytest.raises(SystemExit):
+        parse_args([*ARGS, "--cooperate-margin-gib", "3"])
+    with pytest.raises(SystemExit):
+        parse_args([*ARGS, "--cooperate-dir", "/checks", "--cooperate-margin-gib", "-1"])
