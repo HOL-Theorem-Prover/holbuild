@@ -10,7 +10,7 @@ from alembic.config import Config
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from conftest import REMOTE_EXEC_DIR
-from helpers import FakeCache, batch, build, submit, submit_as
+from helpers import FakeCache, batch, build, states, submit, submit_as
 
 NEW_COLUMNS = {"finished_at", "worker"}
 
@@ -164,5 +164,46 @@ async def test_attempt_schema_upgrades_and_downgrades(
             old_batches = previous.tables["batches"].c
             assert {"checkout", "check_mark", "ended_at"}.isdisjoint(old_batches.keys())
             assert await connection.scalar(sa.select(old_batches.id).where(old_batches.id == batch_id)) == batch_id
+    finally:
+        await asyncio.to_thread(migrate, remote_exec_engine, "head")
+
+
+async def test_inline_payload_schema_upgrades_and_downgrades(
+    remote_exec_engine: AsyncEngine, http: httpx.AsyncClient,
+) -> None:
+    await asyncio.to_thread(migrate, remote_exec_engine, "0018", downgrade=True)
+    try:
+        batch_id = await submit(http, ["a"])
+        await asyncio.to_thread(migrate, remote_exec_engine, "0019")
+        assert await version(remote_exec_engine) == "0019"
+        display = {"display_failure", "display_log", "display_timings"}
+        assert display <= await actions_columns(remote_exec_engine)
+        metadata = sa.MetaData()
+        async with remote_exec_engine.begin() as connection:
+            await connection.run_sync(metadata.reflect, only=("batches", "actions", "batch_blobs"))
+            blobs = metadata.tables["batch_blobs"]
+            actions = metadata.tables["actions"]
+            assert list(blobs.primary_key.columns.keys()) == ["batch_id", "sha256"]
+            row = (await connection.execute(
+                sa.select(actions.c.display_failure, actions.c.display_log, actions.c.display_timings)
+                .where(actions.c.batch_id == batch_id)
+            )).one()
+            assert tuple(row) == (None, None, None)
+            await connection.execute(blobs.insert().values(batch_id=batch_id, sha256="0" * 64, content=b"spec"))
+            blob = sa.select(blobs.c.content).where(blobs.c.batch_id == batch_id)
+            assert await connection.scalar(blob) == b"spec"
+            deletion = await connection.begin_nested()
+            batches = metadata.tables["batches"]
+            await connection.execute(batches.delete().where(batches.c.id == batch_id))
+            assert await connection.scalar(blob) is None
+            await deletion.rollback()
+
+        await asyncio.to_thread(migrate, remote_exec_engine, "0018", downgrade=True)
+        assert await version(remote_exec_engine) == "0018"
+        assert display.isdisjoint(await actions_columns(remote_exec_engine))
+        async with remote_exec_engine.connect() as connection:
+            tables = await connection.run_sync(lambda sync: sa.inspect(sync).get_table_names())
+        assert "batch_blobs" not in tables
+        assert await states(http, batch_id) == {"a": "ready"}
     finally:
         await asyncio.to_thread(migrate, remote_exec_engine, "head")
