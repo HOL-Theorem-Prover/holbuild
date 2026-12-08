@@ -262,6 +262,11 @@ fun action_modified action_dir =
   SOME (FS.modTime (manifest_path action_dir))
   handle OS.SysErr _ => (SOME (FS.modTime action_dir) handle OS.SysErr _ => NONE)
 
+fun entry_exists path =
+  ((Posix.FileSys.lstat path; true)
+   handle e as OS.SysErr (_, SOME err) =>
+            if err = Posix.Error.noent then false else raise e)
+
 fun collect_live_actions cutoff root candidates =
   let
     fun keep_blob (blob, candidates) =
@@ -271,12 +276,13 @@ fun collect_live_actions cutoff root candidates =
       else candidates
     (* The key's path is vacated under the manifest lock, so the batched
        removal can't take a manifest written there afterwards. *)
+    val _ = ensure_layout root
     fun vacate action_dir =
       let val tombstone = Path.concat(tmp_dir root, Path.file action_dir ^ "." ^ HolbuildTempPath.suffix ())
       in
         (with_manifest_mutation root (fn () => FS.rename {old = action_dir, new = tombstone});
          defer_tree tombstone)
-        handle e => if missing_entry e then () else raise e
+        handle e => if missing_entry e andalso not (entry_exists action_dir) then () else raise e
       end
     fun one (action_dir, (candidates, removed)) =
       case action_modified action_dir of
@@ -296,11 +302,6 @@ fun remove_stale_children stage cutoff dir =
     (fn (path, removed) =>
         if stale cutoff path then (defer_tree path; (removed + 1, true)) else (removed, false))
     0
-
-fun entry_exists path =
-  ((Posix.FileSys.lstat path; true)
-   handle e as OS.SysErr (_, SOME err) =>
-            if err = Posix.Error.noent then false else raise e)
 
 fun is_regular_entry path =
   Posix.FileSys.ST.isReg (Posix.FileSys.lstat path) handle OS.SysErr _ => false

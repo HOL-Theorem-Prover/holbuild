@@ -579,11 +579,15 @@ def test_an_exec_action_gone_between_its_result_and_its_upload_end_reports_the_u
     assert server.published == [("t1", False, 0)]
 
 
-@pytest.mark.parametrize(("version", "records"), [("0.15.53", True), ("0.15.52", False)])
-def test_only_releases_that_know_the_legacy_manifests_lock_keep_cone_records(
-    tmp_path: Path, server: Server, version: str, records: bool,
+@pytest.mark.parametrize(
+    ("version", "allowed", "records"), [("0.15.53", True, True), ("0.15.52", True, False), ("0.15.53", False, False)]
+)
+def test_only_releases_that_know_the_legacy_manifests_lock_keep_cone_records_and_only_when_allowed(
+    tmp_path: Path, server: Server, version: str, allowed: bool, records: bool,
 ) -> None:
-    command = exec_action_command(worker_args(tmp_path, server), "holbuild", version, SPEC, "result", None, [])
+    command = exec_action_command(
+        worker_args(tmp_path, server), "holbuild", version, SPEC, "result", None, [], cone_records=allowed
+    )
     assert ("--cone-records" in command) == records
 
 
@@ -1217,7 +1221,6 @@ def test_worker_runs_the_action_on_the_release_that_exported_it(
         logs[1].read_text().split()[13],
         "--share-heaps",
         "--answer-before-upload",
-        "--cone-records",
     ]
     held = (tmp_path / "protection").read_text().split()
     assert set(held) == {"on"}  # still on, for the next claim: the worker loop clears it
@@ -1387,7 +1390,7 @@ def test_worker_passes_an_ahead_claims_late_parents_to_exec_action(
 
     run_one(
         Coordinator(server.url, "w"),
-        worker_args(tmp_path, server),
+        worker_args(tmp_path, server, "--cone-records"),
         releases(tmp_path, server),
         Protection(None, None),
         {**claim(), "ahead_parents": AHEAD_PARENTS},

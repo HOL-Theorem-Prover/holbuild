@@ -75,8 +75,9 @@ sig
   val write_action_repair : t -> (string -> string option) -> {key : string, text : string} -> unit
   val remove_action : t -> string -> unit
   (* The host's manifest generation, which every manifest replacement, drop
-     and eviction changes, under one host-wide lock, before it mutates. *)
-  val manifest_generation : t -> string
+     and eviction changes, under one host-wide lock, before it mutates; ""
+     before the first, NONE when it can't be read. *)
+  val manifest_generation : t -> string option
   (* Whether no manifest mutation holds that lock, in any process. *)
   val manifests_settled : t -> bool
   (* Runs a manifest replacement, drop or eviction under that lock, the

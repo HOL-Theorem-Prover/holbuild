@@ -66,6 +66,7 @@ val _ = HolbuildFSCacheBackend.write_action cache {key = "generation", text = "f
 val replaced = generation cache;
 val _ = HolbuildFSCacheBackend.remove_action cache "generation";
 val dropped = generation cache;
+val _ = assert "a fresh cache had a generation" (initial = SOME "");
 val _ = assert "a first manifest write changed the generation" (first = initial);
 val _ = assert "a manifest replacement kept the generation" (replaced <> first);
 val _ = assert "a manifest drop kept the generation" (dropped <> replaced);

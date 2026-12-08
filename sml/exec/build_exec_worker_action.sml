@@ -846,7 +846,9 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                         val _ =
                           case (cone_record, generation, cone, light) of
                               (SOME path, SOME settled, SOME cone, SOME {hints, ...}) =>
+                                (* An empty base list is the probe's fallback, not the toolchain's. *)
                                 if not (!disk_manifest) andalso Binarymap.numItems (hints ()) = 0 andalso
+                                   not (null (!base_loaded)) andalso
                                    (Actions.test_pause "HOLBUILD_TEST_CONE_WRITE_PAUSE";
                                     Run.write_cone_record cache path settled cone)
                                 then phases := ("conewrite", 1) :: !phases else ()

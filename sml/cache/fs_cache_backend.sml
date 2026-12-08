@@ -246,7 +246,10 @@ fun manifest_generation_path cache = Path.concat(action_locks_dir cache, "manife
 (* Held shared by a fleet worker while an older release that doesn't bump the generation runs. *)
 fun legacy_manifest_lock_path cache = Path.concat(action_locks_dir cache, "legacy-manifests.lock")
 
-fun manifest_generation cache = read_text (manifest_generation_path cache) handle IO.Io _ => ""
+fun manifest_generation cache =
+  SOME (read_text (manifest_generation_path cache))
+  handle IO.Io {cause = OS.SysErr (_, SOME err), ...} => if err = Posix.Error.noent then SOME "" else NONE
+       | IO.Io _ => NONE
 
 fun test_gate variable =
   case OS.Process.getEnv variable of

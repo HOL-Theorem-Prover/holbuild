@@ -865,7 +865,8 @@ generation it read before the hydrate is still current, the lock free (phases
 `conehit`, `conewrite`). Free means no other process holds
 `manifests.lock` or `legacy-manifests.lock`, which the fleet worker holds while
 a release older than the records changes manifests (`--cone-records` turns
-records on; the worker passes it, and changes the generation as it starts).
+records on; the fleet worker passes it once its operator sets
+`REMOTE_EXEC_CONE_RECORDS=1`, and changes the generation as it starts).
 On a hit the saved state starts loading once the spec's own files are in
 place, and the hydrate still removes outdated copies, but reads a
 dependency's record only when a later step asks for one,

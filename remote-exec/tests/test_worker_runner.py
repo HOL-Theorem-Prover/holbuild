@@ -454,6 +454,13 @@ def generation(cache: Path) -> str:
         return ""
 
 
+def wait_for_free_legacy_lock(cache: Path) -> None:
+    deadline = time.monotonic() + 10
+    while legacy_lock_state(cache) == "held" and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert legacy_lock_state(cache) == "free"
+
+
 def test_an_older_release_runs_under_the_legacy_manifests_lock_with_the_generation_bumped_around_it(
     tmp_path: Path,
 ) -> None:
@@ -475,19 +482,31 @@ def test_an_older_release_runs_under_the_legacy_manifests_lock_with_the_generati
     assert legacy_lock_state(cache) == "held"  # until the last older release exits, whoever reaps it
     second.kill()
     second.wait()
-    deadline = time.monotonic() + 10
-    while legacy_lock_state(cache) == "held" and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert legacy_lock_state(cache) == "free"
+    wait_for_free_legacy_lock(cache)
     assert generation(cache) not in ("", started)
 
 
 def test_a_worker_start_retires_every_cone_record_on_its_host(tmp_path: Path) -> None:
     cache = tmp_path / "cache"
-    runner.LegacyManifests.retire_records(str(cache))
+    legacy = runner.LegacyManifests()
+    legacy.retire_records(str(cache))
     first = generation(cache)
-    runner.LegacyManifests.retire_records(str(cache))
+    legacy.retire_records(str(cache))
     assert first != "" and generation(cache) not in ("", first)
+    assert legacy_lock_state(cache) == "free" and legacy.records(str(cache))
+
+
+def test_a_failed_generation_bump_keeps_cone_records_off_until_one_succeeds(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    blocked = cache / "action-locks" / "manifests.generation"
+    blocked.mkdir(parents=True)  # os.replace onto a directory fails, as a write to a full disk would
+    legacy = runner.LegacyManifests()
+
+    legacy.retire_records(str(cache))
+    assert legacy_lock_state(cache) == "held" and not legacy.records(str(cache))
+    blocked.rmdir()
+    assert legacy.records(str(cache))
+    assert legacy_lock_state(cache) == "free" and generation(cache) != ""
 
 
 def test_a_cache_sweep_by_an_older_release_runs_under_the_legacy_manifests_lock(
@@ -509,7 +528,5 @@ def test_a_cache_sweep_by_an_older_release_runs_under_the_legacy_manifests_lock(
 
     assert (tmp_path / "state").read_text().strip() == "held"
     assert (tmp_path / "generation").read_text() != ""
-    deadline = time.monotonic() + 10
-    while generation(cache) == (tmp_path / "generation").read_text() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert generation(cache) != (tmp_path / "generation").read_text()
+    wait_for_free_legacy_lock(cache)
+    assert generation(cache) not in ("", (tmp_path / "generation").read_text())

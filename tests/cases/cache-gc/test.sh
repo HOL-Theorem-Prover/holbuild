@@ -406,3 +406,11 @@ printf 'holbuild-cache-action-v2\nfresh\n' > "$race_cache/actions/stale/manifest
 wait "$holder" || { cat "$tmpdir/race-gc.log" >&2; exit 1; }
 holder=
 require_grep fresh "$race_cache/actions/stale/manifest"
+
+# A cache without tmp/ still loses its stale actions.
+bare_cache=$tmpdir/bare-cache
+mkdir -p "$bare_cache/blobs" "$bare_cache/actions/stale"
+printf 'holbuild-cache-action-v2\n' > "$bare_cache/actions/stale/manifest"
+touch -d '10 days ago' "$bare_cache/actions/stale/manifest" "$bare_cache/actions/stale"
+run_gc_progress "$bare_cache" > "$tmpdir/bare-gc.log" 2>&1 || { cat "$tmpdir/bare-gc.log" >&2; exit 1; }
+[[ ! -e "$bare_cache/actions/stale" ]] || { echo "a stale action survived GC of a cache without tmp/" >&2; exit 1; }

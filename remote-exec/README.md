@@ -910,16 +910,24 @@ whose `detail` says why, which fails the batch, and the client builds locally. A
 reuses a release's version number is refused by `exec-action` itself, since
 its runtime sources differ.
 
-Releases 0.15.53 and later keep a per-cone record of a light check's
-dependency cutoff in the shared cache (`exec-action --cone-records`, which the
-worker passes to them), checked against a manifest generation that their
-manifest replacements and evictions change. Older releases change manifests
-without it, so while one runs (an action, or the cache sweep) the worker holds
-`<HOLBUILD_CACHE>/action-locks/legacy-manifests.lock` shared and changes the
-generation when the first such process starts and after the last one exits;
-no record is read or written meanwhile. The worker also changes the
-generation as it starts, since one without this guard may have run older
-releases on the cache.
+Releases 0.15.53 and later can keep a per-cone record of a light check's
+dependency cutoff in the shared cache (`exec-action --cone-records`), checked
+against a manifest generation that their manifest replacements and evictions
+change. The worker passes the flag only with `REMOTE_EXEC_CONE_RECORDS=1`
+(or `--cone-records`), off by default: a worker image without the guard below
+changes manifests unseen through older releases, so set the variable only once
+every worker sharing a host's cache runs a guarded image, and unset it before
+rolling back to one without the guard. Use the variable rather than the flag,
+which an older image would refuse.
+
+The guard is always on. While a release older than 0.15.53 runs (an action,
+or the cache sweep), the worker holds
+`<HOLBUILD_CACHE>/action-locks/legacy-manifests.lock` shared, so no record
+is read or written meanwhile, and changes the generation as the first one
+starts and after the last one exits. The worker also changes the generation as it starts, since one without
+this guard may have run older releases on the cache. A change that fails, say
+on a full disk, keeps the lock held and records off until a retry before a
+later action succeeds.
 
 ### Scale-in protection
 
