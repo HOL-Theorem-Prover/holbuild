@@ -18,8 +18,9 @@ import json
 import os
 import random
 from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -28,6 +29,7 @@ import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 from conftest import upgrade
+from helpers import ac_key, input_key, spec
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
@@ -289,10 +291,10 @@ async def seed(engine: AsyncEngine) -> Fleet:
     )
 
 
-@pytest_asyncio.fixture(scope="session")
-async def fleet() -> AsyncIterator[Fleet]:
+@asynccontextmanager
+async def query_database(kind: str) -> AsyncIterator[AsyncEngine]:
     admin_url = make_url(os.environ["REMOTE_EXEC_TEST_DATABASE_URL"])
-    database = f"remote_exec_fleet_{os.environ.get('PYTEST_XDIST_WORKER', 'main')}"
+    database = f"remote_exec_{kind}_{os.environ.get('PYTEST_XDIST_WORKER', 'main')}"
     admin = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
     async with admin.connect() as connection:
         await connection.execute(sa.text(f'drop database if exists "{database}" with (force)'))
@@ -301,12 +303,25 @@ async def fleet() -> AsyncIterator[Fleet]:
     await asyncio.to_thread(upgrade, test_url)
     engine = create_async_engine(test_url)
     try:
-        yield await seed(engine)
+        yield engine
     finally:
         await engine.dispose()
         async with admin.connect() as connection:
             await connection.execute(sa.text(f'drop database if exists "{database}" with (force)'))
         await admin.dispose()
+
+
+
+@pytest_asyncio.fixture(scope="session")
+async def fleet() -> AsyncIterator[Fleet]:
+    async with query_database("fleet") as engine:
+        yield await seed(engine)
+
+
+@pytest_asyncio.fixture
+async def observations() -> AsyncIterator[AsyncEngine]:
+    async with query_database("observations") as engine:
+        yield engine
 
 
 def module_statements() -> dict[str, sa.TextClause]:
@@ -437,11 +452,6 @@ STATEMENTS = [
     ),
     Statement(sql.COUNT_WAITING_AHEAD, lambda f: {"batch_id": f.fresh, "outlined": f.outlined()}, 1_100),
     Statement(sql.COUNT_WAITING_AHEAD, lambda f: {"batch_id": f.fresh, "outlined": f.outlined_plain()}, 1_300),
-    Statement(
-        "SELECT true FROM leases WHERE attempt_token = :token AND expires_at > now()",
-        lambda f: {"token": f.token},
-        100,
-    ),
     Statement(sql.REFRESH_AHEAD_CHILDREN, lambda f: {"batch_id": f.fresh, "key": f.parent_of_ahead()}, 1_100),
     Statement(sql.REVOKE_AHEAD, lambda f: {"batch_id": f.fresh, "keys": [f.parent_of_ahead()]}, 12_000),
     Statement(
@@ -472,19 +482,6 @@ STATEMENTS = [
         "WITH locked AS (SELECT package, theory, profile FROM peak_hints WHERE profile = :profile",
         lambda f: {"profile": "default", "packages": ["pkg"] * 100, "names": [f"t{i}" for i in range(100)]},
         22_000,
-    ),
-    Statement(
-        "INSERT INTO batches (id, state, profile, max_heap_mb, fail_fast, priority, ahead_cap)",
-        lambda f: {
-            "id": uuid4(),
-            "state": "running",
-            "profile": "default",
-            "max_heap_mb": None,
-            "fail_fast": False,
-            "priority": 2,
-            "ahead_cap": 64,
-        },
-        100,
     ),
     Statement(
         "INSERT INTO actions (batch_id, input_key, ac_key, spec_sha256, theory, remaining_deps, state, tier,",
@@ -520,22 +517,6 @@ STATEMENTS = [
     # finds rows in: 1,020 rows handled when it doesn't, 1,412 when it does.
     Statement(sql.READY_BUILD, lambda f: {"tiers": ["standard"]}, 2_900),
     # leases
-    Statement(
-        "UPDATE actions SET state = 'running', attempts = attempts + 1",
-        lambda f: {"ahead": False, "batch_id": f.fresh, "input_key": f.arrival.keys("ready")[0], "worker": "w1"},
-        10_000,
-    ),
-    Statement(
-        "INSERT INTO leases (attempt_token, batch_id, input_key, worker, expires_at)",
-        lambda f: {
-            "token": uuid4(),
-            "batch_id": f.fresh,
-            "input_key": f.arrival.keys("ready")[0],
-            "worker": "w",
-            "lease": 120,
-        },
-        100,
-    ),
     Statement("SELECT ahead_cap, max_heap_mb FROM batches", lambda f: {"id": f.fresh}, 100),
     Statement(
         sql.FINISH_PEERS,
@@ -588,7 +569,7 @@ STATEMENTS = [
     ),
     # releases
     Statement(
-        "UPDATE actions SET state = 'ready' WHERE batch_id = :batch_id",
+        "UPDATE actions SET state = 'ready', ready_at = COALESCE(ready_at,",
         lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("waiting")},
         11_000,
     ),
@@ -635,15 +616,10 @@ STATEMENTS = [
         "SELECT input_key, critical_depth, descendant_count FROM actions", lambda f: {"batch_id": f.fresh}, 10_000
     ),
     Statement(
-        "INSERT INTO edges (batch_id, input_key, parent_key) VALUES (:batch_id, :child, :parent) ON CONFLICT",
-        lambda f: {"batch_id": f.fresh, "child": key(ACTIONS - 1), "parent": key(0)},
-        100,
-    ),
-    Statement(
         "UPDATE actions SET critical_depth = :depth", lambda f: {**lease(f), "depth": 2, "descendants": 2}, 10_000
     ),
     Statement(
-        "UPDATE actions SET state = 'waiting' WHERE batch_id = :batch_id",
+        "UPDATE actions SET state = 'waiting', ready_at = NULL WHERE batch_id = :batch_id",
         lambda f: {"batch_id": f.fresh, "input_key": key(0)},
         10_000,
     ),
@@ -652,9 +628,8 @@ STATEMENTS = [
         lambda f: {"batch_id": f.fresh, "input_key": f.arrival.keys("running", "ahead")[0]},
         10_000,
     ),
-    Statement("SELECT state FROM batches WHERE id = :id FOR UPDATE", lambda f: {"id": f.fresh}, 100),
+    Statement("SELECT state FROM batches WHERE id = :id FOR NO KEY UPDATE", lambda f: {"id": f.fresh}, 100),
     Statement("SELECT state FROM batches WHERE id = :id FOR SHARE", lambda f: {"id": f.fresh}, 100),
-    Statement("UPDATE actions SET state = :state", lambda f: {**lease(f), "state": "failed"}, 10_000),
     Statement("SELECT fail_fast FROM batches", lambda f: {"id": f.fresh}, 100),
     Statement(
         sql.SKIP_DESCENDANTS,
@@ -666,8 +641,9 @@ STATEMENTS = [
         lambda f: {"id": f.fresh, "state": "failed", "failure": "x"},
         100,
     ),
-    Statement("UPDATE actions SET state = 'cancelled' WHERE batch_id = :id", lambda f: {"id": f.fresh}, 10_000),
-    Statement("UPDATE leases SET expires_at = now() WHERE batch_id = :id", lambda f: {"id": f.fresh}, 1_700),
+    Statement(sql.CANCEL_UNFINISHED, lambda f: {"id": f.fresh}, 10_000),
+    Statement(sql.REVOKE_BATCH_LEASES, lambda f: {"id": f.fresh}, 5_000),
+    Statement(sql.REFRESH_REQUEUED_CHILDREN, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("running")[:1]}, 14_000),
     # deadline
     Statement("SELECT EXISTS (SELECT 1 FROM leases WHERE batch_id = :id)", lambda f: {"id": f.fresh}, 100),
     Statement("SELECT failure IS NULL FROM batches WHERE id = :id", lambda f: {"id": f.fresh}, 100),
@@ -765,3 +741,154 @@ async def test_each_statement_handles_few_rows_of_a_busy_fleet(
 ) -> None:
     rows = await rows_handled(fleet, statement, nested_loops=nested_loops)
     assert 0 < rows <= statement.budget, f"{statement.name}: {rows} rows handled, budget {statement.budget}"
+
+
+async def seed_observation_week(engine: AsyncEngine, until: datetime) -> None:
+    start = until - timedelta(days=7)
+    async with engine.begin() as conn:
+        await conn.execute(sa.text(
+            "INSERT INTO batches (id, created_at, ended_at, state, profile, checkout, check_mark) "
+            "SELECT md5(i::text)::uuid, CAST(:start AS timestamptz) + interval '1 second' * i, "
+            "CAST(:start AS timestamptz) + interval '1 second' * (i + 1), 'done', 'default', 'checkout', "
+            "CASE WHEN mod(i, 2) = 0 THEN 'client' END "
+            "FROM generate_series(1, 604800) AS g(i)"
+        ), {"start": start})
+        await conn.execute(sa.text(
+            "INSERT INTO actions (batch_id, input_key, spec_sha256, ac_key, theory, remaining_deps, state, tier) "
+            "SELECT id, 'key', 'spec', 'ac', 'pkg:t' || (mod(extract(epoch from created_at - CAST(:start AS timestamptz))::int, 1000)), "
+            "0, 'done', 'standard' FROM batches"
+        ), {"start": start})
+        await conn.execute(sa.text(
+            "INSERT INTO actions (batch_id, input_key, spec_sha256, ac_key, theory, remaining_deps, state, tier) "
+            "SELECT id, 'parent', 'spec', 'ac', 'pkg:parent', 0, 'done', 'standard' FROM batches WHERE check_mark IS NULL"
+        ))
+        await conn.execute(sa.text(
+            "INSERT INTO edges (batch_id, input_key, parent_key) SELECT id, 'key', 'parent' FROM batches WHERE check_mark IS NULL"
+        ))
+        # A check in the export hour whose only previous check was finished by a peer early in the week.
+        await conn.execute(sa.text(
+            "UPDATE actions SET theory = 'pkg:historical' WHERE input_key = 'key' "
+            "AND batch_id IN (md5('10')::uuid, md5('604780')::uuid)"
+        ))
+        await conn.execute(sa.text(
+            "INSERT INTO attempts (attempt_token, batch_id, action_key, spec_sha256, class, locality_key, host, worker, "
+            "tiers, kind, ready_at, leased_at, ended_at, saved, outcome, left_state, counted, prior_saver, "
+            "claim_read_at, claim_mem_available, start_read_at, start_mem_available, host_workers, room_refused) "
+            "SELECT b.id, b.id, a.input_key, a.spec_sha256, 'build', a.theory || ' checkout', "
+            "'host' || mod(extract(epoch from b.created_at - CAST(:start AS timestamptz))::int, 32), 'worker', ARRAY['standard'], 'ordinary', "
+            "b.created_at, b.created_at, b.ended_at, true, 'built', 'done', 'attempt', "
+            "'host' || mod(extract(epoch from b.created_at - CAST(:start AS timestamptz))::int, 32), "
+            "b.created_at, 9000000000, b.created_at + interval '0.2 second', 9000000000, 32, false "
+            "FROM batches b JOIN actions a ON a.batch_id = b.id AND a.input_key = 'key' "
+            "WHERE b.check_mark IS NULL OR mod(extract(epoch from b.created_at)::int, 8) <> 2"
+        ), {"start": start})
+        await conn.execute(sa.text(
+            "INSERT INTO leases (attempt_token, batch_id, input_key, worker, expires_at) "
+            "SELECT attempt_token, batch_id, action_key, worker, leased_at + interval '1 minute' "
+            "FROM attempts WHERE leased_at >= :recent AND mod(extract(epoch from leased_at)::int, 4) = 0"
+        ), {"recent": until - timedelta(minutes=15)})
+        await conn.execute(sa.text(
+            "UPDATE attempts SET ended_at = NULL WHERE attempt_token IN (SELECT attempt_token FROM leases)"
+        ))
+        await conn.execute(sa.text(
+            "INSERT INTO action_events (batch_id, action_key, at, kind, left_state) "
+            "SELECT id, 'key', created_at, 'batch_submitted', 'waiting' FROM batches "
+            "UNION ALL SELECT id, 'key', created_at, 'ready', 'ready' FROM batches "
+            "UNION ALL SELECT id, 'key', ended_at - interval '1 millisecond', 'finished_by_peer', 'done' "
+            "FROM batches WHERE check_mark IS NOT NULL AND mod(extract(epoch from created_at)::int, 8) = 2"
+        ))
+        await conn.execute(sa.text(
+            "INSERT INTO build_releases (input_key, spec_sha256, batch_id, released_at) "
+            "SELECT CASE WHEN created_at >= :since THEN :key ELSE id::text END, "
+            "CASE WHEN created_at >= :since THEN :spec ELSE 'spec' END, id, ended_at "
+            "FROM batches WHERE check_mark IS NULL"
+        ), {"since": until - timedelta(hours=1), "key": input_key("grant"), "spec": spec("grant")})
+        await conn.execute(sa.text(
+            "INSERT INTO fleet_spans (host, worker, rank, kind, state, started_at, ended_at) "
+            "SELECT 'host', 'worker', 0, 'ordinary@' || CAST(:process AS text), 'waiting', created_at, ended_at "
+            "FROM batches WHERE check_mark IS NULL"
+        ), {"process": str(UUID(int=1))})
+        await conn.execute(sa.text(
+            "INSERT INTO fleet_spans (host, worker, kind, state, started_at, ended_at) "
+            "VALUES ('coordinator', CAST(:process AS text), 'coordinator', 'running', :start, :until), "
+            "('coordinator', CAST(:token AS text), 'gap@' || CAST(:process AS text), 'outline', :fault, :fault)"
+        ), {"process": str(UUID(int=1)), "token": str(uuid4()), "start": start, "until": until, "fault": until - timedelta(minutes=45)})
+        await conn.execute(sa.text("ANALYZE"))
+
+
+async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_of_rows(
+    observations: AsyncEngine,
+) -> None:
+    # Generate a week at one completed lease per second and probe one populated hour.
+    until = datetime(2026, 12, 8, tzinfo=UTC)
+    since = until - timedelta(hours=1)
+    from remote_exec.coordinator import records as r
+    from remote_exec.coordinator import export, summary
+
+    await seed_observation_week(observations, until)
+    batch = uuid4()
+
+    token = uuid4()
+    grant = r.Grant(
+        token, batch, input_key("grant"), spec("grant"), "build", "worker",
+        r.ClaimReading("host0", 0, ["standard"], until, 9 << 30),
+        since, False, "pkg:grant checkout", None, None, None, r.Room(32, 31, 0),
+    )
+    ids = [UUID(hashlib.md5(str(i).encode()).hexdigest()) for i in range(604000, 604512)]
+    page = export.batch_page(since, until)
+    statements = [
+        r.lease_action(batch, grant.key, grant.worker, ahead=False),
+        r.grant_statement(grant, 60),
+        r.outline_statement(token, reported=False),
+        r.outline_statement(token, reported=True),
+        r.live_lease(token),
+        r.end_statement([token], r.AttemptEnd("proof", "attempt", "failed")).returning(r.attempt_end),
+        r.release_ended_statement([ids[-1]], r.AttemptEnd("expired", "attempt", "waiting")),
+        r.close_revocations_statement({ids[-2]: until}, "cancelled", "attempt"),
+        r.release_statement(until).values(batch_id=batch, input_key=grant.key, spec_sha256=grant.spec),
+        r.action_events.insert().values(batch_id=batch, action_key=input_key("grant"), at=until, kind="ready", left_state="ready"),
+        r.remove_skipped_leases(batch, (grant.key,)),
+        page, export.action_page(ids), export.edge_page(ids), export.event_page(ids), export.attempt_page(ids, until),
+        export.span_page(since, until), export.epoch_page(until), export.observation_gap_page(until),
+        r.epoch_update(r.ProcessEpoch(UUID(int=1), until - timedelta(days=7)), until, stopping=False),
+        r.live_room_leases(), r.expired_spans(sa.literal(since)),
+        export.saving_seed_page(since, until), export.check_seed_page(since, until),
+        export.peer_checks(until, lower=since - export.CHECK_WINDOW),
+        summary.totals(since, until), summary.judged_checks(since, until),
+        summary.host_observations(until), summary.memory_grants(until),
+        summary.room_counts(since, until), summary.resume_counts(since, until),
+    ]
+    async with observations.begin() as conn:
+        await conn.execute(r.store_batch(
+            batch, "default", None, 0, None, None, None, fail_fast=False, running=True,
+        ))
+        await conn.execute(sa.text(
+            "INSERT INTO actions (batch_id, input_key, spec_sha256, ac_key, theory, remaining_deps, state, tier) "
+            "VALUES (:id, :key, :spec, :ac, 'pkg:grant', 0, 'ready', 'standard')"
+        ), {"id": batch, "key": grant.key, "spec": grant.spec, "ac": ac_key("grant")})
+        timeout = coordinator_module.DATABASE_STATEMENT_TIMEOUT
+        await conn.execute(sa.select(sa.func.set_config("statement_timeout", timeout, True)))
+        await conn.execute(r.attempts.update().where(r.attempt_token.in_(ids[-2:])).values(ended_at=None))
+        await conn.execute(r.leases.update().values(expires_at=sa.func.now() + timedelta(minutes=5)))
+        for statement in statements:
+            compiled = statement.compile(dialect=conn.dialect, compile_kwargs={"render_postcompile": True})
+            args = tuple(compiled.params[name] for name in compiled.positiontup or ())
+            plan = await conn.exec_driver_sql(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {compiled}", args)
+            result = plan.scalar_one()[0]
+            assert result["Execution Time"] < float(timeout.removesuffix("s")) * 1000
+        assert await conn.scalar(
+            sa.select(r.attempts.c.ready_at).where(r.attempt_token == token)
+        ) == until
+        await conn.rollback()
+    async with observations.connect() as conn:
+        await conn.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
+        async with conn.begin():
+            await conn.execute(sa.select(sa.func.set_config("statement_timeout", timeout, True)))
+            report = await summary.summarize(conn, since, until)
+    memory = report.memory[32]
+    assert report.checks == 1801
+    assert report.satisfied_by_peer == 450
+    assert (
+        memory.passed + memory.under_floor + memory.starting_charges + memory.no_evidence
+        == report.checks - report.satisfied_by_peer
+    )

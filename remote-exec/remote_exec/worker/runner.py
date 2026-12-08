@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from remote_exec.formats import DISK_FLOOR, sanitize_detail
+from remote_exec.memory_shadow import StartSample
 
 from . import lifecycle, telemetry
 from .client import COORDINATOR_ERRORS, Coordinator
@@ -75,6 +76,7 @@ class Lease:
         self.done = threading.Event()
         self.refused = False  # ECS refused to protect the task for the action: it is being scaled in or replaced
         self.memory: ActionMemory | None = None  # exec-action's, once it started
+        self.start_sample: StartSample | None = None
         self.enabled = threading.Event()  # the enable at the lease's start has its answer: ``refused`` is final
         self.thread = threading.Thread(target=self._beat, daemon=True)
 
@@ -269,12 +271,18 @@ class LegacyManifests:
 
     def spawn(
         self, version: str, command: list[str], *, env: dict[str, str], stdout: int | None = None,
+        before_spawn: Callable[[], None] | None = None,
     ) -> subprocess.Popen[Any]:
         """Start holbuild in a session of its own; an older release only once the legacy manifests lock is held and
         the generation changed."""
+        def launch() -> subprocess.Popen[Any]:
+            if before_spawn is not None:
+                before_spawn()
+            return subprocess.Popen(command, env=env, stdout=stdout, start_new_session=True)
+
         cache = env.get("HOLBUILD_CACHE")
         if not cache or tuple(map(int, version.split("."))) >= MIN_CONE_RECORD_RELEASE:
-            return subprocess.Popen(command, env=env, stdout=stdout, start_new_session=True)
+            return launch()
         locks = os.path.join(cache, "action-locks")
         with self.lock:
             self._hold(locks)
@@ -286,7 +294,7 @@ class LegacyManifests:
                 self.running -= 1
                 raise OSError(f"not starting holbuild {version}: the manifest generation can't be changed")
         try:
-            process = subprocess.Popen(command, env=env, stdout=stdout, start_new_session=True)
+            process = launch()
         except BaseException:
             self._leave(locks)
             raise
@@ -569,6 +577,13 @@ def _start_action(
     heap_mb = effective_max_heap(args, max_heap_mb) or args.max_heap or DEFAULT_MAX_HEAP_MB
     stepped = time.monotonic()
     env = exec_action_env(version=version, discovery_config=releases.discovery_config)
+
+    def sample_memory() -> None:
+        with contextlib.suppress(OSError):
+            available = telemetry.HostMemory.read(None).available
+            if available is not None:
+                lease.start_sample = StartSample(available, time.monotonic())
+
     # A separate session lets the worker stop holbuild's whole process tree.
     process = LEGACY_MANIFESTS.spawn(
         version,
@@ -578,7 +593,7 @@ def _start_action(
             checkout=claim.get("checkout"),
             cone_records=LEGACY_MANIFESTS.records(env.get("HOLBUILD_CACHE")) and args.cone_records,
         ),
-        env=env,
+        env=env, before_spawn=sample_memory,
     )
     try:
         memory = lease.memory = telemetry.ActionMemory(process, heap_mb + ANON_HEADROOM_MIB, claim["theory"])
@@ -952,7 +967,7 @@ def run_one(
                             checkpoint_saves=claim.get("checkpoint_saves", True),
                             checkpoint_target=claim.get("checkpoint_target", False), memory=lease.memory,
                         ),
-                        claim["lease_s"],
+                        claim["lease_s"], start_sample=lease.start_sample,
                     )
             finally:
                 lease.done.set()

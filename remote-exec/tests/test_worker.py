@@ -485,13 +485,53 @@ def test_a_failed_check_answering_before_its_upload_holds_the_slot_until_the_upl
 
 
 def test_a_result_with_nothing_pending_reports_no_upload(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, server: Server, logs: tuple[Path, Path],
 ) -> None:
     stage_release(tmp_path, server, "0.15.41")
     run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
             Protection(None, None), {**claim(), "lease_s": 30}, Phases())
     assert server.completed == [RECORD]
     assert server.published == []
+
+
+def test_start_memory_is_sampled_after_the_legacy_launch_guard(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal: 10485760 kB\nMemAvailable: 8388608 kB\n")
+    monkeypatch.setenv("HOLBUILD_TEST_MEMINFO", str(meminfo))
+    stage_release(tmp_path, server, "0.15.41")
+
+    waiting = threading.Event()
+    server.hold_claim = waiting
+    try:
+        with running_worker(tmp_path, server, "0") as process:
+            assert server.claim_started.wait(10)
+            guard = tmp_path / "cache/action-locks/legacy-manifests.lock"
+            with guard.open("r+") as locked:
+                fcntl.lockf(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                info = os.fstat(locked.fileno())
+                identity = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+                waiter = ["->", "POSIX", "ADVISORY", "READ", str(process.pid), identity]
+                server.next_claim = {**claim(), "lease_s": 30}
+                waiting.set()
+                deadline = time.monotonic() + 10
+                while not any(line.split()[1:7] == waiter for line in Path("/proc/locks").read_text().splitlines()):
+                    assert time.monotonic() < deadline, (tmp_path / "worker.log").read_text()
+                    time.sleep(0.02)
+                assert not logs[1].exists()
+                meminfo.write_text("MemTotal: 10485760 kB\nMemAvailable: 9437184 kB\n")
+
+            deadline = time.monotonic() + 10
+            while not server.completed:
+                assert time.monotonic() < deadline, (tmp_path / "worker.log").read_text()
+                time.sleep(0.02)
+            assert server.completed == [RECORD]
+    finally:
+        waiting.set()
+    sample, = server.start_memory
+    reading, age = sample.split(",")
+    assert int(reading) == 9 << 30 and float(age) >= 0
 
 
 def test_a_stalled_upload_is_stopped_at_the_post_result_bound_and_reported_failed(

@@ -1,7 +1,7 @@
 """Additive migrations preserve existing data and can be rolled back."""
 
 import asyncio
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -11,7 +11,8 @@ from alembic.config import Config
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from conftest import REMOTE_EXEC_DIR
-from helpers import FakeCache, batch, build, states, submit, submit_as
+from helpers import FakeCache, ac_key, batch, build, input_key, spec, states, submit
+from remote_exec.coordinator import Coordinator
 
 NEW_COLUMNS = {"finished_at", "worker"}
 
@@ -41,12 +42,24 @@ async def version(engine: AsyncEngine) -> str:
         return await connection.scalar(sa.text("SELECT version_num FROM remote_exec_alembic_version"))
 
 
+async def legacy_batch(engine: AsyncEngine, action_class: str = "build") -> UUID:
+    batch_id = uuid4()
+    async with engine.begin() as conn:
+        await conn.execute(sa.text("INSERT INTO batches (id, state, profile) VALUES (:id, 'running', 'default')"),
+                           {"id": batch_id})
+        await conn.execute(sa.text(
+            "INSERT INTO actions (batch_id, input_key, ac_key, spec_sha256, theory, remaining_deps, state, tier, class) "
+            "VALUES (:id, :key, :ac, :spec, 'pkg:a', 0, 'ready', 'standard', :class)"
+        ), {"id": batch_id, "key": input_key("a"), "ac": ac_key("a"), "spec": spec("a"), "class": action_class})
+    return batch_id
+
+
 async def test_action_column_baseline_preserves_existing_actions_and_downgrades(
     remote_exec_engine: AsyncEngine, http: httpx.AsyncClient, cache: FakeCache,
 ) -> None:
     await asyncio.to_thread(migrate, remote_exec_engine, "0015", downgrade=True)
     try:
-        batch_id = await submit(http, ["a"])
+        batch_id = str(await legacy_batch(remote_exec_engine))
         await asyncio.to_thread(migrate, remote_exec_engine, "0016")
         await asyncio.to_thread(migrate, remote_exec_engine, "0016")
         assert await version(remote_exec_engine) == "0016"
@@ -56,7 +69,8 @@ async def test_action_column_baseline_preserves_existing_actions_and_downgrades(
             row = (await connection.execute(sa.text("SELECT finished_at, worker FROM actions"))).one()
         assert tuple(row) == (None, None)
 
-        # Rows that predate the columns are claimed and completed as any other.
+        # Exercise the current coordinator after restoring all schema required by its code.
+        await asyncio.to_thread(migrate, remote_exec_engine, "head")
         await build(http, cache, "a")
         action = (await batch(http, batch_id))["actions"][0]
         assert action["state"] == "done" and action["worker"] is not None
@@ -90,11 +104,12 @@ async def test_worker_lease_index_can_be_added_and_removed(remote_exec_engine: A
 
 
 async def test_attempt_schema_upgrades_and_downgrades(
-    remote_exec_engine: AsyncEngine, http: httpx.AsyncClient,
+    remote_exec_engine: AsyncEngine, coordinator: Coordinator,
 ) -> None:
+    del coordinator
     await asyncio.to_thread(migrate, remote_exec_engine, "0017", downgrade=True)
     try:
-        batch_id = await submit_as(http, "a", "a", action_class="run")
+        batch_id = await legacy_batch(remote_exec_engine, "run")
         await asyncio.to_thread(migrate, remote_exec_engine, "0018")
         assert await version(remote_exec_engine) == "0018"
         indexes = {

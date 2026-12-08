@@ -4,7 +4,7 @@ import asyncio
 import heapq
 import os
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Annotated, Literal, NamedTuple
 from uuid import UUID
@@ -12,12 +12,21 @@ from uuid import UUID
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from .records import ClaimReading
+
 from remote_exec.cache import cache_nodes
 from remote_exec.formats import MAX_HOST_RANK
 
 
 INFRA_FAILURES = frozenset({"internal", "disk", "toolchain", "publish", "unavailable"})
 RAN_FAILURES = frozenset({"proof", "timeout", "tactic-timeout", "memory"})
+
+
+@dataclass(frozen=True)
+class MissingInputResolution:
+    state: Literal["waiting", "cancelled", "failed"]
+    refunded: bool = False
+    resubmit: str | None = None
 MAX_LEASE_HOSTS = 10_000
 
 
@@ -478,6 +487,7 @@ class Claimed:
     # The hold the claim took for the build, by its (batch, tier), put back if its lease fails.
     hold: "tuple[tuple[UUID, str], Hold] | None" = None
     tier: str = ""  # a build's, claimed from a shared ranking
+    checkout: str | None = field(default=None, kw_only=True)
     contention: "Contention | None" = None  # logged once its lease commits; see Coordinator._contention
 
 
@@ -503,6 +513,12 @@ class Hold(NamedTuple):
 PublicationEnd = Literal["finished", "failed", "replaced", "lost", "quarantined", "expired"]
 
 
+@dataclass
+class ClaimObservation:
+    reading: ClaimReading
+    token: UUID | None = None
+
+
 @dataclass(frozen=True)
 class ClaimCtx:
     worker: str
@@ -512,6 +528,7 @@ class ClaimCtx:
     held_tiers: frozenset[str] = frozenset()
     worker_tiers: list[str] | None = None
     disconnected: Callable[[], Awaitable[bool]] | None = None
+    observation: ClaimObservation | None = None
 
 
 class Competitor(NamedTuple):

@@ -29,17 +29,19 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_en
 from remote_exec.cache import cache_nodes, node_identity, ranked_nodes
 from remote_exec.formats import PHASE_FIELDS, Batch, Result
 
-from . import sql
+from . import records, sql
 from .holds import Holds, publication_cap
-from .hosts import HOST_REPORT_SECONDS, HostTracker
-from .locality import LocalityIndex
+from .hosts import HOST_REPORT_SECONDS, HostLease, HostTracker
+from .locality import LocalityIndex, theory_key
+from .spans import TURNAROUND_SECONDS
+from .summary import CheckSummary, summarize
 from .models import (
     INFRA_FAILURES, MAX_LEASE_HOSTS, RAN_FAILURES,
     Settings, Amount as Amount, PhaseSeconds as PhaseSeconds,
     ActionStatus, BatchStatus, LocalityCounts, QueueCounts, QueueStatus, ScaleRun,
-    Hint, Hold, HostReport, HostStatus, MemoryAttempt, Quarantine as Quarantine,
+    Hint, Hold, HostReport, HostStatus, MemoryAttempt, MissingInputResolution, Quarantine as Quarantine,
     PhaseReport, PhaseTotals, Publication, PublicationEnd,
-    Claim, ClaimCtx, Claimed, Priority, RankEntry, Ranking,
+    Claim, ClaimCtx, ClaimObservation, Claimed, Priority, RankEntry, Ranking,
     AheadParent, AheadRead, AheadTurn, Outranking,
     Competitor, Contention,
 )
@@ -47,6 +49,7 @@ from .models import (
 __all__ = [
     "ActionStatus",
     "Coordinator",
+    "CheckSummary",
     "DATABASE_UNAVAILABLE",
     "HostReport",
     "PhaseReport",
@@ -83,10 +86,26 @@ BURST_DEMAND_MIN_RETENTION_S = 900.0
 
 # A worker with no lease that isn't claiming counts as a free slot of its host on the scale-in line (see
 # Coordinator._kept_hosts) for this long after it was last seen, as one does between a result and its next claim.
-TURNAROUND_SECONDS = 15
 # The exec-action phases that say which checkpoint an attempt resumed from: none, the deps heap, a context
 # checkpoint or a failed prefix, at which boundary and step.
 RESUME_PHASES = ("resdepsn", "resctxn", "resfpn", "resboundary", "resstepn")
+RESUME_KINDS = tuple(zip(reversed(RESUME_PHASES[:3]), ("failed_prefix", "context", "deps"), strict=True))
+
+
+def saved_state(result: Result) -> bool:
+    ran = result.status != "failed" or result.failure in RAN_FAILURES
+    host_memory = result.failure == "memory" and result.memory_cause != "poly-out-of-store"
+    prefix = result.status == "failed" and result.input_key is not None
+    return ran and not host_memory and result.checkpoint_saves and (
+        prefix or (result.checkpoint_target and result.status != "cached")
+    )
+
+
+def resume_kind(result: Result) -> str:
+    timings = result.timings or {}
+    return next((kind for name, kind in RESUME_KINDS if timings.get(name, 0) > 0), "none")
+
+
 # Running batches whose missing inputs the coordinator remembers at most, the oldest forgotten first.
 MAX_MISSING_BATCHES = 1_000
 # The queue sums the phase reports of workers' last this many seconds; at most MAX_PHASE_REPORTS are kept.
@@ -389,7 +408,7 @@ class Coordinator:
     async def submit(
         self, batch: Batch, profile: str, action_class: str = "build", max_heap_mb: int | None = None,
         *, fail_fast: bool = False, priority: int = 0, ahead_cap: int | None = None, batch_id: UUID | None = None,
-        checkout: str | None = None,
+        checkout: str | None = None, probe: bool | None = None,
     ) -> UUID:
         """Store a batch; its actions without uncached parents become ready. With ``ahead_cap``, up to that many
         of its actions at once may be claimed ahead of their parents; see _claim_ahead.
@@ -397,10 +416,11 @@ class Coordinator:
         The batch is stored under ``batch_id``, a new id if None. A batch already stored under it is kept as it is,
         and its id returned: that is a client's retry of a submission whose answer it never got. A retry that comes
         while the first submission is still storing waits for it. ``checkout`` names the client checkout the batch
-        came from, which its theories' locality is kept per (see LocalityIndex.theory_key)."""
+        came from. The coordinator uses it to scope the batch's theory locality."""
         batch_id = batch_id or uuid4()
-        if checkout is not None:
-            self.locality_index.remember_checkout(batch_id, checkout)
+        mark = None
+        if action_class == "build" and len(batch.actions) == 1 and probe is not False:
+            mark = "client" if probe else "shape"
         parents: defaultdict[str, int] = defaultdict(int)
         for child, _ in batch.edges:
             parents[child] += 1
@@ -408,22 +428,10 @@ class Coordinator:
         packages = [a.theory.split(":", 1)[0] for a in batch.actions]
         names = [a.theory.split(":", 1)[1] for a in batch.actions]
         async with self.engine.begin() as conn:
-            stored = await conn.scalar(
-                sa.text(
-                    "INSERT INTO batches (id, state, profile, max_heap_mb, fail_fast, priority, ahead_cap) "
-                    "VALUES (:id, :state, :profile, :max_heap_mb, :fail_fast, :priority, :ahead_cap) "
-                    "ON CONFLICT (id) DO NOTHING RETURNING id"
-                ),
-                {
-                    "id": batch_id,
-                    "state": "running" if batch.actions else "done",
-                    "profile": profile,
-                    "max_heap_mb": max_heap_mb,
-                    "fail_fast": fail_fast,
-                    "priority": priority,
-                    "ahead_cap": ahead_cap,
-                },
-            )
+            stored = await conn.scalar(records.store_batch(
+                batch_id, profile, max_heap_mb, priority, ahead_cap, checkout, mark,
+                fail_fast=fail_fast, running=bool(batch.actions),
+            ))
             if stored is None:
                 logger.warning("batch %s was submitted again; answering with the batch already stored", batch_id)
                 return batch_id
@@ -470,6 +478,10 @@ class Coordinator:
                 await conn.execute(
                     sa.text("INSERT INTO edges (batch_id, input_key, parent_key) VALUES (:batch_id, :child, :parent)"),
                     [{"batch_id": batch_id, "child": child, "parent": parent} for child, parent in batch.edges],
+                )
+            if batch.actions:
+                await records.queue_changes(
+                    conn, batch_id, records.BATCH_SUBMITTED, [records.QueueChange(batch.actions[0].input_key, "waiting")]
                 )
         await self.release(batch_id)
         if batch.actions:
@@ -565,6 +577,8 @@ class Coordinator:
         host_rank: int = 0,
         *,
         ahead: bool = False,
+        arrived: datetime | None = None,
+        claim_mem_available: int | None = None,
     ) -> Claim | None:
         """Lease work or poll until the deadline, including work another replica released."""
         loop = asyncio.get_running_loop()
@@ -572,8 +586,11 @@ class Coordinator:
         woken: asyncio.Future[Wake] | None = loop.create_future()
 
         # Keep the host's slot on the scale-in line during both attempts and waits.
+        reading = records.ClaimReading(host_id, host_rank, tiers, arrived or self.clock(), claim_mem_available)
+        tracking = ClaimObservation(reading)
         claiming = (host_id or "", worker)
         self.claiming[claiming] += 1
+        self.hosts.claim_started(host_id, worker, host_rank, tiers, self.clock())
         try:
             while True:
                 if host_id is not None and (quarantine := self.hosts.quarantine(host_id, self.clock)) is not None:
@@ -582,8 +599,8 @@ class Coordinator:
                     woken = loop.create_future()
                     now = self.clock()
                     if quarantine == "failures" and self.hosts.probe_due(host_id, now):
-                        claimed, _ = await self._claim(tiers, ClaimCtx(worker, disconnected=disconnected))
-                        return await self._answer_claim(claimed, disconnected, host_id, worker, tiers)
+                        claimed, _ = await self._claim(tiers, ClaimCtx(worker, disconnected=disconnected, observation=tracking))
+                        return await self._answer_claim(claimed, disconnected, tracking)
                     remaining = deadline - loop.time()
                     if remaining <= 0:
                         return None
@@ -599,7 +616,7 @@ class Coordinator:
                 rank = self._waiter_rank(tiers, host_id, host_rank)
                 wake = woken.result() if woken.done() else None
                 claim_tiers, ahead_tiers, ctx = self._claim_eligibility(
-                    tiers, rank, wake, worker, host_id, disconnected, ahead=ahead,
+                    tiers, rank, wake, worker, host_id, disconnected, ahead=ahead, observation=tracking,
                 )
 
                 # The line can move during the lock wait.
@@ -621,7 +638,7 @@ class Coordinator:
                 remaining = deadline - loop.time()
                 if claimed is not None or remaining <= 0:
                     woken = None
-                    return await self._answer_claim(claimed, disconnected, host_id, worker, tiers)
+                    return await self._answer_claim(claimed, disconnected, tracking)
                 woken = loop.create_future()
                 if (self.made_ready, self.ahead_changes if ahead else 0) == seen:
                     waiter = (tiers, rank, woken, ahead)
@@ -638,6 +655,9 @@ class Coordinator:
                 if disconnected is not None and await disconnected():
                     return None
         finally:
+            self.hosts.claim_finished(host_id, worker, self.clock())
+            if tracking.token is not None:
+                self.hosts.pending.pop(tracking.token, None)
             self.claiming[claiming] -= 1
             if not self.claiming[claiming]:
                 del self.claiming[claiming]
@@ -646,7 +666,7 @@ class Coordinator:
 
     def _claim_eligibility(
         self, tiers: list[str], rank: ClaimRank, wake: Wake | None, worker: str, host_id: str | None,
-        disconnected: Callable[[], Awaitable[bool]] | None, *, ahead: bool,
+        disconnected: Callable[[], Awaitable[bool]] | None, *, ahead: bool, observation: ClaimObservation,
     ) -> tuple[list[str], list[str], ClaimCtx]:
         eligible = self._eligible_tiers(tiers, rank, wake, ahead_only=False)
         ahead_tiers = self._eligible_tiers(tiers, rank, wake, ahead_only=True) if ahead else []
@@ -660,7 +680,7 @@ class Coordinator:
         claim_tiers = [tier for tier in tiers if tier in eligible or tier in hint_only]
         ctx = ClaimCtx(
             worker, host_id=host_id, hint=hint, hint_only=hint_only, held_tiers=held_tiers,
-            worker_tiers=tiers, disconnected=disconnected,
+            worker_tiers=tiers, disconnected=disconnected, observation=observation,
         )
         return claim_tiers, ahead_tiers, ctx
 
@@ -673,19 +693,19 @@ class Coordinator:
 
     async def _answer_claim(
         self, claimed: Claim | None, disconnected: Callable[[], Awaitable[bool]] | None,
-        host_id: str | None, worker: str, tiers: list[str],
+        observation: ClaimObservation,
     ) -> Claim | None:
         if claimed is None:
             return None
         # Count the lease on the scale-in line while the disconnect check waits.
-        if host_id is not None:
-            self.hosts.lease(claimed.attempt_token, host_id, worker, tiers)
+        host_id = observation.reading.host
+        self._track_grant(claimed.attempt_token)
         if disconnected is not None and await disconnected():
             await self.give_back(claimed)
             return None
         if host_id is not None:
             index = self.locality_index
-            index.ran_on(host_id, index.theory_key(claimed.batch_id, claimed.theory))
+            index.ran_on(host_id, theory_key(claimed.theory, claimed.checkout))
         return claimed
 
     async def give_back(self, claimed: Claim) -> None:
@@ -742,24 +762,24 @@ class Coordinator:
                     row, held_until, stopped = await self._claim_build(conn, ranking, ctx, outranked)
                     if row is not None:
                         last_host = host_id is not None and self.locality_index.level(
-                            host_id, self.locality_index.theory_key(row.batch_id, row.theory)
+                            host_id, theory_key(row.theory, row.checkout)
                         ) == 3
-                        claimed = await self._lease(conn, row, ctx.worker, last_host=last_host)
+                        claimed = await self._lease(conn, row, ctx, last_host=last_host)
             except BaseException:
                 if row is not None and row.hold is not None:  # the build stays ready
-                    ranking.theories.setdefault(row.hold[0], self.locality_index.theory_key(row.batch_id, row.theory))
+                    ranking.theories.setdefault(row.hold[0], theory_key(row.theory, row.checkout))
                     self._put_back_hold(*row.hold)
                 raise
             if row is not None:
                 if row.hold is not None and self.holds.consume_extension(row.hold[0]):
-                    if row.hold[1][2] == self.locality_index.theory_key(row.batch_id, row.theory):
+                    if row.hold[1][2] == theory_key(row.theory, row.checkout):
                         waited = asyncio.get_running_loop().time() - row.hold[1][0]
                         self.locality.pending_held += 1
                         self.locality.pending_held_ms_total += round(waited * 1000)
                 self._batch_changed(row.batch_id)
                 # Count the lease on the scale-in line before passing on its wake.
                 if host_id is not None and ctx.worker_tiers is not None:
-                    self.hosts.lease(claimed.attempt_token, host_id, ctx.worker, ctx.worker_tiers)
+                    self._track_grant(claimed.attempt_token)
                 self._leased_build(ranking, row.tier)
                 if row.contention is not None:
                     self._log_contention(row.contention)
@@ -863,7 +883,7 @@ class Coordinator:
                 row = await self._claim_first(conn, params)
                 if row is None:
                     return None, False
-                claimed = await self._lease(conn, row, ctx.worker)
+                claimed = await self._lease(conn, row, ctx)
         self._batch_changed(row.batch_id)
         return claimed, False
 
@@ -871,7 +891,7 @@ class Coordinator:
         self,
         conn: AsyncConnection,
         row: Claimed,
-        worker: str,
+        ctx: ClaimCtx,
         ahead_parents: tuple[AheadParent, ...] = (),
         *,
         last_host: bool = False,
@@ -885,35 +905,52 @@ class Coordinator:
         token = uuid4()
         # Whether it builds pipelined: a build of a batch that loads ahead, read by primary key in the same statement,
         # unless it's a plain claim of a leaf, whose outline nothing would start on.
-        pipelined = await conn.scalar(
-            sa.text(
-                "UPDATE actions SET state = 'running', attempts = attempts + 1, last_claimed_at = now(), "
-                "finished_at = NULL, worker = :worker, "
-                "ahead = CASE WHEN :ahead THEN 'ahead' WHEN ahead = 'abandoned' THEN ahead ELSE 'no' END "
-                "WHERE batch_id = :batch_id AND input_key = :input_key "
-                "RETURNING class = 'build' AND (critical_depth > 0 OR :ahead) "
-                "AND (SELECT ahead_cap IS NOT NULL FROM batches WHERE id = actions.batch_id)"
-            ),
-            {"batch_id": row.batch_id, "input_key": row.input_key, "ahead": bool(ahead_parents), "worker": worker},
+        update = records.lease_action(row.batch_id, row.input_key, ctx.worker, ahead=bool(ahead_parents))
+        row_state = records.ActionGrant.model_validate((await conn.execute(update)).mappings().one())
+        checkout, mark = row_state.checkout, row_state.check_mark
+        build = row_state.action_class == "build"
+        key = theory_key(row.theory, checkout) if build else None
+        saver = self.locality_index.last_host.get(key) if key is not None else None
+        reading = (
+            ctx.observation.reading if ctx.observation is not None
+            else records.ClaimReading(ctx.host_id, 0, ctx.worker_tiers or [], self.clock(), None)
         )
-        await conn.execute(
-            sa.text(
-                "INSERT INTO leases (attempt_token, batch_id, input_key, worker, expires_at) "
-                "VALUES (:token, :batch_id, :input_key, :worker, now() + make_interval(secs => :lease))"
-            ),
-            {
-                "token": token,
-                "batch_id": row.batch_id,
-                "input_key": row.input_key,
-                "worker": worker,
-                "lease": self.settings.lease_seconds,
-            },
-        )
+        target = saver if mark is not None else None
+        room = None
+        if reading.host is not None:
+            expiry = row_state.started_at + timedelta(seconds=self.settings.lease_seconds)
+            room = self.hosts.observe_grant(
+                token, HostLease(reading.host, ctx.worker, reading.tiers, saver=target, expires_at=expiry), self.clock(),
+            )
+        if ctx.observation is not None:
+            ctx.observation.token = token
+        await records.record_grant(conn, records.Grant(
+            token, row.batch_id, row.input_key, row.spec_sha256, row_state.action_class, ctx.worker,
+            reading, row_state.ready_at, bool(ahead_parents), key, saver, target,
+            self._dispatch(reading.host, target, row, check=mark is not None), room,
+        ), self.settings.lease_seconds)
         return Claim(
             token, row.batch_id, row.spec_sha256, row.input_key, row.theory, self.settings.lease_seconds, row.max_heap_mb,
-            ahead_parents, self.settings.pipeline and bool(pipelined), last_host,
-            self.locality_index.batch_checkout.get(row.batch_id),
+            ahead_parents, self.settings.pipeline and row_state.pipelined, last_host, checkout,
         )
+
+    def _track_grant(self, token: UUID) -> None:
+        if (lease := self.hosts.pending.pop(token, None)) is not None:
+            self.hosts.lease(token, lease)
+
+    def _dispatch(self, host: str | None, target: str | None, row: Claimed, *, check: bool) -> str | None:
+        if not check or host is None:
+            return None
+        if target is None:
+            return "first_released"
+        if target == host:
+            return "on_target"
+        now = self.clock()
+        if not self.hosts.observed_up(target, now):
+            return "target_down"
+        if not self.hosts.has_memory_reading(target, now):
+            return "target_short"
+        return "target_full" if row.hold is not None else "no_check_worker"
 
     async def _claim_ahead(
         self,
@@ -975,7 +1012,7 @@ class Coordinator:
                 batch = (
                     await conn.execute(
                         sa.text(
-                            "SELECT ahead_cap, max_heap_mb FROM batches WHERE id = :id AND state = 'running' FOR UPDATE"
+                            "SELECT ahead_cap, max_heap_mb FROM batches WHERE id = :id AND state = 'running' FOR NO KEY UPDATE"
                         ),
                         {"id": batch_id},
                     )
@@ -1019,7 +1056,7 @@ class Coordinator:
                 claimed = await self._lease(
                     conn,
                     Claimed(batch_id, row.input_key, row.spec_sha256, row.theory, batch.max_heap_mb),
-                    ctx.worker,
+                    ctx,
                     ahead_parents,
                 )
             # Out of the shared read, so the next claim of this read orders the batches by what remains.
@@ -1124,7 +1161,7 @@ class Coordinator:
                 )
             ).first()
             if row is not None:
-                return Claimed(candidate.batch_id, row.input_key, row.spec_sha256, row.theory, candidate.max_heap_mb)
+                return Claimed(candidate.batch_id, row.input_key, row.spec_sha256, row.theory, candidate.max_heap_mb, checkout=candidate.checkout)
         return None
 
     async def _claim_build(
@@ -1228,23 +1265,23 @@ class Coordinator:
             if hold is not None:
                 self._put_back_hold(key, hold)
             raise
-        theory_key = None if row is None else self.locality_index.theory_key(batch_id, row.theory)
-        if row is not None and only_held and (hold is None or theory_key != hold.theory):
+        locality_key = None if row is None else theory_key(row.theory, row.checkout)
+        if row is not None and only_held and (hold is None or locality_key != hold.theory):
             row = None  # The transaction still holds the lock on the other build.
         self.passed_over.pop(key, None)
         if row is not None:
             if passed is not None:
                 self.locality.claims += 1
-            if hold is not None and theory_key == hold.theory:
+            if hold is not None and locality_key == hold.theory:
                 waited = round((asyncio.get_running_loop().time() - hold.start) * 1000)
                 self.locality.held_waits += 1
                 self.locality.held_ms_total += waited
             if ctx.host_id is not None:
-                self._count_claim(theory_key, tier, ctx.host_id, kept, hold)
+                self._count_claim(locality_key, tier, ctx.host_id, kept, hold)
             contention = self._contention(kept, ctx.worker, ctx.host_id, entry, row, competitor, chosen)
             return Claimed(
                 batch_id, row.input_key, row.spec_sha256, row.theory, entry.max_heap_mb,
-                None if hold is None else (key, hold), tier, contention,
+                None if hold is None else (key, hold), tier, contention, checkout=row.checkout,
             )
         if passed is not None and (count := self.passed_over.get(passed)) is not None:
             if count > 1:
@@ -1627,9 +1664,7 @@ class Coordinator:
             self.locality_index.forget_saver(host_id, theory)
         elif result.status != "failed" or result.failure in RAN_FAILURES:
             self.locality_index.ran_on(host_id, theory)
-            prefix = result.status == "failed" and result.input_key is not None
-            saved = prefix or (result.checkpoint_target and result.status != "cached")
-            if build and saved and result.checkpoint_saves:
+            if build and saved_state(result):
                 self.locality_index.remember_saver(host_id, theory)
                 if result.publication_pending and not result.publication_deps:
                     self._register_publication(theory, host_id, token)
@@ -1707,10 +1742,17 @@ class Coordinator:
         for upload in [p for p in self.holds.publication_attempts() if p.host == host_id]:
             self._end_publication(upload, "quarantined")
 
-    def published(self, token: UUID, ok: bool) -> None:
+    async def published(self, token: UUID, ok: bool) -> None:
+        at = self.clock()
         upload = next((p for p in self.holds.publication_attempts() if p.token == token), None)
         if upload is not None:
             self._end_publication(upload, "finished" if ok else "failed")
+        try:
+            async with self.engine.begin() as conn:
+                await records.published(conn, token, at, ok=ok)
+        except DATABASE_UNAVAILABLE:
+            self.hosts.spans.gap(token, "publication", self.clock())
+            logger.warning("could not record publication for attempt %s", token, exc_info=True)
 
     def _kept_hosts(self, ready: int = 0, tier: str = "standard", *, ahead: bool = False) -> set[str]:
         """Pack enough hosts for the tier's live leases and ready work, leaving other burst hosts to drain.
@@ -1720,8 +1762,8 @@ class Coordinator:
         now = self.clock()
         high = tier == "high"
         burst_only = high or ahead
-        leases = Counter(host for host, _, tiers in self.hosts.leases.values() if not burst_only or "high" in tiers)
-        leased = {(host, worker) for host, worker, _ in self.hosts.leases.values()}
+        leases = Counter(lease.host for lease in self.hosts.leases.values() if not burst_only or "high" in lease.tiers)
+        leased = {(lease.host, lease.worker) for lease in self.hosts.leases.values()}
         waiting = Counter(
             w_rank.host_id for w_tiers, w_rank, w_woken, w_ahead in self.claim_waiters
             if not w_woken.done() and tier in w_tiers and (not burst_only or "high" in w_tiers)
@@ -1833,11 +1875,10 @@ class Coordinator:
             for row in rows
         ]
         heapq.heapify(heap)
-        theory_key = self.locality_index.theory_key
         ranking = Ranking(
             at, forgotten, heap, {(row.batch_id, row.tier) for row in rows}, set(),
             rows[0].running_priority if rows else 0,
-            {(row.batch_id, row.tier): theory_key(row.batch_id, row.theory) for row in rows},
+            {(row.batch_id, row.tier): theory_key(row.theory, row.checkout) for row in rows},
             {(row.batch_id, row.tier): (row.critical_depth, row.descendant_count) for row in rows},
         )
         ranking.cap_priorities(self.settings.priority_cap)
@@ -2075,6 +2116,9 @@ class Coordinator:
                     )
                 )
                 if done:
+                    await records.queue_changes(
+                        conn, batch_id, "finished_by_peer", [records.QueueChange(key, "done") for key in done],
+                    )
                     await conn.execute(sql.REFRESH_CHILDREN, {"batch_id": batch_id, "keys": done})
                     await self._finish_if_done(conn, batch_id)
         remaining = self.peers_done.get(batch_id, {})
@@ -2101,7 +2145,7 @@ class Coordinator:
     ) -> None:
         """An idle worker's recorded leases ended without a result, for example on cancellation."""
         if idle:
-            for token in [t for t, (h, w, _) in self.hosts.leases.items() if h == host_id and w == worker]:
+            for token in [t for t, lease in self.hosts.leases.items() if lease.host == host_id and lease.worker == worker]:
                 self._forget_lease(token)
         if self.hosts.seen(host_id, worker, tiers, self.clock):
             if ahead:
@@ -2147,22 +2191,28 @@ class Coordinator:
         worker's wait for it and its result."""
         arrived = arrived or datetime.now(UTC)
         async with self.engine.begin() as conn:
-            worker = await conn.scalar(
+            row = (await conn.execute(
                 sa.text(
                     "UPDATE leases SET expires_at = now() + make_interval(secs => :lease) "
-                    "WHERE attempt_token = :token AND expires_at > now() RETURNING worker"
+                    "WHERE attempt_token = :token AND expires_at > now() RETURNING worker, expires_at"
                 ),
                 {"token": token, "lease": self.settings.lease_seconds},
+            )).mappings().one_or_none()
+            renewed = None if row is None else records.LeaseHeartbeat.model_validate(row)
+            unheld = [] if renewed is None else list(
+                await conn.execute(sql.UNHELD_LEASES, {"worker": renewed.worker, "held": token, "before": arrived})
             )
-            unheld = [] if worker is None else list(
-                await conn.execute(sql.UNHELD_LEASES, {"worker": worker, "held": token, "before": arrived})
-            )
+        if renewed is not None and (lease := self.hosts.leases.get(token)) is not None:
+            self.hosts.leases[token] = replace(lease, expires_at=renewed.expires_at)
+        if renewed is None:
+            self.hosts.restored_leases.pop(token, None)
+        elif (restored := self.hosts.restored_leases.get(token)) is not None:
+            restored.expires_at = renewed.expires_at
         await self._end_unheld(unheld)
-        live = worker is not None
         # A worker running one long action claims nothing meanwhile: its heartbeats keep it counted on its host.
-        if live and (lease := self.hosts.leases.get(token)) is not None:
-            self.report_worker(*lease)
-        return live
+        if renewed is not None and (lease := self.hosts.leases.get(token)) is not None:
+            self.report_worker(lease.host, lease.worker, lease.tiers)
+        return renewed is not None
 
     async def outlined(self, token: UUID) -> None:
         """Record that the action of a live lease published its outline. An action claimed ahead stops counting
@@ -2170,16 +2220,22 @@ class Coordinator:
         theirs, so that its children may be claimed ahead too. Kept in memory, as
         ``HostTracker.leases`` is: a restart forgets it, and the action counts against the cap again until it ends. A stale
         token records nothing: its heartbeat stops the action."""
-        async with self.engine.connect() as conn:
-            live = await conn.scalar(
-                sa.text("SELECT true FROM leases WHERE attempt_token = :token AND expires_at > now()"),
-                {"token": token},
-            )
+        try:
+            async with self.engine.begin() as conn:
+                live = await records.outlined(conn, token, reported=token in self.outlined_tokens)
+        except DATABASE_UNAVAILABLE:
+            logger.warning("could not record outline for attempt %s", token, exc_info=True)
+            async with self.engine.connect() as conn:
+                live = await conn.scalar(records.live_lease(token)) is not None
+            if live and token not in self.outlined_tokens:
+                self.hosts.spans.gap(token, "outline", self.clock())
         if not live:
             return
         self.outlined_tokens[token] = None
         if len(self.outlined_tokens) > MAX_LEASE_HOSTS:
-            del self.outlined_tokens[next(iter(self.outlined_tokens))]
+            evicted = next(iter(self.outlined_tokens))
+            del self.outlined_tokens[evicted]
+            self.hosts.spans.gap(evicted, "outline_evicted", self.clock())
         self._ahead_changed()
 
     def _forget_outlined(self, tokens: Iterable[UUID]) -> None:
@@ -2189,6 +2245,9 @@ class Coordinator:
 
     def _forget_lease(self, token: UUID) -> None:
         self.hosts.leases.pop(token, None)
+        self.hosts.restored_leases.pop(token, None)
+        self.hosts.revoked.discard(token)
+        self.hosts.pending.pop(token, None)
         self.outlined_tokens.pop(token, None)
 
     async def _keep_revoked_log(self, conn: AsyncConnection, batch_id: UUID, token: UUID, result: Result) -> bool:
@@ -2211,9 +2270,12 @@ class Coordinator:
                 f"result for {result.input_key} (spec {result.spec_sha256}) does not match the lease's "
                 f"action {revoked.input_key}"
             )
+        await records.close_attempts(
+            conn, [token], records.AttemptEnd("revoked", "attempt", "cancelled"), release=True,
+        )
         return True
 
-    async def complete(self, token: UUID, result: Result) -> bool:
+    async def complete(self, token: UUID, result: Result, arrived: datetime | None = None) -> bool:
         """Apply a worker's result record; False when its lease is stale, and the record is dropped.
 
         Raises ResultMismatch when the record is for another action than the lease's.
@@ -2225,6 +2287,9 @@ class Coordinator:
         built = result.status != "failed"
         failure = result.failure
         input_refunded = False
+        left_state = "failed"
+        batch_failure = None
+        arrived = arrived or self.clock()
         peaks: list[tuple[str, str, str, int, bool]] = []  # and whether each may lower the hint; see _record_peak
         async with self.engine.begin() as conn:
             batch_id = await conn.scalar(sql.LEASE_BATCH, {"token": token})
@@ -2255,7 +2320,7 @@ class Coordinator:
                     sa.text(
                         "SELECT a.input_key, a.spec_sha256, a.theory, a.tier, a.attempts, a.interruptions, a.last_failure, "
                         "a.class AS action_class, a.ahead, a.remaining_deps, b.profile, b.ahead_cap IS NOT NULL AS ahead_batch, "
-                        "b.max_heap_mb "
+                        "b.max_heap_mb, b.checkout "
                         "FROM actions a JOIN batches b ON b.id = a.batch_id "
                         "WHERE a.batch_id = :batch_id AND a.input_key = :input_key"
                     ),
@@ -2296,7 +2361,7 @@ class Coordinator:
             # A host OOM on a worker that takes high work too (a burst host, packed) killed the action for what its
             # neighbours took as much as for its own size, so it says nothing of the theory's tier: retried as it is.
             collateral = (
-                leased is not None and "high" in leased[2] and result.memory_cause in ("kernel-oom", "sigkill-unknown")
+                leased is not None and "high" in leased.tiers and result.memory_cause in ("kernel-oom", "sigkill-unknown")
             )
             if failure == "memory" and action.tier == "standard" and not collateral:
                 # The tier it failed on is the hint: future batches place this theory on the high tier.
@@ -2305,6 +2370,7 @@ class Coordinator:
                     sa.text("UPDATE actions SET tier = 'high' WHERE batch_id = :batch_id AND input_key = :input_key"),
                     {"batch_id": batch_id, "input_key": action.input_key},
                 )
+                await records.queue_changes(conn, batch_id, "tier_high", [records.QueueChange(action.input_key, "running")])
             refund = None
             if failure == "declined":
                 refund = "attempt"
@@ -2313,6 +2379,7 @@ class Coordinator:
             ):
                 refund = failure
             if built:
+                left_state = "done"
                 await self._set_state(conn, batch_id, action.input_key, "done")
                 if result.peak_rss_mb is not None:
                     peaks.append((package, theory, action.profile, result.peak_rss_mb, self._demotes(action, result)))
@@ -2333,18 +2400,36 @@ class Coordinator:
                     or (failure == "disk" and action.last_failure != "disk")
                 )
             ):
-                await self._retry(conn, batch_id, action.input_key, ahead_batch=action.ahead_batch, refund=refund)
+                left_state = "waiting"
+                await self._retry(conn, batch_id, action.input_key, ahead_batch=action.ahead_batch, refund=refund,
+                                  preserve_ready=failure == "declined")
             elif failure == "input-missing":
                 self._forget_cache_findings()
-                input_refunded = await self._input_missing(
+                resolution = await self._input_missing(
                     conn, batch_id, action.input_key, action.theory, action.attempts, result,
                     ahead_batch=action.ahead_batch,
                 )
+                left_state, input_refunded, batch_failure = resolution.state, resolution.refunded, resolution.resubmit
             else:
                 detail = f": {result.detail}" if result.detail else ""
-                await self._fail(
+                batch_failure = await self._fail(
                     conn, batch_id, action.input_key, action.action_class, f"{action.theory}: {failure}{detail}"
                 )
+            counted: records.Counted = "none" if refund in ("attempt", "ahead-abandoned") or input_refunded else "attempt"
+            if refund == "unavailable":
+                counted = "interruption"
+            start = result.start_memory
+            ended = await records.close_attempts(conn, [token], records.AttemptEnd(
+                failure or result.status, counted, left_state, saved=action.action_class == "build" and saved_state(result),
+                resume=resume_kind(result),
+                start_at=None if start is None else arrived - timedelta(seconds=start.age_seconds),
+                start_available=None if start is None else start.mem_available,
+            ), release=False)
+            if not built and action.action_class == "build":
+                await records.release_keys(conn, [records.BuildRelease(batch_id, action.input_key, action.spec_sha256)], ended)
+            if left_state in ("failed", "cancelled"):
+                await self._finish_failed_action(conn, batch_id, batch_failure)
+        self.hosts.end_room_observation(token)
         if action.action_class == "run":
             self._runs_changed()  # a run slot came free, or the run is ready again
         self._log_memory(
@@ -2358,11 +2443,11 @@ class Coordinator:
         self._forget_lease(token)
         if leased is not None:
             # Seen now, so its host keeps the worker's slot on the scale-in line until it claims again.
-            self.report_worker(*leased)
-            self.hosts.record_result(leased[0], batch_id, result, self.clock)
-            self._end_quarantined_publications(leased[0])
+            self.report_worker(leased.host, leased.worker, leased.tiers)
+            self.hosts.record_result(leased.host, batch_id, result, self.clock)
+            self._end_quarantined_publications(leased.host)
             self._learn_locality(
-                leased[0], self.locality_index.theory_key(batch_id, action.theory), result, token,
+                leased.host, theory_key(action.theory, action.checkout), result, token,
                 build=action.action_class == "build",
             )
         self._batch_changed(batch_id)
@@ -2387,7 +2472,7 @@ class Coordinator:
         tier: str,
         attempt: int,
         result: Result,
-        leased: tuple[str, str, list[str]] | None,
+        leased: HostLease | None,
         token: UUID,
         *,
         counted: bool,
@@ -2412,7 +2497,9 @@ class Coordinator:
             timings.get("pubckptn", 0),
         )
         retried = attempt < self.settings.max_attempts
-        host_id, worker, tiers = leased if leased is not None else ("-", "-", [])
+        host_id = "-" if leased is None else leased.host
+        worker = "-" if leased is None else leased.worker
+        tiers = [] if leased is None else leased.tiers
         report = self.hosts.reports.get(host_id)
         host = report[1] if report is not None else None
 
@@ -2420,7 +2507,7 @@ class Coordinator:
             return "-" if amount is None else str(amount // (1 << 20))
 
         leases = host.leases if host else None
-        others = sum(1 for other, (h, _, _) in self.hosts.leases.items() if h == host_id and other != token)
+        others = sum(1 for other, lease in self.hosts.leases.items() if lease.host == host_id and other != token)
         memory_logger.info(
             "memory attempt batch=%s theory=%s input_key=%s attempt=%d/%d retry=%s tier=%s worker_tiers=%s cause=%s "
             "max_heap_mb=%s host=%s worker=%s host_age_s=%s mem_available_mb=%s mem_total_mb=%s "
@@ -2568,12 +2655,16 @@ class Coordinator:
                 made_ready = list(
                     await conn.execute(
                         sa.text(
-                            "UPDATE actions SET state = 'ready' WHERE batch_id = :batch_id "
+                            "UPDATE actions SET state = 'ready', ready_at = COALESCE(ready_at, statement_timestamp()) WHERE batch_id = :batch_id "
                             "AND input_key = ANY(:keys) AND state = 'waiting' AND remaining_deps = 0 "
-                            "RETURNING tier, theory, class AS action_class"
+                            "RETURNING input_key, tier, theory, class AS action_class, "
+                            "(SELECT checkout FROM batches WHERE id = actions.batch_id) AS checkout"
                         ),
                         {"batch_id": batch_id, "keys": ready},
                     )
+                )
+                await records.queue_changes(
+                    conn, batch_id, "ready", [records.QueueChange(row.input_key, "ready") for row in made_ready],
                 )
             self._batch_changed(batch_id)
             self._forget_rankings(batch_id, {row.tier for row in made_ready})
@@ -2582,7 +2673,7 @@ class Coordinator:
             builds = Counter(row.tier for row in made_ready if row.action_class == "build")
             ready_standard, ready_high = max(1, builds.total()), max(1, builds["high"])
             for row in sorted(made_ready, key=lambda row: row.tier != "high"):
-                theory = self.locality_index.theory_key(batch_id, row.theory)
+                theory = theory_key(row.theory, row.checkout)
                 ready = ready_high if row.tier == "high" else ready_standard
                 self._wake_claim(row.tier, batch_id=batch_id, theory=theory, ready=ready)
         requeued = False
@@ -2640,12 +2731,12 @@ class Coordinator:
                 await conn.execute(
                     sa.text(
                         "DELETE FROM leases WHERE attempt_token = :token AND expires_at > now() "
-                        "RETURNING input_key, worker"
+                        "RETURNING input_key, worker, expires_at"
                     )
                     if unheld or given_back
                     else sa.text(
                         "DELETE FROM leases WHERE attempt_token = :token AND expires_at <= now() "
-                        "RETURNING input_key, worker"
+                        "RETURNING input_key, worker, expires_at"
                     ),
                     {"token": token},
                 )
@@ -2664,18 +2755,30 @@ class Coordinator:
                     {"batch_id": batch_id, "input_key": lease.input_key},
                 )
             ).one()
+            expired_at = None if given_back or unheld else lease.expires_at
             if action.state != "running":
+                await records.close_attempts(conn, [token], records.AttemptEnd(
+                    "revoked", "attempt", action.state, expired=expired_at,
+                ), release=True)
                 return
+            left_state = "waiting"
+            counted: records.Counted = "attempt"
+            batch_failure = None
             ahead_freed = action.ahead_batch
             if given_back:
-                await self._retry(conn, batch_id, lease.input_key, ahead_batch=action.ahead_batch, refund="attempt")
+                counted = "none"
+                await self._retry(
+                    conn, batch_id, lease.input_key, ahead_batch=action.ahead_batch, refund="attempt", preserve_ready=True,
+                )
             elif unheld and action.interruptions < self.settings.max_interruptions:
+                counted = "interruption"
                 await self._retry(
                     conn, batch_id, lease.input_key, ahead_batch=action.ahead_batch, refund="unavailable",
                     unheld_detail=f"{lease.worker} went on without this lease: its claim's answer or its result was lost",
                 )
             elif action.ahead == "ahead" and action.remaining_deps > 0:
                 # Only a lease lost while still waiting on parents abandons loading ahead.
+                counted = "none"
                 await self._retry(conn, batch_id, lease.input_key, ahead_batch=True, refund="ahead-abandoned")
                 ahead_freed = True
             else:
@@ -2697,15 +2800,23 @@ class Coordinator:
                      "failure": f"lease expired {action.attempts} times" if final else "lease expired"},
                 )
                 if final:
-                    await self._fail(
-                        conn,
-                        batch_id,
-                        lease.input_key,
-                        action.action_class,
+                    left_state = "failed"
+                    batch_failure = await self._fail(
+                        conn, batch_id, lease.input_key, action.action_class,
                         f"{action.theory}: lease expired {action.attempts} times: {detail}",
                     )
                 else:
                     await self._retry(conn, batch_id, lease.input_key, ahead_batch=action.ahead_batch)
+            outcome = "give_back" if given_back else "unheld" if unheld else "expired"
+            ended = await records.close_attempts(conn, [token], records.AttemptEnd(
+                outcome, counted, left_state, expired=expired_at,
+            ), release=False)
+            if action.action_class == "build":
+                await records.release_keys(
+                    conn, [records.BuildRelease(batch_id, action.input_key, action.spec_sha256)], expired_at or ended,
+                )
+            if left_state == "failed":
+                await self._finish_failed_action(conn, batch_id, batch_failure)
         # After the commit, so the claims woken see the slots of the cap this freed.
         if action.action_class == "run":
             self._runs_changed()
@@ -2771,6 +2882,7 @@ class Coordinator:
             if deleted.rowcount < 100:
                 break
         async with self.engine.begin() as conn:
+            await records.sweep(conn, self.settings.retention_hours)
             await conn.execute(
                 sa.text(
                     "WITH locked AS (SELECT package, theory, profile FROM peak_hints "
@@ -2781,6 +2893,24 @@ class Coordinator:
                 ),
                 {"days": self.settings.hint_ttl_days},
             )
+
+    async def check_summary(self, since: datetime, until: datetime) -> CheckSummary:
+        async with self.engine.connect() as conn:
+            await conn.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
+            async with conn.begin():
+                return await summarize(conn, since, until)
+
+    async def record_startup(self) -> None:
+        async with self.engine.connect() as conn:
+            restored = await records.restore_room_leases(conn)
+        self.hosts.restored_leases = {lease.attempt_token: lease for lease in restored}
+        await self.hosts.spans.record_startup(self.engine, self.clock())
+
+    async def flush_spans(self, *, stopping: bool = False) -> None:
+        through = self.clock()
+        if not stopping:
+            self.hosts.observe_states(through)
+        await self.hosts.spans.flush(self.engine, through, stopping=stopping)
 
     async def queue(self) -> QueueStatus:
         """Unfinished actions, the burst target including current demand, recent hosts, and the last scale run."""
@@ -3061,7 +3191,7 @@ class Coordinator:
         async with self.engine.begin() as conn:
             batch = (
                 await conn.execute(
-                    sa.text("SELECT state, ahead_cap FROM batches WHERE id = :id FOR UPDATE"), {"id": batch_id}
+                    sa.text("SELECT state, ahead_cap FROM batches WHERE id = :id FOR NO KEY UPDATE"), {"id": batch_id}
                 )
             ).first()
             if batch is None or batch.state != "running":
@@ -3082,7 +3212,7 @@ class Coordinator:
                 await self._requeue(conn, batch_id, parent, ahead_batch=batch.ahead_cap is not None)
             else:
                 first = f"theory {parent}"
-                await self._fail_batch(
+                await self._fail_evicted_parent(
                     conn,
                     batch_id,
                     parent,
@@ -3095,14 +3225,14 @@ class Coordinator:
     async def _input_missing(
         self, conn: AsyncConnection, batch_id: UUID, input_key: str, theory: str, attempts: int, result: Result,
         *, ahead_batch: bool,
-    ) -> bool:
+    ) -> MissingInputResolution:
         """Handle ``input-missing``: re-queue a missing theory the batch builds, and retry on anything else, since a
         restore that fails on a network error reports its input missing too; once the action used up its
         attempts, fail the batch for resubmission.
 
         The missing theory may be a transitive dependency, which the batch has no edge for; the edge added here
         holds the action back until that theory is rebuilt and the cache holds it again. One the batch is still to
-        build costs the action no attempt, and holds it back from claims ahead too. Return whether it cost none.
+        build costs the action no attempt, and holds it back from claims ahead too.
         """
         missing = result.missing
         more = [f"{item.kind} {item.key}" for item in result.missing_more]
@@ -3118,8 +3248,7 @@ class Coordinator:
             )
             if parent_state in ("failed", "cancelled"):
                 await self._skip(conn, batch_id, input_key, f"skipped because of {rebuilt} ({missing.key})")
-                await self._finish_if_done(conn, batch_id)
-                return False
+                return MissingInputResolution("cancelled")
             if parent_state in ("waiting", "ready", "running") and await self._add_edge(
                 conn, batch_id, input_key, missing.key
             ):
@@ -3137,7 +3266,7 @@ class Coordinator:
                 self._remember_missing(batch_id, input_key, more)
                 await self._back_to_waiting(conn, batch_id, input_key, ahead_batch=ahead_batch)
                 await self._requeue(conn, batch_id, missing.key, ahead_batch=ahead_batch)
-                return True
+                return MissingInputResolution("waiting", refunded=True)
         if attempts >= self.settings.max_attempts:
             # What it found missing before is superseded by this last report.
             self.missing_inputs.get(batch_id, {}).pop(input_key, None)
@@ -3151,8 +3280,9 @@ class Coordinator:
                 if missing is not None and missing.kind == "theory"
                 else ""
             )
-            await self._fail_batch(
-                conn, batch_id, input_key, f"resubmit: {theory} is still missing {what} after {attempts} attempts{also}"
+            await self._set_state(conn, batch_id, input_key, "failed")
+            return MissingInputResolution(
+                "failed", resubmit=f"resubmit: {theory} is still missing {what} after {attempts} attempts{also}",
             )
         elif (
             rebuilt is not None and missing is not None and await self._add_edge(conn, batch_id, input_key, missing.key)
@@ -3164,7 +3294,7 @@ class Coordinator:
         else:
             self._remember_missing(batch_id, input_key, ([f"{missing.kind} {missing.key}"] if missing else []) + more)
             await self._retry(conn, batch_id, input_key, ahead_batch=ahead_batch)
-        return False
+        return MissingInputResolution("waiting")
 
     def _remember_missing(self, batch_id: UUID, input_key: str, items: list[str]) -> None:
         """Remember the inputs action ``input_key`` of the batch found missing, in place of those it found before."""
@@ -3217,13 +3347,7 @@ class Coordinator:
             priority = dag_priorities(list(current), [*edges, (child, parent)])
         except graphlib.CycleError:
             return False
-        await conn.execute(
-            sa.text(
-                "INSERT INTO edges (batch_id, input_key, parent_key) VALUES (:batch_id, :child, :parent) "
-                "ON CONFLICT DO NOTHING"
-            ),
-            {"batch_id": batch_id, "child": child, "parent": parent},
-        )
+        await records.add_edge(conn, batch_id, child, parent)
         # Only ``parent`` and what it depends on can change, and nothing does when the edge was there already;
         # leaving the other rows alone keeps concurrent claims from skipping them.
         changed = [key for key, p in priority.items() if p != current[key]]
@@ -3250,15 +3374,17 @@ class Coordinator:
         ahead of it lose their leases and wait, without the attempt counting (REVOKE_AHEAD)."""
         requeued = await conn.execute(
             sa.text(
-                "UPDATE actions SET state = 'waiting' WHERE batch_id = :batch_id AND input_key = :input_key "
+                "UPDATE actions SET state = 'waiting', ready_at = NULL WHERE batch_id = :batch_id AND input_key = :input_key "
                 "AND state = 'done'"
             ),
             {"batch_id": batch_id, "input_key": input_key},
         )
-        if ahead_batch and requeued.rowcount:
-            self._forget_outlined(await conn.scalars(sql.REVOKE_AHEAD, {"batch_id": batch_id, "keys": [input_key]}))
+        if requeued.rowcount:
+            await records.queue_changes(conn, batch_id, "requeued", [records.QueueChange(input_key, "waiting")])
+            if ahead_batch:
+                await self._revoke_ahead(conn, batch_id, input_key)
         await conn.execute(sql.REFRESH_KEYS, {"batch_id": batch_id, "keys": [input_key]})
-        await conn.execute(sql.REFRESH_CHILDREN, {"batch_id": batch_id, "keys": [input_key]})
+        await self._refresh_children(conn, batch_id, [input_key])
 
     async def _retry(
         self,
@@ -3269,6 +3395,7 @@ class Coordinator:
         ahead_batch: bool,
         refund: Literal["attempt", "ahead-abandoned", "unavailable"] | None = None,
         unheld_detail: str | None = None,
+        preserve_ready: bool = False,
     ) -> None:
         """Retry through waiting so release rechecks parents that may have been requeued during the attempt."""
         if refund is not None:
@@ -3296,15 +3423,17 @@ class Coordinator:
                         "WHERE batch_id = :batch_id AND input_key = :input_key"
                     )
             await conn.execute(statement, params)
-        await self._back_to_waiting(conn, batch_id, input_key, ahead_batch=ahead_batch)
+        await self._back_to_waiting(conn, batch_id, input_key, ahead_batch=ahead_batch, preserve_ready=preserve_ready)
         await conn.execute(sql.REFRESH_KEYS, {"batch_id": batch_id, "keys": [input_key]})
 
-    async def _back_to_waiting(self, conn: AsyncConnection, batch_id: UUID, input_key: str, *, ahead_batch: bool) -> None:
+    async def _back_to_waiting(
+        self, conn: AsyncConnection, batch_id: UUID, input_key: str, *, ahead_batch: bool, preserve_ready: bool = False,
+    ) -> None:
         """Set a running action of ``batch_id`` waiting. In a batch that loads ahead, a claim ahead of it no longer
         waits for a running parent, so it is revoked (REVOKE_AHEAD), and the action, if it was claimed
         ahead itself, is no longer one ahead (an abandoned one stays abandoned)."""
         if ahead_batch:
-            self._forget_outlined(await conn.scalars(sql.REVOKE_AHEAD, {"batch_id": batch_id, "keys": [input_key]}))
+            await self._revoke_ahead(conn, batch_id, input_key)
             await conn.execute(
                 sa.text(
                     "UPDATE actions SET ahead = 'no' "
@@ -3312,23 +3441,52 @@ class Coordinator:
                 ),
                 {"batch_id": batch_id, "input_key": input_key},
             )
-        await self._set_state(conn, batch_id, input_key, "waiting")
+        await self._set_state(conn, batch_id, input_key, "waiting", preserve_ready=preserve_ready)
+
+    async def _refresh_children(self, conn: AsyncConnection, batch_id: UUID, keys: list[str]) -> None:
+        rows = await conn.execute(sql.REFRESH_REQUEUED_CHILDREN, {"batch_id": batch_id, "keys": keys})
+        await records.queue_changes(conn, batch_id, "parent_requeued", [
+            records.QueueChange(row.input_key, row.state) for row in rows if row.old_state != row.state
+        ])
+
+    async def _revoke_ahead(self, conn: AsyncConnection, batch_id: UUID, key: str) -> None:
+        rows = (await conn.execute(sql.REVOKE_AHEAD, {"batch_id": batch_id, "keys": [key]})).mappings()
+        await self._record_revocations(conn, batch_id, rows, "waiting", "none")
+
+    async def _record_revocations(
+        self, conn: AsyncConnection, batch_id: UUID, rows: sa.MappingResult, state: str, counted: records.Counted,
+        *, cancelled: tuple[str, ...] = (),
+    ) -> None:
+        revoked = [records.LeaseRevocation.model_validate(row) for row in rows]
+        deadlines = {row.attempt_token: row.expired_at for row in revoked if row.attempt_token is not None}
+        releases = {
+            records.BuildRelease(batch_id, row.input_key, row.spec_sha256, row.expired_at)
+            for row in revoked if row.attempt_token is not None and row.action_class == "build"
+        }
+        ended = await conn.scalar(records.close_revocations_statement(deadlines, state, counted)) if deadlines else None
+        await records.release_keys(conn, list(releases), ended)
+        changed = {row.input_key: records.QueueChange(row.input_key, state, token=row.attempt_token) for row in revoked}
+        for key in cancelled:
+            changed.setdefault(key, records.QueueChange(key, state))
+        await records.queue_changes(conn, batch_id, "revoked", list(changed.values()), at=ended)
+        self.hosts.mark_revoked(list(deadlines))
+        self._forget_outlined(deadlines)
 
     async def _lock_batch(self, conn: AsyncConnection, batch_id: UUID, *, shared: bool = False) -> str | None:
         """The batch's state, its row locked to the end of the transaction; ``shared`` lets other shared holders in,
-        and only them."""
+        and only them. The exclusive lock allows the lease's foreign-key check on the batch while a writer
+        waits for the action. Batch identities are immutable."""
         statement = (
             sa.text("SELECT state FROM batches WHERE id = :id FOR SHARE")
             if shared
-            else sa.text("SELECT state FROM batches WHERE id = :id FOR UPDATE")
+            else sa.text("SELECT state FROM batches WHERE id = :id FOR NO KEY UPDATE")
         )
         return await conn.scalar(statement, {"id": batch_id})
 
-    async def _set_state(self, conn: AsyncConnection, batch_id: UUID, input_key: str, state: str) -> None:
-        await conn.execute(
-            sa.text("UPDATE actions SET state = :state WHERE batch_id = :batch_id AND input_key = :input_key"),
-            {"state": state, "batch_id": batch_id, "input_key": input_key},
-        )
+    async def _set_state(
+        self, conn: AsyncConnection, batch_id: UUID, input_key: str, state: str, *, preserve_ready: bool = False,
+    ) -> None:
+        await conn.execute(records.set_action_state(batch_id, input_key, state, preserve_ready=preserve_ready))
 
     async def _finish_if_done(self, conn: AsyncConnection, batch_id: UUID) -> None:
         await conn.execute(sql.FINISH_IF_DONE, {"id": batch_id})
@@ -3357,52 +3515,52 @@ class Coordinator:
             self._batch_changed(batch_id)
 
     async def _fail(
-        self, conn: AsyncConnection, batch_id: UUID, input_key: str, action_class: str, failure: str
-    ) -> None:
-        """Fail this action, skipping its descendants while independent work finishes."""
+        self, conn: AsyncConnection, batch_id: UUID, input_key: str, action_class: str, failure: str,
+    ) -> str | None:
+        """Fail an action and skip its descendants, or return the fail-fast reason."""
         await self._set_state(conn, batch_id, input_key, "failed")
         if action_class == "build":
-            fail_fast = await conn.scalar(sa.text("SELECT fail_fast FROM batches WHERE id = :id"), {"id": batch_id})
-            if fail_fast:
-                await self._fail_batch(conn, batch_id, input_key, failure)
-                return
+            if await conn.scalar(sa.text("SELECT fail_fast FROM batches WHERE id = :id"), {"id": batch_id}):
+                return failure
             await self._skip(conn, batch_id, input_key, f"skipped because of {failure} ({input_key})")
-        await self._finish_if_done(conn, batch_id)
+        return None
+
+    async def _finish_failed_action(self, conn: AsyncConnection, batch_id: UUID, batch_failure: str | None) -> None:
+        if batch_failure is None:
+            await self._finish_if_done(conn, batch_id)
+        else:
+            await self._end_batch(conn, batch_id, "failed", batch_failure)
 
     async def _skip(self, conn: AsyncConnection, batch_id: UUID, input_key: str, reason: str) -> None:
         """Skip a blocked action and its descendants, revoking any leases left by a requeued parent."""
-        self._forget_outlined(
-            await conn.scalars(sql.SKIP_DESCENDANTS, {"id": batch_id, "key": input_key, "reason": reason})
-        )
+        cancelled = tuple(await conn.scalars(sql.SKIP_DESCENDANTS, {"id": batch_id, "key": input_key, "reason": reason}))
+        if cancelled:
+            # A grant we waited for on the action may have committed since that statement's snapshot.
+            rows = (await conn.execute(records.remove_skipped_leases(batch_id, cancelled))).mappings()
+            await self._record_revocations(conn, batch_id, rows, "cancelled", "attempt", cancelled=cancelled)
 
-    async def _fail_batch(self, conn: AsyncConnection, batch_id: UUID, input_key: str, failure: str) -> None:
-        """Fail ``input_key`` finally and with it the batch; its other unfinished actions are cancelled."""
+    async def _fail_evicted_parent(self, conn: AsyncConnection, batch_id: UUID, input_key: str, failure: str) -> None:
+        """Fail a batch whose evicted parent used all its attempts."""
         await self._set_state(conn, batch_id, input_key, "failed")
+        await records.queue_changes(conn, batch_id, "cache_lost", [records.QueueChange(input_key, "failed")])
         await self._end_batch(conn, batch_id, "failed", failure)
 
     async def _end_batch(self, conn: AsyncConnection, batch_id: UUID, state: str, failure: str | None) -> None:
         """Give a running batch its final state; its unfinished actions are cancelled and their leases revoked."""
         self.missing_inputs.pop(batch_id, None)
+        await self._cancel_unfinished(conn, batch_id)
         await conn.execute(
-            sa.text("UPDATE batches SET state = :state, failure = :failure WHERE id = :id"),
+            sa.text("UPDATE batches SET state = :state, failure = :failure, ended_at = statement_timestamp() WHERE id = :id"),
             {"id": batch_id, "state": state, "failure": failure},
         )
-        await self._cancel_unfinished(conn, batch_id)
 
     async def _cancel_unfinished(self, conn: AsyncConnection, batch_id: UUID) -> None:
         """Cancel the batch's unfinished actions and revoke their leases: expired, they free the key for another
         batch and stop the heartbeats, and ``complete`` takes only the log of the action stopped."""
-        await conn.execute(
-            sa.text(
-                "UPDATE actions SET state = 'cancelled' "
-                "WHERE batch_id = :id AND state IN ('waiting', 'ready', 'running')"
-            ),
-            {"id": batch_id},
-        )
-        await conn.execute(
-            sa.text("UPDATE leases SET expires_at = now() WHERE batch_id = :id AND expires_at > now()"),
-            {"id": batch_id},
-        )
+        cancelled = tuple(await conn.scalars(sql.CANCEL_UNFINISHED, {"id": batch_id}))
+        # A grant we waited for on the action may have committed since that statement's snapshot.
+        rows = (await conn.execute(sql.REVOKE_BATCH_LEASES, {"id": batch_id})).mappings()
+        await self._record_revocations(conn, batch_id, rows, "cancelled", "attempt", cancelled=cancelled)
 
     def _demotes(self, action: sa.Row[Any], result: Result) -> bool:
         """Whether the peak of a build's result may lower its theory's peak hint below the high tier (see

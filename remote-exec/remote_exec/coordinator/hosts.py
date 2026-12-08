@@ -1,13 +1,16 @@
 """Process-local host reports, worker sightings and quarantine state."""
 
-from collections.abc import Callable, Set
-from dataclasses import replace
+from collections.abc import Callable, Iterator, Set
+from dataclasses import dataclass, replace
 from datetime import datetime
 from uuid import UUID
 
 from remote_exec.formats import DISK_FLOOR, Result
+from remote_exec.memory_shadow import MEMORY_FLOOR
 
 from .models import INFRA_FAILURES, MAX_LEASE_HOSTS, RAN_FAILURES, HostReport, Quarantine
+from .records import RestoredLease, Room
+from .spans import TURNAROUND_SECONDS, FleetSpans
 
 HOST_REPORT_SECONDS = 120
 MAX_HOSTS = 1000
@@ -15,11 +18,35 @@ QUARANTINE_FAILURES = 5
 PROBE_SECONDS = 60
 
 
+@dataclass(frozen=True)
+class HostLease:
+    host: str
+    worker: str
+    tiers: list[str]
+    saver: str | None = None
+    kind: str = "ordinary"
+    expires_at: datetime | None = None
+    room_active: bool = True
+
+
+@dataclass
+class WorkerActivity:
+    at: datetime
+    rank: int
+    tiers: tuple[str, ...]
+    claims: int = 0
+
+
 class HostTracker:
     def __init__(self) -> None:
         self.reports: dict[str, tuple[datetime, HostReport]] = {}
         self.workers: dict[str, dict[str, tuple[datetime, tuple[str, ...]]]] = {}
-        self.leases: dict[UUID, tuple[str, str, list[str]]] = {}
+        self.leases: dict[UUID, HostLease] = {}
+        self.restored_leases: dict[UUID, RestoredLease] = {}
+        self.pending: dict[UUID, HostLease] = {}
+        self.revoked: set[UUID] = set()
+        self.activity: dict[tuple[str, str], WorkerActivity] = {}
+        self.spans = FleetSpans()
         # A streak's batch becomes None once failures span multiple batches.
         self.infra_streak: dict[str, tuple[int, UUID | None]] = {}
         self.probe_at: dict[str, datetime] = {}
@@ -38,7 +65,14 @@ class HostTracker:
 
     def seen(self, host_id: str, worker: str, tiers: list[str], clock: Callable[[], datetime]) -> bool:
         if host_id in self.workers or len(self.workers) < MAX_HOSTS:
-            self.workers.setdefault(host_id, {})[worker] = (clock(), tuple(tiers))
+            at = clock()
+            self.workers.setdefault(host_id, {})[worker] = (at, tuple(tiers))
+            entry = self.reports.get(host_id)
+            rank = 0 if entry is None else entry[1].rank
+            activity = self.activity.setdefault((host_id, worker), WorkerActivity(at, rank, tuple(tiers)))
+            activity.at = at
+            if activity.claims == 0:
+                self.spans.observe(host_id, worker, activity.tiers, activity.rank, None, at)
             return True
         return False
 
@@ -49,10 +83,104 @@ class HostTracker:
             return True
         return False
 
-    def lease(self, token: UUID, host_id: str, worker: str, tiers: list[str]) -> None:
-        self.leases[token] = (host_id, worker, tiers)
+    def lease(self, token: UUID, lease: HostLease) -> None:
+        self.leases[token] = lease
         if len(self.leases) > MAX_LEASE_HOSTS:
-            del self.leases[next(iter(self.leases))]
+            oldest = next(iter(self.leases))
+            del self.leases[oldest]
+            self.revoked.discard(oldest)
+
+    def mark_revoked(self, tokens: list[UUID]) -> None:
+        self.revoked.update(token for token in tokens if token in self.leases or token in self.pending)
+        for token in tokens:
+            self.restored_leases.pop(token, None)
+
+    def end_room_observation(self, token: UUID) -> None:
+        self.restored_leases.pop(token, None)
+        for leases in (self.leases, self.pending):
+            if (lease := leases.get(token)) is not None:
+                leases[token] = replace(lease, room_active=False)
+
+    def observe_grant(
+        self, token: UUID, grant: HostLease, now: datetime,
+    ) -> Room | None:
+        host = grant.host
+        self.restored_leases = {
+            key: lease for key, lease in self.restored_leases.items() if lease.expires_at > now
+        }
+        active = [
+            *(lease for lease in self.live_leases(now) if lease.room_active),
+            *self.restored_leases.values(),
+            *(lease for key, lease in self.pending.items() if key not in self.revoked and lease.room_active),
+        ]
+        self.pending[token] = grant
+        if any(lease.host is None for lease in self.restored_leases.values()):
+            return None
+        workers = self.workers.get(host, {}).keys() | {grant.worker}
+        workers.update(lease.worker for lease in active if lease.host == host and lease.kind == "ordinary")
+        children = sum(lease.host == host and lease.saver != host for lease in active)
+        checks = min(len(workers) // 16, sum(lease.saver == host for lease in active))
+        return Room(len(workers), children, checks)
+
+    def live_leases(self, now: datetime) -> Iterator[HostLease]:
+        return (
+            lease for token, lease in self.leases.items()
+            if token not in self.revoked and (lease.expires_at is None or lease.expires_at > now)
+        )
+
+    def claim_started(self, host: str | None, worker: str, rank: int, tiers: list[str], now: datetime) -> None:
+        if host is not None:
+            activity = self.activity.setdefault((host, worker), WorkerActivity(now, rank, tuple(tiers)))
+            activity.at = now
+            activity.claims += 1
+            self.spans.observe(host, worker, activity.tiers, rank, "waiting", now)
+
+    def claim_finished(self, host: str | None, worker: str, now: datetime) -> None:
+        if host is not None:
+            activity = self.activity[host, worker]
+            activity.claims -= 1
+            activity.at = now
+            if activity.claims == 0:
+                self.spans.observe(host, worker, activity.tiers, activity.rank, None, now)
+
+    def observe_states(self, now: datetime) -> None:
+        busy = {(lease.host, lease.worker) for lease in self.live_leases(now)}
+        for (host, worker), activity in list(self.activity.items()):
+            if activity.claims or (host, worker) in busy:
+                continue
+            seconds = (now - activity.at).total_seconds()
+            if seconds >= HOST_REPORT_SECONDS:
+                self.spans.observe(host, worker, activity.tiers, activity.rank, "gone", now)
+                del self.activity[host, worker]
+            elif seconds > TURNAROUND_SECONDS:
+                self.spans.observe(host, worker, activity.tiers, activity.rank, "quiet", now)
+        for host in self.reports.keys() | self.workers.keys() | {
+            host for host, worker in self.spans.active if worker is None
+        }:
+            report = self.reports.get(host)
+            rank = 0 if report is None else report[1].rank
+            state = "quarantined" if self.quarantine(host, lambda: now) is not None else None
+            self.spans.observe(host, None, None, rank, state, now)
+
+    def observed_up(self, host: str, now: datetime) -> bool:
+        return self.quarantine(host, lambda: now) is None and (
+            any(lease.host == host for lease in self.live_leases(now))
+            or any(
+                (now - at).total_seconds() <= TURNAROUND_SECONDS for at, _ in self.workers.get(host, {}).values()
+            )
+            or any(key[0] == host and worker.claims for key, worker in self.activity.items())
+        )
+
+    def has_memory_reading(self, host: str, now: datetime) -> bool:
+        entry = self.reports.get(host)
+        if entry is None:
+            return False
+        at, report = entry
+        return (
+            (now - at).total_seconds() < HOST_REPORT_SECONDS
+            and report.mem_available is not None
+            and report.mem_available >= MEMORY_FLOOR
+        )
 
     def quarantine(self, host_id: str, clock: Callable[[], datetime]) -> Quarantine | None:
         entry = self.reports.get(host_id)
@@ -88,7 +216,7 @@ class HostTracker:
 
     def quarantined_workers(self, clock: Callable[[], datetime]) -> tuple[int, int]:
         """Leased workers still count toward capacity for their running actions."""
-        busy = {(host_id, worker) for host_id, worker, _ in self.leases.values()}
+        busy = {(lease.host, lease.worker) for lease in self.leases.values()}
         warm = burst = 0
         for host_id, workers in self.workers.items():
             if self.quarantine(host_id, clock) is not None:
@@ -132,7 +260,7 @@ class HostTracker:
 
         Counting recent sightings would double-count restarted workers with new names.
         """
-        running = {(host, worker) for host, worker, _ in self.leases.values()} | claiming
+        running = {(lease.host, lease.worker) for lease in self.leases.values()} | claiming
         peaks: dict[str, int] = {}
         for host_id, workers in self.workers.items():
             burst = [

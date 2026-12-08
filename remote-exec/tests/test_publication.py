@@ -252,7 +252,7 @@ async def test_a_hold_put_back_after_its_upload_ended_is_over(
     assert (held, "standard") in coordinator.holds.extended
 
     async def end_then_fail(*_: object, **__: object) -> None:
-        coordinator.published(UUID(token), True)
+        await coordinator.published(UUID(token), True)
         raise RuntimeError("database gone")
 
     with monkeypatch.context() as patch:
@@ -338,7 +338,7 @@ async def test_a_claim_that_an_upload_s_end_overtakes_takes_the_build_without_wa
 
     async def upload_ends_once_held() -> bool:
         if (held, "standard") in coordinator.holds.extended:
-            coordinator.published(UUID(token), True)
+            await coordinator.published(UUID(token), True)
         return False
 
     claimed = await asyncio.wait_for(
@@ -510,7 +510,7 @@ async def test_a_restarted_coordinator_holds_nothing_for_an_upload_begun_before(
     token = await run_on(http, cache, "host-1", "b0", "b", D1, failure="proof", pending=True)
 
     restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
-    restarted.published(UUID(token), True)
+    await restarted.published(UUID(token), True)
 
     assert restarted.holds.publications == {} and restarted.locality_index.last_host == {}
     assert restarted.locality.pending_finished == 0

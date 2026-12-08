@@ -19,6 +19,7 @@ class Server:
     url: str = ""
     specs: dict[str, str] = field(default_factory=dict)  # under /cas/
     zstd_specs: dict[str, str] = field(default_factory=dict)  # as 0.15.0 and later write them, compressed under /ac/
+    start_memory: list[str] = field(default_factory=list)
     completed: list[str] = field(default_factory=list)  # without the memory lines, which go in ``memory``
     memory: list[dict[str, int]] = field(default_factory=list)  # each completion's anon-cap-mb and peak-anon-mb
     protection: list[dict[str, object]] = field(default_factory=list)
@@ -115,6 +116,9 @@ def server() -> Iterator[Server]:
                 if state.complete_status != 200:
                     return self.reply(state.complete_status)
                 lines = body.splitlines(keepends=True)
+                state.start_memory.extend(line.removeprefix("start-memory=").strip() for line in lines
+                                          if line.startswith("start-memory="))
+                lines = [line for line in lines if not line.startswith("start-memory=")]
                 memory = [line for line in lines if line.startswith(("anon-cap-mb=", "peak-anon-mb="))]
                 state.memory.append({k: int(v) for k, _, v in (line.strip().partition("=") for line in memory)})
                 state.completed.append("".join(line for line in lines if line not in memory))

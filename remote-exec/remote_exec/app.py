@@ -26,6 +26,7 @@ from remote_exec.auth import cache_discovery_token
 from remote_exec.coordinator import (
     DATABASE_UNAVAILABLE,
     ActionStatus,
+    CheckSummary,
     Coordinator,
     HostReport,
     PhaseReport,
@@ -174,7 +175,18 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
             finally:  # the part of a minute before a shutdown, so a restart loses none of its counts
                 summary_logger.info(summary_line(counts, time.monotonic() - at, time.process_time() - cpu))
 
+        async def spans_forever() -> None:
+            while True:
+                try:
+                    await coordinator.flush_spans()
+                except Exception as error:
+                    exit_on_auth_failure(error)
+                    logger.exception("fleet span flush failed")
+                await asyncio.sleep(5)
+
+        await coordinator.record_startup()
         sweeper = asyncio.create_task(sweep_forever())
+        spans = asyncio.create_task(spans_forever())
         summarizer = asyncio.create_task(summarize_forever())
         try:
             yield
@@ -185,6 +197,14 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
             sweeper.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await sweeper
+            spans.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await spans
+            try:
+                async with asyncio.timeout(2):
+                    await coordinator.flush_spans(stopping=True)
+            except Exception:
+                logger.exception("final fleet span flush failed")
             await coordinator.aclose()
 
     counts: ResponseCounts = Counter()
@@ -232,6 +252,7 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         profile: str = "default",
         max_heap_mb: int | None = Query(default=None, gt=0, le=2147483647),
         fail_fast: bool = False,
+        probe: Literal["true", "false"] | None = None,
         priority: int = Query(default=0, ge=0, le=2147483647),
         action_class: Literal["build", "run"] = Query(default="build", alias="class"),
         speculative_loading: int | None = Query(default=None, ge=1, le=64),
@@ -255,6 +276,7 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
             return {"batch_id": await coordinator.submit(
                 batch, profile, action_class, max_heap_mb, fail_fast=fail_fast, priority=priority,
                 ahead_cap=speculative_loading, batch_id=batch_id, checkout=checkout,
+                probe=None if probe is None else probe == "true",
             )}
         finally:
             # Timed from before the body is read, so a slow upload or parse shows too.
@@ -264,6 +286,12 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
                     "POST /v1/batches of %s bytes (%s; batch id %s) took %.1f s",
                     request.headers.get("content-length", "?"), shape, batch_id or "new", seconds,
                 )
+
+    @app.get("/v1/checks/summary", dependencies=client)
+    async def check_summary(since: datetime, until: datetime) -> CheckSummary:
+        if since.tzinfo is None or until.tzinfo is None or since >= until:
+            raise HTTPException(400, "since and until must be increasing ISO 8601 instants with time zones")
+        return await coordinator.check_summary(since, until)
 
     @app.get("/v1/batches/{batch_id}", dependencies=client)
     async def status(batch_id: UUID) -> dict[str, object]:
@@ -385,7 +413,8 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
             tiers, body.worker, body.wait_s, request.is_disconnected,
             host_id=None if body.host is None else body.host.id,
             host_rank=0 if body.host is None else body.host.rank,
-            ahead=body.ahead,
+            ahead=body.ahead, arrived=arrived,
+            claim_mem_available=None if body.host is None else body.host.mem_available,
         )
         if claimed is None and body.host is not None and not await request.is_disconnected():
             # Seen again as the wait ends, so until its next claim the worker still counts as a free slot on the
@@ -427,13 +456,14 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
 
     @app.post("/v1/work/{attempt_token}/published", status_code=204, dependencies=worker)
     async def published(attempt_token: UUID, body: PublishedRequest) -> None:
-        coordinator.published(attempt_token, body.ok)
+        await coordinator.published(attempt_token, body.ok)
 
     @app.post("/v1/work/{attempt_token}/complete", dependencies=worker)
     async def complete(attempt_token: UUID, request: Request) -> dict[str, bool]:
+        arrived = datetime.now(UTC)
         try:
             result = parse_result(await text_body(request))
-            accepted = await coordinator.complete(attempt_token, result)
+            accepted = await coordinator.complete(attempt_token, result, arrived)
         except (FormatError, ResultMismatch) as error:
             raise HTTPException(400, str(error)) from error
         if not accepted:
