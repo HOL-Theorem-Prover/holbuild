@@ -765,6 +765,11 @@ async def seed_observation_week(engine: AsyncEngine, until: datetime) -> None:
         await conn.execute(sa.text(
             "INSERT INTO edges (batch_id, input_key, parent_key) SELECT id, 'key', 'parent' FROM batches WHERE check_mark IS NULL"
         ))
+        # A check in the export hour whose only previous check was finished by a peer early in the week.
+        await conn.execute(sa.text(
+            "UPDATE actions SET theory = 'pkg:historical' WHERE input_key = 'key' "
+            "AND batch_id IN (md5('10')::uuid, md5('604780')::uuid)"
+        ))
         await conn.execute(sa.text(
             "INSERT INTO attempts (attempt_token, batch_id, action_key, spec_sha256, class, locality_key, host, worker, "
             "tiers, kind, ready_at, leased_at, ended_at, saved, outcome, left_state, counted, prior_saver, "
@@ -848,7 +853,7 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
         r.epoch_update(r.ProcessEpoch(UUID(int=1), until - timedelta(days=7)), until, stopping=False),
         r.live_room_leases(), r.expired_spans(sa.literal(since)),
         export.saving_seed_page(since, until), export.check_seed_page(since, until),
-        export.peer_checks(since - export.CHECK_WINDOW, until),
+        export.peer_checks(until, lower=since - export.CHECK_WINDOW),
         summary.totals(since, until), summary.judged_checks(since, until),
         summary.host_observations(until), summary.memory_grants(until),
         summary.room_counts(since, until), summary.resume_counts(since, until),

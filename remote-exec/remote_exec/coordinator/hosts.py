@@ -26,6 +26,7 @@ class HostLease:
     saver: str | None = None
     kind: str = "ordinary"
     expires_at: datetime | None = None
+    room_active: bool = True
 
 
 @dataclass
@@ -94,6 +95,12 @@ class HostTracker:
         for token in tokens:
             self.restored_leases.pop(token, None)
 
+    def end_room_observation(self, token: UUID) -> None:
+        self.restored_leases.pop(token, None)
+        for leases in (self.leases, self.pending):
+            if (lease := leases.get(token)) is not None:
+                leases[token] = replace(lease, room_active=False)
+
     def observe_grant(
         self, token: UUID, grant: HostLease, now: datetime,
     ) -> Room | None:
@@ -102,9 +109,9 @@ class HostTracker:
             key: lease for key, lease in self.restored_leases.items() if lease.expires_at > now
         }
         active = [
-            *self.live_leases(now),
+            *(lease for lease in self.live_leases(now) if lease.room_active),
             *self.restored_leases.values(),
-            *(lease for key, lease in self.pending.items() if key not in self.revoked),
+            *(lease for key, lease in self.pending.items() if key not in self.revoked and lease.room_active),
         ]
         self.pending[token] = grant
         if any(lease.host is None for lease in self.restored_leases.values()):

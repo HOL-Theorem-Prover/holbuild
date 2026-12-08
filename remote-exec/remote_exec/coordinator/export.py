@@ -255,11 +255,11 @@ def check_attempt_before(
     return statement.order_by(r.attempt_leased.desc(), r.attempt_token.desc()).limit(1)
 
 
-def peer_checks(lower: datetime, upper: datetime) -> sa.Select[tuple[str, UUID, str, datetime]]:
+def peer_checks(upper: datetime, *, lower: datetime | None = None) -> sa.Select[tuple[str, UUID, str, datetime]]:
     action = sa.column("action_key", r.string)
     key = sa.func.concat_ws(" ", sa.column("theory", r.string), r.batch_checkout, type_=r.string)
     leased = sa.exists(sa.select(r.attempt_token).where(r.attempt_batch == r.batch_id))
-    return (
+    query = (
         sa.select(key.label("locality_key"), r.event_batch, action, r.event_at)
         .select_from(
             r.batches.join(r.action_events, r.event_batch == r.batch_id).join(
@@ -267,14 +267,15 @@ def peer_checks(lower: datetime, upper: datetime) -> sa.Select[tuple[str, UUID, 
             )
         )
         .where(
-            r.batch_end.between(lower, upper + PEER_END_PAD),
+            r.batch_end <= upper + PEER_END_PAD,
             r.batch_mark.is_not(None),
             r.event_kind == "finished_by_peer",
-            r.event_at >= lower,
             r.event_at < upper,
             ~leased,
         )
     )
+
+    return query if lower is None else query.where(r.batch_end >= lower, r.event_at >= lower)
 
 
 async def export_attempts(engine: AsyncEngine, since: datetime, until: datetime) -> AsyncIterator[ExportRow]:
@@ -497,7 +498,7 @@ def check_seed_page(since: datetime, until: datetime) -> sa.Select[tuple[str, UU
         sa.literal("attempt").label("source"),
         r.attempt_token,
     ).select_from(keys.join(r.attempts, r.attempt_token == token))
-    peer = peer_checks(since - CHECK_WINDOW, since).where(~end).subquery()
+    peer = peer_checks(since).where(~end).subquery()
     peer_key = r.alias_column(peer, r.attempt_locality)
     no_token = sa.literal(None, r.uuid)
     satisfied = sa.select(

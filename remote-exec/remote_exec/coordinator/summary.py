@@ -250,7 +250,7 @@ def judged_checks(
             r.attempt_leased >= at - CHECK_WINDOW,
         )
     )
-    peers = peer_checks(since - CHECK_WINDOW, until).cte("peer_checks").prefix_with("MATERIALIZED")
+    peers = peer_checks(until, lower=since - CHECK_WINDOW).cte("peer_checks").prefix_with("MATERIALIZED")
     peer_at = r.alias_column(peers, r.event_at)
     peer_covered = sa.exists(
         sa.select(r.alias_column(peers, r.event_batch)).where(

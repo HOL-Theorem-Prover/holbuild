@@ -1409,6 +1409,11 @@ attempts. Use an observation window after every serving coordinator has
 been confirmed to run a version with attempt recording. Older versions
 leave no process epoch during a rolling upgrade or rollback.
 
+Queue events and attempt ends have statement times. Replay uses them to
+order transitions. When a transaction writes several transitions, a cut
+between those times gives an intermediate replay state. A database
+snapshot sees all of that transaction's changes together after commit.
+
 The `saving_seed` gives the newest pre-window save for a theory and
 checkout. The `check_seed` supplies the previous check outside the
 exported batches. Its source is either a lease handout or a check that

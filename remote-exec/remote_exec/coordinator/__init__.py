@@ -2429,6 +2429,7 @@ class Coordinator:
                 await records.release_keys(conn, [records.BuildRelease(batch_id, action.input_key, action.spec_sha256)], ended)
             if left_state in ("failed", "cancelled"):
                 await self._finish_failed_action(conn, batch_id, batch_failure)
+        self.hosts.end_room_observation(token)
         if action.action_class == "run":
             self._runs_changed()  # a run slot came free, or the run is ready again
         self._log_memory(

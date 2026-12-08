@@ -189,8 +189,12 @@ async def test_export_check_seed_survives_an_in_flight_check_retry(
     }
 
 
+@pytest.mark.parametrize("age", (timedelta(0), timedelta(minutes=45)), ids=["covered", "older"])
 async def test_peer_finished_check_supplies_later_coverage_and_export_seed(
-    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+    cache: FakeCache,
+    age: timedelta,
 ) -> None:
     original = batch_text(["save"], theories={"save": "theory"})
     await submit_text(http, original, params={"probe": "false"}, checkout=CHECKOUT)
@@ -200,6 +204,18 @@ async def test_peer_finished_check_supplies_later_coverage_and_export_seed(
     assert (await complete(http, saver, result("save", "built", checkpoint_target="true"))).is_success
     assert (await http.get(f"/v1/batches/{peer}", headers=CLIENT)).json()["state"] == "done"
 
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(
+            sa.text(
+                "UPDATE batches SET created_at = created_at - CAST(:age AS interval), ended_at = ended_at - CAST(:age AS interval) WHERE id = :id"
+            ),
+            {"age": age, "id": peer},
+        )
+        await conn.execute(
+            sa.text("UPDATE action_events SET at = at - CAST(:age AS interval) WHERE batch_id = :id"),
+            {"age": age, "id": peer},
+        )
+
     since = datetime.now(UTC)
     await submit_text(http, batch_text(["repeat"], theories={"repeat": "theory"}), checkout=CHECKOUT)
     leased = (await claim_on(http, "home"))["attempt_token"]
@@ -207,9 +223,9 @@ async def test_peer_finished_check_supplies_later_coverage_and_export_seed(
     data = await summary(http, since)
     assert data.is_success, data.text
     report = data.json()
-    assert report["rechecks"] == report["hits"] == 1
+    assert report["rechecks"] == report["hits"] == int(not age)
     rows = await export(coordinator, since)
-    assert next(row for row in rows if row.type == "check_seed").batch_id == peer
+    assert [row.batch_id for row in rows if row.type == "check_seed"] == [peer]
     assert next(row for row in rows if row.type == "saving_seed").attempt_token == UUID(saver)
 
 
@@ -329,12 +345,16 @@ async def test_start_reading_and_publication_are_independent(
     )
     assert just_claimed.start_read_at is None
     cache.keys.add(ac_key("check"))
-    record = result("check", "built", checkpoint_target="true", start_memory=f"{9 * GIB},0.25")
+    age = timedelta(seconds=30)
+    record = result("check", "built", checkpoint_target="true", start_memory=f"{9 * GIB},{age.total_seconds()}")
+    sent = datetime.now(UTC)
     assert (await complete(http, assigned["attempt_token"], record)).is_success
+    received = datetime.now(UTC)
     await published(http, assigned["attempt_token"], False)
     finished = (await attempts(coordinator))[just_claimed.attempt_token]
     assert finished.saved and finished.published_ok is False
     assert finished.start_mem_available == 9 * GIB
+    assert sent - age <= finished.start_read_at <= received - age
     assert finished.ended_at > finished.start_read_at and finished.published_at >= finished.ended_at
 
 
@@ -875,6 +895,60 @@ async def test_room_observation_accounts_for_live_leases_at_startup(
         assert another is not None
         current = (await attempts(coordinator))[UUID(another["attempt_token"])]
         assert (current.host_workers, current.host_children) == (2, 1)
+
+
+@pytest.mark.parametrize("restored", (False, True), ids=["current", "restored"])
+async def test_room_observation_ends_when_completion_commits(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+    cache: FakeCache,
+    restored: bool,
+) -> None:
+    await submit(http, ["a", "b"])
+    original = await claim(http, worker="before", host={"id": "home"}, also_claim=["high"])
+    assert original is not None
+    token = UUID(original["attempt_token"])
+    name = original["theory"].removeprefix("pkg:")
+    cache.keys.add(ac_key(name))
+
+    server = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings) if restored else coordinator
+    if restored:
+        await server.record_startup()
+
+    peak = sa.text(
+        "INSERT INTO peak_hints (package, theory, profile, peak_rss_mb) VALUES ('pkg', :theory, 'default', 100)"
+    )
+    async with server.engine.begin() as seed:
+        await seed.execute(peak, {"theory": name})
+
+    transport = httpx.ASGITransport(app=create_app(server, server.settings))
+    async with (
+        asyncio.timeout(12),
+        httpx.AsyncClient(transport=transport, base_url="http://coordinator.test") as new_http,
+        server.engine.begin() as hold,
+    ):
+        await hold.execute(
+            sa.text("SELECT 1 FROM peak_hints WHERE package = 'pkg' AND theory = :theory FOR UPDATE"),
+            {"theory": name},
+        )
+        completed = asyncio.create_task(complete(new_http, str(token), result(name, "built", peak_rss_mb="200")))
+        try:
+            async with server.engine.connect() as observer:
+                await observer.execution_options(isolation_level="AUTOCOMMIT")
+                await waiting_for_statement(observer, "INSERT INTO peak_hints")
+                assert not await observer.scalar(
+                    sa.text("SELECT EXISTS (SELECT 1 FROM leases WHERE attempt_token = :token)"), {"token": token}
+                )
+            assert (token in server.hosts.leases) == (not restored)
+            grant = await claim(new_http, worker="other", host={"id": "home"})
+            assert grant is not None
+            row = (await attempts(server))[UUID(grant["attempt_token"])]
+            assert (row.host_workers, row.host_children, row.host_checks) == (1 if restored else 2, 0, 0)
+            await hold.commit()
+            assert (await completed).is_success
+        finally:
+            completed.cancel()
+            await asyncio.gather(completed, return_exceptions=True)
 
 
 @pytest.mark.parametrize("heartbeat", (False, True))
