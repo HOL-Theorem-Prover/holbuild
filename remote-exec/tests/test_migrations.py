@@ -4,6 +4,7 @@ import asyncio
 from uuid import uuid4
 
 import httpx
+import pytest
 import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
@@ -213,25 +214,38 @@ async def test_inline_payload_schema_upgrades_and_downgrades(
         await asyncio.to_thread(migrate, remote_exec_engine, "head")
 
 
-async def test_inline_payload_upgrade_overlapping_a_transaction_gives_way_to_it(
-    remote_exec_engine: AsyncEngine, http: httpx.AsyncClient,
+@pytest.mark.parametrize(
+    ("start", "target", "held", "then"),
+    [
+        # A claim reads actions, then batches.
+        ("0018", "0019", "SELECT count(*) FROM actions", "SELECT count(*) FROM batches"),
+        # A completion locks its batch, then reads and writes actions.
+        ("0019", "0018", "SELECT count(*) FROM (SELECT id FROM batches FOR UPDATE) AS locked", "SELECT count(*) FROM actions"),
+    ],
+)
+async def test_inline_payload_migration_overlapping_a_transaction_gives_way_to_it(
+    remote_exec_engine: AsyncEngine, http: httpx.AsyncClient, start: str, target: str, held: str, then: str,
 ) -> None:
-    await asyncio.to_thread(migrate, remote_exec_engine, "0018", downgrade=True)
+    await asyncio.to_thread(migrate, remote_exec_engine, start, downgrade=True)
     try:
-        batch_id = await submit(http, ["a"])
-        async with remote_exec_engine.connect() as claim:
-            # A claim's first read, of actions only, then the upgrade, then the claim's read of batches.
-            await claim.execute(sa.text("SELECT count(*) FROM actions"))
-            upgrade = asyncio.create_task(asyncio.to_thread(migrate, remote_exec_engine, "0019"))
-            async with remote_exec_engine.connect() as watch:
+        await submit(http, ["a"])
+        async with remote_exec_engine.connect() as other:
+            await other.execute(sa.text(held))
+            migration = asyncio.create_task(
+                asyncio.to_thread(migrate, remote_exec_engine, target, downgrade=target < start)
+            )
+            async with remote_exec_engine.connect() as watch, asyncio.timeout(30):
                 while not await watch.scalar(sa.text(
-                    "SELECT count(*) FROM pg_locks WHERE relation = 'actions'::regclass AND NOT granted"
+                    "SELECT count(*) FROM pg_locks WHERE relation IN ('batches'::regclass, 'actions'::regclass)"
+                    " AND NOT granted"
                 )):
-                    pass
-            await claim.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
-            assert await claim.scalar(sa.text("SELECT count(*) FROM batches WHERE id = :id"), {"id": batch_id}) == 1
-            await claim.commit()
-            await upgrade
-        assert await version(remote_exec_engine) == "0019"
+                    if migration.done():
+                        await migration
+                        pytest.fail("the migration ended before it waited for a lock")
+            await other.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
+            await other.execute(sa.text(then))
+            await other.commit()
+            await migration
+        assert await version(remote_exec_engine) == target
     finally:
         await asyncio.to_thread(migrate, remote_exec_engine, "head")

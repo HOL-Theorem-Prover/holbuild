@@ -13,9 +13,9 @@ branch_labels = None
 depends_on = None
 
 
-# The serving coordinator locks batches and actions in both orders, so the revision never waits on one while holding
-# the other past a lock timeout below the deadlock check's 1 s: it gives the held lock back and tries again rather
-# than deadlocking with a claim or a completion.
+# The serving coordinator locks batches and actions in both orders, so neither direction of the revision waits on one
+# while holding the other past a lock timeout below the deadlock check's 1 s: it gives the held lock back and tries
+# again rather than deadlocking with a claim or a completion.
 LOCK_TABLES = """
 DO $$
 BEGIN
@@ -47,6 +47,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.execute(sa.text(LOCK_TABLES))
     op.drop_column("actions", "display_timings")
     op.drop_column("actions", "display_log")
     op.drop_column("actions", "display_failure")
