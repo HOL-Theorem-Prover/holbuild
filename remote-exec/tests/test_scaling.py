@@ -944,8 +944,12 @@ async def test_memory_refusal_skips_a_parked_sibling_even_after_room_frees(
         await asyncio.gather(sibling, return_exceptions=True)
 
 
-@pytest.mark.parametrize(("n", "headroom"), [(2, (1, 2, 3, 4)), (3, (1, 3, 4, 6))])
-def test_room_counts_pending_checks_and_uses_independent_limits(n: int, headroom) -> None:
+@pytest.mark.parametrize(
+    ("n", "headroom"), [(None, (1, 3, 4, 6)), (2, (1, 2, 3, 4)), (3, (1, 3, 4, 6))],
+)
+def test_room_counts_pending_checks_and_uses_independent_limits(
+    n: int | None, headroom: tuple[int, ...],
+) -> None:
     from uuid import uuid4
 
     from remote_exec.coordinator.hosts import HostLease, HostTracker
@@ -953,7 +957,7 @@ def test_room_counts_pending_checks_and_uses_independent_limits(n: int, headroom
     for base, extra in zip((16, 32, 48, 65), headroom, strict=True):
         host = f"host-{base}"
         now = datetime.now(UTC)
-        tracker = HostTracker(n)
+        tracker = HostTracker() if n is None else HostTracker(n)
         tracker.seen(host, "check", ["high", "standard"], lambda: now, kind="check", host_workers=base)
         ordinary = HostLease(host, "ordinary", ["high", "standard"])
         special = HostLease(host, "check", ["high", "standard"], kind="check")
@@ -964,6 +968,11 @@ def test_room_counts_pending_checks_and_uses_independent_limits(n: int, headroom
         for _ in range(extra):
             assert tracker.admit(uuid4(), special, now).allowed
         assert not tracker.admit(uuid4(), special, now).allowed
+
+
+def test_check_room_defaults_to_three_extra_per_32(coordinator: Coordinator) -> None:
+    settings = coordinator.settings.model_dump(exclude={"checks_above_base_per_32"})
+    assert Settings(**settings).checks_above_base_per_32 == 3
 
 
 @pytest.mark.parametrize("polls_again", [False, True])

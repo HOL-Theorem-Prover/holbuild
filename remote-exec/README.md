@@ -880,6 +880,34 @@ several coordinator replicas, give the command to one of them.
 
 ## Workers
 
+### Check workers
+
+Use one worker container per check worker. Each container keeps its own
+`action` and `checkpoints` directories under the same `HOLBUILD_CACHE`
+path as the ordinary workers. On the same host, mount the shared
+`actions`, `action-locks`, `blobs`, `checkpoint-store`, `hol-toolchains`,
+`locks` and `theory-modules` directories at their usual paths, along
+with the shared release cache. Give check workers a separate shared
+`cooperate-check` directory.
+
+Add these options to the image's worker command in each check worker container.
+
+```sh
+worker --coordinator "$COORDINATOR_URL" --remote-cache "$CACHE_URL" \
+  --cache-limit-gb "$CACHE_LIMIT_GB" --tier high --also-claim standard \
+  --checks-only --host-workers-by-vcpu 16:16,32:32,48:48,64:65 \
+  --cooperate-dir /var/cache/holbuild/cooperate-check --cooperate-margin-gib 3
+```
+
+`--host-workers-by-vcpu` maps each host's logical CPU count to its number
+of ordinary workers. Use `--host-workers B` when setting that count directly.
+`--cooperate-margin-gib 3` sets the shared budget to the host's total memory
+minus 3 GiB. Check workers take eligible re-checks saved on their host and
+first checks held for that host. With `B` ordinary workers, the coordinator
+admits checks up to `B + floor(3 * B / 32)` total actions. Ordinary workers
+need room below `B`. Check workers stay up while idle and do not request
+scale-in protection.
+
 ### holbuild releases
 
 `exec-action` accepts only actions exported by its own holbuild version and
