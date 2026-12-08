@@ -910,6 +910,15 @@ whose `detail` says why, which fails the batch, and the client builds locally. A
 reuses a release's version number is refused by `exec-action` itself, since
 its runtime sources differ.
 
+Releases 0.15.53 and later keep a per-cone record of a light check's
+dependency cutoff in the shared cache (`exec-action --cone-records`, which the
+worker passes to them), checked against a manifest generation that their
+manifest replacements and evictions change. Older releases change manifests
+without it, so while one runs (an action, or the cache sweep) the worker holds
+`<HOLBUILD_CACHE>/action-locks/legacy-manifests.lock` shared and changes the
+generation when the first such process starts and after the last one exits;
+no record is read or written meanwhile.
+
 ### Scale-in protection
 
 A scaler that removes idle workers mustn't stop one in the middle of an

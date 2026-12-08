@@ -579,6 +579,14 @@ def test_an_exec_action_gone_between_its_result_and_its_upload_end_reports_the_u
     assert server.published == [("t1", False, 0)]
 
 
+@pytest.mark.parametrize(("version", "records"), [("0.15.53", True), ("0.15.52", False)])
+def test_only_releases_that_know_the_legacy_manifests_lock_keep_cone_records(
+    tmp_path: Path, server: Server, version: str, records: bool,
+) -> None:
+    command = exec_action_command(worker_args(tmp_path, server), "holbuild", version, SPEC, "result", None, [])
+    assert ("--cone-records" in command) == records
+
+
 @pytest.mark.parametrize(
     ("version", "extra", "answers_first"),
     [("0.15.41", (), True), ("0.15.40", (), False), ("0.15.41", ("--upload-before-result",), False)],
@@ -1209,6 +1217,7 @@ def test_worker_runs_the_action_on_the_release_that_exported_it(
         logs[1].read_text().split()[13],
         "--share-heaps",
         "--answer-before-upload",
+        "--cone-records",
     ]
     held = (tmp_path / "protection").read_text().split()
     assert set(held) == {"on"}  # still on, for the next claim: the worker loop clears it
@@ -1386,8 +1395,8 @@ def test_worker_passes_an_ahead_claims_late_parents_to_exec_action(
     )
 
     assert server.completed == [RECORD]
-    assert logs[1].read_text().split()[-6:] == [
-        "--share-heaps", "--answer-before-upload", "--ahead-parent", f"{'7' * 64}:{'8' * 64}", "--ahead-parent", f"{'9' * 64}:{'a' * 64}",
+    assert logs[1].read_text().split()[-7:] == [
+        "--share-heaps", "--answer-before-upload", "--cone-records", "--ahead-parent", f"{'7' * 64}:{'8' * 64}", "--ahead-parent", f"{'9' * 64}:{'a' * 64}",
     ]
 
 

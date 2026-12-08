@@ -426,3 +426,82 @@ def test_a_worker_waiting_for_memory_reports_as_it_starts_and_while_it_waits(
     assert not waiter.is_alive()
     assert 2 <= len(calls) <= 5
     assert all(b - a >= 0.3 for a, b in itertools.pairwise(calls))
+
+
+LOCKED_ELSEWHERE = (
+    "import fcntl, os, sys\n"
+    "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT)\n"
+    "try:\n"
+    "    fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+    "except OSError:\n"
+    "    print('held')\n"
+    "else:\n"
+    "    print('free')\n"
+)
+
+
+def legacy_lock_state(cache: Path) -> str:
+    lock = cache / "action-locks" / "legacy-manifests.lock"
+    return subprocess.run(
+        ["python3", "-c", LOCKED_ELSEWHERE, str(lock)], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def generation(cache: Path) -> str:
+    try:
+        return (cache / "action-locks" / "manifests.generation").read_text()
+    except FileNotFoundError:
+        return ""
+
+
+def test_an_older_release_runs_under_the_legacy_manifests_lock_with_the_generation_bumped_around_it(
+    tmp_path: Path,
+) -> None:
+    cache = tmp_path / "cache"
+    (cache / "action-locks").mkdir(parents=True)
+    legacy = runner.LegacyManifests()
+    env = {"HOLBUILD_CACHE": str(cache)}
+
+    newer = legacy.spawn("0.15.53", ["sleep", "60"], env=env)
+    assert generation(cache) == "" and legacy_lock_state(cache) == "free"
+    first = legacy.spawn("0.15.52", ["sleep", "60"], env=env)
+    started = generation(cache)
+    assert started != "" and legacy_lock_state(cache) == "held"
+    second = legacy.spawn("0.14.92", ["sleep", "60"], env=env)
+    assert generation(cache) == started
+    for process in (newer, first):
+        process.kill()
+        process.wait()
+    assert legacy_lock_state(cache) == "held"  # until the last older release exits, whoever reaps it
+    second.kill()
+    second.wait()
+    deadline = time.monotonic() + 10
+    while legacy_lock_state(cache) == "held" and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert legacy_lock_state(cache) == "free"
+    assert generation(cache) not in ("", started)
+
+
+def test_a_cache_sweep_by_an_older_release_runs_under_the_legacy_manifests_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = tmp_path / "cache"
+    executable = tmp_path / "baked" / "v0.15.0" / "bin" / "holbuild"
+    executable.parent.mkdir(parents=True)
+    executable.write_text(
+        "#!/bin/sh\n"
+        f"python3 -c \"$HOLBUILD_LOCKED\" {cache}/action-locks/legacy-manifests.lock > {tmp_path}/state\n"
+        f"cat {cache}/action-locks/manifests.generation > {tmp_path}/generation\n"
+    )
+    executable.chmod(0o755)
+    monkeypatch.setenv("HOLBUILD_CACHE", str(cache))
+    monkeypatch.setenv("HOLBUILD_LOCKED", LOCKED_ELSEWHERE)
+
+    runner.sweep_cache(Releases(str(tmp_path / "built"), "unused", "", None, baked_root=str(tmp_path / "baked")), 200)
+
+    assert (tmp_path / "state").read_text().strip() == "held"
+    assert (tmp_path / "generation").read_text() != ""
+    deadline = time.monotonic() + 10
+    while generation(cache) == (tmp_path / "generation").read_text() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert generation(cache) != (tmp_path / "generation").read_text()

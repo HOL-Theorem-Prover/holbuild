@@ -37,6 +37,7 @@ MIN_SPEC_FILE_RELEASE = (0, 15, 27)
 MIN_LAST_HOST_RELEASE = (0, 15, 32)
 MIN_CHECKOUT_RELEASE = (0, 15, 34)
 MIN_ANSWER_BEFORE_UPLOAD_RELEASE = (0, 15, 41)
+MIN_CONE_RECORD_RELEASE = (0, 15, 53)
 DRAINING = "the worker is draining"
 DEFAULT_MAX_HEAP_MB = 12000
 CACHE_MIN_FREE_GB = 16
@@ -172,6 +173,79 @@ def released(lock: str) -> bool:
     finally:
         os.close(fd)
     return True
+
+
+class LegacyManifests:
+    """Keep cone records unused while a release that replaces manifests without bumping their generation runs.
+
+    The first such process takes a shared lock on the cache's legacy-manifests.lock and bumps the generation; the
+    last one's exit bumps it again before the lock goes. One descriptor per process, since closing any other
+    descriptor of the file would drop the process's lock.
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.running = 0
+        self.fd: int | None = None
+
+    @staticmethod
+    def _bump(locks: str) -> None:
+        fd = os.open(os.path.join(locks, "manifests.lock"), os.O_RDWR | os.O_CREAT, 0o666)
+        try:
+            fcntl.lockf(fd, fcntl.LOCK_EX)
+            with tempfile.NamedTemporaryFile("w", dir=locks, prefix=".generation-", delete=False) as file:
+                file.write(os.urandom(16).hex())
+            os.replace(file.name, os.path.join(locks, "manifests.generation"))
+        finally:
+            os.close(fd)
+
+    def _enter(self, locks: str) -> None:
+        with self.lock:
+            if self.running == 0:
+                os.makedirs(locks, exist_ok=True)
+                fd = os.open(os.path.join(locks, "legacy-manifests.lock"), os.O_RDWR | os.O_CREAT, 0o666)
+                try:
+                    fcntl.lockf(fd, fcntl.LOCK_SH)
+                    self._bump(locks)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                self.fd = fd
+            self.running += 1
+
+    def _leave(self, locks: str) -> None:
+        with self.lock:
+            self.running -= 1
+            if self.running == 0 and self.fd is not None:
+                try:
+                    self._bump(locks)
+                finally:
+                    os.close(self.fd)
+                    self.fd = None
+
+    def _leave_after(self, process: subprocess.Popen[Any], locks: str) -> None:
+        process.wait()
+        self._leave(locks)
+
+    def spawn(
+        self, version: str, command: list[str], *, env: dict[str, str], stdout: int | None = None,
+    ) -> subprocess.Popen[Any]:
+        """Start holbuild in a session of its own."""
+        cache = env.get("HOLBUILD_CACHE")
+        if not cache or tuple(map(int, version.split("."))) >= MIN_CONE_RECORD_RELEASE:
+            return subprocess.Popen(command, env=env, stdout=stdout, start_new_session=True)
+        locks = os.path.join(cache, "action-locks")
+        self._enter(locks)
+        try:
+            process = subprocess.Popen(command, env=env, stdout=stdout, start_new_session=True)
+        except BaseException:
+            self._leave(locks)
+            raise
+        threading.Thread(target=self._leave_after, args=(process, locks), daemon=True).start()
+        return process
+
+
+LEGACY_MANIFESTS = LegacyManifests()
 
 
 class Reaper:
@@ -344,6 +418,8 @@ def exec_action_command(
         command += ["--checkout", checkout]
     if not args.upload_before_result and release >= MIN_ANSWER_BEFORE_UPLOAD_RELEASE:
         command.append("--answer-before-upload")
+    if release >= MIN_CONE_RECORD_RELEASE:
+        command.append("--cone-records")
     for parent in ahead_parents:
         command += ["--ahead-parent", f"{parent['input_key']}:{parent['spec_sha256']}"]
     if ahead_parents and args.ahead_wait_seconds is not None:
@@ -444,14 +520,14 @@ def _start_action(
     heap_mb = effective_max_heap(args, max_heap_mb) or args.max_heap or DEFAULT_MAX_HEAP_MB
     stepped = time.monotonic()
     # A separate session lets the worker stop holbuild's whole process tree.
-    process = subprocess.Popen(
+    process = LEGACY_MANIFESTS.spawn(
+        version,
         exec_action_command(
             args, holbuild, version, spec, result, max_heap_mb, ahead_parents,
             pipeline=claim.get("pipeline", False), last_host=claim.get("last_host", False), spec_file=spec_file,
             checkout=claim.get("checkout"),
         ),
         env=exec_action_env(version=version, discovery_config=releases.discovery_config),
-        start_new_session=True,
     )
     try:
         memory = lease.memory = telemetry.ActionMemory(process, heap_mb + ANON_HEADROOM_MIB, claim["theory"])
@@ -700,7 +776,9 @@ def sweep_cache(releases: Releases, cache_limit_gb: int, cache_min_free_gb: int 
     version, holbuild = release
     command = [holbuild, "exec-action", "--sweep-only", "--cache-limit-gb", str(cache_limit_gb),
                "--cache-min-free-gb", str(cache_min_free_gb)]
-    process = subprocess.Popen(command, env=exec_action_env(version=version), stdout=2, start_new_session=True)
+    process = LEGACY_MANIFESTS.spawn(
+        version, command, env=exec_action_env(version=version), stdout=2,
+    )
     try:
         with releases.drain.interruptible():
             returncode = process.wait(timeout=900)

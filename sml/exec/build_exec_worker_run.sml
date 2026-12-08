@@ -258,6 +258,12 @@ fun write_cone_record cache path generation ({deps_output_key, skipped} : cone_c
    handle e as IO.Io _ => (Base.warn ("cone record not written: " ^ General.exnMessage e); false)
         | e as OS.SysErr _ => (Base.warn ("cone record not written: " ^ General.exnMessage e); false))
 
+(* A record the install contradicted is dropped, and so is every other
+   record of its generation when the manifests didn't move. *)
+fun forget_cone_record cache {path, generation} =
+  (Base.remove_file path;
+   if settled_generation cache = SOME generation then HolbuildCache.with_manifest_mutation cache (fn () => ()) else ())
+
 fun dep_hashes_with dat file stem : dep_hashes =
   {dat = dat (stem ^ ".dat"), files = map (fn suffix => file (stem ^ suffix)) Resident.hashed_suffixes}
 

@@ -22,11 +22,12 @@ server_pid=""
 preload_pid=""
 replace_pid=""
 in_flight_pid=""
+legacy_pid=""
 cleanup() {
   if [[ -d "$tmpdir/preload.pause" ]]; then touch "$tmpdir/preload.pause/release"; fi
   if [[ -d "$tmpdir/cone.pause" ]]; then touch "$tmpdir/cone.pause/release"; fi
   cleanup_pids KILL "$replace_pid"
-  cleanup_pids TERM "$in_flight_pid" "$preload_pid" "$server_pid"
+  cleanup_pids TERM "$in_flight_pid" "$preload_pid" "$server_pid" "$legacy_pid"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -142,7 +143,8 @@ run_spec() {
     link_hol_toolchain_cache "$worker_cache"
   fi
   : > "$request_log"
-  remote_url=$url run_exec_action_worker "$name" "$worker_cache" "$spec" "$PWD" --share-heaps --answer-before-upload
+  remote_url=$url run_exec_action_worker "$name" "$worker_cache" "$spec" "$PWD" --share-heaps --answer-before-upload \
+    --cone-records
 }
 # hydrated NAME LIGHT INSTALLED: the worker's hydrate left LIGHT dependencies
 # uninstalled (full: it installed every one first), and installed INSTALLED.
@@ -506,7 +508,9 @@ expect_exec_action input-back 1 "status=failed" "failure=proof"
 # no dependency's record.  Replacing a manifest, with the same key too, makes
 # the next check walk them again, as does a replacement killed after it
 # changed the host's manifest generation, before or after it replaced the
-# file; a check walking meanwhile records nothing.
+# file; a check walking meanwhile records nothing.  So does a fleet worker
+# running an older release on the cache, and a record the install
+# contradicts.
 export HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0
 write_toml
 coned() {
@@ -598,4 +602,34 @@ cone_check cone-held ""
 kill_replace
 cone_check cone-after-mutation write
 cone_check cone-settled hit
+
+# While an older release runs, the fleet worker holds the legacy lock
+# shared: no check reads or writes a record.
+python3 -c 'import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT)
+fcntl.lockf(fd, fcntl.LOCK_SH)
+open(sys.argv[2], "w").close()
+time.sleep(600)' "$worker_cache/action-locks/legacy-manifests.lock" "$tmpdir/legacy.held" &
+legacy_pid=$!
+wait_for_exec_action_marker "$tmpdir/legacy.held" "$legacy_pid"
+cone_check cone-legacy ""
+kill "$legacy_pid"; wait "$legacy_pid" || true; legacy_pid=""
+cone_check cone-after-legacy hit
+
+# A record the install contradicts fails the check once, as internal, and
+# goes with every other record of its generation: the retry walks.
+record=$(find "$worker_cache/action-locks" -name 'cone-*' -type f)
+[[ $(wc -l <<< "$record") == 1 ]] || { echo "expected one cone record: $record" >&2; exit 1; }
+sed -i "s/^deps-output=.*/deps-output=$(printf '0%.0s' {1..64})/" "$record"
+before=$(generation)
+write_t "ALL_TAC >> ACCEPT_TAC TRUTH" "(* cone-contradicted *)"
+export_spec cone-contradicted ""
+run_spec cone-contradicted keep
+expect_exec_action cone-contradicted 3 "status=failed" "failure=internal"
+coned cone-contradicted hit
+[[ ! -e "$record" ]] || { echo "the contradicted cone record survived" >&2; exit 1; }
+[[ $(generation) != "$before" ]] || { echo "the contradicted record's generation survived" >&2; exit 1; }
+run_spec cone-retried keep
+expect_exec_action cone-retried 0 "status=built"
+coned cone-retried write
 unset HOLBUILD_TEST_DEPS_BUNDLE_BYTES

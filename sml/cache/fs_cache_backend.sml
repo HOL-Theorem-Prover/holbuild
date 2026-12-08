@@ -243,6 +243,8 @@ val manifest_mutex = Mutex.mutex ()
 (* Beside commit.lock: a full flat locks directory must not stop publication. *)
 fun manifest_lock_path cache = Path.concat(action_locks_dir cache, "manifests.lock")
 fun manifest_generation_path cache = Path.concat(action_locks_dir cache, "manifests.generation")
+(* Held shared by a fleet worker while an older release that doesn't bump the generation runs. *)
+fun legacy_manifest_lock_path cache = Path.concat(action_locks_dir cache, "legacy-manifests.lock")
 
 fun manifest_generation cache = read_text (manifest_generation_path cache) handle IO.Io _ => ""
 
@@ -268,7 +270,8 @@ fun with_manifest_mutation cache f =
 
 fun manifests_settled cache =
   Mutex.trylock manifest_mutex andalso
-  (not (Option.isSome (HolbuildFileLock.lock_holder_pid {path = manifest_lock_path cache}))
+  (not (List.exists (fn path => HolbuildFileLock.is_locked {path = path})
+                     [manifest_lock_path cache, legacy_manifest_lock_path cache])
    before Mutex.unlock manifest_mutex)
 
 fun install_manifest cache {old, new} =

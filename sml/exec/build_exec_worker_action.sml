@@ -40,7 +40,7 @@ in
    (--checkout) names the client checkout whose failed-prefix record the
    host keeps (local_record_key). *)
 fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, deps_heap_only, toolchain, ahead_parents, pipeline,
-                 last_host, checkout, answer_before_upload} =
+                 last_host, checkout, answer_before_upload, cone_records} =
   let
     val cancelled = ref false
     val publishing_checkpoints = ref false
@@ -143,7 +143,8 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
        until they are. *)
     val light_records =
       ref (NONE : {records : unit -> Inputs.Resident.t, hints : unit -> Inputs.manifest_hints,
-                   cutoff_inputs : (string * (string -> Inputs.Resident.theory option) list) option} option)
+                   cutoff_inputs : (string * (string -> Inputs.Resident.theory option) list) option,
+                   cone_hit : {path : string, generation : string} option} option)
     (* A light build that passed though HOL found no file it asked for. *)
     exception LightRerun
     (* The analyser's scan of the action's script, started alongside the
@@ -710,7 +711,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
           (#check_only spec orelse (#checkpoint_target spec andalso not (#skip_checkpoints spec) andalso share_heaps))
         (* A cone's cutoff the host recorded: the light hydrate then
            leaves the dependencies' records unread until they are wanted. *)
-        val cone_record = if light_hydrate then Option.map (Run.cone_record_path cache root tc) (#deps_bundle spec) else NONE
+        val cone_record = if cone_records andalso light_hydrate then Option.map (Run.cone_record_path cache root tc) (#deps_bundle spec) else NONE
         val generation = Option.mapPartial (fn _ => Run.settled_generation cache) cone_record
         val known_cone =
           case (cone_record, generation) of
@@ -852,8 +853,13 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                         (cutoff, if !disk_manifest then NONE
                                  else Option.map (fn {deps_key, ...} => (deps_key, snapshots)) cutoff)
                       end)
+              val cone_hit =
+                case (known_cone, cone_record, generation) of
+                    (SOME _, SOME path, SOME settled) => SOME {path = path, generation = settled}
+                  | _ => NONE
               val _ = light_records := Option.map
-                (fn {records, hints} => {records = records, hints = hints, cutoff_inputs = cutoff_inputs}) light
+                (fn {records, hints} =>
+                    {records = records, hints = hints, cutoff_inputs = cutoff_inputs, cone_hit = cone_hit}) light
               (* The action's own entry and the earlier build's are looked up
                  side by side. *)
               val done = ref false
@@ -973,7 +979,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
     and install_light spec tc cutoff =
       case !light_records of
           NONE => ()
-        | SOME {hints, cutoff_inputs, ...} =>
+        | SOME {hints, cutoff_inputs, cone_hit, ...} =>
             let
               val _ = light_records := NONE
               val _ = Inputs.hydrate_steps := []
@@ -1000,7 +1006,9 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
                 end
             in
               if hydrate_phase install then ()
-              else raise Inputs.action_failed Inputs.InternalFailure "the dependencies installed differ from the records the build started from";
+              else (Option.app (Run.forget_cone_record cache) cone_hit;
+                    raise Inputs.action_failed Inputs.InternalFailure
+                            "the dependencies installed differ from the records the build started from");
               cone_modules := NONE;
               Modules.store_missing_modules := NONE
             end
