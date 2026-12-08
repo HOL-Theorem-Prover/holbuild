@@ -14,6 +14,9 @@ depends_on = None
 
 
 def upgrade() -> None:
+    # Both locks first, batches before actions as the coordinator takes them: the foreign key alone would take a
+    # weaker lock on batches that a completion's later write to batches waits on while it holds actions.
+    op.execute(sa.text("LOCK TABLE batches, actions IN ACCESS EXCLUSIVE MODE"))
     op.create_table(
         "batch_blobs",
         sa.Column("batch_id", sa.Uuid(), sa.ForeignKey("batches.id", ondelete="CASCADE"), primary_key=True),

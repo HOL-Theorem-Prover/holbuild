@@ -175,6 +175,10 @@ async def test_inline_payload_schema_upgrades_and_downgrades(
     try:
         batch_id = await submit(http, ["a"])
         await asyncio.to_thread(migrate, remote_exec_engine, "0019")
+        # A rerun after the schema changes committed but the revision wasn't recorded.
+        async with remote_exec_engine.begin() as connection:
+            await connection.execute(sa.text("UPDATE remote_exec_alembic_version SET version_num = '0018'"))
+        await asyncio.to_thread(migrate, remote_exec_engine, "0019")
         assert await version(remote_exec_engine) == "0019"
         display = {"display_failure", "display_log", "display_timings"}
         assert display <= await actions_columns(remote_exec_engine)
