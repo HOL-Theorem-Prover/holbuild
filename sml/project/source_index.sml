@@ -274,27 +274,8 @@ val is_dir = HolbuildFileUtil.is_dir
 fun is_link path = FS.isLink path handle OS.SysErr _ => false
 val is_readable = HolbuildFileUtil.readable
 
-fun glob_match pattern text =
-  let
-    val pn = size pattern
-    val tn = size text
-    fun match p t =
-      if p = pn then t = tn
-      else
-        case String.sub(pattern, p) of
-            #"*" => match (p + 1) t orelse (t < tn andalso match p (t + 1))
-          | #"?" => t < tn andalso match (p + 1) (t + 1)
-          | c => t < tn andalso c = String.sub(text, t) andalso match (p + 1) (t + 1)
-  in
-    match 0 0
-  end
-
-fun glob_excluded exclude_globs rel = List.exists (fn pattern => glob_match pattern rel) exclude_globs
-
-fun path_excluded excludes rel =
-  List.exists (fn path => rel = path orelse String.isPrefix (path ^ "/") rel) excludes
-
-fun excluded excludes exclude_globs rel = path_excluded excludes rel orelse glob_excluded exclude_globs rel
+val glob_match = HolbuildManifestUtil.glob_match
+val excluded = HolbuildManifestUtil.path_matches
 
 fun insert_unique_string (value, values) =
   case values of
@@ -898,13 +879,12 @@ fun group_members sources package group =
     val include_globs = HolbuildProject.group_include_globs group
     val excludes = HolbuildProject.group_excludes group
     val exclude_globs = HolbuildProject.group_exclude_globs group
-    fun matches paths globs rel = excluded paths globs rel
     fun source_member (source : source) =
       let val rel = #relative_path source
       in
         #package source = package_name andalso
-        matches includes include_globs rel andalso
-        not (matches excludes exclude_globs rel)
+        HolbuildManifestUtil.path_matches includes include_globs rel andalso
+        not (HolbuildManifestUtil.path_matches excludes exclude_globs rel)
       end
     val members =
       sort_unique_strings
