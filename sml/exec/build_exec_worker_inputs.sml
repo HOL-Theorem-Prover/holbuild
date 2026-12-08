@@ -62,6 +62,7 @@ type action_spec =
    source : spec_file,
    inputs : spec_file list, libraries : spec_file list,
    deps : {target : string, stem : string, key : string} list,
+   deps_bundle : string option,
    libs : {target : string, stem : string, suffix : string, loads : string list} list,
    orders : {target : string, order : HolbuildBuildPlan.load_order} list,
    loads : Base.theory_load list,
@@ -146,6 +147,8 @@ fun parse_action_spec bundle text : action_spec =
     val loads = ref []
     val outputs = ref ([] : (string * string) list)
     val extra_outputs = ref []
+    val bundles = ref []
+    val inline_deps = ref false
     fun push r x = r := x :: !r
     val key_value = spec_key_value
     fun tokens text = String.tokens (fn c => c = #" ") text
@@ -162,7 +165,7 @@ fun parse_action_spec bundle text : action_spec =
         | _ => false
     fun bundled text = if dep_line text then () else reject_spec ("not a dependency line in deps-bundle: " ^ text)
     fun line text =
-      if dep_line text then () else
+      if dep_line text then inline_deps := true else
       case tokens text of
           ["toolchain", git, rev, kernel] => toolchain := SOME (spec_toolchain text (git, rev, kernel))
         | ["target", t] => target := SOME t
@@ -170,7 +173,7 @@ fun parse_action_spec bundle text : action_spec =
             source := SOME (package, {path = path, sha256 = sha256, size = size})
         | ["file", "input", path, sha256, size] => push inputs {path = path, sha256 = sha256, size = size}
         | ["deps-bundle", hash] =>
-            if sha256_text hash then List.app bundled (KV.lines (bundle hash))
+            if sha256_text hash then (push bundles hash; List.app bundled (KV.lines (bundle hash)))
             else reject_spec "deps-bundle is not a SHA-256"
         | ["output", "extra", decl] => push extra_outputs decl
         | ["output", role, path] => push outputs (role, path)
@@ -221,7 +224,10 @@ fun parse_action_spec bundle text : action_spec =
      input_key = value "input-key", action_text_sha256 = value "action-text-sha256",
      deps_key = value "deps-key", package = package, logical = logical,
      source = source_file, inputs = rev (!inputs), libraries = rev (!libraries),
-     deps = rev (!deps), libs = rev (!libs), orders = rev (!orders), loads = rev (!loads),
+     deps = rev (!deps),
+     (* Only a bundle naming the whole dependency list identifies the cone. *)
+     deps_bundle = (case (!bundles, !inline_deps) of ([hash], false) => SOME hash | _ => NONE),
+     libs = rev (!libs), orders = rev (!orders), loads = rev (!loads),
      outputs = {sig_path = output "sig", sml_path = output "sml", data_path = output "dat"},
      extra_outputs = rev (!extra_outputs),
      proof_steps = required_bool "proof-steps",
@@ -663,8 +669,12 @@ structure Resident = HolbuildActionResident
 val theory_suffixes = [".sig", ".sml", ".dat", ".tr.gz", ".ui", ".uo"]
 
 type manifest_hints = (string, string) Binarymap.dict
-type light_hydration = {records : Resident.t, hints : manifest_hints}
-datatype hydration = Light | Install of manifest_hints | Full
+(* The records of the dependencies a light hydrate left out, and the remote
+   manifests it read for them: read on first use after a LightKnown hydrate. *)
+type light_hydration = {records : unit -> Resident.t, hints : unit -> manifest_hints}
+(* LightKnown: a light hydrate whose caller already knows the cone's cutoff,
+   and starts the given work once the spec's own files are in place. *)
+datatype hydration = Light | LightKnown of unit -> unit | Install of manifest_hints | Full
 
 fun resident_manifests root (spec : spec_deps) (lookups : (string -> Resident.theory option) list) =
   let
@@ -741,7 +751,7 @@ fun remove_resident root (entry as (_, kind)) =
    LIGHT. *)
 fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) direct mode =
   let
-    val light = case mode of Light => true | _ => false
+    val light = case mode of Light => true | LightKnown _ => true | _ => false
     val cache = Cache.cache_root ()
     fun library {path, sha256, ...} = {hash = sha256, dst = Base.in_root root path}
     (* A path listed twice gets its last hash, as fetching in order would
@@ -938,7 +948,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
     (* Kept local copies are trusted by their records here: the install
        (install_light) checks them against the remote's entries, and its
        records against these. *)
-    fun light_deps_now () =
+    fun light_deps_now eager =
       let
         val stale = stale_deps ()
         val records = Resident.empty ()
@@ -997,8 +1007,14 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
           List.app (fn dep as {stem, ...} =>
                       (restorable remove_old dep; Resident.forget resident (Base.in_root root stem)))
                    stale);
-        hydrate_step "hydlight" (fn () => restorable_all record stale);
-        (if !unknown then NONE else SOME records, !hints)
+        if eager then
+          (hydrate_step "hydlight" (fn () => restorable_all record stale);
+           if !unknown then (NONE, !hints)
+           else (SOME {records = fn () => records, hints = fn () => !hints} : light_hydration option, !hints))
+        else
+          let val walked = ref false
+              fun walk () = (if !walked then () else (restorable_all record stale; walked := true); records)
+          in (SOME {records = walk, hints = fn () => !hints}, !hints) end
       end
     fun refresh revalidate wanted =
       hydrate_step "hydstale" (fn () => drop_stale_dep_copies revalidate remote spec wanted) andalso
@@ -1083,13 +1099,14 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
     if light then hydrate_step "hydconflict" clear_conflicts else prune ();
     write_files ();
     let
-      val (records, hints) =
+      val (light_records, hints) =
         case mode of
-            Light => hydrate_step "hyddeps" light_deps_now
+            Light => hydrate_step "hyddeps" (fn () => light_deps_now true)
+          | LightKnown files_written => (files_written (); hydrate_step "hyddeps" (fn () => light_deps_now false))
           | Install hints => (NONE, hints)
           | Full => (NONE, Binarymap.mkDict String.compare)
     in
-    if Option.isSome records then () else
+    if Option.isSome light_records then () else
     (* The prune may remove an earlier entry that shared a path the files
        were just written to. *)
     ((if light then (prune (); write_files ()) else ());
@@ -1112,7 +1129,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
     Option.app (fn seen =>
         if !(#recomputes seen) = 0 then ()
         else hydrate_step "hydstatsave" (fn () => HolbuildStatCache.flush seen handle _ => ())) (!stats);
-    Option.map (fn records => {records = records, hints = hints} : light_hydration) records
+    light_records
     end
   end
 

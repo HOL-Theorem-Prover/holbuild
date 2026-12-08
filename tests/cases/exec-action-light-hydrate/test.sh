@@ -20,9 +20,14 @@ source "$SCRIPT_DIR/../../lib/exec_action.sh"
 tmpdir=$(make_temp_dir)
 server_pid=""
 preload_pid=""
+replace_pid=""
+writer_pid=""
+legacy_pid=""
 cleanup() {
   if [[ -d "$tmpdir/preload.pause" ]]; then touch "$tmpdir/preload.pause/release"; fi
-  cleanup_pids TERM "$preload_pid" "$server_pid"
+  if [[ -d "$tmpdir/cone.pause" ]]; then touch "$tmpdir/cone.pause/release"; fi
+  cleanup_pids KILL "$replace_pid"
+  cleanup_pids TERM "$writer_pid" "$preload_pid" "$server_pid" "$legacy_pid"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -138,7 +143,8 @@ run_spec() {
     link_hol_toolchain_cache "$worker_cache"
   fi
   : > "$request_log"
-  remote_url=$url run_exec_action_worker "$name" "$worker_cache" "$spec" "$PWD" --share-heaps --answer-before-upload
+  remote_url=$url run_exec_action_worker "$name" "$worker_cache" "$spec" "$PWD" --share-heaps --answer-before-upload \
+    --cone-records
 }
 # hydrated NAME LIGHT INSTALLED: the worker's hydrate left LIGHT dependencies
 # uninstalled (full: it installed every one first), and installed INSTALLED.
@@ -496,3 +502,185 @@ write_toml
 printf 'extra_inputs = ["data/x"]\n' >> "$project/holproject.toml"
 worker input-back keep
 expect_exec_action input-back 1 "status=failed" "failure=proof"
+
+# A check of a theory on a bundled dependency list records its cone's cutoff
+# on the host, from the host's own manifests, and the next check there reads
+# no dependency's record.  Replacing a manifest, with the same key too, makes
+# the next check walk them again, as does a replacement killed after it
+# changed the host's manifest generation, before or after it replaced the
+# file; a check walking meanwhile records nothing.  So does a fleet worker
+# running an older release on the cache, and a record the install
+# contradicts.
+export HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0
+write_toml
+coned() {
+  local got
+  got=$(exec_action_phases "$1" | sed -n 's/^cone\(hit\|write\):1$/\1/p' | paste -sd,)
+  [[ "$got" == "$2" ]] ||
+    { echo "worker $1 cone record: '$got', wanted '$2'" >&2; cat "$tmpdir/$1.result" "$tmpdir/$1.log" >&2; exit 1; }
+}
+cone_check() {
+  write_t "ALL_TAC >> FAIL_TAC \"$1\""
+  export_spec "$1" ""
+  run_spec "$1" keep
+  expect_exec_action "$1" 1 "status=failed" "failure=proof"
+  require_grep "$1" "$tmpdir/$1.log"
+  coned "$1" "$2"
+}
+cat > "$tmpdir/replace.sml" <<'SML'
+val _ = OS.FileSys.chDir (valOf (OS.Process.getEnv "HOLBUILD_ROOT"));
+use "sml/holbuild-script.sml";
+val cache = valOf (OS.Process.getEnv "HOLBUILD_CACHE");
+val key = valOf (OS.Process.getEnv "REPLACE_KEY");
+val _ = HolbuildCache.write_action cache {key = key, text = HolbuildFileUtil.read_text (HolbuildCache.action_manifest cache key)};
+val _ = OS.Process.exit OS.Process.success;
+SML
+generation() { cat "$worker_cache/action-locks/manifests.generation" 2>/dev/null || true; }
+# replace_c [GATE]: replaces C's manifest on the worker with its own text;
+# with GATE, the replacement stops there and is killed.
+replace_c() {
+  local before inode
+  before=$(generation)
+  inode=$(stat -c %i "$worker_cache/actions/$c_key/manifest")
+  if [[ -z ${1:-} ]]; then
+    HOLBUILD_CACHE=$worker_cache REPLACE_KEY=$c_key "${HOLBUILD_POLY:-poly}" --script "$tmpdir/replace.sml" \
+      > "$tmpdir/replace.out" 2>&1 || { cat "$tmpdir/replace.out" >&2; exit 1; }
+    return
+  fi
+  rm -f "$tmpdir/replace.gate"
+  mkfifo "$tmpdir/replace.gate"
+  env "$1=$tmpdir/replace.gate" HOLBUILD_CACHE=$worker_cache REPLACE_KEY=$c_key \
+    "${HOLBUILD_POLY:-poly}" --script "$tmpdir/replace.sml" > "$tmpdir/replace.out" 2>&1 &
+  replace_pid=$!
+  for _ in {1..1200}; do
+    if [[ $(generation) != "$before" ]] &&
+       { [[ $1 == HOLBUILD_TEST_MANIFEST_BUMPED_GATE ]] ||
+         [[ $(stat -c %i "$worker_cache/actions/$c_key/manifest") != "$inode" ]]; }; then
+      break
+    fi
+    kill -0 "$replace_pid" 2>/dev/null || { cat "$tmpdir/replace.out" >&2; exit 1; }
+    sleep 0.1
+  done
+  [[ $(generation) != "$before" ]] || { echo "the replacement did not change the generation" >&2; exit 1; }
+  [[ $1 == HOLBUILD_TEST_MANIFEST_BUMPED_GATE ||
+     $(stat -c %i "$worker_cache/actions/$c_key/manifest") != "$inode" ]] ||
+    { echo "the replacement did not replace the manifest" >&2; exit 1; }
+}
+kill_replace() { kill -9 "$replace_pid"; wait "$replace_pid" || true; replace_pid=""; }
+# A check that walks, paused before it would write its record.
+pause_writer() {
+  replace_c
+  mkdir "$tmpdir/cone.pause"
+  write_t "ALL_TAC >> FAIL_TAC \"$1\""
+  export_spec "$1" ""
+  (HOLBUILD_TEST_CONE_WRITE_PAUSE=$tmpdir/cone.pause run_spec "$1" keep; echo "$worker_status" > "$tmpdir/$1.status") &
+  writer_pid=$!
+  wait_for_exec_action_marker "$tmpdir/cone.pause/reached" "$writer_pid"
+}
+# Releases the paused check, which records nothing.
+release_writer() {
+  touch "$tmpdir/cone.pause/release"
+  wait "$writer_pid"
+  rm -rf "$tmpdir/cone.pause"
+  worker_status=$(cat "$tmpdir/$1.status")
+  expect_exec_action "$1" 1 "status=failed" "failure=proof"
+  coned "$1" ""
+}
+
+# A passing check installs the dependencies, whose manifests the worker
+# then holds.
+write_t "ALL_TAC >> ACCEPT_TAC TRUTH" "(* cone-install *)"
+worker cone-install
+expect_exec_action cone-install 0 "status=built"
+coned cone-install ""
+cone_check cone-walk write
+cone_check cone-hit hit
+replace_c
+cone_check cone-replaced write
+cone_check cone-hit-again hit
+
+# Killed after the generation changed: a check that walked before records
+# nothing.
+pause_writer cone-in-flight
+replace_c HOLBUILD_TEST_MANIFEST_BUMPED_GATE
+kill_replace
+release_writer cone-in-flight
+cone_check cone-after-bump write
+
+# Killed after it replaced the file: a check that walked before records
+# nothing, and a check while the lock is held neither reads nor writes one.
+pause_writer cone-in-flight-mutated
+replace_c HOLBUILD_TEST_MANIFEST_MUTATED_GATE
+kill_replace
+release_writer cone-in-flight-mutated
+replace_c HOLBUILD_TEST_MANIFEST_MUTATED_GATE
+cone_check cone-held ""
+kill_replace
+cone_check cone-after-mutation write
+cone_check cone-settled hit
+
+# While an older release runs, the fleet worker holds the legacy lock
+# shared: no check reads or writes a record.
+python3 -c 'import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT)
+fcntl.lockf(fd, fcntl.LOCK_SH)
+open(sys.argv[2], "w").close()
+time.sleep(600)' "$worker_cache/action-locks/legacy-manifests.lock" "$tmpdir/legacy.held" &
+legacy_pid=$!
+wait_for_exec_action_marker "$tmpdir/legacy.held" "$legacy_pid"
+cone_check cone-legacy ""
+kill "$legacy_pid"; wait "$legacy_pid" || true; legacy_pid=""
+cone_check cone-after-legacy hit
+
+# A record the install contradicts fails the check once, as internal, and
+# goes with every other record of its generation: the retry walks.
+record=$(find "$worker_cache/action-locks" -name 'cone-*' -type f)
+[[ $(wc -l <<< "$record") == 1 ]] || { echo "expected one cone record: $record" >&2; exit 1; }
+sed -i "s/^deps-output=.*/deps-output=$(printf '0%.0s' {1..64})/" "$record"
+before=$(generation)
+write_t "ALL_TAC >> ACCEPT_TAC TRUTH" "(* cone-contradicted *)"
+export_spec cone-contradicted ""
+run_spec cone-contradicted keep
+expect_exec_action cone-contradicted 3 "status=failed" "failure=internal"
+coned cone-contradicted hit
+[[ ! -e "$record" ]] || { echo "the contradicted cone record survived" >&2; exit 1; }
+[[ $(generation) != "$before" ]] || { echo "the contradicted record's generation survived" >&2; exit 1; }
+run_spec cone-retried keep
+expect_exec_action cone-retried 0 "status=built"
+coned cone-retried write
+
+# A passing check-only run installs nothing, so a record it took is checked
+# against the dependencies' records instead: one they contradict fails the
+# run as internal, and the record goes.
+write_t "ALL_TAC >> ACCEPT_TAC TRUTH" "(* cone-check-only *)"
+export_spec cone-check-only "" --check-only
+run_spec cone-check-only keep
+expect_exec_action cone-check-only 0 "status=built"
+coned cone-check-only hit
+# The host's record of C's resident copy, not the cone record, changes,
+# so the record's saved state still restores.
+record=$(find "$worker_cache/action-locks" -name 'cone-*' -type f)
+sig=$(sed -n 's/^blob sig //p' "$worker_cache/actions/$c_key/manifest")
+grep -q "$sig" "$worker_cache/action-resident" || { echo "C's resident record has no $sig" >&2; exit 1; }
+cp "$worker_cache/action-resident" "$tmpdir/action-resident"
+sed -i "s/$sig/$(printf '0%.0s' {1..64})/" "$worker_cache/action-resident"
+write_t "ALL_TAC >> ACCEPT_TAC TRUTH" "(* cone-check-only-contradicted *)"
+export_spec cone-check-only-contradicted "" --check-only
+run_spec cone-check-only-contradicted keep
+expect_exec_action cone-check-only-contradicted 3 "status=failed" "failure=internal"
+coned cone-check-only-contradicted hit
+[[ ! -e "$record" ]] || { echo "the contradicted cone record survived a check-only run" >&2; exit 1; }
+cp "$tmpdir/action-resident" "$worker_cache/action-resident"
+
+# A host that can't start a generation, here for a lock it can't take,
+# walks; once it can, the next check starts one and writes.
+locks=$worker_cache/action-locks
+rm "$locks/manifests.generation"
+mv "$locks/manifests.lock" "$tmpdir/manifests.lock"
+mkdir "$locks/manifests.lock"
+cone_check cone-no-generation ""
+rmdir "$locks/manifests.lock"
+mv "$tmpdir/manifests.lock" "$locks/manifests.lock"
+cone_check cone-generation-started write
+[[ -n $(generation) ]] || { echo "no generation was started" >&2; exit 1; }
+unset HOLBUILD_TEST_DEPS_BUNDLE_BYTES

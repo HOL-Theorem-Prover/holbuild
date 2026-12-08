@@ -275,7 +275,7 @@ fun command_text "build" =
     \  holbuild --remote-cache URL [GLOBAL OPTIONS] exec-action SPEC-SHA256\n\
     \      --cache-limit-gb N [--cache-reserve-gb N] [--cache-min-free-gb N]\n\
     \      [--share-heaps | --share-deps-heap] [--pipeline] [--last-host] [--checkout ID]\n\
-    \      [--answer-before-upload]\n\
+    \      [--answer-before-upload] [--cone-records]\n\
     \      [--result FILE] [--spec-file FILE]\n\
     \      [--ahead-parent INPUT_KEY:SPEC-SHA256 ... [--ahead-wait-seconds N]]\n\
     \  holbuild [GLOBAL OPTIONS] exec-action --sweep-only\n\
@@ -327,6 +327,10 @@ fun command_text "build" =
     \                     host store and record, writes its result with\n\
     \                     publication=pending, and only then uploads it. With\n\
     \                     --result FILE, FILE.published then says ok or failed.\n\
+    \--cone-records       Keep and use the host's per-cone records of a light\n\
+    \                     check's dependency cutoff. Only for a worker that\n\
+    \                     holds CACHE/action-locks/legacy-manifests.lock while\n\
+    \                     an older release runs on the cache.\n\
     \--spec-file FILE     Take the spec from FILE instead of fetching it; refuse\n\
     \                     it (exit status 4) unless it hashes to SPEC-SHA256.\n\
     \--ahead-parent INPUT_KEY:SPEC-SHA256\n\

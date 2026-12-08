@@ -132,19 +132,18 @@ fun load_id (Base.LoadTheory name) = "theory " ^ name
   | load_id (Base.LoadLibrary name) = "library " ^ name
   | load_id (Base.LoadObject stem) = "object " ^ stem
 
-(* The context omits preloads skipped by HOL. Following manifests requires
-   the dependencies' own manifests. *)
+(* What early cutoff takes from the dependencies' outputs, the same for every
+   edit of the theory on them: their key, and the preloads HOL skips
+   (skipped_preloads), by load_id. *)
+type cone_cutoff = {deps_output_key : string, skipped : string list}
+
 (* A dependency's .dat by the hash its children record. *)
 type dep_hashes = {dat : string, files : string list}
 
-fun spec_early_cutoff_with {dep_hashes : string -> dep_hashes, skip_loaded} root (spec : WorkerInputs.action_spec)
-    : early_cutoff option =
+(* Following manifests requires the dependencies' own manifests. *)
+fun cone_cutoff {dep_hashes : string -> dep_hashes, skip_loaded} root (spec : WorkerInputs.action_spec)
+    : cone_cutoff =
   let
-    (* Empty lines and a trailing newline are part of the self key. *)
-    val text_lines = String.fields (fn c => c = #"\n") (#action_text spec)
-    val self_key =
-      HolbuildHash.string_sha256
-        (KV.join ("holbuild-remote-self-input-v1" :: map unkeyed_dep_line text_lines))
     val stems = map (fn {stem, ...} => Base.in_root root stem) (#deps spec)
     val hashes = map dep_hashes stems
     fun line (path, hash) = "theory-file " ^ path ^ " " ^ hash
@@ -158,12 +157,24 @@ fun spec_early_cutoff_with {dep_hashes : string -> dep_hashes, skip_loaded} root
     val lib_lines =
       map (fn {target, stem, suffix, loads} => String.concatWith " " ("lib" :: target :: stem :: suffix :: loads))
           (#libs spec)
-    val deps_output_key =
+  in
+    {deps_output_key =
+       HolbuildHash.string_sha256
+         (KV.render ("holbuild-remote-deps-output-v1" :: theory_lines @ library_lines @ lib_lines)),
+     skipped = map load_id (skipped_preloads skip_loaded root spec)}
+  end
+
+(* The context omits preloads skipped by HOL. *)
+fun early_cutoff_of (spec : WorkerInputs.action_spec) ({deps_output_key, skipped} : cone_cutoff) : early_cutoff =
+  let
+    (* Empty lines and a trailing newline are part of the self key. *)
+    val text_lines = String.fields (fn c => c = #"\n") (#action_text spec)
+    val self_key =
       HolbuildHash.string_sha256
-        (KV.render ("holbuild-remote-deps-output-v1" :: theory_lines @ library_lines @ lib_lines))
-    val skipped = skipped_preloads skip_loaded root spec
+        (KV.join ("holbuild-remote-self-input-v1" :: map unkeyed_dep_line text_lines))
     val empty_set = Binaryset.empty String.compare
-    val skipped_loads = Binaryset.addList (empty_set, map load_id skipped)
+    val skipped_loads = Binaryset.addList (empty_set, skipped)
+    val skipped = List.filter (fn load => Binaryset.member (skipped_loads, load_id load)) (#loads spec)
     fun collect (Base.LoadTheory name, (stems, lines)) = (stems, Binaryset.add (lines, "dep=HOL:" ^ name))
       | collect (Base.LoadLibrary name, (stems, lines)) = (stems, Binaryset.add (lines, "dep=HOLLIB:" ^ name))
       | collect (Base.LoadObject stem, (stems, lines)) = (Binaryset.add (stems, stem), lines)
@@ -179,19 +190,95 @@ fun spec_early_cutoff_with {dep_hashes : string -> dep_hashes, skip_loaded} root
       List.filter (fn line => not (Binaryset.member (skipped_lines, line)))
         (map unkeyed_dep_line (List.filter (String.isPrefix "dep=") text_lines))
   in
-    SOME {pair_key =
-            HolbuildHash.string_sha256
-              (KV.render [early_cutoff_header, "self=" ^ self_key, "deps-output=" ^ deps_output_key]),
-          deps_output_key = deps_output_key,
-          deps_key =
-            HolbuildHash.string_sha256
-              (KV.render
-                 (["holbuild-remote-dependency-context-v2",
-                   "toolchain=" ^ WorkerInputs.action_text_value spec "toolchain",
-                   "deps-output=" ^ deps_output_key] @ dep_lines)),
-          loads = List.filter (fn load => not (Binaryset.member (skipped_loads, load_id load))) (#loads spec)}
+    {pair_key =
+       HolbuildHash.string_sha256
+         (KV.render [early_cutoff_header, "self=" ^ self_key, "deps-output=" ^ deps_output_key]),
+     deps_output_key = deps_output_key,
+     deps_key =
+       HolbuildHash.string_sha256
+         (KV.render
+            (["holbuild-remote-dependency-context-v2",
+              "toolchain=" ^ WorkerInputs.action_text_value spec "toolchain",
+              "deps-output=" ^ deps_output_key] @ dep_lines)),
+     loads = List.filter (fn load => not (Binaryset.member (skipped_loads, load_id load))) (#loads spec)}
   end
-  handle e => (Base.warn ("no early cutoff: " ^ General.exnMessage e); NONE)
+
+fun no_early_cutoff e = (Base.warn ("no early cutoff: " ^ General.exnMessage e); NONE)
+fun spec_cone_cutoff args root spec = SOME (cone_cutoff args root spec) handle e => no_early_cutoff e
+fun known_early_cutoff spec cone = SOME (early_cutoff_of spec cone) handle e => no_early_cutoff e
+fun spec_early_cutoff_with args root spec : early_cutoff option =
+  Option.mapPartial (known_early_cutoff spec) (spec_cone_cutoff args root spec)
+
+(* A cone's cutoff on this host, for the dependency bundle, action root and
+   exact toolchain it was computed for, from the host's manifests at the
+   generation it names.  It stands only while that is still the generation
+   and no manifest mutation runs (HolbuildCache.with_manifest_mutation). *)
+val cone_record_header = "holbuild-cone-record-v1"
+
+(* In the action locks' shards, whose GC drops stale ones. *)
+fun cone_record_path cache root tc bundle =
+  let
+    val hash = HolbuildHash.string_sha256
+      (KV.render [cone_record_header, "deps=" ^ bundle, "root=" ^ root, "toolchain=" ^ Base.exact_toolchain_key tc])
+  in
+    Path.concat (Path.concat (HolbuildCache.action_locks_dir cache, String.substring (hash, 0, 2)), "cone-" ^ hash)
+  end
+
+fun settled_generation cache =
+  case HolbuildCache.manifest_generation cache of
+      NONE => NONE
+    | generation =>
+        if HolbuildCache.manifests_settled cache andalso HolbuildCache.manifest_generation cache = generation
+        then generation else NONE
+
+(* A host with none (a fresh cache, or a bump short of space) starts one. *)
+fun cone_generation cache =
+  case settled_generation cache of
+      NONE =>
+        if isSome (HolbuildCache.manifest_generation cache) then NONE
+        else
+          ((HolbuildCache.with_manifest_mutation cache (fn () => ());
+            settled_generation cache)
+           handle e as IO.Io _ => (Base.warn ("no cone generation: " ^ General.exnMessage e); NONE)
+                | e as OS.SysErr _ => (Base.warn ("no cone generation: " ^ General.exnMessage e); NONE)
+                | HolbuildFileLock.Error message => (Base.warn ("no cone generation: " ^ message); NONE))
+    | settled => settled
+
+fun parse_cone_record generation text : cone_cutoff option =
+  case KV.lines text of
+      header :: recorded :: output :: skips =>
+        let val skipped = map (KV.value "skip") skips
+        in
+          if header <> cone_record_header orelse recorded <> "generation=" ^ generation orelse
+             List.exists (not o Option.isSome) skipped
+          then NONE
+          else Option.map (fn key => {deps_output_key = key, skipped = map valOf skipped}) (KV.value "deps-output" output)
+        end
+    | _ => NONE
+
+(* GENERATION is cone_generation's, read before. *)
+fun read_cone_record cache path generation : cone_cutoff option =
+  case (parse_cone_record generation (Base.read_text path) handle IO.Io _ => NONE) of
+      NONE => NONE
+    | found => if settled_generation cache = SOME generation then found else NONE
+
+(* Written only if the manifests stayed settled at GENERATION, read before
+   the cutoff was computed; a failed write leaves the next action to walk. *)
+fun write_cone_record cache path generation ({deps_output_key, skipped} : cone_cutoff) =
+  settled_generation cache = SOME generation andalso
+  ((HolbuildFileUtil.ensure_parent path;
+    HolbuildFileUtil.write_text_atomic path
+      (KV.render ([cone_record_header, "generation=" ^ generation, "deps-output=" ^ deps_output_key] @
+                  map (fn load => "skip=" ^ load) skipped));
+    true)
+   handle e as IO.Io _ => (Base.warn ("cone record not written: " ^ General.exnMessage e); false)
+        | e as OS.SysErr _ => (Base.warn ("cone record not written: " ^ General.exnMessage e); false))
+
+(* A record the install contradicted is dropped, and so is every other
+   record of its generation when the manifests didn't move. *)
+fun forget_cone_record cache {path, generation} =
+  (Base.remove_file path;
+   if settled_generation cache = SOME generation then HolbuildCache.with_manifest_mutation cache (fn () => ()) else ())
 
 fun dep_hashes_with dat file stem : dep_hashes =
   {dat = dat (stem ^ ".dat"), files = map (fn suffix => file (stem ^ suffix)) Resident.hashed_suffixes}

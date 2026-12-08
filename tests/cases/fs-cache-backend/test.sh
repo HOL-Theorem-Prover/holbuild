@@ -57,6 +57,21 @@ val _ = assert "filesystem publication did not refresh a reused blob" refreshed;
 val _ = assert "action referencing a missing blob replaced the resident manifest"
   (refused andalso HolbuildFSCacheBackend.get_action cache probe_key = SOME "resident\n");
 
+(* Only replacing or dropping a manifest changes the host's generation. *)
+val generation = HolbuildFSCacheBackend.manifest_generation;
+val initial = generation cache;
+val _ = HolbuildFSCacheBackend.write_action cache {key = "generation", text = "first\n"};
+val first = generation cache;
+val _ = HolbuildFSCacheBackend.write_action cache {key = "generation", text = "first\n"};
+val replaced = generation cache;
+val _ = HolbuildFSCacheBackend.remove_action cache "generation";
+val dropped = generation cache;
+val _ = assert "a fresh cache had a generation" (initial = NONE);
+val _ = assert "a first manifest write changed the generation" (first = initial);
+val _ = assert "a manifest replacement kept the generation" (isSome replaced);
+val _ = assert "a manifest drop kept the generation" (dropped <> replaced);
+val _ = assert "manifests stayed unsettled after a mutation" (HolbuildFSCacheBackend.manifests_settled cache);
+
 (* A fetch result is trusted by generic cache transfer callers, so a corrupt
    content-addressed source must not be reported as Hit. *)
 val _ = write_text (HolbuildFSCacheBackend.blob_path cache hash) "corrupt\n";
@@ -276,6 +291,25 @@ PATH="$tmpdir/no-sha:$tmpdir/bin:$PATH" FS_CACHE_BACKEND_TEST_TMP="$tmpdir/fallb
   exit 1
 }
 grep -q "filesystem cache backend tests passed" "$tmpdir/fallback.log"
+
+# With no space for a new generation, a manifest drop still goes ahead and
+# takes the old generation with it.
+full=$tmpdir/full-disk
+mkdir -p "$full/actions/full" "$full/action-locks"
+echo manifest > "$full/actions/full/manifest"
+echo token > "$full/action-locks/manifests.generation"
+: > "$full/action-locks/manifests.lock"
+cat > "$tmpdir/full-disk.sml" <<'SML'
+val _ = OS.FileSys.chDir (valOf (OS.Process.getEnv "HOLBUILD_ROOT"));
+use "sml/holbuild-script.sml";
+val _ = HolbuildFSCacheBackend.remove_action (HolbuildFSCacheBackend.filesystem (valOf (OS.Process.getEnv "FULL_DISK_CACHE"))) "full"
+  handle e => (TextIO.output (TextIO.stdErr, General.exnMessage e ^ "\n"); OS.Process.exit OS.Process.failure);
+val _ = OS.Process.exit OS.Process.success;
+SML
+(ulimit -f 0; trap '' XFSZ; FULL_DISK_CACHE=$full exec "${HOLBUILD_POLY:-poly}" --script "$tmpdir/full-disk.sml") 2>&1 |
+  cat > "$tmpdir/full-disk.log" || { cat "$tmpdir/full-disk.log" >&2; exit 1; }
+[[ ! -e "$full/actions/full/manifest" ]] || { echo "a full disk kept the dropped manifest" >&2; exit 1; }
+[[ ! -e "$full/action-locks/manifests.generation" ]] || { echo "a full disk kept the old generation" >&2; exit 1; }
 
 if [[ -s "$tmpdir/cp.log" ]]; then
   echo "the fetch started cp:" >&2

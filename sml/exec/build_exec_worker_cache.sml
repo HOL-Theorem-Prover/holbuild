@@ -92,7 +92,7 @@ fun local_cache_families_at cache action_scan_start scanned_at =
           else
             Option.map
               (fn freed => freed + evict_blobs (List.concat (map release (Redblackset.listItems blobs))))
-              (evict_path HolbuildRemoveTree.remove dir)
+              (HolbuildCache.with_manifest_mutation cache (fn () => evict_path HolbuildRemoveTree.remove dir))
         fun evict () =
           (* An in-place refresh in the same timestamp tick may keep its stamp. *)
           if mtime_ns >= action_cutoff_ns then NONE

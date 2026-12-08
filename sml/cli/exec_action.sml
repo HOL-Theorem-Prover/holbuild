@@ -13,10 +13,12 @@ fun run error_message maxheap jobs args =
     val pipeline = ref false
     val last_host = ref false
     val answer_before_upload = ref false
+    val cone_records = ref false
     val deps_heap_only = ref false
     val args = split_switches
       [("--sweep-only", sweep_only), ("--pipeline", pipeline), ("--last-host", last_host),
-       ("--answer-before-upload", answer_before_upload), ("--share-deps-heap", deps_heap_only)] args
+       ("--answer-before-upload", answer_before_upload), ("--share-deps-heap", deps_heap_only),
+       ("--cone-records", cone_records)] args
     val ahead_parents = ref []
     val checkout = ref (NONE : string option)
     fun add_ahead_parent text =
@@ -98,7 +100,8 @@ fun run error_message maxheap jobs args =
          {spec_sha256 = spec, spec_file = !spec_file, result_file = !result, cache_cap = cache_cap, share_heaps = !share,
           deps_heap_only = !deps_heap_only,
           toolchain = toolchain, ahead_parents = rev (!ahead_parents), pipeline = !pipeline,
-          last_host = !last_host, checkout = !checkout, answer_before_upload = !answer_before_upload})
+          last_host = !last_host, checkout = !checkout, answer_before_upload = !answer_before_upload,
+          cone_records = !cone_records})
       handle e =>
         (HolbuildStatus.message_stderr
            ("holbuild: exec-action failed: " ^

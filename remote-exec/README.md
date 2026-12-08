@@ -910,6 +910,31 @@ whose `detail` says why, which fails the batch, and the client builds locally. A
 reuses a release's version number is refused by `exec-action` itself, since
 its runtime sources differ.
 
+Releases 0.15.53 and later can keep a per-cone record of a light check's
+dependency cutoff in the shared cache (`exec-action --cone-records`), checked
+against a manifest generation that their manifest replacements and evictions
+change. The worker passes the flag only with `REMOTE_EXEC_CONE_RECORDS=1`
+(or `--cone-records`), off by default: a worker image without the guard below
+changes manifests unseen through older releases, so set the variable only once
+every worker sharing a host's cache runs a guarded image, and unset it before
+rolling back to one without the guard. Use the variable rather than the flag,
+which an older image would refuse.
+
+The guard is always on. While a release older than 0.15.53 runs (an action,
+or the cache sweep), the worker holds
+`<HOLBUILD_CACHE>/action-locks/legacy-manifests.lock` shared, so no record
+is read or written meanwhile, and changes the generation as the first one
+starts and after the last one exits. The worker also changes the generation as it starts, since one without
+this guard may have run older releases on the cache. A change that fails, say
+on a full disk, keeps the lock held and records off until a retry before a
+later action succeeds; with no space for a new token it removes the old one
+instead, which leaves records off until a check starts a fresh one. An older
+release isn't started while the lock can't be held or the generation can't be
+changed: its action fails, and its sweep is skipped. The lock is held until
+the older release's whole session has exited. The worker, not the older
+release, holds the lock, so the guard relies on the worker's children dying
+with it, as they do in the image, whose init exits with the worker.
+
 ### Scale-in protection
 
 A scaler that removes idle workers mustn't stop one in the middle of an

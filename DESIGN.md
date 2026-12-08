@@ -848,6 +848,36 @@ every `load` or `qload` that finds no file, a quiet one too (for which HOL
 writes nothing), and the log scan, a chunk at a time, takes a message for a
 line's start only after a line break.
 
+A spec whose dependency list comes as one blob (`deps-bundle`) lets the next
+check on that list skip reading the dependencies' records. When a light
+hydrate's early-cutoff inputs (the dependency-output hash and the preloads HOL
+skips) came from manifests the host's cache holds, the worker records them with
+the host's manifest generation, under a name keyed by the bundle, the action
+root and the exact toolchain (`action-locks/<xx>/cone-<hash>`; GC drops stale
+ones as it does action locks). Replacing, dropping or evicting a manifest
+changes that generation first, under `action-locks/manifests.lock` (or,
+with no space for a new one, removes it: a host with none uses no record
+until a check starts a fresh one); a first
+write changes nothing, as no record rests on a manifest that wasn't there. GC
+moves a stale action's directory out of `actions/` under that lock, so its
+batched removal can't take a manifest written at the key later. A worker
+takes a record only while that lock is free and the generation is the
+recorded one, before and after reading it, and writes one only if the
+generation it read before the hydrate is still current, the lock free (phases
+`conehit`, `conewrite`). Free means no other process holds
+`manifests.lock` or `legacy-manifests.lock`, which the fleet worker holds while
+a release older than the records changes manifests (`--cone-records` turns
+records on; the fleet worker passes it once its operator sets
+`REMOTE_EXEC_CONE_RECORDS=1`, and changes the generation as it starts).
+On a hit the saved state starts loading once the spec's own files are in
+place, and the hydrate still removes outdated copies, but reads a
+dependency's record only when a later step asks for one,
+and the install recomputes the context key from the installed files (a
+passing check-only run, which installs nothing, from the dependencies'
+records); a record that key contradicts fails the check as internal and is
+removed, and when the generation didn't move it changes, so no other record
+of it is used again.
+
 ## Global cache
 
 The global cache is optional and immutable:
@@ -858,7 +888,9 @@ The global cache is optional and immutable:
   blobs/<content-hash>
   tmp/
   locks/                    gc.lock, GC bookkeeping
-  action-locks/<xx>/<action-key>.lock
+  action-locks/<xx>/<action-key>.lock, <xx>/cone-<hash> records
+  action-locks/             commit.lock, manifests.lock, manifests.generation,
+                            legacy-manifests.lock
 ```
 
 Cache lookup happens only after resolution and action-key computation.

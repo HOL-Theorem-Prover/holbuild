@@ -325,7 +325,7 @@ Sweep the worker cache only, as
 .B \-\-sweep\-only
 below says, and run no action.
 .TP
-.B exec\-action \fISPEC\-SHA256\fR \fB\-\-cache\-limit\-gb \fIN\fR [\fB\-\-cache\-reserve\-gb \fIN\fR] [\fB\-\-cache\-min\-free\-gb \fIN\fR] [\fB\-\-share\-heaps\fR | \fB\-\-share\-deps\-heap\fR] [\fB\-\-pipeline\fR] [\fB\-\-last\-host\fR] [\fB\-\-checkout \fIID\fR] [\fB\-\-answer\-before\-upload\fR] [\fB\-\-result \fIFILE\fR] [\fB\-\-spec\-file \fIFILE\fR] [\fB\-\-ahead\-parent \fIINPUT_KEY\fB:\fISPEC\-SHA256\fR ... [\fB\-\-ahead\-wait\-seconds \fIN\fR]]
+.B exec\-action \fISPEC\-SHA256\fR \fB\-\-cache\-limit\-gb \fIN\fR [\fB\-\-cache\-reserve\-gb \fIN\fR] [\fB\-\-cache\-min\-free\-gb \fIN\fR] [\fB\-\-share\-heaps\fR | \fB\-\-share\-deps\-heap\fR] [\fB\-\-pipeline\fR] [\fB\-\-last\-host\fR] [\fB\-\-checkout \fIID\fR] [\fB\-\-answer\-before\-upload\fR] [\fB\-\-cone\-records\fR] [\fB\-\-result \fIFILE\fR] [\fB\-\-spec\-file \fIFILE\fR] [\fB\-\-ahead\-parent \fIINPUT_KEY\fB:\fISPEC\-SHA256\fR ... [\fB\-\-ahead\-wait\-seconds \fIN\fR]]
 Run the action specification stored in the remote cache as
 .I SPEC\-SHA256
 (see
@@ -452,6 +452,22 @@ or
 .BR failed .
 Any other action keeps the order it has without the flag: other failures
 upload before their result, passing and interrupted actions after it.
+.TP
+.B \-\-cone\-records
+A check-only action, or a checkpoint target with
+.BR \-\-share\-heaps ,
+whose spec names one dependency bundle reads and writes
+a record of its dependencies' cutoff on this host, keyed by the bundle, the
+action root and the toolchain.
+A record that stands lets the action skip reading every dependency's record.
+It stands only while no manifest replacement, drop or eviction on the host
+ran since it was written, and none runs now; otherwise the action reads the
+dependencies' records as it does without the flag.
+A passing action checks a record it took against the dependencies' records:
+a checkpoint target as it installs them, a check-only action by reading
+them; one that differs fails the action as internal and is removed.
+Pass it only when every process that changes the cache's manifests is a
+holbuild release that knows the flag.
 .TP
 .BI \-\-result " FILE"
 Where to write the result record (default: standard output).
