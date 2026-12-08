@@ -1693,7 +1693,7 @@ def test_a_worker_on_a_full_disk_hands_the_action_back_and_claims_again_only_onc
 ) -> None:
     stage_release(tmp_path, server, "1.2.3")
     monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "w")
-    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))  # not made yet: the disk it would be on is read
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     source = f"file://{tmp_path}/holbuild-{{version}}.tar.gz"
     monkeypatch.setattr(cli, "parse_args", lambda: worker_args(tmp_path, server, "--holbuild-source-url", source))
     full = False
@@ -1752,7 +1752,7 @@ def test_a_worker_on_a_full_disk_hands_the_action_back_and_claims_again_only_onc
         RECORD,
     ]
     assert events == ["claim", f"wait {cli.CLAIM_RETRY_SECONDS}", f"wait {runner.DISK_POLL_SECONDS}", "claim", "claim"]
-    assert str(tmp_path) in read
+    assert str(tmp_path / "cache") in read
     [report] = server.reports
     assert report["host"]["disk_free"] == GIB  # type: ignore[index]
 
