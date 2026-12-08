@@ -214,23 +214,30 @@ async def test_inline_payload_schema_upgrades_and_downgrades(
         await asyncio.to_thread(migrate, remote_exec_engine, "head")
 
 
+LOCK_BATCH = "SELECT count(*) FROM (SELECT id FROM batches FOR UPDATE) AS locked"
+
+
 @pytest.mark.parametrize(
-    ("start", "target", "held", "then"),
+    ("held", "then"),
     [
         # A claim reads actions, then batches.
-        ("0018", "0019", "SELECT count(*) FROM actions", "SELECT count(*) FROM batches"),
-        # A completion locks its batch, then reads and writes actions.
-        ("0019", "0018", "SELECT count(*) FROM (SELECT id FROM batches FOR UPDATE) AS locked", "SELECT count(*) FROM actions"),
+        (["SELECT count(*) FROM actions"], "SELECT count(*) FROM batches"),
+        # A completion locks its batch, reads and writes actions, then writes its batch.
+        ([LOCK_BATCH], "UPDATE actions SET state = state"),
+        ([LOCK_BATCH, "UPDATE actions SET state = state"], "UPDATE batches SET state = state"),
     ],
+    ids=["claim", "completion-actions", "completion-batch"],
 )
+@pytest.mark.parametrize(("start", "target"), [("0018", "0019"), ("0019", "0018")], ids=["upgrade", "downgrade"])
 async def test_inline_payload_migration_overlapping_a_transaction_gives_way_to_it(
-    remote_exec_engine: AsyncEngine, http: httpx.AsyncClient, start: str, target: str, held: str, then: str,
+    remote_exec_engine: AsyncEngine, http: httpx.AsyncClient, start: str, target: str, held: list[str], then: str,
 ) -> None:
     await asyncio.to_thread(migrate, remote_exec_engine, start, downgrade=True)
     try:
         await submit(http, ["a"])
         async with remote_exec_engine.connect() as other:
-            await other.execute(sa.text(held))
+            for statement in held:
+                await other.execute(sa.text(statement))
             migration = asyncio.create_task(
                 asyncio.to_thread(migrate, remote_exec_engine, target, downgrade=target < start)
             )
