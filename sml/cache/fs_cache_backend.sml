@@ -246,10 +246,15 @@ fun manifest_generation_path cache = Path.concat(action_locks_dir cache, "manife
 (* Held shared by a fleet worker while an older release that doesn't bump the generation runs. *)
 fun legacy_manifest_lock_path cache = Path.concat(action_locks_dir cache, "legacy-manifests.lock")
 
-fun manifest_generation cache =
-  SOME (read_text (manifest_generation_path cache))
-  handle IO.Io {cause = OS.SysErr (_, SOME err), ...} => if err = Posix.Error.noent then SOME "" else NONE
-       | IO.Io _ => NONE
+fun manifest_generation cache = SOME (read_text (manifest_generation_path cache)) handle IO.Io _ => NONE
+
+(* With no space for a new token, dropping the old one leaves readers unsettled. *)
+fun bump_generation cache =
+  let val path = manifest_generation_path cache
+  in
+    HolbuildFileUtil.write_text_atomic path (HolbuildTempPath.suffix ())
+    handle e => (FS.remove path handle OS.SysErr (_, SOME err) => if err = Posix.Error.noent then () else raise e)
+  end
 
 fun test_gate variable =
   case OS.Process.getEnv variable of
@@ -264,7 +269,7 @@ fun with_manifest_mutation cache f =
       handle e => (unlock (); raise e)
     fun release () = (HolbuildFileLock.release lock; unlock ())
   in
-    (HolbuildFileUtil.write_text_atomic (manifest_generation_path cache) (HolbuildTempPath.suffix ());
+    (bump_generation cache;
      test_gate "HOLBUILD_TEST_MANIFEST_BUMPED_GATE";
      f () before test_gate "HOLBUILD_TEST_MANIFEST_MUTATED_GATE")
     before release ()

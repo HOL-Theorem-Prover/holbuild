@@ -1380,6 +1380,27 @@ def test_worker_logs_the_action_it_runs_with_its_batch(
     assert line in capsys.readouterr().err.splitlines()
 
 
+def test_an_action_with_cone_records_off_still_retries_an_owed_generation_bump(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage_release(tmp_path, server, "1.2.3")
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("HOLBUILD_CACHE", str(cache))
+    blocked = cache / "action-locks" / "manifests.generation"
+    blocked.mkdir(parents=True)  # os.replace onto a directory fails, as a write to a full disk would
+    legacy = runner.LegacyManifests()
+    monkeypatch.setattr(runner, "LEGACY_MANIFESTS", legacy)
+    legacy.retire_records(str(cache))
+    blocked.rmdir()
+
+    run_one(
+        Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+        Protection(None, None), claim(), Phases(),
+    )
+
+    assert legacy.records(None)
+
+
 AHEAD_PARENTS = [{"input_key": "7" * 64, "spec_sha256": "8" * 64}, {"input_key": "9" * 64, "spec_sha256": "a" * 64}]
 
 

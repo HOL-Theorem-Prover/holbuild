@@ -509,6 +509,16 @@ def test_a_failed_generation_bump_keeps_cone_records_off_until_one_succeeds(tmp_
     assert legacy_lock_state(cache) == "free" and generation(cache) != ""
 
 
+def test_an_older_release_is_not_started_while_the_legacy_manifests_lock_cant_be_held(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    (cache / "action-locks" / "legacy-manifests.lock").mkdir(parents=True)
+    started = tmp_path / "started"
+
+    with pytest.raises(IsADirectoryError):
+        runner.LegacyManifests().spawn("0.15.0", ["touch", str(started)], env={**os.environ, "HOLBUILD_CACHE": str(cache)})
+    assert not started.exists()
+
+
 def test_a_cache_sweep_by_an_older_release_runs_under_the_legacy_manifests_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

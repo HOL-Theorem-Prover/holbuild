@@ -206,12 +206,8 @@ class LegacyManifests:
     def _hold(self, locks: str) -> None:
         if self.fd is not None:
             return
-        try:
-            os.makedirs(locks, exist_ok=True)
-            fd = os.open(os.path.join(locks, "legacy-manifests.lock"), os.O_RDWR | os.O_CREAT, 0o666)
-        except OSError as error:
-            print(f"not holding the legacy manifests lock: {error}", file=sys.stderr)
-            return
+        os.makedirs(locks, exist_ok=True)
+        fd = os.open(os.path.join(locks, "legacy-manifests.lock"), os.O_RDWR | os.O_CREAT, 0o666)
         try:
             fcntl.lockf(fd, fcntl.LOCK_SH)
         except BaseException:
@@ -235,7 +231,10 @@ class LegacyManifests:
         locks = os.path.join(cache, "action-locks")
         with self.lock:
             self.owed = True
-            self._hold(locks)
+            try:
+                self._hold(locks)
+            except OSError as error:
+                print(f"not holding the legacy manifests lock: {error}", file=sys.stderr)
             self._settle(locks)
 
     def records(self, cache: str | None) -> bool:
@@ -259,7 +258,7 @@ class LegacyManifests:
     def spawn(
         self, version: str, command: list[str], *, env: dict[str, str], stdout: int | None = None,
     ) -> subprocess.Popen[Any]:
-        """Start holbuild in a session of its own."""
+        """Start holbuild in a session of its own; an older release only once the legacy manifests lock is held."""
         cache = env.get("HOLBUILD_CACHE")
         if not cache or tuple(map(int, version.split("."))) >= MIN_CONE_RECORD_RELEASE:
             return subprocess.Popen(command, env=env, stdout=stdout, start_new_session=True)
@@ -561,7 +560,7 @@ def _start_action(
             args, holbuild, version, spec, result, max_heap_mb, ahead_parents,
             pipeline=claim.get("pipeline", False), last_host=claim.get("last_host", False), spec_file=spec_file,
             checkout=claim.get("checkout"),
-            cone_records=args.cone_records and LEGACY_MANIFESTS.records(env.get("HOLBUILD_CACHE")),
+            cone_records=LEGACY_MANIFESTS.records(env.get("HOLBUILD_CACHE")) and args.cone_records,
         ),
         env=env,
     )
@@ -812,9 +811,11 @@ def sweep_cache(releases: Releases, cache_limit_gb: int, cache_min_free_gb: int 
     version, holbuild = release
     command = [holbuild, "exec-action", "--sweep-only", "--cache-limit-gb", str(cache_limit_gb),
                "--cache-min-free-gb", str(cache_min_free_gb)]
-    process = LEGACY_MANIFESTS.spawn(
-        version, command, env=exec_action_env(version=version), stdout=2,
-    )
+    try:
+        process = LEGACY_MANIFESTS.spawn(version, command, env=exec_action_env(version=version), stdout=2)
+    except OSError as error:
+        print(f"not sweeping the cache for disk space: {error}", file=sys.stderr)
+        return
     try:
         with releases.drain.interruptible():
             returncode = process.wait(timeout=900)

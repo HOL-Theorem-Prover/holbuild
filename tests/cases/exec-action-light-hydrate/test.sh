@@ -607,11 +607,13 @@ kill_replace
 release_writer cone-in-flight
 cone_check cone-after-bump write
 
-# Killed after it replaced the file: a check that walked before, and a check
-# while the lock is held, neither read nor write a record.
+# Killed after it replaced the file: a check that walked before records
+# nothing, and a check while the lock is held neither reads nor writes one.
 pause_writer cone-in-flight-mutated
 replace_c HOLBUILD_TEST_MANIFEST_MUTATED_GATE
+kill_replace
 release_writer cone-in-flight-mutated
+replace_c HOLBUILD_TEST_MANIFEST_MUTATED_GATE
 cone_check cone-held ""
 kill_replace
 cone_check cone-after-mutation write

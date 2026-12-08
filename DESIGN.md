@@ -855,7 +855,9 @@ skips) came from manifests the host's cache holds, the worker records them with
 the host's manifest generation, under a name keyed by the bundle, the action
 root and the exact toolchain (`action-locks/<xx>/cone-<hash>`; GC drops stale
 ones as it does action locks). Replacing, dropping or evicting a manifest
-changes that generation first, under `action-locks/manifests.lock`; a first
+changes that generation first, under `action-locks/manifests.lock` (or,
+with no space for a new one, removes it: a host with none uses no record
+until a check starts a fresh one); a first
 write changes nothing, as no record rests on a manifest that wasn't there. GC
 moves a stale action's directory out of `actions/` under that lock, so its
 batched removal can't take a manifest written at the key later. A worker

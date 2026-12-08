@@ -712,7 +712,7 @@ fun exec_action {spec_sha256, spec_file, result_file, cache_cap, share_heaps, de
         (* A cone's cutoff the host recorded: the light hydrate then
            leaves the dependencies' records unread until they are wanted. *)
         val cone_record = if cone_records andalso light_hydrate then Option.map (Run.cone_record_path cache root tc) (#deps_bundle spec) else NONE
-        val generation = Option.mapPartial (fn _ => Run.settled_generation cache) cone_record
+        val generation = Option.mapPartial (fn _ => Run.cone_generation cache) cone_record
         val known_cone =
           case (cone_record, generation) of
               (SOME path, SOME settled) => Run.read_cone_record cache path settled

@@ -231,6 +231,18 @@ fun settled_generation cache =
         if HolbuildCache.manifests_settled cache andalso HolbuildCache.manifest_generation cache = generation
         then generation else NONE
 
+(* A host with none (a fresh cache, or a bump short of space) starts one. *)
+fun cone_generation cache =
+  case settled_generation cache of
+      NONE =>
+        if isSome (HolbuildCache.manifest_generation cache) then NONE
+        else
+          ((HolbuildCache.with_manifest_mutation cache (fn () => ());
+            settled_generation cache)
+           handle e as IO.Io _ => (Base.warn ("no cone generation: " ^ General.exnMessage e); NONE)
+                | e as OS.SysErr _ => (Base.warn ("no cone generation: " ^ General.exnMessage e); NONE))
+    | settled => settled
+
 fun parse_cone_record generation text : cone_cutoff option =
   case KV.lines text of
       header :: recorded :: output :: skips =>
@@ -243,7 +255,7 @@ fun parse_cone_record generation text : cone_cutoff option =
         end
     | _ => NONE
 
-(* GENERATION is settled_generation's, read before. *)
+(* GENERATION is cone_generation's, read before. *)
 fun read_cone_record cache path generation : cone_cutoff option =
   case (parse_cone_record generation (Base.read_text path) handle IO.Io _ => NONE) of
       NONE => NONE
