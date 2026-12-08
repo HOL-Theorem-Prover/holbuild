@@ -20,6 +20,13 @@ from remote_exec.formats import MAX_HOST_RANK
 
 INFRA_FAILURES = frozenset({"internal", "disk", "toolchain", "publish", "unavailable"})
 RAN_FAILURES = frozenset({"proof", "timeout", "tactic-timeout", "memory"})
+
+
+@dataclass(frozen=True)
+class MissingInputResolution:
+    state: Literal["waiting", "cancelled", "failed"]
+    refunded: bool = False
+    resubmit: str | None = None
 MAX_LEASE_HOSTS = 10_000
 
 

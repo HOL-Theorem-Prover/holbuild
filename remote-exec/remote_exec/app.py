@@ -184,7 +184,7 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
                     logger.exception("fleet span flush failed")
                 await asyncio.sleep(5)
 
-        coordinator.record_startup()
+        await coordinator.record_startup()
         sweeper = asyncio.create_task(sweep_forever())
         spans = asyncio.create_task(spans_forever())
         summarizer = asyncio.create_task(summarize_forever())

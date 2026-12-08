@@ -799,6 +799,10 @@ async def seed_observation_week(engine: AsyncEngine, until: datetime) -> None:
             "SELECT 'host', 'worker', 0, 'ordinary', 'waiting', created_at, ended_at "
             "FROM batches WHERE check_mark IS NULL"
         ))
+        await conn.execute(sa.text(
+            "INSERT INTO fleet_spans (host, kind, state, started_at, ended_at) "
+            "SELECT 'coordinator', 'coordinator', 'started', at, at FROM unnest(CAST(:starts AS timestamptz[])) t(at)"
+        ), {"starts": [start, until - timedelta(minutes=45)]})
         await conn.execute(sa.text("ANALYZE"))
 
 
@@ -826,7 +830,7 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
         r.lease_action(batch, grant.key, grant.worker, ahead=False),
         r.grant_statement(grant, 60),
         r.outline_statement(token, reported=False),
-        r.outline_statement(token, reported=False),
+        r.outline_statement(token, reported=True),
         r.live_lease(token),
         r.end_statement([token], r.AttemptEnd("proof", "attempt", "failed")).returning(r.attempt_end),
         r.release_ended_statement([ids[-1]], r.AttemptEnd("expired", "attempt", "waiting")),
@@ -838,7 +842,7 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
         export.span_page(since, until), export.seed_page(since, until, "saving_seed"),
         export.seed_page(since, until, "check_seed"),
         summary.totals(since, until), summary.judged_checks(since, until),
-        summary.host_readings(until), summary.memory_grants(until),
+        summary.host_observations(until), summary.memory_grants(until),
         summary.room_counts(since, until), summary.resume_counts(since, until),
     ]
     async with observations.begin() as conn:

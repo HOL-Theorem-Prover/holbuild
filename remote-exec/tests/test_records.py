@@ -315,17 +315,44 @@ async def test_wait_quiet_gone_and_cut_spans(
     coordinator.report_worker("h", "still-here", ["standard"])
     now += timedelta(seconds=16)
     await coordinator.flush_spans()
-    restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
-    await restarted.flush_spans()
-    dumped = [row async for row in export_attempts(restarted.engine, NOW, now) if isinstance(row, FleetSpanRow)]
-    assert {row.state for row in dumped} == {"quarantined", "waiting", "quiet", "gone"}
-    assert [row.worker for row in dumped if row.cut] == ["still-here"]
-    departure = next(row for row in dumped if row.state == "gone")
+    before_restart = now
+    live = [row async for row in export_attempts(coordinator.engine, NOW, now) if isinstance(row, FleetSpanRow)]
+    assert {row.state for row in live} == {"quarantined", "waiting", "quiet", "gone"}
+    assert not any(row.cut for row in live)
+    departure = next(row for row in live if row.state == "gone")
     assert departure.worker == "w" and departure.ended_at == departure.started_at
 
+    now += timedelta(seconds=1)
+    restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    restarted.clock = lambda: now
+    await restarted.record_startup()
+    dumped = [row async for row in export_attempts(restarted.engine, NOW, now) if isinstance(row, FleetSpanRow)]
+    assert [row.worker for row in dumped if row.cut] == ["still-here"]
+    assert live == [
+        row async for row in export_attempts(restarted.engine, NOW, before_restart) if isinstance(row, FleetSpanRow)
+    ]
+
+    now += timedelta(seconds=1)
+    after_restart = [row async for row in export_attempts(restarted.engine, now, now) if isinstance(row, FleetSpanRow)]
+    assert not any(row.worker == "still-here" for row in after_restart)
     await coordinator.flush_spans(stopping=True)
     dumped = [row async for row in export_attempts(restarted.engine, NOW, now) if isinstance(row, FleetSpanRow)]
     assert not any(row.cut for row in dumped)
+
+
+async def test_app_does_not_serve_until_its_startup_marker_commits(coordinator: Coordinator) -> None:
+    app = create_app(coordinator, coordinator.settings)
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(
+            sa.text("ALTER TABLE fleet_spans ADD CONSTRAINT blocked_start CHECK (kind <> 'coordinator')")
+        )
+    try:
+        with pytest.raises(sa.exc.IntegrityError):
+            async with app.router.lifespan_context(app):
+                pytest.fail("the coordinator served without a startup marker")
+    finally:
+        async with coordinator.engine.begin() as conn:
+            await conn.execute(sa.text("ALTER TABLE fleet_spans DROP CONSTRAINT blocked_start"))
 
 
 @dataclass
@@ -494,6 +521,36 @@ async def test_export_rebuilds_queue_between_cache_outline_and_expiry_transition
         rows = await export(coordinator, start)
         for at, live in expected:
             assert rebuild(rows, at) == live
+
+
+@pytest.mark.parametrize("finish", ("built", "proof", "fail_fast", "input-missing", "expired"))
+async def test_export_includes_the_batch_until_its_last_attempt_closes(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+    cache: FakeCache,
+    finish: str,
+) -> None:
+    coordinator.settings.max_attempts = 1
+    batch = await submit(http, ["a"], fail_fast=str(finish == "fail_fast").lower())
+    token = await claim_named(http, "a")
+    if finish == "expired":
+        await expire(coordinator, UUID(token))
+        _, before = await queue_at(coordinator)
+        await coordinator.expire_leases()
+    else:
+        _, before = await queue_at(coordinator)
+        if finish == "built":
+            await complete_built(http, cache, token, "a")
+        else:
+            failure = "proof" if finish == "fail_fast" else finish
+            assert (await complete(http, token, result("a", "failed", failure))).is_success
+    attempt = (await attempts(coordinator))[UUID(token)]
+    assert attempt.ended_at is not None
+    since = attempt.ended_at - timedelta(microseconds=1)
+    rows = await export(coordinator, since)
+    ended = next(row for row in rows if isinstance(row, BatchRow) and row.id == UUID(batch))
+    assert ended.ended_at is not None and ended.ended_at >= attempt.ended_at
+    assert rebuild(rows, since) == before
 
 
 @pytest.mark.parametrize(("other_children", "checks", "refused"), [(31, 1, True), (30, 1, False), (30, 3, True)])
@@ -857,17 +914,28 @@ async def test_quarantined_revoked_worker_still_has_a_child_until_cleanup(
     assert coordinator.hosts.quarantined_workers(coordinator.clock) == (0, 1)
 
 
-async def retime_grants(coordinator: Coordinator, base: datetime, shifts: dict[str, int]) -> None:
+async def retime_grants(
+    coordinator: Coordinator,
+    base: datetime,
+    shifts: dict[str, int],
+    *,
+    claim_shifts: dict[str, int] | None = None,
+) -> None:
     async with coordinator.engine.begin() as conn:
         for name, shift in shifts.items():
             at = base + timedelta(seconds=shift)
             await conn.execute(
                 sa.text(
                     "UPDATE attempts SET leased_at = :at, ready_at = CAST(:at AS timestamptz) - interval '2 seconds', "
-                    "claim_read_at = CASE WHEN claim_mem_available IS NOT NULL THEN CAST(:at AS timestamptz) END, "
+                    "claim_read_at = CASE WHEN claim_mem_available IS NOT NULL THEN CAST(:reading AS timestamptz) END, "
                     "ended_at = CASE WHEN ended_at IS NOT NULL THEN CAST(:end AS timestamptz) END WHERE action_key = :key"
                 ),
-                {"at": at, "end": at + timedelta(seconds=1), "key": input_key(name)},
+                {
+                    "at": at,
+                    "reading": base + timedelta(seconds=(claim_shifts or {}).get(name, shift)),
+                    "end": at + timedelta(seconds=1),
+                    "key": input_key(name),
+                },
             )
             await conn.execute(
                 sa.text(
@@ -978,6 +1046,39 @@ async def test_summary_replays_memory_readings_and_same_saver_starts(
     }
 
 
+async def test_summary_observes_host_size_at_grant_even_when_memory_was_read_earlier(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+    cache: FakeCache,
+) -> None:
+    coordinator.settings.locality = False
+    for i in range(15):
+        coordinator.report_worker("home", f"w{i}", ["standard"])
+    await submit_text(http, batch_text(["save"], theories={"save": "check"}), params={"probe": "false"})
+    save = await claim(http, worker="w0", host={"id": "home"})
+    assert save is not None
+    cache.keys.add(ac_key("save"))
+    assert (await complete(http, save["attempt_token"], result("save", "built", checkpoint_target="true"))).is_success
+    await submit_text(http, batch_text(["early"], theories={"early": "check"}))
+    assert await claim_on(http, "away") is not None
+    await submit(http, ["delayed"], probe="false")
+    assert await claim(http, worker="w15", host={"id": "home", "mem_available": 8 * GIB}) is not None
+    await submit_text(http, batch_text(["later"], theories={"later": "check"}))
+    assert await claim_on(http, "away") is not None
+
+    at = datetime.now(UTC) - timedelta(minutes=1)
+    await retime_grants(
+        coordinator,
+        at,
+        {"save": -60, "early": 0, "delayed": 5, "later": 10},
+        claim_shifts={"delayed": -5},
+    )
+    counts = (await summary(http, at)).json()
+    assert counts["checks"] == 2
+    passed = {"passed": 1, "under_floor": 0, "starting_charges": 0, "no_evidence": 0}
+    assert counts["memory"] == {"15": passed, "16": passed}
+
+
 async def test_oversized_start_memory_is_a_bad_result(http: httpx.AsyncClient) -> None:
     await submit(http, ["a"])
     token = await claim_named(http, "a")
@@ -995,8 +1096,7 @@ async def test_export_replays_a_coordinator_restart_with_an_open_outlined_lease(
     assert original.outlined == {UUID(token)}
 
     restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
-    restarted.record_startup()
-    await restarted.flush_spans()
+    await restarted.record_startup()
     after, cleared = await queue_at(restarted)
     assert cleared.leases == original.leases and not cleared.outlined
 

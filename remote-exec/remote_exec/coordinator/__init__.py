@@ -39,7 +39,7 @@ from .models import (
     INFRA_FAILURES, MAX_LEASE_HOSTS, RAN_FAILURES,
     Settings, Amount as Amount, PhaseSeconds as PhaseSeconds,
     ActionStatus, BatchStatus, LocalityCounts, QueueCounts, QueueStatus, ScaleRun,
-    Hint, Hold, HostReport, HostStatus, MemoryAttempt, Quarantine as Quarantine,
+    Hint, Hold, HostReport, HostStatus, MemoryAttempt, MissingInputResolution, Quarantine as Quarantine,
     PhaseReport, PhaseTotals, Publication, PublicationEnd,
     Claim, ClaimCtx, ClaimObservation, Claimed, Priority, RankEntry, Ranking,
     AheadParent, AheadRead, AheadTurn, Outranking,
@@ -2274,6 +2274,7 @@ class Coordinator:
         failure = result.failure
         input_refunded = False
         left_state = "failed"
+        batch_failure = None
         arrived = arrived or self.clock()
         peaks: list[tuple[str, str, str, int, bool]] = []  # and whether each may lower the hint; see _record_peak
         async with self.engine.begin() as conn:
@@ -2390,13 +2391,14 @@ class Coordinator:
                                   preserve_ready=failure == "declined")
             elif failure == "input-missing":
                 self._forget_cache_findings()
-                left_state, input_refunded = await self._input_missing(
+                resolution = await self._input_missing(
                     conn, batch_id, action.input_key, action.theory, action.attempts, result,
                     ahead_batch=action.ahead_batch,
                 )
+                left_state, input_refunded, batch_failure = resolution.state, resolution.refunded, resolution.resubmit
             else:
                 detail = f": {result.detail}" if result.detail else ""
-                await self._fail(
+                batch_failure = await self._fail(
                     conn, batch_id, action.input_key, action.action_class, f"{action.theory}: {failure}{detail}"
                 )
             counted: records.Counted = "none" if refund in ("attempt", "ahead-abandoned") or input_refunded else "attempt"
@@ -2411,6 +2413,8 @@ class Coordinator:
             ), release=False)
             if not built and action.action_class == "build":
                 await records.release_keys(conn, [records.BuildRelease(batch_id, action.input_key, action.spec_sha256)], ended)
+            if left_state in ("failed", "cancelled"):
+                await self._finish_failed_action(conn, batch_id, batch_failure)
         if action.action_class == "run":
             self._runs_changed()  # a run slot came free, or the run is ready again
         self._log_memory(
@@ -2744,6 +2748,7 @@ class Coordinator:
                 return
             left_state = "waiting"
             counted: records.Counted = "attempt"
+            batch_failure = None
             ahead_freed = action.ahead_batch
             if given_back:
                 counted = "none"
@@ -2781,11 +2786,8 @@ class Coordinator:
                 )
                 if final:
                     left_state = "failed"
-                    await self._fail(
-                        conn,
-                        batch_id,
-                        lease.input_key,
-                        action.action_class,
+                    batch_failure = await self._fail(
+                        conn, batch_id, lease.input_key, action.action_class,
                         f"{action.theory}: lease expired {action.attempts} times: {detail}",
                     )
                 else:
@@ -2798,6 +2800,8 @@ class Coordinator:
                 await records.release_keys(
                     conn, [records.BuildRelease(batch_id, action.input_key, action.spec_sha256)], expired_at or ended,
                 )
+            if left_state == "failed":
+                await self._finish_failed_action(conn, batch_id, batch_failure)
         # After the commit, so the claims woken see the slots of the cap this freed.
         if action.action_class == "run":
             self._runs_changed()
@@ -2881,8 +2885,9 @@ class Coordinator:
             async with conn.begin():
                 return await summarize(conn, since, until)
 
-    def record_startup(self) -> None:
+    async def record_startup(self) -> None:
         self.hosts.spans.record_startup(self.clock())
+        await self.hosts.spans.flush(self.engine)
 
     async def flush_spans(self, *, stopping: bool = False) -> None:
         if stopping:
@@ -3205,14 +3210,14 @@ class Coordinator:
     async def _input_missing(
         self, conn: AsyncConnection, batch_id: UUID, input_key: str, theory: str, attempts: int, result: Result,
         *, ahead_batch: bool,
-    ) -> tuple[str, bool]:
+    ) -> MissingInputResolution:
         """Handle ``input-missing``: re-queue a missing theory the batch builds, and retry on anything else, since a
         restore that fails on a network error reports its input missing too; once the action used up its
         attempts, fail the batch for resubmission.
 
         The missing theory may be a transitive dependency, which the batch has no edge for; the edge added here
         holds the action back until that theory is rebuilt and the cache holds it again. One the batch is still to
-        build costs the action no attempt, and holds it back from claims ahead too. Return whether it cost none.
+        build costs the action no attempt, and holds it back from claims ahead too.
         """
         missing = result.missing
         more = [f"{item.kind} {item.key}" for item in result.missing_more]
@@ -3228,8 +3233,7 @@ class Coordinator:
             )
             if parent_state in ("failed", "cancelled"):
                 await self._skip(conn, batch_id, input_key, f"skipped because of {rebuilt} ({missing.key})")
-                await self._finish_if_done(conn, batch_id)
-                return "cancelled", False
+                return MissingInputResolution("cancelled")
             if parent_state in ("waiting", "ready", "running") and await self._add_edge(
                 conn, batch_id, input_key, missing.key
             ):
@@ -3247,7 +3251,7 @@ class Coordinator:
                 self._remember_missing(batch_id, input_key, more)
                 await self._back_to_waiting(conn, batch_id, input_key, ahead_batch=ahead_batch)
                 await self._requeue(conn, batch_id, missing.key, ahead_batch=ahead_batch)
-                return "waiting", True
+                return MissingInputResolution("waiting", refunded=True)
         if attempts >= self.settings.max_attempts:
             # What it found missing before is superseded by this last report.
             self.missing_inputs.get(batch_id, {}).pop(input_key, None)
@@ -3261,10 +3265,10 @@ class Coordinator:
                 if missing is not None and missing.kind == "theory"
                 else ""
             )
-            await self._fail_batch(
-                conn, batch_id, input_key, f"resubmit: {theory} is still missing {what} after {attempts} attempts{also}"
+            await self._set_state(conn, batch_id, input_key, "failed")
+            return MissingInputResolution(
+                "failed", resubmit=f"resubmit: {theory} is still missing {what} after {attempts} attempts{also}",
             )
-            return "failed", False
         elif (
             rebuilt is not None and missing is not None and await self._add_edge(conn, batch_id, input_key, missing.key)
         ):
@@ -3275,7 +3279,7 @@ class Coordinator:
         else:
             self._remember_missing(batch_id, input_key, ([f"{missing.kind} {missing.key}"] if missing else []) + more)
             await self._retry(conn, batch_id, input_key, ahead_batch=ahead_batch)
-        return "waiting", False
+        return MissingInputResolution("waiting")
 
     def _remember_missing(self, batch_id: UUID, input_key: str, items: list[str]) -> None:
         """Remember the inputs action ``input_key`` of the batch found missing, in place of those it found before."""
@@ -3496,17 +3500,21 @@ class Coordinator:
             self._batch_changed(batch_id)
 
     async def _fail(
-        self, conn: AsyncConnection, batch_id: UUID, input_key: str, action_class: str, failure: str
-    ) -> None:
-        """Fail this action, skipping its descendants while independent work finishes."""
+        self, conn: AsyncConnection, batch_id: UUID, input_key: str, action_class: str, failure: str,
+    ) -> str | None:
+        """Fail an action and skip its descendants, or return the fail-fast reason."""
         await self._set_state(conn, batch_id, input_key, "failed")
         if action_class == "build":
-            fail_fast = await conn.scalar(sa.text("SELECT fail_fast FROM batches WHERE id = :id"), {"id": batch_id})
-            if fail_fast:
-                await self._fail_batch(conn, batch_id, input_key, failure)
-                return
+            if await conn.scalar(sa.text("SELECT fail_fast FROM batches WHERE id = :id"), {"id": batch_id}):
+                return failure
             await self._skip(conn, batch_id, input_key, f"skipped because of {failure} ({input_key})")
-        await self._finish_if_done(conn, batch_id)
+        return None
+
+    async def _finish_failed_action(self, conn: AsyncConnection, batch_id: UUID, batch_failure: str | None) -> None:
+        if batch_failure is None:
+            await self._finish_if_done(conn, batch_id)
+        else:
+            await self._end_batch(conn, batch_id, "failed", batch_failure)
 
     async def _skip(self, conn: AsyncConnection, batch_id: UUID, input_key: str, reason: str) -> None:
         """Skip a blocked action and its descendants, revoking any leases left by a requeued parent."""

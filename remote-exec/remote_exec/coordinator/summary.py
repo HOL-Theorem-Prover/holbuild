@@ -147,29 +147,35 @@ def totals(since: datetime, until: datetime) -> sa.Select[tuple[int, int, int]]:
     )
 
 
-class HostReading(BaseModel):
+class HostObservation(BaseModel):
     host: str
-    read_at: datetime
+    at: datetime
     available: int | None
     workers: int | None
 
 
-def host_readings(until: datetime) -> sa.CompoundSelect[tuple[str, datetime, int, int]]:
+def host_observations(until: datetime) -> sa.CompoundSelect[tuple[str, datetime, int, int]]:
     workers = r.attempt_workers
-    at = sa.func.coalesce(r.attempt_claim_read, r.attempt_leased, type_=r.ts)
+    unknown_size = sa.literal(None, r.integer).label("workers")
     claim = sa.select(
         r.attempt_host,
-        at.label("read_at"),
+        r.attempt_claim_read.label("at"),
         r.attempt_claim_mem.label("available"),
-        workers.label("workers"),
-    ).where(r.attempt_host.is_not(None), at <= until, sa.or_(r.attempt_claim_mem.is_not(None), workers.is_not(None)))
+        unknown_size,
+    ).where(r.attempt_host.is_not(None), r.attempt_claim_read <= until)
     start = sa.select(
         r.attempt_host,
-        r.attempt_start_read.label("read_at"),
+        r.attempt_start_read.label("at"),
         r.attempt_start_mem.label("available"),
-        sa.literal(None, r.integer).label("workers"),
+        unknown_size,
     ).where(r.attempt_host.is_not(None), r.attempt_start_read <= until)
-    return claim.union_all(start).order_by("read_at")
+    size = sa.select(
+        r.attempt_host,
+        r.attempt_leased.label("at"),
+        sa.literal(None, r.number).label("available"),
+        workers.label("workers"),
+    ).where(r.attempt_host.is_not(None), r.attempt_leased <= until, workers.is_not(None))
+    return claim.union_all(start, size).order_by("at")
 
 
 class MemoryGrant(BaseModel):
@@ -341,11 +347,11 @@ class Observation:
         self.first: list[float] = []
         self.recheck: list[float] = []
 
-    def observe_reading(self, row: HostReading) -> None:
+    def observe_host(self, row: HostObservation) -> None:
         if row.workers is not None:
             self.workers[row.host] = row.workers
         if row.available is not None:
-            self.readings[row.host] = MemoryReading(row.read_at, row.available)
+            self.readings[row.host] = MemoryReading(row.at, row.available)
 
     def observe_grant(self, row: MemoryGrant) -> None:
         saver = row.prior_saver
@@ -380,13 +386,13 @@ async def summarize(conn: AsyncConnection, since: datetime, until: datetime) -> 
     observation = Observation(total, since)
     if total.checks:
         async with (
-            aclosing(read_rows(conn, host_readings(until), HostReading)) as readings,
+            aclosing(read_rows(conn, host_observations(until), HostObservation)) as readings,
             aclosing(read_rows(conn, memory_grants(until), MemoryGrant)) as grants,
         ):
             reading = await anext(readings, None)
             async for grant in grants:
-                while reading is not None and reading.read_at <= grant.leased_at:
-                    observation.observe_reading(reading)
+                while reading is not None and reading.at <= grant.leased_at:
+                    observation.observe_host(reading)
                     reading = await anext(readings, None)
                 observation.observe_grant(grant)
     async for row in read_rows(conn, judged_checks(since, until), CheckRow):

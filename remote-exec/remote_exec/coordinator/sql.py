@@ -559,7 +559,7 @@ LOWER_PEAK = sa.text(
 # database scans the table for one whenever unfinished actions look common, and reads every row a batch near its end
 # finished. A batch the deadline failed (``fail_overdue``) waits for its workers' logs, not for this.
 FINISH_IF_DONE = sa.text(
-    "UPDATE batches SET ended_at = now(), (state, failure) = (SELECT "
+    "UPDATE batches SET ended_at = statement_timestamp(), (state, failure) = (SELECT "
     "CASE WHEN count(*) = 0 THEN 'done' ELSE 'failed' END, "
     "string_agg(theory || ': ' || COALESCE(last_failure, 'internal') || "
     "COALESCE(': ' || failure_detail, ''), '; ' ORDER BY theory, input_key) "
