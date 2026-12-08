@@ -4,13 +4,14 @@ import asyncio
 from uuid import uuid4
 
 import httpx
+import pytest
 import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from conftest import REMOTE_EXEC_DIR
-from helpers import FakeCache, batch, build, submit, submit_as
+from helpers import FakeCache, batch, build, states, submit, submit_as
 
 NEW_COLUMNS = {"finished_at", "worker"}
 
@@ -164,5 +165,94 @@ async def test_attempt_schema_upgrades_and_downgrades(
             old_batches = previous.tables["batches"].c
             assert {"checkout", "check_mark", "ended_at"}.isdisjoint(old_batches.keys())
             assert await connection.scalar(sa.select(old_batches.id).where(old_batches.id == batch_id)) == batch_id
+    finally:
+        await asyncio.to_thread(migrate, remote_exec_engine, "head")
+
+
+async def test_inline_payload_schema_upgrades_and_downgrades(
+    remote_exec_engine: AsyncEngine, http: httpx.AsyncClient,
+) -> None:
+    await asyncio.to_thread(migrate, remote_exec_engine, "0018", downgrade=True)
+    try:
+        batch_id = await submit(http, ["a"])
+        await asyncio.to_thread(migrate, remote_exec_engine, "0019")
+        # A rerun after the schema changes committed but the revision wasn't recorded.
+        async with remote_exec_engine.begin() as connection:
+            await connection.execute(sa.text("UPDATE remote_exec_alembic_version SET version_num = '0018'"))
+        await asyncio.to_thread(migrate, remote_exec_engine, "0019")
+        assert await version(remote_exec_engine) == "0019"
+        display = {"display_failure", "display_log", "display_timings"}
+        assert display <= await actions_columns(remote_exec_engine)
+        metadata = sa.MetaData()
+        async with remote_exec_engine.begin() as connection:
+            await connection.run_sync(metadata.reflect, only=("batches", "actions", "batch_blobs"))
+            blobs = metadata.tables["batch_blobs"]
+            actions = metadata.tables["actions"]
+            assert list(blobs.primary_key.columns.keys()) == ["batch_id", "sha256"]
+            row = (await connection.execute(
+                sa.select(actions.c.display_failure, actions.c.display_log, actions.c.display_timings)
+                .where(actions.c.batch_id == batch_id)
+            )).one()
+            assert tuple(row) == (None, None, None)
+            await connection.execute(blobs.insert().values(batch_id=batch_id, sha256="0" * 64, content=b"spec"))
+            blob = sa.select(blobs.c.content).where(blobs.c.batch_id == batch_id)
+            assert await connection.scalar(blob) == b"spec"
+            deletion = await connection.begin_nested()
+            batches = metadata.tables["batches"]
+            await connection.execute(batches.delete().where(batches.c.id == batch_id))
+            assert await connection.scalar(blob) is None
+            await deletion.rollback()
+
+        await asyncio.to_thread(migrate, remote_exec_engine, "0018", downgrade=True)
+        assert await version(remote_exec_engine) == "0018"
+        assert display.isdisjoint(await actions_columns(remote_exec_engine))
+        async with remote_exec_engine.connect() as connection:
+            tables = await connection.run_sync(lambda sync: sa.inspect(sync).get_table_names())
+        assert "batch_blobs" not in tables
+        assert await states(http, batch_id) == {"a": "ready"}
+    finally:
+        await asyncio.to_thread(migrate, remote_exec_engine, "head")
+
+
+LOCK_BATCH = "SELECT count(*) FROM (SELECT id FROM batches FOR UPDATE) AS locked"
+
+
+@pytest.mark.parametrize(
+    ("held", "then"),
+    [
+        # A claim reads actions, then batches.
+        (["SELECT count(*) FROM actions"], "SELECT count(*) FROM batches"),
+        # A completion locks its batch, reads and writes actions, then writes its batch.
+        ([LOCK_BATCH], "UPDATE actions SET state = state"),
+        ([LOCK_BATCH, "UPDATE actions SET state = state"], "UPDATE batches SET state = state"),
+    ],
+    ids=["claim", "completion-actions", "completion-batch"],
+)
+@pytest.mark.parametrize(("start", "target"), [("0018", "0019"), ("0019", "0018")], ids=["upgrade", "downgrade"])
+async def test_inline_payload_migration_overlapping_a_transaction_gives_way_to_it(
+    remote_exec_engine: AsyncEngine, http: httpx.AsyncClient, start: str, target: str, held: list[str], then: str,
+) -> None:
+    await asyncio.to_thread(migrate, remote_exec_engine, start, downgrade=True)
+    try:
+        await submit(http, ["a"])
+        async with remote_exec_engine.connect() as other:
+            for statement in held:
+                await other.execute(sa.text(statement))
+            migration = asyncio.create_task(
+                asyncio.to_thread(migrate, remote_exec_engine, target, downgrade=target < start)
+            )
+            async with remote_exec_engine.connect() as watch, asyncio.timeout(30):
+                while not await watch.scalar(sa.text(
+                    "SELECT count(*) FROM pg_locks WHERE relation IN ('batches'::regclass, 'actions'::regclass)"
+                    " AND NOT granted"
+                )):
+                    if migration.done():
+                        await migration
+                        pytest.fail("the migration ended before it waited for a lock")
+            await other.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
+            await other.execute(sa.text(then))
+            await other.commit()
+            await migration
+        assert await version(remote_exec_engine) == target
     finally:
         await asyncio.to_thread(migrate, remote_exec_engine, "head")
