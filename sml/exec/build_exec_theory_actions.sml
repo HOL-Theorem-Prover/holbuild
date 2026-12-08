@@ -355,25 +355,27 @@ fun failure_detail policy source_file source_text boundaries termination_diagnos
         (HolbuildTheoryDiagnostics.child_failure_summary source_file source_text
            (if Option.isSome source_context orelse Option.isSome termination_context then [] else boundaries))
         failure_output_path
-    val fallback =
-      if Option.isSome child_failure then ""
+    val summaries = List.mapPartial (fn summary => summary)
+      [trace_context, static_error, source_context, termination_context,
+       plan_position, goal_state, child_failure]
+    val detail =
+      if null summaries then msg ^ "\n"
       else
-        case String.fields (fn c => c = #"\n") msg of
-            [] => "hol run failed while building theory script\n"
-          | first :: _ =>
-              first ^ "\n" ^
-              (case TheoryCache.hol_silent_exit_line msg of SOME line => line ^ "\n" | NONE => "")
+        let
+          val fallback =
+            if Option.isSome child_failure then ""
+            else
+              case String.fields (fn c => c = #"\n") msg of
+                  [] => "hol run failed while building theory script\n"
+                | first :: _ =>
+                    first ^ "\n" ^
+                    (case TheoryCache.hol_silent_exit_line msg of SOME line => line ^ "\n" | NONE => "")
+        in
+          String.concat summaries ^ fallback ^
+          (case TheoryCache.hol_exit_line TheoryCache.hol_signal_marker msg of NONE => "" | SOME line => line ^ "\n")
+        end
   in
-    String.concat
-      [case trace_context of NONE => "" | SOME text => text,
-       case static_error of NONE => "" | SOME text => text,
-       case source_context of NONE => "" | SOME text => text,
-       case termination_context of NONE => "" | SOME text => text,
-       case plan_position of NONE => "" | SOME text => text,
-       case goal_state of NONE => "" | SOME text => text,
-       case child_failure of NONE => fallback | SOME text => text,
-       case TheoryCache.hol_exit_line TheoryCache.hol_signal_marker msg of NONE => "" | SOME line => line ^ "\n",
-       TheoryCache.retained_log_reference failure_output]
+    detail ^ TheoryCache.retained_log_reference failure_output
   end
 
 fun install_theory_stage check_cancelled cache_allowed policy {stage, logical, source_file, input_key, outputs,
