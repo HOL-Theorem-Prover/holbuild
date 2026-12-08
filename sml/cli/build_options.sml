@@ -265,5 +265,21 @@ fun split_speculative_loading args =
   in
     Options.split_options option NONE args
   end
+
+fun split_probe args =
+  let
+    fun mark value probe =
+      if probe = SOME (not value) then raise Error "--probe and --no-probe exclude each other"
+      else Options.Consume (SOME value, false)
+    fun option (probe, true) _ = Options.Keep (probe, false)
+      | option (probe, false) ("--scratch-input", NONE, _) = Options.Keep (probe, true)
+      | option (probe, false) ("--tool-cache", NONE, _) = Options.Keep (probe, true)
+      | option (probe, false) ("--probe", NONE, _) = mark true probe
+      | option (probe, false) ("--no-probe", NONE, _) = mark false probe
+      | option state _ = Options.Keep state
+    val ((probe, _), rest) = Options.split_options option (NONE, false) args
+  in
+    (probe, rest)
+  end
 end
 end
