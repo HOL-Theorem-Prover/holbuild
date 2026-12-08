@@ -134,6 +134,8 @@ attempts = sa.table(
     sa.column("room_refused", boolean),
 )
 
+BATCH_SUBMITTED = "batch_submitted"
+
 event_id = sa.column("id", number)
 event_batch = sa.column("batch_id", uuid)
 event_kind = sa.column("kind", string)
@@ -425,7 +427,7 @@ def outline_statement(token: UUID, *, reported: bool) -> sa.Select[tuple[UUID]]:
     stamped = (
         attempts.update()
         .where(attempt_token.in_(sa.select(live.c.attempt_token)), attempt_outline.is_(None))
-        .values(outlined_at=sa.func.now())
+        .values(outlined_at=sa.func.statement_timestamp())
         .cte("stamped")
     )
     statement = sa.select(live.c.attempt_token).add_cte(stamped)
@@ -437,7 +439,12 @@ def outline_statement(token: UUID, *, reported: bool) -> sa.Select[tuple[UUID]]:
         .from_select(
             ["batch_id", "action_key", "at", "kind", "left_state", "attempt_token"],
             sa.select(
-                attempt_batch, attempt_key, sa.func.now(), sa.literal("outlined"), sa.literal("running"), attempt_token
+                attempt_batch,
+                attempt_key,
+                sa.func.statement_timestamp(),
+                sa.literal("outlined"),
+                sa.literal("running"),
+                attempt_token,
             ).where(attempt_token.in_(sa.select(live.c.attempt_token)), attempt_outline.is_not(None)),
         )
         .cte("outlined_again")
@@ -557,7 +564,7 @@ async def queue_changes(
 ) -> None:
     if changes:
         await conn.execute(
-            action_events.insert().values(at=sa.func.coalesce(sa.literal(at, ts), sa.func.now())),
+            action_events.insert().values(at=sa.func.coalesce(sa.literal(at, ts), sa.func.statement_timestamp())),
             [
                 {
                     "batch_id": batch,
@@ -695,7 +702,7 @@ async def add_edge(conn: AsyncConnection, batch: UUID, child: str, parent: str) 
             sa.select(
                 sa.column("batch_id", uuid),
                 sa.column("input_key", string),
-                sa.func.now(),
+                sa.func.statement_timestamp(),
                 sa.literal("edge_added"),
                 sa.literal("running"),
                 sa.column("parent_key", string),

@@ -28,6 +28,7 @@ class BatchRow(BaseModel):
     ahead_cap: int | None
     checkout: str | None
     check_mark: str | None
+    recorded_from_submission: bool
 
 
 class ActionRow(BaseModel):
@@ -139,12 +140,14 @@ def batches_in(since: datetime, until: datetime) -> sa.ColumnElement[bool]:
     )
 
 
-def batch_page(since: datetime, until: datetime) -> sa.Select[tuple[str, str]]:
+def batch_page(since: datetime, until: datetime) -> sa.Select[tuple[str, str, bool]]:
     action_class = (
         sa.select(r.action_class).where(r.action_batch == r.batch_id).correlate(r.batches).limit(1).scalar_subquery()
     )
+    submitted = sa.exists(sa.select(r.event_id).where(r.event_batch == r.batch_id, r.event_kind == r.BATCH_SUBMITTED))
+    recorded = action_class.is_(None) | submitted
     return (
-        sa.select(r.batches, action_class.label("class"))
+        sa.select(r.batches, action_class.label("class"), recorded.label("recorded_from_submission"))
         .where(batches_in(since, until))
         .order_by(r.batch_created, r.batch_id)
         .limit(PAGE_SIZE)
@@ -174,9 +177,11 @@ def attempt_page(ids: list[UUID], until: datetime) -> sa.Select[tuple[str, datet
     )
 
 
-def saving_attempt_before(key: sa.ColumnElement[str], before: sa.ColumnElement[datetime]) -> sa.Select[tuple[UUID]]:
+def saving_attempt_before(
+    key: sa.ColumnElement[str], before: sa.ColumnElement[datetime]
+) -> sa.Select[tuple[UUID, str]]:
     return (
-        sa.select(r.attempt_token)
+        sa.select(r.attempt_token, r.attempt_host)
         .where(r.attempt_locality == key, r.attempt_saved, r.attempt_end < before)
         .order_by(r.attempt_end.desc(), r.attempt_token.desc())
         .limit(1)
@@ -270,7 +275,7 @@ def seed_page(
     locality_key = sa.column("key", r.string)
     before = sa.literal(since, r.ts)
     chosen = (
-        saving_attempt_before(locality_key, before)
+        saving_attempt_before(locality_key, before).with_only_columns(r.attempt_token)
         if kind == "saving_seed"
         else check_attempt_before(
             locality_key,

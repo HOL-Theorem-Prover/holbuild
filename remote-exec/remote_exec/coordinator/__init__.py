@@ -416,7 +416,7 @@ class Coordinator:
         The batch is stored under ``batch_id``, a new id if None. A batch already stored under it is kept as it is,
         and its id returned: that is a client's retry of a submission whose answer it never got. A retry that comes
         while the first submission is still storing waits for it. ``checkout`` names the client checkout the batch
-        came from, which its theories' locality is kept per (see LocalityIndex.theory_key)."""
+        came from. The coordinator uses it to scope the batch's theory locality."""
         batch_id = batch_id or uuid4()
         mark = None
         if action_class == "build" and len(batch.actions) == 1 and probe is not False:
@@ -478,6 +478,10 @@ class Coordinator:
                 await conn.execute(
                     sa.text("INSERT INTO edges (batch_id, input_key, parent_key) VALUES (:batch_id, :child, :parent)"),
                     [{"batch_id": batch_id, "child": child, "parent": parent} for child, parent in batch.edges],
+                )
+            if batch.actions:
+                await records.queue_changes(
+                    conn, batch_id, records.BATCH_SUBMITTED, [records.QueueChange(batch.actions[0].input_key, "waiting")]
                 )
         await self.release(batch_id)
         if batch.actions:

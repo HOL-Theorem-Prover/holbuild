@@ -786,7 +786,8 @@ async def seed_observation_week(engine: AsyncEngine, until: datetime) -> None:
         ))
         await conn.execute(sa.text(
             "INSERT INTO action_events (batch_id, action_key, at, kind, left_state) "
-            "SELECT id, 'key', created_at, 'ready', 'ready' FROM batches"
+            "SELECT id, 'key', created_at, 'batch_submitted', 'waiting' FROM batches "
+            "UNION ALL SELECT id, 'key', created_at, 'ready', 'ready' FROM batches"
         ))
         await conn.execute(sa.text(
             "INSERT INTO build_releases (input_key, spec_sha256, batch_id, released_at) "

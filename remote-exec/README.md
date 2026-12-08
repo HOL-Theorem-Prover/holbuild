@@ -998,7 +998,7 @@ locality per checkout: the host that ran a theory's latest action that saved
 checkpoints, and the hosts that ran it, are those of this checkout's actions,
 so checkouts building the same theory at once each follow their own. A
 theory's dependency context is shared by every checkout. The coordinator
-remembers the checkouts of its latest 10,000 such batches.
+stores the checkout on the batch.
 
 - 201 `{"batch_id": "<uuid>"}`
 - 400 when the batch is malformed (bad header or line, duplicate action, an
@@ -1353,6 +1353,14 @@ take their results, then the coordinator and cache. The run directory keeps
 the logs and CSV copies of the `batches`, `actions` and `leases` tables, and
 `--keep` also keeps the database and caches. Master and a branch both report
 the next version, so compare them in two runs.
+
+## Attempt export
+
+Run `entrypoint.sh export-attempts --since <timestamp> --until <timestamp>`
+with `REMOTE_EXEC_DATABASE_URL` set. The command writes JSON lines from a
+read-only database transaction. A batch row with
+`"recorded_from_submission": false` has partial history because it was submitted
+before recording began. That history cannot reconstruct the batch's queue.
 
 ## Tests
 

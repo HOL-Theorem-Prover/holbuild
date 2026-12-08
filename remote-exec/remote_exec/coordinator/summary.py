@@ -45,6 +45,7 @@ class CheckRow(BaseModel):
     ran: bool
     covered: bool
     saver: str | None
+    has_save: bool
     refused_before: bool
 
     @property
@@ -219,6 +220,7 @@ def judged_checks(
         bool,
         str,
         bool,
+        bool,
     ]
 ]:
     outcome = sa.column("outcome", r.string)
@@ -248,8 +250,7 @@ def judged_checks(
     prior = alias_column(choices, sa.column("prior_saver", r.string))
     ready = alias_column(choices, sa.column("ready_at", r.ts))
     at = alias_column(choices, r.attempt_leased)
-    saving = saving_attempt_before(key, at).correlate(choices).scalar_subquery()
-    saver = sa.select(r.attempt_host).where(r.attempt_token == saving).scalar_subquery()
+    saving = saving_attempt_before(key, at).correlate(choices).lateral("saving")
     previous = check_attempt_before(key, at, other=batch).correlate(choices).scalar_subquery()
     covered = sa.exists(
         sa.select(r.attempt_token).where(
@@ -276,10 +277,11 @@ def judged_checks(
             alias_column(choices, sa.column("finished", r.boolean)),
             alias_column(choices, sa.column("ran", r.boolean)),
             covered.label("covered"),
-            saver.label("saver"),
+            alias_column(saving, r.attempt_host).label("saver"),
+            alias_column(saving, r.attempt_token).is_not(None).label("has_save"),
             refused_before.label("refused_before"),
         )
-        .select_from(choices)
+        .select_from(choices.outerjoin(saving, sa.true()))
         .order_by(at)
     )
 
@@ -372,9 +374,9 @@ class Observation:
             wait.append((row.leased_at - row.ready_at).total_seconds())
         if row.covered and row.finished:
             result.rechecks += 1
-            if row.saver is None:
+            if not row.has_save:
                 result.no_saved_state += 1
-            elif row.saver == row.host:
+            elif row.saver is not None and row.saver == row.host:
                 result.hits += 1
             else:
                 cause = row.miss

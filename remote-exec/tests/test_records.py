@@ -25,6 +25,7 @@ from helpers import (
     ac_key,
     batch_text,
     claim,
+    claim_all,
     claim_named,
     claim_on,
     complete,
@@ -140,6 +141,29 @@ async def test_summary_uses_persistent_saver_and_check_seeds_after_restart(
     saved = (await attempts(coordinator))[UUID(token)]
     assert saved.saved and saved.resume_kind == "context" and saved.start_mem_available == 8 * GIB
     assert saved.start_read_at < saved.ended_at
+
+
+@pytest.mark.parametrize("report_host", (True, False))
+async def test_summary_counts_a_save_without_a_host_as_a_miss(
+    http: httpx.AsyncClient, cache: FakeCache, report_host: bool
+) -> None:
+    await submit_text(http, batch_text(["save"], theories={"save": "theory"}), checkout=CHECKOUT)
+    saver = (await claim(http))["attempt_token"]
+    cache.keys.add(ac_key("save"))
+    assert (await complete(http, saver, result("save", "built", checkpoint_target="true"))).is_success
+
+    since = datetime.now(UTC)
+    await submit_text(http, batch_text(["repeat"], theories={"repeat": "theory"}), checkout=CHECKOUT)
+    leased = await claim_on(http, "other") if report_host else await claim(http)
+    token = leased["attempt_token"]
+    await complete_built(http, cache, token, "repeat")
+
+    data = await summary(http, since)
+    assert data.is_success, data.text
+    report = data.json()
+    assert report["rechecks"] == 1
+    assert report["hits"] == report["no_saved_state"] == 0
+    assert report["misses"] == {"forgotten": 1}
 
 
 @pytest.mark.parametrize("end", ("done", "cancelled", "failed"))
@@ -373,7 +397,9 @@ class Queue:
 
 
 def rebuild(rows: list[ExportRow], at: datetime) -> Queue:
-    batches = {row.id for row in rows if isinstance(row, BatchRow) and row.created_at <= at}
+    cohort = [row for row in rows if isinstance(row, BatchRow) and row.created_at <= at]
+    assert all(row.recorded_from_submission for row in cohort)
+    batches = {row.id for row in cohort}
     events = [row for row in rows if isinstance(row, ActionEventRow)]
     retiered = {(row.batch_id, row.action_key) for row in events if row.kind == "tier_high"}
     actions = {
@@ -773,6 +799,25 @@ async def test_saver_before_eviction_is_kept_until_the_second_attempt_saves(
     assert history[UUID(original["attempt_token"])].saved and history[UUID(rerun["attempt_token"])].saved
 
 
+async def test_export_marks_in_flight_batches_that_predate_recording(
+    http: httpx.AsyncClient, coordinator: Coordinator
+) -> None:
+    legacy = UUID(await submit(http, ["a", "b"]))
+    await claim(http)
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(sa.text("DELETE FROM action_events WHERE batch_id = :id"), {"id": legacy})
+        await conn.execute(sa.text("DELETE FROM attempts WHERE batch_id = :id"), {"id": legacy})
+
+    await coordinator.record_startup()
+    since = datetime.now(UTC)
+    recorded = UUID(await submit(http, ["new"]))
+    empty = UUID(await submit(http, []))
+    rows = await export(coordinator, since)
+    flags = {row.id: row.recorded_from_submission for row in rows if isinstance(row, BatchRow)}
+    assert flags == {legacy: False, recorded: True, empty: True}
+    assert {row.state for row in rows if isinstance(row, ActionRow) and row.batch_id == legacy} == {"ready", "running"}
+
+
 async def test_export_entrypoint_writes_json_lines(http: httpx.AsyncClient, coordinator: Coordinator) -> None:
     batch = await submit(http, ["a"])
     root = Path(__file__).resolve().parents[1]
@@ -796,8 +841,8 @@ async def test_export_entrypoint_writes_json_lines(http: httpx.AsyncClient, coor
     out, err = await command.communicate()
     assert command.returncode == 0, err.decode()
     rows = [json.loads(line) for line in out.splitlines()]
-    assert rows[0]["id"] == batch
-    assert [row["type"] for row in rows] == ["batch", "action", "action_event"]
+    assert rows[0]["id"] == batch and rows[0]["recorded_from_submission"]
+    assert [row["type"] for row in rows] == ["batch", "action", "action_event", "action_event"]
 
 
 async def waiting_for_statement(conn: AsyncConnection, fragment: str) -> None:
@@ -809,6 +854,43 @@ async def waiting_for_statement(conn: AsyncConnection, fragment: str) -> None:
         {"query": f"%{fragment}%"},
     ):
         await asyncio.sleep(0.01)
+
+
+async def test_input_missing_requeue_is_recorded_after_the_build_it_waited_for(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+) -> None:
+    batch = UUID(await submit(http, ["parent", "child"]))
+    leases = await claim_all(http, 2)
+    parent, child = leases["parent"], leases["child"]
+    missing = result("child", "failed", "input-missing", missing=f"theory {input_key('parent')}")
+    async with asyncio.timeout(12), coordinator.engine.begin() as hold:
+        await hold.execute(
+            sa.text("SELECT 1 FROM actions WHERE batch_id = :batch AND input_key = :key FOR UPDATE"),
+            {"batch": batch, "key": input_key("parent")},
+        )
+        built = asyncio.create_task(complete(http, parent, result("parent", "built")))
+        retry = None
+        try:
+            async with coordinator.engine.connect() as observer:
+                await observer.execution_options(isolation_level="AUTOCOMMIT")
+                await waiting_for_statement(observer, "ORDER BY a.input_key FOR UPDATE OF a")
+                retry = asyncio.create_task(complete(http, child, missing))
+                await waiting_for_statement(observer, "SELECT state FROM batches WHERE id = $1 FOR NO KEY UPDATE")
+            await hold.commit()
+            assert all(response.is_success for response in await asyncio.gather(built, retry))
+        finally:
+            built.cancel()
+            if retry is not None:
+                retry.cancel()
+
+    rows = await export(coordinator)
+    requeued = next(row for row in rows if isinstance(row, ActionEventRow) and row.kind == "requeued")
+    rebuilt = next(row for row in rows if isinstance(row, AttemptRow) and row.attempt_token == UUID(parent))
+    assert requeued.at >= rebuilt.ended_at
+    assert rebuild(rows, requeued.at).actions[batch, input_key("parent")].state == "waiting"
+    at, live = await queue_at(coordinator)
+    assert rebuild(rows, at) == live
 
 
 async def grant_during_cancellation(
