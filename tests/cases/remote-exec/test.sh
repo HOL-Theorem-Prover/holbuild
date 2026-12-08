@@ -3031,9 +3031,10 @@ submit_request='POST /v1/batches([?][^ ]*)? '
 # through AGENT (libcurl or curl) with the stub's token.
 through() {
   local agent=$1 log=$2 batch
-  batch=$(sed -n 's/^holbuild: remote batch \(b[0-9]*\)$/\1/p' "$tmpdir/$log.log")
+  batch=$(batch_ids "$log")
   grep -E "^($submit_request|GET /v1/batches/$batch/events )" "$state/agents.log" > "$tmpdir/$log.agents"
-  [[ -s "$tmpdir/$log.agents" ]] || { cat "$state/agents.log" >&2; exit 1; }
+  require_grep '^POST /v1/batches' "$tmpdir/$log.agents"
+  require_grep "^GET /v1/batches/$batch/events " "$tmpdir/$log.agents"
   if [[ $agent == libcurl ]]; then
     require_no_grep " curl/" "$tmpdir/$log.agents"
   else
@@ -3043,48 +3044,72 @@ through() {
      $(grep -Ec "^($submit_request|GET /v1/batches/$batch/events )Bearer stub-token$" "$state/requests.log") ]] ||
     { cat "$state/requests.log" >&2; exit 1; }
 }
+
+# Seed with the extra-config case, which follows its batch once even when
+# the suite is forced to use curl. Hide the entries until a POST succeeds.
+: > "$state/agents.log"
+: > "$state/requests.log"
+write_theories transport
+HOLBUILD_REMOTE_EXEC_CURL_CONFIG=$tmpdir/transport-more.curl \
+  run more-config 0 build --remote-exec "$coordinator" --remote-only BTheory
+through curl more-config
+batch=$(batch_ids more-config)
+transport_misses=()
+for theory in ATheory BTheory; do
+  ac=$(action_field "$state/$batch.batch" "rxt:$theory" 3)
+  require_file "$remote_root/ac/$ac"
+  transport_misses+=("$tmpdir/cache-control/ac-get-status-$ac")
+done
+printf 'rm %q %q\n' "${transport_misses[@]}" > "$state/on-submit"
+touch "$state/skip"
+
+run_cached_transport() (
+  local name=$1 miss
+  copy_project_sources "$project" "$tmpdir/$name"
+  project=$tmpdir/$name
+  use_case_cache "$tmpdir/$name-cache"
+  : > "$state/agents.log"
+  : > "$state/requests.log"
+  for miss in "${transport_misses[@]}"; do echo 404 > "$miss"; done
+  run "$name" 0 build --remote-exec "$coordinator" --remote-only BTheory
+  require_grep "remote execution: remote workers finished 2 of 2 theories" "$tmpdir/$name.log"
+  require_grep "ATheory restored from cache" "$tmpdir/$name.log"
+  require_grep "BTheory restored from cache" "$tmpdir/$name.log"
+)
+
 # A run of the whole case forced to the curl command checks only that.
 forced=${HOLBUILD_TEST_LIBCURL:-}
 agents=(libcurl curl)
 [[ -z $forced ]] || agents=(curl)
 for agent in "${agents[@]}"; do
   [[ $agent == libcurl ]] || export HOLBUILD_TEST_LIBCURL=${forced:-libholbuild-test-no-such-curl.so}
-  : > "$state/agents.log"
-  : > "$state/requests.log"
   rm -f "$state/submitted-ids"
-  write_theories "restart-$agent"
   echo 2 > "$state/unavailable"
   echo 2 > "$state/restarting"
   touch "$state/drop"
   HOLBUILD_REMOTE_EXEC_CURL_CONFIG=$tmpdir/transport.curl \
-    run "restart-$agent" 0 build --remote-exec "$coordinator" --remote-only BTheory
+    run_cached_transport "restart-$agent"
   through "$agent" "restart-$agent"
   require_grep_count 2 "coordinator refused the batch (HTTP 502): .*restarting.*; retrying" "$tmpdir/restart-$agent.log"
   [[ $(wc -l < "$state/submitted-ids") -eq 3 && $(sort -u "$state/submitted-ids" | wc -l) -eq 1 ]] ||
     { cat "$state/submitted-ids" >&2; exit 1; }
   require_grep_count 2 "answered HTTP 503 to the event stream for batch b[0-9]*: .*restarting.*; reattaching" "$tmpdir/restart-$agent.log"
   require_grep "lost the event stream for batch b[0-9]*; reattaching" "$tmpdir/restart-$agent.log"
-  require_grep "remote execution: remote workers finished 2 of 2 theories" "$tmpdir/restart-$agent.log"
   rm "$state/unavailable" "$state/restarting"
-  : > "$state/agents.log"
-  write_theories "cut-$agent"
   touch "$state/cut"
   HOLBUILD_REMOTE_EXEC_CURL_CONFIG=$tmpdir/transport.curl \
-    run "cut-$agent" 0 build --remote-exec "$coordinator" --remote-only BTheory
+    run_cached_transport "cut-$agent"
   through "$agent" "cut-$agent"
   require_grep 'lost the event stream for batch b[0-9]*: {"type": "action", "input_key"curl: (18) .*; reattaching' "$tmpdir/cut-$agent.log"
-  require_grep "remote execution: remote workers finished 2 of 2 theories" "$tmpdir/cut-$agent.log"
   # A token replaced while a submission backs off, or before a reattach, is
   # the one the next request sends, as the curl command reads its config.
   for refusal in unavailable restarting; do
     cp "$tmpdir/transport.curl" "$tmpdir/rotate.curl"
-    : > "$state/requests.log"
-    write_theories "rotate-$refusal-$agent"
     echo 1 > "$state/$refusal"
     echo "$tmpdir/rotate.curl" > "$state/rotate"
     HOLBUILD_REMOTE_EXEC_CURL_CONFIG=$tmpdir/rotate.curl \
-      run "rotate-$refusal-$agent" 0 build --remote-exec "$coordinator" --remote-only BTheory
-    batch=$(sed -n 's/^holbuild: remote batch \(b[0-9]*\)$/\1/p' "$tmpdir/rotate-$refusal-$agent.log")
+      run_cached_transport "rotate-$refusal-$agent"
+    batch=$(batch_ids "rotate-$refusal-$agent")
     grep -E "^($submit_request|GET /v1/batches/$batch/events )" "$state/requests.log" > "$tmpdir/rotate.requests"
     [[ ! -e $state/rotate && $(head -1 "$tmpdir/rotate.requests") == *" Bearer stub-token" &&
        $(tail -1 "$tmpdir/rotate.requests") == *" Bearer rotated-token" ]] ||
@@ -3096,16 +3121,11 @@ for agent in "${agents[@]}"; do
   done
 done
 [[ -n $forced ]] || unset HOLBUILD_TEST_LIBCURL
-: > "$state/agents.log"
-write_theories more-config
-HOLBUILD_REMOTE_EXEC_CURL_CONFIG=$tmpdir/transport-more.curl \
-  run more-config 0 build --remote-exec "$coordinator" --remote-only BTheory
-through curl more-config
-: > "$state/agents.log"
-write_theories header-file
 HOLBUILD_REMOTE_EXEC_CURL_CONFIG=$tmpdir/transport-file.curl \
-  run header-file 0 build --remote-exec "$coordinator" --remote-only BTheory
+  run_cached_transport header-file
 through curl header-file
+rm "$state/skip" "$state/on-submit"
+require_grep_count 2 '^rxt:' "$state/ran"
 
 # The checkout root can be a symlink to the original project.
 : > "$state/submitted-checkouts"
