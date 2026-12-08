@@ -122,7 +122,9 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
                              ignore (HolbuildResubmit.confirm_plan input_key);
                              HolbuildStatus.message_stderr
                                ("holbuild: remote execution: " ^ batch_reason batch_id reason progress ^ "\n");
-                             HolbuildStatus.report_remote_failure key name (Scheduling.build_error_message error)
+                             HolbuildStatus.report_remote_failure
+                               {key = key, label = name, source_path = #script ready}
+                               (Scheduling.build_error_message error)
                                (Scheduling.build_error_debug_artifacts error);
                              Scheduling.raise_build_failures [(name, error)])
                           else ()
@@ -470,7 +472,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                             | NONE =>
                                 (List.app (fn (key, _) => Option.app (fn node =>
                                    let val name = HolbuildBuildPlan.logical_name node
-                                   in HolbuildStatus.report_remote_failure (HolbuildBuildPlan.key node) name
+                                   in HolbuildStatus.report_remote_failure (Base.status_identity node)
                                         (LocalBuild.not_in_remote_cache name) HolbuildStatus.no_debug_artifacts
                                    end) (node_with_input_key key)) recorded;
                                  raise e)

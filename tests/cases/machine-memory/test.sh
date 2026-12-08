@@ -342,14 +342,14 @@ write_group "$cgroup/scope" $((8 * gib)) $((15 * gib / 2)) 0
 : > "$events"
 make_project capped 0 Capped
 (cd "$tmpdir/capped" && HOLBUILD_TEST_CGROUP=$cgroup/scope/job/step exec "$HOLBUILD_BIN" \
-  --cooperate-dir "$tmpdir/cgroup-coop" --child-charge 1024 \
+  --json --cooperate-dir "$tmpdir/cgroup-coop" --child-charge 1024 \
   build --skip-checkpoints --skip-proof-steps) > "$tmpdir/capped.out" 2>&1 &
 holbuild_pid=$!
 for _ in $(seq 1 600); do
-  grep -q 'waiting for machine memory' "$tmpdir/capped.out" && break
+  grep -q '"event":"waiting_for_memory"' "$tmpdir/capped.out" && break
   sleep 0.1
 done
-require_grep 'waiting for machine memory: needs 1024 MiB, cgroup memory headroom is 512 MiB, below the charge' "$tmpdir/capped.out"
+require_grep 'needs 1024 MiB, cgroup memory headroom is 512 MiB, below the charge' "$tmpdir/capped.out"
 sleep 2
 if grep -q '^START Capped' "$events"; then
   echo "child started past the cgroup limit with no reservation held" >&2
@@ -360,6 +360,20 @@ wait "$holbuild_pid" || { cat "$tmpdir/capped.out" >&2; exit 1; }
 holbuild_pid=""
 require_grep '^END Capped' "$events"
 require_no_live_leases "$tmpdir/cgroup-coop"
+
+python3 - "$tmpdir/capped/src/CappedScript.sml" "$tmpdir/capped.out" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+source, log = map(Path, sys.argv[1:])
+events = [json.loads(line) for line in log.read_text().splitlines()]
+waits = [event for event in events if event['event'] == 'waiting_for_memory']
+assert waits, events
+for event in waits:
+    assert event['target'] == 'CappedTheory', event
+    assert event['source_path'] == str(source.resolve()), event
+PY
 
 # The HOL session of run and fingerprint checks waits the same way.
 printf 'val _ = TextIO.print "SESSION RAN\\n";\n' > "$tmpdir/capped/probe.sml"

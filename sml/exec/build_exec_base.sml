@@ -135,6 +135,9 @@ fun source_extra_output_paths plan node =
 fun staged_extra_output_path stage declaration = normalize_path (Path.concat(stage, declaration))
 fun logical_name node = HolbuildBuildPlan.logical_name node
 fun package node = HolbuildBuildPlan.package node
+
+fun status_identity node : HolbuildStatus.node_identity =
+  {key = HolbuildBuildPlan.key node, label = logical_name node, source_path = source_file node}
 fun cache_enabled node = HolbuildProject.action_cache_enabled (source_policy node)
 fun always_reexecute node = HolbuildProject.action_always_reexecute (source_policy node)
 fun impure node = HolbuildProject.action_impure (source_policy node)

@@ -1469,13 +1469,18 @@ PY
 # "event [target] [kind theorem]" line each, the kind and theorem of a
 # node_failed only, node_started and messages left out.
 json_events() {
-  python3 - "$tmpdir/$1.log" "$2" <<'PY'
+  python3 - "$tmpdir/$1.log" "$2" "$project" <<'PY'
 import json, sys
+from pathlib import Path
+
 seen = []
 for line in open(sys.argv[1]):
     if not line.startswith("{"):
         continue
     event = json.loads(line)
+    if event["event"].startswith("node_"):
+        expected = str((Path(sys.argv[3]) / event["source"]).resolve())
+        assert event["source_path"] == expected, event
     if event["event"] in ("node_started", "message"):
         continue
     failure = event.get("failure", {}) if event["event"] == "node_failed" else {}
@@ -2902,8 +2907,10 @@ fresh_client restore-miss-count
 run restore-miss-count 0 -j1 --json build --remote-exec "$coordinator" --remote-only BTheory CTheory
 require_grep "1 theories the remote cache seemed to hold did not restore; resubmitting with 1 theories rebuilt or rechecked" \
   "$tmpdir/restore-miss-count.log"
-python3 - "$tmpdir/restore-miss-count.log" <<'PY'
+python3 - "$tmpdir/restore-miss-count.log" "$project" <<'PY'
 import json,sys
+from pathlib import Path
+
 events=[]
 for line in open(sys.argv[1]):
     try: events.append(json.loads(line))
@@ -2911,6 +2918,10 @@ for line in open(sys.argv[1]):
 counts=[e['finished'] for e in events if e.get('event')=='node_finished']
 total={e['total'] for e in events if e.get('event')=='node_finished'}
 assert counts==[1,2,3] and total=={3}, (counts,total)
+for event in events:
+    if event['event'] in ('node_started', 'node_finished'):
+        expected = str((Path(sys.argv[2]) / event['source']).resolve())
+        assert event['source_path'] == expected, event
 PY
 
 # build --check-only: the workers check BTheory and publish nothing of it,

@@ -214,8 +214,8 @@ fun build_error_debug_artifacts e =
       Base.ErrorWithDebugArtifacts (_, artifacts) => artifacts
     | _ => HolbuildStatus.no_debug_artifacts
 
-fun report_build_failure status key name e =
-  HolbuildStatus.fail_with_debug_artifacts status key name
+fun report_build_failure status node e =
+  HolbuildStatus.fail_with_debug_artifacts status (Base.status_identity node)
     (build_error_message e) (build_error_debug_artifacts e)
 
 (* After printing the full diagnostic, propagate a brief error to avoid printing it twice. *)
@@ -256,13 +256,13 @@ fun build_serial is_settled is_failed dat_hash_cache status (options : ProofSetu
         case reason of
             cause :: _ =>
               (blocked := Redblackmap.insert (!blocked, key, cause);
-               HolbuildStatus.skip status key name cause;
+               HolbuildStatus.skip status (Base.status_identity node) cause;
                SOME HolbuildStatus.UpToDate)
           | [] =>
               SOME (LocalBuild.build_one is_settled is_failed NONE dat_hash_cache status options tc project base_context plan keys toolchain_key node)
               handle Thread.Interrupt => raise Thread.Interrupt
                    | e =>
-                       (report_build_failure status key name e;
+                       (report_build_failure status node e;
                         if #fail_fast options then raise reported_failure e
                         else (blocked := Redblackmap.insert (!blocked, key, name);
                               if is_failed node then () else failures := (name, reported_failure e) :: !failures;
@@ -409,7 +409,7 @@ fun parallel_worker {next_work, worker_exit, run_outline, run_attempt, build_nod
         ((complete_build id may_checkpoint node (run node);
           loop ())
          handle e =>
-           ((report_build_failure status (HolbuildBuildPlan.key node) (HolbuildBuildPlan.logical_name node) e
+           ((report_build_failure status node e
              handle IO.Io _ => ());
             finish_failure id (reported_failure e);
             loop ()))
@@ -1024,7 +1024,7 @@ fun build_parallel is_settled is_failed dat_hash_cache status options tc project
           finish_priority_focus id;
           (case Array.sub (attempt, id) of ARunning (gen, _) => stop_owner attempt_owner id gen | _ => ());
           (case Array.sub (outline, id) of ORunning (gen, _) => stop_owner outline_owner id gen | _ => ());
-          HolbuildStatus.skip status (HolbuildBuildPlan.key node) (HolbuildBuildPlan.logical_name node) cause;
+          HolbuildStatus.skip status (Base.status_identity node) cause;
           List.app (skip_descendants cause) (Array.sub (dependents, id))
         end
 

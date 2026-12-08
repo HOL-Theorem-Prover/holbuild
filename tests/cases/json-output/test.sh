@@ -36,9 +36,10 @@ if [[ -s "$json_stderr" ]]; then
   exit 1
 fi
 
-python3 - "$json_stdout" <<'PY'
+python3 - "$json_stdout" "$project/src/JScript.sml" <<'PY'
 import json
 import sys
+from pathlib import Path
 
 path = sys.argv[1]
 lines = [line.rstrip('\n') for line in open(path, encoding='utf-8') if line.strip()]
@@ -63,6 +64,8 @@ for event in started + finished:
         raise SystemExit(f'node key does not include display target: {key!r}')
     if event.get('package') != 'json-output' or event.get('source') != 'src/JScript.sml':
         raise SystemExit(f'node event lost source metadata: {event!r}')
+    if event['source_path'] != str(Path(sys.argv[2]).resolve()):
+        raise SystemExit(f'node event reported the wrong source path: {event!r}')
 if not any(e.get('event') == 'build_finished' and isinstance(e.get('elapsed_ms'), int) for e in events):
     raise SystemExit('missing build_finished elapsed event')
 if any('\\u0000' in line or '\x1b' in line or '\r' in line for line in lines):
@@ -74,9 +77,82 @@ if grep -q "JTheory built" "$json_stdout"; then
   exit 1
 fi
 
+check_source_path() {
+  python3 - "$@" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+log, target, package, relative, physical, *outcome = sys.argv[1:]
+events = [json.loads(line) for line in Path(log).read_text().splitlines()]
+expected = str(Path(physical).resolve())
+selected = [event for event in events
+            if event.get('target') == target and event['event'] in ('node_started', 'node_finished')]
+assert selected and selected[-1]['event'] == 'node_finished', (target, events)
+assert any(event['event'] == 'node_started' for event in selected), selected
+assert all((event['package'], event['source'], event['source_path']) == (package, relative, expected)
+           for event in selected), selected
+if outcome:
+    assert selected[-1]['outcome'] == outcome[0], selected[-1]
+PY
+}
+
+(cd "$project" && "$HOLBUILD_BIN" --json build JTheory) > "$tmpdir/current.json"
+check_source_path "$tmpdir/current.json" JTheory json-output src/JScript.sml "$project/src/JScript.sml" "is up to date"
+rm -rf "$project/.holbuild"
+(cd "$project" && "$HOLBUILD_BIN" --json build JTheory) > "$tmpdir/cached.json"
+check_source_path "$tmpdir/cached.json" JTheory json-output src/JScript.sml "$project/src/JScript.sml" "restored from cache"
+
+dep=$tmpdir/dependency
+write_simple_project "$dep" dep
+cat >> "$project/holproject.toml" <<'TOML'
+
+[dependencies.dep]
+git = "https://example.invalid/dep.git"
+rev = "1111111111111111111111111111111111111111"
+
+[[generate]]
+name = "generate-script"
+command = ["cp", "Generated.in", "src/GeneratedScript.sml"]
+inputs = ["Generated.in"]
+outputs = ["src/GeneratedScript.sml"]
+TOML
+cat > "$project/.holconfig.toml" <<'TOML'
+[overrides.dep]
+path = "../dependency"
+TOML
+write_action_theorem "$project" Generated bool generated_truth 'ACCEPT_TAC TRUTH'
+mv "$project/src/GeneratedScript.sml" "$project/Generated.in"
+write_action_theorem "$dep" Shadow bool tree_truth 'ACCEPT_TAC TRUTH'
+
+write_owner() {
+  cat > "$dep/src/OwnerScript.sml" <<SML
+Theory Owner
+Ancestors bool
+
+fun holbuild_extra_outputs (_ : string list) = ();
+val () = holbuild_extra_outputs ["$1"];
+val () = let val out = TextIO.openOut "$1"
+         in TextIO.output (out, "$2"); TextIO.closeOut out end;
+SML
+}
+write_owner ShadowScript.sml 'Theory Shadow\nAncestors bool\nTheorem overlay_truth: T\nProof ACCEPT_TAC TRUTH\nQED\n'
+(cd "$project" && "$HOLBUILD_BIN" --json build OwnerTheory ShadowTheory GeneratedTheory) > "$tmpdir/admitted.json" ||
+  { cat "$tmpdir/admitted.json" >&2; exit 1; }
+overlay="$project/.holbuild/packages/dep/extra-outputs/src/ShadowScript.sml"
+require_file "$overlay"
+check_source_path "$tmpdir/admitted.json" OwnerTheory dep src/OwnerScript.sml "$dep/src/OwnerScript.sml"
+check_source_path "$tmpdir/admitted.json" ShadowTheory dep src/ShadowScript.sml "$overlay"
+check_source_path "$tmpdir/admitted.json" GeneratedTheory json-output src/GeneratedScript.sml "$project/src/GeneratedScript.sml"
+
+write_owner Other.sml 'structure Other = struct end\n'
+(cd "$project" && "$HOLBUILD_BIN" --json build OwnerTheory ShadowTheory) > "$tmpdir/unadmitted.json" ||
+  { cat "$tmpdir/unadmitted.json" >&2; exit 1; }
+check_source_path "$tmpdir/unadmitted.json" ShadowTheory dep src/ShadowScript.sml "$dep/src/ShadowScript.sml"
+
 bad_project=$tmpdir/bad-project
 mkdir -p "$bad_project/src"
-cp "$project/holproject.toml" "$bad_project/holproject.toml"
+write_simple_project "$bad_project" json-output
 python3 - <<PY
 from pathlib import Path
 long_goal = "p" * 5000
@@ -99,9 +175,10 @@ val _ = export_theory();
 ''')
 PY
 
+write_action_theorem "$bad_project" Blocked Bad blocked_truth 'ACCEPT_TAC TRUTH'
 fail_stdout=$tmpdir/fail.stdout
 fail_stderr=$tmpdir/fail.stderr
-if (cd "$bad_project" && "$HOLBUILD_BIN" --json build BadTheory) > "$fail_stdout" 2> "$fail_stderr"; then
+if (cd "$bad_project" && "$HOLBUILD_BIN" --json build BlockedTheory) > "$fail_stdout" 2> "$fail_stderr"; then
   echo "expected json failure build to fail" >&2
   exit 1
 fi
@@ -144,9 +221,14 @@ if 'instrumented log:' in message or 'child log:' in message:
 failed = [e for e in events if e.get('event') == 'node_failed' and e.get('target') == 'BadTheory']
 if not failed:
     raise SystemExit('missing node_failed event')
+skipped, = [event for event in events if event['event'] == 'node_skipped']
+assert skipped['target'] == 'BlockedTheory', skipped
+assert skipped['source_path'] == str((project / 'src/BlockedScript.sml').resolve()), skipped
 for event in failed:
     if event.get('package') != 'json-output' or event.get('source') != 'src/BadScript.sml':
         raise SystemExit(f'node_failed lost source metadata: {event!r}')
+    if event['source_path'] != str((project / 'src/BadScript.sml').resolve()):
+        raise SystemExit(f'node_failed reported the wrong source path: {event!r}')
     if '\x00' in event.get('key', '') or '\\u0000' in event.get('key', ''):
         raise SystemExit(f'node_failed key exposes internal NUL key: {event!r}')
     failure = event.get('failure')

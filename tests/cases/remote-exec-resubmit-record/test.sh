@@ -190,7 +190,7 @@ write_b 3u A 'FAIL_TAC "edit 3u"'
 mkfifo "$tmpdir/fail-plan-gate"
 cp "$project/.holbuild/command-sources" "$tmpdir/sources-before"
 HOLBUILD_TEST_RESUBMIT_PLAN_GATE=$tmpdir/fail-plan-gate HOLBUILD_TEST_RESUBMIT_SAMPLE=0 \
-  HOLBUILD_TIMING_LOG="$tmpdir/fast-fail.timing" check fast-fail 1
+  HOLBUILD_TIMING_LOG="$tmpdir/fast-fail.timing" check fast-fail 1 --json
 # The edited script's hash is one line added to the planned sources' record.
 python3 - "$tmpdir/sources-before" "$project/.holbuild/command-sources" "$(sha256sum "$project/src/BScript.sml" | cut -d' ' -f1)" <<'PY'
 import sys
@@ -224,14 +224,20 @@ require_grep 'edit 3h' "$tmpdir/fast-fail-ahead.log"
 for phase in plan.record.write build.execute; do
   ! grep -q "name=$phase\b" "$tmpdir/fast-fail-ahead.timing" || { echo "fast-fail-ahead ran $phase" >&2; exit 1; }
 done
-python3 - "$tmpdir/fast-fail.json" <<'PY'
+python3 - "$tmpdir/fast-fail.json" "$tmpdir/fast-fail.log" "$project/src/BScript.sml" <<'PY'
 import json, sys
+from pathlib import Path
+
 record = json.load(open(sys.argv[1]))
 assert {"resubmit.fast", "remote_exec.submit", "remote_exec.report"} <= {p["name"] for p in record["client_phases"]}, record
 [plan] = record["plans"]
 changed = [source["path"] for source in plan["changed_sources"]]
 assert changed == ["src/BScript.sml"], plan
 assert plan["source_hashes_complete"] and plan["selected_sources"] == 2, plan
+events = [json.loads(line) for line in Path(sys.argv[2]).read_text().splitlines()]
+failure, = [event for event in events if event["event"] == "node_failed"]
+assert failure["target"] == "BTheory", failure
+assert failure["source_path"] == str(Path(sys.argv[3]).resolve()), failure
 PY
 # An ancestor's output lost here stays lost through such a failure, and a
 # passing check restores it.

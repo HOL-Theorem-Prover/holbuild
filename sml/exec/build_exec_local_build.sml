@@ -870,14 +870,13 @@ fun node_is_up_to_date options project plan keys toolchain_key node =
 fun report_up_to_date_node status project keys node =
   let
     val input_key = HolbuildBuildPlan.input_key_for keys node
-    val key = HolbuildBuildPlan.key node
-    val label = HolbuildBuildPlan.logical_name node
+    val identity = Base.status_identity node
   in
-    HolbuildStatus.start_node status key label;
+    HolbuildStatus.start_node status identity;
     case #kind (HolbuildBuildPlan.source_of node) of
         HolbuildSourceIndex.TheoryScript => Base.remove_tree (Checkpoints.stage_dir project input_key)
       | _ => ();
-    HolbuildStatus.finish_node status key label HolbuildStatus.UpToDate
+    HolbuildStatus.finish_node status identity HolbuildStatus.UpToDate
   end
 
 (* Previously settled nodes keep their digests; the caller reports remote failures. *)
@@ -891,14 +890,13 @@ fun build_one is_settled is_failed speculated dat_hash_cache status options tc p
      HolbuildStatus.UpToDate)
   else
     let
-      val key = HolbuildBuildPlan.key node
-      val label = HolbuildBuildPlan.logical_name node
-      val _ = HolbuildStatus.start_node status key label
+      val identity = Base.status_identity node
+      val _ = HolbuildStatus.start_node status identity
       val outcome = build_node speculated dat_hash_cache options tc project base_context plan keys toolchain_key node
     in
       (* Its outputs are final now; a digest taken earlier may be stale. *)
       HolbuildBuildPlan.forget_output_digest plan node;
-      HolbuildStatus.finish_node status key label outcome;
+      HolbuildStatus.finish_node status identity outcome;
       outcome
     end
 
