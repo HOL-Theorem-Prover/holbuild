@@ -63,6 +63,30 @@ def host_rank(text: str) -> int:
     return rank
 
 
+def positive_int(text: str) -> int:
+    number = int(text)
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"{text} must be a positive whole number")
+    return number
+
+
+def host_workers_by_vcpu(text: str) -> int:
+    counts: dict[int, int] = {}
+    try:
+        for entry in text.split(","):
+            vcpus, workers = entry.split(":")
+            count = positive_int(vcpus)
+            if count in counts:
+                raise ValueError(f"{count} vCPUs entered more than once")
+            counts[count] = positive_int(workers)
+    except (ValueError, argparse.ArgumentTypeError) as error:
+        raise argparse.ArgumentTypeError(f"invalid vCPU to worker map {text!r}: {error}") from error
+    count = os.cpu_count()
+    if count is None or count not in counts:
+        raise argparse.ArgumentTypeError(f"no ordinary worker count for {count} vCPUs")
+    return counts[count]
+
+
 def min_release(text: str) -> tuple[int, int, int]:
     if not RELEASE.fullmatch(text):
         raise argparse.ArgumentTypeError(f"{text} is not a release version")
@@ -132,8 +156,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="default holbuild --max-heap MB (default: %(default)s)",
     )
     parser.add_argument("--cooperate-dir", help="holbuild --cooperate-dir, shared by a host's workers")
+    parser.add_argument(
+        "--cooperate-margin-gib", type=positive_int,
+        help="set the shared budget to MemTotal less this many GiB",
+    )
     parser.add_argument("--checks-only", action="store_true", help="run re-checks saved on this host")
-    parser.add_argument("--host-workers", type=int, help="ordinary workers on this host")
+    host_size = parser.add_mutually_exclusive_group()
+    host_size.add_argument("--host-workers", type=positive_int, help="ordinary workers on this host")
+    host_size.add_argument(
+        "--host-workers-by-vcpu", type=host_workers_by_vcpu, dest="host_workers",
+        help="ordinary workers by host vCPU count, e.g. 16:16,32:32,48:48,64:65",
+    )
     sharing = parser.add_mutually_exclusive_group()
     sharing.add_argument("--share-heaps", action="store_true", help="holbuild exec-action --share-heaps")
     sharing.add_argument(
@@ -215,8 +248,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="how long a claim waits at the coordinator for an action to become ready (at most 50)",
     )
     args = parser.parse_args(argv)
-    if args.checks_only and (not args.host_workers or args.host_workers < 1 or args.cooperate_dir is None):
-        parser.error("--checks-only requires a positive --host-workers and a --cooperate-dir")
+    if args.checks_only and (args.host_workers is None or args.cooperate_dir is None):
+        parser.error("--checks-only requires a host worker count and --cooperate-dir")
+    if args.cooperate_margin_gib is not None and args.cooperate_dir is None:
+        parser.error("--cooperate-margin-gib requires --cooperate-dir")
     if not args.remote_cache:
         parser.error("--remote-cache or HOLBUILD_REMOTE_CACHE_URL is required")
     try:
@@ -258,6 +293,14 @@ def main() -> None:
         sys.exit("worker token must not contain a newline")
     if not os.environ.get("HOLBUILD_CACHE"):
         sys.exit("HOLBUILD_CACHE is not set; give the worker its own cache root")
+    memory = None
+    if args.checks_only or args.cooperate_margin_gib is not None:
+        memory = telemetry.CheckMemory(args.cooperate_dir)
+        if args.cooperate_margin_gib is not None:
+            try:
+                memory.initialize_budget(args.cooperate_margin_gib)
+            except (OSError, ValueError) as error:
+                sys.exit(f"initializing {args.cooperate_dir}/budget: {error}")
     runner.LEGACY_MANIFESTS.retire_records(os.environ["HOLBUILD_CACHE"])
     charge = child_charge(args.max_heap)
     try:
@@ -272,7 +315,7 @@ def main() -> None:
         args.coordinator, token, host, drain, load_ahead=args.load_ahead and not args.checks_only,
         host_workers=args.host_workers, kind="check" if args.checks_only else "ordinary",
     )
-    check_memory = telemetry.CheckMemory(args.cooperate_dir) if args.checks_only else None
+    check_memory = memory if args.checks_only else None
     releases = Releases(
         args.holbuild_releases_dir,
         args.holbuild_source_url,

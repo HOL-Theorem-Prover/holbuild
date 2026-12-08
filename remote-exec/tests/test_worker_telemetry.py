@@ -305,3 +305,23 @@ def test_worker_ignores_a_stale_pending_start_file(tmp_path, monkeypatch) -> Non
         assert tracker.shortfall() == "starting_charges"
     finally:
         pending.close()
+
+
+def test_siblings_set_the_shared_budget_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from remote_exec.worker.telemetry import CheckMemory
+
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n")
+    monkeypatch.setenv("HOLBUILD_TEST_MEMINFO", str(meminfo))
+    directory = tmp_path / "cooperate-check"
+    first, sibling = CheckMemory(str(directory)), CheckMemory(str(directory))
+    first.initialize_budget(3)
+    budget = directory / "budget"
+    assert budget.read_text() == f"{13 * GIB}\n"
+    inode = budget.stat().st_ino
+    sibling.initialize_budget(3)
+    assert budget.stat().st_ino == inode
+    assert list(directory.glob(".budget-*")) == []
+    with pytest.raises(ValueError, match="MemTotal must exceed"):
+        sibling.initialize_budget(16)
+    assert budget.read_text() == f"{13 * GIB}\n"

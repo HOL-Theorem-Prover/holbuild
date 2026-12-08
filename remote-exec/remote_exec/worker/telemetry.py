@@ -107,10 +107,28 @@ class CheckMemory:
         self.directory.mkdir(parents=True, exist_ok=True)
 
     @contextlib.contextmanager
-    def _locked(self) -> Iterator[HostMemory]:
+    def _lock(self) -> Iterator[None]:
         with (self.directory / "lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            yield HostMemory.read(None).with_leases(self.directory)
+            yield
+
+    def initialize_budget(self, margin_gib: int) -> None:
+        total = HostMemory.read(None).total
+        if total is None or (budget := total - margin_gib * GIB) <= 0:
+            raise ValueError("MemTotal must exceed the cooperate margin")
+        path = self.directory / "budget"
+        content = f"{budget}\n"
+        with self._lock():
+            with contextlib.suppress(FileNotFoundError):
+                if path.read_text() == content:
+                    return
+            descriptor, name = tempfile.mkstemp(prefix=".budget-", dir=self.directory)
+            try:
+                with os.fdopen(descriptor, "w") as file:
+                    file.write(content)
+                os.replace(name, path)
+            finally:
+                Path(name).unlink(missing_ok=True)
 
     def _shortfall(self, memory: HostMemory) -> str | None:
         starting = memory.starting + sum(
@@ -120,11 +138,12 @@ class CheckMemory:
         return None if decision == "pass" else decision
 
     def shortfall(self) -> str | None:
-        with self._locked() as memory:
-            return self._shortfall(memory)
+        with self._lock():
+            return self._shortfall(HostMemory.read(None).with_leases(self.directory))
 
     def reserve(self) -> "PendingStart":
-        with self._locked() as memory:
+        with self._lock():
+            memory = HostMemory.read(None).with_leases(self.directory)
             start = PendingStart(memory.available, self._shortfall(memory))
             if start.refusal is None:
                 descriptor, name = tempfile.mkstemp(prefix="pending-start-", dir=self.directory)
