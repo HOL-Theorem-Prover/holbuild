@@ -352,6 +352,12 @@ require_grep 'edit 3d' "$tmpdir/inline-log-fast.log"
 write_b 3e A 'FAIL_TAC "edit 3e"'
 check inline-log-live 1
 require_grep 'edit 3e' "$tmpdir/inline-log-live.log"
+# Attached where the log can't be kept, the follow still ends and reports
+# the failure; the log is then nowhere to fetch.
+: > "$tmpdir/not-a-dir"
+TMPDIR=$tmpdir/not-a-dir check inline-log-no-tmp 75 --attach "$(last_batch inline-log-live)"
+require_grep 'remote failure summary: 1 failed' "$tmpdir/inline-log-no-tmp.log"
+require_no_grep 'SysErr' "$tmpdir/inline-log-no-tmp.log"
 rm "$state/inline-log"
 echo "PASS a proof failure is reported from the log its final event carried"
 

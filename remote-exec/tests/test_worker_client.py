@@ -1,11 +1,16 @@
 import contextlib
 import fcntl
+import os
+import select
+import signal
+import threading
 from pathlib import Path
 
 import pytest
 
 from remote_exec.worker import client
 from remote_exec.worker.client import ClaimResult, Coordinator
+from remote_exec.worker.lifecycle import Drain
 from remote_exec.worker.telemetry import HostTelemetry, Phases
 from worker_host import GIB, Host
 from worker_server import RECORD, Server
@@ -127,3 +132,67 @@ def test_reported_phases_start_again_once_the_coordinator_answered_the_claim(
     phases.add("hol", 2.0)
     assert Coordinator("http://127.0.0.1:9", "w").claim(["standard"], "w", 0, phases) == ClaimResult()
     assert phases.take()["hol"] == kept
+
+
+def test_requests_share_one_kept_connection(server: Server) -> None:
+    coordinator = Coordinator(server.url, "w")
+    assert coordinator.claim(["standard"], "w", 0, Phases()).timed_out
+    assert coordinator.heartbeat("t1")
+    coordinator.report(["standard"], "w")
+    assert len(server.peers) == 3 and len(set(server.peers)) == 1
+
+
+@pytest.mark.parametrize("keep_alive", [False, True])
+def test_a_connection_is_not_reused_once_closed_or_idle(
+    server: Server, monkeypatch: pytest.MonkeyPatch, keep_alive: bool
+) -> None:
+    server.keep_alive = keep_alive
+    if keep_alive:
+        monkeypatch.setattr(client, "IDLE_S", 0.0)
+    coordinator = Coordinator(server.url, "w")
+    assert coordinator.heartbeat("t1") and coordinator.heartbeat("t1")
+    assert len(set(server.peers)) == 2
+
+
+def test_a_connection_the_coordinator_dropped_is_replaced(server: Server) -> None:
+    coordinator = Coordinator(server.url, "w")
+    assert coordinator.heartbeat("t1")
+    assert coordinator.connections is not None
+    kept = coordinator.connections.idle[0].connection.sock
+    server.keep_alive = False
+    # Answered with a close the client doesn't see, as after the coordinator's keep-alive ran out.
+    kept.shutdown(0)
+    assert select.select([kept], [], [], 5)[0]
+    server.keep_alive = True
+    assert coordinator.heartbeat("t1")
+    assert len(set(server.peers)) == 2
+
+
+def test_a_kept_connection_takes_the_next_requests_timeout(server: Server) -> None:
+    coordinator = Coordinator(server.url, "w")
+    assert coordinator.heartbeat("t1")
+    assert coordinator.connections is not None
+    connection = coordinator.connections.take(40)
+    assert connection.sock is not None and connection.sock.gettimeout() == 40
+
+
+def test_a_drained_claim_closes_its_connection(server: Server) -> None:
+    drain = Drain()
+    coordinator = Coordinator(server.url, "w", drain=drain)
+    server.hold_claim = threading.Event()
+    stopper = threading.Thread(target=lambda: server.claim_started.wait(5) and os.kill(os.getpid(), signal.SIGTERM))
+    with drain.installed():
+        stopper.start()
+        assert coordinator.claim(["standard"], "w", 20, Phases()) == ClaimResult()
+    stopper.join()
+    server.hold_claim.set()
+    assert coordinator.heartbeat("t1")
+    assert len(set(server.peers)) == 2
+
+
+@pytest.mark.parametrize(("no_proxy", "kept"), [("", False), ("127.0.0.1:8080", True), ("example.org", False)])
+def test_a_proxied_coordinator_is_left_to_urllib(monkeypatch: pytest.MonkeyPatch, no_proxy: str, kept: bool) -> None:
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("no_proxy", no_proxy)
+    assert (Coordinator("http://127.0.0.1:8080", "w").connections is not None) == kept

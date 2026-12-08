@@ -42,6 +42,8 @@ class Server:
     protection_status: int = 200
     protection_answering: Callable[[], None] | None = None  # runs before each protection answer, as a slow agent
     spec_reads: int = 0  # /cas/ requests
+    peers: list[int] = field(default_factory=list)  # each request's client port, one per connection it came on
+    keep_alive: bool = True  # whether answers leave the connection open
 
 
 @pytest.fixture
@@ -49,6 +51,12 @@ def server() -> Iterator[Server]:
     state = Server()
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def parse_request(self) -> bool:
+            state.peers.append(self.client_address[1])
+            return super().parse_request()
+
         def body(self) -> str:
             return self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
 
@@ -56,6 +64,9 @@ def server() -> Iterator[Server]:
             self.send_response(status)
             for name, value in (headers or {}).items():
                 self.send_header(name, value)
+            if not state.keep_alive:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.send_header("Content-Length", str(len(body)))
             with suppress(BrokenPipeError, ConnectionResetError):
                 self.end_headers()

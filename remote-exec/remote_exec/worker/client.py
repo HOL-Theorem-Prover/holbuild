@@ -1,9 +1,15 @@
+import contextlib
 import http.client
 import itertools
 import json
+import select
+import socket
+import ssl
 import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -20,6 +26,9 @@ from .telemetry import HostTelemetry, Phases
 REQUEST_TIMEOUT_S = 15.0
 COORDINATOR_ERRORS = (OSError, RuntimeError, http.client.HTTPException, ValueError)
 COMPLETE_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
+# Under the coordinator's 5 s keep-alive, so a kept connection is rarely closed under a request.
+IDLE_S = 4.0
+MAX_IDLE = 4
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -35,6 +44,52 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+@dataclass(frozen=True, slots=True)
+class Idle:
+    connection: http.client.HTTPConnection
+    since: float
+
+
+def _stale(sock: socket.socket) -> bool:
+    """Whether the coordinator closed the connection or sent something unasked."""
+    return (isinstance(sock, ssl.SSLSocket) and sock.pending() > 0) or bool(select.select([sock], [], [], 0)[0])
+
+
+class Connections:
+    """Coordinator connections kept open between requests, one request at a time on each."""
+
+    def __init__(self, url: urllib.parse.SplitResult) -> None:
+        self.connection = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+        self.netloc = url.netloc
+        self.idle: list[Idle] = []
+        self.lock = threading.Lock()
+
+    def take(self, timeout: float) -> http.client.HTTPConnection:
+        now = time.monotonic()
+        with self.lock:
+            while self.idle:
+                idle = self.idle.pop()
+                if now - idle.since < IDLE_S and idle.connection.sock is not None and not _stale(idle.connection.sock):
+                    idle.connection.timeout = timeout
+                    idle.connection.sock.settimeout(timeout)
+                    return idle.connection
+                idle.connection.close()
+        return self.connection(self.netloc, timeout=timeout)
+
+    def give_back(self, connection: http.client.HTTPConnection) -> None:
+        with self.lock:
+            if len(self.idle) < MAX_IDLE:
+                self.idle.append(Idle(connection, time.monotonic()))
+                return
+        connection.close()
+
+    def close(self) -> None:
+        with self.lock:
+            for idle in self.idle:
+                idle.connection.close()
+            self.idle.clear()
+
+
 class Coordinator:
     opener = urllib.request.build_opener(NoRedirect)
 
@@ -44,6 +99,11 @@ class Coordinator:
     ) -> None:
         self.url = url.rstrip("/")
         self.token = token
+        parts = urllib.parse.urlsplit(self.url)
+        self.path = parts.path
+        # Behind a proxy, urllib's opener sends every request as before.
+        direct = parts.scheme not in urllib.request.getproxies() or urllib.request.proxy_bypass(parts.netloc)
+        self.connections = Connections(parts) if direct else None
         self.host = host
         self.drain = drain or Drain()
         self.load_ahead = load_ahead
@@ -51,30 +111,47 @@ class Coordinator:
         self.spilled = False
 
     def post(self, path: str, body: bytes, content_type: str, timeout: float = 30) -> tuple[int, Any]:
-        request = urllib.request.Request(
-            self.url + path,
-            data=body,
-            method="POST",
-            headers={"Authorization": f"Bearer {self.token}", "Content-Type": content_type},
-        )
-        try:
-            if path == "/v1/work/claim":
-                with self.drain.interruptible():
+        headers = {"Authorization": f"Bearer {self.token}", "Content-Type": content_type}
+        # Long-poll timeout applies to headers only; a partially sent claim must not strand shutdown.
+        interruptible = self.drain.interruptible() if path == "/v1/work/claim" else contextlib.nullcontext()
+        if self.connections is None:
+            request = urllib.request.Request(self.url + path, data=body, method="POST", headers=headers)
+            try:
+                with interruptible:
                     response = self.opener.open(request, timeout=timeout)
-            else:
-                response = self.opener.open(request, timeout=timeout)
-        except urllib.error.HTTPError as error:
-            response = error
-        with response:
-            # Long-poll timeout applies to headers only; a partially sent claim must not strand shutdown.
-            http_response = response.fp if isinstance(response, urllib.error.HTTPError) else response
-            http_response.fp.raw._sock.settimeout(min(timeout, 5))
+            except urllib.error.HTTPError as error:
+                response = error
+            with response:
+                http_response = response.fp if isinstance(response, urllib.error.HTTPError) else response
+                http_response.fp.raw._sock.settimeout(min(timeout, 5))
+                return self.answer(path, response.status, response.headers, response.read())
+        connection = self.connections.take(timeout)
+        try:
+            with interruptible:
+                connection.request("POST", self.path + path, body, headers)
+                sock = connection.sock
+                response = connection.getresponse()
+            sock.settimeout(min(timeout, 5))
             payload = response.read()
-            if isinstance(response, urllib.error.HTTPError):
-                return response.code, payload.decode(errors="replace")
-            if path == "/v1/work/claim":
-                self.spilled = response.headers.get("Holbuild-Spilled") == "1"
-            return response.status, json.loads(payload) if payload else None
+        except BaseException:
+            connection.close()
+            raise
+        if response.will_close:
+            connection.close()
+        else:
+            self.connections.give_back(connection)
+        return self.answer(path, response.status, response.headers, payload)
+
+    def answer(self, path: str, status: int, headers: http.client.HTTPMessage, payload: bytes) -> tuple[int, Any]:
+        if not 200 <= status < 300:
+            return status, payload.decode(errors="replace")
+        if path == "/v1/work/claim":
+            self.spilled = headers.get("Holbuild-Spilled") == "1"
+        return status, json.loads(payload) if payload else None
+
+    def close(self) -> None:
+        if self.connections is not None:
+            self.connections.close()
 
     def post_reporting(self, path: str, body: dict[str, Any], timeout: float = 30) -> tuple[int, Any]:
         # The coordinator can still quarantine and pack by id and rank without a sample.
