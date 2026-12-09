@@ -322,9 +322,9 @@ class HostTracker:
             return "target_down"
         if not (workers := self.check_workers.get(host)):
             return "no_check_worker"
-        active = [
+        active = Counter(
             lease.worker for lease in self._active_children(now, include_pending=include_pending) if lease.host == host
-        ]
+        )
         live = {
             worker for worker, sighting in workers.items()
             if tier in sighting.tiers and not sighting.draining
@@ -335,7 +335,7 @@ class HostTracker:
         if not self.has_memory_reading(host, now):
             return "target_short"
         limit = self._room_limit(host, "check")
-        if limit is not None and len(active) >= limit:
+        if limit is not None and active.total() >= limit:
             return "target_full"
         return None if live.difference(active) else "target_busy"
 

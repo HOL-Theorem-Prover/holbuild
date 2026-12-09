@@ -65,7 +65,7 @@ class HostMemory:
         charges = list(_held_charges(directory.glob("lease-*")))
         return replace(
             self, budget=budget, reserved=sum(charge.bytes for charge in charges),
-            starting=sum(charge.bytes for charge in charges if charge.age < STARTUP_SECONDS),
+            starting=_starting_bytes(charges),
             leases=len(charges),
         )
 
@@ -112,6 +112,10 @@ def _held_charges(paths: Iterator[Path]) -> Iterator[_HeldCharge]:
         yield _HeldCharge(path, int(file.read()), time.time() - os.fstat(file.fileno()).st_mtime)
 
 
+def _starting_bytes(charges: list[_HeldCharge]) -> int:
+    return sum(charge.bytes for charge in charges if charge.age < STARTUP_SECONDS)
+
+
 @contextlib.contextmanager
 def _directory_lock(directory: Path) -> Iterator[None]:
     with (directory / "lock").open("a") as lock:
@@ -145,7 +149,7 @@ class CheckMemory:
     def _shortfall(self, memory: HostMemory) -> str | None:
         leases = list(_held_charges(self.directory.glob("lease-*")))
         sessions = {lease.session() for lease in leases}
-        starting = sum(lease.bytes for lease in leases if lease.age < STARTUP_SECONDS)
+        starting = _starting_bytes(leases)
         for path, file in _locked_files(self.directory.glob("pending-start-*")):
             if int(file.read()) in sessions:
                 path.unlink()

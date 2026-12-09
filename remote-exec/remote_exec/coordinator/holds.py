@@ -1,5 +1,5 @@
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from uuid import UUID
 
@@ -94,12 +94,12 @@ class Holds:
             default=None,
         )
         if until is not None and until > now:
-            return CheckRouting(saver, refused, unavailable, frozenset({saver}), until, publication=True)
+            return replace(route, hosts=frozenset({saver}), until=until, publication=True)
         released = self.released_checks.get(check.key)
         if released is not None and released.applies(saver, check.at):
-            return CheckRouting(saver, refused, unavailable, released=released.cause)
+            return replace(route, released=released.cause)
         if unavailable is not None:
-            return CheckRouting(saver, refused, unavailable, released=unavailable)
+            return replace(route, released=unavailable)
         return self._check_hold(check, frozenset({saver}), now, route)
 
     @staticmethod
@@ -109,7 +109,7 @@ class Holds:
         if hosts and check.at is not None:
             until = check.at + timedelta(seconds=LOCALITY_HOLD_SECONDS)
             if until > now:
-                return CheckRouting(route.saver, route.refusing_host, route.unavailable, hosts, until)
+                return replace(route, hosts=hosts, until=until)
         return route
 
     def after_last_grant(self, check: ReadyCheck) -> bool:
