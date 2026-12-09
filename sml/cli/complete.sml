@@ -59,7 +59,7 @@ fun command name : command =
     | "executable" => {flags = ["--remote-only"], valued = remote_valued, operands = Executables}
     | "clean" => {flags = [], valued = [], operands = Theories}
     | "export" =>
-        {flags = ["--build", "--closure", "--sources-only", "--remote-only"],
+        {flags = ["--build", "--closure", "--remote-only"],
          valued = [("-o", Nothing), ("--metadata-out", Nothing)] @ remote_valued, operands = Targets}
     | "import" => {flags = [], valued = [], operands = Nothing}
     | "gc" =>

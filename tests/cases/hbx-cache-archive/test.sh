@@ -59,6 +59,7 @@ rev = "$dep_rev"
 
 [project]
 name = "hbxarchive"
+version = "1.2.3"
 
 [build]
 members = ["src"]
@@ -70,6 +71,12 @@ val _ = new_theory "A";
 val a_thm = store_thm("a_thm", ``T``, ACCEPT_TAC TRUTH);
 val _ = export_theory();
 SML
+
+unbuilt_archive=$tmpdir/unbuilt.hbx
+expect_failure unbuilt-closure 'target BTheory is not built in the cache' \
+  env -C "$project" HOLBUILD_CACHE="$source_cache" "$HOLBUILD_BIN" \
+    export --closure -o "$unbuilt_archive" ATheory
+require_no_file "$unbuilt_archive"
 
 build_log=$tmpdir/build.log
 (cd "$project" && HOLBUILD_CACHE="$source_cache" "$HOLBUILD_BIN" build --tactic-timeout 0 ATheory) > "$build_log" 2>&1
@@ -83,12 +90,12 @@ export_log=$tmpdir/export.log
 require_file "$archive"
 require_file "$metadata"
 require_grep "exported 2 cache action" "$export_log"
-python3 - "$metadata" "$archive" "$(sha256sum "$archive" | awk '{print $1}')" "$(holbuild_pinned_hol_rev)" <<'PY'
+python3 - "$metadata" "$archive" "$(sha256sum "$archive" | awk '{print $1}')" "$(holbuild_pinned_hol_rev)" "$dep_repo" "$dep_rev" <<'PY'
 import json
 import os
 import sys
 
-metadata_path, archive_path, sha256, hol_rev = sys.argv[1:]
+metadata_path, archive_path, sha256, hol_rev, dep_repo, dep_rev = sys.argv[1:]
 with open(metadata_path, encoding="utf-8") as f:
     metadata = json.load(f)
 assert metadata["format"] == "holbuild-hbx-metadata-v1"
@@ -98,6 +105,11 @@ assert metadata["sha256"] == sha256
 assert metadata["size"] == os.path.getsize(archive_path)
 assert metadata["targets"] == ["ATheory"]
 assert metadata["action_count"] == 2
+assert metadata["name"] == "hbxarchive"
+assert metadata["version"] == "1.2.3"
+assert len(metadata["toolchain_key"]) == 64
+assert "capsule_format" not in metadata
+assert {"name": "dep", "git": dep_repo, "rev": dep_rev} in metadata["dependencies"]
 assert metadata["hol_repo"] == "https://github.com/HOL-Theorem-Prover/HOL.git"
 assert metadata["hol_rev"] == hol_rev
 assert metadata["created_at"].endswith("Z")
@@ -105,18 +117,23 @@ PY
 
 build_archive=$tmpdir/build.hbx
 build_export_log=$tmpdir/export-build.log
-(cd "$project" && HOLBUILD_CACHE="$source_cache" "$HOLBUILD_BIN" export --build --closure -o "$build_archive" ATheory) > "$build_export_log" 2>&1
+(cd "$project" && HOLBUILD_CACHE="$source_cache" "$HOLBUILD_BIN" export --build -o "$build_archive" ATheory) > "$build_export_log" 2>&1
 require_file "$build_archive"
 require_grep "exported 2 cache action" "$build_export_log"
+tar -tf "$build_archive" > "$tmpdir/build-archive.list"
+require_grep '^holbuild-cache/deps/dep-' "$tmpdir/build-archive.list"
+require_no_grep '^holbuild-package' "$tmpdir/build-archive.list"
+
+expect_failure retired-option 'unknown export option: --sources-only' \
+  env -C "$project" HOLBUILD_CACHE="$source_cache" "$HOLBUILD_BIN" \
+    export --sources-only -o "$tmpdir/retired.hbx"
+require_no_file "$tmpdir/retired.hbx"
 
 tar -tf "$archive" > "$tmpdir/archive.list"
 require_grep '^holbuild-cache/project/manifest$' "$tmpdir/archive.list"
 require_grep '^holbuild-cache/deps/dep-' "$tmpdir/archive.list"
 require_grep '^holbuild-cache/actions/.*/manifest$' "$tmpdir/archive.list"
-if grep -q '^holbuild-package' "$tmpdir/archive.list"; then
-  echo "a closure archive carries a package part" >&2
-  exit 1
-fi
+require_no_grep '^holbuild-package' "$tmpdir/archive.list"
 
 tar -xOf "$archive" holbuild-cache/manifest > "$tmpdir/archive.manifest"
 require_grep '^holbuild-hbx-v2$' "$tmpdir/archive.manifest"

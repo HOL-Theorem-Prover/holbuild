@@ -131,7 +131,6 @@ use "sml/project/names.sml";
 use "sml/project/package_component.sml";
 use "sml/project/component_provider.sml";
 use "sml/plan/build_plan.sml";
-use "sml/plan/package_snapshot.sml";
 use "sml/plan/plan_record.sml";
 use "sml/plan/theory_checkpoints.sml";
 use "sml/plan/checkpoint_store.sml";
