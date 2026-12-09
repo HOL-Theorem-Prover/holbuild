@@ -35,17 +35,19 @@ with tarfile.open(base) as src, tarfile.open(out, "w", format=tarfile.PAX_FORMAT
             member.name = "./" + member.name
             member.pax_headers.pop("path", None)
         dst.addfile(member, src.extractfile(member) if member.isfile() else None)
-    if kind in ("dotslash", "lockedcache"):
+    if kind == "lockedcache":
         sys.exit(0)
 
     extra = tarfile.TarInfo()
     extra.mode = 0o644
-    if kind == "dotdot":
+    if kind == "dotslash":
+        extra.name = "holbuild-package/source/note.txt"
+    elif kind == "dotdot":
         extra.name = "holbuild-cache/../escape.txt"
     elif kind == "absolute":
         extra.name = str(Path(out).parent.parent / "escape.txt")
     elif kind == "symlink":
-        extra.name = "holbuild-cache/link"
+        extra.name = "holbuild-package/source/link"
         extra.type = tarfile.SYMTYPE
         extra.linkname = "manifest"
     elif kind == "hardlink":
@@ -78,15 +80,20 @@ require_grep "imported 1 cache action(s) from" "$tmpdir/dotslash.log"
 mkdir "$tmpdir/holbuild-package"
 printf 'holbuild-hbx-capsule-v1\n' > "$tmpdir/holbuild-package/manifest"
 tar -cf "$archives/source-only.hbx" -C "$tmpdir" holbuild-package
+readonly_cache=$tmpdir/source-only-cache
+mkdir -p "$readonly_cache/tmp"
+chmod 0555 "$readonly_cache/tmp"
 expect_failure source-only 'archive has no cache payload' \
-  env HOLBUILD_CACHE="$tmpdir/source-only-cache" "$HOLBUILD_BIN" import "$archives/source-only.hbx"
+  env HOLBUILD_CACHE="$readonly_cache" "$HOLBUILD_BIN" import "$archives/source-only.hbx"
+expect_failure staging-unavailable 'could not create staging directory' \
+  env HOLBUILD_CACHE="$readonly_cache" "$HOLBUILD_BIN" import "$archives/closure.hbx"
 
 member_pattern() {
   case $1 in
     lockedcache) echo 'could not read cache archive manifest' ;;
     dotdot) echo 'unsafe tar member.*holbuild-cache/\.\./escape\.txt.*\.\.' ;;
     absolute) echo 'unsafe tar member.*/escape\.txt.*absolute path' ;;
-    symlink) echo 'unsafe tar member.*holbuild-cache/link.*symbolic link' ;;
+    symlink) echo 'unsafe tar member.*holbuild-package/source/link.*symbolic link' ;;
     hardlink) echo 'unsafe tar member.*holbuild-cache/hard.*hard link' ;;
     device) echo 'unsafe tar member.*holbuild-cache/dev.*device' ;;
     fifo) echo 'unsafe tar member.*holbuild-cache/pipe.*FIFO' ;;
