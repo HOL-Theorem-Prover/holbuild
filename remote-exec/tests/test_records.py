@@ -816,7 +816,10 @@ async def test_export_includes_the_batch_until_its_last_attempt_closes(
     assert rebuild(rows, since) == before
 
 
-@pytest.mark.parametrize(("other_children", "checks", "refused"), [(31, 1, True), (30, 1, False), (30, 3, True)])
+@pytest.mark.parametrize(
+    ("other_children", "checks", "refused"),
+    [(31, 1, True), (30, 1, False), (30, 3, True), (29, 3, False)],
+)
 async def test_room_shadow_counts_only_the_running_children_it_would_need_to_admit(
     http: httpx.AsyncClient,
     coordinator: Coordinator,
@@ -850,7 +853,7 @@ async def test_room_shadow_counts_only_the_running_children_it_would_need_to_adm
     grant = await claim(http, worker=worker, host={"id": "home"})
     assert grant is not None
     observed = (await attempts(coordinator))[UUID(grant["attempt_token"])]
-    assert (observed.host_workers, observed.host_children, observed.host_checks) == (32, other_children, checks)
+    assert (observed.host_workers, observed.host_children, observed.host_checks) == (32, other_children, min(2, checks))
     assert observed.room_refused is refused
 
 
