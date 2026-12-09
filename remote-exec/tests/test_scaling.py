@@ -39,6 +39,7 @@ from helpers import (
     Settled,
     ac_key,
     backdate_leases,
+    batch_text,
     claim,
     complete,
     input_key,
@@ -2250,9 +2251,11 @@ async def test_an_expiring_hold_leased_during_count_is_deducted_once(
     assert coordinator.ready_builds == coordinator.claimable["standard"] == 1
 
 
-@pytest.mark.parametrize("give_back", [False, True])
-async def test_a_late_peer_wake_does_not_restore_a_check_from_before_its_lease(
-    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, give_back: bool,
+@pytest.mark.parametrize(("release", "transition"), [
+    ("cancel", "lease"), ("cancel", "give_back"), ("cancel", "cancel"), ("expire", "cancel"),
+])
+async def test_a_late_peer_wake_cannot_restore_an_old_check(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, release: str, transition: str,
 ) -> None:
     await save_repeat(http, cache)
     peer_id = await submit(http, ["edit"], probe="false")
@@ -2260,33 +2263,195 @@ async def test_a_late_peer_wake_does_not_restore_a_check_from_before_its_lease(
     coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
     batch_id = await submit_as(http, "edit", "repeat")
     read, resume = asyncio.Event(), asyncio.Event()
+    peer_statement = sql.REVOKED_PEERS if release == "cancel" else sql.PEERS
+    if release == "expire":
+        await backdate_leases(coordinator.engine, "edit")
 
     async def after_read(_connection: asyncpg.Connection) -> None:
         read.set()
         await resume.wait()
 
     def pause_peer_read(conn, _cursor, _statement, _parameters, context, _executemany) -> None:
-        if context.compiled.statement is sql.REVOKED_PEERS:
+        if not read.is_set() and context.compiled.statement is peer_statement:
             conn.connection.dbapi_connection.run_async(after_read)
 
     with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", pause_peer_read):
-        cancelling = asyncio.create_task(coordinator.cancel(peer_id))
+        releasing = asyncio.create_task(
+            coordinator.cancel(UUID(peer_id)) if release == "cancel" else coordinator.expire_leases(),
+        )
         try:
             await asyncio.wait_for(read.wait(), 2)
-            picked = await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=16)
-            assert picked is not None and picked["theory"] == "pkg:repeat"
             key = batch_id, input_key("edit")
-            if give_back:
-                assert (await complete(http, picked["attempt_token"], result("edit", "failed", "memory_refused"))).is_success
-                assert key in coordinator.holds.checks
+            if transition == "cancel":
+                assert await coordinator.cancel(batch_id) == "cancelled"
             else:
-                assert key not in coordinator.holds.checks
+                picked = await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=16)
+                assert picked is not None and picked["theory"] == "pkg:repeat"
+                if transition == "give_back":
+                    assert (await complete(
+                        http, picked["attempt_token"], result("edit", "failed", "memory_refused"),
+                    )).is_success
+            assert (key in coordinator.holds.checks) == (transition == "give_back")
             made_ready = coordinator.made_ready
         finally:
             resume.set()
-            await asyncio.wait_for(cancelling, 2)
+            await asyncio.wait_for(releasing, 2)
     assert coordinator.made_ready == made_ready
-    assert (key in coordinator.holds.checks) == give_back
+    assert (key in coordinator.holds.checks) == (transition == "give_back")
+    if transition == "cancel":
+        assert key not in coordinator.check_timers
+
+
+async def test_a_delayed_ready_write_cannot_wake_a_cancelled_check(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    await save_repeat(http, cache)
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    batch_id = uuid4()
+    returned, resume = asyncio.Event(), asyncio.Event()
+
+    def mark_ready_connection(conn, _cursor, _statement, _parameters, context, _executemany) -> None:
+        if context.compiled.statement is sql.MAKE_READY:
+            conn.info["ready_written"] = True
+
+    async def after_commit(_connection: asyncpg.Connection) -> None:
+        returned.set()
+        await resume.wait()
+
+    def delay_checkin(connection, entry) -> None:
+        if entry.info.pop("ready_written", False):
+            connection.run_async(after_commit)
+
+    with (
+        sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", mark_ready_connection),
+        sql_listener(coordinator.engine.sync_engine, "checkin", delay_checkin),
+    ):
+        submitting = asyncio.create_task(http.post(
+            "/v1/batches", content=batch_text(["edit"], theories={"edit": "repeat"}),
+            headers={**CLIENT, "Holbuild-Batch-Id": str(batch_id)},
+        ))
+        try:
+            await asyncio.wait_for(returned.wait(), 2)
+            assert await coordinator.cancel(batch_id) == "cancelled"
+            made_ready = coordinator.made_ready
+        finally:
+            resume.set()
+            assert (await asyncio.wait_for(submitting, 2)).status_code == 201
+    assert coordinator.made_ready == made_ready
+    key = batch_id, input_key("edit")
+    assert key not in coordinator.holds.checks
+    assert key not in coordinator.check_timers
+
+
+@pytest.mark.parametrize("outcome", ["commit", "rollback", "away-grant", "own-grant", "no-waiter"])
+async def test_check_routing_publishes_changes_at_grant_commit(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, outcome: str,
+) -> None:
+    await save_repeat(http, cache)
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    coordinator.report_worker("home", "home-ordinary", ["high", "standard"], idle=True)
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=1)
+    coordinator.report_worker("probe", "check-probe", ["standard"], kind="check", host_workers=1)
+    if outcome != "own-grant":
+        async with coordinator.engine.begin() as conn:
+            hints = sa.table("peak_hints", *(sa.column(name) for name in ("package", "theory", "profile", "peak_rss_mb")))
+            await conn.execute(hints.insert().values(
+                package="pkg", theory="filling", profile="default",
+                peak_rss_mb=coordinator.settings.standard_tier_mb + 1,
+            ))
+        await submit(http, ["filling"], probe="false")
+    key = await submit_as(http, "edit", "repeat"), input_key("edit")
+    timer = coordinator.check_timers[key]
+    grant_written, resume = asyncio.Event(), asyncio.Event()
+    rollback = outcome in ("rollback", "away-grant")
+
+    async def after_grant(_connection: asyncpg.Connection) -> None:
+        grant_written.set()
+        await resume.wait()
+        if rollback:
+            raise RuntimeError("abort the saver grant")
+
+    def pause_grant(conn, _cursor, statement, _parameters, _context, _executemany) -> None:
+        if not grant_written.is_set() and "INSERT INTO attempts" in statement:
+            conn.connection.dbapi_connection.run_async(after_grant)
+
+    before_parking, can_park = asyncio.Event(), asyncio.Event()
+    polls = 0
+
+    async def hold_before_parking() -> bool:
+        nonlocal polls
+        polls += 1
+        if polls == 2:
+            before_parking.set()
+            await can_park.wait()
+        return False
+
+    parked = None
+    try:
+        if outcome == "no-waiter":
+            parked = asyncio.create_task(coordinator.claim(
+                ["standard"], "away", wait_s=10, host_id="away", disconnected=hold_before_parking,
+            ))
+            await asyncio.wait_for(before_parking.wait(), 2)
+            assert not coordinator.claim_waiters
+        elif outcome != "away-grant":
+            parked = asyncio.create_task(coordinator.claim(["standard"], "away", wait_s=10, host_id="away"))
+            await wait_until(lambda: any(w.worker == "away" for w in coordinator.claim_waiters), 2)
+        waiter = next((w for w in coordinator.claim_waiters if w.worker == "away"), None)
+
+        with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", pause_grant):
+            filling = asyncio.create_task(
+                coordinator.claim(["standard"], "check", host_id="home", kind="check") if outcome == "own-grant"
+                else coordinator.claim(["high"], "home-ordinary", host_id="home")
+            )
+            try:
+                await asyncio.wait_for(grant_written.wait(), 2)
+                if outcome != "no-waiter":
+                    assert await coordinator.claim(["standard"], "check-probe", host_id="probe", kind="check") is None
+                assert waiter is None or not waiter.wake.done()
+                if outcome == "away-grant":
+                    away = await coordinator.claim(["standard"], "away", host_id="away")
+                    assert away is not None and away.theory == "pkg:repeat"
+                made_ready = coordinator.made_ready
+            finally:
+                resume.set()
+                if rollback:
+                    with pytest.raises(RuntimeError, match="abort the saver grant"):
+                        await asyncio.wait_for(filling, 2)
+                else:
+                    assert await asyncio.wait_for(filling, 2) is not None
+        if outcome in ("commit", "no-waiter"):
+            assert coordinator.made_ready == made_ready + 1
+        if outcome in ("commit", "no-waiter"):
+            if outcome == "commit":
+                assert waiter is not None and waiter.wake.done()
+                wake = waiter.wake.result()
+                assert wake is not None and wake.check is not None and wake.check.key == key
+            else:
+                can_park.set()
+                await asyncio.sleep(0)
+                assert not coordinator.claim_waiters
+            assert parked is not None
+            picked = await asyncio.wait_for(parked, 2)
+            assert picked is not None and picked.theory == "pkg:repeat"
+        elif outcome == "rollback":
+            assert key not in coordinator.holds.released_checks
+            assert coordinator.check_timers[key] is timer and not timer.cancelled()
+            assert waiter is not None and not waiter.wake.done()
+            assert await coordinator.claim(["standard"], "another-away", host_id="away") is None
+            picked = await coordinator.claim(["standard"], "check", host_id="home", kind="check")
+            assert picked is not None and picked.theory == "pkg:repeat"
+        elif outcome == "own-grant":
+            assert waiter is not None and not waiter.wake.done()
+            assert coordinator.made_ready == made_ready
+    finally:
+        if parked is not None:
+            parked.cancel()
+            await asyncio.gather(parked, return_exceptions=True)
+    if outcome == "away-grant":
+        summary = await coordinator.check_summary(now - timedelta(minutes=1), datetime.now(UTC))
+        assert summary.dispatch["target_full"] == 1
 
 
 @pytest.mark.parametrize("held", [True, False])

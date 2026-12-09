@@ -470,28 +470,34 @@ class HostTracker:
             and (clock() - entry[0]).total_seconds() < HOST_REPORT_SECONDS
         )
 
-    def forget_silent(self, now: datetime) -> None:
+    def forget_silent(self, now: datetime) -> bool:
+        forgotten = False
         for sightings in (self.workers, self.check_workers):
             for host, workers in list(sightings.items()):
                 fresh = {
                     worker: seen for worker, seen in workers.items()
                     if (now - seen.at).total_seconds() < HOST_REPORT_SECONDS
                 }
+                forgotten |= len(fresh) < len(workers)
                 if fresh:
                     sightings[host] = fresh
                 else:
                     del sightings[host]
         active = {lease.host for lease in self._active_children(now) if lease.kind == "check"}
         self.restored_bases_until = {host: until for host, until in self.restored_bases_until.items() if until > now}
-        self.host_bases = {
+        bases = {
             host: base for host, base in self.host_bases.items()
             if host in self.check_workers or host in active or host in self.restored_bases_until
         }
-        self.reports = {
+        reports = {
             host: (at, report)
             for host, (at, report) in self.reports.items()
             if (now - at).total_seconds() < HOST_REPORT_SECONDS or host in self.workers
         }
+        forgotten |= len(bases) < len(self.host_bases) or len(reports) < len(self.reports)
+        self.host_bases = bases
+        self.reports = reports
+        return forgotten
 
     def forget_quarantines(self) -> None:
         known = self.reports.keys() | self.workers.keys()

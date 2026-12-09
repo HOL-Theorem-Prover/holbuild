@@ -59,7 +59,26 @@ async def serve(url: str) -> None:
         for _ in range(settings.database_pool_size):
             conn = await connections.enter_async_context(coordinator.engine.connect())
             await conn.execute(sa.text("SELECT 1"))
+    async with coordinator.engine.begin() as conn:
+        hints = sa.table("peak_hints", *(sa.column(name) for name in ("package", "theory", "profile", "peak_rss_mb")))
+        await conn.execute(hints.insert().values(
+            package="pkg", theory="at-base-next", profile="default", peak_rss_mb=settings.standard_tier_mb + 1,
+        ))
     app = create_app(coordinator, settings)
+    full_host_waits: list[asyncio.Future] = []
+
+    @app.post("/_test/parked-at-base")
+    async def parked_at_base() -> None:
+        while True:
+            waits = [w.wake for w in coordinator.claim_waiters if w.rank.host_id == "at-base" and not w.wake.done()]
+            if len(waits) == 8:
+                full_host_waits[:] = waits
+                return
+            await asyncio.sleep(0.01)
+
+    @app.get("/_test/woken-at-base")
+    async def woken_at_base() -> int:
+        return sum(wait.done() for wait in full_host_waits)
 
     @app.put("/_test/cache/{key}")
     async def publish(key: str) -> None:
@@ -100,6 +119,7 @@ async def herd(http: httpx.AsyncClient) -> None:
     """Drain layered, shared-key batches while monitoring HTTP and a held lease."""
     published: defaultdict[str, asyncio.Event] = defaultdict(asyncio.Event)
     submitted, ahead_seen = asyncio.Event(), asyncio.Event()
+    at_base_claimed = asyncio.Event()
     retried: set[str] = set()
     completed = 0
     ahead_claims = 0
@@ -131,7 +151,7 @@ async def herd(http: httpx.AsyncClient) -> None:
     async def worker(index: int) -> None:
         nonlocal completed, ahead_claims
         while True:
-            identity = {"host": cap} if index >= 392 else {}
+            identity = {"host": cap, "also_claim": ["high"]} if index >= 392 else {}
             response = await post_claim(http, {
                 "tier": "standard", "worker": f"load-{index}", "wait_s": 20, "ahead": bool(index % 2), **identity,
             }, timeout=25)
@@ -140,6 +160,9 @@ async def herd(http: httpx.AsyncClient) -> None:
             assert response.status_code == 200, f"claim: {response.status_code} {response.text}"
             claim = response.json()
             theory = claim["theory"].removeprefix("pkg:")
+            if theory == "at-base-next":
+                assert index >= 392
+                at_base_claimed.set()
             name = "recheck" if theory == "repeat" else theory
             parents = claim["ahead_parents"]
             if parents:
@@ -232,6 +255,8 @@ async def herd(http: httpx.AsyncClient) -> None:
             # Stop heartbeats before completing their lease; the worker herd stays alive.
             probing.cancel()
             await asyncio.gather(probing, return_exceptions=True)
+            await submit(http, ["at-base-next"], probe="false")
+            assert (await http.post("/_test/parked-at-base")).is_success
             response = await http.put(f"/_test/cache/{ac_key('held')}")
             assert response.status_code == 200, response.text
             at = time.monotonic()
@@ -239,6 +264,13 @@ async def herd(http: httpx.AsyncClient) -> None:
                                        content=result("held", "built"), timeout=2)
             assert response.status_code == 200, response.text
             assert time.monotonic() - at < 2, "held-lease completion stalled"
+            assert not at_base_claimed.is_set()
+            assert (await http.get("/_test/woken-at-base")).json() == 0
+            assert (await http.post(
+                "/v1/work/report", json={"tier": "standard", "worker": "held-probe", "host": cap}, headers=WORKER,
+            )).is_success
+            assert (await http.get("/_test/woken-at-base")).json() >= 1
+            await at_base_claimed.wait()
         for task in workers:
             task.cancel()
     print(f"load passed: completed={completed}, ahead={ahead_claims}, retries={len(retried)}, "

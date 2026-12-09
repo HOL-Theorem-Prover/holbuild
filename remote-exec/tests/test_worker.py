@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -392,6 +393,43 @@ def test_check_worker_rechecks_memory_on_a_held_lease(
     else:
         assert reported.failure == "memory_refused"
         assert reported.detail == refusal
+
+
+def test_eight_check_workers_start_only_four_actions_under_memory_pressure(
+    host: Host, tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage_release(tmp_path, server, "1.2.3")
+    host.available(16 * GIB)
+    unlock = tmp_path / "unlock"
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("HOLBUILD_FAKE_HOLD", "0")
+    monkeypatch.setenv("HOLBUILD_FAKE_UNLOCK", str(unlock))
+    start = threading.Barrier(8)
+
+    def run(index: int) -> bool:
+        args = worker_args(
+            tmp_path, server, "--checks-only", "--host-workers", "32", "--cooperate-dir", str(host.dir),
+            "--name", f"check-{index}",
+        )
+        worker = Coordinator(server.url, "w")
+        action = claim() | {"attempt_token": f"token-{index}", "lease_s": 30}
+        start.wait(timeout=10)
+        return run_one(worker, args, releases(tmp_path, server), Protection(None, None), action, Phases())
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        actions = [pool.submit(run, index) for index in range(8)]
+        try:
+            deadline = time.monotonic() + 15
+            while len(server.completed) < 8 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            reported = list(map(parse_result, server.completed))
+            assert [r.detail for r in reported if r.failure == "memory_refused"] == ["starting_charges"] * 4
+            assert sum(r.status == "built" for r in reported) == 4
+            assert len(logs[1].read_text().splitlines()) == 4
+        finally:
+            unlock.touch()
+        for action in actions:
+            action.result(timeout=10)
 
 
 # What the worker reports of an action it stopped at its drain deadline.

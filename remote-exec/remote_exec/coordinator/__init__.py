@@ -316,6 +316,15 @@ class _PackingRead:
     leased: Counter[str] = field(default_factory=Counter)
 
 
+@dataclass(eq=False)
+class _CheckWakeRead:
+    retired: set[tuple[UUID, str]] = field(default_factory=set)
+    closed: set[UUID] = field(default_factory=set)
+
+    def allows(self, batch_id: UUID, input_key: str, *, marked: bool) -> bool:
+        return not marked or (batch_id not in self.closed and (batch_id, input_key) not in self.retired)
+
+
 @dataclass
 class _QueueEffects:
     builds: set[records.BuildRelease] = field(default_factory=set)
@@ -401,6 +410,7 @@ class Coordinator:
         self.claimable: dict[str, int] = {}
         self.leased: Counter[str] = Counter()
         self.packing_reads: set[_PackingRead] = set()
+        self.check_wake_reads: set[_CheckWakeRead] = set()
         self.packing_sequence = 0
         self.packing_installed = 0
         self.locality = LocalityCounts()
@@ -1325,9 +1335,7 @@ class Coordinator:
     ) -> CheckRouting | None:
         if not self.holds.after_last_grant(check):
             return None
-        route = self._route_check(check, now)
-        self._remember_check_route(check, route, now)
-        return route
+        return self._route_check(check, now)
 
     def _check_preference(self, ranking: Ranking, ctx: ClaimCtx, now: datetime) -> RankEntry | None:
         if not self.hosts.host_bases or not ranking.checks:
@@ -2199,9 +2207,11 @@ class Coordinator:
         if (check := self.holds.checks.get(key)) is not None:
             self._wake_check(check)
 
-    def _wake_check(self, check: ReadyCheck, *, new_ready: bool = True) -> bool:
+    def _wake_check(self, check: ReadyCheck, *, new_ready: bool = True, changed_only: bool = False) -> bool:
         now = self.clock()
         route = self._route_check(check, now)
+        if changed_only and route == self.check_routes.get(check.key):
+            return False
         if not self._remember_check_route(check, route, now):
             return False
         if new_ready:
@@ -2224,17 +2234,8 @@ class Coordinator:
         return True
 
     def _refresh_check_wakes(self) -> None:
-        if not self.holds.checks:
-            return
-        now = self.clock()
         for check in self.holds.checks.values():
-            route = self._route_check(check, now)
-            if route == self.check_routes.get(check.key):
-                continue
-            if self.claim_waiters:
-                self._wake_check(check)
-            else:
-                self._remember_check_route(check, route, now)
+            self._wake_check(check, changed_only=True)
 
     def _wake_ready(self, batch_id: UUID, row: sa.Row[Any], ready: int) -> None:
         theory = theory_key(row.theory, row.checkout)
@@ -2456,19 +2457,31 @@ class Coordinator:
                 ready=max(1, wake.ready - taken), new_ready=False,
             )
 
+    @contextlib.contextmanager
+    def _reading_check_wakes(self) -> Iterator[_CheckWakeRead]:
+        read = _CheckWakeRead()
+        self.check_wake_reads.add(read)
+        try:
+            yield read
+        finally:
+            self.check_wake_reads.remove(read)
+
     async def _peers(self, batch_id: UUID, action: sa.Row[Any]) -> list[sa.Row[Any]]:
         """The waiting and ready copies of build ``action`` of ``batch_id``, whose lease just ended, in other
         running batches with its spec, with their batch, tier, state and ahead opt-in; see PEERS. Read once the lease's
         deletion committed, so a batch submitted meanwhile is either found or was never held."""
         if action.action_class != "build":
             return []
-        async with self.engine.connect() as conn:
-            return list(
-                await conn.execute(
+        with self._reading_check_wakes() as read:
+            async with self.engine.connect() as conn:
+                peers = await conn.execute(
                     sql.PEERS,
                     {"batch_id": batch_id, "input_key": action.input_key, "spec_sha256": action.spec_sha256},
                 )
-            )
+            return [
+                peer for peer in peers
+                if read.allows(peer.batch_id, peer.input_key, marked=peer.check_mark is not None)
+            ]
 
     def _wake_peers(self, peers: list[sa.Row[Any]]) -> None:
         """Have claims take the ``peers`` now that the lease holding them back ended: the ready ones as if just made
@@ -2498,12 +2511,16 @@ class Coordinator:
             self.missing_inputs.pop(batch_id, None)
         if effects.closed:
             effects.terminal.update(key for key in self.holds.check_keys() if key[0] in effects.closed)
+        retired = effects.unready | effects.terminal
+        for read in self.check_wake_reads:
+            read.retired.update(retired)
+            read.closed.update(effects.closed)
         for key in effects.terminal:
             self.holds.forget_check(key)
             batch_id, input_key = key
             if (missing := self.missing_inputs.get(batch_id)) is not None:
                 missing.pop(input_key, None)
-        for key in effects.unready | effects.terminal:
+        for key in retired:
             self.holds.checks.pop(key, None)
             self._clear_check_wake(key)
             self._forget_ranked_check(key)
@@ -2511,9 +2528,13 @@ class Coordinator:
     async def _wake_revocation_peers(self, batch_id: UUID, releases: set[records.BuildRelease]) -> None:
         if releases and self.hosts.host_bases:
             keys = sorted({(release.key, release.spec) for release in releases})
-            async with self.engine.connect() as conn:
-                peers = list(await conn.execute(sql.REVOKED_PEERS, {"batch_id": batch_id, "keys": keys}))
-            self._wake_peers(peers)
+            with self._reading_check_wakes() as read:
+                async with self.engine.connect() as conn:
+                    peers = await conn.execute(sql.REVOKED_PEERS, {"batch_id": batch_id, "keys": keys})
+                self._wake_peers([
+                    peer for peer in peers
+                    if read.allows(peer.batch_id, peer.input_key, marked=peer.check_mark is not None)
+                ])
 
     async def _finish_peers(self, batch_id: UUID, transactions: asyncio.Semaphore) -> None:
         """Mark done the copies in ``batch_id`` that other batches' workers built and published (see complete),
@@ -3119,17 +3140,19 @@ class Coordinator:
         ready = [key for key, parents in candidates.items() if all(present[ac_key] for _, ac_key in parents)]
         if ready:
             # Taking the batch's lock before its actions', as every other writer does.
-            async with transactions, self.engine.begin() as conn:
-                if await self._lock_batch(conn, batch_id) != "running":
-                    return False
-                made_ready = list(
-                    await conn.execute(
+            with self._reading_check_wakes() as read:
+                async with transactions, self.engine.begin() as conn:
+                    if await self._lock_batch(conn, batch_id) != "running":
+                        return False
+                    rows = list(await conn.execute(
                         sql.MAKE_READY, {"of_batch": batch_id, "keys": ready},
+                    ))
+                    await records.queue_changes(
+                        conn, batch_id, "ready", [records.QueueChange(row.input_key, "ready") for row in rows],
                     )
-                )
-                await records.queue_changes(
-                    conn, batch_id, "ready", [records.QueueChange(row.input_key, "ready") for row in made_ready],
-                )
+                made_ready = [
+                    row for row in rows if read.allows(batch_id, row.input_key, marked=row.check_mark is not None)
+                ]
             self._batch_changed(batch_id)
             self._forget_rankings(batch_id, {row.tier for row in made_ready})
             if any(row.action_class == "run" for row in made_ready):
@@ -3337,6 +3360,7 @@ class Coordinator:
                     )
                     await self._cancel_unfinished(conn, batch_id)
             await self._wake_revocation_peers(batch_id, revoked)
+            self._refresh_check_wakes()
             self._batch_changed(batch_id)
 
     async def delete_expired(self) -> None:
@@ -3416,10 +3440,11 @@ class Coordinator:
         )
 
     def _forget_silent_hosts(self, now: datetime) -> None:
-        self.hosts.forget_silent(now)
+        forgotten = self.hosts.forget_silent(now)
         self.ahead_workers = {(h, w) for h, w in self.ahead_workers if w in self.hosts.workers.get(h, ())}
         index = self.locality_index
-        if gone := index.expired_hosts(now, self.hosts.workers.keys() | self.hosts.check_workers.keys()):
+        gone = index.expired_hosts(now, self.hosts.workers.keys() | self.hosts.check_workers.keys())
+        if gone:
             kept = set().union(*(index.host_keys.get(host, {}) for host in self._kept_hosts()))
             for host in gone:
                 keys = index.forget_host(host)
@@ -3430,6 +3455,8 @@ class Coordinator:
         self.last_missed = {host: at for host, at in self.last_missed.items() if host in index.host_keys}
         for upload in [p for p in self.holds.publication_attempts() if p.host not in self.hosts.workers]:
             self._end_publication(upload, "lost")
+        if forgotten or gone:
+            self._refresh_check_wakes()
 
     async def _read_counts(self, conn: AsyncConnection, statement: sa.TextClause) -> QueueCounts:
         now = self.clock()
@@ -3723,6 +3750,8 @@ class Coordinator:
                     f"{await self._also_missing(conn, batch_id, first)}",
                 )
         await self._wake_revocation_peers(batch_id, revoked)
+        if not requeued:
+            self._refresh_check_wakes()
         self._batch_changed(batch_id)
         return requeued
 
