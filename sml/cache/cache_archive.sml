@@ -239,18 +239,14 @@ fun create_export {archive_path, source, entries, targets, metadata} =
       handle e => (cleanup (); raise e)
     end
 
-(* The spellings an archive uses for `part` (a bare name, a name with a leading
-   `./`, or both) among the members that are it or under it. *)
-fun part_members names part =
+fun payload_members archive_path =
   let
-    fun holds spelling =
+    val names = tar_operation (fn () => HolbuildTar.checked_names archive_path)
+    fun has_member spelling =
       List.exists (fn name => name = spelling orelse String.isPrefix (spelling ^ "/") name) names
   in
-    List.filter holds [part, "./" ^ part]
+    List.filter has_member [payload_dir, "./" ^ payload_dir]
   end
-
-fun checked_names archive_path =
-  tar_operation (fn () => HolbuildTar.checked_names archive_path)
 
 (* A fresh staging directory under `parent`; unlike ensure_dir, a failure to
    make it is reported, since it is not the archive's fault. *)
@@ -265,7 +261,7 @@ fun make_stage_dir parent =
 (* Stage under the cache so the archive can live in a read-only directory. *)
 fun with_entries {archive_path, stage_parent, f} =
   let
-    val members = part_members (checked_names archive_path) payload_dir
+    val members = payload_members archive_path
     val _ = if null members then raise Error ("archive has no cache payload: " ^ archive_path) else ()
     val stage_dir = make_stage_dir stage_parent
     val payload = Path.concat(stage_dir, payload_dir)

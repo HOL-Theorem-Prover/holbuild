@@ -127,10 +127,7 @@ fun json_string text = "\"" ^ HolbuildStatus.json_escape text ^ "\""
 fun json_raw_field name value = json_string name ^ ": " ^ value
 fun json_string_field name value = json_raw_field name (json_string value)
 
-fun optional_json_string_field name value =
-  case value of
-      SOME text => [json_string_field name text]
-    | NONE => []
+val optional_json_string_field = HolbuildStatus.json_optional_field json_string_field
 
 type package_info =
   {name : string,
