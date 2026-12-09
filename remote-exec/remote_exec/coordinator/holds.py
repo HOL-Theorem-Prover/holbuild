@@ -1,7 +1,12 @@
 from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
 from uuid import UUID
 
-from .models import MAX_LEASE_HOSTS, Hold, Publication
+from remote_exec.formats import WorkerKind
+
+from .hosts import HostTracker, SaverUnavailable
+from .models import MAX_LEASE_HOSTS, Hold, Publication, ReadyCheck
 
 LOCALITY_HOLD_SECONDS = 0.5
 # The prefix cap rounds up the 10.3 s p99 share time from 2,048 failing builds in one release.
@@ -18,12 +23,135 @@ def _extend(hold: Hold, publication: Publication, cap: float) -> Hold:
     return Hold(hold.start, min(hold.start + cap, publication.deadline), hold.theory, publication)
 
 
+@dataclass(frozen=True)
+class CheckRouting:
+    saver: str | None
+    refusing_host: str | None
+    unavailable: SaverUnavailable | None = None
+    hosts: frozenset[str] = frozenset()
+    until: datetime | None = None
+    publication: bool = False
+    released: SaverUnavailable | None = None
+
+    def offers(self, host: str | None, kind: WorkerKind) -> bool:
+        if kind == "check":
+            return host is not None and host == self.saver and host != self.refusing_host and self.unavailable is None
+        return not self.hosts or host in self.hosts
+
+    def ordinary_bypass(self, host: str | None) -> bool:
+        return host in self.hosts and (self.saver is None or self.publication)
+
+    def dispatch(self, host: str | None) -> str | None:
+        if host is None:
+            return None
+        if self.saver is None:
+            return "first_placed" if host in self.hosts else "first_released"
+        if host == self.saver:
+            return "on_target"
+        if self.refusing_host == self.saver:
+            return "memory_refused"
+        return self.released or self.unavailable or "target_not_waiting"
+
+
+@dataclass(frozen=True)
+class CheckReleases:
+    at: datetime
+    causes: dict[str, SaverUnavailable] = field(default_factory=dict)
+
+
 class Holds:
     def __init__(self) -> None:
         self.builds: dict[tuple[UUID, str], Hold] = {}
+        self.checks: dict[tuple[UUID, str], ReadyCheck] = {}
+        self.pending_checks: dict[tuple[UUID, str], datetime] = {}
+        self.released_checks: dict[tuple[UUID, str], CheckReleases] = {}
+        self.refusing_hosts: dict[tuple[UUID, str], str] = {}
+        self.pending_refusals: set[tuple[UUID, str]] = set()
+        self.last_grants: dict[tuple[UUID, str], datetime] = {}
         # The builds held for a pending publication during their current hold, counted once leased.
         self.extended: set[tuple[UUID, str]] = set()
         self.publications: dict[str, dict[UUID, Publication]] = {}
+
+    def route_check(
+        self, check: ReadyCheck, host_tracker: HostTracker, saver: str | None,
+        first_hosts: frozenset[str], now: datetime, tick: float, *, deps: str | None = None,
+        include_pending: bool = False,
+    ) -> CheckRouting:
+        refused = self.refusing_hosts.get(check.key)
+        if saver is None:
+            return self._check_hold(check, first_hosts, now, CheckRouting(None, refused))
+        unavailable = host_tracker.saver_unavailable(saver, check.tier, now, include_pending=include_pending)
+        route = CheckRouting(saver, refused, unavailable)
+        if check.at is None or refused == saver:
+            return route
+        until = max(
+            (min(check.at + timedelta(seconds=publication_cap(key)), item.deadline_at)
+             for key in (check.theory, deps) if key is not None
+             for item in self.publications.get(key, {}).values() if item.host == saver and item.deadline > tick),
+            default=None,
+        )
+        if until is not None and until > now:
+            return replace(route, hosts=frozenset({saver}), until=until, publication=True)
+        released = self.released_checks.get(check.key)
+        if released is not None and released.at == check.at and (cause := released.causes.get(saver)) is not None:
+            return replace(route, released=cause)
+        if unavailable is not None:
+            return replace(route, released=unavailable)
+        return self._check_hold(check, frozenset({saver}), now, route)
+
+    @staticmethod
+    def _check_hold(
+        check: ReadyCheck, hosts: frozenset[str], now: datetime, route: CheckRouting,
+    ) -> CheckRouting:
+        if hosts and check.at is not None:
+            until = check.at + timedelta(seconds=LOCALITY_HOLD_SECONDS)
+            if until > now:
+                return replace(route, hosts=hosts, until=until)
+        return route
+
+    def after_last_grant(self, check: ReadyCheck) -> bool:
+        granted = self.last_grants.get(check.key)
+        return granted is None or (check.last_claimed_at is not None and check.last_claimed_at >= granted)
+
+    def track_check(self, check: ReadyCheck, route: CheckRouting) -> bool:
+        current = self.checks.get(check.key)
+        if not self.after_last_grant(check) or (
+            current is not None and current.last_claimed_at == check.last_claimed_at and current.at is not None
+            and (check.at is None or check.at < current.at)
+        ):
+            return False
+        self.checks[check.key] = check
+        if route.publication and check.at is not None:
+            self.pending_checks[check.key] = check.at
+        releases = self.released_checks.get(check.key)
+        if releases is not None and releases.at != check.at:
+            del self.released_checks[check.key]
+            releases = None
+        if route.saver is not None and route.released is not None and check.at is not None:
+            if releases is None:
+                releases = self.released_checks[check.key] = CheckReleases(check.at)
+            releases.causes.setdefault(route.saver, route.released)
+        return True
+
+    def check_keys(self) -> set[tuple[UUID, str]]:
+        return (
+            self.checks.keys() | self.pending_checks.keys() | self.released_checks.keys()
+            | self.refusing_hosts.keys() | self.pending_refusals | self.last_grants.keys()
+        )
+
+    def forget_check(self, key: tuple[UUID, str]) -> datetime | None:
+        self.checks.pop(key, None)
+        self.refusing_hosts.pop(key, None)
+        self.pending_refusals.discard(key)
+        self.released_checks.pop(key, None)
+        self.last_grants.pop(key, None)
+        return self.pending_checks.pop(key, None)
+
+    def check_leased(self, check: ReadyCheck, granted: datetime | None) -> datetime | None:
+        waited_since = self.forget_check(check.key)
+        if granted is not None:
+            self.last_grants[check.key] = granted
+        return waited_since if waited_since == check.at else None
 
     def update(
         self, head: tuple[UUID, str], theory: str, now: float, pending: Publication | None
@@ -78,8 +206,9 @@ class Holds:
         self.builds[head] = hold
         return hold
 
-    def register(self, key: str, token: UUID, host_id: str, now: float, cap: float) -> Publication:
-        publication = Publication(key, token, host_id, now + cap)
+    def register(self, key: str, token: UUID, host_id: str, now: datetime, tick: float, *, kind: WorkerKind) -> Publication:
+        cap = publication_cap(key)
+        publication = Publication(key, token, host_id, tick + cap, now + timedelta(seconds=cap), kind)
         self.publications.setdefault(key, {})[token] = publication
         return publication
 

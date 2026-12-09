@@ -64,7 +64,7 @@ class FlakyCoordinator:
         self.alive = alive
         self.beats: list[float] = []
 
-    def heartbeat(self, token: str) -> bool:
+    def heartbeat(self, token: str, *, draining: bool) -> bool:
         self.beats.append(time.monotonic())
         if len(self.beats) <= self.errors:
             raise OSError("unreachable")
@@ -95,12 +95,35 @@ def test_a_lease_that_cannot_be_renewed_is_lost_when_it_expires(monkeypatch: pyt
     assert len(coordinator.beats) >= 3
 
 
+@pytest.mark.parametrize("completion_in_progress", [False, True])
+def test_busy_drain_reports_once_when_the_heartbeat_cannot_deliver_it(completion_in_progress: bool) -> None:
+    coordinator = FlakyCoordinator(errors=0, alive=False)
+    busy = threading.Event()
+    calls = []
+
+    def report() -> None:
+        calls.append("busy")
+        busy.set()
+
+    with Lease(
+        coordinator, "t1", 3, Protection(None, None), report_busy_drain=report,
+    ).held(Phases()) as lease:  # type: ignore[arg-type]
+        if completion_in_progress:
+            lease.completing.set()
+        else:
+            assert lease.lost.wait(4)
+        coordinator.drain.request()
+        assert busy.wait(2)
+        assert lease.lost.is_set() is not completion_in_progress
+    assert calls == ["busy"]
+
+
 class ScriptedCoordinator(FlakyCoordinator):
     def __init__(self, failures: list[bool]) -> None:
         super().__init__(errors=0)
         self.failures = failures
 
-    def heartbeat(self, token: str) -> bool:
+    def heartbeat(self, token: str, *, draining: bool) -> bool:
         self.beats.append(time.monotonic())
         if len(self.beats) <= len(self.failures) and self.failures[len(self.beats) - 1]:
             raise OSError("unreachable")
@@ -111,15 +134,23 @@ def test_failed_heartbeats_back_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(runner, "HEARTBEAT_RETRY_SECONDS", 0.6)
     monkeypatch.setattr(runner.random, "uniform", lambda low, high: low)
     coordinator = ScriptedCoordinator([True, True, True, False, True, False])
+    wake = coordinator.drain.heartbeat_wake
+    wait = wake.wait
+    sampled = threading.Event()
+    delays: list[float | None] = []
+
+    def record_delay(seconds: float | None = None) -> bool:
+        if len(delays) == len(coordinator.failures):
+            sampled.set()
+            return wait()
+        delays.append(seconds)
+        return False
+
+    monkeypatch.setattr(wake, "wait", record_delay)
     with Lease(coordinator, "t1", 6, Protection(None, None)).held(Phases()) as lease:  # type: ignore[arg-type]
-        deadline = time.monotonic() + 12
-        while len(coordinator.beats) < 6 and time.monotonic() < deadline:
-            time.sleep(0.05)
-    gaps = [later - earlier for earlier, later in itertools.pairwise(coordinator.beats)]
+        assert sampled.wait(3)
     assert not lease.lost.is_set()
-    # Half of 0.6, 1.2, then 2.4 capped at the 2 s interval; a renewal, then a failure waits half the base again.
-    expected = [0.3, 0.6, 1.0, 2.0, 0.3]
-    assert len(gaps) == len(expected) and all(abs(gap - want) < 0.1 for gap, want in zip(gaps, expected)), gaps
+    assert delays == [2.0, 0.3, 0.6, 1.0, 2.0, 0.3]
 
 
 class StuckCoordinator:
@@ -127,7 +158,7 @@ class StuckCoordinator:
         self.drain = Drain()
         self.release = threading.Event()
 
-    def heartbeat(self, token: str) -> bool:
+    def heartbeat(self, token: str, *, draining: bool) -> bool:
         self.release.wait()
         return True
 

@@ -1,21 +1,38 @@
 """Process-local host reports, worker sightings and quarantine state."""
 
+from collections import Counter
 from collections.abc import Callable, Iterator, Set
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
+from typing import Literal, NamedTuple
 from uuid import UUID
 
-from remote_exec.formats import DISK_FLOOR, Result
+from remote_exec.formats import DISK_FLOOR, POST_RESULT_SECONDS, PROCESS_STOP_GRACE_SECONDS, Result, WorkerKind
 from remote_exec.memory_shadow import MEMORY_FLOOR
 
-from .models import INFRA_FAILURES, MAX_LEASE_HOSTS, RAN_FAILURES, HostReport, Quarantine
-from .records import RestoredLease, Room
+from .models import INFRA_FAILURES, MAX_LEASE_HOSTS, RAN_FAILURES, CheckWorkerStatus, HostReport, Quarantine
+from .records import CheckHostBase, RecentRoomAttempt, RestoredLease, Room
 from .spans import TURNAROUND_SECONDS, FleetSpans
 
 HOST_REPORT_SECONDS = 120
 MAX_HOSTS = 1000
 QUARANTINE_FAILURES = 5
 PROBE_SECONDS = 60
+RESULT_ROOM_TTL = timedelta(seconds=POST_RESULT_SECONDS + PROCESS_STOP_GRACE_SECONDS)
+
+def revoked_room_ttl(lease_seconds: int) -> timedelta:
+    return timedelta(seconds=lease_seconds + PROCESS_STOP_GRACE_SECONDS)
+
+
+SaverUnavailable = Literal["target_down", "no_check_worker", "target_short", "target_full", "target_busy"]
+
+
+class WorkerSighting(NamedTuple):
+    at: datetime
+    tiers: tuple[str, ...]
+    kind: WorkerKind = "ordinary"
+    draining: bool = False
+
 
 
 @dataclass(frozen=True)
@@ -24,9 +41,19 @@ class HostLease:
     worker: str
     tiers: list[str]
     saver: str | None = None
-    kind: str = "ordinary"
+    kind: WorkerKind = "ordinary"
     expires_at: datetime | None = None
     room_active: bool = True
+
+
+@dataclass(frozen=True)
+class FinishingAction:
+    token: UUID
+    host: str
+    worker: str
+    kind: WorkerKind
+    expires_at: datetime
+    revoked: bool = False
 
 
 @dataclass
@@ -35,21 +62,35 @@ class WorkerActivity:
     rank: int
     tiers: tuple[str, ...]
     claims: int = 0
+    kind: WorkerKind = "ordinary"
+    draining: bool = False
+
+
+@dataclass(frozen=True)
+class RoomAdmission:
+    allowed: bool
+    observation: Room | None = None
 
 
 class HostTracker:
-    def __init__(self) -> None:
+    def __init__(self, checks_above_base_per_32: int = 3) -> None:
         self.reports: dict[str, tuple[datetime, HostReport]] = {}
-        self.workers: dict[str, dict[str, tuple[datetime, tuple[str, ...]]]] = {}
+        self.workers: dict[str, dict[str, WorkerSighting]] = {}
+        self.check_workers: dict[str, dict[str, WorkerSighting]] = {}
+        self.host_bases: dict[str, int] = {}
+        self.checks_above_base_per_32 = checks_above_base_per_32
         self.leases: dict[UUID, HostLease] = {}
         self.restored_leases: dict[UUID, RestoredLease] = {}
+        self.finishing: dict[tuple[str, str], FinishingAction] = {}
+        self.restored_bases_until: dict[str, datetime] = {}
         self.pending: dict[UUID, HostLease] = {}
         self.revoked: set[UUID] = set()
         self.activity: dict[tuple[str, str], WorkerActivity] = {}
         self.spans = FleetSpans()
         # A streak's batch becomes None once failures span multiple batches.
         self.infra_streak: dict[str, tuple[int, UUID | None]] = {}
-        self.probe_at: dict[str, datetime] = {}
+        self.check_infra_streak: dict[str, tuple[int, UUID | None]] = {}
+        self.probe_at: dict[tuple[str, WorkerKind], datetime] = {}
         self._burst_host_peaks: dict[str, int] = {}
 
     def report(self, report: HostReport, clock: Callable[[], datetime]) -> bool:
@@ -63,64 +104,248 @@ class HostTracker:
         self.reports[report.id] = (clock(), report)
         return True
 
-    def seen(self, host_id: str, worker: str, tiers: list[str], clock: Callable[[], datetime]) -> bool:
-        if host_id in self.workers or len(self.workers) < MAX_HOSTS:
-            at = clock()
-            self.workers.setdefault(host_id, {})[worker] = (at, tuple(tiers))
-            entry = self.reports.get(host_id)
-            rank = 0 if entry is None else entry[1].rank
-            activity = self.activity.setdefault((host_id, worker), WorkerActivity(at, rank, tuple(tiers)))
-            activity.at = at
-            if activity.claims == 0:
-                self.spans.observe(host_id, worker, activity.tiers, activity.rank, None, at)
+    def seen(
+        self, host_id: str, worker: str, tiers: list[str], clock: Callable[[], datetime], *,
+        kind: WorkerKind = "ordinary", host_workers: int | None = None, draining: bool = False,
+    ) -> bool:
+        sightings = self._sightings(kind)
+        if host_id not in sightings and len(sightings) >= MAX_HOSTS:
+            return False
+        at = clock()
+        report = self.reports.get(host_id)
+        rank = 0 if report is None else report[1].rank
+        activity = self.activity.setdefault(
+            (host_id, worker), WorkerActivity(at, rank, tuple(tiers), kind=kind),
+        )
+        activity.at = at
+        activity.draining |= draining
+        sightings.setdefault(host_id, {})[worker] = WorkerSighting(at, tuple(tiers), kind, activity.draining)
+        if kind == "check" and host_workers is not None:
+            self.host_bases[host_id] = host_workers
+            self.spans.observe_check_host(host_id, host_workers, at)
+        if activity.draining or activity.claims == 0:
+            state = "draining" if activity.draining else None
+            self.spans.observe(
+                host_id, worker, activity.tiers, rank, state, at, kind=kind,
+            )
+        return True
+
+    def draining(self, host: str, worker: str) -> bool:
+        sighting = self.activity.get((host, worker))
+        return sighting is not None and sighting.draining
+
+    def _sightings(self, kind: WorkerKind) -> dict[str, dict[str, WorkerSighting]]:
+        return self.workers if kind == "ordinary" else self.check_workers
+
+    def has_sightings(self, host: str, kind: WorkerKind) -> bool:
+        return host in self._sightings(kind)
+
+    def first_check_workers_present(self, host: str, tier: str, now: datetime) -> bool:
+        return (
+            any(
+                not sighting.draining and "high" in sighting.tiers and tier in sighting.tiers
+                and (now - sighting.at).total_seconds() < HOST_REPORT_SECONDS
+                for _, sighting in self.ordinary_workers(host)
+            )
+            and any(
+                not sighting.draining and (now - sighting.at).total_seconds() < HOST_REPORT_SECONDS
+                for sighting in self.check_workers.get(host, {}).values()
+            )
+        )
+
+    def check_status(self, host: str) -> list[CheckWorkerStatus]:
+        return [
+            CheckWorkerStatus(worker, sighting.draining)
+            for worker, sighting in sorted(self.check_workers.get(host, {}).items())
+        ]
+
+    def ordinary_leases(self) -> Iterator[HostLease]:
+        return (lease for lease in self.leases.values() if lease.kind == "ordinary")
+
+    def ordinary_workers(self, host: str) -> Iterator[tuple[str, WorkerSighting]]:
+        return iter(self.workers.get(host, {}).items())
+
+    def probe_due(self, host_id: str, now: datetime, *, kind: WorkerKind) -> bool:
+        key = host_id, kind
+        probe = self.probe_at.get(key)
+        if probe is None or (now - probe).total_seconds() >= PROBE_SECONDS:
+            self.probe_at[key] = now
             return True
         return False
 
-    def probe_due(self, host_id: str, now: datetime) -> bool:
-        probe = self.probe_at.get(host_id)
-        if probe is None or (now - probe).total_seconds() >= PROBE_SECONDS:
-            self.probe_at[host_id] = now
-            return True
-        return False
+    def restore(
+        self, leases: list[RestoredLease], recent: list[RecentRoomAttempt], check_hosts: list[CheckHostBase],
+        now: datetime, revocation_ttl: timedelta,
+    ) -> None:
+        self.restored_leases = {lease.attempt_token: lease for lease in leases}
+        busy = {(lease.host, lease.worker) for lease in leases}
+        for attempt in recent:
+            stopping = attempt.outcome == "revoked" and attempt.received_at is None
+            at = attempt.received_at or attempt.ended_at or attempt.leased_at
+            deadline = at + (revocation_ttl if stopping else RESULT_ROOM_TTL)
+            if attempt.kind == "check" and attempt.host_workers is not None and (
+                deadline > self.restored_bases_until.get(attempt.host, now)
+            ):
+                self.restored_bases_until[attempt.host] = deadline
+                self.host_bases[attempt.host] = attempt.host_workers
+            if (
+                attempt.ended_at is not None and deadline > now
+                and attempt.expired_at is None
+                and not attempt.returned
+                and attempt.outcome not in ("declined", "memory_refused", "give_back", "unheld", "expired")
+                and (attempt.host, attempt.worker) not in busy
+            ):
+                self.finishing[attempt.host, attempt.worker] = FinishingAction(
+                    attempt.attempt_token, attempt.host, attempt.worker, attempt.kind or "ordinary", deadline, stopping,
+                )
+        self.host_bases.update(
+            (lease.host, lease.host_workers)
+            for lease in leases if lease.kind == "check" and lease.host is not None and lease.host_workers is not None
+        )
+        for host in check_hosts:
+            self.host_bases[host.host] = host.host_workers
+            until = host.started_at + timedelta(seconds=HOST_REPORT_SECONDS)
+            self.restored_bases_until[host.host] = max(until, self.restored_bases_until.get(host.host, now))
 
     def lease(self, token: UUID, lease: HostLease) -> None:
         self.leases[token] = lease
         if len(self.leases) > MAX_LEASE_HOSTS:
-            oldest = next(iter(self.leases))
-            del self.leases[oldest]
-            self.revoked.discard(oldest)
+            retired = next((token for token, entry in self.leases.items() if not entry.room_active), None)
+            if retired is not None:
+                del self.leases[retired]
+                self.revoked.discard(retired)
 
-    def mark_revoked(self, tokens: list[UUID]) -> None:
-        self.revoked.update(token for token in tokens if token in self.leases or token in self.pending)
-        for token in tokens:
-            self.restored_leases.pop(token, None)
+    def mark_revoked(self, tokens: dict[UUID, datetime | None]) -> None:
+        for token, deadline in tokens.items():
+            if token in self.leases or token in self.pending:
+                self.revoked.add(token)
+            self._move_to_finishing(token, deadline, revoked=True)
 
-    def end_room_observation(self, token: UUID) -> None:
+    def room_lease(self, token: UUID) -> HostLease | RestoredLease | None:
+        lease = self.leases.get(token) or self.pending.get(token)
+        if lease is not None:
+            return lease if lease.room_active else None
+        return self.restored_leases.get(token)
+
+    def revoked_room(self, token: UUID, now: datetime) -> FinishingAction | None:
+        return next((
+            action for action in self.finishing.values()
+            if action.token == token and action.revoked and action.expires_at > now
+        ), None)
+
+    def finish_revoked_room(self, action: FinishingAction, at: datetime, *, spawned: bool) -> None:
+        key = action.host, action.worker
+        if self.finishing.get(key) != action:
+            return
+        if spawned:
+            self.finishing[key] = replace(action, expires_at=at + RESULT_ROOM_TTL, revoked=False)
+        else:
+            del self.finishing[key]
+
+    def finish_room(self, token: UUID, now: datetime, *, spawned: bool) -> None:
+        # Completion is visible before a worker can release its action root.
+        self._move_to_finishing(token, now + RESULT_ROOM_TTL if spawned else None)
+
+    def _move_to_finishing(self, token: UUID, deadline: datetime | None, *, revoked: bool = False) -> None:
+        origin = self.room_lease(token)
         self.restored_leases.pop(token, None)
+        if deadline is not None and origin is not None and origin.host is not None:
+            self.finishing[origin.host, origin.worker] = FinishingAction(
+                token, origin.host, origin.worker, origin.kind or "ordinary", deadline, revoked,
+            )
         for leases in (self.leases, self.pending):
             if (lease := leases.get(token)) is not None:
                 leases[token] = replace(lease, room_active=False)
 
-    def observe_grant(
+    def worker_idle(self, host: str, worker: str) -> bool:
+        return self.finishing.pop((host, worker), None) is not None
+
+    def expire_finishing(self, now: datetime) -> set[str]:
+        expired = {key for key, action in self.finishing.items() if action.expires_at <= now}
+        for key in expired:
+            del self.finishing[key]
+        return {host for host, _ in expired}
+
+    def _room_leases(
+        self, now: datetime, *, include_pending: bool = False,
+    ) -> Iterator[HostLease | RestoredLease]:
+        yield from (lease for lease in self.restored_leases.values() if lease.expires_at > now)
+        for leases in ((self.leases, self.pending) if include_pending else (self.leases,)):
+            yield from (
+                lease for lease in leases.values()
+                if lease.room_active and (lease.expires_at is None or lease.expires_at > now)
+            )
+
+    def _active_children(
+        self, now: datetime, *, include_pending: bool = False,
+    ) -> Iterator[HostLease | RestoredLease | FinishingAction]:
+        yield from self._room_leases(now, include_pending=include_pending)
+        yield from (action for action in self.finishing.values() if action.expires_at > now)
+
+    def _room_limit(self, host: str, kind: WorkerKind) -> int | None:
+        base = self.host_bases.get(host)
+        if base is None or kind == "ordinary":
+            return base
+        return base + base * self.checks_above_base_per_32 // 32
+
+    def hosts_at_base(self, now: datetime) -> set[str]:
+        if not self.host_bases:
+            return set()
+        counts = Counter(lease.host for lease in self._active_children(now))
+        return {host for host, base in self.host_bases.items() if counts[host] >= base}
+
+    def has_room(self, host: str, kind: WorkerKind, now: datetime) -> bool:
+        limit = self._room_limit(host, kind)
+        return limit is None or sum(
+            lease.host == host for lease in self._active_children(now, include_pending=True)
+        ) < limit
+
+    def admit(
         self, token: UUID, grant: HostLease, now: datetime,
-    ) -> Room | None:
+    ) -> RoomAdmission:
         host = grant.host
-        self.restored_leases = {
-            key: lease for key, lease in self.restored_leases.items() if lease.expires_at > now
-        }
-        active = [
-            *(lease for lease in self.live_leases(now) if lease.room_active),
-            *self.restored_leases.values(),
-            *(lease for key, lease in self.pending.items() if key not in self.revoked and lease.room_active),
-        ]
+        limit = self._room_limit(host, grant.kind)
+        if limit is not None:
+            local = [lease for lease in self._active_children(now, include_pending=True) if lease.host == host]
+            if len(local) >= limit:
+                return RoomAdmission(False)
+            self.pending[token] = grant
+            checks = sum(lease.kind == "check" for lease in local)
+            return RoomAdmission(True, Room(self.host_bases[host], len(local) - checks, checks, limit))
+        active = list(self._room_leases(now, include_pending=True))
         self.pending[token] = grant
-        if any(lease.host is None for lease in self.restored_leases.values()):
-            return None
+        if any(lease.host is None for lease in active):
+            return RoomAdmission(True)
+        local = [lease for lease in active if lease.host == host]
         workers = self.workers.get(host, {}).keys() | {grant.worker}
-        workers.update(lease.worker for lease in active if lease.host == host and lease.kind == "ordinary")
-        children = sum(lease.host == host and lease.saver != host for lease in active)
+        workers.update(lease.worker for lease in local if lease.kind == "ordinary")
+        children = sum(lease.saver != host for lease in local)
         checks = min(len(workers) // 16, sum(lease.saver == host for lease in active))
-        return Room(len(workers), children, checks)
+        return RoomAdmission(True, Room(len(workers), children, checks))
+
+    def saver_unavailable(
+        self, host: str, tier: str, now: datetime, *, include_pending: bool = False, failure_probe: bool = False,
+    ) -> SaverUnavailable | None:
+        if not self.observed_up(host, now, kind="check", include_pending=include_pending, failure_probe=failure_probe):
+            return "target_down"
+        if not (workers := self.check_workers.get(host)):
+            return "no_check_worker"
+        active = Counter(
+            lease.worker for lease in self._active_children(now, include_pending=include_pending) if lease.host == host
+        )
+        live = {
+            worker for worker, sighting in workers.items()
+            if tier in sighting.tiers and not sighting.draining
+            and (worker in active or self._active(host, worker, now))
+        }
+        if not live:
+            return "target_down"
+        if not self.has_memory_reading(host, now):
+            return "target_short"
+        limit = self._room_limit(host, "check")
+        if limit is not None and active.total() >= limit:
+            return "target_full"
+        return None if live.difference(active) else "target_busy"
 
     def live_leases(self, now: datetime) -> Iterator[HostLease]:
         return (
@@ -128,12 +353,16 @@ class HostTracker:
             if token not in self.revoked and (lease.expires_at is None or lease.expires_at > now)
         )
 
-    def claim_started(self, host: str | None, worker: str, rank: int, tiers: list[str], now: datetime) -> None:
+    def claim_started(
+        self, host: str | None, worker: str, rank: int, tiers: list[str], now: datetime, *, kind: WorkerKind,
+    ) -> None:
         if host is not None:
-            activity = self.activity.setdefault((host, worker), WorkerActivity(now, rank, tuple(tiers)))
+            activity = self.activity.setdefault((host, worker), WorkerActivity(now, rank, tuple(tiers), kind=kind))
             activity.at = now
             activity.claims += 1
-            self.spans.observe(host, worker, activity.tiers, rank, "waiting", now)
+            self.spans.observe(
+                host, worker, activity.tiers, rank, "draining" if activity.draining else "waiting", now, kind=kind,
+            )
 
     def claim_finished(self, host: str | None, worker: str, now: datetime) -> None:
         if host is not None:
@@ -141,7 +370,10 @@ class HostTracker:
             activity.claims -= 1
             activity.at = now
             if activity.claims == 0:
-                self.spans.observe(host, worker, activity.tiers, activity.rank, None, now)
+                self.spans.observe(
+                    host, worker, activity.tiers, activity.rank, "draining" if activity.draining else None, now,
+                    kind=activity.kind,
+                )
 
     def observe_states(self, now: datetime) -> None:
         busy = {(lease.host, lease.worker) for lease in self.live_leases(now)}
@@ -150,10 +382,14 @@ class HostTracker:
                 continue
             seconds = (now - activity.at).total_seconds()
             if seconds >= HOST_REPORT_SECONDS:
-                self.spans.observe(host, worker, activity.tiers, activity.rank, "gone", now)
+                self.spans.observe(
+                    host, worker, activity.tiers, activity.rank, "gone", now, kind=activity.kind,
+                )
                 del self.activity[host, worker]
-            elif seconds > TURNAROUND_SECONDS:
-                self.spans.observe(host, worker, activity.tiers, activity.rank, "quiet", now)
+            elif seconds > TURNAROUND_SECONDS and not activity.draining:
+                self.spans.observe(
+                    host, worker, activity.tiers, activity.rank, "quiet", now, kind=activity.kind,
+                )
         for host in self.reports.keys() | self.workers.keys() | {
             host for host, worker in self.spans.active if worker is None
         }:
@@ -162,13 +398,31 @@ class HostTracker:
             state = "quarantined" if self.quarantine(host, lambda: now) is not None else None
             self.spans.observe(host, None, None, rank, state, now)
 
-    def observed_up(self, host: str, now: datetime) -> bool:
-        return self.quarantine(host, lambda: now) is None and (
-            any(lease.host == host for lease in self.live_leases(now))
-            or any(
-                (now - at).total_seconds() <= TURNAROUND_SECONDS for at, _ in self.workers.get(host, {}).values()
+    def _active(self, host: str, worker: str, now: datetime, *, consult_drain: bool = True) -> bool:
+        activity = self.activity.get((host, worker))
+        return activity is not None and (not consult_drain or not activity.draining) and (
+            activity.claims > 0 or (now - activity.at).total_seconds() <= TURNAROUND_SECONDS
+        )
+
+    def observed_up(
+        self, host: str, now: datetime, *, kind: WorkerKind = "ordinary", include_pending: bool = False,
+        failure_probe: bool = False,
+    ) -> bool:
+        quarantine = self.quarantine(host, lambda: now, kind=kind)
+        if quarantine is not None and not (failure_probe and quarantine == "failures"):
+            return False
+        consult_drain = kind == "check"
+        leases = self._active_children if consult_drain else self._room_leases
+        return (
+            any(
+                lease.host == host and (not consult_drain or not self.draining(host, lease.worker))
+                for lease in leases(now, include_pending=include_pending)
             )
-            or any(key[0] == host and worker.claims for key, worker in self.activity.items())
+            or any(
+                self._active(host, worker, now, consult_drain=consult_drain)
+                for workers in (self.workers, self.check_workers)
+                for worker in workers.get(host, {})
+            )
         )
 
     def has_memory_reading(self, host: str, now: datetime) -> bool:
@@ -182,45 +436,52 @@ class HostTracker:
             and report.mem_available >= MEMORY_FLOOR
         )
 
-    def quarantine(self, host_id: str, clock: Callable[[], datetime]) -> Quarantine | None:
+    def quarantine(
+        self, host_id: str, clock: Callable[[], datetime], *, kind: WorkerKind = "ordinary",
+    ) -> Quarantine | None:
         entry = self.reports.get(host_id)
         if entry is not None and (clock() - entry[0]).total_seconds() < HOST_REPORT_SECONDS:
             free = entry[1].disk_free
             if free is not None and free < DISK_FLOOR:
                 return "disk"
-        if self._failing(host_id):
+        if self._failing(host_id, kind):
             return "failures"
         return None
 
-    def _failing(self, host_id: str) -> bool:
-        count, batch = self.infra_streak.get(host_id, (0, None))
+    def _failing(self, host_id: str, kind: WorkerKind) -> bool:
+        streak = self.infra_streak if kind == "ordinary" else self.check_infra_streak
+        count, batch = streak.get(host_id, (0, None))
         return count >= QUARANTINE_FAILURES and batch is None
 
-    def record_result(self, host_id: str, batch_id: UUID, result: Result, clock: Callable[[], datetime]) -> None:
+    def record_result(
+        self, host_id: str, batch_id: UUID, result: Result, clock: Callable[[], datetime], *, kind: WorkerKind,
+    ) -> None:
         """Only evidence the action ran clears a failure quarantine."""
-        failing = self._failing(host_id)
+        streak = self.infra_streak if kind == "ordinary" else self.check_infra_streak
+        failing = self._failing(host_id, kind)
+        probe_key = host_id, kind
         if result.status != "failed" or result.failure in RAN_FAILURES:
-            self.infra_streak.pop(host_id, None)
-            self.probe_at.pop(host_id, None)
+            streak.pop(host_id, None)
+            self.probe_at.pop(probe_key, None)
         elif result.failure in INFRA_FAILURES:
-            count, batch = self.infra_streak.get(host_id, (0, batch_id))
-            self.infra_streak[host_id] = (count + 1, batch if batch == batch_id else None)
-            if self._failing(host_id):
-                self.probe_at[host_id] = clock()
-        elif result.failure in ("ahead-abandoned", "declined"):
-            pass
-        elif not failing:
-            self.infra_streak.pop(host_id, None)
-        else:
-            self.probe_at[host_id] = clock()
+            count, batch = streak.get(host_id, (0, batch_id))
+            streak[host_id] = (count + 1, batch if batch == batch_id else None)
+            if self._failing(host_id, kind):
+                self.probe_at[probe_key] = clock()
+        elif result.failure not in ("ahead-abandoned", "declined", "memory_refused"):
+            if not failing:
+                streak.pop(host_id, None)
+            else:
+                self.probe_at[probe_key] = clock()
 
     def quarantined_workers(self, clock: Callable[[], datetime]) -> tuple[int, int]:
         """Leased workers still count toward capacity for their running actions."""
-        busy = {(lease.host, lease.worker) for lease in self.leases.values()}
+        busy = {(lease.host, lease.worker) for lease in self.ordinary_leases()}
         warm = burst = 0
         for host_id, workers in self.workers.items():
             if self.quarantine(host_id, clock) is not None:
-                for worker, (_, tiers) in workers.items():
+                for worker, sighting in workers.items():
+                    tiers = sighting.tiers
                     if (host_id, worker) not in busy:
                         burst += "high" in tiers
                         warm += "high" not in tiers
@@ -233,25 +494,43 @@ class HostTracker:
             and (clock() - entry[0]).total_seconds() < HOST_REPORT_SECONDS
         )
 
-    def forget_silent(self, now: datetime) -> None:
-        self.workers = {
-            host: fresh
-            for host, workers in self.workers.items()
-            if (fresh := {
-                worker: seen for worker, seen in workers.items()
-                if (now - seen[0]).total_seconds() < HOST_REPORT_SECONDS
-            })
+    def forget_silent(self, now: datetime) -> bool:
+        forgotten = False
+        for sightings in (self.workers, self.check_workers):
+            for host, workers in list(sightings.items()):
+                fresh = {
+                    worker: seen for worker, seen in workers.items()
+                    if (now - seen.at).total_seconds() < HOST_REPORT_SECONDS
+                }
+                forgotten |= len(fresh) < len(workers)
+                if fresh:
+                    sightings[host] = fresh
+                else:
+                    del sightings[host]
+        active = {lease.host for lease in self._active_children(now) if lease.kind == "check"}
+        self.restored_bases_until = {host: until for host, until in self.restored_bases_until.items() if until > now}
+        bases = {
+            host: base for host, base in self.host_bases.items()
+            if host in self.check_workers or host in active or host in self.restored_bases_until
         }
-        self.reports = {
+        reports = {
             host: (at, report)
             for host, (at, report) in self.reports.items()
             if (now - at).total_seconds() < HOST_REPORT_SECONDS or host in self.workers
         }
+        forgotten |= len(bases) < len(self.host_bases) or len(reports) < len(self.reports)
+        self.host_bases = bases
+        self.reports = reports
+        return forgotten
 
     def forget_quarantines(self) -> None:
         known = self.reports.keys() | self.workers.keys()
         self.infra_streak = {host: n for host, n in self.infra_streak.items() if host in known}
-        self.probe_at = {host: at for host, at in self.probe_at.items() if host in known}
+        self.check_infra_streak = {host: n for host, n in self.check_infra_streak.items() if host in self.check_workers}
+        self.probe_at = {
+            (host, kind): at for (host, kind), at in self.probe_at.items()
+            if host in (self.infra_streak if kind == "ordinary" else self.check_infra_streak)
+        }
 
     def live_burst_slots(
         self, now: datetime, claiming: Set[tuple[str, str]], clock: Callable[[], datetime]
@@ -260,12 +539,12 @@ class HostTracker:
 
         Counting recent sightings would double-count restarted workers with new names.
         """
-        running = {(lease.host, lease.worker) for lease in self.leases.values()} | claiming
+        running = {(lease.host, lease.worker) for lease in self.ordinary_leases()} | claiming
         peaks: dict[str, int] = {}
         for host_id, workers in self.workers.items():
             burst = [
-                worker for worker, (seen, tiers) in workers.items()
-                if "high" in tiers and (now - seen).total_seconds() < HOST_REPORT_SECONDS
+                worker for worker, sighting in workers.items()
+                if "high" in sighting.tiers and (now - sighting.at).total_seconds() < HOST_REPORT_SECONDS
             ]
             if burst and self.quarantine(host_id, clock) is None:
                 peaks[host_id] = max(

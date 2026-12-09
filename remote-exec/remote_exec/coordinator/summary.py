@@ -1,6 +1,5 @@
 """Counts derived from persisted checks and the two admission observations."""
 
-import heapq
 from collections import defaultdict, deque
 from contextlib import aclosing
 from dataclasses import dataclass, field
@@ -16,6 +15,7 @@ from remote_exec.memory_shadow import MEMORY_WINDOW, MemoryDecision, MemoryReadi
 
 from . import records as r
 from .export import CHECK_WINDOW, check_attempt_before, peer_checks, read_rows, saving_attempt_before
+from .holds import LOCALITY_HOLD_SECONDS
 
 RESULTLESS = (
     "give_back",
@@ -43,13 +43,26 @@ class CheckRow(BaseModel):
     saver: str | None
     has_save: bool
     refused_before: bool
+    refused: bool
+
+    @property
+    def held(self) -> bool:
+        return self.ready_at is not None and (self.leased_at - self.ready_at).total_seconds() > LOCALITY_HOLD_SECONDS
+
+    @property
+    def hit(self) -> bool:
+        return self.saver is not None and self.saver == self.host and not self.held and not self.refused
 
     @property
     def miss(self) -> str:
+        if self.refused:
+            return "memory_refused"
         if not self.ran:
             return "no_result"
         if self.refused_before:
             return "memory_refused"
+        if self.saver is not None and self.saver == self.host and self.held:
+            return "held"
         if self.target is not None and self.host != self.target and self.dispatch is not None:
             return self.dispatch
         return "forgotten" if self.prior_saver is None else "state_elsewhere"
@@ -213,6 +226,7 @@ def judged_checks(
         str,
         bool,
         bool,
+        bool,
     ]
 ]:
     outcome = sa.column("outcome", r.string)
@@ -229,6 +243,7 @@ def judged_checks(
             sa.column("dispatch", r.string),
             sa.column("ready_at", r.ts),
             (outcome.not_in(RESULTLESS) & (r.attempt_end <= until)).is_(True).label("ran"),
+            ((outcome == "memory_refused") & (r.attempt_end <= until)).is_(True).label("refused"),
         )
         .select_from(r.batches.join(r.attempts, r.attempt_batch == r.batch_id))
         .where(submitted_checks(since, until), r.attempt_leased <= until)
@@ -282,6 +297,7 @@ def judged_checks(
             r.alias_column(saving, r.attempt_host).label("saver"),
             r.alias_column(saving, r.attempt_token).is_not(None).label("has_save"),
             refused_before.label("refused_before"),
+            r.alias_column(choices, sa.column("refused", r.boolean)),
         )
         .select_from(choices.outerjoin(saving, sa.true()))
         .order_by(at)
@@ -325,18 +341,14 @@ def resume_counts(since: datetime, until: datetime) -> sa.Select[tuple[str, int]
 @dataclass
 class HostStarts:
     recent: deque[datetime] = field(default_factory=deque)
-    running: list[datetime] = field(default_factory=list)
 
-    def evaluate(self, row: MemoryGrant, reading: MemoryReading | None, workers: int) -> MemoryDecision:
+    def evaluate(self, row: MemoryGrant, reading: MemoryReading | None) -> MemoryDecision:
         at = row.leased_at
         while self.recent and self.recent[0] <= at - MEMORY_WINDOW:
             self.recent.popleft()
-        while self.running and self.running[0] <= at:
-            heapq.heappop(self.running)
         decision = memory_gate(at, reading, len(self.recent))
-        if decision == "pass" and len(self.running) < workers // 16:
+        if decision == "pass":
             self.recent.append(at)
-            heapq.heappush(self.running, row.ended_at or datetime.max.replace(tzinfo=at.tzinfo))
         return decision
 
 
@@ -360,7 +372,7 @@ class Observation:
     def observe_grant(self, row: MemoryGrant) -> None:
         saver = row.prior_saver
         workers = self.workers.get(saver, 0)
-        decision = self.starts[saver].evaluate(row, self.readings.get(saver), workers)
+        decision = self.starts[saver].evaluate(row, self.readings.get(saver))
         if row.leased_at >= self.since:
             self.memory[row.attempt_token] = workers, decision
 
@@ -378,7 +390,7 @@ class Observation:
             result.rechecks += 1
             if not row.has_save:
                 result.no_saved_state += 1
-            elif row.saver is not None and row.saver == row.host:
+            elif row.hit:
                 result.hits += 1
             else:
                 cause = row.miss

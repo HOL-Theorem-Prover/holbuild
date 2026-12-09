@@ -880,6 +880,58 @@ several coordinator replicas, give the command to one of them.
 
 ## Workers
 
+### Check workers
+
+Use one serving coordinator replica while check workers are enabled. That
+process counts host room and tracks holds in memory. Upgrade all
+coordinators before starting check workers. Older coordinators treat their
+claims as ordinary worker claims. Stop check workers before rolling the
+coordinator back. Before a host reports a check-worker count, recorded
+room observations keep the historical limit of one overlapping re-check per
+16 ordinary workers. The check workers' host count activates room admission
+on that host.
+
+Use one worker container per check worker. Every container that shares the
+check cooperation directory must use the host PID namespace
+(`--pid=host` with Docker or `pid_mode = "host"` in an ECS task definition
+managed by Terraform). Workers use the host PID to match a child's lease
+to its pending start. The pending start and its matching lease count as one
+startup charge in the shared memory budget.
+Each container keeps its own `action`, `action.lock` and `checkpoints`
+under the same `HOLBUILD_CACHE` path as the ordinary workers. Mount the
+host's shared `actions`, `action-locks`, `blobs`, `checkpoint-store`,
+`hol-toolchains`, `locks` and `theory-modules` directories at their usual
+paths, along with the shared release cache. Give check workers a separate
+shared `cooperate-check` directory.
+
+Add these options to the image's worker command in each check worker container.
+
+```sh
+worker --coordinator "$COORDINATOR_URL" --remote-cache "$CACHE_URL" \
+  --cache-limit-gb "$CACHE_LIMIT_GB" --tier high --also-claim standard \
+  --checks-only --host-workers-by-vcpu 16:16,32:32,48:48,64:65 \
+  --cooperate-dir /var/cache/holbuild/cooperate-check --cooperate-margin-gib 3
+```
+
+`--host-workers-by-vcpu` maps each host's logical CPU count to its number
+of ordinary workers. Use `--host-workers B` when setting that count directly.
+`--cooperate-margin-gib 3` sets the shared budget to the host's total memory
+minus 3 GiB. Check workers take eligible re-checks saved on their host.
+Ordinary workers take first checks. With `B` ordinary workers, the coordinator
+admits checks up to `B + floor(3 * B / 32)` total actions. Ordinary workers
+need room below `B`. Check workers stay up while idle and do not request
+scale-in protection. Repeated infrastructure failures quarantine check
+workers separately from ordinary workers. One check worker may probe
+recovery each minute by taking an otherwise eligible re-check on its host.
+Disk quarantine blocks both kinds of workers.
+
+After sending a result, a worker can still save or publish a checkpoint
+with its action root locked. Its action uses a place until the worker
+reports idle or claims again after releasing that lock. The sweeper and
+module writer can continue afterward under their cache locks. The coordinator
+keeps this room charge for up to 122 seconds if the worker goes silent.
+After a restart, it can recover a recent charge until that worker next reports.
+
 ### holbuild releases
 
 `exec-action` accepts only actions exported by its own holbuild version and

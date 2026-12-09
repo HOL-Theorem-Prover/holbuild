@@ -1,16 +1,20 @@
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
 
 from remote_exec.coordinator import holds
-from remote_exec.coordinator.models import Hold, Publication
+from remote_exec.coordinator.hosts import HostTracker
+from remote_exec.coordinator.models import Hold, HostReport, ReadyCheck
+
+START = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 def test_evicting_the_oldest_hold_clears_its_extension(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(holds, "MAX_LEASE_HOSTS", 2)
     state = holds.Holds()
     first, second, third = [(UUID(int=i), "standard") for i in range(3)]
-    upload = Publication("pkg:a", UUID(int=3), "host", 11.0)
+    upload = state.register("pkg:a", UUID(int=3), "host", START, 0.0, kind="ordinary")
     state.update(first, "pkg:a", 0.0, upload)
     assert first in state.extended
     state.update(second, "pkg:b", 1.0, None)
@@ -23,8 +27,30 @@ def test_evicting_the_oldest_hold_clears_its_extension(monkeypatch: pytest.Monke
 def test_extending_an_ordinary_hold_depends_on_when_the_upload_started(registered: float, extends: bool) -> None:
     state = holds.Holds()
     head = (UUID(int=0), "standard")
-    upload = Publication("pkg:a", UUID(int=1), "host", registered + 11.0)
+    upload = state.register("pkg:a", UUID(int=1), "host", START, registered, kind="ordinary")
     ordinary, _ = state.update(head, "pkg:a", 0.0, None)
     expected = Hold(0.0, 11.0, "pkg:a", upload) if extends else ordinary
     assert state.update(head, "pkg:a", 1.0, upload) == (expected, extends)
     assert state.update(head, "pkg:a", 2.0, None) == (ordinary, extends)
+
+
+def test_turnaround_release_survives_when_the_same_saver_returns() -> None:
+    state = holds.Holds()
+    tracker = HostTracker()
+    check = ReadyCheck(UUID(int=1), "standard", "input", "pkg:a", START)
+    for host in ("a", "b"):
+        tracker.seen(host, "check", ["standard"], lambda: START, kind="check", host_workers=16)
+    tracker.report(HostReport(id="b", memory_short=False, mem_available=18 << 30), lambda: START)
+
+    released = state.route_check(check, tracker, "a", frozenset(), START, 0)
+    assert released.released == "target_short"
+    assert state.track_check(check, released)
+    halfway = START + timedelta(milliseconds=250)
+    moved = state.route_check(check, tracker, "b", frozenset(), halfway, 0.25)
+    assert moved.hosts == {"b"}
+    assert state.track_check(check, moved)
+
+    tracker.report(HostReport(id="a", memory_short=False, mem_available=18 << 30), lambda: halfway)
+    returned = state.route_check(check, tracker, "a", frozenset(), halfway, 0.25)
+    assert returned.offers("away", "ordinary")
+    assert returned.dispatch("away") == "target_short"

@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 import httpx
-from pydantic import SecretStr
-from sqlalchemy import event, text
+from pydantic import BaseModel, Field, SecretStr, TypeAdapter
+from sqlalchemy import Executable, TextClause, event, text
 
 from remote_exec.coordinator import Coordinator, HostReport, Settings
 
@@ -24,6 +25,50 @@ CLIENT = {"Authorization": f"Bearer {CLIENT_TOKEN}"}
 WORKER = {"Authorization": f"Bearer {WORKER_TOKEN}"}
 D1 = "d" * 64
 D2 = "e" * 64
+
+
+SqlScalar = str | int | float | UUID | datetime | None
+SqlParameter = SqlScalar | Sequence[SqlScalar | tuple[SqlScalar, ...]]
+
+
+class ExplainNode(BaseModel):
+    actual_rows: float = Field(alias="Actual Rows")
+    loops: int = Field(alias="Actual Loops")
+    filtered: float = Field(0, alias="Rows Removed by Filter")
+    join_filtered: float = Field(0, alias="Rows Removed by Join Filter")
+    rechecked: float = Field(0, alias="Rows Removed by Index Recheck")
+    children: list[ExplainNode] = Field(default_factory=list, alias="Plans")
+    hit_blocks: int = Field(0, alias="Shared Hit Blocks")
+    read_blocks: int = Field(0, alias="Shared Read Blocks")
+
+    def rows_handled(self) -> float:
+        rows = self.actual_rows + self.filtered + self.join_filtered + self.rechecked
+        return rows * self.loops + sum(child.rows_handled() for child in self.children)
+
+
+class ExplainResult(BaseModel):
+    plan: ExplainNode = Field(alias="Plan")
+    execution_ms: float = Field(alias="Execution Time")
+
+
+_EXPLAIN_RESULTS = TypeAdapter(list[ExplainResult])
+
+
+async def explain(
+    connection: AsyncConnection, statement: Executable, parameters: Mapping[str, SqlParameter], *,
+    buffers: bool = False,
+) -> ExplainResult:
+    options = "ANALYZE, BUFFERS, FORMAT JSON" if buffers else "ANALYZE, FORMAT JSON"
+    if isinstance(statement, TextClause):
+        result = await connection.execute(text(f"EXPLAIN ({options}) {statement.text}"), parameters)
+    else:
+        compiled = statement.compile(dialect=connection.dialect)
+        expanded = compiled.construct_expanded_state(parameters)
+        result = await connection.exec_driver_sql(
+            f"EXPLAIN ({options}) {expanded.statement}", expanded.positional_parameters,
+        )
+    (explained,) = _EXPLAIN_RESULTS.validate_python(result.scalar_one())
+    return explained
 
 
 @contextmanager

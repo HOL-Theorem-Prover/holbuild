@@ -7,6 +7,8 @@ import time
 from collections.abc import Iterator
 from typing import Any
 
+from remote_exec.formats import PROCESS_STOP_GRACE_SECONDS
+
 
 class DrainStopped(BaseException):
     """Stop an idle wait or preparation without treating shutdown as an action failure."""
@@ -19,6 +21,7 @@ class Drain:
         self.seconds = seconds
         self.stop = threading.Event()
         self.wake = threading.Event()
+        self.heartbeat_wake = threading.Event()
         self.deadline: float | None = None
         self.interrupt = False
         self.publish_seconds = 0.0
@@ -28,6 +31,7 @@ class Drain:
             return
         self.deadline = time.monotonic() + self.seconds
         self.stop.set()
+        self.heartbeat_wake.set()
         self.wake.set()
         if self.interrupt:
             self.interrupt = False
@@ -63,7 +67,7 @@ def stop_group(process: subprocess.Popen[Any]) -> None:
     except ProcessLookupError:
         process.wait()
         return
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + PROCESS_STOP_GRACE_SECONDS
     while time.monotonic() < deadline:
         process.poll()
         try:

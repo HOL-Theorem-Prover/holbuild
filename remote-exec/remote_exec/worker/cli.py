@@ -22,7 +22,7 @@ from dataclasses import replace
 
 from remote_exec.auth import cache_discovery_token
 from remote_exec.cache import cache_nodes
-from remote_exec.formats import MAX_HOST_RANK
+from remote_exec.formats import MAX_HOST_RANK, MAX_PG_INT
 from remote_exec.membership import Membership, check_plain_http
 
 from . import client, runner, telemetry
@@ -61,6 +61,37 @@ def host_rank(text: str) -> int:
     if not 0 <= rank <= MAX_HOST_RANK:
         raise argparse.ArgumentTypeError(f"{text} must be between 0 and {MAX_HOST_RANK}")
     return rank
+
+
+def positive_int(text: str) -> int:
+    number = int(text)
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"{text} must be a positive whole number")
+    return number
+
+
+def ordinary_worker_count(text: str) -> int:
+    count = positive_int(text)
+    if count > MAX_PG_INT:
+        raise argparse.ArgumentTypeError(f"{text} exceeds {MAX_PG_INT}")
+    return count
+
+
+def host_workers_by_vcpu(text: str) -> int:
+    counts: dict[int, int] = {}
+    try:
+        for entry in text.split(","):
+            vcpus, workers = entry.split(":")
+            count = positive_int(vcpus)
+            if count in counts:
+                raise ValueError(f"{count} vCPUs entered more than once")
+            counts[count] = ordinary_worker_count(workers)
+    except (ValueError, argparse.ArgumentTypeError) as error:
+        raise argparse.ArgumentTypeError(f"invalid vCPU to worker map {text!r}: {error}") from error
+    count = os.cpu_count()
+    if count is None or count not in counts:
+        raise argparse.ArgumentTypeError(f"no ordinary worker count for {count} vCPUs")
+    return counts[count]
 
 
 def min_release(text: str) -> tuple[int, int, int]:
@@ -132,6 +163,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="default holbuild --max-heap MB (default: %(default)s)",
     )
     parser.add_argument("--cooperate-dir", help="holbuild --cooperate-dir, shared by a host's workers")
+    parser.add_argument(
+        "--cooperate-margin-gib", type=positive_int,
+        help="set the shared budget to MemTotal less this many GiB",
+    )
+    parser.add_argument("--checks-only", action="store_true", help="run re-checks saved on this host")
+    host_size = parser.add_mutually_exclusive_group()
+    host_size.add_argument("--host-workers", type=ordinary_worker_count, help="ordinary workers on this host")
+    host_size.add_argument(
+        "--host-workers-by-vcpu", type=host_workers_by_vcpu, dest="host_workers",
+        help="ordinary workers by host vCPU count, e.g. 16:16,32:32,48:48,64:65",
+    )
     sharing = parser.add_mutually_exclusive_group()
     sharing.add_argument("--share-heaps", action="store_true", help="holbuild exec-action --share-heaps")
     sharing.add_argument(
@@ -213,6 +255,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="how long a claim waits at the coordinator for an action to become ready (at most 50)",
     )
     args = parser.parse_args(argv)
+    if args.checks_only and (args.host_workers is None or args.cooperate_dir is None):
+        parser.error("--checks-only requires a host worker count and --cooperate-dir")
+    if args.cooperate_margin_gib is not None and args.cooperate_dir is None:
+        parser.error("--cooperate-margin-gib requires --cooperate-dir")
     if not args.remote_cache:
         parser.error("--remote-cache or HOLBUILD_REMOTE_CACHE_URL is required")
     try:
@@ -254,15 +300,29 @@ def main() -> None:
         sys.exit("worker token must not contain a newline")
     if not os.environ.get("HOLBUILD_CACHE"):
         sys.exit("HOLBUILD_CACHE is not set; give the worker its own cache root")
+    memory = None
+    if args.checks_only or args.cooperate_margin_gib is not None:
+        memory = telemetry.CheckMemory(args.cooperate_dir)
+        if args.cooperate_margin_gib is not None:
+            try:
+                memory.initialize_budget(args.cooperate_margin_gib)
+            except (OSError, ValueError) as error:
+                sys.exit(f"initializing {args.cooperate_dir}/budget: {error}")
     runner.LEGACY_MANIFESTS.retire_records(os.environ["HOLBUILD_CACHE"])
     charge = child_charge(args.max_heap)
     try:
-        host: telemetry.HostTelemetry | None = telemetry.HostTelemetry(args.cooperate_dir, charge, args.host_rank)
+        host: telemetry.HostTelemetry | None = telemetry.HostTelemetry(
+            args.cooperate_dir, charge, args.host_rank, checks_only=args.checks_only,
+        )
     except OSError as error:
         print(f"not reporting the host to the coordinator: {error}", file=sys.stderr)
         host = None
     drain = Drain(args.drain_seconds)
-    coordinator = Coordinator(args.coordinator, token, host, drain, load_ahead=args.load_ahead)
+    coordinator = Coordinator(
+        args.coordinator, token, host, drain, load_ahead=args.load_ahead and not args.checks_only,
+        host_workers=args.host_workers, kind="check" if args.checks_only else "ordinary",
+    )
+    check_memory = memory if args.checks_only else None
     releases = Releases(
         args.holbuild_releases_dir,
         args.holbuild_source_url,
@@ -272,7 +332,10 @@ def main() -> None:
         drain=drain,
         min_release=args.min_release,
     )
-    protection = Protection(args.protection_cmd, os.environ.get("ECS_AGENT_URI"))
+    protection = Protection(
+        None if args.checks_only else args.protection_cmd,
+        None if args.checks_only else os.environ.get("ECS_AGENT_URI"),
+    )
     tiers = list(dict.fromkeys([args.tier, *args.also_claim]))
     phases = Phases()
     discovery_url = os.environ.get("HOLBUILD_REMOTE_CACHE_DISCOVERY_URL")
@@ -293,13 +356,21 @@ def main() -> None:
 
         resources.callback(unprotect)
 
-        def waiting_for_memory() -> None:
-            # Report promptly so the coordinator holds no build for this host.
+        def report_host() -> None:
             try:
                 coordinator.report(tiers, args.name)
             except COORDINATOR_ERRORS as error:
                 print(f"reporting the host failed: {error}", file=sys.stderr)
+
+        def waiting_for_memory() -> None:
+            report_host()
             unprotect()
+
+        def report_drain() -> None:
+            if drain.stop.is_set():
+                report_host()
+
+        resources.callback(report_drain)
 
         # A stopping task must regain protection before claiming again.
         protect_first = False
@@ -311,7 +382,9 @@ def main() -> None:
             if args.cooperate_dir is not None:
                 try:
                     with phases.timed("memory_wait"), drain.interruptible():
-                        runner.wait_for_memory(args.cooperate_dir, charge, drain, while_waiting=waiting_for_memory)
+                        runner.wait_for_memory(
+                            args.cooperate_dir, charge, drain, while_waiting=waiting_for_memory, check_memory=check_memory,
+                        )
                 except DrainStopped:
                     break
             if drain.stop.is_set():

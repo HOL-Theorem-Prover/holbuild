@@ -816,7 +816,10 @@ async def test_export_includes_the_batch_until_its_last_attempt_closes(
     assert rebuild(rows, since) == before
 
 
-@pytest.mark.parametrize(("other_children", "checks", "refused"), [(31, 1, True), (30, 1, False), (30, 3, True)])
+@pytest.mark.parametrize(
+    ("other_children", "checks", "refused"),
+    [(31, 1, True), (30, 1, False), (30, 3, True), (29, 3, False)],
+)
 async def test_room_shadow_counts_only_the_running_children_it_would_need_to_admit(
     http: httpx.AsyncClient,
     coordinator: Coordinator,
@@ -1046,7 +1049,7 @@ async def test_release_record_is_committed_before_the_peer_wake(
         _executemany: bool,
     ) -> None:
         nonlocal checked
-        if statement.lstrip().startswith("SELECT batch_id, tier, state,"):
+        if statement.lstrip().startswith("SELECT actions.batch_id, actions.tier, actions.state,"):
             with coordinator.engine.sync_engine.connect() as reader:
                 assert (
                     reader.scalar(
@@ -1288,10 +1291,12 @@ async def grant_during_cancellation(
     name: str,
     cancel_action: Callable[[], Coroutine[None, None, httpx.Response]],
     blocked_statement: str,
+    *,
+    host: str | None = None,
 ) -> UUID:
     async with asyncio.timeout(12), coordinator.engine.begin() as hold:
         await hold.execute(sa.text("LOCK TABLE attempts IN SHARE MODE"))
-        grant = asyncio.create_task(claim_named(http, name))
+        grant = asyncio.create_task(claim(http, host={"id": host} if host else None))
         cancel = None
         try:
             async with coordinator.engine.connect() as observer:
@@ -1306,7 +1311,8 @@ async def grant_during_cancellation(
             grant.cancel()
             if cancel is not None:
                 cancel.cancel()
-    return UUID(claimed)
+    assert claimed is not None and claimed["theory"] == f"pkg:{name}"
+    return UUID(claimed["attempt_token"])
 
 
 async def test_grant_can_commit_while_cancellation_waits_on_the_action(
@@ -1356,6 +1362,7 @@ async def test_skip_revokes_the_grant_it_waited_for(
         "grandchild",
         lambda: complete(http, parent, result("parent", "failed", "proof")),
         "WITH RECURSIVE blocked",
+        host="home",
     )
     row = (await attempts(coordinator))[token]
     assert row.outcome == "revoked" and row.left_state == "cancelled"
@@ -1368,6 +1375,11 @@ async def test_skip_revokes_the_grant_it_waited_for(
             )
             == row.ended_at
         )
+
+    restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    await restarted.record_startup()
+    restarted.report_worker("home", "check", ["standard"], kind="check", host_workers=1)
+    assert not restarted.hosts.has_room("home", "ordinary", restarted.clock())
 
 
 async def test_quarantined_revoked_worker_still_has_a_child_until_cleanup(
@@ -1443,15 +1455,15 @@ async def test_memory_shadow_replays_the_same_slots_across_windows(
     refused = int(occupied_mib == 5120)
     assert counts["checks"] == 1
     assert counts["memory"]["16"] == {
-        "passed": 1 - refused,
+        "passed": 0,
         "under_floor": 0,
-        "starting_charges": refused,
+        "starting_charges": 1,
         "no_evidence": 0,
     }
     assert broad["memory"]["16"] == {
-        "passed": 3 - 2 * refused,
+        "passed": 2 - refused,
         "under_floor": refused,
-        "starting_charges": refused,
+        "starting_charges": 1,
         "no_evidence": 0,
     }
 
@@ -1547,7 +1559,7 @@ async def test_summary_observes_host_size_at_grant_even_when_memory_was_read_ear
     counts = (await summary(http, at)).json()
     assert counts["checks"] == 2
     passed = {"passed": 1, "under_floor": 0, "starting_charges": 0, "no_evidence": 0}
-    assert counts["memory"] == {"15": passed, "16": passed}
+    assert counts["memory"] == {"15": passed, "16": {**passed, "passed": 0, "starting_charges": 1}}
 
 
 async def test_oversized_start_memory_is_a_bad_result(http: httpx.AsyncClient) -> None:

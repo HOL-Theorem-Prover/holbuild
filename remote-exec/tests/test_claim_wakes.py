@@ -10,7 +10,7 @@ import pytest
 import sqlalchemy as sa
 
 from remote_exec import coordinator as coordinator_module
-from remote_exec.coordinator import Claim, ClaimCtx, Coordinator, Ranking, Wake, _claim_rank
+from remote_exec.coordinator import Claim, ClaimCtx, ClaimWaiter, Coordinator, Ranking, Wake, _claim_rank
 from remote_exec.coordinator.hosts import HostReport
 from remote_exec.formats import parse_batch
 from helpers import (
@@ -96,7 +96,7 @@ async def test_a_ready_wave_wakes_only_the_hosts_needed_before_the_first_lease(
         if recount is not None:
             peer = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
             await peer.submit(parse_batch(batch_text(builds)), "default")
-            assert not any(wake.done() for _, _, wake, _ in waiters)
+            assert not any(waiter.wake.done() for waiter in waiters)
             await recount()
         elif source == "complete":
             await complete_built(http, cache, parent, "parent")
@@ -104,13 +104,13 @@ async def test_a_ready_wave_wakes_only_the_hosts_needed_before_the_first_lease(
             await submit(http, builds)
         requests = list(zip(tasks.values(), waiters, strict=True))
         if source == "handoff":
-            lost = next(task for task, (_, rank, wake, _) in requests if rank.host_id == "second" and wake.done())
+            lost = next(task for task, waiter in requests if waiter.rank.host_id == "second" and waiter.wake.done())
             generation = coordinator.made_ready
             lost.cancel()
             await asyncio.gather(lost, return_exceptions=True)
             assert coordinator.made_ready == generation
         dispatched = [
-            (task, rank.host_id) for task, (_, rank, wake, _) in requests if wake.done() and not task.cancelled()
+            (task, waiter.rank.host_id) for task, waiter in requests if waiter.wake.done() and not task.cancelled()
         ]
         assert Counter(host for _, host in dispatched) == expected
         assert coordinator.ahead_changes == ahead_changes
@@ -126,7 +126,7 @@ async def test_handoff_after_a_sibling_leases_counts_remaining_builds_and_slots(
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
     coordinator.settings.warm_workers = 0
     async with parked_burst_claims(coordinator, short=short) as tasks:
-        tail, *kept = [wake for _, _, wake, _ in coordinator.claim_waiters]
+        tail, *kept = [waiter.wake for waiter in coordinator.claim_waiters]
         claim = coordinator._claim
         let_claim = asyncio.Event()
 
@@ -227,8 +227,8 @@ async def test_passing_a_wake_preserves_its_kind_and_normal_generation(
     first, second = loop.create_future(), loop.create_future()
     rank = _claim_rank(["standard"], None)
     coordinator.claim_waiters += [
-        (["standard"], rank, first, True),
-        (["standard"], rank, second, True),
+        ClaimWaiter(["standard"], rank, first, True),
+        ClaimWaiter(["standard"], rank, second, True),
     ]
     coordinator._wake_claim("standard", ahead=ahead)
     assert first.result() == Wake("standard", ahead)

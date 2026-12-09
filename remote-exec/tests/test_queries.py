@@ -17,7 +17,7 @@ import hashlib
 import json
 import os
 import random
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -29,7 +29,7 @@ import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 from conftest import upgrade
-from helpers import ac_key, input_key, spec
+from helpers import SqlParameter, ac_key, explain, input_key, spec
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
@@ -324,11 +324,11 @@ async def observations() -> AsyncIterator[AsyncEngine]:
         yield engine
 
 
-def module_statements() -> dict[str, sa.TextClause]:
-    statements: dict[str, sa.TextClause] = {}
+def module_statements() -> dict[str, sa.Executable]:
+    statements: dict[str, sa.Executable] = {}
     for source in (coordinator_module, sql):
         for name, value in vars(source).items():
-            if isinstance(value, sa.TextClause):
+            if name.isupper() and not name.startswith('_') and isinstance(value, sa.Executable):
                 assert name not in statements, f"duplicate module statement {source.__name__}.{name}"
                 statements[name] = value
     return statements
@@ -371,8 +371,8 @@ class Statement:
     """A statement of the coordinator, a module-level one or the one an inline ``sa.text`` whose text is or starts
     with ``statement``; parameters with which it does real work on the fleet; and the most rows it may handle."""
 
-    statement: sa.TextClause | str
-    parameters: Callable[[Fleet], dict[str, object]]
+    statement: sa.Executable | str
+    parameters: Callable[[Fleet], Mapping[str, SqlParameter]]
     budget: int
 
     @property
@@ -381,19 +381,26 @@ class Statement:
             return self.statement
         return next(name for name, value in module_statements().items() if value is self.statement)
 
-    def text(self) -> str:
-        if isinstance(self.statement, sa.TextClause):
-            return self.statement.text
-        (text,) = matching(self.statement, inline_statements())
-        return text
+    def executable(self) -> sa.Executable:
+        if isinstance(self.statement, str):
+            (text,) = matching(self.statement, inline_statements())
+            return sa.text(text)
+        return self.statement
 
 
 def now() -> datetime:
     return datetime.now(UTC)
 
 
-def lease(fleet: Fleet) -> dict[str, object]:
+def lease(fleet: Fleet) -> dict[str, SqlParameter]:
     return {"batch_id": fleet.fresh, "input_key": fleet.arrival.keys("running")[0]}
+
+
+def count_params(fleet: Fleet, outlined: list[UUID], *, held: bool = False) -> dict[str, list[UUID] | list[str] | list[bool]]:
+    keys = fleet.arrival.keys("ready")[:2] if held else []
+    return {
+        "outlined": outlined, "check_batches": [fleet.fresh] * len(keys), "check_keys": keys, "held": [True] * len(keys),
+    }
 
 
 STATEMENTS = [
@@ -425,6 +432,13 @@ STATEMENTS = [
     Statement(sql.KEY_LEASED, lambda f: {"key": f.arrival.keys("ready")[0], "spec": "s"}, 2_100),
     # A leased key, whose lease's action is read for its spec.
     Statement(sql.KEY_LEASED, lambda f: {"key": f.arrival.keys("running")[0], "spec": "s"}, 2_100),
+    Statement(
+        sql.CHECK_KEY_STATE,
+        lambda f: {
+            "key": f.arrival.keys("running")[0], "spec": "s", "batch_id": f.follower, "ready_at": now(),
+        },
+        4_300,
+    ),
     Statement(sql.AHEAD_CANDIDATES, lambda f: {"depth": 2, "outlined": f.outlined()}, 120_000),
     Statement(sql.AHEAD_CANDIDATES, lambda f: {"depth": 2, "outlined": f.outlined_plain()}, 120_000),
     Statement(
@@ -459,6 +473,11 @@ STATEMENTS = [
         lambda f: {"batch_id": f.fresh, "input_key": f.steady_arrival.keys("waiting")[0], "spec_sha256": "s"},
         13_000,
     ),
+    Statement(
+        sql.REVOKED_PEERS,
+        lambda f: {"batch_id": f.fresh, "keys": [(key, "s") for key in f.arrival.keys("running")]},
+        26_000,
+    ),
     Statement(sql.FINISH_IF_DONE, lambda f: {"id": f.fresh}, 14_000),
     Statement(sql.LOCK_BUILT, lambda f: {"batch_id": f.fresh, "key": f.arrival.keys("running")[0]}, 400),
     Statement(sql.FIRST_UNFINISHED, lambda f: {"id": f.fresh}, 14_000),
@@ -471,10 +490,10 @@ STATEMENTS = [
         lambda f: {"package": "pkg", "theory": "t0", "profile": "default", "peak": 2000, "standard_tier_mb": 1000},
         100,
     ),
-    Statement(sql.COUNT_UNFINISHED, lambda f: {"outlined": f.outlined()}, 93_000),
-    Statement(sql.COUNT_UNFINISHED, lambda f: {"outlined": f.outlined_plain()}, 93_000),
-    Statement(sql.COUNT_ACTIVE, lambda f: {"outlined": f.outlined()}, 18_000),
-    Statement(sql.COUNT_ACTIVE, lambda f: {"outlined": f.outlined_plain()}, 18_000),
+    Statement(sql.COUNT_UNFINISHED, lambda f: count_params(f, f.outlined()), 93_000),
+    Statement(sql.COUNT_UNFINISHED, lambda f: count_params(f, f.outlined_plain(), held=True), 93_000),
+    Statement(sql.COUNT_ACTIVE, lambda f: count_params(f, f.outlined()), 18_000),
+    Statement(sql.COUNT_ACTIVE, lambda f: count_params(f, f.outlined_plain(), held=True), 18_000),
     Statement(sql.BURST_DEMAND, lambda f: {"now": now(), "hold": 480.0}, 960),
     Statement(sql.BURST_DEMAND, lambda f: {"now": now(), "hold": 1800.0}, 7_200),
     # submit
@@ -570,8 +589,8 @@ STATEMENTS = [
     ),
     # releases
     Statement(
-        "UPDATE actions SET state = 'ready', ready_at = COALESCE(ready_at,",
-        lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("waiting")},
+        sql.MAKE_READY,
+        lambda f: {"of_batch": f.fresh, "keys": f.arrival.keys("waiting")},
         11_000,
     ),
     # expiry
@@ -658,15 +677,6 @@ STATEMENTS = [
 ]
 
 
-def handled(plan: dict[str, Any]) -> float:
-    """Rows a plan node and those below it produced or read and dropped, over all their runs."""
-    rows = plan["Actual Rows"] + sum(
-        plan.get(removed, 0)
-        for removed in ("Rows Removed by Filter", "Rows Removed by Join Filter", "Rows Removed by Index Recheck")
-    )
-    return rows * plan["Actual Loops"] + sum(handled(child) for child in plan.get("Plans", []))
-
-
 async def rows_handled(fleet: Fleet, statement: Statement, *, nested_loops: bool) -> int:
     """Rows ``statement`` handles on ``fleet``, in a transaction rolled back after it."""
     async with fleet.engine.begin() as connection:
@@ -674,11 +684,9 @@ async def rows_handled(fleet: Fleet, statement: Statement, *, nested_loops: bool
         if nested_loops:
             await connection.execute(sa.text("SET LOCAL enable_hashjoin = off"))
             await connection.execute(sa.text("SET LOCAL enable_mergejoin = off"))
-        plan = await connection.scalar(
-            sa.text(f"EXPLAIN (ANALYZE, FORMAT JSON) {statement.text()}"), statement.parameters(fleet)
-        )
+        result = await explain(connection, statement.executable(), statement.parameters(fleet))
         await connection.rollback()
-    return round(handled(plan[0]["Plan"]))
+    return round(result.plan.rows_handled())
 
 
 async def test_with_only_its_plain_claims_outlined_the_fresh_batch_is_at_its_cap_with_children_to_claim(
@@ -714,18 +722,16 @@ async def test_below_its_cap_with_no_outlines_the_fresh_batch_s_candidates_handl
         parameters = {"depth": 2, "outlined": []}
         waiting = await connection.scalar(sql.COUNT_WAITING_AHEAD, {"batch_id": fleet.fresh, "outlined": []})
         rows = (await connection.execute(sql.AHEAD_CANDIDATES, parameters)).all()
-        plan = await connection.scalar(
-            sa.text(f"EXPLAIN (ANALYZE, FORMAT JSON) {sql.AHEAD_CANDIDATES.text}"), parameters
-        )
+        result = await explain(connection, sql.AHEAD_CANDIDATES, parameters)
         await connection.rollback()
     assert 0 < waiting < 64
     assert any(row.batch_id == fleet.fresh for row in rows)
-    assert 0 < round(handled(plan[0]["Plan"])) <= 120_000
+    assert 0 < round(result.plan.rows_handled()) <= 120_000
 
 def test_every_statement_has_a_budget() -> None:
     """Each statement of the coordinator is in STATEMENTS once, and each entry of STATEMENTS is one statement."""
     module, inline = module_statements(), inline_statements()
-    covered = {s.statement for s in STATEMENTS if isinstance(s.statement, sa.TextClause)}
+    covered = {s.statement for s in STATEMENTS if not isinstance(s.statement, str)}
     assert [name for name, value in module.items() if value not in covered] == [], "module statements with no budget"
     fragments = [s.statement for s in STATEMENTS if isinstance(s.statement, str)]
     matches = {fragment: matching(fragment, inline) for fragment in fragments}
@@ -833,10 +839,13 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
     grant = r.Grant(
         token, batch, input_key("grant"), spec("grant"), "build", "worker",
         r.ClaimReading("host0", 0, ["standard"], until, 9 << 30),
-        since, False, "pkg:grant checkout", None, None, None, r.Room(32, 31, 0),
+        until, False, "pkg:grant checkout", None, None, None, r.Room(32, 31, 0),
     )
     ids = [UUID(hashlib.md5(str(i).encode()).hexdigest()) for i in range(604000, 604512)]
     page = export.batch_page(since, until)
+    live_room = r.live_room_leases()
+    recent_room = r.recent_room_attempts(until - timedelta(seconds=122), timedelta(seconds=62))
+    check_hosts = r.recent_check_hosts(until - timedelta(seconds=120))
     statements = [
         r.lease_action(batch, grant.key, grant.worker, ahead=False),
         r.grant_statement(grant, 60),
@@ -852,7 +861,7 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
         page, export.action_page(ids), export.edge_page(ids), export.event_page(ids), export.attempt_page(ids, until),
         export.span_page(since, until), export.epoch_page(until), export.observation_gap_page(until),
         r.epoch_update(r.ProcessEpoch(UUID(int=1), until - timedelta(days=7)), until, stopping=False),
-        r.live_room_leases(), r.expired_spans(sa.literal(since)),
+        live_room, recent_room, check_hosts, r.expired_spans(sa.literal(since)),
         export.saving_seed_page(since, until), export.check_seed_page(since, until),
         export.peer_checks(until, lower=since - export.CHECK_WINDOW),
         summary.totals(since, until), summary.judged_checks(since, until),
@@ -864,19 +873,35 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
             batch, "default", None, 0, None, None, None, fail_fast=False, running=True,
         ))
         await conn.execute(sa.text(
-            "INSERT INTO actions (batch_id, input_key, spec_sha256, ac_key, theory, remaining_deps, state, tier) "
-            "VALUES (:id, :key, :spec, :ac, 'pkg:grant', 0, 'ready', 'standard')"
-        ), {"id": batch, "key": grant.key, "spec": grant.spec, "ac": ac_key("grant")})
+            "INSERT INTO actions (batch_id, input_key, spec_sha256, ac_key, theory, remaining_deps, state, tier, ready_at) "
+            "VALUES (:id, :key, :spec, :ac, 'pkg:grant', 0, 'ready', 'standard', :since)"
+        ), {"id": batch, "key": grant.key, "spec": grant.spec, "ac": ac_key("grant"), "since": since})
+        await conn.execute(sa.update(r.batches).where(r.batch_id == batch).values(check_mark="client"))
+        candidates = await conn.execute(
+            sql.CLAIM_CANDIDATES, {"tiers": ["standard"], "classes": ["build"], "run_slots": 30},
+        )
+        assert next(row.claimable_at for row in candidates if row.batch_id == batch) == until
+        locked = await conn.execute(
+            sql.CLAIM_ACTION, {"batch_id": batch, "class": "build", "tier": "standard", "taken": []},
+        )
+        assert locked.one().claimable_at == until
         timeout = coordinator_module.DATABASE_STATEMENT_TIMEOUT
         await conn.execute(sa.select(sa.func.set_config("statement_timeout", timeout, True)))
         await conn.execute(r.attempts.update().where(r.attempt_token.in_(ids[-2:])).values(ended_at=None))
         await conn.execute(r.leases.update().values(expires_at=sa.func.now() + timedelta(minutes=5)))
+        await conn.execute(r.fleet_spans.insert().values(
+            host="home", worker="check", rank=32, kind=r.CHECK_HOST, state="waiting",
+            started_at=until - timedelta(seconds=15), ended_at=until,
+        ))
         for statement in statements:
-            compiled = statement.compile(dialect=conn.dialect, compile_kwargs={"render_postcompile": True})
-            args = tuple(compiled.params[name] for name in compiled.positiontup or ())
-            plan = await conn.exec_driver_sql(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {compiled}", args)
-            result = plan.scalar_one()[0]
-            assert result["Execution Time"] < float(timeout.removesuffix("s")) * 1000
+            result = await explain(conn, statement, {}, buffers=True)
+            assert result.execution_ms < float(timeout.removesuffix("s")) * 1000
+            if statement is live_room or statement is recent_room:
+                assert result.plan.actual_rows > 0
+                assert result.plan.rows_handled() <= 10_000
+            elif statement is check_hosts:
+                assert result.plan.actual_rows == 1
+                assert result.plan.rows_handled() <= 1_000
         assert await conn.scalar(
             sa.select(r.attempts.c.ready_at).where(r.attempt_token == token)
         ) == until

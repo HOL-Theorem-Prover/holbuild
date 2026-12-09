@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from remote_exec.formats import DISK_FLOOR, INLINE_HEX, InlineBlob, sanitize_detail
+from remote_exec.formats import DISK_FLOOR, INLINE_HEX, POST_RESULT_SECONDS, InlineBlob, sanitize_detail
 from remote_exec.memory_shadow import StartSample
 
 from . import lifecycle, telemetry
@@ -51,7 +51,6 @@ DISK_POLL_SECONDS = 10
 ANON_HEADROOM_MIB = 12288
 CHECKPOINT_PUBLISH_SECONDS = 15
 DRAIN_CHECKPOINT_PUBLISH_SECONDS = 8
-POST_RESULT_SECONDS = 120.0
 POLL_SECONDS = 0.1
 # Jitter keeps workers from retrying in step during a coordinator outage.
 HEARTBEAT_RETRY_SECONDS = 5.0
@@ -62,9 +61,10 @@ class Lease:
 
     def __init__(
         self, coordinator: Coordinator, token: str, lease_s: float, protection: Protection,
-        *, claimed: float | None = None,
+        *, claimed: float | None = None, report_busy_drain: Callable[[], None] | None = None,
     ) -> None:
         self.coordinator = coordinator
+        self.report_busy_drain = report_busy_drain
         self.token = token
         self.lease_s = lease_s
         self.interval = max(1.0, lease_s / 3)
@@ -74,7 +74,8 @@ class Lease:
         self.lost = threading.Event()
         self.completing = threading.Event()  # the result is being posted: a stale lease no longer stops anything
         self.checking = threading.Lock()
-        self.done = threading.Event()
+        self.renewals_done = threading.Event()
+        self.finished = threading.Event()
         self.refused = False  # ECS refused to protect the task for the action: it is being scaled in or replaced
         self.memory: ActionMemory | None = None  # exec-action's, once it started
         self.start_sample: StartSample | None = None
@@ -89,12 +90,17 @@ class Lease:
         try:
             yield self
         finally:
-            self.done.set()
+            self.finished.set()
+            self.stop_renewing()
             with phases.timed("lease"):
                 deadline = self.coordinator.drain.deadline
                 self.thread.join(timeout=None if deadline is None else max(
                     0.0, deadline + self.coordinator.drain.publish_seconds + 7 - time.monotonic()
                 ))
+
+    def stop_renewing(self) -> None:
+        self.renewals_done.set()
+        self.coordinator.drain.heartbeat_wake.set()
 
     def protected(self, phases: Phases) -> bool:
         with phases.timed("lease"):
@@ -115,15 +121,22 @@ class Lease:
         self.enabled.set()
         wait = self.interval
         retry = HEARTBEAT_RETRY_SECONDS
+        drain = self.coordinator.drain
+        draining = delivered_drain = False
         while not self.check():
             left = self.expires - time.monotonic()
-            if self.done.wait(wait if left <= 0 or self.completing.is_set() else min(wait, left)):
-                return
+            delay = wait if left <= 0 or self.completing.is_set() else min(wait, left)
+            if draining or not drain.stop.is_set():
+                drain.heartbeat_wake.wait(delay)
+            drain.heartbeat_wake.clear()
+            if self.renewals_done.is_set():
+                break
+            draining = drain.stop.is_set()
             if self.check():
-                return
+                break
             sent = time.monotonic()
             try:
-                alive = self.coordinator.heartbeat(self.token)
+                alive = self.coordinator.heartbeat(self.token, draining=draining)
             except COORDINATOR_ERRORS as error:
                 wait = min(retry, self.interval) * random.uniform(0.5, 1.0)
                 retry *= 2
@@ -134,15 +147,30 @@ class Lease:
                 if not self.completing.is_set():
                     print("lease lost; stopping the action", file=sys.stderr)
                     self._lose()
-                return
+                break
+            delivered_drain |= draining
             with self.checking:
                 if self.lost.is_set():
-                    return
+                    break
                 self.expires = sent + self.lease_s
             wait = self.interval
             retry = HEARTBEAT_RETRY_SECONDS
-            if not self.done.is_set() and not self.coordinator.drain.stop.is_set():
+            if not self.renewals_done.is_set() and not self.coordinator.drain.stop.is_set():
                 self.protection.set(enabled=True, timeout=5)
+
+        # Completion and lease loss end renewals before the action releases its root.
+        if not delivered_drain and self.report_busy_drain is not None:
+            while True:
+                drain.heartbeat_wake.clear()
+                if self.finished.is_set():
+                    break
+                if drain.stop.is_set():
+                    try:
+                        self.report_busy_drain()
+                    except COORDINATOR_ERRORS as error:
+                        print(f"reporting the busy drain failed: {error}", file=sys.stderr)
+                    break
+                drain.heartbeat_wake.wait()
 
     def _lose(self) -> None:
         self.lost.set()
@@ -272,14 +300,22 @@ class LegacyManifests:
 
     def spawn(
         self, version: str, command: list[str], *, env: dict[str, str], stdout: int | None = None,
-        before_spawn: Callable[[], None] | None = None,
+        starting: Callable[[], contextlib.AbstractContextManager[telemetry.PendingStart | None]] = contextlib.nullcontext,
     ) -> subprocess.Popen[Any]:
         """Start holbuild in a session of its own; an older release only once the legacy manifests lock is held and
         the generation changed."""
         def launch() -> subprocess.Popen[Any]:
-            if before_spawn is not None:
-                before_spawn()
-            return subprocess.Popen(command, env=env, stdout=stdout, start_new_session=True)
+            process = None
+            try:
+                with starting() as pending:
+                    process = subprocess.Popen(command, env=env, stdout=stdout, start_new_session=True)
+                    if pending is not None:
+                        pending.track(process)
+                    return process
+            except BaseException:
+                if process is not None:
+                    stop_group(process)
+                raise
 
         cache = env.get("HOLBUILD_CACHE")
         if not cache or tuple(map(int, version.split("."))) >= MIN_CONE_RECORD_RELEASE:
@@ -569,8 +605,15 @@ def execute(
     if drain.stop.is_set():
         return failed_record(spec, "unavailable", DRAINING)
     with tempfile.TemporaryDirectory() as scratch:
-        action = _start_action(args, releases, lease, claim, holbuild, head, scratch, ahead_parents, inline)
+        try:
+            action = _start_action(args, releases, lease, claim, holbuild, head, scratch, ahead_parents, inline)
+        except _CheckMemoryRefused as refusal:
+            return failed_record(spec, "memory_refused", str(refusal))
         return _watch_action(action, scratch, drain, lease, claim, phases, report, reaper=reaper)
+
+
+class _CheckMemoryRefused(Exception):
+    pass
 
 
 @dataclass
@@ -616,13 +659,22 @@ def _start_action(
     stepped = time.monotonic()
     env = exec_action_env(version=version, discovery_config=releases.discovery_config)
 
-    def sample_memory() -> None:
-        with contextlib.suppress(OSError):
-            available = telemetry.HostMemory.read(None).available
-            if available is not None:
-                lease.start_sample = StartSample(available, time.monotonic())
+    @contextlib.contextmanager
+    def starting() -> Iterator[telemetry.PendingStart | None]:
+        if args.checks_only and cooperate_dir is not None:
+            with telemetry.CheckMemory(cooperate_dir).reserve() as pending:
+                if pending.available is not None:
+                    lease.start_sample = StartSample(pending.available, time.monotonic())
+                if pending.refusal is not None:
+                    raise _CheckMemoryRefused(pending.refusal)
+                yield pending
+        else:
+            with contextlib.suppress(OSError):
+                available = HostMemory.read(None).available
+                if available is not None:
+                    lease.start_sample = StartSample(available, time.monotonic())
+            yield None
 
-    # A separate session lets the worker stop holbuild's whole process tree.
     process = LEGACY_MANIFESTS.spawn(
         version,
         exec_action_command(
@@ -631,7 +683,7 @@ def _start_action(
             checkout=claim.get("checkout"), blob_files=blob_files,
             cone_records=LEGACY_MANIFESTS.records(env.get("HOLBUILD_CACHE")) and args.cone_records,
         ),
-        env=env, before_spawn=sample_memory,
+        env=env, starting=starting,
     )
     try:
         memory = lease.memory = telemetry.ActionMemory(process, heap_mb + ANON_HEADROOM_MIB, claim["theory"])
@@ -697,13 +749,16 @@ def _watch_action(
                         # This action's sweep and writer wait for the previous one's exit.
                         reaper.stop_soon()
                     continue
-            elif reaper is not None and released(reaper.lock):
-                handed = True
-                break
-            elif time.monotonic() - seen >= POST_RESULT_SECONDS:
-                print(f"{theory}: exec-action still running {POST_RESULT_SECONDS:.0f} s after its result; "
-                      "stopping it", file=sys.stderr, flush=True)
-                break
+            else:
+                root_released = reaper is not None and released(reaper.lock)
+                # The kill timer can release the lock during the probe.
+                if time.monotonic() - seen >= POST_RESULT_SECONDS:
+                    print(f"{theory}: exec-action still running {POST_RESULT_SECONDS:.0f} s after its result; "
+                          "stopping it", file=sys.stderr, flush=True)
+                    break
+                if root_released:
+                    handed = True
+                    break
             if drain.remaining() == 0:
                 drained_out = reported is None and process.poll() is None
                 break
@@ -818,14 +873,18 @@ def _late_result(
 
 
 def wait_for_memory(
-    directory: str, charge: int, drain: Drain | None = None, *, while_waiting: Callable[[], None] | None = None
+    directory: str, charge: int, drain: Drain | None = None, *, while_waiting: Callable[[], None] | None = None,
+    check_memory: telemetry.CheckMemory | None = None,
 ) -> None:
     """Wait for local HOL admission. exec-action still reserves the charge itself."""
     logged = False
     called = 0.0
     if drain is not None and drain.stop.is_set():
         return
-    while (why := HostMemory.read(directory).shortfall(charge)) is not None:
+    def shortfall() -> str | None:
+        return HostMemory.read(directory).shortfall(charge) if check_memory is None else check_memory.shortfall()
+
+    while (why := shortfall()) is not None:
         if not logged:
             print(f"waiting for memory before claiming: {why}", file=sys.stderr, flush=True)
             logged = True
@@ -987,7 +1046,10 @@ def run_one(
     # Coordinators before 0.14.80 don't name the batch.
     batch = f" in batch {claim['batch_id']}" if "batch_id" in claim else ""
     print(f"running {claim['theory']} ({claim['input_key']}){batch}", file=sys.stderr, flush=True)
-    with Lease(coordinator, token, claim["lease_s"], protection, claimed=claimed).held(phases) as lease:
+    with Lease(
+        coordinator, token, claim["lease_s"], protection, claimed=claimed,
+        report_busy_drain=lambda: coordinator.report([args.tier, *args.also_claim], args.name, idle=False),
+    ).held(phases) as lease:
         completed = False
 
         def report(record: str) -> None:
@@ -1008,7 +1070,7 @@ def run_one(
                         claim["lease_s"], start_sample=lease.start_sample,
                     )
             finally:
-                lease.done.set()
+                lease.stop_renewing()
 
         def given_back(record: str) -> str:
             # A protection refusal takes precedence for any result before launch.
