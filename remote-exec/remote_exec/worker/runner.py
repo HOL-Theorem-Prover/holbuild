@@ -749,13 +749,16 @@ def _watch_action(
                         # This action's sweep and writer wait for the previous one's exit.
                         reaper.stop_soon()
                     continue
-            elif reaper is not None and released(reaper.lock):
-                handed = True
-                break
-            elif time.monotonic() - seen >= POST_RESULT_SECONDS:
-                print(f"{theory}: exec-action still running {POST_RESULT_SECONDS:.0f} s after its result; "
-                      "stopping it", file=sys.stderr, flush=True)
-                break
+            else:
+                root_released = reaper is not None and released(reaper.lock)
+                # The kill timer can release the lock during the probe.
+                if time.monotonic() - seen >= POST_RESULT_SECONDS:
+                    print(f"{theory}: exec-action still running {POST_RESULT_SECONDS:.0f} s after its result; "
+                          "stopping it", file=sys.stderr, flush=True)
+                    break
+                if root_released:
+                    handed = True
+                    break
             if drain.remaining() == 0:
                 drained_out = reported is None and process.poll() is None
                 break

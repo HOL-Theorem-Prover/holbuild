@@ -654,13 +654,27 @@ def test_a_stalled_upload_is_stopped_at_the_post_result_bound_and_reported_faile
     (tmp_path / "cache").mkdir()
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr(runner, "POST_RESULT_SECONDS", 1.0)
+    probe_lock = runner.released
+    lock_probe_entered = False
+
+    def probe_after_stop(lock: str) -> bool:
+        nonlocal lock_probe_entered
+        lock_probe_entered = True
+        deadline = time.monotonic() + 10
+        while not probe_lock(lock):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        return True
+
+    monkeypatch.setattr(runner, "released", probe_after_stop)
     reaper = runner.Reaper(lifecycle.Drain(), str(tmp_path / "cache" / "action.lock"))
     started = time.monotonic()
     run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
             Protection(None, None), {**claim(), "lease_s": 30}, Phases(), reaper=reaper)
     assert time.monotonic() - started < 30
     # Never handed to the reaper: it held the action root until it was stopped.
-    assert not reaper.busy()
+    assert lock_probe_entered
+    assert reaper.running is None
     deadline = time.monotonic() + 10
     while not server.published and time.monotonic() < deadline:
         time.sleep(0.05)
