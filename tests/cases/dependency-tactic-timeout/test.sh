@@ -214,13 +214,10 @@ for manifest in pathlib.Path(sys.argv[1]).glob('actions/*/manifest'):
 PY
 rm -rf "$project/.holbuild"
 legacy_cache_log=$tmpdir/legacy-cache.log
-(cd "$project" && HOLBUILD_CACHE_TRACE=1 "$HOLBUILD_BIN" build --tactic-timeout 180 BTheory) > "$legacy_cache_log" 2>&1
+(cd "$project" && "$HOLBUILD_BIN" build --tactic-timeout 180 BTheory) > "$legacy_cache_log" 2>&1
 require_file "$project/.holbuild/packages/dep/obj/src/ATheory.dat"
 require_file "$project/.holbuild/obj/src/BTheory.dat"
-if grep -q "insufficient tactic-timeout contract" "$legacy_cache_log"; then
-  echo "legacy cache manifest without proof-timeout did not satisfy larger timeout" >&2
-  exit 1
-fi
+require_grep "BTheory built" "$legacy_cache_log"
 
 root_timeout_project=$tmpdir/root-timeout
 write_simple_project "$root_timeout_project" root-timeout

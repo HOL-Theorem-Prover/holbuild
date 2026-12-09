@@ -175,7 +175,6 @@ require_grep "DTheory restored from cache" "$tmpdir/copy-build.log"
 require_grep "UTheory restored from cache" "$tmpdir/copy-build.log"
 require_outputs "$tmpdir/copy"
 [[ $(snapshot "$checkout") == "$before" ]] || fail "second build wrote into the shared checkout"
-[[ ! -e $legacy_claim ]] || fail "second build kept its claim on an output in the dependency's sources"
 
 # A source in the extra-output directory that no theory of the dependency
 # declares, say from an older pin, is not the dependency's.

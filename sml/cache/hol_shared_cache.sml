@@ -277,21 +277,6 @@ fun hol_source_files holdir =
     visit "" []
   end
 
-(* Legacy only: toolchain entries built before the identity existed hold
-   build outputs next to the sources, and their git checkout's file list
-   recovers the source set that hol_source_files saw right after the fetch.
-   NONE when that fails (not a git checkout, no git); the caller then
-   rebuilds the entry.  Nothing else reads the identity from git. *)
-fun legacy_hol_source_files k holdir =
-  let
-    (* Git's stderr must stay out of the NUL-delimited paths. *)
-    val {status, output} =
-      confine (run_mutation_output k) (checkout_git () ^ " -C " ^ quote holdir ^ " ls-files -z 2>/dev/null")
-  in
-    if OS.Process.isSuccess status then SOME (String.tokens (fn c => c = #"\000") output)
-    else NONE
-  end
-
 fun hol_source_identity holdir rels =
   let
     fun is_link rel = FS.isLink (Path.concat(holdir, rel))
@@ -701,6 +686,7 @@ fun complete_toolchain_contents k =
   let val holdir = holdir_for_key k
   in
     built holdir andalso
+    theory_toolchain_built k andalso
     heap_loads k andalso
     clean k holdir
   end
@@ -727,7 +713,7 @@ fun cleanup_restore_state k =
   let val final = entry_dir_for_key k
   in
     HolbuildToolchainArchive.cleanup_staging final;
-    if path_exists final andalso not (path_exists (Path.concat(final, "build.ok"))) then
+    if path_exists final andalso not (path_exists (ok_for_key k) andalso theory_toolchain_built k) then
       remove_tree (run_mutation k) final
     else ()
   end
@@ -810,17 +796,6 @@ fun adopt_published_entry k =
        Restored => ()
      | _ => die "could not restore the published HOL toolchain archive")
 
-fun generate_legacy_theory_toolchain req k =
-  let val holdir = holdir_for_key k
-  in
-    case legacy_hol_source_files k holdir of
-        NONE => false
-      | SOME rels =>
-          (write_file (theory_toolchain_for_key k)
-             (theory_toolchain_text (#kernel_variant req) (hol_source_identity holdir rels));
-           true)
-  end
-
 datatype publication = NoPublication | Publish of {replace : bool}
 
 fun restore_or_build_entry jobs req k =
@@ -852,15 +827,11 @@ fun finish_entry jobs req k =
   let
     val _ = recover_replaced k
     val publication =
-      if validate_entry true req k then
+      if validate_entry true req k andalso theory_toolchain_built k then
         (signal_test_lock_event "HOLBUILD_TEST_TOOLCHAIN_REVALIDATED";
          NoPublication)
       else restore_or_build_entry jobs req k
     val _ = if hol_source_manifest_built k then () else generate_hol_source_manifest k
-    val publication =
-      if theory_toolchain_built k orelse generate_legacy_theory_toolchain req k then publication
-      else
-        (ignore (build_entry jobs req k); Publish {replace = false})
     (* The analyser is not archived, so its build cannot stop publication. *)
     val _ =
       case publication of
@@ -899,7 +870,7 @@ fun with_toolchain_lock_now k f =
 
 (* Keep the old entry through setup so a failed swap can roll back. After it goes to trash,
    write build.ok last. A kill in between makes the next use restore from the remote. *)
-fun replace_entry req k {hash, staging_dir} =
+fun replace_entry k {hash, staging_dir} =
   let
     val final = entry_dir_for_key k
     val aside = HolbuildToolchainArchive.replaced_path final
@@ -912,8 +883,6 @@ fun replace_entry req k {hash, staging_dir} =
      HolbuildToolchainArchive.install_staged {staging_dir = staging_dir, final_dir = final};
      check_installed k;
      if hol_source_manifest_built k then () else generate_hol_source_manifest k;
-     if theory_toolchain_built k orelse generate_legacy_theory_toolchain req k then ()
-     else raise HolbuildToolchainArchive.Rejected "restored HOL toolchain has no theory toolchain identity";
      ignore (build_analyser k);
      signal_test_lock_event "HOLBUILD_TEST_TOOLCHAIN_REPLACE_COMPLETED";
      wait_test_gate "HOLBUILD_TEST_TOOLCHAIN_REPLACE_COMPLETED_GATE";
@@ -941,7 +910,7 @@ fun warn_reconcile message =
    untouched so the next process can retry. If the origin lost the archive, republish the same bytes. *)
 val reconciled_keys = ref ([] : string list)
 
-fun reconcile_with_published req k =
+fun reconcile_with_published k =
   case HolbuildRemoteCacheConfig.url () of
       NONE => ()
     | SOME url =>
@@ -964,7 +933,7 @@ fun reconcile_with_published req k =
                         (signal_test_lock_event "HOLBUILD_TEST_TOOLCHAIN_STAGED";
                          wait_test_gate "HOLBUILD_TEST_TOOLCHAIN_STAGED_GATE";
                          (* An action may have taken the entry while it was staged. *)
-                         Option.isSome (with_exclusive_lease k (fn () => replace_entry req k staged))))
+                         Option.isSome (with_exclusive_lease k (fn () => replace_entry k staged))))
                before HolbuildToolchainArchive.cleanup_staging final)
               handle e => (HolbuildToolchainArchive.cleanup_staging final; raise e)
             (* Unlike publish_entry, a failed upload keeps the entry; one a
@@ -972,7 +941,7 @@ fun reconcile_with_published req k =
                isn't checked: git takes the mutation lease, which this
                action's usage lease excludes, and no action can write it. *)
             fun republish () =
-              if not (built (holdir_for_key k) andalso heap_loads k) then ()
+              if not (built (holdir_for_key k) andalso theory_toolchain_built k andalso heap_loads k) then ()
               else
                 case HolbuildToolchainArchive.publish
                        {remote = remote, identity = archive_identity k, entry_dir = final, replace = true} of
@@ -1007,7 +976,7 @@ fun ensure_built_with_kernel jobs req =
     val ak = analyser_key ()
     (* Lease before validating, so GC cannot remove the entry in between. *)
     val _ = hold_usage_lease k
-    val _ = reconcile_with_published req k
+    val _ = reconcile_with_published k
     (* --remote-only reads only files written with a complete entry and
        builds nothing against its checkout, so it skips the checkout's check
        here; finish_entry, which builds against the checkout, still checks. *)

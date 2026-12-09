@@ -504,8 +504,9 @@ val _ = check "a module whose blob one node lacks was not fetched from the other
    before; it records those found unpublished, and stops waiting for the
    store's lock after a while. *)
 val _ = Base.write_text "$tmpdir/hol7/tools-poly/poly/theory_modules.ML" "";
-val _ = OS.FileSys.mkDir (Base.module_store_v2 "$tmpdir/hol7");
-val _ = Base.write_text (OS.Path.concat (Base.module_store_v2 "$tmpdir/hol7", "base-theories")) "bool\n";
+val _ = Base.ensure_dir (store "hol7");
+val base7 = OS.Path.concat (store "hol7", "base-theories");
+val _ = Base.write_text base7 "bool\n";
 val published16 = a :: b :: List.take (ps, 14);
 val _ = writes published16;
 val {published, ...} = fill_by "hol7" 100;
@@ -515,6 +516,7 @@ val a7_blob = blob_path "hol7" a;
 val a7_bytes = Base.read_text a7_blob;
 val _ = OS.FileSys.remove a7_blob;
 val _ = remove_store "hol7";
+val _ = Base.write_text base7 "bool\n";
 fun requests () = length (String.tokens (fn c => c = #"\n") (Base.read_text "$tmpdir/server/requests.log"));
 fun prefetch () = Modules.prefetch_modules remote "$tmpdir/root" (tc "hol7")
   (Modules.cached_module_cone (ref NONE) (fn _ => NONE) "$tmpdir/root" (tc "hol7") wanted);
@@ -580,7 +582,6 @@ val _ = check "a prefetch fetched modules another writer stored while it waited"
           (requests () = before_requests);
 (* A store whose base theories no writer has recorded yet (a host's first
    action for a toolchain) fetches too. *)
-val _ = OS.FileSys.remove (OS.Path.concat (Base.module_store_v2 "$tmpdir/hol7", "base-theories"));
 val _ = remove_store "hol7";
 val _ = prefetch ();
 val _ = check "a store without its base theories was not prefetched" (List.all (stored "hol7") published16);

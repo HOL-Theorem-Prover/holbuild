@@ -136,23 +136,6 @@ if [[ -z "$input_a" || "$input_a" != "$input_b" ]]; then
   exit 1
 fi
 
-# An entry from before the identity existed gets it from its checkout, after
-# the build has added outputs to the tree, and it must agree with the identity
-# taken right after the fetch.
-rm "$(dirname "$holdir_a")/theory-toolchain"
-if [[ "$(input_key_for_root "$root_a")" != "$input_a" ]]; then
-  echo "theory toolchain identity recovered for an existing entry differs" >&2
-  exit 1
-fi
-if [[ "$(theory_toolchain_key "$holdir_a")" != "$key_a" ]]; then
-  echo "recovered theory toolchain file differs from the original" >&2
-  exit 1
-fi
-if [[ "$(fake_hol_build_count "$build_count")" != 2 ]]; then
-  echo "recovering the theory toolchain identity rebuilt the toolchain" >&2
-  exit 1
-fi
-
 # A tracing kernel's theory actions also publish .tr.gz traces, which are
 # Poly/ML exports, so there the keys follow the exact toolchain build.
 holdir_for_root "$root_a" --trknl > /dev/null
@@ -204,19 +187,17 @@ if [[ "$(fake_hol_build_count "$build_count")" != "$builds_before" ]]; then
   exit 1
 fi
 
-# The recovery reads the legacy entry's git checkout only; an entry whose tree
-# is not a git checkout is rebuilt from source instead.
+# An old entry without the identity is rebuilt from source.
 key_c=$(theory_toolchain_key "$holdir_c")
 input_c=$(input_key_for_root "$root_a")
 rm "$(dirname "$holdir_c")/theory-toolchain"
-rm -rf "$holdir_c/.git"
 builds_before=$(fake_hol_build_count "$build_count")
 if [[ "$(input_key_for_root "$root_a")" != "$input_c" ]]; then
   echo "rebuilt legacy entry gives a different ATheory input key" >&2
   exit 1
 fi
 if [[ "$(fake_hol_build_count "$build_count")" != $((builds_before + 1)) ]]; then
-  echo "legacy entry without a git checkout was not rebuilt" >&2
+  echo "entry without a theory toolchain identity was not rebuilt" >&2
   exit 1
 fi
 if [[ "$(theory_toolchain_key "$holdir_c")" != "$key_c" ]]; then

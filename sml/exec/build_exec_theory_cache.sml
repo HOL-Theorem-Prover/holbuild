@@ -415,7 +415,9 @@ fun timeout_equal (NONE, NONE) = true
   | timeout_equal (SOME a, SOME b) = Real.== (a, b)
   | timeout_equal _ = false
 
-val legacy_default_proof_timeout = Manifest.legacy_default_proof_timeout
+(* Installed theory metadata and checkpoint sidecars without this field
+   predate configurable timeouts. *)
+val legacy_default_proof_timeout = SOME 2.5
 
 datatype proof_timeout_field =
     ProofTimeoutAbsent
