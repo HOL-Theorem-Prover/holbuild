@@ -923,6 +923,20 @@ After a theory fails, start a HOL REPL from the newest useful checkpoint.
 Serialises the build; not supported with
 .BR \-\-json .
 .TP
+.B \-\-probes\-may\-follow
+Mark the build's targets as ones whose proofs are probed afterwards.
+Each failing step and each hole (an unqualified
+.BR cheat )
+prints a handle on standard output: a line starting with
+.B holbuild probe-point
+of tab-separated
+.IB key = value
+fields, among them the theory, declaration, proof path, hole span (offsets in the declaration's tactic text), visit, goal, file hash, deps heap key, runtime identity, generation and whether a state was saved.
+A failing step and a hole that is a step of the proof save a state in the host's checkpoint store;
+a hole inside a tactic the plan does not split has a handle and no state.
+A marked build replays every proof it runs instead of resuming from a checkpoint, so that it reports every point.
+Off by default; no key depends on it, and a build without it prints no handle and saves no extra state.
+.TP
 .B \-\-retain\-debug\-artifacts
 Retain the durable failure logs of failed theories (reported as
 .I debug_artifacts.log

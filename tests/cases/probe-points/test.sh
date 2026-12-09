@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HOLBUILD_BIN=$1
+HOLDIR=$2
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../../lib.sh
+source "$SCRIPT_DIR/../../lib.sh"
+
+# A build marked --probes-may-follow prints a handle for each failing step and
+# each hole, and keeps a state for the points that have one.  An unmarked
+# build prints no handle and keeps no state.
+
+tmpdir=$(make_temp_dir)
+trap 'cleanup_temp_dir "$tmpdir"' EXIT
+use_case_cache "$tmpdir/cache"
+store=$tmpdir/cache/checkpoint-store
+
+project=$tmpdir/project
+write_simple_project "$project" probe-points
+
+cat > "$project/src/AScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "A";
+
+Theorem step_hole:
+  T /\ T
+Proof
+  conj_tac
+  >- simp[]
+  >- cheat
+QED
+
+Theorem unsplit_hole:
+  T
+Proof
+  SUBGOAL_THEN ``T`` (fn th => cheat)
+  >- simp[]
+QED
+
+Theorem alternates:
+  T
+Proof
+  SUBGOAL_THEN ``T`` (fn th => ((cheat THEN_LT NTH_GOAL ALL_TAC 1) ORELSE cheat))
+  >- simp[]
+QED
+
+Theorem revisited:
+  T /\ T
+Proof
+  conj_tac >> SUBGOAL_THEN ``T`` (fn th => cheat) >> simp[]
+QED
+
+Theorem attributed[simp]:
+  T
+Proof
+  cheat
+QED
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/BScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "B";
+
+val counter = ref 0;
+
+Theorem ref_then_fail[simp]:
+  T
+Proof
+  (fn g => (counter := 1; NO_TAC g))
+QED
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/CScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "C";
+
+val seed = ref (valOf (OS.Process.getEnv "PROBE_SEED"));
+
+Theorem seeded:
+  T
+Proof
+  cheat
+QED
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/DScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "D";
+
+Theorem timed_out:
+  T
+Proof
+  TRY (fn g => let fun loop (n : int) = loop (n + 1) in loop 0 end)
+  >> simp[]
+QED
+
+val _ = export_theory();
+SML
+
+build() {
+  local log=$1
+  shift
+  (cd "$project" && "$HOLBUILD_BIN" build "$@") >"$log" 2>&1
+}
+
+handles() { grep -aP '^holbuild probe-point\t' "$1" || true; }
+handle_of() { handles "$1" | grep -aP "\tdecl=$2\t"; }
+field() { tr '\t' '\n' <<<"$1" | sed -n "s/^$2=//p"; }
+generation_file() { echo "$store/$(field "$1" family)/$(field "$1" point).$(field "$1" gen).gen"; }
+own_state() { sed -n '1s/^state //p' "$(generation_file "$1")"; }
+
+# Prints EXPR of the ML state the handle's generation holds, loaded as a
+# hierarchy from the store.
+state_value() {
+  local file chain script=$tmpdir/state-value.sml
+  file=$(generation_file "$1")
+  chain=$(grep '^state ' "$file" | cut -d' ' -f2 | tac | while read -r sha; do
+    printf '"%s", ' "$(dirname "$file")/$sha"
+  done)
+  echo "PolyML.SaveState.loadHierarchy [${chain%, }]; print ($2);" > "$script"
+  (cd "$project" && "$HOLBUILD_BIN" run "$script") 2>&1 | tail -n 1
+}
+
+# Unmarked: no handle, no state.
+build "$tmpdir/unmarked.log" ATheory
+require_no_grep 'probe-point' "$tmpdir/unmarked.log"
+[[ -z $(find "$store" -name '*.gen' 2>/dev/null) ]] || { echo "unmarked build kept a point state" >&2; exit 1; }
+
+# Marked: every hole has a handle.
+build "$tmpdir/marked.log" --force --probes-may-follow ATheory
+marked=$tmpdir/marked.log
+
+step=$(handle_of "$marked" step_hole)
+[[ $(field "$step" kind) == hole && $(field "$step" state) == saved && -z $(field "$step" note) ]]
+[[ $(field "$step" goals) == 1 && $(field "$step" visit) == 1 ]]
+[[ -n $(own_state "$step") ]]
+
+# A hole inside a tactic the plan does not split has a handle and no state.
+unsplit=$(handle_of "$marked" unsplit_hole)
+[[ $(field "$unsplit" kind) == hole && $(field "$unsplit" state) == none && $(field "$unsplit" note) == nested ]]
+[[ ! -e $(generation_file "$unsplit") ]]
+
+# Two holes on alternate branches of one tactic each name their own cheat.
+[[ $(handle_of "$marked" alternates | wc -l) == 2 ]]
+[[ $(handle_of "$marked" alternates | while read -r line; do field "$line" span; done | sort -u | wc -l) == 2 ]]
+
+# A position applied twice has a handle per visit.
+[[ $(handle_of "$marked" revisited | while read -r line; do field "$line" visit; done | tr '\n' ' ') == "1 2 " ]]
+[[ $(handle_of "$marked" revisited | while read -r line; do field "$line" point; done | sort -u | wc -l) == 2 ]]
+
+# A step hole in a proof with attributes has a state.
+attributed=$(handle_of "$marked" attributed)
+[[ $(field "$attributed" state) == saved && -n $(own_state "$attributed") ]]
+
+# The same source in the same run state is one generation of the point and
+# adds no stored state.
+gens() { find "$store" -name '*.gen' | wc -l; }
+before=$(gens)
+build "$tmpdir/marked2.log" --force --probes-may-follow ATheory
+step2=$(handle_of "$tmpdir/marked2.log" step_hole)
+[[ $(field "$step" point) == "$(field "$step2" point)" && $(field "$step" gen) == "$(field "$step2" gen)" ]]
+[[ $(gens) == "$before" ]]
+[[ $(state_value "$step" 'Theory.current_theory ()') == A ]]
+
+# A different run state of an unchanged source is a second generation of the
+# point, and each generation loads its own state.
+PROBE_SEED=one build "$tmpdir/c1.log" --probes-may-follow CTheory
+PROBE_SEED=one build "$tmpdir/c2.log" --force --probes-may-follow CTheory
+PROBE_SEED=two build "$tmpdir/c3.log" --force --probes-may-follow CTheory
+seeded() { handle_of "$tmpdir/c$1.log" seeded; }
+[[ $(field "$(seeded 1)" point) == "$(field "$(seeded 2)" point)" && $(field "$(seeded 1)" point) == "$(field "$(seeded 3)" point)" ]]
+[[ $(field "$(seeded 1)" gen) == "$(field "$(seeded 2)" gen)" && $(field "$(seeded 1)" gen) != "$(field "$(seeded 3)" gen)" ]]
+[[ $(find "$store" -name "$(field "$(seeded 1)" point).*.gen" | wc -l) == 2 ]]
+[[ $(state_value "$(seeded 1)" '!seed') == one && $(state_value "$(seeded 3)" '!seed') == two ]]
+
+# A state still loads after the build passed and the file was checked again
+# in an edited copy.
+cat >> "$project/src/AScript.sml" <<'SML'
+
+Theorem extra:
+  T
+Proof
+  simp[]
+QED
+SML
+build "$tmpdir/edited.log" --force --probes-may-follow ATheory
+edited=$(handle_of "$tmpdir/edited.log" step_hole)
+[[ $(field "$edited" family) != "$(field "$step" family)" && -n $(own_state "$edited") ]]
+[[ $(state_value "$step" 'Theory.current_theory ()') == A && $(state_value "$edited" 'Theory.current_theory ()') == A ]]
+
+# A failing step has a state whatever its proof's attributes, and the state
+# holds the ML effects of the steps before the failure.
+build "$tmpdir/b.log" --probes-may-follow BTheory && { echo "expected a failure" >&2; exit 1; }
+failed=$(handles "$tmpdir/b.log" | head -n 1)
+[[ $(field "$failed" kind) == failed && $(field "$failed" state) == saved ]]
+[[ $(state_value "$failed" 'Int.toString (!counter)') == 1 ]]
+
+# A timeout inside TRY saves at the outer combinator, and the handle says so.
+build "$tmpdir/d.log" --probes-may-follow --tactic-timeout 0.5 DTheory && { echo "expected a failure" >&2; exit 1; }
+timed=$(handle_of "$tmpdir/d.log" timed_out | head -n 1)
+[[ $(field "$timed" state) == saved && $(field "$timed" note) == outer-combinator ]]

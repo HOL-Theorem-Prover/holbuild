@@ -141,6 +141,11 @@ fun command_text "build" =
     \      0 leaves them untimed.\n\
     \  --trace-steps\n\
     \  --repl-on-failure\n\
+    \  --probes-may-follow\n\
+    \      Print a handle for each failing step and each hole (an unqualified\n\
+    \      cheat) and save a state at those that are a step of the proof, in the\n\
+    \      host's checkpoint store. Replays every proof it runs, to report every\n\
+    \      point. No cache key depends on it.\n\
     \  --retain-debug-artifacts\n\
     \  --emit-output-hashes\n\
     \  --warn-unreachable\n\

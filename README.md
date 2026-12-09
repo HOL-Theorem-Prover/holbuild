@@ -338,6 +338,32 @@ the check saves. It excludes `--emit-output-hashes`,
 `--trknl` and `--repl-on-failure`, and with `--remote-exec`, `--detach` and
 `--attach`: a check takes its verdicts from the batch it submits and follows.
 
+`build --probes-may-follow` marks the build's targets as ones whose proofs are
+probed afterwards, for a caller that checks an edited file and then runs
+tactics at its failing steps and holes. Each failing step and each hole, an
+unqualified `cheat`, prints a handle on standard output: a line starting with
+`holbuild probe-point` of tab-separated `key=value` fields (theory,
+declaration, proof path, hole span as offsets in the declaration's tactic
+text, visit, goal and goal count, file hash, deps heap key, runtime identity,
+generation, whether a state was saved). A failing step and a hole that is a
+step of the proof save a state, whatever the proof's attributes: the failing
+step's is the state its failed-prefix checkpoint would hold, a hole's is the
+state just before it, saved on every visit. A hole inside a tactic the proof
+plan does not split has a handle and no state. The states go into the host's
+checkpoint store, in one family per source file, deps heap and runtime: each is
+its own file and its whole parent chain, hard-linked and named by content, and
+`POINT.GENERATION.gen` names the states a generation is. A generation is a
+digest of the process environment the script ran in (less holbuild's own
+variables and the temporary directory), so a rerun in the same environment is
+the same generation and adds no state, and one in another environment is a
+second generation of the same point. The build's later checks do not
+delete them, and the store's eviction removes a family at a time. A marked
+build replays every proof it runs instead of resuming from a checkpoint, so it
+reports every point. The switch is off by default and in no cache key; a build
+without it prints no handle and saves no extra state, and with
+`--remote-exec` the workers store the states and the client prints the handles
+from their logs.
+
 Keep-going applies within a resolved build plan. Setup or dependency-planning
 errors still stop the command. A theory that generates SML sources must finish
 before those sources and their consumers can be planned: if that preliminary

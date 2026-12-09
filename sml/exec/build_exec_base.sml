@@ -251,6 +251,15 @@ fun theory_load_line _ (LoadTheory name) = load_project_line name
 
 fun checkpoint_ok_path path = HolbuildCheckpointStore.ok_path path
 
+(* The file a marked build's host writes in the script's stage directory, and
+   the lines of a build log that are probe-point handles (both are
+   probe_points_runtime.sml's). *)
+val probe_config_file = "holbuild-probe-points"
+val probe_handle_prefix = "holbuild probe-point\t"
+
+fun probe_handles log =
+  List.filter (String.isPrefix probe_handle_prefix) (String.fields (fn c => c = #"\n") log)
+
 fun remove_checkpoint path = HolbuildCheckpointStore.remove_checkpoint path
 
 fun checkpoint_ok_text kind fields = HolbuildCheckpointStore.ok_text kind fields

@@ -1293,13 +1293,58 @@ fun signal_failure_ready path e =
   end
   handle OS.SysErr _ => () | IO.Io _ => ()
 
+(* Probe points (probe_points_runtime.sml): reports one of this proof's, with
+   a state saved here when SAVE_STATE.  The goals are rendered from the first;
+   COUNT is the open goals. *)
+fun probe_point kind span note save_state count goals =
+  case !theorem_info_ref of
+      NONE => ()
+    | SOME (_, name, _, _, _, _, _, _, depth, start) =>
+        let
+          val buffer = bounded_goal_output 65536
+          val _ = (case goals of
+                       goal :: _ => render_goal (#put buffer) goal
+                     | [] => #put buffer "<no open goals>\n")
+                  handle GoalOutputLimit => ()
+          fun save (path, ok_text) =
+            HolbuildCheckpointSaveRuntime.save_checkpoint
+              {label = "probe_point", default_share = false, path = path, ok_text = ok_text,
+               depth = if !failed_prefix_resume_active_ref then depth - 1 else depth}
+        in
+          HolbuildProbePoints.report
+            {kind = kind, decl = name, decl_start = start, path = path_text (!current_path_ref),
+             span = span, goal_count = count, goal = (#contents buffer) (), note = note}
+            (if save_state then SOME save else NONE)
+        end
+
+fun probe_failed_step note =
+  if HolbuildProbePoints.enabled () then
+    let val goals = history_top_goals () handle _ => []
+    in probe_point "failed" (!failed_step_span_ref) note true (length goals) goals end
+  else ()
+
+fun probe_hole_step proof_step =
+  case proof_step of
+      HolbuildProofIr.StepTactic {start_pos, end_pos, program, ...} =>
+        if HolbuildProbePoints.enabled () andalso HolbuildProbePoints.is_hole program then
+          let
+            val goals = history_top_goals () handle _ => []
+            val span = HolbuildProbePoints.hole_span (!active_tactic_text_ref) start_pos end_pos program
+          in probe_point "hole" (SOME span) "" true (length goals) goals end
+        else ()
+    | _ => ()
+
+fun probe_nested_hole (span, goal) =
+  probe_point "hole" (SOME span) "nested" false (length (history_top_goals () handle _ => [])) [goal]
+
 fun save_with_failure_diagnostic e diagnostic =
   case early_failure_path e of
       NONE => (save_failed_prefix_checkpoint (); diagnostic ())
     | SOME path => (diagnostic (); signal_failure_ready path e; save_failed_prefix_checkpoint ())
 
 fun emit_step_failure_diagnostic label goals e =
-  save_with_failure_diagnostic e (fn () => print_step_failure_goal_state label goals)
+  (probe_failed_step "";
+   save_with_failure_diagnostic e (fn () => print_step_failure_goal_state label goals))
 
 (* A timeout inside a TRY, ORELSE or repeat body is reported at once, since no
    combinator recovers from it.  It saves no failed-prefix checkpoint inside
@@ -1797,7 +1842,8 @@ fun discard_suppressed_failure_diagnostic () = suppressed_failure_diagnostic_ref
    depends on. *)
 fun raise_body_timeout saved e =
   (if !suppress_expected_failure_diagnostics_ref then ()
-   else (restore_runtime_state saved; save_with_failure_diagnostic e (fn () => ()));
+   else (restore_runtime_state saved; probe_failed_step "outer-combinator";
+         save_with_failure_diagnostic e (fn () => ()));
    raise e)
 
 fun raise_choice_failure (e, diagnostic) =
@@ -1862,7 +1908,8 @@ fun construct_plan_leaves display_index steps =
     fun build d proof_step start_pos end_pos label program kind compile =
       let
         val key = leaf_key start_pos end_pos program
-        val compile_key = kind ^ ":" ^ program
+        val marked = HolbuildProbePoints.mark_program (!active_tactic_text_ref) start_pos end_pos program
+        val compile_key = kind ^ ":" ^ marked
         val _ = leaf_keys := Binarymap.insert (!leaf_keys, key, ())
         val _ = compile_keys := Binarymap.insert (!compile_keys, compile_key, ())
       in
@@ -1873,7 +1920,7 @@ fun construct_plan_leaves display_index steps =
               case Binarymap.peek (!compiled_leaves_ref, compile_key) of
                   SOME compiled => compiled
                 | NONE =>
-                    let val compiled = compile label program
+                    let val compiled = compile label marked
                     in compiled_leaves_ref := Binarymap.insert (!compiled_leaves_ref, compile_key, compiled);
                        compiled
                     end
@@ -2025,6 +2072,7 @@ fun run_built_steps resume_after_path display_index steps =
         let val n = !successful_step_count_ref
             val old_path = !current_path_ref
             val _ = current_path_ref := path
+            val _ = probe_hole_step proof_step
             val result = (run_maybe_traced_step n d proof_step; NONE) handle e => SOME e
             val _ = current_path_ref := old_path
         in
@@ -2911,6 +2959,8 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
    tactic_timeout_ref := tactic_timeout;
    heavy_tactic_timeout_ref := heavy_tactic_timeout;
    tactic_timeout_marker_ref := timeout_marker;
+   HolbuildProbePoints.load (Option.map OS.Path.dir timeout_marker);
+   HolbuildProbePoints.hole_hook := probe_nested_hole;
    termination_repl_ref := termination_repl;
    plan_theorem_ref := plan_theorem;
    trace_all_ref := trace_all;

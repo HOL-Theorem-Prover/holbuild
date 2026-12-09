@@ -1653,7 +1653,7 @@ fun build options tc project plan toolchain_key jobs =
 fun remote_restore_options restore_only ({use_cache, verify_cache, force_targets, checkpoint_targets, skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, proof_steps,
                            proof_scope, node_tactic_timeouts, heavy_tactic_timeout, repl_on_failure,
                            emit_output_hashes, allow_cache_timeout_discrepancy, trknl, fail_fast, all_checkpoints, promote_preload,
-                           check_only_targets, ...} : ProofSetup.build_options)
+                           check_only_targets, probes_may_follow, ...} : ProofSetup.build_options)
     : ProofSetup.build_options =
   {use_cache = use_cache, verify_cache = verify_cache, force = ProofSetup.ForceNone, force_targets = force_targets,
    checkpoint_targets = checkpoint_targets, check_only_targets = check_only_targets, skip_checkpoints = skip_checkpoints,
@@ -1664,7 +1664,8 @@ fun remote_restore_options restore_only ({use_cache, verify_cache, force_targets
    emit_output_hashes = emit_output_hashes,
    allow_cache_timeout_discrepancy = allow_cache_timeout_discrepancy, trknl = trknl,
    restore_only = restore_only, fail_fast = if restore_only then false else fail_fast,
-   all_checkpoints = all_checkpoints, promote_preload = promote_preload}
+   all_checkpoints = all_checkpoints, promote_preload = promote_preload,
+   probes_may_follow = probes_may_follow}
 
 (* Settle only after all dependencies have their final outputs; publish reused entries at the next export. *)
 fun settle_deferred (settled : settled option) (options : ProofSetup.build_options) tc project plan keys toolchain_key deferred =
@@ -1809,8 +1810,10 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
     val log_table = List.foldl
       (fn ((key, sha), table) => Redblackmap.insert (table, key, sha))
       (Redblackmap.mkDict String.compare) logs
+    fun probing node = ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
     fun required_log node =
-      TheoryActions.force_node options project node orelse ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node)
+      TheoryActions.force_node options project node orelse ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node) orelse
+      probing node
     fun restore node =
       let
         val traced = ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node)
@@ -1855,16 +1858,22 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
       Redblackmap.inDomain (log_table, HolbuildBuildPlan.input_key_for keys node)
     val restored = restore_all (List.filter required_log theories)
     val restored = restored @ restore_all (List.filter optional_log theories)
+    fun report_handles (node, path) =
+      if probing node then
+        List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n"))
+          (Base.probe_handles (Base.read_text path))
+      else ()
     fun report (node, traced, path) =
-      if not traced then ()
-      else
+      (report_handles (node, path);
+       if not traced then ()
+       else
         let val trace = Checkpoints.current_proof_trace_log
                           (Checkpoints.current_log_dir (Base.project_artifact_root project) (Base.package node) (Base.logical_name node))
         in
           ignore (TheoryCache.preserve_log path trace);
           Option.app HolbuildStatus.message_stdout (HolbuildTheoryDiagnostics.summarize_trace_steps path);
           HolbuildStatus.message_stdout ("proof step trace log: " ^ trace ^ "\n")
-        end
+        end)
   in
     List.app report restored
   end

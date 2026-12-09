@@ -383,6 +383,7 @@ fun action_spec_parts hash_file {root, plan, keys, action_toolchain_key, runtime
        (if ProofSetup.promotes_preload policy then [bool_option "promote-preload" true] else []) @
        (if ProofSetup.checks_only policy then [bool_option "check-only" true] else []) @
        (if ProofSetup.checkpoint_saves_enabled policy then [] else [bool_option "no-checkpoint-saves" true]) @
+       (if ProofSetup.probe_points_enabled policy then [bool_option "probes-may-follow" true] else []) @
        (if Real.== (ProofSetup.checkpoint_seconds policy, ProofSetup.default_checkpoint_seconds) then []
         else ["option checkpoint-seconds=" ^ Real.toString (ProofSetup.checkpoint_seconds policy)]) @
        (if forced then [bool_option "force" true] else []) @

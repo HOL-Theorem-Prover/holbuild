@@ -122,6 +122,37 @@ fun place_state stored dst =
 
 fun saved_parent path = PolyML.SaveState.showParent path handle _ => NONE
 
+(* Probe points (probe_points_runtime.sml).  A marked build's points of one
+   source and its deps heap share a store family, which the store evicts as
+   a whole.  A point's state goes there as its own file and its whole parent
+   chain, hard-linked and named by content, since a later build replaces the
+   tree's checkpoints, whose files a saved state names as its parents.  A
+   generation is the file POINT.RUNSTATE.gen naming the states that chain from
+   its first; a point visited again in the same run state adds no state. *)
+fun probe_family deps_key file_hash =
+  HolbuildHash.string_sha256
+    (HolbuildKVCodec.render ["holbuild-probe-points-v1", "deps=" ^ deps_key, "file=" ^ file_hash,
+                             "runtime=" ^ ProofSetup.runtime_identity ()])
+
+fun saved_chain path = path :: (case saved_parent path of SOME parent => saved_chain parent | NONE => [])
+
+fun publish_probe_point store family sidecar =
+  let
+    val base = Base.drop_suffix ".point" sidecar
+    val chain = saved_chain (base ^ ".save")
+    val shas = map HolbuildHash.file_sha256 chain
+  in
+    ListPair.app (fn (src, sha) => store_add store family {sha = sha, src = src, save = true}) (chain, shas);
+    Base.write_text (Path.concat (Path.concat (store, family), Path.file base ^ ".gen"))
+      (KV.render (map (fn sha => "state " ^ sha) shas));
+    Base.remove_checkpoint (base ^ ".save");
+    Base.remove_file sidecar
+  end
+
+fun publish_probe_points store family points_dir =
+  List.app (publish_probe_point store family)
+    (List.filter (Base.has_suffix ".point") (Storage.children points_dir))
+
 (* A module file a shared heap may list: not one of a store's control
    files (module_store_unsupported, module_store_base_theories). *)
 fun heap_module_name file = TheoryCache.plain_file_name file andalso String.isSuffix ".pmo" file
@@ -154,9 +185,11 @@ fun missing_saved_modules path =
 (* Whether a run may start from a context or failed-prefix checkpoint.  Saved
    ML state does not include files written by the script, so a theory with
    declared outputs replays the whole script to recreate them in the fresh
-   stage; a traced run replays it too. *)
+   stage; a traced run replays it too, as does a marked one, which reports
+   every point of the proofs it runs. *)
 fun resumes_from_checkpoints policy (action : Base.theory_action) =
-  null (#extra_outputs action) andalso not (ProofSetup.trace_steps policy)
+  null (#extra_outputs action) andalso not (ProofSetup.trace_steps policy) andalso
+  not (ProofSetup.probe_points_enabled policy)
 
 (* What the last theory script written resumes from, as result phases: a
    count of 1 for its kind (failed prefix, theorem or definition context,
@@ -706,6 +739,22 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
         ensure_theorem_checkpoint_parents theorem_checkpoints
       else ()
     val _ = Base.remove_file timeout_marker
+    val probe_config = Path.concat(stage, Base.probe_config_file)
+    val probe_points_dir = checkpoint_base ^ ".points"
+    val source_hash = HolbuildHash.string_sha256 original_source
+    val family = probe_family deps_key source_hash
+    val _ = Base.remove_file probe_config
+    val _ =
+      if ProofSetup.probe_points_enabled policy then
+        (Base.ensure_parent (Path.concat(probe_points_dir, "point"));
+         Base.write_text probe_config
+           (KV.render ["points_dir=" ^ probe_points_dir,
+                       "generations_dir=" ^ Path.concat (Storage.share_store (HolbuildCache.cache_root ()), family),
+                       "family=" ^ family,
+                       "file=" ^ source_hash, "deps=" ^ deps_key,
+                       "runtime=" ^ ProofSetup.runtime_identity (), "action=" ^ input_key,
+                       "attempt=" ^ HolbuildTempPath.new_token ()]))
+      else ()
     val termination_repl = ProofSetup.termination_repl_output policy (SOME timeout_marker)
     fun clear_termination_repl () = Option.app Base.remove_checkpoint termination_repl
     val _ = clear_termination_repl ()
@@ -839,6 +888,14 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
       end
     val build_log = Path.concat(stage, "holbuild-build.log")
     val failure_message = "hol run failed while building theory script"
+    (* Prints the build's probe-point handles and stores the states it saved. *)
+    fun finish_probe_points () =
+      if not (ProofSetup.probe_points_enabled policy) then ()
+      else
+        (List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n"))
+           (Base.probe_handles (Base.read_text build_log handle IO.Io _ => ""));
+         publish_probe_points (Storage.share_store (HolbuildCache.cache_root ())) family probe_points_dir)
+        handle e => Base.warn ("could not store probe points: " ^ General.exnMessage e)
     fun describe_failure msg =
       if Storage.file_exists timeout_marker then tactic_timeout_error ()
       else if null boundaries andalso null termination_diagnostics andalso
@@ -940,6 +997,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
              handle e => (remove_promote_scratch (); raise e)))
       handle Base.Error msg =>
         (check_cancelled ();
+        finish_probe_points ();
         if TheoryCache.invalid_checkpoint_retryable base_context (#context run_spec) msg then
           let
             val invalid = TheoryCache.hol_context_path (#context run_spec)
@@ -968,6 +1026,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           end)
     val _ = check_cancelled ()
     val _ = !Base.after_child_passed build_log
+    val _ = finish_probe_points ()
     val _ =
       if ProofSetup.trace_steps policy then
         if HolbuildStatus.json_mode () then
@@ -1495,6 +1554,12 @@ fun checkpoint_target_node (options as {all_checkpoints, repl_on_failure, checkp
   (all_checkpoints orelse repl_on_failure orelse force_target_node checkpoint_targets node) andalso
   not (check_only_node options node)
 
+(* Probes may follow only the build's targets: those that save checkpoints
+   and the check-only ones. *)
+fun probe_points_node (options : ProofSetup.build_options) node =
+  #probes_may_follow options andalso
+  (checkpoint_target_node options node orelse check_only_node options node)
+
 (* An impure action never replays checkpoints: its script may compute
    different values on each run (a timestamp, a version string), and
    resuming past that code would restore the values of an earlier run. *)
@@ -1515,7 +1580,8 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
                       repl_on_failure = repl_on_failure,
                       trknl = trknl,
                       promote_preload = promote_preload,
-                      check_only = check_only_node options node}
+                      check_only = check_only_node options node,
+                      probe_points = probe_points_node options node}
     end
   else
     ProofSetup.CheckpointPolicy {checkpoint = false,
@@ -1530,7 +1596,8 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
                       repl_on_failure = false,
                       trknl = trknl,
                       promote_preload = promote_preload,
-                      check_only = check_only_node options node}
+                      check_only = check_only_node options node,
+                      probe_points = false}
 
 fun node_cache_usable (options : ProofSetup.build_options) project node =
   TheoryCache.manifest_timeout_satisfies (#allow_cache_timeout_discrepancy options)

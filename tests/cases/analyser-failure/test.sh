@@ -264,7 +264,7 @@ val policy =
   HolbuildBuildExecProofSetup.CheckpointPolicy {checkpoint = false, theorem_checkpoints = false, checkpoint_saves = true, checkpoint_target = false,
                       checkpoint_seconds = 2.0, proof_steps = true, tactic_timeout = NONE, heavy_tactic_timeout = NONE,
                       trace_steps = false, repl_on_failure = false, trknl = false,
-                      promote_preload = false, check_only = false};
+                      promote_preload = false, check_only = false, probe_points = false};
 val action =
   {input_key = "", deps_key = "", inputs_key = NONE, package = "p", logical = "A",
    relative_path = "AScript.sml", source_file = path "AScript.sml", source_name = "AScript.sml",
