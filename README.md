@@ -1294,7 +1294,6 @@ Compatibility aliases:
 
 - `--skip-goalfrag` warns and behaves like `--skip-proof-steps`.
 - `--goalfrag-trace` warns and behaves like `--trace-steps`.
-- `--new-ir` is accepted as a deprecated no-op.
 
 Removed legacy interfaces:
 

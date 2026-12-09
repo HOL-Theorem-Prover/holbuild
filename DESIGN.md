@@ -1261,9 +1261,8 @@ When proof steps are enabled, holbuild applies a tactic timeout to each
 executable proof step, including attributed proofs, and to the whole-tactic path
 for declarations with no parsed tactic body. The proof-step engine is holbuild's proof IR: it still
 uses HOLSource parser recovery, but lowers `HOLSourceAST.exp` directly.
-`--goalfrag` and `goalfrag-plan` have been removed. The old `--new-ir` build flag is
-accepted as a deprecated no-op because proof IR is now the default. The CLI default is
-2.5 seconds per tactic step;
+`--goalfrag` and `goalfrag-plan` have been removed. The CLI default is 2.5 seconds
+per tactic step;
 `--tactic-timeout SECONDS` overrides all manifest timeout policy for the invocation, and
 `--tactic-timeout 0` disables it. Without a CLI override, `[build].tactic_timeout` sets
 the package default and `[build.root_tactic_timeouts]` may set per-entry-point timeout

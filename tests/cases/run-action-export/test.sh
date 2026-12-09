@@ -364,7 +364,7 @@ grep -q '^dep theory hol:sortingTheory ' "$sorting_spec"
 grep -q '^file context-script \.holbuild/action-src/hol/src/sort/sortingScript\.sml ' "$sorting_spec"
 
 # Proof-only options name the caller's mistake, not the implicit plain policy.
-for option in --tactic-timeout=5 --proof-scope=all --new-ir; do
+for option in --tactic-timeout=5 --proof-scope=all; do
   if run_export "$option" --output o hol:bool > /dev/null 2> "$tmpdir/proof-option.err"; then
     echo "run-action accepted $option" >&2
     exit 1
