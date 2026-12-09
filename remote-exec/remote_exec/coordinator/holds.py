@@ -111,18 +111,17 @@ class Holds:
                 return CheckRouting(route.saver, route.refusing_host, route.unavailable, hosts, until)
         return route
 
-    def fresh_check(self, check: ReadyCheck) -> bool:
-        if (granted := self.last_grants.get(check.key)) is not None and (
-            check.last_claimed_at is None or check.last_claimed_at < granted
+    def after_last_grant(self, check: ReadyCheck) -> bool:
+        granted = self.last_grants.get(check.key)
+        return granted is None or (check.last_claimed_at is not None and check.last_claimed_at >= granted)
+
+    def track_check(self, check: ReadyCheck, route: CheckRouting) -> bool:
+        current = self.checks.get(check.key)
+        if not self.after_last_grant(check) or (
+            current is not None and current.last_claimed_at == check.last_claimed_at and current.at is not None
+            and (check.at is None or check.at < current.at)
         ):
             return False
-        current = self.checks.get(check.key)
-        return (
-            current is None or current.last_claimed_at != check.last_claimed_at or current.at is None
-            or (check.at is not None and check.at >= current.at)
-        )
-
-    def track_check(self, check: ReadyCheck, route: CheckRouting) -> None:
         self.checks[check.key] = check
         if route.publication and check.at is not None:
             self.pending_checks[check.key] = check.at
@@ -131,6 +130,7 @@ class Holds:
             del self.released_checks[check.key]
         if route.saver is not None and route.released is not None and check.at is not None:
             self.released_checks[check.key] = CheckRelease(route.saver, check.at, route.released)
+        return True
 
     def check_keys(self) -> set[tuple[UUID, str]]:
         return (

@@ -1324,7 +1324,7 @@ class Coordinator:
     def _usable_check(
         self, check: ReadyCheck, now: datetime,
     ) -> CheckRouting | None:
-        if not self.holds.fresh_check(check):
+        if not self.holds.after_last_grant(check):
             return None
         route = self._route_check(check, now)
         self._remember_check_route(check, route, now)
@@ -2153,7 +2153,7 @@ class Coordinator:
 
     def _rank_reaches_fleet(self, ranking: Ranking, entry: RankEntry, now: datetime) -> bool:
         check = ranking.checks.get(entry.key)
-        return check is None or (self.holds.fresh_check(check) and not self._route_check(check, now).hosts)
+        return check is None or (self.holds.after_last_grant(check) and not self._route_check(check, now).hosts)
 
     def _waiter_available(self, waiter: ClaimWaiter, full: set[str]) -> bool:
         host = waiter.rank.host_id
@@ -2174,17 +2174,19 @@ class Coordinator:
         if (timer := self.check_timers.pop(key, None)) is not None:
             timer.cancel()
 
-    def _remember_check_route(self, check: ReadyCheck, route: CheckRouting, now: datetime) -> None:
-        self.holds.track_check(check, route)
+    def _remember_check_route(self, check: ReadyCheck, route: CheckRouting, now: datetime) -> bool:
+        if not self.holds.track_check(check, route):
+            return False
         previous = self.check_routes.get(check.key)
         if previous == route:
-            return
+            return True
         self._clear_check_wake(check.key)
         self.check_routes[check.key] = route
         if route.until is not None:
             self.check_timers[check.key] = asyncio.get_running_loop().call_later(
                 max(0, (route.until - now).total_seconds()), self._wake_check_at_deadline, check.key,
             )
+        return True
 
     def _wake_check_at_deadline(self, key: tuple[UUID, str]) -> None:
         self.check_timers.pop(key, None)
@@ -2193,8 +2195,8 @@ class Coordinator:
 
     def _wake_check(self, check: ReadyCheck, *, new_ready: bool = True) -> bool:
         now = self.clock()
-        route = self._usable_check(check, now)
-        if route is None:
+        route = self._route_check(check, now)
+        if not self._remember_check_route(check, route, now):
             return False
         if new_ready:
             self.made_ready += 1
