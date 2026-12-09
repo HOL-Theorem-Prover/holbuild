@@ -1108,7 +1108,8 @@ async def save_repeat(
 
 
 @pytest.mark.parametrize(("state", "outcome"), [
-    ("draining", "target_down"), ("quarantined", "target_down"), ("lapsed", "target_down"),
+    ("draining", "target_down"), ("draining-full", "target_down"),
+    ("quarantined", "target_down"), ("lapsed", "target_down"),
     ("no_check_worker", "no_check_worker"), ("old_report", "target_short"), ("low_memory", "target_short"),
     ("ordinary_short", "on_target"),
 ])
@@ -1120,9 +1121,19 @@ async def test_recheck_dispatch_uses_the_savers_current_state(
     coordinator.report_worker("away", "other-check", ["standard"], kind="check", host_workers=16)
     if state != "no_check_worker":
         coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
-    if state == "draining":
-        coordinator.report_worker("home", "home-ordinary", ["standard"], draining=True)
-        coordinator.report_worker("home", "check", ["standard"], kind="check", draining=True)
+    if state in ("draining", "draining-full"):
+        if state == "draining-full":
+            coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=1)
+            await submit(http, ["fill"], probe="false")
+            filling = await claim(http, worker="home-ordinary", host=asdict(make_host_report("home")))
+            assert filling["theory"] == "pkg:fill"
+        else:
+            coordinator.report_worker("home", "home-ordinary", ["standard"], draining=True)
+        response = await http.post("/v1/work/report", json={
+            "tier": "standard", "worker": "check", "host": {"id": "home"}, "kind": "check",
+            "host_workers": 1 if state == "draining-full" else 16, "draining": True, "idle": False,
+        }, headers=WORKER)
+        assert response.status_code == 204
     elif state == "quarantined":
         coordinator.report_host(make_host_report("home", disk_free=DISK_FLOOR - 1))
     elif state in ("old_report", "lapsed"):
