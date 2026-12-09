@@ -514,19 +514,10 @@ check timeout-changed 0 --tactic-timeout 4
 resubmit timeout-changed declined "the execution options changed"
 
 # Interrupting a check while the fast batch runs cancels the batch.
-held_check() {
-  write_b "$2" 'A bool'
-  check "$1" 1 --json &
-  held_pid=$!
-}
-held_cancelled() {
-  local batch
-  batch=$(grep -o 'remote batch b[0-9]*' "$tmpdir/$1.log" | cut -d' ' -f3)
-  [[ -n $batch ]] || { echo "$1: no batch" >&2; exit 1; }
-  require_grep "POST /v1/batches/$batch/cancel" "$state/requests.log"
-}
 touch "$state/hang"
-held_check held-fast 23u
+write_b 23u 'A bool'
+check held-fast 1 --json &
+held_pid=$!
 for _ in {1..600}; do
   grep -q "remote rr:BTheory: running" "$tmpdir/held-fast.log" 2>/dev/null && break
   sleep 0.1
@@ -535,7 +526,8 @@ require_grep "remote rr:BTheory: running" "$tmpdir/held-fast.log"
 kill -TERM "$(< "$tmpdir/held-fast.pid")"
 wait "$held_pid"
 rm "$state/hang"
-held_cancelled held-fast
+resubmit held-fast submitted
+require_grep "POST /v1/batches/$(last_batch held-fast)/cancel" "$state/requests.log"
 echo "PASS interrupting a fast check cancels its batch"
 
 # A cancelled batch falls back to a local build without --remote-only.
