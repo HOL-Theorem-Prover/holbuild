@@ -505,7 +505,7 @@ val _ = check "a module whose blob one node lacks was not fetched from the other
    store's lock after a while. *)
 val _ = Base.write_text "$tmpdir/hol7/tools-poly/poly/theory_modules.ML" "";
 val _ = Base.ensure_dir (store "hol7");
-val base7 = OS.Path.concat (store "hol7", "base-theories");
+val base7 = Modules.base_theories_path (tc "hol7");
 val _ = Base.write_text base7 "bool\n";
 val published16 = a :: b :: List.take (ps, 14);
 val _ = writes published16;

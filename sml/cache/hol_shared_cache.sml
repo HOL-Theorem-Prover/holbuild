@@ -936,10 +936,8 @@ fun reconcile_with_published k =
                          Option.isSome (with_exclusive_lease k (fn () => replace_entry k staged))))
                before HolbuildToolchainArchive.cleanup_staging final)
               handle e => (HolbuildToolchainArchive.cleanup_staging final; raise e)
-            (* Unlike publish_entry, a failed upload keeps the entry; one a
-               restore would reject is left for validate_entry.  Its checkout
-               isn't checked: git takes the mutation lease, which this
-               action's usage lease excludes, and no action can write it. *)
+            (* Keep the local entry if republishing fails. Checking the checkout
+               would require a mutation lease, which this action's usage lease excludes. *)
             fun republish () =
               if not (built (holdir_for_key k) andalso theory_toolchain_built k andalso heap_loads k) then ()
               else

@@ -211,8 +211,12 @@ fun cache_manifest_proof_timeout lines =
     | _ => raise Error "cache manifest duplicate proof-timeout"
 
 fun cache_manifest_proof_timeout_text input_key text =
-  (cache_manifest_blobs_from_lines input_key (cache_manifest_lines text);
-   cache_manifest_proof_timeout (cache_manifest_lines text))
+  let
+    val lines = cache_manifest_lines text
+    val _ = cache_manifest_blobs_from_lines input_key lines
+  in
+    cache_manifest_proof_timeout lines
+  end
 
 fun cache_manifest_contract input_key text =
   let
