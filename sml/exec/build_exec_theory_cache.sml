@@ -863,7 +863,7 @@ fun publish_cache_manifest root cache_key subject staged_sig published_sml stage
   let
     val manifest_path = HolbuildCache.action_manifest root cache_key
     fun store path =
-      let val hash = Storage.file_hash path
+      let val hash = HolbuildHash.file_sha256 path
       in store_blob root hash path; (hash, path) end
     val sig_blob = store staged_sig
     val sml_blob = store published_sml

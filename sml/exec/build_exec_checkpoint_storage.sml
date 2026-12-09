@@ -855,8 +855,6 @@ fun file_exists path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
 
 fun checkpoint_exists path = file_exists path andalso file_exists (Base.checkpoint_ok_path path)
 
-fun file_hash path = HolbuildStatCache.file_sha256 (HolbuildStatCache.current_instance ()) path
-
 fun hol_file_sha1 path =
   if HolbuildHash.large_file path then
     case HolbuildHash.external_hash "sha1sum" (HolbuildHash.valid_hex 40) path of
@@ -949,7 +947,7 @@ fun expand_input plan node decl =
   handle HolbuildBuildPlan.Error msg => raise Base.Error msg
 
 fun extra_dep_lines plan node (decl as (label, _, name)) =
-  let val expanded = sort_strings (map (fn (rel, abs) => rel ^ "@" ^ file_hash abs) (expand_input plan node decl))
+  let val expanded = sort_strings (map (fn (rel, abs) => rel ^ "@" ^ HolbuildHash.file_sha256 abs) (expand_input plan node decl))
   in (label ^ "_decl=" ^ name) :: map (fn s => label ^ "=" ^ s) expanded end
 
 fun current_metadata path = SOME (Base.read_text path) handle IO.Io _ => NONE

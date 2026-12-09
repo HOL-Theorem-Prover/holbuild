@@ -72,11 +72,6 @@ fun default_node_timeouts proof_scope (project : HolbuildProject.t) index entry_
          | SOME explicit => HolbuildTacticTimeoutPolicy.entry_timeouts project index explicit)
   end
 
-fun finish_stat_cache () =
-  (HolbuildToolchain.record_phase_detail 1 "build.stat_cache" (Time.fromMilliseconds 0)
-     ["enabled=false", "hits=0", "recomputes=0"];
-   HolbuildStatCache.clear_current_instance ())
-
 fun explicit_entry_plan project index make_plan =
   case map #2 (HolbuildTacticTimeoutPolicy.explicit_entries project index) of
       [] => NONE
@@ -150,8 +145,6 @@ fun run_once mode tc cli_jobs prepared
          (force <> HolbuildBuildExecProofSetup.ForceAll orelse use_cache) then
         HolbuildBuildExecBase.warn "proof-scope=all only checks actions that execute; up-to-date and cache-restored actions are not checked; use --force=full --no-cache for a full audit"
       else ()
-    (* File metadata alone cannot establish content identity. *)
-    val _ = HolbuildStatCache.clear_current_instance ()
     fun build_options_for index entry_plan plan force_targets checkpoint_targets check_only_targets =
       {use_cache = use_cache,
        verify_cache = verify_cache,
@@ -165,7 +158,6 @@ fun run_once mode tc cli_jobs prepared
        no_checkpoint_saves = no_checkpoint_saves,
        checkpoint_seconds = checkpoint_seconds,
        proof_steps = proof_steps,
-       new_ir = new_ir,
        proof_scope = proof_scope,
        heavy_tactic_timeout = heavy_tactic_timeout,
        node_tactic_timeouts =
@@ -191,8 +183,7 @@ fun run_once mode tc cli_jobs prepared
       HolbuildBuildExecCheckpointStorage.with_project_lock project label
         (fn () =>
           (if Project.reset_extra_output_roots resolution project then prepared_stale := true else ();
-           ((f () before finish_stat_cache ())
-            handle e => (finish_stat_cache (); raise e))))
+           f ()))
     fun prepared_sources () =
       case (prepared, !prepared_stale) of
           (SOME {index, components, ...}, false) => {index = index, components = components}

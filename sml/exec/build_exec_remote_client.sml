@@ -373,7 +373,7 @@ fun action_spec_parts hash_file {root, plan, keys, action_toolchain_key, runtime
      options =
        [bool_option "proof-steps" (ProofSetup.proof_steps_enabled policy),
         "option tactic-timeout=" ^ TheoryCache.timeout_text (ProofSetup.tactic_timeout policy),
-        bool_option "new-ir" (ProofSetup.proof_ir_enabled policy)] @
+        bool_option "new-ir" (ProofSetup.proof_steps_enabled policy)] @
        (if TheoryCache.timeout_text (ProofSetup.heavy_tactic_timeout policy) =
            TheoryCache.timeout_text (TheoryActions.heavy_budget NONE (ProofSetup.tactic_timeout policy)) then []
         else ["option heavy-tactic-timeout=" ^ TheoryCache.timeout_text (ProofSetup.heavy_tactic_timeout policy)]) @

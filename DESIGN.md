@@ -547,35 +547,18 @@ module and `load` it instead. Generated HOL source is modeled by manifest
 outputs are visible source-tree files (commonly under `gen/`), may be overwritten,
 and are scanned/hashed as ordinary sources after generation. Generator keys decide
 whether to rerun the generator; theory/action keys still use the actual generated
-source bytes. Discovery first builds a canonical inventory for each prepared
-package, then combines resolved source views. Canonical source-node identities
-contain package-definition identity, relative paths, source kind, logical name,
-canonical artifact coordinates, and semantic action policy identity; machine
-paths and artifact roots exist only in the resolved views. A live component
-provider turns each inventory into a canonical package component, retaining
-symbolic declared dependency/load, signature-companion, and extra-input facts.
-Validation strategy (mutable working tree versus trusted immutable snapshot) and
-live generator preparation are explicit component properties rather than part
-of canonical component identity. Project resolution context has a separate
-identity over package instances, components, declaration edges, and HOL
-selection. Dependency extraction remains a per-node provider request, preserving
-reachable-frontier laziness. Planner nodes are immutable resolved source views;
-source digests and extracted symbolic facts live in an explicit plan-scoped
-provider analysis state keyed by canonical node ID, rather than mutable refs
-embedded in every node. For the selected reachable closure, planning then
+source bytes. Discovery builds an inventory for each prepared package, then
+combines the resolved source views. The component provider derives declared
+dependency, load, signature-companion and extra-input facts from the inventories.
+It matches facts by package and relative source path after overlay shadowing.
+Dependency extraction runs on the reachable frontier. The provider keeps source
+digests and extracted facts in plan-scoped analysis state indexed by package and
+relative source path. For the selected reachable closure, planning
 materializes one immutable dependency graph containing typed symbolic facts,
 reasoned project edges, typed external references, unresolved references, and
 reverse dependents. Topological sorting, action keys, diagnostics, and
 invalidation-facing queries consume that shared resolution rather than
-re-resolving names independently. Versioned length-delimited canonical
-renderings separately identify the project resolution context, unordered
-selected dependency graph, and root-sensitive ordered plan. They exclude
-machine paths, retrieval locations, and analysis-map state while retaining
-package/component bindings, typed HOL selection, canonical nodes, reasoned
-edges, roots, and final order. Execution-only action policy remains in the
-component/resolution layer but does not perturb structural selected graph or
-plan identity. A final resolved-plan identity combines the structural plan with
-the resolution-context identity, including typed HOL/kernel selection. `.sml` files get a
+re-resolving names independently. `.sml` files get a
 `.uo` plus an empty companion `.ui` unless a real
 `.sig` companion exists, and same-name signatures are implicit dependencies of
 their implementation. HOL's current

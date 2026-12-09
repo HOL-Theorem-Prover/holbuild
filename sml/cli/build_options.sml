@@ -159,7 +159,7 @@ fun execution_defaults {proof_steps, node_tactic_timeouts, trknl} =
   {use_cache = true, verify_cache = true, force = ProofSetup.ForceNone,
    force_targets = [], checkpoint_targets = [], check_only_targets = [],
    skip_checkpoints = false, no_checkpoint_saves = false, checkpoint_seconds = ProofSetup.default_checkpoint_seconds,
-   proof_steps = proof_steps, new_ir = proof_steps, proof_scope = HolbuildTacticTimeoutPolicy.ProofRoot,
+   proof_steps = proof_steps, proof_scope = HolbuildTacticTimeoutPolicy.ProofRoot,
    node_tactic_timeouts = node_tactic_timeouts, heavy_tactic_timeout = NONE,
    trace_steps = false, repl_on_failure = false, emit_output_hashes = false,
    allow_cache_timeout_discrepancy = false, trknl = trknl,

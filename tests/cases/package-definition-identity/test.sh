@@ -34,6 +34,7 @@ roots = [$roots]
 
 [actions.A]
 cache = $cache
+deps = ["B"]
 
 [dependencies.hol]
 rev = "$(holbuild_pinned_hol_rev)"
@@ -51,6 +52,7 @@ rev = "$(holbuild_pinned_hol_rev)"
 
 [actions.A]
 cache = $cache
+deps = ["B"]
 
 [build]
 roots = [$roots]
@@ -74,32 +76,20 @@ require_grep "package-origin: identity root" "$tmpdir/first.context"
 require_grep "package-origin: hol implicit-hol:standard" "$tmpdir/first.context"
 require_grep "package-retrieval: hol toolchain-cache" "$tmpdir/first.context"
 ids > "$tmpdir/first.ids"
-(cd "$project" && HOLBUILD_TEST_SOURCE_INVENTORY="$tmpdir/first.inventory" \
-  HOLBUILD_TEST_PACKAGE_COMPONENTS="$tmpdir/first.components" \
-  HOLBUILD_TEST_RESOLVED_GRAPH="$tmpdir/first.graph" \
+(cd "$project" && HOLBUILD_TEST_RESOLVED_GRAPH="$tmpdir/first.graph" \
   "$HOLBUILD_BIN" build --dry-run A) > "$tmpdir/first.plan"
+edge='^resolved identity:src/A\.sml:A identity:src/B\.sml:B declared-dependency B$'
+require_grep "$edge" "$tmpdir/first.graph"
 project_copy=$tmpdir/project-copy
 cp -a "$project" "$project_copy"
-(cd "$project_copy" && HOLBUILD_TEST_SOURCE_INVENTORY="$tmpdir/copy.inventory" \
-  HOLBUILD_TEST_PACKAGE_COMPONENTS="$tmpdir/copy.components" \
-  HOLBUILD_TEST_RESOLVED_GRAPH="$tmpdir/copy.graph" \
+(cd "$project_copy" && HOLBUILD_TEST_RESOLVED_GRAPH="$tmpdir/copy.graph" \
   "$HOLBUILD_BIN" build --dry-run A) > "$tmpdir/copy.plan"
-cmp "$tmpdir/first.inventory" "$tmpdir/copy.inventory"
-cmp "$tmpdir/first.components" "$tmpdir/copy.components"
 cmp "$tmpdir/first.graph" "$tmpdir/copy.graph"
-first_graph_id=$(grep '^selected-graph-id ' "$tmpdir/first.graph")
-first_plan_id=$(grep '^selected-plan-id ' "$tmpdir/first.graph")
 
 write_manifest 1.0.0 '"src/A.sml"' false project-first
 (cd "$project" && HOLBUILD_TEST_RESOLVED_GRAPH="$tmpdir/execution-policy.graph" \
   "$HOLBUILD_BIN" build --dry-run A) > "$tmpdir/execution-policy.plan"
-[[ $(grep '^selected-graph-id ' "$tmpdir/execution-policy.graph") == "$first_graph_id" ]]
-[[ $(grep '^selected-plan-id ' "$tmpdir/execution-policy.graph") == "$first_plan_id" ]]
-
-write_manifest 1.0.0 '"src/B.sml"' true project-first
-(cd "$project" && HOLBUILD_TEST_RESOLVED_GRAPH="$tmpdir/roots.graph" \
-  "$HOLBUILD_BIN" build --dry-run B) > "$tmpdir/roots.plan"
-[[ $(grep '^selected-plan-id ' "$tmpdir/roots.graph") != "$first_plan_id" ]]
+cmp "$tmpdir/first.graph" "$tmpdir/execution-policy.graph"
 
 write_manifest 1.0.0 '"src/A.sml"' true reordered
 ids > "$tmpdir/reordered.ids"
@@ -112,6 +102,13 @@ ids > "$tmpdir/version.ids"
 [[ $(grep '^package-definition-id:' "$tmpdir/first.ids") != $(grep '^package-definition-id:' "$tmpdir/version.ids") ]]
 
 write_manifest 1.0.0 '"src/B.sml"' false project-first
+(cd "$project" && HOLBUILD_TEST_RESOLVED_GRAPH="$tmpdir/b-only.graph" \
+  "$HOLBUILD_BIN" build --dry-run B) > "$tmpdir/b-only.plan"
+require_file "$tmpdir/b-only.graph"
+if grep -q "$edge" "$tmpdir/b-only.graph"; then
+  echo "selecting B alone included A's dependency on B" >&2
+  exit 1
+fi
 ids > "$tmpdir/policy.ids"
 [[ $(grep '^source-definition-id:' "$tmpdir/first.ids") == $(grep '^source-definition-id:' "$tmpdir/policy.ids") ]]
 [[ $(grep '^entrypoint-definition-id:' "$tmpdir/first.ids") != $(grep '^entrypoint-definition-id:' "$tmpdir/policy.ids") ]]

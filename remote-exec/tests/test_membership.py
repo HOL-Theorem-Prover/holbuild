@@ -13,7 +13,7 @@ from remote_exec.app import create_app
 from remote_exec.coordinator import Coordinator as CoordinatorService
 from remote_exec.membership import Membership, check_plain_http, parse_members, resolves
 from remote_exec.worker.client import Coordinator, refresh_cache_members
-from helpers import CLIENT, CLIENT_TOKEN, WORKER_TOKEN, make_settings
+from helpers import CLIENT_TOKEN, WORKER_TOKEN, make_settings
 
 DEFAULTS = ['https://ci:password@cache-a.example', 'https://ci:password@cache-b.example']
 ALLOWED = ['https://cache-a.example', 'https://cache-b.example', 'https://cache-c.example']
@@ -112,12 +112,9 @@ async def test_members_endpoint_auth_and_no_credentials(coordinator) -> None:
             assert response.status_code == 200
             assert response.text == expected
             assert response.headers['cache-control'] == 'no-store'
-        slots = await http.get('/v1/cache/slots', headers=CLIENT)
-        assert slots.status_code == 200 and slots.json() == []
 
 
 @pytest.mark.parametrize(("method", "path"), [
-    ("GET", "/v1/cache/slots"),
     ("GET", "/v1/queue"),
     ("GET", "/v1/batches/00000000-0000-0000-0000-000000000000"),
     ("GET", "/v1/batches/00000000-0000-0000-0000-000000000000/events"),

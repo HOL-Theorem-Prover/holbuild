@@ -199,7 +199,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       case !early_scan of
           SOME (scan as {wait, ...}) =>
             if #source_file scan = source_file andalso #source_text scan = source_text andalso
-               LocalBuild.scans_with_proof_ir_plans policy then
+               ProofSetup.proof_steps_enabled policy then
               SOME (fn () =>
                       let val (scanned, took) = wait ()
                       in
@@ -692,7 +692,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val pipelined =
           pipeline andalso #pipeline spec andalso not forced andalso null (#extra_outputs spec) andalso
           not (#check_only spec) andalso
-          (not (#proof_steps spec) orelse #new_ir spec) andalso LocalBuild.has_context_tactics tc
+          LocalBuild.has_context_tactics tc
         val _ = base_loaded := Run.base_loaded_modules tc
       in
         if forced orelse null ahead_parents then run_plain spec tc forced pipelined else run_ahead spec tc pipelined
@@ -826,7 +826,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            takes is stopped.  Without proof steps the boundary scan runs
            after them, as before. *)
         val _ =
-          if not (LocalBuild.scans_with_proof_ir_plans (Inputs.spec_policy spec)) then ()
+          if not (ProofSetup.proof_steps_enabled (Inputs.spec_policy spec)) then ()
           else
             let
               val source_file = Base.in_root root (Inputs.action_source_path (#package spec) (#path (#source spec)))

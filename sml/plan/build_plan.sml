@@ -220,10 +220,6 @@ type t =
    name_index : name_index,
    analysis : HolbuildComponentProvider.analysis_state,
    dependency_graph : resolved_dependency_graph,
-   resolution_context_id : string,
-   selected_graph_id : string,
-   selected_plan_id : string,
-   resolved_plan_id : string,
    selected_key_index : key_index,
    selected_node_index : node Vector.vector,
    selected_adjacency : int list Vector.vector,
@@ -250,10 +246,6 @@ fun analysis_state ({analysis, ...} : t) = analysis
 fun dependencies plan node = deps_of (analysis_state plan) node
 fun source_hash plan node = source_hash_of (analysis_state plan) node
 fun dependency_graph ({dependency_graph, ...} : t) = dependency_graph
-fun resolution_context_id ({resolution_context_id, ...} : t) = resolution_context_id
-fun selected_graph_id ({selected_graph_id, ...} : t) = selected_graph_id
-fun selected_plan_id ({selected_plan_id, ...} : t) = selected_plan_id
-fun resolved_plan_id ({resolved_plan_id, ...} : t) = resolved_plan_id
 
 (* The extra outputs of NODE that discovery would find as SML sources (.sml
    or .sig): not in a directory or file it skips, such as a dot-directory. *)
@@ -603,7 +595,6 @@ fun bootstrap_reachable_frontier components analysis lookup nodes roots =
 fun canonical_frame text = Int.toString (size text) ^ ":" ^ text
 fun canonical_fields values = String.concat (map canonical_frame values)
 fun canonical_list tag values = [tag, Int.toString (length values)] @ values
-fun canonical_sort values = sort_pairs String.compare values
 
 fun dependency_reason_text ExtractedLoad = "extracted-load"
   | dependency_reason_text ExtractedHoldepMention = "holdep-mention"
@@ -757,83 +748,6 @@ fun build_resolved_dependency_graph components analysis lookup selected =
      unresolved = unresolved, reverse = reverse}
   end
 
-fun vector_values vector =
-  Vector.foldr (fn ((_, values), acc) => values @ acc) [] vector
-
-fun bound_node_id node =
-  HolbuildHash.string_sha256
-    (canonical_fields
-      ["holbuild-resolved-node-v1", package node,
-       HolbuildSourceIndex.source_id (source_of node)])
-
-type canonical_node_index =
-  {key_index : key_index, bound_ids : string Vector.vector}
-
-fun build_canonical_node_index nodes : canonical_node_index =
-  {key_index = build_key_index nodes,
-   bound_ids = Vector.fromList (map bound_node_id nodes)}
-
-fun canonical_node_for
-      ({key_index, bound_ids} : canonical_node_index) node_key =
-  Vector.sub(bound_ids, indexed_key_id key_index node_key)
-
-fun canonical_node_ids ({bound_ids, ...} : canonical_node_index) =
-  Vector.foldr (op ::) [] bound_ids
-
-fun symbolic_text index (SymbolicDependency {from_node, name, reason}) =
-  canonical_fields
-    [canonical_node_for index from_node, dependency_reason_text reason, name]
-
-fun resolved_edge_text index
-      ({from_node, to_node, symbolic_name, reason} : resolved_dependency_edge) =
-  canonical_fields
-    [canonical_node_for index from_node, canonical_node_for index to_node,
-     dependency_reason_text reason, symbolic_name]
-
-fun external_edge_text index
-      ({from_node, name, kind, reason} : external_dependency) =
-  canonical_fields
-    [canonical_node_for index from_node,
-     case kind of ExternalTheory => "theory" | ExternalLibrary => "library" |
-                  ExternalInput => "input",
-     dependency_reason_text reason, name]
-
-fun unresolved_edge_text index
-      ({from_node, name, reason} : unresolved_dependency) =
-  canonical_fields
-    [canonical_node_for index from_node, dependency_reason_text reason, name]
-
-fun selected_graph_text nodes (graph : resolved_dependency_graph) =
-  let
-    val index = build_canonical_node_index nodes
-  in
-    canonical_fields
-      (["holbuild-selected-dependency-graph-v1"] @
-       canonical_list "nodes" (canonical_sort (canonical_node_ids index)) @
-       canonical_list "symbolic"
-         (canonical_sort (map (symbolic_text index) (vector_values (#symbolic graph)))) @
-       canonical_list "resolved"
-         (canonical_sort (map (resolved_edge_text index) (vector_values (#resolved graph)))) @
-       canonical_list "external"
-         (canonical_sort (map (external_edge_text index) (vector_values (#external graph)))) @
-       canonical_list "unresolved"
-         (canonical_sort (map (unresolved_edge_text index) (vector_values (#unresolved graph)))) @
-       canonical_list "reverse"
-         (canonical_sort (map (resolved_edge_text index) (vector_values (#reverse graph)))))
-  end
-
-fun selected_graph_identity nodes graph =
-  HolbuildHash.string_sha256_large (selected_graph_text nodes graph)
-
-fun selected_plan_text graph_id roots selected =
-  canonical_fields
-    (["holbuild-selected-plan-v1", graph_id] @
-     canonical_list "roots" (map bound_node_id roots) @
-     canonical_list "order" (map bound_node_id selected))
-
-fun selected_plan_identity graph_id roots selected =
-  HolbuildHash.string_sha256 (selected_plan_text graph_id roots selected)
-
 fun reject_graph_unresolved (graph : resolved_dependency_graph) selected =
   let
     fun check node =
@@ -851,7 +765,7 @@ fun reject_graph_unresolved (graph : resolved_dependency_graph) selected =
                          package node ^ ":" ^ relative_path node)
   in List.app check selected end
 
-fun write_test_dependency_graph graph_id plan_id resolved_id (graph : resolved_dependency_graph) =
+fun write_test_dependency_graph (graph : resolved_dependency_graph) =
   if Vector.length (#symbolic graph) = 0 then ()
   else
   case OS.Process.getEnv "HOLBUILD_TEST_RESOLVED_GRAPH" of
@@ -880,9 +794,6 @@ fun write_test_dependency_graph graph_id plan_id resolved_id (graph : resolved_d
           fun unresolved ({from_node, name, reason} : unresolved_dependency) =
             TextIO.output(output, "unresolved " ^ safe from_node ^ " " ^
               dependency_reason_text reason ^ " " ^ name ^ "\n")
-          val _ = TextIO.output(output, "selected-graph-id " ^ graph_id ^ "\n")
-          val _ = TextIO.output(output, "selected-plan-id " ^ plan_id ^ "\n")
-          val _ = TextIO.output(output, "resolved-plan-id " ^ resolved_id ^ "\n")
           val _ = each_vector symbolic (#symbolic graph)
           val _ = each_vector resolved (#resolved graph)
           val _ = each_vector reverse (#reverse graph)
@@ -920,17 +831,12 @@ fun package_tiers graph =
     map (fn (id, name) => (name, tier [] id)) packages
   end
 
-fun assemble {nodes, name_index, roots, selected, analysis, dependency_graph, resolution_context_id,
-              selected_graph_id, selected_plan_id, resolved_plan_id, holdir} : t =
+fun assemble {nodes, name_index, roots, selected, analysis, dependency_graph, holdir} : t =
   let
     val selected_key_index = build_key_index selected
   in
     {universe = nodes, roots = roots, selected = selected, name_index = name_index, analysis = analysis,
      dependency_graph = dependency_graph,
-     resolution_context_id = resolution_context_id,
-     selected_graph_id = selected_graph_id,
-     selected_plan_id = selected_plan_id,
-     resolved_plan_id = resolved_plan_id,
      selected_key_index = selected_key_index,
      selected_node_index = Vector.fromList selected,
      selected_adjacency =
@@ -950,8 +856,6 @@ fun assemble {nodes, name_index, roots, selected, analysis, dependency_graph, re
 
 fun plan_roots components analysis holdir sources roots_of =
   let
-    val resolution_context_id =
-      HolbuildComponentProvider.resolution_context_id components
     val _ = HolbuildDependencies.configure_analyser_for_holdir holdir
     val external_dirs = [normalize_path (Path.concat(holdir, "sigobj"))]
     val nodes = map (make_node (analysis_packages analysis) external_dirs) sources
@@ -966,25 +870,13 @@ fun plan_roots components analysis holdir sources roots_of =
     val selected =
       HolbuildToolchain.time_phase "dependency.toposort"
         (fn () => topo_sort_resolved reachable roots dependency_graph)
-    val selected_graph_id =
-      HolbuildToolchain.time_phase "dependency.graph.identity"
-        (fn () => selected_graph_identity selected dependency_graph)
-    val selected_plan_id =
-      HolbuildToolchain.time_phase "build.plan.identity"
-        (fn () => selected_plan_identity selected_graph_id roots selected)
-    val resolved_plan_id =
-      HolbuildHash.string_sha256
-        (canonical_fields
-          ["holbuild-resolved-plan-v1", resolution_context_id, selected_plan_id])
-    val _ = write_test_dependency_graph selected_graph_id selected_plan_id resolved_plan_id dependency_graph
+    val _ = write_test_dependency_graph dependency_graph
     val _ = reject_graph_unresolved dependency_graph selected
     val _ = reject_source_uses analysis selected
     val _ = validate_extra_output_ownership analysis selected
   in
     assemble {nodes = nodes, name_index = index, roots = roots, selected = selected, analysis = analysis,
-              dependency_graph = dependency_graph, resolution_context_id = resolution_context_id,
-              selected_graph_id = selected_graph_id, selected_plan_id = selected_plan_id,
-              resolved_plan_id = resolved_plan_id, holdir = holdir}
+              dependency_graph = dependency_graph, holdir = holdir}
   end
 
 fun plan_selection components holdir sources selection =
@@ -993,10 +885,9 @@ fun plan_selection components holdir sources selection =
 
 (* The plan an earlier planning run made over the same discovered sources,
    from what the plan record kept: the selection, each selected node's
-   analysis and dependency edges, and the plan's identities.  Nodes are given
+   analysis and dependency edges.  Nodes are given
    by position in SOURCES; EDGES has one entry per selected node, in order. *)
-fun restore {holdir, sources, roots, selected, analysis, edges,
-             resolution_context_id, selected_graph_id, selected_plan_id, resolved_plan_id} =
+fun restore {holdir, sources, roots, selected, analysis, edges} =
   let
     val external_dirs = [normalize_path (Path.concat(holdir, "sigobj"))]
     val universe = Vector.fromList (map (make_node (analysis_packages analysis) external_dirs) sources)
@@ -1029,9 +920,7 @@ fun restore {holdir, sources, roots, selected, analysis, edges,
     assemble {nodes = nodes, name_index = build_name_index nodes,
               roots = map (fn i => Vector.sub(universe, i)) roots,
               selected = selected_nodes, analysis = analysis,
-              dependency_graph = dependency_graph, resolution_context_id = resolution_context_id,
-              selected_graph_id = selected_graph_id, selected_plan_id = selected_plan_id,
-              resolved_plan_id = resolved_plan_id, holdir = holdir}
+              dependency_graph = dependency_graph, holdir = holdir}
   end
 
 fun plan_targets components holdir sources targets =

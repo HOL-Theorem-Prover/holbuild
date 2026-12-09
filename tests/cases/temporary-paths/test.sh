@@ -53,7 +53,6 @@ struct
     fun tmpName () : string = raise Fail "temporary name generation called tmpName"
   end
 end;
-use "sml/core/stat_cache.sml";
 use "sml/cache/fs_cache_backend.sml";
 use "sml/cache/remote_cache.sml";
 use "sml/cache/cache_archive.sml";
@@ -68,7 +67,6 @@ fun check_name label generate = check label (fn () =>
     if OS.FileSys.access (path, []) then raise Fail ("name generation created " ^ path)
     else ()
   end);
-val _ = check_name "stat cache" (fn () => HolbuildStatCache.tmp_path_for "stat");
 val _ = check_name "remote cache" (fn () => HolbuildRemoteCache.temp_path "remote");
 val _ = check_name "archive directory" (fn () => HolbuildCacheArchive.temp_dir_near "archive");
 val _ = check_name "archive file" (fn () => HolbuildCacheArchive.temp_file_near "archive");

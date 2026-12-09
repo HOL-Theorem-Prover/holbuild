@@ -10,21 +10,7 @@ type project_components =
     preparation : HolbuildPackagePrepare.t,
     graph : HolbuildProjectGraph.t,
     instances : HolbuildPackageComponent.instance list,
-    sources : HolbuildSourceIndex.t,
-    resolution_context_id : string }
-
-fun frame text = Int.toString (size text) ^ ":" ^ text
-fun framed fields = String.concat (map frame fields)
-fun list_fields tag values = [tag, Int.toString (length values)] @ values
-fun insert_string value values =
-  case values of
-      [] => [value]
-    | existing :: rest =>
-        if String.compare(value, existing) = LESS then value :: values
-        else existing :: insert_string value rest
-fun sort_strings values =
-  List.foldl (fn (value, sorted) => insert_string value sorted) [] values
-fun hash fields = HolbuildHash.string_sha256 (framed fields)
+    sources : HolbuildSourceIndex.t }
 
 fun inventory_named inventories name =
   List.find
@@ -53,48 +39,6 @@ fun live_instance inventories sources package =
      sources = sources_for sources package}
   end
 
-fun edge_text ({declaring_package, dependency_name, dependency_package} :
-                HolbuildProjectGraph.edge) =
-  framed [declaring_package, dependency_name, dependency_package]
-
-fun resolution_context_text graph instances =
-  let
-    val bindings =
-      sort_strings
-        (map (fn instance =>
-          framed
-            [HolbuildProject.package_identity
-               (HolbuildPackageComponent.package_of instance),
-             HolbuildPackageComponent.id
-               (HolbuildPackageComponent.component_of instance)]) instances)
-    val edges = sort_strings (map edge_text (HolbuildProjectGraph.edges graph))
-  in
-    framed
-      (["holbuild-resolution-context-v2", HolbuildProjectGraph.root graph,
-        HolbuildProjectGraph.hol graph] @
-       list_fields "bindings" bindings @ list_fields "edges" edges)
-  end
-
-fun context_id graph instances =
-  HolbuildHash.string_sha256 (resolution_context_text graph instances)
-
-fun write_test_components instances resolution_context_id =
-  case OS.Process.getEnv "HOLBUILD_TEST_PACKAGE_COMPONENTS" of
-      NONE => ()
-    | SOME path =>
-        let
-          val output = TextIO.openOut path
-          fun write_instance instance =
-            TextIO.output
-              (output,
-               HolbuildProject.package_name
-                 (HolbuildPackageComponent.package_of instance) ^ " " ^
-               HolbuildPackageComponent.id
-                 (HolbuildPackageComponent.component_of instance) ^ "\n")
-          val _ = List.app write_instance instances
-          val _ = TextIO.output(output, "context " ^ resolution_context_id ^ "\n")
-        in TextIO.closeOut output end
-
 fun load LiveProvider {preparation, discovery} : project_components =
   let
     val graph = HolbuildPackagePrepare.graph preparation
@@ -102,20 +46,16 @@ fun load LiveProvider {preparation, discovery} : project_components =
     val sources = HolbuildSourceIndex.sources_of discovery
     val instances =
       map (live_instance inventories sources) (HolbuildProjectGraph.packages graph)
-    val resolution_context_id = context_id graph instances
-    val _ = write_test_components instances resolution_context_id
   in
     {provider = LiveProvider,
      preparation = preparation,
      graph = graph,
      instances = instances,
-     sources = sources,
-     resolution_context_id = resolution_context_id}
+     sources = sources}
   end
 
 type node_analysis =
-  {node_id : string,
-   source_hash : string,
+  {source_hash : string,
    symbolic_dependencies : HolbuildDependencies.t}
 
 (* RESTORED: the analysis is the plan record's. *)
@@ -135,8 +75,6 @@ fun new_analysis_state components : analysis_state =
 
 fun lookup key entries = Binarymap.peek(entries, key)
 
-(* A package's file names one source, whose node identity sources the plan
-   record restores do not keep. *)
 fun analysis_key (source : HolbuildSourceIndex.source) =
   #package source ^ "\000" ^ #relative_path source
 
@@ -149,7 +87,7 @@ fun restored_analysis_state preparation entries : analysis_state =
       in
         (Binarymap.insert(hashes, key, hash),
          Binarymap.insert(analyses, key,
-           {node_id = HolbuildSourceIndex.source_id source, source_hash = hash,
+           {source_hash = hash,
             symbolic_dependencies = deps}))
       end
     val (hashes, analyses) =
@@ -220,7 +158,6 @@ fun source_hash (state as {hashes, ...} : analysis_state) source =
 fun analyse state {source, cache_path} : node_analysis =
   case #provider (state : analysis_state) of LiveProvider =>
   let
-    val id = HolbuildSourceIndex.source_id source
     val key = analysis_key source
   in
     case lookup key (!(#analyses (state : analysis_state))) of
@@ -235,7 +172,7 @@ fun analyse state {source, cache_path} : node_analysis =
                    source_path = #source_path (source : HolbuildSourceIndex.source),
                    source_hash = source_hash})
             val analysis =
-              {node_id = id, source_hash = source_hash,
+              {source_hash = source_hash,
                symbolic_dependencies = symbolic_dependencies}
           in
             #analyses state := Binarymap.insert(!(#analyses state), key, analysis);
@@ -271,8 +208,7 @@ fun prefetch (state as {hashes, analyses, ...} : analysis_state) requests =
         (fn () => HolbuildDependencies.prefetch_cached_with_hash (map request fresh))
     fun record ({source, ...}, SOME deps) =
           analyses := Binarymap.insert(!analyses, analysis_key source,
-                        {node_id = HolbuildSourceIndex.source_id source,
-                         source_hash = source_hash state source,
+                        {source_hash = source_hash state source,
                          symbolic_dependencies = deps})
       | record (_, NONE) = ()
   in
@@ -286,16 +222,16 @@ fun provider ({provider, ...} : project_components) = provider
 fun component_symbolic_facts ({instances, ...} : project_components) source =
   let
     val package_name = #package (source : HolbuildSourceIndex.source)
-    val node_id = HolbuildSourceIndex.source_id source
+    val relative_path = #relative_path source
     fun matching_instance instance =
       HolbuildProject.package_name (HolbuildPackageComponent.package_of instance) =
       package_name
     fun matching_fact fact =
       case fact of
           HolbuildPackageComponent.LogicalReference {from_node, ...} =>
-            from_node = node_id
+            from_node = relative_path
         | HolbuildPackageComponent.InputReference {from_node, ...} =>
-            from_node = node_id
+            from_node = relative_path
   in
     case List.find matching_instance instances of
         NONE => raise Error ("component instance is missing for package " ^ package_name)
@@ -307,7 +243,5 @@ fun component_symbolic_facts ({instances, ...} : project_components) source =
 fun sources ({sources, ...} : project_components) = sources
 fun instances ({instances, ...} : project_components) = instances
 fun graph ({graph, ...} : project_components) = graph
-fun resolution_context_id ({resolution_context_id, ...} : project_components) =
-  resolution_context_id
 
 end
