@@ -182,7 +182,7 @@ class PendingStart:
             while process.poll() is None:
                 for path in directory.glob("lease-*"):
                     try:
-                        pid = int(path.name.split("-")[1])
+                        pid = int(path.name.split("-")[1], 16)
                         if os.getsid(pid) == process.pid and any(_held_charges(iter((path,)))):
                             return
                     except (ProcessLookupError, ValueError):

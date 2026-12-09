@@ -326,6 +326,61 @@ def running_worker(tmp_path: Path, server: Server, drain: str, *extra: str) -> I
                 lifecycle.stop_group(process)
 
 
+def test_check_worker_waits_for_starting_charges_before_claiming(
+    host: Host, tmp_path: Path, server: Server, logs: tuple[Path, Path],
+) -> None:
+    stage_release(tmp_path, server, "1.2.3")
+    host.lease(3 * GIB, age_s=0)
+    host.available(8192 << 20)
+    server.next_claim = claim()
+    with running_worker(
+        tmp_path, server, "5", "--checks-only", "--host-workers", "16", "--cooperate-dir", str(host.dir),
+    ) as process:
+        deadline = time.monotonic() + 5
+        while not server.reports and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert server.reports, (tmp_path / "worker.log").read_text()
+        assert not server.claims
+        assert not logs[1].exists()
+        host.available(9216 << 20)
+        wait_for_file(logs[1])
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
+    assert len(server.claims) == 1
+    assert parse_result(server.completed[0]).status == "built"
+
+
+@pytest.mark.parametrize(("mib", "starting", "refusal"), [
+    (6143, False, "under_floor"),
+    (6144, False, None),
+    (8192, True, "starting_charges"),
+    (9216, True, None),
+])
+def test_check_worker_rechecks_memory_on_a_held_lease(
+    host: Host, tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    mib: int, starting: bool, refusal: str | None,
+) -> None:
+    stage_release(tmp_path, server, "1.2.3")
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+    host.available(mib << 20)
+    if starting:
+        host.lease(3 * GIB, age_s=0)
+    args = worker_args(
+        tmp_path, server, "--checks-only", "--host-workers", "16", "--cooperate-dir", str(host.dir),
+    )
+    run_one(
+        Coordinator(server.url, "w"), args, releases(tmp_path, server),
+        Protection(None, None), claim(), Phases(),
+    )
+    reported, = map(parse_result, server.completed)
+    assert logs[1].exists() == (refusal is None)
+    if refusal is None:
+        assert reported.status == "built"
+    else:
+        assert reported.failure == "memory_refused"
+        assert reported.detail == refusal
+
+
 # What the worker reports of an action it stopped at its drain deadline.
 DRAINED = failed_record(SPEC, "unavailable", "the worker's drain deadline passed before exec-action finished")
 

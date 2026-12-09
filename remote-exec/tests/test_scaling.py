@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from remote_exec import app as app_module
 from remote_exec import coordinator as coordinator_module
 from remote_exec.coordinator import hosts as hosts_module
+from remote_exec.coordinator.locality import theory_key
 from remote_exec.coordinator import (
     Coordinator,
     HostReport,
@@ -33,6 +34,7 @@ from helpers import (
     FakeCache,
     Settled,
     ac_key,
+    backdate_leases,
     claim,
     complete,
     input_key,
@@ -40,8 +42,10 @@ from helpers import (
     post_claim,
     published,
     result,
+    sql_listener,
     submit,
     submit_as,
+    wait_until,
 )
 
 
@@ -1007,7 +1011,7 @@ async def test_recheck_turnaround_hold_at_production_timer(
         await asyncio.gather(away_claim, return_exceptions=True)
 
 
-async def test_idle_check_workers_and_their_quarantine_leave_scale_calls_unchanged(
+async def test_running_checks_and_restart_leave_the_ordinary_fleet_view_unchanged(
     coordinator: Coordinator, cache: FakeCache, tmp_path: Path,
 ) -> None:
     from uuid import uuid4
@@ -1034,20 +1038,57 @@ async def test_idle_check_workers_and_their_quarantine_leave_scale_calls_unchang
             if checks:
                 for i in range(4):
                     scaled.report_worker("home", f"check-{i}", ["high", "standard"], kind="check", host_workers=16)
+            await submit(http, ["filling"], probe="false")
+            await fleet.run("home", "ordinary")
+            scaled.report_worker("home", "idle", ["high", "standard"])
             await submit_as(http, "edit", "again")
-            await scaled.scale()
             if checks:
-                bad = Result("unused", None, "failed", "internal", None, None, None)
+                edit = await claim(http, worker="check-0", kind="check", host={"id": "home"}, host_workers=16)
+                assert edit["last_host"]
+            else:
+                edit = await claim(http, worker="untracked")
+            assert edit["theory"] == "pkg:again"
+            assert scaled._burst_ranks(scaled.clock()) == {"home": 0}
+            assert scaled._kept_hosts(1) == {"home"}
+            assert scaled.hosts.live_burst_slots(scaled.clock(), set(), scaled.clock) == 1
+            assert scaled.hosts.quarantined_workers(scaled.clock) == (0, 0)
+            assert await fleet.desired() == 2
+            bad = Result("unused", None, "failed", "internal", None, None, None)
+            for _ in range(hosts_module.QUARANTINE_FAILURES):
+                scaled.hosts.record_result("home", uuid4(), bad, scaled.clock, kind="ordinary")
+            assert scaled.hosts.quarantined_workers(scaled.clock) == (0, 1)
+            cache.keys.add(ac_key("edit"))
+            assert (await complete(http, edit["attempt_token"], result("edit", "built", checkpoint_target="true"))).is_success
+            assert scaled.hosts.quarantined_workers(scaled.clock) == (0, 1)
+            # A second repeat is leased through the replacement coordinator's startup.
+            await submit_as(http, "final", "again")
+            if checks:
+                final = await claim(http, worker="check-1", kind="check", host={"id": "home"}, host_workers=16)
                 for _ in range(hosts_module.QUARANTINE_FAILURES):
                     scaled.hosts.record_result("home", uuid4(), bad, scaled.clock, kind="check")
-                scaled.report_worker("home", "check-0", ["high", "standard"], kind="check", draining=True)
-            await fleet.run("home", "ordinary")
-            _, edit, _ = fleet.leases.pop("ordinary")
-            cache.keys.add(ac_key("edit"))
-            assert (await complete(http, edit, result("edit", "built"))).is_success
+                assert scaled.hosts.quarantined_workers(scaled.clock) == (0, 1)
+            else:
+                final = await claim(http, worker="untracked")
+            assert final["theory"] == "pkg:again"
+
+            restarted = Coordinator(scaled.engine, scaled.cache, scaled.settings)
+            restarted.clock = scaled.clock
+            await restarted.record_startup()
+            restarted.report_worker("home", "ordinary", ["high", "standard"])
+            restarted.report_host(make_host_report("home"))
+            assert restarted._burst_ranks(restarted.clock()) == {"home": 0}
+            assert restarted.hosts.live_burst_slots(restarted.clock(), set(), restarted.clock) == 0
+            assert restarted.hosts.quarantined_workers(restarted.clock) == (0, 0)
+            await restarted.scale()
+            transport = Settled(app_module.create_app(restarted, restarted.settings), restarted)
+            async with httpx.AsyncClient(transport=transport, base_url="http://coordinator.test") as after:
+                _, filling, _ = fleet.leases.pop("ordinary")
+                for key, token in (("final", final["attempt_token"]), ("filling", filling)):
+                    cache.keys.add(ac_key(key))
+                    assert (await complete(after, token, result(key, "built"))).is_success
             for second in (59, 60, 179, 180):
                 fleet.at(second)
-                await scaled.scale()
+                await restarted.scale()
         return calls.read_text().split()
 
     plain = await scale_trace(False)
@@ -1093,14 +1134,127 @@ async def test_released_recheck_returns_to_its_saver_when_it_recovers(
     assert edited["theory"] == "pkg:seed" and edited["last_host"]
 
 
+@pytest.mark.parametrize("work", ["build", "run", "ahead"])
 async def test_ordinary_grants_share_one_last_place_at_base(
+    http: httpx.AsyncClient, coordinator: Coordinator, work: str,
+) -> None:
+    home = asdict(make_host_report("home"))
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=1)
+    if work == "ahead":
+        await submit(http, ["parent", "a", "b"], [("a", "parent"), ("b", "parent")], speculative_loading="2")
+        parent = await claim(http)
+        assert parent["theory"] == "pkg:parent"
+    else:
+        await submit(http, ["a", "b"], **{"class": work, "probe": "false"})
+    first, = [
+        lease for lease in await asyncio.gather(
+            claim(http, worker="first", host=home, ahead=work == "ahead"),
+            claim(http, worker="second", host=home, ahead=work == "ahead"),
+        ) if lease is not None
+    ]
+    assert bool(first["ahead_parents"]) == (work == "ahead")
+
+
+async def test_check_grants_share_the_last_place_with_restored_children(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    home = asdict(make_host_report("home"))
+    check_fields = {"host": {"id": "home"}, "kind": "check", "host_workers": 16}
+    for i in range(5):
+        seed = f"seed-{i}"
+        await submit_as(http, seed, seed)
+        source = await claim(http, worker="ordinary", host=home)
+        cache.keys.add(ac_key(seed))
+        assert (await complete(http, source["attempt_token"], result(seed, "built", checkpoint_target="true"))).is_success
+    await submit(http, [f"child-{i}" for i in range(14)], probe="false")
+    for i in range(13):
+        assert await claim(http, worker=f"ordinary-{i}", host=home) is not None
+    for i in range(3):
+        coordinator.report_worker("home", f"check-{i}", ["standard"], kind="check", host_workers=16)
+        await submit_as(http, f"edit-{i}", f"seed-{i}")
+        leased = await claim(http, worker=f"check-{i}", **check_fields)
+        assert leased["theory"] == f"pkg:seed-{i}" and leased["last_host"]
+    assert await claim(http, worker="ordinary-idle", host=home) is None
+
+    restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    restarted.clock = coordinator.clock
+    await restarted.record_startup()
+    for i in (3, 4):
+        key = theory_key(f"pkg:seed-{i}", None)
+        restarted.locality_index.ran_on("home", key)
+        restarted.locality_index.remember_saver("home", key)
+    transport = Settled(app_module.create_app(restarted, restarted.settings), restarted)
+    async with httpx.AsyncClient(transport=transport, base_url="http://coordinator.test") as after:
+        assert await claim(after, worker="ordinary-idle", host=home) is None
+        for i in (3, 4):
+            restarted.report_worker("home", f"check-{i}", ["standard"], kind="check", host_workers=16)
+            await submit_as(after, f"edit-{i}", f"seed-{i}")
+        claimed = await asyncio.gather(
+            claim(after, worker="check-3", **check_fields),
+            claim(after, worker="check-4", **check_fields),
+        )
+        parked = asyncio.create_task(claim(after, worker="ordinary-idle", host=home, wait_s=10))
+        try:
+            await wait_until(lambda: any(w.worker == "ordinary-idle" for w in restarted.claim_waiters), 2)
+            await submit_as(after, "away-work", "away-work", priority=1)
+            elsewhere = await claim(after, worker="elsewhere", host=asdict(make_host_report("away", rank=2)))
+            assert elsewhere["theory"] == "pkg:away-work"
+        finally:
+            parked.cancel()
+            await asyncio.gather(parked, return_exceptions=True)
+    picked, = (lease for lease in claimed if lease is not None)
+    assert picked["theory"] in ("pkg:seed-3", "pkg:seed-4")
+    assert picked["last_host"]
+
+
+async def test_a_rolled_back_grant_frees_its_last_place(
     http: httpx.AsyncClient, coordinator: Coordinator,
 ) -> None:
     home = asdict(make_host_report("home"))
     coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=1)
-    await submit(http, ["a", "b"], probe="false")
-    claimed = await asyncio.gather(
-        claim(http, worker="first", host=home),
-        claim(http, worker="second", host=home),
-    )
-    assert sum(lease is not None for lease in claimed) == 1
+    await submit(http, ["only-child"], probe="false")
+
+    def fail_insert(_conn, _cursor, statement, _parameters, _context, _executemany) -> None:
+        if "INSERT INTO attempts" in statement:
+            raise RuntimeError("fail before grant commit")
+
+    with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", fail_insert):
+        with pytest.raises(RuntimeError, match="fail before grant commit"):
+            await claim(http, worker="aborted", host=home)
+    picked = await claim(http, worker="next", host=home)
+    assert picked["theory"] == "pkg:only-child"
+
+
+@pytest.mark.parametrize(("work", "expires"), [("high", True), ("run", False)])
+async def test_freed_room_wakes_a_claim_for_other_work(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, work: str, expires: bool,
+) -> None:
+    home = asdict(make_host_report("home"))
+    coordinator.report_worker("home", "check", ["high", "standard"], kind="check", host_workers=1)
+    await submit(http, ["filling"], probe="false")
+    filling = await claim(http, worker="filling", host=home)
+    if work == "run":
+        await submit_as(http, "next", "next", action_class="run")
+    else:
+        async with coordinator.engine.begin() as conn:
+            await conn.execute(sa.text(
+                "INSERT INTO peak_hints (package, theory, profile, peak_rss_mb) "
+                "VALUES ('pkg', 'next', 'default', :peak)"
+            ), {"peak": coordinator.settings.standard_tier_mb + 1})
+        await submit(http, ["next"], probe="false")
+    await coordinator.queue()
+    parked = asyncio.create_task(claim(
+        http, tier="high" if work == "high" else "standard", worker="parked", host=home, wait_s=10,
+    ))
+    try:
+        await wait_until(lambda: any(w.worker == "parked" for w in coordinator.claim_waiters), 2)
+        if expires:
+            await backdate_leases(coordinator.engine, "filling")
+            await coordinator.expire_leases()
+        else:
+            cache.keys.add(ac_key("filling"))
+            assert (await complete(http, filling["attempt_token"], result("filling", "built"))).is_success
+        assert (await asyncio.wait_for(parked, 2))["theory"] == "pkg:next"
+    finally:
+        parked.cancel()
+        await asyncio.gather(parked, return_exceptions=True)

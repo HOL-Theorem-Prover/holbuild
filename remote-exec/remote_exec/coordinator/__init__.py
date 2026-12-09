@@ -289,7 +289,7 @@ class Wake(NamedTuple):
 class ClaimWaiter(NamedTuple):
     tiers: list[str]
     rank: ClaimRank
-    wake: asyncio.Future[Wake]
+    wake: asyncio.Future[Wake | None]
     ahead: bool
     worker: str = ""
     kind: WorkerKind = "ordinary"
@@ -607,7 +607,7 @@ class Coordinator:
         """Lease work or poll until the deadline, including work another replica released."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait_s
-        woken: asyncio.Future[Wake] | None = loop.create_future()
+        woken: asyncio.Future[Wake | None] | None = loop.create_future()
 
         # Keep the host's slot on the scale-in line during both attempts and waits.
         reading = records.ClaimReading(host_id, host_rank, tiers, arrived or self.clock(), claim_mem_available)
@@ -2164,11 +2164,27 @@ class Coordinator:
         else:
             self._wake_claim(row.tier, batch_id=batch_id, theory=theory, ready=ready)
 
-    def _wake_freed_room(self, host: str, tiers: list[str]) -> None:
-        if self.hosts.has_room(host, "ordinary", self.clock()):
-            for tier in tiers:
-                if self.claimable.get(tier, 0) > 0:
-                    self._wake_claim(tier, new_ready=False)
+    def _wake_freed_room(self, host: str | None) -> None:
+        if (
+            host is None or host not in self.hosts.host_bases
+            or not self.hosts.has_room(host, "ordinary", self.clock())
+            or self.hosts.quarantine(host, self.clock) is not None
+        ):
+            return
+        self.made_ready += 1
+        repolled: set[tuple[tuple[str, ...], bool]] = set()
+        for waiter in self.claim_waiters[:]:
+            if (
+                waiter.kind != "ordinary" or waiter.rank.host_id != host or waiter.wake.done()
+                or self.hosts.draining(host, waiter.worker)
+            ):
+                continue
+            profile = (tuple(waiter.tiers), waiter.ahead)
+            if profile not in repolled:
+                # Recheck all the worker's tiers without giving it a build wake's priority.
+                waiter.wake.set_result(None)
+                self.claim_waiters.remove(waiter)
+                repolled.add(profile)
 
     def _forget_check_batch(self, batch_id: UUID) -> None:
         for check in list(self.holds.checks.values()):
@@ -2343,10 +2359,12 @@ class Coordinator:
     def _build_leases(self, tier: str) -> int:
         return self.leased["high"] if tier == "high" else self.leased.total()
 
-    def _pass_wake(self, woken: asyncio.Future[Wake]) -> None:
+    def _pass_wake(self, woken: asyncio.Future[Wake | None]) -> None:
         """Hand the wake of a claim leaving without trying, if it got one, to the next claim it was for."""
         if woken.done() and not woken.cancelled():
             wake = woken.result()
+            if wake is None:
+                return
             if wake.check is not None:
                 if wake.check.key in self.holds.checks:
                     self._wake_check(wake.check, new_ready=False)
@@ -2752,8 +2770,8 @@ class Coordinator:
                 build=action.action_class == "build",
             )
         self._refresh_check_wakes()
-        if leased is not None and leased.host in self.hosts.host_bases:
-            self._wake_freed_room(leased.host, leased.tiers)
+        if origin is not None:
+            self._wake_freed_room(origin.host)
         self._batch_changed(batch_id)
         self.request_release(batch_id)
         if unblocked:
@@ -3060,6 +3078,8 @@ class Coordinator:
                 await conn.commit()
                 self._forget_lease(token)
                 self._refresh_check_wakes()
+                if placement is not None:
+                    self._wake_freed_room(placement.host)
                 return
             left_state = "waiting"
             counted: records.Counted = "attempt"
@@ -3120,10 +3140,10 @@ class Coordinator:
         self._forget_lease(token)
         # After the commit, so the claims woken see the slots of the cap this freed.
         self._refresh_check_wakes()
-        if placement is not None and placement.host in self.hosts.host_bases:
-            self._wake_freed_room(placement.host, [action.tier])
         if action.action_class == "run":
             self._runs_changed()
+        if placement is not None:
+            self._wake_freed_room(placement.host)
         if ahead_freed:
             self._ahead_changed()
         self._wake_peers(await self._peers(batch_id, action))

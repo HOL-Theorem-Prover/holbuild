@@ -307,6 +307,42 @@ def test_worker_ignores_a_stale_pending_start_file(tmp_path, monkeypatch) -> Non
         pending.close()
 
 
+@pytest.mark.parametrize("lease_appears", [True, False])
+def test_pending_start_hands_off_to_the_child_session(host: Host, lease_appears: bool) -> None:
+    start = telemetry_module.CheckMemory(str(host.dir)).reserve()
+    assert start.refusal is None and start.path is not None
+    script = """
+import fcntl
+import os
+from pathlib import Path
+import sys
+
+if sys.argv[2] == "True":
+    with (Path(sys.argv[1]) / f"lease-{os.getpid():X}-0").open("w") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        lease.write(str(3072 << 20))
+        lease.flush()
+        sys.stdin.read()
+"""
+    pending_path = start.path
+    with subprocess.Popen(
+        [sys.executable, "-c", script, str(host.dir), str(lease_appears)],
+        stdin=subprocess.PIPE, start_new_session=True,
+    ) as child:
+        try:
+            start.track(child)
+            deadline = time.monotonic() + 2
+            while pending_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert not pending_path.exists()
+            if lease_appears:
+                assert child.poll() is None
+                assert telemetry_module.HostMemory.read(str(host.dir)).leases == 1
+        finally:
+            assert child.stdin is not None
+            child.stdin.close()
+
+
 def test_siblings_set_the_shared_budget_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from remote_exec.worker.telemetry import CheckMemory
 

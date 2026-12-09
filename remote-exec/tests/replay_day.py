@@ -46,7 +46,6 @@ class Submission:
     actions: dict[str, ActionRow] = field(default_factory=dict)
     edges: set[tuple[str, str]] = field(default_factory=set)
     retiered: set[str] = field(default_factory=set)
-    added_edges: dict[str, str] = field(default_factory=dict)
 
     def batch(self) -> Batch:
         return Batch(
@@ -109,6 +108,8 @@ class Day:
         self.status_changes = {(span.worker.worker, span.at) for span in self.presence}
         self.evictions: dict[UUID, list[timedelta]] = {}
         self.recorded_evictions: list[tuple[str, datetime, datetime | None]] = []
+        self.added_parents: dict[UUID, str] = {}
+        self.cached_before_start: dict[str, datetime] = {}
         self._index_submissions()
         self._index_hosts()
         self._index_cache()
@@ -120,6 +121,10 @@ class Day:
             return cls([parse.validate_json(line) for line in stream if line.strip()], since, until)
 
     def _index_submissions(self) -> None:
+        missing_attempts: defaultdict[tuple[UUID, str], list[AttemptRow]] = defaultdict(list)
+        for attempt in self.attempts:
+            if attempt.outcome == "input-missing" and attempt.ended_at is not None:
+                missing_attempts[attempt.batch_id, attempt.action_key].append(attempt)
         for row in self.rows:
             if isinstance(row, ActionRow):
                 self.batches[row.batch_id].actions[row.input_key] = row
@@ -132,7 +137,10 @@ class Day:
                     batch.retiered.add(row.action_key)
                 elif row.kind == "edge_added" and row.parent_key is not None:
                     batch.edges.discard((row.action_key, row.parent_key))
-                    batch.added_edges[row.action_key] = row.parent_key
+                    attempts = missing_attempts[row.batch_id, row.action_key]
+                    index = bisect_right(attempts, row.at, key=lambda attempt: attempt.leased_at) - 1
+                    if index >= 0 and (ended := attempts[index].ended_at) is not None and row.at <= ended:
+                        self.added_parents[attempts[index].attempt_token] = row.parent_key
 
     def _index_hosts(self) -> None:
         sizes: defaultdict[str, list[int]] = defaultdict(list)
@@ -195,6 +203,10 @@ class Day:
                 built[ac].append(attempt)
         for attempts in built.values():
             attempts.sort(key=lambda row: row.ended_at)
+        for ac, attempts in built.items():
+            index = bisect_right(attempts, self.since, key=lambda row: row.ended_at)
+            if index and (ended := attempts[index - 1].ended_at) is not None:
+                self.cached_before_start[ac] = ended
         for event in self.rows:
             if isinstance(event, ActionEventRow) and event.kind == "requeued":
                 ac = self.batches[event.batch_id].actions[event.action_key].ac_key
@@ -219,6 +231,8 @@ class AttemptPlan:
         self.same_input: dict[tuple[str, str], AttemptRow] = {}
         self.batches = day.batches
         for row in day.attempts:
+            if row.leased_at <= day.since:
+                continue
             key = row.batch_id, row.action_key
             self.per_action[key].append(row)
             self.last[key] = row
