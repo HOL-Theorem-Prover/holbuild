@@ -36,10 +36,7 @@ type source =
 
 type package_inventory =
   { package_name : string,
-    nodes : source_node list,
-    by_relative_path : (string * source_node) list,
-    generated_outputs : (string * source_node) list,
-    extra_inputs : (string * source_node) list }
+    nodes : source_node list }
 
 type t = source list
 
@@ -703,20 +700,8 @@ fun discover_package scans package =
   end
 
 fun package_inventory package sources : package_inventory =
-  let
-    val nodes = map (fn (source : source) => #node source) sources
-    fun is_generated (node : source_node) = #origin node = GeneratedSource
-    fun node_extra_inputs (node : source_node) =
-      map (fn HolbuildProject.ExtraInput {path} => (path, node))
-        (HolbuildProject.action_extra_inputs (#policy node))
-  in
-    {package_name = HolbuildProject.package_name package,
-     nodes = nodes,
-     by_relative_path = map (fn node => (#relative_path node, node)) nodes,
-     generated_outputs =
-       map (fn node => (#relative_path node, node)) (List.filter is_generated nodes),
-     extra_inputs = List.concat (map node_extra_inputs nodes)}
-  end
+  {package_name = HolbuildProject.package_name package,
+   nodes = map (fn (source : source) => #node source) sources}
 
 fun restored_discovery packages sources : discovery =
   {inventories =

@@ -1077,7 +1077,7 @@ fun output_hash_line path hash = "output-sha256=" ^ path ^ " " ^ hash
 fun output_hash_lines_for_paths paths =
   (* Remapped artifacts can be replaced independently of their canonical
      counterparts. Hash each emitted path rather than trusting their link. *)
-  map (fn path => output_hash_line path (Storage.file_hash path))
+  map (fn path => output_hash_line path (HolbuildHash.file_sha256 path))
       (paths @ map Base.hfs_remapped_path paths)
 
 fun output_hash_lines checkpoint_policy plan node =
@@ -1089,7 +1089,7 @@ fun output_hash_lines checkpoint_policy plan node =
     output_hash_lines_for_paths (#objects artifacts) @
     output_hash_lines_for_paths data_paths @
     output_hash_lines_for_paths (trace_paths checkpoint_policy data_paths) @
-    map (fn path => output_hash_line path (Storage.file_hash path))
+    map (fn path => output_hash_line path (HolbuildHash.file_sha256 path))
         (Base.source_extra_output_paths plan node)
   end
 
