@@ -5,7 +5,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
+import asyncpg
 import httpx
 import pytest
 from pydantic import ValidationError
@@ -15,6 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from remote_exec import app as app_module
 from remote_exec import coordinator as coordinator_module
 from remote_exec.coordinator import hosts as hosts_module
+from remote_exec.coordinator import records
+from remote_exec.coordinator import sql
 from remote_exec.coordinator.locality import theory_key
 from remote_exec.coordinator import (
     Coordinator,
@@ -42,6 +46,7 @@ from helpers import (
     post_claim,
     published,
     result,
+    spec,
     sql_listener,
     submit,
     submit_as,
@@ -954,8 +959,6 @@ async def test_memory_refusal_skips_a_parked_sibling_even_after_room_frees(
 def test_room_counts_pending_checks_and_uses_independent_limits(
     n: int | None, headroom: tuple[int, ...],
 ) -> None:
-    from uuid import uuid4
-
     from remote_exec.coordinator.hosts import HostLease, HostTracker
 
     for base, extra in zip((16, 32, 48, 65), headroom, strict=True):
@@ -997,6 +1000,9 @@ async def test_recheck_turnaround_hold_at_production_timer(
         await wait_until(lambda: any(w.worker == "away" for w in coordinator.claim_waiters), 2)
         start = asyncio.get_running_loop().time()
         await submit_as(http, "again", "repeat")
+        status = await coordinator.queue()
+        assert status.counts.ready_standard == 1
+        assert coordinator.ready_builds == 0
         await asyncio.sleep(0.3)
         assert not away_claim.done()
         if polls_again:
@@ -1004,18 +1010,246 @@ async def test_recheck_turnaround_hold_at_production_timer(
             assert picked is not None and picked["last_host"]
             assert not away_claim.done()
         else:
-            assert (await away_claim)["theory"] == "pkg:repeat"
+            picked = await away_claim
+            assert picked["theory"] == "pkg:repeat"
             assert asyncio.get_running_loop().time() - start >= 0.5
+            assert (await coordinator.check_summary(datetime.now(UTC) - timedelta(minutes=1), datetime.now(UTC))).dispatch[
+                "target_not_waiting"
+            ] == 1
     finally:
         away_claim.cancel()
         await asyncio.gather(away_claim, return_exceptions=True)
 
 
+async def save_repeat(
+    http: httpx.AsyncClient, cache: FakeCache, *, pending: bool = False,
+) -> str:
+    await submit_as(http, "seed", "repeat")
+    source = await claim(http, worker="home-ordinary", host=asdict(make_host_report("home")))
+    token = source["attempt_token"]
+    if pending:
+        record = result("seed", "failed", "proof", checkpoint_target="true", publication="pending")
+    else:
+        cache.keys.add(ac_key("seed"))
+        record = result("seed", "built", checkpoint_target="true")
+    assert (await complete(http, token, record)).is_success
+    return token
+
+
+@pytest.mark.parametrize(("state", "outcome"), [
+    ("draining", "target_down"), ("quarantined", "target_down"), ("lapsed", "target_down"),
+    ("no_check_worker", "no_check_worker"), ("old_report", "target_short"), ("low_memory", "target_short"),
+    ("ordinary_short", "on_target"),
+])
+async def test_recheck_dispatch_uses_the_savers_current_state(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, state: str, outcome: str,
+) -> None:
+    since = datetime.now(UTC)
+    await save_repeat(http, cache)
+    coordinator.report_worker("away", "other-check", ["standard"], kind="check", host_workers=16)
+    if state != "no_check_worker":
+        coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    if state == "draining":
+        coordinator.report_worker("home", "home-ordinary", ["standard"], draining=True)
+        coordinator.report_worker("home", "check", ["standard"], kind="check", draining=True)
+    elif state == "quarantined":
+        coordinator.report_host(make_host_report("home", disk_free=DISK_FLOOR - 1))
+    elif state in ("old_report", "lapsed"):
+        offset = timedelta(seconds=120 if state == "old_report" else 16)
+        coordinator.clock = lambda: datetime.now(UTC) + offset
+        if state == "old_report":
+            coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    elif state == "low_memory":
+        coordinator.report_host(make_host_report("home", mem_available=(6144 - 1) << 20))
+    elif state == "ordinary_short":
+        coordinator.report_host(make_host_report("home", memory_short=True, mem_available=18 << 30))
+    await submit_as(http, "edit", "repeat")
+    if state == "ordinary_short":
+        picked = await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=16)
+    else:
+        picked = await claim(http, worker="away", host=asdict(make_host_report("away")))
+    assert picked["theory"] == "pkg:repeat"
+    observed = await coordinator.check_summary(since, datetime.now(UTC))
+    assert observed.dispatch[outcome] == 1
+
+
+async def test_check_worker_cannot_claim_other_work(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    await save_repeat(http, cache)
+    await submit(http, ["parent", "ahead"], [("ahead", "parent")], speculative_loading="2", probe="false")
+    assert (await claim(http))["theory"] == "pkg:parent"
+    await submit(http, ["batch"], probe="false")
+    await submit_as(http, "run", "run", action_class="run")
+    await submit_as(http, "first", "first")
+    await submit_as(http, "repeat-edit", "repeat")
+    coordinator.report_host(make_host_report("away"))
+    assert await claim(
+        http, worker="away-check", host={"id": "away"}, kind="check", host_workers=16, ahead=True,
+    ) is None
+
+
+async def test_a_recheck_first_seen_after_point_four_seconds_keeps_only_the_time_left(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    await save_repeat(http, cache)
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    batch = await submit_as(http, "edit", "repeat")
+    async with coordinator.engine.connect() as conn:
+        ready = await conn.scalar(sa.select(records.action_ready).where(records.action_batch == batch))
+    for milliseconds in (400, 490, 500):
+        now = ready + timedelta(milliseconds=milliseconds)
+        coordinator.clock = lambda: now
+        claim_result = await claim(http, worker="away", host=asdict(make_host_report("away")))
+        if milliseconds < 500:
+            assert claim_result is None
+        else:
+            assert claim_result["theory"] == "pkg:repeat"
+
+
+@pytest.mark.parametrize("release", ["failed", "give_back", "expired", "revoked"])
+async def test_peer_release_starts_the_hold_before_its_wake_reaches_the_claiming_replica(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, release: str,
+) -> None:
+    await save_repeat(http, cache)
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    owner = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    await submit(http, ["same-input"], probe="false")
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(
+            records.actions.update().where(records.action_key == input_key("same-input")).values(tier="high")
+        )
+    lease = await owner.claim(["high"], "peer", 0)
+    assert lease is not None
+    batch = await submit_as(http, "same-input", "repeat")
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(
+            records.actions.update().where(records.action_batch == batch)
+            .values(ready_at=datetime.now(UTC) - timedelta(seconds=2))
+        )
+    match release:
+        case "failed":
+            from remote_exec.formats import parse_result
+
+            assert await owner.complete(lease.attempt_token, parse_result(result("same-input", "failed", "proof")))
+        case "give_back":
+            await owner.give_back(lease)
+        case "expired":
+            await backdate_leases(coordinator.engine, "same-input")
+            await owner.expire_leases()
+        case "revoked":
+            assert await owner.cancel(lease.batch_id) == "cancelled"
+    async with coordinator.engine.connect() as conn:
+        released = await conn.scalar(sa.select(records.release_at).where(records.release_batch == lease.batch_id))
+    coordinator.clock = lambda: released + timedelta(milliseconds=490)
+    assert await claim(http, worker="away", host=asdict(make_host_report("away"))) is None
+    coordinator.clock = lambda: released + timedelta(milliseconds=500)
+    assert (await claim(http, worker="away", host=asdict(make_host_report("away"))))["batch_id"] == str(batch)
+
+
+async def test_a_release_between_candidate_selection_and_key_lock_refreshes_the_hold(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    await save_repeat(http, cache)
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    batch = await submit_as(http, "edit", "repeat")
+    now = datetime.now(UTC)
+    coordinator.clock = lambda: now
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(
+            records.actions.update().where(records.action_batch == batch).values(ready_at=now - timedelta(seconds=2))
+        )
+
+    injected = False
+
+    async def insert_release(_driver_connection: asyncpg.Connection) -> None:
+        nonlocal injected
+        async with coordinator.engine.begin() as conn:
+            await records.release_keys(conn, [records.BuildRelease(uuid4(), input_key("edit"), spec("edit"))], now)
+        injected = True
+
+    def at_key_lock(conn, _cursor, _statement, _parameters, context, _executemany) -> None:
+        if context.compiled.statement is sql.LOCK_KEY and not injected:
+            conn.connection.dbapi_connection.run_async(insert_release)
+
+    with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", at_key_lock):
+        assert await claim(http, worker="away", host=asdict(make_host_report("away"))) is None
+    assert injected
+    picked = await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=16)
+    assert picked["theory"] == "pkg:repeat" and picked["last_host"]
+
+
+@pytest.mark.parametrize("full", [False, True])
+async def test_first_check_prefers_the_first_half_of_kept_hosts(
+    http: httpx.AsyncClient, coordinator: Coordinator, full: bool,
+) -> None:
+    home = asdict(make_host_report("home"))
+    away = asdict(make_host_report("away", rank=1))
+    for host in (home, away):
+        coordinator.report_host(HostReport(**host))
+        coordinator.report_worker(host["id"], "ordinary", ["high", "standard"])
+        coordinator.report_worker(host["id"], "check", ["standard"], kind="check", host_workers=1)
+    await submit(http, ["batch"], probe="false")
+    if full:
+        assert (await claim(http, worker="ordinary", host=home, tier="high", also_claim=["standard"]))[
+            "theory"
+        ] == "pkg:batch"
+    else:
+        coordinator.report_worker("home", "ordinary-2", ["high", "standard"])
+    start = asyncio.get_running_loop().time()
+    await submit_as(http, "check", "first")
+    if full:
+        assert await claim(http, worker="home-idle", host=home, tier="high", also_claim=["standard"]) is None
+        assert (await claim(http, worker="ordinary", host=away, tier="high", also_claim=["standard"], wait_s=2))[
+            "theory"
+        ] == "pkg:first"
+        assert asyncio.get_running_loop().time() - start >= 0.5
+    else:
+        assert (await claim(http, worker="ordinary", host=home, tier="high", also_claim=["standard"]))[
+            "theory"
+        ] == "pkg:first"
+
+
+@pytest.mark.parametrize("seconds", [0.3, 8.0])
+async def test_pending_upload_extends_a_check_hold_and_records_the_wait(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, seconds: float,
+) -> None:
+    since = datetime.now(UTC)
+    token = await save_repeat(http, cache, pending=True)
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    start = asyncio.get_running_loop().time()
+    await submit_as(http, "edit", "repeat")
+    away = asyncio.create_task(claim(
+        http, worker="away", host=asdict(make_host_report("away")), wait_s=10,
+    ))
+    try:
+        await asyncio.sleep(seconds)
+        assert not away.done()
+        if seconds < 0.5:
+            await published(http, token)
+            assert not away.done()
+            lease = await away
+            assert asyncio.get_running_loop().time() - start >= 0.5
+        else:
+            lease = await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=16)
+            assert lease["last_host"]
+            await published(http, token)
+        assert lease["theory"] == "pkg:repeat"
+        cache.keys.add(ac_key("edit"))
+        assert (await complete(http, lease["attempt_token"], result("edit", "built"))).is_success
+        status = await coordinator.queue()
+        assert status.locality.pending_held == 1
+        assert status.locality.pending_held_ms_total >= int(seconds * 1000)
+        summary = await coordinator.check_summary(since, datetime.now(UTC))
+        assert summary.misses == ({"target_not_waiting": 1} if seconds < 0.5 else {"held": 1})
+    finally:
+        away.cancel()
+        await asyncio.gather(away, return_exceptions=True)
+
+
 async def test_running_checks_and_restart_leave_the_ordinary_fleet_view_unchanged(
     coordinator: Coordinator, cache: FakeCache, tmp_path: Path,
 ) -> None:
-    from uuid import uuid4
-
     from remote_exec.formats import Result
 
     async def scale_trace(checks: bool) -> list[str]:
@@ -1258,3 +1492,36 @@ async def test_freed_room_wakes_a_claim_for_other_work(
     finally:
         parked.cancel()
         await asyncio.gather(parked, return_exceptions=True)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_revoked_child_keeps_its_place_until_it_reports_a_result(
+    http: httpx.AsyncClient, coordinator: Coordinator, restart: bool,
+) -> None:
+    home = asdict(make_host_report("home"))
+    await submit(http, ["stop"], probe="false")
+    running = await claim(http, worker="running", host=home)
+    if restart:
+        coordinator = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+        await coordinator.record_startup()
+    transport = Settled(app_module.create_app(coordinator, coordinator.settings), coordinator)
+    async with httpx.AsyncClient(transport=transport, base_url="http://coordinator.test") as client:
+        coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=1)
+        assert (await client.post(f"/v1/batches/{running['batch_id']}/cancel", headers=CLIENT)).is_success
+        token = running["attempt_token"]
+        assert (await client.post(f"/v1/work/{token}/heartbeat", headers=WORKER)).status_code == 409
+        await submit(client, ["next"], probe="false")
+        assert await claim(client, worker="other", host=home) is None
+        assert (await complete(client, token, result("stop", "failed", "unavailable"))).is_success
+        assert (await claim(client, worker="other", host=home))["theory"] == "pkg:next"
+
+
+async def test_ordinary_drain_does_not_change_fleet_ranking(coordinator: Coordinator) -> None:
+    coordinator.report_host(make_host_report("home"))
+    coordinator.report_worker("home", "ordinary", ["high", "standard"])
+    ranked = coordinator._burst_ranks(coordinator.clock())
+    kept = coordinator._kept_hosts(1, "high")
+    assert ranked == {"home": 0} and kept == {"home"}
+    coordinator.report_worker("home", "ordinary", ["high", "standard"], draining=True)
+    assert coordinator._burst_ranks(coordinator.clock()) == ranked
+    assert coordinator._kept_hosts(1, "high") == kept

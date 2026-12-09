@@ -112,21 +112,32 @@ def report(day: Day, rows: list[AttemptRow], events: list[ActionEventRow] | None
                 continue
             if not start <= submitted.created_at < end:
                 continue
+            visible = [row for row in batch_attempts if row.leased_at <= end]
+            if not visible:
+                continue
             judged = max(
-                batch_attempts,
-                key=lambda a: (a.outcome is not None and a.outcome not in RESULTLESS, a.leased_at),
+                visible,
+                key=lambda row: (
+                    row.outcome is not None
+                    and row.outcome not in RESULTLESS
+                    and row.ended_at is not None
+                    and row.ended_at <= end,
+                    row.leased_at,
+                    row.attempt_token,
+                ),
             )
             observe(
                 metrics,
                 day,
                 working,
                 judged,
-                batch_attempts,
+                visible,
                 saves[judged.locality_key],
                 checks[judged.locality_key],
                 publications.get((judged.locality_key, judged.host), ()),
+                end,
             )
-            if judged.ended_at is not None:
+            if judged.ended_at is not None and judged.ended_at <= end:
                 metrics.end_to_end.append((judged.ended_at - submitted.created_at).total_seconds())
         result[name] = metrics.json()
     return result
@@ -141,6 +152,7 @@ def observe(
     saves,
     checks,
     publications,
+    until: datetime,
 ) -> None:
     save_index = bisect_left(saves, (row.leased_at, ""))
     saver = saves[save_index - 1][1] if save_index else None
@@ -159,7 +171,7 @@ def observe(
     if row.ready_at is not None:
         waits = metrics.recheck_waits if row.prior_saver is not None else metrics.first_waits
         waits.append((row.leased_at - row.ready_at).total_seconds())
-    if not covered or (row.ended_at is None and row.expired_at is None):
+    if not covered or not any(at is not None and at <= until for at in (row.ended_at, row.expired_at)):
         return
     if saver is None:
         metrics.no_saved_state += 1
@@ -175,7 +187,10 @@ def observe(
         leased_at=row.leased_at,
         covered=True,
         finished=True,
-        ran=row.outcome not in RESULTLESS,
+        ran=row.outcome is not None
+        and row.outcome not in RESULTLESS
+        and row.ended_at is not None
+        and row.ended_at <= until,
         saver=saver,
         has_save=True,
         refused_before=any(a.leased_at < row.leased_at and a.outcome == "memory_refused" for a in attempts),

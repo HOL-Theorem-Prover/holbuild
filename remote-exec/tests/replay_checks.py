@@ -29,7 +29,7 @@ from replay_day import AttemptPlan, Day, Placement, Presence, Submission
 from replay_queue import rebuild
 from replay_report import report, windows
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from remote_exec.coordinator import RESUME_KINDS, Coordinator
 from remote_exec.coordinator import records as r
@@ -283,6 +283,14 @@ class Replay:
             if batch.row.created_at <= self.now and (batch.row.ended_at is None or batch.row.ended_at > self.now)
         }
         open_attempts = {row.attempt_token: row for row in self.day.attempts if row.attempt_token in queue.leases}
+        expired = [
+            row
+            for row in self.day.attempts
+            if row.batch_id in active
+            and row.expired_at is not None
+            and row.expired_at <= self.now
+            and (row.ended_at is None or row.ended_at > self.now)
+        ]
         previous = {(row.batch_id, row.action_key): row for row in self.day.attempts if row.leased_at <= self.now}
         for (batch_id, key), state in queue.actions.items():
             if state.state == "done":
@@ -340,20 +348,31 @@ class Replay:
                     await conn.execute(r.edges.insert().values(batch_id=batch_id, input_key=child, parent_key=parent))
             for attempt in open_attempts.values():
                 await self._restore_attempt(conn, attempt, attempt.attempt_token in queue.outlined)
+            for attempt in expired:
+                await self._restore_attempt(conn, attempt, False, expired=True)
             await r.release_keys(
                 conn,
                 [
-                    r.BuildRelease(row.batch_id, row.action_key, row.spec_sha256, row.expired_at or row.ended_at)
+                    r.BuildRelease(row.batch_id, row.action_key, row.spec_sha256, released_at)
                     for row in self.day.attempts
                     if row.action_class == "build"
-                    and row.ended_at is not None
-                    and row.ended_at <= self.now
-                    and row.outcome not in (None, "built", "cached")
+                    and row.outcome not in ("built", "cached")
+                    and (released_at := row.expired_at or row.ended_at) is not None
+                    and released_at <= self.now
                 ],
             )
         self.coordinator.outlined_tokens.update(dict.fromkeys(queue.outlined))
+        if expired:
+            await self.coordinator.expire_leases()
 
-    async def _restore_attempt(self, conn, row: AttemptRow, outlined: bool) -> None:
+    async def _restore_attempt(
+        self,
+        conn: AsyncConnection,
+        row: AttemptRow,
+        outlined: bool,
+        *,
+        expired: bool = False,
+    ) -> None:
         claim = Claim(
             row.attempt_token,
             row.batch_id,
@@ -404,13 +423,16 @@ class Replay:
                 )
                 .values(ahead="ahead")
             )
+        if expired:
+            return
         worker = self.workers.setdefault(
             row.worker, Worker(Placement(row.host or "", row.worker, tuple(row.tiers), row.rank or 0))
         )
         worker.claim = claim
         worker.started = row.leased_at
-        self.at(row.ended_at or self.day.until, lambda: self._finish(worker, claim, row, row.resume_kind))
-        if row.outcome != "expired":
+        deadline = self._expiry(row)
+        self.at(deadline or row.ended_at or self.day.until, lambda: self._finish(worker, claim, row, row.resume_kind))
+        if deadline is None:
             self.at(self.now + 40 * SECOND, lambda: self._heartbeat(worker, claim))
 
     async def _submit(self, batch: Submission) -> None:
@@ -517,7 +539,8 @@ class Replay:
             if worker.kind == "check" and (decision := self._memory(worker)) != "pass":
                 memory_blocked[worker.host] = decision
                 continue
-            if self.coordinator.hosts.quarantine(worker.host, self.coordinator.clock, kind=worker.kind):
+            quarantine = self.coordinator.hosts.quarantine(worker.host, self.coordinator.clock, kind=worker.kind)
+            if quarantine is not None and (worker.kind == "check" or quarantine == "disk"):
                 continue
             self._sight(worker)
             worker.polled_at = self.now
@@ -525,7 +548,7 @@ class Replay:
                 self.coordinator.claim(
                     list(worker.where.tiers),
                     worker.name,
-                    CLAIM_WAIT_SECONDS,
+                    0 if quarantine == "failures" else CLAIM_WAIT_SECONDS,
                     host_id=worker.host,
                     host_rank=worker.where.rank,
                     ahead=worker.kind == "ordinary",
@@ -588,6 +611,12 @@ class Replay:
     async def _repoll(self) -> None:
         self._poll()
 
+    @staticmethod
+    def _expiry(row: AttemptRow) -> datetime | None:
+        if row.outcome in ("expired", None):
+            return row.expired_at or row.ended_at
+        return None
+
     async def _grant(self, worker: Worker, claim: Claim) -> None:
         worker.claim = claim
         if worker.kind == "check" and (decision := self._memory(worker)) != "pass":
@@ -614,15 +643,16 @@ class Replay:
         if row is None:
             self.unobserved += 1
             return
-        end = row.ended_at or self.day.until
+        expiry = self._expiry(row)
+        end = expiry or row.ended_at or self.day.until
         duration = max(timedelta(microseconds=1), end - row.leased_at)
         resume = row.resume_kind
-        if claim.last_host and row.host != row.prior_saver and row.prior_saver is not None:
-            duration, resume = self.attempts.resume()
-        if self.day.batches[claim.batch_id].row.check_mark is not None:
+        if expiry is None and self.day.batches[claim.batch_id].row.check_mark is not None:
+            if claim.last_host and row.host != row.prior_saver and row.prior_saver is not None:
+                duration, resume = self.attempts.resume()
             duration *= self.arm.multiplier
         end = self.now + duration
-        if row.outcome == "expired":
+        if expiry is not None:
             async with self.engine.begin() as conn:
                 await conn.execute(r.leases.update().where(r.lease_token == claim.attempt_token).values(expires_at=end))
         else:
@@ -646,7 +676,7 @@ class Replay:
         worker.claim = None
         worker.started = None
         action = self.day.batches[claim.batch_id].actions[claim.input_key]
-        outcome = row.outcome or "unavailable"
+        outcome = "expired" if self._expiry(row) is not None else row.outcome or "unavailable"
         if outcome in {"expired", "unheld", "give_back"}:
             if outcome == "expired":
                 await self.coordinator.expire_leases()
@@ -665,11 +695,9 @@ class Replay:
                 self.at(self.now + delay, lambda: self._evict(action.ac_key))
         published = row.published_at is not None or row.published_ok is not None
         parent = self.day.added_parents.get(row.attempt_token)
-        if parent is None:
-            parent = next(
-                (key for child, key in self.day.batches[claim.batch_id].edges if child == claim.input_key), None
-            )
-        missing = Missing("theory", parent) if outcome == "input-missing" and parent else None
+        if outcome == "input-missing" and parent is None:
+            self.unobserved += 1
+        missing = Missing("theory", parent) if outcome == "input-missing" and parent is not None else None
         report = Result(
             claim.spec_sha256,
             claim.input_key,

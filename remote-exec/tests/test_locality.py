@@ -1006,8 +1006,10 @@ async def test_a_claim_swapping_within_its_band_to_a_build_held_for_its_host_tak
     lock = coordinator._lock_unleased
 
     async def next_build(*args: Any) -> Any:
-        row = await lock(*args)
-        return row if row is None or row.theory == "pkg:b" else SimpleNamespace(**{**row._mapping, "theory": "pkg:z"})
+        locked = await lock(*args)
+        if locked is None or locked.row.theory == "pkg:b":
+            return locked
+        return locked._replace(row=SimpleNamespace(**{**locked.row._mapping, "theory": "pkg:z"}))
 
     monkeypatch.setattr(coordinator, "_lock_unleased", next_build)
 
@@ -1066,8 +1068,10 @@ async def test_a_holder_swapping_to_its_held_build_takes_no_other_build_of_its_b
     lock = coordinator._lock_unleased
 
     async def next_build(*args: Any) -> Any:
-        row = await lock(*args)
-        return row if row is None or row.theory == "pkg:a" else SimpleNamespace(**{**row._mapping, "theory": "pkg:z"})
+        locked = await lock(*args)
+        if locked is None or locked.row.theory == "pkg:a":
+            return locked
+        return locked._replace(row=SimpleNamespace(**{**locked.row._mapping, "theory": "pkg:z"}))
 
     monkeypatch.setattr(coordinator, "_lock_unleased", next_build)
 
