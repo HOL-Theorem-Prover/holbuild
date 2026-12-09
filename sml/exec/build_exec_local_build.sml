@@ -285,18 +285,18 @@ fun action_checkpoints tc policy checkpoint_root action source_text =
   action_checkpoints_with NONE tc policy checkpoint_root action source_text
 
 (* Failed-prefix checkpoints can have descendants created by a successful resume. *)
-fun run_theory_action_checkpoints check_cancelled retrying early_failure speculative_log cache_allowed policy
+fun run_theory_action_checkpoints check_cancelled retrying observe_child early_failure speculative_log cache_allowed policy
                                  tc root checkpoint_root base_context (action : Base.theory_action) sources
       {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics} =
   let
     fun run retries_left =
-      TheoryActions.run_theory_action check_cancelled early_failure speculative_log cache_allowed policy
+      TheoryActions.run_theory_action check_cancelled observe_child early_failure speculative_log cache_allowed policy
         tc root checkpoint_root base_context action sources
                         boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics
       handle Base.RetryInvalidCheckpoint =>
         if not (ProofSetup.checkpoint_saves_enabled policy) then
           (retrying ();
-           TheoryActions.run_theory_action check_cancelled NONE speculative_log cache_allowed (ProofSetup.without_checkpoints policy) tc root
+           TheoryActions.run_theory_action check_cancelled observe_child NONE speculative_log cache_allowed (ProofSetup.without_checkpoints policy) tc root
                             checkpoint_root base_context action sources
                             boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics)
         else if retries_left <= 0 then raise Base.RetryInvalidCheckpoint
@@ -310,7 +310,7 @@ fun build_theory_action cache_allowed policy tc root checkpoint_root base_contex
     val source_text = Base.read_text (#source_file action)
     val checkpoints = action_checkpoints tc policy checkpoint_root action source_text
     val generated_metadata =
-      run_theory_action_checkpoints (fn () => ()) (fn () => ()) NONE NONE cache_allowed policy tc root checkpoint_root base_context action
+      run_theory_action_checkpoints (fn () => ()) (fn () => ()) (fn _ => ()) NONE NONE cache_allowed policy tc root checkpoint_root base_context action
         {original_source = source_text, script_source = source_text} checkpoints
   in
     if ProofSetup.checkpoint_saves_enabled policy then ProofSetup.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ();

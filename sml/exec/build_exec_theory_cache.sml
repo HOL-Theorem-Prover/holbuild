@@ -84,16 +84,15 @@ val cache_trace = HolbuildStatus.cache_trace
 fun hol_run_file_arg stage file =
   if Storage.canonical_path (Path.dir file) = Storage.canonical_path stage then Path.file file else file
 
-(* NONE while the child starts. exec-action uses the status to distinguish
-   HOL failures and OOM kills from errors around the run. *)
-val last_child_status : OS.Process.status option ref = ref NONE
+type child_observation =
+  {started : LargeInt.int option,
+   outcome : {status : OS.Process.status, ended : LargeInt.int} option}
 
-(* HOL timing starts at memory admission. A load-ahead join also excludes
-   time the child spent waiting for parents. NONE if start was not recorded. *)
-val last_child_start : LargeInt.int option ref = ref NONE
+val unstarted_child : child_observation = {started = NONE, outcome = NONE}
 
-(* The parent's timestamp when the latest child ends, in epoch milliseconds. *)
-val last_child_end : LargeInt.int option ref = ref NONE
+fun delay_child_start (observation : child_observation ref) ms =
+  let val {started, outcome} = !observation
+  in observation := {started = Option.map (fn start => start + ms) started, outcome = outcome} end
 
 (* Elapsed child time for holdriver. A joined load-ahead child began before
    the HOL phase, so the aggregate becomes NONE. *)
@@ -183,22 +182,21 @@ fun admission_since (count_before, ms_before) =
 exception PreloadUnavailable
 
 fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, ready, missing_loads}
+                                     (observation : child_observation ref)
                                      tc oom_score stage workdir prepare log_name current_log error_message =
   let
     val log = Path.concat(stage, log_name)
     val _ = Base.ensure_parent log
     val _ = create_current_log_link log current_log
-    val _ = last_child_status := NONE
     val started = Time.toMilliseconds (Time.now ())
-    val _ = last_child_start := SOME started
-    val _ = last_child_end := NONE
+    val _ = observation := {started = SOME started, outcome = NONE}
     (* The child is the only one this process admits meanwhile: a load
        ahead's driver starts none while its child runs. *)
     val before_run = admission_totals ()
     fun start_at_admission () =
       let val (count, ms) = admission_since before_run
       in
-        last_child_start := Option.map (fn start => start + ms) (!last_child_start);
+        delay_child_start observation ms;
         hol_children_admitted := !hol_children_admitted + count;
         hol_children_admission_ms := !hol_children_admission_ms + ms
       end
@@ -236,9 +234,8 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
          if HolbuildActionSandbox.active () andalso not (!HolbuildActionSandbox.child_completed) then
            raise HolbuildActionSandbox.Error msg
          else raise Base.Error msg)
-    val _ = last_child_status := SOME status
     val ended = Time.toMilliseconds (Time.now ())
-    val _ = last_child_end := SOME ended
+    val _ = observation := {started = #started (!observation), outcome = SOME {status = status, ended = ended}}
     val _ = hol_children_ms := Option.map (fn ms => ms + child_time (started, ended)) (!hol_children_ms)
     val detail_log = finalize_current_log log current_log
   in
@@ -249,12 +246,12 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
         ([error_message] @ exit_detail status log @ [child_log_detail detail_log]))
   end
 
-fun run_hol_files_to_log_with_failure ready tc load_context oom_score stage workdir context files log_name current_log error_message =
+fun run_hol_files_to_log_with_failure ready observation tc load_context oom_score stage workdir context files log_name current_log error_message =
   run_hol_files_to_log_prepared
     {token = NONE, on_lease = fn _ => (), child_time = fn (started, ended) => ended - started,
      tools = !tool_cache_dir, scratch = !scratch_input_paths, ready = ready,
      missing_loads = !Base.report_missing_loads}
-    tc oom_score stage workdir (fn () => (load_context, context, files)) log_name current_log error_message
+    observation tc oom_score stage workdir (fn () => (load_context, context, files)) log_name current_log error_message
 
 val run_hol_files_to_log = run_hol_files_to_log_with_failure NONE
 
