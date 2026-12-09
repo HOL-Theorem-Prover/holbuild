@@ -550,3 +550,35 @@ cat >> "$project/src/StatementTypeErrorScript.sml" <<'SML'
 val _ = Q.store_thm_at DB.Unknown ("from_string", [QUOTE "(0:num) = T"], simp[]) (Context.snapshot ());
 SML
 check_statement_type_error no-statement-location
+
+cat > "$project/src/InterruptedStatementScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "InterruptedStatement";
+Theorem interrupted:
+  ^(let
+      val _ = Globals.interactive := true
+      val _ = ignore (Q.store_thm_at DB.Unknown ("bad", `(0:num) = T`, simp[]) (Context.snapshot ()))
+              handle e => print (Feedback.exn_to_string e ^ "\n")
+      val _ = TextIO.flushOut TextIO.stdOut
+      val _ = Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill)
+    in boolSyntax.T end)
+Proof
+  simp[]
+QED
+SML
+if (cd "$project" && "$HOLBUILD_BIN" --json build InterruptedStatementTheory) \
+    > "$tmpdir/interrupted-statement.stdout" 2> "$tmpdir/interrupted-statement.stderr"; then
+  echo 'expected interrupted statement build to fail' >&2
+  exit 1
+fi
+python3 - "$tmpdir/interrupted-statement.stdout" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+events = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()]
+message, = [e['message'] for e in events if e['event'] == 'error']
+assert 'Q.store_thm_at' in message and 'HOL was killed by signal' in message, message
+failure, = [e['failure'] for e in events if e['event'] == 'node_failed']
+assert 'theorem' not in failure and 'source_line' not in failure, failure
+PY

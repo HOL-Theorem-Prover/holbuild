@@ -349,11 +349,14 @@ fun failure_detail policy source_file source_text boundaries termination_diagnos
         (HolbuildTheoryDiagnostics.summarize_termination_goal_source
            source_file source_text termination_diagnostics)
         failure_output_path
+    val signal_exit = TheoryCache.hol_exit_line TheoryCache.hol_signal_marker msg
+    val statement_boundaries =
+      if Option.isSome source_context orelse Option.isSome termination_context orelse Option.isSome signal_exit
+      then [] else boundaries
     val child_failure =
       if Option.isSome static_error then NONE
       else Option.mapPartial
-        (HolbuildTheoryDiagnostics.child_failure_summary source_file source_text
-           (if Option.isSome source_context orelse Option.isSome termination_context then [] else boundaries))
+        (HolbuildTheoryDiagnostics.child_failure_summary source_file source_text statement_boundaries)
         failure_output_path
     val summaries = List.mapPartial (fn summary => summary)
       [trace_context, static_error, source_context, termination_context,
@@ -372,7 +375,7 @@ fun failure_detail policy source_file source_text boundaries termination_diagnos
                     (case TheoryCache.hol_silent_exit_line msg of SOME line => line ^ "\n" | NONE => "")
         in
           String.concat summaries ^ fallback ^
-          (case TheoryCache.hol_exit_line TheoryCache.hol_signal_marker msg of NONE => "" | SOME line => line ^ "\n")
+          (case signal_exit of NONE => "" | SOME line => line ^ "\n")
         end
   in
     detail ^ TheoryCache.retained_log_reference failure_output
