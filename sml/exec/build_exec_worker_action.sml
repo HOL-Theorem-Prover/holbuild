@@ -109,6 +109,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val hol_hydrate_ms = ref (0 : LargeInt.int)
     val hol_phase_start = ref NONE
     val preload_timing = ref NONE
+    val active_child = ref (NONE : Cache.child_observation ref option)
+    fun observe_child observation = active_child := SOME observation
+    fun observed_child () =
+      case !active_child of SOME observation => !observation | NONE => Cache.unstarted_child
     fun preload_window () =
       Option.map
         (fn (loaded, released) =>
@@ -258,9 +262,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
        Diagnostics.memory_cause := NONE;
        peak := NONE;
        HolbuildActionSandbox.child_completed := false;
-       Cache.last_child_status := NONE;
-       Cache.last_child_start := NONE;
-       Cache.last_child_end := NONE;
+       active_child := NONE;
        preload_timing := NONE)
     val theory_action = ref false
     (* After the result: only a theory action's root keeps anything. *)
@@ -515,7 +517,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     NONE => 0
                   | SOME (loaded, released) => released - loaded
               val load_start = Option.map (fn t => t + wait) child_start
-            in Diagnostics.hol_log_phases early log_path load_start (if early then NONE else !Cache.last_child_end) end
+              val child_end = if early then NONE else Option.map #ended (#outcome (observed_child ()))
+            in Diagnostics.hol_log_phases early log_path load_start child_end end
           else []
         fun count (name, n) = if !n > 0 then [(name, LargeInt.fromInt (!n))] else []
         val drops = count ("rstdropn", Actions.dropped_checkpoints) @ count ("rstmodrejn", Actions.rejected_heap_modules) @
@@ -785,13 +788,14 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                               let val began = getOpt (Option.map Time.toMilliseconds (!hol_phase_start), started)
                               in LargeInt.max (0, loaded - LargeInt.max (started, began)) + ended - released end
                       val started = Time.toNanoseconds (Time.now ())
+                      val observation = ref Cache.unstarted_child
                       val child = Actions.start_in_background
                         (fn () => HolbuildProcessGroup.with_cancellation_token
                           (fn token => Cache.run_hol_files_to_log_prepared
                              {token = SOME token, on_lease = fn await => await_lease := await,
                               child_time = child_time, tools = Option.map tool_path (#tool_cache spec),
                               scratch = map scratch_path (#scratch_inputs spec), ready = ready, missing_loads = true}
-                             tc Cache.theory_child_oom_score stage stage prepare "holbuild-build.log"
+                             observation tc Cache.theory_child_oom_score stage stage prepare "holbuild-build.log"
                              (SOME (Checkpoints.current_build_log (Checkpoints.current_log_dir root (#package spec) (#logical spec))))
                              "hol run failed while building theory script"))
                       fun stop () =
@@ -800,8 +804,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                           else
                             (stopped := true; #stop child (); ignore (#wait child ()) handle _ => ();
                              if !released then () else
-                               (Cache.last_child_start := NONE; Cache.last_child_end := NONE; Cache.last_child_status := NONE;
-                                HolbuildActionSandbox.child_completed := false;
+                               (HolbuildActionSandbox.child_completed := false;
                                 if isSome (!choice) then phases := ("preloadmiss", 1) :: !phases else ();
                                 !await_lease ())))
                          before Mutex.unlock mutex)
@@ -812,7 +815,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                          phases := ("preloaded", 1) :: !phases)
                       val run = {context = fn () => !choice, ready = ready, release = release, stop = stop,
                                  active = fn () => not (!stopped) andalso not (#done child ()),
-                                 child = child, admission = admission}
+                                 child = child, admission = admission, observation = observation}
                       val _ = saved_preload := SOME {states = states, deps = #1 (hd states), started = started, run = run}
                     in () end
                     handle _ => (discard_unselected states []; saved_preload := NONE))
@@ -1153,10 +1156,6 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           else policy
         val log_dir = Checkpoints.current_log_dir root (#package spec) (#logical spec)
         val oom_before = Diagnostics.cgroup_oom_kills ()
-        val _ = Cache.last_child_status := NONE
-        (* A load ahead's child is already running: it set the start. *)
-        val _ = if isSome ahead orelse isSome (!saved_preload) then ()
-                else (Cache.last_child_start := NONE; Cache.last_child_end := NONE)
         val _ = Actions.dropped_checkpoints := 0
         val _ = Actions.rejected_heap_modules := 0
         val _ = Actions.published_checkpoints := 0
@@ -1324,7 +1323,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             fun early_report lock_path record_path {ready, log, resume, detail, timed_out, admission_ms, admission} =
               let
                 val ready_at = Time.now ()
-                val child_start = Option.map (fn began => began + admission_ms) (!Cache.last_child_start)
+                val child_start = Option.map (fn began => began + admission_ms) (#started (observed_child ()))
                 val failure as (kind, msg) =
                   Diagnostics.classify_run_failure_with_status (true, NONE) stage log oom_before detail
                 (* Classify this as if the already failed proof had just
@@ -1388,7 +1387,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     else NONE
                 | _ => NONE
             fun run_hol () =
-              LocalBuild.run_theory_action_checkpoints check_cancelled (fn () => preload_timing := NONE)
+              LocalBuild.run_theory_action_checkpoints check_cancelled
+                (fn () => (active_child := NONE; preload_timing := NONE)) observe_child
                 early_failure (if pipelined then SOME log_dir else NONE) true policy tc
                 root checkpoint_root (Cache.toolchain_base_context tc) action
                 {original_source = original_source, script_source = source_text} checkpoints
@@ -1436,7 +1436,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
              else
              let
                val log_path = build_log ()
-               val (failure, text) = Diagnostics.classify_run_failure stage log_path oom_before msg
+               val status = Option.map #status (#outcome (observed_child ()))
+               val (failure, text) = Diagnostics.classify_run_failure status stage log_path oom_before msg
              in
                (* HOL found a file of the root missing, which the hydrate
                   left in place: no fault of the proof.  The records can't
@@ -1579,7 +1580,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           List.concat
             (List.tabulate (length late, fn n => List.filter (fn parent => length (late_ancestors parent) = n) late))
         fun marker name = OS.Path.concat (dir, name)
-        val launch =
+        val {launch, observation} =
           Scheduling.prepare_ahead_child tc root (#loads spec)
             {stage = stage, dir = dir,
              share = not pipelined andalso share_heaps andalso ProofSetup.saves_progress (Inputs.spec_policy spec) andalso
@@ -1867,7 +1868,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             fun joined () =
               (record_timings ();
                (* holload leaves out the waits aheadwait reports. *)
-               Cache.last_child_start := Option.map (fn start => start + !waited_ms) (!Cache.last_child_start);
+               Cache.delay_child_start observation (!waited_ms);
+               observe_child observation;
                Cache.hol_children_ms := NONE)
             fun join () =
               (await_preload ();
@@ -1987,7 +1989,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ =
           if Option.isSome (!early_result) then ()
           else (report_result {status = status, failure = failure, log = log, pending = pending,
-                               early = false, log_path = build_log (), child_start = !Cache.last_child_start,
+                               early = false, log_path = build_log (), child_start = #started (observed_child ()),
                                elapsed = Time.now (), extra_phases = [],
                                admission = (!Cache.hol_children_admitted, !Cache.hol_children_admission_ms)}
                 handle e => (!drop_staged_heap (); Actions.drop_heap_snapshot () handle _ => (); raise e))

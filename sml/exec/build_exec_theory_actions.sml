@@ -471,6 +471,7 @@ fun take_attached_child () =
 type preloaded_child =
   {context : unit -> string option, ready : string option, release : unit -> unit,
    active : unit -> bool, stop : unit -> unit,
+   observation : TheoryCache.child_observation ref,
    child : {wait : unit -> unit * Time.time, done : unit -> bool, stop : unit -> unit},
    admission : (int * LargeInt.int) * (int * LargeInt.int)}
 
@@ -667,7 +668,7 @@ fun start_in_background f =
    A speculative run (an outline or a proof on outlined parents) logs to
    speculative_log and leaves all outputs staged for the caller. It produces
    no theory module. *)
-fun run_theory_action check_cancelled early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context (action : Base.theory_action)
+fun run_theory_action check_cancelled observe_child early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context (action : Base.theory_action)
       {original_source, script_source = source_text} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics =
   let
     val _ = check_cancelled ()
@@ -895,15 +896,18 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
             else raise Base.Error "a child loading ahead needs a fresh preload"
         | NONE =>
           (case preloaded of
-               SOME {ready, release, admission, child, ...} =>
+               SOME {ready, release, admission, child, observation, ...} =>
                  (release ();
+                  observe_child observation;
                   case ready of
                       SOME ready => observe_failure ready on_ready admission child
                     | NONE => ignore (#wait child ()))
              | NONE =>
           let
+            val observation = ref TheoryCache.unstarted_child
+            val _ = observe_child observation
             fun run ready =
-              TheoryCache.run_hol_files_to_log_with_failure ready tc
+              TheoryCache.run_hol_files_to_log_with_failure ready observation tc
               (TheoryCache.source_load_context (ProofSetup.checkpoint_target_enabled policy)
                  (if List.exists (fn file => file = preload) (#files run_spec) then "cold"
                   else if TheoryCache.hol_context_path (#context run_spec) = deps_loaded then "deps"

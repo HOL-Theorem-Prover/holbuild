@@ -17,16 +17,18 @@ fun prepare_ahead_child tc root loads {stage, dir, share} =
       map (fn name => OS.Path.concat (stage, name))
         ["holbuild-child-policy.sml", "holbuild-ahead-preload.sml", "holbuild-preload.sml",
          Base.script_start_file, "holbuild-export-theory.sml"]
-  in
-    fn outcome => fn context =>
+    val observation = ref TheoryCache.unstarted_child
+    fun launch outcome context =
       outcome :=
         SOME ((let val {load_context, base_context, log} = context ()
                in
-                 TheoryCache.run_hol_files_to_log tc load_context TheoryCache.ahead_child_oom_score stage stage base_context
+                 TheoryCache.run_hol_files_to_log observation tc load_context TheoryCache.ahead_child_oom_score stage stage base_context
                    files "holbuild-build.log" (SOME log) "hol run failed while building theory script";
                  NONE
                end)
               handle e => SOME e)
+  in
+    {launch = launch, observation = observation}
   end
 
 fun drop_ahead_marker marker name = Base.write_text (marker name) ""
@@ -85,7 +87,7 @@ fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in,
   let
     val _ = (TheoryActions.prepare_theory_stage true false tc root action; Base.remove_tree dir; Base.ensure_dir dir)
     fun marker name = OS.Path.concat (dir, name)
-    val launch = prepare_ahead_child tc root (#loads action) {stage = stage, dir = dir, share = false}
+    val {launch, ...} = prepare_ahead_child tc root (#loads action) {stage = stage, dir = dir, share = false}
     val child : exn option option ref = ref NONE
     val result = ref NONE
     val owner = Thread.self ()
@@ -186,7 +188,7 @@ fun build_speculative options tc project base_context plan keys toolchain_key ru
         val generated_metadata =
           LocalBuild.with_outline_watch stage (fn () => on_outline stage)
             (fn () =>
-                LocalBuild.run_theory_action_checkpoints (fn () => ()) (fn () => ()) NONE (SOME log_dir) false policy tc root checkpoint_root base_context
+                LocalBuild.run_theory_action_checkpoints (fn () => ()) (fn () => ()) (fn _ => ()) NONE (SOME log_dir) false policy tc root checkpoint_root base_context
                   action {original_source = source_text, script_source = deferred}
                   (LocalBuild.action_checkpoints tc policy checkpoint_root action deferred))
         val _ =

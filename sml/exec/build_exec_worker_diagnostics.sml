@@ -185,10 +185,10 @@ fun classify_run_failure_with_status (child_failed, signal) stage log_path oom_b
     (failure, String.concatWith "\n" (msg :: kill_notes))
   end
 
-fun classify_run_failure stage log_path oom_before msg =
+fun classify_run_failure child_status stage log_path oom_before msg =
   let
     val status =
-      case !Child.last_child_status of
+      case child_status of
           SOME status => (not (OS.Process.isSuccess status), Child.death_signal status)
         | NONE => (false, NONE)
   in

@@ -597,7 +597,6 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
       "env" :: env @ HolbuildToolchain.hol_subcommand_argv tc "run" @
       ["--noconfig", "--holstate", HolbuildToolchain.base_state tc, prelude, run_script_name]
     val oom_before = HolbuildBuildExecWorkerDiagnostics.cgroup_oom_kills ()
-    val _ = TheoryCache.last_child_status := NONE
     val _ = check_cancelled ()
     val {status, timed_out} =
       hol_phase (fn () => (case #timeout spec of
@@ -606,7 +605,6 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
                (Time.fromSeconds (LargeInt.fromInt seconds))
          | NONE => {status = HolbuildToolchain.run_in_dir_to_file src argv log, timed_out = false})
       handle HolbuildToolchain.Error msg => raise WorkerInputs.action_failed WorkerInputs.InternalFailure msg)
-    val _ = TheoryCache.last_child_status := SOME status
     val _ = check_cancelled ()
     val _ =
       if timed_out then
@@ -618,7 +616,8 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
         let
           val msg = String.concatWith "\n" ("the script failed" :: TheoryCache.exit_detail status log)
           val failure =
-            case HolbuildBuildExecWorkerDiagnostics.classify_run_failure root log oom_before msg of
+            case HolbuildBuildExecWorkerDiagnostics.classify_run_failure_with_status
+                   (true, TheoryCache.death_signal status) root log oom_before msg of
                 (WorkerInputs.ProofFailure, msg) => (WorkerInputs.ScriptFailure, msg)
               | classified => classified
         in
