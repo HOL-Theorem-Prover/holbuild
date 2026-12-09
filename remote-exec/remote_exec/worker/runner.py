@@ -1021,10 +1021,13 @@ def run_one(
             if not completed:
                 detail = str(error) if isinstance(error, CacheUnavailable) else full_disk(error)
                 # The coordinator can refund cache and disk outages so another worker can retry.
-                failure = "internal" if detail is None else "unavailable"
-                match error:
-                    case MissingSpec() if detail is None:
-                        detail = str(error)
+                if detail is None:
+                    failure = "internal"
+                    match error:
+                        case MissingSpec():
+                            detail = str(error)
+                else:
+                    failure = "unavailable"
                 report(given_back(failed_record(spec, failure, detail)))
             raise
         if record is None:
