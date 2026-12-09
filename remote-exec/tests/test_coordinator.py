@@ -42,6 +42,7 @@ from helpers import (
     claim_named,
     complete,
     complete_built,
+    explain,
     input_key,
     make_host_report,
     make_settings,
@@ -2524,23 +2525,18 @@ async def test_a_claim_reads_no_finished_actions(
         """Pages read ranking the candidates and locking the first one's first ready action."""
         params = {"tiers": ["standard"], "classes": classes, "run_slots": 30}
 
-        async def explained(statement: sa.Executable, values: dict[str, object]) -> int:
-            compiled = statement.compile(dialect=connection.dialect)
-            expanded = compiled.construct_expanded_state(values)
-            plan = (await connection.exec_driver_sql(
-                f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {expanded.statement}", expanded.positional_parameters,
-            )).scalar_one()
-            return plan[0]["Plan"]["Shared Hit Blocks"] + plan[0]["Plan"]["Shared Read Blocks"]
-
         async with remote_exec_engine.begin() as connection:
             await connection.execute(sa.text("ANALYZE"))
-            pages = await explained(sql.CLAIM_CANDIDATES, params)
+            ranked = (await explain(connection, sql.CLAIM_CANDIDATES, params, buffers=True)).plan
+            pages = ranked.hit_blocks + ranked.read_blocks
             first = (await connection.execute(sql.CLAIM_CANDIDATES, params)).first()
             if first is not None:
-                pages += await explained(
-                    sql.CLAIM_ACTION,
+                locked = (await explain(
+                    connection, sql.CLAIM_ACTION,
                     {"batch_id": first.batch_id, "class": first.action_class, "tier": first.tier, "taken": []},
-                )
+                    buffers=True,
+                )).plan
+                pages += locked.hit_blocks + locked.read_blocks
             await connection.rollback()
         return pages
 

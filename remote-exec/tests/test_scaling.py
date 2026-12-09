@@ -2427,7 +2427,7 @@ async def test_a_delayed_ready_write_cannot_wake_a_cancelled_check(
 @pytest.mark.parametrize(
     ("outcome", "busy"), [
         ("commit", False), ("rollback", False), ("commit", True), ("rollback", True),
-        ("away-grant", False), ("own-grant", False), ("no-waiter", False),
+        ("away-grant", False), ("away-grant", True), ("own-grant", False), ("no-waiter", False),
         ("ready-while-pending", False), ("drain", False), ("upload", False), ("unrelated-commit", False),
     ],
 )
@@ -2461,8 +2461,10 @@ async def test_check_routing_publishes_changes_at_grant_commit(
             await submit(http, ["filling"], probe="false")
     key = timer = None
     if outcome != "ready-while-pending":
-        key = await submit_as(http, "edit", "repeat"), input_key("edit")
+        key = await submit_as(http, "edit", "repeat", priority=int(outcome == "away-grant")), input_key("edit")
         timer = coordinator.check_timers[key]
+    if outcome == "away-grant":
+        await submit(http, ["unrelated"], probe="false")
     await coordinator.queue()
     grant_written, resume = asyncio.Event(), asyncio.Event()
     rollback = outcome not in ("commit", "own-grant", "no-waiter")
@@ -2558,8 +2560,11 @@ async def test_check_routing_publishes_changes_at_grant_commit(
                     assert waiter.wake.done()
                     assert coordinator.check_routes[key].released == "target_down"
                 if outcome == "away-grant":
+                    ready = (coordinator.ready_builds, coordinator.ready_high, coordinator.claimable.copy())
+                    assert coordinator.claimable["standard"] == 1
                     away = await coordinator.claim(["standard"], "away", host_id="away")
                     assert away is not None and away.theory == "pkg:repeat"
+                    assert (coordinator.ready_builds, coordinator.ready_high, coordinator.claimable) == ready
                 made_ready = coordinator.made_ready
             finally:
                 resume.set()
@@ -2607,7 +2612,30 @@ async def test_check_routing_publishes_changes_at_grant_commit(
         await asyncio.gather(*tasks, return_exceptions=True)
     if outcome == "away-grant":
         summary = await coordinator.check_summary(now - timedelta(minutes=1), datetime.now(UTC))
-        assert summary.dispatch["target_full"] == 1
+        assert summary.dispatch["target_busy" if busy else "target_full"] == 1
+
+
+async def test_drain_during_claim_leaves_recheck_available_to_sibling(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    await save_repeat(http, cache)
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    coordinator.settings.claim_ranking_seconds = 30
+    for worker in ("draining", "sibling"):
+        coordinator.report_worker("home", worker, ["standard"], kind="check", host_workers=16)
+    await submit_as(http, "edit", "repeat")
+    await submit(http, ["unrelated"], probe="false")
+
+    async def report_drain_during_claim() -> bool:
+        coordinator.report_worker("home", "draining", ["standard"], kind="check", draining=True)
+        return False
+
+    assert await coordinator.claim(
+        ["standard"], "draining", host_id="home", kind="check", disconnected=report_drain_during_claim,
+    ) is None
+    sibling = await coordinator.claim(["standard"], "sibling", host_id="home", kind="check")
+    assert sibling is not None and sibling.theory == "pkg:repeat"
 
 
 @pytest.mark.parametrize("held", [True, False])

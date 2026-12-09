@@ -29,7 +29,7 @@ import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 from conftest import upgrade
-from helpers import ac_key, input_key, spec
+from helpers import SqlParameter, ac_key, explain, input_key, spec
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
@@ -372,7 +372,7 @@ class Statement:
     with ``statement``; parameters with which it does real work on the fleet; and the most rows it may handle."""
 
     statement: sa.Executable | str
-    parameters: Callable[[Fleet], Mapping[str, object]]
+    parameters: Callable[[Fleet], Mapping[str, SqlParameter]]
     budget: int
 
     @property
@@ -392,7 +392,7 @@ def now() -> datetime:
     return datetime.now(UTC)
 
 
-def lease(fleet: Fleet) -> dict[str, object]:
+def lease(fleet: Fleet) -> dict[str, SqlParameter]:
     return {"batch_id": fleet.fresh, "input_key": fleet.arrival.keys("running")[0]}
 
 
@@ -677,15 +677,6 @@ STATEMENTS = [
 ]
 
 
-def handled(plan: dict[str, Any]) -> float:
-    """Rows a plan node and those below it produced or read and dropped, over all their runs."""
-    rows = plan["Actual Rows"] + sum(
-        plan.get(removed, 0)
-        for removed in ("Rows Removed by Filter", "Rows Removed by Join Filter", "Rows Removed by Index Recheck")
-    )
-    return rows * plan["Actual Loops"] + sum(handled(child) for child in plan.get("Plans", []))
-
-
 async def rows_handled(fleet: Fleet, statement: Statement, *, nested_loops: bool) -> int:
     """Rows ``statement`` handles on ``fleet``, in a transaction rolled back after it."""
     async with fleet.engine.begin() as connection:
@@ -693,18 +684,9 @@ async def rows_handled(fleet: Fleet, statement: Statement, *, nested_loops: bool
         if nested_loops:
             await connection.execute(sa.text("SET LOCAL enable_hashjoin = off"))
             await connection.execute(sa.text("SET LOCAL enable_mergejoin = off"))
-        query = statement.executable()
-        parameters = statement.parameters(fleet)
-        if isinstance(query, sa.TextClause):
-            plan = await connection.scalar(sa.text(f"EXPLAIN (ANALYZE, FORMAT JSON) {query.text}"), parameters)
-        else:
-            compiled = query.compile(dialect=connection.dialect)
-            expanded = compiled.construct_expanded_state(parameters)
-            plan = (await connection.exec_driver_sql(
-                f"EXPLAIN (ANALYZE, FORMAT JSON) {expanded.statement}", expanded.positional_parameters,
-            )).scalar_one()
+        result = await explain(connection, statement.executable(), statement.parameters(fleet))
         await connection.rollback()
-    return round(handled(plan[0]["Plan"]))
+    return round(result.plan.rows_handled())
 
 
 async def test_with_only_its_plain_claims_outlined_the_fresh_batch_is_at_its_cap_with_children_to_claim(
@@ -740,13 +722,11 @@ async def test_below_its_cap_with_no_outlines_the_fresh_batch_s_candidates_handl
         parameters = {"depth": 2, "outlined": []}
         waiting = await connection.scalar(sql.COUNT_WAITING_AHEAD, {"batch_id": fleet.fresh, "outlined": []})
         rows = (await connection.execute(sql.AHEAD_CANDIDATES, parameters)).all()
-        plan = await connection.scalar(
-            sa.text(f"EXPLAIN (ANALYZE, FORMAT JSON) {sql.AHEAD_CANDIDATES.text}"), parameters
-        )
+        result = await explain(connection, sql.AHEAD_CANDIDATES, parameters)
         await connection.rollback()
     assert 0 < waiting < 64
     assert any(row.batch_id == fleet.fresh for row in rows)
-    assert 0 < round(handled(plan[0]["Plan"])) <= 120_000
+    assert 0 < round(result.plan.rows_handled()) <= 120_000
 
 def test_every_statement_has_a_budget() -> None:
     """Each statement of the coordinator is in STATEMENTS once, and each entry of STATEMENTS is one statement."""
@@ -914,17 +894,14 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
             started_at=until - timedelta(seconds=15), ended_at=until,
         ))
         for statement in statements:
-            compiled = statement.compile(dialect=conn.dialect, compile_kwargs={"render_postcompile": True})
-            args = tuple(compiled.params[name] for name in compiled.positiontup or ())
-            plan = await conn.exec_driver_sql(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {compiled}", args)
-            result = plan.scalar_one()[0]
-            assert result["Execution Time"] < float(timeout.removesuffix("s")) * 1000
+            result = await explain(conn, statement, {}, buffers=True)
+            assert result.execution_ms < float(timeout.removesuffix("s")) * 1000
             if statement is live_room or statement is recent_room:
-                assert result["Plan"]["Actual Rows"] > 0
-                assert handled(result["Plan"]) <= 10_000
+                assert result.plan.actual_rows > 0
+                assert result.plan.rows_handled() <= 10_000
             elif statement is check_hosts:
-                assert result["Plan"]["Actual Rows"] == 1
-                assert handled(result["Plan"]) <= 1_000
+                assert result.plan.actual_rows == 1
+                assert result.plan.rows_handled() <= 1_000
         assert await conn.scalar(
             sa.select(r.attempts.c.ready_at).where(r.attempt_token == token)
         ) == until

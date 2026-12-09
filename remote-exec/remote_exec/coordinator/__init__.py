@@ -1013,9 +1013,10 @@ class Coordinator:
             else records.ClaimReading(ctx.host_id, 0, ctx.worker_tiers or [], self.clock(), None)
         )
         now = self.clock()
+        check = row.check
         route = None
-        if row.check is not None and self.hosts.host_bases:
-            route = self._usable_check(row.check, ctx, now)
+        if check is not None and self.hosts.host_bases:
+            route = self._usable_check(check, ctx, now)
             if route is None:
                 return None
         if route is not None and (
@@ -1032,7 +1033,7 @@ class Coordinator:
             expiry = now + timedelta(seconds=self.settings.lease_seconds)
             admission = self.hosts.admit(
                 token, HostLease(
-                    reading.host, ctx.worker, reading.tiers, saver=saver if row.check is not None else None,
+                    reading.host, ctx.worker, reading.tiers, saver=saver if check is not None else None,
                     kind=ctx.kind, expires_at=expiry,
                 ), now,
             )
@@ -1041,7 +1042,9 @@ class Coordinator:
             room = admission.observation
         if ctx.observation is not None:
             ctx.observation.token = token
-            ctx.observation.held_check = route is not None and bool(route.hosts)
+            ctx.observation.held_check = (
+                check is not None and route is not None and bool(self._route_check(check, now).hosts)
+            )
         update = records.lease_action(row.batch_id, row.input_key, ctx.worker, ahead=bool(ahead_parents))
         try:
             row_state = records.ActionGrant.model_validate((await conn.execute(update)).mappings().one())
@@ -1362,7 +1365,7 @@ class Coordinator:
         if ctx.kind != "check" or ctx.host_id is None:
             return route
         if self.hosts.draining(ctx.host_id, ctx.worker):
-            return None
+            return replace(route, unavailable="target_down")
         if ctx.failure_probe and route.saver == ctx.host_id and route.unavailable == "target_down":
             unavailable = self.hosts.saver_unavailable(
                 ctx.host_id, check.tier, now, include_pending=True, failure_probe=True,
@@ -1398,7 +1401,7 @@ class Coordinator:
         def kept_lines(tier: str) -> set[str]:
             ready = sum(
                 (tier != "high" or entry.tier == "high")
-                and (not check_enabled or self._rank_reaches_fleet(ranking, entry, now, include_pending=True))
+                and (not check_enabled or self._rank_reaches_fleet(ranking, entry, now))
                 for entry in ranking.heap
             )
             return self._kept_hosts(ready + 1, tier)
@@ -2198,12 +2201,10 @@ class Coordinator:
             for key in stale:
                 self.rankings.pop(key, None)
 
-    def _rank_reaches_fleet(
-        self, ranking: Ranking, entry: RankEntry, now: datetime, *, include_pending: bool = False,
-    ) -> bool:
+    def _rank_reaches_fleet(self, ranking: Ranking, entry: RankEntry, now: datetime) -> bool:
         check = ranking.checks.get(entry.key)
         return check is None or (
-            self.holds.after_last_grant(check) and not self._route_check(check, now, include_pending=include_pending).hosts
+            self.holds.after_last_grant(check) and not self._route_check(check, now).hosts
         )
 
     def _waiter_available(self, waiter: ClaimWaiter, full: set[str]) -> bool:
