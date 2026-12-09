@@ -859,7 +859,8 @@ class Coordinator:
                         self.locality.pending_held += 1
                         self.locality.pending_held_ms_total += round((self.clock() - started).total_seconds() * 1000)
                     self._clear_check_wake(row.check.key)
-                    self._forget_ranked_check(row.check.key)
+                    if granted is not None:
+                        self._forget_ranked_check(row.check.key)
                 self._leased_build(
                     ranking, row.tier, (row.batch_id, row.input_key),
                     held_check=ctx.observation is not None and ctx.observation.held_check,
