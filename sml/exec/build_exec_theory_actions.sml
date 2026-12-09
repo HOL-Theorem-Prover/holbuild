@@ -329,9 +329,10 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
     end
   end
 
-fun failure_detail policy source_file source_text boundaries termination_diagnostics failure_output
+fun failure_detail policy (action : Base.theory_action) source_text boundaries termination_diagnostics failure_output
                    {message = msg, statement_source_matches} =
   let
+    val source_file = #source_file action
     val failure_output_path = TheoryCache.captured_output_path_option failure_output
     val goal_state =
       Option.mapPartial
@@ -358,7 +359,7 @@ fun failure_detail policy source_file source_text boundaries termination_diagnos
       if Option.isSome static_error then NONE
       else Option.mapPartial
         (HolbuildTheoryDiagnostics.child_failure_summary source_file source_text statement_boundaries
-           statement_source_matches)
+           {source_name = #source_name action, statement_source_matches = statement_source_matches})
         failure_output_path
     val summaries = List.mapPartial (fn summary => summary)
       [trace_context, static_error, source_context, termination_context,
@@ -751,7 +752,8 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
             failure_output_path
         val plan_position = Option.mapPartial HolbuildTheoryDiagnostics.plan_position_summary failure_output_path
         val child_failure = Option.mapPartial
-          (HolbuildTheoryDiagnostics.child_failure_summary source_file source_text [] (fn () => true))
+          (HolbuildTheoryDiagnostics.child_failure_summary source_file source_text []
+             {source_name = #source_name action, statement_source_matches = fn () => true})
           failure_output_path
         val detail =
           String.concat
@@ -830,7 +832,7 @@ fun run_theory_action check_cancelled early_failure speculative_log cache_allowe
       let val failure_output = TheoryCache.checkpoint_failure_output log_dir stage
       in
         TheoryCache.error_with_captured_output
-          (failure_detail policy source_file source_text boundaries termination_diagnostics failure_output
+          (failure_detail policy action source_text boundaries termination_diagnostics failure_output
              {message = msg, statement_source_matches = fn () => true})
           failure_output
       end

@@ -666,20 +666,24 @@ val statement_error_line =
   let
     val sml_string = HolbuildToolchain.sml_string
     val renderer =
-      "structure HolbuildStatementDiagnostics = struct " ^
+      "structure HolbuildLocatedStatementDiagnostics = struct " ^
       "fun wrap e = Feedback.wrap_exn \"Q\" \"store_thm_at\" e " ^
-      "fun render e = let val wrapped = wrap e in " ^
+      "fun render loc binding e = let val wrapped = wrap e in " ^
       "if !Globals.interactive orelse OS.Process.getEnv " ^ sml_string statement_error_env ^
       " <> SOME \"1\" then Feedback.render_exn wrapped else " ^
       "let val text = Feedback.exn_to_string wrapped " ^
       "val _ = TextIO.flushOut TextIO.stdOut " ^
       "val _ = Feedback.output_ERR text " ^
-      "in (case String.tokens (fn c => c = #\"\\n\") text of " ^
-      "(header :: origin :: _) => if !Feedback.emit_ERR andalso header = " ^
+      "in (case (loc, String.tokens (fn c => c = #\"\\n\") text) of " ^
+      "(DB_dtype.Located {scriptpath, linenum, exact = true}, header :: origin :: _) => " ^
+      "if !Feedback.emit_ERR andalso header = " ^
       sml_string HolbuildTheoryDiagnostics.statement_error_header ^ " then " ^
-      "(TextIO.output (TextIO.stdErr, " ^
+      "(let val name = Substring.string (Substring.takel (fn c => c <> #\"[\") (Substring.full binding)) " ^
+      "val location = String.concatWith \"\\t\" " ^
+      "[String.toString scriptpath, String.toString name, Int.toString linenum, String.toString origin] " ^
+      "in TextIO.output (TextIO.stdErr, " ^
       sml_string ("\n" ^ HolbuildTheoryDiagnostics.statement_error_marker) ^
-      " ^ origin ^ \"\\n\"); TextIO.flushOut TextIO.stdErr) else () | _ => ()); " ^
+      " ^ location ^ \"\\n\"); TextIO.flushOut TextIO.stdErr end) else () | _ => ()); " ^
       "OS.Process.exit OS.Process.failure end end end "
     fun shim with_context =
       let val ctxt = if with_context then " ctxt" else ""
@@ -687,12 +691,12 @@ val statement_error_line =
         renderer ^ "structure Q = struct open Q " ^
         "fun store_thm_at loc (s,q,t)" ^ ctxt ^ " = let val term = (" ^
         (if with_context then "Parse.typedTerm_in ctxt" else "Parse.typedTerm") ^
-        " q Type.bool handle e => HolbuildStatementDiagnostics.render e) in " ^
+        " q Type.bool handle e => HolbuildLocatedStatementDiagnostics.render loc s e) in " ^
         "boolLib.store_thm_at loc (s,term,t)" ^ ctxt ^
-        " handle e => Feedback.render_exn (HolbuildStatementDiagnostics.wrap e) end end"
+        " handle e => Feedback.render_exn (HolbuildLocatedStatementDiagnostics.wrap e) end end"
       end
   in
-    "val _ = if Option.isSome (#lookupStruct PolyML.globalNameSpace \"HolbuildStatementDiagnostics\") " ^
+    "val _ = if Option.isSome (#lookupStruct PolyML.globalNameSpace \"HolbuildLocatedStatementDiagnostics\") " ^
     "then () else (case #lookupStruct PolyML.globalNameSpace \"Parse\" of " ^
     "SOME parse => if Option.isSome (#lookupVal (PolyML.NameSpace.Structures.contents parse) \"typedTerm_in\") " ^
     "then CompilerSpecific.quietbind " ^ sml_string (shim true) ^
