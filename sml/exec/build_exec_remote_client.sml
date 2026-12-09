@@ -395,9 +395,7 @@ fun action_spec_parts hash_file {root, plan, keys, action_toolchain_key, runtime
   end
 
 type exported_spec =
-  {node : HolbuildBuildPlan.node, input_key : string, spec_sha256 : string, text : string,
-   blobs : (string * string) list,
-   action_parts : {head : string list, tail : string list}, spec_parts : spec_parts}
+  {node : HolbuildBuildPlan.node, action_parts : {head : string list, tail : string list}, spec_parts : spec_parts}
 
 fun action_spec_assemble ({runtime, toolchain_line, deps_key, target, body, options, timing, ...} : spec_parts)
                          {input_key, action_text, source_hash, source_size, scratch_hashes} =
@@ -921,9 +919,7 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
     (* Not pipeline_enabled: --remote-only builds nothing locally (restore_only)
        but has the workers build, and pipelinable checks the rest per theory. *)
     val pipelining = LocalBuild.pipeline_switched_on ()
-    (* Only a lone theory's spec is kept whole, for the re-submit record
-       (compare_export): a spec grows with its theory's dependencies, and
-       thousands of them kept until the upload outgrew the client's heap. *)
+    (* Retain spec parts only for a lone action that can seed a re-submit record. *)
     val lone = case uncached_actions of [_] => true | _ => false
     fun export (node, _) =
       let
@@ -957,22 +953,20 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
             (uncached_parents plan uncached node),
          exported =
            if lone then
-             SOME ({node = node, input_key = #input_key action, spec_sha256 = spec_sha256, text = text,
-                    blobs = map (fn file => (file, hash_file file)) files,
-                    action_parts = action_parts, spec_parts = spec_parts} : exported_spec)
+             SOME ({node = node, action_parts = action_parts, spec_parts = spec_parts} : exported_spec)
            else NONE}
       end
     (* Each spec's files join the upload's, first appearance first, as the
        spec is written, so that no spec's list outlives it. *)
-    fun add_spec (action, {seen, files, lines, specs, exported}) =
+    fun add_spec (action, {seen, files, lines, specs, exported = _}) =
       let
-        val {files = spec_files, spec, lines = spec_lines, exported = this} = export action
+        val {files = spec_files, spec, lines = spec_lines, exported} = export action
         fun add_file (file, (seen, files)) =
           if Binaryset.member (seen, file) then (seen, files) else (Binaryset.add (seen, file), file :: files)
         val (seen, files) = List.foldl add_file (seen, files) spec_files
       in
         {seen = seen, files = files, lines = List.revAppend (spec_lines, lines), specs = spec :: specs,
-         exported = if Option.isSome this then this else exported}
+         exported = exported}
       end
     val {files = upload_files, lines = action_lines, specs, exported, ...} =
       Base.detail_time_phase "action_spec.export.specs" (fn () =>
@@ -1008,7 +1002,7 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
   in
     {batch = KV.render (action_batch_header :: action_lines),
      deferred = map (HolbuildBuildPlan.key o #1) deferred, record = record,
-     exported = {count = length uncached_actions, lone = exported},
+     exported = exported,
      prefetch = List.mapPartial (fn (node, action) =>
                                    if Base.cache_enabled node andalso not (TheoryActions.force_node options project node) andalso
                                       not (TheoryActions.check_only_node options node)
