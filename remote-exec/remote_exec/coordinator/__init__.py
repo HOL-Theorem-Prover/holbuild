@@ -2128,7 +2128,7 @@ class Coordinator:
             timer.cancel()
 
     def _remember_check_route(self, check: ReadyCheck, route: CheckRouting, now: datetime) -> None:
-        self.holds.track_check(check, publication=route.publication)
+        self.holds.track_check(check, route)
         previous = self.check_routes.get(check.key)
         if previous == route:
             return
@@ -2169,12 +2169,17 @@ class Coordinator:
         return True
 
     def _refresh_check_wakes(self) -> None:
-        if not self.holds.checks or not self.claim_waiters:
+        if not self.holds.checks:
             return
         now = self.clock()
         for check in self.holds.checks.values():
-            if self._route_check(check, now) != self.check_routes.get(check.key):
+            route = self._route_check(check, now)
+            if route == self.check_routes.get(check.key):
+                continue
+            if self.claim_waiters:
                 self._wake_check(check)
+            else:
+                self._remember_check_route(check, route, now)
 
     def _wake_ready(self, batch_id: UUID, row: sa.Row[Any], ready: int) -> None:
         theory = theory_key(row.theory, row.checkout)
@@ -3253,7 +3258,7 @@ class Coordinator:
 
     async def record_startup(self) -> None:
         async with self.engine.connect() as conn:
-            restored = await records.restore_room_leases(conn)
+            restored = await records.restore_room_leases(conn, self.settings.lease_seconds)
         self.hosts.restore(restored)
         await self.hosts.spans.record_startup(self.engine, self.clock())
 

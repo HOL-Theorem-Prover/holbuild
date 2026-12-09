@@ -24,9 +24,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
-start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
-server_pids+=("$server_pid")
-requests=$tmpdir/server/requests.log
+if [[ -n ${HOLBUILD_LAYOUT_REMOTE_URL:-} ]]; then
+  remote_url=$HOLBUILD_LAYOUT_REMOTE_URL
+  ln -s "$HOLBUILD_LAYOUT_DIR/remote" "$tmpdir/remote"
+  requests=$HOLBUILD_LAYOUT_DIR/remote-server/requests.log
+else
+  start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
+  server_pids+=("$server_pid")
+  requests=$tmpdir/server/requests.log
+fi
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
@@ -262,6 +268,13 @@ if [[ -n ${HOLBUILD_LAYOUT_SHARED:-} ]]; then
     fi
     restore_during_sweep "ordinary-$i" ordinary "check-$i"
   done
+  if [[ -n ${HOLBUILD_LAYOUT_IMAGE:-} ]]; then
+    write_t 'ALL_TAC >> ALL_TAC >> FAIL_TAC "third failure"'
+    export_t v3
+    rm "$rec"
+    bash "$HOLBUILD_ROOT/remote-exec/tests/check-worker-layout.sh" --claim-handoffs \
+      "$tmpdir/batch-v1.txt" "$tmpdir/batch-v2.txt" "$tmpdir/batch-v3.txt" "$rec"
+  fi
   exit 0
 fi
 

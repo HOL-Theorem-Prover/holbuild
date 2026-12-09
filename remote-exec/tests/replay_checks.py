@@ -431,7 +431,10 @@ class Replay:
         worker.claim = claim
         worker.started = row.leased_at
         deadline = self._expiry(row)
-        self.at(deadline or row.ended_at or self.day.until, lambda: self._finish(worker, claim, row, row.resume_kind))
+        end = deadline or row.ended_at or self.day.until
+        if not outlined and row.outlined_at is not None and self.now < row.outlined_at <= end:
+            self.at(row.outlined_at, lambda: self.coordinator.outlined(claim.attempt_token))
+        self.at(end, lambda: self._finish(worker, claim, row, row.resume_kind))
         if deadline is None:
             self.at(self.now + 40 * SECOND, lambda: self._heartbeat(worker, claim))
 
@@ -639,7 +642,8 @@ class Replay:
         worker.started = self.now
         if worker.kind == "check":
             self.at(self.now + STARTUP_SECONDS * SECOND, self._repoll)
-        row = self.attempts.next(claim.batch_id, claim.input_key)
+        observed = self.attempts.next(claim.batch_id, claim.input_key)
+        row = observed or self.attempts.fallback(claim.batch_id, claim.input_key)
         if row is None:
             self.unobserved += 1
             return
@@ -648,7 +652,7 @@ class Replay:
         duration = max(timedelta(microseconds=1), end - row.leased_at)
         resume = row.resume_kind
         if expiry is None and self.day.batches[claim.batch_id].row.check_mark is not None:
-            if claim.last_host and row.host != row.prior_saver and row.prior_saver is not None:
+            if observed is not None and claim.last_host and row.host != row.prior_saver and row.prior_saver is not None:
                 duration, resume = self.attempts.resume()
             duration *= self.arm.multiplier
         end = self.now + duration

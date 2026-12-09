@@ -31,13 +31,17 @@ async def test_replay_the_savers_free_check_worker_takes_the_repeat(remote_exec_
 
 
 async def test_replay_starts_with_an_ordinary_child_already_running(remote_exec_engine) -> None:
-    day = Day.load(FIXTURE, START + timedelta(seconds=4, milliseconds=500), START + timedelta(seconds=30))
-    original = day.attempts[1]
+    initial = Day.load(FIXTURE, START + timedelta(seconds=4, milliseconds=500), START + timedelta(seconds=30))
+    original = initial.attempts[1]
+    outlined_at = START + timedelta(seconds=6)
+    outlined = original.model_copy(update={"outlined_at": outlined_at})
+    day = Day([outlined if row is original else row for row in initial.rows], initial.since, initial.until)
     async with replay_database(remote_exec_engine.url.render_as_string(hide_password=False)) as engine:
         result = await Replay(engine, day, Arm(divisor=4, restart=False)).run()
     (ongoing,) = (row for row in result.rows if row.attempt_token == original.attempt_token)
     assert ongoing.leased_at == original.leased_at
     assert ongoing.ended_at == original.ended_at
+    assert ongoing.outlined_at == outlined_at
     (repeat,) = (row for row in result.rows if row.batch_id == day.attempts[2].batch_id)
     assert repeat.host == "home"
     assert repeat.kind == "check"
@@ -76,10 +80,45 @@ async def test_replay_releases_an_expired_lease_at_its_deadline(remote_exec_engi
 def test_replay_reports_the_day_and_the_busy_window_as_of_their_own_end() -> None:
     initial = Day.load(FIXTURE, START, START + timedelta(hours=4))
     repeat = initial.attempts[2]
-    late = repeat.model_copy(update={"ended_at": START + timedelta(hours=3, minutes=5)})
-    metrics = report(initial, [late if row is repeat else row for row in initial.attempts])
-    assert metrics["whole_day"]["rechecks"] == 1
-    assert metrics["15_to_19_utc"]["rechecks"] == 0
+    late = repeat.model_copy(update={"kind": "check", "ended_at": START + timedelta(hours=3, minutes=5)})
+    early = late.model_copy(
+        update={
+            "attempt_token": UUID(int=801),
+            "ended_at": repeat.leased_at + timedelta(seconds=1),
+            "outcome": "memory_refused",
+            "resume_kind": "deps",
+        }
+    )
+    late = late.model_copy(update={"leased_at": early.ended_at})
+    peer = initial.attempts[-1]
+    peer_done = ActionEventRow(
+        id=801,
+        batch_id=peer.batch_id,
+        action_key=peer.action_key,
+        at=late.ended_at,
+        kind="finished_by_peer",
+        left_state="done",
+        parent_key=None,
+        attempt_token=None,
+    )
+    rows = [row for row in initial.attempts if row not in (repeat, peer)]
+    before = report(initial, [*rows, late], [peer_done])
+    assert before["whole_day"]["rechecks"] == 1
+    assert before["15_to_19_utc"]["rechecks"] == 0
+    metrics = report(initial, [*rows, early, late], [peer_done])
+    assert metrics["whole_day"]["satisfied_by_peer"] == 1
+    assert metrics["15_to_19_utc"]["satisfied_by_peer"] == 0
+    assert metrics["whole_day"]["check_worker_resumes"] == {"deps": 1, "none": 1}
+    assert metrics["15_to_19_utc"]["check_worker_resumes"] == {"deps": 1}
+
+
+def test_attempt_plan_exposes_fallback_separately_from_observed_attempts() -> None:
+    day = Day.load(FIXTURE, START, START + timedelta(seconds=30))
+    repeat = day.attempts[2]
+    attempts = AttemptPlan(day)
+    assert attempts.next(repeat.batch_id, repeat.action_key) == repeat
+    assert attempts.next(repeat.batch_id, repeat.action_key) is None
+    assert attempts.fallback(repeat.batch_id, repeat.action_key) == repeat
 
 
 async def test_replay_restarts_checks_when_ordinary_workers_return(remote_exec_engine) -> None:

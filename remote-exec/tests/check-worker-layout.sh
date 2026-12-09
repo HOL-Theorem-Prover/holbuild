@@ -22,6 +22,82 @@ if [[ ${1:-} == --action ]]; then
     env "${variables[@]}" "$HOLBUILD_LAYOUT_BIN" "$@"
 fi
 
+if [[ ${1:-} == --claim-handoffs ]]; then
+  shift
+  curl_client() {
+    curl -fsS --max-time 5 -H 'Authorization: Bearer client' "$@"
+  }
+  submit() {
+    awk 'NR == 1 || ($1 == "action" && $5 == "rec:TTheory")' "$1" |
+      curl_client -H 'Content-Type: text/plain' --data-binary @- "$HOLBUILD_LAYOUT_COORDINATOR/v1/batches?probe=$2" |
+      jq -er .batch_id
+  }
+  wait_for_json() {
+    local route=$1 filter=$2 json=''
+    shift 2
+    for _ in {1..600}; do
+      json=$(curl_client "$HOLBUILD_LAYOUT_COORDINATOR/$route") || return
+      if jq -e "$@" "$filter" <<< "$json"; then return; fi
+      sleep 0.1
+    done
+    printf '%s\n' "$json" >&2
+    return 1
+  }
+  wait_for_proof_failure() {
+    wait_for_json "v1/batches/$1" '
+      select(.state == "failed").actions[0] |
+      select(.worker == $worker and .last_failure == "proof" and
+             ($resumed == "false" or .timings.rstlocaln == 1))
+    ' --arg worker "$2" --arg resumed "$3"
+  }
+
+  ordinary="$HOLBUILD_LAYOUT_NAME-ordinary"
+  seed=$(submit "$1" true)
+  wait_for_proof_failure "$seed" "$ordinary" false
+  for _ in {1..600}; do
+    if grep -Fqx 'holbuild-local-prefix-record-v1' "$4" 2>/dev/null; then break; fi
+    sleep 0.1
+  done
+  grep -Fqx 'holbuild-local-prefix-record-v1' "$4"
+  cp "$4" "$HOLBUILD_LAYOUT_DIR/seed-record"
+  docker stop -t 25 "$ordinary" >/dev/null
+
+  repeat=$(submit "$2" true)
+  active=$(wait_for_json "v1/batches/$repeat" '
+    select(.state == "running").actions[0] | .worker | strings | select(startswith($prefix))
+  ' -r --arg prefix "$HOLBUILD_LAYOUT_NAME-check-")
+  for _ in {1..600}; do
+    [[ -e "$HOLBUILD_LAYOUT_DIR/claim-gate/reached" ]] && break
+    sleep 0.1
+  done
+  test -e "$HOLBUILD_LAYOUT_DIR/claim-gate/reached"
+  docker top "$active" -eo args > "$HOLBUILD_LAYOUT_DIR/claim-processes"
+  awk -v dir="$HOLBUILD_LAYOUT_CACHE/cooperate-check" '
+    /(^| )exec-action( |$)/ && index($0, "--cooperate-dir " dir " ") { found = 1 }
+    END { exit !found }
+  ' "$HOLBUILD_LAYOUT_DIR/claim-processes"
+
+  docker kill --signal TERM "$active" >/dev/null
+  wait_for_json v1/queue '
+    .hosts[].check_workers[]? | select(.worker == $worker and .draining)
+  ' --arg worker "$active"
+  curl_client "$HOLBUILD_LAYOUT_COORDINATOR/v1/batches/$repeat" | jq -e '.state == "running"' >/dev/null
+  touch "$HOLBUILD_LAYOUT_DIR/claim-gate/release"
+  wait_for_proof_failure "$repeat" "$active" true
+  test "$(docker wait "$active")" = 0
+  test -s "$4"
+  if cmp -s "$4" "$HOLBUILD_LAYOUT_DIR/seed-record"; then
+    echo "the check worker did not leave its own saved prefix" >&2
+    exit 1
+  fi
+
+  docker start "$ordinary" >/dev/null
+  reverse=$(submit "$3" false)
+  wait_for_proof_failure "$reverse" "$ordinary" true
+  printf 'PASS real worker claims restored in both directions and reported drain while busy\n'
+  exit 0
+fi
+
 mode=$1
 export HOLBUILD_LAYOUT_BIN=$2
 export HOLBUILD_LAYOUT_DIR
@@ -31,8 +107,15 @@ export HOLBUILD_LAYOUT_NAME="check-layout-${HOLBUILD_LAYOUT_DIR##*.}"
 slots=(ordinary check-0 check-1)
 containers=()
 cleanup() {
+  local status=$?
+  if [[ -n ${server_pid:-} ]]; then cleanup_pids TERM "$server_pid"; fi
   if (( ${#containers[@]} )); then
+    if (( status != 0 )); then
+      for name in "${containers[@]}"; do docker logs --tail 50 "$name" >&2 || true; done
+    fi
     docker rm -f "${containers[@]}" >/dev/null 2>&1 || true
+    docker run --rm -v "$HOLBUILD_LAYOUT_DIR:/layout" "$HOLBUILD_LAYOUT_IMAGE" \
+      chown -Rh "$(id -u):$(id -g)" /layout
   fi
   rm -rf "$HOLBUILD_LAYOUT_DIR"
 }
@@ -58,7 +141,14 @@ if [[ "$mode" == local ]]; then
 else
   export HOLBUILD_LAYOUT_IMAGE=$mode
   export HOLBUILD_LAYOUT_CACHE=/var/cache/holbuild
-  coordinator=$3
+  export HOLBUILD_LAYOUT_COORDINATOR=$3
+  source "$root/tests/lib.sh"
+  start_remote_cache_server "$HOLBUILD_LAYOUT_DIR/remote" "$HOLBUILD_LAYOUT_DIR/remote-server"
+  export HOLBUILD_LAYOUT_REMOTE_URL=$remote_url
+  mkdir "$HOLBUILD_LAYOUT_DIR/claim-gate"
+  { awk '/^MemTotal:/ { print; exit }' /proc/meminfo; printf 'MemAvailable: 16777216 kB\n'; } \
+    > "$HOLBUILD_LAYOUT_DIR/worker-meminfo"
+  release_root=$(dirname "$(dirname "$(dirname "$HOLBUILD_LAYOUT_BIN")")")
   mounts=(-v releases:/opt/holbuild-releases -v "$HOLBUILD_LAYOUT_DIR:$HOLBUILD_LAYOUT_DIR")
   for dir in "${shared_dirs[@]}"; do
     mounts+=(-v "$HOLBUILD_LAYOUT_SHARED/$dir:$HOLBUILD_LAYOUT_CACHE/$dir")
@@ -67,22 +157,26 @@ else
     name="$HOLBUILD_LAYOUT_NAME-$slot"
     cooperate=cooperate
     flags=()
+    env_flags=()
     if [[ "$slot" != ordinary ]]; then
       cooperate=cooperate-check
       vcpus=$(docker run --rm "$HOLBUILD_LAYOUT_IMAGE" python3 -c 'import os; print(os.cpu_count())')
       flags=(--checks-only --host-workers-by-vcpu "$vcpus:16" --cooperate-margin-gib 3)
+      env_flags=(-e HOLBUILD_TEST_PREFIX_SELECTED_PAUSE="$HOLBUILD_LAYOUT_DIR/claim-gate")
     fi
     docker run -d --name "$name" --network host --pid host -e REMOTE_EXEC_WORKER_TOKEN=worker \
-      "${mounts[@]}" -v "$HOLBUILD_LAYOUT_SHARED/$cooperate:$HOLBUILD_LAYOUT_CACHE/$cooperate" \
-      "$HOLBUILD_LAYOUT_IMAGE" worker --name "$name" --coordinator "$coordinator" \
-      --remote-cache http://127.0.0.1:1 --cooperate-dir "$HOLBUILD_LAYOUT_CACHE/$cooperate" \
-      --cache-limit-gb 1000 --cache-min-free-gb 0 --claim-wait-seconds 1 --drain-seconds 3 "${flags[@]}" >/dev/null
+      -e HOLBUILD_TEST_MEMINFO="$HOLBUILD_LAYOUT_DIR/worker-meminfo" -e HOLBUILD_CHECKPOINT_EVERY_CONTEXT=1 \
+      "${env_flags[@]}" "${mounts[@]}" -v "$HOLBUILD_LAYOUT_SHARED/$cooperate:$HOLBUILD_LAYOUT_CACHE/$cooperate" \
+      "$HOLBUILD_LAYOUT_IMAGE" worker --name "$name" --coordinator "$HOLBUILD_LAYOUT_COORDINATOR" \
+      --remote-cache "$remote_url" --cooperate-dir "$HOLBUILD_LAYOUT_CACHE/$cooperate" \
+      --holbuild-releases-dir "$release_root" --share-heaps \
+      --cache-limit-gb 1000 --cache-min-free-gb 0 --claim-wait-seconds 1 --drain-seconds 20 "${flags[@]}" >/dev/null
     containers+=("$name")
     docker exec "$name" chmod a+rwx "$HOLBUILD_LAYOUT_CACHE"
   done
 
   workers() {
-    curl -fsS -H 'Authorization: Bearer client' "$coordinator/v1/queue" |
+    curl -fsS -H 'Authorization: Bearer client' "$HOLBUILD_LAYOUT_COORDINATOR/v1/queue" |
       python3 -c '
 import json, sys
 host, prefix, state = sys.argv[1:]
@@ -150,7 +244,7 @@ chmod +x "$HOLBUILD_LAYOUT_DIR/holbuild"
 )
 if [[ "$mode" != local ]]; then
   for slot in check-0 check-1; do
-    docker kill --signal TERM "$HOLBUILD_LAYOUT_NAME-$slot" >/dev/null
+    docker stop -t 25 "$HOLBUILD_LAYOUT_NAME-$slot" >/dev/null
   done
   for slot in check-0 check-1; do
     test "$(docker wait "$HOLBUILD_LAYOUT_NAME-$slot")" = 0

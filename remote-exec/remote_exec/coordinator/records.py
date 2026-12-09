@@ -485,7 +485,15 @@ class RestoredLease(BaseModel):
     host_workers: int | None
 
 
-def live_room_leases() -> sa.Select[tuple[UUID, str, str, str, str, datetime, int]]:
+def live_room_leases(lease_seconds: int) -> sa.Select[tuple[UUID, str, str, str, str, datetime, int]]:
+    # Cancelled batches keep the old lease row for the worker's final log.
+    # Revocation replaced the original deadline, so bound room by that same retention window.
+    grace = timedelta(seconds=lease_seconds)
+    revoked = sa.and_(
+        sa.column("outcome", string) == "revoked",
+        sa.column("left_state", string) == "cancelled",
+        attempt_expired.is_(None),
+    )
     return (
         sa.select(
             lease_token,
@@ -493,21 +501,24 @@ def live_room_leases() -> sa.Select[tuple[UUID, str, str, str, str, datetime, in
             attempt_host,
             sa.column("kind", string),
             sa.column("target", string).label("saver"),
-            lease_expiry,
+            sa.case((revoked, lease_expiry + grace), else_=lease_expiry).label("expires_at"),
             attempt_workers,
         )
         .select_from(
             leases.outerjoin(attempts, lease_token == attempt_token),
         )
         .where(
-            lease_expiry > sa.func.now(),
+            lease_expiry > sa.func.now() - grace,
+            sa.or_(lease_expiry > sa.func.now(), revoked),
             sa.or_(attempt_host.is_not(None), attempt_token.is_(None)),
         )
     )
 
 
-async def restore_room_leases(conn: AsyncConnection) -> list[RestoredLease]:
-    return [RestoredLease.model_validate(row) for row in (await conn.execute(live_room_leases())).mappings()]
+async def restore_room_leases(conn: AsyncConnection, lease_seconds: int) -> list[RestoredLease]:
+    return [
+        RestoredLease.model_validate(row) for row in (await conn.execute(live_room_leases(lease_seconds))).mappings()
+    ]
 
 
 class LeaseHeartbeat(BaseModel):
