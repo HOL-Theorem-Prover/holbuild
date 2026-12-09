@@ -2,14 +2,14 @@
 
 import graphlib
 import hashlib
-import math
 import re
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, cast
 
 from remote_exec.memory_shadow import StartMemory
 
 __all__ = [
+    "AheadParent",
     "Batch",
     "DISK_FLOOR",
     "FormatError",
@@ -45,8 +45,17 @@ DISK_FLOOR = 4 * 2**30  # room for one action's scratch, checkpoints and theory 
 POST_RESULT_SECONDS = 120
 PROCESS_STOP_GRACE_SECONDS = 2
 PHASE_FIELDS = (
-    "memory_wait", "claim", "idle", "lease", "release",
-    "before_hol", "hol", "after_hol", "exec", "complete", "after_result",
+    "memory_wait",
+    "claim",
+    "idle",
+    "lease",
+    "release",
+    "before_hol",
+    "hol",
+    "after_hol",
+    "exec",
+    "complete",
+    "after_result",
 )
 
 FAILURES = frozenset(
@@ -90,6 +99,14 @@ class InlineBlob:
 
     sha256: str
     hex: str
+
+
+@dataclass(frozen=True)
+class AheadParent:
+    """A parent still building when its child was claimed ahead of it."""
+
+    input_key: str
+    spec_sha256: str
 
 
 @dataclass
@@ -156,14 +173,18 @@ def _expect(pattern: re.Pattern[str], value: str, what: str) -> str:
     return value
 
 
-def parse_batch(text: str) -> Batch:
-    """Parse a ``holbuild-action-batch-v1`` text, checking that the edges join actions of the batch without a cycle."""
+def _record_lines(text: str, header: str) -> list[str]:
     lines = text.splitlines()
-    if not lines or lines[0] != "holbuild-action-batch-v1":
-        raise FormatError(f"expected header 'holbuild-action-batch-v1', got {lines[0] if lines else ''!r}")
+    if not lines or lines[0] != header:
+        raise FormatError(f"expected header {header!r}, got {lines[0] if lines else ''!r}")
+    return lines[1:]
+
+
+def parse_batch(text: str) -> Batch:
+    """Parse a batch with unique actions and edges forming an acyclic graph."""
     batch = Batch()
     keys: set[str] = set()
-    for line in lines[1:]:
+    for line in _record_lines(text, "holbuild-action-batch-v1"):
         if not line:
             continue
         match line.split(" "):
@@ -187,19 +208,23 @@ def parse_batch(text: str) -> Batch:
                 raise FormatError(f"bad batch line: {line!r}")
     if batch.inline and len(batch.actions) != 1:
         raise FormatError("inline files ride only with a batch of one action")
-    for input_key, parent in batch.edges:
+    _check_edges(batch.edges, keys)
+    return batch
+
+
+def _check_edges(edges: list[tuple[str, str]], keys: set[str]) -> None:
+    graph: dict[str, set[str]] = {}
+    for input_key, parent in edges:
         if input_key not in keys or parent not in keys or input_key == parent:
             raise FormatError(f"edge {input_key} {parent} does not join two actions of the batch")
-    if len(set(batch.edges)) != len(batch.edges):
-        raise FormatError("duplicate edge")
-    graph: dict[str, set[str]] = {}
-    for input_key, parent in batch.edges:
-        graph.setdefault(input_key, set()).add(parent)
+        parents = graph.setdefault(input_key, set())
+        if parent in parents:
+            raise FormatError("duplicate edge")
+        parents.add(parent)
     try:
         graphlib.TopologicalSorter(graph).prepare()
     except graphlib.CycleError as cycle:
-        raise FormatError(f"the edges form a cycle: {' -> '.join(cycle.args[1])}") from None
-    return batch
+        raise FormatError(f"the edges form a cycle: {' -> '.join(cast(list[str], cycle.args[1]))}") from None
 
 
 def _inline_blob(sha256: str, content: str, earlier: list[InlineBlob]) -> InlineBlob:
@@ -247,95 +272,118 @@ def _log_inline(text: str, failure: str | None, log_sha256: str | None) -> bytes
     return content
 
 
-def parse_result(text: str) -> Result:
-    """Parse a ``holbuild-action-result-v1`` record, as ``holbuild exec-action --result`` writes it."""
-    lines = text.splitlines()
-    if not lines or lines[0] != "holbuild-action-result-v1":
-        raise FormatError(f"expected header 'holbuild-action-result-v1', got {lines[0] if lines else ''!r}")
+def _result_fields(text: str) -> dict[str, str]:
     fields: dict[str, str] = {}
-    for line in lines[1:]:
+    for line in _record_lines(text, "holbuild-action-result-v1"):
         if not line:
             continue
         name, sep, value = line.partition("=")
         if not sep:
             raise FormatError(f"bad result line: {line!r}")
         fields[name] = value
+    return fields
+
+
+def _unsigned(fields: dict[str, str], name: str, *, ascii_only: bool = True) -> int | None:
+    text = fields.get(name)
+    if text is None:
+        return None
+    if not text.isdecimal() or (ascii_only and not text.isascii()):
+        raise FormatError(f"bad {name}: {text!r}")
+    return int(text)
+
+
+def _bool_field(fields: dict[str, str], name: str, *, default: bool) -> bool:
+    match fields.get(name):
+        case None:
+            return default
+        case "true":
+            return True
+        case "false":
+            return False
+        case value:
+            raise FormatError(f"bad {name}: {value!r}")
+
+
+def _timings(fields: dict[str, str], peak: int | None) -> dict[str, int] | None:
+    timings: dict[str, int] = {}
+    if "phase-ms" in fields:
+        for item in fields["phase-ms"].split(","):
+            name, sep, ms = item.partition(":")
+            if not (sep and PHASE.fullmatch(name) and ms.isascii() and ms.isdigit()):
+                raise FormatError(f"bad phase-ms: {fields['phase-ms']!r}")
+            timings[name] = _merge_phase(name, timings.get(name), int(ms))
+    for name in ("anon-cap-mb", "peak-anon-mb"):
+        if (mb := _unsigned(fields, name)) is not None:
+            timings[name] = mb
+    if peak is not None:
+        timings["peak-rss-mb"] = peak
+    if (wall := _unsigned(fields, "wall-ms")) is not None:
+        if "wall" in timings:
+            raise FormatError(f"bad wall-ms: {wall!r}")
+        timings["wall"] = wall
+    return timings or None
+
+
+def _start_memory(value: str) -> StartMemory:
+    available, sep, age = value.partition(",")
+    try:
+        age_seconds = float(age)
+    except ValueError as error:
+        raise FormatError("bad start-memory age") from error
+    if not (
+        sep
+        and len(available) <= 19
+        and available.isascii()
+        and available.isdigit()
+        and 0 <= age_seconds <= 1e9
+        and int(available) < 1 << 63
+    ):
+        raise FormatError("bad start-memory reading")
+    return StartMemory(int(available), age_seconds)
+
+
+def _optional_pattern(fields: dict[str, str], name: str, pattern: re.Pattern[str]) -> str | None:
+    value = fields.get(name)
+    return _expect(pattern, value, name) if value else None
+
+
+def parse_result(text: str) -> Result:
+    """Parse the record written by holbuild exec-action --result."""
+    fields = _result_fields(text)
     status = fields.get("status")
-    if status not in ("built", "cached", "failed"):
+    if status is None or status not in ("built", "cached", "failed"):
         raise FormatError(f"bad status: {status!r}")
     failure = fields.get("failure")
     if (failure is None) != (status != "failed") or (failure is not None and failure not in FAILURES):
         raise FormatError(f"status {status} with failure {failure!r}")
-    missing = _missing(fields["missing"]) if "missing" in fields else None
-    missing_more = tuple(map(_missing, fields["missing-more"].split(","))) if fields.get("missing-more") else ()
-    peak = fields.get("peak-rss-mb")
-    if peak is not None and not peak.isdigit():
-        raise FormatError(f"bad peak-rss-mb: {peak!r}")
-    log = fields.get("log")
-    log_sha256 = _expect(SHA256, log.split(" ")[0], "log") if log else None
-    log_inline = _log_inline(fields["log-inline"], failure, log_sha256) if "log-inline" in fields else None
-    max_heap = fields.get("max-heap-mb")
-    if max_heap is not None and not (max_heap.isascii() and max_heap.isdigit()):
-        raise FormatError(f"bad max-heap-mb: {max_heap!r}")
-    saves = fields.get("checkpoint-saves", "true")
-    if saves not in ("true", "false"):
-        raise FormatError(f"bad checkpoint-saves: {saves!r}")
-    target = fields.get("checkpoint-target", "false")
-    if target not in ("true", "false"):
-        raise FormatError(f"bad checkpoint-target: {target!r}")
     publication = fields.get("publication")
     if publication not in (None, "pending"):
         raise FormatError(f"bad publication: {publication!r}")
     publication_scope = fields.get("publication-scope")
     if publication_scope is not None and (publication != "pending" or publication_scope != "deps"):
         raise FormatError(f"bad publication-scope: {publication_scope!r}")
-    timings: dict[str, int] = {}
-    for item in fields["phase-ms"].split(",") if "phase-ms" in fields else []:
-        name, sep, ms = item.partition(":")
-        if not (sep and PHASE.fullmatch(name) and ms.isascii() and ms.isdigit()):
-            raise FormatError(f"bad phase-ms: {fields['phase-ms']!r}")
-        timings[name] = _merge_phase(name, timings.get(name), int(ms))
-    for name in ("anon-cap-mb", "peak-anon-mb"):
-        if (mb := fields.get(name)) is not None and not (mb.isascii() and mb.isdigit()):
-            raise FormatError(f"bad {name}: {mb!r}")
-    # Peaks, not durations: phase-ms's repeats are summed, so these stay out of it.
-    for name in ("peak-rss-mb", "anon-cap-mb", "peak-anon-mb"):
-        if name in fields:
-            timings[name] = int(fields[name])
-    wall = fields.get("wall-ms")
-    if wall is not None:
-        if not (wall.isascii() and wall.isdigit()) or "wall" in timings:
-            raise FormatError(f"bad wall-ms: {wall!r}")
-        timings["wall"] = int(wall)
-    start_memory = None
-    if "start-memory" in fields:
-        available, sep, age = fields["start-memory"].partition(",")
-        try:
-            age_seconds = float(age)
-        except ValueError as error:
-            raise FormatError("bad start-memory age") from error
-        if not (sep and len(available) <= 19 and available.isascii() and available.isdigit() and math.isfinite(age_seconds)
-                and 0 <= age_seconds <= 1e9 and int(available) < 1 << 63):
-            raise FormatError("bad start-memory reading")
-        start_memory = StartMemory(int(available), age_seconds)
+    peak = _unsigned(fields, "peak-rss-mb", ascii_only=False)
+    log = fields.get("log")
+    log_sha256 = _expect(SHA256, log.split(" ")[0], "log") if log else None
     return Result(
         spec_sha256=_expect(SHA256, fields.get("spec", ""), "spec"),
-        input_key=_expect(SHA256, fields["input-key"], "input-key") if fields.get("input-key") else None,
+        input_key=_optional_pattern(fields, "input-key", SHA256),
         status=status,
         failure=failure,
-        missing=missing,
-        missing_more=missing_more,
-        peak_rss_mb=int(peak) if peak is not None else None,
+        missing=_missing(fields["missing"]) if "missing" in fields else None,
+        missing_more=tuple(map(_missing, fields["missing-more"].split(","))) if fields.get("missing-more") else (),
+        peak_rss_mb=peak,
         log_sha256=log_sha256,
-        timings=timings or None,
+        timings=_timings(fields, peak),
         detail=sanitize_detail(fields["detail"]) if fields.get("detail") else None,
-        deps_key=_expect(SHA256, fields["deps-key"], "deps-key") if fields.get("deps-key") else None,
-        memory_cause=_expect(MEMORY_CAUSE, fields["memory-cause"], "memory-cause") if fields.get("memory-cause") else None,
-        max_heap_mb=int(max_heap) if max_heap is not None else None,
-        checkpoint_saves=saves == "true",
-        checkpoint_target=target == "true",
+        deps_key=_optional_pattern(fields, "deps-key", SHA256),
+        memory_cause=_optional_pattern(fields, "memory-cause", MEMORY_CAUSE),
+        max_heap_mb=_unsigned(fields, "max-heap-mb"),
+        checkpoint_saves=_bool_field(fields, "checkpoint-saves", default=True),
+        checkpoint_target=_bool_field(fields, "checkpoint-target", default=False),
         publication_pending=publication == "pending",
         publication_deps=publication_scope == "deps",
-        start_memory=start_memory,
-        log_inline=log_inline,
+        start_memory=_start_memory(fields["start-memory"]) if "start-memory" in fields else None,
+        log_inline=_log_inline(fields["log-inline"], failure, log_sha256) if "log-inline" in fields else None,
     )

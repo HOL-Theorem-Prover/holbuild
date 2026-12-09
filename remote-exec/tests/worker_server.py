@@ -1,14 +1,17 @@
 import json
+import socket
 import subprocess
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 import pytest
 
 from remote_exec.cache import blob_key
+from remote_exec.worker.client import Claim
 
 SPEC = "5" * 64
 RECORD = f"holbuild-action-result-v1\nspec={SPEC}\ninput-key={'6' * 64}\nstatus=built\n"
@@ -31,12 +34,16 @@ class Server:
     report_status: int = 204  # 404 from a coordinator older than /v1/work/report
     lease_lost: bool = False
     complete_status: int = 200
+    disconnect_complete: bool = False
     unavailable: int = 0  # how many more completes answer 502, as a proxy does while the coordinator restarts
     cut_short: bool = False  # whether /cas/ answers close the connection before the body they announce is sent
-    next_claim: dict[str, object] | None = None
-    queued_claims: list[dict[str, object]] = field(default_factory=list)  # next_claim's successors, in order
+    next_claim: Claim | None = None
+    queued_claims: list[Claim] = field(default_factory=list)  # next_claim's successors, in order
     claim_started: threading.Event = field(default_factory=threading.Event)
     hold_claim: threading.Event | None = None
+    claim_status: int = 204
+    hold_body: threading.Event | None = None
+    dropped: threading.Event | None = None
     spilled: bool = False  # whether a claim finding no work says the host is one claims fill after Spot
     protection_reply: dict[str, object] | None = field(default_factory=dict)
     protection_status: int = 200
@@ -70,7 +77,13 @@ def server() -> Iterator[Server]:
             self.send_header("Content-Length", str(len(body)))
             with suppress(BrokenPipeError, ConnectionResetError):
                 self.end_headers()
+                if body and state.hold_body is not None:
+                    state.hold_body.wait(15)
                 self.wfile.write(body.encode())
+                if state.dropped is not None:
+                    self.connection.shutdown(socket.SHUT_WR)
+                    self.close_connection = True
+                    state.dropped.set()
 
         def do_GET(self) -> None:
             if state.cut_short:
@@ -94,6 +107,7 @@ def server() -> Iterator[Server]:
             self.reply(404) if spec is None else self.reply(200, spec)
 
         def do_POST(self) -> None:
+            self.path = urlsplit(self.path).path
             body = self.body()
             if self.path.startswith("/moved/"):
                 self.send_response(303)
@@ -108,8 +122,8 @@ def server() -> Iterator[Server]:
                     state.hold_claim.wait(15)
                 claimed, state.next_claim = state.next_claim, state.queued_claims.pop(0) if state.queued_claims else None
                 if claimed is None:
-                    return self.reply(204, headers={"Holbuild-Spilled": "1"} if state.spilled else None)
-                return self.reply(200, json.dumps(claimed))
+                    return self.reply(state.claim_status, headers={"Holbuild-Spilled": "1"} if state.spilled else None)
+                return self.reply(200, json.dumps(asdict(claimed)))
             if self.path == "/v1/work/report":
                 state.reports.append(json.loads(body))
                 return self.reply(state.report_status)
@@ -121,6 +135,10 @@ def server() -> Iterator[Server]:
                 state.published.append((self.path.split("/")[3], json.loads(body)["ok"], len(state.claims)))
                 return self.reply(204)
             if self.path.endswith("/complete"):
+                if state.disconnect_complete:
+                    state.disconnect_complete = False
+                    self.close_connection = True
+                    return
                 if state.unavailable > 0:
                     state.unavailable -= 1
                     return self.reply(502)

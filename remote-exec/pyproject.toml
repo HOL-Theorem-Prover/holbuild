@@ -54,10 +54,8 @@ exclude = [
   "remote_exec/coordinator/locality.py",
   "remote_exec/coordinator/models.py",
   "remote_exec/coordinator/sql.py",
-  "remote_exec/formats.py",
   "remote_exec/membership.py",
   "remote_exec/worker/cli.py",
-  "remote_exec/worker/client.py",
   "remote_exec/worker/releases.py",
   "remote_exec/worker/runner.py",
   "remote_exec/worker/telemetry.py",
@@ -99,7 +97,6 @@ select = ["F", "I", "B", "UP", "SIM", "SLF", "PGH", "ERA", "ARG", "S608"]
 # Only constant SQL fragments are interpolated. Values are bound parameters.
 "remote_exec/coordinator/sql.py" = ["I001", "S608"]
 "remote_exec/worker/__main__.py" = ["I001"]
-"remote_exec/worker/client.py" = ["ARG002", "I001", "SLF001"]
 "remote_exec/worker/releases.py" = ["I001"]
 "remote_exec/worker/runner.py" = ["I001", "SIM105"]
 
@@ -110,9 +107,7 @@ exclude = [
   "remote_exec/alembic",
   "remote_exec/app.py",
   "remote_exec/coordinator/__init__.py",
-  "remote_exec/formats.py",
   "remote_exec/worker/cli.py",
-  "remote_exec/worker/client.py",
   "remote_exec/worker/lifecycle.py",
   "remote_exec/worker/protection.py",
   "remote_exec/worker/releases.py",
@@ -131,9 +126,7 @@ exclude = [
   "remote_exec/alembic/**",
   "remote_exec/app.py",
   "remote_exec/coordinator/__init__.py",
-  "remote_exec/formats.py",
   "remote_exec/worker/cli.py",
-  "remote_exec/worker/client.py",
   "remote_exec/worker/protection.py",
   "remote_exec/worker/runner.py",
 ]

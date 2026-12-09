@@ -28,7 +28,7 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from remote_exec.cache import cache_nodes, node_identity, ranked_nodes
-from remote_exec.formats import PHASE_FIELDS, Batch, Result, WorkerKind
+from remote_exec.formats import PHASE_FIELDS, AheadParent, Batch, Result, WorkerKind
 
 from . import records, sql
 from .holds import CheckRouting, Holds, publication_cap
@@ -43,7 +43,7 @@ from .models import (
     Hint, Hold, HostReport, HostStatus, MemoryAttempt, MissingInputResolution, Quarantine as Quarantine,
     PhaseReport, PhaseTotals, Publication, PublicationEnd,
     Claim, ClaimCtx, ClaimObservation, Claimed, Priority, RankEntry, Ranking, ReadyCheck,
-    AheadParent, AheadRead, AheadTurn, Outranking,
+    AheadRead, AheadTurn, Outranking,
     Competitor, Contention,
 )
 

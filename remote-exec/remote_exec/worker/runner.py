@@ -18,11 +18,11 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from remote_exec.formats import DISK_FLOOR, INLINE_HEX, POST_RESULT_SECONDS, InlineBlob, sanitize_detail
+from remote_exec.formats import DISK_FLOOR, POST_RESULT_SECONDS, AheadParent, sanitize_detail
 from remote_exec.memory_shadow import StartSample
 
 from . import lifecycle, telemetry
-from .client import COORDINATOR_ERRORS, Coordinator
+from .client import COORDINATOR_ERRORS, Claim, Coordinator
 from .lifecycle import Drain, DrainStopped, stop_group
 from .protection import Protection
 from .releases import RELEASE, CacheUnavailable, MissingSpec, Releases, SpecHead, Unreleased, exec_action_env
@@ -79,6 +79,7 @@ class Lease:
         self.refused = False  # ECS refused to protect the task for the action: it is being scaled in or replaced
         self.memory: ActionMemory | None = None  # exec-action's, once it started
         self.start_sample: StartSample | None = None
+        self.spec_head: SpecHead | None = None
         self.enabled = threading.Event()  # the enable at the lease's start has its answer: ``refused`` is final
         self.thread = threading.Thread(target=self._beat, daemon=True)
 
@@ -486,7 +487,7 @@ def recordless_failure(returncode: int, draining: bool) -> tuple[str, str] | Non
 
 def exec_action_command(
     args: argparse.Namespace, holbuild: str, version: str, spec: str, result: str, max_heap_mb: int | None,
-    ahead_parents: list[dict[str, str]], *, pipeline: bool = False, last_host: bool = False,
+    ahead_parents: Sequence[AheadParent], *, pipeline: bool = False, last_host: bool = False,
     spec_file: str | None = None, checkout: str | None = None, cone_records: bool = False,
     blob_files: Sequence[str] = (),
 ) -> list[str]:
@@ -520,7 +521,7 @@ def exec_action_command(
             command += ["--blob-file", blob_file]
         command.append("--inline-log")
     for parent in ahead_parents:
-        command += ["--ahead-parent", f"{parent['input_key']}:{parent['spec_sha256']}"]
+        command += ["--ahead-parent", f"{parent.input_key}:{parent.spec_sha256}"]
     if ahead_parents and args.ahead_wait_seconds is not None:
         command += ["--ahead-wait-seconds", str(args.ahead_wait_seconds)]
     return command
@@ -542,30 +543,11 @@ def read_result(path: str) -> str | None:
         return None
 
 
-def inline_blobs(claim: dict[str, Any]) -> list[InlineBlob]:
-    """The claim's inline files that hash to their digests. The rest exec-action fetches from the remote cache."""
-    match claim:
-        case {"inline": list(entries)}:
-            pass
-        case _:
-            return []
-    blobs: list[InlineBlob] = []
-    for entry in entries:
-        match entry:
-            case {"sha256": str(sha256), "hex": str(content)} if (
-                INLINE_HEX.fullmatch(content) and hashlib.sha256(bytes.fromhex(content)).hexdigest() == sha256
-            ):
-                blobs.append(InlineBlob(sha256, content))
-            case _:
-                print("ignoring an inline file that does not match its digest", file=sys.stderr)
-    return blobs
-
-
 def execute(
     args: argparse.Namespace,
     releases: Releases,
     lease: Lease,
-    claim: dict[str, Any],
+    claim: Claim,
     phases: Phases,
     report: Callable[[str], None],
     *,
@@ -574,23 +556,19 @@ def execute(
     """Report a result as soon as it arrives, even if exec-action stays alive.
     A record written while stopping for a lost lease still reports its log.
     """
-    spec = claim["spec_sha256"]
+    spec = claim.spec_sha256
     drain = releases.drain
     drain.publish_seconds = 0.0
     if drain.stop.is_set():
         return failed_record(spec, "unavailable", DRAINING)
-    ahead_parents = claim.get("ahead_parents", [])
-    inline = inline_blobs(claim)
     try:
         with phases.timed("release"):
-            head = releases.read_spec(spec, inline)
+            head = releases.read_spec(spec, claim.inline)
+            lease.spec_head = head
             version = head.version
-            claim["deps_key"] = head.deps_key
-            claim["checkpoint_saves"] = head.checkpoint_saves
-            claim["checkpoint_target"] = head.checkpoint_target
             if drain.stop.is_set():
                 return failed_record(spec, "unavailable", DRAINING)
-            if ahead_parents and RELEASE.fullmatch(version) and tuple(map(int, version.split("."))) < MIN_AHEAD_RELEASE:
+            if claim.ahead_parents and RELEASE.fullmatch(version) and tuple(map(int, version.split("."))) < MIN_AHEAD_RELEASE:
                 return failed_record(spec, "ahead-abandoned", f"holbuild {version} predates loading ahead")
             holbuild = releases.holbuild(version)
     except DrainStopped:
@@ -606,7 +584,7 @@ def execute(
         return failed_record(spec, "unavailable", DRAINING)
     with tempfile.TemporaryDirectory() as scratch:
         try:
-            action = _start_action(args, releases, lease, claim, holbuild, head, scratch, ahead_parents, inline)
+            action = _start_action(args, releases, lease, claim, holbuild, head, scratch)
         except _CheckMemoryRefused as refusal:
             return failed_record(spec, "memory_refused", str(refusal))
         return _watch_action(action, scratch, drain, lease, claim, phases, report, reaper=reaper)
@@ -626,10 +604,10 @@ class _StartedAction:
 
 
 def _start_action(
-    args: argparse.Namespace, releases: Releases, lease: Lease, claim: dict[str, Any],
-    holbuild: str, head: SpecHead, scratch: str, ahead_parents: list[dict[str, str]], inline: list[InlineBlob],
+    args: argparse.Namespace, releases: Releases, lease: Lease, claim: Claim,
+    holbuild: str, head: SpecHead, scratch: str,
 ) -> _StartedAction:
-    spec = claim["spec_sha256"]
+    spec = claim.spec_sha256
     version = head.version
     result = os.path.join(scratch, "result")
     # A corrupt body must go through exec-action's normal spec fetch and retry.
@@ -645,7 +623,7 @@ def _start_action(
     blob_files: list[str] = []
     if tuple(map(int, version.split("."))) >= MIN_INLINE_RELEASE:
         try:
-            for blob in inline:
+            for blob in claim.inline:
                 if blob.sha256 != spec:
                     blob_files.append(os.path.join(scratch, f"blob-{blob.sha256}"))
                     with open(blob_files[-1], "wb") as file:
@@ -654,7 +632,7 @@ def _start_action(
             print(f"exec-action fetches the inline files from the remote cache: {error}", file=sys.stderr)
             blob_files = []
     cooperate_dir = None if args.cooperate_dir is None else os.path.realpath(args.cooperate_dir)
-    max_heap_mb = claim.get("max_heap_mb")
+    max_heap_mb = claim.max_heap_mb
     heap_mb = effective_max_heap(args, max_heap_mb) or args.max_heap or DEFAULT_MAX_HEAP_MB
     stepped = time.monotonic()
     env = exec_action_env(version=version, discovery_config=releases.discovery_config)
@@ -678,15 +656,15 @@ def _start_action(
     process = LEGACY_MANIFESTS.spawn(
         version,
         exec_action_command(
-            args, holbuild, version, spec, result, max_heap_mb, ahead_parents,
-            pipeline=claim.get("pipeline", False), last_host=claim.get("last_host", False), spec_file=spec_file,
-            checkout=claim.get("checkout"), blob_files=blob_files,
+            args, holbuild, version, spec, result, max_heap_mb, claim.ahead_parents,
+            pipeline=claim.pipeline, last_host=claim.last_host, spec_file=spec_file,
+            checkout=claim.checkout, blob_files=blob_files,
             cone_records=LEGACY_MANIFESTS.records(env.get("HOLBUILD_CACHE")) and args.cone_records,
         ),
         env=env, starting=starting,
     )
     try:
-        memory = lease.memory = telemetry.ActionMemory(process, heap_mb + ANON_HEADROOM_MIB, claim["theory"])
+        memory = lease.memory = telemetry.ActionMemory(process, heap_mb + ANON_HEADROOM_MIB, claim.theory)
     except BaseException:
         stop_group(process)
         raise
@@ -694,13 +672,13 @@ def _start_action(
 
 
 def _watch_action(
-    action: _StartedAction, scratch: str, drain: Drain, lease: Lease, claim: dict[str, Any],
+    action: _StartedAction, scratch: str, drain: Drain, lease: Lease, claim: Claim,
     phases: Phases, report: Callable[[str], None], *, reaper: Reaper | None,
 ) -> str | None:
     process, memory, result = action.process, action.memory, action.result
     cooperate_dir, stepped = action.cooperate_dir, action.stepped
     spans = ExecSpans()
-    theory = claim["theory"]
+    theory = claim.theory
     waker = ResultWake.start(scratch, process, drain.wake)
     drained_out = lost = handed = False
     reported: str | None = None
@@ -840,10 +818,10 @@ def _tell_published(lease: Lease, theory: str, seen: float, ok: bool) -> None:
 
 
 def _late_result(
-    action: _StartedAction, claim: dict[str, Any], drain: Drain, lease: Lease,
+    action: _StartedAction, claim: Claim, drain: Drain, lease: Lease,
     report: Callable[[str], None], *, lost: bool, drained_out: bool,
 ) -> str | None:
-    spec, theory = claim["spec_sha256"], claim["theory"]
+    spec, theory = claim.spec_sha256, claim.theory
     if action.memory.detail is not None:
         return failed_record(spec, "memory", action.memory.detail, memory_cause="worker-anon-cap")
     record = read_result(action.result)
@@ -1007,17 +985,16 @@ def full_disk(error: Exception) -> str | None:
 
 
 def with_claim_fields(
-    record: str, deps_key: str | None, max_heap_mb: int, *, checkpoint_saves: bool, checkpoint_target: bool,
-    memory: telemetry.ActionMemory | None = None,
+    record: str, head: SpecHead | None, max_heap_mb: int, memory: ActionMemory | None,
 ) -> str:
-    added = "" if deps_key is None else f"deps-key={deps_key}\n"
+    added = "" if head is None or head.deps_key is None else f"deps-key={head.deps_key}\n"
     if memory is not None:
         added += f"anon-cap-mb={memory.cap_mb}\n"
         if (peak := memory.peak_mb()) is not None:
             added += f"peak-anon-mb={peak}\n"
-    if not checkpoint_saves:
+    if head is not None and not head.checkpoint_saves:
         added += "checkpoint-saves=false\n"
-    if checkpoint_target:
+    if head is not None and head.checkpoint_target:
         added += "checkpoint-target=true\n"
     if "failure=memory" in record.splitlines():
         added += f"max-heap-mb={max_heap_mb}\n"
@@ -1032,22 +1009,22 @@ def run_one(
     args: argparse.Namespace,
     releases: Releases,
     protection: Protection,
-    claim: dict[str, Any],
+    claim: Claim,
     phases: Phases,
     *,
     claimed: float | None = None,
     reaper: Reaper | None = None,
 ) -> bool:
     """Run and report one claim. True tells the claim loop to wait before retrying."""
-    token = claim["attempt_token"]
-    spec = claim["spec_sha256"]
+    token = claim.attempt_token
+    spec = claim.spec_sha256
     drain = coordinator.drain
     releases = replace(releases, drain=drain)
     # Coordinators before 0.14.80 don't name the batch.
-    batch = f" in batch {claim['batch_id']}" if "batch_id" in claim else ""
-    print(f"running {claim['theory']} ({claim['input_key']}){batch}", file=sys.stderr, flush=True)
+    batch = f" in batch {claim.batch_id}" if claim.batch_id is not None else ""
+    print(f"running {claim.theory} ({claim.input_key}){batch}", file=sys.stderr, flush=True)
     with Lease(
-        coordinator, token, claim["lease_s"], protection, claimed=claimed,
+        coordinator, token, claim.lease_s, protection, claimed=claimed,
         report_busy_drain=lambda: coordinator.report([args.tier, *args.also_claim], args.name, idle=False),
     ).held(phases) as lease:
         completed = False
@@ -1062,12 +1039,9 @@ def run_one(
                     coordinator.complete(
                         token,
                         with_claim_fields(
-                            record, claim.get("deps_key"),
-                            effective_max_heap(args, claim.get("max_heap_mb")),
-                            checkpoint_saves=claim.get("checkpoint_saves", True),
-                            checkpoint_target=claim.get("checkpoint_target", False), memory=lease.memory,
+                            record, lease.spec_head, effective_max_heap(args, claim.max_heap_mb), lease.memory,
                         ),
-                        claim["lease_s"], start_sample=lease.start_sample,
+                        claim.lease_s, start_sample=lease.start_sample,
                     )
             finally:
                 lease.stop_renewing()

@@ -1,19 +1,20 @@
 import contextlib
 import fcntl
 import os
-import select
 import signal
+import socket
 import threading
+import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-from remote_exec.worker import client
-from remote_exec.worker.client import ClaimResult, Coordinator
+from remote_exec.worker.client import Claim, ClaimResult, Coordinator
 from remote_exec.worker.lifecycle import Drain
 from remote_exec.worker.telemetry import HostTelemetry, Phases
 from worker_host import GIB, Host
-from worker_server import RECORD, Server
+from worker_server import RECORD, SPEC, Server
 
 
 def test_a_claim_that_finds_nothing_tells_whether_the_host_is_one_claims_fill_after_spot(server: Server) -> None:
@@ -24,47 +25,28 @@ def test_a_claim_that_finds_nothing_tells_whether_the_host_is_one_claims_fill_af
     assert coordinator.claim(["high", "standard"], "w", 0, Phases()).timed_out and not coordinator.spilled
 
 
-def test_retries_completion_during_coordinator_restart(server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(client, "COMPLETE_RETRY_DELAYS", (0.01,))
-    server.unavailable = 3
-    Coordinator(server.url, "w").complete("t1", RECORD, 3)
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_retries_completion_during_coordinator_restart(server: Server, disconnect: bool) -> None:
+    server.disconnect_complete = disconnect
+    server.unavailable = int(not disconnect)
+    Coordinator(server.url, "w").complete("t1", RECORD, 4)
+    assert server.lease_posts == ["complete", "complete"]
     assert server.completed == [RECORD]
-    assert server.unavailable == 0
 
 
-def test_a_result_is_given_up_on_when_the_lease_would_run_out(server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(client, "COMPLETE_RETRY_DELAYS", (0.01,))
-    server.unavailable = 1000
+def test_a_result_is_given_up_on_when_the_lease_would_run_out(server: Server) -> None:
+    server.unavailable = 1
     with pytest.raises(RuntimeError, match="complete answered 502"):
         Coordinator(server.url, "w").complete("t1", RECORD, 0.2)
-    assert server.completed == []
-    assert server.unavailable > 900
-
-
-def test_retries_completion_during_transport_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(client, "COMPLETE_RETRY_DELAYS", (0.01,))
-    attempts = []
-
-    def unreachable(*args: object) -> tuple[int, object]:
-        attempts.append(args)
-        raise OSError("connection refused")
-
-    monkeypatch.setattr(Coordinator, "post", unreachable)
-
-    with pytest.raises(RuntimeError, match="complete failed"):
-        Coordinator("http://127.0.0.1:9", "w").complete("t1", RECORD, 0.2)
-    assert len(attempts) > 1
+    assert server.lease_posts == ["complete"] and not server.completed
 
 
 @pytest.mark.parametrize(("status", "raised"), [(409, False), (400, True)])
-def test_a_result_the_coordinator_turns_down_is_not_reported_again(
-    monkeypatch: pytest.MonkeyPatch, status: int, raised: bool
-) -> None:
-    attempts = []
-    monkeypatch.setattr(Coordinator, "post", lambda *args: attempts.append(args) or (status, "no"))
+def test_a_result_the_coordinator_turns_down_is_not_reported_again(server: Server, status: int, raised: bool) -> None:
+    server.complete_status = status
     with pytest.raises(RuntimeError) if raised else contextlib.nullcontext():
-        Coordinator("http://127.0.0.1:9", "w").complete("t1", RECORD, 60)
-    assert len(attempts) == 1
+        Coordinator(server.url, "w").complete("t1", RECORD, 4)
+    assert server.lease_posts == ["complete"] and not server.completed
 
 
 def test_claim_asks_the_coordinator_to_wait(server: Server) -> None:
@@ -73,7 +55,7 @@ def test_claim_asks_the_coordinator_to_wait(server: Server) -> None:
     phases.add("hol", 1.5)
     assert Coordinator(server.url, "w").claim(["standard", "high"], "w", 20, phases).timed_out
     assert server.claims == [{
-        "tier": "standard", "also_claim": ["high"], "worker": "w", "wait_s": 20, "phases": report, "host": None, "kind": "ordinary", "host_workers": None,
+        "tier": "standard", "also_claim": ["high"], "worker": "w", "wait_s": 20, "phases": report, "host": None, "kind": "ordinary", "host_workers": None, "ahead": False,
     }]
 
 
@@ -135,19 +117,23 @@ def test_a_worker_without_telemetry_sends_no_host(server: Server) -> None:
     assert server.claims[0]["host"] is None and server.heartbeats[0]["host"] is None
 
 
-@pytest.mark.parametrize(("answer", "kept"), [((500, "busy"), 0.0), (OSError("refused"), 2.0)])
-def test_reported_phases_start_again_once_the_coordinator_answered_the_claim(
-    monkeypatch: pytest.MonkeyPatch, answer: tuple[int, str] | OSError, kept: float
-) -> None:
-    def post(*args: object) -> tuple[int, str]:
-        if isinstance(answer, OSError):
-            raise answer
-        return answer
+@pytest.fixture
+def refused_url() -> Iterator[str]:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        yield f"http://127.0.0.1:{sock.getsockname()[1]}"
 
-    monkeypatch.setattr(Coordinator, "post", post)
+
+@pytest.mark.parametrize(("refused", "kept"), [(False, 0.0), (True, 2.0)])
+def test_reported_phases_start_again_once_the_coordinator_answered_the_claim(
+    server: Server, refused_url: str, refused: bool, kept: float,
+) -> None:
+    server.claim_status = 500
     phases = Phases()
     phases.add("hol", 2.0)
-    assert Coordinator("http://127.0.0.1:9", "w").claim(["standard"], "w", 0, phases) == ClaimResult()
+    assert Coordinator(refused_url if refused else server.url, "w").claim(
+        ["standard"], "w", 0, phases,
+    ) == ClaimResult()
     assert phases.take()["hol"] == kept
 
 
@@ -160,27 +146,21 @@ def test_requests_share_one_kept_connection(server: Server) -> None:
 
 
 @pytest.mark.parametrize("keep_alive", [False, True])
-def test_a_connection_is_not_reused_once_closed_or_idle(
-    server: Server, monkeypatch: pytest.MonkeyPatch, keep_alive: bool
-) -> None:
+def test_a_connection_is_not_reused_once_closed_or_idle(server: Server, keep_alive: bool) -> None:
     server.keep_alive = keep_alive
-    if keep_alive:
-        monkeypatch.setattr(client, "IDLE_S", 0.0)
     coordinator = Coordinator(server.url, "w")
-    assert coordinator.heartbeat("t1") and coordinator.heartbeat("t1")
+    assert coordinator.heartbeat("t1")
+    if keep_alive:
+        time.sleep(4.05)
+    assert coordinator.heartbeat("t1")
     assert len(set(server.peers)) == 2
 
 
 def test_a_connection_the_coordinator_dropped_is_replaced(server: Server) -> None:
     coordinator = Coordinator(server.url, "w")
-    assert coordinator.heartbeat("t1")
-    assert coordinator.connections is not None
-    kept = coordinator.connections.idle[0].connection.sock
-    server.keep_alive = False
-    # Answered with a close the client doesn't see, as after the coordinator's keep-alive ran out.
-    kept.shutdown(0)
-    assert select.select([kept], [], [], 5)[0]
-    server.keep_alive = True
+    dropped = server.dropped = threading.Event()
+    assert coordinator.heartbeat("t1") and dropped.wait(2)
+    server.dropped = None
     assert coordinator.heartbeat("t1")
     assert len(set(server.peers)) == 2
 
@@ -188,9 +168,14 @@ def test_a_connection_the_coordinator_dropped_is_replaced(server: Server) -> Non
 def test_a_kept_connection_takes_the_next_requests_timeout(server: Server) -> None:
     coordinator = Coordinator(server.url, "w")
     assert coordinator.heartbeat("t1")
-    assert coordinator.connections is not None
-    connection = coordinator.connections.take(40)
-    assert connection.sock is not None and connection.sock.gettimeout() == 40
+    held = server.hold_claim = threading.Event()
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(held.set)
+        timer = threading.Timer(5.2, held.set)
+        cleanup.callback(timer.cancel)
+        timer.start()
+        assert coordinator.claim(["standard"], "w", 20, Phases()).timed_out
+    assert len(set(server.peers)) == 1
 
 
 def test_a_drained_claim_closes_its_connection(server: Server) -> None:
@@ -207,9 +192,29 @@ def test_a_drained_claim_closes_its_connection(server: Server) -> None:
     assert len(set(server.peers)) == 2
 
 
-@pytest.mark.parametrize(("no_proxy", "kept"), [("", False), ("127.0.0.1:8080", True), ("example.org", False)])
-def test_a_proxied_coordinator_is_left_to_urllib(monkeypatch: pytest.MonkeyPatch, no_proxy: str, kept: bool) -> None:
+@pytest.mark.parametrize("proxied", [False, True])
+def test_a_claim_times_out_reading_its_body_after_the_headers_arrive(
+    server: Server, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], proxied: bool,
+) -> None:
+    if proxied:
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.setenv("no_proxy", "")
+        monkeypatch.setenv("http_proxy", server.url)
+    coordinator = Coordinator("http://worker.test" if proxied else server.url, "w")
+    server.next_claim = Claim(attempt_token="t1", spec_sha256=SPEC, input_key="6" * 64, theory="pkg:A", lease_s=3)
+    held = server.hold_body = threading.Event()
+    try:
+        assert coordinator.claim(["standard"], "w", 0, Phases()) == ClaimResult()
+        assert "timed out" in capsys.readouterr().err
+        assert len(server.claims) == 1
+    finally:
+        held.set()
+
+
+def test_no_proxy_bypasses_the_configured_proxy(
+    server: Server, refused_url: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("NO_PROXY", raising=False)
-    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
-    monkeypatch.setenv("no_proxy", no_proxy)
-    assert (Coordinator("http://127.0.0.1:8080", "w").connections is not None) == kept
+    monkeypatch.setenv("http_proxy", refused_url)
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    assert Coordinator(server.url, "w").claim(["standard"], "w", 0, Phases()).timed_out
