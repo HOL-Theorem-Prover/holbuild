@@ -410,16 +410,11 @@ fun sweep_local_heap_store () =
       List.foldl step [] (Checkpoints.store_families (Checkpoints.share_store (HolbuildCache.cache_root ())))
     val total =
       List.foldl (fn ({bytes, ...}, sum) => sum + bytes) (0 : Position.int) remaining
-    fun evict_to_cap [] _ = ()
-      | evict_to_cap ({dir, ...} :: rest) current =
-          if current <= max_bytes then ()
-          else
-            case Checkpoints.try_evict_unlinked_store_family dir of
-                SOME freed => evict_to_cap rest (current - freed)
-              | NONE => evict_to_cap rest current
   in
     if total <= max_bytes then ()
-    else evict_to_cap (Checkpoints.sort_by_mtime_ascending #mtime remaining) total
+    else ignore (Checkpoints.evict_to_budget (fn bytes => bytes > max_bytes)
+                   (fn {dir, ...} => Checkpoints.try_evict_unlinked_store_family dir)
+                   total (Checkpoints.sort_by_mtime_ascending #mtime remaining))
   end
   handle e => Base.warn ("could not sweep the host deps heap store: " ^ General.exnMessage e)
 
