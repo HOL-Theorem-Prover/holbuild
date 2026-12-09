@@ -75,6 +75,12 @@ done
 HOLBUILD_CACHE="$tmpdir/dotslash-cache" "$HOLBUILD_BIN" import "$archives/dotslash.hbx" > "$tmpdir/dotslash.log" 2>&1
 require_grep "imported 1 cache action(s) from" "$tmpdir/dotslash.log"
 
+mkdir "$tmpdir/holbuild-package"
+printf 'holbuild-hbx-capsule-v1\n' > "$tmpdir/holbuild-package/manifest"
+tar -cf "$archives/source-only.hbx" -C "$tmpdir" holbuild-package
+expect_failure source-only 'archive has no cache payload' \
+  env HOLBUILD_CACHE="$tmpdir/source-only-cache" "$HOLBUILD_BIN" import "$archives/source-only.hbx"
+
 member_pattern() {
   case $1 in
     lockedcache) echo 'could not read cache archive manifest' ;;
@@ -93,7 +99,7 @@ for kind in lockedcache dotdot absolute symlink hardlink device fifo; do
   cache=$tmpdir/$kind-cache
   expect_failure "import-$kind" "$(member_pattern "$kind")" \
     env -C "$tmpdir/work" HOLBUILD_CACHE="$cache" "$HOLBUILD_BIN" import "$archives/$kind.hbx"
-  if find "$cache/tmp" -mindepth 1 | grep -q .; then
+  if [[ -n $(find "$cache/tmp" -mindepth 1 -print -quit) ]]; then
     echo "$kind import left staging files" >&2
     exit 1
   fi

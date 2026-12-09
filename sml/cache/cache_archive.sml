@@ -266,13 +266,13 @@ fun make_stage_dir parent =
 fun with_entries {archive_path, stage_parent, f} =
   let
     val members = part_members (checked_names archive_path) payload_dir
+    val _ = if null members then raise Error ("archive has no cache payload: " ^ archive_path) else ()
     val stage_dir = make_stage_dir stage_parent
     val payload = Path.concat(stage_dir, payload_dir)
     val cache = HolbuildFSCacheBackend.filesystem payload
     fun cleanup () = remove_tree stage_dir handle _ => ()
   in
-    (if null members then ()
-     else tar_operation (fn () => HolbuildTar.extract_members
+    (tar_operation (fn () => HolbuildTar.extract_members
             {archive_path = archive_path, destination = stage_dir, members = members});
      f {source = fs_source cache, keys = action_keys_from_manifest (require_manifest payload)}
      before cleanup ())

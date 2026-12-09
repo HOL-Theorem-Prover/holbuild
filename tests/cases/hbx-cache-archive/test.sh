@@ -41,6 +41,10 @@ val b_thm = store_thm("b_thm", ``T``, ACCEPT_TAC TRUTH);
 val _ = export_theory();
 SML
 dep_rev=$(init_git_repo "$dep_repo")
+dep_url="https://example.invalid/dep.git"
+dep_secret=sentinel-secret-7f3a
+dep_git="https://user:$dep_secret@${dep_url#https://}"
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$dep_repo.insteadOf" GIT_CONFIG_VALUE_0="$dep_git"
 
 project=$tmpdir/project
 mkdir -p "$project/src"
@@ -54,7 +58,7 @@ git = "https://github.com/HOL-Theorem-Prover/HOL.git"
 rev = "$(holbuild_pinned_hol_rev)"
 
 [dependencies.dep]
-git = "$dep_repo"
+git = "$dep_git"
 rev = "$dep_rev"
 
 [project]
@@ -90,12 +94,12 @@ export_log=$tmpdir/export.log
 require_file "$archive"
 require_file "$metadata"
 require_grep "exported 2 cache action" "$export_log"
-python3 - "$metadata" "$archive" "$(sha256sum "$archive" | awk '{print $1}')" "$(holbuild_pinned_hol_rev)" "$dep_repo" "$dep_rev" <<'PY'
+python3 - "$metadata" "$archive" "$(sha256sum "$archive" | awk '{print $1}')" "$(holbuild_pinned_hol_rev)" "$dep_url" "$dep_rev" <<'PY'
 import json
 import os
 import sys
 
-metadata_path, archive_path, sha256, hol_rev, dep_repo, dep_rev = sys.argv[1:]
+metadata_path, archive_path, sha256, hol_rev, dep_url, dep_rev = sys.argv[1:]
 with open(metadata_path, encoding="utf-8") as f:
     metadata = json.load(f)
 assert metadata["format"] == "holbuild-hbx-metadata-v1"
@@ -109,7 +113,7 @@ assert metadata["name"] == "hbxarchive"
 assert metadata["version"] == "1.2.3"
 assert len(metadata["toolchain_key"]) == 64
 assert "capsule_format" not in metadata
-assert {"name": "dep", "git": dep_repo, "rev": dep_rev} in metadata["dependencies"]
+assert {"name": "dep", "git": dep_url, "rev": dep_rev} in metadata["dependencies"]
 assert metadata["hol_repo"] == "https://github.com/HOL-Theorem-Prover/HOL.git"
 assert metadata["hol_rev"] == hol_rev
 assert metadata["created_at"].endswith("Z")
@@ -136,6 +140,8 @@ require_grep '^holbuild-cache/actions/.*/manifest$' "$tmpdir/archive.list"
 require_no_grep '^holbuild-package' "$tmpdir/archive.list"
 
 tar -xOf "$archive" holbuild-cache/manifest > "$tmpdir/archive.manifest"
+require_no_grep "$dep_secret" "$metadata"
+require_no_grep "$dep_secret" "$tmpdir/archive.manifest"
 require_grep '^holbuild-hbx-v2$' "$tmpdir/archive.manifest"
 require_grep '^holbuild_version=' "$tmpdir/archive.manifest"
 require_grep '^created_at=' "$tmpdir/archive.manifest"
