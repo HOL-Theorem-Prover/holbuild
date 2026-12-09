@@ -119,7 +119,6 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
                                 selected = #selected (#plan_size ready), universe = #universe (#plan_size ready)}
                           then
                             (drop_ahead (#stop planning);
-                             ignore (HolbuildResubmit.confirm_plan input_key);
                              HolbuildStatus.message_stderr
                                ("holbuild: remote execution: " ^ batch_reason batch_id reason progress ^ "\n");
                              HolbuildStatus.report_remote_failure
@@ -139,8 +138,7 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
 
     val fast_followed =
       case (fast_batch, HolbuildResubmit.ready ()) of
-          (SOME batch_id, SOME ready) =>
-            if HolbuildResubmit.comparing () then NONE else SOME (follow_fast_batch batch_id ready)
+          (SOME batch_id, SOME ready) => SOME (follow_fast_batch batch_id ready)
         | _ => NONE
 
     (* Keep registration until the cancel answers. *)
@@ -261,6 +259,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
            | e => if HolbuildStatus.verbose_mode ()
                   then HolbuildStatus.message_stderr ("holbuild: re-submit record not written: " ^ General.exnMessage e ^ "\n")
                   else ()
+    val first_export = ref true
     fun remote_build_plan (build_options, plan, keys, toolchain_key) rebuilt attach fast =
       let
         val later_wave = rebuilt orelse Option.isSome attach
@@ -302,11 +301,15 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
             val _ =
               case HolbuildBuildPlan.root_nodes plan of
                   [root] =>
-                    (case (HolbuildResubmit.compare_export project root (HolbuildBuildPlan.input_key_for keys root) exported,
-                           !last_plan_record, #lone exported) of
-                         (true, SOME plan_record, SOME spec) =>
-                           pending_resubmit_record := (fn () => write_resubmit_record plan plan_record spec)
-                       | _ => ())
+                    if !first_export andalso HolbuildResubmit.active () then
+                      (first_export := false;
+                       case (!last_plan_record, exported) of
+                           (SOME plan_record, SOME (spec as {node, ...})) =>
+                             if HolbuildBuildPlan.key node = HolbuildBuildPlan.key root
+                             then pending_resubmit_record := (fn () => write_resubmit_record plan plan_record spec)
+                             else ()
+                         | _ => ())
+                    else ()
                 | _ => ()
           in
             deferred := held;
@@ -363,7 +366,6 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                      (result, logs, seen, misfit,
                       Option.map (fn {settled, ...} => HolbuildToolchain.time_phase "remote_exec.settled" settled) fast_settled,
                       {spans = fn _ => NONE, drain = fn () => (), stop = fn () => ()}, fn _ => NONE))
-            val _ = HolbuildResubmit.check_followed ()
             val failed =
               case outcome of
                   HolbuildRemoteExec.Failed (_, failures) => map #input_key failures
@@ -540,19 +542,6 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                   val key = HolbuildBuildPlan.input_key_for keys (hd (HolbuildBuildPlan.root_nodes plan))
                   fun finish_fast () = finish true [] [key] batch_id
                 in
-                  (* A sampled check exports as the full path would, for
-                     the comparison, and sends nothing.  The root is
-                     forced, so that the batch's own result, once
-                     published, isn't taken for a cache hit; forcing
-                     changes nothing in its action.  A failure only
-                     counts: the batch still decides. *)
-                  if HolbuildResubmit.comparing () then
-                    (HolbuildHolSharedCache.wait_test_gate "HOLBUILD_TEST_RESUBMIT_EXPORT_GATE";
-                     ignore (export (not detach) [] [key]))
-                    handle Thread.Interrupt => raise Thread.Interrupt
-                         | Base.Error reason => HolbuildResubmit.export_failed reason
-                         | e => HolbuildResubmit.export_failed (General.exnMessage e)
-                  else ();
                   submitted_keys := [key];
                   (* A batch whose early follow saw it end has nothing
                      left for an interrupt to cancel. *)

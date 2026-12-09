@@ -2519,8 +2519,7 @@ without planning or restoring anything; it plans as usual when
 check of what the restore will find up to date, run while the batch does, and
 such a failure drops them. Otherwise the build takes the plan once the batch
 ended, then restores its outputs and reports a failure as any other. A plan whose input key for the theory differs from the fast path's
-sends its own batch, cancelling the fast path's if it still runs. A sampled
-build (below) plans while the batch runs and follows it after. The
+sends its own batch, cancelling the fast path's if it still runs. The
 fast path's batch carries no dependencies, so when it comes back for a
 missing input the full path's export sends the next batch, publishing the
 local entries it needs, before anything is rebuilt.
@@ -2532,23 +2531,8 @@ file mode, changed dependency facts, an action the local or remote cache
 already holds or whose outputs are current here, a batch that came back for
 missing inputs, a plan whose input key differs, or an edit that landed
 before the plan was made). An interrupt or a failure before the build
-follows the batch cancels it. One build in ten is `sampled`: it also runs
-the full path's export, with the theory forced, sending nothing, and
-compares; a full path that passed without exporting an action, exported one
-other than the fast path's, or whose export failed, is an `action_bytes`
-mismatch. `fields` gives `match` or
-`mismatch` for `input_key` (the plan's against the fast path's, on every
-submitted build) and, when sampled, `action_bytes` (the action's input key,
-spec and blobs), `verdict` and `exit_status`, counted in `matches` and `mismatches`, with `detail` saying what differed,
-and `fast_ms` is the fast path's time. Both paths share one batch, so the
-fast path's verdict and exit status are the batch's answer for its action,
-except where the tail both share asks for a local build (exit 75, as for a
-worker out of memory), which it would on either path. When the script changed while the batch ran,
-or the batch never finished the action (as when the build was interrupted,
-or the batch was cancelled and the build went on locally), the outcomes
-aren't compared, and `detail` says so. A build that failed before the full
-path's export, as when it was interrupted while planning, isn't compared at
-all: it has no `action_bytes` field, and `detail` says so.
+follows the batch cancels it. `fast_ms` is the time spent preparing the
+fast path's action, in milliseconds.
 
 Supervisors can set `HOLBUILD_COMMAND_RECORD` to a destination file and
 `HOLBUILD_COMMAND_RECORD_PID` to the process ID which will exec holbuild.

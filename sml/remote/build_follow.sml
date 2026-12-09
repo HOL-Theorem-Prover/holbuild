@@ -19,8 +19,7 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
     val seen = ref []
     val misfit = ref false
     fun on_change (key, state, failure, log, detail) =
-      (HolbuildResubmit.observe_action (key, state);
-       logs := List.filter (fn (k, _) => k <> key) (!logs);
+      (logs := List.filter (fn (k, _) => k <> key) (!logs);
        if state = "cancelled" then ()
        else seen := (key, log) :: List.filter (fn (k, _) => k <> key) (!seen);
        if state = "done" then (on_done key; logs := (key, log) :: !logs)

@@ -23,12 +23,7 @@
    and the plan is made while the batch runs, for the full path's tail to
    follow it, restore the outputs and report a failure.  A plan whose
    input key for the theory isn't the fast path's has the batch cancelled
-   and the full path send its own.  A sampled share of the checks also
-   runs the full path's export and compares it, and the verdict and exit
-   status, with the fast path's; the command summary's resubmit_shadow
-   field says how each check went.  With one batch for both, the fast
-   path's outcome is the batch's answer for its action, so the outcomes
-   differ only where the full path's tail changes the answer. *)
+   and the full path send its own. *)
 structure HolbuildResubmit =
 struct
 
@@ -62,7 +57,6 @@ type record =
    action : {head : string list, tail : string list},
    spec : RemoteClient.spec_parts,
    scratch : string list,
-   blobs : (string * string) list,
    (* How many sources the plan selected, of how many: for the command
       summary of a check that doesn't plan. *)
    plan_size : {selected : int, universe : int}}
@@ -93,7 +87,7 @@ fun record_name fingerprint identity =
 fun encode ({fingerprint, identity, toolchain = {hol, state, racy}, members, dirs, files, input_dirs,
              script = {path, cache_path, deps}, name, metadata, action = {head, tail},
              spec = {runtime, toolchain_line, deps_key, target, body, options, timing, files = spec_files},
-             scratch, blobs, plan_size = {selected, universe}} : record) =
+             scratch, plan_size = {selected, universe}} : record) =
   String.concat
     ([format ^ "\n",
       PR.line "F" [fingerprint],
@@ -113,7 +107,6 @@ fun encode ({fingerprint, identity, toolchain = {hol, state, racy}, members, dir
             PR.line "f" [PR.check_text path, PR.stamp_text stamp, PR.bool_text racy, hash]) files @
      map (fn {path, stamp, racy} =>
             PR.line "d" [PR.check_text path, PR.stamp_text stamp, PR.bool_text racy]) input_dirs @
-     map (fn (path, hash) => PR.line "b" [PR.check_text path, hash]) blobs @
      [PR.line "E" [""]])
 
 fun decode text : record =
@@ -122,7 +115,7 @@ fun decode text : record =
     val action = ref NONE val spec = ref NONE val scratch = ref NONE val name = ref NONE val metadata = ref NONE
     val plan_size = ref NONE
     val complete = ref false
-    val members = ref [] val dirs = ref [] val files = ref [] val input_dirs = ref [] val blobs = ref []
+    val members = ref [] val dirs = ref [] val files = ref [] val input_dirs = ref []
     val split = PR.split_items
     fun deps [loads, uses, extra_deps, extra_outputs, holdep_mentions] =
           {loads = split loads, uses = split uses, extra_deps = split extra_deps,
@@ -157,7 +150,7 @@ fun decode text : record =
                   files := {path = path, stamp = PR.parse_stamp st, racy = PR.parse_bool racy, hash = hash} :: !files
               | (#"d", [path, st, racy]) =>
                   input_dirs := {path = path, stamp = PR.parse_stamp st, racy = PR.parse_bool racy} :: !input_dirs
-              | (#"b", [path, hash]) => blobs := (path, hash) :: !blobs
+              | (#"b", [_, _]) => ()
               | (#"E", [""]) => complete := true
               | (tag, _) => PR.bad ("line " ^ str tag)
     val _ = case PR.lines_fields text of
@@ -171,7 +164,7 @@ fun decode text : record =
       {fingerprint = get (!fingerprint), identity = get (!identity), toolchain = get (!toolchain),
        members = rev (!members), dirs = rev (!dirs), files = rev (!files), input_dirs = rev (!input_dirs),
        script = get (!script), name = get (!name), metadata = get (!metadata), action = get (!action), spec = get (!spec), scratch = get (!scratch),
-       blobs = rev (!blobs), plan_size = get (!plan_size)}
+       plan_size = get (!plan_size)}
   end
 
 (* ---- Writing ---- *)
@@ -180,7 +173,7 @@ fun decode text : record =
    plan whose plan record is PLAN_RECORD and that selected PLAN_SIZE's
    sources. *)
 fun write project argv (plan_record : PR.t) plan_size {runtime, action_toolchain_key}
-          ({node, blobs, action_parts, spec_parts, ...} : RemoteClient.exported_spec) =
+          ({node, action_parts, spec_parts} : RemoteClient.exported_spec) =
   let
     val source = BP.source_of node
     val path = #source_path source
@@ -197,8 +190,6 @@ fun write project argv (plan_record : PR.t) plan_size {runtime, action_toolchain
             else ()
     val {hol, state, racy, ...} = #toolchain plan_record
     val scratch = !TheoryCache.scratch_input_files
-    (* The source and the scratch inputs are hashed afresh. *)
-    val kept = List.filter (fn (file, _) => file <> path andalso not (List.exists (fn s => s = file) scratch)) blobs
     val identity = identity argv {runtime = runtime, action_toolchain_key = action_toolchain_key}
     val record =
       {fingerprint = #fingerprint plan_record,
@@ -208,7 +199,7 @@ fun write project argv (plan_record : PR.t) plan_size {runtime, action_toolchain
        input_dirs = #input_dirs plan_record,
        script = {path = path, cache_path = BP.dependency_cache_path source, deps = deps},
        name = BP.package node ^ ":" ^ BP.logical_name node, metadata = TheoryCache.metadata_path project node,
-       action = action_parts, spec = spec_parts, scratch = scratch, blobs = kept, plan_size = plan_size}
+       action = action_parts, spec = spec_parts, scratch = scratch, plan_size = plan_size}
   in
     PR.write_record (OS.Path.concat (record_dir project, record_name (#fingerprint plan_record) identity))
       (encode record);
@@ -218,7 +209,7 @@ fun write project argv (plan_record : PR.t) plan_size {runtime, action_toolchain
 (* ---- The fast path ---- *)
 
 type ready =
-  {input_key : string, spec_sha256 : string, text : string, blobs : (string * string) list,
+  {input_key : string, spec_sha256 : string, text : string,
    script : string, hash : string, name : string, scratch : (string * string) list,
    plan_size : {selected : int, universe : int}, stamps_held : bool}
 
@@ -380,14 +371,13 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint, argv} =
     val ({input_key, hash, scratch, text}, _) = #wait action ()
   in
     Ready {input_key = input_key, spec_sha256 = HolbuildHash.string_sha256 text, text = text,
-           blobs = (script, hash) :: #blobs record @ scratch,
            script = script, hash = hash, name = #name record, scratch = scratch, plan_size = #plan_size record,
            stamps_held = stamps_held}
   end
   handle Decline reason => Declined reason
 
 
-(* ---- Deciding, and the sampled comparison ---- *)
+(* ---- Submission ---- *)
 
 datatype fast = Off | Fast of {attempt : attempt, ms : LargeInt.int}
 
@@ -395,29 +385,6 @@ val fast = ref Off
 (* The first decline after the fast path was ready: the full path takes
    over then. *)
 val late_decline = ref (NONE : string option)
-(* The batch the fast path sent, and whether this check also runs the full
-   path's comparison. *)
-val submitted = ref (NONE : string option)
-val sampled = ref false
-(* Each compared field, whether it matched, and what differed. *)
-val compared = ref ([] : (string * bool) list)
-val detail = ref ([] : string list)
-val exported_once = ref false
-val followed_once = ref false
-(* Whether the script changed while the batch ran. *)
-val edited = ref false
-(* The batch's answer for the fast path's action: "done" or "failed". *)
-val fast_state = ref (NONE : string option)
-
-(* One check in sample_every runs the full path's comparison too; a test
-   sets HOLBUILD_TEST_RESUBMIT_SAMPLE to 1 for every check, 0 for none. *)
-val sample_every = 10
-
-fun sample () =
-  case OS.Process.getEnv "HOLBUILD_TEST_RESUBMIT_SAMPLE" of
-      SOME "1" => true
-    | SOME "0" => false
-    | _ => Time.toMicroseconds (Time.now ()) mod LargeInt.fromInt sample_every = 0
 
 fun ready () =
   case !fast of
@@ -428,19 +395,6 @@ fun note_decline reason =
   case (!fast, !late_decline) of
       (Fast {attempt = Ready _, ...}, NONE) => late_decline := SOME reason
     | _ => ()
-
-fun compare field matched what =
-  (compared := (field, matched) :: !compared;
-   if matched then () else detail := (field ^ ": " ^ what) :: !detail)
-
-(* A sampled check's full-path export that failed: counted once, and the
-   fast path's batch still decides. *)
-fun export_failed what =
-  (exported_once := true; compare "action_bytes" false ("the full path's export failed: " ^ what))
-
-(* Whether the full path's comparison runs: on a sampled check whose batch
-   the fast path sent. *)
-fun comparing () = !sampled andalso Option.isSome (!submitted) andalso Option.isSome (ready ())
 
 (* Runs the fast path, timed, for a check that may take it, before the full
    path plans. *)
@@ -527,7 +481,7 @@ fun send {spec_dir, jobs} submit =
                (RemoteClient.action_batch_header ::
                 String.concatWith " " ["action", input_key, HolbuildRemoteCache.remote_action_key input_key, spec_sha256, name] ::
                 map RemoteClient.inline_batch_line inline) ^ "\n"
-           fun answered (HolbuildRemoteExec.Ok batch_id) = (submitted := SOME batch_id; sampled := sample (); SOME batch_id)
+           fun answered (HolbuildRemoteExec.Ok batch_id) = SOME batch_id
              | answered (HolbuildRemoteExec.Refused {reason, ...}) =
                  decline ("the coordinator refused the fast path's batch: " ^ reason)
            val response = submit (batch inline)
@@ -541,174 +495,31 @@ fun send {spec_dir, jobs} submit =
               | Thread.Interrupt => raise Thread.Interrupt
               | e => (note_decline ("the fast path's batch was not sent: " ^ General.exnMessage e); NONE))
 
-(* Whether the plan, made while the fast path's batch runs, sends the same
-   action: its input key for the theory is ROOT_KEY.  If not, the batch is
-   the full path's to replace: the script changed after the fast path read
-   it, or the fast path's action differs, which is counted. *)
 fun confirm_plan root_key =
-  case (ready (), !submitted) of
-      (SOME {input_key, script, hash, ...}, SOME _) =>
-        if root_key = input_key then (compare "input_key" true ""; true)
-        else if (HolbuildHash.file_sha256 script handle _ => "") <> hash then
-          (note_decline "an edit landed while the check ran"; false)
-        else
-          (compare "input_key" false ("plan " ^ root_key ^ ", fast " ^ input_key);
-           note_decline "the plan's input key differs"; false)
-    | _ => false
-
-(* Whether ROOT's outputs are current here for INPUT_KEY, or a cache holds
-   its action: the fast path's own declines once it decides. *)
-fun nothing_to_send project root input_key =
-  (case HolbuildBuildExecCheckpointStorage.current_metadata (TheoryCache.metadata_path project root) of
-       SOME text => TheoryActions.metadata_input_key_matches input_key text
-     | NONE => false) orelse
-  Option.isSome (HolbuildCache.get_action (HolbuildCache.cache_root ()) input_key) orelse
-  (case HolbuildRemoteCacheConfig.url () of
-       SOME url => Option.isSome (HolbuildRemoteCache.get_action (HolbuildRemoteCache.remote url) input_key)
-     | NONE => false)
-  handle Thread.Interrupt => raise Thread.Interrupt | _ => false
-
-(* Compares the full path's first export with the fast path's action, and
-   says whether its batch held only ROOT, of which a record can be written.
-   Any other batch differs from the fast path's, but for none at all where
-   the full path's key for ROOT, ROOT_KEY, is the fast path's and its
-   outputs are current or a cache holds its action, which the fast path
-   declines as well. *)
-fun compare_export project root root_key ({count, lone} : {count : int, lone : RemoteClient.exported_spec option}) =
-  if not (active ()) orelse !exported_once then false
-  else
-    let
-      val _ = exported_once := true
-      fun differ what = if comparing () then compare "action_bytes" false what else ()
-    in
-      case (count, lone) of
-          (0, _) =>
-            ((case ready () of
-                  SOME {input_key, ...} =>
-                    if root_key <> input_key
-                    then differ ("the full path sent 0 actions; input key: plan " ^ root_key ^ ", fast " ^ input_key)
-                    else if nothing_to_send project root input_key
-                    then note_decline "the theory's outputs are current or a cache holds the action"
-                    else differ "the full path sent 0 actions"
-                | NONE => ());
-             false)
-        | (1, SOME (spec as {node, ...})) =>
-            if BP.key node <> BP.key root then
-              (differ ("the full path sent " ^ BP.logical_name node ^ "'s action"); false)
-            else
-              ((case (comparing (), ready ()) of
-                    (true, SOME {input_key, spec_sha256, text, blobs, ...}) =>
-                      let
-                        fun sorted pairs = BP.sort_pairs (fn ((a, _), (b, _)) => String.compare (a, b)) pairs
-                        val what =
-                          List.mapPartial (fn (differs, field) => if differs then SOME field else NONE)
-                            [(input_key <> #input_key spec, "input key"),
-                             (spec_sha256 <> #spec_sha256 spec orelse text <> #text spec, "spec"),
-                             (sorted blobs <> sorted (#blobs spec), "blobs")]
-                      in
-                        compare "action_bytes" (null what) (String.concatWith ", " what ^ " differ")
-                      end
-                  | _ => ());
-               true)
-        | _ => (differ ("the full path sent " ^ Int.toString count ^ " actions"); false)
-    end
-
-(* The batch's state for an action; the fast path's own is kept. *)
-fun observe_action (key, state) =
   case ready () of
-      SOME {input_key, ...} => if key = input_key andalso (state = "done" orelse state = "failed")
-                               then fast_state := SOME state else ()
-    | NONE => ()
+      SOME {input_key, script, hash, ...} =>
+        if root_key = input_key then true
+        else
+          (note_decline (if (HolbuildHash.file_sha256 script handle _ => "") <> hash
+                         then "an edit landed while the check ran"
+                         else "the plan's input key differs");
+           false)
+    | NONE => false
 
-(* After the first batch is followed, on a sampled check, whether the
-   script is still the one the fast path read: one that changed has the
-   tail report on bytes no longer there, so the outcomes aren't compared.
-   The batch still decided the check. *)
-fun check_followed () =
-  if !followed_once orelse not (comparing ()) then ()
-  else
-    (followed_once := true;
-     case ready () of
-         SOME {script, hash, ...} =>
-           (HolbuildHolSharedCache.wait_test_gate "HOLBUILD_TEST_RESUBMIT_FOLLOWED_GATE";
-            if (HolbuildHash.file_sha256 script handle _ => "") = hash then ()
-            else (edited := true; detail := "outcomes: not compared, an edit landed while the check ran" :: !detail))
-       | NONE => ())
-
-(* The outcomes of a sampled check, compared at exit: the fast path's is
-   the batch's answer for its action; the full path's is what the command
-   reported.  A test names in HOLBUILD_TEST_RESUBMIT_SHADOW_PERTURB the
-   fields whose fast value it spoils, to see each mismatch counted. *)
-fun compare_outcomes () =
-  if not (comparing ()) then ()
-  else if !edited then ()
-  (* A build that stopped before the full path's export, as when it was
-     interrupted or failed to plan, made no choice to compare; one that
-     passed without exporting sent nothing the fast path would have. *)
-  else if not (!exported_once) then
-    if !HolbuildCommandSummary.exit_code = 0
-    then compare "action_bytes" false "the full path exported no action"
-    else detail := "outcomes: not compared, the build stopped before the full path's export" :: !detail
-  else if not (List.exists (fn (field, matched) => field = "action_bytes" andalso matched) (!compared)) then ()
-  (* A batch that never finished the action, as when the build was
-     interrupted, or the batch cancelled or abandoned for a local build,
-     gave no answer for it: the build's outcome then comes of the caller or
-     of what the tail both paths share did instead. *)
-  else if not (Option.isSome (!fast_state)) then
-    detail := "outcomes: not compared, the batch didn't finish the action" :: !detail
-  else
-    let
-      val perturbed =
-        String.tokens (fn c => c = #",") (getOpt (OS.Process.getEnv "HOLBUILD_TEST_RESUBMIT_SHADOW_PERTURB", ""))
-      fun fast field value = if List.exists (fn f => f = field) perturbed then value ^ "~" else value
-      val exit = !HolbuildCommandSummary.exit_code
-      val full_verdict = case exit of 0 => "pass" | 1 => "fail" | _ => "none"
-      (* The tail both paths share makes the batch's answer the build's,
-         except where it asks for a local build (exit 75): a failure it
-         can't report here, such as a worker out of memory, whose log it
-         can't fetch.  That comes of the batch, not of the action, so the
-         fast path would report it too. *)
-      val local_build = exit = 75
-      val fast_verdict =
-        if local_build then "none"
-        else case !fast_state of SOME "done" => "pass" | SOME "failed" => "fail" | _ => "none"
-      val fast_exit =
-        if local_build then "75" else case fast_verdict of "pass" => "0" | "fail" => "1" | _ => "none"
-      fun field name full fast_value =
-        let val fast_value = fast name fast_value
-        in compare name (full = fast_value) ("full " ^ full ^ ", fast " ^ fast_value) end
-    in
-      field "verdict" full_verdict fast_verdict;
-      field "exit_status" (Int.toString exit) fast_exit
-    end
-
-(* The command summary's resubmit_shadow: "submitted" when the fast path's
-   batch decided the check, with whether it was sampled, else "declined"
-   with the reason the full path decided it. *)
 fun summary_fields () =
   case !fast of
       Off => []
     | Fast {attempt, ms} =>
         let
-          val _ = compare_outcomes ()
-          val fields = rev (!compared)
-          val matches = length (List.filter #2 fields)
           val reason =
-            case (attempt, !late_decline) of
-                (Declined reason, _) => SOME reason
-              | (_, SOME reason) => SOME reason
-              | _ => NONE
+            case attempt of
+                Declined reason => SOME reason
+              | Ready _ => !late_decline
         in
           [J.json_object_field "resubmit_shadow"
-             ([J.json_string_field "state" (if Option.isSome reason then "declined" else "submitted")] @
-              J.json_optional_string_field "reason" reason @
-              [J.json_bool_field "sampled" (!sampled),
-               J.json_int_field "fast_ms" (LargeInt.toInt ms),
-               J.json_int_field "matches" matches,
-               J.json_int_field "mismatches" (length fields - matches),
-               J.json_object_field "fields"
-                 (map (fn (name, matched) => J.json_string_field name (if matched then "match" else "mismatch")) fields)] @
-              (case !detail of [] => [] | details => [J.json_string_field "detail" (String.concatWith "; " (rev details))]))]
+             ([J.json_string_field "state" (if Option.isSome reason then "declined" else "submitted"),
+               J.json_int_field "fast_ms" (LargeInt.toInt ms)] @
+              J.json_optional_string_field "reason" reason)]
         end
 
 val _ = HolbuildCommandSummary.extra_fields := summary_fields
