@@ -40,8 +40,12 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
                if List.exists (fn entry => entry = (key, SOME sha)) seen then NONE else SOME (key, SOME sha))
                (HolbuildRemoteExec.late_logs url batch_id))
     fun note_runs batch_logs seen =
-      runs := List.filter (fn (key, _) => not (List.exists (fn (k, _) => k = key) seen)) (!runs) @
-              List.mapPartial (fn (key, log) => Option.map (fn sha => (key, sha)) log) batch_logs
+      let
+        val seen_keys = Redblackset.addList (Redblackset.empty String.compare, map (fn (key, _) => key) seen)
+      in
+        runs := List.filter (fn (key, _) => not (Redblackset.member (seen_keys, key))) (!runs) @
+                List.mapPartial (fn (key, log) => Option.map (fn sha => (key, sha)) log) batch_logs
+      end
     fun collect_logs batch_logs seen failed =
       let
         val _ = note_runs batch_logs seen
