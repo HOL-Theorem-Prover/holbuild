@@ -187,6 +187,9 @@ span_host = sa.column("host", string)
 span_worker = sa.column("worker", string)
 span_state = sa.column("state", string)
 span_kind = sa.column("kind", string)
+span_rank = sa.column("rank", integer)
+CHECK_HOST = "check-host"
+REVOKED_RESULT = "revoked-result"
 COORDINATOR_EPOCH = "coordinator"
 SPAN_SEPARATOR = "@"
 type GapReason = Literal["outline", "publication", "outline_evicted"]
@@ -199,7 +202,7 @@ fleet_spans = sa.table(
     span_end,
     sa.column("tiers", tiers),
     span_kind,
-    sa.column("rank", integer),
+    span_rank,
 )
 
 Counted = Literal["attempt", "interruption", "none"]
@@ -422,31 +425,26 @@ async def close_attempts(
     return await conn.scalar(end_statement(tokens, end).returning(attempt_end))
 
 
-async def finish_revoked_attempt(conn: AsyncConnection, token: UUID, outcome: str, lease_seconds: int) -> None:
-    await conn.execute(
-        attempts.update()
-        .where(
-            attempt_token == token,
-            attempt_outcome == "revoked",
-            attempt_expired.is_(None),
-            attempt_end > sa.func.statement_timestamp() - timedelta(seconds=lease_seconds),
-        )
-        .values(
-            ended_at=sa.func.statement_timestamp(),
-            outcome=outcome,
-        )
+async def record_revoked_result(conn: AsyncConnection, token: UUID, lease_seconds: int) -> None:
+    now = sa.func.statement_timestamp(type_=ts)
+    observed = sa.select(
+        attempt_host,
+        attempt_token.cast(string),
+        sa.literal(REVOKED_RESULT),
+        sa.literal("received"),
+        now,
+        now,
+    ).where(
+        attempt_token == token,
+        attempt_host.is_not(None),
+        attempt_outcome == "revoked",
+        attempt_expired.is_(None),
+        attempt_end > now - timedelta(seconds=lease_seconds),
     )
-
-
-async def expire_revoked_attempt(conn: AsyncConnection, token: UUID, expired: datetime) -> None:
     await conn.execute(
-        attempts.update()
-        .where(
-            attempt_token == token,
-            attempt_outcome == "revoked",
-            attempt_expired.is_(None),
+        fleet_spans.insert().from_select(
+            [span_host, span_worker, span_kind, span_state, span_start, span_end], observed
         )
-        .values(expired_at=expired)
     )
 
 
@@ -551,15 +549,26 @@ def recent_room_attempts(
         .where(
             attempt_batch == recent_batches.c.id,
             attempt_host.is_not(None),
-            sa.or_(attempt_end >= since, attempt_leased >= since),
+            sa.or_(attempt_end >= since - timedelta(seconds=lease_seconds), attempt_leased >= since),
         )
         .offset(0)
         .lateral()
     )
+    receipts = (
+        sa.select(span_worker, sa.func.max(span_start).label("received_at"))
+        .where(span_kind == REVOKED_RESULT, span_start >= since)
+        .group_by(span_worker)
+        .subquery()
+    )
     a = recent.c
+    ended = sa.case((a.outcome == "revoked", receipts.c.received_at), else_=a.ended_at).label("ended_at")
     return (
-        sa.select(a.worker, a.host, a.kind, a.outcome, a.ended_at, a.expired_at, a.leased_at, a.host_workers)
-        .select_from(recent_batches.join(recent, sa.true()))
+        sa.select(a.worker, a.host, a.kind, a.outcome, ended, a.expired_at, a.leased_at, a.host_workers)
+        .select_from(
+            recent_batches.join(recent, sa.true()).outerjoin(
+                receipts, a.attempt_token.cast(string) == receipts.c.worker
+            )
+        )
         .distinct(a.host, a.worker)
         .order_by(a.host, a.worker, a.leased_at.desc(), a.attempt_token.desc())
     )
@@ -579,10 +588,9 @@ class CheckHostBase(BaseModel):
 
 
 def recent_check_hosts(since: datetime) -> sa.Select[tuple[str, int, datetime]]:
-    base = sa.func.split_part(span_kind, SPAN_SEPARATOR, 3, type_=string)
     return (
-        sa.select(span_host, sa.cast(base, integer).label("host_workers"), span_start)
-        .where(span_start >= since, span_kind.startswith(f"check{SPAN_SEPARATOR}"), span_state != "gone", base != "")
+        sa.select(span_host, span_rank.label("host_workers"), span_start)
+        .where(span_start >= since, span_kind == CHECK_HOST)
         .distinct(span_host)
         .order_by(span_host, span_start.desc())
     )

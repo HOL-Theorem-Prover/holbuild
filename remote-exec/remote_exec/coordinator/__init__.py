@@ -2666,13 +2666,12 @@ class Coordinator:
         left_state = "failed"
         batch_failure = None
         arrived = arrived or self.clock()
-        revoked_outcome = failure if failure in ("declined", "memory_refused") else "revoked"
         peaks: list[tuple[str, str, str, int, bool]] = []  # and whether each may lower the hint; see _record_peak
         async with self._revoking_transaction() as (conn, revoked):
             batch_id = await conn.scalar(sql.LEASE_BATCH, {"token": token})
             if batch_id is None:
-                if origin is not None:
-                    await records.finish_revoked_attempt(conn, token, revoked_outcome, self.settings.lease_seconds)
+                if origin is not None and not gave_back:
+                    await records.record_revoked_result(conn, token, self.settings.lease_seconds)
                     await conn.commit()
                 self.hosts.finish_room(token, self.clock(), spawned=not gave_back)
                 self._stopped_child(token, origin)
@@ -2681,8 +2680,8 @@ class Coordinator:
                 sa.text("SELECT failure IS NOT NULL FROM batches WHERE id = :id"), {"id": batch_id}
             ):
                 kept = await self._keep_revoked_log(conn, batch_id, token, result)
-                if kept:
-                    await records.finish_revoked_attempt(conn, token, revoked_outcome, self.settings.lease_seconds)
+                if kept and not gave_back:
+                    await records.record_revoked_result(conn, token, self.settings.lease_seconds)
                 await conn.commit()
                 self.hosts.finish_room(token, self.clock(), spawned=not gave_back)
                 self._stopped_child(token, origin)
@@ -3146,8 +3145,6 @@ class Coordinator:
                 await records.close_attempts(conn, [token], records.AttemptEnd(
                     "revoked", "attempt", action.state, expired=expired_at,
                 ), release=True)
-                if expired_at is not None:
-                    await records.expire_revoked_attempt(conn, token, expired_at)
                 await conn.commit()
                 self._stopped_child(token, placement)
                 return

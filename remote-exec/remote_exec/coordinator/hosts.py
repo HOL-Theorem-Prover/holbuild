@@ -116,11 +116,11 @@ class HostTracker:
         sightings.setdefault(host_id, {})[worker] = WorkerSighting(at, tuple(tiers), kind, activity.draining)
         if kind == "check" and host_workers is not None:
             self.host_bases[host_id] = host_workers
+            self.spans.observe_check_host(host_id, host_workers, at)
         if activity.draining or activity.claims == 0:
             state = "draining" if activity.draining else None
             self.spans.observe(
                 host_id, worker, activity.tiers, rank, state, at, kind=kind,
-                host_workers=self.host_bases.get(host_id),
             )
         return True
 
@@ -297,7 +297,6 @@ class HostTracker:
             activity.claims += 1
             self.spans.observe(
                 host, worker, activity.tiers, rank, "draining" if activity.draining else "waiting", now, kind=kind,
-                host_workers=self.host_bases.get(host),
             )
 
     def claim_finished(self, host: str | None, worker: str, now: datetime) -> None:
@@ -308,7 +307,7 @@ class HostTracker:
             if activity.claims == 0:
                 self.spans.observe(
                     host, worker, activity.tiers, activity.rank, "draining" if activity.draining else None, now,
-                    kind=activity.kind, host_workers=self.host_bases.get(host),
+                    kind=activity.kind,
                 )
 
     def observe_states(self, now: datetime) -> None:
@@ -320,13 +319,11 @@ class HostTracker:
             if seconds >= HOST_REPORT_SECONDS:
                 self.spans.observe(
                     host, worker, activity.tiers, activity.rank, "gone", now, kind=activity.kind,
-                    host_workers=self.host_bases.get(host),
                 )
                 del self.activity[host, worker]
             elif seconds > TURNAROUND_SECONDS and not activity.draining:
                 self.spans.observe(
                     host, worker, activity.tiers, activity.rank, "quiet", now, kind=activity.kind,
-                    host_workers=self.host_bases.get(host),
                 )
         for host in self.reports.keys() | self.workers.keys() | {
             host for host, worker in self.spans.active if worker is None

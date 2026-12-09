@@ -2020,13 +2020,26 @@ async def test_silent_workers_release_finished_room_at_the_stop_deadline(
     assert (await claim(http, worker="other", host=home))["theory"] == "pkg:next"
 
 
+@pytest.mark.parametrize("polling", [True, False], ids=["claiming", "waiting-for-memory"])
 async def test_restart_recovers_check_host_room_from_a_worker_that_never_leased(
-    http: httpx.AsyncClient, coordinator: Coordinator,
+    http: httpx.AsyncClient, coordinator: Coordinator, polling: bool,
 ) -> None:
     home = asdict(make_host_report("home"))
+    now = coordinator.clock()
+    start = now - timedelta(seconds=150)
+    coordinator.clock = lambda: start
     await coordinator.record_startup()
-    assert await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=1) is None
-    await coordinator.flush_spans()
+    if polling:
+        coordinator.clock = lambda: now
+        assert await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=1) is None
+        await coordinator.flush_spans()
+    else:
+        body = {"worker": "check", "tier": "standard", "host": {"id": "home"}, "kind": "check", "host_workers": 1}
+        for seconds in range(0, 151, 10):
+            at = start + timedelta(seconds=seconds)
+            coordinator.clock = lambda at=at: at
+            assert (await http.post("/v1/work/report", json=body, headers=WORKER)).is_success
+            await coordinator.flush_spans()
     await submit(http, ["filling", "next"], probe="false")
     assert await claim(http, worker="filling", host=home) is not None
     restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
@@ -2048,13 +2061,14 @@ async def test_restart_distinguishes_a_revoked_result_from_an_expired_lease(
     token = UUID(running["attempt_token"])
     assert (await http.post(f"/v1/batches/{running['batch_id']}/cancel", headers=CLIENT)).is_success
     if reported:
-        assert (await complete(http, str(token), result("stop", "failed", "unavailable"))).is_success
         now = coordinator.clock()
+        batch_id = UUID(running["batch_id"])
+        cancelled = now - timedelta(seconds=40)
         async with coordinator.engine.begin() as conn:
-            await conn.execute(records.attempts.update().where(records.attempt_token == token).values(
-                ended_at=now + timedelta(seconds=30),
-            ))
-        restart_at = now + timedelta(seconds=130)
+            await conn.execute(records.batches.update().where(records.batch_id == batch_id).values(ended_at=cancelled))
+            await conn.execute(records.attempts.update().where(records.attempt_token == token).values(ended_at=cancelled))
+        assert (await complete(http, str(token), result("stop", "failed", "unavailable"))).is_success
+        restart_at = now + timedelta(seconds=90)
     else:
         async with coordinator.engine.begin() as conn:
             await conn.execute(records.leases.update().where(records.lease_token == token).values(

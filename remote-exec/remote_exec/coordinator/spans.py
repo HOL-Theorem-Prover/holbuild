@@ -1,7 +1,7 @@
 """Process-local worker states awaiting persistent observation."""
 
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -9,11 +9,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from remote_exec.formats import WorkerKind
 
-from .records import SPAN_SEPARATOR, FleetSpan, GapReason, ProcessEpoch, epoch_update, write_spans
+from .records import CHECK_HOST, SPAN_SEPARATOR, FleetSpan, GapReason, ProcessEpoch, epoch_update, write_spans
 
 WorkerState = Literal["waiting", "quiet", "gone", "draining"]
 
 TURNAROUND_SECONDS = 15
+CHECK_HOST_INTERVAL = timedelta(seconds=30)
 
 
 class FleetSpans:
@@ -23,6 +24,7 @@ class FleetSpans:
         self.active: dict[tuple[str, str | None], FleetSpan] = {}
         self.opened: list[FleetSpan] = []
         self.closed: list[FleetSpan] = []
+        self.check_hosts: dict[str, FleetSpan] = {}
 
     def observe(
         self,
@@ -34,12 +36,9 @@ class FleetSpans:
         now: datetime,
         *,
         kind: WorkerKind = "ordinary",
-        host_workers: int | None = None,
     ) -> None:
         key = (host, worker)
         tag = f"{kind}{SPAN_SEPARATOR}{self.process_id}"
-        if kind == "check" and host_workers is not None:
-            tag = f"{tag}{SPAN_SEPARATOR}{host_workers}"
         previous = self.active.get(key)
         if previous is not None:
             if previous.state == state and previous.kind == tag:
@@ -53,6 +52,15 @@ class FleetSpans:
             else:
                 self.active[key] = span
                 self.opened.append(span)
+
+    def observe_check_host(self, host: str, host_workers: int, now: datetime) -> None:
+        previous = self.check_hosts.get(host)
+        if previous is not None and previous.rank == host_workers and now - previous.started < CHECK_HOST_INTERVAL:
+            return
+        # A capacity sample has no worker state and isn't part of the attempt export.
+        sample = FleetSpan(host, None, None, host_workers, "observed", now, now, CHECK_HOST)
+        self.check_hosts[host] = sample
+        self.opened.append(sample)
 
     async def record_startup(self, engine: AsyncEngine, at: datetime) -> None:
         epoch = ProcessEpoch(self.process_id, at)
@@ -76,3 +84,6 @@ class FleetSpans:
             await conn.execute(epoch_update(self.epoch, through, stopping=stopping))
         del self.opened[:opened]
         del self.closed[:closed]
+        self.check_hosts = {
+            host: sample for host, sample in self.check_hosts.items() if through - sample.started < CHECK_HOST_INTERVAL
+        }
