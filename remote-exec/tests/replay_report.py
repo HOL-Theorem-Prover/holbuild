@@ -68,36 +68,47 @@ def report(
     *,
     batch_ends: dict[UUID, datetime | None] | None = None,
 ) -> dict[str, dict]:
+    recorded_events = [row for row in day.rows if isinstance(row, ActionEventRow)]
     if events is None:
-        events = [row for row in day.rows if isinstance(row, ActionEventRow)]
+        events = recorded_events
     if batch_ends is None:
         batch_ends = {key: batch.row.ended_at for key, batch in day.batches.items()}
     working = RunningHosts(rows, day.until)
     peers = [
         row for row in events if row.kind == "finished_by_peer" and day.batches[row.batch_id].row.check_mark is not None
     ]
+    history = [
+        row for row in day.attempts if (ended := row.expired_at or row.ended_at) is not None and ended <= day.since
+    ]
+    observations = {row.attempt_token: row for row in (*history, *rows)}
     saves = defaultdict(list)
-    checks = defaultdict(list)
+    history_checks: defaultdict[str, set[tuple[datetime, UUID]]] = defaultdict(set)
     publications: defaultdict[tuple[str, str], list[tuple[datetime, datetime]]] = defaultdict(list)
-    for row in day.seeds + rows:
+    for row in (*day.seeds, *observations.values()):
         at = row.ended_at
         if at is not None and row.saved and row.host and row.locality_key:
             saves[row.locality_key].append((at, row.host))
             if row.published_at is not None:
                 publications[row.locality_key, row.host].append((at, row.published_at))
     for seed in day.check_seeds:
-        checks[seed.locality_key].append((seed.at, seed.batch_id))
-    for row in rows:
+        history_checks[seed.locality_key].add((seed.at, seed.batch_id))
+    for row in observations.values():
         if row.locality_key and day.batches[row.batch_id].row.check_mark is not None:
-            checks[row.locality_key].append((row.leased_at, row.batch_id))
-    for row in peers:
+            history_checks[row.locality_key].add((row.leased_at, row.batch_id))
+    earlier_peers = [
+        row
+        for row in recorded_events
+        if row.at < day.since
+        and row.kind == "finished_by_peer"
+        and day.batches[row.batch_id].row.check_mark is not None
+    ]
+    for row in (*earlier_peers, *peers):
         batch = day.batches[row.batch_id]
         key = " ".join(filter(None, (batch.actions[row.action_key].theory, batch.row.checkout)))
-        checks[key].append((row.at, row.batch_id))
+        history_checks[key].add((row.at, row.batch_id))
     for items in saves.values():
         items.sort()
-    for items in checks.values():
-        items.sort()
+    checks = {key: sorted(items) for key, items in history_checks.items()}
     attempts = defaultdict(list)
     for row in rows:
         attempts[row.batch_id].append(row)
@@ -158,7 +169,7 @@ def report(
                 judged,
                 visible,
                 saves[judged.locality_key],
-                checks[judged.locality_key],
+                checks.get(judged.locality_key, ()),
                 publications.get((judged.locality_key, judged.host), ()),
                 end,
             )
@@ -215,9 +226,10 @@ def observe(
         saver=saver,
         has_save=True,
         refused_before=any(a.leased_at < row.leased_at and a.outcome == "memory_refused" for a in attempts),
+        refused=row.outcome == "memory_refused" and row.ended_at is not None and row.ended_at <= until,
     )
     warm = day.sizes.get(saver) == 7
-    if row.host == saver and not judged.held:
+    if judged.hit:
         metrics.warm_saver["hit"] += int(warm)
         return
     metrics.warm_saver["miss"] += int(warm)

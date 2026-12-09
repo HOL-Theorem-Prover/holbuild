@@ -31,7 +31,7 @@ from replay_report import report, windows
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
-from remote_exec.coordinator import RESUME_KINDS, Coordinator
+from remote_exec.coordinator import RESUME_KINDS, Coordinator, saved_state
 from remote_exec.coordinator import records as r
 from remote_exec.coordinator.export import ActionEventRow, AttemptRow, BatchRow, export_attempts
 from remote_exec.coordinator.models import Claim, HostReport
@@ -286,11 +286,13 @@ class Replay:
             if end is None or end > start or host is None or key is None:
                 continue
             self.coordinator.locality_index.remember_saver(host, key)
+            self.saved.append((end, host, key))
             latest[key] = row
             if row.published_at is not None and row.published_at > start:
-                self.at(row.published_at, lambda row=row, host=host: self._publish(row.attempt_token, row, host))
-            elif row.published_ok is not False:
-                self.saved.append((row.published_at or end, host, key))
+                self.at(
+                    row.published_at,
+                    lambda row=row: self.coordinator.published(row.attempt_token, bool(row.published_ok)),
+                )
         for key, row in latest.items():
             if row.published_at is not None and row.published_at > start:
                 self.coordinator._register_publication(
@@ -673,23 +675,36 @@ class Replay:
             self.unobserved += 1
             return
         expiry = self._expiry(row)
-        end = expiry or row.ended_at or self.day.until
-        duration = max(timedelta(microseconds=1), end - row.leased_at)
+        recorded_end = expiry or row.ended_at
+        observed_end = recorded_end if recorded_end is not None and recorded_end <= self.day.until else None
+        duration = self.day.until - self.now
         resume = row.resume_kind
-        if expiry is None and self.day.batches[claim.batch_id].row.check_mark is not None:
-            if observed is not None and claim.last_host and row.host != row.prior_saver and row.prior_saver is not None:
-                duration, resume = self.attempts.resume()
-            duration *= self.arm.multiplier
+        if observed_end is not None:
+            duration = max(timedelta(microseconds=1), observed_end - row.leased_at)
+            if expiry is None and self.day.batches[claim.batch_id].row.check_mark is not None:
+                if (
+                    observed is not None
+                    and claim.last_host
+                    and row.host != row.prior_saver
+                    and row.prior_saver is not None
+                ):
+                    sample = self.attempts.resume()
+                    if sample is None:
+                        self.unobserved += 1
+                    else:
+                        duration, resume = sample
+                duration *= self.arm.multiplier
         end = self.now + duration
-        if expiry is not None:
+        if expiry is not None and observed_end is not None:
             async with self.engine.begin() as conn:
                 await conn.execute(r.leases.update().where(r.lease_token == claim.attempt_token).values(expires_at=end))
             placement = self.coordinator.hosts.leases[claim.attempt_token]
             self.coordinator.hosts.leases[claim.attempt_token] = replace(placement, expires_at=end)
         else:
             self.at(self.now + 40 * SECOND, lambda: self._heartbeat(worker, claim))
-        self.at(end, lambda: self._finish(worker, claim, row, resume))
-        if claim.pipeline and row.outlined_at is not None:
+        if observed_end is not None:
+            self.at(end, lambda: self._finish(worker, claim, row, resume))
+        if claim.pipeline and row.outlined_at is not None and row.outlined_at <= self.day.until:
             delay = min(duration, max(timedelta(0), row.outlined_at - row.leased_at))
             self.at(self.now + delay, lambda: self.coordinator.outlined(claim.attempt_token))
 
@@ -744,19 +759,14 @@ class Replay:
             publication_pending=published,
         )
         accepted = await self.coordinator.complete(claim.attempt_token, report, arrived=self.now)
+        if accepted and row.locality_key and saved_state(report):
+            self.saved.append((self.now, worker.host, row.locality_key))
         if accepted and published:
             delay = max(timedelta(0), (row.published_at or row.ended_at or self.now) - (row.ended_at or self.now))
-            self.at(self.now + delay, lambda: self._publish(claim.attempt_token, row, worker.host))
-        elif accepted and row.saved and row.locality_key and worker.host:
-            self.saved.append((self.now, worker.host, row.locality_key))
+            self.at(self.now + delay, lambda: self.coordinator.published(claim.attempt_token, bool(row.published_ok)))
         if worker.state == "waiting":
             self._sight(worker)
         self._poll()
-
-    async def _publish(self, token: UUID, row: AttemptRow, host: str) -> None:
-        await self.coordinator.published(token, bool(row.published_ok))
-        if row.published_ok and row.locality_key and host:
-            self.saved.append((self.now, host, row.locality_key))
 
     async def _evict(self, ac_key: str) -> None:
         self.fake_cache.keys.discard(ac_key)
@@ -798,8 +808,9 @@ class Replay:
         self.coordinator = self._coordinator()
         await self.coordinator.record_startup()
         if self.arm.reload:
-            for _, host, key in sorted(entry for entry in self.saved if self.now - entry[0] <= WINDOW):
-                self.coordinator.locality_index.remember_saver(host, key)
+            for at, host, key in self.saved:
+                if self.now - at <= WINDOW:
+                    self.coordinator.locality_index.remember_saver(host, key)
         for worker in self.workers.values():
             if worker.state != "gone":
                 self._sight(worker)

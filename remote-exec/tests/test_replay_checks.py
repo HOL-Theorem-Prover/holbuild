@@ -9,7 +9,7 @@ from replay_day import AttemptPlan, Day, RunningHosts
 from replay_report import report
 
 from remote_exec.coordinator import records
-from remote_exec.coordinator.export import ActionEventRow, FleetSpanRow
+from remote_exec.coordinator.export import ActionEventRow, CoordinatorCoverage, FleetSpanRow, ProcessEpochRow
 from remote_exec.formats import Result
 
 FIXTURE = Path(__file__).parent / "fixtures" / "check-replay-day.jsonl"
@@ -28,7 +28,63 @@ async def test_replay_the_savers_free_check_worker_takes_the_repeat(remote_exec_
     assert repeat.kind == "check"
     assert repeat.leased_at - repeat.ready_at == timedelta(0)
     assert repeat.ended_at - repeat.leased_at == timedelta(seconds=1)
-    assert report(day, result.rows)["whole_day"]["miss_rate"] == 0
+    assert report(day, result.rows, result.events, batch_ends=result.batch_ends)["whole_day"]["miss_rate"] == 0
+
+
+async def test_replay_records_an_unavailable_resume_sample_without_aborting(remote_exec_engine) -> None:
+    day = Day.load(FIXTURE, START, START + timedelta(seconds=10))
+    repeat = day.attempts[2]
+    async with replay_database(remote_exec_engine.url.render_as_string(hide_password=False)) as engine:
+        result = await Replay(engine, day, Arm(divisor=4, restart=False)).run()
+
+    (edited,) = (row for row in result.rows if row.batch_id == repeat.batch_id)
+    assert edited.host == "home"
+    assert edited.ended_at - edited.leased_at == repeat.ended_at - repeat.leased_at
+    assert result.unobserved == 1
+
+
+async def test_replaying_a_censored_attempt_earlier_does_not_end_it(remote_exec_engine) -> None:
+    initial = Day.load(FIXTURE, START, START + timedelta(seconds=30))
+    first = initial.attempts[0]
+    censored = first.model_copy(
+        update={"leased_at": START + timedelta(seconds=24), "ended_at": None, "outcome": None, "saved": False}
+    )
+    day = Day([censored if row is first else row for row in initial.rows], initial.since, initial.until)
+    async with replay_database(remote_exec_engine.url.render_as_string(hide_password=False)) as engine:
+        result = await Replay(engine, day, Arm(restart=False)).run()
+
+    (first_grant,) = (row for row in result.rows if row.batch_id == first.batch_id)
+    assert first_grant.leased_at < censored.leased_at
+    assert first_grant.ended_at is None
+    assert first_grant.outcome is None
+
+
+def test_replay_report_uses_completed_checks_of_pre_window_cohort_batches() -> None:
+    initial = Day.load(FIXTURE, START, START + timedelta(seconds=30))
+    seed, _, repeat, _ = initial.attempts
+    since = seed.ended_at + timedelta(microseconds=1)
+    day = Day(initial.rows, since, initial.until)
+    simulated = repeat.model_copy(update={"kind": "check", "host": "home", "leased_at": repeat.ready_at})
+    metrics = report(day, [simulated], [], batch_ends={repeat.batch_id: repeat.ended_at})["whole_day"]
+    assert metrics["rechecks"] == 1
+    assert metrics["miss_rate"] == 0
+
+
+def test_replay_reports_the_last_memory_refusal_as_a_miss() -> None:
+    day = Day.load(FIXTURE, START, START + timedelta(seconds=30))
+    seed, _, repeat, _ = day.attempts
+    refused = repeat.model_copy(
+        update={
+            "kind": "check",
+            "host": "home",
+            "leased_at": repeat.ready_at,
+            "ended_at": repeat.ready_at,
+            "outcome": "memory_refused",
+        }
+    )
+    metrics = report(day, [seed, refused], [], batch_ends={})["whole_day"]
+    assert metrics["rechecks"] == 1
+    assert metrics["misses"] == {"memory_refused": 1}
 
 
 @pytest.mark.parametrize(("published_second", "leased_second"), [(8, 8), (18, 14)])
@@ -54,6 +110,58 @@ async def test_replay_honors_a_saver_upload_in_flight_at_start(
 
     (edited,) = (row for row in result.rows if row.batch_id == repeat.batch_id)
     assert edited.leased_at == START + timedelta(seconds=leased_second)
+    assert edited.prior_saver == "home"
+
+
+async def test_replay_reload_keeps_a_saver_whose_upload_has_not_finished(remote_exec_engine) -> None:
+    restart = START.replace(hour=17, minute=30)
+    since = restart - timedelta(seconds=1)
+    until = restart + timedelta(seconds=9)
+    initial = Day.load(FIXTURE, START, START + timedelta(seconds=30))
+    seed, _, repeat, _ = initial.attempts
+    seed_end = since - timedelta(seconds=1)
+    submitted = restart + timedelta(seconds=1)
+    report_at = since - timedelta(seconds=3)
+    rows = [
+        CoordinatorCoverage(incomplete=False),
+        ProcessEpochRow(
+            process_id=initial.spans[0].process_id, started_at=report_at, last_alive_at=until, stopped_cleanly=True
+        ),
+        initial.batches[seed.batch_id].row.model_copy(update={"created_at": report_at, "ended_at": seed_end}),
+        initial.batches[seed.batch_id].actions[seed.action_key].model_copy(update={"ready_at": report_at}),
+        seed.model_copy(
+            update={
+                "leased_at": report_at,
+                "ready_at": report_at,
+                "ended_at": seed_end,
+                "published_at": restart + timedelta(seconds=6),
+                "published_ok": True,
+                "claim_read_at": report_at,
+                "start_read_at": report_at,
+            }
+        ),
+        initial.batches[repeat.batch_id].row.model_copy(
+            update={"created_at": submitted, "ended_at": submitted + timedelta(seconds=3)}
+        ),
+        initial.batches[repeat.batch_id].actions[repeat.action_key].model_copy(update={"ready_at": submitted}),
+        repeat.model_copy(
+            update={
+                "leased_at": submitted,
+                "ready_at": submitted,
+                "ended_at": submitted + timedelta(seconds=3),
+                "claim_read_at": report_at,
+                "start_read_at": report_at,
+            }
+        ),
+        *(span.model_copy(update={"started_at": report_at, "ended_at": until}) for span in initial.spans),
+    ]
+    day = Day(rows, since, until)
+    async with replay_database(remote_exec_engine.url.render_as_string(hide_password=False)) as engine:
+        result = await Replay(engine, day, Arm(divisor=4, reload=True)).run()
+
+    (edited,) = (row for row in result.rows if row.batch_id == repeat.batch_id)
+    assert edited.host == "home"
+    assert edited.kind == "check"
     assert edited.prior_saver == "home"
 
 
@@ -181,6 +289,15 @@ def test_attempt_plan_exposes_fallback_separately_from_observed_attempts() -> No
     assert attempts.next(repeat.batch_id, repeat.action_key) == repeat
     assert attempts.next(repeat.batch_id, repeat.action_key) is None
     assert attempts.fallback(repeat.batch_id, repeat.action_key) == repeat
+
+
+def test_attempt_plan_does_not_sample_attempts_beyond_the_replay() -> None:
+    day = Day.load(FIXTURE, START, START + timedelta(seconds=10))
+    late = day.attempts[-1]
+    attempts = AttemptPlan(day)
+    assert attempts.next(late.batch_id, late.action_key) is None
+    assert attempts.fallback(late.batch_id, late.action_key) is None
+    assert attempts.resume() is None
 
 
 async def test_replay_restarts_checks_when_ordinary_workers_return(remote_exec_engine) -> None:

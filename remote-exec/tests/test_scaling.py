@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import asyncpg
 import httpx
@@ -921,6 +921,7 @@ async def test_memory_refusal_skips_a_parked_sibling_even_after_room_frees(
 ) -> None:
     from helpers import wait_until
 
+    since = coordinator.clock()
     home = asdict(make_host_report("home", mem_available=18 << 30))
     await submit_as(http, "seed", "repeat")
     first = await claim(http, worker="home-ordinary", host=home)
@@ -941,6 +942,9 @@ async def test_memory_refusal_skips_a_parked_sibling_even_after_room_frees(
         waiter = next(w for w in coordinator.claim_waiters if w.worker == "check-1")
         response = await complete(http, picked["attempt_token"], result("edit", "failed", "memory_refused"))
         assert response.is_success
+        summary = await coordinator.check_summary(since, coordinator.clock())
+        assert summary.hits == 0
+        assert summary.misses == {"memory_refused": 1}
         assert not waiter.wake.done()
         cache.keys.add(ac_key("other-child"))
         assert (await complete(http, other["attempt_token"], result("other-child", "built"))).is_success
@@ -1145,6 +1149,38 @@ async def test_peer_release_starts_the_hold_before_its_wake_reaches_the_claiming
     assert await claim(http, worker="away", host=asdict(make_host_report("away"))) is None
     coordinator.clock = lambda: released + timedelta(milliseconds=500)
     assert (await claim(http, worker="away", host=asdict(make_host_report("away"))))["batch_id"] == str(batch)
+
+
+async def test_revoking_an_identical_build_wakes_the_parked_saver(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    from helpers import wait_until
+
+    await save_repeat(http, cache)
+    owner = await submit(http, ["same-input"], probe="false")
+    lease = await claim(http, worker="owner", host=asdict(make_host_report("away")))
+    assert lease["batch_id"] == owner
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    repeat = await submit_as(http, "same-input", "repeat")
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(
+            records.actions.update().where(records.action_batch == repeat)
+            .values(ready_at=coordinator.clock() - timedelta(seconds=2))
+        )
+    waiting = asyncio.create_task(
+        claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=16, wait_s=10)
+    )
+    try:
+        await wait_until(lambda: any(w.worker == "check" for w in coordinator.claim_waiters), 2)
+        previous = next(w for w in coordinator.claim_waiters if w.worker == "check")
+        assert await coordinator.cancel(UUID(owner)) == "cancelled"
+        assert previous.wake.done()
+        lease = await asyncio.wait_for(asyncio.shield(waiting), timeout=1)
+        assert lease["batch_id"] == str(repeat)
+        assert lease["last_host"]
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
 
 
 async def test_a_release_between_candidate_selection_and_key_lock_refreshes_the_hold(

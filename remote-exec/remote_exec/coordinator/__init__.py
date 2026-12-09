@@ -16,6 +16,7 @@ import shlex
 import time
 from collections import Counter, defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Iterator
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, NamedTuple
@@ -316,6 +317,7 @@ class Coordinator:
         self.cache_nodes = cache_nodes(settings.cache_url)
         self.clock: Callable[[], datetime] = lambda: datetime.now(UTC)
         self.quarantine_pause: Callable[[float], Awaitable[None]] = asyncio.sleep
+        self._revoked_builds: ContextVar[set[records.BuildRelease]] = ContextVar("revoked_builds")
         self.scaler: ScaleRun | None = None  # the scale command's last run
         self.scale_lock = asyncio.Lock()
         self.scale_pending = False
@@ -586,12 +588,13 @@ class Coordinator:
     async def cancel(self, batch_id: UUID) -> str | None:
         """Cancel a running batch; its leases are revoked, so its workers' heartbeats are refused and their
         completions keep only the logs of the actions they stop."""
-        async with self.engine.begin() as conn:
+        async with self._revoking_transaction() as (conn, revoked):
             state = await self._lock_batch(conn, batch_id)
             if state != "running":
                 return state
             await self._end_batch(conn, batch_id, "cancelled", None)
         self._forget_check_batch(batch_id)
+        await self._wake_revocation_peers(batch_id, revoked)
         self._refresh_check_wakes()
         self._batch_changed(batch_id)
         return "cancelled"
@@ -2426,6 +2429,23 @@ class Coordinator:
         if any(peer.state == "waiting" and peer.ahead_batch for peer in peers):
             self._ahead_changed()
 
+    @contextlib.asynccontextmanager
+    async def _revoking_transaction(self) -> AsyncIterator[tuple[AsyncConnection, set[records.BuildRelease]]]:
+        releases: set[records.BuildRelease] = set()
+        token = self._revoked_builds.set(releases)
+        try:
+            async with self.engine.begin() as conn:
+                yield conn, releases
+        finally:
+            self._revoked_builds.reset(token)
+
+    async def _wake_revocation_peers(self, batch_id: UUID, releases: set[records.BuildRelease]) -> None:
+        if releases and self.hosts.host_bases:
+            keys = sorted({(release.key, release.spec) for release in releases})
+            async with self.engine.connect() as conn:
+                peers = list(await conn.execute(sql.REVOKED_PEERS, {"batch_id": batch_id, "keys": keys}))
+            self._wake_peers(peers)
+
     async def _finish_peers(self, batch_id: UUID, transactions: asyncio.Semaphore) -> None:
         """Mark done the copies in ``batch_id`` that other batches' workers built and published (see complete),
         those no claim took meanwhile, in one transaction; each keeps its builder's log for the client to show. The
@@ -2645,7 +2665,7 @@ class Coordinator:
         batch_failure = None
         arrived = arrived or self.clock()
         peaks: list[tuple[str, str, str, int, bool]] = []  # and whether each may lower the hint; see _record_peak
-        async with self.engine.begin() as conn:
+        async with self._revoking_transaction() as (conn, revoked):
             batch_id = await conn.scalar(sql.LEASE_BATCH, {"token": token})
             if batch_id is None:
                 self._stopped_child(token, origin)
@@ -2808,6 +2828,7 @@ class Coordinator:
                 leased.host, theory_key(action.theory, action.checkout), result, token,
                 build=action.action_class == "build",
             )
+        await self._wake_revocation_peers(batch_id, revoked)
         self._refresh_check_wakes()
         if origin is not None:
             self._wake_freed_room(origin.host)
@@ -3080,7 +3101,7 @@ class Coordinator:
     ) -> None:
         """Only an unheld or unanswered claim can end a lease that is still live."""
         placement = self.hosts.leases.get(token) or self.hosts.restored_leases.get(token)
-        async with self.engine.begin() as conn:
+        async with self._revoking_transaction() as (conn, revoked):
             await self._lock_batch(conn, batch_id)
             lease = (
                 await conn.execute(
@@ -3175,6 +3196,7 @@ class Coordinator:
                 await self._finish_failed_action(conn, batch_id, batch_failure)
         self._forget_lease(token)
         # After the commit, so the claims woken see the slots of the cap this freed.
+        await self._wake_revocation_peers(batch_id, revoked)
         self._refresh_check_wakes()
         if action.action_class == "run":
             self._runs_changed()
@@ -3202,7 +3224,7 @@ class Coordinator:
             )
         failure = f"deadline: still running after {hours:g} h"
         for batch_id in overdue:
-            async with self.engine.begin() as conn:
+            async with self._revoking_transaction() as (conn, revoked):
                 if await self._lock_batch(conn, batch_id) != "running":
                     continue
                 if (await conn.execute(sql.FINISH_IF_DONE, {"id": batch_id})).rowcount:
@@ -3226,6 +3248,7 @@ class Coordinator:
                         {"id": batch_id, "detail": f"still running after {hours:g} h"},
                     )
                     await self._cancel_unfinished(conn, batch_id)
+            await self._wake_revocation_peers(batch_id, revoked)
             self._batch_changed(batch_id)
 
     async def delete_expired(self) -> None:
@@ -3549,7 +3572,7 @@ class Coordinator:
 
     async def _requeue_evicted(self, batch_id: UUID, parent: str) -> bool:
         """Re-queue a done parent whose key the cache no longer holds; True when it was."""
-        async with self.engine.begin() as conn:
+        async with self._revoking_transaction() as (conn, revoked):
             batch = (
                 await conn.execute(
                     sa.text("SELECT state, ahead_cap FROM batches WHERE id = :id FOR NO KEY UPDATE"), {"id": batch_id}
@@ -3580,6 +3603,7 @@ class Coordinator:
                     f"resubmit: {action.theory} ({first}) is not in the cache after it built"
                     f"{await self._also_missing(conn, batch_id, first)}",
                 )
+        await self._wake_revocation_peers(batch_id, revoked)
         self._batch_changed(batch_id)
         return requeued
 
@@ -3826,6 +3850,7 @@ class Coordinator:
         }
         ended = await conn.scalar(records.close_revocations_statement(deadlines, state, counted)) if deadlines else None
         await records.release_keys(conn, list(releases), ended)
+        self._revoked_builds.get().update(releases)
         changed = {row.input_key: records.QueueChange(row.input_key, state, token=row.attempt_token) for row in revoked}
         for key in cancelled:
             changed.setdefault(key, records.QueueChange(key, state))

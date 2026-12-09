@@ -466,6 +466,11 @@ STATEMENTS = [
         lambda f: {"batch_id": f.fresh, "input_key": f.steady_arrival.keys("waiting")[0], "spec_sha256": "s"},
         13_000,
     ),
+    Statement(
+        sql.REVOKED_PEERS,
+        lambda f: {"batch_id": f.fresh, "keys": [(key, "s") for key in f.arrival.keys("running")]},
+        26_000,
+    ),
     Statement(sql.FINISH_IF_DONE, lambda f: {"id": f.fresh}, 14_000),
     Statement(sql.LOCK_BUILT, lambda f: {"batch_id": f.fresh, "key": f.arrival.keys("running")[0]}, 400),
     Statement(sql.FIRST_UNFINISHED, lambda f: {"id": f.fresh}, 14_000),
