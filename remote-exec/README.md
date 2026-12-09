@@ -920,7 +920,10 @@ minus 3 GiB. Check workers take eligible re-checks saved on their host.
 Ordinary workers take first checks. With `B` ordinary workers, the coordinator
 admits checks up to `B + floor(3 * B / 32)` total actions. Ordinary workers
 need room below `B`. Check workers stay up while idle and do not request
-scale-in protection.
+scale-in protection. Repeated infrastructure failures quarantine check
+workers separately from ordinary workers. One check worker may probe
+recovery each minute by taking an otherwise eligible re-check on its host.
+Disk quarantine blocks both kinds of workers.
 
 After sending a result, a worker can still save or publish a checkpoint
 with its action root locked. Its action uses a place until the worker

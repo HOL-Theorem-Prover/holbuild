@@ -882,7 +882,7 @@ async def test_a_claim_whose_worker_has_gone_gives_its_action_back(
     expires, and its host isn't taken to run it. A quarantined host's probe claim gives it back too."""
     if quarantined:
         coordinator.hosts.infra_streak["host-a"] = (hosts_module.QUARANTINE_FAILURES, None)
-        coordinator.hosts.probe_at["host-a"] = coordinator.clock() - timedelta(seconds=hosts_module.PROBE_SECONDS)
+        coordinator.hosts.probe_at["host-a", "ordinary"] = coordinator.clock() - timedelta(seconds=hosts_module.PROBE_SECONDS)
     batch_id = await submit(http, ["a"])
     async with coordinator.engine.begin() as conn:
         await conn.execute(
@@ -1593,7 +1593,7 @@ async def test_a_completion_retried_after_a_failed_attempt_still_counts_for_its_
 ) -> None:
     coordinator.hosts.infra_streak["host-a"] = (hosts_module.QUARANTINE_FAILURES, None)
     await submit(http, ["a"])
-    coordinator.hosts.probe_at["host-a"] = coordinator.clock() - timedelta(seconds=hosts_module.PROBE_SECONDS)
+    coordinator.hosts.probe_at["host-a", "ordinary"] = coordinator.clock() - timedelta(seconds=hosts_module.PROBE_SECONDS)
     claimed = await coordinator.claim(["standard"], "w", host_id="host-a")
     assert claimed is not None
     lock_batch = coordinator._lock_batch
@@ -1652,7 +1652,7 @@ async def test_a_failing_host_whose_workers_send_only_its_id_stays_quarantined(
     body = {"tier": "standard", "worker": "w", "host": {"id": "host-a", "rank": 0}}
     for _ in range(3):
         now += timedelta(seconds=hosts_module.HOST_REPORT_SECONDS / 2)
-        coordinator.hosts.probe_at["host-a"] = now  # no probe due: only the quarantine decides
+        coordinator.hosts.probe_at["host-a", "ordinary"] = now  # no probe due: only the quarantine decides
         response = await post_claim(http, body)
         assert response.status_code == 204, response.text
         await coordinator.queue()

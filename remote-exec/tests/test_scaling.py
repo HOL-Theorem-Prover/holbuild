@@ -31,7 +31,7 @@ from remote_exec.coordinator import (
     held_target,
     is_auth_failure,
 )
-from remote_exec.formats import DISK_FLOOR, PROCESS_STOP_GRACE_SECONDS
+from remote_exec.formats import DISK_FLOOR, PROCESS_STOP_GRACE_SECONDS, Result
 from helpers import (
     CLIENT,
     WORKER,
@@ -1048,6 +1048,19 @@ def test_pending_room_does_not_establish_a_saver_sighting_or_fill_the_packing_li
     assert tracker.hosts_at_base(now) == {"home"}
 
 
+def test_tracking_more_leases_cannot_free_an_active_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hosts_module, "MAX_LEASE_HOSTS", 2)
+    tracker = hosts_module.HostTracker()
+    now = datetime.now(UTC)
+    tracker.seen("home", "check", ["standard"], lambda: now, kind="check", host_workers=1)
+    tracker.lease(uuid4(), hosts_module.HostLease("home", "holding", ["standard"]))
+    for index in range(2):
+        tracker.lease(uuid4(), hosts_module.HostLease("away", f"worker-{index}", ["standard"]))
+    assert not tracker.admit(
+        uuid4(), hosts_module.HostLease("home", "other", ["standard"]), now,
+    ).allowed
+
+
 def test_check_room_defaults_to_three_extra_per_32(coordinator: Coordinator) -> None:
     settings = coordinator.settings.model_dump(exclude={"checks_above_base_per_32"})
     assert Settings(**settings).checks_above_base_per_32 == 3
@@ -1187,6 +1200,45 @@ async def test_a_recheck_first_seen_after_point_four_seconds_keeps_only_the_time
             assert claim_result is None
         else:
             assert claim_result["theory"] == "pkg:repeat"
+
+
+async def test_failure_quarantined_check_workers_probe_only_rechecks_on_their_saver(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    await save_repeat(http, cache)
+    bad = Result("unused", None, "failed", "internal", None, None, None)
+    for _ in range(hosts_module.QUARANTINE_FAILURES):
+        coordinator.hosts.record_result("home", uuid4(), bad, coordinator.clock, kind="check")
+    await submit_as(http, "first", "fresh")
+    await submit(http, ["batch-work"], probe="false")
+    repeated = await submit_as(http, "edit", "repeat", priority=1)
+    second = await submit_as(http, "another-edit", "repeat")
+    check_fields = {"host": {"id": "home"}, "kind": "check", "host_workers": 16}
+
+    assert await claim(http, worker="check-1", **check_fields) is None
+    now += timedelta(seconds=hosts_module.PROBE_SECONDS)
+    coordinator.report_host(make_host_report("home", disk_free=DISK_FLOOR - 1))
+    assert await claim(http, worker="check-1", **check_fields) is None
+    coordinator.report_host(make_host_report("home"))
+    claims = await asyncio.gather(
+        claim(http, worker="check-1", **check_fields), claim(http, worker="check-2", **check_fields),
+    )
+    granted = [picked for picked in claims if picked is not None]
+    assert len(granted) == 1
+    recovered = granted[0]
+    assert recovered["batch_id"] == str(repeated)
+    assert recovered["last_host"]
+    assert coordinator.hosts.quarantine("home", coordinator.clock, kind="check") == "failures"
+    for _ in range(hosts_module.QUARANTINE_FAILURES):
+        coordinator.hosts.record_result("home", uuid4(), bad, coordinator.clock, kind="ordinary")
+    assert (await complete(http, recovered["attempt_token"], result("edit", "failed", "proof"))).is_success
+    assert coordinator.hosts.quarantine("home", coordinator.clock, kind="check") is None
+    assert coordinator.hosts.quarantine("home", coordinator.clock) == "failures"
+    next_check = await claim(http, worker="check-3", **check_fields)
+    assert next_check is not None and next_check["batch_id"] == str(second)
+    assert await claim(http, worker="check-4", **check_fields) is None
 
 
 @pytest.mark.parametrize("next_worker", ["new-saver", "away"])
@@ -1366,7 +1418,6 @@ async def test_a_release_between_candidate_selection_and_key_lock_refreshes_the_
 async def test_first_check_prefers_the_first_half_of_kept_hosts(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, full: str | None, check_quarantined: bool,
 ) -> None:
-    from remote_exec.formats import Result
 
     home = asdict(make_host_report("home"))
     away = asdict(make_host_report("away", rank=1))
@@ -1743,7 +1794,6 @@ async def test_sustained_demand_scales_the_same_with_a_held_check_at_base(
 async def test_running_checks_and_restart_leave_the_ordinary_fleet_view_unchanged(
     coordinator: Coordinator, cache: FakeCache, tmp_path: Path,
 ) -> None:
-    from remote_exec.formats import Result
 
     async def scale_trace(checks: bool) -> tuple[list[str], int]:
         async with coordinator.engine.begin() as conn:
@@ -2506,7 +2556,7 @@ async def test_check_routing_publishes_changes_at_grant_commit(
                         assert coordinator.check_routes[key].until == deadline
                         await published(http, upload)
                     assert waiter.wake.done()
-                    assert coordinator.holds.released_checks[key].cause == "target_down"
+                    assert coordinator.check_routes[key].released == "target_down"
                 if outcome == "away-grant":
                     away = await coordinator.claim(["standard"], "away", host_id="away")
                     assert away is not None and away.theory == "pkg:repeat"

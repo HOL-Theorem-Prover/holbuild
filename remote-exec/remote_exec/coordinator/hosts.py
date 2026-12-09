@@ -90,7 +90,7 @@ class HostTracker:
         # A streak's batch becomes None once failures span multiple batches.
         self.infra_streak: dict[str, tuple[int, UUID | None]] = {}
         self.check_infra_streak: dict[str, tuple[int, UUID | None]] = {}
-        self.probe_at: dict[str, datetime] = {}
+        self.probe_at: dict[tuple[str, WorkerKind], datetime] = {}
         self._burst_host_peaks: dict[str, int] = {}
 
     def report(self, report: HostReport, clock: Callable[[], datetime]) -> bool:
@@ -159,10 +159,11 @@ class HostTracker:
     def ordinary_workers(self, host: str) -> Iterator[tuple[str, WorkerSighting]]:
         return iter(self.workers.get(host, {}).items())
 
-    def probe_due(self, host_id: str, now: datetime) -> bool:
-        probe = self.probe_at.get(host_id)
+    def probe_due(self, host_id: str, now: datetime, *, kind: WorkerKind) -> bool:
+        key = host_id, kind
+        probe = self.probe_at.get(key)
         if probe is None or (now - probe).total_seconds() >= PROBE_SECONDS:
-            self.probe_at[host_id] = now
+            self.probe_at[key] = now
             return True
         return False
 
@@ -203,9 +204,10 @@ class HostTracker:
     def lease(self, token: UUID, lease: HostLease) -> None:
         self.leases[token] = lease
         if len(self.leases) > MAX_LEASE_HOSTS:
-            oldest = next(iter(self.leases))
-            del self.leases[oldest]
-            self.revoked.discard(oldest)
+            retired = next((token for token, entry in self.leases.items() if not entry.room_active), None)
+            if retired is not None:
+                del self.leases[retired]
+                self.revoked.discard(retired)
 
     def mark_revoked(self, tokens: dict[UUID, datetime | None]) -> None:
         for token, deadline in tokens.items():
@@ -316,9 +318,9 @@ class HostTracker:
         return RoomAdmission(True, Room(len(workers), children, checks))
 
     def saver_unavailable(
-        self, host: str, tier: str, now: datetime, *, include_pending: bool = False,
+        self, host: str, tier: str, now: datetime, *, include_pending: bool = False, failure_probe: bool = False,
     ) -> SaverUnavailable | None:
-        if not self.observed_up(host, now, kind="check", include_pending=include_pending):
+        if not self.observed_up(host, now, kind="check", include_pending=include_pending, failure_probe=failure_probe):
             return "target_down"
         if not (workers := self.check_workers.get(host)):
             return "no_check_worker"
@@ -398,10 +400,14 @@ class HostTracker:
 
     def observed_up(
         self, host: str, now: datetime, *, kind: WorkerKind = "ordinary", include_pending: bool = False,
+        failure_probe: bool = False,
     ) -> bool:
+        quarantine = self.quarantine(host, lambda: now, kind=kind)
+        if quarantine is not None and not (failure_probe and quarantine == "failures"):
+            return False
         consult_drain = kind == "check"
         leases = self._active_children if consult_drain else self._room_leases
-        return self.quarantine(host, lambda: now, kind=kind) is None and (
+        return (
             any(
                 lease.host == host and (not consult_drain or not self.draining(host, lease.worker))
                 for lease in leases(now, include_pending=include_pending)
@@ -447,20 +453,20 @@ class HostTracker:
         """Only evidence the action ran clears a failure quarantine."""
         streak = self.infra_streak if kind == "ordinary" else self.check_infra_streak
         failing = self._failing(host_id, kind)
+        probe_key = host_id, kind
         if result.status != "failed" or result.failure in RAN_FAILURES:
             streak.pop(host_id, None)
-            if kind == "ordinary":
-                self.probe_at.pop(host_id, None)
+            self.probe_at.pop(probe_key, None)
         elif result.failure in INFRA_FAILURES:
             count, batch = streak.get(host_id, (0, batch_id))
             streak[host_id] = (count + 1, batch if batch == batch_id else None)
-            if kind == "ordinary" and self._failing(host_id, kind):
-                self.probe_at[host_id] = clock()
+            if self._failing(host_id, kind):
+                self.probe_at[probe_key] = clock()
         elif result.failure not in ("ahead-abandoned", "declined", "memory_refused"):
             if not failing:
                 streak.pop(host_id, None)
-            elif kind == "ordinary":
-                self.probe_at[host_id] = clock()
+            else:
+                self.probe_at[probe_key] = clock()
 
     def quarantined_workers(self, clock: Callable[[], datetime]) -> tuple[int, int]:
         """Leased workers still count toward capacity for their running actions."""
@@ -514,8 +520,11 @@ class HostTracker:
     def forget_quarantines(self) -> None:
         known = self.reports.keys() | self.workers.keys()
         self.infra_streak = {host: n for host, n in self.infra_streak.items() if host in known}
-        self.probe_at = {host: at for host, at in self.probe_at.items() if host in known}
         self.check_infra_streak = {host: n for host, n in self.check_infra_streak.items() if host in self.check_workers}
+        self.probe_at = {
+            (host, kind): at for (host, kind), at in self.probe_at.items()
+            if host in (self.infra_streak if kind == "ordinary" else self.check_infra_streak)
+        }
 
     def live_burst_slots(
         self, now: datetime, claiming: Set[tuple[str, str]], clock: Callable[[], datetime]

@@ -565,6 +565,7 @@ class ClaimCtx:
     disconnected: Callable[[], Awaitable[bool]] | None = None
     observation: ClaimObservation | None = None
     kind: WorkerKind = "ordinary"
+    failure_probe: bool = False
 
 
 class Competitor(NamedTuple):

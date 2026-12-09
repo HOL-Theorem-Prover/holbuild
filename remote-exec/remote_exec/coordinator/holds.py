@@ -1,5 +1,5 @@
 from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from uuid import UUID
 
@@ -54,13 +54,9 @@ class CheckRouting:
 
 
 @dataclass(frozen=True)
-class CheckRelease:
-    saver: str
+class CheckReleases:
     at: datetime
-    cause: SaverUnavailable
-
-    def applies(self, saver: str | None, at: datetime | None) -> bool:
-        return self.saver == saver and self.at == at
+    causes: dict[str, SaverUnavailable] = field(default_factory=dict)
 
 
 class Holds:
@@ -68,7 +64,7 @@ class Holds:
         self.builds: dict[tuple[UUID, str], Hold] = {}
         self.checks: dict[tuple[UUID, str], ReadyCheck] = {}
         self.pending_checks: dict[tuple[UUID, str], datetime] = {}
-        self.released_checks: dict[tuple[UUID, str], CheckRelease] = {}
+        self.released_checks: dict[tuple[UUID, str], CheckReleases] = {}
         self.refusing_hosts: dict[tuple[UUID, str], str] = {}
         self.last_grants: dict[tuple[UUID, str], datetime] = {}
         # The builds held for a pending publication during their current hold, counted once leased.
@@ -96,8 +92,8 @@ class Holds:
         if until is not None and until > now:
             return replace(route, hosts=frozenset({saver}), until=until, publication=True)
         released = self.released_checks.get(check.key)
-        if released is not None and released.applies(saver, check.at):
-            return replace(route, released=released.cause)
+        if released is not None and released.at == check.at and (cause := released.causes.get(saver)) is not None:
+            return replace(route, released=cause)
         if unavailable is not None:
             return replace(route, released=unavailable)
         return self._check_hold(check, frozenset({saver}), now, route)
@@ -126,11 +122,14 @@ class Holds:
         self.checks[check.key] = check
         if route.publication and check.at is not None:
             self.pending_checks[check.key] = check.at
-        previous = self.released_checks.get(check.key)
-        if previous is not None and not previous.applies(route.saver, check.at):
+        releases = self.released_checks.get(check.key)
+        if releases is not None and releases.at != check.at:
             del self.released_checks[check.key]
+            releases = None
         if route.saver is not None and route.released is not None and check.at is not None:
-            self.released_checks[check.key] = CheckRelease(route.saver, check.at, route.released)
+            if releases is None:
+                releases = self.released_checks[check.key] = CheckReleases(check.at)
+            releases.causes.setdefault(route.saver, route.released)
         return True
 
     def check_keys(self) -> set[tuple[UUID, str]]:

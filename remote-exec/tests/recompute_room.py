@@ -192,6 +192,8 @@ def main() -> None:
     parser.add_argument("--since", required=True, type=datetime.fromisoformat)
     parser.add_argument("--until", required=True, type=datetime.fromisoformat)
     args = parser.parse_args()
+    if args.since.tzinfo is None or args.until.tzinfo is None or args.since >= args.until:
+        parser.error("--since and --until must be increasing ISO 8601 instants with time zones")
     report = recompute_room(_attempts(args.export), args.since, args.until)
     print(json.dumps(report.json(), indent=2, sort_keys=True))
     if errors := report.comparison_errors():

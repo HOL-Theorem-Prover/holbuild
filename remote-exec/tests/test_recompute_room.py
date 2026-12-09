@@ -1,10 +1,11 @@
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+import sys
 from uuid import UUID
 
 import pytest
 
-from recompute_room import recompute_room
+from recompute_room import main, recompute_room
 from remote_exec.coordinator.export import AttemptRow
 
 
@@ -144,3 +145,26 @@ def test_concurrency_uses_only_sizes_observed_by_the_grant_time(
         ordinary.leased_at + timedelta(seconds=1),
     )
     assert room.concurrent_rechecks_by_workers == {7: {1: 1}, 16: {2: 1}, 0: {3: 1}}
+
+
+@pytest.mark.parametrize(
+    ("since", "until"),
+    [
+        ("2026-01-01T16:00", "2026-01-01T17:00Z"),
+        ("2026-01-01T17:00Z", "2026-01-01T16:00Z"),
+    ],
+)
+def test_room_recompute_rejects_an_invalid_interval_before_reading_input(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    since: str,
+    until: str,
+) -> None:
+    monkeypatch.setattr(
+        sys, "argv", ["recompute_room.py", str(tmp_path / "missing.jsonl"), "--since", since, "--until", until]
+    )
+    with pytest.raises(SystemExit) as stopped:
+        main()
+    assert stopped.value.code == 2
+    assert "increasing ISO 8601 instants with time zones" in capsys.readouterr().err

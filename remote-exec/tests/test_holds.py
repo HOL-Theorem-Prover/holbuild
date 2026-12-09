@@ -1,10 +1,11 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
 
 from remote_exec.coordinator import holds
-from remote_exec.coordinator.models import Hold
+from remote_exec.coordinator.hosts import HostTracker
+from remote_exec.coordinator.models import Hold, HostReport, ReadyCheck
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -31,3 +32,25 @@ def test_extending_an_ordinary_hold_depends_on_when_the_upload_started(registere
     expected = Hold(0.0, 11.0, "pkg:a", upload) if extends else ordinary
     assert state.update(head, "pkg:a", 1.0, upload) == (expected, extends)
     assert state.update(head, "pkg:a", 2.0, None) == (ordinary, extends)
+
+
+def test_turnaround_release_survives_when_the_same_saver_returns() -> None:
+    state = holds.Holds()
+    tracker = HostTracker()
+    check = ReadyCheck(UUID(int=1), "standard", "input", "pkg:a", START)
+    for host in ("a", "b"):
+        tracker.seen(host, "check", ["standard"], lambda: START, kind="check", host_workers=16)
+    tracker.report(HostReport(id="b", memory_short=False, mem_available=18 << 30), lambda: START)
+
+    released = state.route_check(check, tracker, "a", frozenset(), START, 0)
+    assert released.released == "target_short"
+    assert state.track_check(check, released)
+    halfway = START + timedelta(milliseconds=250)
+    moved = state.route_check(check, tracker, "b", frozenset(), halfway, 0.25)
+    assert moved.hosts == {"b"}
+    assert state.track_check(check, moved)
+
+    tracker.report(HostReport(id="a", memory_short=False, mem_available=18 << 30), lambda: halfway)
+    returned = state.route_check(check, tracker, "a", frozenset(), halfway, 0.25)
+    assert returned.offers("away", "ordinary")
+    assert returned.dispatch("away") == "target_short"

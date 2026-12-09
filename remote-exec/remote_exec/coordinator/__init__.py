@@ -658,9 +658,14 @@ class Coordinator:
                     self._pass_wake(woken)
                     woken = loop.create_future()
                     now = self.clock()
-                    if kind == "ordinary" and quarantine == "failures" and self.hosts.probe_due(host_id, now):
+                    if (
+                        quarantine == "failures"
+                        and (kind == "ordinary" or not self.hosts.draining(host_id, worker))
+                        and self.hosts.probe_due(host_id, now, kind=kind)
+                    ):
                         claimed, _ = await self._claim(tiers, ClaimCtx(
                             worker, host_id=host_id, disconnected=disconnected, observation=tracking, kind=kind,
+                            failure_probe=True,
                         ))
                         return await self._answer_claim(claimed, disconnected, tracking)
                     remaining = deadline - loop.time()
@@ -1010,7 +1015,7 @@ class Coordinator:
         now = self.clock()
         route = None
         if row.check is not None and self.hosts.host_bases:
-            route = self._usable_check(row.check, now)
+            route = self._usable_check(row.check, ctx, now)
             if route is None:
                 return None
         if route is not None and (
@@ -1349,11 +1354,21 @@ class Coordinator:
         return frozenset(rank.host_id for rank in hosts[: (len(hosts) + 1) // 2])
 
     def _usable_check(
-        self, check: ReadyCheck, now: datetime,
+        self, check: ReadyCheck, ctx: ClaimCtx, now: datetime,
     ) -> CheckRouting | None:
         if not self.holds.after_last_grant(check):
             return None
-        return self._route_check(check, now, include_pending=True)
+        route = self._route_check(check, now, include_pending=True)
+        if ctx.kind != "check" or ctx.host_id is None:
+            return route
+        if self.hosts.draining(ctx.host_id, ctx.worker):
+            return None
+        if ctx.failure_probe and route.saver == ctx.host_id and route.unavailable == "target_down":
+            unavailable = self.hosts.saver_unavailable(
+                ctx.host_id, check.tier, now, include_pending=True, failure_probe=True,
+            )
+            return replace(route, unavailable=unavailable)
+        return route
 
     def _check_preference(self, ranking: Ranking, ctx: ClaimCtx, now: datetime) -> RankEntry | None:
         if not self.hosts.host_bases or not ranking.checks:
@@ -1363,7 +1378,7 @@ class Coordinator:
             check = ranking.checks.get(entry.key)
             if check is None or entry.key in ranking.exhausted or entry.tier in ctx.hint_only:
                 continue
-            route = self._usable_check(check, now)
+            route = self._usable_check(check, ctx, now)
             if route is not None and route.offers(ctx.host_id, ctx.kind) and (
                 ctx.kind == "check" or ctx.host_id in route.hosts
             ):
@@ -1416,7 +1431,7 @@ class Coordinator:
             tier = entry.tier
             check = ranking.checks.get(key) if check_enabled else None
             if check is not None:
-                route = self._usable_check(check, now)
+                route = self._usable_check(check, ctx, now)
                 if route is None:
                     ranking.exhausted.add(key)
                     continue
