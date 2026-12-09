@@ -57,12 +57,12 @@ class CheckRow(BaseModel):
     def miss(self) -> str:
         if self.refused:
             return "memory_refused"
-        if self.saver is not None and self.saver == self.host and self.held:
-            return "memory_refused" if self.refused_before else "held"
         if not self.ran:
             return "no_result"
         if self.refused_before:
             return "memory_refused"
+        if self.saver is not None and self.saver == self.host and self.held:
+            return "held"
         if self.target is not None and self.host != self.target and self.dispatch is not None:
             return self.dispatch
         return "forgotten" if self.prior_saver is None else "state_elsewhere"

@@ -269,11 +269,28 @@ if [[ -n ${HOLBUILD_LAYOUT_SHARED:-} ]]; then
     restore_during_sweep "ordinary-$i" ordinary "check-$i"
   done
   if [[ -n ${HOLBUILD_LAYOUT_IMAGE:-} ]]; then
+    pause=$(cat <<SML
+(fn goal =>
+  let
+    val gate = "$HOLBUILD_LAYOUT_DIR/claim-gate/"
+    val () = TextIO.closeOut (TextIO.openOut (gate ^ "reached"))
+    fun wait 0 = raise Fail "check worker test gate timed out"
+      | wait tries =
+          if OS.FileSys.access (gate ^ "release", []) then ()
+          else (OS.Process.sleep (Time.fromMilliseconds 100); wait (tries - 1))
+    val () = wait 600
+  in
+    FAIL_TAC "second failure" goal
+  end)
+SML
+    )
+    write_t "ALL_TAC >> $pause"
+    export_t v2-claim
     write_t 'ALL_TAC >> ALL_TAC >> FAIL_TAC "third failure"'
     export_t v3
     rm "$rec"
     bash "$HOLBUILD_ROOT/remote-exec/tests/check-worker-layout.sh" --claim-handoffs \
-      "$tmpdir/batch-v1.txt" "$tmpdir/batch-v2.txt" "$tmpdir/batch-v3.txt" "$rec"
+      "$tmpdir/batch-v1.txt" "$tmpdir/batch-v2-claim.txt" "$tmpdir/batch-v3.txt" "$rec"
   fi
   exit 0
 fi

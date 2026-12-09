@@ -1111,6 +1111,71 @@ async def test_a_recheck_first_seen_after_point_four_seconds_keeps_only_the_time
             assert claim_result["theory"] == "pkg:repeat"
 
 
+@pytest.mark.parametrize("next_worker", ["new-saver", "away"])
+async def test_a_new_saver_gets_its_own_turnaround_hold(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, next_worker: str,
+) -> None:
+    new = asdict(make_host_report("new-saver", rank=2))
+    coordinator.settings.locality = False
+    await submit_as(http, "new-seed", "repeat")
+    saving = await claim(http, worker="new-ordinary", host=new)
+    assert saving is not None
+    await save_repeat(http, cache)
+    coordinator.settings.locality = True
+
+    await submit(http, ["other-child"], probe="false")
+    assert await claim(http, worker="home-ordinary", host=asdict(make_host_report("home"))) is not None
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=1)
+    coordinator.report_worker("new-saver", "new-check", ["standard"], kind="check", host_workers=16)
+    since = datetime.now(UTC)
+    batch = await submit_as(http, "edit", "repeat")
+    async with coordinator.engine.connect() as conn:
+        ready = await conn.scalar(sa.select(records.action_ready).where(records.action_batch == batch))
+    assert ready is not None
+    away = asdict(make_host_report("away"))
+    coordinator.clock = lambda: ready + timedelta(milliseconds=200)
+    cache.keys.add(ac_key("new-seed"))
+    assert (await complete(
+        http, saving["attempt_token"], result("new-seed", "built", checkpoint_target="true"),
+    )).is_success
+    assert await claim(http, worker="away", host=away) is None
+
+    if next_worker == "away":
+        coordinator.clock = lambda: ready + timedelta(milliseconds=500)
+        picked = await claim(http, worker="away", host=away)
+    else:
+        picked = await claim(http, worker="new-check", host={"id": "new-saver"}, kind="check", host_workers=16)
+    assert picked["batch_id"] == str(batch)
+    assert picked["last_host"] is (next_worker == "new-saver")
+    summary = await coordinator.check_summary(since, datetime.now(UTC))
+    outcome = "on_target" if next_worker == "new-saver" else "target_not_waiting"
+    assert summary.dispatch[outcome] == 1
+
+
+@pytest.mark.parametrize("interrupted", ["expired", "revoked"])
+async def test_held_on_saver_interruption_is_a_no_result_miss(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, interrupted: str,
+) -> None:
+    await save_repeat(http, cache)
+    since = datetime.now(UTC)
+    batch = await submit_as(http, "edit", "repeat")
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(
+            records.actions.update().where(records.action_batch == batch).values(ready_at=since - timedelta(seconds=1))
+        )
+    picked = await claim(http, worker="home-ordinary", host=asdict(make_host_report("home")))
+    assert picked["batch_id"] == str(batch) and picked["last_host"]
+
+    if interrupted == "expired":
+        coordinator.settings.max_attempts = 1
+        await backdate_leases(coordinator.engine, "edit")
+        await coordinator.expire_leases()
+    else:
+        assert (await http.post(f"/v1/batches/{batch}/cancel", headers=CLIENT)).is_success
+    summary = await coordinator.check_summary(since, datetime.now(UTC))
+    assert summary.misses == {"no_result": 1}
+
+
 @pytest.mark.parametrize("release", ["failed", "give_back", "expired", "revoked"])
 async def test_peer_release_starts_the_hold_before_its_wake_reaches_the_claiming_replica(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, release: str,

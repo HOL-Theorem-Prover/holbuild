@@ -71,11 +71,33 @@ if [[ ${1:-} == --claim-handoffs ]]; then
     sleep 0.1
   done
   test -e "$HOLBUILD_LAYOUT_DIR/claim-gate/reached"
-  docker top "$active" -eo args > "$HOLBUILD_LAYOUT_DIR/claim-processes"
-  awk -v dir="$HOLBUILD_LAYOUT_CACHE/cooperate-check" '
-    /(^| )exec-action( |$)/ && index($0, "--cooperate-dir " dir " ") { found = 1 }
-    END { exit !found }
-  ' "$HOLBUILD_LAYOUT_DIR/claim-processes"
+  docker top "$active" -eo pid,args > "$HOLBUILD_LAYOUT_DIR/claim-processes"
+  cooperate="$HOLBUILD_LAYOUT_CACHE/cooperate-check"
+  session=$(awk -v dir="$cooperate" '
+    /(^| )exec-action( |$)/ && index($0, "--cooperate-dir " dir " ") { print $1; exit }
+  ' "$HOLBUILD_LAYOUT_DIR/claim-processes")
+  test -n "$session"
+  docker exec -i "$active" python3 - "$cooperate" "$session" <<'PY'
+import fcntl
+import os
+import sys
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+session = int(sys.argv[2])
+for path in directory.glob("lease-*"):
+    try:
+        pid = int(path.name.split("-", 2)[1], 16)
+        if os.getsid(pid) == session:
+            with path.open("rb") as lease:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (FileNotFoundError, ProcessLookupError):
+        continue
+    except BlockingIOError:
+        break
+else:
+    raise SystemExit(f"no locked lease in {directory} for exec-action session {session}")
+PY
 
   docker kill --signal TERM "$active" >/dev/null
   wait_for_json v1/queue '
@@ -157,16 +179,14 @@ else
     name="$HOLBUILD_LAYOUT_NAME-$slot"
     cooperate=cooperate
     flags=()
-    env_flags=()
     if [[ "$slot" != ordinary ]]; then
       cooperate=cooperate-check
       vcpus=$(docker run --rm "$HOLBUILD_LAYOUT_IMAGE" python3 -c 'import os; print(os.cpu_count())')
       flags=(--checks-only --host-workers-by-vcpu "$vcpus:16" --cooperate-margin-gib 3)
-      env_flags=(-e HOLBUILD_TEST_PREFIX_SELECTED_PAUSE="$HOLBUILD_LAYOUT_DIR/claim-gate")
     fi
     docker run -d --name "$name" --network host --pid host -e REMOTE_EXEC_WORKER_TOKEN=worker \
       -e HOLBUILD_TEST_MEMINFO="$HOLBUILD_LAYOUT_DIR/worker-meminfo" -e HOLBUILD_CHECKPOINT_EVERY_CONTEXT=1 \
-      "${env_flags[@]}" "${mounts[@]}" -v "$HOLBUILD_LAYOUT_SHARED/$cooperate:$HOLBUILD_LAYOUT_CACHE/$cooperate" \
+      "${mounts[@]}" -v "$HOLBUILD_LAYOUT_SHARED/$cooperate:$HOLBUILD_LAYOUT_CACHE/$cooperate" \
       "$HOLBUILD_LAYOUT_IMAGE" worker --name "$name" --coordinator "$HOLBUILD_LAYOUT_COORDINATOR" \
       --remote-cache "$remote_url" --cooperate-dir "$HOLBUILD_LAYOUT_CACHE/$cooperate" \
       --holbuild-releases-dir "$release_root" --share-heaps \

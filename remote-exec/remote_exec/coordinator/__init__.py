@@ -31,7 +31,7 @@ from remote_exec.cache import cache_nodes, node_identity, ranked_nodes
 from remote_exec.formats import PHASE_FIELDS, Batch, Result, WorkerKind
 
 from . import records, sql
-from .holds import LOCALITY_HOLD_SECONDS, CheckRouting, Holds, publication_cap
+from .holds import CheckRouting, Holds, publication_cap
 from .hosts import HOST_REPORT_SECONDS, HostLease, HostTracker
 from .locality import LocalityIndex, theory_key
 from .spans import TURNAROUND_SECONDS
@@ -316,7 +316,6 @@ class Coordinator:
         self.settings = settings
         self.cache_nodes = cache_nodes(settings.cache_url)
         self.clock: Callable[[], datetime] = lambda: datetime.now(UTC)
-        self.quarantine_pause: Callable[[float], Awaitable[None]] = asyncio.sleep
         self._revoked_builds: ContextVar[set[records.BuildRelease]] = ContextVar("revoked_builds")
         self.scaler: ScaleRun | None = None  # the scale command's last run
         self.scale_lock = asyncio.Lock()
@@ -371,9 +370,6 @@ class Coordinator:
         self.holds = Holds()
         self.check_routes: dict[tuple[UUID, str], CheckRouting] = {}
         self.check_timers: dict[tuple[UUID, str], asyncio.TimerHandle] = {}
-        self.check_turnaround_seconds = LOCALITY_HOLD_SECONDS
-        self.first_check_seconds = LOCALITY_HOLD_SECONDS
-        self.first_checks_all_kept = False
         # First expired hold for each last host, until the host next claims a build.
         self.last_missed: dict[str, float] = {}
         self.passed_over: dict[tuple[UUID, str], int] = {}
@@ -640,7 +636,7 @@ class Coordinator:
                     remaining = deadline - loop.time()
                     if remaining <= 0:
                         return None
-                    await self.quarantine_pause(min(remaining, CLAIM_RECHECK_SECONDS))
+                    await asyncio.sleep(min(remaining, CLAIM_RECHECK_SECONDS))
                     if disconnected is not None and await disconnected():
                         return None
                     continue
@@ -1271,7 +1267,6 @@ class Coordinator:
         loop = asyncio.get_running_loop()
         return self.holds.route_check(
             check, self.hosts, saver, first, now, loop.time(), deps=self.locality_index.deps_key(check.theory),
-            turnaround_seconds=self.check_turnaround_seconds, first_seconds=self.first_check_seconds,
         )
 
     def _first_check_hosts(self, tier: str, now: datetime) -> frozenset[str]:
@@ -1282,8 +1277,7 @@ class Coordinator:
             if self.hosts.observed_up(host, now, kind="check") and not self.hosts.memory_short(host, self.clock)
             and any(self.hosts.ordinary_workers(host))
         )
-        selected = hosts if self.first_checks_all_kept else hosts[: (len(hosts) + 1) // 2]
-        return frozenset(rank.host_id for rank in selected)
+        return frozenset(rank.host_id for rank in hosts[: (len(hosts) + 1) // 2])
 
     def _usable_check(
         self, check: ReadyCheck, now: datetime,
@@ -1860,7 +1854,7 @@ class Coordinator:
                 if result.publication_deps and result.deps_key is not None:
                     self._register_publication(result.deps_key, host_id, token)
 
-    def _register_publication(self, key: str, host_id: str, token: UUID, *, elapsed: float = 0.0) -> None:
+    def _register_publication(self, key: str, host_id: str, token: UUID) -> None:
         quarantined = self.hosts.quarantine(host_id, self.clock) is not None
         old = self.holds.prefix_publication(key) if ":" in key else None
         if old is not None:
@@ -1872,10 +1866,7 @@ class Coordinator:
         loop = asyncio.get_running_loop()
         now = loop.time()
         cap = publication_cap(key)
-        if elapsed >= cap:
-            self.locality.pending_expired += 1
-            return
-        publication = self.holds.register(key, token, host_id, now - elapsed, cap)
+        publication = self.holds.register(key, token, host_id, now, cap)
         loop.call_at(publication.deadline, self._end_publication, publication, "expired")
 
         @functools.cache

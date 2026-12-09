@@ -50,12 +50,18 @@ class CheckRouting:
         return self.released or self.unavailable or "target_not_waiting"
 
 
+@dataclass(frozen=True)
+class CheckRelease:
+    saver: str
+    cause: SaverUnavailable
+
+
 class Holds:
     def __init__(self) -> None:
         self.builds: dict[tuple[UUID, str], Hold] = {}
         self.checks: dict[tuple[UUID, str], ReadyCheck] = {}
         self.pending_checks: dict[tuple[UUID, str], datetime] = {}
-        self.released_checks: dict[tuple[UUID, str], SaverUnavailable] = {}
+        self.released_checks: dict[tuple[UUID, str], CheckRelease] = {}
         self.refusing_hosts: dict[tuple[UUID, str], str] = {}
         # The builds held for a pending publication during their current hold, counted once leased.
         self.extended: set[tuple[UUID, str]] = set()
@@ -63,12 +69,11 @@ class Holds:
 
     def route_check(
         self, check: ReadyCheck, host_tracker: HostTracker, saver: str | None,
-        first_hosts: frozenset[str], now: datetime, tick: float, *,
-        turnaround_seconds: float, first_seconds: float, deps: str | None = None,
+        first_hosts: frozenset[str], now: datetime, tick: float, *, deps: str | None = None,
     ) -> CheckRouting:
         refused = self.refusing_hosts.get(check.key)
         if saver is None:
-            return self._check_hold(check, first_hosts, now, first_seconds, CheckRouting(None, refused))
+            return self._check_hold(check, first_hosts, now, CheckRouting(None, refused))
         unavailable = host_tracker.saver_unavailable(saver, check.tier, now)
         route = CheckRouting(saver, refused, unavailable)
         if check.at is None or refused == saver:
@@ -87,18 +92,19 @@ class Holds:
             )
             if until > now:
                 return CheckRouting(saver, refused, unavailable, frozenset({saver}), until, publication=True)
-        if (released := self.released_checks.get(check.key)) is not None:
-            return CheckRouting(saver, refused, unavailable, released=released)
+        released = self.released_checks.get(check.key)
+        if released is not None and released.saver == saver:
+            return CheckRouting(saver, refused, unavailable, released=released.cause)
         if unavailable is not None:
             return CheckRouting(saver, refused, unavailable, released=unavailable)
-        return self._check_hold(check, frozenset({saver}), now, turnaround_seconds, route)
+        return self._check_hold(check, frozenset({saver}), now, route)
 
     @staticmethod
     def _check_hold(
-        check: ReadyCheck, hosts: frozenset[str], now: datetime, seconds: float, route: CheckRouting,
+        check: ReadyCheck, hosts: frozenset[str], now: datetime, route: CheckRouting,
     ) -> CheckRouting:
         if hosts and check.at is not None:
-            until = check.at + timedelta(seconds=seconds)
+            until = check.at + timedelta(seconds=LOCALITY_HOLD_SECONDS)
             if until > now:
                 return CheckRouting(route.saver, route.refusing_host, route.unavailable, hosts, until)
         return route
@@ -109,8 +115,11 @@ class Holds:
             self.checks[check.key] = check
             if route.publication and check.at is not None:
                 self.pending_checks[check.key] = check.at
+            previous = self.released_checks.get(check.key)
+            if previous is not None and previous.saver != route.saver:
+                del self.released_checks[check.key]
             if route.saver is not None and route.released is not None:
-                self.released_checks.setdefault(check.key, route.released)
+                self.released_checks.setdefault(check.key, CheckRelease(route.saver, route.released))
 
     def check_leased(self, check: ReadyCheck) -> datetime | None:
         self.checks.pop(check.key, None)
