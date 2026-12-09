@@ -269,13 +269,17 @@ async def test_a_hold_extends_to_a_publication_registered_while_stored_or_detach
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, detached: bool,
 ) -> None:
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
+    hold_seconds = 10
+    monkeypatch.setattr(holds_module, "LOCALITY_HOLD_SECONDS", hold_seconds)
+    monkeypatch.setattr(holds_module, "PUBLICATION_CAP_SECONDS", 30)
     ran_on(coordinator, "b", "host-1")
     await submit_as(http, "b0", "b")
     running = await claim_on(http, "host-1")
     assert running is not None
     batch = await submit_as(http, "b1", "b")
+    head = (batch, "standard")
     claim = asyncio.create_task(coordinator.claim(["standard"], "host-3-w", 30, host_id="host-3"))
-    await wait_until(lambda: (batch, "standard") in coordinator.holds.builds, timeout=5)
+    await wait_until(lambda: head in coordinator.holds.builds and bool(coordinator.claim_waiters), timeout=5)
 
     async def register_upload(*_: object, **__: object) -> None:
         cache.keys.add(ac_key("b0"))
@@ -292,11 +296,16 @@ async def test_a_hold_extends_to_a_publication_registered_while_stored_or_detach
                 await coordinator.claim(["standard"], "host-1-w", 0, host_id="host-1")
     else:
         await register_upload()
-    await asyncio.sleep(2 * holds_module.LOCALITY_HOLD_SECONDS)
-    assert not claim.done()
 
-    await published(http, running["attempt_token"])
-    claimed = await claim
+    # Cross the original deadline and wait for the parked claim to observe the upload.
+    loop = asyncio.get_running_loop()
+    now = loop.time
+    with monkeypatch.context() as clock:
+        clock.setattr(loop, "time", lambda: now() + hold_seconds)
+        await wait_until(lambda: head in coordinator.holds.extended or claim.done(), timeout=5)
+        assert not claim.done()
+        await published(http, running["attempt_token"])
+        claimed = await asyncio.wait_for(claim, 5)
 
     assert claimed is not None and claimed.theory == "pkg:b"
     assert_pending_counts(coordinator, registered=1, finished=1, held=1)

@@ -25,12 +25,25 @@ fi
 if [[ ${1:-} == --claim-handoffs ]]; then
   shift
   curl_client() {
-    curl -fsS --max-time 5 -H 'Authorization: Bearer client' "$@"
+    curl --fail-with-body -sS --max-time 5 -H 'Authorization: Bearer client' "$@"
   }
   submit() {
-    awk 'NR == 1 || ($1 == "action" && $5 == "rec:TTheory")' "$1" |
-      curl_client -H 'Content-Type: text/plain' --data-binary @- "$HOLBUILD_LAYOUT_COORDINATOR/v1/batches?probe=$2" |
-      jq -er .batch_id
+    local batch response
+    # Cold toolchain bootstrap writes progress before the action-spec document.
+    if ! batch=$(awk '
+      /^holbuild-action-batch-v1$/ { print; headers++ }
+      headers == 1 && $1 == "action" && $5 == "rec:TTheory" { print; actions++ }
+      END { exit !(headers == 1 && actions == 1) }
+    ' "$1"); then
+      printf 'Expected one batch header and one rec:TTheory action in %s\n' "$1" >&2
+      return 1
+    fi
+    if ! response=$(curl_client -H 'Content-Type: text/plain' --data-binary "$batch" \
+      "$HOLBUILD_LAYOUT_COORDINATOR/v1/batches?probe=$2"); then
+      printf '%s\n' "$response" >&2
+      return 1
+    fi
+    jq -er .batch_id <<< "$response"
   }
   wait_for_json() {
     local route=$1 filter=$2 json=''
