@@ -328,6 +328,18 @@ if grep -q "ATheory built" "$third_log"; then
   exit 1
 fi
 
+third_manifest=$(find "$third_cache/actions" -name manifest)
+require_grep '^holbuild-cache-action-v4$' "$third_manifest"
+sed -i 's/^holbuild-cache-action-v4$/holbuild-cache-action-v3/' "$third_manifest"
+retired_local=$tmpdir/retired-local
+write_project "$retired_local"
+retired_local_log=$tmpdir/retired-local.log
+run_traced_build "$retired_local" "$third_cache" --remote-cache "$remote_url" \
+  build --tactic-timeout 180 ATheory > "$retired_local_log" 2>&1 ||
+  { cat "$retired_local_log" >&2; exit 1; }
+require_grep 'ATheory restored from cache' "$retired_local_log"
+require_grep '^holbuild-cache-action-v4$' "$third_manifest"
+
 fourth=$tmpdir/fourth
 write_project "$fourth"
 fourth_log=$tmpdir/fourth.log

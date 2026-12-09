@@ -514,6 +514,9 @@ fun manifest_timeout_satisfies allow_discrepancy requested text =
   cache_timeout_satisfies allow_discrepancy requested (cache_manifest_proof_timeout (cache_manifest_lines text))
   handle _ => true
 
+fun current_theory_manifest key usable text =
+  not (Manifest.retired_theory_manifest key text) andalso usable text
+
 fun cache_manifest_contract key text =
   Manifest.cache_manifest_contract key text
   handle Manifest.Error msg => raise Base.Error msg
@@ -745,7 +748,8 @@ fun with_demand_key key f = HolbuildSyncSet.with_member demand_keys key f
 fun copy_remote_cache_entry_with preferred fits usable root remote key =
   let
     val local_cache = HolbuildFSCacheBackend.filesystem root
-    fun lookup () = HolbuildRemoteCache.get_action_using usable remote key
+    val restorable = current_theory_manifest key usable
+    fun lookup () = HolbuildRemoteCache.get_action_using restorable remote key
     fun copy_manifest manifest =
       (HolbuildFSCacheBackend.ensure_layout local_cache;
        (* Before the copy, which a build worker may restore as soon as
@@ -760,7 +764,7 @@ fun copy_remote_cache_entry_with preferred fits usable root remote key =
          | _ => true)
     fun first () =
       case preferred of
-          SOME manifest => if usable manifest then preferred else lookup ()
+          SOME manifest => if restorable manifest then preferred else lookup ()
         | NONE => lookup ()
     fun copy () =
       case first () of
@@ -824,9 +828,12 @@ val hydrate_remote_cache_key_using = hydrate_remote_cache_key_with NONE
 fun ensure_local_cache_entry_with preferred usable root key =
   case HolbuildCache.get_action root key of
       SOME text =>
-        if usable text then SOME text
-        else if hydrate_remote_cache_key_with preferred usable root key then HolbuildCache.get_action root key
-        else SOME text
+        let val retired = Manifest.retired_theory_manifest key text
+        in
+          if not retired andalso usable text then SOME text
+          else if hydrate_remote_cache_key_with preferred usable root key then HolbuildCache.get_action root key
+          else if retired then NONE else SOME text
+        end
     | NONE => if hydrate_remote_cache_key_with preferred usable root key then HolbuildCache.get_action root key else NONE
 
 val ensure_local_cache_entry_using = ensure_local_cache_entry_with NONE

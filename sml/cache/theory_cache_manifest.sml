@@ -38,6 +38,21 @@ fun extra_path_from_blob_role role =
 
 val cache_manifest_lines = HolbuildKVCodec.lines
 
+fun retired_theory_manifest input_key text =
+  let
+    val lines = cache_manifest_lines text
+    val retired =
+      case lines of
+          "holbuild-cache-action-v3" :: _ => true
+        | "holbuild-cache-action-v4" :: _ =>
+            not (Option.isSome (HolbuildKVCodec.find "proof-timeout" lines)) orelse
+            List.exists (String.isPrefix "blob sml-template ") lines
+        | _ => false
+  in
+    retired andalso HolbuildKVCodec.find "kind" lines = SOME "theory" andalso
+    HolbuildKVCodec.find "input_key" lines = SOME input_key
+  end
+
 fun is_hex_digit c =
   (#"0" <= c andalso c <= #"9") orelse
   (#"a" <= c andalso c <= #"f") orelse

@@ -4,6 +4,7 @@ local
   structure Base = HolbuildBuildExecBase
   structure Checkpoints = HolbuildBuildExecCheckpointStorage
   structure Cache = HolbuildBuildExecTheoryCache
+  structure Manifest = HolbuildTheoryCacheManifest
   structure ProofSetup = HolbuildBuildExecProofSetup
   structure Actions = HolbuildBuildExecTheoryActions
   structure Scheduling = HolbuildBuildExecScheduling
@@ -966,13 +967,19 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
             val path = Base.in_root root stem
             (* The remote's manifest is read, not copied with its blobs, as
                checked_cache_entry would copy them. *)
+            fun read_remote () =
+              case HolbuildRemoteCache.required
+                     (fn () => HolbuildRemoteCache.get_action_using
+                         (not o Manifest.retired_theory_manifest key) remote key) of
+                  SOME text => (remember key text; text)
+                | NONE => raise Base.Error ("cache entry " ^ key ^ " not found")
             val source_text =
               case HolbuildCache.get_action cache key of
-                  SOME text => text
-                | NONE =>
-                    case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key) of
-                        SOME text => (remember key text; text)
-                      | NONE => raise Base.Error ("cache entry " ^ key ^ " not found")
+                  SOME text =>
+                    if Manifest.retired_theory_manifest key text then
+                      (ignore (Cache.drop_cache_manifest_if_unchanged cache key text); read_remote ())
+                    else text
+                | NONE => read_remote ()
             (* As checked_cache_entry does, a manifest with a transient stage
                mldep is dropped, so a retry finds the remote's entry. *)
             val _ =
@@ -1175,8 +1182,9 @@ fun hydrate_action_root remote root resident (spec : action_spec) mode =
    take: one meeting its timeout contract.  A weaker one, which a build
    with other proof options left, is replaced by building. *)
 fun action_built remote (spec : action_spec) =
-  Option.isSome (HolbuildRemoteCache.get_action_using
-                   (Cache.manifest_timeout_satisfies false (#tactic_timeout spec)) remote (#input_key spec))
+  let val key = #input_key spec
+      val usable = Cache.current_theory_manifest key (Cache.manifest_timeout_satisfies false (#tactic_timeout spec))
+  in Option.isSome (HolbuildRemoteCache.get_action_using usable remote key) end
 
 (* Step 4: the action's own entry restores with full validation, the
    remote's when the local copy doesn't fit the restored parents and differs
@@ -1315,26 +1323,28 @@ fun publish_action_entry remote root (spec : action_spec) =
                      (Base.warn ("replacing remote cache entry " ^ key ^ ": " ^ why);
                       ignore (HolbuildRemoteCache.replace_action_unconditionally remote {key = key, text = manifest});
                       HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key))
-                   fun lost_blob text =
-                     remote_entry_lost_blob remote text handle HolbuildRemoteCache.Unavailable _ => false
-                 in
-                   if matches resident then SOME resident
-                   else if remote_entry_lost_blob remote resident then
-                     (* Written only to the nodes whose entry lost a blob: another
-                        may hold a restorable entry, which must stay.  The
-                        writes are best effort, so one still there is reported
-                        as the cache being unavailable, not as a conflict. *)
-                     (Base.warn ("replacing remote cache entry " ^ key ^ ": the cache no longer holds all of its blobs");
+                   (* Other replicas may still hold usable entries. *)
+                   fun repair reason failure_suffix should_replace =
+                     (Base.warn ("replacing remote cache entry " ^ key ^ ": " ^ reason);
                       HolbuildRemoteCache.repair_action_replicas remote
                         {key = key, text = manifest, attempts = Cache.remote_theory_publish_attempts,
-                         should_replace = lost_blob};
+                         should_replace = fn text =>
+                           should_replace text handle HolbuildRemoteCache.Unavailable _ => false};
                       case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key) of
                           SOME text =>
-                            if remote_entry_lost_blob remote text then
+                            if should_replace text then
                               raise HolbuildRemoteCache.Unavailable
-                                ("could not replace remote cache entry " ^ key ^ ", whose blobs the cache lost")
+                                ("could not replace remote cache entry " ^ key ^ failure_suffix)
                             else SOME text
                         | NONE => NONE)
+                   val retired = Manifest.retired_theory_manifest key
+                   val lost_blob = remote_entry_lost_blob remote
+                 in
+                   if retired resident then
+                     repair "it uses a retired format" ", which still uses a retired format" retired
+                   else if matches resident then SOME resident
+                   else if lost_blob resident then
+                     repair "the cache no longer holds all of its blobs" ", whose blobs the cache lost" lost_blob
                    else if resident_misfits_parents remote root spec resident then
                      replace "its recorded parents differ from the cache's"
                    else SOME resident
