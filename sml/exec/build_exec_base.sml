@@ -660,6 +660,45 @@ val missing_loads_line =
     ");\n"
   end
 
+val statement_error_env = "HOLBUILD_STATEMENT_ERROR"
+
+val statement_error_line =
+  let
+    val sml_string = HolbuildToolchain.sml_string
+    val renderer =
+      "structure HolbuildStatementDiagnostics = struct " ^
+      "fun wrap e = Feedback.wrap_exn \"Q\" \"store_thm_at\" e " ^
+      "fun render e = let val wrapped = wrap e in " ^
+      "if !Globals.interactive orelse OS.Process.getEnv " ^ sml_string statement_error_env ^
+      " <> SOME \"1\" then Feedback.render_exn wrapped else " ^
+      "let val text = Feedback.exn_to_string wrapped " ^
+      "val _ = TextIO.flushOut TextIO.stdOut " ^
+      "val _ = Feedback.output_ERR text " ^
+      "in (case String.tokens (fn c => c = #\"\\n\") text of " ^
+      "(header :: origin :: _) => if !Feedback.emit_ERR andalso header = " ^
+      sml_string HolbuildTheoryDiagnostics.statement_error_header ^ " then " ^
+      "(TextIO.output (TextIO.stdErr, " ^
+      sml_string ("\n" ^ HolbuildTheoryDiagnostics.statement_error_marker) ^
+      " ^ origin ^ \"\\n\"); TextIO.flushOut TextIO.stdErr) else () | _ => ()); " ^
+      "OS.Process.exit OS.Process.failure end end end "
+    fun shim with_context =
+      let val ctxt = if with_context then " ctxt" else ""
+      in
+        renderer ^ "structure Q = struct open Q " ^
+        "fun store_thm_at loc (s,q,t)" ^ ctxt ^ " = let val term = (" ^
+        (if with_context then "Parse.typedTerm_in ctxt" else "Parse.typedTerm") ^
+        " q Type.bool handle e => HolbuildStatementDiagnostics.render e) in " ^
+        "boolLib.store_thm_at loc (s,term,t)" ^ ctxt ^
+        " handle e => Feedback.render_exn (HolbuildStatementDiagnostics.wrap e) end end"
+      end
+  in
+    "val _ = if Option.isSome (#lookupStruct PolyML.globalNameSpace \"HolbuildStatementDiagnostics\") " ^
+    "then () else (case #lookupStruct PolyML.globalNameSpace \"Parse\" of " ^
+    "SOME parse => if Option.isSome (#lookupVal (PolyML.NameSpace.Structures.contents parse) \"typedTerm_in\") " ^
+    "then CompilerSpecific.quietbind " ^ sml_string (shim true) ^
+    " else CompilerSpecific.quietbind " ^ sml_string (shim false) ^ " | NONE => ());\n"
+  end
+
 (* HOL with artifact layouts (HOL#2131) writes a directory's products where
    its layout maps that directory.  The layout a child would otherwise take
    from HOLOBJROOT, HOLSRCROOT or a project file could map the stage
@@ -700,7 +739,7 @@ fun write_child_policy_with {module_cache = use_module_cache} tc path =
        String.concat
          (map (fn trace => trace_line ("set_trace " ^ HolbuildToolchain.sml_string trace ^ " 0") ^ "\n")
               child_policy_traces) ^ (if use_module_cache then module_cache else "") ^ "\n" ^
-       (if !report_missing_loads then missing_loads_line else "") ^
+       statement_error_line ^ (if !report_missing_loads then missing_loads_line else "") ^
        (if timing_source_loads () then start_source_load_report_line else ""))
   end
 

@@ -25,11 +25,7 @@ fun action_failure_spans policy (action : Base.theory_action) : failure_spans =
       handle Base.Error _ => {source_boundaries = NONE, termination_diagnostics = []}
   in
     {source_text = source_text,
-     boundaries =
-       case source_boundaries of
-           SOME {boundaries, ...} =>
-             if ProofSetup.proof_steps_enabled policy orelse ProofSetup.checkpoint_enabled policy then boundaries else []
-         | NONE => [],
+     boundaries = Option.getOpt (Option.map #boundaries source_boundaries, []),
      terminations = termination_diagnostics}
   end
 
@@ -68,7 +64,8 @@ fun start_remote_failure_spans options tc project plan keys toolchain_key batch_
     {spans = fn node => (drain (); Binarymap.peek (!spans, HolbuildBuildPlan.key node)), drain = drain, stop = stop}
   end
 
-fun remote_proof_error policy (action : Base.theory_action) log ({source_text, boundaries, terminations} : failure_spans) kind =
+fun remote_proof_error policy (action : Base.theory_action) log
+                       ({source_text, boundaries, terminations} : failure_spans) kind source_sha256 =
   let
     val heading =
       (if kind = "tactic-timeout" then "tactic timed out" else "proof failed") ^
@@ -78,7 +75,8 @@ fun remote_proof_error policy (action : Base.theory_action) log ({source_text, b
     TheoryCache.error_with_captured_output
       (heading ^ "\n" ^
        TheoryActions.failure_detail policy (#source_file action) source_text boundaries terminations
-         output "hol run failed while building theory script")
+         output {message = "hol run failed while building theory script",
+                 statement_source_matches = fn () => HolbuildHash.string_sha256 source_text = source_sha256})
       output
   end
 
@@ -95,7 +93,7 @@ fun remote_proof_failure (options : ProofSetup.build_options) tc project plan ke
                     (case spans of
                          SOME spans => spans
                        | NONE => remote_failure_spans options project plan keys toolchain_key node)
-                    kind)
+                    kind (HolbuildBuildPlan.source_hash plan node))
   in
     Base.detail_time_phase "build.remote_failure.report" (fn () => diagnose node handle Base.Error _ => NONE)
   end

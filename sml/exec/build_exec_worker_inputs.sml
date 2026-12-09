@@ -477,7 +477,9 @@ fun spec_proof_failure project (spec : action_spec) source_file spans {kind, log
     fun diagnose () =
       case Base.detail_time_phase "build.remote_failure.log" (fn () => Scheduling.fetch_remote_log log log_sha256) of
           NONE => NONE
-        | SOME log => SOME (Remote.remote_proof_error (spec_policy spec) (spec_action_here spec source_file) log (spans ()) kind)
+        | SOME log =>
+            SOME (Remote.remote_proof_error (spec_policy spec) (spec_action_here spec source_file) log
+                    (spans ()) kind (#sha256 (#source spec)))
   in
     Base.detail_time_phase "build.remote_failure.report" (fn () => diagnose () handle Base.Error _ => NONE)
   end

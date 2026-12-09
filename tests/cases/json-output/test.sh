@@ -482,26 +482,110 @@ PY
 cat > "$project/src/StatementTypeErrorScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "StatementTypeError";
+Theorem already_checked:
+  T
+Proof
+  simp[]
+QED
+
 Theorem ill_typed:
   (0:num) = T
 Proof
-  cheat
+  simp[]
+QED
+
+Theorem later:
+  T
+Proof
+  simp[]
 QED
 val _ = export_theory();
 SML
-if (cd "$project" && "$HOLBUILD_BIN" --json build StatementTypeErrorTheory) \
-    > "$tmpdir/statement-type.stdout" 2> "$tmpdir/statement-type.stderr"; then
-  echo "expected ill-typed statement build to fail" >&2
+
+check_statement_type_error() {
+  local name=$1
+  shift
+  if (cd "$project" && "$HOLBUILD_BIN" --json build StatementTypeErrorTheory) \
+      > "$tmpdir/$name.stdout" 2> "$tmpdir/$name.stderr"; then
+    echo "expected $name build to fail" >&2
+    exit 1
+  fi
+  python3 - "$tmpdir/$name.stdout" "$@" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+log, *location = sys.argv[1:]
+events = [json.loads(line) for line in Path(log).read_text().splitlines() if line.strip()]
+event, = [e for e in events if e['event'] == 'node_failed']
+failure = event['failure']
+assert event['target'] == 'StatementTypeErrorTheory' and failure['kind'] == 'type_error', event
+message, = [e['message'] for e in events if e['event'] == 'error']
+assert 'Q.store_thm_at' in message and 'Preterm.type-analysis' in message, message
+if location:
+    theorem, line = location
+    assert (failure['theorem'], failure['source_line']) == (theorem, int(line)), event
+else:
+    assert 'at frag 0' in message, message
+    assert 'theorem' not in failure and 'source_line' not in failure, event
+PY
+}
+
+check_statement_type_error statement-type ill_typed 9
+
+# Term parser locations also survive a plain build.
+sed -i 's|(0:num) = T|T /\\|' "$project/src/StatementTypeErrorScript.sml"
+if (cd "$project" && "$HOLBUILD_BIN" build --skip-checkpoints --skip-proof-steps StatementTypeErrorTheory) \
+    > "$tmpdir/statement-parse.log" 2>&1; then
+  echo "expected malformed statement build to fail" >&2
   exit 1
 fi
-python3 - "$tmpdir/statement-type.stdout" <<'PY'
+require_grep 'theorem: ill_typed (line 9)' "$tmpdir/statement-parse.log"
+require_grep 'source: .*StatementTypeErrorScript.sml:9$' "$tmpdir/statement-parse.log"
+require_grep 'at Absyn.Absyn:' "$tmpdir/statement-parse.log"
+
+# A quotation constructed from a string has no source line.
+sed -i '/^Theorem ill_typed:/,$d' "$project/src/StatementTypeErrorScript.sml"
+cat >> "$project/src/StatementTypeErrorScript.sml" <<'SML'
+val _ = Q.store_thm_at DB.Unknown ("from_string", [QUOTE "(0:num) = T"], simp[]) (Context.snapshot ());
+SML
+check_statement_type_error no-statement-location
+
+cat > "$project/src/InterruptedStatementScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "InterruptedStatement";
+Theorem interrupted:
+  ^(let
+      val _ = Lib.with_flag (Globals.interactive, true)
+                (fn () => ignore (Q.store_thm_at DB.Unknown ("bad", `(0:num) = T`, simp[]) (Context.snapshot ()))) ()
+              handle e => Feedback.output_ERR (Feedback.exn_to_string e)
+      val _ = Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill)
+    in boolSyntax.T end)
+Proof
+  simp[]
+QED
+SML
+check_interrupted_statement() {
+  local name=$1
+  if (cd "$project" && "$HOLBUILD_BIN" --json build InterruptedStatementTheory) \
+      > "$tmpdir/$name.stdout" 2> "$tmpdir/$name.stderr"; then
+    echo "expected $name build to fail" >&2
+    exit 1
+  fi
+  python3 - "$tmpdir/$name.stdout" "$name" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 events = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()]
-failure = next(e for e in events if e.get('event') == 'node_failed')
-assert failure['target'] == 'StatementTypeErrorTheory' and failure['failure']['kind'] == 'type_error', failure
-message = next(e['message'] for e in events if e.get('event') == 'error')
-assert 'Preterm.type-analysis' in message, message
+message, = [e['message'] for e in events if e['event'] == 'error']
+assert 'Q.store_thm_at' in message and 'Preterm.type-analysis' in message, message
+assert ('HOL was killed by signal' in message) == (sys.argv[2] == 'statement-signal'), message
+failure, = [e['failure'] for e in events if e['event'] == 'node_failed']
+assert 'theorem' not in failure and 'source_line' not in failure, failure
 PY
+}
+
+check_interrupted_statement statement-signal
+sed -i 's/Posix.Process.kill .*/OS.Process.exit OS.Process.failure/' "$project/src/InterruptedStatementScript.sml"
+check_interrupted_statement statement-exit

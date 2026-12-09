@@ -258,7 +258,7 @@ fun classify_failure message =
   else if String.isSubstring "static error:" message orelse String.isSubstring ": error:" message then
     "type_error"
   else if String.isSubstring "failed tactic top input goal:" message orelse
-          String.isSubstring "\ntheorem: " message orelse String.isPrefix "theorem: " message orelse
+          String.isSubstring "\nfragment: " message orelse
           String.isSubstring "\nplan position: " message then
     "proof_failure"
   else if String.isSubstring "Preterm.type-analysis" message then

@@ -88,6 +88,7 @@ val _ = assert (failures () = ["{\"theory\":\"BTheory\",\"kind\":\"proof\"}"] an
   "fleet failure not recorded once under its logical name";
 val diagnostic =
   "proof failed on a remote worker while building BTheory\ntheorem: b_thm (line 4)\n" ^
+  "proof: line 7\nfragment: b_thm / simp[]\n" ^
   "source: /p/src/BScript.sml:7:3-9\n  7 | simp[]\nchild failure:\nException raised at boolLib.store_thm_at:\n" ^
   "no solution found\n\ninstrumented log: /p/build.log\n";
 val _ = HolbuildCommandSummary.observe_failure ("BTheory", diagnostic);

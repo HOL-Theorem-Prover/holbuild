@@ -913,41 +913,95 @@ fun take_n n lines acc =
         [] => rev acc
       | line :: rest => take_n (n - 1) rest (line :: acc)
 
+val statement_error_header = "Exception raised at Q.store_thm_at:"
+val statement_error_marker = "holbuild terminal theorem statement error: "
+
 fun child_failure_excerpt lines =
   let
     (* Worker reports can quote past failures. Runtime marker values are per-run. *)
     fun runtime_marker line = String.isPrefix "holbuild " line
     val early_prefix = "holbuild failure-ready: "
-    fun scan [] _ failure terminal = (failure, terminal)
-      | scan (remaining as line :: rest) preceding failure terminal =
-          if worker_report line then (failure, terminal)
+    fun scan [] _ result = result
+      | scan (remaining as line :: rest) preceding (result as (failure, terminal, statement_origin)) =
+          if worker_report line then result
           else if String.isPrefix early_prefix line then
-            scan rest preceding failure (SOME (String.extract (line, size early_prefix, NONE), rev preceding))
-          else if runtime_marker line then scan rest preceding failure terminal
+            scan rest preceding (failure, SOME (String.extract (line, size early_prefix, NONE), rev preceding), NONE)
+          else if String.isPrefix statement_error_marker line then
+            scan rest preceding (failure, terminal, SOME (String.extract (line, size statement_error_marker, NONE)))
+          else if runtime_marker line then scan rest preceding result
           else
             scan rest (take_n 10 (line :: preceding) [])
-              (if child_failure_line line then SOME remaining else failure)
-              (if String.isPrefix "Uncaught exception" line then SOME (line, rev preceding)
-               else terminal)
+              (if child_failure_line line then SOME remaining else failure,
+               if String.isPrefix "Uncaught exception" line then SOME (line, rev preceding) else terminal,
+               if CharVector.all Char.isSpace line then statement_origin else NONE)
     fun raw_excerpt [] = []
       | raw_excerpt (line :: rest) =
           if worker_report line then []
           else if runtime_marker line then raw_excerpt rest
           else line :: raw_excerpt rest
+    val (failure, terminal, statement_origin) = scan lines [] (NONE, NONE, NONE)
   in
-    case scan lines [] NONE NONE of
-        (_, SOME (line, [])) => SOME [line]
-      | (_, SOME (line, preceding)) => SOME (line :: "preceding HOL output:" :: preceding)
-      | (failure, NONE) => Option.map (fn rest => raw_excerpt (take_n 12 rest [])) failure
+    case terminal of
+        SOME (line, []) => SOME ([line], NONE)
+      | SOME (line, preceding) => SOME (line :: "preceding HOL output:" :: preceding, NONE)
+      | NONE => Option.map (fn rest => (raw_excerpt (take_n 12 rest []), statement_origin)) failure
   end
 
-fun child_failure_summary path =
+fun statement_error_source source_path source_text boundaries statement_source_matches excerpt statement_origin =
+  let
+    fun offsets column_base ("line" :: line :: column_kind :: col :: rest) =
+          if String.isPrefix "character" column_kind then
+            (case (decimal line, decimal col) of
+                 (SOME l, SOME c) => source_offset source_text l (c + column_base) :: offsets column_base rest
+               | _ => NONE :: offsets column_base rest)
+          else offsets column_base rest
+      | offsets column_base (_ :: rest) = offsets column_base rest
+      | offsets _ [] = []
+    fun within positions ({kind, theorem_start, tactic_start, ...} : HolbuildTheoryCheckpoints.boundary) =
+      kind = "theorem" andalso
+      List.all (fn SOME i => theorem_start <= i andalso i < tactic_start | NONE => false) positions
+    fun locate location =
+      let
+        (* HOL numbers absolute columns from zero except in ranges with a
+           fragment-relative endpoint, where the absolute column is one-based. *)
+        val column_base = if String.isSubstring "frag " location then 0 else 1
+        val words = String.tokens (fn c => Char.isSpace c orelse c = #"," orelse c = #"-") location
+      in
+        case offsets column_base words of
+            [] => ""
+          | positions =>
+              (case List.filter (within positions) boundaries of
+                   [{name, theorem_start, ...}] =>
+                     if statement_source_matches () then
+                       let val line = line_number_at source_text theorem_start
+                       in "theorem: " ^ name ^ " (line " ^ Int.toString line ^ ")\n" ^
+                          "source: " ^ source_path ^ ":" ^ Int.toString line ^ "\n" ^
+                          source_context_text source_text line
+                       end
+                     else ""
+                 | _ => "")
+      end
+  in
+    case excerpt of
+        header :: origin :: _ =>
+          if header = statement_error_header andalso statement_origin = SOME origin then
+            (case String.fields (fn c => c = #":") origin of
+                 _ :: location :: _ => locate location
+               | _ => "")
+          else ""
+      | _ => ""
+  end
+
+fun child_failure_summary source_path source_text boundaries statement_source_matches path =
   let val lines = String.fields (fn c => c = #"\n") (read_text path)
   in
     case child_failure_excerpt lines of
         NONE => NONE
-      | SOME excerpt =>
-          SOME ("child failure:\n" ^ String.concat (map (fn line => line ^ "\n") excerpt))
+      | SOME (excerpt, statement_origin) =>
+          SOME ((if null boundaries then "" else
+                   statement_error_source source_path source_text boundaries statement_source_matches
+                     excerpt statement_origin) ^
+                "child failure:\n" ^ String.concat (map (fn line => line ^ "\n") excerpt))
   end
   handle _ => NONE
 

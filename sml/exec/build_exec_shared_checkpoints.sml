@@ -168,7 +168,7 @@ fun shared_candidate_key heap_key (c : shared_candidate) = shared_checkpoint_key
 val shared_sidecar_suffixes = [".ok", ".meta", ".prefix"]
 
 (* Match local resume priority: later boundaries first, then failed prefixes before their contexts. *)
-fun shared_candidates policy base {theorem_checkpoints, declaration_checkpoints, termination_diagnostics = _} =
+fun shared_candidates policy base {theorem_checkpoints, declaration_checkpoints, termination_diagnostics = _, boundaries = _} =
   let
     val timeout = ProofSetup.tactic_timeout policy
     val theorem_checkpoints = List.filter (not o #in_local) theorem_checkpoints

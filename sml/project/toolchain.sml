@@ -178,7 +178,7 @@ fun oom_score_setup NONE = ""
    at OOM_SCORE (oom_score_setup); exit status 125 if it can't enter DIR, open
    OUTPUT or find ARGV's program, so a child's own exit status stays its
    result. *)
-fun child_script oom_score dir argv run output =
+fun child_script environment oom_score dir argv run output =
   let
     val program = hd argv
     val found =
@@ -187,13 +187,14 @@ fun child_script oom_score dir argv run output =
   in
     oom_score_setup oom_score ^
     "cd " ^ quote dir ^ " && true > " ^ quote output ^ " && " ^ found ^ " || exit 125; " ^
+    (if null environment then "" else "export " ^ command environment ^ "; ") ^
     command run ^ " > " ^ quote output ^ " 2>&1"
   end
 
 (* Theory children, generators and heap exports all start here, so this is
    where they take a machine memory reservation (--cooperate-dir).  A theory
    child passes its OOM_SCORE (oom_score_setup). *)
-fun run_scored_in_dir_to_file_prepared token on_lease oom_score dir prepare output =
+fun run_scored_in_dir_to_file_prepared token on_lease environment oom_score dir prepare output =
   HolbuildMachineMemory.reserve (not (Option.isSome token)) on_lease
     (fn lease =>
         let val argv = prepare ()
@@ -203,13 +204,13 @@ fun run_scored_in_dir_to_file_prepared token on_lease oom_score dir prepare outp
                 HolbuildActionSandbox.launch argv
                   (fn run =>
                       HolbuildProcessGroup.run_shell_inheriting_checked token lease
-                        (child_script oom_score dir argv run output))
+                        (child_script environment oom_score dir argv run output))
                   (fn status => status))
         end)
   handle HolbuildMachineMemory.Error msg => raise Error msg
 
 fun run_scored_in_dir_to_file oom_score dir argv output =
-  valOf (run_scored_in_dir_to_file_prepared NONE (fn _ => ()) oom_score dir (fn () => argv) output)
+  valOf (run_scored_in_dir_to_file_prepared NONE (fn _ => ()) [] oom_score dir (fn () => argv) output)
 
 fun run_in_dir_to_file dir argv output = run_scored_in_dir_to_file NONE dir argv output
 
@@ -228,7 +229,7 @@ fun run_in_dir_to_file_by dir argv output deadline =
                       HolbuildActionSandbox.launch argv
                         (fn run =>
                             HolbuildProcessGroup.run_shell_inheriting_until lease (deadline ())
-                              (child_script NONE dir argv run output))
+                              (child_script [] NONE dir argv run output))
                         #status
                   in
                     timed_out := #timed_out result;

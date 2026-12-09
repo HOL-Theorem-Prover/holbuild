@@ -361,6 +361,49 @@ require_no_grep 'SysErr' "$tmpdir/inline-log-no-tmp.log"
 rm "$state/inline-log"
 echo "PASS a proof failure is reported from the log its final event carried"
 
+# A failed statement has no failed tactic fragment. Use the worker's HOL
+# diagnostic even in a build without checkpoints or proof instrumentation.
+cat > "$project/src/BScript.sml" <<'SML'
+Theory B
+Ancestors A
+
+Triviality submitted_statement:
+  0
+Proof
+  simp[]
+QED
+SML
+check_statement_failure() {
+  local name=$1
+  shift
+  check "$name" 1 --json --skip-proof-steps --skip-checkpoints
+  python3 - "$tmpdir/$name.log" "$@" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+events = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines() if line.startswith("{")]
+event, = [event for event in events if event["event"] == "node_failed"]
+assert event["target"] == "BTheory", event
+failure = event["failure"]
+assert failure["kind"] == "type_error", event
+if len(sys.argv) > 2:
+    assert (failure["theorem"], failure["source_line"]) == (sys.argv[2], 4), event
+else:
+    assert "theorem" not in failure and "source_line" not in failure, event
+message, = [event["message"] for event in events if event["event"] == "error"]
+assert "on a remote worker" in message and "Preterm.type-analysis" in message, message
+PY
+}
+
+# This is the first build with these options, so it submits after planning.
+echo "sed -i 's/submitted_statement/replaced_statement/' '$project/src/BScript.sml'" > "$state/on-submit"
+check_statement_failure statement-source-changed
+require_grep '^Triviality replaced_statement:' "$project/src/BScript.sml"
+rm "$state/on-submit"
+sed -i 's/replaced_statement/invalid_statement/' "$project/src/BScript.sml"
+check_statement_failure statement-type invalid_statement
+
 # Each outcome field, spoiled on the fast side, is counted as a mismatch.
 write_b 4
 HOLBUILD_TEST_RESUBMIT_SHADOW_PERTURB=verdict,exit_status check perturbed 0
