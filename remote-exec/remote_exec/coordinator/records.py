@@ -438,27 +438,32 @@ async def close_attempts(
     return await conn.scalar(end_statement(tokens, end).returning(attempt_end))
 
 
-async def record_revoked_result(conn: AsyncConnection, token: UUID, lease_seconds: int) -> None:
-    now = sa.func.statement_timestamp(type_=ts)
+async def record_revoked_result(
+    conn: AsyncConnection,
+    token: UUID,
+    at: datetime,
+    grace: timedelta,
+    *,
+    spawned: bool,
+) -> bool:
     observed = sa.select(
         attempt_host,
         attempt_token.cast(string),
         sa.literal(REVOKED_RESULT),
-        sa.literal("received"),
-        now,
-        now,
+        sa.literal("received" if spawned else "returned"),
+        sa.literal(at, ts),
+        sa.literal(at, ts),
     ).where(
         attempt_token == token,
         attempt_host.is_not(None),
         attempt_outcome == "revoked",
         attempt_expired.is_(None),
-        attempt_end > now - timedelta(seconds=lease_seconds),
+        attempt_end > at - grace,
     )
-    await conn.execute(
-        fleet_spans.insert().from_select(
-            [span_host, span_worker, span_kind, span_state, span_start, span_end], observed
-        )
+    receipt = fleet_spans.insert().from_select(
+        [span_host, span_worker, span_kind, span_state, span_start, span_end], observed
     )
+    return await conn.scalar(receipt.returning(span_start)) is not None
 
 
 async def published(conn: AsyncConnection, token: UUID, at: datetime, *, ok: bool) -> None:
@@ -529,6 +534,7 @@ class RestoredLease(BaseModel):
 
 
 class RecentRoomAttempt(BaseModel):
+    attempt_token: UUID
     worker: str
     host: str
     kind: WorkerKind | None
@@ -537,15 +543,17 @@ class RecentRoomAttempt(BaseModel):
     expired_at: datetime | None
     leased_at: datetime
     host_workers: int | None
+    received_at: datetime | None
+    returned: bool
 
 
 def recent_room_attempts(
     since: datetime,
-    lease_seconds: int,
-) -> sa.Select[tuple[str, str, str, str, datetime, datetime, datetime, int]]:
+    revocation_ttl: timedelta,
+) -> sa.Select[tuple[UUID, str, str, str, str, datetime, datetime, datetime, int, datetime, bool]]:
     recent_batches = sa.union_all(
         sa.select(batch_id).where(batch_state == "running"),
-        sa.select(batch_id).where(batch_end >= since - timedelta(seconds=lease_seconds), batch_state != "running"),
+        sa.select(batch_id).where(batch_end >= since - revocation_ttl, batch_state != "running"),
     ).subquery()
     recent = (
         sa.select(
@@ -562,21 +570,36 @@ def recent_room_attempts(
         .where(
             attempt_batch == recent_batches.c.id,
             attempt_host.is_not(None),
-            sa.or_(attempt_end >= since - timedelta(seconds=lease_seconds), attempt_leased >= since),
+            sa.or_(attempt_end >= since - revocation_ttl, attempt_leased >= since),
         )
         .offset(0)
         .lateral()
     )
     receipts = (
-        sa.select(span_worker, sa.func.max(span_start).label("received_at"))
+        sa.select(
+            span_worker,
+            sa.func.max(span_start).filter(span_state == "received").label("received_at"),
+            sa.func.bool_or(span_state == "returned").label("returned"),
+        )
         .where(span_kind == REVOKED_RESULT, span_start >= since)
         .group_by(span_worker)
         .subquery()
     )
     a = recent.c
-    ended = sa.case((a.outcome == "revoked", receipts.c.received_at), else_=a.ended_at).label("ended_at")
     return (
-        sa.select(a.worker, a.host, a.kind, a.outcome, ended, a.expired_at, a.leased_at, a.host_workers)
+        sa.select(
+            a.attempt_token,
+            a.worker,
+            a.host,
+            a.kind,
+            a.outcome,
+            a.ended_at,
+            a.expired_at,
+            a.leased_at,
+            a.host_workers,
+            receipts.c.received_at,
+            sa.func.coalesce(receipts.c.returned, False).label("returned"),
+        )
         .select_from(
             recent_batches.join(recent, sa.true()).outerjoin(
                 receipts, a.attempt_token.cast(string) == receipts.c.worker
@@ -587,10 +610,12 @@ def recent_room_attempts(
     )
 
 
-async def restore_recent_room(conn: AsyncConnection, since: datetime, lease_seconds: int) -> list[RecentRoomAttempt]:
+async def restore_recent_room(
+    conn: AsyncConnection, since: datetime, revocation_ttl: timedelta
+) -> list[RecentRoomAttempt]:
     return [
         RecentRoomAttempt.model_validate(row)
-        for row in (await conn.execute(recent_room_attempts(since, lease_seconds))).mappings()
+        for row in (await conn.execute(recent_room_attempts(since, revocation_ttl))).mappings()
     ]
 
 
@@ -613,15 +638,7 @@ async def restore_check_hosts(conn: AsyncConnection, since: datetime) -> list[Ch
     return [CheckHostBase.model_validate(row) for row in (await conn.execute(recent_check_hosts(since))).mappings()]
 
 
-def live_room_leases(lease_seconds: int) -> sa.Select[tuple[UUID, str, str, str, str, datetime, int]]:
-    # Cancelled batches keep the old lease row for the worker's final log.
-    # Revocation replaced the original deadline, so bound room by that same retention window.
-    grace = timedelta(seconds=lease_seconds)
-    revoked = sa.and_(
-        attempt_outcome == "revoked",
-        sa.column("left_state", string) == "cancelled",
-        attempt_expired.is_(None),
-    )
+def live_room_leases() -> sa.Select[tuple[UUID, str, str, str, str, datetime, int]]:
     return (
         sa.select(
             lease_token,
@@ -629,24 +646,25 @@ def live_room_leases(lease_seconds: int) -> sa.Select[tuple[UUID, str, str, str,
             attempt_host,
             attempt_kind,
             attempt_target.label("saver"),
-            sa.case((revoked, lease_expiry + grace), else_=lease_expiry).label("expires_at"),
+            lease_expiry,
             attempt_workers,
         )
-        .select_from(
-            leases.outerjoin(attempts, lease_token == attempt_token),
-        )
+        .select_from(leases.outerjoin(attempts, lease_token == attempt_token))
         .where(
-            lease_expiry > sa.func.now() - grace,
-            sa.or_(lease_expiry > sa.func.now(), revoked),
+            lease_expiry > sa.func.now(),
             sa.or_(attempt_host.is_not(None), attempt_token.is_(None)),
         )
     )
 
 
-async def restore_room_leases(conn: AsyncConnection, lease_seconds: int) -> list[RestoredLease]:
-    return [
-        RestoredLease.model_validate(row) for row in (await conn.execute(live_room_leases(lease_seconds))).mappings()
-    ]
+async def restore_room_leases(conn: AsyncConnection) -> list[RestoredLease]:
+    return [RestoredLease.model_validate(row) for row in (await conn.execute(live_room_leases())).mappings()]
+
+
+class ClosedRevocation(BaseModel):
+    attempt_token: UUID
+    ended_at: datetime
+    expired_at: datetime | None
 
 
 class LeaseHeartbeat(BaseModel):
@@ -658,12 +676,12 @@ def close_revocations_statement(
     revocations: dict[UUID, datetime | None],
     state: str,
     counted: Counted,
-) -> ReturningUpdate[tuple[datetime]]:
+) -> ReturningUpdate[tuple[UUID, datetime, datetime]]:
     expired = {token: sa.literal(deadline, ts) for token, deadline in revocations.items() if deadline is not None}
     statement = end_statement(list(revocations), AttemptEnd("revoked", counted, state))
     if expired:
         statement = statement.values(expired_at=sa.case(expired, value=attempt_token))
-    return statement.returning(attempt_end)
+    return statement.returning(attempt_token, attempt_end, attempt_expired)
 
 
 def remove_skipped_leases(batch: UUID, keys: tuple[str, ...]) -> sa.Select[tuple[str, UUID, str, str, datetime]]:

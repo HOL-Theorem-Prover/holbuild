@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -31,7 +31,7 @@ from remote_exec.coordinator import (
     held_target,
     is_auth_failure,
 )
-from remote_exec.formats import DISK_FLOOR
+from remote_exec.formats import DISK_FLOOR, PROCESS_STOP_GRACE_SECONDS
 from helpers import (
     CLIENT,
     WORKER,
@@ -916,8 +916,9 @@ async def test_a_target_admitted_for_live_burst_slots_holds_when_the_host_is_qua
         assert await fleet.desired() == 4
 
 
+@pytest.mark.parametrize("retry_host", ["home", "away"])
 async def test_memory_refusal_skips_a_parked_sibling_even_after_room_frees(
-    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, retry_host: str,
 ) -> None:
     from helpers import wait_until
 
@@ -950,11 +951,25 @@ async def test_memory_refusal_skips_a_parked_sibling_even_after_room_frees(
         assert (await complete(http, other["attempt_token"], result("other-child", "built"))).is_success
         assert not waiter.wake.done()
         assert await claim(http, worker="check-2", **check_fields) is None
-        ordinary = await claim(http, worker="away", host=asdict(make_host_report("away")))
-        assert ordinary["theory"] == "pkg:repeat" and not ordinary["last_host"]
+        ordinary = await claim(http, worker="ordinary-retry", host=asdict(make_host_report(retry_host)))
+        local = retry_host == "home"
+        assert ordinary["theory"] == "pkg:repeat" and ordinary["last_host"] is local
+        assert (await complete(http, ordinary["attempt_token"], result("edit", "failed", "proof"))).is_success
+        summary = await coordinator.check_summary(since, coordinator.clock())
+        assert summary.hits == int(local)
+        assert summary.misses == ({} if local else {"memory_refused": 1})
     finally:
         sibling.cancel()
         await asyncio.gather(sibling, return_exceptions=True)
+
+
+@pytest.mark.parametrize("endpoint", ["claim", "report"])
+async def test_worker_count_must_fit_the_database_integer_over_http(
+    http: httpx.AsyncClient, endpoint: str,
+) -> None:
+    body = {"worker": "check", "tier": "standard", "kind": "check", "host": {"id": "home"}, "host_workers": 2**31}
+    response = await http.post(f"/v1/work/{endpoint}", json=body, headers=WORKER)
+    assert response.status_code == 422
 
 
 @pytest.mark.parametrize(
@@ -1153,16 +1168,18 @@ async def test_a_new_saver_gets_its_own_turnaround_hold(
 
 
 @pytest.mark.parametrize("interrupted", ["expired", "revoked"])
-async def test_held_on_saver_interruption_is_a_no_result_miss(
-    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, interrupted: str,
+@pytest.mark.parametrize("held", [False, True])
+async def test_on_saver_interruption_hits_only_within_the_hold(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, interrupted: str, held: bool,
 ) -> None:
     await save_repeat(http, cache)
     since = datetime.now(UTC)
     batch = await submit_as(http, "edit", "repeat")
-    async with coordinator.engine.begin() as conn:
-        await conn.execute(
-            records.actions.update().where(records.action_batch == batch).values(ready_at=since - timedelta(seconds=1))
-        )
+    if held:
+        async with coordinator.engine.begin() as conn:
+            await conn.execute(
+                records.actions.update().where(records.action_batch == batch).values(ready_at=since - timedelta(seconds=1))
+            )
     picked = await claim(http, worker="home-ordinary", host=asdict(make_host_report("home")))
     assert picked["batch_id"] == str(batch) and picked["last_host"]
 
@@ -1173,7 +1190,8 @@ async def test_held_on_saver_interruption_is_a_no_result_miss(
     else:
         assert (await http.post(f"/v1/batches/{batch}/cancel", headers=CLIENT)).is_success
     summary = await coordinator.check_summary(since, datetime.now(UTC))
-    assert summary.misses == {"no_result": 1}
+    assert summary.hits == int(not held)
+    assert summary.misses == ({"no_result": 1} if held else {})
 
 
 @pytest.mark.parametrize("release", ["failed", "give_back", "expired", "revoked"])
@@ -1281,15 +1299,23 @@ async def test_a_release_between_candidate_selection_and_key_lock_refreshes_the_
 
 
 @pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("check_quarantined", [False, True])
 async def test_first_check_prefers_the_first_half_of_kept_hosts(
-    http: httpx.AsyncClient, coordinator: Coordinator, full: bool,
+    http: httpx.AsyncClient, coordinator: Coordinator, full: bool, check_quarantined: bool,
 ) -> None:
+    from remote_exec.formats import Result
+
     home = asdict(make_host_report("home"))
     away = asdict(make_host_report("away", rank=1))
     for host in (home, away):
         coordinator.report_host(HostReport(**host))
         coordinator.report_worker(host["id"], "ordinary", ["high", "standard"])
         coordinator.report_worker(host["id"], "check", ["standard"], kind="check", host_workers=1)
+    if check_quarantined:
+        bad = Result("unused", None, "failed", "internal", None, None, None)
+        for _ in range(hosts_module.QUARANTINE_FAILURES):
+            coordinator.hosts.record_result("home", uuid4(), bad, coordinator.clock, kind="check")
+        assert coordinator.hosts.saver_unavailable("home", "standard", coordinator.clock()) == "target_down"
     await submit(http, ["batch"], probe="false")
     if full:
         assert (await claim(http, worker="ordinary", host=home, tier="high", also_claim=["standard"]))[
@@ -1615,7 +1641,7 @@ async def test_running_checks_and_restart_leave_the_ordinary_fleet_view_unchange
 ) -> None:
     from remote_exec.formats import Result
 
-    async def scale_trace(checks: bool) -> list[str]:
+    async def scale_trace(checks: bool) -> tuple[list[str], int]:
         async with coordinator.engine.begin() as conn:
             await conn.execute(sa.text("DELETE FROM burst_demand"))
         subdir = tmp_path / str(checks)
@@ -1668,6 +1694,7 @@ async def test_running_checks_and_restart_leave_the_ordinary_fleet_view_unchange
             else:
                 final = await claim(http, worker="untracked")
             assert final["theory"] == "pkg:again"
+            demand_after_check_failures = await fleet.desired()
 
             restarted = Coordinator(scaled.engine, scaled.cache, scaled.settings)
             restarted.clock = scaled.clock
@@ -1687,7 +1714,7 @@ async def test_running_checks_and_restart_leave_the_ordinary_fleet_view_unchange
             for second in (59, 60, 179, 180):
                 fleet.at(second)
                 await restarted.scale()
-        return calls.read_text().split()
+        return calls.read_text().split(), demand_after_check_failures
 
     plain = await scale_trace(False)
     cache.keys.clear()
@@ -1905,6 +1932,90 @@ async def test_freed_room_wakes_a_claim_for_other_work(
     finally:
         parked.cancel()
         await asyncio.gather(parked, return_exceptions=True)
+
+
+@pytest.mark.parametrize("kind", ["ordinary", "check"])
+@pytest.mark.parametrize("end", ["expired", "deadline", "idle", "late_result", "give_back"])
+async def test_revoked_room_deadline_survives_restart(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, kind: str, end: str,
+) -> None:
+    home = asdict(make_host_report("home"))
+    base = 1 if kind == "ordinary" else 11
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=base)
+    if kind == "check":
+        await save_repeat(http, cache)
+        coordinator.report_worker("home", "home-ordinary", ["standard"], idle=True)
+        await submit(http, [f"filler-{i}" for i in range(base)], probe="false")
+        for i in range(base):
+            worker = "home-ordinary" if i == 0 else f"filler-{i}"
+            assert await claim(http, worker=worker, host=home) is not None
+        await submit_as(http, "stop", "repeat")
+        running = await claim(http, worker="running", host=home, kind="check", host_workers=base)
+        await submit_as(http, "next", "repeat")
+    else:
+        await submit(http, ["stop"], probe="false")
+        running = await claim(http, worker="running", host=home)
+        await submit(http, ["next"], probe="false")
+    token = UUID(running["attempt_token"])
+    if end == "expired":
+        await backdate_leases(coordinator.engine, "stop")
+    assert (await http.post(f"/v1/batches/{running['batch_id']}/cancel", headers=CLIENT)).is_success
+    async with coordinator.engine.connect() as conn:
+        revoked_at = await conn.scalar(
+            sa.select(records.attempt_end).where(records.attempt_token == token)
+        )
+
+    clock = revoked_at + timedelta(seconds=coordinator.settings.lease_seconds + PROCESS_STOP_GRACE_SECONDS - 1)
+    coordinator.clock = lambda: clock
+    # Represent a recent heartbeat from each other child on the check host.
+    if kind == "check":
+        fillers = {
+            token: lease for token, lease in coordinator.hosts.leases.items() if lease.kind == "ordinary"
+        }
+        until = clock + timedelta(seconds=coordinator.settings.lease_seconds)
+        async with coordinator.engine.begin() as conn:
+            await conn.execute(records.leases.update().where(records.lease_token.in_(fillers)).values(expires_at=until))
+        for filler_token, lease in fillers.items():
+            coordinator.hosts.leases[filler_token] = replace(lease, expires_at=until)
+        coordinator.report_host(make_host_report("home"))
+    poll = {"worker": "other", "host": home, "kind": kind, "host_workers": base}
+
+    async def restart() -> Coordinator:
+        after = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+        after.clock = lambda: clock
+        await after.record_startup()
+        after.report_worker("home", "check", ["standard"], kind="check", host_workers=base)
+        return after
+
+    if end != "expired":
+        assert await claim(http, **poll) is None
+        restarted = await restart()
+        assert not restarted.hosts.has_room("home", kind, clock)
+    if end == "deadline":
+        clock += timedelta(seconds=1)
+    elif end == "idle":
+        coordinator.report_worker("home", "running", ["standard"], idle=True, kind=kind)
+        assert coordinator.hosts.has_room("home", kind, clock)
+        assert not (await restart()).hosts.has_room("home", kind, clock)
+        retry = await claim(http, worker="running", host=home, kind=kind, host_workers=base)
+        assert (await complete(http, retry["attempt_token"], result("next", "failed", "declined"))).is_success
+        assert (await complete(http, str(token), result("stop", "failed", "unavailable"))).is_success
+        assert coordinator.hosts.has_room("home", kind, clock)
+        assert (await restart()).hosts.has_room("home", kind, clock)
+        return
+    elif end in ("late_result", "give_back"):
+        failure = "unavailable" if end == "late_result" else "declined"
+        assert (await complete(http, str(token), result("stop", "failed", failure))).is_success
+        clock += timedelta(seconds=1)
+
+    restarted = await restart()
+    if end == "late_result":
+        assert await claim(http, **poll) is None
+        assert not restarted.hosts.has_room("home", kind, clock)
+        assert restarted.hosts.has_room("home", kind, clock + hosts_module.RESULT_ROOM_TTL)
+    else:
+        assert restarted.hosts.has_room("home", kind, clock)
+        assert (await claim(http, **poll))["theory"] == ("pkg:repeat" if kind == "check" else "pkg:next")
 
 
 @pytest.mark.parametrize("restart", ["never", "before", "after"])
@@ -2195,10 +2306,10 @@ async def test_restart_distinguishes_a_revoked_result_from_an_expired_lease(
         assert (await complete(http, str(token), result("stop", "failed", "unavailable"))).is_success
         restart_at = now + timedelta(seconds=90)
     else:
+        deadline = coordinator.clock() - timedelta(seconds=coordinator.settings.lease_seconds + 3)
         async with coordinator.engine.begin() as conn:
-            await conn.execute(records.leases.update().where(records.lease_token == token).values(
-                expires_at=coordinator.clock() - timedelta(seconds=61),
-            ))
+            await conn.execute(records.leases.update().where(records.lease_token == token).values(expires_at=deadline))
+            await conn.execute(records.attempts.update().where(records.attempt_token == token).values(ended_at=deadline))
         await coordinator.expire_leases()
         restart_at = coordinator.clock()
     await submit(http, ["next"], probe="false")

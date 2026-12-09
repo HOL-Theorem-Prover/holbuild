@@ -16,6 +16,7 @@ __all__ = [
     "INLINE_HEX",
     "InlineBlob",
     "MAX_HOST_RANK",
+    "MAX_PG_INT",
     "PHASE_FIELDS",
     "POST_RESULT_SECONDS",
     "PROCESS_STOP_GRACE_SECONDS",
@@ -39,6 +40,7 @@ PHASE = re.compile(r"[a-z]+")
 MEMORY_CAUSE = re.compile(r"[a-z][a-z-]{0,31}")
 DETAIL_MAX = 500
 MAX_HOST_RANK = 1000
+MAX_PG_INT = 2_147_483_647
 DISK_FLOOR = 4 * 2**30  # room for one action's scratch, checkpoints and theory modules
 POST_RESULT_SECONDS = 120
 PROCESS_STOP_GRACE_SECONDS = 2

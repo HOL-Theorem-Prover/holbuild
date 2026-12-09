@@ -22,7 +22,7 @@ from dataclasses import replace
 
 from remote_exec.auth import cache_discovery_token
 from remote_exec.cache import cache_nodes
-from remote_exec.formats import MAX_HOST_RANK
+from remote_exec.formats import MAX_HOST_RANK, MAX_PG_INT
 from remote_exec.membership import Membership, check_plain_http
 
 from . import client, runner, telemetry
@@ -70,6 +70,13 @@ def positive_int(text: str) -> int:
     return number
 
 
+def ordinary_worker_count(text: str) -> int:
+    count = positive_int(text)
+    if count > MAX_PG_INT:
+        raise argparse.ArgumentTypeError(f"{text} exceeds {MAX_PG_INT}")
+    return count
+
+
 def host_workers_by_vcpu(text: str) -> int:
     counts: dict[int, int] = {}
     try:
@@ -78,7 +85,7 @@ def host_workers_by_vcpu(text: str) -> int:
             count = positive_int(vcpus)
             if count in counts:
                 raise ValueError(f"{count} vCPUs entered more than once")
-            counts[count] = positive_int(workers)
+            counts[count] = ordinary_worker_count(workers)
     except (ValueError, argparse.ArgumentTypeError) as error:
         raise argparse.ArgumentTypeError(f"invalid vCPU to worker map {text!r}: {error}") from error
     count = os.cpu_count()
@@ -162,7 +169,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--checks-only", action="store_true", help="run re-checks saved on this host")
     host_size = parser.add_mutually_exclusive_group()
-    host_size.add_argument("--host-workers", type=positive_int, help="ordinary workers on this host")
+    host_size.add_argument("--host-workers", type=ordinary_worker_count, help="ordinary workers on this host")
     host_size.add_argument(
         "--host-workers-by-vcpu", type=host_workers_by_vcpu, dest="host_workers",
         help="ordinary workers by host vCPU count, e.g. 16:16,32:32,48:48,64:65",

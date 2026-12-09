@@ -155,7 +155,8 @@ def recompute_room(
                             group.ambiguous_new_grants[n] += 1
             if at >= since and row.target is not None and row.prior_saver is not None:
                 saver = row.prior_saver
-                concurrency[workers.get(saver, 0)][1 + actual.count(saver, at)] += 1
+                others = tied_new[saver] - int(actual.end(row) > at)
+                concurrency[workers.get(saver, 0)][1 + actual.count(saver, at) + others] += 1
         for row in grants:
             if row.target is not None:
                 actual.add(row.prior_saver, row)

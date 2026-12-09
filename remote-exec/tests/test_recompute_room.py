@@ -85,3 +85,12 @@ def test_new_room_reconstruction_uses_recorded_ends_and_prior_saver(attempts: li
     room = recompute_room([*checks, ordinary], checks[0].leased_at, ordinary.leased_at + timedelta(seconds=1))
     assert room.matches_recording
     assert room.room_by_workers[32].refused_by_n[3] == 1
+
+
+def test_concurrency_counts_all_rechecks_starting_together(attempts: list[AttemptRow]) -> None:
+    first, second, _, ordinary = attempts
+    second = second.model_copy(update={"leased_at": first.leased_at})
+
+    room = recompute_room([first, second, ordinary], first.leased_at, ordinary.leased_at + timedelta(seconds=1))
+
+    assert room.concurrent_rechecks_by_workers[32] == {2: 2}

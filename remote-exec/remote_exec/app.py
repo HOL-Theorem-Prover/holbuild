@@ -34,7 +34,7 @@ from remote_exec.coordinator import (
     Settings,
     is_auth_failure,
 )
-from remote_exec.formats import Batch, FormatError, WorkerKind, parse_batch, parse_result
+from remote_exec.formats import MAX_PG_INT, Batch, FormatError, WorkerKind, parse_batch, parse_result
 
 logger = logging.getLogger(__name__)
 # Under uvicorn's own logger, which uvicorn sends to stderr at INFO; this module's would show only warnings.
@@ -51,7 +51,7 @@ class WorkerRequest(BaseModel):
     worker: str
     host: HostReport | None = None
     kind: WorkerKind = "ordinary"
-    host_workers: int | None = Field(default=None, gt=0)
+    host_workers: int | None = Field(default=None, gt=0, le=MAX_PG_INT)
 
     @model_validator(mode="after")
     def check_worker_host(self) -> "WorkerRequest":
@@ -257,10 +257,10 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
     async def submit(
         request: Request,
         profile: str = "default",
-        max_heap_mb: int | None = Query(default=None, gt=0, le=2147483647),
+        max_heap_mb: int | None = Query(default=None, gt=0, le=MAX_PG_INT),
         fail_fast: bool = False,
         probe: Literal["true", "false"] | None = None,
-        priority: int = Query(default=0, ge=0, le=2147483647),
+        priority: int = Query(default=0, ge=0, le=MAX_PG_INT),
         action_class: Literal["build", "run"] = Query(default="build", alias="class"),
         speculative_loading: int | None = Query(default=None, ge=1, le=64),
         batch_id: UUID | None = Header(default=None, alias="Holbuild-Batch-Id"),

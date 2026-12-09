@@ -126,6 +126,18 @@ def test_worker_rejects_an_invalid_or_unmapped_host_size(
         parse_args([*ARGS, "--host-workers-by-vcpu", mapping])
 
 
+@pytest.mark.parametrize(("flag", "value"), [
+    ("--host-workers", "2147483648"),
+    ("--host-workers-by-vcpu", "16:2147483648"),
+])
+def test_worker_count_must_fit_the_database_integer(
+    monkeypatch: pytest.MonkeyPatch, flag: str, value: str,
+) -> None:
+    monkeypatch.setattr(os, "cpu_count", lambda: 16)
+    with pytest.raises(SystemExit):
+        parse_args([*ARGS, flag, value])
+
+
 def test_worker_options_require_one_host_size_and_a_directory_for_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(os, "cpu_count", lambda: 16)
     with pytest.raises(SystemExit):

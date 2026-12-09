@@ -1288,10 +1288,12 @@ async def grant_during_cancellation(
     name: str,
     cancel_action: Callable[[], Coroutine[None, None, httpx.Response]],
     blocked_statement: str,
+    *,
+    host: str | None = None,
 ) -> UUID:
     async with asyncio.timeout(12), coordinator.engine.begin() as hold:
         await hold.execute(sa.text("LOCK TABLE attempts IN SHARE MODE"))
-        grant = asyncio.create_task(claim_named(http, name))
+        grant = asyncio.create_task(claim(http, host={"id": host} if host else None))
         cancel = None
         try:
             async with coordinator.engine.connect() as observer:
@@ -1306,7 +1308,8 @@ async def grant_during_cancellation(
             grant.cancel()
             if cancel is not None:
                 cancel.cancel()
-    return UUID(claimed)
+    assert claimed is not None and claimed["theory"] == f"pkg:{name}"
+    return UUID(claimed["attempt_token"])
 
 
 async def test_grant_can_commit_while_cancellation_waits_on_the_action(
@@ -1356,6 +1359,7 @@ async def test_skip_revokes_the_grant_it_waited_for(
         "grandchild",
         lambda: complete(http, parent, result("parent", "failed", "proof")),
         "WITH RECURSIVE blocked",
+        host="home",
     )
     row = (await attempts(coordinator))[token]
     assert row.outcome == "revoked" and row.left_state == "cancelled"
@@ -1368,6 +1372,11 @@ async def test_skip_revokes_the_grant_it_waited_for(
             )
             == row.ended_at
         )
+
+    restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    await restarted.record_startup()
+    restarted.report_worker("home", "check", ["standard"], kind="check", host_workers=1)
+    assert not restarted.hosts.has_room("home", "ordinary", restarted.clock())
 
 
 async def test_quarantined_revoked_worker_still_has_a_child_until_cleanup(

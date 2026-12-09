@@ -20,6 +20,10 @@ QUARANTINE_FAILURES = 5
 PROBE_SECONDS = 60
 RESULT_ROOM_TTL = timedelta(seconds=POST_RESULT_SECONDS + PROCESS_STOP_GRACE_SECONDS)
 
+def revoked_room_ttl(lease_seconds: int) -> timedelta:
+    return timedelta(seconds=lease_seconds + PROCESS_STOP_GRACE_SECONDS)
+
+
 SaverUnavailable = Literal["target_down", "no_check_worker", "target_short", "target_full", "target_busy"]
 
 
@@ -44,10 +48,12 @@ class HostLease:
 
 @dataclass(frozen=True)
 class FinishingAction:
+    token: UUID
     host: str
     worker: str
     kind: WorkerKind
     expires_at: datetime
+    revoked: bool = False
 
 
 @dataclass
@@ -128,6 +134,19 @@ class HostTracker:
         sighting = self.activity.get((host, worker))
         return sighting is not None and sighting.draining
 
+    def first_check_workers_present(self, host: str, tier: str, now: datetime) -> bool:
+        return (
+            any(
+                not sighting.draining and "high" in sighting.tiers and tier in sighting.tiers
+                and (now - sighting.at).total_seconds() < HOST_REPORT_SECONDS
+                for _, sighting in self.ordinary_workers(host)
+            )
+            and any(
+                not sighting.draining and (now - sighting.at).total_seconds() < HOST_REPORT_SECONDS
+                for sighting in self.check_workers.get(host, {}).values()
+            )
+        )
+
     def check_status(self, host: str) -> list[CheckWorkerStatus]:
         return [
             CheckWorkerStatus(worker, sighting.draining)
@@ -148,13 +167,15 @@ class HostTracker:
         return False
 
     def restore(
-        self, leases: list[RestoredLease], recent: list[RecentRoomAttempt], check_hosts: list[CheckHostBase], now: datetime,
+        self, leases: list[RestoredLease], recent: list[RecentRoomAttempt], check_hosts: list[CheckHostBase],
+        now: datetime, revocation_ttl: timedelta,
     ) -> None:
         self.restored_leases = {lease.attempt_token: lease for lease in leases}
         busy = {(lease.host, lease.worker) for lease in leases}
         for attempt in recent:
-            at = attempt.ended_at or attempt.leased_at
-            deadline = at + RESULT_ROOM_TTL
+            stopping = attempt.outcome == "revoked" and attempt.received_at is None
+            at = attempt.received_at or attempt.ended_at or attempt.leased_at
+            deadline = at + (revocation_ttl if stopping else RESULT_ROOM_TTL)
             if attempt.kind == "check" and attempt.host_workers is not None and (
                 deadline > self.restored_bases_until.get(attempt.host, now)
             ):
@@ -163,11 +184,12 @@ class HostTracker:
             if (
                 attempt.ended_at is not None and deadline > now
                 and attempt.expired_at is None
+                and not attempt.returned
                 and attempt.outcome not in ("declined", "memory_refused", "give_back", "unheld", "expired")
                 and (attempt.host, attempt.worker) not in busy
             ):
                 self.finishing[attempt.host, attempt.worker] = FinishingAction(
-                    attempt.host, attempt.worker, attempt.kind or "ordinary", deadline,
+                    attempt.attempt_token, attempt.host, attempt.worker, attempt.kind or "ordinary", deadline, stopping,
                 )
         self.host_bases.update(
             (lease.host, lease.host_workers)
@@ -185,18 +207,44 @@ class HostTracker:
             del self.leases[oldest]
             self.revoked.discard(oldest)
 
-    def mark_revoked(self, tokens: list[UUID]) -> None:
-        self.revoked.update(token for token in tokens if token in self.leases or token in self.pending)
+    def mark_revoked(self, tokens: dict[UUID, datetime | None]) -> None:
+        for token, deadline in tokens.items():
+            if token in self.leases or token in self.pending:
+                self.revoked.add(token)
+            self._move_to_finishing(token, deadline, revoked=True)
+
+    def room_lease(self, token: UUID) -> HostLease | RestoredLease | None:
+        lease = self.leases.get(token) or self.pending.get(token)
+        if lease is not None:
+            return lease if lease.room_active else None
+        return self.restored_leases.get(token)
+
+    def revoked_room(self, token: UUID, now: datetime) -> FinishingAction | None:
+        return next((
+            action for action in self.finishing.values()
+            if action.token == token and action.revoked and action.expires_at > now
+        ), None)
+
+    def finish_revoked_room(self, action: FinishingAction, at: datetime, *, spawned: bool) -> None:
+        key = action.host, action.worker
+        if self.finishing.get(key) != action:
+            return
+        if spawned:
+            self.finishing[key] = replace(action, expires_at=at + RESULT_ROOM_TTL, revoked=False)
+        else:
+            del self.finishing[key]
 
     def finish_room(self, token: UUID, now: datetime, *, spawned: bool) -> None:
         # Completion is visible before a worker can release its action root.
-        lease = self.leases.get(token) or self.pending.get(token)
-        origin = self.restored_leases.get(token) if lease is None else lease
-        if spawned and origin is not None and origin.host is not None and (lease is None or lease.room_active):
-            self.finishing[origin.host, origin.worker] = FinishingAction(
-                origin.host, origin.worker, origin.kind or "ordinary", now + RESULT_ROOM_TTL,
-            )
+        self._move_to_finishing(token, now + RESULT_ROOM_TTL if spawned else None)
+
+    def _move_to_finishing(self, token: UUID, deadline: datetime | None, *, revoked: bool = False) -> None:
+        origin = self.room_lease(token)
         self.restored_leases.pop(token, None)
+        if deadline is not None and origin is not None and origin.host is not None:
+            self.finishing[origin.host, origin.worker] = FinishingAction(
+                token, origin.host, origin.worker, origin.kind or "ordinary", deadline, revoked,
+            )
         for leases in (self.leases, self.pending):
             if (lease := leases.get(token)) is not None:
                 leases[token] = replace(lease, room_active=False)
@@ -212,7 +260,6 @@ class HostTracker:
 
     def _room_leases(self, now: datetime) -> Iterator[HostLease | RestoredLease]:
         yield from (lease for lease in self.restored_leases.values() if lease.expires_at > now)
-        # Revocation frees the key, but its worker can still be stopping the child.
         for leases in (self.leases, self.pending):
             yield from (
                 lease for lease in leases.values()

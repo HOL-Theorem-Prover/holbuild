@@ -32,7 +32,7 @@ from remote_exec.formats import PHASE_FIELDS, Batch, Result, WorkerKind
 
 from . import records, sql
 from .holds import CheckRouting, Holds, publication_cap
-from .hosts import HOST_REPORT_SECONDS, RESULT_ROOM_TTL, HostLease, HostTracker
+from .hosts import HOST_REPORT_SECONDS, RESULT_ROOM_TTL, FinishingAction, HostLease, HostTracker, revoked_room_ttl
 from .locality import LocalityIndex, theory_key
 from .spans import TURNAROUND_SECONDS
 from .summary import CheckSummary, summarize
@@ -319,7 +319,7 @@ class _PackingRead:
 @dataclass
 class _QueueEffects:
     builds: set[records.BuildRelease] = field(default_factory=set)
-    revoked: set[UUID] = field(default_factory=set)
+    revoked: dict[UUID, datetime | None] = field(default_factory=dict)
     closed: set[UUID] = field(default_factory=set)
     terminal: set[tuple[UUID, str]] = field(default_factory=set)
     unready: set[tuple[UUID, str]] = field(default_factory=set)
@@ -1316,8 +1316,7 @@ class Coordinator:
         hosts = sorted(
             self._waiter_rank(["high"], host, self.hosts.reports[host][1].rank)
             for host in kept & self.hosts.host_bases.keys() & self.hosts.reports.keys()
-            if self.hosts.observed_up(host, now, kind="check") and not self.hosts.memory_short(host, self.clock)
-            and any(self.hosts.ordinary_workers(host))
+            if not self.hosts.memory_short(host, self.clock) and self.hosts.first_check_workers_present(host, tier, now)
         )
         return frozenset(rank.host_id for rank in hosts[: (len(hosts) + 1) // 2])
 
@@ -2486,7 +2485,7 @@ class Coordinator:
         self._apply_queue_effects(effects)
 
     def _apply_queue_effects(self, effects: _QueueEffects) -> None:
-        self.hosts.mark_revoked(list(effects.revoked))
+        self.hosts.mark_revoked(effects.revoked)
         self._forget_outlined(effects.revoked)
         for batch_id in effects.closed:
             self.missing_inputs.pop(batch_id, None)
@@ -2676,7 +2675,9 @@ class Coordinator:
         self.hosts.pending.pop(token, None)
         self.outlined_tokens.pop(token, None)
 
-    def _stopped_child(self, token: UUID, placement: HostLease | records.RestoredLease | None) -> None:
+    def _stopped_child(
+        self, token: UUID, placement: HostLease | records.RestoredLease | FinishingAction | None,
+    ) -> None:
         self._forget_lease(token)
         if placement is not None:
             self._refresh_check_wakes()
@@ -2707,6 +2708,25 @@ class Coordinator:
         )
         return True
 
+    async def _finish_revoked_result(
+        self, conn: AsyncConnection, token: UUID, origin: HostLease | records.RestoredLease | None, *, spawned: bool,
+    ) -> None:
+        at = self.clock()
+        stopping = self.hosts.revoked_room(token, at)
+        recorded = False
+        # The revoking transaction can commit before its in-memory effects run.
+        if stopping is not None or self.hosts.room_lease(token) is not None:
+            grace = revoked_room_ttl(self.settings.lease_seconds)
+            recorded = await records.record_revoked_result(conn, token, at, grace, spawned=spawned)
+        await conn.commit()
+        if recorded:
+            stopping = self.hosts.revoked_room(token, at)
+            if stopping is None:
+                self.hosts.finish_room(token, at, spawned=spawned)
+            else:
+                self.hosts.finish_revoked_room(stopping, at, spawned=spawned)
+        self._stopped_child(token, stopping or origin)
+
     async def complete(self, token: UUID, result: Result, arrived: datetime | None = None) -> bool:
         """Apply a worker's result record; False when its lease is stale, and the record is dropped.
 
@@ -2729,21 +2749,13 @@ class Coordinator:
         async with self._revoking_transaction() as (conn, revoked):
             batch_id = await conn.scalar(sql.LEASE_BATCH, {"token": token})
             if batch_id is None:
-                if origin is not None and not gave_back:
-                    await records.record_revoked_result(conn, token, self.settings.lease_seconds)
-                    await conn.commit()
-                self.hosts.finish_room(token, self.clock(), spawned=not gave_back)
-                self._stopped_child(token, origin)
+                await self._finish_revoked_result(conn, token, origin, spawned=not gave_back)
                 return False
             if await self._lock_batch(conn, batch_id, shared=built) != "running" or await conn.scalar(
                 sa.text("SELECT failure IS NOT NULL FROM batches WHERE id = :id"), {"id": batch_id}
             ):
                 kept = await self._keep_revoked_log(conn, batch_id, token, result)
-                if kept and not gave_back:
-                    await records.record_revoked_result(conn, token, self.settings.lease_seconds)
-                await conn.commit()
-                self.hosts.finish_room(token, self.clock(), spawned=not gave_back)
-                self._stopped_child(token, origin)
+                await self._finish_revoked_result(conn, token, origin, spawned=not gave_back)
                 return kept
             lease = (
                 await conn.execute(
@@ -3354,11 +3366,12 @@ class Coordinator:
 
     async def record_startup(self) -> None:
         now = self.clock()
+        grace = revoked_room_ttl(self.settings.lease_seconds)
         async with self.engine.connect() as conn:
-            restored = await records.restore_room_leases(conn, self.settings.lease_seconds)
-            recent = await records.restore_recent_room(conn, now - RESULT_ROOM_TTL, self.settings.lease_seconds)
+            restored = await records.restore_room_leases(conn)
+            recent = await records.restore_recent_room(conn, now - RESULT_ROOM_TTL, grace)
             check_hosts = await records.restore_check_hosts(conn, now - timedelta(seconds=HOST_REPORT_SECONDS))
-        self.hosts.restore(restored, recent, check_hosts, now)
+        self.hosts.restore(restored, recent, check_hosts, now, grace)
         await self.hosts.spans.record_startup(self.engine, now)
 
     async def flush_spans(self, *, stopping: bool = False) -> None:
@@ -3945,7 +3958,11 @@ class Coordinator:
             records.BuildRelease(batch_id, row.input_key, row.spec_sha256, row.expired_at)
             for row in revoked if row.attempt_token is not None and row.action_class == "build"
         }
-        ended = await conn.scalar(records.close_revocations_statement(deadlines, state, counted)) if deadlines else None
+        closed = []
+        if deadlines:
+            closed_rows = await conn.execute(records.close_revocations_statement(deadlines, state, counted))
+            closed = [records.ClosedRevocation.model_validate(row) for row in closed_rows.mappings()]
+        ended = closed[0].ended_at if closed else None
         await records.release_keys(conn, list(releases), ended)
         effects = self._queue_effects.get()
         effects.builds.update(releases)
@@ -3953,7 +3970,10 @@ class Coordinator:
         for key in cancelled:
             changed.setdefault(key, records.QueueChange(key, state))
         await records.queue_changes(conn, batch_id, "revoked", list(changed.values()), at=ended)
-        effects.revoked.update(deadlines)
+        grace = revoked_room_ttl(self.settings.lease_seconds)
+        effects.revoked.update(
+            (row.attempt_token, row.ended_at + grace if row.expired_at is None else None) for row in closed
+        )
         (effects.unready if state == "waiting" else effects.terminal).update((batch_id, key) for key in changed)
 
     async def _lock_batch(self, conn: AsyncConnection, batch_id: UUID, *, shared: bool = False) -> str | None:
