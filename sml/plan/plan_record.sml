@@ -9,7 +9,7 @@ structure SC = HolbuildStatCache
 
 exception Error of string
 
-val format = "holbuild-plan-record-v5"
+val format = "holbuild-plan-record-v6"
 val kept_records = 4
 
 datatype mode = Off | On | Check
@@ -173,9 +173,7 @@ type t =
    sources : source_entry list,
    roots : int list,
    selected : node_entry list,
-   targets : string list,
-   ids : {resolution_context_id : string, selected_graph_id : string,
-          selected_plan_id : string, resolved_plan_id : string}}
+   targets : string list}
 
 fun deps_fields ({loads, uses, extra_deps, extra_outputs, holdep_mentions} : HolbuildDependencies.t) =
   map items [loads, uses, extra_deps, extra_outputs, holdep_mentions]
@@ -256,7 +254,7 @@ fun expand_edges deps declared external_codes resolved =
 fun default_source_path root rel = root ^ "/" ^ rel
 
 fun encode ({fingerprint, toolchain, action_toolchain_key, packages, members, dirs, files, generator_files,
-             input_dirs, expansions, sources, roots, selected, targets, ids} : t) =
+             input_dirs, expansions, sources, roots, selected, targets} : t) =
   let
     val roots_of = Vector.fromList (map (fn (_, root) => root) packages)
     fun source ({package, kind, logical_name, relative_path, source_path} : source_entry) =
@@ -273,11 +271,6 @@ fun encode ({fingerprint, toolchain, action_toolchain_key, packages, members, di
         line "F" [fingerprint],
         line "T" [stamp_text (#hol toolchain), stamp_text (#state toolchain), bool_text (#racy toolchain), #key toolchain],
         line "A" [action_toolchain_key],
-        line "I" (map (fn (name, value) => HolbuildKVCodec.field (check_text name, check_text value))
-                   [("resolution_context_id", #resolution_context_id ids),
-                    ("selected_graph_id", #selected_graph_id ids),
-                    ("selected_plan_id", #selected_plan_id ids),
-                    ("resolved_plan_id", #resolved_plan_id ids)]),
         line "G" [items targets],
         line "R" [items (map int_text roots)]] @
        map (fn (name, root) => line "P" [check_text name, check_text root]) packages @
@@ -304,7 +297,7 @@ fun decode text : t =
                 [first] :: _ => if first = format then () else bad ("format " ^ first)
               | _ => bad ("format of " ^ String.substring(text, 0, Int.min(size text, 40)))
     val fingerprint = ref "" val toolchain = ref NONE val action_key = ref ""
-    val ids = ref [] val targets = ref [] val roots = ref []
+    val targets = ref [] val roots = ref []
     val packages = ref [] val members = ref [] val dirs = ref [] val files = ref [] val generator_files = ref []
     val input_dirs = ref [] val expansions = ref [] val sources = ref [] val selected = ref []
     val complete = ref false
@@ -342,10 +335,6 @@ fun decode text : t =
              edges = [declared, external, resolved]}
           end
       | node_line _ = bad "node"
-    fun id_field text =
-      case HolbuildKVCodec.pair text of
-          SOME field => field
-        | NONE => bad "plan identity"
     fun entry [""] = ()
       | entry [] = bad "empty entry"
       | entry (first :: rest) =
@@ -359,7 +348,6 @@ fun decode text : t =
                 toolchain := SOME {hol = parse_stamp hol, state = parse_stamp state,
                                    racy = parse_bool racy, key = key}
             | (#"A", [value]) => action_key := value
-            | (#"I", values) => ids := map id_field values
             | (#"G", [values]) => targets := split_items values
             | (#"R", [values]) => roots := map parse_int (split_items values)
             | (#"P", [name, root]) => packages := (name, root) :: !packages
@@ -385,18 +373,13 @@ fun decode text : t =
         end
     val _ = List.app entry (tl lines)
     val _ = if !complete then () else bad "truncated"
-    fun id name = case List.find (fn (n, _) => n = name) (!ids) of
-                      SOME (_, value) => value
-                    | NONE => bad ("missing " ^ name)
   in
     {fingerprint = !fingerprint,
      toolchain = (case !toolchain of SOME value => value | NONE => bad "missing toolchain"),
      action_toolchain_key = !action_key,
      packages = rev (!packages), members = rev (!members), dirs = rev (!dirs), files = rev (!files),
      generator_files = rev (!generator_files), input_dirs = rev (!input_dirs), expansions = rev (!expansions), sources = rev (!sources),
-     roots = !roots, selected = rev (!selected), targets = !targets,
-     ids = {resolution_context_id = id "resolution_context_id", selected_graph_id = id "selected_graph_id",
-            selected_plan_id = id "selected_plan_id", resolved_plan_id = id "resolved_plan_id"}}
+     roots = !roots, selected = rev (!selected), targets = !targets}
   end
   handle Subscript => bad "short entry"
 
@@ -733,11 +716,7 @@ fun build ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, membe
      sources = sources,
      roots = roots,
      selected = node_entries,
-     targets = targets,
-     ids = {resolution_context_id = BP.resolution_context_id plan,
-            selected_graph_id = BP.selected_graph_id plan,
-            selected_plan_id = BP.selected_plan_id plan,
-            resolved_plan_id = BP.resolved_plan_id plan}}
+     targets = targets}
   end
 
 fun not_written (Unencodable text) = NotWritten ("a path or name holds a control character: " ^ String.toString text)
@@ -903,20 +882,18 @@ fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns} text
         (Binarymap.mkDict Int.compare) (moved, facts)
     fun deps_of (entry : node_entry) = getOpt (Binarymap.peek(moved_deps, #source entry), #deps entry)
     val preparation = HolbuildPackagePrepare.prepare graph
-    fun analysis source_of =
+    val analysis =
       HolbuildComponentProvider.restored_analysis_state preparation
-        (ListPair.map (fn (entry : node_entry, hash) => (source_of (#source entry), hash, deps_of entry))
+        (ListPair.map (fn (entry : node_entry, hash) => (source_at (#source entry), hash, deps_of entry))
                       (selected, current_hash))
-    (* New facts may change any edge, the selection and the plan's identities,
-       so the planner runs again over the recorded sources, as full planning
-       would over the same discovery; so does a slice, from its own roots. *)
+    (* A dependency change replans over the recorded sources. A slice
+       replans from its own roots. *)
     val reresolved = List.exists (fn (entry, _) => deps_of entry <> #deps entry) moved
     val root_positions = case slice of SOME (_, roots) => roots | NONE => #roots record
     val plan =
       if reresolved orelse Option.isSome slice then
         let
-          val identified = Vector.map SI.with_ids source_vector
-          val discovery = SI.restored_discovery packages (Vector.foldr (op ::) [] identified)
+          val discovery = SI.restored_discovery packages sources
           val components =
             HolbuildComponentProvider.load HolbuildComponentProvider.LiveProvider
               {preparation = preparation, discovery = discovery}
@@ -925,20 +902,15 @@ fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns} text
             in map (fn i => Vector.sub(node_vector, i)) root_positions end
             handle Subscript => fall "malformed plan record: root index"
         in
-          BP.plan_roots components (analysis (fn i => Vector.sub(identified, i))) (#holdir tc)
+          BP.plan_roots components analysis (#holdir tc)
             (SI.sources_of discovery) roots
         end
       else
-        let val ids = #ids record
-        in
-          BP.restore {holdir = #holdir tc, sources = sources, roots = #roots record,
-                      selected = map #source selected, analysis = analysis source_at,
-                      edges = map (fn ({symbolic, resolved, external, ...} : node_entry) =>
-                                     {symbolic = symbolic, resolved = resolved, external = external}) selected,
-                      resolution_context_id = #resolution_context_id ids, selected_graph_id = #selected_graph_id ids,
-                      selected_plan_id = #selected_plan_id ids, resolved_plan_id = #resolved_plan_id ids}
-          handle Subscript => fall "malformed plan record: node index"
-        end
+        (BP.restore {holdir = #holdir tc, sources = sources, roots = #roots record,
+                     selected = map #source selected, analysis = analysis,
+                     edges = map (fn ({symbolic, resolved, external, ...} : node_entry) =>
+                                    {symbolic = symbolic, resolved = resolved, external = external}) selected}
+         handle Subscript => fall "malformed plan record: node index")
     val recorded_key_at = Array.array(Vector.length source_vector, "")
     val _ = List.app (fn (entry : node_entry) => Array.update(recorded_key_at, #source entry, #input_key entry)) selected
     (* A node's project dependencies are its resolved targets, first
@@ -1125,10 +1097,6 @@ fun plan_lines ({index, targets, plan, ...} : {index : SI.source list, targets :
     map (fn node => "universe " ^ String.toString (BP.key node)) (BP.universe_nodes plan) @
     map (fn node => "root " ^ String.toString (BP.key node)) (BP.root_nodes plan) @
     map (fn node => "selected " ^ String.toString (BP.key node)) (BP.selected_nodes plan) @
-    ["resolution_context_id " ^ BP.resolution_context_id plan,
-     "selected_graph_id " ^ BP.selected_graph_id plan,
-     "selected_plan_id " ^ BP.selected_plan_id plan,
-     "resolved_plan_id " ^ BP.resolved_plan_id plan] @
     List.concat (map node_lines (BP.selected_nodes plan))
   end
 

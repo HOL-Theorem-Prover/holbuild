@@ -229,10 +229,6 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         return Response("holbuild-cache-members-v1\n" + "\n".join(urls) + "\n", media_type="text/plain",
                         headers={"Cache-Control": "no-store"})
 
-    @app.get("/v1/cache/slots", dependencies=client)
-    async def cache_slots() -> list[dict[str, object]]:
-        return []
-
     # A refused login reaches requests as asyncpg's own error when a new connection opens, so check every error.
     @app.exception_handler(Exception)
     async def unhandled(request: Request, error: Exception) -> JSONResponse:

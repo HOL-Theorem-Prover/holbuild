@@ -126,7 +126,7 @@ fun theory_checkpoints_for_action policy checkpoint_root (action : Base.theory_a
     let
       val proof_ir_plans =
         if null boundaries then []
-        else if ProofSetup.proof_ir_enabled policy then
+        else if ProofSetup.proof_steps_enabled policy then
           case plans of
               SOME plans => plans
             | NONE =>
@@ -151,11 +151,11 @@ fun theory_checkpoints_for_action policy checkpoint_root (action : Base.theory_a
     end
     handle Base.Error msg =>
       (reject_unenforced_tactic_timeout policy action msg;
-       if ProofSetup.proof_ir_enabled policy then raise Base.Error msg
+       if ProofSetup.proof_steps_enabled policy then raise Base.Error msg
        else fallback_theory_checkpoints action msg)
 
 fun termination_proof_plans_for_action policy (action : Base.theory_action) plans terminations =
-  if null terminations orelse not (ProofSetup.proof_ir_enabled policy) then terminations
+  if null terminations orelse not (ProofSetup.proof_steps_enabled policy) then terminations
   else
     let
       val plans =
@@ -235,13 +235,11 @@ fun declaration_checkpoints_for_action policy checkpoint_root (action : Base.the
              "; building without termination-definition checkpoints for this theory\n" ^ msg);
        [])
 
-fun scans_with_proof_ir_plans policy = ProofSetup.proof_steps_enabled policy andalso ProofSetup.proof_ir_enabled policy
-
 fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theory_action) source_text =
   let
     (* On a failed combined scan, retrying either request would reread the same source. *)
     val (scanned, source_spans) =
-      if scans_with_proof_ir_plans policy then
+      if ProofSetup.proof_steps_enabled policy then
         let
           val scanned as {boundaries, errors, terminations, termination_error, ...} =
             Base.detail_time_phase "build.exec.node.analyse_boundaries"
@@ -1190,7 +1188,6 @@ fun pipelinable (options : ProofSetup.build_options) project plan node =
   in
     (not (ProofSetup.theorem_checkpoints_enabled policy) orelse
      not (#all_checkpoints options orelse TheoryActions.force_target_node (#force_targets options) node)) andalso
-    (not (ProofSetup.proof_steps_enabled policy) orelse ProofSetup.proof_ir_enabled policy) andalso
     not (ProofSetup.trace_steps policy) andalso
     not (ProofSetup.repl_on_failure policy) andalso not (ProofSetup.trknl_enabled policy) andalso not (ProofSetup.checks_only policy) andalso
     null (Base.source_extra_output_declarations plan node) andalso not (Base.always_reexecute node)
@@ -1623,10 +1620,10 @@ fun speculative_action root plan keys toolchain_key view key node : Base.theory_
 
 (* A pipelined attempt keeps promote_preload: under check, a theory built
    ahead or outlined first loads the same ancestors as its plain build. *)
-fun speculative_policy (ProofSetup.CheckpointPolicy {proof_steps, new_ir, tactic_timeout, heavy_tactic_timeout, promote_preload, checkpoint_saves, ...}) =
+fun speculative_policy (ProofSetup.CheckpointPolicy {proof_steps, tactic_timeout, heavy_tactic_timeout, promote_preload, checkpoint_saves, ...}) =
   ProofSetup.CheckpointPolicy {checkpoint = false, theorem_checkpoints = false, checkpoint_saves = checkpoint_saves, checkpoint_target = false,
                     checkpoint_seconds = ProofSetup.default_checkpoint_seconds, proof_steps = proof_steps,
-                    new_ir = new_ir, tactic_timeout = tactic_timeout,
+                    tactic_timeout = tactic_timeout,
                     heavy_tactic_timeout = heavy_tactic_timeout,
                     trace_steps = false, repl_on_failure = false, trknl = false,
                     promote_preload = promote_preload, check_only = false}
@@ -1637,12 +1634,12 @@ fun speculative_policy (ProofSetup.CheckpointPolicy {proof_steps, new_ir, tactic
    sharing nothing.  Proof steps and their timeouts stay as the spec says. *)
 fun unshared_checkpoints_policy save_heap
       (ProofSetup.CheckpointPolicy {checkpoint, checkpoint_saves, checkpoint_target, checkpoint_seconds,
-         proof_steps, new_ir, tactic_timeout, heavy_tactic_timeout, trace_steps, repl_on_failure,
+         proof_steps, tactic_timeout, heavy_tactic_timeout, trace_steps, repl_on_failure,
          trknl, promote_preload, check_only, ...}) =
   ProofSetup.CheckpointPolicy {checkpoint = checkpoint andalso save_heap, theorem_checkpoints = false,
                     checkpoint_saves = checkpoint_saves, checkpoint_target = checkpoint_target,
                     checkpoint_seconds = checkpoint_seconds, proof_steps = proof_steps,
-                    new_ir = new_ir, tactic_timeout = tactic_timeout,
+                    tactic_timeout = tactic_timeout,
                     heavy_tactic_timeout = heavy_tactic_timeout,
                     trace_steps = trace_steps, repl_on_failure = repl_on_failure, trknl = trknl,
                     promote_preload = promote_preload, check_only = check_only}

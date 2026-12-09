@@ -855,7 +855,7 @@ fun file_exists path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
 
 fun checkpoint_exists path = file_exists path andalso file_exists (Base.checkpoint_ok_path path)
 
-fun file_hash path = HolbuildStatCache.file_sha256 (HolbuildStatCache.current_instance ()) path
+val file_hash = HolbuildHash.file_sha256
 
 fun hol_file_sha1 path =
   if HolbuildHash.large_file path then

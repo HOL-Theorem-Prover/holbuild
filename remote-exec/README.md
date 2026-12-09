@@ -1502,8 +1502,6 @@ https://cache-c.example
 ```
 
 The response lists the configured cache identities in order without credentials.
-`GET /v1/cache/slots` remains a client-authenticated compatibility endpoint
-and returns `[]`.
 
 Clients refresh membership every 30 seconds when the deployment sets
 `HOLBUILD_REMOTE_CACHE_DISCOVERY_URL`. Set `HOLBUILD_REMOTE_CACHE_ALLOWED_URLS`

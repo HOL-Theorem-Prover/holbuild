@@ -169,7 +169,7 @@ fun use_checkpoint_save_runtime () =
   if_structure_missing "HolbuildCheckpointSaveRuntime"
     (use_runtime_source "sml/checkpoint_save_runtime.sml")
 
-fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, trace_all, new_ir} =
+fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, trace_all} =
   ["val _ = HolbuildProofRuntime.install {checkpoint_enabled = " ^
      (if checkpoint_enabled then "true" else "false") ^
      ", context_checkpoints = " ^ (if context_checkpoints then "true" else "false") ^
@@ -291,7 +291,7 @@ datatype deferral =
    after the script has run, where later bindings would shadow the
    theorem's; a theorem without them is not deferred, nor is a group with
    a block without them (build_exec's checkpoint_deferral). *)
-fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, trace_all, new_ir, runtime_installed, defer} :
+fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, trace_all, runtime_installed, defer} :
                 {source : string, source_name : string, start_offset : int, checkpoints : checkpoint list,
                  declaration_checkpoints : declaration_checkpoint list,
                  terminations : termination list, save_checkpoints : bool,
@@ -300,7 +300,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                  tactic_timeout : real option, heavy_tactic_timeout : real option,
                  timeout_marker : string option,
                  termination_repl : string option,
-                 trace_all : bool, new_ir : bool,
+                 trace_all : bool,
                  runtime_installed : bool,
                  defer : checkpoint -> deferral}) =
   let
@@ -343,8 +343,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
        heavy_tactic_timeout = heavy_tactic_timeout,
        timeout_marker = timeout_marker,
        termination_repl = termination_repl,
-       trace_all = trace_all,
-       new_ir = new_ir}
+       trace_all = trace_all}
     val proof_runtime = not (null active_checkpoints andalso null active_terminations)
     fun prelude () =
       (if runtime_installed then ""

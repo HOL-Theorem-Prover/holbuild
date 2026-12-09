@@ -120,7 +120,6 @@ fun command_text "build" =
     \      Bypass cached outputs; valid checkpoints, including failed prefixes, may resume.\n\
     \  --no-cache\n\
     \  --allow-cache-timeout-discrepancy\n\
-    \  --no-stat-cache\n\
     \  --skip-checkpoints\n\
     \  --no-checkpoint-saves\n\
     \      Resume from checkpoints as usual, but save, remove and publish none, so\n\

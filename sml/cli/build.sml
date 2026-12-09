@@ -72,11 +72,6 @@ fun default_node_timeouts proof_scope (project : HolbuildProject.t) index entry_
          | SOME explicit => HolbuildTacticTimeoutPolicy.entry_timeouts project index explicit)
   end
 
-fun finish_stat_cache () =
-  (HolbuildToolchain.record_phase_detail 1 "build.stat_cache" (Time.fromMilliseconds 0)
-     ["enabled=false", "hits=0", "recomputes=0"];
-   HolbuildStatCache.clear_current_instance ())
-
 fun explicit_entry_plan project index make_plan =
   case map #2 (HolbuildTacticTimeoutPolicy.explicit_entries project index) of
       [] => NONE
@@ -89,7 +84,7 @@ fun plan_entries (tc : HolbuildToolchain.t) components index entries =
 fun run_once mode tc cli_jobs prepared
     ({dry_run, watch, force, use_cache, verify_cache, skip_checkpoints,
       no_checkpoint_saves, checkpoint_seconds, fail_fast, all_checkpoints,
-      proof_steps, new_ir, proof_scope, tactic_timeout, tactic_timeout_set,
+      proof_steps, proof_scope, tactic_timeout, tactic_timeout_set,
       heavy_tactic_timeout, trace_steps, repl_on_failure, retain_debug_artifacts,
       warn_unreachable, emit_output_hashes, allow_cache_timeout_discrepancy,
       promote_preload, check_only}, targets) =
@@ -102,12 +97,11 @@ fun run_once mode tc cli_jobs prepared
     val trknl = HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc)
     val debug_proof_steps = trace_steps orelse tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse repl_on_failure orelse
                             proof_scope = HolbuildTacticTimeoutPolicy.ProofAll
-    val (skip_checkpoints, proof_steps, new_ir) =
+    val (skip_checkpoints, proof_steps) =
       if trknl then
         (skip_checkpoints orelse not repl_on_failure,
-         proof_steps andalso debug_proof_steps,
-         new_ir andalso debug_proof_steps)
-      else (skip_checkpoints, proof_steps, new_ir)
+         proof_steps andalso debug_proof_steps)
+      else (skip_checkpoints, proof_steps)
     val _ = HolbuildStatus.set_retain_debug_artifacts retain_debug_artifacts
     val jobs = if repl_on_failure then 1 else Project.effective_jobs project cli_jobs
     val _ = HolbuildDependencies.set_analyser_jobs jobs
@@ -126,8 +120,6 @@ fun run_once mode tc cli_jobs prepared
         raise Error "--repl-on-failure requires checkpoints; remove --skip-checkpoints"
       else if no_checkpoint_saves andalso repl_on_failure then
         raise Error "--repl-on-failure starts from the checkpoints a failure saves; remove --no-checkpoint-saves"
-      else if not proof_steps andalso new_ir then
-        raise Error "proof steps are required for proof IR; remove --skip-proof-steps"
       else if not proof_steps andalso tactic_timeout_set then
         raise Error "--tactic-timeout requires proof steps; remove --skip-proof-steps"
       else if not proof_steps andalso Option.isSome heavy_tactic_timeout then
@@ -150,8 +142,6 @@ fun run_once mode tc cli_jobs prepared
          (force <> HolbuildBuildExecProofSetup.ForceAll orelse use_cache) then
         HolbuildBuildExecBase.warn "proof-scope=all only checks actions that execute; up-to-date and cache-restored actions are not checked; use --force=full --no-cache for a full audit"
       else ()
-    (* File metadata alone cannot establish content identity. *)
-    val _ = HolbuildStatCache.clear_current_instance ()
     fun build_options_for index entry_plan plan force_targets checkpoint_targets check_only_targets =
       {use_cache = use_cache,
        verify_cache = verify_cache,
@@ -165,7 +155,6 @@ fun run_once mode tc cli_jobs prepared
        no_checkpoint_saves = no_checkpoint_saves,
        checkpoint_seconds = checkpoint_seconds,
        proof_steps = proof_steps,
-       new_ir = new_ir,
        proof_scope = proof_scope,
        heavy_tactic_timeout = heavy_tactic_timeout,
        node_tactic_timeouts =
@@ -191,8 +180,7 @@ fun run_once mode tc cli_jobs prepared
       HolbuildBuildExecCheckpointStorage.with_project_lock project label
         (fn () =>
           (if Project.reset_extra_output_roots resolution project then prepared_stale := true else ();
-           ((f () before finish_stat_cache ())
-            handle e => (finish_stat_cache (); raise e))))
+           f ()))
     fun prepared_sources () =
       case (prepared, !prepared_stale) of
           (SOME {index, components, ...}, false) => {index = index, components = components}

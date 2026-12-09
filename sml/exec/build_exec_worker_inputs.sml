@@ -69,7 +69,7 @@ type action_spec =
    outputs : {sig_path : string, sml_path : string, data_path : string},
    extra_outputs : string list,
    proof_steps : bool, tactic_timeout : real option,
-   heavy_tactic_timeout : real option option, new_ir : bool,
+   heavy_tactic_timeout : real option option,
    theorem_checkpoints : bool, checkpoint_target : bool, skip_checkpoints : bool, promote_preload : bool,
    check_only : bool, no_checkpoint_saves : bool,
    checkpoint_seconds : real, force : bool, trace_steps : bool,
@@ -218,6 +218,7 @@ fun parse_action_spec bundle text : action_spec =
        means the default heavy budget (heavy_budget). *)
     val heavy_tactic_timeout =
       Option.map (parse_timeout "heavy-tactic-timeout") (find_option "heavy-tactic-timeout")
+    val _ = required_bool "new-ir"
   in
     {version = value "holbuild-version", runtime = value "holbuild-runtime",
      toolchain = (case !toolchain of SOME t => t | NONE => reject_spec "spec has no toolchain"),
@@ -233,7 +234,6 @@ fun parse_action_spec bundle text : action_spec =
      proof_steps = required_bool "proof-steps",
      tactic_timeout = tactic_timeout,
      heavy_tactic_timeout = heavy_tactic_timeout,
-     new_ir = required_bool "new-ir",
      theorem_checkpoints = optional_bool "theorem-checkpoints" true,
      checkpoint_target = optional_bool "checkpoint-target" false,
      skip_checkpoints = optional_bool "skip-checkpoints" false,
@@ -447,7 +447,6 @@ fun spec_policy (spec : action_spec) =
                     checkpoint_target = #checkpoint_target spec andalso not (#check_only spec),
                     checkpoint_seconds = #checkpoint_seconds spec,
                     proof_steps = #proof_steps spec,
-                    new_ir = #new_ir spec,
                     tactic_timeout = timeout,
                     heavy_tactic_timeout = Actions.heavy_budget (#heavy_tactic_timeout spec) timeout,
                     trace_steps = #trace_steps spec,
@@ -797,6 +796,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
     val manifest_stats_file = OS.Path.concat (cache, "action-manifest-stats")
     val scan_ns = Time.toNanoseconds (Time.now ())
     val stats = ref (NONE : HolbuildStatCache.instance option)
+    val stats_changed = ref false
     fun load_known () =
       case !stats of
           SOME seen => seen
@@ -808,7 +808,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
     fun see seen path entry =
       HolbuildStatCache.with_lock seen (fn () =>
         (#entries seen := Binarymap.insert (!(#entries seen), path, entry);
-         #recomputes seen := !(#recomputes seen) + 1))
+         stats_changed := true))
     fun source_sha seen known key hit =
       let val path = HolbuildCache.action_manifest cache key
       in
@@ -1129,8 +1129,8 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
     hydrate_step "hydsave" (fn () => Resident.save resident);
     (* A stale or missing record only means a manifest is hashed again. *)
     Option.app (fn seen =>
-        if !(#recomputes seen) = 0 then ()
-        else hydrate_step "hydstatsave" (fn () => HolbuildStatCache.flush seen handle _ => ())) (!stats);
+        hydrate_step "hydstatsave" (fn () => HolbuildStatCache.flush seen handle _ => ()))
+        (if !stats_changed then !stats else NONE);
     light_records
     end
   end

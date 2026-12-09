@@ -16,15 +16,11 @@ type artifacts =
     theory_data : string list }
 
 type source_node =
-  { id : string,
-    package_id : string,
+  { package_id : string,
     relative_path : string,
     logical_name : string,
     kind : kind,
     origin : source_origin,
-    canonical_artifacts : artifacts,
-    policy_id : string,
-    execution_policy_id : string,
     policy : HolbuildProject.action_policy }
 
 type source =
@@ -124,10 +120,6 @@ fun sml_artifacts root rel =
 fun sig_artifacts root rel =
   { generated = [], objects = [obj_path root rel ".ui"], theory_data = [] }
 
-fun kind_tag TheoryScript = "theory"
-  | kind_tag Sml = "sml"
-  | kind_tag Sig = "sig"
-
 fun frame text = Int.toString (size text) ^ ":" ^ text
 fun framed fields = String.concat (map frame fields)
 fun framed_list tag values = [tag, Int.toString (length values)] @ values
@@ -151,39 +143,20 @@ fun execution_policy_render (HolbuildProject.ActionPolicy
 fun origin_tag DeclaredSource = "declared"
   | origin_tag GeneratedSource = "generated"
 
-fun source_node_id package_id kind origin logical_name relative_path (canonical_artifacts : artifacts) policy_id =
-  HolbuildHash.string_sha256
-    (framed
-      (["holbuild-source-node-v1", package_id, kind_tag kind, origin_tag origin,
-        logical_name, relative_path, policy_id] @
-       framed_list "generated" (#generated canonical_artifacts) @
-       framed_list "objects" (#objects canonical_artifacts) @
-       framed_list "theory_data" (#theory_data canonical_artifacts)))
-
 fun source_origin generated_paths relative_path =
   if List.exists (fn path => path = relative_path) generated_paths then
     GeneratedSource
   else DeclaredSource
 
-fun canonical_artifacts_for kind logical_name relative_path =
-  case kind of
-      TheoryScript => theory_artifacts "" relative_path logical_name
-    | Sml => sml_artifacts "" relative_path
-    | Sig => sig_artifacts "" relative_path
-
-fun source_with_ids package package_id package_root policy origin kind logical_name source_path relative_path artifacts
-                    canonical_artifacts {id, policy_id, execution_policy_id} =
+fun make_source package package_id package_root policies generated_paths kind logical_name source_path relative_path artifacts =
   let
+    val policy = HolbuildProject.action_policy_for policies logical_name
     val node =
-      {id = id,
-       package_id = package_id,
+      {package_id = package_id,
        relative_path = relative_path,
        logical_name = logical_name,
        kind = kind,
-       origin = origin,
-       canonical_artifacts = canonical_artifacts,
-       policy_id = policy_id,
-       execution_policy_id = execution_policy_id,
+       origin = source_origin generated_paths relative_path,
        policy = policy}
   in
     {node = node,
@@ -197,27 +170,6 @@ fun source_with_ids package package_id package_root policy origin kind logical_n
      policy = policy}
   end
 
-fun identified_source package package_id package_root policy origin kind logical_name source_path relative_path artifacts =
-  let
-    val policy_id = HolbuildHash.string_sha256 (policy_render policy)
-    val canonical_artifacts = canonical_artifacts_for kind logical_name relative_path
-    val ids =
-      {id = source_node_id package_id kind origin logical_name relative_path canonical_artifacts policy_id,
-       policy_id = policy_id,
-       execution_policy_id = HolbuildHash.string_sha256 (execution_policy_render policy)}
-  in
-    source_with_ids package package_id package_root policy origin kind logical_name source_path relative_path artifacts
-      canonical_artifacts ids
-  end
-
-fun make_source package package_id package_root policies generated_paths kind logical_name source_path relative_path artifacts =
-  identified_source package package_id package_root (HolbuildProject.action_policy_for policies logical_name)
-    (source_origin generated_paths relative_path) kind logical_name source_path relative_path artifacts
-
-(* A source an earlier discovery found, as the plan record kept it.  Its
-   node keeps no identities and no canonical artifacts: they serve only
-   package inventories and plan identities, which the record keeps whole;
-   with_ids gives them back when a restore must plan again. *)
 fun restore_source package package_id {kind, logical_name, source_path, relative_path} =
   let
     val artifact_root = HolbuildProject.package_artifact_root package
@@ -229,18 +181,9 @@ fun restore_source package package_id {kind, logical_name, source_path, relative
         | Sml => sml_artifacts artifact_root relative_path
         | Sig => sig_artifacts artifact_root relative_path
   in
-    source_with_ids (HolbuildProject.package_name package) package_id (HolbuildProject.package_root package)
-      (HolbuildProject.action_policy_for (HolbuildProject.package_action_policies package) logical_name)
-      (source_origin generated_paths relative_path) kind logical_name source_path relative_path artifacts
-      {generated = [], objects = [], theory_data = []} {id = "", policy_id = "", execution_policy_id = ""}
+    make_source (HolbuildProject.package_name package) package_id (HolbuildProject.package_root package)
+      (HolbuildProject.package_action_policies package) generated_paths kind logical_name source_path relative_path artifacts
   end
-
-(* A restored source with the identities discovery gives it, for planning
-   again over the sources a plan record kept. *)
-fun with_ids (source : source) =
-  identified_source (#package source) (#package_id (#node source)) (#package_root source) (#policy source)
-    (#origin (#node source)) (#kind source) (#logical_name source) (#source_path source) (#relative_path source)
-    (#artifacts source)
 
 fun generated_theory_artifact file =
   has_suffix "Theory.sml" file orelse
@@ -790,35 +733,17 @@ fun discover_package_inventory scans package =
   let val sources = sort_sources (discover_package scans package)
   in (package_inventory package sources, sources) end
 
-fun write_test_inventory inventories =
-  case OS.Process.getEnv "HOLBUILD_TEST_SOURCE_INVENTORY" of
-      NONE => ()
-    | SOME path =>
-        let
-          val output = TextIO.openOut path
-          fun write_node (node : source_node) =
-            TextIO.output(output, #id node ^ " " ^ #relative_path node ^ "\n")
-          val _ = List.app (fn (inventory : package_inventory) => List.app write_node (#nodes inventory)) inventories
-        in
-          TextIO.closeOut output
-        end
-
 fun discover_prepared_with_inventories scans preparation : discovery =
   let
     val graph = HolbuildPackagePrepare.graph preparation
     val pairs = map (discover_package_inventory scans) (HolbuildProjectGraph.packages graph)
     val inventories = map #1 pairs
     val sources = by_logical (sort_sources (List.concat (map #2 pairs)))
-    val _ = write_test_inventory inventories
   in
     {inventories = inventories, sources = sources}
   end
 
-fun node_of (source : source) = #node source
-fun node_id (node : source_node) = #id node
-fun source_id source = node_id (node_of source)
 fun inventory_nodes (inventory : package_inventory) = #nodes inventory
-fun inventory_package_id (inventory : package_inventory) = #package_id inventory
 fun inventory_package_name (inventory : package_inventory) = #package_name inventory
 fun inventories_of ({inventories, ...} : discovery) = inventories
 fun sources_of ({sources, ...} : discovery) = sources
