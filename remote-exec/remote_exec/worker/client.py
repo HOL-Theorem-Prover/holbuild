@@ -1,5 +1,4 @@
 import contextlib
-import hashlib
 import http.client
 import itertools
 import json
@@ -17,7 +16,7 @@ from dataclasses import dataclass
 from email.message import Message
 from typing import IO, cast, override
 
-from remote_exec.formats import INLINE_HEX, AheadParent, FormatError, InlineBlob, WorkerKind
+from remote_exec.formats import AheadParent, FormatError, InlineBlob, WorkerKind
 from remote_exec.membership import REFRESH_SECONDS, Membership
 from remote_exec.memory_shadow import StartSample
 
@@ -67,12 +66,15 @@ def _inline(value: _JSON) -> tuple[InlineBlob, ...]:
     blobs: list[InlineBlob] = []
     for item in value:
         match item:
-            case {"sha256": str(sha256), "hex": str(content)} if (
-                INLINE_HEX.fullmatch(content) and hashlib.sha256(bytes.fromhex(content)).hexdigest() == sha256
-            ):
-                blobs.append(InlineBlob(sha256, content))
+            case {"sha256": str(sha256), "hex": str(content)}:
+                try:
+                    blobs.append(InlineBlob.from_hex(sha256, content))
+                    continue
+                except FormatError:
+                    pass
             case _:
-                print("ignoring an inline file that does not match its digest", file=sys.stderr)
+                pass
+        print("ignoring an inline file that does not match its digest", file=sys.stderr)
     return tuple(blobs)
 
 

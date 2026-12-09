@@ -13,7 +13,6 @@ __all__ = [
     "Batch",
     "DISK_FLOOR",
     "FormatError",
-    "INLINE_HEX",
     "InlineBlob",
     "MAX_HOST_RANK",
     "MAX_PG_INT",
@@ -34,7 +33,7 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 INLINE_MAX_BYTES = 64 * 1024
 INLINE_MAX_BLOBS = 4
 # A file of at most INLINE_MAX_BYTES carried in a message, as lowercase hex.
-INLINE_HEX = re.compile(rf"(?:[0-9a-f]{{2}}){{0,{INLINE_MAX_BYTES}}}")
+_INLINE_HEX = re.compile(rf"(?:[0-9a-f]{{2}}){{0,{INLINE_MAX_BYTES}}}")
 THEORY = re.compile(r"[^\s:]+:\S+")
 PHASE = re.compile(r"[a-z]+")
 MEMORY_CAUSE = re.compile(r"[a-z][a-z-]{0,31}")
@@ -99,6 +98,14 @@ class InlineBlob:
 
     sha256: str
     hex: str
+
+    @classmethod
+    def from_hex(cls, sha256: str, content: str) -> "InlineBlob":
+        _expect(SHA256, sha256, "inline sha256")
+        _expect(_INLINE_HEX, content, "inline content")
+        if hashlib.sha256(bytes.fromhex(content)).hexdigest() != sha256:
+            raise FormatError(f"inline content does not hash to {sha256}")
+        return cls(sha256, content)
 
 
 @dataclass(frozen=True)
@@ -228,15 +235,12 @@ def _check_edges(edges: list[tuple[str, str]], keys: set[str]) -> None:
 
 
 def _inline_blob(sha256: str, content: str, earlier: list[InlineBlob]) -> InlineBlob:
-    _expect(SHA256, sha256, "inline sha256")
-    _expect(INLINE_HEX, content, "inline content")
-    if hashlib.sha256(bytes.fromhex(content)).hexdigest() != sha256:
-        raise FormatError(f"inline content does not hash to {sha256}")
+    inline = InlineBlob.from_hex(sha256, content)
     if any(blob.sha256 == sha256 for blob in earlier):
         raise FormatError(f"duplicate inline {sha256}")
     if len(earlier) == INLINE_MAX_BLOBS:
         raise FormatError(f"more than {INLINE_MAX_BLOBS} inline files")
-    return InlineBlob(sha256, content)
+    return inline
 
 
 def _merge_phase(name: str, old: int | None, ms: int) -> int:
@@ -266,7 +270,7 @@ def _log_inline(text: str, failure: str | None, log_sha256: str | None) -> bytes
     it keeps always belongs to the action's last log_sha256."""
     if failure not in FINAL_FAILURES:
         raise FormatError(f"log-inline with failure {failure!r}")
-    content = bytes.fromhex(_expect(INLINE_HEX, text, "log-inline"))
+    content = bytes.fromhex(_expect(_INLINE_HEX, text, "log-inline"))
     if hashlib.sha256(content).hexdigest() != log_sha256:
         raise FormatError(f"log-inline does not hash to log {log_sha256}")
     return content
@@ -331,16 +335,12 @@ def _start_memory(value: str) -> StartMemory:
         age_seconds = float(age)
     except ValueError as error:
         raise FormatError("bad start-memory age") from error
-    if not (
-        sep
-        and len(available) <= 19
-        and available.isascii()
-        and available.isdigit()
-        and 0 <= age_seconds <= 1e9
-        and int(available) < 1 << 63
-    ):
+    if not (sep and len(available) <= 19 and available.isascii() and available.isdigit() and 0 <= age_seconds <= 1e9):
         raise FormatError("bad start-memory reading")
-    return StartMemory(int(available), age_seconds)
+    available_bytes = int(available)
+    if available_bytes >= 1 << 63:
+        raise FormatError("bad start-memory reading")
+    return StartMemory(available_bytes, age_seconds)
 
 
 def _optional_pattern(fields: dict[str, str], name: str, pattern: re.Pattern[str]) -> str | None:
@@ -352,7 +352,7 @@ def parse_result(text: str) -> Result:
     """Parse the record written by holbuild exec-action --result."""
     fields = _result_fields(text)
     status = fields.get("status")
-    if status is None or status not in ("built", "cached", "failed"):
+    if status not in ("built", "cached", "failed"):
         raise FormatError(f"bad status: {status!r}")
     failure = fields.get("failure")
     if (failure is None) != (status != "failed") or (failure is not None and failure not in FAILURES):
