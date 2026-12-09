@@ -549,6 +549,7 @@ PublicationEnd = Literal["finished", "failed", "replaced", "lost", "quarantined"
 class ClaimObservation:
     reading: ClaimReading
     token: UUID | None = None
+    held_check: bool = False
 
 
 @dataclass(frozen=True)

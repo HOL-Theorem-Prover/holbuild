@@ -918,6 +918,13 @@ admits checks up to `B + floor(3 * B / 32)` total actions. Ordinary workers
 need room below `B`. Check workers stay up while idle and do not request
 scale-in protection.
 
+After sending a result, a worker can still save or publish a checkpoint
+with its action root locked. Its action uses a place until the worker
+reports idle or claims again after releasing that lock. The sweeper and
+module writer can continue afterward under their cache locks. The coordinator
+keeps this room charge for up to 122 seconds if the worker goes silent.
+After a restart, it can recover a recent charge until that worker next reports.
+
 ### holbuild releases
 
 `exec-action` accepts only actions exported by its own holbuild version and

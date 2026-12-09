@@ -32,7 +32,7 @@ from remote_exec.formats import PHASE_FIELDS, Batch, Result, WorkerKind
 
 from . import records, sql
 from .holds import CheckRouting, Holds, publication_cap
-from .hosts import HOST_REPORT_SECONDS, HostLease, HostTracker
+from .hosts import HOST_REPORT_SECONDS, RESULT_ROOM_TTL, HostLease, HostTracker
 from .locality import LocalityIndex, theory_key
 from .spans import TURNAROUND_SECONDS
 from .summary import CheckSummary, summarize
@@ -837,8 +837,9 @@ class Coordinator:
                         self.locality.pending_held += 1
                         self.locality.pending_held_ms_total += round((self.clock() - started).total_seconds() * 1000)
                     self._clear_check_wake(row.check)
-                if ctx.kind == "ordinary":
-                    self._leased_build(ranking, row.tier)
+                self._leased_build(
+                    ranking, row.tier, held_check=ctx.observation is not None and ctx.observation.held_check,
+                )
                 self._refresh_check_wakes()
                 if row.contention is not None:
                     self._log_contention(row.contention)
@@ -996,6 +997,7 @@ class Coordinator:
             room = admission.observation
         if ctx.observation is not None:
             ctx.observation.token = token
+            ctx.observation.held_check = route is not None and bool(route.hosts)
         update = records.lease_action(row.batch_id, row.input_key, ctx.worker, ahead=bool(ahead_parents))
         try:
             row_state = records.ActionGrant.model_validate((await conn.execute(update)).mappings().one())
@@ -2360,9 +2362,11 @@ class Coordinator:
                 if not self._wake_claim(tier, new_ready=False):
                     break
 
-    def _leased_build(self, ranking: "Ranking", tier: str) -> None:
+    def _leased_build(self, ranking: "Ranking", tier: str, *, held_check: bool) -> None:
         # The last lease may wake a waiter for a batch whose cached ranking still has an entry.
         self.leased[tier] += 1
+        if held_check:
+            return
         self.claimable[tier] = max(0, self.claimable.get(tier, 0) - 1)
         self.ready_builds = max(0, self.ready_builds - 1)
         if tier == "high":
@@ -2494,9 +2498,11 @@ class Coordinator:
         self, host_id: str, worker: str, tiers: list[str], *, idle: bool = False, ahead: bool | None = None,
         kind: WorkerKind = "ordinary", host_workers: int | None = None, draining: bool = False,
     ) -> None:
-        """An idle worker's recorded leases ended without a result, for example on cancellation."""
+        """An idle worker has released its previous action root or stopped the driver."""
         finished: list[UUID] = []
+        cleared_room = False
         if idle:
+            cleared_room = self.hosts.worker_idle(host_id, worker)
             finished = [
                 token for leases in (self.hosts.leases, self.hosts.restored_leases)
                 for token, lease in leases.items() if lease.host == host_id and lease.worker == worker
@@ -2511,7 +2517,7 @@ class Coordinator:
             elif ahead is not None:
                 self.ahead_workers.discard((host_id, worker))
         self._refresh_check_wakes()
-        if finished:
+        if finished or cleared_room:
             self._wake_freed_room(host_id)
 
     def _burst_demand(self, counts: QueueCounts) -> int:
@@ -2641,6 +2647,10 @@ class Coordinator:
         await records.close_attempts(
             conn, [token], records.AttemptEnd("revoked", "attempt", "cancelled"), release=True,
         )
+        failure = result.failure
+        await records.finish_revoked_attempt(
+            conn, token, failure if failure in ("declined", "memory_refused") else "revoked",
+        )
         return True
 
     async def complete(self, token: UUID, result: Result, arrived: datetime | None = None) -> bool:
@@ -2672,6 +2682,8 @@ class Coordinator:
             ):
                 kept = await self._keep_revoked_log(conn, batch_id, token, result)
                 await conn.commit()
+                if kept:
+                    self.hosts.finish_room(token, self.clock(), spawned=not gave_back)
                 self._stopped_child(token, origin)
                 return kept
             lease = (
@@ -2802,7 +2814,7 @@ class Coordinator:
                 await records.release_keys(conn, [records.BuildRelease(batch_id, action.input_key, action.spec_sha256)], ended)
             if left_state in ("failed", "cancelled"):
                 await self._finish_failed_action(conn, batch_id, batch_failure)
-        self.hosts.end_room_observation(token)
+        self.hosts.finish_room(token, self.clock(), spawned=not gave_back)
         if failure == "memory_refused" and origin is not None and origin.kind == "check" and origin.host is not None:
             self.holds.refusing_hosts[(batch_id, action.input_key)] = origin.host
         if action.action_class == "run":
@@ -3281,10 +3293,12 @@ class Coordinator:
                 return await summarize(conn, since, until)
 
     async def record_startup(self) -> None:
+        now = self.clock()
         async with self.engine.connect() as conn:
             restored = await records.restore_room_leases(conn, self.settings.lease_seconds)
-        self.hosts.restore(restored)
-        await self.hosts.spans.record_startup(self.engine, self.clock())
+            recent = await records.restore_recent_room(conn, now - RESULT_ROOM_TTL)
+        self.hosts.restore(restored, recent, now)
+        await self.hosts.spans.record_startup(self.engine, now)
 
     async def flush_spans(self, *, stopping: bool = False) -> None:
         through = self.clock()
@@ -3388,6 +3402,10 @@ class Coordinator:
         """
         trusted_since = asyncio.get_running_loop().time() - IN_CACHE_TRUST_SECONDS
         self.found_in_cache = {key: at for key, at in self.found_in_cache.items() if at > trusted_since}
+        if freed := self.hosts.expire_finishing(self.clock()):
+            self._refresh_check_wakes()
+            for host in freed:
+                self._wake_freed_room(host)
         await self.expire_leases()
         await self.fail_overdue()
         await self.finish_done()

@@ -114,6 +114,10 @@ attempt_start_read = sa.column("start_read_at", ts)
 attempt_start_mem = sa.column("start_mem_available", number)
 attempt_prior = sa.column("prior_saver", string)
 attempt_workers = sa.column("host_workers", integer)
+attempt_worker = sa.column("worker", string)
+attempt_kind = sa.column("kind", string)
+attempt_outcome = sa.column("outcome", string)
+attempt_target = sa.column("target", string)
 attempts = sa.table(
     "attempts",
     attempt_token,
@@ -133,18 +137,18 @@ attempts = sa.table(
     attempt_start_read,
     attempt_start_mem,
     sa.column("leased_ahead", boolean),
-    sa.column("worker", string),
+    attempt_worker,
     sa.column("tiers", tiers),
-    sa.column("kind", string),
+    attempt_kind,
     sa.column("rank", integer),
     sa.column("ready_at", ts),
     attempt_expired,
-    sa.column("outcome", string),
+    attempt_outcome,
     sa.column("left_state", string),
     sa.column("counted", string),
     sa.column("resume_kind", string),
     sa.column("published_ok", boolean),
-    sa.column("target", string),
+    attempt_target,
     attempt_prior,
     sa.column("dispatch", string),
     attempt_workers,
@@ -418,6 +422,17 @@ async def close_attempts(
     return await conn.scalar(end_statement(tokens, end).returning(attempt_end))
 
 
+async def finish_revoked_attempt(conn: AsyncConnection, token: UUID, outcome: str) -> None:
+    await conn.execute(
+        attempts.update()
+        .where(attempt_token == token, attempt_outcome == "revoked")
+        .values(
+            ended_at=sa.func.statement_timestamp(),
+            outcome=outcome,
+        )
+    )
+
+
 async def published(conn: AsyncConnection, token: UUID, at: datetime, *, ok: bool) -> None:
     await conn.execute(
         attempts.update()
@@ -485,12 +500,63 @@ class RestoredLease(BaseModel):
     host_workers: int | None
 
 
+class RecentRoomAttempt(BaseModel):
+    worker: str
+    host: str
+    kind: WorkerKind | None
+    outcome: str | None
+    ended_at: datetime | None
+    expired_at: datetime | None
+    leased_at: datetime
+    host_workers: int | None
+
+
+def recent_room_attempts(since: datetime) -> sa.Select[tuple[str, str, str, str, datetime, datetime, datetime, int]]:
+    recent_batches = sa.union_all(
+        sa.select(batch_id).where(batch_state == "running"),
+        sa.select(batch_id).where(batch_end >= since, batch_state != "running"),
+    ).subquery()
+    recent = (
+        sa.select(
+            attempt_worker,
+            attempt_host,
+            attempt_kind,
+            attempt_outcome,
+            attempt_end,
+            attempt_expired,
+            attempt_leased,
+            attempt_workers,
+            attempt_token,
+        )
+        .where(
+            attempt_batch == recent_batches.c.id,
+            attempt_host.is_not(None),
+            sa.or_(attempt_end >= since, attempt_leased >= since),
+        )
+        .offset(0)
+        .lateral()
+    )
+    a = recent.c
+    return (
+        sa.select(a.worker, a.host, a.kind, a.outcome, a.ended_at, a.expired_at, a.leased_at, a.host_workers)
+        .select_from(recent_batches.join(recent, sa.true()))
+        .distinct(a.host, a.worker)
+        .order_by(a.host, a.worker, a.leased_at.desc(), a.attempt_token.desc())
+    )
+
+
+async def restore_recent_room(conn: AsyncConnection, since: datetime) -> list[RecentRoomAttempt]:
+    return [
+        RecentRoomAttempt.model_validate(row) for row in (await conn.execute(recent_room_attempts(since))).mappings()
+    ]
+
+
 def live_room_leases(lease_seconds: int) -> sa.Select[tuple[UUID, str, str, str, str, datetime, int]]:
     # Cancelled batches keep the old lease row for the worker's final log.
     # Revocation replaced the original deadline, so bound room by that same retention window.
     grace = timedelta(seconds=lease_seconds)
     revoked = sa.and_(
-        sa.column("outcome", string) == "revoked",
+        attempt_outcome == "revoked",
         sa.column("left_state", string) == "cancelled",
         attempt_expired.is_(None),
     )
@@ -499,8 +565,8 @@ def live_room_leases(lease_seconds: int) -> sa.Select[tuple[UUID, str, str, str,
             lease_token,
             lease_worker,
             attempt_host,
-            sa.column("kind", string),
-            sa.column("target", string).label("saver"),
+            attempt_kind,
+            attempt_target.label("saver"),
             sa.case((revoked, lease_expiry + grace), else_=lease_expiry).label("expires_at"),
             attempt_workers,
         )

@@ -7,6 +7,8 @@ import time
 from collections.abc import Iterator
 from typing import Any
 
+from remote_exec.formats import PROCESS_STOP_GRACE_SECONDS
+
 
 class DrainStopped(BaseException):
     """Stop an idle wait or preparation without treating shutdown as an action failure."""
@@ -65,7 +67,7 @@ def stop_group(process: subprocess.Popen[Any]) -> None:
     except ProcessLookupError:
         process.wait()
         return
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + PROCESS_STOP_GRACE_SECONDS
     while time.monotonic() < deadline:
         process.poll()
         try:

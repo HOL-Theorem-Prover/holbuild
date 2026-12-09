@@ -1511,7 +1511,9 @@ async def test_new_single_flight_turn_replaces_the_savers_busy_release(
     original, = coordinator.holds.checks.values()
     assert original.batch_id == repeat
     assert coordinator.check_routes[original.key].released == "target_busy"
-    assert (await complete(http, str(lease.attempt_token), result("same-input", "failed", "proof"))).is_success
+    await coordinator.give_back(lease)
+    await coordinator.released()
+    assert (await http.post(f"/v1/batches/{lease.batch_id}/cancel", headers=CLIENT)).is_success
     current = coordinator.holds.checks[original.key]
     assert current.at is not None and original.at is not None and current.at > original.at
     coordinator.clock = lambda: current.at + timedelta(milliseconds=delay)
@@ -1730,6 +1732,10 @@ async def test_released_recheck_stays_open_when_its_saver_recovers(
     if busy is not None:
         cache.keys.add(ac_key("other-child"))
         assert (await complete(http, busy["attempt_token"], result("other-child", "built"))).is_success
+        report = {"tier": "standard", "worker": "home-ordinary", "host": home}
+        if reason == "target_busy":
+            report = {"tier": "standard", "worker": "check", **fields}
+        assert (await http.post("/v1/work/report", json=report, headers=WORKER)).is_success
     else:
         coordinator.report_host(make_host_report("home", mem_available=18 << 30))
     if next_worker == "home":
@@ -1819,6 +1825,9 @@ async def test_check_grants_share_the_last_place_with_restored_children(
         restarted.locality_index.remember_saver("home", key)
     transport = Settled(app_module.create_app(restarted, restarted.settings), restarted)
     async with httpx.AsyncClient(transport=transport, base_url="http://coordinator.test") as after:
+        assert (await after.post(
+            "/v1/work/report", json={"tier": "standard", "worker": "ordinary", "host": home}, headers=WORKER,
+        )).is_success
         assert await claim(after, worker="ordinary-idle", host=home) is None
         for i in (3, 4):
             restarted.report_worker("home", f"check-{i}", ["standard"], kind="check", host_workers=16)
@@ -1888,6 +1897,10 @@ async def test_freed_room_wakes_a_claim_for_other_work(
         else:
             cache.keys.add(ac_key("filling"))
             assert (await complete(http, filling["attempt_token"], result("filling", "built"))).is_success
+            assert not parked.done()
+            assert (await http.post(
+                "/v1/work/report", json={"tier": "standard", "worker": "filling", "host": home}, headers=WORKER,
+            )).is_success
         assert (await asyncio.wait_for(parked, 2))["theory"] == "pkg:next"
     finally:
         parked.cancel()
@@ -1895,7 +1908,7 @@ async def test_freed_room_wakes_a_claim_for_other_work(
 
 
 @pytest.mark.parametrize("restart", ["never", "before", "after"])
-async def test_revoked_child_keeps_its_place_until_it_reports_a_result(
+async def test_revoked_child_keeps_its_place_until_its_worker_is_idle(
     http: httpx.AsyncClient, coordinator: Coordinator, restart: str,
 ) -> None:
     home = asdict(make_host_report("home"))
@@ -1919,7 +1932,87 @@ async def test_revoked_child_keeps_its_place_until_it_reports_a_result(
         await submit(client, ["next"], probe="false")
         assert await claim(client, worker="other", host=home) is None
         assert (await complete(client, token, result("stop", "failed", "unavailable"))).is_success
+        assert await claim(client, worker="other", host=home) is None
+        assert (await client.post(
+            "/v1/work/report", json={"tier": "standard", "worker": "running", "host": home}, headers=WORKER,
+        )).is_success
         assert (await claim(client, worker="other", host=home))["theory"] == "pkg:next"
+
+
+@pytest.mark.parametrize("failure", ["proof", "declined"])
+async def test_restart_counts_recent_results_until_idle_on_check_hosts(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, failure: str,
+) -> None:
+    home = asdict(make_host_report("home"))
+    await save_repeat(http, cache)
+    assert (await http.post(
+        "/v1/work/report", json={"tier": "standard", "worker": "home-ordinary", "host": home}, headers=WORKER,
+    )).is_success
+    await submit_as(http, "seed-edit", "repeat")
+    check = await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=1)
+    assert check is not None
+    assert (await complete(http, check["attempt_token"], result("seed-edit", "failed", "proof"))).is_success
+    check_report = {
+        "tier": "standard", "worker": "check", "kind": "check", "host_workers": 1, "host": {"id": "home"},
+    }
+    assert (await http.post("/v1/work/report", json=check_report, headers=WORKER)).is_success
+    await submit(http, ["filling"], probe="false")
+    filling = await claim(http, worker="home-ordinary", host=home)
+    assert (await complete(http, filling["attempt_token"], result("filling", "failed", failure))).is_success
+    await submit(http, ["next"], probe="false", priority=1)
+    restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    await restarted.record_startup()
+    transport = Settled(app_module.create_app(restarted, restarted.settings), restarted)
+    async with httpx.AsyncClient(transport=transport, base_url="http://coordinator.test") as client:
+        assert restarted.hosts.host_bases["home"] == 1
+        # A newer idle report clears any conservative recovery of the check worker's ended lease.
+        assert (await client.post("/v1/work/report", json=check_report, headers=WORKER)).is_success
+        other = await claim(client, worker="other", host=home)
+        if failure == "proof":
+            assert other is None
+            picked = await claim(client, worker="home-ordinary", host=home)
+        else:
+            picked = other
+        assert picked is not None and picked["theory"] == "pkg:next"
+
+
+@pytest.mark.parametrize("held", [True, False])
+async def test_ready_count_tracks_check_grants_by_hold_not_worker_kind(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, held: bool,
+) -> None:
+    await save_repeat(http, cache)
+    home = asdict(make_host_report("home"))
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    await submit_as(http, "edit", "repeat", priority=1)
+    await submit(http, ["unrelated"], probe="false")
+    if not held:
+        after_hold = coordinator.clock() + timedelta(seconds=1)
+        coordinator.clock = lambda: after_hold
+    await coordinator.queue()
+    assert coordinator.ready_builds == coordinator.claimable["standard"] == (1 if held else 2)
+    if held:
+        picked = await claim(http, worker="home-ordinary", host=home)
+    else:
+        picked = await claim(http, worker="check", kind="check", host_workers=16, host={"id": "home"})
+    assert picked is not None and picked["theory"] == "pkg:repeat"
+    assert coordinator.ready_builds == coordinator.claimable["standard"] == 1
+
+
+async def test_silent_workers_release_finished_room_at_the_stop_deadline(
+    http: httpx.AsyncClient, coordinator: Coordinator,
+) -> None:
+    home = asdict(make_host_report("home"))
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=1)
+    await submit(http, ["filling"], probe="false")
+    filling = await claim(http, worker="filling", host=home)
+    done = coordinator.clock()
+    coordinator.clock = lambda: done
+    assert (await complete(http, filling["attempt_token"], result("filling", "failed", "proof"))).is_success
+    await submit(http, ["next"], probe="false")
+    coordinator.clock = lambda: done + timedelta(seconds=121, milliseconds=999)
+    assert await claim(http, worker="other", host=home) is None
+    coordinator.clock = lambda: done + timedelta(seconds=122)
+    assert (await claim(http, worker="other", host=home))["theory"] == "pkg:next"
 
 
 async def test_ordinary_drain_does_not_change_fleet_ranking(coordinator: Coordinator) -> None:

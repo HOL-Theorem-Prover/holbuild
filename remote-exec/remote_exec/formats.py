@@ -17,6 +17,8 @@ __all__ = [
     "InlineBlob",
     "MAX_HOST_RANK",
     "PHASE_FIELDS",
+    "POST_RESULT_SECONDS",
+    "PROCESS_STOP_GRACE_SECONDS",
     "Result",
     "SHA256",
     "WorkerKind",
@@ -38,6 +40,8 @@ MEMORY_CAUSE = re.compile(r"[a-z][a-z-]{0,31}")
 DETAIL_MAX = 500
 MAX_HOST_RANK = 1000
 DISK_FLOOR = 4 * 2**30  # room for one action's scratch, checkpoints and theory modules
+POST_RESULT_SECONDS = 120
+PROCESS_STOP_GRACE_SECONDS = 2
 PHASE_FIELDS = (
     "memory_wait", "claim", "idle", "lease", "release",
     "before_hol", "hol", "after_hol", "exec", "complete", "after_result",

@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import contextlib
 import errno
 import fcntl
@@ -6,6 +7,7 @@ import hashlib
 import io
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tarfile
@@ -19,9 +21,15 @@ from types import SimpleNamespace
 from typing import IO, Any
 
 import pytest
+import httpx
+import uvicorn
+from starlette.types import Receive, Scope, Send
 
+from remote_exec.app import create_app
 from remote_exec.auth import cache_discovery_token
 from remote_exec.cache import blob_key
+from remote_exec.coordinator import Coordinator as FleetCoordinator
+from remote_exec.coordinator.locality import theory_key
 from remote_exec.formats import DISK_FLOOR, parse_result
 from remote_exec.worker import cli, client, lifecycle, runner
 from remote_exec.worker.cli import parse_args
@@ -31,6 +39,7 @@ from remote_exec.worker.releases import SOLVER_ENV, CacheUnavailable, MissingSpe
 from remote_exec.worker.runner import DRAINING, exec_action_command, failed_record, run_one
 from remote_exec.worker import telemetry as telemetry_module
 from remote_exec.worker.telemetry import HostTelemetry, Phases, free_bytes, runs_hol
+import helpers
 from worker_host import GIB, Host, exit_state, wait_for_file
 from worker_server import RECORD, SPEC, Server
 
@@ -118,7 +127,11 @@ while [ "$#" -gt 0 ]; do
   fi
   shift
 done
-[ -z "$HOLBUILD_FAKE_HOLD" ] || {{ sleep "$HOLBUILD_FAKE_HOLD"; : > "$HOLBUILD_FAKE_LOG.released"; }}
+if [ -n "$HOLBUILD_FAKE_HOLD" ]; then
+  sleep "$HOLBUILD_FAKE_HOLD"
+  while [ -n "$HOLBUILD_FAKE_UNLOCK" ] && [ ! -e "$HOLBUILD_FAKE_UNLOCK" ]; do sleep 0.01; done
+  : > "$HOLBUILD_FAKE_LOG.released"
+fi
 # HOLBUILD_FAKE_PUBLISHED: how the upload after a publication=pending result ended, said before the lock goes
 if [ -n "$HOLBUILD_FAKE_PUBLISHED" ]; then
   echo "$HOLBUILD_FAKE_PUBLISHED" > "$result_file.published.tmp"
@@ -2381,6 +2394,95 @@ def test_worker_caps_memory_after_the_result_and_reaper_handoff(
         reaper.stop()
     assert "worker RssAnon cap exceeded" in log.read_text()
     assert server.completed == [RECORD]
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_real_worker_keeps_host_room_until_the_action_root_unlocks(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    coordinator: FleetCoordinator, cache: helpers.FakeCache, telemetry: tuple[HostTelemetry, Path], restart: bool,
+) -> None:
+    observer, _ = telemetry
+    home = {"id": observer.id}
+    check = {"tier": "standard", "worker": "check", "kind": "check", "host_workers": 1, "host": home}
+    cache_dir = tmp_path / "cache"
+    unlock = tmp_path / "unlock"
+    monkeypatch.setenv("HOLBUILD_CACHE", str(cache_dir))
+    monkeypatch.setenv("HOLBUILD_FAKE_LOCK", "1")
+    monkeypatch.setenv("HOLBUILD_FAKE_HOLD", "0")
+    monkeypatch.setenv("HOLBUILD_FAKE_UNLOCK", str(unlock))
+    monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "60")
+    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", helpers.result("running", "failed", "proof", publication="pending"))
+    stage_release(tmp_path, server, "1.2.3")
+    server.specs[helpers.spec("running")] = server.specs[SPEC]
+    app = create_app(coordinator, coordinator.settings)
+
+    async def current_app(scope: Scope, receive: Receive, send: Send) -> None:
+        await app(scope, receive, send)
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        endpoint = uvicorn.Server(uvicorn.Config(current_app, log_level="error", lifespan="off", interface="asgi3", ws="none"))
+        serving = asyncio.create_task(endpoint.serve(sockets=[listener]))
+        worker = Coordinator(url, helpers.WORKER_TOKEN, observer)
+        reaper = runner.Reaper(worker.drain, str(cache_dir / "action.lock"))
+        action = None
+        try:
+            await helpers.wait_until(lambda: endpoint.started, 3)
+            async with httpx.AsyncClient(base_url=url, trust_env=False) as http:
+                await helpers.submit_as(http, "seed", "repeat")
+                seed = await helpers.claim(http, worker="ordinary", host=home)
+                cache.keys.add(helpers.ac_key("seed"))
+                assert (await helpers.complete(
+                    http, seed["attempt_token"], helpers.result("seed", "built", checkpoint_target="true"),
+                )).is_success
+                assert (await http.post("/v1/work/report", json=check, headers=helpers.WORKER)).is_success
+                running = await helpers.submit(http, ["running"], probe="false")
+                picked = await asyncio.to_thread(worker.claim, ["standard"], "ordinary", 0, Phases())
+                assert picked.action is not None and picked.action["theory"] == "pkg:running"
+                action = asyncio.create_task(asyncio.to_thread(
+                    run_one, worker, worker_args(tmp_path, server), releases(tmp_path, server),
+                    Protection(None, None), picked.action, Phases(), reaper=reaper,
+                ))
+                async with asyncio.timeout(12):
+                    while (await helpers.states(http, running))["running"] != "failed":
+                        await asyncio.sleep(0.01)
+                pid = int(Path(f"{logs[1]}.pid").read_text())
+                assert not runner.released(str(cache_dir / "action.lock"))
+
+                if restart:
+                    restarted = FleetCoordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+                    await restarted.record_startup()
+                    key = theory_key("pkg:repeat", None)
+                    restarted.locality_index.ran_on(observer.id, key)
+                    restarted.locality_index.remember_saver(observer.id, key)
+                    app = create_app(restarted, restarted.settings)
+                await helpers.submit_as(http, "first-edit", "repeat")
+                assert (await helpers.post_claim(http, check)).status_code == 204
+
+                unlock.touch()
+                await asyncio.wait_for(asyncio.shield(action), 5)
+                assert reaper.busy() and Path(f"/proc/{pid}").exists()
+                await asyncio.to_thread(worker.report, ["standard"], "ordinary")
+                response = await helpers.post_claim(http, check)
+                assert response.status_code == 200 and response.json()["last_host"]
+
+                await asyncio.to_thread(reaper.stop)
+                assert not Path(f"/proc/{pid}").exists()
+                assert (await helpers.complete(
+                    http, response.json()["attempt_token"], helpers.result("first-edit", "failed", "memory_refused"),
+                )).is_success
+                await helpers.submit_as(http, "second-edit", "repeat")
+                response = await helpers.post_claim(http, check)
+                assert response.status_code == 200 and response.json()["last_host"]
+        finally:
+            unlock.touch()
+            if action is not None:
+                await asyncio.gather(action, return_exceptions=True)
+            await asyncio.to_thread(reaper.stop)
+            worker.close()
+            endpoint.should_exit = True
+            await serving
 
 
 def test_bootstrap_spec_uses_second_node_when_primary_is_unreachable(tmp_path: Path, server: Server) -> None:

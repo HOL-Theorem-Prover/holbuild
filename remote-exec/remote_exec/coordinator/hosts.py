@@ -3,21 +3,22 @@
 from collections import Counter
 from collections.abc import Callable, Iterator, Set
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Literal, NamedTuple
 from uuid import UUID
 
-from remote_exec.formats import DISK_FLOOR, Result, WorkerKind
+from remote_exec.formats import DISK_FLOOR, POST_RESULT_SECONDS, PROCESS_STOP_GRACE_SECONDS, Result, WorkerKind
 from remote_exec.memory_shadow import MEMORY_FLOOR
 
 from .models import INFRA_FAILURES, MAX_LEASE_HOSTS, RAN_FAILURES, CheckWorkerStatus, HostReport, Quarantine
-from .records import RestoredLease, Room
+from .records import RecentRoomAttempt, RestoredLease, Room
 from .spans import TURNAROUND_SECONDS, FleetSpans
 
 HOST_REPORT_SECONDS = 120
 MAX_HOSTS = 1000
 QUARANTINE_FAILURES = 5
 PROBE_SECONDS = 60
+RESULT_ROOM_TTL = timedelta(seconds=POST_RESULT_SECONDS + PROCESS_STOP_GRACE_SECONDS)
 
 SaverUnavailable = Literal["target_down", "no_check_worker", "target_short", "target_full", "target_busy"]
 
@@ -39,6 +40,14 @@ class HostLease:
     kind: WorkerKind = "ordinary"
     expires_at: datetime | None = None
     room_active: bool = True
+
+
+@dataclass(frozen=True)
+class FinishingAction:
+    host: str
+    worker: str
+    kind: WorkerKind
+    expires_at: datetime
 
 
 @dataclass
@@ -66,6 +75,8 @@ class HostTracker:
         self.checks_above_base_per_32 = checks_above_base_per_32
         self.leases: dict[UUID, HostLease] = {}
         self.restored_leases: dict[UUID, RestoredLease] = {}
+        self.finishing: dict[tuple[str, str], FinishingAction] = {}
+        self.restored_bases_until: dict[str, datetime] = {}
         self.pending: dict[UUID, HostLease] = {}
         self.revoked: set[UUID] = set()
         self.activity: dict[tuple[str, str], WorkerActivity] = {}
@@ -133,8 +144,26 @@ class HostTracker:
             return True
         return False
 
-    def restore(self, leases: list[RestoredLease]) -> None:
+    def restore(self, leases: list[RestoredLease], recent: list[RecentRoomAttempt], now: datetime) -> None:
         self.restored_leases = {lease.attempt_token: lease for lease in leases}
+        busy = {(lease.host, lease.worker) for lease in leases}
+        for attempt in recent:
+            at = attempt.ended_at or attempt.leased_at
+            deadline = at + RESULT_ROOM_TTL
+            if attempt.kind == "check" and attempt.host_workers is not None and (
+                deadline > self.restored_bases_until.get(attempt.host, now)
+            ):
+                self.restored_bases_until[attempt.host] = deadline
+                self.host_bases[attempt.host] = attempt.host_workers
+            if (
+                attempt.ended_at is not None and deadline > now
+                and attempt.expired_at is None
+                and attempt.outcome not in ("declined", "memory_refused", "give_back", "unheld", "expired")
+                and (attempt.host, attempt.worker) not in busy
+            ):
+                self.finishing[attempt.host, attempt.worker] = FinishingAction(
+                    attempt.host, attempt.worker, attempt.kind or "ordinary", deadline,
+                )
         self.host_bases.update(
             (lease.host, lease.host_workers)
             for lease in leases if lease.kind == "check" and lease.host is not None and lease.host_workers is not None
@@ -150,11 +179,26 @@ class HostTracker:
     def mark_revoked(self, tokens: list[UUID]) -> None:
         self.revoked.update(token for token in tokens if token in self.leases or token in self.pending)
 
-    def end_room_observation(self, token: UUID) -> None:
+    def finish_room(self, token: UUID, now: datetime, *, spawned: bool) -> None:
+        # Completion is visible before a worker can release its action root.
+        lease = self.leases.get(token) or self.restored_leases.get(token) or self.pending.get(token)
+        if spawned and lease is not None and lease.host is not None:
+            self.finishing[lease.host, lease.worker] = FinishingAction(
+                lease.host, lease.worker, lease.kind or "ordinary", now + RESULT_ROOM_TTL,
+            )
         self.restored_leases.pop(token, None)
         for leases in (self.leases, self.pending):
             if (lease := leases.get(token)) is not None:
                 leases[token] = replace(lease, room_active=False)
+
+    def worker_idle(self, host: str, worker: str) -> bool:
+        return self.finishing.pop((host, worker), None) is not None
+
+    def expire_finishing(self, now: datetime) -> set[str]:
+        expired = {key for key, action in self.finishing.items() if action.expires_at <= now}
+        for key in expired:
+            del self.finishing[key]
+        return {host for host, _ in expired}
 
     def _room_leases(self, now: datetime) -> Iterator[HostLease | RestoredLease]:
         yield from (lease for lease in self.restored_leases.values() if lease.expires_at > now)
@@ -165,6 +209,10 @@ class HostTracker:
                 if lease.room_active and (lease.expires_at is None or lease.expires_at > now)
             )
 
+    def _active_children(self, now: datetime) -> Iterator[HostLease | RestoredLease | FinishingAction]:
+        yield from self._room_leases(now)
+        yield from (action for action in self.finishing.values() if action.expires_at > now)
+
     def _room_limit(self, host: str, kind: WorkerKind) -> int | None:
         base = self.host_bases.get(host)
         if base is None or kind == "ordinary":
@@ -174,28 +222,30 @@ class HostTracker:
     def hosts_at_base(self, now: datetime) -> set[str]:
         if not self.host_bases:
             return set()
-        counts = Counter(lease.host for lease in self._room_leases(now))
+        counts = Counter(lease.host for lease in self._active_children(now))
         return {host for host, base in self.host_bases.items() if counts[host] >= base}
 
     def has_room(self, host: str, kind: WorkerKind, now: datetime) -> bool:
         limit = self._room_limit(host, kind)
-        return limit is None or sum(lease.host == host for lease in self._room_leases(now)) < limit
+        return limit is None or sum(lease.host == host for lease in self._active_children(now)) < limit
 
     def admit(
         self, token: UUID, grant: HostLease, now: datetime,
     ) -> RoomAdmission:
         host = grant.host
         limit = self._room_limit(host, grant.kind)
+        if limit is not None:
+            local = [lease for lease in self._active_children(now) if lease.host == host]
+            if len(local) >= limit:
+                return RoomAdmission(False)
+            self.pending[token] = grant
+            checks = sum(lease.kind == "check" for lease in local)
+            return RoomAdmission(True, Room(self.host_bases[host], len(local) - checks, checks, limit))
         active = list(self._room_leases(now))
-        local = [lease for lease in active if lease.host == host]
-        if limit is not None and len(local) >= limit:
-            return RoomAdmission(False)
         self.pending[token] = grant
         if any(lease.host is None for lease in active):
             return RoomAdmission(True)
-        if limit is not None:
-            checks = sum(lease.kind == "check" for lease in local)
-            return RoomAdmission(True, Room(self.host_bases[host], len(local) - checks, checks, limit))
+        local = [lease for lease in active if lease.host == host]
         workers = self.workers.get(host, {}).keys() | {grant.worker}
         workers.update(lease.worker for lease in local if lease.kind == "ordinary")
         children = sum(lease.saver != host for lease in local)
@@ -209,7 +259,7 @@ class HostTracker:
             return "no_check_worker"
         if not self.has_memory_reading(host, now):
             return "target_short"
-        active = [lease.worker for lease in self._room_leases(now) if lease.host == host]
+        active = [lease.worker for lease in self._active_children(now) if lease.host == host]
         limit = self._room_limit(host, "check")
         if limit is not None and len(active) >= limit:
             return "target_full"
@@ -364,9 +414,11 @@ class HostTracker:
                     sightings[host] = fresh
                 else:
                     del sightings[host]
-        restored = {lease.host for lease in self.restored_leases.values() if lease.kind == "check" and lease.expires_at > now}
+        active = {lease.host for lease in self._active_children(now) if lease.kind == "check"}
+        self.restored_bases_until = {host: until for host, until in self.restored_bases_until.items() if until > now}
         self.host_bases = {
-            host: base for host, base in self.host_bases.items() if host in self.check_workers or host in restored
+            host: base for host, base in self.host_bases.items()
+            if host in self.check_workers or host in active or host in self.restored_bases_until
         }
         self.reports = {
             host: (at, report)

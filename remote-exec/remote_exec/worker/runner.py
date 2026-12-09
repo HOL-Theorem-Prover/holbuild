@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from remote_exec.formats import DISK_FLOOR, INLINE_HEX, InlineBlob, sanitize_detail
+from remote_exec.formats import DISK_FLOOR, INLINE_HEX, POST_RESULT_SECONDS, InlineBlob, sanitize_detail
 from remote_exec.memory_shadow import StartSample
 
 from . import lifecycle, telemetry
@@ -51,7 +51,6 @@ DISK_POLL_SECONDS = 10
 ANON_HEADROOM_MIB = 12288
 CHECKPOINT_PUBLISH_SECONDS = 15
 DRAIN_CHECKPOINT_PUBLISH_SECONDS = 8
-POST_RESULT_SECONDS = 120.0
 POLL_SECONDS = 0.1
 # Jitter keeps workers from retrying in step during a coordinator outage.
 HEARTBEAT_RETRY_SECONDS = 5.0
