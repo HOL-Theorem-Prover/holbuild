@@ -289,16 +289,16 @@ fun run_theory_action_checkpoints check_cancelled retrying observe_child early_f
                                  tc root checkpoint_root base_context (action : Base.theory_action) sources
       {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics} =
   let
-    fun run retries_left =
-      TheoryActions.run_theory_action check_cancelled observe_child early_failure speculative_log cache_allowed policy
+    fun run_attempt failure policy =
+      TheoryActions.run_theory_action check_cancelled observe_child failure speculative_log cache_allowed policy
         tc root checkpoint_root base_context action sources
-                        boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics
+        boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics
+    fun run retries_left =
+      run_attempt early_failure policy
       handle Base.RetryInvalidCheckpoint =>
         if not (ProofSetup.checkpoint_saves_enabled policy) then
           (retrying ();
-           TheoryActions.run_theory_action check_cancelled observe_child NONE speculative_log cache_allowed (ProofSetup.without_checkpoints policy) tc root
-                            checkpoint_root base_context action sources
-                            boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics)
+           run_attempt NONE (ProofSetup.without_checkpoints policy))
         else if retries_left <= 0 then raise Base.RetryInvalidCheckpoint
         else (retrying (); run (retries_left - 1))
   in
