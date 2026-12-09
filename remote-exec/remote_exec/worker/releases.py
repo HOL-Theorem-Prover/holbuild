@@ -43,6 +43,10 @@ class CacheUnavailable(RuntimeError):
     """The remote cache gave no answer, 429, 5xx or a transfer cut short, as while it restarts."""
 
 
+class MissingSpec(RuntimeError):
+    """Every remote cache returned 404 for the action spec."""
+
+
 def exec_action_env(*, version: str, discovery_config: str | None = None) -> dict[str, str]:
     # Keep the worker's coordinator token out of build environments.
     env = {
@@ -109,7 +113,7 @@ class Releases:
         if spec is None:
             compressed = self._fetch_spec(spec_sha256, f"ac/{blob_key(spec_sha256)}", blob_key(spec_sha256))
             if compressed is None:
-                raise RuntimeError(f"spec {spec_sha256} is missing from the remote cache: HTTP 404")
+                raise MissingSpec(f"spec {spec_sha256} is missing from the remote cache: HTTP 404")
             # zstd checks the frame's checksum; exec-action checks the spec's digest.
             decoded = subprocess.run(["zstd", "-dcq"], input=compressed, check=False, capture_output=True)
             if decoded.returncode != 0:

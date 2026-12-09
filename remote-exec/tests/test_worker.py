@@ -27,7 +27,7 @@ from remote_exec.worker import cli, client, lifecycle, runner
 from remote_exec.worker.cli import parse_args
 from remote_exec.worker.client import ClaimResult, Coordinator
 from remote_exec.worker.protection import Protection
-from remote_exec.worker.releases import SOLVER_ENV, CacheUnavailable, Releases, Unreleased, exec_action_env
+from remote_exec.worker.releases import SOLVER_ENV, CacheUnavailable, MissingSpec, Releases, Unreleased, exec_action_env
 from remote_exec.worker.runner import DRAINING, exec_action_command, failed_record, run_one
 from remote_exec.worker import telemetry as telemetry_module
 from remote_exec.worker.telemetry import HostTelemetry, Phases, free_bytes, runs_hol
@@ -1946,7 +1946,11 @@ def test_action_whose_spec_the_cache_lost_is_reported_for_a_counted_retry(
     with pytest.raises(RuntimeError, match="404"):
         run_default_action(tmp_path, server)
 
-    assert server.completed == [failed_record(SPEC, "internal")]
+    [record] = server.completed
+    result = parse_result(record)
+    assert (result.failure, result.log_sha256) == ("internal", None)
+    assert result.detail is not None
+    assert SPEC in result.detail and "HTTP 404" in result.detail
     assert not logs[1].exists()
 
 
@@ -2360,9 +2364,17 @@ def test_bootstrap_spec_falls_back_before_parsing(
     assert asked == [f"{node}/cas/{SPEC}" for node in ranked_nodes(nodes, SPEC)]
 
 
-@pytest.mark.parametrize("statuses", [(503, 404), (404, 503), (404, 404), (503, 429), (404, 403), (403,)])
+@pytest.mark.parametrize(("statuses", "error", "message"), [
+    ((503, 404), CacheUnavailable, "HTTP 503"),
+    ((404, 503), CacheUnavailable, "HTTP 503"),
+    ((404, 404), MissingSpec, "HTTP 404"),
+    ((503, 429), CacheUnavailable, "HTTP 429|HTTP 503"),
+    ((404, 403), RuntimeError, "HTTP 403"),
+    ((403,), RuntimeError, "HTTP 403"),
+])
 def test_bootstrap_spec_distinguishes_miss_from_outage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statuses: tuple[int, ...]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statuses: tuple[int, ...],
+    error: type[RuntimeError], message: str,
 ) -> None:
     asked: list[str] = []
 
@@ -2375,8 +2387,6 @@ def test_bootstrap_spec_distinguishes_miss_from_outage(
     monkeypatch.setattr(subprocess, "run", fetch)
     ring = Releases(str(tmp_path), "unused", "http://one.test,http://two.test", None)
     # A spec must be there: a node that fails leaves it unavailable, even beside a 404.
-    error = RuntimeError if 403 in statuses or statuses == (404, 404) else CacheUnavailable
-    message = "HTTP 403" if 403 in statuses else "HTTP 404" if error is RuntimeError else "HTTP 429|HTTP 503"
     with pytest.raises(error, match=message) as caught:
         ring.read_spec(SPEC)
     assert type(caught.value) is error
