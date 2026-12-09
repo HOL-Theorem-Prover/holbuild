@@ -15,7 +15,7 @@ import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -33,7 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_en
 
 from remote_exec.coordinator import RESUME_KINDS, Coordinator
 from remote_exec.coordinator import records as r
-from remote_exec.coordinator.export import ActionEventRow, AttemptRow, export_attempts
+from remote_exec.coordinator.export import ActionEventRow, AttemptRow, BatchRow, export_attempts
 from remote_exec.coordinator.models import Claim, HostReport
 from remote_exec.formats import Missing, Result, WorkerKind
 from remote_exec.memory_shadow import DEFAULT_CHARGE_MIB, STARTUP_SECONDS, start_memory_decision
@@ -103,6 +103,7 @@ class RoomTime:
 class ReplayResult:
     rows: list[AttemptRow]
     events: list[ActionEventRow]
+    batch_ends: dict[UUID, datetime | None]
     room: dict[str, dict[int, RoomTime]]
     refusals: Counter[str]
     unobserved: int
@@ -149,6 +150,7 @@ class Replay:
             base_url="http://cache.test",
             transport=httpx.MockTransport(self.fake_cache.handle),
         )
+        self.quarantine_sleeps: set[asyncio.Task] = set()
         self.coordinator = self._coordinator()
         self.attempts = AttemptPlan(day)
         self.workers: dict[str, Worker] = {}
@@ -173,10 +175,20 @@ class Replay:
         )
         c = Coordinator(self.engine, self.cache, settings)
         c.clock = lambda: self.now
+        c.quarantine_pause = self._quarantine_pause
         c.check_turnaround_seconds = self.arm.turnaround
         c.first_check_seconds = self.arm.first
         c.first_checks_all_kept = self.arm.all_kept
         return c
+
+    async def _quarantine_pause(self, delay: float) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        self.quarantine_sleeps.add(task)
+        try:
+            await asyncio.sleep(delay)
+        finally:
+            self.quarantine_sleeps.remove(task)
 
     def _clock_sql(self, _conn, _cursor, statement, parameters, _context, executemany):
         if not SQL_CLOCK.search(statement):
@@ -202,13 +214,15 @@ class Replay:
                 await self._drive(loop, origin)
                 await self._stop_polling()
                 await self.coordinator.flush_spans(stopping=True)
-            rows, events = [], []
+            rows, events, batch_ends = [], [], {}
             async for row in export_attempts(self.engine, self.day.since, self.day.until):
                 if isinstance(row, AttemptRow) and row.type == "attempt":
                     rows.append(row)
                 elif isinstance(row, ActionEventRow):
                     events.append(row)
-            return ReplayResult(rows, events, self.room, self.refusals, self.unobserved)
+                elif isinstance(row, BatchRow):
+                    batch_ends[row.id] = row.ended_at
+            return ReplayResult(rows, events, batch_ends, self.room, self.refusals, self.unobserved)
         finally:
             await self._stop_polling()
             sa.event.remove(self.engine.sync_engine, "before_cursor_execute", self._clock_sql)
@@ -241,18 +255,7 @@ class Replay:
                     self.fake_cache.keys.discard(key)
             elif last_built is None or last_built <= start:
                 self.at(evicted, lambda key=key: self._evict(key))
-        saves = [
-            (at, row.host, row.locality_key)
-            for row in self.day.seeds + self.day.attempts
-            if row.host is not None
-            and row.locality_key is not None
-            and row.saved
-            and (at := row.published_at or row.ended_at) is not None
-            and at <= start
-            and row.published_ok is not False
-        ]
-        for saved_at, host, locality_key in sorted(set(saves)):
-            self._remember(saved_at, host, locality_key)
+        self._restore_saves(start)
         await self.coordinator.record_startup()
         for batch in self.day.batches.values():
             if batch.row.created_at > start:
@@ -274,6 +277,28 @@ class Replay:
         if self.arm.restart:
             at = start.replace(hour=17, minute=30, second=0, microsecond=0)
             self.at(at if at >= start else at + timedelta(days=1), self._restart)
+
+    def _restore_saves(self, start: datetime) -> None:
+        saves = {row.attempt_token: row for row in self.day.seeds + self.day.attempts if row.saved}
+        latest: dict[str, AttemptRow] = {}
+        for row in sorted(saves.values(), key=lambda row: (row.ended_at or start, row.attempt_token)):
+            end, host, key = row.ended_at, row.host, row.locality_key
+            if end is None or end > start or host is None or key is None:
+                continue
+            self.coordinator.locality_index.remember_saver(host, key)
+            latest[key] = row
+            if row.published_at is not None and row.published_at > start:
+                self.at(row.published_at, lambda row=row, host=host: self._publish(row.attempt_token, row, host))
+            elif row.published_ok is not False:
+                self.saved.append((row.published_at or end, host, key))
+        for key, row in latest.items():
+            if row.published_at is not None and row.published_at > start:
+                self.coordinator._register_publication(
+                    key,
+                    row.host,
+                    row.attempt_token,
+                    elapsed=(start - row.ended_at).total_seconds(),
+                )
 
     async def _restore_queue(self) -> None:
         queue = rebuild(self.day.rows, self.now)
@@ -603,7 +628,7 @@ class Replay:
                         worker.next_poll = worker.polled_at + CLAIM_RETRY
                         self.at(worker.next_poll, self._repoll)
                     active = True
-                elif worker.name not in parked:
+                elif worker.name not in parked and task not in self.quarantine_sleeps:
                     active = True
             if active:
                 self._poll()
@@ -659,6 +684,8 @@ class Replay:
         if expiry is not None:
             async with self.engine.begin() as conn:
                 await conn.execute(r.leases.update().where(r.lease_token == claim.attempt_token).values(expires_at=end))
+            placement = self.coordinator.hosts.leases[claim.attempt_token]
+            self.coordinator.hosts.leases[claim.attempt_token] = replace(placement, expires_at=end)
         else:
             self.at(self.now + 40 * SECOND, lambda: self._heartbeat(worker, claim))
         self.at(end, lambda: self._finish(worker, claim, row, resume))
@@ -719,15 +746,15 @@ class Replay:
         accepted = await self.coordinator.complete(claim.attempt_token, report, arrived=self.now)
         if accepted and published:
             delay = max(timedelta(0), (row.published_at or row.ended_at or self.now) - (row.ended_at or self.now))
-            self.at(self.now + delay, lambda: self._publish(claim, row, worker.host))
+            self.at(self.now + delay, lambda: self._publish(claim.attempt_token, row, worker.host))
         elif accepted and row.saved and row.locality_key and worker.host:
             self.saved.append((self.now, worker.host, row.locality_key))
         if worker.state == "waiting":
             self._sight(worker)
         self._poll()
 
-    async def _publish(self, claim: Claim, row: AttemptRow, host: str) -> None:
-        await self.coordinator.published(claim.attempt_token, bool(row.published_ok))
+    async def _publish(self, token: UUID, row: AttemptRow, host: str) -> None:
+        await self.coordinator.published(token, bool(row.published_ok))
         if row.published_ok and row.locality_key and host:
             self.saved.append((self.now, host, row.locality_key))
 
@@ -764,10 +791,6 @@ class Replay:
         for timer in self.coordinator.check_timers.values():
             timer.cancel()
         await self.coordinator.released()
-
-    def _remember(self, at: datetime, host: str, key: str) -> None:
-        self.coordinator.locality_index.remember_saver(host, key)
-        self.saved.append((at, host, key))
 
     async def _restart(self) -> None:
         await self._stop_polling()
@@ -844,7 +867,7 @@ async def _main() -> None:
             taken_host=taken_host,
             taken_at=datetime.fromisoformat(taken_at).astimezone(UTC) if taken_at else None,
         ).run()
-    data = report(day, result.rows, result.events)
+    data = report(day, result.rows, result.events, batch_ends=result.batch_ends)
     args.output.write_text(
         json.dumps(
             {

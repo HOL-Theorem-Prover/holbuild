@@ -70,7 +70,7 @@ class RunningHosts:
         intervals: defaultdict[str, list[tuple[datetime, datetime]]] = defaultdict(list)
         for row in rows:
             if row.host is not None and row.outcome not in {"memory_refused", "declined", "give_back"}:
-                intervals[row.host].append((row.leased_at, row.ended_at or until))
+                intervals[row.host].append((row.leased_at, row.expired_at or row.ended_at or until))
         self.intervals: dict[str, list[tuple[datetime, datetime]]] = {}
         for host, leases in intervals.items():
             merged: list[tuple[datetime, datetime]] = []

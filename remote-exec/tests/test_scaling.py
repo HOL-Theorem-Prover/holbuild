@@ -1247,6 +1247,32 @@ async def test_pending_upload_extends_a_check_hold_and_records_the_wait(
         await asyncio.gather(away, return_exceptions=True)
 
 
+async def test_an_upload_can_hold_a_recheck_released_for_room(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    since = coordinator.clock()
+    await save_repeat(http, cache)
+    home = asdict(make_host_report("home"))
+    away = asdict(make_host_report("away"))
+    await submit_as(http, "upload-source", "repeat")
+    source = await claim(http, worker="home-ordinary", host=home)
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=1)
+    await submit_as(http, "edit", "repeat")
+    (route,) = coordinator.check_routes.values()
+    assert route.released == "target_full"
+
+    record = result("upload-source", "failed", "proof", checkpoint_target="true", publication="pending")
+    token = source["attempt_token"]
+    assert (await complete(http, token, record)).is_success
+    assert await claim(http, worker="away", host=away) is None
+
+    await published(http, token)
+    edit = await claim(http, worker="away", host=away)
+    assert edit["theory"] == "pkg:repeat"
+    assert (await coordinator.queue()).locality.pending_held == 1
+    assert (await coordinator.check_summary(since, coordinator.clock())).dispatch["target_full"] == 1
+
+
 async def test_running_checks_and_restart_leave_the_ordinary_fleet_view_unchanged(
     coordinator: Coordinator, cache: FakeCache, tmp_path: Path,
 ) -> None:

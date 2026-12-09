@@ -61,9 +61,17 @@ def windows(since: datetime, until: datetime):
     }
 
 
-def report(day: Day, rows: list[AttemptRow], events: list[ActionEventRow] | None = None) -> dict[str, dict]:
+def report(
+    day: Day,
+    rows: list[AttemptRow],
+    events: list[ActionEventRow] | None = None,
+    *,
+    batch_ends: dict[UUID, datetime | None] | None = None,
+) -> dict[str, dict]:
     if events is None:
         events = [row for row in day.rows if isinstance(row, ActionEventRow)]
+    if batch_ends is None:
+        batch_ends = {key: batch.row.ended_at for key, batch in day.batches.items()}
     working = RunningHosts(rows, day.until)
     peers = [
         row for row in events if row.kind == "finished_by_peer" and day.batches[row.batch_id].row.check_mark is not None
@@ -101,7 +109,15 @@ def report(day: Day, rows: list[AttemptRow], events: list[ActionEventRow] | None
                 and peer.at <= end
                 and not any(row.leased_at <= end for row in attempts.get(peer.batch_id, ()))
                 for peer in peers
-            )
+            ),
+            end_to_end=[
+                (ended - submitted.created_at).total_seconds()
+                for key, ended in batch_ends.items()
+                if ended is not None
+                and ended <= end
+                and (submitted := day.batches[key].row).check_mark is not None
+                and start <= submitted.created_at < end
+            ],
         )
         for batch, batch_attempts in attempts.items():
             submitted = day.batches[batch].row
@@ -116,7 +132,11 @@ def report(day: Day, rows: list[AttemptRow], events: list[ActionEventRow] | None
             metrics.check_worker_resumes.update(
                 row.resume_kind or "none"
                 for row in visible
-                if row.kind == "check" and row.ended_at is not None and row.ended_at <= end
+                if row.kind == "check"
+                and row.ended_at is not None
+                and row.ended_at <= end
+                and row.outcome is not None
+                and row.outcome not in RESULTLESS
             )
             if not visible:
                 continue
@@ -142,8 +162,6 @@ def report(day: Day, rows: list[AttemptRow], events: list[ActionEventRow] | None
                 publications.get((judged.locality_key, judged.host), ()),
                 end,
             )
-            if judged.ended_at is not None and judged.ended_at <= end:
-                metrics.end_to_end.append((judged.ended_at - submitted.created_at).total_seconds())
         result[name] = metrics.json()
     return result
 
