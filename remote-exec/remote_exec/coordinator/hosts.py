@@ -124,7 +124,7 @@ class HostTracker:
         return (lease for lease in self.leases.values() if lease.kind == "ordinary")
 
     def ordinary_workers(self, host: str) -> Iterator[tuple[str, WorkerSighting]]:
-        return ((name, worker) for name, worker in self.workers.get(host, {}).items() if not worker.draining)
+        return iter(self.workers.get(host, {}).items())
 
     def probe_due(self, host_id: str, now: datetime) -> bool:
         probe = self.probe_at.get(host_id)
@@ -149,8 +149,6 @@ class HostTracker:
 
     def mark_revoked(self, tokens: list[UUID]) -> None:
         self.revoked.update(token for token in tokens if token in self.leases or token in self.pending)
-        for token in tokens:
-            self.restored_leases.pop(token, None)
 
     def end_room_observation(self, token: UUID) -> None:
         self.restored_leases.pop(token, None)
@@ -159,12 +157,13 @@ class HostTracker:
                 leases[token] = replace(lease, room_active=False)
 
     def _room_leases(self, now: datetime) -> Iterator[HostLease | RestoredLease]:
-        yield from (lease for lease in self.live_leases(now) if lease.room_active)
         yield from (lease for lease in self.restored_leases.values() if lease.expires_at > now)
-        yield from (
-            lease for key, lease in self.pending.items()
-            if key not in self.revoked and lease.room_active and (lease.expires_at is None or lease.expires_at > now)
-        )
+        # Revocation frees the key, but its worker can still be stopping the child.
+        for leases in (self.leases, self.pending):
+            yield from (
+                lease for lease in leases.values()
+                if lease.room_active and (lease.expires_at is None or lease.expires_at > now)
+            )
 
     def _room_limit(self, host: str, kind: WorkerKind) -> int | None:
         base = self.host_bases.get(host)
@@ -265,17 +264,21 @@ class HostTracker:
             state = "quarantined" if self.quarantine(host, lambda: now) is not None else None
             self.spans.observe(host, None, None, rank, state, now)
 
-    def _active(self, host: str, worker: str, now: datetime) -> bool:
+    def _active(self, host: str, worker: str, now: datetime, *, consult_drain: bool = True) -> bool:
         activity = self.activity.get((host, worker))
-        return activity is not None and not activity.draining and (
+        return activity is not None and (not consult_drain or not activity.draining) and (
             activity.claims > 0 or (now - activity.at).total_seconds() <= TURNAROUND_SECONDS
         )
 
     def observed_up(self, host: str, now: datetime, *, kind: WorkerKind = "ordinary") -> bool:
+        consult_drain = kind == "check"
         return self.quarantine(host, lambda: now, kind=kind) is None and (
-            any(lease.host == host and not self.draining(host, lease.worker) for lease in self._room_leases(now))
+            any(
+                lease.host == host and (not consult_drain or not self.draining(host, lease.worker))
+                for lease in self._room_leases(now)
+            )
             or any(
-                self._active(host, worker, now)
+                self._active(host, worker, now, consult_drain=consult_drain)
                 for workers in (self.workers, self.check_workers)
                 for worker in workers.get(host, {})
             )

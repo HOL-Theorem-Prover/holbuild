@@ -30,6 +30,7 @@ class CheckRouting:
     unavailable: SaverUnavailable | None = None
     hosts: frozenset[str] = frozenset()
     until: datetime | None = None
+    publication: bool = False
 
     def offers(self, host: str | None, kind: WorkerKind) -> bool:
         if kind == "check":
@@ -52,6 +53,7 @@ class Holds:
     def __init__(self) -> None:
         self.builds: dict[tuple[UUID, str], Hold] = {}
         self.checks: dict[tuple[UUID, str], ReadyCheck] = {}
+        self.pending_checks: dict[tuple[UUID, str], datetime] = {}
         self.refusing_hosts: dict[tuple[UUID, str], str] = {}
         # The builds held for a pending publication during their current hold, counted once leased.
         self.extended: set[tuple[UUID, str]] = set()
@@ -82,7 +84,7 @@ class Holds:
                 now + timedelta(seconds=pending.deadline - tick),
             )
             if until > now:
-                return CheckRouting(saver, refused, unavailable, frozenset({saver}), until)
+                return CheckRouting(saver, refused, unavailable, frozenset({saver}), until, publication=True)
         if unavailable is not None:
             return route
         return self._check_hold(check, frozenset({saver}), now, turnaround_seconds, route)
@@ -97,14 +99,17 @@ class Holds:
                 return CheckRouting(route.saver, route.refusing_host, route.unavailable, hosts, until)
         return route
 
-    def track_check(self, check: ReadyCheck) -> None:
+    def track_check(self, check: ReadyCheck, *, publication: bool = False) -> None:
         current = self.checks.get(check.key)
         if current is None or current.at is None or (check.at is not None and check.at >= current.at):
             self.checks[check.key] = check
+            if publication and check.at is not None:
+                self.pending_checks[check.key] = check.at
 
-    def check_leased(self, check: ReadyCheck) -> None:
+    def check_leased(self, check: ReadyCheck) -> datetime | None:
         self.checks.pop(check.key, None)
         self.refusing_hosts.pop(check.key, None)
+        return self.pending_checks.pop(check.key, None)
 
     def update(
         self, head: tuple[UUID, str], theory: str, now: float, pending: Publication | None

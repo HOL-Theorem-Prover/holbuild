@@ -2,6 +2,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
+import pytest
 import sqlalchemy as sa
 from replay_checks import Arm, Replay, replay_database
 from replay_day import AttemptPlan, Day
@@ -41,6 +42,44 @@ async def test_replay_starts_with_an_ordinary_child_already_running(remote_exec_
     assert repeat.host == "home"
     assert repeat.kind == "check"
     assert repeat.leased_at == START + timedelta(seconds=5)
+
+
+@pytest.mark.parametrize("start_after_expiry", [False, True])
+async def test_replay_releases_an_expired_lease_at_its_deadline(remote_exec_engine, start_after_expiry: bool) -> None:
+    initial = Day.load(FIXTURE, START, START + timedelta(seconds=30))
+    running = initial.attempts[1]
+    deadline = START + timedelta(seconds=4, milliseconds=250)
+    expired = running.model_copy(
+        update={
+            "expired_at": deadline,
+            "ended_at": START + timedelta(seconds=5),
+            "outcome": "expired",
+            "left_state": "waiting",
+        }
+    )
+    retried = running.model_copy(
+        update={
+            "attempt_token": UUID(int=801),
+            "leased_at": START + timedelta(seconds=5),
+        }
+    )
+    since = deadline + timedelta(milliseconds=100) if start_after_expiry else START
+    day = Day([row for row in initial.rows if row is not running] + [expired, retried], since, initial.until)
+    async with replay_database(remote_exec_engine.url.render_as_string(hide_password=False)) as engine:
+        replay = Replay(engine, day, Arm(restart=False))
+        await replay.run()
+        async with engine.connect() as conn:
+            released = await conn.scalar(sa.select(records.release_at).where(records.release_batch == running.batch_id))
+        assert released == deadline
+
+
+def test_replay_reports_the_day_and_the_busy_window_as_of_their_own_end() -> None:
+    initial = Day.load(FIXTURE, START, START + timedelta(hours=4))
+    repeat = initial.attempts[2]
+    late = repeat.model_copy(update={"ended_at": START + timedelta(hours=3, minutes=5)})
+    metrics = report(initial, [late if row is repeat else row for row in initial.attempts])
+    assert metrics["whole_day"]["rechecks"] == 1
+    assert metrics["15_to_19_utc"]["rechecks"] == 0
 
 
 async def test_replay_restarts_checks_when_ordinary_workers_return(remote_exec_engine) -> None:

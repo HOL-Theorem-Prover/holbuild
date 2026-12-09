@@ -425,6 +425,13 @@ STATEMENTS = [
     Statement(sql.KEY_LEASED, lambda f: {"key": f.arrival.keys("ready")[0], "spec": "s"}, 2_100),
     # A leased key, whose lease's action is read for its spec.
     Statement(sql.KEY_LEASED, lambda f: {"key": f.arrival.keys("running")[0], "spec": "s"}, 2_100),
+    Statement(
+        sql.CHECK_KEY_STATE,
+        lambda f: {
+            "key": f.arrival.keys("running")[0], "spec": "s", "batch_id": f.follower, "ready_at": now(),
+        },
+        4_300,
+    ),
     Statement(sql.AHEAD_CANDIDATES, lambda f: {"depth": 2, "outlined": f.outlined()}, 120_000),
     Statement(sql.AHEAD_CANDIDATES, lambda f: {"depth": 2, "outlined": f.outlined_plain()}, 120_000),
     Statement(

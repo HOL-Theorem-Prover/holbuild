@@ -117,6 +117,14 @@ LEASED_SPECS = (
     "AND la.input_key = l.input_key) FROM leases l WHERE l.expires_at > now())"
 )
 
+_leased_spec = (
+    sa.select(r.action_spec)
+    .where(r.action_batch == r.lease_batch, r.action_key == r.lease_key)
+    .correlate(r.leases)
+    .scalar_subquery()
+)
+
+
 def claimable_time(
     ready: sa.ColumnElement[datetime], batch: sa.ColumnElement[UUID],
     key: sa.ColumnElement[str], spec: sa.ColumnElement[str],
@@ -126,16 +134,10 @@ def claimable_time(
         .where(r.release_key == key, r.release_spec == spec, r.release_batch != batch)
         .scalar_subquery()
     )
-    peer_spec = (
-        sa.select(r.action_spec)
-        .where(r.action_batch == r.lease_batch, r.action_key == r.lease_key)
-        .correlate(r.leases)
-        .scalar_subquery()
-    )
     expired = (
         sa.select(sa.func.max(r.lease_expiry))
         .where(
-            r.lease_key == key, r.lease_batch != batch, r.lease_expiry <= sa.func.now(), peer_spec == spec,
+            r.lease_key == key, r.lease_batch != batch, r.lease_expiry <= sa.func.now(), _leased_spec == spec,
         )
         .scalar_subquery()
     )
@@ -276,9 +278,16 @@ READY_BUILD = sa.text(
 # that tried several keys can't deadlock; a lock of one 64-bit key never matches run admission's lock of two 32-bit
 # ones.
 LOCK_KEY = sa.text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key || ':' || :spec, 0))")
-KEY_LEASED = sa.text(
-    "SELECT EXISTS (SELECT 1 FROM leases l WHERE l.input_key = :key AND l.expires_at > now() "
-    "AND (SELECT a.spec_sha256 FROM actions a WHERE a.batch_id = l.batch_id AND a.input_key = l.input_key) = :spec)"
+_key = sa.bindparam("key", type_=r.string)
+_spec = sa.bindparam("spec", type_=r.string)
+_key_leased = sa.exists(
+    sa.select(1).where(r.lease_key == _key, r.lease_expiry > sa.func.now(), _leased_spec == _spec)
+)
+KEY_LEASED = sa.select(_key_leased)
+CHECK_KEY_STATE = sa.select(
+    _key_leased.label("leased"),
+    claimable_time(sa.bindparam("ready_at", type_=r.ts), sa.bindparam("batch_id", type_=r.uuid), _key, _spec)
+    .label("claimable_at"),
 )
 
 # Loading ahead: in a batch with an ``ahead_cap``, a waiting build action may be claimed before its parents are done
