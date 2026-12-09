@@ -8,8 +8,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-cleanup() { rm -rf "$tmpdir"; }
-trap cleanup EXIT
+trap 'cleanup_temp_dir "$tmpdir"' EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
@@ -488,7 +487,9 @@ Proof
   simp[]
 QED
 
-Theorem ill_typed:
+Theorem
+  (* The name follows the keyword (* and a nested comment *). *)
+  ill_typed:
   (0:num) = T
 Proof
   simp[]
@@ -522,11 +523,12 @@ failure = event['failure']
 assert event['target'] == 'StatementTypeErrorTheory' and failure['kind'] == 'type_error', event
 message, = [e['message'] for e in events if e['event'] == 'error']
 assert 'Q.store_thm_at' in message and 'Preterm.type-analysis' in message, message
-if location:
+if len(location) == 2:
     theorem, line = location
-    assert (failure['theorem'], failure['source_line']) == (theorem, int(line)), event
+    assert (failure.get('theorem'), failure.get('source_line')) == (theorem, int(line)), message
 else:
-    assert 'at frag 0' in message, message
+    expected_location, = location
+    assert expected_location in message, message
     assert 'theorem' not in failure and 'source_line' not in failure, event
 PY
 }
@@ -545,11 +547,38 @@ require_grep 'source: .*StatementTypeErrorScript.sml:9$' "$tmpdir/statement-pars
 require_grep 'at Absyn.Absyn:' "$tmpdir/statement-parse.log"
 
 # A quotation constructed from a string has no source line.
-sed -i '/^Theorem ill_typed:/,$d' "$project/src/StatementTypeErrorScript.sml"
+sed -i '/^Theorem$/,$d' "$project/src/StatementTypeErrorScript.sml"
 cat >> "$project/src/StatementTypeErrorScript.sml" <<'SML'
 val _ = Q.store_thm_at DB.Unknown ("from_string", [QUOTE "(0:num) = T"], simp[]) (Context.snapshot ());
 SML
-check_statement_type_error no-statement-location
+check_statement_type_error no-statement-location 'at frag 0'
+
+cat > "$project/src/ForeignQuote.sml" <<'SML'
+structure ForeignQuote = struct
+open HolKernel;
+(* Keep the quotation on the same line as the unrelated statement.
+   The names and coordinates agree, while the declared file differs. *)
+
+
+val foreign = `(0:num) = T`;
+end
+SML
+cat > "$project/src/StatementTypeErrorScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "StatementTypeError";
+val _ = Q.store_thm_at (DB_dtype.mkloc ("ForeignQuote.sml", 6, true))
+  ("unrelated", ForeignQuote.foreign, simp[]) (Context.snapshot ());
+
+Theorem unrelated:
+  T /\ T /\ T /\ T /\ T /\ T /\ T /\ T /\ T /\ T
+Proof
+  simp[]
+QED
+SML
+check_statement_type_error foreign-statement-location 'line 7, character'
+replace_once "$project/src/StatementTypeErrorScript.sml" '"ForeignQuote.sml", 6' \
+  '"$(json-output)/src/StatementTypeErrorScript.sml", 7'
+check_statement_type_error wrong-statement-line 'line 7, character'
 
 cat > "$project/src/InterruptedStatementScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
@@ -566,13 +595,14 @@ Proof
 QED
 SML
 check_interrupted_statement() {
-  local name=$1
-  if (cd "$project" && "$HOLBUILD_BIN" --json build InterruptedStatementTheory) \
+  local name=$1 exit_kind=$2
+  shift 2
+  if (cd "$project" && "$HOLBUILD_BIN" --json build --retain-debug-artifacts InterruptedStatementTheory) \
       > "$tmpdir/$name.stdout" 2> "$tmpdir/$name.stderr"; then
     echo "expected $name build to fail" >&2
     exit 1
   fi
-  python3 - "$tmpdir/$name.stdout" "$name" <<'PY'
+  python3 - "$tmpdir/$name.stdout" "$exit_kind" "$@" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -580,12 +610,29 @@ from pathlib import Path
 events = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()]
 message, = [e['message'] for e in events if e['event'] == 'error']
 assert 'Q.store_thm_at' in message and 'Preterm.type-analysis' in message, message
-assert ('HOL was killed by signal' in message) == (sys.argv[2] == 'statement-signal'), message
-failure, = [e['failure'] for e in events if e['event'] == 'node_failed']
+assert ('HOL was killed by signal' in message) == (sys.argv[2] == 'signal'), message
+event, = [e for e in events if e['event'] == 'node_failed']
+failure = event['failure']
 assert 'theorem' not in failure and 'source_line' not in failure, failure
+log = Path(event['debug_artifacts']['log']).read_text()
+marked = 'holbuild terminal theorem statement error: ' in log
+assert marked == (sys.argv[3:] == ['marked']), log
 PY
 }
 
-check_interrupted_statement statement-signal
+check_interrupted_statement statement-signal signal
 sed -i 's/Posix.Process.kill .*/OS.Process.exit OS.Process.failure/' "$project/src/InterruptedStatementScript.sml"
-check_interrupted_statement statement-exit
+check_interrupted_statement statement-exit exit
+
+cat > "$project/src/InterruptedStatementScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "InterruptedStatement";
+val _ = OS.Process.atExit (fn () =>
+  Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill));
+Theorem interrupted:
+  (0:num) = T
+Proof
+  simp[]
+QED
+SML
+check_interrupted_statement terminal-statement-signal signal marked
