@@ -618,8 +618,12 @@ fun publish_theory_action_seen fits_remote_parents seen remote (request as {key,
   let
     val incoming = cache_manifest_contract key text
     val initial_resident = !seen
+    val retired = Manifest.retired_theory_manifest key
     fun read () = (seen := HolbuildRemoteCache.get_action remote key; !seen)
     fun conflict detail = HolbuildCacheBackend.Conflict ("remote theory action " ^ key ^ ": " ^ detail)
+    fun repair_replicas should_replace =
+      HolbuildRemoteCache.repair_action_replicas remote
+        {key = key, text = text, attempts = remote_theory_publish_attempts, should_replace = should_replace}
     fun compatible_contract resident_text =
       let val resident = cache_manifest_contract key resident_text
       in
@@ -637,11 +641,15 @@ fun publish_theory_action_seen fits_remote_parents seen remote (request as {key,
           case HolbuildRemoteCache.required read of
               NONE => retry "action missing after publication"
             | SOME observed_text =>
-                let val observed = compatible_contract observed_text
-                in
-                  if Manifest.timeout_at_least_as_strong (#proof_timeout observed) (#proof_timeout incoming) then result
-                  else retry "weaker proof-timeout observed after publication"
-                end
+                if retired observed_text then
+                  raise HolbuildRemoteCache.Unavailable
+                    ("could not replace remote cache entry " ^ key ^ ", which still uses a retired format")
+                else
+                  let val observed = compatible_contract observed_text
+                  in
+                    if Manifest.timeout_at_least_as_strong (#proof_timeout observed) (#proof_timeout incoming) then result
+                    else retry "weaker proof-timeout observed after publication"
+                  end
         fun publish_missing () =
           case HolbuildRemoteCache.publish_action remote request of
               result as HolbuildCacheBackend.Published => verify result
@@ -658,28 +666,33 @@ fun publish_theory_action_seen fits_remote_parents seen remote (request as {key,
         case resident of
             NONE => publish_missing ()
           | SOME resident_text =>
-              let val resident = compatible_contract resident_text
-              in
-                if Manifest.timeout_at_least_as_strong (#proof_timeout resident) (#proof_timeout incoming) then
-                  HolbuildCacheBackend.AlreadyPresent
-                else if Manifest.timeout_at_least_as_strong (#proof_timeout incoming) (#proof_timeout resident) then
-                  replace_weaker ()
-                else
-                  conflict "proof-timeout contracts are incomparable"
-              end
+              if retired resident_text then
+                (Base.warn ("replacing remote cache entry " ^ key ^ ": it uses a retired format");
+                 repair_replicas retired;
+                 verify HolbuildCacheBackend.Published)
+              else
+                let val resident = compatible_contract resident_text
+                in
+                  if Manifest.timeout_at_least_as_strong (#proof_timeout resident) (#proof_timeout incoming) then
+                    HolbuildCacheBackend.AlreadyPresent
+                  else if Manifest.timeout_at_least_as_strong (#proof_timeout incoming) (#proof_timeout resident) then
+                    replace_weaker ()
+                  else
+                    conflict "proof-timeout contracts are incomparable"
+                end
       end
     val result = attempt remote_theory_publish_attempts initial_resident
     fun weaker resident_text =
-      let val resident = compatible_contract resident_text
-      in not (Manifest.timeout_at_least_as_strong (#proof_timeout resident) (#proof_timeout incoming)) end
+      retired resident_text orelse
+      (let val resident = compatible_contract resident_text
+       in not (Manifest.timeout_at_least_as_strong (#proof_timeout resident) (#proof_timeout incoming)) end)
       handle Base.Error detail => raise HolbuildRemoteCache.Error detail
            | Manifest.Error detail => raise HolbuildRemoteCache.Error detail
     val _ =
       if Option.isSome initial_resident andalso Option.isSome (#proof_timeout incoming) andalso
          (case result of HolbuildCacheBackend.Published => true
                        | HolbuildCacheBackend.AlreadyPresent => true | _ => false) then
-        HolbuildRemoteCache.repair_action_replicas remote
-          {key = key, text = text, attempts = remote_theory_publish_attempts, should_replace = weaker}
+        repair_replicas weaker
       else ()
   in
     result

@@ -1323,28 +1323,26 @@ fun publish_action_entry remote root (spec : action_spec) =
                      (Base.warn ("replacing remote cache entry " ^ key ^ ": " ^ why);
                       ignore (HolbuildRemoteCache.replace_action_unconditionally remote {key = key, text = manifest});
                       HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key))
-                   (* Other replicas may still hold usable entries. *)
-                   fun repair reason failure_suffix should_replace =
-                     (Base.warn ("replacing remote cache entry " ^ key ^ ": " ^ reason);
+                   fun lost_blob text =
+                     remote_entry_lost_blob remote text handle HolbuildRemoteCache.Unavailable _ => false
+                 in
+                   if Manifest.retired_theory_manifest key resident orelse matches resident then SOME resident
+                   else if remote_entry_lost_blob remote resident then
+                     (* Written only to the nodes whose entry lost a blob: another
+                        may hold a restorable entry, which must stay.  The
+                        writes are best effort, so one still there is reported
+                        as the cache being unavailable, not as a conflict. *)
+                     (Base.warn ("replacing remote cache entry " ^ key ^ ": the cache no longer holds all of its blobs");
                       HolbuildRemoteCache.repair_action_replicas remote
                         {key = key, text = manifest, attempts = Cache.remote_theory_publish_attempts,
-                         should_replace = fn text =>
-                           should_replace text handle HolbuildRemoteCache.Unavailable _ => false};
+                         should_replace = lost_blob};
                       case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key) of
                           SOME text =>
-                            if should_replace text then
+                            if remote_entry_lost_blob remote text then
                               raise HolbuildRemoteCache.Unavailable
-                                ("could not replace remote cache entry " ^ key ^ failure_suffix)
+                                ("could not replace remote cache entry " ^ key ^ ", whose blobs the cache lost")
                             else SOME text
                         | NONE => NONE)
-                   val retired = Manifest.retired_theory_manifest key
-                   val lost_blob = remote_entry_lost_blob remote
-                 in
-                   if retired resident then
-                     repair "it uses a retired format" ", which still uses a retired format" retired
-                   else if matches resident then SOME resident
-                   else if lost_blob resident then
-                     repair "the cache no longer holds all of its blobs" ", whose blobs the cache lost" lost_blob
                    else if resident_misfits_parents remote root spec resident then
                      replace "its recorded parents differ from the cache's"
                    else SOME resident

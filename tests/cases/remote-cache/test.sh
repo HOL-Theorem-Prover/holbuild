@@ -116,6 +116,8 @@ if mutation == "timeout":
         manifest,
         count=1,
     )
+elif mutation == "missing-timeout":
+    manifest, count = re.subn(rb"(?m)^proof-timeout=[^\n]*\n", b"", manifest, count=1)
 elif mutation == "blank":
     manifest, count = manifest.replace(
         b"load-metadata-v1\n", b"load-metadata-v1\n\n", 1
@@ -302,6 +304,17 @@ cmp "$equal_action_before" "$equal_action" || {
   echo "equal timeout publication changed resident action bytes" >&2
   exit 1
 }
+
+# A client rebuild restores the contract on a retired remote entry with intact blobs.
+mutate_remote_manifest "$equal_action" missing-timeout
+retired_remote=$tmpdir/retired-remote
+retired_remote_cache=$tmpdir/cache-retired-remote
+write_project "$retired_remote"
+link_hol_toolchain_cache "$retired_remote_cache"
+run_traced_build "$retired_remote" "$retired_remote_cache" \
+  --remote-cache "$remote_url" build --tactic-timeout 180 ATheory > "$tmpdir/retired-remote.log" 2>&1
+require_grep 'ATheory built' "$tmpdir/retired-remote.log"
+assert_remote_proof_timeout 180.0
 
 third=$tmpdir/third
 write_project "$third"
