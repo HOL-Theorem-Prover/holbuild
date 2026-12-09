@@ -3511,7 +3511,7 @@ class Coordinator:
                 self.locality.keys_lost += sum(key not in kept for key in keys)
         self.hosts.forget_quarantines()
         self.last_missed = {host: at for host, at in self.last_missed.items() if host in index.host_keys}
-        for upload in [p for p in self.holds.publication_attempts() if p.host not in self.hosts.workers]:
+        for upload in [p for p in self.holds.publication_attempts() if not self.hosts.has_sightings(p.host, p.kind)]:
             self._end_publication(upload, "lost")
         if forgotten or gone:
             self._refresh_check_wakes()

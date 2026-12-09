@@ -108,7 +108,7 @@ class HostTracker:
         self, host_id: str, worker: str, tiers: list[str], clock: Callable[[], datetime], *,
         kind: WorkerKind = "ordinary", host_workers: int | None = None, draining: bool = False,
     ) -> bool:
-        sightings = self.workers if kind == "ordinary" else self.check_workers
+        sightings = self._sightings(kind)
         if host_id not in sightings and len(sightings) >= MAX_HOSTS:
             return False
         at = clock()
@@ -133,6 +133,12 @@ class HostTracker:
     def draining(self, host: str, worker: str) -> bool:
         sighting = self.activity.get((host, worker))
         return sighting is not None and sighting.draining
+
+    def _sightings(self, kind: WorkerKind) -> dict[str, dict[str, WorkerSighting]]:
+        return self.workers if kind == "ordinary" else self.check_workers
+
+    def has_sightings(self, host: str, kind: WorkerKind) -> bool:
+        return host in self._sightings(kind)
 
     def first_check_workers_present(self, host: str, tier: str, now: datetime) -> bool:
         return (

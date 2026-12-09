@@ -13,7 +13,7 @@ import httpx
 import sqlalchemy as sa
 import uvicorn
 
-from remote_exec.app import create_app
+from remote_exec.app import ReportRequest, create_app
 from remote_exec.coordinator import Coordinator
 from helpers import CLIENT, WORKER, FakeCache, ac_key, input_key, make_settings, post_claim, result, submit, submit_as
 
@@ -67,18 +67,28 @@ async def serve(url: str) -> None:
     app = create_app(coordinator, settings)
     full_host_waits: list[asyncio.Future] = []
 
-    @app.post("/_test/parked-at-base")
-    async def parked_at_base() -> None:
+    async def parked_base_wakes() -> list[asyncio.Future]:
         while True:
             waits = [w.wake for w in coordinator.claim_waiters if w.rank.host_id == "at-base" and not w.wake.done()]
             if len(waits) == 8:
-                full_host_waits[:] = waits
-                return
+                return waits
             await asyncio.sleep(0.01)
+
+    @app.post("/_test/parked-at-base")
+    async def parked_at_base() -> None:
+        full_host_waits[:] = await parked_base_wakes()
 
     @app.get("/_test/woken-at-base")
     async def woken_at_base() -> int:
         return sum(wait.done() for wait in full_host_waits)
+
+    @app.post("/_test/report-at-base")
+    async def report_at_base(body: ReportRequest) -> int:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as local:
+            waits = await parked_base_wakes()
+            response = await local.post("/v1/work/report", json=body.model_dump(mode="json"), headers=WORKER)
+            response.raise_for_status()
+            return sum(wait.done() for wait in waits)
 
     @app.put("/_test/cache/{key}")
     async def publish(key: str) -> None:
@@ -266,10 +276,10 @@ async def herd(http: httpx.AsyncClient) -> None:
             assert time.monotonic() - at < 2, "held-lease completion stalled"
             assert not at_base_claimed.is_set()
             assert (await http.get("/_test/woken-at-base")).json() == 0
-            assert (await http.post(
-                "/v1/work/report", json={"tier": "standard", "worker": "held-probe", "host": cap}, headers=WORKER,
-            )).is_success
-            assert (await http.get("/_test/woken-at-base")).json() >= 1
+            response = await http.post(
+                "/_test/report-at-base", json={"tier": "standard", "worker": "held-probe", "host": cap},
+            )
+            assert response.status_code == 200 and response.json() >= 1, response.text
             await at_base_claimed.wait()
         for task in workers:
             task.cancel()

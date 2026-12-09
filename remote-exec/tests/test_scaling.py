@@ -1124,21 +1124,29 @@ async def test_recheck_turnaround_hold_at_production_timer(
     away_claim = asyncio.create_task(claim(http, worker="away", host=away, wait_s=2))
     try:
         await wait_until(lambda: any(w.worker == "away" for w in coordinator.claim_waiters), 2)
-        start = asyncio.get_running_loop().time()
-        await submit_as(http, "again", "repeat")
-        status = await coordinator.queue()
-        assert status.counts.ready_standard == 1
-        assert coordinator.ready_builds == 0
-        await asyncio.sleep(0.3)
-        assert not away_claim.done()
         if polls_again:
+            submitted_at = coordinator.clock()
+            coordinator.clock = lambda: submitted_at
+        batch_id = await submit_as(http, "again", "repeat")
+        async with coordinator.engine.connect() as conn:
+            ready = await conn.scalar(sa.select(records.action_ready).where(records.action_batch == batch_id))
+        if polls_again:
+            coordinator.clock = lambda: ready + timedelta(milliseconds=300)
+            status = await coordinator.queue()
+            assert status.counts.ready_standard == 1
+            assert coordinator.ready_builds == 0
+            assert not away_claim.done()
             picked = await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=16)
             assert picked is not None and picked["last_host"]
             assert not away_claim.done()
         else:
             picked = await away_claim
             assert picked["theory"] == "pkg:repeat"
-            assert asyncio.get_running_loop().time() - start >= 0.5
+            async with coordinator.engine.connect() as conn:
+                leased_at = await conn.scalar(
+                    sa.select(records.attempt_leased).where(records.attempt_token == UUID(picked["attempt_token"]))
+                )
+            assert leased_at >= ready + timedelta(milliseconds=500)
             assert (await coordinator.check_summary(datetime.now(UTC) - timedelta(minutes=1), datetime.now(UTC))).dispatch[
                 "target_not_waiting"
             ] == 1
@@ -1317,6 +1325,45 @@ async def test_check_worker_upload_uses_its_own_failure_quarantine(
     away = asdict(make_host_report("away"))
     grant = await claim(http, worker="away", host=away)
     if quarantine != "disk":
+        assert grant is None
+        await published(http, upload)
+        grant = await claim(http, worker="away", host=away)
+    assert grant is not None and grant["theory"] == "pkg:repeat"
+
+
+@pytest.mark.parametrize("fresh_kind", ["ordinary", "check"])
+async def test_pending_check_upload_follows_check_worker_sightings(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, fresh_kind: str,
+) -> None:
+    now = coordinator.clock() - timedelta(seconds=hosts_module.HOST_REPORT_SECONDS - 1)
+    coordinator.clock = lambda: now
+    await save_repeat(http, cache)
+    fields = {"host": {"id": "home"}, "kind": "check", "host_workers": 16}
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    await submit_as(http, "saving", "repeat")
+    saving = await claim(http, worker="check", **fields)
+    assert saving is not None
+    now += timedelta(seconds=hosts_module.HOST_REPORT_SECONDS - 1)
+    coordinator.report_host(make_host_report("home"))
+    upload = saving["attempt_token"]
+    assert (await complete(http, upload, result(
+        "saving", "failed", "proof", checkpoint_target="true", publication="pending",
+    ))).is_success
+
+    if fresh_kind == "check":
+        now += timedelta(seconds=2)
+        coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    else:
+        now += timedelta(seconds=hosts_module.HOST_REPORT_SECONDS + 1)
+        coordinator.report_worker("home", "home-ordinary", ["standard"])
+        coordinator.report_host(make_host_report("home"))
+    status = await coordinator.queue()
+    assert status.locality.pending_lost == (0 if fresh_kind == "check" else 1)
+
+    await submit_as(http, "edit", "repeat")
+    away = asdict(make_host_report("away"))
+    grant = await claim(http, worker="away", host=away)
+    if fresh_kind == "check":
         assert grant is None
         await published(http, upload)
         grant = await claim(http, worker="away", host=away)
