@@ -1332,7 +1332,7 @@ async def test_replayed_fleet_claims_land_each_repeat_check_on_its_theory_s_last
             last[done_theory] = done_host
             if pending and done_outcome != "built":
                 coordinator.locality_index.last_host = dict(last)
-                coordinator._register_publication(done_theory, done_host, token := uuid4())
+                coordinator._register_publication(done_theory, done_host, token := uuid4(), kind="ordinary")
                 if uploads == "finished":
                     await coordinator.published(token, True)
             elif pending and (upload := coordinator.holds.prefix_publication(done_theory)) is not None:

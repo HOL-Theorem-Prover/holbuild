@@ -533,6 +533,7 @@ class Publication(NamedTuple):
     host: str
     deadline: float
     deadline_at: datetime
+    kind: WorkerKind
 
 
 class Hold(NamedTuple):

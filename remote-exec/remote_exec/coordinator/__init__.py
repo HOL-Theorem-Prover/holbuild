@@ -332,6 +332,7 @@ class _QueueEffects:
     closed: set[UUID] = field(default_factory=set)
     terminal: set[tuple[UUID, str]] = field(default_factory=set)
     unready: set[tuple[UUID, str]] = field(default_factory=set)
+    refusals: dict[tuple[UUID, str], str] = field(default_factory=dict)
 
 
 class Coordinator:
@@ -1918,7 +1919,9 @@ class Coordinator:
         else:
             self.locality.unheld += 1
 
-    def _learn_locality(self, host_id: str, theory: str, result: Result, token: UUID, *, build: bool) -> None:
+    def _learn_locality(
+        self, host_id: str, theory: str, result: Result, token: UUID, *, build: bool, kind: WorkerKind,
+    ) -> None:
         """Forget locality on host failure so retries avoid it. A saved prefix or checkpoint updates the last saver."""
         learned = self.locality_index.remember_deps(theory, result.deps_key)
         host_memory = result.failure == "memory" and result.memory_cause != "poly-out-of-store"
@@ -1939,14 +1942,14 @@ class Coordinator:
             if build and saved_state(result):
                 self.locality_index.remember_saver(host_id, theory)
                 if result.publication_pending and not result.publication_deps:
-                    self._register_publication(theory, host_id, token)
+                    self._register_publication(theory, host_id, token, kind=kind)
                 elif (prefix_upload := self.holds.prefix_publication(theory)) is not None:
                     self._end_publication(prefix_upload, "replaced")
                 if result.publication_deps and result.deps_key is not None:
-                    self._register_publication(result.deps_key, host_id, token)
+                    self._register_publication(result.deps_key, host_id, token, kind=kind)
 
-    def _register_publication(self, key: str, host_id: str, token: UUID) -> None:
-        quarantined = self.hosts.quarantine(host_id, self.clock) is not None
+    def _register_publication(self, key: str, host_id: str, token: UUID, *, kind: WorkerKind) -> None:
+        quarantined = self.hosts.quarantine(host_id, self.clock, kind=kind) is not None
         old = self.holds.prefix_publication(key) if ":" in key else None
         if old is not None:
             self._end_publication(old, "replaced", release=quarantined)
@@ -1957,7 +1960,7 @@ class Coordinator:
         loop = asyncio.get_running_loop()
         now = loop.time()
         cap = publication_cap(key)
-        publication = self.holds.register(key, token, host_id, self.clock(), now)
+        publication = self.holds.register(key, token, host_id, self.clock(), now, kind=kind)
         loop.call_at(publication.deadline, self._end_publication, publication, "expired")
 
         @functools.cache
@@ -2010,9 +2013,13 @@ class Coordinator:
         self._wake_at_hold_end(head, hold)
 
     def _end_quarantined_publications(self, host_id: str) -> None:
-        if not self.holds.publications or self.hosts.quarantine(host_id, self.clock) is None:
+        if not self.holds.publications:
             return
-        for upload in [p for p in self.holds.publication_attempts() if p.host == host_id]:
+        kinds: tuple[WorkerKind, ...] = ("ordinary", "check")
+        quarantined = {kind for kind in kinds if self.hosts.quarantine(host_id, self.clock, kind=kind) is not None}
+        if not quarantined:
+            return
+        for upload in [p for p in self.holds.publication_attempts() if p.host == host_id and p.kind in quarantined]:
             self._end_publication(upload, "quarantined")
 
     async def published(self, token: UUID, ok: bool) -> None:
@@ -2544,11 +2551,16 @@ class Coordinator:
         try:
             async with self.engine.begin() as conn:
                 yield conn, effects.builds
+                self.holds.pending_refusals.update(effects.refusals)
+            self._apply_queue_effects(effects)
         finally:
+            self.holds.pending_refusals.difference_update(effects.refusals)
             self._queue_effects.reset(token)
-        self._apply_queue_effects(effects)
 
     def _apply_queue_effects(self, effects: _QueueEffects) -> None:
+        self.holds.refusing_hosts.update(
+            (key, host) for key, host in effects.refusals.items() if key in self.holds.pending_refusals
+        )
         self.hosts.mark_revoked(effects.revoked)
         self._forget_outlined(effects.revoked)
         for batch_id in effects.closed:
@@ -2958,9 +2970,9 @@ class Coordinator:
                 await records.release_keys(conn, [records.BuildRelease(batch_id, action.input_key, action.spec_sha256)], ended)
             if left_state in ("failed", "cancelled"):
                 await self._finish_failed_action(conn, batch_id, batch_failure)
+            if failure == "memory_refused" and origin is not None and origin.kind == "check" and origin.host is not None:
+                self._queue_effects.get().refusals[(batch_id, action.input_key)] = origin.host
         self.hosts.finish_room(token, self.clock(), spawned=not gave_back)
-        if failure == "memory_refused" and origin is not None and origin.kind == "check" and origin.host is not None:
-            self.holds.refusing_hosts[(batch_id, action.input_key)] = origin.host
         if action.action_class == "run":
             self._runs_changed()  # a run slot came free, or the run is ready again
         self._log_memory(
@@ -2979,7 +2991,7 @@ class Coordinator:
             self._end_quarantined_publications(leased.host)
             self._learn_locality(
                 leased.host, theory_key(action.theory, action.checkout), result, token,
-                build=action.action_class == "build",
+                build=action.action_class == "build", kind=leased.kind,
             )
         await self._wake_revocation_peers(batch_id, revoked)
         self._refresh_check_wakes()
@@ -3188,9 +3200,11 @@ class Coordinator:
                 async with transactions, self.engine.begin() as conn:
                     if await self._lock_batch(conn, batch_id) != "running":
                         return False
+                    # Completion requests another release once it has applied the refusal.
+                    releasable = [key for key in ready if (batch_id, key) not in self.holds.pending_refusals]
                     rows = list(await conn.execute(
-                        sql.MAKE_READY, {"of_batch": batch_id, "keys": ready},
-                    ))
+                        sql.MAKE_READY, {"of_batch": batch_id, "keys": releasable},
+                    )) if releasable else []
                     await records.queue_changes(
                         conn, batch_id, "ready", [records.QueueChange(row.input_key, "ready") for row in rows],
                     )

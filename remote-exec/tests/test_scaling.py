@@ -965,6 +965,47 @@ async def test_memory_refusal_skips_a_parked_sibling_even_after_room_frees(
         await asyncio.gather(sibling, return_exceptions=True)
 
 
+async def test_concurrent_release_waits_for_a_committed_memory_refusal(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    await save_repeat(http, cache)
+    await submit_as(http, "edit", "repeat")
+    check_fields = {"host": {"id": "home"}, "kind": "check", "host_workers": 16}
+    picked = await claim(http, worker="refusing", **check_fields)
+    assert picked is not None
+    committed, resume = asyncio.Event(), asyncio.Event()
+
+    def mark_completion(connection) -> None:
+        if not committed.is_set():
+            connection.info["refusal_written"] = True
+
+    async def after_commit(_connection: asyncpg.Connection) -> None:
+        committed.set()
+        await resume.wait()
+
+    def delay_checkin(connection, entry) -> None:
+        if entry.info.pop("refusal_written", False):
+            connection.run_async(after_commit)
+
+    with (
+        sql_listener(coordinator.engine.sync_engine, "commit", mark_completion),
+        sql_listener(coordinator.engine.sync_engine, "checkin", delay_checkin),
+    ):
+        finishing = asyncio.create_task(complete(
+            http, picked["attempt_token"], result("edit", "failed", "memory_refused"),
+        ))
+        try:
+            await asyncio.wait_for(committed.wait(), 2)
+            await coordinator.release(UUID(picked["batch_id"]))
+            assert await claim(http, worker="sibling", **check_fields) is None
+        finally:
+            resume.set()
+            assert (await asyncio.wait_for(finishing, 2)).is_success
+    assert await claim(http, worker="sibling", **check_fields) is None
+    retry = await claim(http, worker="ordinary-retry", host=asdict(make_host_report("away")))
+    assert retry is not None and retry["theory"] == "pkg:repeat"
+
+
 @pytest.mark.parametrize("endpoint", ["claim", "report"])
 async def test_worker_count_must_fit_the_database_integer_over_http(
     http: httpx.AsyncClient, endpoint: str,
@@ -1240,6 +1281,46 @@ async def test_failure_quarantined_check_workers_probe_only_rechecks_on_their_sa
     next_check = await claim(http, worker="check-3", **check_fields)
     assert next_check is not None and next_check["batch_id"] == str(second)
     assert await claim(http, worker="check-4", **check_fields) is None
+
+
+@pytest.mark.parametrize("quarantine", ["before_save", "during_upload", "disk"])
+async def test_check_worker_upload_uses_its_own_failure_quarantine(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, quarantine: str,
+) -> None:
+    await save_repeat(http, cache)
+    fields = {"host": {"id": "home"}, "kind": "check", "host_workers": 16}
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    await submit_as(http, "saving", "repeat")
+    saving = await claim(http, worker="check", **fields)
+    assert saving is not None
+
+    def quarantine_ordinary_workers() -> None:
+        failure = Result("unused", None, "failed", "internal", None, None, None)
+        for _ in range(hosts_module.QUARANTINE_FAILURES):
+            coordinator.hosts.record_result("home", uuid4(), failure, coordinator.clock, kind="ordinary")
+        coordinator.report_host(make_host_report("home"))
+
+    if quarantine == "before_save":
+        quarantine_ordinary_workers()
+    upload = saving["attempt_token"]
+    assert (await complete(http, upload, result(
+        "saving", "failed", "proof", checkpoint_target="true", publication="pending",
+    ))).is_success
+    if quarantine == "during_upload":
+        quarantine_ordinary_workers()
+    if quarantine == "disk":
+        coordinator.report_host(make_host_report("home", disk_free=DISK_FLOOR - 1))
+    batch = await submit_as(http, "edit", "repeat")
+    async with coordinator.engine.connect() as conn:
+        ready = await conn.scalar(sa.select(records.action_ready).where(records.action_batch == batch))
+    coordinator.clock = lambda: ready + timedelta(seconds=1)
+    away = asdict(make_host_report("away"))
+    grant = await claim(http, worker="away", host=away)
+    if quarantine != "disk":
+        assert grant is None
+        await published(http, upload)
+        grant = await claim(http, worker="away", host=away)
+    assert grant is not None and grant["theory"] == "pkg:repeat"
 
 
 @pytest.mark.parametrize("next_worker", ["new-saver", "away"])
@@ -2017,12 +2098,43 @@ async def test_check_grants_share_the_last_place_with_restored_children(
         )).is_success
         assert await claim(after, worker="ordinary-idle", host=home) is None
         for i in (3, 4):
-            restarted.report_worker("home", f"check-{i}", ["standard"], kind="check", host_workers=16)
             await submit_as(after, f"edit-{i}", f"seed-{i}")
-        claimed = await asyncio.gather(
-            claim(after, worker="check-3", **check_fields),
-            claim(after, worker="check-4", **check_fields),
-        )
+        async with restarted.engine.begin() as conn:
+            await conn.execute(records.actions.update().where(records.action_key == input_key("edit-4")).values(tier="high"))
+        lock_barrier = asyncio.Barrier(2)
+        written, commit = asyncio.Event(), asyncio.Event()
+
+        async def before_lock(_connection: asyncpg.Connection) -> None:
+            await asyncio.wait_for(lock_barrier.wait(), 2)
+
+        def at_lock(conn, _cursor, _statement, _parameters, context, _executemany) -> None:
+            if context.compiled.statement is sql.CLAIM_ACTION:
+                conn.connection.dbapi_connection.run_async(before_lock)
+
+        async def before_commit(_connection: asyncpg.Connection) -> None:
+            written.set()
+            await commit.wait()
+
+        def after_insert(conn, _cursor, statement, _parameters, _context, _executemany) -> None:
+            if not written.is_set() and "INSERT INTO attempts" in statement:
+                conn.connection.dbapi_connection.run_async(before_commit)
+
+        with (
+            sql_listener(restarted.engine.sync_engine, "before_cursor_execute", at_lock),
+            sql_listener(restarted.engine.sync_engine, "after_cursor_execute", after_insert),
+        ):
+            contenders = [
+                asyncio.create_task(claim(after, tier, worker=f"check-{i}", **check_fields))
+                for i, tier in ((3, "standard"), (4, "high"))
+            ]
+            try:
+                await asyncio.wait_for(written.wait(), 2)
+                done, _ = await asyncio.wait(contenders, timeout=2, return_when=asyncio.FIRST_COMPLETED)
+                denied, = done
+                assert denied.result() is None
+            finally:
+                commit.set()
+                claimed = await asyncio.gather(*contenders)
         parked = asyncio.create_task(claim(after, worker="ordinary-idle", host=home, wait_s=10))
         try:
             await wait_until(lambda: any(w.worker == "ordinary-idle" for w in restarted.claim_waiters), 2)
@@ -2032,9 +2144,14 @@ async def test_check_grants_share_the_last_place_with_restored_children(
         finally:
             parked.cancel()
             await asyncio.gather(parked, return_exceptions=True)
-    picked, = (lease for lease in claimed if lease is not None)
-    assert picked["theory"] in ("pkg:seed-3", "pkg:seed-4")
-    assert picked["last_host"]
+        picked, = (lease for lease in claimed if lease is not None)
+        assert picked["last_host"]
+        i, tier = (3, "standard") if claimed[0] is None else (4, "high")
+        assert (await complete(after, picked["attempt_token"], result(
+            "edit-4" if i == 3 else "edit-3", "failed", "declined",
+        ))).is_success
+        retry = await claim(after, tier, worker=f"check-{i}", **check_fields)
+        assert retry is not None and retry["theory"] == f"pkg:seed-{i}" and retry["last_host"]
 
 
 async def test_a_rolled_back_grant_frees_its_last_place(

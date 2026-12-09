@@ -66,6 +66,7 @@ class Holds:
         self.pending_checks: dict[tuple[UUID, str], datetime] = {}
         self.released_checks: dict[tuple[UUID, str], CheckReleases] = {}
         self.refusing_hosts: dict[tuple[UUID, str], str] = {}
+        self.pending_refusals: set[tuple[UUID, str]] = set()
         self.last_grants: dict[tuple[UUID, str], datetime] = {}
         # The builds held for a pending publication during their current hold, counted once leased.
         self.extended: set[tuple[UUID, str]] = set()
@@ -135,12 +136,13 @@ class Holds:
     def check_keys(self) -> set[tuple[UUID, str]]:
         return (
             self.checks.keys() | self.pending_checks.keys() | self.released_checks.keys()
-            | self.refusing_hosts.keys() | self.last_grants.keys()
+            | self.refusing_hosts.keys() | self.pending_refusals | self.last_grants.keys()
         )
 
     def forget_check(self, key: tuple[UUID, str]) -> datetime | None:
         self.checks.pop(key, None)
         self.refusing_hosts.pop(key, None)
+        self.pending_refusals.discard(key)
         self.released_checks.pop(key, None)
         self.last_grants.pop(key, None)
         return self.pending_checks.pop(key, None)
@@ -204,9 +206,9 @@ class Holds:
         self.builds[head] = hold
         return hold
 
-    def register(self, key: str, token: UUID, host_id: str, now: datetime, tick: float) -> Publication:
+    def register(self, key: str, token: UUID, host_id: str, now: datetime, tick: float, *, kind: WorkerKind) -> Publication:
         cap = publication_cap(key)
-        publication = Publication(key, token, host_id, tick + cap, now + timedelta(seconds=cap))
+        publication = Publication(key, token, host_id, tick + cap, now + timedelta(seconds=cap), kind)
         self.publications.setdefault(key, {})[token] = publication
         return publication
 
