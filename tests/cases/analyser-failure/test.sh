@@ -260,9 +260,9 @@ fun path name = OS.Path.concat (tmp, name);
 fun write name text = D.write_file (path name) text;
 fun attempts () = length (String.tokens (fn c => c = #"\n") (D.read_all (path "attempts")));
 fun reset mode = (write "mode" mode; write "attempts" "");
-fun policy new_ir =
+val policy =
   HolbuildBuildExecProofSetup.CheckpointPolicy {checkpoint = false, theorem_checkpoints = false, checkpoint_saves = true, checkpoint_target = false,
-                      checkpoint_seconds = 2.0, proof_steps = true, new_ir = new_ir, tactic_timeout = NONE, heavy_tactic_timeout = NONE,
+                      checkpoint_seconds = 2.0, proof_steps = true, tactic_timeout = NONE, heavy_tactic_timeout = NONE,
                       trace_steps = false, repl_on_failure = false, trknl = false,
                       promote_preload = false, check_only = false};
 val action =
@@ -274,9 +274,9 @@ val tc : HolbuildToolchain.t = {holdir = tmp, maxheap = NONE, kernel_variant = H
 val _ = D.set_analyser {path = path "bin/analyser", identity = "test"};
 
 fun spans mode =
-  (reset mode; HolbuildBuildExecLocalBuild.source_spans_for_action (policy false) action "");
+  (reset mode; HolbuildBuildExecLocalBuild.source_spans_for_action policy action "");
 fun checkpoints mode =
-  (reset mode; HolbuildBuildExecLocalBuild.action_checkpoints tc (policy true) "" action "");
+  (reset mode; HolbuildBuildExecLocalBuild.action_checkpoints tc policy "" action "");
 
 val killed = spans "killed";
 val _ = assert "killed combined request: no boundaries" (not (isSome (#source_boundaries killed)));

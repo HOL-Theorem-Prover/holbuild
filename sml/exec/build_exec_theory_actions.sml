@@ -1494,7 +1494,7 @@ fun checkpoint_target_node (options as {all_checkpoints, repl_on_failure, checkp
 (* An impure action never replays checkpoints: its script may compute
    different values on each run (a timestamp, a version string), and
    resuming past that code would restore the values of an earlier run. *)
-fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, proof_steps, new_ir, proof_scope, node_tactic_timeouts, heavy_tactic_timeout, trace_steps, repl_on_failure, trknl, promote_preload, ...} : ProofSetup.build_options) project node =
+fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, proof_steps, proof_scope, node_tactic_timeouts, heavy_tactic_timeout, trace_steps, repl_on_failure, trknl, promote_preload, ...} : ProofSetup.build_options) project node =
   if HolbuildTacticTimeoutPolicy.includes_node proof_scope project node then
     let val timeout = effective_tactic_timeout proof_steps
                         (HolbuildTacticTimeoutPolicy.timeout_of node_tactic_timeouts (HolbuildBuildPlan.key node))
@@ -1505,7 +1505,6 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
                       checkpoint_target = checkpoint_target_node options node,
                       checkpoint_seconds = checkpoint_seconds,
                       proof_steps = proof_steps,
-                      new_ir = new_ir,
                       tactic_timeout = timeout,
                       heavy_tactic_timeout = heavy_budget heavy_tactic_timeout timeout,
                       trace_steps = proof_steps andalso trace_steps,
@@ -1521,7 +1520,6 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
                       checkpoint_target = checkpoint_target_node options node,
                       checkpoint_seconds = ProofSetup.default_checkpoint_seconds,
                       proof_steps = false,
-                      new_ir = false,
                       tactic_timeout = NONE,
                       heavy_tactic_timeout = NONE,
                       trace_steps = false,
@@ -1535,8 +1533,7 @@ fun node_cache_usable (options : ProofSetup.build_options) project node =
     (ProofSetup.tactic_timeout (checkpoint_policy_for_node options project node))
 
 fun proof_engine (ProofSetup.CheckpointPolicy {proof_steps = false, ...}) = "plain_v1"
-  | proof_engine (ProofSetup.CheckpointPolicy {new_ir = true, ...}) = "proof_ir_v3"
-  | proof_engine _ = "proof_steps_failed_fragment_span_v6"
+  | proof_engine _ = "proof_ir_v3"
 
 (* The same for every node: action keys carry no proof policy. *)
 fun build_config_lines_for_node _ _ _ = ProofSetup.policy_config_lines ProofSetup.no_checkpoint_policy

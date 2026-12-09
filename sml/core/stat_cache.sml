@@ -10,9 +10,7 @@ type instance =
   {path : string option,
    entries : (string, entry) Binarymap.dict ref,
    mutex : Mutex.mutex,
-   enabled : bool,
-   hits : int ref,
-   recomputes : int ref}
+   enabled : bool}
 
 val version = "holbuild-stat-cache-v4"
 
@@ -22,20 +20,7 @@ fun new_instance enabled path entries =
   {path = path,
    entries = ref entries,
    mutex = Mutex.mutex (),
-   enabled = enabled,
-   hits = ref 0,
-   recomputes = ref 0}
-
-val no_op_instance = new_instance false NONE (empty_entries ())
-
-val global_instance : instance option ref = ref NONE
-
-fun current_instance () =
-  case !global_instance of
-      SOME instance => instance
-    | NONE => no_op_instance
-
-fun clear_current_instance () = global_instance := NONE
+   enabled = enabled}
 
 fun with_lock (instance : instance) f =
   let val mutex = #mutex instance
@@ -44,10 +29,6 @@ fun with_lock (instance : instance) f =
     (f () before Mutex.unlock mutex)
     handle e => (Mutex.unlock mutex; raise e)
   end
-
-fun stats (instance : instance) =
-  with_lock instance
-    (fn () => {hits = !(#hits instance), recomputes = !(#recomputes instance)})
 
 fun ident_of_stat st : ident =
   {dev = SysWord.toString (Posix.FileSys.devToWord (Posix.FileSys.ST.dev st)),
@@ -71,8 +52,6 @@ fun same_ident ({dev = dev1, ino = ino1, size = size1,
                  mtime_ns = mtime2, ctime_ns = ctime2} : ident) =
   dev1 = dev2 andalso ino1 = ino2 andalso size1 = size2 andalso
   mtime1 = mtime2 andalso ctime1 = ctime2
-
-fun tmp_path_for path = HolbuildTempPath.near path ".tmp"
 
 fun drop_trailing_cr text =
   if size text > 0 andalso String.sub (text, size text - 1) = #"\r" then
@@ -169,38 +148,5 @@ fun flush (instance : instance) =
           in
             HolbuildFileUtil.write_text_atomic path text
           end
-
-fun file_sha256 (instance : instance) path =
-  if not (#enabled instance) then HolbuildHash.file_sha256 path
-  else
-    case stat_ident path of
-        NONE => HolbuildHash.file_sha256 path
-      | SOME ident =>
-          (* No combination of portable stat fields is a content identity:
-             a same-size write can preserve inode, mtime, and ctime on a
-             filesystem tick, including one with nonzero subsecond values.
-             Therefore an entry is retained only as a record of a hash we
-             computed; it must never be used to return a source hash without
-             reading the source again. *)
-          rehash_file_sha256 instance path ident
-
-and rehash_file_sha256 (instance : instance) path ident =
-  let val hash = HolbuildHash.file_sha256 path
-  in
-    (* The identity used to index the hash must describe the bytes we just
-       read.  Otherwise a same-size write on a coarse-timestamp filesystem can
-       persist a hash for the wrong action input. *)
-    case stat_ident path of
-        SOME final_ident =>
-          if same_ident (ident, final_ident) then
-            with_lock instance
-              (fn () =>
-                  (#recomputes instance := !(#recomputes instance) + 1;
-                   #entries instance :=
-                     Binarymap.insert (!(#entries instance), path, (final_ident, hash));
-                   hash))
-          else file_sha256 instance path
-      | NONE => file_sha256 instance path
-  end
 
 end
