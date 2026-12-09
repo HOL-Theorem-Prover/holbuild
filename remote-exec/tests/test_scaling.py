@@ -1908,8 +1908,9 @@ async def test_freed_room_wakes_a_claim_for_other_work(
 
 
 @pytest.mark.parametrize("restart", ["never", "before", "after"])
+@pytest.mark.parametrize("removed", [False, True])
 async def test_revoked_child_keeps_its_place_until_its_worker_is_idle(
-    http: httpx.AsyncClient, coordinator: Coordinator, restart: str,
+    http: httpx.AsyncClient, coordinator: Coordinator, restart: str, removed: bool,
 ) -> None:
     home = asdict(make_host_report("home"))
     await submit(http, ["stop"], probe="false")
@@ -1929,9 +1930,13 @@ async def test_revoked_child_keeps_its_place_until_its_worker_is_idle(
             await cancel(client)
         token = running["attempt_token"]
         assert (await client.post(f"/v1/work/{token}/heartbeat", headers=WORKER)).status_code == 409
+        if removed:
+            async with coordinator.engine.begin() as conn:
+                await conn.execute(records.leases.delete().where(records.lease_token == UUID(token)))
         await submit(client, ["next"], probe="false")
         assert await claim(client, worker="other", host=home) is None
-        assert (await complete(client, token, result("stop", "failed", "unavailable"))).is_success
+        response = await complete(client, token, result("stop", "failed", "unavailable"))
+        assert response.status_code == (409 if removed else 200)
         assert await claim(client, worker="other", host=home) is None
         assert (await client.post(
             "/v1/work/report", json={"tier": "standard", "worker": "running", "host": home}, headers=WORKER,
@@ -2013,6 +2018,62 @@ async def test_silent_workers_release_finished_room_at_the_stop_deadline(
     assert await claim(http, worker="other", host=home) is None
     coordinator.clock = lambda: done + timedelta(seconds=122)
     assert (await claim(http, worker="other", host=home))["theory"] == "pkg:next"
+
+
+async def test_restart_recovers_check_host_room_from_a_worker_that_never_leased(
+    http: httpx.AsyncClient, coordinator: Coordinator,
+) -> None:
+    home = asdict(make_host_report("home"))
+    await coordinator.record_startup()
+    assert await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=1) is None
+    await coordinator.flush_spans()
+    await submit(http, ["filling", "next"], probe="false")
+    assert await claim(http, worker="filling", host=home) is not None
+    restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    await restarted.record_startup()
+    transport = Settled(app_module.create_app(restarted, restarted.settings), restarted)
+    async with httpx.AsyncClient(transport=transport, base_url="http://coordinator.test") as client:
+        assert await claim(client, worker="other", host=home) is None
+        assert (await claim(client, worker="filling", host=home))["theory"] == "pkg:next"
+
+
+@pytest.mark.parametrize("reported", [True, False], ids=["late-log", "expired"])
+async def test_restart_distinguishes_a_revoked_result_from_an_expired_lease(
+    http: httpx.AsyncClient, coordinator: Coordinator, reported: bool,
+) -> None:
+    home = asdict(make_host_report("home"))
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=1)
+    await submit(http, ["stop"], probe="false")
+    running = await claim(http, worker="running", host=home)
+    token = UUID(running["attempt_token"])
+    assert (await http.post(f"/v1/batches/{running['batch_id']}/cancel", headers=CLIENT)).is_success
+    if reported:
+        assert (await complete(http, str(token), result("stop", "failed", "unavailable"))).is_success
+        now = coordinator.clock()
+        async with coordinator.engine.begin() as conn:
+            await conn.execute(records.attempts.update().where(records.attempt_token == token).values(
+                ended_at=now + timedelta(seconds=30),
+            ))
+        restart_at = now + timedelta(seconds=130)
+    else:
+        async with coordinator.engine.begin() as conn:
+            await conn.execute(records.leases.update().where(records.lease_token == token).values(
+                expires_at=coordinator.clock() - timedelta(seconds=61),
+            ))
+        await coordinator.expire_leases()
+        restart_at = coordinator.clock()
+    await submit(http, ["next"], probe="false")
+    restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    restarted.clock = lambda: restart_at
+    await restarted.record_startup()
+    restarted.report_worker("home", "check", ["standard"], kind="check", host_workers=1)
+    transport = Settled(app_module.create_app(restarted, restarted.settings), restarted)
+    async with httpx.AsyncClient(transport=transport, base_url="http://coordinator.test") as client:
+        picked = await claim(client, worker="other", host=home)
+        if reported:
+            assert picked is None
+            picked = await claim(client, worker="running", host=home)
+        assert picked is not None and picked["theory"] == "pkg:next"
 
 
 async def test_ordinary_drain_does_not_change_fleet_ranking(coordinator: Coordinator) -> None:

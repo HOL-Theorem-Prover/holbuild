@@ -34,16 +34,20 @@ class FleetSpans:
         now: datetime,
         *,
         kind: WorkerKind = "ordinary",
+        host_workers: int | None = None,
     ) -> None:
         key = (host, worker)
+        tag = f"{kind}{SPAN_SEPARATOR}{self.process_id}"
+        if kind == "check" and host_workers is not None:
+            tag = f"{tag}{SPAN_SEPARATOR}{host_workers}"
         previous = self.active.get(key)
         if previous is not None:
-            if previous.state == state:
+            if previous.state == state and previous.kind == tag:
                 return
             self.closed.append(replace(previous, ended=now))
             del self.active[key]
         if state is not None:
-            span = FleetSpan(host, worker, tiers, rank, state, now, kind=f"{kind}{SPAN_SEPARATOR}{self.process_id}")
+            span = FleetSpan(host, worker, tiers, rank, state, now, kind=tag)
             if state == "gone":
                 self.opened.append(replace(span, ended=now))
             else:

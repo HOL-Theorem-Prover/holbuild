@@ -11,7 +11,7 @@ from remote_exec.formats import DISK_FLOOR, POST_RESULT_SECONDS, PROCESS_STOP_GR
 from remote_exec.memory_shadow import MEMORY_FLOOR
 
 from .models import INFRA_FAILURES, MAX_LEASE_HOSTS, RAN_FAILURES, CheckWorkerStatus, HostReport, Quarantine
-from .records import RecentRoomAttempt, RestoredLease, Room
+from .records import CheckHostBase, RecentRoomAttempt, RestoredLease, Room
 from .spans import TURNAROUND_SECONDS, FleetSpans
 
 HOST_REPORT_SECONDS = 120
@@ -118,7 +118,10 @@ class HostTracker:
             self.host_bases[host_id] = host_workers
         if activity.draining or activity.claims == 0:
             state = "draining" if activity.draining else None
-            self.spans.observe(host_id, worker, activity.tiers, rank, state, at, kind=kind)
+            self.spans.observe(
+                host_id, worker, activity.tiers, rank, state, at, kind=kind,
+                host_workers=self.host_bases.get(host_id),
+            )
         return True
 
     def draining(self, host: str, worker: str) -> bool:
@@ -144,7 +147,9 @@ class HostTracker:
             return True
         return False
 
-    def restore(self, leases: list[RestoredLease], recent: list[RecentRoomAttempt], now: datetime) -> None:
+    def restore(
+        self, leases: list[RestoredLease], recent: list[RecentRoomAttempt], check_hosts: list[CheckHostBase], now: datetime,
+    ) -> None:
         self.restored_leases = {lease.attempt_token: lease for lease in leases}
         busy = {(lease.host, lease.worker) for lease in leases}
         for attempt in recent:
@@ -168,6 +173,10 @@ class HostTracker:
             (lease.host, lease.host_workers)
             for lease in leases if lease.kind == "check" and lease.host is not None and lease.host_workers is not None
         )
+        for host in check_hosts:
+            self.host_bases[host.host] = host.host_workers
+            until = host.started_at + timedelta(seconds=HOST_REPORT_SECONDS)
+            self.restored_bases_until[host.host] = max(until, self.restored_bases_until.get(host.host, now))
 
     def lease(self, token: UUID, lease: HostLease) -> None:
         self.leases[token] = lease
@@ -181,10 +190,11 @@ class HostTracker:
 
     def finish_room(self, token: UUID, now: datetime, *, spawned: bool) -> None:
         # Completion is visible before a worker can release its action root.
-        lease = self.leases.get(token) or self.restored_leases.get(token) or self.pending.get(token)
-        if spawned and lease is not None and lease.host is not None:
-            self.finishing[lease.host, lease.worker] = FinishingAction(
-                lease.host, lease.worker, lease.kind or "ordinary", now + RESULT_ROOM_TTL,
+        lease = self.leases.get(token) or self.pending.get(token)
+        origin = self.restored_leases.get(token) if lease is None else lease
+        if spawned and origin is not None and origin.host is not None and (lease is None or lease.room_active):
+            self.finishing[origin.host, origin.worker] = FinishingAction(
+                origin.host, origin.worker, origin.kind or "ordinary", now + RESULT_ROOM_TTL,
             )
         self.restored_leases.pop(token, None)
         for leases in (self.leases, self.pending):
@@ -285,7 +295,10 @@ class HostTracker:
             activity = self.activity.setdefault((host, worker), WorkerActivity(now, rank, tuple(tiers), kind=kind))
             activity.at = now
             activity.claims += 1
-            self.spans.observe(host, worker, activity.tiers, rank, "draining" if activity.draining else "waiting", now, kind=kind)
+            self.spans.observe(
+                host, worker, activity.tiers, rank, "draining" if activity.draining else "waiting", now, kind=kind,
+                host_workers=self.host_bases.get(host),
+            )
 
     def claim_finished(self, host: str | None, worker: str, now: datetime) -> None:
         if host is not None:
@@ -293,7 +306,10 @@ class HostTracker:
             activity.claims -= 1
             activity.at = now
             if activity.claims == 0:
-                self.spans.observe(host, worker, activity.tiers, activity.rank, "draining" if activity.draining else None, now, kind=activity.kind)
+                self.spans.observe(
+                    host, worker, activity.tiers, activity.rank, "draining" if activity.draining else None, now,
+                    kind=activity.kind, host_workers=self.host_bases.get(host),
+                )
 
     def observe_states(self, now: datetime) -> None:
         busy = {(lease.host, lease.worker) for lease in self.live_leases(now)}
@@ -302,10 +318,16 @@ class HostTracker:
                 continue
             seconds = (now - activity.at).total_seconds()
             if seconds >= HOST_REPORT_SECONDS:
-                self.spans.observe(host, worker, activity.tiers, activity.rank, "gone", now, kind=activity.kind)
+                self.spans.observe(
+                    host, worker, activity.tiers, activity.rank, "gone", now, kind=activity.kind,
+                    host_workers=self.host_bases.get(host),
+                )
                 del self.activity[host, worker]
             elif seconds > TURNAROUND_SECONDS and not activity.draining:
-                self.spans.observe(host, worker, activity.tiers, activity.rank, "quiet", now, kind=activity.kind)
+                self.spans.observe(
+                    host, worker, activity.tiers, activity.rank, "quiet", now, kind=activity.kind,
+                    host_workers=self.host_bases.get(host),
+                )
         for host in self.reports.keys() | self.workers.keys() | {
             host for host, worker in self.spans.active if worker is None
         }:
@@ -322,10 +344,11 @@ class HostTracker:
 
     def observed_up(self, host: str, now: datetime, *, kind: WorkerKind = "ordinary") -> bool:
         consult_drain = kind == "check"
+        leases = self._active_children(now) if consult_drain else self._room_leases(now)
         return self.quarantine(host, lambda: now, kind=kind) is None and (
             any(
                 lease.host == host and (not consult_drain or not self.draining(host, lease.worker))
-                for lease in self._room_leases(now)
+                for lease in leases
             )
             or any(
                 self._active(host, worker, now, consult_drain=consult_drain)

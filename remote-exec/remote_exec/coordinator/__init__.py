@@ -2365,12 +2365,11 @@ class Coordinator:
     def _leased_build(self, ranking: "Ranking", tier: str, *, held_check: bool) -> None:
         # The last lease may wake a waiter for a batch whose cached ranking still has an entry.
         self.leased[tier] += 1
-        if held_check:
-            return
-        self.claimable[tier] = max(0, self.claimable.get(tier, 0) - 1)
-        self.ready_builds = max(0, self.ready_builds - 1)
-        if tier == "high":
-            self.ready_high = max(0, self.ready_high - 1)
+        if not held_check:
+            self.claimable[tier] = max(0, self.claimable.get(tier, 0) - 1)
+            self.ready_builds = max(0, self.ready_builds - 1)
+            if tier == "high":
+                self.ready_high = max(0, self.ready_high - 1)
         waiting = {
             tier for waiter in self.claim_waiters
             if waiter.kind == "ordinary" and not waiter.wake.done() for tier in waiter.tiers
@@ -2647,10 +2646,6 @@ class Coordinator:
         await records.close_attempts(
             conn, [token], records.AttemptEnd("revoked", "attempt", "cancelled"), release=True,
         )
-        failure = result.failure
-        await records.finish_revoked_attempt(
-            conn, token, failure if failure in ("declined", "memory_refused") else "revoked",
-        )
         return True
 
     async def complete(self, token: UUID, result: Result, arrived: datetime | None = None) -> bool:
@@ -2671,19 +2666,25 @@ class Coordinator:
         left_state = "failed"
         batch_failure = None
         arrived = arrived or self.clock()
+        revoked_outcome = failure if failure in ("declined", "memory_refused") else "revoked"
         peaks: list[tuple[str, str, str, int, bool]] = []  # and whether each may lower the hint; see _record_peak
         async with self._revoking_transaction() as (conn, revoked):
             batch_id = await conn.scalar(sql.LEASE_BATCH, {"token": token})
             if batch_id is None:
+                if origin is not None:
+                    await records.finish_revoked_attempt(conn, token, revoked_outcome, self.settings.lease_seconds)
+                    await conn.commit()
+                self.hosts.finish_room(token, self.clock(), spawned=not gave_back)
                 self._stopped_child(token, origin)
                 return False
             if await self._lock_batch(conn, batch_id, shared=built) != "running" or await conn.scalar(
                 sa.text("SELECT failure IS NOT NULL FROM batches WHERE id = :id"), {"id": batch_id}
             ):
                 kept = await self._keep_revoked_log(conn, batch_id, token, result)
-                await conn.commit()
                 if kept:
-                    self.hosts.finish_room(token, self.clock(), spawned=not gave_back)
+                    await records.finish_revoked_attempt(conn, token, revoked_outcome, self.settings.lease_seconds)
+                await conn.commit()
+                self.hosts.finish_room(token, self.clock(), spawned=not gave_back)
                 self._stopped_child(token, origin)
                 return kept
             lease = (
@@ -2695,6 +2696,7 @@ class Coordinator:
                 )
             ).first()
             if lease is None:
+                self.hosts.finish_room(token, self.clock(), spawned=not gave_back)
                 self._stopped_child(token, origin)
                 return False
             if built:
@@ -3144,6 +3146,8 @@ class Coordinator:
                 await records.close_attempts(conn, [token], records.AttemptEnd(
                     "revoked", "attempt", action.state, expired=expired_at,
                 ), release=True)
+                if expired_at is not None:
+                    await records.expire_revoked_attempt(conn, token, expired_at)
                 await conn.commit()
                 self._stopped_child(token, placement)
                 return
@@ -3296,8 +3300,9 @@ class Coordinator:
         now = self.clock()
         async with self.engine.connect() as conn:
             restored = await records.restore_room_leases(conn, self.settings.lease_seconds)
-            recent = await records.restore_recent_room(conn, now - RESULT_ROOM_TTL)
-        self.hosts.restore(restored, recent, now)
+            recent = await records.restore_recent_room(conn, now - RESULT_ROOM_TTL, self.settings.lease_seconds)
+            check_hosts = await records.restore_check_hosts(conn, now - timedelta(seconds=HOST_REPORT_SECONDS))
+        self.hosts.restore(restored, recent, check_hosts, now)
         await self.hosts.spans.record_startup(self.engine, now)
 
     async def flush_spans(self, *, stopping: bool = False) -> None:

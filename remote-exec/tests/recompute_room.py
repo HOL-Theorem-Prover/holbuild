@@ -121,9 +121,7 @@ def recompute_room(
             row.target for row in grants if row.host is not None and row.target is not None and shadow.end(row) > at
         )
         for row in grants:
-            if at < since:
-                continue
-            if row.host is not None and row.host_workers is not None and row.host_children is not None:
+            if at >= since and row.host is not None and row.host_workers is not None and row.host_children is not None:
                 if row.kind == "ordinary" and row.room_refused is not None:
                     room = RoomAtGrant(row.host_children, row.host_workers, shadow.count(row.host, at))
                     group = counters[room.workers]
@@ -136,7 +134,7 @@ def recompute_room(
                         group.ambiguous_old_grants += upper.old_count >= room.workers
                     for n in (2, 3, 4):
                         group.refused_by_n[n] += room.new_count(n) >= room.workers
-            if row.target is not None and row.prior_saver is not None:
+            if at >= since and row.target is not None and row.prior_saver is not None:
                 saver = row.prior_saver
                 concurrency[workers.get(saver, 0)][1 + actual.count(saver, at)] += 1
             if row.target is not None:

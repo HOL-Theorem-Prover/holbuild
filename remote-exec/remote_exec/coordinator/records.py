@@ -422,14 +422,31 @@ async def close_attempts(
     return await conn.scalar(end_statement(tokens, end).returning(attempt_end))
 
 
-async def finish_revoked_attempt(conn: AsyncConnection, token: UUID, outcome: str) -> None:
+async def finish_revoked_attempt(conn: AsyncConnection, token: UUID, outcome: str, lease_seconds: int) -> None:
     await conn.execute(
         attempts.update()
-        .where(attempt_token == token, attempt_outcome == "revoked")
+        .where(
+            attempt_token == token,
+            attempt_outcome == "revoked",
+            attempt_expired.is_(None),
+            attempt_end > sa.func.statement_timestamp() - timedelta(seconds=lease_seconds),
+        )
         .values(
             ended_at=sa.func.statement_timestamp(),
             outcome=outcome,
         )
+    )
+
+
+async def expire_revoked_attempt(conn: AsyncConnection, token: UUID, expired: datetime) -> None:
+    await conn.execute(
+        attempts.update()
+        .where(
+            attempt_token == token,
+            attempt_outcome == "revoked",
+            attempt_expired.is_(None),
+        )
+        .values(expired_at=expired)
     )
 
 
@@ -511,10 +528,13 @@ class RecentRoomAttempt(BaseModel):
     host_workers: int | None
 
 
-def recent_room_attempts(since: datetime) -> sa.Select[tuple[str, str, str, str, datetime, datetime, datetime, int]]:
+def recent_room_attempts(
+    since: datetime,
+    lease_seconds: int,
+) -> sa.Select[tuple[str, str, str, str, datetime, datetime, datetime, int]]:
     recent_batches = sa.union_all(
         sa.select(batch_id).where(batch_state == "running"),
-        sa.select(batch_id).where(batch_end >= since, batch_state != "running"),
+        sa.select(batch_id).where(batch_end >= since - timedelta(seconds=lease_seconds), batch_state != "running"),
     ).subquery()
     recent = (
         sa.select(
@@ -545,10 +565,31 @@ def recent_room_attempts(since: datetime) -> sa.Select[tuple[str, str, str, str,
     )
 
 
-async def restore_recent_room(conn: AsyncConnection, since: datetime) -> list[RecentRoomAttempt]:
+async def restore_recent_room(conn: AsyncConnection, since: datetime, lease_seconds: int) -> list[RecentRoomAttempt]:
     return [
-        RecentRoomAttempt.model_validate(row) for row in (await conn.execute(recent_room_attempts(since))).mappings()
+        RecentRoomAttempt.model_validate(row)
+        for row in (await conn.execute(recent_room_attempts(since, lease_seconds))).mappings()
     ]
+
+
+class CheckHostBase(BaseModel):
+    host: str
+    host_workers: int
+    started_at: datetime
+
+
+def recent_check_hosts(since: datetime) -> sa.Select[tuple[str, int, datetime]]:
+    base = sa.func.split_part(span_kind, SPAN_SEPARATOR, 3, type_=string)
+    return (
+        sa.select(span_host, sa.cast(base, integer).label("host_workers"), span_start)
+        .where(span_start >= since, span_kind.startswith(f"check{SPAN_SEPARATOR}"), span_state != "gone", base != "")
+        .distinct(span_host)
+        .order_by(span_host, span_start.desc())
+    )
+
+
+async def restore_check_hosts(conn: AsyncConnection, since: datetime) -> list[CheckHostBase]:
+    return [CheckHostBase.model_validate(row) for row in (await conn.execute(recent_check_hosts(since))).mappings()]
 
 
 def live_room_leases(lease_seconds: int) -> sa.Select[tuple[UUID, str, str, str, str, datetime, int]]:

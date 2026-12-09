@@ -43,3 +43,9 @@ def test_room_reconstruction_flags_a_tie_that_could_change_the_old_decision(atte
     room = recompute_room([ordinary, check], check.leased_at, check.leased_at + timedelta(seconds=1))
     assert not room.matches_recording
     assert room.room_by_workers[32].ambiguous_old_grants == 1
+
+
+def test_room_reconstruction_includes_rechecks_already_running_at_window_start(attempts: list[AttemptRow]) -> None:
+    _, inside, _, ordinary = attempts
+    room = recompute_room(attempts, inside.leased_at, ordinary.leased_at + timedelta(seconds=1))
+    assert room.concurrent_rechecks_by_workers[32] == {2: 1, 3: 1}

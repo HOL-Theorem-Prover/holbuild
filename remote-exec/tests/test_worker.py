@@ -2457,7 +2457,12 @@ async def test_real_worker_keeps_host_room_until_the_action_root_unlocks(
                     restarted.locality_index.ran_on(observer.id, key)
                     restarted.locality_index.remember_saver(observer.id, key)
                     app = create_app(restarted, restarted.settings)
-                await helpers.submit_as(http, "first-edit", "repeat")
+                    reading = helpers.make_host_report(observer.id)
+                    restarted.report_host(reading)
+                first_edit = await helpers.submit_as(http, "first-edit", "repeat")
+                async with asyncio.timeout(3):
+                    while (await helpers.states(http, str(first_edit)))["repeat"] != "ready":
+                        await asyncio.sleep(0.01)
                 assert (await helpers.post_claim(http, check)).status_code == 204
 
                 unlock.touch()
