@@ -25,7 +25,7 @@ from . import lifecycle, telemetry
 from .client import COORDINATOR_ERRORS, Coordinator
 from .lifecycle import Drain, DrainStopped, stop_group
 from .protection import Protection
-from .releases import RELEASE, CacheUnavailable, Releases, SpecHead, Unreleased, exec_action_env
+from .releases import RELEASE, CacheUnavailable, MissingSpec, Releases, SpecHead, Unreleased, exec_action_env
 from .telemetry import MIB, ActionMemory, ExecSpans, HostMemory, Phases
 
 
@@ -1022,6 +1022,9 @@ def run_one(
                 detail = str(error) if isinstance(error, CacheUnavailable) else full_disk(error)
                 # The coordinator can refund cache and disk outages so another worker can retry.
                 failure = "internal" if detail is None else "unavailable"
+                match error:
+                    case MissingSpec() if detail is None:
+                        detail = str(error)
                 report(given_back(failed_record(spec, failure, detail)))
             raise
         if record is None:
