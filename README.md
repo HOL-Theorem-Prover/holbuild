@@ -1300,6 +1300,8 @@ Removed legacy interfaces:
 - `goalfrag-plan`
 - `--goalfrag`
 - `--goalfrag-plan`
+- `--new-ir`
+- `--no-stat-cache`
 
 ### Pipelined builds
 
