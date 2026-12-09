@@ -370,22 +370,8 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
         steps := !steps @ [(name, Time.toMilliseconds (Time.-(Time.now (), start)))];
         result
       end
-    (* The bytes a family held can stay in use after it goes: a heap a
-       checkpoint tree still links, or a sparse file's unallocated bytes. So
-       once they cover a floor deficit, statvfs says whether the disk is back
-       over the floor, and eviction goes on while it isn't. *)
-    fun sweep floor_short goal total remaining =
-      if total <= goal andalso not (floor_short ()) then total
-      else
-        case remaining of
-            [] => total
-          | ({evict, ...} : cache_family) :: rest =>
-              let
-                val freed =
-                  evict () handle e => (Base.warn ("worker cache eviction failed: " ^ General.exnMessage e); NONE)
-              in
-                sweep floor_short goal (total - Option.getOpt (freed, 0)) rest
-              end
+    fun evict_family ({evict, ...} : cache_family) =
+      evict () handle e => (Base.warn ("worker cache eviction failed: " ^ General.exnMessage e); NONE)
     fun measure_shared () =
       let
         val measured = Time.toNanoseconds (Time.now ())
@@ -431,9 +417,13 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
                               store_cache_families cache @ module_cache_families cache @
                               local_families) @ by_age young_orphans
                     end)
-                fun floor_short () = deficit > 0 andalso floor_deficit () > 0
-                val after = timed "evict" (fn () => sweep floor_short goal total families)
-                val unmet = after > goal orelse floor_short ()
+                (* Hard links and sparse files can leave the disk below the
+                   free-space floor even after the byte estimate reaches the goal. *)
+                fun needs_eviction bytes =
+                  bytes > goal orelse (deficit > 0 andalso floor_deficit () > 0)
+                val after = timed "evict" (fn () =>
+                  Checkpoints.evict_to_budget needs_eviction evict_family total families)
+                val unmet = needs_eviction after
               in
                 (* Measure again rather than publish an estimate derived from
                    the mixed private and shared freed total, so a waiter on

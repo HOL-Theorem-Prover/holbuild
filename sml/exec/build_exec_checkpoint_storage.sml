@@ -263,6 +263,14 @@ fun store_heap_links dir =
 fun try_evict_unlinked_store_family dir =
   try_evict_store_family_if (fn () => store_heap_links dir = 1) dir
 
+fun evict_to_budget needs_space evict (total : Position.int) remaining =
+  if not (needs_space total) then total
+  else
+    case remaining of
+        [] => total
+      | family :: rest =>
+          evict_to_budget needs_space evict (total - getOpt (evict family, 0)) rest
+
 fun shared_file_id path =
   let val st = Posix.FileSys.stat path
   in
