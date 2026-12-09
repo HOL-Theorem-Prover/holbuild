@@ -719,7 +719,7 @@ class Coordinator:
         finally:
             self.hosts.claim_finished(host_id, worker, self.clock())
             if tracking.token is not None:
-                self.hosts.pending.pop(tracking.token, None)
+                self._rollback_grant(tracking.token)
             self.claiming[claiming] -= 1
             if not self.claiming[claiming]:
                 del self.claiming[claiming]
@@ -1059,7 +1059,8 @@ class Coordinator:
                 saver if build else None, target, dispatch, room, ctx.kind,
             ), self.settings.lease_seconds)
         except BaseException:
-            self.hosts.pending.pop(token, None)
+            if ctx.observation is None:
+                self._rollback_grant(token)
             raise
         checkout = row_state.checkout
         return Claim(
@@ -1072,6 +1073,22 @@ class Coordinator:
         if (lease := self.hosts.pending.pop(token, None)) is not None:
             self.hosts.lease(token, lease)
 
+    def _rollback_grant(self, token: UUID) -> None:
+        lease = self.hosts.pending.get(token)
+        if lease is None:
+            return
+        now = self.clock()
+        host = lease.host
+        full = not self.hosts.has_room(host, "check", now)
+        del self.hosts.pending[token]
+        if not full or not self.hosts.has_room(host, "check", now):
+            return
+        # A check may have become ready while the rolled-back grant blocked its saver.
+        for check in self.holds.checks.values():
+            route = self.check_routes[check.key]
+            if route.saver == host and self._offer_check(check, route, now, saver_only=True):
+                break
+
     def _dispatch(self, host: str | None, target: str | None, row: Claimed, *, check: bool) -> str | None:
         if not check or host is None:
             return None
@@ -1080,7 +1097,7 @@ class Coordinator:
         if target == host:
             return "on_target"
         now = self.clock()
-        if not self.hosts.observed_up(target, now):
+        if not self.hosts.observed_up(target, now, include_pending=True):
             return "target_down"
         if not self.hosts.has_memory_reading(target, now):
             return "target_short"
@@ -1313,12 +1330,13 @@ class Coordinator:
                 )
         return None
 
-    def _route_check(self, check: ReadyCheck, now: datetime) -> CheckRouting:
+    def _route_check(self, check: ReadyCheck, now: datetime, *, include_pending: bool = False) -> CheckRouting:
         saver = self.locality_index.last_host.get(check.theory)
         first = self._first_check_hosts(check.tier, now) if saver is None else frozenset()
         loop = asyncio.get_running_loop()
         return self.holds.route_check(
             check, self.hosts, saver, first, now, loop.time(), deps=self.locality_index.deps_key(check.theory),
+            include_pending=include_pending,
         )
 
     def _first_check_hosts(self, tier: str, now: datetime) -> frozenset[str]:
@@ -1335,7 +1353,7 @@ class Coordinator:
     ) -> CheckRouting | None:
         if not self.holds.after_last_grant(check):
             return None
-        return self._route_check(check, now)
+        return self._route_check(check, now, include_pending=True)
 
     def _check_preference(self, ranking: Ranking, ctx: ClaimCtx, now: datetime) -> RankEntry | None:
         if not self.hosts.host_bases or not ranking.checks:
@@ -1365,7 +1383,7 @@ class Coordinator:
         def kept_lines(tier: str) -> set[str]:
             ready = sum(
                 (tier != "high" or entry.tier == "high")
-                and (not check_enabled or self._rank_reaches_fleet(ranking, entry, now))
+                and (not check_enabled or self._rank_reaches_fleet(ranking, entry, now, include_pending=True))
                 for entry in ranking.heap
             )
             return self._kept_hosts(ready + 1, tier)
@@ -2165,9 +2183,13 @@ class Coordinator:
             for key in stale:
                 self.rankings.pop(key, None)
 
-    def _rank_reaches_fleet(self, ranking: Ranking, entry: RankEntry, now: datetime) -> bool:
+    def _rank_reaches_fleet(
+        self, ranking: Ranking, entry: RankEntry, now: datetime, *, include_pending: bool = False,
+    ) -> bool:
         check = ranking.checks.get(entry.key)
-        return check is None or (self.holds.after_last_grant(check) and not self._route_check(check, now).hosts)
+        return check is None or (
+            self.holds.after_last_grant(check) and not self._route_check(check, now, include_pending=include_pending).hosts
+        )
 
     def _waiter_available(self, waiter: ClaimWaiter, full: set[str]) -> bool:
         host = waiter.rank.host_id
@@ -2216,9 +2238,15 @@ class Coordinator:
             return False
         if new_ready:
             self.made_ready += 1
+        return self._offer_check(check, route, now)
+
+    def _offer_check(
+        self, check: ReadyCheck, route: CheckRouting, now: datetime, *, saver_only: bool = False,
+    ) -> bool:
         waiters = (
             w for w in self.claim_waiters
             if not w.wake.done() and check.tier in w.tiers and route.offers(w.rank.host_id, w.kind)
+            and (not saver_only or (w.kind == "check" and w.rank.host_id == route.saver))
             and self._waiter_has_room(w, now)
         )
         kept = self._kept_hosts(int(not route.hosts), check.tier)

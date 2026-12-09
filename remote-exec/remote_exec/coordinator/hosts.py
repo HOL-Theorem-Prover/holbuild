@@ -258,16 +258,20 @@ class HostTracker:
             del self.finishing[key]
         return {host for host, _ in expired}
 
-    def _room_leases(self, now: datetime) -> Iterator[HostLease | RestoredLease]:
+    def _room_leases(
+        self, now: datetime, *, include_pending: bool = False,
+    ) -> Iterator[HostLease | RestoredLease]:
         yield from (lease for lease in self.restored_leases.values() if lease.expires_at > now)
-        for leases in (self.leases, self.pending):
+        for leases in ((self.leases, self.pending) if include_pending else (self.leases,)):
             yield from (
                 lease for lease in leases.values()
                 if lease.room_active and (lease.expires_at is None or lease.expires_at > now)
             )
 
-    def _active_children(self, now: datetime) -> Iterator[HostLease | RestoredLease | FinishingAction]:
-        yield from self._room_leases(now)
+    def _active_children(
+        self, now: datetime, *, include_pending: bool = False,
+    ) -> Iterator[HostLease | RestoredLease | FinishingAction]:
+        yield from self._room_leases(now, include_pending=include_pending)
         yield from (action for action in self.finishing.values() if action.expires_at > now)
 
     def _room_limit(self, host: str, kind: WorkerKind) -> int | None:
@@ -284,7 +288,9 @@ class HostTracker:
 
     def has_room(self, host: str, kind: WorkerKind, now: datetime) -> bool:
         limit = self._room_limit(host, kind)
-        return limit is None or sum(lease.host == host for lease in self._active_children(now)) < limit
+        return limit is None or sum(
+            lease.host == host for lease in self._active_children(now, include_pending=True)
+        ) < limit
 
     def admit(
         self, token: UUID, grant: HostLease, now: datetime,
@@ -292,13 +298,13 @@ class HostTracker:
         host = grant.host
         limit = self._room_limit(host, grant.kind)
         if limit is not None:
-            local = [lease for lease in self._active_children(now) if lease.host == host]
+            local = [lease for lease in self._active_children(now, include_pending=True) if lease.host == host]
             if len(local) >= limit:
                 return RoomAdmission(False)
             self.pending[token] = grant
             checks = sum(lease.kind == "check" for lease in local)
             return RoomAdmission(True, Room(self.host_bases[host], len(local) - checks, checks, limit))
-        active = list(self._room_leases(now))
+        active = list(self._room_leases(now, include_pending=True))
         self.pending[token] = grant
         if any(lease.host is None for lease in active):
             return RoomAdmission(True)
@@ -309,14 +315,18 @@ class HostTracker:
         checks = min(len(workers) // 16, sum(lease.saver == host for lease in active))
         return RoomAdmission(True, Room(len(workers), children, checks))
 
-    def saver_unavailable(self, host: str, tier: str, now: datetime) -> SaverUnavailable | None:
-        if not self.observed_up(host, now, kind="check"):
+    def saver_unavailable(
+        self, host: str, tier: str, now: datetime, *, include_pending: bool = False,
+    ) -> SaverUnavailable | None:
+        if not self.observed_up(host, now, kind="check", include_pending=include_pending):
             return "target_down"
         if not (workers := self.check_workers.get(host)):
             return "no_check_worker"
         if not self.has_memory_reading(host, now):
             return "target_short"
-        active = [lease.worker for lease in self._active_children(now) if lease.host == host]
+        active = [
+            lease.worker for lease in self._active_children(now, include_pending=include_pending) if lease.host == host
+        ]
         limit = self._room_limit(host, "check")
         if limit is not None and len(active) >= limit:
             return "target_full"
@@ -386,13 +396,15 @@ class HostTracker:
             activity.claims > 0 or (now - activity.at).total_seconds() <= TURNAROUND_SECONDS
         )
 
-    def observed_up(self, host: str, now: datetime, *, kind: WorkerKind = "ordinary") -> bool:
+    def observed_up(
+        self, host: str, now: datetime, *, kind: WorkerKind = "ordinary", include_pending: bool = False,
+    ) -> bool:
         consult_drain = kind == "check"
-        leases = self._active_children(now) if consult_drain else self._room_leases(now)
+        leases = self._active_children if consult_drain else self._room_leases
         return self.quarantine(host, lambda: now, kind=kind) is None and (
             any(
                 lease.host == host and (not consult_drain or not self.draining(host, lease.worker))
-                for lease in leases
+                for lease in leases(now, include_pending=include_pending)
             )
             or any(
                 self._active(host, worker, now, consult_drain=consult_drain)

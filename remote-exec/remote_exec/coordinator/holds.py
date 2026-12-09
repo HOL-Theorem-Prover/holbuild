@@ -78,11 +78,12 @@ class Holds:
     def route_check(
         self, check: ReadyCheck, host_tracker: HostTracker, saver: str | None,
         first_hosts: frozenset[str], now: datetime, tick: float, *, deps: str | None = None,
+        include_pending: bool = False,
     ) -> CheckRouting:
         refused = self.refusing_hosts.get(check.key)
         if saver is None:
             return self._check_hold(check, first_hosts, now, CheckRouting(None, refused))
-        unavailable = host_tracker.saver_unavailable(saver, check.tier, now)
+        unavailable = host_tracker.saver_unavailable(saver, check.tier, now, include_pending=include_pending)
         route = CheckRouting(saver, refused, unavailable)
         if check.at is None or refused == saver:
             return route

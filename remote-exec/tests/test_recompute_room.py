@@ -26,6 +26,13 @@ def test_room_reconstruction_uses_the_unclamped_lease_count(attempts: list[Attem
     assert room.concurrent_rechecks_by_workers[0] == {1: 1, 2: 1, 3: 1}
 
 
+def test_room_reconstruction_requires_an_observed_ordinary_grant(attempts: list[AttemptRow]) -> None:
+    check, _, _, ordinary = attempts
+    room = recompute_room([check], check.leased_at, ordinary.leased_at)
+    assert not room.matches_recording
+    assert any("no ordinary grants" in error for error in room.comparison_errors())
+
+
 def test_room_reconstruction_excludes_hostless_grants_from_the_shadow(attempts: list[AttemptRow]) -> None:
     check, _, _, ordinary = attempts
     ordinary = ordinary.model_copy(update={"host_children": 31})
@@ -53,6 +60,9 @@ def test_room_reconstruction_flags_a_tie_that_could_change_either_decision(
     counts = room.room_by_workers[32]
     assert counts.ambiguous_old_grants == int(target_matches)
     assert counts.ambiguous_new_grants[3] == 1
+    errors = room.comparison_errors()
+    assert any("tied grants can change a clamped" in error for error in errors) == target_matches
+    assert any("tied grants can change a new" in error for error in errors)
 
 
 def test_room_reconstruction_includes_rechecks_already_running_at_window_start(attempts: list[AttemptRow]) -> None:
@@ -75,6 +85,7 @@ def test_room_reconstruction_rejects_offsetting_per_grant_mismatches(attempts: l
     counts = room.room_by_workers[32]
     assert counts.old_refused == counts.recorded_refused == 1
     assert not room.matches_recording
+    assert any("differ from their stored observations" in error for error in room.comparison_errors())
 
 
 def test_new_room_reconstruction_uses_recorded_ends_and_prior_saver(attempts: list[AttemptRow]) -> None:

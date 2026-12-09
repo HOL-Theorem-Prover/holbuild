@@ -863,6 +863,9 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
     )
     ids = [UUID(hashlib.md5(str(i).encode()).hexdigest()) for i in range(604000, 604512)]
     page = export.batch_page(since, until)
+    live_room = r.live_room_leases()
+    recent_room = r.recent_room_attempts(until - timedelta(seconds=122), timedelta(seconds=62))
+    check_hosts = r.recent_check_hosts(until - timedelta(seconds=120))
     statements = [
         r.lease_action(batch, grant.key, grant.worker, ahead=False),
         r.grant_statement(grant, 60),
@@ -878,8 +881,7 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
         page, export.action_page(ids), export.edge_page(ids), export.event_page(ids), export.attempt_page(ids, until),
         export.span_page(since, until), export.epoch_page(until), export.observation_gap_page(until),
         r.epoch_update(r.ProcessEpoch(UUID(int=1), until - timedelta(days=7)), until, stopping=False),
-        r.live_room_leases(), r.recent_room_attempts(until - timedelta(seconds=122), timedelta(seconds=62)),
-        r.recent_check_hosts(until - timedelta(seconds=120)), r.expired_spans(sa.literal(since)),
+        live_room, recent_room, check_hosts, r.expired_spans(sa.literal(since)),
         export.saving_seed_page(since, until), export.check_seed_page(since, until),
         export.peer_checks(until, lower=since - export.CHECK_WINDOW),
         summary.totals(since, until), summary.judged_checks(since, until),
@@ -907,12 +909,22 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
         await conn.execute(sa.select(sa.func.set_config("statement_timeout", timeout, True)))
         await conn.execute(r.attempts.update().where(r.attempt_token.in_(ids[-2:])).values(ended_at=None))
         await conn.execute(r.leases.update().values(expires_at=sa.func.now() + timedelta(minutes=5)))
+        await conn.execute(r.fleet_spans.insert().values(
+            host="home", worker="check", rank=32, kind=r.CHECK_HOST, state="waiting",
+            started_at=until - timedelta(seconds=15), ended_at=until,
+        ))
         for statement in statements:
             compiled = statement.compile(dialect=conn.dialect, compile_kwargs={"render_postcompile": True})
             args = tuple(compiled.params[name] for name in compiled.positiontup or ())
             plan = await conn.exec_driver_sql(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {compiled}", args)
             result = plan.scalar_one()[0]
             assert result["Execution Time"] < float(timeout.removesuffix("s")) * 1000
+            if statement is live_room or statement is recent_room:
+                assert result["Plan"]["Actual Rows"] > 0
+                assert handled(result["Plan"]) <= 10_000
+            elif statement is check_hosts:
+                assert result["Plan"]["Actual Rows"] == 1
+                assert handled(result["Plan"]) <= 1_000
         assert await conn.scalar(
             sa.select(r.attempts.c.ready_at).where(r.attempt_token == token)
         ) == until

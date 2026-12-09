@@ -37,11 +37,20 @@ class RoomReport:
 
     @property
     def matches_recording(self) -> bool:
-        return bool(self.room_by_workers) and all(
-            group.mismatched_old_grants == group.ambiguous_old_grants == 0
-            and not any(group.ambiguous_new_grants.values())
-            for group in self.room_by_workers.values()
-        )
+        return not self.comparison_errors()
+
+    def comparison_errors(self) -> list[str]:
+        if not self.room_by_workers:
+            return ["no ordinary grants with recorded room observations in the window"]
+        counts = self.room_by_workers.values()
+        errors: list[str] = []
+        if mismatches := sum(group.mismatched_old_grants for group in counts):
+            errors.append(f"{mismatches} clamped room refusals differ from their stored observations")
+        if old_ties := sum(group.ambiguous_old_grants for group in counts):
+            errors.append(f"{old_ties} tied grants can change a clamped room decision")
+        if any(any(group.ambiguous_new_grants.values()) for group in counts):
+            errors.append("tied grants can change a new room decision")
+        return errors
 
     def json(self) -> dict:
         return {
@@ -185,8 +194,8 @@ def main() -> None:
     args = parser.parse_args()
     report = recompute_room(_attempts(args.export), args.since, args.until)
     print(json.dumps(report.json(), indent=2, sort_keys=True))
-    if not report.matches_recording:
-        raise SystemExit("recomputed clamped room refusals differ from the stored observations")
+    if errors := report.comparison_errors():
+        raise SystemExit("\n".join(errors))
 
 
 if __name__ == "__main__":

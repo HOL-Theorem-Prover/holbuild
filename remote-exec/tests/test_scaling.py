@@ -1028,6 +1028,26 @@ def test_room_shadow_keeps_the_legacy_clamp_before_a_host_reports_its_base() -> 
     assert not tracker.admit(uuid4(), HostLease("home", "special-extra", ["standard"], kind="check"), now).allowed
 
 
+def test_pending_room_does_not_establish_a_saver_sighting_or_fill_the_packing_line() -> None:
+    from remote_exec.coordinator.hosts import HostLease, HostTracker
+
+    tracker = HostTracker()
+    now = datetime.now(UTC)
+    token = uuid4()
+    lease = HostLease("home", "check", ["standard"], kind="check")
+    tracker.seen("home", "check", ["standard"], lambda: now - timedelta(seconds=16), kind="check", host_workers=1)
+
+    assert tracker.admit(token, lease, now).allowed
+    assert not tracker.observed_up("home", now, kind="check")
+    assert tracker.observed_up("home", now, kind="check", include_pending=True)
+    assert tracker.hosts_at_base(now) == set()
+    assert not tracker.has_room("home", "check", now)
+
+    tracker.lease(token, tracker.pending.pop(token))
+    assert tracker.observed_up("home", now, kind="check")
+    assert tracker.hosts_at_base(now) == {"home"}
+
+
 def test_check_room_defaults_to_three_extra_per_32(coordinator: Coordinator) -> None:
     settings = coordinator.settings.model_dump(exclude={"checks_above_base_per_32"})
     assert Settings(**settings).checks_above_base_per_32 == 3
@@ -1333,7 +1353,7 @@ async def test_a_release_between_candidate_selection_and_key_lock_refreshes_the_
 @pytest.mark.parametrize("full", [None, "ordinary", "finishing", "check"])
 @pytest.mark.parametrize("check_quarantined", [False, True])
 async def test_first_check_prefers_the_first_half_of_kept_hosts(
-    http: httpx.AsyncClient, coordinator: Coordinator, full: str | None, check_quarantined: bool,
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, full: str | None, check_quarantined: bool,
 ) -> None:
     from remote_exec.formats import Result
 
@@ -1343,11 +1363,6 @@ async def test_first_check_prefers_the_first_half_of_kept_hosts(
         coordinator.report_host(HostReport(**host))
         coordinator.report_worker(host["id"], "ordinary", ["high", "standard"])
         coordinator.report_worker(host["id"], "check", ["standard"], kind="check", host_workers=1)
-    if check_quarantined:
-        bad = Result("unused", None, "failed", "internal", None, None, None)
-        for _ in range(hosts_module.QUARANTINE_FAILURES):
-            coordinator.hosts.record_result("home", uuid4(), bad, coordinator.clock, kind="check")
-        assert coordinator.hosts.saver_unavailable("home", "standard", coordinator.clock()) == "target_down"
     if full != "check":
         await submit(http, ["batch"], probe="false")
     if full in ("ordinary", "finishing"):
@@ -1356,13 +1371,18 @@ async def test_first_check_prefers_the_first_half_of_kept_hosts(
         if full == "finishing":
             assert (await complete(http, running["attempt_token"], result("batch", "failed", "proof"))).is_success
     elif full == "check":
-        from remote_exec.coordinator.hosts import HostLease
-
-        assert coordinator.hosts.admit(
-            uuid4(), HostLease("home", "check", ["standard"], kind="check"), coordinator.clock(),
-        ).allowed
+        await save_repeat(http, cache)
+        coordinator.report_worker("home", "home-ordinary", ["standard"], idle=True)
+        await submit_as(http, "edit", "repeat")
+        running = await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=1)
+        assert running["theory"] == "pkg:repeat"
     else:
         coordinator.report_worker("home", "ordinary-2", ["high", "standard"])
+    if check_quarantined:
+        bad = Result("unused", None, "failed", "internal", None, None, None)
+        for _ in range(hosts_module.QUARANTINE_FAILURES):
+            coordinator.hosts.record_result("home", uuid4(), bad, coordinator.clock, kind="check")
+        assert coordinator.hosts.saver_unavailable("home", "standard", coordinator.clock()) == "target_down"
     start = asyncio.get_running_loop().time()
     await submit_as(http, "check", "first")
     if full:
@@ -2343,28 +2363,48 @@ async def test_a_delayed_ready_write_cannot_wake_a_cancelled_check(
     assert key not in coordinator.check_timers
 
 
-@pytest.mark.parametrize("outcome", ["commit", "rollback", "away-grant", "own-grant", "no-waiter"])
+@pytest.mark.parametrize(
+    ("outcome", "busy"), [
+        ("commit", False), ("rollback", False), ("commit", True), ("rollback", True),
+        ("away-grant", False), ("own-grant", False), ("no-waiter", False),
+        ("ready-while-pending", False), ("drain", False), ("upload", False), ("unrelated-commit", False),
+    ],
+)
 async def test_check_routing_publishes_changes_at_grant_commit(
-    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, outcome: str,
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, outcome: str, busy: bool,
 ) -> None:
-    await save_repeat(http, cache)
+    upload = await save_repeat(http, cache, pending=outcome == "upload")
+    if busy:
+        await submit_as(http, "seed-filling", "filling")
+        seed = await claim(http, worker="home-ordinary", host=asdict(make_host_report("home")))
+        assert seed is not None
+        cache.keys.add(ac_key("seed-filling"))
+        assert (await complete(
+            http, seed["attempt_token"], result("seed-filling", "built", checkpoint_target="true"),
+        )).is_success
     now = coordinator.clock()
     coordinator.clock = lambda: now
     coordinator.report_worker("home", "home-ordinary", ["high", "standard"], idle=True)
-    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=1)
-    coordinator.report_worker("probe", "check-probe", ["standard"], kind="check", host_workers=1)
+    base = 16 if busy else 1
+    coordinator.report_worker("home", "check", ["high", "standard"], kind="check", host_workers=base)
+    hints = sa.table("peak_hints", *(sa.column(name) for name in ("package", "theory", "profile", "peak_rss_mb")))
     if outcome != "own-grant":
         async with coordinator.engine.begin() as conn:
-            hints = sa.table("peak_hints", *(sa.column(name) for name in ("package", "theory", "profile", "peak_rss_mb")))
             await conn.execute(hints.insert().values(
                 package="pkg", theory="filling", profile="default",
                 peak_rss_mb=coordinator.settings.standard_tier_mb + 1,
             ))
-        await submit(http, ["filling"], probe="false")
-    key = await submit_as(http, "edit", "repeat"), input_key("edit")
-    timer = coordinator.check_timers[key]
+        if busy:
+            await submit_as(http, "filling", "filling")
+        else:
+            await submit(http, ["filling"], probe="false")
+    key = timer = None
+    if outcome != "ready-while-pending":
+        key = await submit_as(http, "edit", "repeat"), input_key("edit")
+        timer = coordinator.check_timers[key]
+    await coordinator.queue()
     grant_written, resume = asyncio.Event(), asyncio.Event()
-    rollback = outcome in ("rollback", "away-grant")
+    rollback = outcome not in ("commit", "own-grant", "no-waiter")
 
     async def after_grant(_connection: asyncpg.Connection) -> None:
         grant_written.set()
@@ -2387,7 +2427,7 @@ async def test_check_routing_publishes_changes_at_grant_commit(
             await can_park.wait()
         return False
 
-    parked = None
+    parked = saver = saver_waiter = None
     try:
         if outcome == "no-waiter":
             parked = asyncio.create_task(coordinator.claim(
@@ -2403,13 +2443,59 @@ async def test_check_routing_publishes_changes_at_grant_commit(
         with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", pause_grant):
             filling = asyncio.create_task(
                 coordinator.claim(["standard"], "check", host_id="home", kind="check") if outcome == "own-grant"
+                else coordinator.claim(["high"], "check", host_id="home", kind="check") if busy
                 else coordinator.claim(["high"], "home-ordinary", host_id="home")
             )
             try:
                 await asyncio.wait_for(grant_written.wait(), 2)
-                if outcome != "no-waiter":
-                    assert await coordinator.claim(["standard"], "check-probe", host_id="probe", kind="check") is None
+                if outcome == "ready-while-pending":
+                    saver = asyncio.create_task(coordinator.claim(
+                        ["standard"], "check", wait_s=10, host_id="home", kind="check",
+                    ))
+                    await wait_until(lambda: any(w.worker == "check" for w in coordinator.claim_waiters), 2)
+                    saver_waiter = next(w for w in coordinator.claim_waiters if w.worker == "check")
+                    key = await submit_as(http, "edit", "repeat"), input_key("edit")
+                    timer = coordinator.check_timers.get(key)
+                made_ready = coordinator.made_ready
+                assert await claim(
+                    http, worker="check-probe", host=asdict(make_host_report("probe")), kind="check", host_workers=1,
+                ) is None
                 assert waiter is None or not waiter.wake.done()
+                assert key is not None and timer is not None
+                assert coordinator.check_timers[key] is timer
+                if outcome != "ready-while-pending":
+                    assert (await http.get("/v1/queue", headers=CLIENT)).status_code == 200
+                    assert coordinator.made_ready == made_ready
+                    assert waiter is None or not waiter.wake.done()
+                if outcome == "unrelated-commit":
+                    async with coordinator.engine.begin() as conn:
+                        await conn.execute(hints.insert().values(
+                            package="pkg", theory="unrelated", profile="default",
+                            peak_rss_mb=coordinator.settings.standard_tier_mb + 1,
+                        ))
+                    await submit(http, ["unrelated"], probe="false", priority=10)
+                    made_ready = coordinator.made_ready
+                    other = await claim(
+                        http, worker="other", also_claim=["high"], host=asdict(make_host_report("other")),
+                    )
+                    assert other["theory"] == "pkg:unrelated"
+                    assert waiter is not None and not waiter.wake.done()
+                    assert coordinator.made_ready == made_ready
+                    assert coordinator.check_timers[key] is timer
+                if outcome in ("drain", "upload"):
+                    deadline = coordinator.check_routes[key].until
+                    response = await http.post("/v1/work/report", json={
+                        "tier": "standard", "worker": "check", "host": {"id": "home"},
+                        "kind": "check", "host_workers": base, "draining": True, "idle": False,
+                    }, headers=WORKER)
+                    assert response.status_code == 204
+                    assert waiter is not None
+                    if outcome == "upload":
+                        assert not waiter.wake.done()
+                        assert coordinator.check_routes[key].until == deadline
+                        await published(http, upload)
+                    assert waiter.wake.done()
+                    assert coordinator.holds.released_checks[key].cause == "target_down"
                 if outcome == "away-grant":
                     away = await coordinator.claim(["standard"], "away", host_id="away")
                     assert away is not None and away.theory == "pkg:repeat"
@@ -2435,6 +2521,14 @@ async def test_check_routing_publishes_changes_at_grant_commit(
             assert parked is not None
             picked = await asyncio.wait_for(parked, 2)
             assert picked is not None and picked.theory == "pkg:repeat"
+            summary = await coordinator.check_summary(now - timedelta(minutes=1), datetime.now(UTC))
+            assert summary.dispatch["target_busy" if busy else "target_full"] == 1
+        elif outcome == "ready-while-pending":
+            assert waiter is not None and not waiter.wake.done()
+            assert saver is not None
+            assert saver_waiter is not None and saver_waiter.wake.done()
+            picked = await asyncio.wait_for(saver, 2)
+            assert picked is not None and picked.theory == "pkg:repeat"
         elif outcome == "rollback":
             assert key not in coordinator.holds.released_checks
             assert coordinator.check_timers[key] is timer and not timer.cancelled()
@@ -2446,9 +2540,10 @@ async def test_check_routing_publishes_changes_at_grant_commit(
             assert waiter is not None and not waiter.wake.done()
             assert coordinator.made_ready == made_ready
     finally:
-        if parked is not None:
-            parked.cancel()
-            await asyncio.gather(parked, return_exceptions=True)
+        tasks = [task for task in (parked, saver) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     if outcome == "away-grant":
         summary = await coordinator.check_summary(now - timedelta(minutes=1), datetime.now(UTC))
         assert summary.dispatch["target_full"] == 1
