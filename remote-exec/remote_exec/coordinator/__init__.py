@@ -283,7 +283,6 @@ class Wake(NamedTuple):
     ready: int = 1
     leases_at_dispatch: int = 0
     check: ReadyCheck | None = None
-    held_hosts: frozenset[str] = frozenset()
 
 
 
@@ -715,6 +714,10 @@ class Coordinator:
         hint, held_tiers = None, frozenset[str]()
         if wake is None:
             held_tiers = self._held_for(tiers, host_id)
+        elif wake.check is not None:
+            check = self.holds.checks.get(wake.check.key)
+            if check is not None and self._route_check(check, self.clock()).ordinary_bypass(host_id):
+                held_tiers = frozenset({wake.tier})
         elif not wake.ahead and wake.batch_id is not None and wake.theory is not None:
             hint = (wake.batch_id, wake.tier, wake.theory)
         # Deferred tiers can take only the build held for this host.
@@ -731,7 +734,10 @@ class Coordinator:
             return [tier for tier in tiers if not self._defers(tier, rank, ahead_only=ahead_only)]
         if ahead_only:
             return [tier for tier in tiers if not self._above_line(rank, tier, ahead=True)]
-        return [tier for tier in tiers if tier == wake.tier or not self._above_line(rank, tier)]
+        return [
+            tier for tier in tiers
+            if (tier == wake.tier and wake.check is None) or not self._above_line(rank, tier)
+        ]
 
     async def _answer_claim(
         self, claimed: Claim | None, disconnected: Callable[[], Awaitable[bool]] | None,
@@ -967,7 +973,10 @@ class Coordinator:
         )
         now = self.clock()
         route = self._usable_check(row.check, now) if row.check is not None and self.hosts.host_bases else None
-        if route is not None and not route.offers(reading.host, ctx.kind):
+        if route is not None and (
+            not route.offers(reading.host, ctx.kind)
+            or row.tier in ctx.hint_only and not route.ordinary_bypass(reading.host)
+        ):
             return None
         if ctx.kind == "check" and route is None:
             return None
@@ -1358,7 +1367,7 @@ class Coordinator:
                 held.append(entry)
                 continue
             # Try the wake hint or held tiers only on their first matching candidate.
-            hinted, fits = None, check is not None and route.saver is None and host_id in route.hosts
+            hinted, fits = None, check is not None and route.ordinary_bypass(host_id)
             if check is None and hint is not None and entry.neg_priority == hint_priority:
                 hinted, hint = self._hinted_entry(ranking, entry, host_id, hint, kept), None
                 fits = self._held_here(ranking, (hinted or entry).key, host_id, kept)
@@ -1679,8 +1688,7 @@ class Coordinator:
         now = self.clock()
         check_tiers = {
             check.tier for check in self.holds.checks.values()
-            if check.tier in tiers and (route := self._route_check(check, now)).saver is None
-            and host_id in route.hosts
+            if check.tier in tiers and self._route_check(check, now).ordinary_bypass(host_id)
         }
         if not self.settings.locality or not self.locality_index.host_keys.get(host_id):
             return frozenset(check_tiers)
@@ -1866,7 +1874,7 @@ class Coordinator:
         loop = asyncio.get_running_loop()
         now = loop.time()
         cap = publication_cap(key)
-        publication = self.holds.register(key, token, host_id, now, cap)
+        publication = self.holds.register(key, token, host_id, self.clock(), now)
         loop.call_at(publication.deadline, self._end_publication, publication, "expired")
 
         @functools.cache
@@ -2155,14 +2163,12 @@ class Coordinator:
         kept = self._kept_hosts(int(not route.hosts), check.tier)
         chosen = min(
             (w for w in waiters if w.kind == "check" or not self._tail_host(w.rank, kept)
-             or route.saver is None and w.rank.host_id in route.hosts),
+             or route.ordinary_bypass(w.rank.host_id)),
             key=lambda w: (w.kind != "check", w.rank.host_id != route.saver, w.rank), default=None,
         )
         if chosen is None:
             return False
-        chosen.wake.set_result(Wake(
-            check.tier, False, check.batch_id, check.theory, check=check, held_hosts=route.hosts,
-        ))
+        chosen.wake.set_result(Wake(check.tier, False, check=check))
         self.claim_waiters.remove(chosen)
         return True
 
@@ -2387,8 +2393,8 @@ class Coordinator:
             if wake is None:
                 return
             if wake.check is not None:
-                if wake.check.key in self.holds.checks:
-                    self._wake_check(wake.check, new_ready=False)
+                if (check := self.holds.checks.get(wake.check.key)) is not None:
+                    self._wake_check(check, new_ready=False)
                 return
             taken = self._build_leases(wake.tier) - wake.leases_at_dispatch
             self._wake_claim(

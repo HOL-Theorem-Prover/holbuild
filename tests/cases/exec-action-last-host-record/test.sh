@@ -246,13 +246,29 @@ if [[ -n ${HOLBUILD_LAYOUT_SHARED:-} ]]; then
     local restore=$!
     server_pids+=("$restore")
     wait_for_exec_action_marker "$gate/reached" "$restore"
+    local sweep_cache=$HOLBUILD_LAYOUT_DIR/$name-sweep
+    local store=$HOLBUILD_LAYOUT_SHARED/checkpoint-store
+    local family
+    family=$(dirname "$(dirname "$rec")")
+    mkdir "$sweep_cache" "$store/$name-old" "$store/$name-new"
+    ln -s "$store" "$sweep_cache/checkpoint-store"
+    ln -s "$HOLBUILD_LAYOUT_SHARED/locks" "$sweep_cache/locks"
+    truncate -s 2G "$store/$name-old/heap" "$store/$name-new/heap"
+    touch -t 200001010000 "$store/$name-old"
+    touch -t 200101010000 "$family"
+    touch -t 200201010000 "$store/$name-new"
     local sweep_status=0
-    HOLBUILD_LAYOUT_SLOT=$sweeper timeout 20 "$HOLBUILD_BIN" exec-action --sweep-only --cache-limit-gb 1000 \
+    HOLBUILD_LAYOUT_SLOT=$sweeper HOLBUILD_LAYOUT_SWEEP_CACHE=$sweep_cache \
+      timeout 20 "$HOLBUILD_BIN" exec-action --sweep-only --cache-limit-gb 1 --cache-reserve-gb 0 \
       --cache-min-free-gb 0 > "$gate/sweep.log" 2>&1 || sweep_status=$?
+    if (( sweep_status )) || [[ -e "$store/$name-old" || -e "$store/$name-new" || ! -f "$rec" ]]; then
+      cat "$gate/sweep.log" >&2
+      echo "peer sweep did not remove both spare families and preserve the paused restore's record" >&2
+      exit 1
+    fi
     touch "$gate/release"
     wait "$restore"
     unset 'server_pids[${#server_pids[@]}-1]'
-    if (( sweep_status )); then cat "$gate/sweep.log" >&2; exit "$sweep_status"; fi
     worker_status=$(cat "$gate/status")
     from_record "$name"
     same_failure "$name"

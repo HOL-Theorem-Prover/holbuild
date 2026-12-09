@@ -531,6 +531,7 @@ class Publication(NamedTuple):
     token: UUID
     host: str
     deadline: float
+    deadline_at: datetime
 
 
 class Hold(NamedTuple):

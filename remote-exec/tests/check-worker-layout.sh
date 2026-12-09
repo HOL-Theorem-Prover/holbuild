@@ -6,7 +6,7 @@ shared_dirs=(hol-toolchains checkpoint-store theory-modules actions blobs locks 
 if [[ ${1:-} == --action ]]; then
   shift
   slot=${HOLBUILD_LAYOUT_SLOT:-ordinary}
-  variables=(HOLBUILD_CACHE="$HOLBUILD_LAYOUT_CACHE" HOLBUILD_CHECKPOINT_EVERY_CONTEXT=1)
+  variables=(HOLBUILD_CACHE="${HOLBUILD_LAYOUT_SWEEP_CACHE:-$HOLBUILD_LAYOUT_CACHE}" HOLBUILD_CHECKPOINT_EVERY_CONTEXT=1)
   if [[ -n ${HOLBUILD_TEST_PREFIX_SELECTED_PAUSE:-} ]]; then
     variables+=(HOLBUILD_TEST_PREFIX_SELECTED_PAUSE="$HOLBUILD_TEST_PREFIX_SELECTED_PAUSE")
   fi
@@ -15,7 +15,7 @@ if [[ ${1:-} == --action ]]; then
       env "${variables[@]}" "$HOLBUILD_LAYOUT_BIN" "$@"
   fi
   binds=(--ro-bind / / --dev-bind /dev /dev --bind "$HOLBUILD_LAYOUT_DIR" "$HOLBUILD_LAYOUT_DIR")
-  if [[ -n ${CHECK_LAYOUT_TOOLCHAINS:-} ]]; then
+  if [[ -n ${CHECK_LAYOUT_TOOLCHAINS:-} && -z ${HOLBUILD_LAYOUT_SWEEP_CACHE:-} ]]; then
     binds+=(--bind "$CHECK_LAYOUT_TOOLCHAINS" "$CHECK_LAYOUT_TOOLCHAINS")
   fi
   exec bwrap "${binds[@]}" --bind "$HOLBUILD_LAYOUT_DIR/$slot" "$HOLBUILD_LAYOUT_CACHE" \

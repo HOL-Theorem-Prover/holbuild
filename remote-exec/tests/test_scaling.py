@@ -1374,6 +1374,240 @@ async def test_an_upload_can_hold_a_recheck_released_for_room(
     assert (await coordinator.check_summary(since, coordinator.clock())).dispatch["target_full"] == 1
 
 
+@pytest.mark.parametrize("poll", ["deferred", "parked", "lost_wake", "lost_upload", "turnaround"])
+async def test_tail_saver_can_take_only_the_check_held_for_its_upload(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, poll: str,
+) -> None:
+    tiers = ["high", "standard"]
+    home = asdict(make_host_report("home", rank=2))
+    coordinator.settings.warm_workers = 0
+    upload = await save_repeat(http, cache, pending=poll != "turnaround")
+    coordinator.report_worker("home", "check", tiers, kind="check", host_workers=16)
+    if poll in ("deferred", "parked", "lost_upload"):
+        await submit_as(http, "seed-busy", "busy")
+        seed = await claim(http, worker="home-ordinary", host=home)
+        cache.keys.add(ac_key("seed-busy"))
+        assert (await complete(http, seed["attempt_token"], result(
+            "seed-busy", "built", checkpoint_target="true",
+        ))).is_success
+        await submit_as(http, "busy", "busy")
+        assert await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=16) is not None
+    coordinator.report_host(make_host_report("kept", rank=1))
+    for index in range(4):
+        coordinator.report_worker("kept", f"kept-{index}", tiers)
+    coordinator.report_host(make_host_report("home", rank=2))
+    coordinator.report_worker("home", "home-ordinary", tiers)
+    await submit_as(http, "decoy", "decoy", priority=10)
+    assert await claim(http, "high", worker="tail", also_claim=["standard"], host=home) is None
+
+    if poll in ("deferred", "lost_upload", "turnaround"):
+        edit = await submit_as(http, "edit", "repeat")
+        if poll == "lost_upload":
+            expired = False
+
+            async def finish_upload(_driver_connection: asyncpg.Connection) -> None:
+                nonlocal expired
+                await published(http, upload)
+                expired = True
+
+            def at_key_lock(conn, _cursor, _statement, _parameters, context, _executemany) -> None:
+                if context.compiled.statement is sql.LOCK_KEY and not expired:
+                    conn.connection.dbapi_connection.run_async(finish_upload)
+
+            with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", at_key_lock):
+                assert await claim(http, "high", worker="tail", also_claim=["standard"], host=home) is None
+            assert expired
+            return
+        picked = await claim(http, "high", worker="tail", also_claim=["standard"], host=home)
+        if poll == "turnaround":
+            assert picked is None
+        else:
+            assert picked is not None and picked["batch_id"] == str(edit)
+        return
+
+    woke = asyncio.Event()
+    resume = asyncio.Event()
+    waiter = None
+
+    async def disconnected() -> bool:
+        if waiter is not None and waiter.wake.done() and not woke.is_set():
+            woke.set()
+            await resume.wait()
+        return False
+
+    parked = asyncio.create_task(coordinator.claim(
+        tiers, "tail", 10, disconnected, host_id="home", host_rank=2,
+    ))
+    try:
+        await wait_until(lambda: bool(coordinator.claim_waiters), 2)
+        waiter, = coordinator.claim_waiters
+        edit = await submit_as(http, "edit", "repeat")
+        assert waiter.wake.done()
+        await asyncio.wait_for(woke.wait(), 1)
+        if poll == "parked":
+            resume.set()
+            picked = await asyncio.wait_for(parked, 1)
+            assert picked is not None and picked.batch_id == edit
+        else:
+            taken = await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=16)
+            assert taken is not None and taken["batch_id"] == str(edit)
+            resume.set()
+            await wait_until(lambda: parked.done() or bool(coordinator.claim_waiters), 2)
+            assert not parked.done()
+            decoy = await claim(http, "high", also_claim=["standard"], host=asdict(make_host_report("kept", rank=1)))
+            assert decoy is not None and decoy["theory"] == "pkg:decoy"
+    finally:
+        parked.cancel()
+        await asyncio.gather(parked, return_exceptions=True)
+
+
+@pytest.mark.parametrize("before", [True, False], ids=["upload-cap", "ready-cap"])
+async def test_recheck_upload_deadline_stays_fixed_across_host_reports(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, before: bool,
+) -> None:
+    from remote_exec.formats import parse_result
+
+    await save_repeat(http, cache)
+    await submit_as(http, "upload-source", "repeat")
+    source = await coordinator.claim(["standard"], "home-ordinary", host_id="home")
+    assert source is not None
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    record = parse_result(result("upload-source", "failed", "proof", checkpoint_target="true", publication="pending"))
+    if before:
+        assert await coordinator.complete(source.attempt_token, record)
+    await submit_as(http, "edit", "repeat")
+    if not before:
+        assert await coordinator.complete(source.attempt_token, record)
+    check, = coordinator.holds.checks.values()
+    route = coordinator.check_routes[check.key]
+    assert check.at is not None and route.until is not None and route.publication
+    assert (route.until < check.at + timedelta(seconds=11)) == before
+
+    parked = asyncio.create_task(coordinator.claim(["standard"], "off-saver", 10, host_id="away"))
+    try:
+        await wait_until(lambda: bool(coordinator.claim_waiters), 2)
+        route = coordinator.check_routes[check.key]
+        generation = coordinator.made_ready
+        coordinator.report_host(make_host_report("home"))
+        assert coordinator.check_routes[check.key] == route
+        assert coordinator.made_ready == generation
+        assert not parked.done()
+    finally:
+        parked.cancel()
+        await asyncio.gather(parked, return_exceptions=True)
+
+
+@pytest.mark.parametrize("delay", [490, 500])
+async def test_new_single_flight_turn_replaces_the_savers_busy_release(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, delay: int,
+) -> None:
+    since = coordinator.clock()
+    await save_repeat(http, cache)
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    await submit_as(http, "same-input", "repeat")
+    lease = await coordinator.claim(["standard"], "check", host_id="home", kind="check")
+    assert lease is not None
+    repeat = await submit_as(http, "same-input", "repeat")
+    original, = coordinator.holds.checks.values()
+    assert original.batch_id == repeat
+    assert coordinator.check_routes[original.key].released == "target_busy"
+    assert (await complete(http, str(lease.attempt_token), result("same-input", "failed", "proof"))).is_success
+    current = coordinator.holds.checks[original.key]
+    assert current.at is not None and original.at is not None and current.at > original.at
+    coordinator.clock = lambda: current.at + timedelta(milliseconds=delay)
+    off_saver = await claim(http, worker="away", host=asdict(make_host_report("away")))
+    if delay < 500:
+        assert off_saver is None
+        home = await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=16)
+        assert home is not None and home["batch_id"] == str(repeat) and home["last_host"]
+    else:
+        assert off_saver is not None and off_saver["batch_id"] == str(repeat)
+        assert (await coordinator.check_summary(since, coordinator.clock())).dispatch["target_not_waiting"] == 1
+
+
+async def test_new_turn_starts_without_the_previous_upload_wait(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    upload = await save_repeat(http, cache, pending=True)
+    home = {"worker": "check", "host": {"id": "home"}, "kind": "check", "host_workers": 16}
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    await submit_as(http, "same-input", "repeat")
+    owner = await claim(http, **home)
+    assert owner is not None
+    edit = await submit_as(http, "same-input", "repeat")
+    assert coordinator.check_routes[(edit, input_key("same-input"))].publication
+    await published(http, upload)
+    assert (await complete(http, owner["attempt_token"], result("same-input", "failed", "proof"))).is_success
+    before = (await coordinator.queue()).locality.pending_held
+    picked = await claim(http, **home)
+    assert picked is not None and picked["batch_id"] == str(edit)
+    assert (await coordinator.queue()).locality.pending_held == before
+
+
+async def test_sustained_demand_scales_the_same_with_a_held_check_at_base(
+    coordinator: Coordinator, cache: FakeCache, tmp_path: Path,
+) -> None:
+    async def trace(checks: bool) -> tuple[list[int], list[str]]:
+        async with coordinator.engine.begin() as conn:
+            await conn.execute(sa.text("DELETE FROM burst_demand"))
+        directory = tmp_path / str(checks)
+        directory.mkdir()
+        scaled, calls = scaled_coordinator(coordinator, directory, "")
+        command = scaled.settings.scale_cmd
+        scaled.settings.scale_cmd = None
+        transport = Settled(app_module.create_app(scaled, scaled.settings), scaled)
+        async with httpx.AsyncClient(transport=transport, base_url="http://coordinator.test") as http:
+            fleet = BurstHosts(http, scaled, cache)
+            start = datetime.now(UTC) - timedelta(seconds=181)
+            fleet.now = start
+            await save_repeat(http, cache)
+            tiers = ["high", "standard"]
+            scaled.report_worker("home", "home-ordinary", tiers, idle=True)
+            if checks:
+                scaled.report_worker("home", "check", tiers, kind="check", host_workers=16)
+            crowd = UUID(await submit(http, [f"child-{i}" for i in range(20)], probe="false"))
+            for index in range(16):
+                await fleet.run("home", f"running-{index}")
+            scaled.report_worker("home", "idle", tiers)
+            assert ("home" in scaled.hosts.hosts_at_base(fleet.now)) == checks
+            assert scaled.hosts.live_burst_slots(fleet.now, set(), scaled.clock) == 16
+            scaled.settings.scale_cmd = command
+            assert await fleet.desired() == 16
+
+            fleet.now = start + timedelta(seconds=179)
+            scaled.report_host(make_host_report("home"))
+            for worker in fleet.leases:
+                scaled.report_worker("home", worker, tiers)
+            if checks:
+                scaled.report_worker("home", "check", tiers, kind="check", host_workers=16)
+            scaled.report_worker("home", "idle", tiers, draining=True)
+            assert await fleet.desired() == 16
+
+            scaled.settings.scale_cmd = None
+            edit = await submit_as(http, "edit", "repeat")
+            async with scaled.engine.connect() as conn:
+                ready = await conn.scalar(
+                    sa.select(records.actions.c.ready_at).where(records.action_batch == edit),
+                )
+            fleet.now = ready + timedelta(milliseconds=100)
+            assert fleet.now >= start + timedelta(seconds=180)
+            if checks:
+                assert scaled.check_routes[(edit, input_key("edit"))].hosts == {"home"}
+            scaled.settings.scale_cmd = command
+            assert await fleet.desired() == 20
+            async with scaled.engine.connect() as conn:
+                rows = await conn.execute(sql.BURST_DEMAND, {"now": fleet.now, "hold": 480})
+                demand = [workers for _, workers in rows]
+            assert demand == [20, 20, 21]
+            assert await scaled.cancel(edit) == "cancelled"
+            assert await scaled.cancel(crowd) == "cancelled"
+        return demand, calls.read_text().split()
+
+    plain = await trace(False)
+    cache.keys.clear()
+    assert await trace(True) == plain == ([20, 20, 21], ["16", "20"])
+
+
 async def test_running_checks_and_restart_leave_the_ordinary_fleet_view_unchanged(
     coordinator: Coordinator, cache: FakeCache, tmp_path: Path,
 ) -> None:
@@ -1418,6 +1652,7 @@ async def test_running_checks_and_restart_leave_the_ordinary_fleet_view_unchange
             for _ in range(hosts_module.QUARANTINE_FAILURES):
                 scaled.hosts.record_result("home", uuid4(), bad, scaled.clock, kind="ordinary")
             assert scaled.hosts.quarantined_workers(scaled.clock) == (0, 1)
+            await scaled.scale()
             cache.keys.add(ac_key("edit"))
             assert (await complete(http, edit["attempt_token"], result("edit", "built", checkpoint_target="true"))).is_success
             assert scaled.hosts.quarantined_workers(scaled.clock) == (0, 1)
@@ -1511,21 +1746,47 @@ async def test_released_recheck_stays_open_when_its_saver_recovers(
 async def test_ordinary_grants_share_one_last_place_at_base(
     http: httpx.AsyncClient, coordinator: Coordinator, work: str,
 ) -> None:
-    home = asdict(make_host_report("home"))
-    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=1)
+    coordinator.report_host(make_host_report("home"))
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=2)
+    await submit(http, ["filling"], probe="false")
+    assert await coordinator.claim(["standard"], "filling", host_id="home") is not None
     if work == "ahead":
-        await submit(http, ["parent", "a", "b"], [("a", "parent"), ("b", "parent")], speculative_loading="2")
+        await submit(http, ["parent", "second"], [("second", "parent")], speculative_loading="2")
         parent = await claim(http)
         assert parent["theory"] == "pkg:parent"
     else:
-        await submit(http, ["a", "b"], **{"class": work, "probe": "false"})
-    first, = [
-        lease for lease in await asyncio.gather(
-            claim(http, worker="first", host=home, ahead=work == "ahead"),
-            claim(http, worker="second", host=home, ahead=work == "ahead"),
-        ) if lease is not None
-    ]
-    assert bool(first["ahead_parents"]) == (work == "ahead")
+        await submit_as(http, "second", "second", action_class=work)
+    await submit_as(http, "first", "first")
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(
+            records.actions.update().where(records.action_key == input_key("second")).values(tier="high")
+        )
+    barrier = asyncio.Barrier(2)
+
+    async def before_lock(_driver_connection: asyncpg.Connection) -> None:
+        await asyncio.wait_for(barrier.wait(), 2)
+
+    def at_lock(conn, _cursor, _statement, _parameters, context, _executemany) -> None:
+        statement = context.compiled.statement
+        if statement is sql.CLAIM_ACTION or statement is sql.CLAIM_AHEAD_ACTION:
+            conn.connection.dbapi_connection.run_async(before_lock)
+
+    async def contender(worker: str, tier: str) -> coordinator_module.Claim | None:
+        ahead = tier == "high" and work == "ahead"
+        coordinator.report_worker("home", worker, [tier], ahead=ahead)
+        return await coordinator.claim([tier], worker, host_id="home", ahead=ahead)
+
+    with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", at_lock):
+        first, second = await asyncio.gather(contender("first", "standard"), contender("second", "high"))
+    winner, = (lease for lease in (first, second) if lease is not None)
+    await coordinator.give_back(winner)
+    if first is None:
+        first = await contender("first", "standard")
+    else:
+        second = await contender("second", "high")
+    assert first is not None and first.theory == "pkg:first" and not first.ahead_parents
+    assert second is not None and second.theory == "pkg:second"
+    assert bool(second.ahead_parents) == (work == "ahead")
 
 
 async def test_check_grants_share_the_last_place_with_restored_children(

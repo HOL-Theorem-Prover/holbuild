@@ -38,6 +38,9 @@ class CheckRouting:
             return host is not None and host == self.saver and host != self.refusing_host and self.unavailable is None
         return not self.hosts or host in self.hosts
 
+    def ordinary_bypass(self, host: str | None) -> bool:
+        return host in self.hosts and (self.saver is None or self.publication)
+
     def dispatch(self, host: str | None) -> str | None:
         if host is None:
             return None
@@ -53,7 +56,11 @@ class CheckRouting:
 @dataclass(frozen=True)
 class CheckRelease:
     saver: str
+    at: datetime
     cause: SaverUnavailable
+
+    def applies(self, saver: str | None, at: datetime | None) -> bool:
+        return self.saver == saver and self.at == at
 
 
 class Holds:
@@ -78,22 +85,16 @@ class Holds:
         route = CheckRouting(saver, refused, unavailable)
         if check.at is None or refused == saver:
             return route
-        elapsed = (now - check.at).total_seconds()
-        pending = max(
-            (item for key in (check.theory, deps) if key is not None
+        until = max(
+            (min(check.at + timedelta(seconds=publication_cap(key)), item.deadline_at)
+             for key in (check.theory, deps) if key is not None
              for item in self.publications.get(key, {}).values() if item.host == saver and item.deadline > tick),
-            key=lambda item: min(item.deadline - tick, publication_cap(item.key) - elapsed),
             default=None,
         )
-        if pending is not None:
-            until = min(
-                check.at + timedelta(seconds=publication_cap(pending.key)),
-                now + timedelta(seconds=pending.deadline - tick),
-            )
-            if until > now:
-                return CheckRouting(saver, refused, unavailable, frozenset({saver}), until, publication=True)
+        if until is not None and until > now:
+            return CheckRouting(saver, refused, unavailable, frozenset({saver}), until, publication=True)
         released = self.released_checks.get(check.key)
-        if released is not None and released.saver == saver:
+        if released is not None and released.applies(saver, check.at):
             return CheckRouting(saver, refused, unavailable, released=released.cause)
         if unavailable is not None:
             return CheckRouting(saver, refused, unavailable, released=unavailable)
@@ -116,16 +117,17 @@ class Holds:
             if route.publication and check.at is not None:
                 self.pending_checks[check.key] = check.at
             previous = self.released_checks.get(check.key)
-            if previous is not None and previous.saver != route.saver:
+            if previous is not None and not previous.applies(route.saver, check.at):
                 del self.released_checks[check.key]
-            if route.saver is not None and route.released is not None:
-                self.released_checks.setdefault(check.key, CheckRelease(route.saver, route.released))
+            if route.saver is not None and route.released is not None and check.at is not None:
+                self.released_checks[check.key] = CheckRelease(route.saver, check.at, route.released)
 
     def check_leased(self, check: ReadyCheck) -> datetime | None:
         self.checks.pop(check.key, None)
         self.refusing_hosts.pop(check.key, None)
         self.released_checks.pop(check.key, None)
-        return self.pending_checks.pop(check.key, None)
+        waited_since = self.pending_checks.pop(check.key, None)
+        return waited_since if waited_since == check.at else None
 
     def update(
         self, head: tuple[UUID, str], theory: str, now: float, pending: Publication | None
@@ -180,8 +182,9 @@ class Holds:
         self.builds[head] = hold
         return hold
 
-    def register(self, key: str, token: UUID, host_id: str, now: float, cap: float) -> Publication:
-        publication = Publication(key, token, host_id, now + cap)
+    def register(self, key: str, token: UUID, host_id: str, now: datetime, tick: float) -> Publication:
+        cap = publication_cap(key)
+        publication = Publication(key, token, host_id, tick + cap, now + timedelta(seconds=cap))
         self.publications.setdefault(key, {})[token] = publication
         return publication
 
