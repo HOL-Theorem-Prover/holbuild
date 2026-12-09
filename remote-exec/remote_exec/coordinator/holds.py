@@ -73,8 +73,6 @@ class Holds:
         route = CheckRouting(saver, refused, unavailable)
         if check.at is None or refused == saver:
             return route
-        if (released := self.released_checks.get(check.key)) is not None:
-            return CheckRouting(saver, refused, unavailable, released=released)
         elapsed = (now - check.at).total_seconds()
         pending = max(
             (item for key in (check.theory, deps) if key is not None
@@ -89,6 +87,8 @@ class Holds:
             )
             if until > now:
                 return CheckRouting(saver, refused, unavailable, frozenset({saver}), until, publication=True)
+        if (released := self.released_checks.get(check.key)) is not None:
+            return CheckRouting(saver, refused, unavailable, released=released)
         if unavailable is not None:
             return CheckRouting(saver, refused, unavailable, released=unavailable)
         return self._check_hold(check, frozenset({saver}), now, turnaround_seconds, route)

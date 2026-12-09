@@ -315,6 +315,7 @@ class Coordinator:
         self.settings = settings
         self.cache_nodes = cache_nodes(settings.cache_url)
         self.clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+        self.quarantine_pause: Callable[[float], Awaitable[None]] = asyncio.sleep
         self.scaler: ScaleRun | None = None  # the scale command's last run
         self.scale_lock = asyncio.Lock()
         self.scale_pending = False
@@ -636,7 +637,7 @@ class Coordinator:
                     remaining = deadline - loop.time()
                     if remaining <= 0:
                         return None
-                    await asyncio.sleep(min(remaining, CLAIM_RECHECK_SECONDS))
+                    await self.quarantine_pause(min(remaining, CLAIM_RECHECK_SECONDS))
                     if disconnected is not None and await disconnected():
                         return None
                     continue
@@ -1856,7 +1857,7 @@ class Coordinator:
                 if result.publication_deps and result.deps_key is not None:
                     self._register_publication(result.deps_key, host_id, token)
 
-    def _register_publication(self, key: str, host_id: str, token: UUID) -> None:
+    def _register_publication(self, key: str, host_id: str, token: UUID, *, elapsed: float = 0.0) -> None:
         quarantined = self.hosts.quarantine(host_id, self.clock) is not None
         old = self.holds.prefix_publication(key) if ":" in key else None
         if old is not None:
@@ -1868,7 +1869,10 @@ class Coordinator:
         loop = asyncio.get_running_loop()
         now = loop.time()
         cap = publication_cap(key)
-        publication = self.holds.register(key, token, host_id, now, cap)
+        if elapsed >= cap:
+            self.locality.pending_expired += 1
+            return
+        publication = self.holds.register(key, token, host_id, now - elapsed, cap)
         loop.call_at(publication.deadline, self._end_publication, publication, "expired")
 
         @functools.cache
