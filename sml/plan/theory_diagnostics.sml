@@ -640,7 +640,7 @@ fun skip_whitespace source_text limit offset =
   else if Char.isSpace (String.sub(source_text, offset)) then skip_whitespace source_text limit (offset + 1)
   else offset
 
-fun skip_branch_close_layout source_text limit offset =
+fun skip_layout source_text limit offset =
   let
     fun loop current =
       if current >= limit then current
@@ -671,7 +671,7 @@ fun symbolic_token_boundary source_text limit offset =
 
 fun branch_close_continuation source_text limit offset =
   let
-    val start = skip_branch_close_layout source_text limit offset
+    val start = skip_layout source_text limit offset
     fun symbolic opn =
       if HolbuildTheoryCheckpoints.starts_with_bounded source_text limit start opn then
         let val next = start + size opn
@@ -965,15 +965,11 @@ fun statement_error_source source_path source_text boundaries {source_name, stat
       let
         val keyword = if HolbuildTheoryCheckpoints.starts_with source_text start "Theorem"
                       then "Theorem" else "Triviality"
-        val starts_with = HolbuildTheoryCheckpoints.starts_with_bounded source_text stop
-        fun skip i =
-          if i >= stop then NONE
-          else if Char.isSpace (String.sub(source_text, i)) then skip (i + 1)
-          else if starts_with i "(*" then skip (HolbuildTheoryCheckpoints.skip_comment_bounded source_text stop i)
-          else if starts_with i name then SOME (line_number_at source_text i)
-          else NONE
+        val offset = skip_layout source_text stop (start + size keyword)
       in
-        skip (start + size keyword)
+        if HolbuildTheoryCheckpoints.starts_with_bounded source_text stop offset name then
+          SOME (line_number_at source_text offset)
+        else NONE
       end
     fun locate binding declaration_line location =
       let

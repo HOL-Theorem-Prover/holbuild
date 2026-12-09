@@ -488,7 +488,7 @@ Proof
 QED
 
 Theorem
-  (* The name follows the keyword on another line. *)
+  (* The name follows the keyword (* and a nested comment *). *)
   ill_typed:
   (0:num) = T
 Proof
@@ -568,7 +568,7 @@ SML
 cat > "$project/src/StatementTypeErrorScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "StatementTypeError";
-val _ = Q.store_thm_at (DB_dtype.mkloc ("ForeignQuote.sml", 7, true))
+val _ = Q.store_thm_at (DB_dtype.mkloc ("ForeignQuote.sml", 6, true))
   ("unrelated", ForeignQuote.foreign, simp[]) (Context.snapshot ());
 
 Theorem unrelated:
@@ -578,7 +578,7 @@ Proof
 QED
 SML
 check_statement_type_error foreign-statement-location 'line 7, character'
-replace_once "$project/src/StatementTypeErrorScript.sml" '"ForeignQuote.sml", 7' \
+replace_once "$project/src/StatementTypeErrorScript.sml" '"ForeignQuote.sml", 6' \
   '"$(json-output)/src/StatementTypeErrorScript.sml", 7'
 check_statement_type_error wrong-statement-line 'line 7, character'
 
