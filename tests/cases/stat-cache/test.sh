@@ -126,11 +126,20 @@ if [[ -e "$project/.holbuild/stat-cache" ]]; then
   echo "default build unexpectedly created a stat cache" >&2
   exit 1
 fi
-second_json=$tmpdir/second.json
-(cd "$project" && "$HOLBUILD_BIN" --json build BTheory) > "$second_json" 2>&1
-assert_json_field built 0 "$second_json"
-assert_json_field from_cache 0 "$second_json"
-assert_json_field unchanged 2 "$second_json"
+check_warm_build() {
+  local label=$1
+  shift
+  local result=$tmpdir/$label.json
+  (cd "$project" && HOLBUILD_DUMP_KEYS="$tmpdir/$label.keys" \
+    "$HOLBUILD_BIN" --json build "$@" BTheory) > "$result" 2>&1
+  assert_json_field built 0 "$result"
+  assert_json_field from_cache 0 "$result"
+  assert_json_field unchanged 2 "$result"
+}
+check_warm_build default
+check_warm_build nostat --no-stat-cache
+cmp "$tmpdir/default.keys" "$tmpdir/nostat.keys"
+
 cat >> "$project/src/AScript.sml" <<'SML'
 val _ = print "";
 SML

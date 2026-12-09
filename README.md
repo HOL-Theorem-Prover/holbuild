@@ -727,14 +727,14 @@ generators. Source-requiring commands use one layered pipeline:
 
 ```text
 package definitions -> resolved package instances -> generator preparation
--> canonical source inventories -> package components -> resolution context
--> reachable source analysis -> resolved selected graph -> ordered build plan
+-> source inventories -> package components -> reachable source analysis
+-> resolved dependency graph -> ordered build plan
 -> action keys and execution
 ```
 
-Canonical resolution-context, selected-graph, structural selected-plan, and
-combined resolved-plan identities exclude machine paths. Hashing and dependency extraction remain limited to the selected
-reachable frontier.
+Package components match dependency facts by package and relative source path.
+Hashing and dependency extraction follow the reachable frontier. The planner
+uses the resolved dependency graph for ordering, action keys and diagnostics.
 
 ### `[dependencies.*]`
 

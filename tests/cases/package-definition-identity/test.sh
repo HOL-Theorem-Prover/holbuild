@@ -34,6 +34,7 @@ roots = [$roots]
 
 [actions.A]
 cache = $cache
+deps = ["B"]
 
 [dependencies.hol]
 rev = "$(holbuild_pinned_hol_rev)"
@@ -51,6 +52,7 @@ rev = "$(holbuild_pinned_hol_rev)"
 
 [actions.A]
 cache = $cache
+deps = ["B"]
 
 [build]
 roots = [$roots]
@@ -76,6 +78,8 @@ require_grep "package-retrieval: hol toolchain-cache" "$tmpdir/first.context"
 ids > "$tmpdir/first.ids"
 (cd "$project" && HOLBUILD_TEST_RESOLVED_GRAPH="$tmpdir/first.graph" \
   "$HOLBUILD_BIN" build --dry-run A) > "$tmpdir/first.plan"
+edge='^resolved identity:src/A\.sml:A identity:src/B\.sml:B declared-dependency B$'
+require_grep "$edge" "$tmpdir/first.graph"
 project_copy=$tmpdir/project-copy
 cp -a "$project" "$project_copy"
 (cd "$project_copy" && HOLBUILD_TEST_RESOLVED_GRAPH="$tmpdir/copy.graph" \
@@ -98,6 +102,13 @@ ids > "$tmpdir/version.ids"
 [[ $(grep '^package-definition-id:' "$tmpdir/first.ids") != $(grep '^package-definition-id:' "$tmpdir/version.ids") ]]
 
 write_manifest 1.0.0 '"src/B.sml"' false project-first
+(cd "$project" && HOLBUILD_TEST_RESOLVED_GRAPH="$tmpdir/b-only.graph" \
+  "$HOLBUILD_BIN" build --dry-run B) > "$tmpdir/b-only.plan"
+require_file "$tmpdir/b-only.graph"
+if grep -q "$edge" "$tmpdir/b-only.graph"; then
+  echo "selecting B alone included A's dependency on B" >&2
+  exit 1
+fi
 ids > "$tmpdir/policy.ids"
 [[ $(grep '^source-definition-id:' "$tmpdir/first.ids") == $(grep '^source-definition-id:' "$tmpdir/policy.ids") ]]
 [[ $(grep '^entrypoint-definition-id:' "$tmpdir/first.ids") != $(grep '^entrypoint-definition-id:' "$tmpdir/policy.ids") ]]
