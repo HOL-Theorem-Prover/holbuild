@@ -134,15 +134,23 @@ def test_failed_heartbeats_back_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(runner, "HEARTBEAT_RETRY_SECONDS", 0.6)
     monkeypatch.setattr(runner.random, "uniform", lambda low, high: low)
     coordinator = ScriptedCoordinator([True, True, True, False, True, False])
+    wake = coordinator.drain.heartbeat_wake
+    wait = wake.wait
+    sampled = threading.Event()
+    delays: list[float | None] = []
+
+    def record_delay(seconds: float | None = None) -> bool:
+        if len(delays) == len(coordinator.failures):
+            sampled.set()
+            return wait()
+        delays.append(seconds)
+        return False
+
+    monkeypatch.setattr(wake, "wait", record_delay)
     with Lease(coordinator, "t1", 6, Protection(None, None)).held(Phases()) as lease:  # type: ignore[arg-type]
-        deadline = time.monotonic() + 12
-        while len(coordinator.beats) < 6 and time.monotonic() < deadline:
-            time.sleep(0.05)
-    gaps = [later - earlier for earlier, later in itertools.pairwise(coordinator.beats)]
+        assert sampled.wait(3)
     assert not lease.lost.is_set()
-    # Half of 0.6, 1.2, then 2.4 capped at the 2 s interval; a renewal, then a failure waits half the base again.
-    expected = [0.3, 0.6, 1.0, 2.0, 0.3]
-    assert len(gaps) == len(expected) and all(abs(gap - want) < 0.1 for gap, want in zip(gaps, expected)), gaps
+    assert delays == [2.0, 0.3, 0.6, 1.0, 2.0, 0.3]
 
 
 class StuckCoordinator:

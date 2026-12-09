@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from remote_exec import app as app_module
 from remote_exec import coordinator as coordinator_module
+from remote_exec.coordinator import holds as holds_module
 from remote_exec.coordinator import hosts as hosts_module
 from remote_exec.coordinator import records
 from remote_exec.coordinator import sql
@@ -1806,7 +1807,9 @@ async def test_running_checks_and_restart_leave_the_ordinary_fleet_view_unchange
             fleet = BurstHosts(http, scaled, cache)
             scaled.settings.scale_down_hold_s = 60.0
             scaled.settings.scale_up_hold_s = 180.0
+            command = scaled.settings.scale_cmd
             await scaled.scale()
+            scaled.settings.scale_cmd = None
             await submit_as(http, "seed", "again")
             await fleet.run("home", "ordinary")
             _, seed, _ = fleet.leases.pop("ordinary")
@@ -1829,12 +1832,14 @@ async def test_running_checks_and_restart_leave_the_ordinary_fleet_view_unchange
             assert scaled._kept_hosts(1) == {"home"}
             assert scaled.hosts.live_burst_slots(scaled.clock(), set(), scaled.clock) == 1
             assert scaled.hosts.quarantined_workers(scaled.clock) == (0, 0)
+            scaled.settings.scale_cmd = command
             assert await fleet.desired() == 2
             bad = Result("unused", None, "failed", "internal", None, None, None)
             for _ in range(hosts_module.QUARANTINE_FAILURES):
                 scaled.hosts.record_result("home", uuid4(), bad, scaled.clock, kind="ordinary")
             assert scaled.hosts.quarantined_workers(scaled.clock) == (0, 1)
             await scaled.scale()
+            scaled.settings.scale_cmd = None
             cache.keys.add(ac_key("edit"))
             assert (await complete(http, edit["attempt_token"], result("edit", "built", checkpoint_target="true"))).is_success
             assert scaled.hosts.quarantined_workers(scaled.clock) == (0, 1)
@@ -1848,6 +1853,7 @@ async def test_running_checks_and_restart_leave_the_ordinary_fleet_view_unchange
             else:
                 final = await claim(http, worker="untracked")
             assert final["theory"] == "pkg:again"
+            scaled.settings.scale_cmd = command
             demand_after_check_failures = await fleet.desired()
 
             restarted = Coordinator(scaled.engine, scaled.cache, scaled.settings)
@@ -2433,7 +2439,10 @@ async def test_a_delayed_ready_write_cannot_wake_a_cancelled_check(
 )
 async def test_check_routing_publishes_changes_at_grant_commit(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, outcome: str, busy: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # This test drives changes through commit and rollback, independently of deadline callbacks.
+    monkeypatch.setattr(holds_module, "LOCALITY_HOLD_SECONDS", 10)
     upload = await save_repeat(http, cache, pending=outcome == "upload")
     if busy:
         await submit_as(http, "seed-filling", "filling")
