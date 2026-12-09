@@ -24,7 +24,9 @@ class RoomCounts:
     grants: int = 0
     recorded_refused: int = 0
     old_refused: int = 0
+    mismatched_old_grants: int = 0
     ambiguous_old_grants: int = 0
+    ambiguous_new_grants: Counter[int] = field(default_factory=Counter)
     refused_by_n: Counter[int] = field(default_factory=Counter)
 
 
@@ -36,7 +38,8 @@ class RoomReport:
     @property
     def matches_recording(self) -> bool:
         return bool(self.room_by_workers) and all(
-            group.ambiguous_old_grants == 0 and group.old_refused == group.recorded_refused
+            group.mismatched_old_grants == group.ambiguous_old_grants == 0
+            and not any(group.ambiguous_new_grants.values())
             for group in self.room_by_workers.values()
         )
 
@@ -47,7 +50,9 @@ class RoomReport:
                     "grants": count.grants,
                     "recorded_refused": count.recorded_refused,
                     "old_refused": count.old_refused,
+                    "mismatched_old_grants": count.mismatched_old_grants,
                     "ambiguous_old_grants": count.ambiguous_old_grants,
+                    "ambiguous_new_grants": dict(count.ambiguous_new_grants),
                     "refused_by_n": dict(count.refused_by_n),
                     "recorded_share": count.recorded_refused / count.grants,
                     "clamped_share": count.old_refused / count.grants,
@@ -117,30 +122,44 @@ def recompute_room(
     actual = _InFlight(lease_deadline=False)
     for at, simultaneous in groupby(rows, key=lambda row: row.leased_at):
         grants = list(simultaneous)
-        tied = Counter(
+        tied_old = Counter(
             row.target for row in grants if row.host is not None and row.target is not None and shadow.end(row) > at
+        )
+        tied_new = Counter(
+            row.prior_saver
+            for row in grants
+            if row.target is not None and row.prior_saver is not None and actual.end(row) > at
         )
         for row in grants:
             if at >= since and row.host is not None and row.host_workers is not None and row.host_children is not None:
                 if row.kind == "ordinary" and row.room_refused is not None:
-                    room = RoomAtGrant(row.host_children, row.host_workers, shadow.count(row.host, at))
-                    group = counters[room.workers]
+                    old = RoomAtGrant(row.host_children, row.host_workers, shadow.count(row.host, at))
+                    old_others = tied_old[row.host] - int(row.target == row.host and shadow.end(row) > at)
+                    old_upper = RoomAtGrant(old.children, old.workers, old.in_flight + old_others)
+                    refused = old.old_count >= old.workers
+                    group = counters[old.workers]
                     group.grants += 1
                     group.recorded_refused += row.room_refused
-                    group.old_refused += room.old_count >= room.workers
-                    others = tied[row.host] - int(row.target == row.host and shadow.end(row) > at)
-                    if room.old_count < room.workers and others:
-                        upper = RoomAtGrant(room.children, room.workers, room.in_flight + others)
-                        group.ambiguous_old_grants += upper.old_count >= room.workers
+                    group.old_refused += refused
+                    group.mismatched_old_grants += refused != row.room_refused
+                    group.ambiguous_old_grants += not refused and old_upper.old_count >= old.workers
+                    new = RoomAtGrant(old.children, old.workers, actual.count(row.host, at))
+                    new_others = tied_new[row.host] - int(
+                        row.target is not None and row.prior_saver == row.host and actual.end(row) > at
+                    )
+                    new_upper = RoomAtGrant(new.children, new.workers, new.in_flight + new_others)
                     for n in (2, 3, 4):
-                        group.refused_by_n[n] += room.new_count(n) >= room.workers
+                        refused = new.new_count(n) >= new.workers
+                        group.refused_by_n[n] += refused
+                        if not refused and new_upper.new_count(n) >= new.workers:
+                            group.ambiguous_new_grants[n] += 1
             if at >= since and row.target is not None and row.prior_saver is not None:
                 saver = row.prior_saver
                 concurrency[workers.get(saver, 0)][1 + actual.count(saver, at)] += 1
+        for row in grants:
             if row.target is not None:
                 actual.add(row.prior_saver, row)
-        # Step 2 used target as the saver and did not add grants without a host.
-        for row in grants:
+            # Step 2 used target as the saver and did not add grants without a host.
             if row.host is not None:
                 shadow.add(row.target, row)
     return RoomReport(dict(counters), dict(concurrency))

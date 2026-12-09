@@ -1981,6 +1981,131 @@ async def test_restart_counts_recent_results_until_idle_on_check_hosts(
         assert picked is not None and picked["theory"] == "pkg:next"
 
 
+@pytest.mark.parametrize("peer", ["held", "open", "leased"])
+async def test_packing_counts_open_distinct_keys_after_excluding_check_holds(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, peer: str,
+) -> None:
+    await save_repeat(http, cache)
+    home = asdict(make_host_report("home"))
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    if peer == "leased":
+        await submit(http, ["repeat"], probe="false")
+        assert await claim(http, worker="blocking-peer", host=home) is not None
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    await submit_as(http, "repeat", "repeat")
+    if peer == "held":
+        await submit_as(http, "repeat", "repeat")
+    elif peer == "open":
+        await submit(http, ["repeat"], probe="false")
+    await submit(http, ["open-build"], probe="false", priority=2)
+    await coordinator.queue()
+    assert coordinator.ready_builds == (2 if peer == "open" else 1)
+    assert coordinator.claimable["standard"] == (2 if peer == "open" else 1)
+    picked = await claim(http, worker="away", host=asdict(make_host_report("away")))
+    assert picked is not None and picked["theory"] == "pkg:open-build"
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_a_batch_deadline_removes_a_held_check_only_after_commit(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, rollback: bool,
+) -> None:
+    await save_repeat(http, cache)
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    batch_id = await submit_as(http, "edit", "repeat")
+    await submit(http, ["other"], probe="false")
+    await coordinator.queue()
+    assert coordinator.ready_builds == coordinator.claimable["standard"] == 1
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(records.batches.update().where(records.batch_id == batch_id).values(
+            created_at=now - timedelta(hours=coordinator.settings.batch_deadline_hours + 1),
+        ))
+    def fail_before_commit(_conn, _cursor, statement, _parameters, _context, _executemany) -> None:
+        if statement.startswith("UPDATE batches SET state ="):
+            raise RuntimeError("fail before batch end commits")
+
+    if rollback:
+        with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", fail_before_commit):
+            with pytest.raises(RuntimeError, match="fail before batch end commits"):
+                await coordinator.fail_overdue()
+        assert (batch_id, input_key("edit")) in coordinator.holds.checks
+        assert await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=16) is not None
+        return
+    await coordinator.fail_overdue()
+    assert (batch_id, input_key("edit")) not in coordinator.holds.checks
+    await coordinator.queue()
+    assert coordinator.ready_builds == coordinator.claimable["standard"] == 1
+
+
+async def test_an_expiring_hold_leased_during_count_is_deducted_once(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    await save_repeat(http, cache)
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    await submit_as(http, "edit", "repeat", priority=2)
+    await submit(http, ["other"], probe="false")
+    leased = False
+
+    async def finish_hold(_connection: asyncpg.Connection) -> None:
+        nonlocal now, leased
+        now += timedelta(seconds=1)
+        picked = await claim(http, worker="away", host=asdict(make_host_report("away")))
+        assert picked is not None and picked["theory"] == "pkg:repeat"
+        leased = True
+
+    def after_count(conn, _cursor, _statement, _parameters, context, _executemany) -> None:
+        if not leased and context.compiled.statement is sql.COUNT_UNFINISHED:
+            conn.connection.dbapi_connection.run_async(finish_hold)
+
+    with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", after_count):
+        await coordinator.queue()
+    assert leased
+    assert coordinator.ready_builds == coordinator.claimable["standard"] == 1
+
+
+@pytest.mark.parametrize("give_back", [False, True])
+async def test_a_late_peer_wake_does_not_restore_a_check_from_before_its_lease(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, give_back: bool,
+) -> None:
+    await save_repeat(http, cache)
+    peer_id = await submit(http, ["edit"], probe="false")
+    assert await claim(http, worker="blocking-peer") is not None
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    batch_id = await submit_as(http, "edit", "repeat")
+    read, resume = asyncio.Event(), asyncio.Event()
+
+    async def after_read(_connection: asyncpg.Connection) -> None:
+        read.set()
+        await resume.wait()
+
+    def pause_peer_read(conn, _cursor, _statement, _parameters, context, _executemany) -> None:
+        if context.compiled.statement is sql.REVOKED_PEERS:
+            conn.connection.dbapi_connection.run_async(after_read)
+
+    with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", pause_peer_read):
+        cancelling = asyncio.create_task(coordinator.cancel(peer_id))
+        try:
+            await asyncio.wait_for(read.wait(), 2)
+            picked = await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=16)
+            assert picked is not None and picked["theory"] == "pkg:repeat"
+            key = batch_id, input_key("edit")
+            if give_back:
+                assert (await complete(http, picked["attempt_token"], result("edit", "failed", "memory_refused"))).is_success
+                assert key in coordinator.holds.checks
+            else:
+                assert key not in coordinator.holds.checks
+            made_ready = coordinator.made_ready
+        finally:
+            resume.set()
+            await asyncio.wait_for(cancelling, 2)
+    assert coordinator.made_ready == made_ready
+    assert (key in coordinator.holds.checks) == give_back
+
+
 @pytest.mark.parametrize("held", [True, False])
 async def test_ready_count_tracks_check_grants_by_hold_not_worker_kind(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, held: bool,

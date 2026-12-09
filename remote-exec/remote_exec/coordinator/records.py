@@ -55,6 +55,7 @@ action_key = sa.column("input_key", string)
 action_spec = sa.column("spec_sha256", string)
 action_class = sa.column("class", string)
 action_ready = sa.column("ready_at", ts)
+action_last_claimed = sa.column("last_claimed_at", ts)
 action_state = sa.column("state", string)
 action_attempts = sa.column("attempts", integer)
 action_ahead = sa.column("ahead", string)
@@ -77,7 +78,7 @@ actions = sa.table(
     action_attempts,
     action_ahead,
     action_depth,
-    sa.column("last_claimed_at", ts),
+    action_last_claimed,
     sa.column("finished_at", ts),
     sa.column("worker", string),
     sa.column("descendant_count", integer),
@@ -255,6 +256,7 @@ class ActionGrant(BaseModel):
     check_mark: str | None
     pipelined: bool
     started_at: datetime
+    last_claimed_at: datetime
     inline: list[InlineBlob] | None
 
 
@@ -264,7 +266,7 @@ def lease_action(
     worker: str,
     *,
     ahead: bool,
-) -> ReturningUpdate[tuple[str, datetime, str, str, bool, datetime, list[dict[str, str]] | None]]:
+) -> ReturningUpdate[tuple[str, datetime, str, str, bool, datetime, datetime, list[dict[str, str]] | None]]:
     ahead_status = sa.literal("ahead") if ahead else sa.case((action_ahead == "abandoned", action_ahead), else_="no")
     pipeline = sa.and_(
         action_class == "build", sa.or_(action_depth > 0, sa.literal(ahead)), batch_ahead_cap.is_not(None)
@@ -275,7 +277,17 @@ def lease_action(
         .values(
             state="running",
             attempts=action_attempts + 1,
-            last_claimed_at=sa.func.now(),
+            # A refunded check can keep ready_at. Its row lock orders grants even when their transactions start out of order.
+            last_claimed_at=sa.case(
+                (
+                    batch_mark.is_not(None),
+                    sa.func.greatest(
+                        sa.func.clock_timestamp(),
+                        action_last_claimed + timedelta(microseconds=1),
+                    ),
+                ),
+                else_=sa.func.now(),
+            ),
             finished_at=None,
             worker=worker,
             ahead=ahead_status,
@@ -287,6 +299,7 @@ def lease_action(
             batch_mark,
             pipeline.label("pipelined"),
             sa.func.now().label("started_at"),
+            action_last_claimed,
             sa.select(
                 sa.func.json_agg(
                     aggregate_order_by(

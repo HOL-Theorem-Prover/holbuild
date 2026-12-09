@@ -512,6 +512,7 @@ class ReadyCheck:
     input_key: str
     theory: str
     at: datetime | None
+    last_claimed_at: datetime | None = None
 
     @property
     def key(self) -> tuple[UUID, str]:
@@ -550,6 +551,7 @@ class ClaimObservation:
     reading: ClaimReading
     token: UUID | None = None
     held_check: bool = False
+    last_claimed_at: datetime | None = None
 
 
 @dataclass(frozen=True)

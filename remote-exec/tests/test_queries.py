@@ -17,7 +17,7 @@ import hashlib
 import json
 import os
 import random
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -372,7 +372,7 @@ class Statement:
     with ``statement``; parameters with which it does real work on the fleet; and the most rows it may handle."""
 
     statement: sa.Executable | str
-    parameters: Callable[[Fleet], dict[str, object]]
+    parameters: Callable[[Fleet], Mapping[str, object]]
     budget: int
 
     @property
@@ -394,6 +394,13 @@ def now() -> datetime:
 
 def lease(fleet: Fleet) -> dict[str, object]:
     return {"batch_id": fleet.fresh, "input_key": fleet.arrival.keys("running")[0]}
+
+
+def count_params(fleet: Fleet, outlined: list[UUID], *, held: bool = False) -> dict[str, list[UUID] | list[str] | list[bool]]:
+    keys = fleet.arrival.keys("ready")[:2] if held else []
+    return {
+        "outlined": outlined, "check_batches": [fleet.fresh] * len(keys), "check_keys": keys, "held": [True] * len(keys),
+    }
 
 
 STATEMENTS = [
@@ -483,10 +490,10 @@ STATEMENTS = [
         lambda f: {"package": "pkg", "theory": "t0", "profile": "default", "peak": 2000, "standard_tier_mb": 1000},
         100,
     ),
-    Statement(sql.COUNT_UNFINISHED, lambda f: {"outlined": f.outlined()}, 93_000),
-    Statement(sql.COUNT_UNFINISHED, lambda f: {"outlined": f.outlined_plain()}, 93_000),
-    Statement(sql.COUNT_ACTIVE, lambda f: {"outlined": f.outlined()}, 18_000),
-    Statement(sql.COUNT_ACTIVE, lambda f: {"outlined": f.outlined_plain()}, 18_000),
+    Statement(sql.COUNT_UNFINISHED, lambda f: count_params(f, f.outlined()), 93_000),
+    Statement(sql.COUNT_UNFINISHED, lambda f: count_params(f, f.outlined_plain(), held=True), 93_000),
+    Statement(sql.COUNT_ACTIVE, lambda f: count_params(f, f.outlined()), 18_000),
+    Statement(sql.COUNT_ACTIVE, lambda f: count_params(f, f.outlined_plain(), held=True), 18_000),
     Statement(sql.BURST_DEMAND, lambda f: {"now": now(), "hold": 480.0}, 960),
     Statement(sql.BURST_DEMAND, lambda f: {"now": now(), "hold": 1800.0}, 7_200),
     # submit

@@ -70,6 +70,7 @@ class Holds:
         self.pending_checks: dict[tuple[UUID, str], datetime] = {}
         self.released_checks: dict[tuple[UUID, str], CheckRelease] = {}
         self.refusing_hosts: dict[tuple[UUID, str], str] = {}
+        self.last_grants: dict[tuple[UUID, str], datetime] = {}
         # The builds held for a pending publication during their current hold, counted once leased.
         self.extended: set[tuple[UUID, str]] = set()
         self.publications: dict[str, dict[UUID, Publication]] = {}
@@ -110,23 +111,44 @@ class Holds:
                 return CheckRouting(route.saver, route.refusing_host, route.unavailable, hosts, until)
         return route
 
-    def track_check(self, check: ReadyCheck, route: CheckRouting) -> None:
+    def fresh_check(self, check: ReadyCheck) -> bool:
+        if (granted := self.last_grants.get(check.key)) is not None and (
+            check.last_claimed_at is None or check.last_claimed_at < granted
+        ):
+            return False
         current = self.checks.get(check.key)
-        if current is None or current.at is None or (check.at is not None and check.at >= current.at):
-            self.checks[check.key] = check
-            if route.publication and check.at is not None:
-                self.pending_checks[check.key] = check.at
-            previous = self.released_checks.get(check.key)
-            if previous is not None and not previous.applies(route.saver, check.at):
-                del self.released_checks[check.key]
-            if route.saver is not None and route.released is not None and check.at is not None:
-                self.released_checks[check.key] = CheckRelease(route.saver, check.at, route.released)
+        return (
+            current is None or current.last_claimed_at != check.last_claimed_at or current.at is None
+            or (check.at is not None and check.at >= current.at)
+        )
 
-    def check_leased(self, check: ReadyCheck) -> datetime | None:
-        self.checks.pop(check.key, None)
-        self.refusing_hosts.pop(check.key, None)
-        self.released_checks.pop(check.key, None)
-        waited_since = self.pending_checks.pop(check.key, None)
+    def track_check(self, check: ReadyCheck, route: CheckRouting) -> None:
+        self.checks[check.key] = check
+        if route.publication and check.at is not None:
+            self.pending_checks[check.key] = check.at
+        previous = self.released_checks.get(check.key)
+        if previous is not None and not previous.applies(route.saver, check.at):
+            del self.released_checks[check.key]
+        if route.saver is not None and route.released is not None and check.at is not None:
+            self.released_checks[check.key] = CheckRelease(route.saver, check.at, route.released)
+
+    def check_keys(self) -> set[tuple[UUID, str]]:
+        return (
+            self.checks.keys() | self.pending_checks.keys() | self.released_checks.keys()
+            | self.refusing_hosts.keys() | self.last_grants.keys()
+        )
+
+    def forget_check(self, key: tuple[UUID, str]) -> datetime | None:
+        self.checks.pop(key, None)
+        self.refusing_hosts.pop(key, None)
+        self.released_checks.pop(key, None)
+        self.last_grants.pop(key, None)
+        return self.pending_checks.pop(key, None)
+
+    def check_leased(self, check: ReadyCheck, granted: datetime | None) -> datetime | None:
+        waited_since = self.forget_check(check.key)
+        if granted is not None:
+            self.last_grants[check.key] = granted
         return waited_since if waited_since == check.at else None
 
     def update(

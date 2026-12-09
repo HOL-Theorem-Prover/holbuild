@@ -170,6 +170,7 @@ WITH run_capacity AS MATERIALIZED (
 )
 SELECT b.id AS batch_id, c.class AS action_class, t.tier, b.max_heap_mb, b.priority, b.checkout, ready.theory,
     ready.critical_depth, ready.descendant_count, ready.ready_at, ready.input_key, ready.spec_sha256, b.check_mark,
+    ready.last_claimed_at AS check_last_claimed_at,
     (SELECT count(*) FROM actions r WHERE r.batch_id = b.id AND r.state = 'running') AS running,
     (SELECT max(l.last_claimed_at) FROM actions l WHERE l.batch_id = b.id) AS last_claimed_at,
     b.created_at,
@@ -179,7 +180,7 @@ FROM batches b
 CROSS JOIN (SELECT DISTINCT unnest(CAST(:classes AS text[]))) c (class)
 CROSS JOIN (SELECT DISTINCT unnest(CAST(:tiers AS text[]))) t (tier)
 CROSS JOIN LATERAL (
-    SELECT a.theory, a.critical_depth, a.descendant_count, a.ready_at, a.input_key, a.spec_sha256 FROM actions a
+    SELECT a.theory, a.critical_depth, a.descendant_count, a.ready_at, a.input_key, a.spec_sha256, a.last_claimed_at FROM actions a
     WHERE a.batch_id = b.id AND a.state = 'ready' AND a.class = c.class AND a.tier = t.tier
     AND (a.class = 'run' OR (a.input_key, a.spec_sha256) NOT IN {LEASED_SPECS})
     ORDER BY a.critical_depth DESC, a.descendant_count DESC, a.theory, a.input_key
@@ -193,6 +194,7 @@ _candidates = _CANDIDATE_ROWS.columns(
     sa.column("max_heap_mb", r.integer), sa.column("priority", r.integer), r.batch_checkout,
     sa.column("theory", r.string), r.action_depth, sa.column("descendant_count", r.integer),
     _candidate_ready, _candidate_key, _candidate_spec, _candidate_mark,
+    sa.column("check_last_claimed_at", r.ts),
     sa.column("running", r.integer), sa.column("last_claimed_at", r.ts), r.batch_created,
     sa.column("running_priority", r.integer),
 ).subquery("candidates")
@@ -221,7 +223,7 @@ CLAIM_CANDIDATES = sa.select(
 # FINISH_PEERS), since when that parent became done isn't recorded, and for a build claimed before (retried), whose
 # earlier attempt isn't.
 _LOCKED_ACTION_ROW = sa.text(f"""
-SELECT input_key, spec_sha256, theory, critical_depth, batch_id, class AS action_class, ready_at,
+SELECT input_key, spec_sha256, theory, critical_depth, batch_id, class AS action_class, ready_at, last_claimed_at,
 (SELECT check_mark FROM batches WHERE id = actions.batch_id) AS check_mark,
 (SELECT checkout FROM batches WHERE id = actions.batch_id) AS checkout,
 CASE WHEN class = 'build' AND critical_depth > 0 AND last_claimed_at IS NULL THEN (
@@ -241,7 +243,7 @@ LIMIT 1 FOR UPDATE SKIP LOCKED
 """)
 _claim_action = _LOCKED_ACTION_ROW.columns(
     _candidate_key, _candidate_spec, sa.column("theory", r.string), r.action_depth, _candidate_batch,
-    sa.column("action_class", r.string), _candidate_ready, _candidate_mark, r.batch_checkout,
+    sa.column("action_class", r.string), _candidate_ready, r.action_last_claimed, _candidate_mark, r.batch_checkout,
     sa.column("ready_s", sa.Float),
 ).subquery("locked_action")
 CLAIM_ACTION = sa.select(
@@ -584,7 +586,7 @@ _action_claimable = claimable_time(r.action_ready, r.action_batch, r.action_key,
 _marked_claimable = sa.case((_action_mark.is_not(None), _action_claimable)).label("claimable_at")
 
 _PEER_ACTIONS = sa.select(
-    r.action_batch, r.action_tier, r.action_state, r.action_key, r.action_theory,
+    r.action_batch, r.action_tier, r.action_state, r.action_key, r.action_theory, r.action_last_claimed,
     _action_checkout.label("checkout"), _action_mark.label("check_mark"), _marked_claimable,
     sa.select(r.batch_ahead_cap.is_not(None)).where(r.batch_id == r.action_batch)
     .correlate(r.actions).scalar_subquery().label("ahead_batch"),
@@ -608,7 +610,7 @@ MAKE_READY = (
     )
     .values(state="ready", ready_at=sa.func.coalesce(r.action_ready, sa.func.statement_timestamp()))
     .returning(
-        r.action_key, r.action_tier, r.action_theory, r.action_class.label("action_class"),
+        r.action_key, r.action_tier, r.action_theory, r.action_class.label("action_class"), r.action_last_claimed,
         _action_checkout.label("checkout"), _action_mark.label("check_mark"), _marked_claimable,
     )
 )
@@ -682,12 +684,24 @@ FINISH_IF_DONE = sa.text(
 # Both also count, as state ``claimable``, the ready builds a claim could take, for the deferral of claims
 # (Coordinator._defers): one per key and spec, as single-flight leases those once, and none another batch's live
 # lease holds back, as CLAIM_ACTION takes none.
+TRACKED_CHECKS = (
+    "WITH tracked AS (SELECT * FROM unnest(CAST(:check_batches AS uuid[]), CAST(:check_keys AS text[]), "
+    "CAST(:held AS boolean[])) AS keys(batch_id, input_key, held)) "
+)
 COUNT_CLAIMABLE = (
     "SELECT 'claimable', c.tier, c.class, false, count(DISTINCT (c.input_key, c.spec_sha256)) FROM actions c "
     "WHERE c.state = 'ready' AND c.class = 'build' "
+    "AND (c.batch_id, c.input_key) NOT IN (SELECT batch_id, input_key FROM tracked WHERE held) "
     f"AND (c.input_key, c.spec_sha256) NOT IN {LEASED_SPECS} GROUP BY c.tier, c.class"
 )
+OBSERVED_CHECKS = (
+    "UNION ALL SELECT 'tracked', a.tier, 'build', false, tracked.held::int, tracked.batch_id, tracked.input_key "
+    "FROM tracked CROSS JOIN LATERAL (SELECT a.tier FROM actions a WHERE a.batch_id = tracked.batch_id "
+    "AND a.input_key = tracked.input_key AND a.state = 'ready' OFFSET 0) a"
+)
 COUNT_UNFINISHED = sa.text(
+    TRACKED_CHECKS
+    + "SELECT counts.*, NULL::uuid, NULL::text FROM ("
     "SELECT a.state, a.tier, a.class, b.priority > 0, count(*) FROM actions a "
     "JOIN batches b ON b.id = a.batch_id "
     "WHERE a.state IN ('waiting', 'ready', 'running') "
@@ -695,14 +709,18 @@ COUNT_UNFINISHED = sa.text(
     "UNION ALL SELECT 'ahead', a.tier, a.class, b.priority > 0, count(*) FROM actions a "
     f"JOIN batches b ON b.id = a.batch_id WHERE {WAITING_AHEAD.format(w='a')} "
     "GROUP BY a.tier, a.class, b.priority > 0 "
-    f"UNION ALL {COUNT_CLAIMABLE}"
+    f"UNION ALL {COUNT_CLAIMABLE}) counts "
+    + OBSERVED_CHECKS
 )
 COUNT_ACTIVE = sa.text(
+    TRACKED_CHECKS
+    + "SELECT counts.*, NULL::uuid, NULL::text FROM ("
     "SELECT state, tier, class, false, count(*) FROM actions "
     "WHERE state IN ('ready', 'running') GROUP BY state, tier, class "
     "UNION ALL SELECT 'ahead', w.tier, w.class, false, count(*) FROM actions w "
     f"WHERE {WAITING_AHEAD.format(w='w')} GROUP BY w.tier, w.class "
-    f"UNION ALL {COUNT_CLAIMABLE}"
+    f"UNION ALL {COUNT_CLAIMABLE}) counts "
+    + OBSERVED_CHECKS
 )
 BURST_DEMAND = sa.text(
     "SELECT at, workers FROM burst_demand "
