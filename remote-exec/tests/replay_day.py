@@ -246,8 +246,9 @@ class AttemptPlan:
 
     def next(self, batch: UUID, key: str) -> AttemptRow | None:
         attempts = self.per_action[batch, key]
-        if attempts:
-            return attempts.popleft()
+        return attempts.popleft() if attempts else None
+
+    def fallback(self, batch: UUID, key: str) -> AttemptRow | None:
         action = self.batches[batch].actions[key]
         return self.last.get((batch, key)) or self.same_input.get((key, action.spec_sha256))
 

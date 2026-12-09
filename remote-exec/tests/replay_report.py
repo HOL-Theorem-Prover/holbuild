@@ -65,13 +65,8 @@ def report(day: Day, rows: list[AttemptRow], events: list[ActionEventRow] | None
     if events is None:
         events = [row for row in day.rows if isinstance(row, ActionEventRow)]
     working = RunningHosts(rows, day.until)
-    leased = {row.batch_id for row in rows}
     peers = [
-        row
-        for row in events
-        if row.kind == "finished_by_peer"
-        and row.batch_id not in leased
-        and day.batches[row.batch_id].row.check_mark is not None
+        row for row in events if row.kind == "finished_by_peer" and day.batches[row.batch_id].row.check_mark is not None
     ]
     saves = defaultdict(list)
     checks = defaultdict(list)
@@ -101,7 +96,12 @@ def report(day: Day, rows: list[AttemptRow], events: list[ActionEventRow] | None
     result = {}
     for name, (start, end) in windows(day.since, day.until).items():
         metrics = Window(
-            satisfied_by_peer=sum(start <= day.batches[peer.batch_id].row.created_at < end for peer in peers)
+            satisfied_by_peer=sum(
+                start <= day.batches[peer.batch_id].row.created_at < end
+                and peer.at <= end
+                and not any(row.leased_at <= end for row in attempts.get(peer.batch_id, ()))
+                for peer in peers
+            )
         )
         for batch, batch_attempts in attempts.items():
             submitted = day.batches[batch].row
@@ -113,6 +113,11 @@ def report(day: Day, rows: list[AttemptRow], events: list[ActionEventRow] | None
             if not start <= submitted.created_at < end:
                 continue
             visible = [row for row in batch_attempts if row.leased_at <= end]
+            metrics.check_worker_resumes.update(
+                row.resume_kind or "none"
+                for row in visible
+                if row.kind == "check" and row.ended_at is not None and row.ended_at <= end
+            )
             if not visible:
                 continue
             judged = max(
@@ -164,8 +169,6 @@ def observe(
         if batch != row.batch_id:
             covered = True
             break
-    if row.kind == "check":
-        metrics.check_worker_resumes[row.resume_kind or "none"] += 1
     if row.dispatch is not None:
         metrics.dispatch[row.dispatch] += 1
     if row.ready_at is not None:

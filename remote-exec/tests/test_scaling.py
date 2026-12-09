@@ -1332,9 +1332,11 @@ async def test_running_checks_and_restart_leave_the_ordinary_fleet_view_unchange
 
 
 @pytest.mark.parametrize("reason", ["target_full", "target_short", "target_busy"])
-async def test_released_recheck_returns_to_its_saver_when_it_recovers(
-    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, reason: str,
+@pytest.mark.parametrize("next_worker", ["home", "away"])
+async def test_released_recheck_stays_open_when_its_saver_recovers(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, reason: str, next_worker: str,
 ) -> None:
+    since = datetime.now(UTC)
     home = asdict(make_host_report("home", mem_available=18 << 30))
     for key in ("seed", "seed-other"):
         await submit_as(http, key, key)
@@ -1358,14 +1360,24 @@ async def test_released_recheck_returns_to_its_saver_when_it_recovers(
     route, = coordinator.check_routes.values()
     assert route.unavailable == reason
     assert not route.hosts
+    ready, = coordinator.holds.checks.values()
+    assert ready.at is not None
+    now = ready.at + timedelta(milliseconds=200)
+    coordinator.clock = lambda: now
 
     if busy is not None:
         cache.keys.add(ac_key("other-child"))
         assert (await complete(http, busy["attempt_token"], result("other-child", "built"))).is_success
     else:
         coordinator.report_host(make_host_report("home", mem_available=18 << 30))
-    edited = await claim(http, worker="check", **fields)
-    assert edited["theory"] == "pkg:seed" and edited["last_host"]
+    if next_worker == "home":
+        edited = await claim(http, worker="check", **fields)
+        assert edited["theory"] == "pkg:seed" and edited["last_host"]
+    else:
+        edited = await claim(http, worker="away", host=asdict(make_host_report("away")))
+        assert edited["theory"] == "pkg:seed" and not edited["last_host"]
+        summary = await coordinator.check_summary(since, coordinator.clock())
+        assert summary.dispatch[reason] == 1
 
 
 @pytest.mark.parametrize("work", ["build", "run", "ahead"])
@@ -1494,20 +1506,26 @@ async def test_freed_room_wakes_a_claim_for_other_work(
         await asyncio.gather(parked, return_exceptions=True)
 
 
-@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("restart", ["never", "before", "after"])
 async def test_revoked_child_keeps_its_place_until_it_reports_a_result(
-    http: httpx.AsyncClient, coordinator: Coordinator, restart: bool,
+    http: httpx.AsyncClient, coordinator: Coordinator, restart: str,
 ) -> None:
     home = asdict(make_host_report("home"))
     await submit(http, ["stop"], probe="false")
     running = await claim(http, worker="running", host=home)
-    if restart:
+    async def cancel(client: httpx.AsyncClient) -> None:
+        assert (await client.post(f"/v1/batches/{running['batch_id']}/cancel", headers=CLIENT)).is_success
+
+    if restart == "after":
+        await cancel(http)
+    if restart != "never":
         coordinator = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
         await coordinator.record_startup()
     transport = Settled(app_module.create_app(coordinator, coordinator.settings), coordinator)
     async with httpx.AsyncClient(transport=transport, base_url="http://coordinator.test") as client:
         coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=1)
-        assert (await client.post(f"/v1/batches/{running['batch_id']}/cancel", headers=CLIENT)).is_success
+        if restart != "after":
+            await cancel(client)
         token = running["attempt_token"]
         assert (await client.post(f"/v1/work/{token}/heartbeat", headers=WORKER)).status_code == 409
         await submit(client, ["next"], probe="false")

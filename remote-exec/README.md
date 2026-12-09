@@ -882,6 +882,12 @@ several coordinator replicas, give the command to one of them.
 
 ### Check workers
 
+Use one serving coordinator replica while check workers are enabled. That
+process counts host room and tracks holds in memory. Upgrade all
+coordinators before starting check workers. Older coordinators treat their
+claims as ordinary worker claims. Stop check workers before rolling the
+coordinator back.
+
 Use one worker container per check worker with the host's PID namespace.
 Each container keeps its own `action`, `action.lock` and `checkpoints`
 under the same `HOLBUILD_CACHE` path as the ordinary workers. Mount the
