@@ -3,7 +3,7 @@ struct
 
 exception Error of string
 
-val version = "0.15.55"
+val version = "0.15.56"
 
 type semver = {major : int, minor : int, patch : int}
 
