@@ -961,6 +961,20 @@ fun statement_error_source source_path source_text boundaries {source_name, stat
     fun within positions ({kind, theorem_start, tactic_start, ...} : HolbuildTheoryCheckpoints.boundary) =
       kind = "theorem" andalso
       List.all (fn SOME i => theorem_start <= i andalso i < tactic_start | NONE => false) positions
+    fun identifier_line name start stop =
+      let
+        val keyword = if HolbuildTheoryCheckpoints.starts_with source_text start "Theorem"
+                      then "Theorem" else "Triviality"
+        val starts_with = HolbuildTheoryCheckpoints.starts_with_bounded source_text stop
+        fun skip i =
+          if i >= stop then NONE
+          else if Char.isSpace (String.sub(source_text, i)) then skip (i + 1)
+          else if starts_with i "(*" then skip (HolbuildTheoryCheckpoints.skip_comment_bounded source_text stop i)
+          else if starts_with i name then SOME (line_number_at source_text i)
+          else NONE
+      in
+        skip (start + size keyword)
+      end
     fun locate binding declaration_line location =
       let
         (* HOL numbers absolute columns from zero except in ranges with a
@@ -975,8 +989,8 @@ fun statement_error_source source_path source_text boundaries {source_name, stat
                    [{name, theorem_start, tactic_start, ...}] =>
                      let val line = line_number_at source_text theorem_start
                      in
-                       if binding = String.toString name andalso line <= declaration_line andalso
-                          declaration_line <= line_number_at source_text tactic_start andalso
+                       if binding = String.toString name andalso
+                          identifier_line name theorem_start tactic_start = SOME declaration_line andalso
                           statement_source_matches () then
                          "theorem: " ^ name ^ " (line " ^ Int.toString line ^ ")\n" ^
                          "source: " ^ source_path ^ ":" ^ Int.toString line ^ "\n" ^

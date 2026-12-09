@@ -487,7 +487,9 @@ Proof
   simp[]
 QED
 
-Theorem ill_typed:
+Theorem
+  (* The name follows the keyword on another line. *)
+  ill_typed:
   (0:num) = T
 Proof
   simp[]
@@ -547,7 +549,7 @@ require_grep 'source: .*StatementTypeErrorScript.sml:9$' "$tmpdir/statement-pars
 require_grep 'at Absyn.Absyn:' "$tmpdir/statement-parse.log"
 
 # A quotation constructed from a string has no source line.
-sed -i '/^Theorem ill_typed:/,$d' "$project/src/StatementTypeErrorScript.sml"
+sed -i '/^Theorem$/,$d' "$project/src/StatementTypeErrorScript.sml"
 cat >> "$project/src/StatementTypeErrorScript.sml" <<'SML'
 val _ = Q.store_thm_at DB.Unknown ("from_string", [QUOTE "(0:num) = T"], simp[]) (Context.snapshot ());
 SML
@@ -576,6 +578,9 @@ Proof
 QED
 SML
 check_statement_type_error foreign-statement-location 'line 7, character'
+replace_once "$project/src/StatementTypeErrorScript.sml" '"ForeignQuote.sml", 7' \
+  '"$(json-output)/src/StatementTypeErrorScript.sml", 7'
+check_statement_type_error wrong-statement-line 'line 7, character'
 
 cat > "$project/src/InterruptedStatementScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
