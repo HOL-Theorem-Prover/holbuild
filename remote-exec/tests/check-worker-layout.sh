@@ -11,7 +11,7 @@ if [[ ${1:-} == --action ]]; then
     variables+=(HOLBUILD_TEST_PREFIX_SELECTED_PAUSE="$HOLBUILD_TEST_PREFIX_SELECTED_PAUSE")
   fi
   if [[ -n ${HOLBUILD_LAYOUT_IMAGE:-} ]]; then
-    exec docker exec --user "$(id -u):$(id -g)" -w "$PWD" "$HOLBUILD_LAYOUT_NAME-$slot" \
+    exec docker exec -w "$PWD" "$HOLBUILD_LAYOUT_NAME-$slot" \
       env "${variables[@]}" "$HOLBUILD_LAYOUT_BIN" "$@"
   fi
   binds=(--ro-bind / / --dev-bind /dev /dev --bind "$HOLBUILD_LAYOUT_DIR" "$HOLBUILD_LAYOUT_DIR")
@@ -149,8 +149,6 @@ cleanup() {
       for name in "${containers[@]}"; do docker logs --tail 50 "$name" >&2 || true; done
     fi
     docker rm -f "${containers[@]}" >/dev/null 2>&1 || true
-    docker run --rm -v "$HOLBUILD_LAYOUT_DIR:/layout" "$HOLBUILD_LAYOUT_IMAGE" \
-      chown -Rh "$(id -u):$(id -g)" /layout
   fi
   rm -rf "$HOLBUILD_LAYOUT_DIR"
 }
@@ -188,8 +186,10 @@ else
   for dir in "${shared_dirs[@]}"; do
     mounts+=(-v "$HOLBUILD_LAYOUT_SHARED/$dir:$HOLBUILD_LAYOUT_CACHE/$dir")
   done
+  uid_gid="$(id -u):$(id -g)"
   for slot in "${slots[@]}"; do
     name="$HOLBUILD_LAYOUT_NAME-$slot"
+    mkdir "$HOLBUILD_LAYOUT_DIR/$slot"
     cooperate=cooperate
     flags=()
     if [[ "$slot" != ordinary ]]; then
@@ -197,15 +197,16 @@ else
       vcpus=$(docker run --rm "$HOLBUILD_LAYOUT_IMAGE" python3 -c 'import os; print(os.cpu_count())')
       flags=(--checks-only --host-workers-by-vcpu "$vcpus:16" --cooperate-margin-gib 3)
     fi
-    docker run -d --name "$name" --network host --pid host -e REMOTE_EXEC_WORKER_TOKEN=worker \
+    # Fixture commands and live claims share ownership of the files they hand off.
+    docker run -d --name "$name" --user "$uid_gid" --network host --pid host -e REMOTE_EXEC_WORKER_TOKEN=worker \
       -e HOLBUILD_TEST_MEMINFO="$HOLBUILD_LAYOUT_DIR/worker-meminfo" -e HOLBUILD_CHECKPOINT_EVERY_CONTEXT=1 \
+      -v "$HOLBUILD_LAYOUT_DIR/$slot:$HOLBUILD_LAYOUT_CACHE" \
       "${mounts[@]}" -v "$HOLBUILD_LAYOUT_SHARED/$cooperate:$HOLBUILD_LAYOUT_CACHE/$cooperate" \
       "$HOLBUILD_LAYOUT_IMAGE" worker --name "$name" --coordinator "$HOLBUILD_LAYOUT_COORDINATOR" \
       --remote-cache "$remote_url" --cooperate-dir "$HOLBUILD_LAYOUT_CACHE/$cooperate" \
       --holbuild-releases-dir "$release_root" --share-heaps \
       --cache-limit-gb 1000 --cache-min-free-gb 0 --claim-wait-seconds 1 --drain-seconds 20 "${flags[@]}" >/dev/null
     containers+=("$name")
-    docker exec "$name" chmod a+rwx "$HOLBUILD_LAYOUT_CACHE"
   done
 
   workers() {
