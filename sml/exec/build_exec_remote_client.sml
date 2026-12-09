@@ -958,15 +958,15 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
       end
     (* Each spec's files join the upload's, first appearance first, as the
        spec is written, so that no spec's list outlives it. *)
-    fun add_spec (action, {seen, files, lines, specs, exported}) =
+    fun add_spec (action, {seen, files, lines, specs, exported = _}) =
       let
-        val {files = spec_files, spec, lines = spec_lines, exported = this} = export action
+        val {files = spec_files, spec, lines = spec_lines, exported} = export action
         fun add_file (file, (seen, files)) =
           if Binaryset.member (seen, file) then (seen, files) else (Binaryset.add (seen, file), file :: files)
         val (seen, files) = List.foldl add_file (seen, files) spec_files
       in
         {seen = seen, files = files, lines = List.revAppend (spec_lines, lines), specs = spec :: specs,
-         exported = if Option.isSome this then this else exported}
+         exported = exported}
       end
     val {files = upload_files, lines = action_lines, specs, exported, ...} =
       Base.detail_time_phase "action_spec.export.specs" (fn () =>
