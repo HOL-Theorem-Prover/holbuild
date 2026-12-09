@@ -226,7 +226,8 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
         ["--holstate", hol_context_path context] @ map (hol_run_file_arg workdir) files
       end
     val status =
-      (case HolbuildToolchain.run_scored_in_dir_to_file_prepared token on_lease (SOME oom_score) workdir argv log of
+      (case HolbuildToolchain.run_scored_in_dir_to_file_prepared token on_lease
+              [Base.statement_error_env ^ "=1"] (SOME oom_score) workdir argv log of
            SOME status => status
          | NONE => raise PreloadUnavailable)
       before start_at_admission ()
