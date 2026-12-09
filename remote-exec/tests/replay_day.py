@@ -231,7 +231,7 @@ class AttemptPlan:
         self.same_input: dict[tuple[str, str], AttemptRow] = {}
         self.batches = day.batches
         for row in day.attempts:
-            if row.leased_at <= day.since:
+            if not day.since < row.leased_at < day.until:
                 continue
             key = row.batch_id, row.action_key
             self.per_action[key].append(row)
@@ -240,7 +240,9 @@ class AttemptPlan:
         self.resumed = [
             (r.ended_at - r.leased_at, r.resume_kind)
             for r in day.attempts
-            if r.ended_at and r.resume_kind in ("failed_prefix", "context", "deps")
+            if r.ended_at
+            and day.since <= r.leased_at < r.ended_at <= day.until
+            and r.resume_kind in ("failed_prefix", "context", "deps")
         ]
         self.index = 0
 
@@ -252,9 +254,9 @@ class AttemptPlan:
         action = self.batches[batch].actions[key]
         return self.last.get((batch, key)) or self.same_input.get((key, action.spec_sha256))
 
-    def resume(self) -> tuple[timedelta, str | None]:
+    def resume(self) -> tuple[timedelta, str] | None:
         if not self.resumed:
-            raise ValueError("the export has no resumed attempts to sample")
+            return None
         item = self.resumed[self.index % len(self.resumed)]
         self.index += 1
         return item

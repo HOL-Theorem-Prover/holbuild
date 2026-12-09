@@ -43,13 +43,20 @@ class CheckRow(BaseModel):
     saver: str | None
     has_save: bool
     refused_before: bool
+    refused: bool
 
     @property
     def held(self) -> bool:
         return self.ready_at is not None and (self.leased_at - self.ready_at).total_seconds() > LOCALITY_HOLD_SECONDS
 
     @property
+    def hit(self) -> bool:
+        return self.saver is not None and self.saver == self.host and not self.held and not self.refused
+
+    @property
     def miss(self) -> str:
+        if self.refused:
+            return "memory_refused"
         if self.saver is not None and self.saver == self.host and self.held:
             return "memory_refused" if self.refused_before else "held"
         if not self.ran:
@@ -219,6 +226,7 @@ def judged_checks(
         str,
         bool,
         bool,
+        bool,
     ]
 ]:
     outcome = sa.column("outcome", r.string)
@@ -235,6 +243,7 @@ def judged_checks(
             sa.column("dispatch", r.string),
             sa.column("ready_at", r.ts),
             (outcome.not_in(RESULTLESS) & (r.attempt_end <= until)).is_(True).label("ran"),
+            ((outcome == "memory_refused") & (r.attempt_end <= until)).is_(True).label("refused"),
         )
         .select_from(r.batches.join(r.attempts, r.attempt_batch == r.batch_id))
         .where(submitted_checks(since, until), r.attempt_leased <= until)
@@ -288,6 +297,7 @@ def judged_checks(
             r.alias_column(saving, r.attempt_host).label("saver"),
             r.alias_column(saving, r.attempt_token).is_not(None).label("has_save"),
             refused_before.label("refused_before"),
+            r.alias_column(choices, sa.column("refused", r.boolean)),
         )
         .select_from(choices.outerjoin(saving, sa.true()))
         .order_by(at)
@@ -380,7 +390,7 @@ class Observation:
             result.rechecks += 1
             if not row.has_save:
                 result.no_saved_state += 1
-            elif row.saver is not None and row.saver == row.host and not row.held:
+            elif row.hit:
                 result.hits += 1
             else:
                 cause = row.miss

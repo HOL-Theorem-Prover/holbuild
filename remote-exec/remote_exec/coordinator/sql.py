@@ -583,7 +583,7 @@ _action_mark = sa.select(r.batch_mark).where(r.batch_id == r.action_batch).corre
 _action_claimable = claimable_time(r.action_ready, r.action_batch, r.action_key, r.action_spec)
 _marked_claimable = sa.case((_action_mark.is_not(None), _action_claimable)).label("claimable_at")
 
-PEERS = sa.select(
+_PEER_ACTIONS = sa.select(
     r.action_batch, r.action_tier, r.action_state, r.action_key, r.action_theory,
     _action_checkout.label("checkout"), _action_mark.label("check_mark"), _marked_claimable,
     sa.select(r.batch_ahead_cap.is_not(None)).where(r.batch_id == r.action_batch)
@@ -592,11 +592,11 @@ PEERS = sa.select(
     r.action_batch == sa.any_(
         sa.func.array(sa.select(r.batch_id).where(r.batch_state == "running", r.batch_id != sa.bindparam("batch_id")).scalar_subquery())
     ),
-    r.action_key == sa.bindparam("input_key"),
-    r.action_spec == sa.bindparam("spec_sha256"),
     r.action_class == "build",
     r.action_state.in_(("waiting", "ready")),
 )
+PEERS = _PEER_ACTIONS.where(r.action_key == sa.bindparam("input_key"), r.action_spec == sa.bindparam("spec_sha256"))
+REVOKED_PEERS = _PEER_ACTIONS.where(sa.tuple_(r.action_key, r.action_spec).in_(sa.bindparam("keys", expanding=True)))
 
 MAKE_READY = (
     r.actions.update()
