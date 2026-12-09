@@ -161,6 +161,7 @@ class Replay:
         self.unobserved = 0
         self.saved: list[tuple[datetime, str, str]] = []
         self.check_hosts: set[str] = set()
+        self.check_epochs: Counter[str] = Counter()
 
     def _coordinator(self) -> Coordinator:
         warm = sum(base for base in self.day.sizes.values() if base == 7)
@@ -233,10 +234,12 @@ class Replay:
     async def _initialize(self) -> None:
         start = self.day.since
         await self._restore_queue()
+        self.fake_cache.keys.update(self.day.cached_before_start)
         for key, evicted, last_built in self.day.recorded_evictions:
-            if evicted < start:
-                self.fake_cache.keys.discard(key)
-            elif last_built is None or last_built < start:
+            if evicted <= start:
+                if self.day.cached_before_start.get(key, evicted) <= evicted:
+                    self.fake_cache.keys.discard(key)
+            elif last_built is None or last_built <= start:
                 self.at(evicted, lambda key=key: self._evict(key))
         saves = [
             (at, row.host, row.locality_key)
@@ -337,6 +340,17 @@ class Replay:
                     await conn.execute(r.edges.insert().values(batch_id=batch_id, input_key=child, parent_key=parent))
             for attempt in open_attempts.values():
                 await self._restore_attempt(conn, attempt, attempt.attempt_token in queue.outlined)
+            await r.release_keys(
+                conn,
+                [
+                    r.BuildRelease(row.batch_id, row.action_key, row.spec_sha256, row.expired_at or row.ended_at)
+                    for row in self.day.attempts
+                    if row.action_class == "build"
+                    and row.ended_at is not None
+                    and row.ended_at <= self.now
+                    and row.outcome not in (None, "built", "cached")
+                ],
+            )
         self.coordinator.outlined_tokens.update(dict.fromkeys(queue.outlined))
 
     async def _restore_attempt(self, conn, row: AttemptRow, outlined: bool) -> None:
@@ -398,9 +412,6 @@ class Replay:
         self.at(row.ended_at or self.day.until, lambda: self._finish(worker, claim, row, row.resume_kind))
         if row.outcome != "expired":
             self.at(self.now + 40 * SECOND, lambda: self._heartbeat(worker, claim))
-        attempts = self.attempts.per_action[row.batch_id, row.action_key]
-        while attempts and attempts[0].leased_at <= self.now:
-            attempts.popleft()
 
     async def _submit(self, batch: Submission) -> None:
         row = batch.row
@@ -437,10 +448,12 @@ class Replay:
             self._sight(worker)
         if place.host not in self.check_hosts and "high" in place.tiers and worker.state == "waiting":
             self.check_hosts.add(place.host)
+            self.check_epochs[place.host] += 1
+            epoch = self.check_epochs[place.host]
             base = self.day.sizes[place.host]
             count = base // self.arm.divisor if self.arm.divisor and base != 7 else 0
             for index in range(count):
-                name = f"replay-check:{place.host}:{index}"
+                name = f"replay-check:{place.host}:{epoch}:{index}"
                 check = Worker(Placement(place.host, name, place.tiers, place.rank), kind="check")
                 self.workers[name] = check
                 self._sight(check)
@@ -459,8 +472,9 @@ class Replay:
             w.host == host and w.kind == "ordinary" and w.state in ("waiting", "quiet") for w in self.workers.values()
         ):
             return
+        self.check_hosts.discard(host)
         for worker in self.workers.values():
-            if worker.host == host and worker.kind == "check":
+            if worker.host == host and worker.kind == "check" and worker.state != "draining":
                 worker.state = "draining"
                 self._sight(worker)
                 await self._stop_worker_poll(worker)
@@ -650,7 +664,7 @@ class Replay:
             for delay in self.day.evictions.get(row.attempt_token, ()):
                 self.at(self.now + delay, lambda: self._evict(action.ac_key))
         published = row.published_at is not None or row.published_ok is not None
-        parent = self.day.batches[claim.batch_id].added_edges.get(claim.input_key)
+        parent = self.day.added_parents.get(row.attempt_token)
         if parent is None:
             parent = next(
                 (key for child, key in self.day.batches[claim.batch_id].edges if child == claim.input_key), None
