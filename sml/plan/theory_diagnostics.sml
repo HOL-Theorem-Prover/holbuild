@@ -983,16 +983,18 @@ fun statement_error_source source_path source_text boundaries {source_name, stat
           | positions =>
               (case List.filter (within positions) boundaries of
                    [{name, theorem_start, tactic_start, ...}] =>
-                     let val line = line_number_at source_text theorem_start
-                     in
-                       if binding = String.toString name andalso
-                          identifier_line name theorem_start tactic_start = SOME declaration_line andalso
-                          statement_source_matches () then
-                         "theorem: " ^ name ^ " (line " ^ Int.toString line ^ ")\n" ^
-                         "source: " ^ source_path ^ ":" ^ Int.toString line ^ "\n" ^
+                     if binding = String.toString name andalso
+                        identifier_line name theorem_start tactic_start = SOME declaration_line andalso
+                        statement_source_matches () then
+                       let
+                         val line = line_number_at source_text theorem_start
+                         val line_text = Int.toString line
+                       in
+                         "theorem: " ^ name ^ " (line " ^ line_text ^ ")\n" ^
+                         "source: " ^ source_path ^ ":" ^ line_text ^ "\n" ^
                          source_context_text source_text line
-                       else ""
-                     end
+                       end
+                     else ""
                  | _ => "")
       end
   in

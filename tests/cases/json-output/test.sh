@@ -518,9 +518,7 @@ from pathlib import Path
 
 log, *location = sys.argv[1:]
 events = [json.loads(line) for line in Path(log).read_text().splitlines() if line.strip()]
-failures = [e for e in events if e['event'] == 'node_failed']
-assert len(failures) == 1, events
-event, = failures
+event, = [e for e in events if e['event'] == 'node_failed']
 failure = event['failure']
 assert event['target'] == 'StatementTypeErrorTheory' and failure['kind'] == 'type_error', event
 message, = [e['message'] for e in events if e['event'] == 'error']
