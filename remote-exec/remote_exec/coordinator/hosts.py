@@ -306,7 +306,7 @@ class HostTracker:
         workers = self.workers.get(host, {}).keys() | {grant.worker}
         workers.update(lease.worker for lease in local if lease.kind == "ordinary")
         children = sum(lease.saver != host for lease in local)
-        checks = sum(lease.saver == host for lease in active)
+        checks = min(len(workers) // 16, sum(lease.saver == host for lease in active))
         return RoomAdmission(True, Room(len(workers), children, checks))
 
     def saver_unavailable(self, host: str, tier: str, now: datetime) -> SaverUnavailable | None:

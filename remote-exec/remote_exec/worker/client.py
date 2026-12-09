@@ -187,19 +187,21 @@ class Coordinator:
             pass
         return ClaimResult()
 
-    def report(self, tiers: list[str], worker: str) -> None:
+    def report(self, tiers: list[str], worker: str, *, idle: bool = True) -> None:
         draining = self.drain.stop.is_set()
         body = {
             "tier": tiers[0], "also_claim": tiers[1:], "worker": worker,
-            "kind": self.kind, "host_workers": self.host_workers, "draining": draining,
+            "kind": self.kind, "host_workers": self.host_workers, "draining": draining, "idle": idle,
         }
         status, response = self.post_reporting("/v1/work/report", body, timeout=2 if draining else REQUEST_TIMEOUT_S)
         if status not in (204, 404):
             raise RuntimeError(f"host report answered {status}: {response}")
 
-    def heartbeat(self, token: str) -> bool:
+    def heartbeat(self, token: str, *, draining: bool | None = None) -> bool:
+        if draining is None:
+            draining = self.drain.stop.is_set()
         status, body = self.post_reporting(
-            f"/v1/work/{token}/heartbeat", {"draining": self.drain.stop.is_set()}, timeout=REQUEST_TIMEOUT_S,
+            f"/v1/work/{token}/heartbeat", {"draining": draining}, timeout=REQUEST_TIMEOUT_S,
         )
         if status not in (200, 409):
             raise RuntimeError(f"heartbeat answered {status}: {body}")

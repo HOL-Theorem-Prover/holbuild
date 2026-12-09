@@ -80,6 +80,7 @@ class PublishedRequest(BaseModel):
 
 class ReportRequest(WorkerRequest):
     draining: bool = False
+    idle: bool = True
 
 
 def exit_on_auth_failure(error: BaseException) -> None:
@@ -464,7 +465,7 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         if body.host is not None:
             coordinator.report_host(body.host)
             coordinator.report_worker(
-                body.host.id, body.worker, [body.tier, *body.also_claim], idle=True,
+                body.host.id, body.worker, [body.tier, *body.also_claim], idle=body.idle,
                 kind=body.kind, host_workers=body.host_workers, draining=body.draining,
             )
 

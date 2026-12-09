@@ -1150,6 +1150,41 @@ def test_a_burst_worker_that_ran_an_action_exits_at_its_first_empty_claim(
     assert events == ["claim", "run", "on:True", "claim", "off"]
 
 
+def test_check_worker_keeps_polling_without_ecs_protection(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage_release(tmp_path, server, "1.2.3")
+    switch = tmp_path / "protection"
+    requested = tmp_path / "protection-requested"
+    switch.write_text(f"#!/bin/sh\ntouch '{requested}'\n")
+    switch.chmod(0o755)
+    monkeypatch.setenv("ECS_AGENT_URI", server.url)
+    monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "w")
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(cli, "IDLE_EXIT_SECONDS", 0)
+    monkeypatch.setattr(cli, "CLAIM_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(cli, "parse_args", lambda: worker_args(
+        tmp_path, server, "--tier", "high", "--also-claim", "standard", "--claim-wait-seconds", "0",
+        "--checks-only", "--host-workers", "32", "--cooperate-dir", str(tmp_path / "cooperate-check"),
+        "--protection-cmd", str(switch), "--holbuild-source-url", f"file://{tmp_path}/holbuild-{{version}}.tar.gz",
+    ))
+    server.next_claim = claim()
+    take = Coordinator.claim
+
+    def stop_after_empty_polls(coordinator: Coordinator, *args, **kwargs) -> ClaimResult:
+        if len(server.claims) == 3:
+            raise KeyboardInterrupt
+        return take(coordinator, *args, **kwargs)
+
+    monkeypatch.setattr(Coordinator, "claim", stop_after_empty_polls)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main()
+    assert len(server.claims) == 3
+    assert all(request["kind"] == "check" and request["tier"] == "high" for request in server.claims)
+    assert len(server.completed) == 1 and parse_result(server.completed[0]).status == "built"
+    assert not server.protection and not requested.exists()
+
+
 def test_a_burst_worker_exits_only_once_its_claims_found_no_work_for_the_idle_exit_time(
     tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2396,10 +2431,10 @@ def test_worker_caps_memory_after_the_result_and_reaper_handoff(
     assert server.completed == [RECORD]
 
 
-@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("mode", ["steady", "restart", "drain"])
 async def test_real_worker_keeps_host_room_until_the_action_root_unlocks(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
-    coordinator: FleetCoordinator, cache: helpers.FakeCache, telemetry: tuple[HostTelemetry, Path], restart: bool,
+    coordinator: FleetCoordinator, cache: helpers.FakeCache, telemetry: tuple[HostTelemetry, Path], mode: str,
 ) -> None:
     observer, _ = telemetry
     home = {"id": observer.id}
@@ -2441,7 +2476,7 @@ async def test_real_worker_keeps_host_room_until_the_action_root_unlocks(
                 picked = await asyncio.to_thread(worker.claim, ["standard"], "ordinary", 0, Phases())
                 assert picked.action is not None and picked.action["theory"] == "pkg:running"
                 action = asyncio.create_task(asyncio.to_thread(
-                    run_one, worker, worker_args(tmp_path, server), releases(tmp_path, server),
+                    run_one, worker, worker_args(tmp_path, server, "--name", "ordinary"), releases(tmp_path, server),
                     Protection(None, None), picked.action, Phases(), reaper=reaper,
                 ))
                 async with asyncio.timeout(12):
@@ -2450,7 +2485,13 @@ async def test_real_worker_keeps_host_room_until_the_action_root_unlocks(
                 pid = int(Path(f"{logs[1]}.pid").read_text())
                 assert not runner.released(str(cache_dir / "action.lock"))
 
-                if restart:
+                if mode == "drain":
+                    with worker.drain.installed():
+                        signal.raise_signal(signal.SIGTERM)
+                    await helpers.wait_until(lambda: coordinator.hosts.draining(observer.id, "ordinary"), 3)
+                    assert not runner.released(str(cache_dir / "action.lock"))
+
+                if mode == "restart":
                     restarted = FleetCoordinator(coordinator.engine, coordinator.cache, coordinator.settings)
                     await restarted.record_startup()
                     key = theory_key("pkg:repeat", None)

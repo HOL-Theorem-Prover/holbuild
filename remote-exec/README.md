@@ -886,13 +886,17 @@ Use one serving coordinator replica while check workers are enabled. That
 process counts host room and tracks holds in memory. Upgrade all
 coordinators before starting check workers. Older coordinators treat their
 claims as ordinary worker claims. Stop check workers before rolling the
-coordinator back.
+coordinator back. Before a host reports a check-worker count, recorded
+room observations keep the historical limit of one overlapping re-check per
+16 ordinary workers. The check workers' host count activates room admission
+on that host.
 
 Use one worker container per check worker. Every container that shares the
 check cooperation directory must use the host PID namespace
 (`--pid=host` with Docker or `pid_mode = "host"` in an ECS task definition
 managed by Terraform). Workers use the host PID to match a child's lease
-to its pending start.
+to its pending start. The pending start and its matching lease count as one
+startup charge in the shared memory budget.
 Each container keeps its own `action`, `action.lock` and `checkpoints`
 under the same `HOLBUILD_CACHE` path as the ordinary workers. Mount the
 host's shared `actions`, `action-locks`, `blobs`, `checkpoint-store`,

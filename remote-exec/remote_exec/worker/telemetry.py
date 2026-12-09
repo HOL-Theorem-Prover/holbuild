@@ -88,17 +88,35 @@ class HostMemory:
 
 @dataclass(frozen=True)
 class _HeldCharge:
+    path: Path
     bytes: int
     age: float
 
+    def session(self) -> int | None:
+        with contextlib.suppress(ProcessLookupError, ValueError):
+            return os.getsid(int(self.path.name.split("-")[1], 16))
+        return None
 
-def _held_charges(paths: Iterator[Path]) -> Iterator[_HeldCharge]:
+
+def _locked_files(paths: Iterator[Path]) -> Iterator[tuple[Path, IO[str]]]:
     for path in paths:
         with contextlib.suppress(FileNotFoundError), path.open() as file:
             try:
                 fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                yield _HeldCharge(int(file.read()), time.time() - os.fstat(file.fileno()).st_mtime)
+                yield path, file
+
+
+def _held_charges(paths: Iterator[Path]) -> Iterator[_HeldCharge]:
+    for path, file in _locked_files(paths):
+        yield _HeldCharge(path, int(file.read()), time.time() - os.fstat(file.fileno()).st_mtime)
+
+
+@contextlib.contextmanager
+def _directory_lock(directory: Path) -> Iterator[None]:
+    with (directory / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 class CheckMemory:
@@ -106,19 +124,13 @@ class CheckMemory:
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
 
-    @contextlib.contextmanager
-    def _lock(self) -> Iterator[None]:
-        with (self.directory / "lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            yield
-
     def initialize_budget(self, margin_gib: int) -> None:
         total = HostMemory.read(None).total
         if total is None or (budget := total - margin_gib * GIB) <= 0:
             raise ValueError("MemTotal must exceed the cooperate margin")
         path = self.directory / "budget"
         content = f"{budget}\n"
-        with self._lock():
+        with _directory_lock(self.directory):
             with contextlib.suppress(FileNotFoundError):
                 if path.read_text() == content:
                     return
@@ -131,32 +143,38 @@ class CheckMemory:
                 Path(name).unlink(missing_ok=True)
 
     def _shortfall(self, memory: HostMemory) -> str | None:
-        starting = memory.starting + sum(
-            charge.bytes for charge in _held_charges(self.directory.glob("pending-start-*"))
-        )
+        leases = list(_held_charges(self.directory.glob("lease-*")))
+        sessions = {lease.session() for lease in leases}
+        starting = sum(lease.bytes for lease in leases if lease.age < STARTUP_SECONDS)
+        for path, file in _locked_files(self.directory.glob("pending-start-*")):
+            if int(file.read()) in sessions:
+                path.unlink()
+            else:
+                starting += DEFAULT_CHARGE_MIB * MIB
         decision = start_memory_decision(memory.available, starting)
         return None if decision == "pass" else decision
 
     def shortfall(self) -> str | None:
-        with self._lock():
-            return self._shortfall(HostMemory.read(None).with_leases(self.directory))
+        with _directory_lock(self.directory):
+            return self._shortfall(HostMemory.read(None))
 
-    def reserve(self) -> "PendingStart":
-        with self._lock():
-            memory = HostMemory.read(None).with_leases(self.directory)
+    @contextlib.contextmanager
+    def reserve(self) -> Iterator["PendingStart"]:
+        with _directory_lock(self.directory):
+            memory = HostMemory.read(None)
             start = PendingStart(memory.available, self._shortfall(memory))
-            if start.refusal is None:
-                descriptor, name = tempfile.mkstemp(prefix="pending-start-", dir=self.directory)
-                start.path = Path(name)
-                start.file = os.fdopen(descriptor, "w")
-                try:
+            try:
+                if start.refusal is None:
+                    descriptor, name = tempfile.mkstemp(prefix="pending-start-", dir=self.directory)
+                    start.path = Path(name)
+                    start.file = os.fdopen(descriptor, "w")
                     fcntl.flock(start.file, fcntl.LOCK_EX)
-                    start.file.write(str(DEFAULT_CHARGE_MIB * MIB))
+                    start.file.write("0")
                     start.file.flush()
-                except BaseException:
-                    start.close()
-                    raise
-            return start
+                yield start
+            except BaseException:
+                start.close()
+                raise
 
 
 @dataclass
@@ -173,6 +191,10 @@ class PendingStart:
             self.file = None
 
     def track(self, process: subprocess.Popen[bytes]) -> None:
+        assert self.file is not None
+        self.file.seek(0)
+        self.file.write(str(process.pid))
+        self.file.flush()
         threading.Thread(target=self._until_lease, args=(process,), daemon=True).start()
 
     def _until_lease(self, process: subprocess.Popen[bytes]) -> None:
@@ -180,19 +202,20 @@ class PendingStart:
         directory = self.path.parent
         try:
             while process.poll() is None:
-                for path in directory.glob("lease-*"):
-                    try:
-                        pid = int(path.name.split("-")[1], 16)
-                        if os.getsid(pid) == process.pid and any(_held_charges(iter((path,)))):
-                            return
-                    except (ProcessLookupError, ValueError):
-                        continue
+                with _directory_lock(directory):
+                    if not self.path.exists() or any(
+                        lease.session() == process.pid for lease in _held_charges(directory.glob("lease-*"))
+                    ):
+                        self.close()
+                        return
                 try:
                     process.wait(timeout=0.05)
                 except subprocess.TimeoutExpired:
                     continue
         finally:
-            self.close()
+            if self.file is not None:
+                with _directory_lock(directory):
+                    self.close()
 
 
 def child_charge(max_heap: int | None) -> int:

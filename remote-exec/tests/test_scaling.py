@@ -996,6 +996,37 @@ def test_room_counts_pending_checks_and_uses_independent_limits(
         assert not tracker.admit(uuid4(), special, now).allowed
 
 
+def test_room_shadow_keeps_the_legacy_clamp_before_a_host_reports_its_base() -> None:
+    from remote_exec.coordinator.hosts import HostLease, HostTracker
+
+    tracker = HostTracker()
+    now = datetime.now(UTC)
+    for index in range(32):
+        worker = f"worker-{index}"
+        tracker.seen("home", worker, ["standard"], lambda: now)
+        if index < 29:
+            assert tracker.admit(uuid4(), HostLease("home", worker, ["standard"]), now).allowed
+    for index in range(3):
+        assert tracker.admit(
+            uuid4(), HostLease("away", f"check-{index}", ["standard"], saver="home"), now,
+        ).allowed
+
+    admission = tracker.admit(uuid4(), HostLease("home", "worker-29", ["standard"]), now)
+    assert admission.allowed and admission.observation is not None
+    assert (admission.observation.workers, admission.observation.children, admission.observation.checks) == (32, 29, 2)
+    assert not admission.observation.refused
+
+    tracker.seen("home", "check", ["standard"], lambda: now, kind="check", host_workers=32)
+    assert tracker.admit(uuid4(), HostLease("home", "worker-30", ["standard"]), now).allowed
+    assert tracker.admit(uuid4(), HostLease("home", "worker-31", ["standard"]), now).allowed
+    assert not tracker.admit(uuid4(), HostLease("home", "ordinary", ["standard"]), now).allowed
+    for index in range(3):
+        assert tracker.admit(
+            uuid4(), HostLease("home", f"special-{index}", ["standard"], kind="check"), now,
+        ).allowed
+    assert not tracker.admit(uuid4(), HostLease("home", "special-extra", ["standard"], kind="check"), now).allowed
+
+
 def test_check_room_defaults_to_three_extra_per_32(coordinator: Coordinator) -> None:
     settings = coordinator.settings.model_dump(exclude={"checks_above_base_per_32"})
     assert Settings(**settings).checks_above_base_per_32 == 3
@@ -1298,10 +1329,10 @@ async def test_a_release_between_candidate_selection_and_key_lock_refreshes_the_
     assert picked["theory"] == "pkg:repeat" and picked["last_host"]
 
 
-@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("full", [None, "ordinary", "finishing", "check"])
 @pytest.mark.parametrize("check_quarantined", [False, True])
 async def test_first_check_prefers_the_first_half_of_kept_hosts(
-    http: httpx.AsyncClient, coordinator: Coordinator, full: bool, check_quarantined: bool,
+    http: httpx.AsyncClient, coordinator: Coordinator, full: str | None, check_quarantined: bool,
 ) -> None:
     from remote_exec.formats import Result
 
@@ -1316,11 +1347,19 @@ async def test_first_check_prefers_the_first_half_of_kept_hosts(
         for _ in range(hosts_module.QUARANTINE_FAILURES):
             coordinator.hosts.record_result("home", uuid4(), bad, coordinator.clock, kind="check")
         assert coordinator.hosts.saver_unavailable("home", "standard", coordinator.clock()) == "target_down"
-    await submit(http, ["batch"], probe="false")
-    if full:
-        assert (await claim(http, worker="ordinary", host=home, tier="high", also_claim=["standard"]))[
-            "theory"
-        ] == "pkg:batch"
+    if full != "check":
+        await submit(http, ["batch"], probe="false")
+    if full in ("ordinary", "finishing"):
+        running = await claim(http, worker="ordinary", host=home, tier="high", also_claim=["standard"])
+        assert running["theory"] == "pkg:batch"
+        if full == "finishing":
+            assert (await complete(http, running["attempt_token"], result("batch", "failed", "proof"))).is_success
+    elif full == "check":
+        from remote_exec.coordinator.hosts import HostLease
+
+        assert coordinator.hosts.admit(
+            uuid4(), HostLease("home", "check", ["standard"], kind="check"), coordinator.clock(),
+        ).allowed
     else:
         coordinator.report_worker("home", "ordinary-2", ["high", "standard"])
     start = asyncio.get_running_loop().time()
@@ -1335,6 +1374,39 @@ async def test_first_check_prefers_the_first_half_of_kept_hosts(
         assert (await claim(http, worker="ordinary", host=home, tier="high", also_claim=["standard"]))[
             "theory"
         ] == "pkg:first"
+
+
+async def test_first_check_ranking_keeps_full_hosts_only_inside_the_packing_line(
+    http: httpx.AsyncClient, coordinator: Coordinator,
+) -> None:
+    def add_host(host_id: str, rank: int, *, disk_free: int = 100 << 30) -> None:
+        coordinator.report_host(make_host_report(host_id, rank=rank, disk_free=disk_free))
+        coordinator.report_worker(host_id, host_id, ["high", "standard"])
+        coordinator.report_worker(host_id, "check", ["standard"], kind="check", host_workers=1)
+
+    add_host("full-a", 0)
+    add_host("full-b", 1)
+    leases = []
+    for rank, host_id in enumerate(("full-a", "full-b")):
+        await submit(http, [host_id], probe="false")
+        leases.append(await claim(
+            http, worker=host_id, host=asdict(make_host_report(host_id, rank=rank)), tier="high", also_claim=["standard"],
+        ))
+    add_host("idle", 2)
+    assert coordinator._first_check_hosts("standard", coordinator.clock()) == {"full-a", "full-b"}
+
+    for host_id, lease in zip(("full-a", "full-b"), leases, strict=True):
+        assert (await complete(http, lease["attempt_token"], result(host_id, "failed", "proof"))).is_success
+    assert coordinator._first_check_hosts("standard", coordinator.clock()) == {"full-a", "full-b"}
+
+    for host_id, rank in (("disk-quarantined", 0), ("past-line", 2)):
+        add_host(host_id, rank, disk_free=0 if rank == 0 else 100 << 30)
+        assert coordinator.hosts.admit(
+            uuid4(), hosts_module.HostLease(host_id, "check", ["standard"], kind="check"), coordinator.clock(),
+        ).allowed
+
+    assert coordinator._first_check_hosts("standard", coordinator.clock()) == {"full-a", "full-b"}
+    assert coordinator._kept_hosts(1, "standard") == {"idle"}
 
 
 @pytest.mark.parametrize("seconds", [0.3, 8.0])

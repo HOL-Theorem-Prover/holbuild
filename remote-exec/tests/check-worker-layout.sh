@@ -226,9 +226,9 @@ from pathlib import Path
 from remote_exec.worker.telemetry import CheckMemory
 
 directory = Path(sys.argv[1])
-start = CheckMemory("/var/cache/holbuild/cooperate-check").reserve()
-try:
+with CheckMemory("/var/cache/holbuild/cooperate-check").reserve() as start:
     assert start.refusal is None
+try:
     (directory / "started").touch()
     deadline = time.monotonic() + 30
     while not (directory / "tested").exists():
@@ -243,11 +243,8 @@ PY
   docker exec -i -e HOLBUILD_TEST_MEMINFO="$HOLBUILD_LAYOUT_DIR/meminfo" "$HOLBUILD_LAYOUT_NAME-check-1" python3 - <<'PY'
 from remote_exec.worker.telemetry import CheckMemory
 
-start = CheckMemory("/var/cache/holbuild/cooperate-check").reserve()
-try:
+with CheckMemory("/var/cache/holbuild/cooperate-check").reserve() as start:
     assert start.refusal == "starting_charges"
-finally:
-    start.close()
 PY
   touch "$HOLBUILD_LAYOUT_DIR/tested"
   wait "$holder"

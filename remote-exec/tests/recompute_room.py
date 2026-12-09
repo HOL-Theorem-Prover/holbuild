@@ -108,20 +108,23 @@ def recompute_room(
     until: datetime,
 ) -> RoomReport:
     rows = sorted(
-        (row for row in attempts if row.type == "attempt" and row.leased_at < until),
+        (row for row in attempts if row.leased_at < until and (row.type == "attempt" or row.leased_at < since)),
         key=lambda row: (row.leased_at, row.attempt_token),
     )
-    sizes: defaultdict[str, Counter[int]] = defaultdict(Counter)
-    for row in rows:
-        if row.host is not None and row.host_workers is not None:
-            sizes[row.host][row.host_workers] += 1
-    workers = {host: sizes_at_grants.most_common(1)[0][0] for host, sizes_at_grants in sizes.items()}
+    workers: dict[str, int] = {}
     counters: defaultdict[int, RoomCounts] = defaultdict(RoomCounts)
     concurrency: defaultdict[int, Counter[int]] = defaultdict(Counter)
     shadow = _InFlight()
     actual = _InFlight(lease_deadline=False)
     for at, simultaneous in groupby(rows, key=lambda row: row.leased_at):
-        grants = list(simultaneous)
+        cohort = list(simultaneous)
+        sizes: defaultdict[str, set[int]] = defaultdict(set)
+        for row in cohort:
+            if row.host is not None and row.host_workers is not None:
+                sizes[row.host].add(row.host_workers)
+        for host, observed in sizes.items():
+            workers[host] = next(iter(observed)) if len(observed) == 1 else 0
+        grants = [row for row in cohort if row.type == "attempt"]
         tied_old = Counter(
             row.target for row in grants if row.host is not None and row.target is not None and shadow.end(row) > at
         )
@@ -170,7 +173,7 @@ def _attempts(path: Path) -> Iterable[AttemptRow]:
     with path.open() as file:
         for line in file:
             item = json.loads(line)
-            if item["type"] == "attempt":
+            if item["type"] in ("attempt", "saving_seed"):
                 yield AttemptRow.model_validate(item)
 
 

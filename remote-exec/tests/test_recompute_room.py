@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 
@@ -22,7 +23,7 @@ def test_room_reconstruction_uses_the_unclamped_lease_count(attempts: list[Attem
     assert counts.grants == 1
     assert counts.old_refused == 0
     assert counts.refused_by_n[2] == counts.refused_by_n[3] == 1
-    assert room.concurrent_rechecks_by_workers[32] == {1: 1, 2: 1, 3: 1}
+    assert room.concurrent_rechecks_by_workers[0] == {1: 1, 2: 1, 3: 1}
 
 
 def test_room_reconstruction_excludes_hostless_grants_from_the_shadow(attempts: list[AttemptRow]) -> None:
@@ -57,7 +58,7 @@ def test_room_reconstruction_flags_a_tie_that_could_change_either_decision(
 def test_room_reconstruction_includes_rechecks_already_running_at_window_start(attempts: list[AttemptRow]) -> None:
     _, inside, _, ordinary = attempts
     room = recompute_room(attempts, inside.leased_at, ordinary.leased_at + timedelta(seconds=1))
-    assert room.concurrent_rechecks_by_workers[32] == {2: 1, 3: 1}
+    assert room.concurrent_rechecks_by_workers[0] == {2: 1, 3: 1}
 
 
 def test_room_reconstruction_rejects_offsetting_per_grant_mismatches(attempts: list[AttemptRow]) -> None:
@@ -93,4 +94,42 @@ def test_concurrency_counts_all_rechecks_starting_together(attempts: list[Attemp
 
     room = recompute_room([first, second, ordinary], first.leased_at, ordinary.leased_at + timedelta(seconds=1))
 
-    assert room.concurrent_rechecks_by_workers[32] == {2: 2}
+    assert room.concurrent_rechecks_by_workers[0] == {2: 2}
+
+
+@pytest.mark.parametrize("reverse_conflict", [False, True])
+def test_concurrency_uses_only_sizes_observed_by_the_grant_time(
+    attempts: list[AttemptRow],
+    reverse_conflict: bool,
+) -> None:
+    first, second, third, ordinary = attempts
+    seed = first.model_copy(
+        update={
+            "type": "saving_seed",
+            "attempt_token": UUID(int=1),
+            "host": first.prior_saver,
+            "leased_at": first.leased_at - timedelta(seconds=1),
+            "host_workers": 7,
+        }
+    )
+    resize = ordinary.model_copy(update={"leased_at": second.leased_at, "host_workers": 16})
+    conflict = ordinary.model_copy(
+        update={
+            "attempt_token": UUID(int=3 if reverse_conflict else 2),
+            "leased_at": third.leased_at,
+            "host_workers": 16,
+        }
+    )
+    other_size = ordinary.model_copy(
+        update={
+            "attempt_token": UUID(int=2 if reverse_conflict else 3),
+            "leased_at": third.leased_at,
+            "host_workers": 32,
+        }
+    )
+    room = recompute_room(
+        [seed, first, second, resize, third, conflict, other_size],
+        first.leased_at,
+        ordinary.leased_at + timedelta(seconds=1),
+    )
+    assert room.concurrent_rechecks_by_workers == {7: {1: 1}, 16: {2: 1}, 0: {3: 1}}

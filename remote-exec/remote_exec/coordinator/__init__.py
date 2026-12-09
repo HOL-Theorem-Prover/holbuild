@@ -1312,7 +1312,7 @@ class Coordinator:
         )
 
     def _first_check_hosts(self, tier: str, now: datetime) -> frozenset[str]:
-        kept = self._kept_hosts(1, tier)
+        kept = self._kept_hosts(1, tier, include_full_check_hosts=True)
         hosts = sorted(
             self._waiter_rank(["high"], host, self.hosts.reports[host][1].rank)
             for host in kept & self.hosts.host_bases.keys() & self.hosts.reports.keys()
@@ -1983,7 +1983,14 @@ class Coordinator:
             self.hosts.spans.gap(token, "publication", self.clock())
             logger.warning("could not record publication for attempt %s", token, exc_info=True)
 
-    def _kept_hosts(self, ready: int = 0, tier: str = "standard", *, ahead: bool = False) -> set[str]:
+    def _kept_hosts(
+        self,
+        ready: int = 0,
+        tier: str = "standard",
+        *,
+        ahead: bool = False,
+        include_full_check_hosts: bool = False,
+    ) -> set[str]:
         """Pack enough hosts for the tier's live leases and ready work, leaving other burst hosts to drain.
 
         High and ahead claims exclude warm capacity because warm workers cannot take them.
@@ -2029,7 +2036,7 @@ class Coordinator:
                 slots = max(reported, busy, leases[host_id] + claiming, int(not ahead))
             else:
                 slots = max(leases[host_id] + free, busy)
-            if not slots:
+            if not slots and not (include_full_check_hosts and host_id in full):
                 continue
             # Fuller burst hosts first, so a partly drained one lies beyond the line and empties.
             hosts.append(((all(fresh), rank, -len(fresh) if all(fresh) else 0, host_id), slots))

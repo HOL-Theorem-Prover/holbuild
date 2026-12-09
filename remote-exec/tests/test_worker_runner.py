@@ -64,7 +64,7 @@ class FlakyCoordinator:
         self.alive = alive
         self.beats: list[float] = []
 
-    def heartbeat(self, token: str) -> bool:
+    def heartbeat(self, token: str, *, draining: bool) -> bool:
         self.beats.append(time.monotonic())
         if len(self.beats) <= self.errors:
             raise OSError("unreachable")
@@ -95,12 +95,35 @@ def test_a_lease_that_cannot_be_renewed_is_lost_when_it_expires(monkeypatch: pyt
     assert len(coordinator.beats) >= 3
 
 
+@pytest.mark.parametrize("completion_in_progress", [False, True])
+def test_busy_drain_reports_once_when_the_heartbeat_cannot_deliver_it(completion_in_progress: bool) -> None:
+    coordinator = FlakyCoordinator(errors=0, alive=False)
+    busy = threading.Event()
+    calls = []
+
+    def report() -> None:
+        calls.append("busy")
+        busy.set()
+
+    with Lease(
+        coordinator, "t1", 3, Protection(None, None), report_busy_drain=report,
+    ).held(Phases()) as lease:  # type: ignore[arg-type]
+        if completion_in_progress:
+            lease.completing.set()
+        else:
+            assert lease.lost.wait(4)
+        coordinator.drain.request()
+        assert busy.wait(2)
+        assert lease.lost.is_set() is not completion_in_progress
+    assert calls == ["busy"]
+
+
 class ScriptedCoordinator(FlakyCoordinator):
     def __init__(self, failures: list[bool]) -> None:
         super().__init__(errors=0)
         self.failures = failures
 
-    def heartbeat(self, token: str) -> bool:
+    def heartbeat(self, token: str, *, draining: bool) -> bool:
         self.beats.append(time.monotonic())
         if len(self.beats) <= len(self.failures) and self.failures[len(self.beats) - 1]:
             raise OSError("unreachable")
@@ -127,7 +150,7 @@ class StuckCoordinator:
         self.drain = Drain()
         self.release = threading.Event()
 
-    def heartbeat(self, token: str) -> bool:
+    def heartbeat(self, token: str, *, draining: bool) -> bool:
         self.release.wait()
         return True
 

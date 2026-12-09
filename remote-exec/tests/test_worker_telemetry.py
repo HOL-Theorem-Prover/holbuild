@@ -1,12 +1,15 @@
 import contextlib
+import fcntl
 import io
 import os
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -271,16 +274,18 @@ def test_an_exited_forked_child_is_no_longer_forked_before_exec() -> None:
 
 
 def test_check_memory_counts_pending_starts_atomically(tmp_path, monkeypatch) -> None:
-    from concurrent.futures import ThreadPoolExecutor
-
     from remote_exec.worker.telemetry import CheckMemory
 
     meminfo = tmp_path / "meminfo"
     meminfo.write_text("MemTotal: 65536000 kB\nMemAvailable: 16777216 kB\n")
     monkeypatch.setenv("HOLBUILD_TEST_MEMINFO", str(meminfo))
     tracker = CheckMemory(str(tmp_path / "cooperate-check"))
+    def reserve(_index: int) -> telemetry_module.PendingStart:
+        with tracker.reserve() as start:
+            return start
+
     with ThreadPoolExecutor(max_workers=8) as pool:
-        starts = list(pool.map(lambda _: tracker.reserve(), range(8)))
+        starts = list(pool.map(reserve, range(8)))
     try:
         assert sum(start.refusal is None for start in starts) == 4
         assert tracker.shortfall() == "starting_charges"
@@ -299,9 +304,9 @@ def test_worker_ignores_a_stale_pending_start_file(tmp_path, monkeypatch) -> Non
     tracker = CheckMemory(str(tmp_path / "cooperate-check"))
     (tracker.directory / "pending-start-stale").write_text(str(3072 << 20))
     assert tracker.shortfall() is None
-    pending = tracker.reserve()
-    try:
+    with tracker.reserve() as pending:
         assert pending.refusal is None
+    try:
         assert tracker.shortfall() == "starting_charges"
     finally:
         pending.close()
@@ -309,8 +314,7 @@ def test_worker_ignores_a_stale_pending_start_file(tmp_path, monkeypatch) -> Non
 
 @pytest.mark.parametrize("lease_appears", [True, False])
 def test_pending_start_hands_off_to_the_child_session(host: Host, lease_appears: bool) -> None:
-    start = telemetry_module.CheckMemory(str(host.dir)).reserve()
-    assert start.refusal is None and start.path is not None
+    tracker = telemetry_module.CheckMemory(str(host.dir))
     script = """
 import fcntl
 import os
@@ -324,13 +328,16 @@ if sys.argv[2] == "True":
         lease.flush()
         sys.stdin.read()
 """
-    pending_path = start.path
-    with subprocess.Popen(
-        [sys.executable, "-c", script, str(host.dir), str(lease_appears)],
-        stdin=subprocess.PIPE, start_new_session=True,
-    ) as child:
+    with tracker.reserve() as start:
+        assert start.refusal is None and start.path is not None
+        pending_path = start.path
+        child = subprocess.Popen(
+            [sys.executable, "-c", script, str(host.dir), str(lease_appears)],
+            stdin=subprocess.PIPE, start_new_session=True,
+        )
+        start.track(child)
+    with child:
         try:
-            start.track(child)
             deadline = time.monotonic() + 2
             while pending_path.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
@@ -341,6 +348,49 @@ if sys.argv[2] == "True":
         finally:
             assert child.stdin is not None
             child.stdin.close()
+
+
+def test_sibling_admission_counts_a_check_start_once_during_handoff(
+    host: Host, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracker = telemetry_module.CheckMemory(str(host.dir))
+    sibling = telemetry_module.CheckMemory(str(host.dir))
+    host.available(9 * GIB)
+    monkeypatch.setattr(telemetry_module.PendingStart, "_until_lease", lambda *_: None)
+    reading = threading.Event()
+
+    def read_sibling() -> str | None:
+        reading.set()
+        return sibling.shortfall()
+
+    with subprocess.Popen(["sleep", "30"], start_new_session=True) as child, ThreadPoolExecutor(1) as pool:
+        try:
+            with tracker.reserve() as start:
+                assert start.refusal is None and start.path is not None
+                waiting = pool.submit(read_sibling)
+                assert reading.wait(1)
+                with pytest.raises(TimeoutError):
+                    waiting.result(timeout=0.1)
+                start.track(child)
+            assert waiting.result(timeout=2) is None
+            assert start.path.exists()
+            with (host.dir / f"lease-{child.pid:X}-0").open("w") as lease:
+                fcntl.flock(lease, fcntl.LOCK_EX)
+                lease.write(str(3 * GIB))
+                lease.flush()
+                assert sibling.shortfall() is None
+                assert not start.path.exists()
+                assert sibling.shortfall() is None
+                with (host.dir / f"lease-{child.pid:X}-1").open("w") as second:
+                    fcntl.flock(second, fcntl.LOCK_EX)
+                    second.write(str(3 * GIB))
+                    second.flush()
+                    assert sibling.shortfall() == "starting_charges"
+            assert sibling.shortfall() is None
+            assert not start.path.exists()
+        finally:
+            child.terminate()
+            start.close()
 
 
 def test_siblings_set_the_shared_budget_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
