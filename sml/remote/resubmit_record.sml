@@ -543,12 +543,20 @@ fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
     val _ = mark "identity"
     val {path = script, cache_path, deps} = #script record
     val recorded_hash = Option.map #hash (List.find (fn {path, ...} => path = script) (#files record))
+    val marked = Option.isSome (#checkout record)
+    fun file_stamp path =
+      if not marked then PR.stamp path
+      else
+        (let val info = Posix.FileSys.stat path
+         in if Posix.FileSys.ST.isReg info then SOME (HolbuildStatCache.ident_of_stat info)
+            else decline ("not a regular file: " ^ path)
+         end handle OS.SysErr _ => NONE | Overflow => NONE)
     (* The action the script makes now, worked out while the cone's stats
        are checked: nothing is sent unless both pass. *)
     fun action () =
       let
         val at = ref (Time.now ())
-        val size = case PR.stamp script of SOME {size, ...} => size | NONE => decline ("cannot stat " ^ script)
+        val size = case file_stamp script of SOME {size, ...} => size | NONE => decline ("cannot stat " ^ script)
         val hash = HolbuildHash.file_sha256 script handle _ => decline ("cannot read " ^ script)
         val _ =
           if SOME hash = recorded_hash then ()
@@ -595,7 +603,6 @@ fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
     fun cone () =
       let
         val kept = Binaryset.addList (Binaryset.empty String.compare, map #path (#files record))
-        val marked = Option.isSome (#checkout record)
         val held =
           List.mapPartial
             (fn {path, stamp = recorded, racy, entries} =>
@@ -627,12 +634,12 @@ fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
           (#input_dirs record);
         let
           fun check_file ({path, stamp = recorded, racy, hash}, held) =
-               case PR.stamp path of
+               case file_stamp path of
                    NONE => decline ("file vanished: " ^ path)
                  | SOME st =>
                      if not racy andalso same_stamp (st, recorded) then held
                      else if (HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)) = hash andalso
-                             (case PR.stamp path of SOME after_hash => same_stamp (st, after_hash) | NONE => false)
+                             (case file_stamp path of SOME after_hash => same_stamp (st, after_hash) | NONE => false)
                      then false
                      else decline ("file changed: " ^ path)
           val kept_files = List.filter (fn {path, ...} => path <> script) (#files record)
