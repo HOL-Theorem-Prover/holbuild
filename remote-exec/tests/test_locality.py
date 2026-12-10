@@ -619,7 +619,10 @@ async def test_a_claim_passing_over_a_held_build_wakes_one_holder(
     claimed = await claim_on(http, "a")
 
     assert wake.result() == Wake("standard", False, batch_id, "pkg:b")
-    assert not second.done() or second.result() != wake.result()
+    if not with_other_build:
+        assert not second.done()
+    elif second.done():
+        assert second.result() != wake.result()
     assert (claimed["theory"] if claimed else None) == ("pkg:a" if with_other_build else None)
 
 

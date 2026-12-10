@@ -485,6 +485,99 @@ async def test_passing_a_wake_preserves_its_kind_and_normal_generation(
     assert coordinator.made_ready == (0 if ahead else 1)
 
 
+@pytest.mark.parametrize("change", ["ahead-read", "before-selection", "draining-check", "packing-line"])
+async def test_a_delivered_wake_reaches_a_worker_that_can_claim(
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    ahead = change in ("ahead-read", "packing-line")
+    checking = change == "draining-check"
+    moving_line = change == "packing-line"
+    tiers = ["high", "standard"] if moving_line else ["standard"]
+    second_host = "a" if checking else "b"
+    kind = "check" if checking else "ordinary"
+    coordinator.settings.run_slots = 0
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
+    if checking:
+        await submit_as(http, "seed", "repeat")
+        seed = await claim(http, worker="seeder", host=asdict(make_host_report("a")))
+        assert seed is not None
+        assert (await complete(http, seed["attempt_token"], result(
+            "seed", "failed", "proof", publication="pending",
+        ))).is_success
+        coordinator.report_worker("a", "seeder", tiers, idle=True)
+        for worker in ("first", "second"):
+            coordinator.report_worker("a", worker, tiers, kind="check", host_workers=1)
+    elif moving_line:
+        for host, worker, rank in (("a", "first", 1), ("b", "second", 2)):
+            coordinator.report_host(make_host_report(host, rank=rank))
+            coordinator.report_worker(host, worker, tiers)
+    else:
+        coordinator.report_worker("a", "capacity", tiers, kind="check", host_workers=1)
+        await submit(http, ["fill"], probe="false")
+        token = await claim_named(http, "fill")
+        assert (await complete(http, token, result("fill", "failed", "memory"))).is_success
+
+    delivered: asyncio.Future[Wake | None] | None = None
+    changed = False
+
+    async def change_after_dispatch() -> None:
+        nonlocal changed
+        assert delivered is not None and delivered.result() is not None
+        changed = True
+        if checking:
+            coordinator.report_worker("a", "first", tiers, kind="check", host_workers=1, draining=True)
+        elif moving_line:
+            coordinator.settings.warm_workers = 1
+            coordinator.report_worker("warm", "warm", ["standard"])
+            assert coordinator._above_line(_claim_rank(tiers, "a", 1), "standard")
+        else:
+            fill = await coordinator.claim(["high"], "filler", host_id="a")
+            assert fill is not None and fill.theory == "pkg:fill"
+
+    async def disconnected() -> bool:
+        if not ahead and delivered is not None and delivered.done() and not changed:
+            await change_after_dispatch()
+        return False
+
+    async def change_during_read(_connection: asyncpg.Connection) -> None:
+        await change_after_dispatch()
+
+    def after_read(
+        conn: sa.engine.Connection, _cursor: sa.engine.interfaces.DBAPICursor, _statement: str,
+        _parameters: sa.engine.interfaces._DBAPIAnyExecuteParams, context: sa.engine.ExecutionContext,
+        _executemany: bool,
+    ) -> None:
+        if (
+            ahead and delivered is not None and delivered.done() and not changed
+            and context.compiled is not None and context.compiled.statement is sql.AHEAD_CANDIDATES
+        ):
+            conn.connection.dbapi_connection.run_async(change_during_read)
+
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        first = group.create_task(coordinator.claim(
+            tiers, "first", 30, disconnected, host_id="a", host_rank=int(moving_line), ahead=ahead, kind=kind,
+        ))
+        await wait_until(lambda: len(coordinator.claim_waiters) == 1, 2)
+        delivered = coordinator.claim_waiters[0].wake
+        second = group.create_task(coordinator.claim(
+            tiers, "second", 30, host_id=second_host, host_rank=2 * int(moving_line), kind=kind,
+        ))
+        await wait_until(lambda: len(coordinator.claim_waiters) == 2, 2)
+        if ahead:
+            coordinator.ahead_read = None
+        with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", after_read):
+            batch = await submit_as(http, "edit", "repeat") if checking else UUID(
+                await submit(http, ["target"], probe="false"),
+            )
+            await wait_until(lambda: changed, 1)
+            # A build already dispatched to its tier can still be claimed after the line moves.
+            winner, parked = (first, second) if moving_line else (second, first)
+            leased = await winner
+            assert changed and leased is not None and leased.batch_id == batch
+            assert not parked.done()
+            parked.cancel()
+
+
 @pytest.mark.parametrize("ended", ["built", "failed", "expired"])
 async def test_plain_peer_lease_end_does_not_invalidate_ahead_candidates(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, ended: str

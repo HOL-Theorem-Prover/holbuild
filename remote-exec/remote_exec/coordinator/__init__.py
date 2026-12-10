@@ -736,15 +736,13 @@ class Coordinator:
                 except _RoomLost:
                     rank = self._waiter_rank(tiers, host_id, host_rank)
                     self._pass_wake(woken, reading, ahead=ahead)
-                    wake = None
-                    woken = loop.create_future()
+                    woken = None
                     claimed, held_until = None, None
                 if claimed is None and disconnected is not None and await disconnected():
                     return None
+                woken = None
                 remaining = deadline - loop.time()
                 if claimed is not None or remaining <= 0:
-                    if claimed is not None or wake is not None:
-                        woken = None
                     return await self._answer_claim(claimed, disconnected, tracking)
                 woken = loop.create_future()
                 if self._claim_generation(kind, host_id, ahead=ahead) == seen or (
@@ -808,7 +806,7 @@ class Coordinator:
             (kind == "check" and self.hosts.draining(host_id, worker))
             or not self._has_claim_room(host_id, kind, self.clock())
         ):
-            return [], [], ClaimCtx(worker)
+            raise _RoomLost
         if kind == "check":
             return tiers, [], ClaimCtx(
                 worker, host_id=host_id, worker_tiers=tiers, disconnected=disconnected, observation=observation, kind=kind,

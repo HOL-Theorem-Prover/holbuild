@@ -133,9 +133,9 @@ _writer: ContextVar[Writer | None] = ContextVar("lease_trace_writer", default=No
 
 
 def _openers() -> set[str]:
-    """The coordinator's functions that open a connection themselves (``self.engine.begin`` or ``.connect`` in their
-    own body, nested functions aside)."""
+    """Find connection openers and callers that enter their connection contexts."""
     names: set[str] = set()
+    contexts: dict[str, set[str]] = {}
     for function in ast.walk(ast.parse(COORDINATOR_FILE.read_text())):
         if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
             continue
@@ -151,8 +151,16 @@ def _openers() -> set[str]:
                 and node.value.attr == "engine"
             ):
                 names.add(function.name)
+            if isinstance(node, ast.AsyncWith):
+                for item in node.items:
+                    call = item.context_expr
+                    if (
+                        isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                        and isinstance(call.func.value, ast.Name) and call.func.value.id == "self"
+                    ):
+                        contexts.setdefault(function.name, set()).add(call.func.attr)
             todo.extend(ast.iter_child_nodes(node))
-    return names
+    return names | {caller for caller, helpers in contexts.items() if not helpers.isdisjoint(names)}
 
 
 def _frames() -> Iterator[FrameType]:

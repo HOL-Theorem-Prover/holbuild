@@ -10,6 +10,7 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
+import asyncpg
 import httpx
 import pytest
 import sqlalchemy as sa
@@ -18,9 +19,10 @@ from pydantic import TypeAdapter
 
 from remote_exec import coordinator as coordinator_module
 from remote_exec.app import ReportRequest, create_app
-from remote_exec.coordinator import Coordinator
+from remote_exec.coordinator import Coordinator, sql
 from helpers import (
-    CLIENT, WORKER, FakeCache, ac_key, complete, input_key, make_settings, post_claim, result, submit, submit_as,
+    CLIENT, WORKER, FakeCache, ac_key, batch_text, complete, input_key, make_settings, post_claim, result,
+    sql_listener, submit, submit_as, submit_text, wait_until,
 )
 
 
@@ -83,9 +85,10 @@ async def serve(url: str, *, check_workers: bool) -> None:
             await conn.execute(sa.text("SELECT 1"))
     async with coordinator.engine.begin() as conn:
         hints = sa.table("peak_hints", *(sa.column(name) for name in ("package", "theory", "profile", "peak_rss_mb")))
-        await conn.execute(hints.insert().values(
-            package="pkg", theory="at-base-next", profile="default", peak_rss_mb=settings.standard_tier_mb + 1,
-        ))
+        await conn.execute(hints.insert(), [
+            {"package": "pkg", "theory": theory, "profile": "default", "peak_rss_mb": settings.standard_tier_mb + 1}
+            for theory in ("at-base-next", "held-high")
+        ])
     app = create_app(coordinator, settings)
     full_host_waits: list[asyncio.Future] = []
 
@@ -118,6 +121,10 @@ async def serve(url: str, *, check_workers: bool) -> None:
                 if len(waits) == CHECK_HOSTS * CHECKS_PER_HOST and waits.isdisjoint(short_waits):
                     return
                 await asyncio.sleep(0.01)
+
+        @app.post("/_test/room-release")
+        async def room_release() -> int:
+            return await count_polls_across_room_release(coordinator)
 
     async def parked_base_wakes() -> list[asyncio.Future]:
         while True:
@@ -177,6 +184,52 @@ def host_report(host: str) -> dict:
     return {"id": host, "mem_available": 18 << 30, "memory_short": False, "disk_free": 100 << 30}
 
 
+async def count_polls_across_room_release(coordinator: Coordinator) -> int:
+    reading, resume = asyncio.Event(), asyncio.Event()
+    polls = 0
+
+    async def pause_read(_connection: asyncpg.Connection) -> None:
+        reading.set()
+        await resume.wait()
+
+    def after_read(
+        conn: sa.engine.Connection, _cursor: sa.engine.interfaces.DBAPICursor, _statement: str,
+        _parameters: sa.engine.interfaces._DBAPIAnyExecuteParams, context: sa.engine.ExecutionContext,
+        _executemany: bool,
+    ) -> None:
+        nonlocal polls
+        if (
+            context.compiled is not None and context.compiled.statement is sql.CLAIM_CANDIDATES
+            and context.compiled_parameters[0]["tiers"] == ["high"]
+        ):
+            polls += 1
+            if polls == 1:
+                conn.connection.dbapi_connection.run_async(pause_read)
+
+    recheck, ttl = coordinator_module.CLAIM_RECHECK_SECONDS, coordinator.settings.claim_ranking_seconds
+    coordinator_module.CLAIM_RECHECK_SECONDS = 60
+    coordinator.settings.claim_ranking_seconds = 0  # One high ranking read per eligible poll.
+    coordinator.report_worker("foreign-saver", "room-observer", ["high"])
+    try:
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            local = group.create_task(coordinator.claim(["standard"], "room-waiter", 30, host_id="checks-0"))
+            await wait_until(lambda: any(w.worker == "room-waiter" for w in coordinator.claim_waiters), 2)
+            vacancy = next(w.wake for w in coordinator.claim_waiters if w.worker == "room-waiter")
+            with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", after_read):
+                peer = group.create_task(coordinator.claim(["high"], "room-observer", 30, host_id="foreign-saver"))
+                await reading.wait()
+                coordinator.report_worker("checks-0", "ordinary", ["standard"], idle=True)
+                assert vacancy.done()
+                resume.set()
+                await wait_until(lambda: any(w.worker == "room-observer" for w in coordinator.claim_waiters), 2)
+                peer.cancel()
+            local.cancel()
+    finally:
+        coordinator_module.CLAIM_RECHECK_SECONDS = recheck
+        coordinator.settings.claim_ranking_seconds = ttl
+    return polls
+
+
 async def check_worker_herd(http: httpx.AsyncClient) -> None:
     """Keep parked checkers across shared ranking rechecks and ordinary releases."""
     for host in ("foreign-saver", "checks-0"):
@@ -189,12 +242,50 @@ async def check_worker_herd(http: httpx.AsyncClient) -> None:
             f"seed-{host}", "failed", "proof", publication="pending",
         ))
         assert response.status_code == 200, response.text
+        response = await http.post("/v1/work/report", headers=WORKER, json={
+            "tier": "standard", "worker": f"seeder-{host}", "idle": True, "host": host_report(host),
+        })
+        assert response.status_code == 204, response.text
     response = await http.post("/v1/work/report", headers=WORKER, json={
         "tier": "standard", "worker": "foreign-check", "kind": "check",
         "host_workers": 32, "host": host_report("foreign-saver"),
     })
     assert response.status_code == 204, response.text
     await submit_as(http, "foreign-repeat", "repeat-foreign-saver")
+
+    await submit(http, ["held-high"], probe="false")
+    response = await post_claim(http, {
+        "tier": "high", "worker": "high-saver", "host": host_report("foreign-saver"),
+    })
+    assert response.status_code == 200 and response.json()["theory"] == "pkg:held-high", response.text
+    response = await complete(http, response.json()["attempt_token"], result(
+        "held-high", "failed", "proof", publication="pending", publication_scope="deps", deps_key="a" * 64,
+    ))
+    assert response.status_code == 200, response.text
+    response = await http.post("/v1/work/report", headers=WORKER, json={
+        "tier": "high", "worker": "high-saver", "idle": True, "host": host_report("foreign-saver"),
+    })
+    assert response.status_code == 204, response.text
+
+    producer = host_report("checks-0")
+    response = await http.post("/v1/work/report", headers=WORKER, json={
+        "tier": "standard", "worker": "check-0-0", "kind": "check", "host_workers": 1, "host": producer,
+    })
+    assert response.status_code == 204, response.text
+    await submit(http, ["room-release"], probe="false")
+    response = await post_claim(http, {"tier": "standard", "worker": "ordinary", "host": producer})
+    assert response.status_code == 200 and response.json()["theory"] == "pkg:room-release", response.text
+    assert (await http.put(f"/_test/cache/{ac_key('room-release')}")).is_success
+    response = await complete(http, response.json()["attempt_token"], result("room-release", "built"))
+    assert response.status_code == 200, response.text
+    response = await http.post("/_test/room-release")
+    assert response.status_code == 200, response.text
+    room_release_polls = int(response.json())
+
+    # Keep burst hosts on the packing line while the high builds wait for their saver's upload.
+    high_builds = {f"held-{i}": "held-high" for i in range(IDLE_ORDINARY_WORKERS + 4)}
+    await submit_text(http, batch_text(list(high_builds), theories=high_builds), params={"probe": "false"})
+    assert (await http.get("/v1/queue", headers=CLIENT)).status_code == 200
 
     read = TypeAdapter(CheckLoad)
 
@@ -206,7 +297,8 @@ async def check_worker_herd(http: httpx.AsyncClient) -> None:
     async def check_worker(host: int, slot: int) -> httpx.Response:
         response = await post_claim(http, {
             "tier": "high", "also_claim": ["standard"], "kind": "check", "wait_s": 20,
-            "worker": f"check-{host}-{slot}", "host": host_report(f"checks-{host}"), "host_workers": 32,
+            "worker": f"check-{host}-{slot}", "host": host_report(f"checks-{host}"),
+            "host_workers": 1 if host == 0 else 32,
         }, timeout=25)
         assert response.status_code == 200, response.text
         return response
@@ -214,6 +306,7 @@ async def check_worker_herd(http: httpx.AsyncClient) -> None:
     async def idle_ordinary(index: int) -> None:
         response = await post_claim(http, {
             "tier": "high", "worker": f"idle-ordinary-{index}", "wait_s": 20, "ahead": bool(index % 2),
+            "host": host_report(f"checks-{index % CHECK_HOSTS}"),
         }, timeout=25)
         assert response.status_code == 204, response.text
 
@@ -232,7 +325,6 @@ async def check_worker_herd(http: httpx.AsyncClient) -> None:
             queue_max = 0.0
             claim_max = 0.0
             complete_max = 0.0
-            producer = host_report("checks-0")
             for i in range(12):
                 name = f"ordinary-{i}"
                 await submit(http, [name], probe="false")
@@ -247,6 +339,10 @@ async def check_worker_herd(http: httpx.AsyncClient) -> None:
                 response = await complete(http, response.json()["attempt_token"], result(name, "built"))
                 complete_max = max(complete_max, time.monotonic() - at)
                 assert response.status_code == 200, response.text
+                response = await http.post("/v1/work/report", headers=WORKER, json={
+                    "tier": "standard", "worker": "ordinary", "idle": True, "host": producer,
+                })
+                assert response.status_code == 204, response.text
                 at = time.monotonic()
                 response = await http.get("/v1/queue", headers=CLIENT)
                 queue_max = max(queue_max, time.monotonic() - at)
@@ -258,11 +354,13 @@ async def check_worker_herd(http: httpx.AsyncClient) -> None:
             initial_checkouts = parked.checkouts - before.checkouts
             load_checkouts = loaded.checkouts - parked.checkouts
             print(f"mixed claims: initial checkouts={initial_checkouts}, under load={load_checkouts}, "
-                  f"claim={claim_max:.3f}s, complete={complete_max:.3f}s, queue={queue_max:.3f}s max", flush=True)
+                  f"claim={claim_max:.3f}s, complete={complete_max:.3f}s, queue={queue_max:.3f}s max, "
+                  f"unrelated polls across room release={room_release_polls}", flush=True)
             assert load_checkouts < 250
             assert initial_checkouts < 100
             assert claim_max < 2, f"working claim took {claim_max:.3f}s"
             assert max(complete_max, queue_max) < 2, f"complete={complete_max:.3f}s queue={queue_max:.3f}s"
+            assert room_release_polls == 1
             response = await http.post("/_test/park-long-checks")
             assert response.status_code == 200, response.text
             target = await submit_as(http, "local-repeat", "repeat-checks-0")

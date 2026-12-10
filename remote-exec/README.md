@@ -642,6 +642,10 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   Refreshing an exhausted ranking waits outside the claim transaction.
   Shared reads publish their result and clear their slot before completing:
   a stale completed task must not keep callers spinning while its cleanup waits.
+  When an ordinary slot opens, only workers on that host recheck for room.
+  A claim whose host fills before admission stops starting speculative queries
+  and hands any unused wake to another eligible waiter. Shared reads can
+  finish for other hosts. A lease that has reserved room can finish its grant.
   Ahead-only notifications wake capable claims without making ordinary idle
   workers retry, and peer batches invalidate ahead reads only when they opted in.
   Claims select with `FOR UPDATE SKIP LOCKED`,
