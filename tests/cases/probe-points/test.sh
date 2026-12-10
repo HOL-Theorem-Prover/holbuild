@@ -449,6 +449,38 @@ val _ = OS.Process.system
 val _ = export_theory();
 SML
 
+cat > "$project/src/RenamedScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Renamed";
+
+Theorem renamed_point:
+  T
+Proof
+  cheat
+QED
+
+val _ = OS.Process.system
+  ("sed -i 's/\tpoint=[0-9a-f]*/\tpoint=" ^ String.implode (List.tabulate (64, fn _ => #"a")) ^ "/' " ^
+   #points_dir (valOf (!HolbuildProbePoints.config_ref)) ^ "/handles");
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/GoneScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Gone";
+
+Theorem gone_points:
+  T
+Proof
+  cheat
+QED
+
+val _ = OS.Process.system ("rm -rf " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)));
+
+val _ = export_theory();
+SML
+
 cat > "$project/src/VScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "V";
@@ -908,6 +940,11 @@ require_no_grep '^holbuild probe-point' "$tmpdir/s.log"
 build "$tmpdir/t.log" --probes-may-follow TTheory && { echo "expected a forged handle to fail the build" >&2; exit 1; }
 grep -q 'not one the runtime could have written' "$tmpdir/t.log"
 require_no_grep '^holbuild probe-point' "$tmpdir/t.log"
+build "$tmpdir/renamed.log" --probes-may-follow RenamedTheory && { echo "expected a handle with another point name to fail the build" >&2; exit 1; }
+grep -q 'not one the runtime could have written' "$tmpdir/renamed.log"
+build "$tmpdir/gone.log" --probes-may-follow GoneTheory && { echo "expected a removed points directory to fail the build" >&2; exit 1; }
+grep -q 'could not record or save a probe point' "$tmpdir/gone.log"
+require_no_grep '^holbuild probe-point' "$tmpdir/gone.log"
 build "$tmpdir/v.log" --probes-may-follow VTheory && { echo "expected a state no handle reports to fail the build" >&2; exit 1; }
 grep -q 'a state was left that no handle reports' "$tmpdir/v.log"
 require_no_grep '^holbuild probe-point' "$tmpdir/v.log"

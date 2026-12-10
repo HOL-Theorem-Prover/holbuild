@@ -326,6 +326,28 @@ fun valid_probe_handle expected line =
          | _ => false)
     fun value name = probe_handle_field name line
     val fields = tl (String.fields (fn c => c = #"\t") line)
+    (* The point's name is the digest of the fields that identify it, as the
+       runtime makes it, the goal being the text its handle escapes. *)
+    fun unescaped chars =
+      case chars of
+          #"\\" :: #"n" :: rest => #"\n" :: unescaped rest
+        | #"\\" :: #"t" :: rest => #"\t" :: unescaped rest
+        | #"\\" :: #"r" :: rest => #"\r" :: unescaped rest
+        | #"\\" :: #"\\" :: rest => #"\\" :: unescaped rest
+        | c :: rest => c :: unescaped rest
+        | [] => []
+    val point_identity =
+      HolbuildSha256.string_hex
+        (String.concatWith "\n"
+           [value "deps", value "file", value "kind", value "decl", value "decl_start", value "path", value "span",
+            value "visit", value "goals",
+            HolbuildSha256.string_hex (String.implode (unescaped (String.explode (value "goal")))), value "runtime"])
+    (* A proof path: steps, selections and the like, from the root. *)
+    fun path_component text =
+      List.exists (fn name => text = name) ["select", "try"] orelse
+      (case String.fields (fn c => c = #":") text of
+           [name, n] => digits n andalso List.exists (fn m => m = name) ["step", "each", "case", "alternative", "repeat"]
+         | _ => false)
     val saved = value "state" = "saved"
     val spanned = value "span" <> ""
     (* The points the runtime reports, with the note, state and span each
@@ -344,7 +366,8 @@ fun valid_probe_handle expected line =
     List.all (CharVector.exists (fn c => c = #"=")) fields andalso
     map (fn field => hd (String.fields (fn c => c = #"=") field)) fields = probe_handle_names andalso
     List.all (fn (name, expected) => value name = expected) expected andalso
-    HolbuildHash.valid_sha256 (value "point") andalso HolbuildHash.valid_sha256 (value "gen") andalso
+    value "point" = point_identity andalso HolbuildHash.valid_sha256 (value "gen") andalso
+    (value "path" = "" orelse List.all path_component (String.fields (fn c => c = #"/") (value "path"))) andalso
     (saved orelse value "state" = "none") andalso point_shape andalso
     digits (value "decl_start") andalso digits (value "goals") andalso
     (case number (value "visit") of SOME visit => visit >= 1 | NONE => false) andalso

@@ -635,6 +635,14 @@ run unchecked-fallback 1 build --remote-exec "$coordinator" --probes-may-follow 
 rm "$state/strip-probe-block" "$state/optional-log-outage"
 require_grep "has no complete probe-points block" "$tmpdir/unchecked-fallback.log"
 require_no_grep "building locally" "$tmpdir/unchecked-fallback.log"
+# A passing marked target whose own log can't be fetched fails the build
+# instead of falling back to a local build that would run no proof.
+write_theories passed-log-outage
+echo rx:BTheory > "$state/log-outage"
+run passed-log-outage 1 build --remote-exec "$coordinator" --probes-may-follow BTheory
+rm "$state/log-outage"
+require_grep "could not fetch the remote build log" "$tmpdir/passed-log-outage.log"
+require_no_grep "building locally" "$tmpdir/passed-log-outage.log"
 write_theories cut
 
 # With --remote-only, a HOL toolchain that no cache holds is an error (exit

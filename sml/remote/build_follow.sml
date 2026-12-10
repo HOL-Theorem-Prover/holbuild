@@ -12,14 +12,24 @@ fun batch_running (HolbuildRemoteExec.Unfollowable _, _) = true
   | batch_running (HolbuildRemoteExec.Unreachable _, _) = true
   | batch_running _ = false
 
+fun is_proof_failure kind = kind = "proof" orelse kind = "tactic-timeout"
+
+(* The follow of a batch: its result, the logs of its done actions, the
+   input key and log of every action it saw (SEEN), whether an action did not
+   fit its parents, and the keys of the actions that failed a proof. *)
 fun collect url batch_id {on_done, note_failure, on_failure} =
   let
     val logs = ref []
+    val proofs = ref []
     (* Cancellation can omit the log from an earlier attempt. *)
     val seen = ref []
     val misfit = ref false
     fun on_change (key, state, failure, log, detail) =
       (logs := List.filter (fn (k, _) => k <> key) (!logs);
+       proofs := List.filter (fn k => k <> key) (!proofs);
+       (case (state, failure) of
+            ("failed", SOME kind) => if is_proof_failure kind then proofs := key :: !proofs else ()
+          | _ => ());
        if state = "cancelled" then ()
        else seen := (key, log) :: List.filter (fn (k, _) => k <> key) (!seen);
        if state = "done" then (on_done key; logs := (key, log) :: !logs)
@@ -32,7 +42,7 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
          | _ => ())
     val result = HolbuildToolchain.time_phase "remote_exec.follow" (fn () => HolbuildRemoteExec.follow url batch_id on_change)
   in
-    {result = result, logs = rev (!logs), seen = !seen, misfit = !misfit}
+    {result = result, logs = rev (!logs), seen = !seen, misfit = !misfit, proofs = !proofs}
   end
 
 fun note_done build_options node_with_input_key add key =
@@ -41,8 +51,6 @@ fun note_done build_options node_with_input_key add key =
         | NONE => false)
   then TheoryCache.note_checked_verdict key
   else (TheoryCache.expect_remote_entry key; add key)
-
-fun is_proof_failure kind = kind = "proof" orelse kind = "tactic-timeout"
 
 (* The input key and log of each of FAILURES, and whether the build requires
    the log: a proof failure's is built locally when the cache lacks it. *)
@@ -222,14 +230,14 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
           else ()
       in
         let
-          val {result, logs, seen, misfit} =
+          val {result, logs, seen, misfit, proofs} =
             collect url batch_id
               {on_done = note_done build_options node_with_input_key add, note_failure = note_first_failure,
                on_failure = queue_failure}
           val settled = HolbuildToolchain.time_phase "remote_exec.settled" stop_all
         in
           HolbuildToolchain.time_phase "remote_exec.report" (#drain early_pool);
-          (result, logs, seen, misfit, settled, failure_spans, early)
+          (result, logs, seen, misfit, proofs, settled, failure_spans, early)
         end
         handle e => stop_on_error e
       end)

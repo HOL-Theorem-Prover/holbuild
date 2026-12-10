@@ -79,12 +79,12 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
                       (fn () => WorkerInputs.spec_failure_spans spec (#script ready))
         val planning = TheoryActions.start_in_background (plan_ahead (#input_key ready))
         val done = ref []
-        val {result, logs, seen, misfit} =
+        val {result, logs, seen, misfit, proofs} =
           HolbuildRemoteExec.while_followed url batch_id (fn () =>
             HolbuildRemoteBuildFollow.collect url batch_id
               {on_done = fn key => done := key :: !done, note_failure = ignore, on_failure = ignore})
           handle e => (#stop spans (); drop_ahead (#stop planning); raise e)
-        val collected = {result = result, logs = logs, seen = seen, misfit = misfit, done = !done}
+        val collected = {result = result, logs = logs, seen = seen, misfit = misfit, proofs = proofs, done = !done}
         (* Matching recorded inputs let a terminal proof failure report before planning. *)
         val _ =
           case result of
@@ -372,19 +372,19 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
             case (case first of NONE => second | _ => first) of SOME e => raise e | NONE => ()
           end
         (* The logs of the actions a batch reported that its done ones lack: the failed. *)
-        fun unfetched seen logs =
-          map (fn (key, sha) => (key, sha, true))
+        fun unfetched seen proof_keys logs =
+          map (fn (key, sha) => (key, sha, not (List.exists (fn k => k = key) proof_keys)))
             (List.filter (fn (key, _) => not (List.exists (fn (k, _) => k = key) logs)) seen)
         val submitted_keys = ref ([] : string list)
         fun finish fast skip in_batch batch_id =
           let
-            val ((outcome, progress), batch_logs, seen_logs, misfit, settled, failure_spans, early) =
+            val ((outcome, progress), batch_logs, seen_logs, misfit, proof_keys, settled, failure_spans, early) =
               case if fast then fast_followed else NONE of
                   NONE => follow_live in_batch batch_id
-                | SOME {result, logs, seen, misfit, done} =>
+                | SOME {result, logs, seen, misfit, proofs, done} =>
                     (record_pending ();
                      List.app (HolbuildRemoteBuildFollow.note_done build_options node_with_input_key ignore) done;
-                     (result, logs, seen, misfit,
+                     (result, logs, seen, misfit, proofs,
                       Option.map (fn {settled, ...} => HolbuildToolchain.time_phase "remote_exec.settled" settled) fast_settled,
                       {spans = fn _ => NONE, drain = fn () => (), stop = fn () => ()}, fn _ => NONE))
             val failed =
@@ -409,7 +409,9 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                          | HolbuildRemoteCache.Unavailable reason => SOME reason
                 in
                   case log_error of
-                      SOME reason => fall_back reason
+                      SOME reason =>
+                        ((if !Base.show_probe_handles then settle_logs true logs [] [] else ());
+                         fall_back reason)
                     | NONE =>
                         (Scheduling.require_probe_blocks ();
                          HolbuildStatus.message_stderr ("holbuild: remote execution: " ^ HolbuildRemoteBuildFollow.progress_message progress ^ "\n");
@@ -467,10 +469,10 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                      build doesn't ask for it to be built locally instead. *)
                   if remote_only then raise Error ("remote execution: " ^ reason) else fall_back reason
                 end
-            | HolbuildRemoteExec.Unfollowable reason => (settle_logs true logs [] (unfetched seen_logs logs); abandon batch_id (batch_status reason))
+            | HolbuildRemoteExec.Unfollowable reason => (settle_logs true logs [] (unfetched seen_logs proof_keys logs); abandon batch_id (batch_status reason))
             | HolbuildRemoteExec.Unreachable reason =>
                 (* Reattachment expects a build that can restore outputs. *)
-                (settle_logs true logs [] (unfetched seen_logs logs);
+                (settle_logs true logs [] (unfetched seen_logs proof_keys logs);
                 if remote_only
                 then fall_back (with_progress reason progress ^
                                 (if check_only then "" else
