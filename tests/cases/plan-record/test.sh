@@ -587,20 +587,33 @@ outputs = ["gen/G.sml"]'
   expect_plan "full (a generator's file changed: $key)" "$p"
   require_no_grep "plan record not written" "$tmpdir/plan.log"
   expect_plan "from record (0 files rehashed, 0 keys changed)" "$p"
-  # An input saved after planning read the output, before the record is
-  # made: the plan isn't recorded, and the next build runs the generator.
-  rm -r "$p/.holbuild/plan"
-  local gate=$tmpdir/generator-gate
-  mkfifo "$gate"
-  HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE=$gate plan "$p" > "$tmpdir/gated.plan" &
-  local planning=$!
-  # The gate opens once the planner waits there; the edit lands before it closes.
-  timeout 120 bash -c 'exec 3>"$1"; echo "structure G = struct val g = 4 end" > "$2"' _ "$gate" "$p/data/G.sml" ||
-    { echo "the plan never reached the generator gate" >&2; exit 1; }
-  wait "$planning"
-  require_grep "plan record not written: the plan read the output of a generator that would run: $p/gen/G.sml" "$tmpdir/plan.log"
-  expect_plan "full (no plan record for these inputs)" "$p"
-  require_grep "val g = 4" "$p/gen/G.sml"
+  # Keep the warmed digest cache. Edit each file after the full plan has
+  # read the output, while the writer is waiting to check the generator.
+  local file gate planning from=2 to=3
+  for file in data/G.sml gen/G.sml; do
+    rm -r "$p/.holbuild/plan"
+    gate=$tmpdir/generator-gate-$from
+    mkfifo "$gate"
+    HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE=$gate expect_plan "full (no plan record for these inputs)" "$p" &
+    planning=$!
+    (
+      export -f same_stat_edit
+      export tmpdir
+      timeout 120 bash -ec 'exec 3>"$1"; same_stat_edit "$2" "$3" "$4"' \
+        _ "$gate" "$p/$file" "g = $from" "g = $to"
+    ) || { echo "could not edit $file at the generator gate" >&2; exit 1; }
+    wait "$planning"
+    require_grep "plan record not written: the plan read the output of a generator that would run: $p/gen/G.sml" "$tmpdir/plan.log"
+    expect_plan "full (no plan record for these inputs)" "$p"
+    require_grep "plan record not written: a generator ran" "$tmpdir/plan.log"
+    require_grep "val g = 3" "$p/gen/G.sml"
+    if [[ $file == data/G.sml ]]; then
+      sleep 1.1
+      expect_plan "full (no plan record for these inputs)" "$p"
+      require_no_grep "plan record not written" "$tmpdir/plan.log"
+      from=3 to=4
+    fi
+  done
 }
 
 trace_generator_plan() {
