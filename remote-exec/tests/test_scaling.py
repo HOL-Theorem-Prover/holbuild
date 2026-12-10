@@ -201,6 +201,7 @@ async def test_shadow_counts_sustained_warm_memory_pressure_without_scaling(
     scaled.clock = lambda: now
     warm = make_host_report("warm")
     short = replace(warm, mem_available=1_450_000_000, leases=1, memory_short=True)
+    identity_only = HostReport(id=warm.id)
     app = app_module.create_app(scaled, scaled.settings)
     async with httpx.AsyncClient(transport=Settled(app, scaled), base_url="http://coordinator.test") as http:
         await submit(http, ["parent", "child"], [("child", "parent")])
@@ -218,11 +219,13 @@ async def test_shadow_counts_sustained_warm_memory_pressure_without_scaling(
             (80, short, 0, 0),
             (90, short, 0, 0),
             (100, short, 2, 2),
+            (101, short, 2, 2),
             (110, short, 2, 2),
             (120, short, 2, 2),
-            (130, short, 2, 2),
+            (130, short, 2, 1),
+            (131, short, 2, 2),
             (141, short, 3, 3),
-            (142, warm, 3, 0),
+            (171, identity_only, 3, 0),
             (202, warm, 0, 0),
         ):
             now = START + timedelta(seconds=second)
@@ -233,8 +236,10 @@ async def test_shadow_counts_sustained_warm_memory_pressure_without_scaling(
             workers = ["warm-1"]
             if second <= 100:
                 workers.append("warm-2")
-            if second >= 100:
+            if second > 100:
                 workers.append("warm-3")
+            if second >= 141:
+                workers.append("warm-0")
             for worker in workers:
                 body = app_module.ReportRequest(worker=worker, tier="standard", host=host)
                 response = await http.post("/v1/work/report", json=body.model_dump(), headers=WORKER)

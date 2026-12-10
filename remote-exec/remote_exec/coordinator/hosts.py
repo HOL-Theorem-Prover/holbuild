@@ -77,7 +77,7 @@ class HostObservation:
     def sustained_memory_short(self, now: datetime) -> bool:
         return (
             self.short_since is not None and self.at - self.short_since >= MEMORY_WINDOW
-            and (now - self.at).total_seconds() < HOST_REPORT_SECONDS
+            and now - self.at < MEMORY_WINDOW
         )
 
 
@@ -520,9 +520,9 @@ class HostTracker:
         # A stopped worker and its replacement cannot both span the same instant.
         boundary = now - MEMORY_WINDOW
         return sum(
-            sighting.first_seen <= boundary < sighting.at
-            and "high" not in sighting.tiers and (host, worker) not in leased
-            for host in blocked for worker, sighting in self.ordinary_workers(host)
+            1 for host in blocked for worker, sighting in self.ordinary_workers(host)
+            if sighting.tiers and "high" not in sighting.tiers
+            and sighting.first_seen <= boundary < sighting.at and (host, worker) not in leased
         )
 
     def memory_short(self, host_id: str, clock: Callable[[], datetime]) -> bool:
