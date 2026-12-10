@@ -808,6 +808,8 @@ fun write_theory_script_start path source_file =
      A recovered proof can run indefinitely before that check. *)
   write_text path (String.concatWith "\n"
     [phase_mark_line "holscriptstart",
+     "val HolbuildQUseFailOnError = ref false;",
+     if_structure_has "QUse" ["failOnError"] "val HolbuildQUseFailOnError = QUse.failOnError;",
      "val _ = let",
      "  val file = " ^ HolbuildToolchain.sml_string (Path.file source_file),
      "  fun parse_error msg = (TextIO.print msg; OS.Process.exit OS.Process.failure)",
@@ -817,7 +819,7 @@ fun write_theory_script_start path source_file =
      "in",
      "  while not (eof ()) do (",
      "    PolyML.compiler (read, [PolyML.Compiler.CPFileName file, PolyML.Compiler.CPLineNo line]) ();",
-     "    if !QUse.failOnError andalso QUse.hadError () then OS.Process.exit OS.Process.failure else ());",
+     "    if !HolbuildQUseFailOnError andalso QUse.hadError () then OS.Process.exit OS.Process.failure else ());",
      "  HOLFileSys.closeIn input",
      "end;", ""])
 
