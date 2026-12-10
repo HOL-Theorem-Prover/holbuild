@@ -268,6 +268,10 @@ val show_probe_handles = ref false
 (* The attempt a worker's action runs as, which its handles name; a local
    build has none and gives each theory's build its own. *)
 val probe_attempt = ref (NONE : string option)
+
+(* Whether storing a marked action's states or handles failed: the host's
+   failure, whatever the child's status. *)
+val probe_storage_failed = ref false
 fun probe_attempt_id () = getOpt (!probe_attempt, HolbuildTempPath.new_token ())
 
 fun probe_handles log =

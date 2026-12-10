@@ -329,10 +329,11 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
         (* Under --remote-only the build options only restore (restore_only);
            a detached build has nothing to fall back to. *)
         fun fall_back reason =
-          if detach orelse remote_only then
+          (Scheduling.require_probe_blocks ();
+           if detach orelse remote_only then
             (if detach then () else HolbuildHolSharedCache.local_build_needed := true;
              raise Error ("remote execution: " ^ reason))
-          else (Base.warn ("remote execution: " ^ reason ^ "; building locally"); build_locally ())
+          else (Base.warn ("remote execution: " ^ reason ^ "; building locally"); build_locally ()))
         fun abandon batch_id reason =
           fall_back (if HolbuildRemoteExec.cancel url batch_id then reason ^ ", cancelled the batch" else reason)
         val {follow_live, proof_failed, report_failed_log, report_failed_theory} =
@@ -388,7 +389,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                          | HolbuildRemoteCache.Unavailable reason => SOME reason
                 in
                   case log_error of
-                      SOME reason => (Scheduling.require_probe_blocks (); fall_back reason)
+                      SOME reason => fall_back reason
                     | NONE =>
                         (HolbuildStatus.message_stderr ("holbuild: remote execution: " ^ HolbuildRemoteBuildFollow.progress_message progress ^ "\n");
                          if not (null (!deferred)) then submit_deferred settled []

@@ -118,7 +118,7 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
   else
     "\${worker[@]}" >> "$tmpdir/worker.log" 2>&1 || status=\$?
   fi
-  if [[ -e "$state/strip-probe-block" ]]; then
+  if [[ -e "$state/strip-probe-block" && ( ! -s "$state/strip-probe-block" || "\$(< "$state/strip-probe-block")" == "\$theory" ) ]]; then
     old_log=\$(result_log_hash "$tmpdir/worker.result")
     sed '/^holbuild probe-point/d' "$remote_root/cas/\$old_log" > "$tmpdir/stripped.log"
     new_log=\$(sha256sum "$tmpdir/stripped.log" | cut -d' ' -f1)
@@ -624,6 +624,14 @@ write_action_theorem "$project" B A b_thm "cheat (* unchecked *)"
 run unchecked 1 build --remote-exec "$coordinator" --remote-only --probes-may-follow BTheory
 rm "$state/strip-probe-block"
 require_grep "has no complete probe-points block" "$tmpdir/unchecked.log"
+# It is no fallback to a local build either when another log's fetch fails.
+write_theories unchecked-fallback
+echo rx:BTheory > "$state/strip-probe-block"
+: > "$state/optional-log-outage"
+run unchecked-fallback 1 build --remote-exec "$coordinator" --probes-may-follow BTheory
+rm "$state/strip-probe-block" "$state/optional-log-outage"
+require_grep "has no complete probe-points block" "$tmpdir/unchecked-fallback.log"
+require_no_grep "building locally" "$tmpdir/unchecked-fallback.log"
 write_theories cut
 
 # With --remote-only, a HOL toolchain that no cache holds is an error (exit

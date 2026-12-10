@@ -697,6 +697,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ = log_required := (forced orelse #probe_points spec)
         val _ = marked_action := #probe_points spec
         val _ = Base.probe_attempt := SOME attempt_id
+        val _ = Base.probe_storage_failed := false
         val _ = Cache.publish_builds_remotely := false
         val tc = verified_toolchain
           (fn () => phase "toolchain" (fn () => toolchain (#toolchain spec)))
@@ -1442,7 +1443,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             (* The child's exporter may have recorded its peak before
                a later step failed. *)
             (peak := Diagnostics.peak_rss_mb stage;
-             if not (!HolbuildActionSandbox.child_completed) then
+             if not (!HolbuildActionSandbox.child_completed) orelse !Base.probe_storage_failed then
                raise Inputs.action_failed Inputs.InternalFailure msg
              else
              let

@@ -369,6 +369,22 @@ val _ = OS.Process.system
 val _ = export_theory();
 SML
 
+cat > "$project/src/VScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "V";
+
+Theorem orphan_state:
+  T
+Proof
+  cheat
+QED
+
+val _ = OS.Process.system
+  ("touch " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)) ^ "/orphan.save");
+
+val _ = export_theory();
+SML
+
 cat > "$project/src/PScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "P";
@@ -707,6 +723,9 @@ require_no_grep '^holbuild probe-point' "$tmpdir/s.log"
 build "$tmpdir/t.log" --probes-may-follow TTheory && { echo "expected a forged handle to fail the build" >&2; exit 1; }
 grep -q 'not one the runtime could have written' "$tmpdir/t.log"
 require_no_grep '^holbuild probe-point' "$tmpdir/t.log"
+build "$tmpdir/v.log" --probes-may-follow VTheory && { echo "expected a state no handle reports to fail the build" >&2; exit 1; }
+grep -q 'a state was left that no handle reports' "$tmpdir/v.log"
+require_no_grep '^holbuild probe-point' "$tmpdir/v.log"
 
 # A state the script replaced with a link is not stored.
 build "$tmpdir/p.log" --probes-may-follow PTheory && { echo "expected a replaced state to fail the build" >&2; exit 1; }

@@ -1847,6 +1847,19 @@ fun report_batch_log project theory log_sha256 =
          | e as IO.Io _ => warn_log (General.exnMessage e)
   end
 
+(* Runs WORK on every item, also after one fails, so that every required log
+   is fetched and its block read before the first failure is raised. *)
+fun settle_all work items =
+  let
+    val first = ref NONE
+    val mutex = Mutex.mutex ()
+    fun note e = (Mutex.lock mutex; (if Option.isSome (!first) then () else first := SOME e); Mutex.unlock mutex)
+    fun guarded item = work item handle Thread.Interrupt => raise Thread.Interrupt | e => note e
+  in
+    ProofSetup.parallel_all remote_probe_width guarded items;
+    case !first of SOME e => raise e | NONE => ()
+  end
+
 (* A passing theory's log can still report a proof step that needed a retry. *)
 fun restore_finished_build_logs (options : ProofSetup.build_options) tc project plan keys toolchain_key logs owned failed =
   let
@@ -1875,7 +1888,7 @@ fun restore_finished_build_logs (options : ProofSetup.build_options) tc project 
       | restore (_, NONE) = ()
   in
     Base.detail_time_phase "build.remote_failure.finished_logs"
-      (fn () => ProofSetup.parallel_all remote_probe_width restore logs)
+      (fn () => settle_all restore logs)
   end
 
 (* Logs belong to this execution, not the cached theory entry. *)
@@ -1935,7 +1948,7 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
         val results = Array.array (length nodes, NONE)
         val indexed = ListPair.zip (List.tabulate (length nodes, fn i => i), nodes)
       in
-        ProofSetup.parallel_all remote_probe_width (fn (i, node) => Array.update (results, i, restore node)) indexed;
+        settle_all (fn (i, node) => Array.update (results, i, restore node)) indexed;
         Array.foldr (fn (SOME r, acc) => r :: acc | (NONE, acc) => acc) [] results
       end
     fun optional_log node =

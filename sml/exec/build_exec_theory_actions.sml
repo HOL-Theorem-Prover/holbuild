@@ -253,11 +253,19 @@ fun publish_probe_point confine module_store store family sidecar =
 (* Stores the states of the sidecars in POINTS_DIR, each of which must be one
    of ALLOWED, the point and generation names of the handles that report a saved state. *)
 fun publish_probe_points confine module_store store family points_dir allowed =
-  let val sidecars = List.filter (Base.has_suffix ".point") (Storage.children points_dir)
+  let
+    val children = Storage.children points_dir
+    val sidecars = List.filter (Base.has_suffix ".point") children
+    fun name suffix path = Base.drop_suffix suffix (Path.file path)
+    fun reported path = List.exists (fn allowed_name => allowed_name = path) allowed
   in
-    case List.find (fn sidecar => not (List.exists (fn name => name = Base.drop_suffix ".point" (Path.file sidecar)) allowed)) sidecars of
+    case List.find (fn sidecar => not (reported (name ".point" sidecar))) sidecars of
         SOME sidecar => raise Base.Error ("a state was left that no handle reports: " ^ Path.file sidecar)
-      | NONE => List.app (publish_probe_point confine module_store store family) sidecars
+      | NONE =>
+          case List.find (fn state => Base.has_suffix ".save" state andalso
+                                     not (List.exists (fn sidecar => name ".point" sidecar = name ".save" state) sidecars)) children of
+              SOME state => raise Base.Error ("a state was left that no handle reports: " ^ Path.file state)
+            | NONE => List.app (publish_probe_point confine module_store store family) sidecars
   end
 
 (* The files under DIR with their contents' hashes, in name order; a link or
@@ -1037,7 +1045,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
        (a worker's failure line may follow, which is bounded).  A state that
        cannot be stored fails the build before any handle is out, and so do
        handles over the limit that cut keeps. *)
-    fun finish_probe_points () =
+    fun store_probe_points () =
       if not (ProofSetup.probe_points_enabled policy) then ()
       else
         let
@@ -1073,6 +1081,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
             in (HolbuildBoundedOutput.text (out, Base.probe_block handles); TextIO.closeOut out; refresh_current_log ()) end
           else ()
         end
+    fun finish_probe_points () = store_probe_points () handle e => (Base.probe_storage_failed := true; raise e)
     fun describe_failure msg =
       if Storage.file_exists timeout_marker then tactic_timeout_error ()
       else if null boundaries andalso null termination_diagnostics andalso
