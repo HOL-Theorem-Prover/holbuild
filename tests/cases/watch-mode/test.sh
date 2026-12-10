@@ -193,7 +193,11 @@ assert all(not p['newly_observed_sources'] for p in plans[1:3]), plans
 PYCODE
 
 watch_log=$tmpdir/watch-marked.log
+shopt -s nullglob
 mkdir "$tmpdir/bin"
+mkdir -p "$tmpdir/share/holbuild"
+cp "$WATCH_HOLBUILD_BIN" "$tmpdir/bin/holbuild"
+cp -R "$HOLBUILD_ROOT/sml" "$tmpdir/share/holbuild/"
 cat > "$tmpdir/bin/inotifywait" <<'SH'
 #!/usr/bin/env bash
 args=()
@@ -207,14 +211,18 @@ chmod +x "$tmpdir/bin/inotifywait"
   trap - INT
   export WATCH_INOTIFY=$(command -v inotifywait) WATCH_READY=$tmpdir/watch-ready
   export PATH="$tmpdir/bin:$PATH"
-  cd "$project" && exec "$WATCH_HOLBUILD_BIN" build --watch --probes-may-follow ATheory
+  cd "$project" && exec "$tmpdir/bin/holbuild" build --watch --probes-may-follow ATheory
 ) >"$watch_log" 2>&1 &
 watch_pid=$!
 wait_for_log_count 'waiting for changes' "$watch_log" 1 90 "$watch_pid"
 wait_for_log_count 'Watches established' "$tmpdir/watch-ready" 2 45 "$watch_pid"
 record_dir=$project/.holbuild/resubmit
 records=("$record_dir"/*)
-[[ ${#records[@]} -eq 1 ]]
+if [[ ${#records[@]} -ne 1 ]]; then
+  echo "expected one passing marked watch record" >&2
+  cat "$watch_log" >&2
+  exit 1
+fi
 cp "${records[0]}" "$tmpdir/passing-record"
 write_action_theorem "$project" A bool trivial 'FAIL_TAC "marked watch failure"'
 wait_for_log_count 'waiting for changes' "$watch_log" 2 45 "$watch_pid"
@@ -226,5 +234,17 @@ if cmp -s "${records[0]}" "$tmpdir/passing-record"; then
   exit 1
 fi
 require_file "${records[0]}"
+cp "${records[0]}" "$tmpdir/failing-record"
+wait_for_log_count 'Watches established' "$tmpdir/watch-ready" 4 45 "$watch_pid"
+printf '\n(* runtime edited during watch *)\n' >> "$tmpdir/share/holbuild/sml/proof_runtime.sml"
+write_action_theorem "$project" A bool trivial 'FAIL_TAC "marked watch after runtime edit"'
+wait_for_log_count 'waiting for changes' "$watch_log" 3 45 "$watch_pid"
+require_grep 'marked watch after runtime edit' "$watch_log"
+records=("$record_dir"/*)
+[[ ${#records[@]} -eq 1 ]]
+if ! cmp -s "${records[0]}" "$tmpdir/failing-record"; then
+  echo "the watch iteration recorded new runtime bytes with the old runtime identity" >&2
+  exit 1
+fi
 kill -INT "$watch_pid"
 wait_for_exit "$watch_pid" 10
