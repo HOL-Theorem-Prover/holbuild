@@ -257,15 +257,14 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments :
     val invocation = {cwd = cwd, executable = executable, holdir = #holdir tc, poly = poly, argv = argv_stamp (),
                       env_skip = env_skip, env_names = env_names, env = environment_stamp env_skip env_names}
     val read_manifests =
-      case !HolbuildManifestUtil.checkout_reads of
-          NONE => raise PR.Unrecordable "no manifest read facts"
-        | SOME reads => reads
+      case HolbuildManifestUtil.checkout_reads () of
+          HolbuildManifestUtil.Untracked => raise PR.Unrecordable "no manifest read facts"
+        | HolbuildManifestUtil.ReadFacts reads => reads
+        | HolbuildManifestUtil.ConflictingRead path => raise PR.Unrecordable ("read different versions of " ^ path)
     val root = HolbuildRuntimePaths.runtime_root ()
     val {root = selected_root, tried = runtime_candidates} = HolbuildRuntimePaths.runtime_selection executable
     val optional_paths = SI.sort_unique_strings
-      (map #1 (Binarymap.listItems read_manifests) @
-       map HolbuildRuntimePaths.runtime_marker runtime_candidates @
-       [HolbuildHolSharedCache.hol_source_manifest_for_holdir (#holdir tc)])
+      (map #1 (Binarymap.listItems read_manifests) @ map HolbuildRuntimePaths.runtime_marker runtime_candidates)
     val (existing, absent) = List.partition present optional_paths
     fun changed path = raise PR.Unrecordable ("changed while scanning " ^ path)
     val _ =
@@ -288,7 +287,7 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments :
     val scratch = map (fn (arg, used) => (absolute cwd arg, used)) (!TheoryCache.scratch_input_bindings)
     val target_paths = List.concat (map SI.path_target_candidates (List.filter SI.is_path_target arguments))
     val bindings = (analyser_dir, analyser_root) ::
-                   (map binding (HolbuildRuntimePaths.compile_source_root :: runtime_candidates @ target_paths) @ scratch)
+                   (map binding (runtime_candidates @ target_paths) @ scratch)
     val _ = List.app (fn (path, used) => if resolved_path path = used then () else changed path) scratch
     val scan = Time.toNanoseconds (Time.now ())
     fun stamp path = case PR.stamp path of SOME stamp => stamp | NONE => raise PR.Unrecordable ("cannot stat " ^ path)

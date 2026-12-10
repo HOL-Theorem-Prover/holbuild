@@ -211,11 +211,14 @@ fun parse_at args =
 fun parse_builtin_holdir_at args =
   let
     val cached_manifest = HolbuildHolSharedCache.hol_source_manifest_for_holdir (#root args)
-    val text =
-      if readable cached_manifest then HolbuildFileUtil.read_text cached_manifest
-      else HolbuildBuiltinManifests.empty_hol_manifest_text
+    val table =
+      if readable cached_manifest then
+        HolbuildManifestUtil.observed_table cached_manifest (HolbuildFileUtil.read_text cached_manifest)
+      else
+        (HolbuildManifestUtil.checkout_read cached_manifest NONE;
+         TOML.fromString HolbuildBuiltinManifests.empty_hol_manifest_text)
   in
-    parse_table_at (TOML.fromString text) args
+    parse_table_at table args
     handle Error msg => die (cached_manifest ^ ": " ^ msg)
   end
 

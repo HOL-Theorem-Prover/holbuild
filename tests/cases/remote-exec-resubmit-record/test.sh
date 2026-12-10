@@ -698,6 +698,9 @@ write_action_theorem "$project" A bool a_thm 'simp[]'
 mkdir "$project/src/lib"
 echo 'structure CheckoutLib = struct end' > "$project/src/lib/CheckoutLib.sml"
 echo original > "$project/src/input.txt"
+mkdir -p "$tmpdir/script-target/sub"
+printf '(* not the checked script *)\n' > "$tmpdir/script-target/BScript.sml"
+ln -s "$tmpdir/script-target/sub" "$project/src/script-link"
 write_marked() {
   write_b "$1" A "$2"
   sed -i '/^Ancestors /a Libs CheckoutLib\n\nfun holbuild_extra_deps (_ : string list) = ()\nval _ = holbuild_extra_deps ["input.txt"]' "$project/src/BScript.sml"
@@ -716,7 +719,8 @@ build_environment = dict(os.environ)
 os.environ["PATH"] = ""
 assert shutil.which("holbuild") is None
 record = validate_checkout(
-    Path(project), cwd=Path(project), script=Path("src/BScript.sml"),
+    Path(project), cwd=Path(project),
+    script=Path(os.environ.get("MARKED_SCRIPT", "src/BScript.sml")),
     executable=Path(executable), argv=argv, environment=build_environment,
 )
 assert (record is not None) == (expected == "accept"), record
@@ -735,6 +739,7 @@ write_marked first 'FAIL_TAC "marked first"'
 check marked-first 1 "${marked_options[@]}"
 resubmit marked-first declined "no re-submit record"
 python_marked accept
+MARKED_SCRIPT=src/script-link/../BScript.sml python_marked decline
 record_dir=$project/.holbuild/resubmit
 record=("$record_dir"/*)
 [[ ${#record[@]} -eq 1 ]]
@@ -847,6 +852,7 @@ validate_marked accept build "${marked_options[@]}" BTheory
 
 rm -f "$record_dir"/*
 sed -i '/^Theorem /,$d' "$project/src/BScript.sml"
+printf 'val _ = print "holbuild: could not record a probe point: script output\\n"\n' >> "$project/src/BScript.sml"
 printf 'val _ = raise Fail "marked local top-level failure"\n' >> "$project/src/BScript.sml"
 local_code=0
 (cd "$project" && "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" build "${marked_options[@]}" BTheory) \
