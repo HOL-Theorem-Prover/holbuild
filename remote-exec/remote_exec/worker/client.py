@@ -2,6 +2,7 @@ import contextlib
 import http.client
 import itertools
 import json
+import math
 import select
 import socket
 import ssl
@@ -11,16 +12,18 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass
-from typing import Any
+from dataclasses import dataclass
+from email.message import Message
+from typing import IO, cast, override
 
-from remote_exec.formats import WorkerKind
+from remote_exec.formats import AheadParent, FormatError, InlineBlob, WorkerKind
 from remote_exec.membership import REFRESH_SECONDS, Membership
-
 from remote_exec.memory_shadow import StartSample
 
 from .lifecycle import Drain, DrainStopped
-from .telemetry import HostTelemetry, Phases
+from .telemetry import HostReport, HostTelemetry, Phases
+
+__all__ = ["COORDINATOR_ERRORS", "Claim", "ClaimResult", "Coordinator", "refresh_cache_members"]
 
 
 # Allow the coordinator time to wait for a database connection and finish an accepted request.
@@ -32,21 +35,197 @@ IDLE_S = 4.0
 MAX_IDLE = 4
 
 
+type _JSON = dict[str, _JSON] | list[_JSON] | str | int | float | bool | None
+
+
+def _optional[T](fields: dict[str, _JSON], name: str, kind: type[T]) -> T | None:
+    value = fields.get(name)
+    if value is None:
+        return None
+    if isinstance(value, kind) and (kind is not int or type(value) is int):
+        return value
+    raise FormatError(f"bad claim {name}: expected {kind.__name__}, got {value!r}")
+
+
+def _parents(value: _JSON) -> tuple[AheadParent, ...]:
+    if not isinstance(value, list):
+        raise FormatError("claim ahead_parents must be a list")
+    parents: list[AheadParent] = []
+    for item in value:
+        match item:
+            case {"input_key": str(key), "spec_sha256": str(spec)}:
+                parents.append(AheadParent(key, spec))
+            case _:
+                raise FormatError("bad claim ahead parent")
+    return tuple(parents)
+
+
+def _inline(value: _JSON) -> tuple[InlineBlob, ...]:
+    if not isinstance(value, list):
+        return ()
+    blobs: list[InlineBlob] = []
+    for item in value:
+        match item:
+            case {"sha256": str(sha256), "hex": str(content)}:
+                try:
+                    blobs.append(InlineBlob.from_hex(sha256, content))
+                    continue
+                except FormatError:
+                    pass
+            case _:
+                pass
+        print("ignoring an inline file that does not match its digest", file=sys.stderr)
+    return tuple(blobs)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Claim:
+    attempt_token: str
+    spec_sha256: str
+    input_key: str
+    theory: str
+    lease_s: float
+    batch_id: str | None = None
+    max_heap_mb: int | None = None
+    ahead_parents: tuple[AheadParent, ...] = ()
+    pipeline: bool = False
+    last_host: bool = False
+    checkout: str | None = None
+    inline: tuple[InlineBlob, ...] = ()
+
+    @classmethod
+    def from_wire(cls, value: _JSON) -> "Claim":
+        match value:
+            case {
+                "attempt_token": str(token),
+                "spec_sha256": str(spec),
+                "input_key": str(key),
+                "theory": str(theory),
+                "lease_s": (int() | float()) as lease_s,
+            } as fields if type(lease_s) is not bool and 0 < lease_s < math.inf:
+                return cls(
+                    attempt_token=token,
+                    spec_sha256=spec,
+                    input_key=key,
+                    theory=theory,
+                    lease_s=lease_s,
+                    batch_id=_optional(fields, "batch_id", str),
+                    max_heap_mb=_optional(fields, "max_heap_mb", int),
+                    ahead_parents=_parents(fields["ahead_parents"]) if "ahead_parents" in fields else (),
+                    pipeline=_optional(fields, "pipeline", bool) is True,
+                    last_host=_optional(fields, "last_host", bool) is True,
+                    checkout=_optional(fields, "checkout", str),
+                    inline=_inline(fields["inline"]) if "inline" in fields else (),
+                )
+            case _:
+                raise FormatError("bad claim: expected action identity and a positive lease duration")
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ClaimResult:
-    action: dict[str, Any] | None = None
+    action: Claim | None = None
     timed_out: bool = False
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Refuses redirects, which would send the worker token to wherever they point."""
-
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    @override
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: Message,
+        newurl: str,
+    ) -> None:
         return None
 
 
+class _HTTPConnection(http.client.HTTPConnection):
+    @override
+    def getresponse(self) -> http.client.HTTPResponse:
+        sock = self.sock
+        response = super().getresponse()
+        # A Connection: close response keeps the socket even after getresponse detaches it.
+        try:
+            if sock is not None and not response.isclosed() and isinstance(self.timeout, int | float):
+                sock.settimeout(min(self.timeout, 5))
+        except BaseException:
+            response.close()
+            raise
+        return response
+
+
+class _HTTPSConnection(http.client.HTTPSConnection, _HTTPConnection):
+    pass
+
+
+class _ProxyHTTPHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    @override
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_HTTPConnection, req)
+
+    @override
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_HTTPSConnection, req)
+
+
 @dataclass(frozen=True, slots=True)
-class Idle:
+class _Reply:
+    status: int
+    body: _JSON
+
+
+@dataclass(frozen=True)
+class _Host:
+    id: str
+    rank: int
+
+
+@dataclass(frozen=True, kw_only=True)
+class _WorkerReport:
+    tier: str
+    also_claim: list[str]
+    worker: str
+    host: HostReport | _Host | None
+    kind: WorkerKind
+    host_workers: int | None
+
+
+@dataclass(frozen=True, kw_only=True)
+class _ClaimRequest(_WorkerReport):
+    wait_s: float
+    phases: dict[str, float]
+
+
+@dataclass(frozen=True, kw_only=True)
+class _AheadClaimRequest(_ClaimRequest):
+    ahead: bool = True
+
+
+@dataclass(frozen=True, kw_only=True)
+class _IdleReport(_WorkerReport):
+    draining: bool
+    idle: bool
+
+
+@dataclass(frozen=True)
+class _HostReport:
+    host: HostReport | _Host | None
+
+
+@dataclass(frozen=True)
+class _Heartbeat(_HostReport):
+    draining: bool
+
+
+@dataclass(frozen=True)
+class _Published:
+    ok: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _Idle:
     connection: http.client.HTTPConnection
     since: float
 
@@ -56,13 +235,13 @@ def _stale(sock: socket.socket) -> bool:
     return (isinstance(sock, ssl.SSLSocket) and sock.pending() > 0) or bool(select.select([sock], [], [], 0)[0])
 
 
-class Connections:
+class _Connections:
     """Coordinator connections kept open between requests, one request at a time on each."""
 
     def __init__(self, url: urllib.parse.SplitResult) -> None:
-        self.connection = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+        self.connection = _HTTPSConnection if url.scheme == "https" else _HTTPConnection
         self.netloc = url.netloc
-        self.idle: list[Idle] = []
+        self.idle: list[_Idle] = []
         self.lock = threading.Lock()
 
     def take(self, timeout: float) -> http.client.HTTPConnection:
@@ -80,7 +259,7 @@ class Connections:
     def give_back(self, connection: http.client.HTTPConnection) -> None:
         with self.lock:
             if len(self.idle) < MAX_IDLE:
-                self.idle.append(Idle(connection, time.monotonic()))
+                self.idle.append(_Idle(connection, time.monotonic()))
                 return
         connection.close()
 
@@ -92,11 +271,16 @@ class Connections:
 
 
 class Coordinator:
-    opener = urllib.request.build_opener(NoRedirect)
-
     def __init__(
-        self, url: str, token: str, host: HostTelemetry | None = None, drain: Drain | None = None,
-        *, load_ahead: bool = False, host_workers: int | None = None, kind: WorkerKind = "ordinary",
+        self,
+        url: str,
+        token: str,
+        host: HostTelemetry | None = None,
+        drain: Drain | None = None,
+        *,
+        load_ahead: bool = False,
+        host_workers: int | None = None,
+        kind: WorkerKind = "ordinary",
     ) -> None:
         self.url = url.rstrip("/")
         self.token = token
@@ -104,160 +288,188 @@ class Coordinator:
         self.path = parts.path
         # Behind a proxy, urllib's opener sends every request as before.
         direct = parts.scheme not in urllib.request.getproxies() or urllib.request.proxy_bypass(parts.netloc)
-        self.connections = Connections(parts) if direct else None
+        self._connections = _Connections(parts) if direct else None
+        self.opener = urllib.request.build_opener(_NoRedirect, _ProxyHTTPHandler)
         self.host = host
         self.drain = drain or Drain()
         self.load_ahead = load_ahead
         self.host_workers = host_workers
-        self.kind = kind
+        self.kind: WorkerKind = kind
         # This On-Demand host fills after Spot and should empty on an idle claim.
         self.spilled = False
 
-    def post(self, path: str, body: bytes, content_type: str, timeout: float = 30) -> tuple[int, Any]:
+    def _post(self, path: str, body: bytes, content_type: str, timeout: float) -> _Reply:
         headers = {"Authorization": f"Bearer {self.token}", "Content-Type": content_type}
-        # Long-poll timeout applies to headers only; a partially sent claim must not strand shutdown.
-        interruptible = self.drain.interruptible() if path == "/v1/work/claim" else contextlib.nullcontext()
-        if self.connections is None:
+        claim = path == "/v1/work/claim"
+        interruptible = self.drain.interruptible() if claim else contextlib.nullcontext()
+        if self._connections is None:
             request = urllib.request.Request(self.url + path, data=body, method="POST", headers=headers)
             try:
                 with interruptible:
-                    response = self.opener.open(request, timeout=timeout)
+                    response = cast(http.client.HTTPResponse, self.opener.open(request, timeout=timeout))
             except urllib.error.HTTPError as error:
-                response = error
+                with error:
+                    return _Reply(error.code, error.read().decode(errors="replace"))
             with response:
-                http_response = response.fp if isinstance(response, urllib.error.HTTPError) else response
-                http_response.fp.raw._sock.settimeout(min(timeout, 5))
-                return self.answer(path, response.status, response.headers, response.read())
-        connection = self.connections.take(timeout)
+                return self._answer(response, claim=claim)
+        connection = self._connections.take(timeout)
         try:
             with interruptible:
                 connection.request("POST", self.path + path, body, headers)
-                sock = connection.sock
                 response = connection.getresponse()
-            sock.settimeout(min(timeout, 5))
-            payload = response.read()
+            with response:
+                reply = self._answer(response, claim=claim)
         except BaseException:
             connection.close()
             raise
         if response.will_close:
             connection.close()
         else:
-            self.connections.give_back(connection)
-        return self.answer(path, response.status, response.headers, payload)
+            self._connections.give_back(connection)
+        return reply
 
-    def answer(self, path: str, status: int, headers: http.client.HTTPMessage, payload: bytes) -> tuple[int, Any]:
-        if not 200 <= status < 300:
-            return status, payload.decode(errors="replace")
-        if path == "/v1/work/claim":
-            self.spilled = headers.get("Holbuild-Spilled") == "1"
-        return status, json.loads(payload) if payload else None
+    def _answer(self, response: http.client.HTTPResponse, *, claim: bool) -> _Reply:
+        payload = response.read()
+        if not 200 <= response.status < 300:
+            return _Reply(response.status, payload.decode(errors="replace"))
+        if claim:
+            self.spilled = response.headers.get("Holbuild-Spilled") == "1"
+        return _Reply(response.status, cast(_JSON, json.loads(payload)) if payload else None)
 
     def close(self) -> None:
-        if self.connections is not None:
-            self.connections.close()
+        if self._connections is not None:
+            self._connections.close()
 
-    def post_reporting(self, path: str, body: dict[str, Any], timeout: float = 30) -> tuple[int, Any]:
+    def _host_report(self) -> HostReport | _Host | None:
         # The coordinator can still quarantine and pack by id and rank without a sample.
-        host = None
-        if self.host is not None:
-            report = self.host.report()
-            host = {"id": self.host.id, "rank": self.host.rank} if report is None else asdict(report)
-        return self.post(path, json.dumps({**body, "host": host}).encode(), "application/json", timeout)
+        if self.host is None:
+            return None
+        return self.host.report() or _Host(self.host.id, self.host.rank)
+
+    def _post_json(self, path: str, body: _WorkerReport | _HostReport | _Published, timeout: float) -> _Reply:
+        return self._post(path, json.dumps(body, default=vars).encode(), "application/json", timeout)
 
     def claim(self, tiers: list[str], worker: str, wait_s: float, phases: Phases) -> ClaimResult:
         report = phases.take()
-        body = {
-            "tier": tiers[0], "also_claim": tiers[1:], "worker": worker, "wait_s": wait_s, "phases": report,
-            "kind": self.kind, "host_workers": self.host_workers,
-        } | ({"ahead": True} if self.load_ahead else {})
         self.spilled = False
         try:
             with phases.timed("claim"):
-                status, response = self.post_reporting("/v1/work/claim", body, 30 + wait_s)
-                match status, response:
-                    case 204, _:
-                        return ClaimResult(timed_out=True)
-                    case 200, {} as action:
-                        return ClaimResult(action=action)
-                print(f"claim failed: claim answered {status}: {response}", file=sys.stderr)
+                request = _AheadClaimRequest if self.load_ahead else _ClaimRequest
+                body = request(
+                    tier=tiers[0],
+                    also_claim=tiers[1:],
+                    worker=worker,
+                    wait_s=wait_s,
+                    phases=report,
+                    kind=self.kind,
+                    host_workers=self.host_workers,
+                    host=self._host_report(),
+                )
+                reply = self._post_json("/v1/work/claim", body, 30 + wait_s)
         except COORDINATOR_ERRORS as error:
             phases.put_back(report)
             print(f"claim failed: {error}", file=sys.stderr)
+            return ClaimResult()
         except DrainStopped:
-            pass
+            return ClaimResult()
+        if reply.status == 204:
+            return ClaimResult(timed_out=True)
+        if reply.status == 200:
+            try:
+                return ClaimResult(action=Claim.from_wire(reply.body))
+            except FormatError as error:
+                print(f"claim failed: {error}", file=sys.stderr)
+        else:
+            print(f"claim failed: claim answered {reply.status}: {reply.body}", file=sys.stderr)
         return ClaimResult()
 
     def report(self, tiers: list[str], worker: str, *, idle: bool = True) -> None:
         draining = self.drain.stop.is_set()
-        body = {
-            "tier": tiers[0], "also_claim": tiers[1:], "worker": worker,
-            "kind": self.kind, "host_workers": self.host_workers, "draining": draining, "idle": idle,
-        }
-        status, response = self.post_reporting("/v1/work/report", body, timeout=2 if draining else REQUEST_TIMEOUT_S)
-        if status not in (204, 404):
-            raise RuntimeError(f"host report answered {status}: {response}")
+        body = _IdleReport(
+            tier=tiers[0],
+            also_claim=tiers[1:],
+            worker=worker,
+            kind=self.kind,
+            host_workers=self.host_workers,
+            host=self._host_report(),
+            draining=draining,
+            idle=idle,
+        )
+        reply = self._post_json("/v1/work/report", body, 2 if draining else REQUEST_TIMEOUT_S)
+        if reply.status not in (204, 404):
+            raise RuntimeError(f"host report answered {reply.status}: {reply.body}")
 
     def heartbeat(self, token: str, *, draining: bool | None = None) -> bool:
         if draining is None:
             draining = self.drain.stop.is_set()
-        status, body = self.post_reporting(
-            f"/v1/work/{token}/heartbeat", {"draining": draining}, timeout=REQUEST_TIMEOUT_S,
+        reply = self._post_json(
+            f"/v1/work/{token}/heartbeat",
+            _Heartbeat(self._host_report(), draining),
+            REQUEST_TIMEOUT_S,
         )
-        if status not in (200, 409):
-            raise RuntimeError(f"heartbeat answered {status}: {body}")
-        return status == 200
+        if reply.status not in (200, 409):
+            raise RuntimeError(f"heartbeat answered {reply.status}: {reply.body}")
+        return reply.status == 200
 
     def outlined(self, token: str) -> None:
-        # An outline only lets children start early, so reporting is best effort.
         try:
-            status, body = self.post_reporting(f"/v1/work/{token}/outlined", {}, timeout=REQUEST_TIMEOUT_S)
+            reply = self._post_json(
+                f"/v1/work/{token}/outlined",
+                _HostReport(self._host_report()),
+                REQUEST_TIMEOUT_S,
+            )
         except COORDINATOR_ERRORS as error:
             print(f"could not report the outline: {error}", file=sys.stderr)
             return
-        if status not in (204, 404):
-            print(f"outline report answered {status}: {body}", file=sys.stderr)
+        if reply.status not in (204, 404):
+            print(f"outline report answered {reply.status}: {reply.body}", file=sys.stderr)
 
     def published(self, token: str, ok: bool) -> None:
-        # If this report is lost, the coordinator releases the theory when its hold expires.
         try:
-            status, body = self.post(
-                f"/v1/work/{token}/published", json.dumps({"ok": ok}).encode(), "application/json", REQUEST_TIMEOUT_S
-            )
+            reply = self._post_json(f"/v1/work/{token}/published", _Published(ok), REQUEST_TIMEOUT_S)
         except COORDINATOR_ERRORS as error:
             print(f"could not report the upload's end: {error}", file=sys.stderr)
             return
-        if status not in (204, 404):
-            print(f"upload report answered {status}: {body}", file=sys.stderr)
+        if reply.status not in (204, 404):
+            print(f"upload report answered {reply.status}: {reply.body}", file=sys.stderr)
+
+    def _completion_deadline(self, deadline: float) -> float:
+        drain = self.drain.deadline
+        return deadline if drain is None else min(deadline, drain + self.drain.publish_seconds + 7)
+
+    def _complete_once(self, token: str, payload: str, timeout: float) -> str | None:
+        try:
+            reply = self._post(f"/v1/work/{token}/complete", payload.encode(), "text/plain", timeout)
+        except COORDINATOR_ERRORS as error:
+            return f"complete failed: {error}"
+        if reply.status == 200:
+            return None
+        if reply.status == 409:
+            print(f"result dropped as stale: {reply.body}", file=sys.stderr)
+            return None
+        failure = f"complete answered {reply.status}: {reply.body}"
+        if reply.status < 500:
+            raise RuntimeError(failure)
+        return failure
 
     def complete(
-        self, token: str, record: str, retry_s: float, *, start_sample: StartSample | None = None,
+        self,
+        token: str,
+        record: str,
+        retry_s: float,
+        *,
+        start_sample: StartSample | None = None,
     ) -> None:
         # Retry outages only while the lease and drain deadlines permit it.
         deadline = time.monotonic() + retry_s
         delays = itertools.chain(COMPLETE_RETRY_DELAYS, itertools.repeat(COMPLETE_RETRY_DELAYS[-1]))
-        while True:
-            effective = deadline if self.drain.deadline is None else min(
-                deadline, self.drain.deadline + self.drain.publish_seconds + 7
-            )
+        for delay in delays:
             payload = record if start_sample is None else start_sample.report(record, time.monotonic())
-            try:
-                status, body = self.post(
-                    f"/v1/work/{token}/complete", payload.encode(), "text/plain",
-                    min(REQUEST_TIMEOUT_S, max(0.1, effective - time.monotonic())),
-                )
-            except COORDINATOR_ERRORS as error:
-                status, body = None, error
-            if status == 200:
+            timeout = min(REQUEST_TIMEOUT_S, max(0.1, self._completion_deadline(deadline) - time.monotonic()))
+            failure = self._complete_once(token, payload, timeout)
+            if failure is None:
                 return
-            if status == 409:
-                print(f"result dropped as stale: {body}", file=sys.stderr)
-                return
-            failure = f"complete failed: {body}" if status is None else f"complete answered {status}: {body}"
-            delay = next(delays)
-            effective = deadline if self.drain.deadline is None else min(
-                deadline, self.drain.deadline + self.drain.publish_seconds + 7
-            )
-            if (status is not None and status < 500) or time.monotonic() + delay > effective:
+            if time.monotonic() + delay > self._completion_deadline(deadline):
                 raise RuntimeError(failure)
             print(f"{failure}; retrying in {delay:g} s", file=sys.stderr)
             if self.drain.stop.is_set():
@@ -272,7 +484,7 @@ def refresh_cache_members(coordinator: Coordinator, membership: Membership, url:
         membership.attempted = now
         request = urllib.request.Request(url, headers={"Authorization": f"Bearer {coordinator.token}"})
         try:
-            with coordinator.opener.open(request, timeout=5) as response:
+            with cast(http.client.HTTPResponse, coordinator.opener.open(request, timeout=5)) as response:
                 data = response.read(16385)
                 if response.status != 200 or len(data) > 16384:
                     raise ValueError("invalid cache membership response")

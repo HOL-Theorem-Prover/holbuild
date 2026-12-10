@@ -15,7 +15,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from .records import ClaimReading
 
 from remote_exec.cache import cache_nodes
-from remote_exec.formats import MAX_HOST_RANK, InlineBlob, WorkerKind
+from remote_exec.formats import AheadParent, MAX_HOST_RANK, InlineBlob, WorkerKind
 
 
 INFRA_FAILURES = frozenset({"internal", "disk", "toolchain", "publish", "unavailable"})
@@ -106,14 +106,6 @@ class Settings(BaseSettings):
     def ahead_depth_limit(self) -> int | None:
         """``ahead_depth`` as the statements' :depth, None for no limit."""
         return self.ahead_depth or None
-
-
-@dataclass(frozen=True)
-class AheadParent:
-    """A parent still building when its child was claimed ahead of it."""
-
-    input_key: str
-    spec_sha256: str
 
 
 @dataclass(frozen=True)
