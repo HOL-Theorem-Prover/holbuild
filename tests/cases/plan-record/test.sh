@@ -567,7 +567,7 @@ outputs = ["gen/G.sml"]'
   key=$(find "$p/.holbuild" -path '*/generate/*.key')
   [[ -f "$key" ]] || { echo "no generator .key file under $p/.holbuild" >&2; exit 1; }
   # An input of the generator.
-  echo 'structure G = struct val g = 2 end' > "$p/data/G.sml"
+  same_stat_edit "$p/data/G.sml" 'g = 1' 'g = 2'
   expect_plan "full (a generator's file changed: $p/data/G.sml)" "$p"
   require_grep "plan record not written: a generator ran" "$tmpdir/plan.log"
   sleep 1.1
@@ -575,7 +575,7 @@ outputs = ["gen/G.sml"]'
   require_no_grep "plan record not written" "$tmpdir/plan.log"
   expect_plan "from record (0 files rehashed, 0 keys changed)" "$p"
   # Its output, which it makes again as it was.
-  echo 'structure G = struct val g = 3 end' > "$p/gen/G.sml"
+  same_stat_edit "$p/gen/G.sml" 'g = 2' 'g = 3'
   expect_plan "full (a generator's file changed: $p/gen/G.sml)" "$p"
   require_grep "plan record not written: a generator ran" "$tmpdir/plan.log"
   require_grep "val g = 2" "$p/gen/G.sml"
@@ -601,6 +601,76 @@ outputs = ["gen/G.sml"]'
   require_grep "plan record not written: the plan read the output of a generator that would run: $p/gen/G.sml" "$tmpdir/plan.log"
   expect_plan "full (no plan record for these inputs)" "$p"
   require_grep "val g = 4" "$p/gen/G.sml"
+}
+
+trace_generator_plan() {
+  local p=$1 trace=$2 target=$3 expected=$4
+  local timing=$trace.timing log=$trace.log
+  (cd "$p" && HOLBUILD_PLAN_RECORD=on HOLBUILD_TIMING_LOG="$timing" \
+    strace -f -qq -s 0 -y -e trace=read,pread64 \
+      -P "$p/data/input.dat" -P "$p/data/generated.dat" -o "$trace" \
+      "$HOLBUILD_BIN" --verbose build --dry-run "$target") > "$log" 2>&1 ||
+    { cat "$log" >&2; exit 1; }
+  require_grep "^holbuild: plan: $expected" "$log"
+  require_grep 'plan.record.build' "$timing"
+}
+
+# Only GeneratedTheory needs the generator. Reads when planning other targets
+# come from checking or writing the record.
+generator_record_file_reads() {
+  if [[ $(uname -s) != Linux ]]; then return; fi
+  local p=$tmpdir/generator-reads
+  make_project "$p" '
+[actions.GeneratedTheory]
+extra_inputs = ["data/generated.dat"]
+
+[[generate]]
+name = "copy"
+command = ["cp", "data/input.dat", "data/generated.dat"]
+inputs = ["data/input.dat"]
+outputs = ["data/generated.dat"]'
+  theory "$p/src/GeneratedScript.sml" Generated
+  mkdir "$p/data"
+  echo data > "$p/data/input.dat"
+  local -x HOLBUILD_PLAN_RECORD=on
+  local missing='full (no plan record for these inputs)'
+  expect_plan "$missing" "$p" GeneratedTheory
+  require_grep 'plan record not written: a generator ran' "$tmpdir/plan.log"
+  sleep 1.1
+  expect_plan "$missing" "$p" GeneratedTheory
+
+  local fresh=$tmpdir/generator-fresh.trace restored=$tmpdir/generator-restored.trace
+  trace_generator_plan "$p" "$fresh" ATheory "$missing"
+  echo '(* An edit that leaves dependencies alone. *)' >> "$p/src/AScript.sml"
+  trace_generator_plan "$p" "$restored" ATheory 'from record'
+  local file
+  for file in input generated; do
+    require_no_grep "/data/$file.dat>" "$fresh"
+    require_no_grep "/data/$file.dat>" "$restored"
+  done
+
+  local gate=$tmpdir/generator-racy-gate
+  mkfifo "$gate"
+  HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE=$gate expect_plan "$missing" "$p" BTheory &
+  local planning=$!
+  timeout 120 bash -ec 'exec > "$1"; touch "$2" "$3"' \
+    _ "$gate" "$p/data/input.dat" "$p/data/generated.dat"
+  wait "$planning"
+  sleep 1.1
+  local racy=$tmpdir/generator-racy.trace
+  trace_generator_plan "$p" "$racy" CTheory "$missing"
+  for file in input generated; do
+    require_grep "/data/$file.dat>" "$racy"
+  done
+
+  local stats=$p/.holbuild/plan-generator-stats damaged=$tmpdir/generator-damaged.trace
+  awk -F '\t' 'BEGIN { OFS = FS } NR == 2 { $4 = "99999999999999999999999999" } { print }' \
+    "$stats" > "$stats.damaged"
+  mv "$stats.damaged" "$stats"
+  trace_generator_plan "$p" "$damaged" DTheory "$missing"
+  for file in input generated; do
+    require_grep "/data/$file.dat>" "$damaged"
+  done
 }
 
 # A toolchain whose stamp moved is hashed again rather than trusted. The
@@ -876,6 +946,7 @@ record_off
 path_dependency
 git_dependency
 generator_project
+generator_record_file_reads
 toolchain_stamp
 entry_kinds
 incoming_edge_order
