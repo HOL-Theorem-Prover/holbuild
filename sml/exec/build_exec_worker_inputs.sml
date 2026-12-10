@@ -98,8 +98,8 @@ fun spec_key_value text =
     | NONE => reject_spec ("malformed spec line: " ^ text)
 
 fun spec_toolchain [git, rev, kernel] =
-      (case (KV.split_field git, KV.split_field rev, KV.split_field kernel) of
-           (SOME ("git", g), SOME ("rev", r), SOME ("kernel", k)) => {git = g, rev = r, kernel = k}
+      (case (KV.value "git" git, KV.value "rev" rev, KV.value "kernel" kernel) of
+           (SOME g, SOME r, SOME k) => {git = g, rev = r, kernel = k}
          | _ => reject_spec "malformed toolchain line")
   | spec_toolchain _ = reject_spec "malformed toolchain line"
 

@@ -609,7 +609,7 @@ fun build_entry jobs req k =
         fun git args =
           let val result = run args
           in
-            if HolbuildSpawn.succeeded result then trim (#output result)
+            if HolbuildSpawn.succeeded result then #output result
             else die (git_failure "fetch" ^ (if has_userinfo then "" else ":\n" ^ #output result))
           end
       in
@@ -619,7 +619,7 @@ fun build_entry jobs req k =
         else ignore (git ["-C", hol, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
                           "--", "origin", #rev req]);
         ignore (git ["-C", hol, "checkout", "--quiet", "--detach", #rev req]);
-        if git ["-C", hol, "rev-parse", "--verify", "HEAD^{commit}"] = #rev req then ()
+        if trim (git ["-C", hol, "rev-parse", "--verify", "HEAD^{commit}"]) = #rev req then ()
         else die ("HOL checkout is not commit " ^ #rev req ^ ": " ^ hol);
         (* Later status checks run read-only and cannot refresh the index. *)
         ignore (git ["-C", hol, "update-index", "-q", "--refresh"])

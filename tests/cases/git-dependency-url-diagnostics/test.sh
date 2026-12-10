@@ -30,18 +30,13 @@ cat > "$project/.holconfig.toml" <<TOML
 git = "$git_url"
 TOML
 
-cat > "$tmpdir/context.sml" <<'SML'
-val _ = OS.FileSys.chDir (valOf (OS.Process.getEnv "HOLBUILD_ROOT"));
-use "sml/holbuild-script.sml";
-val _ = OS.FileSys.chDir (valOf (OS.Process.getEnv "TEST_PROJECT"));
-val _ = HolbuildCommands.main ["context"];
-SML
+HOLBUILD_BIN=$1
 
-context() {
+context() (
+  cd "$project"
   GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$repo.insteadOf" \
-    GIT_CONFIG_VALUE_0="$git_url" TEST_PROJECT="$project" \
-    "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$tmpdir/context.sml"
-}
+    GIT_CONFIG_VALUE_0="$git_url" "$HOLBUILD_BIN" context
+)
 
 require_redacted() {
   require_no_grep 'fixture-user\|fixture-token' "$1"
