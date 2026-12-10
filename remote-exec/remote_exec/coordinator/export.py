@@ -269,7 +269,7 @@ def peer_checks(upper: datetime, *, lower: datetime | None = None) -> sa.Select[
         .where(
             r.batch_end <= upper + PEER_END_PAD,
             r.batch_mark.is_not(None),
-            r.event_kind == "finished_by_peer",
+            r.event_kind == sa.literal("finished_by_peer", r.string, literal_execute=True),
             r.event_at < upper,
             ~leased,
         )

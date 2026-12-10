@@ -1885,14 +1885,16 @@ async def test_a_lease_passes_its_wake_to_a_tail_host_the_line_takes_in_with_it_
     await submit(http, ["x"])
     assert await coordinator.claim(burst, "a1", host_id="host-a") is not None
     tail = asyncio.create_task(coordinator.claim(burst, "b0", 30, host_id="host-b"))
-    while not coordinator.claim_waiters:
-        await asyncio.sleep(0.01)
+    await wait_until(lambda: bool(coordinator.claim_waiters), timeout=5)
+    (waiter,) = coordinator.claim_waiters
     with monkeypatch.context() as patch:
-        patch.setattr(coordinator, "_wake_claim", lambda *args, **kwargs: None)
+        patch.setattr(coordinator, "_wake_claim", lambda *args, **kwargs: False)
         await submit(http, ["a", "b"])
-    if counted:
-        await coordinator.queue()
+        if counted:
+            await coordinator.queue()
+    assert waiter in coordinator.claim_waiters and not waiter.wake.done()
     assert await coordinator.claim(burst, "a0", host_id="host-a") is not None
+    assert waiter.wake.done() and waiter.wake.result() is not None
     assert await asyncio.wait_for(tail, 5) is not None
 
 
