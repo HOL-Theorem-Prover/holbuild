@@ -1707,6 +1707,7 @@ sed -i '/^Ancestors A$/a Libs helperLib' "$project/src/BScript.sml"
 sed -i '/^Theorem b_thm:/i val _ = print "probe-before-theorem\\n";' "$project/src/BScript.sml"
 cat >> "$project/src/BScript.sml" <<'SML'
 val _ = print helperLib.verdict
+val _ = print "[holbuild: truncated 1 bytes of 2-byte build log]\n"
 SML
 run force-seed 0 build --remote-exec "$coordinator" --remote-only BTheory
 run force-clean 0 clean BTheory
@@ -1726,6 +1727,46 @@ local_log=$project/.holbuild/logs/current/rxf/BTheory/build.log
 [[ -n $log_sha && $(sha256sum < "$local_log" | cut -d' ' -f1) == "$log_sha" ]] ||
   { echo "forced log is not the worker's log" >&2; exit 1; }
 require_grep 'remote execution verdict: PASS' "$local_log"
+
+# --json marks a forced target its batch's worker ran, and the echo variable
+# prints that worker's log as fetched, truncation marker and all.
+remote_json() {
+  python3 - "$tmpdir/$1.log" "$2" "${3:-}" <<'PY'
+import json, sys
+events = [json.loads(line) for line in open(sys.argv[1]) if line.startswith("{")]
+marked = [e["target"] for e in events if e["event"] == "node_finished" and e.get("built_remotely")]
+assert marked == sys.argv[2].split(), marked
+echoed = [e["message"] for e in events if e["event"] == "message" and e["stream"] == "stdout"]
+assert echoed == ([open(sys.argv[3]).read()] if sys.argv[3] else []), echoed
+PY
+}
+HOLBUILD_ECHO_CHILD_LOGS=1 run force-json 0 --json build --remote-exec "$coordinator" --remote-only --force=theory BTheory
+remote_json force-json BTheory "$local_log"
+require_grep '\[holbuild: truncated 1 bytes of 2-byte build log\]' "$local_log"
+HOLBUILD_ECHO_CHILD_LOGS=1 run force-human 0 build --remote-exec "$coordinator" --remote-only --force=theory BTheory
+require_no_grep 'remote execution verdict: PASS' "$tmpdir/force-human.log"
+
+# Scripted batches for a forced target whose first batch fails for
+# resubmission: only a done with its own log, from the latest batch that
+# reported the action, marks it.  B's log comes from the first batch each time.
+first_sha=$(seed_worker_log "$tmpdir/resubmitted-first.log" "the first batch's worker log for B")
+for case in "carried done omitted BTheory" "unlogged done unlogged" "late cancelled omitted"; do
+  read -r name first second marked <<< "$case"
+  n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
+  {
+    record_action "$key" rxf:BTheory "$first" null "$first_sha"
+    printf '{"type": "batch", "state": "failed", "failure": "resubmit: an action is still missing theory %s after 3 attempts"}\n' "$key"
+  } > "$state/b$((n + 1)).events"
+  {
+    [[ $second == omitted ]] || record_action "$key" rxf:BTheory done null "" | sed 's/"log_sha256": ""/"log_sha256": null/'
+    printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
+  } > "$state/b$((n + 2)).events"
+  HOLBUILD_ECHO_CHILD_LOGS=1 run "resubmitted-$name" 0 --json build --remote-exec "$coordinator" --remote-only --force=theory BTheory
+  rm "$state/b$((n + 1)).events" "$state/b$((n + 2)).events"
+  require_grep "resubmitting" "$tmpdir/resubmitted-$name.log"
+  require_grep "the first batch's worker log for B" "$local_log"
+  remote_json "resubmitted-$name" "${marked:-}" ${marked:+"$local_log"}
+done
 
 for flag in --force=project --force=full --force --force-project --force-full; do
   : > "$state/results"

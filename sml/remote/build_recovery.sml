@@ -11,6 +11,9 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
     val misfits = ref []
     val resubmitted_logs = ref []
     val resubmitted_from = ref NONE
+    (* (input_key, log) of each action whose latest state in a batch was done
+       with its own log; a later batch's other state revokes it. *)
+    val runs = ref ([] : (string * string) list)
     (* An expired dependency cone can take one retry per layer. *)
     fun can_retry () = length (!attempts) < 32
     fun force missing =
@@ -36,8 +39,16 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
              List.mapPartial (fn (key, sha) =>
                if List.exists (fn entry => entry = (key, SOME sha)) seen then NONE else SOME (key, SOME sha))
                (HolbuildRemoteExec.late_logs url batch_id))
-    fun collect_logs batch_logs failed =
+    fun note_runs batch_logs seen =
       let
+        val seen_keys = Redblackset.addList (Redblackset.empty String.compare, map (fn (key, _) => key) seen)
+      in
+        runs := List.filter (fn (key, _) => not (Redblackset.member (seen_keys, key))) (!runs) @
+                List.mapPartial (fn (key, log) => Option.map (fn sha => (key, sha)) log) batch_logs
+      end
+    fun collect_logs batch_logs seen failed =
+      let
+        val _ = note_runs batch_logs seen
         fun put ((key, log), table) =
           if Option.isSome log orelse not (Redblackmap.inDomain (table, key))
           then Redblackmap.insert (table, key, log) else table
@@ -49,7 +60,7 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
     fun restore_carried () =
       let val logs = carried_logs ()
       in logs before (if null logs then () else
-           (HolbuildBuildExecScheduling.restore_remote_build_logs build_options tc project plan keys toolchain_key logs;
+           (HolbuildBuildExecScheduling.restore_remote_build_logs build_options tc project plan keys toolchain_key logs (!runs);
             resubmitted_logs := []))
       end
 
@@ -102,7 +113,7 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
             end) (novel items)
         end
   in
-    {collect_logs = collect_logs, restore_carried = restore_carried,
+    {collect_logs = collect_logs, restore_carried = restore_carried, runs = fn () => !runs,
      can_retry = can_retry, retry_batch = retry_batch, retry_restore = retry_restore}
   end
 

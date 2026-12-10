@@ -350,7 +350,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
            handle Base.Error _ => ()
                 | Base.ErrorWithDebugArtifacts _ => ();
            HolbuildHolSharedCache.local_build_needed := false)
-        val {collect_logs, restore_carried, can_retry, retry_batch, retry_restore} =
+        val {collect_logs, restore_carried, runs, can_retry, retry_batch, retry_restore} =
           HolbuildRemoteBuildRecovery.for_plan
             {url = url, build_options = build_options, tc = tc, project = project,
              plan = plan, keys = keys, toolchain_key = toolchain_key}
@@ -370,7 +370,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
               case outcome of
                   HolbuildRemoteExec.Failed (_, failures) => map #input_key failures
                 | _ => []
-            val logs = collect_logs batch_logs failed
+            val logs = collect_logs batch_logs seen_logs failed
             (* Whatever follows (a restore, a resubmission, a local build)
                doesn't overlap the span analysis; its results stay readable. *)
             val _ = #stop failure_spans ()
@@ -382,7 +382,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                   val _ = batch_done := true
                   val log_error =
                     (HolbuildToolchain.time_phase "remote_exec.logs" (fn () =>
-                       Scheduling.restore_remote_build_logs build_options tc project plan keys toolchain_key logs);
+                       Scheduling.restore_remote_build_logs build_options tc project plan keys toolchain_key logs (runs ()));
                      NONE)
                     handle Base.Error reason => SOME reason
                          | HolbuildRemoteCache.Unavailable reason => SOME reason

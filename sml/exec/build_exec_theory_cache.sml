@@ -711,6 +711,13 @@ val remote_copied_keys = HolbuildSyncSet.create ()
 val note_remote_copy = HolbuildSyncSet.add remote_copied_keys
 val copied_from_remote = HolbuildSyncSet.member remote_copied_keys
 
+(* The forced or traced theories whose restored log is the one a remote
+   worker's HOL run reported with its latest done in this process. *)
+val remote_run_keys = HolbuildSyncSet.create ()
+val note_remote_run = HolbuildSyncSet.add remote_run_keys
+val forget_remote_run = HolbuildSyncSet.remove remote_run_keys
+val ran_remotely = HolbuildSyncSet.member remote_run_keys
+
 (* The keys of the actions a remote batch this process follows reported
    done: their entries must be in the remote cache, maybe on the finishing
    worker's node only, so they are read as required (HolbuildRemoteCache.
