@@ -738,18 +738,17 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            leaves the dependencies' records unread until they are wanted. *)
         val cone_record = if cone_records andalso light_hydrate then Option.map (Run.cone_record_path cache root tc) (#deps_bundle spec) else NONE
         val generation = Option.mapPartial (fn _ => Run.cone_generation cache) cone_record
-        (* A record looked for while the manifests were unsettled is skipped. *)
-        val (known_cone, lookup) =
+        fun mark_cone_phase name = phases := (name, 1) :: !phases
+        val known_cone =
           case (cone_record, generation) of
               (SOME path, SOME settled) =>
                 (case Run.read_cone_record cache path settled of
-                     Run.ConeRecorded cone => (SOME cone, ["conehit"])
-                   | Run.ConeStale => (NONE, ["conestale"])
-                   | Run.ConeUnsettled => (NONE, ["coneskip"])
-                   | Run.ConeAbsent => (NONE, []))
-            | (SOME _, NONE) => (NONE, ["coneskip"])
-            | _ => (NONE, [])
-        val _ = phases := map (fn name => (name, 1)) lookup @ !phases
+                     Run.ConeRecorded cone => (mark_cone_phase "conehit"; SOME cone)
+                   | Run.ConeStale => (mark_cone_phase "conestale"; NONE)
+                   | Run.ConeUnsettled => (mark_cone_phase "coneskip"; NONE)
+                   | Run.ConeAbsent => NONE)
+            | (SOME _, NONE) => (mark_cone_phase "coneskip"; NONE)
+            | _ => NONE
         (* The saved state starts loading once the source is in place: on a
            recorded cone, before the light hydrate's dependency walk. *)
         fun start_preload () =

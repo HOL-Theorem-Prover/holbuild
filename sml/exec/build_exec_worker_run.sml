@@ -247,14 +247,14 @@ fun cone_generation cache =
 fun parse_cone_record text : {generation : string, cone : cone_cutoff} option =
   case KV.lines text of
       header :: recorded :: output :: skips =>
-        let val skipped = map (KV.value "skip") skips
-        in
-          case (KV.value "generation" recorded, KV.value "deps-output" output) of
-              (SOME generation, SOME key) =>
-                if header <> cone_record_header orelse List.exists (not o Option.isSome) skipped then NONE
-                else SOME {generation = generation, cone = {deps_output_key = key, skipped = map valOf skipped}}
-            | _ => NONE
-        end
+        (case (KV.value "generation" recorded, KV.value "deps-output" output) of
+             (SOME generation, SOME key) =>
+               let val skipped = KV.values "skip" skips
+               in
+                 if header <> cone_record_header orelse length skipped <> length skips then NONE
+                 else SOME {generation = generation, cone = {deps_output_key = key, skipped = skipped}}
+               end
+           | _ => NONE)
     | _ => NONE
 
 (* A record a generation bump left behind is stale; one read while the
