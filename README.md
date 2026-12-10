@@ -378,6 +378,14 @@ and `--detach`, a target that is not pure and a target outside the proof scope, 
 The switch is off by default and in no cache key; a build without it prints no
 handle and saves no extra state.
 
+A marked build of one theory also keeps the checkout's inputs in
+`.holbuild/resubmit/` when it reaches a verdict, including a proof failure.
+Install the standalone Python module with `pip install ./python`. Its
+`holbuild_checkout.validate_checkout` function checks the record against the
+same build invocation and the current checkout without starting a process.
+It returns no record when the inputs cannot be verified. The build or probe
+request still needs to check the edited script's own dependency declarations.
+
 Keep-going applies within a resolved build plan. Setup or dependency-planning
 errors still stop the command. A theory that generates SML sources must finish
 before those sources and their consumers can be planned: if that preliminary
