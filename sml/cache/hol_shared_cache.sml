@@ -69,9 +69,12 @@ fun command_output_using run_command command =
 fun command_output command =
   command_output_using HolbuildProcessGroup.run_shell_output command
 
+fun run_in_dir_succeeded run_command dir command =
+  OS.Process.isSuccess (run_command ("cd " ^ quote dir ^ " && " ^ command))
+
 fun run_in_dir run_command dir command =
-  let val status = run_command ("cd " ^ quote dir ^ " && " ^ command)
-  in if OS.Process.isSuccess status then () else die ("HOL build command failed in " ^ dir ^ ": " ^ command) end
+  if run_in_dir_succeeded run_command dir command then ()
+  else die ("HOL build command failed in " ^ dir ^ ": " ^ command)
 
 fun trim text =
   let
@@ -590,6 +593,9 @@ fun build_entry jobs req k =
     val hol = holdir_for_key k
     val material = key_material req
     val run_command = run_mutation k
+    val display_url = HolbuildRemoteCacheConfig.node_identity (#git req)
+    val has_userinfo = display_url <> #git req
+    fun git_failure operation = "could not " ^ operation ^ " HOL " ^ #rev req ^ " from " ^ display_url
     (* -j only sets bin/build's concurrency; it stays out of the key. *)
     val jobs_arg = case jobs of NONE => "" | SOME n => "-j " ^ Int.toString n ^ " "
     (* A clone brings in only branches and tags; a pinned commit on neither
@@ -603,8 +609,8 @@ fun build_entry jobs req k =
         fun git args =
           let val result = run args
           in
-            if HolbuildSpawn.succeeded result then trim (#output result)
-            else die ("could not fetch HOL " ^ #rev req ^ " from " ^ #git req ^ ":\n" ^ #output result)
+            if HolbuildSpawn.succeeded result then #output result
+            else die (git_failure "fetch" ^ (if has_userinfo then "" else ":\n" ^ #output result))
           end
       in
         ignore (git ["clone", "--quiet", "--no-checkout", "--no-hardlinks", "--no-recurse-submodules",
@@ -613,7 +619,7 @@ fun build_entry jobs req k =
         else ignore (git ["-C", hol, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
                           "--", "origin", #rev req]);
         ignore (git ["-C", hol, "checkout", "--quiet", "--detach", #rev req]);
-        if git ["-C", hol, "rev-parse", "--verify", "HEAD^{commit}"] = #rev req then ()
+        if trim (git ["-C", hol, "rev-parse", "--verify", "HEAD^{commit}"]) = #rev req then ()
         else die ("HOL checkout is not commit " ^ #rev req ^ ": " ^ hol);
         (* Later status checks run read-only and cannot refresh the index. *)
         ignore (git ["-C", hol, "update-index", "-q", "--refresh"])
@@ -624,12 +630,20 @@ fun build_entry jobs req k =
        ensure_dir final;
        if HolbuildActionSandbox.active () then hardened_fetch ()
        else
-         let val git = HolbuildOffline.git_command ()
+         let
+           val git = HolbuildOffline.git_command ()
+           fun run_git dir operation args =
+             let val command = git ^ " " ^ operation ^ " " ^ args
+             in
+               if not has_userinfo then run_in_dir run_command dir command
+               else if run_in_dir_succeeded run_command dir (command ^ " >/dev/null 2>&1") then ()
+               else die (git_failure operation)
+             end
          in
-           run_in_dir run_command final (git ^ " clone " ^ quote (#git req) ^ " " ^ quote hol);
+           run_git final "clone" (quote (#git req) ^ " " ^ quote hol);
            if HolbuildSpawn.succeeded (HolbuildOffline.git_run ["-C", hol, "cat-file", "-e", rev_commit]) then ()
-           else run_in_dir run_command hol (git ^ " fetch origin " ^ quote (#rev req));
-           run_in_dir run_command hol (git ^ " checkout --detach " ^ quote (#rev req))
+           else run_git hol "fetch" ("origin " ^ quote (#rev req));
+           run_git hol "checkout" ("--detach " ^ quote (#rev req))
          end)
     (* Under exec-action the build writes only its tree and never sees the
        repository: .git waits beside it, and whatever the build put in its

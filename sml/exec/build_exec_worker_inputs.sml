@@ -97,10 +97,11 @@ fun spec_key_value text =
       SOME field => field
     | NONE => reject_spec ("malformed spec line: " ^ text)
 
-fun spec_toolchain line (git, rev, kernel) =
-  case (spec_key_value git, spec_key_value rev, spec_key_value kernel) of
-      (("git", g), ("rev", r), ("kernel", k)) => {git = g, rev = r, kernel = k}
-    | _ => reject_spec ("malformed toolchain line: " ^ line)
+fun spec_toolchain [git, rev, kernel] =
+      (case (KV.value "git" git, KV.value "rev" rev, KV.value "kernel" kernel) of
+           (SOME g, SOME r, SOME k) => {git = g, rev = r, kernel = k}
+         | _ => reject_spec "malformed toolchain line")
+  | spec_toolchain _ = reject_spec "malformed toolchain line"
 
 fun spec_load_order text (tier, package, dir) =
   let fun field "." = "" | field value = value
@@ -168,7 +169,7 @@ fun parse_action_spec bundle text : action_spec =
     fun line text =
       if dep_line text then inline_deps := true else
       case tokens text of
-          ["toolchain", git, rev, kernel] => toolchain := SOME (spec_toolchain text (git, rev, kernel))
+          "toolchain" :: fields => toolchain := SOME (spec_toolchain fields)
         | ["target", t] => target := SOME t
         | ["source", package, path, sha256, size] =>
             source := SOME (package, {path = path, sha256 = sha256, size = size})
