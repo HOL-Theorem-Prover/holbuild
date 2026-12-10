@@ -1196,9 +1196,9 @@ fun action_already_done known remote root (spec : action_spec) =
     val stem = Base.drop_suffix ".dat" data_path
     (* SOME fits once restored, NONE when the restore fails. *)
     fun restored () =
-      (restore_spec_theory remote root (spec_resolver (theory_spec_deps spec))
+      (ignore (restore_spec_theory remote root (spec_resolver (theory_spec_deps spec))
          {key = #input_key spec, subject = #package spec ^ ":" ^ #logical spec, stem = stem,
-          extra_outputs = SOME (#extra_outputs spec), requested_timeout = #tactic_timeout spec};
+          extra_outputs = SOME (#extra_outputs spec), requested_timeout = #tactic_timeout spec});
        SOME (spec_parent_hashes_match known root (theory_spec_deps spec) (Base.in_root root data_path)))
       handle e as HolbuildRemoteCache.Unavailable _ => raise e
            | _ => NONE

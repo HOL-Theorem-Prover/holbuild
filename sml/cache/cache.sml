@@ -264,7 +264,7 @@ fun action_modified action_dir =
   handle OS.SysErr _ => (SOME (FS.modTime action_dir) handle OS.SysErr _ => NONE)
 
 fun entry_exists path =
-  ((Posix.FileSys.lstat path; true)
+  ((ignore (Posix.FileSys.lstat path); true)
    handle e as OS.SysErr (_, SOME err) =>
             if err = Posix.Error.noent then false else raise e)
 
