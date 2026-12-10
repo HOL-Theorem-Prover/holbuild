@@ -50,6 +50,7 @@ class Server:
     protection_answering: Callable[[], None] | None = None  # runs before each protection answer, as a slow agent
     spec_reads: int = 0  # /cas/ requests
     peers: list[int] = field(default_factory=list)  # each request's client port, one per connection it came on
+    tunnels: dict[str, str | None] = field(default_factory=dict)
     keep_alive: bool = True  # whether answers leave the connection open
 
 
@@ -105,6 +106,10 @@ def server() -> Iterator[Server]:
             state.spec_reads += self.path.startswith("/cas/")
             spec = state.specs.get(self.path.removeprefix("/cas/"))
             self.reply(404) if spec is None else self.reply(200, spec)
+
+        def do_CONNECT(self) -> None:
+            state.tunnels[self.path] = self.headers.get("Proxy-Authorization")
+            self.reply(502)
 
         def do_POST(self) -> None:
             self.path = urlsplit(self.path).path

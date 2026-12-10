@@ -7,6 +7,7 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -15,6 +16,13 @@ from remote_exec.worker.lifecycle import Drain
 from remote_exec.worker.telemetry import HostTelemetry, Phases
 from worker_host import GIB, Host
 from worker_server import RECORD, SPEC, Server
+
+
+@pytest.fixture
+def proxy_server(server: Server, monkeypatch: pytest.MonkeyPatch) -> Server:
+    monkeypatch.setenv("http_proxy", server.url)
+    monkeypatch.setenv("no_proxy", "127.0.0.1:0")
+    return server
 
 
 def test_a_claim_that_finds_nothing_tells_whether_the_host_is_one_claims_fill_after_spot(server: Server) -> None:
@@ -76,9 +84,16 @@ def test_check_worker_claim_and_drain_have_typed_metadata(telemetry: tuple[HostT
     assert server.heartbeats[-1]["draining"] is True
 
 
-def test_coordinator_redirects_are_not_followed(server: Server, capsys: pytest.CaptureFixture[str]) -> None:
-    assert Coordinator(server.url + "/moved", "w").claim(["standard"], "w", 0, Phases()) == ClaimResult()
+@pytest.mark.parametrize("proxied", [False, True])
+def test_coordinator_redirects_are_not_followed(
+    proxy_server: Server, refused_url: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], proxied: bool,
+) -> None:
+    if not proxied:
+        monkeypatch.setenv("no_proxy", urlsplit(proxy_server.url).netloc)
+    url = refused_url if proxied else proxy_server.url
+    assert Coordinator(url + "/moved", "w").claim(["standard"], "w", 0, Phases()) == ClaimResult()
     assert "claim answered 303" in capsys.readouterr().err
+    assert len(proxy_server.peers) == 1
 
 
 def test_claims_and_heartbeats_carry_the_host_report(telemetry: tuple[HostTelemetry, Path], server: Server) -> None:
@@ -137,12 +152,18 @@ def test_reported_phases_start_again_once_the_coordinator_answered_the_claim(
     assert phases.take()["hol"] == kept
 
 
-def test_requests_share_one_kept_connection(server: Server) -> None:
-    coordinator = Coordinator(server.url, "w")
+@pytest.mark.parametrize("bypassed", [True, False])
+def test_a_port_specific_proxy_bypass_keeps_one_connection(
+    proxy_server: Server, monkeypatch: pytest.MonkeyPatch, bypassed: bool,
+) -> None:
+    if bypassed:
+        monkeypatch.setenv("no_proxy", urlsplit(proxy_server.url).netloc)
+    coordinator = Coordinator(proxy_server.url, "w")
     assert coordinator.claim(["standard"], "w", 0, Phases()).timed_out
     assert coordinator.heartbeat("t1")
     coordinator.report(["standard"], "w")
-    assert len(server.peers) == 3 and len(set(server.peers)) == 1
+    assert len(proxy_server.peers) == 3
+    assert len(set(proxy_server.peers)) == (1 if bypassed else 3)
 
 
 @pytest.mark.parametrize("keep_alive", [False, True])
@@ -169,12 +190,19 @@ def test_a_kept_connection_takes_the_next_requests_timeout(server: Server) -> No
     coordinator = Coordinator(server.url, "w")
     assert coordinator.heartbeat("t1")
     held = server.hold_claim = threading.Event()
-    with contextlib.ExitStack() as cleanup:
-        cleanup.callback(held.set)
-        timer = threading.Timer(5.2, held.set)
-        cleanup.callback(timer.cancel)
-        timer.start()
+
+    def release_claim() -> None:
+        if server.claim_started.wait(5):
+            held.wait(5.2)
+        held.set()
+
+    timer = threading.Thread(target=release_claim)
+    timer.start()
+    try:
         assert coordinator.claim(["standard"], "w", 20, Phases()).timed_out
+    finally:
+        held.set()
+        timer.join()
     assert len(set(server.peers)) == 1
 
 
@@ -194,28 +222,27 @@ def test_a_drained_claim_closes_its_connection(server: Server) -> None:
 
 @pytest.mark.parametrize(("proxied", "keep_alive"), [(False, True), (False, False), (True, False)])
 def test_a_claim_times_out_reading_its_body_after_the_headers_arrive(
-    server: Server, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], proxied: bool, keep_alive: bool,
+    proxy_server: Server, refused_url: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    proxied: bool, keep_alive: bool,
 ) -> None:
-    server.keep_alive = keep_alive
-    if proxied:
-        monkeypatch.delenv("NO_PROXY", raising=False)
-        monkeypatch.setenv("no_proxy", "")
-        monkeypatch.setenv("http_proxy", server.url)
-    coordinator = Coordinator("http://worker.test" if proxied else server.url, "w")
-    server.next_claim = Claim(attempt_token="t1", spec_sha256=SPEC, input_key="6" * 64, theory="pkg:A", lease_s=3)
-    held = server.hold_body = threading.Event()
+    proxy_server.keep_alive = keep_alive
+    if not proxied:
+        monkeypatch.setenv("no_proxy", urlsplit(proxy_server.url).netloc)
+    coordinator = Coordinator(refused_url if proxied else proxy_server.url, "w")
+    proxy_server.next_claim = Claim(attempt_token="t1", spec_sha256=SPEC, input_key="6" * 64, theory="pkg:A", lease_s=3)
+    held = proxy_server.hold_body = threading.Event()
     try:
         assert coordinator.claim(["standard"], "w", 0, Phases()) == ClaimResult()
         assert "timed out" in capsys.readouterr().err
-        assert len(server.claims) == 1
+        assert len(proxy_server.claims) == 1
     finally:
         held.set()
 
 
-def test_no_proxy_bypasses_the_configured_proxy(
-    server: Server, refused_url: str, monkeypatch: pytest.MonkeyPatch,
+def test_an_https_claim_asks_the_proxy_for_an_authenticated_tunnel(
+    proxy_server: Server, refused_url: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("NO_PROXY", raising=False)
-    monkeypatch.setenv("http_proxy", refused_url)
-    monkeypatch.setenv("no_proxy", "127.0.0.1")
-    assert Coordinator(server.url, "w").claim(["standard"], "w", 0, Phases()).timed_out
+    target = urlsplit(refused_url).netloc
+    monkeypatch.setenv("https_proxy", f"http://worker:test@{urlsplit(proxy_server.url).netloc}")
+    assert Coordinator(f"https://{target}", "w").claim(["standard"], "w", 0, Phases()) == ClaimResult()
+    assert proxy_server.tunnels == {target: "Basic d29ya2VyOnRlc3Q="}
