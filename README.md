@@ -26,7 +26,7 @@ values, structures, signatures, or functors with that prefix.
 
 The same holbuild executable supports the current HOL pin in `vendor/hol/REV`
 and the legacy compatibility floor recorded in `tests/HOL_LEGACY_TACTICS_REV`
-(`e395eb6e69054ff6f7cef9d1107fd1a04dd5848f`). CI covers those two revisions;
+(`d456022724bd61e57303339e998313b6580c592d`). CI covers those two revisions;
 this is not a guarantee for every intervening or future HOL commit.
 Theory-module loading is also checked against the HOL revision in
 `tests/HOL_THEORY_MODULES_REV`, which includes the optional loader API; the
@@ -2606,10 +2606,10 @@ the build restores those theories from the local cache, or from the remote cache
 whatever is not there yet. The coordinator's credentials go
 in a curl config file named by `HOLBUILD_REMOTE_EXEC_CURL_CONFIG`, such as
 `header = "Authorization: Bearer <token>"`, so they stay off the command line.
-holbuild submits and follows the batch through libcurl when it talks to the
-remote cache through libcurl (above); otherwise, or when this file holds
-anything but `header` lines or names a header file (`header = "@path"`), it
-runs the `curl` command instead, which reads the whole file.
+holbuild submits, follows and cancels the batch through libcurl when the
+remote cache uses libcurl and the config contains only inline `header` lines.
+Other configurations use the `curl` command, which reads the whole file.
+Cancellation also uses the `curl` command if all libcurl request slots are busy.
 
 If a local cache entry has a weaker tactic-timeout contract than requested,
 restore refreshes it from the remote cache once. This picks up a stronger

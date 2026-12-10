@@ -25,12 +25,14 @@ write_simple_project "$project" recovered-theorem-blocks
 # Holdep reads the unclosed block differently, so the script names the modules
 # the closed one mentions itself: both then have the same dependencies, and the
 # same failed-prefix checkpoint key.
+context=
+if [[ -f "$HOLDIR/sigobj/Context.ui" ]]; then context=' Context'; fi
 write_source() {
   cat > "$project/src/AScript.sml" <<SML
 Theory A
 Ancestors list
 
-local open BasicProvers Context DB_dtype Q TypeBase boolTheory in end;
+local open BasicProvers$context DB_dtype Q TypeBase boolTheory in end;
 
 Theorem target:
   T /\\ T

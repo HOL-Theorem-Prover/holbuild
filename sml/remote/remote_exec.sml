@@ -5,10 +5,11 @@ struct
    `action-spec --upload` prints it, and follows the batch's events until it
    finishes.  A curl config file named by HOLBUILD_REMOTE_EXEC_CURL_CONFIG
    supplies the coordinator's credentials (an `Authorization: Bearer`
-   header), so they never appear on a command line.  A batch is submitted
-   and followed through the remote cache's libcurl client when it is loaded
-   and the config holds only headers; otherwise, and for every other request,
-   through the curl command.  See README, "Building on remote workers". *)
+   header), so they never appear on a command line.  A batch is submitted,
+   followed and cancelled through the remote cache's libcurl client when it
+   is loaded and the config holds only headers. Other requests use the curl
+   command, as does cancellation while the libcurl pool is full.
+   See README, "Building on remote workers". *)
 
 (* A step that yields text (a batch, a batch id) or says why it couldn't,
    with the coordinator's HTTP status when it answered one. *)
@@ -87,7 +88,7 @@ fun libcurl_headers () =
    output, a transport error, as the curl command prints it, ending the last.
    BODY, if any, is POSTed.  Returns the HTTP status, 0 when no answer
    came. *)
-fun libcurl_lines headers {url, body, max_time} on_line =
+fun libcurl_lines admission headers {url, body, max_time} on_line =
   let
     val partial = ref ""
     fun on_data text =
@@ -99,13 +100,22 @@ fun libcurl_lines headers {url, body, max_time} on_line =
         lines (String.fields (fn c => c = #"\n") (!partial ^ text))
       end
     val {status, failure} =
-      HolbuildHttp.stream {url = url, headers = headers, body = body, connect_timeout = connect_timeout_seconds,
-                           max_time = max_time, on_data = on_data}
+      HolbuildHttp.stream admission
+        {url = url, headers = headers, body = body, connect_timeout = connect_timeout_seconds,
+         max_time = max_time, on_data = on_data}
       handle HolbuildHttp.Error message => {status = 0, failure = SOME message}
     val last = !partial ^ Option.getOpt (failure, "")
   in
     if last = "" then () else on_line last;
     status
+  end
+
+fun libcurl_response admission headers request =
+  let
+    val lines = ref []
+    val status = libcurl_lines admission headers request (fn line => lines := line :: !lines)
+  in
+    (String.tokens (fn c => c = #"\n") (String.concat (rev (!lines))), status)
   end
 
 fun endpoint base path =
@@ -215,15 +225,8 @@ fun submit_with_query wait_unreachable url params maxheap checkout probe batch_t
     fun send () =
       case libcurl_headers () of
           SOME headers =>
-            let
-              val lines = ref []
-              val status =
-                libcurl_lines (headers @ request_headers)
-                  {url = target, body = SOME batch_text, max_time = SOME request_max_time_seconds}
-                  (fn line => lines := line :: !lines)
-            in
-              (String.tokens (fn c => c = #"\n") (String.concat (rev (!lines))), status)
-            end
+            libcurl_response HolbuildHttp.WaitForSlot (headers @ request_headers)
+              {url = target, body = SOME batch_text, max_time = SOME request_max_time_seconds}
         | NONE =>
             split_status (#output (HolbuildSpawn.run
               {program = "curl",
@@ -490,7 +493,7 @@ fun follow url batch_id (on_change : string * string * string option * string op
         val (lines, status) =
           case libcurl_headers () of
               SOME headers =>
-                let val status = libcurl_lines headers {url = events, body = NONE, max_time = NONE}
+                let val status = libcurl_lines HolbuildHttp.WaitForSlot headers {url = events, body = NONE, max_time = NONE}
                                    (on_line outcome changed others)
                 in (String.tokens (fn c => c = #"\n") (String.concat (rev (!others))), status) end
             | NONE =>
@@ -564,14 +567,26 @@ fun follow url batch_id (on_change : string * string * string option * string op
 fun cancel_within max_time_seconds url batch_id =
   let
     val _ = HolbuildOffline.require_online "cancel a remote batch"
-    val result =
-      HolbuildSpawn.run
-        {program = "curl",
-         args = curl_args (endpoint url ("/v1/batches/" ^ batch_id ^ "/cancel"))
-                  ["--max-time", Int.toString max_time_seconds, "-X", "POST",
-                   "-w", "\n%{http_code}"],
-         stderr = HolbuildSpawn.Merge}
-    val (lines, status) = split_status (#output result)
+    val target = endpoint url ("/v1/batches/" ^ batch_id ^ "/cancel")
+    fun curl_cancel () =
+      let
+        (* Keep curl alive if the process group is interrupted during cancellation. *)
+        val {output, ...} =
+          HolbuildSpawn.run_with_blocked_signals [Posix.Signal.int, Posix.Signal.term]
+            {program = "curl",
+             args = curl_args target
+               ["--max-time", Int.toString max_time_seconds, "-X", "POST", "-w", "\n%{http_code}"],
+             stderr = HolbuildSpawn.Merge}
+      in
+        split_status output
+      end
+    val (lines, status) =
+      case libcurl_headers () of
+          SOME headers =>
+            (libcurl_response HolbuildHttp.NoWait headers
+               {url = target, body = SOME "", max_time = SOME max_time_seconds}
+             handle HolbuildHttp.PoolBusy => curl_cancel ())
+        | NONE => curl_cancel ()
   in
     if status >= 200 andalso status < 300 then
       json_string_field "state" (String.concatWith "\n" lines) = SOME "cancelled"

@@ -517,12 +517,13 @@ expect_exec_action input-back 1 "status=failed" "failure=proof"
 # changed the host's manifest generation, before or after it replaced the
 # file; a check walking meanwhile records nothing.  So does a fleet worker
 # running an older release on the cache, and a record the install
-# contradicts.
+# contradicts.  The phases say when a record was stale or skipped, and how
+# many generation bumps the action made.
 export HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0
 write_toml
 coned() {
   local got
-  got=$(exec_action_phases "$1" | sed -n 's/^cone\(hit\|write\):1$/\1/p' | paste -sd,)
+  got=$(exec_action_phases "$1" | sed -n 's/^cone\(hit\|write\|stale\|skip\):1$/\1/p' | paste -sd,)
   [[ "$got" == "$2" ]] ||
     { echo "worker $1 cone record: '$got', wanted '$2'" >&2; cat "$tmpdir/$1.result" "$tmpdir/$1.log" >&2; exit 1; }
 }
@@ -591,7 +592,7 @@ release_writer() {
   rm -rf "$tmpdir/cone.pause"
   worker_status=$(cat "$tmpdir/$1.status")
   expect_exec_action "$1" 1 "status=failed" "failure=proof"
-  coned "$1" ""
+  coned "$1" stale,skip
 }
 
 # A passing check installs the dependencies, whose manifests the worker
@@ -603,7 +604,7 @@ coned cone-install ""
 cone_check cone-walk write
 cone_check cone-hit hit
 replace_c
-cone_check cone-replaced write
+cone_check cone-replaced stale,write
 cone_check cone-hit-again hit
 
 # Killed after the generation changed: a check that walked before records
@@ -612,7 +613,7 @@ pause_writer cone-in-flight
 replace_c HOLBUILD_TEST_MANIFEST_BUMPED_GATE
 kill_replace
 release_writer cone-in-flight
-cone_check cone-after-bump write
+cone_check cone-after-bump stale,write
 
 # Killed after it replaced the file: a check that walked before records
 # nothing, and a check while the lock is held neither reads nor writes one.
@@ -621,9 +622,9 @@ replace_c HOLBUILD_TEST_MANIFEST_MUTATED_GATE
 kill_replace
 release_writer cone-in-flight-mutated
 replace_c HOLBUILD_TEST_MANIFEST_MUTATED_GATE
-cone_check cone-held ""
+cone_check cone-held skip
 kill_replace
-cone_check cone-after-mutation write
+cone_check cone-after-mutation stale,write
 cone_check cone-settled hit
 
 # While an older release runs, the fleet worker holds the legacy lock
@@ -635,7 +636,7 @@ open(sys.argv[2], "w").close()
 time.sleep(600)' "$worker_cache/action-locks/legacy-manifests.lock" "$tmpdir/legacy.held" &
 legacy_pid=$!
 wait_for_exec_action_marker "$tmpdir/legacy.held" "$legacy_pid"
-cone_check cone-legacy ""
+cone_check cone-legacy skip
 kill "$legacy_pid"; wait "$legacy_pid" || true; legacy_pid=""
 cone_check cone-after-legacy hit
 
@@ -652,6 +653,10 @@ expect_exec_action cone-contradicted 3 "status=failed" "failure=internal"
 coned cone-contradicted hit
 [[ ! -e "$record" ]] || { echo "the contradicted cone record survived" >&2; exit 1; }
 [[ $(generation) != "$before" ]] || { echo "the contradicted record's generation survived" >&2; exit 1; }
+exec_action_phases cone-contradicted | grep -qx 'manifestbumps:[1-9][0-9]*' ||
+  { echo "the contradicted record's bump wasn't counted" >&2; exit 1; }
+grep -q 'exec-action after the result (ms): .* manifestbumps=[1-9]' "$tmpdir/cone-contradicted.log" ||
+  { echo "the contradicted record's bump wasn't in the after-result line" >&2; exit 1; }
 run_spec cone-retried keep
 expect_exec_action cone-retried 0 "status=built"
 coned cone-retried write
@@ -685,7 +690,7 @@ locks=$worker_cache/action-locks
 rm "$locks/manifests.generation"
 mv "$locks/manifests.lock" "$tmpdir/manifests.lock"
 mkdir "$locks/manifests.lock"
-cone_check cone-no-generation ""
+cone_check cone-no-generation skip
 rmdir "$locks/manifests.lock"
 mv "$tmpdir/manifests.lock" "$locks/manifests.lock"
 cone_check cone-generation-started write

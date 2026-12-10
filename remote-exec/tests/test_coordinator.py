@@ -1885,14 +1885,16 @@ async def test_a_lease_passes_its_wake_to_a_tail_host_the_line_takes_in_with_it_
     await submit(http, ["x"])
     assert await coordinator.claim(burst, "a1", host_id="host-a") is not None
     tail = asyncio.create_task(coordinator.claim(burst, "b0", 30, host_id="host-b"))
-    while not coordinator.claim_waiters:
-        await asyncio.sleep(0.01)
+    await wait_until(lambda: bool(coordinator.claim_waiters), timeout=5)
+    (waiter,) = coordinator.claim_waiters
     with monkeypatch.context() as patch:
-        patch.setattr(coordinator, "_wake_claim", lambda *args, **kwargs: None)
+        patch.setattr(coordinator, "_wake_claim", lambda *args, **kwargs: False)
         await submit(http, ["a", "b"])
-    if counted:
-        await coordinator.queue()
+        if counted:
+            await coordinator.queue()
+    assert waiter in coordinator.claim_waiters and not waiter.wake.done()
     assert await coordinator.claim(burst, "a0", host_id="host-a") is not None
+    assert waiter.wake.done() and waiter.wake.result() is not None
     assert await asyncio.wait_for(tail, 5) is not None
 
 
@@ -3079,6 +3081,8 @@ async def test_a_retry_after_two_like_out_of_store_failures_is_only_logged_as_on
 async def test_a_memory_attempt_is_logged_with_its_host_and_its_retry_with_how_it_came_out(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, caplog: pytest.LogCaptureFixture
 ) -> None:
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
     caplog.set_level(logging.INFO, logger="uvicorn.memory")
     batch_id = await submit(http, ["a", "b"])
     host = {
@@ -5157,14 +5161,34 @@ async def test_concurrent_claims_sharing_a_ranking_take_the_last_cap_slot_once(
     coordinator.settings.claim_ranking_seconds = 3600
     await submit(http, ["n1", "n2"])
     await submit(http, ["p1", "p2"], priority="1")
-    ranking = await coordinator._current_ranking(("standard",))
-    async with coordinator.engine.begin() as first, coordinator.engine.begin() as second:
-        # The first claim awaits its lock while the second picks from the same ranking.
-        ctx = ClaimCtx("")
-        claimed = await asyncio.gather(
-            coordinator._claim_build(first, ranking, ctx), coordinator._claim_build(second, ranking, ctx)
-        )
-        assert sorted(c.theory for c, *_ in claimed if c is not None) == ["pkg:n1", "pkg:p1"]
+    await coordinator._current_ranking(("standard",))
+    claimed = await asyncio.gather(
+        coordinator.claim(["standard"], "first"), coordinator.claim(["standard"], "second")
+    )
+    assert sorted(c.theory for c in claimed if c is not None) == ["pkg:n1", "pkg:p1"]
+
+
+async def test_failed_claim_checkout_does_not_consume_a_priority_slot(
+    http: httpx.AsyncClient, coordinator: Coordinator,
+) -> None:
+    coordinator.settings.priority_cap = 1
+    coordinator.settings.claim_ranking_seconds = 3600
+    coordinator.settings.run_slots = 0
+    await submit(http, ["normal"])
+    await submit(http, ["urgent"], priority=1)
+
+    async def disconnected() -> bool:
+        return True
+
+    assert await coordinator.claim(["standard"], "disconnected", disconnected=disconnected) is None
+
+    def fail_checkout(*_args: object) -> None:
+        raise sa.exc.TimeoutError("test pool checkout")
+
+    with sql_listener(coordinator.engine.sync_engine, "checkout", fail_checkout):
+        with pytest.raises(sa.exc.TimeoutError, match="test pool checkout"):
+            await coordinator.claim(["standard"], "timed-out")
+    await claim_named(http, "urgent")
 
 
 async def test_priority_work_takes_every_slot_when_no_priority_zero_build_is_ready(

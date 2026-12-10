@@ -7,25 +7,48 @@ import sys
 import time
 from collections import defaultdict
 from contextlib import AsyncExitStack
+from dataclasses import dataclass
 from pathlib import Path
 
+import asyncpg
 import httpx
+import pytest
 import sqlalchemy as sa
 import uvicorn
+from pydantic import TypeAdapter
 
+from remote_exec import coordinator as coordinator_module
 from remote_exec.app import ReportRequest, create_app
-from remote_exec.coordinator import Coordinator
-from helpers import CLIENT, WORKER, FakeCache, ac_key, input_key, make_settings, post_claim, result, submit, submit_as
+from remote_exec.coordinator import Coordinator, sql
+from helpers import (
+    CLIENT, WORKER, FakeCache, ac_key, batch_text, complete, input_key, make_settings, post_claim, result,
+    sql_listener, submit, submit_as, submit_text, wait_until,
+)
 
 
-async def test_400_claimers_keep_http_live(coordinator: Coordinator) -> None:
+CHECK_HOSTS = 20
+CHECKS_PER_HOST = 8
+IDLE_ORDINARY_WORKERS = 96
+CHECK_RECHECK_SECONDS = 0.5
+
+
+@dataclass(frozen=True)
+class CheckLoad:
+    waiters: int
+    ordinary_waiters: int
+    checkouts: int
+    held: bool
+
+
+@pytest.mark.parametrize("check_workers", [False, True], ids=["400-ordinary", "160-check"])
+async def test_claimers_keep_http_live(coordinator: Coordinator, check_workers: bool) -> None:
     # A timeout on the server loop cannot interrupt a non-yielding completed-task retry.
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("REMOTE_EXEC_", "HOLBUILD_REMOTE_CACHE_"))}
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
     process = await asyncio.create_subprocess_exec(
         sys.executable, str(Path(__file__).resolve()),
-        coordinator.engine.url.render_as_string(hide_password=False), env=env,
+        coordinator.engine.url.render_as_string(hide_password=False), str(int(check_workers)), env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
     )
     communicating = None
@@ -38,16 +61,17 @@ async def test_400_claimers_keep_http_live(coordinator: Coordinator) -> None:
             assert address.startswith("http://127.0.0.1:"), address
             limits = httpx.Limits(max_connections=490, max_keepalive_connections=490)
             async with httpx.AsyncClient(base_url=address, limits=limits, timeout=4, trust_env=False) as http:
-                await herd(http)
+                await (check_worker_herd if check_workers else herd)(http)
     finally:
         if process.returncode is None:
             process.kill()
         output, _ = await communicating if communicating else await process.communicate()
         print(output.decode(), end="")
-    assert b"400 HTTP waiters" in output and b"completed stale ranking installed" in output, output.decode()
+    if not check_workers:
+        assert b"400 HTTP waiters" in output and b"completed stale ranking installed" in output, output.decode()
 
 
-async def serve(url: str) -> None:
+async def serve(url: str, *, check_workers: bool) -> None:
     """Serve the normal coordinator pool independently of the HTTP load generator."""
     settings = make_settings(url, cache_url="http://cache.test")
     coordinator = Coordinator.from_settings(settings)
@@ -61,11 +85,46 @@ async def serve(url: str) -> None:
             await conn.execute(sa.text("SELECT 1"))
     async with coordinator.engine.begin() as conn:
         hints = sa.table("peak_hints", *(sa.column(name) for name in ("package", "theory", "profile", "peak_rss_mb")))
-        await conn.execute(hints.insert().values(
-            package="pkg", theory="at-base-next", profile="default", peak_rss_mb=settings.standard_tier_mb + 1,
-        ))
+        await conn.execute(hints.insert(), [
+            {"package": "pkg", "theory": theory, "profile": "default", "peak_rss_mb": settings.standard_tier_mb + 1}
+            for theory in ("at-base-next", "held-high")
+        ])
     app = create_app(coordinator, settings)
     full_host_waits: list[asyncio.Future] = []
+
+    if check_workers:
+        coordinator_module.CLAIM_RECHECK_SECONDS = CHECK_RECHECK_SECONDS
+        checkouts = 0
+
+        @sa.event.listens_for(coordinator.engine.sync_engine, "checkout")
+        def checked_out(*_args: object) -> None:
+            nonlocal checkouts
+            checkouts += 1
+
+        def parked_check_wakes() -> set[asyncio.Future]:
+            return {waiter.wake for waiter in coordinator.claim_waiters if waiter.kind == "check"}
+
+        @app.get("/_test/check-load")
+        async def check_load() -> CheckLoad:
+            checks = len(parked_check_wakes())
+            return CheckLoad(
+                checks, len(coordinator.claim_waiters) - checks, checkouts,
+                any(route.hosts == frozenset({"foreign-saver"}) for route in coordinator.check_routes.values()),
+            )
+
+        @app.post("/_test/park-long-checks")
+        async def park_long_checks() -> None:
+            short_waits = parked_check_wakes()
+            coordinator_module.CLAIM_RECHECK_SECONDS = 60
+            while True:
+                waits = parked_check_wakes()
+                if len(waits) == CHECK_HOSTS * CHECKS_PER_HOST and waits.isdisjoint(short_waits):
+                    return
+                await asyncio.sleep(0.01)
+
+        @app.post("/_test/room-release")
+        async def room_release() -> int:
+            return await count_polls_across_room_release(coordinator)
 
     async def parked_base_wakes() -> list[asyncio.Future]:
         while True:
@@ -123,6 +182,194 @@ async def serve(url: str) -> None:
 
 def host_report(host: str) -> dict:
     return {"id": host, "mem_available": 18 << 30, "memory_short": False, "disk_free": 100 << 30}
+
+
+async def count_polls_across_room_release(coordinator: Coordinator) -> int:
+    reading, resume = asyncio.Event(), asyncio.Event()
+    polls = 0
+
+    async def pause_read(_connection: asyncpg.Connection) -> None:
+        reading.set()
+        await resume.wait()
+
+    def after_read(
+        conn: sa.engine.Connection, _cursor: sa.engine.interfaces.DBAPICursor, _statement: str,
+        _parameters: sa.engine.interfaces._DBAPIAnyExecuteParams, context: sa.engine.ExecutionContext,
+        _executemany: bool,
+    ) -> None:
+        nonlocal polls
+        if (
+            context.compiled is not None and context.compiled.statement is sql.CLAIM_CANDIDATES
+            and context.compiled_parameters[0]["tiers"] == ["high"]
+        ):
+            polls += 1
+            if polls == 1:
+                conn.connection.dbapi_connection.run_async(pause_read)
+
+    recheck, ttl = coordinator_module.CLAIM_RECHECK_SECONDS, coordinator.settings.claim_ranking_seconds
+    coordinator_module.CLAIM_RECHECK_SECONDS = 60
+    coordinator.settings.claim_ranking_seconds = 0  # One high ranking read per eligible poll.
+    coordinator.report_worker("foreign-saver", "room-observer", ["high"])
+    try:
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            local = group.create_task(coordinator.claim(["standard"], "room-waiter", 30, host_id="checks-0"))
+            await wait_until(lambda: any(w.worker == "room-waiter" for w in coordinator.claim_waiters), 2)
+            vacancy = next(w.wake for w in coordinator.claim_waiters if w.worker == "room-waiter")
+            with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", after_read):
+                peer = group.create_task(coordinator.claim(["high"], "room-observer", 30, host_id="foreign-saver"))
+                await reading.wait()
+                coordinator.report_worker("checks-0", "ordinary", ["standard"], idle=True)
+                assert vacancy.done()
+                resume.set()
+                await wait_until(lambda: any(w.worker == "room-observer" for w in coordinator.claim_waiters), 2)
+                peer.cancel()
+            local.cancel()
+    finally:
+        coordinator_module.CLAIM_RECHECK_SECONDS = recheck
+        coordinator.settings.claim_ranking_seconds = ttl
+    return polls
+
+
+async def check_worker_herd(http: httpx.AsyncClient) -> None:
+    """Keep parked checkers across shared ranking rechecks and ordinary releases."""
+    for host in ("foreign-saver", "checks-0"):
+        await submit_as(http, f"seed-{host}", f"repeat-{host}")
+        source = await post_claim(http, {"tier": "standard", "worker": f"seeder-{host}", "host": host_report(host)})
+        assert source.status_code == 200, source.text
+        claimed = source.json()
+        assert claimed["theory"] == f"pkg:repeat-{host}", source.text
+        response = await complete(http, claimed["attempt_token"], result(
+            f"seed-{host}", "failed", "proof", publication="pending",
+        ))
+        assert response.status_code == 200, response.text
+        response = await http.post("/v1/work/report", headers=WORKER, json={
+            "tier": "standard", "worker": f"seeder-{host}", "idle": True, "host": host_report(host),
+        })
+        assert response.status_code == 204, response.text
+    response = await http.post("/v1/work/report", headers=WORKER, json={
+        "tier": "standard", "worker": "foreign-check", "kind": "check",
+        "host_workers": 32, "host": host_report("foreign-saver"),
+    })
+    assert response.status_code == 204, response.text
+    await submit_as(http, "foreign-repeat", "repeat-foreign-saver")
+
+    await submit(http, ["held-high"], probe="false")
+    response = await post_claim(http, {
+        "tier": "high", "worker": "high-saver", "host": host_report("foreign-saver"),
+    })
+    assert response.status_code == 200 and response.json()["theory"] == "pkg:held-high", response.text
+    response = await complete(http, response.json()["attempt_token"], result(
+        "held-high", "failed", "proof", publication="pending", publication_scope="deps", deps_key="a" * 64,
+    ))
+    assert response.status_code == 200, response.text
+    response = await http.post("/v1/work/report", headers=WORKER, json={
+        "tier": "high", "worker": "high-saver", "idle": True, "host": host_report("foreign-saver"),
+    })
+    assert response.status_code == 204, response.text
+
+    producer = host_report("checks-0")
+    response = await http.post("/v1/work/report", headers=WORKER, json={
+        "tier": "standard", "worker": "check-0-0", "kind": "check", "host_workers": 1, "host": producer,
+    })
+    assert response.status_code == 204, response.text
+    await submit(http, ["room-release"], probe="false")
+    response = await post_claim(http, {"tier": "standard", "worker": "ordinary", "host": producer})
+    assert response.status_code == 200 and response.json()["theory"] == "pkg:room-release", response.text
+    assert (await http.put(f"/_test/cache/{ac_key('room-release')}")).is_success
+    response = await complete(http, response.json()["attempt_token"], result("room-release", "built"))
+    assert response.status_code == 200, response.text
+    response = await http.post("/_test/room-release")
+    assert response.status_code == 200, response.text
+    room_release_polls = int(response.json())
+
+    # Keep burst hosts on the packing line while the high builds wait for their saver's upload.
+    high_builds = {f"held-{i}": "held-high" for i in range(IDLE_ORDINARY_WORKERS + 4)}
+    await submit_text(http, batch_text(list(high_builds), theories=high_builds), params={"probe": "false"})
+    assert (await http.get("/v1/queue", headers=CLIENT)).status_code == 200
+
+    read = TypeAdapter(CheckLoad)
+
+    async def load() -> CheckLoad:
+        response = await http.get("/_test/check-load")
+        assert response.status_code == 200, response.text
+        return read.validate_json(response.content)
+
+    async def check_worker(host: int, slot: int) -> httpx.Response:
+        response = await post_claim(http, {
+            "tier": "high", "also_claim": ["standard"], "kind": "check", "wait_s": 20,
+            "worker": f"check-{host}-{slot}", "host": host_report(f"checks-{host}"),
+            "host_workers": 1 if host == 0 else 32,
+        }, timeout=25)
+        assert response.status_code == 200, response.text
+        return response
+
+    async def idle_ordinary(index: int) -> None:
+        response = await post_claim(http, {
+            "tier": "high", "worker": f"idle-ordinary-{index}", "wait_s": 20, "ahead": bool(index % 2),
+            "host": host_report(f"checks-{index % CHECK_HOSTS}"),
+        }, timeout=25)
+        assert response.status_code == 204, response.text
+
+    async with asyncio.TaskGroup() as group:
+        before = await load()
+        workers = [
+            group.create_task(check_worker(host, slot))
+            for host in range(CHECK_HOSTS) for slot in range(CHECKS_PER_HOST)
+        ]
+        ordinary = [group.create_task(idle_ordinary(index)) for index in range(IDLE_ORDINARY_WORKERS)]
+        async with asyncio.timeout(10):
+            while (parked := await load()).waiters != len(workers) or parked.ordinary_waiters != len(ordinary):
+                await asyncio.sleep(0.01)
+            assert parked.held
+            started = time.monotonic()
+            queue_max = 0.0
+            claim_max = 0.0
+            complete_max = 0.0
+            for i in range(12):
+                name = f"ordinary-{i}"
+                await submit(http, [name], probe="false")
+                at = time.monotonic()
+                response = await post_claim(http, {
+                    "tier": "standard", "worker": "ordinary", "wait_s": 1, "host": producer,
+                })
+                claim_max = max(claim_max, time.monotonic() - at)
+                assert response.status_code == 200 and response.json()["theory"] == f"pkg:{name}", response.text
+                assert (await http.put(f"/_test/cache/{ac_key(name)}")).is_success
+                at = time.monotonic()
+                response = await complete(http, response.json()["attempt_token"], result(name, "built"))
+                complete_max = max(complete_max, time.monotonic() - at)
+                assert response.status_code == 200, response.text
+                response = await http.post("/v1/work/report", headers=WORKER, json={
+                    "tier": "standard", "worker": "ordinary", "idle": True, "host": producer,
+                })
+                assert response.status_code == 204, response.text
+                at = time.monotonic()
+                response = await http.get("/v1/queue", headers=CLIENT)
+                queue_max = max(queue_max, time.monotonic() - at)
+                assert response.status_code == 200, response.text
+                await asyncio.sleep(CHECK_RECHECK_SECONDS / 5)
+            assert time.monotonic() - started > 2 * CHECK_RECHECK_SECONDS
+            loaded = await load()
+            assert loaded.held
+            initial_checkouts = parked.checkouts - before.checkouts
+            load_checkouts = loaded.checkouts - parked.checkouts
+            print(f"mixed claims: initial checkouts={initial_checkouts}, under load={load_checkouts}, "
+                  f"claim={claim_max:.3f}s, complete={complete_max:.3f}s, queue={queue_max:.3f}s max, "
+                  f"unrelated polls across room release={room_release_polls}", flush=True)
+            assert load_checkouts < 250
+            assert initial_checkouts < 100
+            assert claim_max < 2, f"working claim took {claim_max:.3f}s"
+            assert max(complete_max, queue_max) < 2, f"complete={complete_max:.3f}s queue={queue_max:.3f}s"
+            assert room_release_polls == 1
+            response = await http.post("/_test/park-long-checks")
+            assert response.status_code == 200, response.text
+            target = await submit_as(http, "local-repeat", "repeat-checks-0")
+            done, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_COMPLETED, timeout=2)
+            assert len(done) == 1 and done <= set(workers[:CHECKS_PER_HOST])
+            leased = next(iter(done)).result().json()
+            assert leased["batch_id"] == str(target) and leased["last_host"]
+        for task in [*workers, *ordinary]:
+            task.cancel()
 
 
 async def herd(http: httpx.AsyncClient) -> None:
@@ -291,4 +538,4 @@ async def herd(http: httpx.AsyncClient) -> None:
 
 if __name__ == "__main__":
     uvicorn.Config("remote_exec.app:app").setup_event_loop()
-    asyncio.run(serve(sys.argv[1]))
+    asyncio.run(serve(sys.argv[1], check_workers=sys.argv[2] == "1"))

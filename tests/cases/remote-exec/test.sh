@@ -11,6 +11,8 @@ source "$SCRIPT_DIR/../../lib/exec_action.sh"
 # shellcheck source=../../lib/remote_exec.sh
 source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 
+bash "$SCRIPT_DIR/cancel-interrupt.sh" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}"
+
 # build --remote-exec against a stub coordinator whose "workers" run each
 # action with exec-action, sharing only the remote cache with the client.
 
