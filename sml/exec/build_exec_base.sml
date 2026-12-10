@@ -532,14 +532,15 @@ fun module_store tc =
    (write_missing_modules); the cache cap's sweep leaves that store alone. *)
 val module_store_writer_lock = "writer.lock"
 
-(* Older HOL installations lack some of what a child uses.  Compile [code]
-   only after checking that [name] has the optional [values]. *)
+fun structure_has name values =
+  "(case #lookupStruct PolyML.globalNameSpace " ^ HolbuildToolchain.sml_string name ^ " of " ^
+  "NONE => false | SOME found => " ^
+  "List.all (Option.isSome o #lookupVal (PolyML.NameSpace.Structures.contents found)) " ^
+  "[" ^ String.concatWith ", " (map HolbuildToolchain.sml_string values) ^ "])"
+
 fun if_structure_has name values code =
-  "val _ = case #lookupStruct PolyML.globalNameSpace " ^ HolbuildToolchain.sml_string name ^ " of " ^
-  "NONE => () | SOME found => " ^
-  "if List.all (Option.isSome o #lookupVal (PolyML.NameSpace.Structures.contents found)) " ^
-  "[" ^ String.concatWith ", " (map HolbuildToolchain.sml_string values) ^ "] then " ^
-  "CompilerSpecific.quietbind " ^ HolbuildToolchain.sml_string code ^ " else ();"
+  "val _ = if " ^ structure_has name values ^
+  " then CompilerSpecific.quietbind " ^ HolbuildToolchain.sml_string code ^ " else ();"
 
 (* The ids, in hex, of the modules HOL refused that the loader below
    couldn't release (unreleased_modules_line), which a deps heap saved
@@ -804,22 +805,28 @@ val script_start_file = "holbuild-script-start.sml"
 val generated_script_file = ".hol/holbuild-script.sml"
 
 fun write_theory_script_start path source_file =
-  (* QUse checks for parse errors after evaluating the translated declaration.
-     A recovered proof can run indefinitely before that check. *)
-  write_text path (String.concatWith "\n"
-    [phase_mark_line "holscriptstart",
-     "val _ = let",
-     "  val file = " ^ HolbuildToolchain.sml_string (Path.file source_file),
-     "  fun parse_error msg = (TextIO.print msg; OS.Process.exit OS.Process.failure)",
-     "  val input = HOLFileSys.openIn " ^ HolbuildToolchain.sml_string generated_script_file,
-     "  val {read, fileline, eof} = HOLSource.streamToReader {quietOpen = false, print = parse_error} file input",
-     "  fun line () = #line (fileline ()) + 1",
-     "in",
-     "  while not (eof ()) do (",
-     "    PolyML.compiler (read, [PolyML.Compiler.CPFileName file, PolyML.Compiler.CPLineNo line]) ();",
-     "    if !QUse.failOnError andalso QUse.hadError () then OS.Process.exit OS.Process.failure else ());",
-     "  HOLFileSys.closeIn input",
-     "end;", ""])
+  let
+    val script = HolbuildToolchain.sml_string generated_script_file
+    (* Exit in the reader before Poly/ML can evaluate a recovered proof. *)
+    val fail_fast = String.concatWith "\n"
+      ["val _ = let",
+       "  val file = " ^ HolbuildToolchain.sml_string (Path.file source_file),
+       "  fun parse_error msg = (TextIO.print msg; OS.Process.exit OS.Process.failure)",
+       "  val input = HOLFileSys.openIn " ^ script,
+       "  val {read, fileline, eof} = HOLSource.streamToReader {quietOpen = false, print = parse_error} file input",
+       "  fun line () = #line (fileline ()) + 1",
+       "in",
+       "  while not (eof ()) do (",
+       "    PolyML.compiler (read, [PolyML.Compiler.CPFileName file, PolyML.Compiler.CPLineNo line]) ();",
+       "    if !QUse.failOnError andalso QUse.hadError () then OS.Process.exit OS.Process.failure else ());",
+       "  HOLFileSys.closeIn input",
+       "end;"]
+  in
+    write_text path (phase_mark_line "holscriptstart" ^ "\n" ^
+      "val _ = if " ^ structure_has "QUse" ["failOnError"] ^
+      " then CompilerSpecific.quietbind " ^ HolbuildToolchain.sml_string fail_fast ^
+      " else QUse.use " ^ script ^ ";\n")
+  end
 
 (* The exporter marks when the script ended (holscriptend) and, unless
    CHECK_ONLY, when the theory was exported (holexportend).
