@@ -46,6 +46,7 @@ local
   val attr_setsigmask =
     buildCall2 (sym "posix_spawnattr_setsigmask", (cPointer, cPointer), cInt)
   val sigemptyset = buildCall1 (sym "sigemptyset", cPointer, cInt)
+  val sigaddset = buildCall2 (sym "sigaddset", (cPointer, cInt), cInt)
   val posix_spawnp =
     buildCall6 (sym "posix_spawnp",
                 (cStar cInt, cString, cPointer, cPointer, cPointer, cPointer), cInt)
@@ -94,7 +95,7 @@ local
 
 in
   (* Returns NONE when the program could not be started. *)
-  fun spawn {program, args, stderr} stdout_fd =
+  fun spawn blocked_signals {program, args, stderr} stdout_fd =
     with_memory opaque_size (fn actions =>
     with_memory opaque_size (fn attr =>
     with_memory opaque_size (fn sigset =>
@@ -115,9 +116,11 @@ in
                 | Discard =>
                     check "posix_spawn_file_actions_addopen"
                           (file_actions_addopen (actions, 2, "/dev/null", O_WRONLY, 0))
-            (* Poly/ML blocks every signal in ML threads and the mask survives
-               exec, so the child must get an empty one. *)
+            (* Replace Poly/ML's mask, which otherwise survives exec. *)
             val _ = check "sigemptyset" (sigemptyset sigset)
+            val _ = List.app (fn signal =>
+              check "sigaddset" (sigaddset (sigset, SysWord.toInt (Posix.Signal.toWord signal))))
+              blocked_signals
             val _ = check "posix_spawnattr_setsigmask" (attr_setsigmask (attr, sigset))
             val _ = check "posix_spawnattr_setflags" (attr_setflags (attr, POSIX_SPAWN_SETSIGMASK))
             val pid = ref 0
@@ -148,13 +151,13 @@ fun reap pid =
     | NONE => (ignore (Posix.Process.sleep (Time.fromMilliseconds 1)); reap pid)
 
 (* Starts the child with its stdout on a pipe; returns the pipe's read end. *)
-fun launch request =
+fun launch blocked_signals request =
   with_launch_lock (fn () =>
     let
       val {infd, outfd} = Posix.IO.pipe ()
       val _ = Posix.IO.setfd (infd, Posix.IO.FD.cloexec)
       val _ = Posix.IO.setfd (outfd, Posix.IO.FD.cloexec)
-      val pid = spawn request outfd
+      val pid = spawn blocked_signals request outfd
                 handle e => (Posix.IO.close infd; Posix.IO.close outfd; raise e)
     in
       Posix.IO.close outfd;
@@ -164,9 +167,9 @@ fun launch request =
 (* Runs program (searched in PATH) with args and returns its exit status and
    stdout.  A program that cannot be started reports exit status 127, as a
    shell would. *)
-fun run request : result =
+fun run_with_blocked_signals blocked_signals request : result =
   let
-    val (read_fd, pid) = launch request
+    val (read_fd, pid) = launch blocked_signals request
   in
     case pid of
         NONE => (Posix.IO.close read_fd; {status = Posix.Process.W_EXITSTATUS 0w127, output = ""})
@@ -175,11 +178,13 @@ fun run request : result =
           in {status = reap pid, output = output} end
   end
 
+val run = run_with_blocked_signals []
+
 (* Like run, but hands each line of stdout to on_line as it arrives, for a
    child that streams, and returns only the exit status. *)
 fun run_lines request on_line =
   let
-    val (read_fd, pid) = launch request
+    val (read_fd, pid) = launch [] request
   in
     case pid of
         NONE => (Posix.IO.close read_fd; Posix.Process.W_EXITSTATUS 0w127)
