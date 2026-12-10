@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator, Coroutine
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 import asyncpg
 import httpx
@@ -11,7 +12,7 @@ import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 from sqlalchemy.engine import Dialect, URL
-from sqlalchemy.pool import ConnectionPoolEntry
+from sqlalchemy.pool import AsyncAdaptedQueuePool, ConnectionPoolEntry
 
 from helpers import CLIENT, make_settings, post_claim, submit
 from remote_exec.app import create_app
@@ -147,7 +148,8 @@ async def test_scale_drops_silent_in_flight_socket_and_releases_lock(
             assert params["command_timeout"] > 60
             params["command_timeout"] = 0.3
 
-    sa.event.listen(coordinator.engine.sync_engine, "do_connect", shorten_driver_deadline, once=True)
+    if not cancel:
+        sa.event.listen(coordinator.engine.sync_engine, "do_connect", shorten_driver_deadline, once=True)
     await coordinator.scale()
     sa.event.listen(
         coordinator.engine.sync_engine,
@@ -158,18 +160,27 @@ async def test_scale_drops_silent_in_flight_socket_and_releases_lock(
     failed = proxy.start(coordinator.scale())
     async with asyncio.timeout(3):
         await proxy.dropped.wait()
+    pool = cast(AsyncAdaptedQueuePool, coordinator.engine.pool)
+    assert pool.checkedout() == 1
     if cancel:
         failed.cancel()
     with pytest.raises(asyncio.CancelledError if cancel else TimeoutError):
         await finishes(failed, 3)
+    assert pool.checkedout() == 0
     await finishes(proxy.start(coordinator.scale()), 3)
 
 
 async def test_blackholed_connect_releases_its_slot(database_proxy: ProxiedCoordinator) -> None:
     proxy, coordinator = database_proxy.proxy, database_proxy.coordinator
+    pool = cast(AsyncAdaptedQueuePool, coordinator.engine.pool)
     proxy.drop_new = True
+    failed = proxy.start(coordinator.scale())
+    async with asyncio.timeout(3):
+        await proxy.dropped.wait()
+    assert pool.checkedout() == 1
     with pytest.raises(TimeoutError):
-        await finishes(proxy.start(coordinator.scale()), 7)
+        await finishes(failed, 7)
+    assert pool.checkedout() == 0
     proxy.drop_new = False
     await finishes(proxy.start(coordinator.scale()), 3)
 
