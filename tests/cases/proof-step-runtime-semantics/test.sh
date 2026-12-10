@@ -23,8 +23,7 @@ Proof
   CONJ_TAC >> ACCEPT_TAC TRUTH
 QED
 
-(* Keep Q unopened: the shared-plan adapter must qualify the executable form
-   of this operand-only Rename leaf rather than relying on script opens. *)
+(* The grouped call uses the rename in scope in the script. *)
 Theorem rename_operand_leaf:
   !x:bool. x ==> x
 Proof

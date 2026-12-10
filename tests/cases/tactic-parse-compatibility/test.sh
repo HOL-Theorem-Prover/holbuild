@@ -64,14 +64,14 @@ fi
 mkdir -p "$tmpdir/old-hol/tools-poly/poly"
 cat > "$tmpdir/old-hol/tools-poly/poly/poly-init2.ML" <<'SML'
 structure Meta = struct
-  fun loaded () = []
+  fun loaded () = ["ProofStepPlan"]
   fun findMod _ = NONE
 end;
 SML
 if HOLBUILD_HOLDIR="$tmpdir/old-hol" HOLBUILD_ANALYSER_SRC="$HOLBUILD_ROOT/sml/analyser" \
   "${HOLBUILD_POLY:-poly}" --script "$HOLBUILD_ROOT/sml/analyser/holbuild-hol-analyser-script.sml" \
   > "$tmpdir/unsupported.log" 2>&1; then
-  echo "analyser accepted HOL without ProofStepPlan" >&2
+  echo "analyser accepted HOL without TacticLeafSource" >&2
   exit 1
 fi
-require_grep 'unsupported HOL revision: .*ProofStepPlan' "$tmpdir/unsupported.log"
+require_grep 'unsupported HOL revision: .*TacticLeafSource' "$tmpdir/unsupported.log"

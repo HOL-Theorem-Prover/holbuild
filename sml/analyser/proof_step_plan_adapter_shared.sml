@@ -124,43 +124,31 @@ and step_span step =
     | HolbuildProofIr.StepTry {start_pos, end_pos, ...} =>
         (start_pos, end_pos)
 
-(* TacticParse.printTacAsSML produces surface syntax, not necessarily
-   self-contained executable SML: some leaves assume the usual script opens,
-   and operand-only nodes have no whole-expression source span.  Prefer the
-   user's original source whenever it covers the complete leaf, and qualify
-   the entry points that must be synthesised.  This mirrors TacticWalker's
-   atomSrc strategy until HOL exposes the shared API requested in HOL#2069. *)
-fun printed source identity tactic =
-  case TacticParse.topSpan tactic of
-      SOME span => source_text source span
-    | NONE =>
-        (case TacticParse.printTacAsSML source tactic of
-             SOME text => "(" ^ text ^ ")"
-           | NONE => identity)
-
-fun leaf_program source ProofStepPlan.TacticLeaf tactic =
-      (case HolbuildTacticParseAdapter.view tactic of
-           HolbuildTacticParseAdapter.ByNode (quotation, Then []) =>
-             "BasicProvers.byA (" ^ source_text source quotation ^
-             ", Tactical.ALL_TAC)"
-         | HolbuildTacticParseAdapter.SufficesByNode (quotation, Then []) =>
-             "bossLib.qsuff_tac " ^ source_text source quotation
-         | _ => (case tactic of
-           MapEvery (function, [argument]) =>
-             "(" ^ source_text source function ^ ") (" ^
-             source_text source (required_span "mapped argument" argument) ^ ")"
-         | Subgoal quotation =>
-             "BasicProvers.subgoal " ^ source_text source quotation
-         | Rename patterns =>
-             "Q.RENAME_TAC " ^ source_text source patterns
-         | _ => printed source "Tactical.ALL_TAC" tactic))
-  | leaf_program source ProofStepPlan.ListTacticLeaf tactic =
-      (case tactic of
-           LSelectGoal patterns =>
-             "Q.SELECT_GOAL_LT " ^ source_text source patterns
-         | LSelectGoals patterns =>
-             "Q.SELECT_GOALS_LT " ^ source_text source patterns
-         | _ => printed source "Tactical.ALL_LT" tactic)
+fun leaf_program source kind tactic =
+  let
+    fun upstream () =
+      case TacticLeafSource.leafSource source tactic of
+          SOME code => TacticLeafSource.sourceText code
+        | NONE =>
+            case kind of
+                ProofStepPlan.TacticLeaf => "Tactical.ALL_TAC"
+              | ProofStepPlan.ListTacticLeaf => "Tactical.ALL_LT"
+    fun binds_tactic_name (Group (_, _, inner)) = binds_tactic_name inner
+      | binds_tactic_name (Subgoal _) = true
+      | binds_tactic_name (Rename _) = true
+      | binds_tactic_name _ = false
+  in
+    case tactic of
+        (* MapEvery does not retain the operator spelling. Reprinting it as
+           MAP_EVERY can pick up a different binding from map_every. *)
+        MapEvery (function, [argument]) =>
+          "(" ^ source_text source function ^ ") (" ^
+          source_text source (required_span "mapped argument" argument) ^ ")"
+      | Group (_, span, inner) =>
+          (* Complete calls can name script-local tactics. *)
+          if binds_tactic_name inner then source_text source span else upstream ()
+      | _ => upstream ()
+  end
 
 fun leaf_label source tactic =
   case HolbuildTacticParseAdapter.view tactic of

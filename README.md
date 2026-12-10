@@ -24,9 +24,9 @@ values, structures, signatures, or functors with that prefix.
 
 ### HOL revision compatibility
 
-holbuild requires HOL with the `ProofStepPlan` API. CI tests the HOL revision
-in `vendor/hol/REV` with `.dat` loading and the revision in
-`tests/HOL_THEORY_MODULES_REV` with theory-module loading.
+holbuild requires HOL with the `TacticLeafSource` API, introduced on HOL develop
+in `c7d840174241`. CI tests the HOL revisions in `vendor/hol/REV` and
+`tests/HOL_THEORY_MODULES_REV`.
 
 The analyser selects a tactic parser adapter based on the installed
 `TacticParse` API. It supports the constructor shapes before and after HOL

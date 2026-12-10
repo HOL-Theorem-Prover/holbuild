@@ -30,9 +30,9 @@ fun load_poly_hol_context () =
 
 load_poly_hol_context ();
 val _ =
-  if List.exists (fn name => name = "ProofStepPlan") (Meta.loaded ()) orelse
-     Option.isSome (Meta.findMod "ProofStepPlan") then ()
-  else raise Fail "unsupported HOL revision: selected checkout lacks ProofStepPlan; update the HOL pin";
+  if List.exists (fn name => name = "TacticLeafSource") (Meta.loaded ()) orelse
+     Option.isSome (Meta.findMod "TacticLeafSource") then ()
+  else raise Fail "unsupported HOL revision: selected checkout lacks TacticLeafSource; update the HOL pin";
 Meta.quiet_load := true;
 
 fun quiet_holsource_use raw_file =
@@ -52,6 +52,7 @@ fun quiet_holsource_use raw_file =
 
 Meta.loadPlan quiet_holsource_use "TacticParse";
 Meta.loadPlan quiet_holsource_use "ProofStepPlan";
+Meta.loadPlan quiet_holsource_use "TacticLeafSource";
 
 use_hol("tools/Holmake/deps/Holdep_tokens.sig");
 use_hol("tools/Holmake/deps/Holdep_tokens.sml");
