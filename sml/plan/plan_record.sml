@@ -704,19 +704,20 @@ fun build dir ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, m
           end)
         generator_cache
       handle IO.Io _ => () | OS.SysErr _ => ()
+    val known_and_generator_hashes =
+      List.foldl
+        (fn ((path, (_, hash)), hashes) => Binarymap.insert (hashes, path, hash))
+        known_hashes
+        generator_entries
     (* Restore also checks the generated SML source hashes. *)
     val file_hashes =
       List.foldl
-        (fn ((path, (_, hash)), hashes) => Binarymap.insert (hashes, path, hash))
-        (List.foldl
-           (fn (path, hashes) =>
-               if Option.isSome (Binarymap.peek(hashes, path)) orelse
-                  Option.isSome (Binarymap.peek (generator_facts, path)) then hashes
-              else Binarymap.insert(hashes, path, HolbuildHash.file_sha256 path
-                                                 handle _ => raise Unrecordable ("cannot read " ^ path)))
-           known_hashes
-           (List.concat (map (BP.generated_sources plan) (BP.generated_source_owner_nodes plan))))
-        generator_entries
+        (fn (path, hashes) =>
+           if Option.isSome (Binarymap.peek (hashes, path)) then hashes
+           else Binarymap.insert (hashes, path, HolbuildHash.file_sha256 path
+                                               handle _ => raise Unrecordable ("cannot read " ^ path)))
+        known_and_generator_hashes
+        (List.concat (map (BP.generated_sources plan) (BP.generated_source_owner_nodes plan)))
     val file_entries =
       map (fn (path, hash) =>
              let val st = case Binarymap.peek (generator_facts, path) of
