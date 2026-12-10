@@ -166,8 +166,10 @@ async def check_worker_herd(http: httpx.AsyncClient) -> None:
     for host in ("foreign-saver", "checks-0"):
         await submit_as(http, f"seed-{host}", f"repeat-{host}")
         source = await post_claim(http, {"tier": "standard", "worker": f"seeder-{host}", "host": host_report(host)})
-        assert source.status_code == 200 and source.json()["theory"] == f"pkg:repeat-{host}", source.text
-        response = await complete(http, source.json()["attempt_token"], result(
+        assert source.status_code == 200, source.text
+        claimed = source.json()
+        assert claimed["theory"] == f"pkg:repeat-{host}", source.text
+        response = await complete(http, claimed["attempt_token"], result(
             f"seed-{host}", "failed", "proof", publication="pending",
         ))
         assert response.status_code == 200, response.text
