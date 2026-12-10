@@ -1186,9 +1186,15 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
       if ProofSetup.promotes_preload policy then Base.remove_file (Base.promote_scratch_path preload) else ()
     val running_child = ref (NONE : TheoryCache.child_observation ref option)
     fun track_child observation = (running_child := SOME observation; observe_child observation)
+    fun probe_abort msg =
+      let
+        fun ending ("--- end child log tail ---" :: line :: _) =
+              String.isPrefix "holbuild: could not record a probe point:" line
+          | ending (line :: rest) = if String.isPrefix "child log: " line then ending rest else false
+          | ending [] = false
+      in ending (rev (String.tokens (fn c => c = #"\n") msg)) end
     fun script_failed msg =
-      Storage.file_exists script_active andalso
-      not (String.isSubstring "holbuild: could not record a probe point:" msg) andalso
+      Storage.file_exists script_active andalso not (probe_abort msg) andalso
       (case Option.mapPartial (fn child => #outcome (!child)) (!running_child) of
            SOME {status, ...} => Posix.Process.fromStatus status = Posix.Process.W_EXITSTATUS 0w1
          | NONE => false)
