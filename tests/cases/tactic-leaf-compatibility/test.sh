@@ -12,7 +12,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
     "${HOLBUILD_POLY:-poly}" --script "$HOLBUILD_ROOT/sml/analyser/holbuild-hol-analyser-script.sml"
 )
 
-if [[ -f "$HOLDIR/tools/parsing/TacticLeafSource.sig" ]]; then
+if [[ ${HOLBUILD_TEST_REQUIRE_TACTIC_LEAF_SOURCE:-} != 0 ]]; then
   cd "$HOLBUILD_ROOT"
   "$HOLDIR/bin/hol" run --noconfig --holstate "$HOLDIR/bin/hol.state" "$SCRIPT_DIR/compare.sml"
 fi

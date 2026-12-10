@@ -61,34 +61,31 @@ use_root "sml/hash.sml";
 use_root "sml/proof_ir_types.sml";
 use_root "sml/proof_ir.sml";
 
-val have_tactic_leaf_source =
-  List.exists (fn name => name = "TacticLeafSource") (Meta.loaded ()) orelse
-  Option.isSome (Meta.findMod "TacticLeafSource");
-val _ =
-  if have_tactic_leaf_source then Meta.loadPlan quiet_holsource_use "TacticLeafSource"
-  else ();
-val _ =
-  case OS.Process.getEnv "HOLBUILD_REQUIRE_TACTIC_LEAF_SOURCE" of
-      SOME "1" => if have_tactic_leaf_source then ()
-                  else raise Fail "selected HOL does not provide TacticLeafSource"
-    | SOME "0" => if have_tactic_leaf_source then
-                    raise Fail "selected HOL provides TacticLeafSource"
-                  else ()
-    | _ => ();
+fun has_module name =
+  List.exists (fn loaded => loaded = name) (Meta.loaded ()) orelse
+  Option.isSome (Meta.findMod name);
 
-(* ProofStepPlan is an upstream extension under development.  Load the shared
-   adapter when the selected project HOL provides it, while retaining the old
-   planner for earlier HOL revisions. *)
-val have_shared_proof_step_plan =
-  have_tactic_leaf_source orelse
-  ((Meta.loadPlan quiet_holsource_use "ProofStepPlan"; true)
-   handle _ => false);
+val have_tactic_leaf_source = has_module "TacticLeafSource";
+val have_shared_proof_step_plan = has_module "ProofStepPlan";
+val _ =
+  case (OS.Process.getEnv "HOLBUILD_REQUIRE_TACTIC_LEAF_SOURCE",
+        have_tactic_leaf_source) of
+      (SOME "1", false) => raise Fail "selected HOL does not provide TacticLeafSource"
+    | (SOME "0", true) => raise Fail "selected HOL provides TacticLeafSource"
+    | _ => ();
 val _ =
   case (OS.Process.getEnv "HOLBUILD_REQUIRE_SHARED_PROOF_STEP_PLAN",
         have_shared_proof_step_plan) of
       (SOME "1", false) => raise Fail "selected HOL does not provide ProofStepPlan"
     | (SOME "0", true) => raise Fail "selected HOL provides ProofStepPlan"
     | _ => ();
+val _ =
+  if have_shared_proof_step_plan then Meta.loadPlan quiet_holsource_use "ProofStepPlan"
+  else ();
+val _ =
+  if have_tactic_leaf_source then Meta.loadPlan quiet_holsource_use "TacticLeafSource"
+  else ();
+
 (* As with the tactic ABI boundary, inspect the installed signature rather
    than ordering revisions or emitting errors from an ill-typed probe.  Strip
    whitespace so harmless signature formatting changes do not affect selection.

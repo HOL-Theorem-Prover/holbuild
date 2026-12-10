@@ -1,4 +1,10 @@
-val _ = Meta.load "TacticLeafSource";
+val _ =
+  if List.exists (fn name => name = "TacticLeafSource") (Meta.loaded ()) orelse
+     Option.isSome (Meta.findMod "TacticLeafSource")
+  then Meta.load "TacticLeafSource"
+  else if OS.Process.getEnv "HOLBUILD_TEST_REQUIRE_TACTIC_LEAF_SOURCE" = SOME "1"
+  then raise Fail "cannot compare leaf programs without TacticLeafSource"
+  else OS.Process.exit OS.Process.success;
 use "sml/proof_ir_types.sml";
 use "sml/proof_ir.sml";
 use "sml/analyser/tactic_parse_adapter_token_spans.sml";
