@@ -43,6 +43,7 @@ from helpers import (
     batch_text,
     claim,
     complete,
+    complete_built,
     input_key,
     make_host_report,
     post_claim,
@@ -188,7 +189,7 @@ def scaled_coordinator(coordinator: Coordinator, tmp_path: Path, script: str) ->
 
 
 async def test_shadow_counts_sustained_warm_memory_pressure_without_scaling(
-    coordinator: Coordinator, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    coordinator: Coordinator, cache: FakeCache, tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:
     scaled, calls = scaled_coordinator(coordinator, tmp_path, "")
     scaled.settings.warm_workers = 3
@@ -203,7 +204,9 @@ async def test_shadow_counts_sustained_warm_memory_pressure_without_scaling(
     app = app_module.create_app(scaled, scaled.settings)
     async with httpx.AsyncClient(transport=Settled(app, scaled), base_url="http://coordinator.test") as http:
         await submit(http, ["parent", "child"], [("child", "parent")])
-        assert await claim(http, worker="warm-0", host=asdict(warm)) is not None
+        leased = await claim(http, worker="warm-0", host=asdict(warm))
+        assert leased is not None
+        token = leased["attempt_token"]
         await submit(http, ["ready-0", "ready-1"])
         for second, host, candidate, blocked in (
             (0, short, 0, 0),
@@ -215,12 +218,25 @@ async def test_shadow_counts_sustained_warm_memory_pressure_without_scaling(
             (80, short, 0, 0),
             (90, short, 0, 0),
             (100, short, 2, 2),
-            (101, warm, 2, 0),
-            (161, warm, 0, 0),
+            (110, short, 2, 2),
+            (120, short, 2, 2),
+            (130, short, 2, 2),
+            (141, short, 3, 3),
+            (142, warm, 3, 0),
+            (202, warm, 0, 0),
         ):
             now = START + timedelta(seconds=second)
-            for worker in range(3):
-                body = app_module.ReportRequest(worker=f"warm-{worker}", tier="standard", host=host, idle=worker != 0)
+            if second in (40, 80, 120):
+                assert (await http.post(f"/v1/work/{token}/heartbeat", headers=WORKER)).status_code == 200
+            if second == 141:
+                await complete_built(http, cache, token, "parent")
+            workers = ["warm-1"]
+            if second <= 100:
+                workers.append("warm-2")
+            if second >= 100:
+                workers.append("warm-3")
+            for worker in workers:
+                body = app_module.ReportRequest(worker=worker, tier="standard", host=host)
                 response = await http.post("/v1/work/report", json=body.model_dump(), headers=WORKER)
                 assert response.status_code == 204
             caplog.clear()
@@ -230,8 +246,8 @@ async def test_shadow_counts_sustained_warm_memory_pressure_without_scaling(
                 in message for message in caplog.messages
             )
             status = await scaled.queue()
-            assert status.counts.ready_standard == 2
-            assert status.counts.running_standard == 1
+            assert status.counts.ready_standard == (2 if second < 141 else 3)
+            assert status.counts.running_standard == int(second < 141)
             assert status.desired_burst_workers == 0
     assert calls.read_text().split() == ["0"]
 

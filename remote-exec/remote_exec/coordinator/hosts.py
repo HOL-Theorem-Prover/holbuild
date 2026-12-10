@@ -4,7 +4,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Set
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from typing import Literal, NamedTuple
+from typing import Literal
 from uuid import UUID
 
 from remote_exec.formats import DISK_FLOOR, POST_RESULT_SECONDS, PROCESS_STOP_GRACE_SECONDS, Result, WorkerKind
@@ -27,8 +27,10 @@ def revoked_room_ttl(lease_seconds: int) -> timedelta:
 SaverUnavailable = Literal["target_down", "no_check_worker", "target_short", "target_full", "target_busy"]
 
 
-class WorkerSighting(NamedTuple):
+@dataclass(frozen=True, slots=True)
+class WorkerSighting:
     at: datetime
+    first_seen: datetime
     tiers: tuple[str, ...]
     kind: WorkerKind = "ordinary"
     draining: bool = False
@@ -136,7 +138,10 @@ class HostTracker:
         )
         activity.at = at
         activity.draining |= draining
-        sightings.setdefault(host_id, {})[worker] = WorkerSighting(at, tuple(tiers), kind, activity.draining)
+        workers = sightings.setdefault(host_id, {})
+        previous = workers.get(worker)
+        first_seen = at if previous is None else previous.first_seen
+        workers[worker] = WorkerSighting(at, first_seen, tuple(tiers), kind, activity.draining)
         if kind == "check" and host_workers is not None:
             self.host_bases[host_id] = host_workers
             self.spans.observe_check_host(host_id, host_workers, at)
@@ -512,8 +517,11 @@ class HostTracker:
         if not blocked:
             return 0
         leased = {(lease.host, lease.worker) for lease in self._room_leases(now) if lease.kind != "check"}
+        # A stopped worker and its replacement cannot both span the same instant.
+        boundary = now - MEMORY_WINDOW
         return sum(
-            "high" not in sighting.tiers and (host, worker) not in leased
+            sighting.first_seen <= boundary < sighting.at
+            and "high" not in sighting.tiers and (host, worker) not in leased
             for host in blocked for worker, sighting in self.ordinary_workers(host)
         )
 

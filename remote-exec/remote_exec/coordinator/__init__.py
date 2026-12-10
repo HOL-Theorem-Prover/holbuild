@@ -1622,8 +1622,8 @@ class Coordinator:
             short = "?" if report is None else int(report.memory_short)
             idle = "?" if report is None or report.cpu_idle_pct is None else report.cpu_idle_pct
             live = sum(
-                (at - seen).total_seconds() < HOST_REPORT_SECONDS
-                for seen, *_ in self.hosts.workers.get(kept_id, {}).values()
+                (at - sighting.at).total_seconds() < HOST_REPORT_SECONDS
+                for sighting in self.hosts.workers.get(kept_id, {}).values()
             )
             hosts.append(f"{kept_id[:8]}:{short}:{idle}:{live}")
         other = None

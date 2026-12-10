@@ -2205,7 +2205,7 @@ async def test_a_claim_that_finds_nothing_counts_its_worker_free_until_it_claims
     release_unheld = coordinator.release_unheld
 
     async def releasing(*args: Any) -> None:
-        seen_at_release.append(coordinator.hosts.workers["spot"]["w"][0])
+        seen_at_release.append(coordinator.hosts.workers["spot"]["w"].at)
         await release_unheld(*args)
 
     coordinator.release_unheld = releasing  # type: ignore[method-assign]
@@ -2213,7 +2213,7 @@ async def test_a_claim_that_finds_nothing_counts_its_worker_free_until_it_claims
     await wait_until(lambda: bool(coordinator.claim_waiters), timeout=5)
     now += timedelta(seconds=coordinator_module.TURNAROUND_SECONDS + 10)
     assert (await waiting).status_code == 204
-    assert seen_at_release == [now] and coordinator.hosts.workers["spot"]["w"][0] == now
+    assert seen_at_release == [now] and coordinator.hosts.workers["spot"]["w"].at == now
 
 
 async def test_a_claim_that_finds_nothing_after_its_worker_gave_up_on_it_keeps_the_workers_new_lease(
