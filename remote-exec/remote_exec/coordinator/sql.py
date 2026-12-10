@@ -273,6 +273,11 @@ READY_BUILD = sa.text(
     f"AND (input_key, spec_sha256) NOT IN {LEASED_SPECS} "
     "FOR UPDATE SKIP LOCKED)"
 )
+RUN_AVAILABLE = sa.text(
+    "SELECT EXISTS (SELECT 1 FROM actions WHERE state = 'ready' AND class = 'run' "
+    "AND tier = ANY(CAST(:tiers AS text[]))) AND "
+    "(SELECT count(*) FROM actions WHERE state = 'running' AND class = 'run') < :run_slots"
+)
 # Two claims of one key and spec from different batches may both pass the statement's check, each in a snapshot
 # without the other's lease. So a build claim then takes a lock on its key and spec, which it holds until it commits,
 # and checks for a live lease of both again in a later statement, whose snapshot sees every lease of a claim that held

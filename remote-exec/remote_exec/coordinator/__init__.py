@@ -862,7 +862,6 @@ class Coordinator:
             if not self._has_claim_room(host_id, ctx.kind, self.clock()):
                 return None, None
             attempt = await self._claim_build(None, ranking, ctx, outranked)
-            row = None
             if attempt.needs_connection:
                 was_shared = self.rankings.get(key) is ranking
                 try:
@@ -876,26 +875,25 @@ class Coordinator:
                         if current is not None:
                             ranking = current
                             attempt = await self._claim_build(conn, ranking, ctx, outranked)
-                            row = attempt.row
-                            if row is not None:
+                            if (row := attempt.row) is not None:
                                 last_host = host_id is not None and self.locality_index.level(
                                     host_id, theory_key(row.theory, row.checkout)
                                 ) == 3
                                 claimed = await self._lease(conn, row, ctx, last_host=last_host)
                 except BaseException:
-                    if row is not None and row.hold is not None:  # the build stays ready
+                    if (row := attempt.row) is not None and row.hold is not None:  # the build stays ready
                         ranking.theories.setdefault(row.hold[0], theory_key(row.theory, row.checkout))
                         self._put_back_hold(*row.hold)
                     raise
                 if current is None:
                     ranking = await self._current_ranking(key)
                     continue
-            if row is not None and claimed is None:
-                self._forget_rankings(None, {row.tier})
-                if row.hold is not None:
-                    self._put_back_hold(*row.hold)
-                return None, None
-            if row is not None:
+            if (row := attempt.row) is not None:
+                if claimed is None:
+                    self._forget_rankings(None, {row.tier})
+                    if row.hold is not None:
+                        self._put_back_hold(*row.hold)
+                    return None, None
                 if row.hold is not None and self.holds.consume_extension(row.hold[0]):
                     if row.hold[1][2] == theory_key(row.theory, row.checkout):
                         waited = asyncio.get_running_loop().time() - row.hold[1][0]
@@ -992,11 +990,6 @@ class Coordinator:
             return None, False
         if not self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
             return None, False
-        available = sa.text(
-            "SELECT EXISTS (SELECT 1 FROM actions WHERE state = 'ready' AND class = 'run' "
-            "AND tier = ANY(CAST(:tiers AS text[]))) AND "
-            "(SELECT count(*) FROM actions WHERE state = 'running' AND class = 'run') < :run_slots"
-        )
         params = {"tiers": tiers, "classes": ["run"], "run_slots": slots}
         key = (tuple(tiers), slots)
         loop = asyncio.get_running_loop()
@@ -1009,7 +1002,7 @@ class Coordinator:
                 return None, False
             changed = self.runs_changed
             async with self.engine.connect() as conn:
-                if not await conn.scalar(available, params):
+                if not await conn.scalar(sql.RUN_AVAILABLE, params):
                     if changed == self.runs_changed:
                         self.no_runs[key] = loop.time()
                     return None, False
@@ -1027,7 +1020,7 @@ class Coordinator:
                 if builds_first and await conn.scalar(sql.READY_BUILD, params):
                     return None, True
                 # A preceding admission may have filled the floor/cap; don't rank every batch again in that case.
-                if not await conn.scalar(available, params):
+                if not await conn.scalar(sql.RUN_AVAILABLE, params):
                     return None, False
                 row = await self._claim_first(conn, params)
                 if row is None:
@@ -2389,14 +2382,13 @@ class Coordinator:
             return
         del self.waiting_for_room[host]
         self.ordinary_ready[host] += 1
+        newly_vacant = None if vacant is None else vacant - announced
         repolled: Counter[tuple[tuple[str, ...], bool]] = Counter()
         for waiter in self.claim_waiters[:]:
-            if (
-                waiter.kind != "ordinary" or waiter.rank.host_id != host or waiter.wake.done()
-            ):
+            if waiter.kind != "ordinary" or waiter.rank.host_id != host or waiter.wake.done():
                 continue
             profile = (tuple(waiter.tiers), waiter.ahead)
-            if vacant is not None and repolled[profile] >= vacant - announced:
+            if newly_vacant is not None and repolled[profile] >= newly_vacant:
                 self.waiting_for_room[host] = vacant
                 continue
             # Recheck all the worker's tiers without giving it a build wake's priority.

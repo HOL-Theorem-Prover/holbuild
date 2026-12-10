@@ -4734,9 +4734,6 @@ async def test_a_full_run_cap_skips_admission_and_candidate_scans(
         assert await asyncio.gather(*(claim(http) for _ in range(20))) == [None] * 20
 
 
-RUN_PRECHECK_PREFIX = "SELECT EXISTS (SELECT 1 FROM actions WHERE state = 'ready' AND class = 'run'"
-
-
 async def test_waiting_run_claims_share_a_negative_precheck_that_outlasts_its_ttl(
     coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4746,9 +4743,12 @@ async def test_waiting_run_claims_share_a_negative_precheck_that_outlasts_its_tt
     reads = 0
     monkeypatch.setattr(loop, "time", lambda: wall() + reads)
 
-    def finish_slow_read(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+    def finish_slow_read(
+        _conn: sa.engine.Connection, _cursor: sa.engine.interfaces.DBAPICursor, _statement: str,
+        _parameters: object, context: sa.engine.ExecutionContext, _executemany: bool,
+    ) -> None:
         nonlocal reads
-        if statement.startswith(RUN_PRECHECK_PREFIX):
+        if context.compiled is not None and context.compiled.statement is sql.RUN_AVAILABLE:
             reads += 1
 
     with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", finish_slow_read):
@@ -4772,9 +4772,12 @@ async def test_run_precheck_does_not_read_after_a_waiting_claims_host_fills(
         held.set()
         await resume.wait()
 
-    def after_execute(conn, _cursor, statement: str, *_args: object) -> None:
+    def after_execute(
+        conn: sa.engine.Connection, _cursor: sa.engine.interfaces.DBAPICursor, _statement: str,
+        _parameters: object, context: sa.engine.ExecutionContext, _executemany: bool,
+    ) -> None:
         nonlocal reads
-        if statement.startswith(RUN_PRECHECK_PREFIX):
+        if context.compiled is not None and context.compiled.statement is sql.RUN_AVAILABLE:
             reads += 1
             if reads == 1:
                 conn.connection.dbapi_connection.run_async(hold_precheck)

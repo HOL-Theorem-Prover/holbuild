@@ -527,7 +527,7 @@ STATEMENTS = [
     Statement("SELECT state, failure, CAST(pg_snapshot_xmin", lambda f: {"id": f.fresh}, 100),
     # claims of run actions
     Statement(
-        "SELECT EXISTS (SELECT 1 FROM actions WHERE state = 'ready' AND class = 'run'",
+        sql.RUN_AVAILABLE,
         lambda f: {"tiers": ["standard"], "run_slots": 30},
         100,
     ),
