@@ -257,6 +257,9 @@ fun checkpoint_ok_path path = HolbuildCheckpointStore.ok_path path
 val probe_config_file = "holbuild-probe-points"
 val probe_handle_prefix = "holbuild probe-point\t"
 
+(* Whether this build prints the handles it finds in worker logs: a marked one. *)
+val show_probe_handles = ref false
+
 fun probe_handles log =
   List.filter (String.isPrefix probe_handle_prefix) (String.fields (fn c => c = #"\n") log)
 

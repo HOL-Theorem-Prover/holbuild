@@ -67,6 +67,18 @@ Proof
 QED
 end
 
+Theorem tail_hole:
+  T /\ T
+Proof
+  conj_tac >- cheat >- simp[]
+QED
+
+Theorem all_goals_hole:
+  T /\ T
+Proof
+  conj_tac >> cheat
+QED
+
 Theorem binds_cheat:
   T
 Proof
@@ -121,6 +133,19 @@ Theorem timed_out:
 Proof
   TRY (fn g => let fun loop (n : int) = loop (n + 1) in loop 0 end)
   >> simp[]
+QED
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/FScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "F";
+
+Theorem choice_fails:
+  T /\ T
+Proof
+  (conj_tac >> NO_TAC) ORELSE (conj_tac >> NO_TAC)
 QED
 
 val _ = export_theory();
@@ -198,6 +223,13 @@ unsplit=$(handle_of "$marked" unsplit_hole)
 [[ $(handle_of "$marked" listed_holes | while read -r line; do field "$line" note; done | sort -u) == nested ]]
 [[ -z $(handle_of "$marked" in_local) ]]
 
+# A hole is reported for the goals its step applies to, not the tail goals
+# beside them, and once per visit of the step.
+[[ $(field "$(handle_of "$marked" tail_hole)" goals) == 1 ]]
+all_goals=$(handle_of "$marked" all_goals_hole)
+[[ $(field "$all_goals" goals) == 2 && $(field "$all_goals" state) == saved ]]
+[[ $(handle_of "$marked" all_goals_hole | wc -l) == 1 ]]
+
 # A proof that binds the name cheat has no hole and still checks.
 [[ -z $(handle_of "$marked" binds_cheat) ]]
 
@@ -259,3 +291,18 @@ build "$tmpdir/e.log" --probes-may-follow --tactic-timeout 0.5 ETheory && { echo
 changed=$(handle_of "$tmpdir/e.log" timed_changed | head -n 1)
 [[ $(field "$changed" note) == outer-combinator && $(field "$changed" goals) == 2 ]]
 [[ $(state_value "$changed" 'Int.toString (length (#goals (valOf (HolbuildProbePoints.saved_point ()))))') == 1 ]]
+[[ $(state_value "$changed" 'String.substring (#application (valOf (HolbuildProbePoints.saved_point ())), 0, 3)') == try ]]
+
+# When every alternative of an ORELSE fails, the handle is the last
+# alternative's failing step and the state is where the choice started.
+build "$tmpdir/f.log" --probes-may-follow FTheory && { echo "expected a failure" >&2; exit 1; }
+chosen=$(handle_of "$tmpdir/f.log" choice_fails | head -n 1)
+[[ $(field "$chosen" note) == outer-combinator && $(field "$chosen" goals) == 2 ]]
+[[ $(state_value "$chosen" 'Int.toString (length (#goals (valOf (HolbuildProbePoints.saved_point ()))))') == 1 ]]
+[[ $(state_value "$chosen" 'Bool.toString (String.isSubstring "conj_tac" (#application (valOf (HolbuildProbePoints.saved_point ()))))') == true ]]
+
+# A marked build that could report no point is refused.
+for flag in --no-checkpoint-saves --skip-proof-steps; do
+  build "$tmpdir/refused.log" --probes-may-follow "$flag" ATheory && { echo "expected $flag to be refused" >&2; exit 1; }
+  grep -q -- '--probes-may-follow' "$tmpdir/refused.log"
+done

@@ -84,7 +84,8 @@ val failed_step_span_ref = ref NONE : (int * int) option ref
 val failed_plan_position_ref = ref NONE : (int * string * string) option ref
 val failed_goal_state_printed_ref = ref false
 val suppress_expected_failure_diagnostics_ref = ref false
-val suppressed_failure_diagnostic_ref = ref (NONE : (unit -> unit) option)
+type probe_state = {path : HolbuildProofIr.proof_path, goals : Abbrev.goal list, focus : int, application : string}
+val suppressed_failure_diagnostic_ref = ref (NONE : (probe_state option -> unit) option)
 val compiled_tactic_ref = ref (fn () => Tactical.ALL_TAC)
 val compiled_list_tactic_ref = ref (fn () => Tactical.ALL_LT)
 val proof_history_ref = ref (NONE : goalStack.gstk History.history option)
@@ -1293,11 +1294,43 @@ fun signal_failure_ready path e =
   end
   handle OS.SysErr _ => () | IO.Io _ => ()
 
+fun take_goals n goals =
+  let
+    fun loop 0 _ acc = rev acc
+      | loop _ [] acc = rev acc
+      | loop k (goal :: rest) acc = loop (k - 1) rest (goal :: acc)
+  in
+    loop (Int.max(0, n)) goals []
+  end
+
+fun history_is_proved () =
+  ((project_history goalStack.extract_thm; true) handle _ => false)
+
+fun active_focus_snapshot label =
+  case !branch_tail_count_ref of
+      [] =>
+        (let val goals = history_top_goals()
+         in {goals = goals, total_count = length goals, generated_count = length goals, tail_count = 0} end
+         handle e => if history_is_proved () then {goals = [], total_count = 0, generated_count = 0, tail_count = 0} else raise e)
+    | tail_count :: _ =>
+        (let
+           val goals = history_top_goals()
+           val total_count = length goals
+           val generated_count = total_count - tail_count
+         in
+           if generated_count < 0 then
+             raise Fail (String.concat ["focus tail count exceeds open goals: ", label,
+                                        " (tail count ", Int.toString tail_count,
+                                        ", open goals ", Int.toString total_count, ")"])
+           else {goals = goals, total_count = total_count, generated_count = generated_count, tail_count = tail_count}
+         end
+         handle e => if tail_count = 0 andalso history_is_proved () then {goals = [], total_count = 0, generated_count = 0, tail_count = tail_count} else raise e)
+
 (* Probe points (probe_points_runtime.sml): reports one of this proof's, at
    PATH, with the goals of the point rendered from the first; COUNT is the
-   open goals.  A state is saved here when SAVED is given: it holds the
-   statement and the goals and application the state itself stands before,
-   which are the point's own unless a timeout's outer combinator saves it. *)
+   goals it is applied to.  A state is saved here when SAVED is given: it holds
+   the statement and what the state itself stands at, which is the point's own
+   unless a timeout's outer combinator saves it. *)
 fun probe_point kind path span note saved count goals =
   case !theorem_info_ref of
       NONE => ()
@@ -1308,11 +1341,12 @@ fun probe_point kind path span note saved count goals =
                        goal :: _ => render_goal (#put buffer) goal
                      | [] => #put buffer "<no open goals>\n")
                   handle GoalOutputLimit => ()
-          fun save {goals, application} (path, ok_text) =
+          fun save ({path, goals, focus, application} : probe_state) (save_path, ok_text) =
             (HolbuildProbePoints.saved_ref :=
-               SOME {statement = project_history goalStack.initial_goal, goals = goals, application = application};
+               SOME {statement = project_history goalStack.initial_goal, goals = goals, focus = focus,
+                     path = path_text path, application = application};
              HolbuildCheckpointSaveRuntime.save_checkpoint
-               {label = "probe_point", default_share = false, path = path, ok_text = ok_text,
+               {label = "probe_point", default_share = false, path = save_path, ok_text = ok_text,
                 depth = if !failed_prefix_resume_active_ref then depth - 1 else depth})
         in
           HolbuildProbePoints.report
@@ -1321,41 +1355,61 @@ fun probe_point kind path span note saved count goals =
             (Option.map save saved)
         end
 
-(* The failed leaf a timeout left behind: run_leaf sets it as the timeout
-   passes through, since the combinator that handles it puts the path back. *)
-val failed_leaf_ref = ref NONE : {path : HolbuildProofIr.proof_path, goals : Abbrev.goal list} option ref
-
-(* The failed step as it is now, before a timeout's outer combinator
-   restores the runtime to its own start. *)
-fun failed_step_here leaf =
-  let
-    val label = case !failed_plan_position_ref of SOME (_, _, label) => label | NONE => ""
+(* The tactic text a step's span covers. *)
+fun step_source (start_pos, end_pos) =
+  let val text = !active_tactic_text_ref
   in
-    {path = (case leaf of SOME {path, ...} => path | NONE => !current_path_ref),
-     span = !failed_step_span_ref,
-     goals = (case leaf of SOME {goals, ...} => goals | NONE => history_top_goals () handle _ => []),
-     application = label}
+    if start_pos < 0 orelse end_pos > size text orelse start_pos > end_pos then ""
+    else String.substring (text, start_pos, end_pos - start_pos)
   end
 
-fun note_failed_leaf path =
-  if HolbuildProbePoints.enabled () then
-    failed_leaf_ref := SOME {path = path, goals = history_top_goals () handle _ => []}
-  else ()
+(* A state saved here stands before the step at PATH over the open goals,
+   the first FOCUS of which the step applies to. *)
+fun probe_state_here path application focus =
+  let val goals = history_top_goals () handle _ => []
+  in {path = path, goals = goals, focus = focus, application = application} end
 
-fun probe_failed_step note saved {path, span, goals, application} =
-  probe_point "failed" path span note (SOME (Option.getOpt (saved, {goals = goals, application = application})))
+(* The step that failed, as it was when it failed, with the goals it was
+   applied to. *)
+type failed_step = {path : HolbuildProofIr.proof_path, span : (int * int) option, goals : Abbrev.goal list,
+                    application : string}
+
+fun failed_step_now label goals : failed_step =
+  {path = !current_path_ref, span = !failed_step_span_ref, goals = goals,
+   application = case !failed_step_span_ref of SOME span => step_source span | NONE => label}
+
+(* The failed step a timeout left behind: the combinator that handles the
+   timeout puts the runtime back before it reports. *)
+val failed_leaf_ref = ref NONE : failed_step option ref
+
+(* Where a combinator that is not tried again saves its state: before its
+   body, at its own path. *)
+fun outer_state path proof_step =
+  probe_state_here path
+    (HolbuildProofIr.step_label proof_step ^ " " ^
+     step_source (HolbuildProofIr.step_start proof_step, HolbuildProofIr.step_end proof_step))
+    (#generated_count (active_focus_snapshot "probe") handle _ => 0)
+
+(* OUTER, when given, is the state of the combinator the failed step is in,
+   which is where it is saved. *)
+fun probe_failed_step outer ({path, span, goals, application} : failed_step) =
+  probe_point "failed" path span (if Option.isSome outer then "outer-combinator" else "")
+    (SOME (Option.getOpt (outer, probe_state_here path application (length goals))))
     (length goals) goals
 
 fun probe_hole_step proof_step =
   case proof_step of
       HolbuildProofIr.StepTactic {start_pos, end_pos, program, ...} =>
         if HolbuildProbePoints.enabled () andalso HolbuildProbePoints.is_hole program then
-          let val goals = history_top_goals () handle _ => []
+          let
+            val {goals, generated_count, ...} = active_focus_snapshot "hole" handle _ =>
+              {goals = [], total_count = 0, generated_count = 0, tail_count = 0}
+            val focused = take_goals generated_count goals
           in
-            if null goals then ()
+            if generated_count = 0 then ()
             else probe_point "hole" (!current_path_ref)
                    (SOME (HolbuildProbePoints.hole_span (!active_tactic_text_ref) start_pos end_pos program))
-                   "" (SOME {goals = goals, application = program}) (length goals) goals
+                   "" (SOME (probe_state_here (!current_path_ref) program generated_count)) generated_count focused
           end
         else ()
     | _ => ()
@@ -1369,8 +1423,8 @@ fun save_with_failure_diagnostic e diagnostic =
       NONE => (save_failed_prefix_checkpoint (); diagnostic ())
     | SOME path => (diagnostic (); signal_failure_ready path e; save_failed_prefix_checkpoint ())
 
-fun emit_step_failure_diagnostic label goals e =
-  (if HolbuildProbePoints.enabled () then probe_failed_step "" NONE (failed_step_here NONE) else ();
+fun emit_step_failure_diagnostic label goals here outer e =
+  (Option.app (probe_failed_step outer) here;
    save_with_failure_diagnostic e (fn () => print_step_failure_goal_state label goals))
 
 (* A timeout inside a TRY, ORELSE or repeat body is reported at once, since no
@@ -1379,19 +1433,24 @@ fun emit_step_failure_diagnostic label goals e =
    combinator that chose it.  raise_body_timeout saves one where the outermost
    combinator started the body instead. *)
 fun report_step_failure_with_goals label goals e =
-  case (e, !suppress_expected_failure_diagnostics_ref) of
-      (TacticTimeout _, true) =>
-        (print_step_failure_goal_state label goals;
-         raise e)
-    | (TacticInterrupted _, true) =>
-        (print_step_failure_goal_state label goals;
-         raise e)
-    | (_, true) =>
-        (suppressed_failure_diagnostic_ref := SOME (fn () => emit_step_failure_diagnostic label goals e);
-         raise e)
-    | (_, false) =>
-        (emit_step_failure_diagnostic label goals e;
-         raise e)
+  let val here = if HolbuildProbePoints.enabled () then SOME (failed_step_now label goals) else NONE
+  in
+    case (e, !suppress_expected_failure_diagnostics_ref) of
+        (TacticTimeout _, true) =>
+          (print_step_failure_goal_state label goals;
+           failed_leaf_ref := here;
+           raise e)
+      | (TacticInterrupted _, true) =>
+          (print_step_failure_goal_state label goals;
+           failed_leaf_ref := here;
+           raise e)
+      | (_, true) =>
+          (suppressed_failure_diagnostic_ref := SOME (fn outer => emit_step_failure_diagnostic label goals here outer e);
+           raise e)
+      | (_, false) =>
+          (emit_step_failure_diagnostic label goals here NONE e;
+           raise e)
+  end
 
 (* A proof that fails outside a step (goals left at its end, say) saves a
    failed-prefix checkpoint too, so an edit that only appends steps resumes
@@ -1410,15 +1469,6 @@ fun report_finish_failure name e =
 
 fun report_step_failure label e =
   report_step_failure_with_goals label (history_top_goals() handle _ => []) e
-
-fun take_goals n goals =
-  let
-    fun loop 0 _ acc = rev acc
-      | loop _ [] acc = rev acc
-      | loop k (goal :: rest) acc = loop (k - 1) rest (goal :: acc)
-  in
-    loop (Int.max(0, n)) goals []
-  end
 
 fun top_input_goals () = take_goals 1 (history_top_goals())
 
@@ -1554,29 +1604,6 @@ fun drop_leaves_from count =
                       leaf_uses_ref := #1 (Binarymap.remove (!leaf_uses_ref, key))))
              (Binarymap.listItems (!leaf_uses_ref))
   end
-
-fun history_is_proved () =
-  ((project_history goalStack.extract_thm; true) handle _ => false)
-
-fun active_focus_snapshot label =
-  case !branch_tail_count_ref of
-      [] =>
-        (let val goals = history_top_goals()
-         in {goals = goals, total_count = length goals, generated_count = length goals, tail_count = 0} end
-         handle e => if history_is_proved () then {goals = [], total_count = 0, generated_count = 0, tail_count = 0} else raise e)
-    | tail_count :: _ =>
-        (let
-           val goals = history_top_goals()
-           val total_count = length goals
-           val generated_count = total_count - tail_count
-         in
-           if generated_count < 0 then
-             raise Fail (String.concat ["focus tail count exceeds open goals: ", label,
-                                        " (tail count ", Int.toString tail_count,
-                                        ", open goals ", Int.toString total_count, ")"])
-           else {goals = goals, total_count = total_count, generated_count = generated_count, tail_count = tail_count}
-         end
-         handle e => if tail_count = 0 andalso history_is_proved () then {goals = [], total_count = 0, generated_count = 0, tail_count = tail_count} else raise e)
 
 fun apply_focus_list_tactic label program make_list_tactic =
   let
@@ -1877,23 +1904,22 @@ fun discard_suppressed_failure_diagnostic () = suppressed_failure_diagnostic_ref
    TRY and ORELSE, the start of the timed-out iteration for repeat -- and saves
    the failed-prefix checkpoint there, the latest point no combinator choice
    depends on. *)
-fun raise_body_timeout saved label e =
+fun raise_body_timeout saved path proof_step e =
   (if !suppress_expected_failure_diagnostics_ref then ()
-   else (let val failed = if HolbuildProbePoints.enabled () then SOME (failed_step_here (!failed_leaf_ref)) else NONE
+   else (let val failed = !failed_leaf_ref
          in
            restore_runtime_state saved;
-           Option.app (probe_failed_step "outer-combinator"
-                         (SOME {goals = history_top_goals () handle _ => [], application = label})) failed;
+           Option.app (fn step => probe_failed_step (SOME (outer_state path proof_step)) step) failed;
            failed_leaf_ref := NONE;
            save_with_failure_diagnostic e (fn () => ())
          end);
    raise e)
 
-fun raise_choice_failure (e, diagnostic) =
+fun raise_choice_failure path proof_step (e, diagnostic) =
   (suppressed_failure_diagnostic_ref := diagnostic;
    if !suppress_expected_failure_diagnostics_ref then ()
    else
-     (case diagnostic of SOME emit => emit () | NONE => ());
+     (case diagnostic of SOME emit => emit (if HolbuildProbePoints.enabled () then SOME (outer_state path proof_step) else NONE) | NONE => ());
    raise e)
 
 fun with_plan_position display_index kind label span f =
@@ -2118,14 +2144,7 @@ fun run_built_steps resume_after_path display_index steps =
             val old_path = !current_path_ref
             val _ = current_path_ref := path
             val _ = probe_hole_step proof_step
-            val result =
-              (run_maybe_traced_step n d proof_step; NONE)
-              handle e =>
-                ((case e of
-                      TacticTimeout _ => note_failed_leaf path
-                    | TacticInterrupted _ => note_failed_leaf path
-                    | _ => ());
-                 SOME e)
+            val result = (run_maybe_traced_step n d proof_step; NONE) handle e => SOME e
             val _ = current_path_ref := old_path
         in
           case result of
@@ -2248,7 +2267,7 @@ fun run_built_steps resume_after_path display_index steps =
           | nth_body _ [] = NONE
         fun attempt _ _ [] last =
               (case last of
-                   SOME failure => raise_choice_failure failure
+                   SOME failure => raise_choice_failure path proof_step failure
                  | NONE => raise Fail ("choice has no alternatives: " ^ label))
           | attempt n alt_line (body :: rest) _ =
               let val saved = runtime_state_snapshot()
@@ -2259,8 +2278,8 @@ fun run_built_steps resume_after_path display_index steps =
                     NONE =>
                       (discard_suppressed_failure_diagnostic ();
                        record_or_replay_event (HolbuildProofIr.ChoiceEvent (path, n)))
-                  | SOME (e as TacticTimeout _) => raise_body_timeout saved label e
-                  | SOME (e as TacticInterrupted _) => raise_body_timeout saved label e
+                  | SOME (e as TacticTimeout _) => raise_body_timeout saved path proof_step e
+                  | SOME (e as TacticInterrupted _) => raise_body_timeout saved path proof_step e
                   | SOME e =>
                       (restore_runtime_state saved;
                        attempt (n + 1) (alt_line + 1 + HolbuildProofIr.display_line_count_list body) rest (SOME (e, diagnostic)))
@@ -2298,8 +2317,8 @@ fun run_built_steps resume_after_path display_index steps =
           let val result = (with_expected_failures_suppressed (fn () => run_list (d + 1) (path @ [HolbuildProofIr.PathTry]) 0 body); NONE) handle e => SOME e
           in case result of
                  NONE => record_or_replay_event (HolbuildProofIr.TryEvent (path, true))
-               | SOME (e as TacticTimeout _) => raise_body_timeout saved (HolbuildProofIr.step_label proof_step) e
-               | SOME (e as TacticInterrupted _) => raise_body_timeout saved (HolbuildProofIr.step_label proof_step) e
+               | SOME (e as TacticTimeout _) => raise_body_timeout saved path proof_step e
+               | SOME (e as TacticInterrupted _) => raise_body_timeout saved path proof_step e
                | SOME _ =>
                    (restore_runtime_state saved;
                     discard_suppressed_failure_diagnostic ();
@@ -2320,8 +2339,8 @@ fun run_built_steps resume_after_path display_index steps =
           else let val saved = runtime_state_snapshot()
                    val result = (with_expected_failures_suppressed (fn () => run_list (d + 1) (path @ [HolbuildProofIr.PathRepeat iter]) 0 body); NONE) handle e => SOME e
                in case result of
-                      SOME (e as TacticTimeout _) => raise_body_timeout saved (HolbuildProofIr.step_label proof_step) e
-                    | SOME (e as TacticInterrupted _) => raise_body_timeout saved (HolbuildProofIr.step_label proof_step) e
+                      SOME (e as TacticTimeout _) => raise_body_timeout saved path proof_step e
+                    | SOME (e as TacticInterrupted _) => raise_body_timeout saved path proof_step e
                     | SOME _ =>
                         (restore_runtime_state saved;
                          discard_suppressed_failure_diagnostic ();

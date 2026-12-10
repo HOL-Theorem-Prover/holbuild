@@ -104,6 +104,7 @@ fun run_once mode tc cli_jobs prepared
          new_ir andalso debug_proof_steps)
       else (skip_checkpoints, proof_steps, new_ir)
     val _ = HolbuildStatus.set_retain_debug_artifacts retain_debug_artifacts
+    val _ = HolbuildBuildExecBase.show_probe_handles := probes_may_follow
     val jobs = if repl_on_failure then 1 else Project.effective_jobs project cli_jobs
     val _ = HolbuildDependencies.set_analyser_jobs jobs
     val _ =
@@ -133,6 +134,10 @@ fun run_once mode tc cli_jobs prepared
         raise Error "--trace-steps requires proof steps; remove --skip-proof-steps"
       else if not proof_steps andalso repl_on_failure then
         raise Error "--repl-on-failure requires proof steps; remove --skip-proof-steps"
+      else if probes_may_follow andalso not proof_steps then
+        raise Error "--probes-may-follow requires proof steps; remove --skip-proof-steps"
+      else if probes_may_follow andalso no_checkpoint_saves then
+        raise Error "--probes-may-follow saves the states it reports; remove --no-checkpoint-saves"
       else if check_only andalso emit_output_hashes then
         raise Error "--check-only writes no outputs to hash; remove --emit-output-hashes"
       else if check_only andalso trknl then

@@ -72,8 +72,7 @@ fun next_visit key =
 (* The spans, in TEXT, of the unqualified `cheat` identifiers outside
    comments, strings and quotations.  A text that binds the name `cheat`
    (after `val`, `fun`, `fn`, `and`, `rec`, `as` or `of`, or in a pattern
-   ahead of `=>`, `=`, `:`, `::` or `as`) has none: its `cheat` is not
-   the tactic. *)
+   ahead of `=>`, `=` or `as`) has none: its `cheat` is not the tactic. *)
 fun cheat_spans text =
   let
     val n = size text
@@ -115,6 +114,9 @@ fun cheat_spans text =
 fun binds_cheat text spans =
   let
     val n = size text
+    fun ident c = Char.isAlphaNum c orelse c = #"_" orelse c = #"'"
+    val stops = ["val", "fun", "in", "end", "let", "and", "of", "then", "else", "fn", "case",
+                 "handle", "local", "open", "if", "while", "do", "orelse", "andalso", "rec"]
     fun word_before i =
       let
         fun skip j = if j > 0 andalso Char.isSpace (String.sub (text, j - 1)) then skip (j - 1) else j
@@ -123,12 +125,24 @@ fun binds_cheat text spans =
       in String.substring (text, start e, e - start e) end
     fun after j =
       let
-        fun skip k = if k < n andalso (Char.isSpace (String.sub (text, k)) orelse String.sub (text, k) = #")" orelse String.sub (text, k) = #",") then skip (k + 1) else k
-        val k = skip j
-        fun has s = k + size s <= n andalso String.substring (text, k, size s) = s
-      in has "=>" orelse has "::" orelse has ":" orelse (has "=" andalso not (has "==")) orelse
-         (has "as" andalso (k + 2 >= n orelse not (Char.isAlphaNum (String.sub (text, k + 2)))))
-      end
+        fun pattern_char c = Char.isSpace c orelse Char.contains "(),{}_:" c
+        fun word k = if k < n andalso ident (String.sub (text, k)) then word (k + 1) else k
+        fun scan k =
+          if k >= n then false
+          else if pattern_char (String.sub (text, k)) then scan (k + 1)
+          else if ident (String.sub (text, k)) then
+            let
+              val e = word k
+              val w = String.substring (text, k, e - k)
+            in
+              if w = "as" then true
+              else if List.exists (fn kw => kw = w) stops then false
+              else scan e
+            end
+          else
+            let fun has s = k + size s <= n andalso String.substring (text, k, size s) = s
+            in has "=>" orelse (has "=" andalso not (has "==")) end
+      in scan j end
     fun binder (a, b) =
       List.exists (fn w => w = word_before a) ["val", "fun", "fn", "and", "rec", "as", "of"] orelse after b
   in List.exists binder spans end
@@ -245,9 +259,10 @@ fun report (point : point) save =
         end
 
 (* What a state saved at a point holds for a call that loads it: the
-   theorem's statement as a goal, the open goals (the first is the focus) and
-   the tactic application the state stands before. *)
-type saved = {statement : Abbrev.goal, goals : Abbrev.goal list, application : string}
+   theorem's statement as a goal, the proof path it stands at, the open goals
+   with how many of them (the first ones) the step applies to, and the tactic
+   application it stands before. *)
+type saved = {statement : Abbrev.goal, path : string, goals : Abbrev.goal list, focus : int, application : string}
 
 val saved_ref : saved option ref = ref NONE
 

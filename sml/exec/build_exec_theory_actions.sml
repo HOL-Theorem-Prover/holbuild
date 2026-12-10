@@ -906,9 +906,9 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
     fun finish_probe_points () =
       if not (ProofSetup.probe_points_enabled policy) then ()
       else
-        (List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n"))
-           (Base.probe_handles (Base.read_text build_log handle IO.Io _ => ""));
-         publish_probe_points (Storage.share_store (HolbuildCache.cache_root ())) family probe_points_dir)
+        (publish_probe_points (Storage.share_store (HolbuildCache.cache_root ())) family probe_points_dir;
+         List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n"))
+           (Base.probe_handles (Base.read_text build_log handle IO.Io _ => "")))
         handle e => Base.warn ("could not store probe points: " ^ General.exnMessage e)
     fun describe_failure msg =
       if Storage.file_exists timeout_marker then tactic_timeout_error ()
@@ -1568,12 +1568,22 @@ fun checkpoint_target_node (options as {all_checkpoints, repl_on_failure, checkp
   (all_checkpoints orelse repl_on_failure orelse force_target_node checkpoint_targets node) andalso
   not (check_only_node options node)
 
-(* Probes may follow only the build's targets and the check-only ones, and
-   only when the build may save and the action is pure: a state saved for an
-   action that reads a clock would stand for later runs. *)
-fun probe_points_node (options : ProofSetup.build_options) node =
-  #probes_may_follow options andalso not (#no_checkpoint_saves options) andalso not (Base.impure node) andalso
+(* Probes may follow only the build's targets and the check-only ones.  A
+   state saved for an action that reads a clock would stand for later runs,
+   so an impure target, or one outside the proof scope, can't be marked. *)
+fun probe_target (options : ProofSetup.build_options) node =
+  #probes_may_follow options andalso
   (force_target_node (#checkpoint_targets options) node orelse check_only_node options node)
+
+fun probe_points_node options node =
+  probe_target options node andalso
+  (not (Base.impure node) orelse
+   raise Base.Error ("--probes-may-follow cannot mark the impure action " ^ Base.logical_name node))
+
+fun reject_unmarked_target options node =
+  if probe_target options node
+  then raise Base.Error ("--probes-may-follow cannot mark " ^ Base.logical_name node ^ ", outside the proof scope")
+  else ()
 
 (* An impure action never replays checkpoints: its script may compute
    different values on each run (a timestamp, a version string), and
@@ -1612,7 +1622,7 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
                       trknl = trknl,
                       promote_preload = promote_preload,
                       check_only = check_only_node options node,
-                      probe_points = false}
+                      probe_points = (reject_unmarked_target options node; false)}
 
 fun node_cache_usable (options : ProofSetup.build_options) project node =
   TheoryCache.manifest_timeout_satisfies (#allow_cache_timeout_discrepancy options)

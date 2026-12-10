@@ -1741,7 +1741,8 @@ fun node_with_input_key plan keys =
    each handle prints once. *)
 val printed_probe_handles = ref (Redblackset.empty String.compare)
 fun report_probe_handles path =
-  List.app
+  if not (!Base.show_probe_handles) then ()
+  else List.app
     (fn line =>
         if Redblackset.member (!printed_probe_handles, line) then ()
         else (printed_probe_handles := Redblackset.add (!printed_probe_handles, line);

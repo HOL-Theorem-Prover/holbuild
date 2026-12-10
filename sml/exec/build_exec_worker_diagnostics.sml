@@ -476,6 +476,17 @@ val log_upload_limit = 64 * 1024 * 1024
 val log_head_bytes = 16 * 1024 * 1024
 val log_tail_bytes = log_upload_limit - log_head_bytes
 
+(* The probe-point handles of the log, which the cut may drop and the client
+   prints from the log alone. *)
+fun cut_handles src =
+  let
+    val input = TextIO.openIn src
+    fun lines acc =
+      case TextIO.inputLine input of
+          SOME line => lines (if String.isPrefix Base.probe_handle_prefix line then String.substring (line, 0, size line - 1) :: acc else acc)
+        | NONE => rev acc
+  in lines [] before TextIO.closeIn input end
+
 fun write_truncated_log src dst =
   let
     val total = FS.fileSize src
@@ -497,6 +508,7 @@ fun write_truncated_log src dst =
      BinIO.output (out, Byte.stringToBytes marker);
      ignore (Posix.IO.lseek (fd, total - Position.fromInt log_tail_bytes, Posix.IO.SEEK_SET));
      copy log_tail_bytes;
+     BinIO.output (out, Byte.stringToBytes (String.concat (map (fn line => "\n" ^ line) (cut_handles src))));
      BinIO.closeOut out;
      Posix.IO.close fd)
     handle e => (BinIO.closeOut out handle _ => (); Posix.IO.close fd handle _ => (); raise e)
