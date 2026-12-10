@@ -3079,6 +3079,8 @@ async def test_a_retry_after_two_like_out_of_store_failures_is_only_logged_as_on
 async def test_a_memory_attempt_is_logged_with_its_host_and_its_retry_with_how_it_came_out(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, caplog: pytest.LogCaptureFixture
 ) -> None:
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
     caplog.set_level(logging.INFO, logger="uvicorn.memory")
     batch_id = await submit(http, ["a", "b"])
     host = {
