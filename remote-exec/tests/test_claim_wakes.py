@@ -433,12 +433,19 @@ async def test_a_missed_lock_stops_searching_when_another_claim_fills_the_host(
     filling = await submit_as(http, "filling", "filling", priority=2)
     leftover = await submit_as(http, "leftover", "leftover", priority=1)
     tried: list[UUID] = []
+    filled = False
+    reads_after_filling = 0
 
     async def fill_host(_connection: asyncpg.Connection) -> None:
+        nonlocal filled
         leased = await coordinator.claim(tiers, "winner", host_id="home")
         assert leased is not None and leased.batch_id == filling
+        filled = True
 
     def after_action_lock(conn, _cursor, _statement, _parameters, context, _executemany) -> None:
+        nonlocal reads_after_filling
+        if filled and context.compiled.statement is sql.CLAIM_CANDIDATES:
+            reads_after_filling += 1
         if context.compiled.statement is sql.CLAIM_ACTION:
             batch_id = context.compiled_parameters[0]["batch_id"]
             tried.append(batch_id)
@@ -452,6 +459,7 @@ async def test_a_missed_lock_stops_searching_when_another_claim_fills_the_host(
         with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", after_action_lock):
             assert await coordinator.claim(tiers, "contender", host_id="home") is None
     assert tried[0] == blocked and filling in tried and leftover not in tried
+    assert reads_after_filling == 0
 
 
 @pytest.mark.parametrize("ahead", [False, True])

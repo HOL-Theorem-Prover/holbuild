@@ -25,7 +25,7 @@ from remote_exec import coordinator as coordinator_module
 from remote_exec.coordinator.hosts import HostLease
 from remote_exec.coordinator import hosts as hosts_module
 from remote_exec.app import CountResponses, create_app, summary_line
-from remote_exec.coordinator import models, sql
+from remote_exec.coordinator import models, records, sql
 from remote_exec.coordinator import Claim, ClaimCtx, ClaimWaiter, Coordinator, Wake, _claim_rank
 from remote_exec.formats import DISK_FLOOR, FormatError, parse_batch, parse_result
 from helpers import (
@@ -2506,6 +2506,51 @@ async def test_a_waiting_claim_finds_an_action_another_coordinator_process_made_
     assert claimed is not None and claimed.theory == "pkg:a"
 
 
+@pytest.mark.parametrize("ahead", [False, True], ids=["run", "ahead"])
+async def test_a_claim_skips_database_work_when_its_host_fills_during_a_lock_wait(
+    http: httpx.AsyncClient, coordinator: Coordinator, ahead: bool,
+) -> None:
+    tiers = ["standard"]
+    coordinator.settings.run_floor = 0
+    coordinator.report_worker("home", "check", tiers, kind="check", host_workers=1)
+    if ahead:
+        batch_id = UUID(await submit(http, ["a", "b"], [("b", "a")], speculative_loading="1", priority="1"))
+        await claim_named(http, "a")
+        blocker_query = sa.select(records.batches.c.id).where(records.batches.c.id == batch_id).with_for_update(
+            key_share=True,
+        )
+        lock_sql = "SELECT ahead_cap, max_heap_mb"
+    else:
+        await submit(http, ["run"], **{"class": "run"})
+        blocker_query = sa.select(sa.func.pg_advisory_xact_lock(1752132706, 1))
+        lock_sql = "pg_advisory_xact_lock"
+    acquiring = asyncio.Event()
+    filled = False
+
+    def observe(
+        _conn: sa.engine.Connection, _cursor: sa.engine.interfaces.DBAPICursor, statement: str,
+        _parameters: object, context: sa.engine.ExecutionContext, _executemany: bool,
+    ) -> None:
+        if lock_sql in statement:
+            acquiring.set()
+        if filled and context.compiled is not None:
+            assert context.compiled.statement not in (
+                sql.READY_BUILD, sql.RUN_AVAILABLE, sql.COUNT_WAITING_AHEAD, sql.CLAIM_AHEAD_ACTION,
+            )
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group, contextlib.AsyncExitStack() as listeners:
+        async with coordinator.engine.begin() as blocker:
+            await blocker.execute(blocker_query)
+            listeners.enter_context(sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", observe))
+            waiting = group.create_task(coordinator.claim(tiers, "waiting", host_id="home", ahead=ahead))
+            await acquiring.wait()
+            await submit(http, ["fill"], probe="false")
+            leased = await coordinator.claim(tiers, "filling", host_id="home")
+            assert leased is not None and leased.theory == "pkg:fill"
+            filled = True
+        assert await waiting is None
+
+
 async def test_a_waiting_claim_ends_empty_after_its_wait(http: httpx.AsyncClient) -> None:
     body = {"tier": "standard", "worker": "w1", "wait_s": 0.3}
     response = await post_claim(http, body)
@@ -4803,6 +4848,36 @@ async def test_run_precheck_does_not_read_after_a_waiting_claims_host_fills(
             assert await first is None
             assert await second is None
     assert reads == 1
+
+
+async def test_cached_run_absence_keeps_a_ready_build_claim_moving_during_another_precheck(
+    http: httpx.AsyncClient, coordinator: Coordinator,
+) -> None:
+    coordinator.settings.run_floor = 1
+    coordinator.settings.claim_ranking_seconds = 30
+    assert await coordinator.claim(["standard"], "prime-cache") is None
+    await submit(http, ["build"], probe="false")
+    reading, resume = asyncio.Event(), asyncio.Event()
+
+    async def hold_precheck(_driver_connection: asyncpg.Connection) -> None:
+        reading.set()
+        await resume.wait()
+
+    def after_execute(
+        conn: sa.engine.Connection, _cursor: sa.engine.interfaces.DBAPICursor, _statement: str,
+        _parameters: object, context: sa.engine.ExecutionContext, _executemany: bool,
+    ) -> None:
+        if context.compiled is not None and context.compiled.statement is sql.RUN_AVAILABLE:
+            conn.connection.dbapi_connection.run_async(hold_precheck)
+
+    with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", after_execute):
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            pending = group.create_task(coordinator.claim(["high"], "other-tier"))
+            await reading.wait()
+            leased = await coordinator.claim(["standard"], "builder")
+            assert leased is not None and leased.theory == "pkg:build"
+            resume.set()
+            assert await pending is None
 
 
 async def test_zero_run_slots_pauses_runs_and_keeps_builds_claimable(

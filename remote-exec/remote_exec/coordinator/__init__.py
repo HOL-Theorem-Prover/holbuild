@@ -271,6 +271,7 @@ class _BuildAttempt:
     held_until: float | None = None
     stopped: RankEntry | None = None
     needs_connection: bool = False
+    no_room: bool = False
 
 
 class ClaimRank(NamedTuple):
@@ -887,7 +888,11 @@ class Coordinator:
                         ranking.theories.setdefault(row.hold[0], theory_key(row.theory, row.checkout))
                         self._put_back_hold(*row.hold)
                     raise
+                if attempt.no_room:
+                    return None, None
                 if current is None:
+                    if not self._has_claim_room(host_id, ctx.kind, self.clock()):
+                        return None, None
                     ranking = await self._current_ranking(key)
                     continue
             if (row := attempt.row) is not None:
@@ -940,6 +945,8 @@ class Coordinator:
                     ranking.running_priority -= 1
                     if disconnected is not None and await disconnected():
                         return None, None
+                    if not self._has_claim_room(host_id, ctx.kind, self.clock()):
+                        return None, None
                 if (batch_id, tier) in outranked.deepest:
                     ready = ranking.depths.get((batch_id, tier))
                     if ready is None:  # a claim since the read took the batch's first ready build
@@ -976,6 +983,8 @@ class Coordinator:
                 claimed, retry_builds = await self._claim_run(run_tiers, ctx, self.settings.run_slots, builds_first=True)
                 if not retry_builds:
                     return claimed, None
+                if not self._has_claim_room(host_id, ctx.kind, self.clock()):
+                    return None, None
                 started = asyncio.get_running_loop().time()
             # Refresh outside the transaction: waiting here with a connection could starve the shared read.
             if self.rankings.get(key) is ranking:
@@ -995,8 +1004,15 @@ class Coordinator:
         params = {"tiers": tiers, "classes": ["run"], "run_slots": slots}
         key = (tuple(tiers), slots)
         loop = asyncio.get_running_loop()
+
+        def cached_absence() -> bool:
+            found = self.no_runs.get(key)
+            return found is not None and loop.time() - found < self.settings.claim_ranking_seconds
+
+        if cached_absence():
+            return None, False
         async with self.run_precheck:
-            if (found := self.no_runs.get(key)) is not None and loop.time() - found < self.settings.claim_ranking_seconds:
+            if cached_absence():
                 return None, False
             if disconnected is not None and await disconnected():
                 return None, False
@@ -1004,6 +1020,8 @@ class Coordinator:
                 return None, False
             changed = self.runs_changed
             async with self.engine.connect() as conn:
+                if not self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
+                    return None, False
                 if not await conn.scalar(sql.RUN_AVAILABLE, params):
                     if changed == self.runs_changed:
                         self.no_runs[key] = loop.time()
@@ -1015,8 +1033,12 @@ class Coordinator:
             if not self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
                 return None, False
             async with self.engine.begin() as conn:
+                if not self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
+                    return None, False
                 await conn.execute(sa.text("SELECT pg_advisory_xact_lock(1752132706, 1)"))
                 if disconnected is not None and await disconnected():
+                    return None, False
+                if not self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
                     return None, False
                 # A build made ready during the wait still precedes a fallback run. Rank it outside this transaction.
                 if builds_first and await conn.scalar(sql.READY_BUILD, params):
@@ -1024,7 +1046,7 @@ class Coordinator:
                 # A preceding admission may have filled the floor/cap; don't rank every batch again in that case.
                 if not await conn.scalar(sql.RUN_AVAILABLE, params):
                     return None, False
-                row = await self._claim_first(conn, params)
+                row = await self._claim_first(conn, params, ctx)
                 if row is None:
                     return None, False
                 claimed = await self._lease(conn, row, ctx)
@@ -1219,6 +1241,8 @@ class Coordinator:
                     read.exhausted.add((batch_id, tier))
                 return None
             async with self.engine.begin() as conn:
+                if not self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
+                    return None
                 batch = (
                     await conn.execute(
                         sa.text(
@@ -1228,6 +1252,8 @@ class Coordinator:
                     )
                 ).first()
                 if disconnected is not None and await disconnected():
+                    return None
+                if not self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
                     return None
                 row = None
                 depth = self.settings.ahead_depth_limit
@@ -1241,6 +1267,8 @@ class Coordinator:
                         read.candidates = [c for c in read.candidates if c[0] != batch_id or c[5]]
                         tried = keys(outlined_only=True)
                     if tried:
+                        if not self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
+                            return None
                         locked = await self._lock_unleased(
                             conn, sql.CLAIM_AHEAD_ACTION,
                             {
@@ -1368,9 +1396,13 @@ class Coordinator:
                     return LockedBuild(row)
             taken.append(row.input_key)
 
-    async def _claim_first(self, conn: AsyncConnection, params: dict[str, object]) -> Claimed | None:
+    async def _claim_first(self, conn: AsyncConnection, params: dict[str, object], ctx: ClaimCtx) -> Claimed | None:
         """Lock the first ready action ``params`` accept that no other claim holds; see CLAIM_CANDIDATES."""
+        if not self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
+            return None
         for candidate in (await conn.execute(sql.CLAIM_CANDIDATES, params)).all():
+            if not self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
+                return None
             row = (
                 await conn.execute(
                     sql.CLAIM_ACTION,
@@ -1557,7 +1589,7 @@ class Coordinator:
             if (claimed := await self._try_lock_build(conn, ranking, ctx, kept, selection)) is not None:
                 return _BuildAttempt(row=claimed)
             if not self._has_claim_room(host_id, ctx.kind, self.clock()):
-                break
+                return _BuildAttempt(no_room=True)
             if ctx.kind == "check":
                 now = self.clock()
                 preferred = self._check_preference(ranking, ctx, now)
