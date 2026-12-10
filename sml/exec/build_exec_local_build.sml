@@ -697,13 +697,13 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
                     SOME text => if hydrated orelse text <> existing then materialize false text else TheoryCache.CacheMiss
                   | NONE => TheoryCache.CacheMiss
               end
-            fun discard () = ignore (TheoryCache.drop_cache_manifest_if_unchanged root input_key existing)
+            fun discard () = TheoryCache.drop_cache_manifest_if_unchanged root input_key existing
             fun reject (misfit, reason) =
               (TheoryCache.cache_trace ("cache miss: " ^ Base.logical_name node ^ " " ^ TheoryCache.cache_key_role ^ "=" ^
                             input_key ^ " (" ^ reason ^ ")");
                parents_differ := (!parents_differ orelse misfit);
                TheoryCache.remove_failed_cache_outputs (#no_checkpoint_saves options) project node;
-               discard ();
+               ignore (discard ());
                if not retry then TheoryCache.CacheMiss
                else
                  let
@@ -712,11 +712,13 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
                          NONE => (ignore (HolbuildRemoteCache.revalidating hydrate_remote);
                                   HolbuildCache.get_action root input_key)
                        | current => current
+                   val latest =
+                     if not misfit andalso candidate = SOME existing andalso not (discard ())
+                     then HolbuildCache.get_action root input_key
+                     else candidate
                  in
-                   case candidate of
-                       SOME text =>
-                         if text <> existing then materialize false text
-                         else (if misfit then () else discard (); TheoryCache.CacheMiss)
+                   case latest of
+                       SOME text => if text <> existing then materialize false text else TheoryCache.CacheMiss
                      | NONE => TheoryCache.CacheMiss
                  end)
           in
