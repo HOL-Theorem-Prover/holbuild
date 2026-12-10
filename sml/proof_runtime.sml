@@ -2378,7 +2378,7 @@ fun run_built_steps resume_after_path display_index steps =
         val span = (HolbuildProofIr.step_start proof_step, HolbuildProofIr.step_end proof_step)
         fun guard_failure () =
           with_plan_position d "repeat" (HolbuildProofIr.step_label proof_step) span
-            (fn () => raise Fail (repeat_iteration_guard_message limit))
+            (fn () => (probe_structural_failure path proof_step; raise Fail (repeat_iteration_guard_message limit)))
         fun loop iter =
           if iter >= limit then guard_failure()
           else let val saved = runtime_state_snapshot()

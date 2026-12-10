@@ -240,7 +240,7 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
     val detail_log = finalize_current_log log current_log
   in
     if HolbuildToolchain.success status then
-      if echo_child_logs () then HolbuildStatus.message_stdout (Base.neutralize_probe_lines (Base.read_text log handle _ => "")) else ()
+      if echo_child_logs () then HolbuildStatus.message_stdout (Base.echoed_child_output (Base.read_text log handle _ => "")) else ()
     else
       raise Base.Error (String.concatWith "\n"
         ([error_message] @ exit_detail status log @ [child_log_detail detail_log]))

@@ -127,11 +127,12 @@ fun member word words = List.exists (fn w => w = word) words
 
 fun is_name word = Char.isAlpha (String.sub (word, 0)) orelse String.sub (word, 0) = #"_"
 
-(* Whether WORD, after a type declaration's keyword and names, is still in its
-   head: DECL says the words since the keyword were names and `=`. *)
+(* Whether WORD, after a type, datatype or exception declaration's keyword and
+   names, is still in its head: DECL says the words since the keyword were
+   names, `=`, commas and parentheses. *)
 fun type_head decl word =
-  member word ["type", "withtype", "eqtype"] orelse
-  (decl andalso (word = "=" orelse (is_name word andalso not (member word reserved))))
+  member word ["type", "withtype", "eqtype", "datatype", "abstype", "exception"] orelse
+  (decl andalso (member word ["=", "(", ")", ","] orelse (is_name word andalso not (member word reserved))))
 
 (* A `cheat` that is the tactic: neither a record selector, which follows a
    `#`, nor a record label, which after `{` or a comma is followed by `=`, or
@@ -181,7 +182,7 @@ fun binds_cheat tokens =
            pattern_start (i - 1))
        end)
     fun go i stack previous decl ((token as (word, _, _)) :: rest) =
-          (is_cheat previous (record stack) rest token andalso pattern_start (i - 1)) orelse
+          (is_cheat previous (record stack) rest token andalso (decl orelse pattern_start (i - 1))) orelse
           go (i + 1) (brackets stack previous decl word) word (type_head decl word) rest
       | go _ _ _ _ [] = false
   in go 0 [] "" false tokens end

@@ -292,7 +292,7 @@ fun probe_handle_block log =
              SOME block => if String.isPrefix probe_handle_prefix line then (SOME (line :: block), done) else (open_block, done)
            | NONE => (open_block, done))
   in
-    getOpt (#2 (List.foldl step (NONE, NONE) (String.fields (fn c => c = #"\n") log)), [])
+    #2 (List.foldl step (NONE, NONE) (String.fields (fn c => c = #"\n") log))
   end
 
 (* Text from a script or a failure message, where no line may look like a
@@ -302,11 +302,24 @@ fun neutralize_probe_lines text =
     (map (fn line => if String.isPrefix "holbuild probe-point" line then " " ^ line else line)
          (String.fields (fn c => c = #"\n") text))
 
-(* The same for the log at PATH, in place: the script's own lines can then
-   not be mistaken for the block the host writes after them. *)
+(* A marked build prints its handles itself, so a log it echoes carries none
+   of the host's marker, handle or end lines, and a child's output echoed
+   while it runs no line that looks like one. *)
+fun echoed_log text =
+  if not (!show_probe_handles) then text
+  else String.concatWith "\n"
+    (List.filter (fn line => not (String.isPrefix "holbuild probe-point" line))
+                 (String.fields (fn c => c = #"\n") text))
+
+fun echoed_child_output text =
+  if !show_probe_handles then neutralize_probe_lines text else text
+
+(* The same for the log at PATH, in place through a temporary file the script
+   cannot name: the script's own lines can then not be mistaken for the
+   block the host writes after them. *)
 fun neutralize_probe_log path =
   let
-    val tmp = path ^ ".neutral"
+    val tmp = temp_near path
     val input = TextIO.openIn path
     val output = TextIO.openOut tmp
     fun copy changed =

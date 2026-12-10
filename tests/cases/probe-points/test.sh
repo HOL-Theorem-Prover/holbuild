@@ -175,6 +175,24 @@ Proof
   let type row = {cheat : int} in simp[] end
 QED
 
+Theorem exception_decl:
+  T
+Proof
+  let exception cheat in simp[] end
+QED
+
+Theorem datatype_decl:
+  T
+Proof
+  let datatype shape = cheat | other in simp[] end
+QED
+
+Theorem parameterized_type_decl:
+  T
+Proof
+  let type ('a, 'b) cheat = 'a * 'b in simp[] end
+QED
+
 Theorem numeric_label:
   T
 Proof
@@ -498,6 +516,8 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 [[ -z $(handle_of "$marked" record_binder) && -z $(handle_of "$marked" record_type) ]]
 [[ -z $(handle_of "$marked" record_shorthand) ]]
 [[ -z $(handle_of "$marked" type_decl) && -z $(handle_of "$marked" numeric_label) ]]
+[[ -z $(handle_of "$marked" exception_decl) && -z $(handle_of "$marked" datatype_decl) ]]
+[[ -z $(handle_of "$marked" parameterized_type_decl) ]]
 [[ $(handle_of "$marked" cond_hole | wc -l) == 1 ]]
 [[ -z $(handle_of "$marked" pattern_ops) ]]
 [[ $(field "$(handle_of "$marked" string_gap)" kind) == hole ]]
@@ -599,6 +619,10 @@ HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 build "$tmpdir/m.log" --probes-may-follow MT
 for name in first_hole second_hole; do
   [[ $(state_value "$(handle_of "$tmpdir/m.log" "$name")" 'Theory.current_theory ()') == M ]]
 done
+
+# A JSON build that echoes child logs prints each handle once.
+(cd "$project" && HOLBUILD_ECHO_CHILD_LOGS=1 "$HOLBUILD_BIN" --json build --force --probes-may-follow MTheory) >"$tmpdir/mj.log" 2>&1
+[[ $(grep -ac 'decl=first_hole' "$tmpdir/mj.log") == 1 ]]
 
 # A timeout inside TRY saves at the outer combinator, and the handle says so.
 build "$tmpdir/d.log" --probes-may-follow --tactic-timeout 0.5 DTheory && { echo "expected a failure" >&2; exit 1; }

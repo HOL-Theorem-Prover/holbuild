@@ -742,7 +742,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            when it can, reads no dependency file then: they are installed
            only when it doesn't, or once it passes (build_light). *)
         val light_hydrate =
-          not forced andalso not pipelined andalso not (#install_dependencies_first spec) andalso
+          not forced andalso not pipelined andalso not (#install_dependencies_first spec) andalso not (#probe_points spec) andalso
           (#check_only spec orelse (#checkpoint_target spec andalso not (#skip_checkpoints spec) andalso share_heaps))
         (* A cone's cutoff the host recorded: the light hydrate then
            leaves the dependencies' records unread until they are wanted. *)
