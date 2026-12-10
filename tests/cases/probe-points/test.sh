@@ -51,6 +51,22 @@ Proof
   conj_tac >> SUBGOAL_THEN ``T`` (fn th => cheat) >> simp[]
 QED
 
+Theorem listed_holes:
+  T /\ T
+Proof
+  conj_tac >>> ALLGOALS cheat
+QED
+
+local
+  val closer = simp[]
+in
+Theorem in_local:
+  T
+Proof
+  SUBGOAL_THEN ``T`` (fn th => cheat) >- closer
+QED
+end
+
 Theorem attributed[simp]:
   T
 Proof
@@ -154,6 +170,13 @@ unsplit=$(handle_of "$marked" unsplit_hole)
 # A position applied twice has a handle per visit.
 [[ $(handle_of "$marked" revisited | while read -r line; do field "$line" visit; done | tr '\n' ' ') == "1 2 " ]]
 [[ $(handle_of "$marked" revisited | while read -r line; do field "$line" point; done | sort -u | wc -l) == 2 ]]
+
+# A hole in a list tactic, which the plan builds its own text for, is reached
+# on every goal; one in a proof inside local, whose tactics are built in its
+# scope, is left as it is and the proof still checks.
+[[ $(handle_of "$marked" listed_holes | wc -l) == 2 ]]
+[[ $(handle_of "$marked" listed_holes | while read -r line; do field "$line" note; done | sort -u) == nested ]]
+[[ -z $(handle_of "$marked" in_local) ]]
 
 # A step hole in a proof with attributes has a state.
 attributed=$(handle_of "$marked" attributed)

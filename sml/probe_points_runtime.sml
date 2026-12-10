@@ -15,7 +15,7 @@ structure HolbuildProbePoints =
 struct
 
 type config = {points_dir : string, generations_dir : string, family : string, file_hash : string,
-               deps_key : string, runtime : string, run_state : string, action : string, attempt : string}
+               deps_key : string, runtime : string, generation : string, action : string, attempt : string}
 
 val config_ref : config option ref = ref NONE
 fun enabled () = Option.isSome (!config_ref)
@@ -24,17 +24,17 @@ fun enabled () = Option.isSome (!config_ref)
    directory; any other build has none. *)
 val config_file = "holbuild-probe-points"
 
-(* What the script can read of its run: the process environment but for the
-   variables of the build's own plumbing.  Saved states of equal points that
-   differ in bytes alone (Poly stamps each save) are one generation when
-   this is the same. *)
-fun run_state () =
+(* What the script can read of its run: the action's declared extra inputs
+   and the process environment but for the variables of the build's own
+   plumbing.  Poly stamps every save, so equal runs never give equal bytes;
+   a point is one generation for as long as this is the same. *)
+fun generation inputs =
   let
     val plumbing = ["HOLBUILD_", "TMPDIR=", "TMP=", "TEMP=", "PWD=", "OLDPWD=", "_="]
     fun read entry = not (List.exists (fn prefix => String.isPrefix prefix entry) plumbing)
   in
     HolbuildSha256.string_hex
-      (String.concatWith "\n" (Listsort.sort String.compare (List.filter read (Posix.ProcEnv.environ ()))))
+      (String.concatWith "\n" (inputs :: Listsort.sort String.compare (List.filter read (Posix.ProcEnv.environ ()))))
   end
 
 fun load stage_dir =
@@ -52,7 +52,7 @@ fun load stage_dir =
       in
         SOME {points_dir = field "points_dir", generations_dir = field "generations_dir", family = field "family",
               file_hash = field "file", deps_key = field "deps", runtime = field "runtime",
-              run_state = run_state (), action = field "action", attempt = field "attempt"}
+              generation = generation (field "inputs"), action = field "action", attempt = field "attempt"}
       end
   in
     config_ref :=
@@ -107,14 +107,6 @@ fun holes text =
               else scan (i + 1) acc
   in scan 0 [] end
 
-fun trim text =
-  let
-    val n = size text
-    fun left i = if i < n andalso Char.isSpace (String.sub (text, i)) then left (i + 1) else i
-    fun right i = if i > 0 andalso Char.isSpace (String.sub (text, i - 1)) then right (i - 1) else i
-    val l = left 0
-  in {text = String.substring (text, l, Int.max (0, right n - l)), skipped = l} end
-
 (* Whether PROGRAM is just one `cheat`, possibly in parentheses. *)
 fun is_hole program =
   case holes program of
@@ -123,40 +115,35 @@ fun is_hole program =
           (String.substring (program, 0, a) ^ String.extract (program, b, NONE))
     | _ => false
 
-(* Where PROGRAM starts in the proof's tactic text, when it is exactly the
-   text between START_POS and END_POS there: only then do the offsets of its
-   holes name the tactic text.  A hole's span is its offsets in that text. *)
-fun program_base tactic_text start_pos end_pos program =
-  if start_pos < 0 orelse end_pos > size tactic_text orelse start_pos > end_pos then NONE
-  else
-    let val {text, skipped} = trim (String.substring (tactic_text, start_pos, end_pos - start_pos))
-    in if text = program then SOME (start_pos + skipped) else NONE end
-
 fun span_text (a, b) = Int.toString a ^ "-" ^ Int.toString b
 
 (* The span of the one hole of PROGRAM, a step of its own, else the step's. *)
 fun hole_span tactic_text start_pos end_pos program =
-  case (holes program, program_base tactic_text start_pos end_pos program) of
-      ([(a, b)], SOME base) => (base + a, base + b)
+  case holes program of
+      [_] =>
+        (case holes (String.substring (tactic_text, start_pos, end_pos - start_pos)) of
+             [(sa, sb)] => (start_pos + sa, start_pos + sb)
+           | _ => (start_pos, end_pos))
     | _ => (start_pos, end_pos)
 
-(* PROGRAM with each hole replaced by the hole tactic of its span in the
-   tactic text; a program that isn't the leaf's source text is left as it is. *)
+(* PROGRAM, the program of the leaf between START_POS and END_POS of the
+   tactic text, with each hole replaced by the hole tactic of its span.  The
+   program is made from the leaf's source text and has the same holes in the
+   same order, whatever it adds around them; a program whose holes are not
+   those of its text is left as it is. *)
 fun mark_program tactic_text start_pos end_pos program =
   let
     val found = holes program
-    fun mark base =
-      let
-        val file_start = base
-        fun piece ((a, b), (pos, acc)) =
-          (b, "(HolbuildProbePoints.hole (" ^ Int.toString (file_start + a) ^ ", " ^
-              Int.toString (file_start + b) ^ "))" ::
-              String.substring (program, pos, a - pos) :: acc)
-        val (pos, acc) = List.foldl piece (0, []) found
-      in String.concat (rev (String.extract (program, pos, NONE) :: acc)) end
+    val source =
+      if start_pos < 0 orelse end_pos > size tactic_text orelse start_pos > end_pos then []
+      else holes (String.substring (tactic_text, start_pos, end_pos - start_pos))
+    fun piece (((a, b), (sa, sb)), (pos, acc)) =
+      (b, "(HolbuildProbePoints.hole (" ^ Int.toString (start_pos + sa) ^ ", " ^
+          Int.toString (start_pos + sb) ^ "))" :: String.substring (program, pos, a - pos) :: acc)
+    val (pos, acc) = List.foldl piece (0, []) (ListPair.zip (found, source))
   in
-    if not (enabled ()) orelse null found orelse is_hole program then program
-    else Option.getOpt (Option.map mark (program_base tactic_text start_pos end_pos program), program)
+    if not (enabled ()) orelse null found orelse is_hole program orelse length found <> length source then program
+    else String.concat (rev (String.extract (program, pos, NONE) :: acc))
   end
 
 fun escape text =
@@ -172,11 +159,11 @@ fun span_option (SOME span) = span_text span
   | span_option NONE = ""
 
 fun identity ({deps_key, file_hash, runtime, ...} : config)
-             ({decl, decl_start, path, span, ...} : point) visit =
+             ({decl, decl_start, path, span, goal_count, goal, ...} : point) visit =
   HolbuildSha256.string_hex
     (String.concatWith "\n"
        [deps_key, file_hash, decl, Int.toString decl_start, path, span_option span,
-        Int.toString visit, runtime])
+        Int.toString visit, Int.toString goal_count, HolbuildSha256.string_hex goal, runtime])
 
 fun handle_line (config : config) (point : point) visit identity gen state =
   let
@@ -210,7 +197,7 @@ fun report (point : point) save =
                           [#decl point, Int.toString (#decl_start point), #path point,
                            span_option (#span point), #kind point])
           val identity = identity config point visit
-          val gen = #run_state config
+          val gen = #generation config
           val base = identity ^ "." ^ gen
           val stored = OS.FileSys.access (OS.Path.concat (#generations_dir config, base ^ ".gen"), [])
           val path = OS.Path.concat (#points_dir config, base ^ ".save")
@@ -226,6 +213,15 @@ fun report (point : point) save =
           if saved andalso not stored then write_file (OS.Path.concat (#points_dir config, base ^ ".point")) line else ();
           HolbuildBoundedOutput.text (TextIO.stdErr, line)
         end
+
+(* What a state saved at a point holds for a call that loads it: the
+   theorem's statement as a goal, the open goals (the first is the focus) and
+   the tactic application the state stands before. *)
+type saved = {statement : Abbrev.goal, goals : Abbrev.goal list, application : string}
+
+val saved_ref : saved option ref = ref NONE
+
+fun saved_point () = !saved_ref
 
 (* Set by the proof runtime: reports the point of a hole inside an unsplit
    tactic, given its span and the goal the tactic was applied to. *)

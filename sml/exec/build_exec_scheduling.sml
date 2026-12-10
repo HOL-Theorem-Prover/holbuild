@@ -1755,6 +1755,10 @@ fun fetch_remote_log log log_sha256 =
               | _ => (Base.remove_file log; NONE))
    handle e => (Base.remove_file log; raise e))
 
+(* A marked build's handles are in the log of the action that made them. *)
+fun report_probe_handles path =
+  List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n")) (Base.probe_handles (Base.read_text path))
+
 fun fetch_remote_build_log project node log_sha256 =
   fetch_remote_log
     (Checkpoints.current_build_log
@@ -1775,7 +1779,7 @@ fun report_batch_log project theory log_sha256 =
     fun warn_log reason = Base.warn ("remote execution: could not fetch the build log of " ^ theory ^ ": " ^ reason)
   in
     (case fetch_remote_batch_log project log_sha256 of
-         SOME path => HolbuildStatus.message_stderr (TheoryCache.child_log_detail path ^ "\n")
+         SOME path => (report_probe_handles path; HolbuildStatus.message_stderr (TheoryCache.child_log_detail path ^ "\n"))
        | NONE => warn_log "the remote cache doesn't hold it")
     handle HolbuildRemoteCache.Unavailable reason => warn_log reason
          | Base.Error reason => warn_log reason
@@ -1794,7 +1798,7 @@ fun restore_finished_build_logs (options : ProofSetup.build_options) tc project 
       (Redblackmap.mkDict String.compare) theories
     fun restore (key, SOME sha) =
           ((case Redblackmap.peek (nodes, key) of
-                SOME node => ignore (fetch_remote_build_log project node sha)
+                SOME node => Option.app report_probe_handles (fetch_remote_build_log project node sha)
               | NONE => ())
            handle Thread.Interrupt => raise Thread.Interrupt
                 | _ => ())
@@ -1810,10 +1814,8 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
     val log_table = List.foldl
       (fn ((key, sha), table) => Redblackmap.insert (table, key, sha))
       (Redblackmap.mkDict String.compare) logs
-    fun probing node = ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
     fun required_log node =
-      TheoryActions.force_node options project node orelse ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node) orelse
-      probing node
+      TheoryActions.force_node options project node orelse ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node)
     fun restore node =
       let
         val traced = ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node)
@@ -1858,13 +1860,8 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
       Redblackmap.inDomain (log_table, HolbuildBuildPlan.input_key_for keys node)
     val restored = restore_all (List.filter required_log theories)
     val restored = restored @ restore_all (List.filter optional_log theories)
-    fun report_handles (node, path) =
-      if probing node then
-        List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n"))
-          (Base.probe_handles (Base.read_text path))
-      else ()
     fun report (node, traced, path) =
-      (report_handles (node, path);
+      (report_probe_handles path;
        if not traced then ()
        else
         let val trace = Checkpoints.current_proof_trace_log

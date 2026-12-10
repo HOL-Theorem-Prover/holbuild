@@ -1293,10 +1293,11 @@ fun signal_failure_ready path e =
   end
   handle OS.SysErr _ => () | IO.Io _ => ()
 
-(* Probe points (probe_points_runtime.sml): reports one of this proof's, with
-   a state saved here when SAVE_STATE.  The goals are rendered from the first;
-   COUNT is the open goals. *)
-fun probe_point kind span note save_state count goals =
+(* Probe points (probe_points_runtime.sml): reports one of this proof's, at
+   PATH, with a state saved here when SAVE_STATE, which holds the statement,
+   GOALS and the APPLICATION it stands before.  The goals are rendered from
+   the first; COUNT is the open goals. *)
+fun probe_point kind path span note application save_state count goals =
   case !theorem_info_ref of
       NONE => ()
     | SOME (_, name, _, _, _, _, _, _, depth, start) =>
@@ -1307,35 +1308,59 @@ fun probe_point kind span note save_state count goals =
                      | [] => #put buffer "<no open goals>\n")
                   handle GoalOutputLimit => ()
           fun save (path, ok_text) =
-            HolbuildCheckpointSaveRuntime.save_checkpoint
-              {label = "probe_point", default_share = false, path = path, ok_text = ok_text,
-               depth = if !failed_prefix_resume_active_ref then depth - 1 else depth}
+            (HolbuildProbePoints.saved_ref :=
+               SOME {statement = project_history goalStack.initial_goal, goals = goals, application = application};
+             HolbuildCheckpointSaveRuntime.save_checkpoint
+               {label = "probe_point", default_share = false, path = path, ok_text = ok_text,
+                depth = if !failed_prefix_resume_active_ref then depth - 1 else depth})
         in
           HolbuildProbePoints.report
-            {kind = kind, decl = name, decl_start = start, path = path_text (!current_path_ref),
+            {kind = kind, decl = name, decl_start = start, path = path_text path,
              span = span, goal_count = count, goal = (#contents buffer) (), note = note}
             (if save_state then SOME save else NONE)
         end
 
-fun probe_failed_step note =
+(* The failed leaf a timeout left behind: run_leaf sets it as the timeout
+   passes through, since the combinator that handles it puts the path back. *)
+val failed_leaf_ref = ref NONE : {path : HolbuildProofIr.proof_path, goals : Abbrev.goal list} option ref
+
+(* The failed step as it is now, before a timeout's outer combinator
+   restores the runtime to its own start. *)
+fun failed_step_here leaf =
+  let
+    val label = case !failed_plan_position_ref of SOME (_, _, label) => label | NONE => ""
+  in
+    {path = (case leaf of SOME {path, ...} => path | NONE => !current_path_ref),
+     span = !failed_step_span_ref,
+     goals = (case leaf of SOME {goals, ...} => goals | NONE => history_top_goals () handle _ => []),
+     application = label}
+  end
+
+fun note_failed_leaf path =
   if HolbuildProbePoints.enabled () then
-    let val goals = history_top_goals () handle _ => []
-    in probe_point "failed" (!failed_step_span_ref) note true (length goals) goals end
+    failed_leaf_ref := SOME {path = path, goals = history_top_goals () handle _ => []}
   else ()
+
+fun probe_failed_step note {path, span, goals, application} =
+  probe_point "failed" path span note application true (length goals) goals
 
 fun probe_hole_step proof_step =
   case proof_step of
       HolbuildProofIr.StepTactic {start_pos, end_pos, program, ...} =>
         if HolbuildProbePoints.enabled () andalso HolbuildProbePoints.is_hole program then
-          let
-            val goals = history_top_goals () handle _ => []
-            val span = HolbuildProbePoints.hole_span (!active_tactic_text_ref) start_pos end_pos program
-          in probe_point "hole" (SOME span) "" true (length goals) goals end
+          let val goals = history_top_goals () handle _ => []
+          in
+            if null goals then ()
+            else probe_point "hole" (!current_path_ref)
+                   (SOME (HolbuildProbePoints.hole_span (!active_tactic_text_ref) start_pos end_pos program))
+                   "" program true (length goals) goals
+          end
         else ()
     | _ => ()
 
 fun probe_nested_hole (span, goal) =
-  probe_point "hole" (SOME span) "nested" false (length (history_top_goals () handle _ => [])) [goal]
+  probe_point "hole" (!current_path_ref) (SOME span) "nested" "" false
+    (length (history_top_goals () handle _ => [])) [goal]
 
 fun save_with_failure_diagnostic e diagnostic =
   case early_failure_path e of
@@ -1343,7 +1368,7 @@ fun save_with_failure_diagnostic e diagnostic =
     | SOME path => (diagnostic (); signal_failure_ready path e; save_failed_prefix_checkpoint ())
 
 fun emit_step_failure_diagnostic label goals e =
-  (probe_failed_step "";
+  (if HolbuildProbePoints.enabled () then probe_failed_step "" (failed_step_here NONE) else ();
    save_with_failure_diagnostic e (fn () => print_step_failure_goal_state label goals))
 
 (* A timeout inside a TRY, ORELSE or repeat body is reported at once, since no
@@ -1403,6 +1428,16 @@ fun compile_tactic label program =
             quse_string ("HolbuildProofRuntime.compiled_tactic_ref := (fn () => (" ^ program ^ "));")) then
           !compiled_tactic_ref
         else raise Fail ("tactic fragment did not compile: " ^ label)
+
+(* A leaf of a proof inside `local` that a factory holds is built in the
+   local scope; marked text would compile at top level, outside it, so the
+   holes of such a leaf stay unmarked. *)
+fun in_local_with_factory program =
+  case (!theorem_info_ref, !proof_factories_ref) of
+      (SOME (_, _, _, "", _, _, _, _, _, _), SOME {tactics, list_tactics}) =>
+        List.exists (fn (text, _) => text = program) tactics orelse
+        List.exists (fn (text, _) => text = program) list_tactics
+    | _ => false
 
 fun compile_list_tactic label program =
   case Option.mapPartial (fn {list_tactics, ...} => List.find (fn (text, _) => text = program) list_tactics) (!proof_factories_ref) of
@@ -1842,8 +1877,13 @@ fun discard_suppressed_failure_diagnostic () = suppressed_failure_diagnostic_ref
    depends on. *)
 fun raise_body_timeout saved e =
   (if !suppress_expected_failure_diagnostics_ref then ()
-   else (restore_runtime_state saved; probe_failed_step "outer-combinator";
-         save_with_failure_diagnostic e (fn () => ()));
+   else (let val failed = if HolbuildProbePoints.enabled () then SOME (failed_step_here (!failed_leaf_ref)) else NONE
+         in
+           restore_runtime_state saved;
+           Option.app (probe_failed_step "outer-combinator") failed;
+           failed_leaf_ref := NONE;
+           save_with_failure_diagnostic e (fn () => ())
+         end);
    raise e)
 
 fun raise_choice_failure (e, diagnostic) =
@@ -1908,7 +1948,9 @@ fun construct_plan_leaves display_index steps =
     fun build d proof_step start_pos end_pos label program kind compile =
       let
         val key = leaf_key start_pos end_pos program
-        val marked = HolbuildProbePoints.mark_program (!active_tactic_text_ref) start_pos end_pos program
+        val marked =
+          if in_local_with_factory program then program
+          else HolbuildProbePoints.mark_program (!active_tactic_text_ref) start_pos end_pos program
         val compile_key = kind ^ ":" ^ marked
         val _ = leaf_keys := Binarymap.insert (!leaf_keys, key, ())
         val _ = compile_keys := Binarymap.insert (!compile_keys, compile_key, ())
@@ -2073,7 +2115,14 @@ fun run_built_steps resume_after_path display_index steps =
             val old_path = !current_path_ref
             val _ = current_path_ref := path
             val _ = probe_hole_step proof_step
-            val result = (run_maybe_traced_step n d proof_step; NONE) handle e => SOME e
+            val result =
+              (run_maybe_traced_step n d proof_step; NONE)
+              handle e =>
+                ((case e of
+                      TacticTimeout _ => note_failed_leaf path
+                    | TacticInterrupted _ => note_failed_leaf path
+                    | _ => ());
+                 SOME e)
             val _ = current_path_ref := old_path
         in
           case result of

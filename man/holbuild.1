@@ -935,6 +935,8 @@ fields, among them the theory, declaration, proof path, hole span (offsets in th
 A failing step and a hole that is a step of the proof save a state in the host's checkpoint store;
 a hole inside a tactic the plan does not split has a handle and no state.
 A marked build replays every proof it runs instead of resuming from a checkpoint, so that it reports every point.
+A generation is a digest of the action's declared extra inputs and the script's environment.
+A theory served whole from a cache reports no points.
 Off by default; no key depends on it, and a build without it prints no handle and saves no extra state.
 .TP
 .B \-\-retain\-debug\-artifacts

@@ -130,6 +130,7 @@ fun saved_parent path = PolyML.SaveState.showParent path handle _ => NONE
    generation is the file POINT.RUNSTATE.gen naming the states that chain from
    its first; a point visited again in the same run state adds no state. *)
 fun probe_family deps_key file_hash =
+  Storage.probe_family_prefix ^
   HolbuildHash.string_sha256
     (HolbuildKVCodec.render ["holbuild-probe-points-v1", "deps=" ^ deps_key, "file=" ^ file_hash,
                              "runtime=" ^ ProofSetup.runtime_identity ()])
@@ -139,12 +140,16 @@ fun saved_chain path = path :: (case saved_parent path of SOME parent => saved_c
 fun publish_probe_point store family sidecar =
   let
     val base = Base.drop_suffix ".point" sidecar
+    val generation = Path.concat (Path.concat (store, family), Path.file base ^ ".gen")
     val chain = saved_chain (base ^ ".save")
     val shas = map HolbuildHash.file_sha256 chain
   in
-    ListPair.app (fn (src, sha) => store_add store family {sha = sha, src = src, save = true}) (chain, shas);
-    Base.write_text (Path.concat (Path.concat (store, family), Path.file base ^ ".gen"))
-      (KV.render (map (fn sha => "state " ^ sha) shas));
+    (* A generation, once recorded, names its states for good: a handle already
+       printed for it must keep resolving to them. *)
+    if OS.FileSys.access (generation, []) then ()
+    else
+      (ListPair.app (fn (src, sha) => store_add store family {sha = sha, src = src, save = true}) (chain, shas);
+       Base.write_text generation (KV.render (map (fn sha => "state " ^ sha) shas)));
     Base.remove_checkpoint (base ^ ".save");
     Base.remove_file sidecar
   end
@@ -752,7 +757,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
                        "generations_dir=" ^ Path.concat (Storage.share_store (HolbuildCache.cache_root ()), family),
                        "family=" ^ family,
                        "file=" ^ source_hash, "deps=" ^ deps_key,
-                       "runtime=" ^ ProofSetup.runtime_identity (), "action=" ^ input_key,
+                       "runtime=" ^ ProofSetup.runtime_identity (), "inputs=" ^ Option.getOpt (#inputs_key action, ""), "action=" ^ input_key,
                        "attempt=" ^ HolbuildTempPath.new_token ()]))
       else ()
     val termination_repl = ProofSetup.termination_repl_output policy (SOME timeout_marker)
@@ -1554,11 +1559,12 @@ fun checkpoint_target_node (options as {all_checkpoints, repl_on_failure, checkp
   (all_checkpoints orelse repl_on_failure orelse force_target_node checkpoint_targets node) andalso
   not (check_only_node options node)
 
-(* Probes may follow only the build's targets: those that save checkpoints
-   and the check-only ones. *)
+(* Probes may follow only the build's targets and the check-only ones, and
+   only when the build may save and the action is pure: a state saved for an
+   action that reads a clock would stand for later runs. *)
 fun probe_points_node (options : ProofSetup.build_options) node =
-  #probes_may_follow options andalso
-  (checkpoint_target_node options node orelse check_only_node options node)
+  #probes_may_follow options andalso not (#no_checkpoint_saves options) andalso not (Base.impure node) andalso
+  (force_target_node (#checkpoint_targets options) node orelse check_only_node options node)
 
 (* An impure action never replays checkpoints: its script may compute
    different values on each run (a timestamp, a version string), and

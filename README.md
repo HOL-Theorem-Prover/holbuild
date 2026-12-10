@@ -353,13 +353,15 @@ plan does not split has a handle and no state. The states go into the host's
 checkpoint store, in one family per source file, deps heap and runtime: each is
 its own file and its whole parent chain, hard-linked and named by content, and
 `POINT.GENERATION.gen` names the states a generation is. A generation is a
-digest of the process environment the script ran in (less holbuild's own
-variables and the temporary directory), so a rerun in the same environment is
-the same generation and adds no state, and one in another environment is a
-second generation of the same point. The build's later checks do not
+digest of the action's declared extra inputs and the process environment the
+script ran in (less holbuild's own variables and the temporary directory), so a
+rerun with the same ones is the same generation and adds no state, and one with
+others is a second generation of the same point. The build's later checks do not
 delete them, and the store's eviction removes a family at a time. A marked
 build replays every proof it runs instead of resuming from a checkpoint, so it
-reports every point. The switch is off by default and in no cache key; a build
+reports every point; a theory served whole from a cache runs no proof and
+reports none. A nested hole in a proof inside `local`, whose tactics are built
+in the local scope, is not marked. The switch is off by default and in no cache key; a build
 without it prints no handle and saves no extra state, and with
 `--remote-exec` the workers store the states and the client prints the handles
 from their logs.

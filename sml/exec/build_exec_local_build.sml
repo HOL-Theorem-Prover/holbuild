@@ -396,13 +396,13 @@ fun sweep_local_heap_store () =
     val cutoff = Time.-(Time.now (), Time.fromSeconds 86400)
     val max_bytes = Checkpoints.gb_to_bytes Checkpoints.default_max_checkpoints_gb
     fun step (dir, remaining) =
-      if Checkpoints.store_heap_links dir <> 1 then remaining
+      if not (Checkpoints.unlinked_store_family dir) then remaining
       else
         let val mtime = Checkpoints.modified_time dir
         in
           if Time.<(Checkpoints.modified_time dir, cutoff) andalso Option.isSome (Checkpoints.try_evict_unlinked_store_family dir) then
             remaining
-          else if Checkpoints.store_heap_links dir = 1 then
+          else if Checkpoints.unlinked_store_family dir then
             {dir = dir, mtime = mtime, bytes = Checkpoints.tree_bytes dir} :: remaining
           else remaining
         end
