@@ -96,34 +96,37 @@ fun encode ({fingerprint, identity, checkout, toolchain = {hol, state, racy}, me
              script = {path, cache_path, deps}, name, metadata, action = {head, tail},
              spec = {runtime, toolchain_line, deps_key, target, body, options, timing, files = spec_files},
              scratch, plan_size = {selected, universe}} : record) =
-  String.concat
-    ([format ^ "\n",
-      PR.line "F" [fingerprint],
-      PR.line "I" [PR.items identity],
-      PR.line "T" [PR.stamp_text hol, PR.stamp_text state, PR.bool_text racy],
-      PR.line "S" ([PR.check_text path, PR.check_text cache_path] @ PR.deps_fields deps),
-      PR.line "n" [PR.check_text name, PR.check_text metadata],
-      PR.line "a" [PR.items head, PR.items tail],
-      PR.line "p" [PR.check_text runtime, PR.check_text toolchain_line, PR.check_text deps_key,
-                   PR.items target, PR.items body, PR.items options, PR.items timing, PR.items spec_files],
-      PR.line "x" [PR.items scratch],
-      PR.line "z" [Int.toString selected, Int.toString universe]] @
-     (case checkout of
-          NONE => []
-        | SOME {invocation = {cwd, executable, holdir, poly, argv, env_skip, env_names, env}, absent, files, bindings} =>
-            [PR.line "C" [PR.check_text cwd, PR.check_text executable, PR.check_text holdir, PR.check_text poly, argv,
-                          PR.items env_skip, PR.items env_names, env],
-             PR.line "N" [PR.items absent, PR.items (map (fn (path, real) => PR.parts [path, real]) bindings)]] @
-            map (fn {path, stamp, racy, hash} =>
-                   PR.line "u" [PR.check_text path, PR.stamp_text stamp, PR.bool_text racy, hash]) files) @
-     map (fn (path, kind) => PR.line "M" [PR.check_text path, kind]) members @
-     map (fn {path, stamp, racy, entries} =>
-            PR.line "D" [PR.check_text path, PR.stamp_text stamp, PR.bool_text racy, PR.items entries]) dirs @
-     map (fn {path, stamp, racy, hash} =>
-            PR.line "f" [PR.check_text path, PR.stamp_text stamp, PR.bool_text racy, hash]) files @
-     map (fn {path, stamp, racy} =>
-            PR.line "d" [PR.check_text path, PR.stamp_text stamp, PR.bool_text racy]) input_dirs @
-     [PR.line "E" [""]])
+  let
+    fun file_line tag ({path, stamp, racy, hash} : PR.file) =
+      PR.line tag [PR.check_text path, PR.stamp_text stamp, PR.bool_text racy, hash]
+  in
+    String.concat
+      ([format ^ "\n",
+        PR.line "F" [fingerprint],
+        PR.line "I" [PR.items identity],
+        PR.line "T" [PR.stamp_text hol, PR.stamp_text state, PR.bool_text racy],
+        PR.line "S" ([PR.check_text path, PR.check_text cache_path] @ PR.deps_fields deps),
+        PR.line "n" [PR.check_text name, PR.check_text metadata],
+        PR.line "a" [PR.items head, PR.items tail],
+        PR.line "p" [PR.check_text runtime, PR.check_text toolchain_line, PR.check_text deps_key,
+                     PR.items target, PR.items body, PR.items options, PR.items timing, PR.items spec_files],
+        PR.line "x" [PR.items scratch],
+        PR.line "z" [Int.toString selected, Int.toString universe]] @
+       (case checkout of
+            NONE => []
+          | SOME {invocation = {cwd, executable, holdir, poly, argv, env_skip, env_names, env}, absent, files, bindings} =>
+              [PR.line "C" [PR.check_text cwd, PR.check_text executable, PR.check_text holdir, PR.check_text poly, argv,
+                            PR.items env_skip, PR.items env_names, env],
+               PR.line "N" [PR.items absent, PR.items (map (fn (path, real) => PR.parts [path, real]) bindings)]] @
+              map (file_line "u") files) @
+       map (fn (path, kind) => PR.line "M" [PR.check_text path, kind]) members @
+       map (fn {path, stamp, racy, entries} =>
+              PR.line "D" [PR.check_text path, PR.stamp_text stamp, PR.bool_text racy, PR.items entries]) dirs @
+       map (file_line "f") files @
+       map (fn {path, stamp, racy} =>
+              PR.line "d" [PR.check_text path, PR.stamp_text stamp, PR.bool_text racy]) input_dirs @
+       [PR.line "E" [""]])
+  end
 
 fun decode text : record =
   let
@@ -274,8 +277,7 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments :
       if Option.isSome digest = present path then () else changed path) (Binarymap.listItems read_manifests)
     val _ = if selected_root = root then () else changed root
     val runtime = map (fn path => OS.Path.concat (root, path)) HolbuildBuildExecProofSetup.runtime_source_files
-    val analyser_override = Option.map (absolute cwd) (OS.Process.getEnv "HOLBUILD_ANALYSER_SRC")
-    val analyser_dir = Option.getOpt (analyser_override, OS.Path.concat (root, "sml/analyser"))
+    val analyser_dir = absolute cwd (HolbuildHolSharedCache.analyser_source_dir ())
     val analyser_root = OS.FileSys.fullPath analyser_dir
     val analyser = map (fn path => OS.Path.mkCanonical (OS.Path.concat (analyser_root, path)))
                        HolbuildHolSharedCache.analyser_source_files
@@ -571,10 +573,11 @@ fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
         val input_key = HolbuildToolchain.hash_text action_text
         val scratch = map (fn path => (path, HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)))
                         (#scratch record)
+        val scratch_hashes = map #2 scratch
         fun assemble parts =
           RemoteClient.action_spec_assemble parts
             {input_key = input_key, action_text = action_text, source_hash = hash,
-             source_size = Position.fromInt size, scratch_hashes = map #2 scratch}
+             source_size = Position.fromInt size, scratch_hashes = scratch_hashes}
         val text = assemble (#spec record)
         fun submission () =
           if Option.isSome (#checkout record) then
