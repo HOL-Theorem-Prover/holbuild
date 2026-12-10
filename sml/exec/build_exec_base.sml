@@ -133,6 +133,15 @@ fun source_extra_output_declarations plan node = #extra_outputs (HolbuildBuildPl
 fun source_extra_output_paths plan node =
   map (HolbuildBuildPlan.extra_output_path node) (source_extra_output_declarations plan node)
 fun staged_extra_output_path stage declaration = normalize_path (Path.concat(stage, declaration))
+
+fun existing_extra_output_hash path =
+  case HolbuildRemoveTree.lstat path of
+      SOME st =>
+        if Posix.FileSys.ST.isReg st then
+          (SOME (HolbuildHash.file_sha256 path) handle IO.Io _ => NONE | OS.SysErr _ => NONE)
+        else NONE
+    | NONE => NONE
+
 fun logical_name node = HolbuildBuildPlan.logical_name node
 fun package node = HolbuildBuildPlan.package node
 

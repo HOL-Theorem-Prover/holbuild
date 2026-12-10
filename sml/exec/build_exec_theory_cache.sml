@@ -1068,16 +1068,16 @@ fun checked_cache_entry_with preferred allow_timeout_discrepancy {root, input_ke
 val checked_cache_entry = checked_cache_entry_with NONE
 
 (* Installs a checked cache entry's outputs at the given paths, its extra
-   outputs where `extra_destination` puts each declaration, and its load
-   manifests with `write_manifests`.  COPY puts a blob at a path, SML_TEXT
-   gives the text of the .sml blob, which DST may hold after, OBJECT puts
-   an installed file's .hol/objs copy, and REFRESH marks the entry used
+   outputs with `install_extra`, and its load manifests with `write_manifests`.
+   COPY puts a blob at a path. SML_TEXT gives the text of the .sml blob,
+   which DST may hold after. OBJECT puts an installed file's .hol/objs
+   copy, and REFRESH marks the entry used
    once its blobs are in place.  Returns the entry's proof timeout and the
    .sml text written. *)
 fun install_cache_entry {copy, sml_text, object, refresh} input_key subject
                         {blobs = {sig_hash, sml_hash, dat_hash, trace_hash, extra_hashes, parents, mldeps},
                          proof_timeout, manifest_text = _}
-                        {outputs = {sig_path, sml_path, data_path}, extra_destination, write_manifests} =
+                        {outputs = {sig_path, sml_path, data_path}, install_extra, write_manifests} =
   let
     val trace_path = Base.drop_suffix ".dat" data_path ^ ".tr.gz"
     val _ = copy dat_hash data_path
@@ -1093,11 +1093,7 @@ fun install_cache_entry {copy, sml_text, object, refresh} input_key subject
        | SOME hash =>
            (copy hash trace_path;
             object trace_path));
-    List.app
-      (fn (declaration, hash) =>
-          let val destination = extra_destination declaration
-          in Base.ensure_parent destination; copy hash destination end)
-      extra_hashes;
+    List.app install_extra extra_hashes;
     write_manifests {parents = parents, mldeps = mldeps};
     refresh ();
     cache_trace ("cache hit: " ^ subject ^ " " ^ cache_key_role ^ "=" ^ input_key);
@@ -1116,6 +1112,14 @@ fun materialize_theory_cache keep_checkpoints verify_cache allow_timeout_discrep
     val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
     val extra_output_paths = Base.source_extra_output_paths plan node
     val _ = Base.claim_extra_outputs project node extra_output_paths
+    fun install_extra (declaration, hash) =
+      let val destination = HolbuildBuildPlan.extra_output_path node declaration
+      in
+        if Base.existing_extra_output_hash destination = SOME hash then
+          if HolbuildCache.verify_blob root hash then ()
+          else raise Base.Error ("cache blob missing or corrupt: " ^ hash)
+        else copy_blob verify_cache root hash destination
+      end
     fun write_manifests metadata =
       (Base.record_materialized_extra_outputs project node extra_output_paths;
        write_local_theory_manifests plan node metadata)
@@ -1130,7 +1134,7 @@ fun materialize_theory_cache keep_checkpoints verify_cache allow_timeout_discrep
             refresh = fn () => HolbuildCache.touch_action root input_key}
            input_key subject entry
            {outputs = {sig_path = sig_path, sml_path = sml_path, data_path = data_path},
-            extra_destination = HolbuildBuildPlan.extra_output_path node,
+            install_extra = install_extra,
             write_manifests = write_manifests}))
   end
   handle Base.Error "cache entry not found" => CacheMiss

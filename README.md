@@ -927,12 +927,12 @@ the package's own, and the package's extra inputs that name its declared outputs
 by path or through a directory or glob, read them there. The action must
 produce every declaration. Extra outputs participate in up-to-date checks and
 cache publication/restoration, and `holbuild clean TARGET` removes them. Holbuild records ownership lazily and
-rejects another action that attempts to materialize the same path. A file already
-at a declared path with no ownership record, as after deleting `.holbuild` or
-copying the project without it, is taken over and replaced. As with
-ordinary outputs, cleaning followed
-by a normal build may restore them from cache; use existing no-cache or impure /
-always-reexecute controls when source execution is required.
+rejects another action that attempts to materialize the same path. Holbuild
+takes ownership of an unclaimed file at a declared path. During a build or
+cache restore, an existing regular file with identical contents stays in
+place. Holbuild replaces symlinks with regular files. A normal build after
+cleaning may restore the outputs from cache. To require source execution, use
+the no-cache, impure, or always-reexecute controls.
 
 When such an action needs source execution, holbuild reruns its script from the
 start: script checkpoints retain ML state, not the files the script wrote.
