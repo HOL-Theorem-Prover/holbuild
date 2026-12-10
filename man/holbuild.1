@@ -931,12 +931,18 @@ prints a handle on standard output: a line starting with
 .B holbuild probe-point
 of tab-separated
 .IB key = value
-fields, among them the theory, declaration, proof path, hole span (offsets in the declaration's tactic text), visit, goal, file hash, deps heap key, runtime identity, generation and whether a state was saved.
+fields, among them the theory, declaration, proof path, hole span (offsets in the declaration's tactic text), visit, focused goal and count, file hash, deps heap key, runtime identity, generation and whether a state was saved.
 A failing step and a hole that is a step of the proof save a state in the host's checkpoint store;
 a hole inside a tactic the plan does not split has a handle and no state.
 A marked build replays every proof it runs instead of resuming from a checkpoint, so that it reports every point.
 A generation is a digest of the action's declared extra inputs and the script's environment.
 A theory served whole from a cache reports no points.
+A hole reports the goals its own step applies to.
+The build refuses
+.BR \-\-no\-checkpoint\-saves ,
+.BR \-\-skip\-proof\-steps ,
+a target that is not pure and a target outside the proof scope.
+Handles print only for a marked build, after their states are stored, and survive a cut worker log.
 Off by default; no key depends on it, and a build without it prints no handle and saves no extra state.
 .TP
 .B \-\-retain\-debug\-artifacts

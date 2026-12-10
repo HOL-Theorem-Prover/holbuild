@@ -344,7 +344,7 @@ tactics at its failing steps and holes. Each failing step and each hole, an
 unqualified `cheat`, prints a handle on standard output: a line starting with
 `holbuild probe-point` of tab-separated `key=value` fields (theory,
 declaration, proof path, hole span as offsets in the declaration's tactic
-text, visit, goal and goal count, file hash, deps heap key, runtime identity,
+text, visit, focused goal and the number of focused goals, file hash, deps heap key, runtime identity,
 generation, whether a state was saved). A failing step and a hole that is a
 step of the proof save a state, whatever the proof's attributes: the failing
 step's is the state its failed-prefix checkpoint would hold, a hole's is the
@@ -365,7 +365,14 @@ in the local scope, is not marked, and neither is a `cheat` in a tactic that
 binds that name itself. A timeout inside `TRY` saves the state where the
 outermost combinator started its body, and the handle keeps the failed step's
 point and says so. A marked target is never run speculatively ahead of its
-plan, which would run its proofs without reporting. The switch is off by default and in no cache key; a build
+plan, which would run its proofs without reporting. A hole reports the goals
+its own step applies to, and a step with none has no hole to report. A failed
+step is captured where it fails, so a choice that restores its state afterwards
+still reports the step. A marked build refuses `--no-checkpoint-saves` and
+`--skip-proof-steps`, which would drop the states, a target that is not pure,
+and a target outside the proof scope. Handles print only for a marked build,
+after the states they name are stored, and a worker log cut for its size keeps
+them. The switch is off by default and in no cache key; a build
 without it prints no handle and saves no extra state, and with
 `--remote-exec` the workers store the states and the client prints the handles
 from their logs.
