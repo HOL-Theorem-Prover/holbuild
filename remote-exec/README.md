@@ -980,15 +980,20 @@ change. The worker passes the flag only with `REMOTE_EXEC_CONE_RECORDS=1`
 (or `--cone-records`), off by default: a worker image without the guard below
 changes manifests unseen through older releases, so set the variable only once
 every worker sharing a host's cache runs a guarded image, and unset it before
-rolling back to one without the guard. Use the variable rather than the flag,
-which an older image would refuse.
+rolling back to one without the guard. Coming back from such a rollback, start
+the guarded workers with the variable unset first, and set it only once every
+worker sharing a host's cache logged `cone records: generation bumped as a
+worker without cone records started`. Use the
+variable rather than the flag, which an older image would refuse.
 
 The guard is always on. While a release older than 0.15.53 runs (an action,
 or the cache sweep), the worker holds
 `<HOLBUILD_CACHE>/action-locks/legacy-manifests.lock` shared, so no record
 is read or written meanwhile, and changes the generation as the first one
-starts and after the last one exits. The worker also changes the generation as it starts, since one without
-this guard may have run older releases on the cache. A change that fails, say
+starts and after the last one exits. A worker started without cone records also changes the generation as it
+starts, since one without this guard may have run older releases on the cache; one started with them doesn't,
+so a host's records outlive worker restarts. Each change logs `cone records: generation bumped` and its cause.
+A change that fails, say
 on a full disk, keeps the lock held and records off until a retry before a
 later action succeeds; with no space for a new token it removes the old one
 instead, which leaves records off until a check starts a fresh one. An older

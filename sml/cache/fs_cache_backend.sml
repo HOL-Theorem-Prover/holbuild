@@ -241,6 +241,7 @@ fun publish_blob cache = publish_blob_using (commit_blob cache) cache
    this process's own holder, and probing one drops it, so this process's
    mutations also hold manifest_mutex, which a probe takes too. *)
 val manifest_mutex = Mutex.mutex ()
+val manifest_bumps = ref 0
 (* Beside commit.lock: a full flat locks directory must not stop publication. *)
 fun manifest_lock_path cache = Path.concat(action_locks_dir cache, "manifests.lock")
 fun manifest_generation_path cache = Path.concat(action_locks_dir cache, "manifests.generation")
@@ -271,6 +272,7 @@ fun with_manifest_mutation cache f =
     fun release () = (HolbuildFileLock.release lock; unlock ())
   in
     (bump_generation cache;
+     manifest_bumps := !manifest_bumps + 1;
      test_gate "HOLBUILD_TEST_MANIFEST_BUMPED_GATE";
      f () before test_gate "HOLBUILD_TEST_MANIFEST_MUTATED_GATE")
     before release ()
