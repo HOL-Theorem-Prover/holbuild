@@ -245,7 +245,8 @@ fun track_executable () =
       (PR.stamp path)
   end handle OS.SysErr _ => started_executable := NONE
 
-fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments : checkout =
+fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
+            {toolchain_key, action_toolchain_key} : checkout =
   let
     val (executable, startup_stamp) =
       case !started_executable of SOME image => image | NONE => raise PR.Unrecordable "cannot identify the running holbuild"
@@ -281,9 +282,9 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments :
     val analyser_root = OS.FileSys.fullPath analyser_dir
     val analyser = map (fn path => OS.Path.mkCanonical (OS.Path.concat (analyser_root, path)))
                        HolbuildHolSharedCache.analyser_source_files
+    val theory_toolchain = HolbuildHolSharedCache.theory_toolchain_for_holdir (#holdir tc)
     val paths = SI.sort_unique_strings
       (executable :: poly :: HolbuildToolchain.hol tc :: HolbuildToolchain.base_state tc ::
-       HolbuildHolSharedCache.theory_toolchain_for_holdir (#holdir tc) ::
        runtime @ analyser @ existing @ !TheoryCache.scratch_input_files)
     fun binding arg = let val path = absolute cwd arg in (path, resolved_path path) end
     val scratch = map (fn (arg, used) => (absolute cwd arg, used)) (!TheoryCache.scratch_input_bindings)
@@ -292,24 +293,35 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments :
                    (map binding (runtime_candidates @ target_paths) @ scratch)
     val _ = List.app (fn (path, used) => if resolved_path path = used then () else changed path) scratch
     val scan = Time.toNanoseconds (Time.now ())
-    fun stamp path = case PR.stamp path of SOME stamp => stamp | NONE => raise PR.Unrecordable ("cannot stat " ^ path)
-    fun file path =
+    fun stamp path =
+      case HolbuildStatCache.regular_ident path of
+          SOME stamp => stamp
+        | NONE => raise PR.Unrecordable ("not a regular file: " ^ path)
+    fun file read path =
       let
         val before_hash = stamp path
-        val hash = HolbuildHash.file_sha256 path
+        val (hash, value) = read path
         val after_hash = stamp path
       in
         if HolbuildStatCache.same_ident (before_hash, after_hash) andalso
            (path <> executable orelse HolbuildStatCache.same_ident (before_hash, startup_stamp)) andalso
            (case Binarymap.peek (read_manifests, path) of SOME expected => expected = SOME hash | NONE => true)
-        then {path = path, stamp = before_hash, racy = PR.racy_at scan before_hash, hash = hash}
+        then ({path = path, stamp = before_hash, racy = PR.racy_at scan before_hash, hash = hash}, value)
         else changed path
       end
-    val files = map file paths
+    val (semantic_file, semantic_key) = file (fn path =>
+      let val text = HolbuildHash.read_all path
+      in (HolbuildHash.string_sha256 text, HolbuildHolSharedCache.parse_theory_toolchain_key path text) end)
+      theory_toolchain
+    val files = semantic_file :: map (#1 o file (fn path => (HolbuildHash.file_sha256 path, ())))
+                                (List.filter (fn path => path <> theory_toolchain) paths)
     fun digest path =
       case List.find (fn entry => #path entry = path) files of
           SOME entry => #hash entry
         | NONE => changed path
+    val _ = if HolbuildToolchain.toolchain_key_with digest tc = toolchain_key
+            then () else changed (#holdir tc)
+    val _ = if semantic_key = action_toolchain_key then () else changed theory_toolchain
     val _ = if resolved_path analyser_dir = analyser_root andalso
                HolbuildHolSharedCache.analyser_source_hash_with (digest o OS.Path.mkCanonical) analyser_root =
                HolbuildHolSharedCache.analyser_source_hash ()
@@ -406,7 +418,7 @@ fun write_checkout project tc argv targets last_plan_record snapshot options pla
           write project argv plan_record (SOME (checkout_for_plan targets plan node plan_record snapshot))
             {selected = length (BP.selected_nodes plan), universe = length (BP.universe_nodes plan)}
             {runtime = HolbuildBuildExecProofSetup.runtime_identity (),
-             action_toolchain_key = HolbuildToolchain.action_toolchain_key tc (fn _ => toolchain_key)}
+             action_toolchain_key = #action_toolchain_key plan_record}
             (RemoteClient.checkout_action plan_record options tc project plan keys toolchain_key node))
     | _ => ()
 
@@ -549,10 +561,9 @@ fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
     fun file_stamp path =
       if not marked then PR.stamp path
       else
-        (let val info = Posix.FileSys.stat path
-         in if Posix.FileSys.ST.isReg info then SOME (HolbuildStatCache.ident_of_stat info)
-            else decline ("not a regular file: " ^ path)
-         end handle OS.SysErr _ => NONE | Overflow => NONE)
+        case HolbuildStatCache.regular_ident path of
+            SOME stamp => SOME stamp
+          | NONE => decline ("not a regular file: " ^ path)
     (* The action the script makes now, worked out while the cone's stats
        are checked: nothing is sent unless both pass. *)
     fun action () =
@@ -571,8 +582,10 @@ fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
         val _ = mark_at at "script"
         val action_text = BP.action_text_of (#action record) hash
         val input_key = HolbuildToolchain.hash_text action_text
-        val scratch = map (fn path => (path, HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)))
-                        (#scratch record)
+        fun scratch_digest path =
+          (if marked then ignore (file_stamp path) else ();
+           (path, HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)))
+        val scratch = map scratch_digest (#scratch record)
         val scratch_hashes = map #2 scratch
         fun assemble parts =
           RemoteClient.action_spec_assemble parts

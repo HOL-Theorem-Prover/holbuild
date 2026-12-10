@@ -868,8 +868,8 @@ fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns} text
     val hashes =
       List.foldl
         (fn ({path, stamp = recorded, racy, hash} : file, map) =>
-           case stamp path of
-               NONE => fall ("file vanished: " ^ path)
+           case SC.regular_ident path of
+               NONE => fall ("not a regular file: " ^ path)
              | SOME st =>
                  (note_stamp path st;
                   if not racy andalso same_stamp (st, recorded) then Binarymap.insert(map, path, hash)
