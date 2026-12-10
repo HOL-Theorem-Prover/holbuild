@@ -337,18 +337,35 @@ fun deps_bundle_min_bytes () =
 
 fun deps_bundle_dir root = Path.concat (root, ".holbuild/action-deps")
 
-fun bundled_deps root lines =
+fun dependency_bundle lines =
   let val text = KV.render lines
   in
-    if size text < deps_bundle_min_bytes () then {lines = lines, files = []}
-    else
+    if size text < deps_bundle_min_bytes () then NONE
+    else SOME {hash = HolbuildHash.string_sha256 text, text = text}
+  end
+
+fun bundled_deps root lines =
+  case dependency_bundle lines of
+      NONE => {lines = lines, files = []}
+    | SOME {hash, text} =>
       let
-        val hash = HolbuildHash.string_sha256 text
         val path = Path.concat (deps_bundle_dir root, hash)
       in
         Base.write_text path text;
         {lines = ["deps-bundle " ^ hash], files = [path]}
       end
+
+fun bundle_checkout_parts (parts as {runtime, toolchain_line, deps_key, target, body, options, timing, files} : spec_parts) =
+  let
+    val (inputs, rest) = List.partition (String.isPrefix "input ") body
+    val (outputs, deps) = List.partition (String.isPrefix "output ") rest
+  in
+    case dependency_bundle deps of
+        NONE => (parts, NONE)
+      | SOME (blob as {hash, ...}) =>
+          ({runtime = runtime, toolchain_line = toolchain_line, deps_key = deps_key, target = target,
+            body = inputs @ ["deps-bundle " ^ hash] @ outputs, options = options, timing = timing, files = files},
+           SOME blob)
   end
 
 fun action_spec_parts hash_file bundle {root, plan, keys, action_toolchain_key, runtime, toolchain_line} policy

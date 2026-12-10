@@ -203,7 +203,12 @@ cp "${records[0]}" "$tmpdir/passing-record"
 write_action_theorem "$project" A bool trivial 'FAIL_TAC "marked watch failure"'
 wait_for_log_count 'waiting for changes' "$watch_log" 2 45 "$watch_pid"
 require_grep 'marked watch failure' "$watch_log"
-! cmp -s "${records[0]}" "$tmpdir/passing-record"
+records=("$record_dir"/*)
+[[ ${#records[@]} -eq 1 ]]
+if cmp -s "${records[0]}" "$tmpdir/passing-record"; then
+  echo "the failing marked watch iteration kept the passing record" >&2
+  exit 1
+fi
 require_file "${records[0]}"
 kill -INT "$watch_pid"
 wait_for_exit "$watch_pid" 10
