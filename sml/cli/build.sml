@@ -134,6 +134,8 @@ fun run_once mode tc cli_jobs prepared
         raise Error "--trace-steps requires proof steps; remove --skip-proof-steps"
       else if not proof_steps andalso repl_on_failure then
         raise Error "--repl-on-failure requires proof steps; remove --skip-proof-steps"
+      else if probes_may_follow andalso trknl then
+        raise Error "--probes-may-follow needs the standard kernel, not the tracing one"
       else if probes_may_follow andalso not proof_steps then
         raise Error "--probes-may-follow requires proof steps; remove --skip-proof-steps"
       else if probes_may_follow andalso no_checkpoint_saves then

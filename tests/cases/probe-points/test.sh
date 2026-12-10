@@ -103,10 +103,54 @@ Proof
   (fn (* the tactic *) cheat => cheat) (simp[])
 QED
 
+Theorem string_open:
+  T
+Proof
+  SUBGOAL_THEN ``T`` (fn th => (print "open"; cheat))
+  >- simp[]
+QED
+
+Theorem qualified_binder:
+  T
+Proof
+  (fn (x, cheat : Tactical.tactic) => cheat) ((), simp[])
+QED
+
 Theorem attributed[simp]:
   T
 Proof
   cheat
+QED
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/IScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "I";
+
+val cheat = FAIL_TAC "rebound cheat";
+
+Theorem rebound:
+  T
+Proof
+  SUBGOAL_THEN ``T`` (fn th => cheat)
+  >- simp[]
+QED
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/KScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "K";
+
+val _ = OS.Process.system ("chmod a-w " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)));
+
+Theorem lost_save:
+  T /\ T
+Proof
+  TRY (conj_tac >> cheat)
 QED
 
 val _ = export_theory();
@@ -253,6 +297,11 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 [[ -z $(handle_of "$marked" binds_cheat) ]]
 [[ -z $(handle_of "$marked" binds_list) ]]
 [[ -z $(handle_of "$marked" opens_cheat) && -z $(handle_of "$marked" commented_binder) ]]
+[[ -z $(handle_of "$marked" qualified_binder) ]]
+
+# An `open` inside a string is no structure opened: the hole there still has
+# its handle.
+[[ $(field "$(handle_of "$marked" string_open)" kind) == hole ]]
 
 # The handles also end the build's log, last, for a log cut to keep.
 [[ $(tail -n 1 "$project/.holbuild/logs/current/probe-points/ATheory/build.log") == "$(handles "$marked" | tail -n 1)" ]]
@@ -324,6 +373,15 @@ chosen=$(handle_of "$tmpdir/f.log" choice_fails | head -n 1)
 [[ $(field "$chosen" note) == outer-combinator && $(field "$chosen" goals) == 2 ]]
 [[ $(state_value "$chosen" 'Int.toString (length (#goals (valOf (HolbuildProbePoints.saved_point ()))))') == 1 ]]
 [[ $(state_value "$chosen" 'Bool.toString (String.isSubstring "conj_tac" (#application (valOf (HolbuildProbePoints.saved_point ()))))') == true ]]
+
+# A cheat the script rebinds outside the proof keeps the meaning it has there.
+build "$tmpdir/i.log" --probes-may-follow ITheory && { echo "expected the rebound cheat to fail the build" >&2; exit 1; }
+grep -q 'rebound cheat' "$tmpdir/i.log"
+
+# A state that cannot be saved ends the build, even inside TRY.
+build "$tmpdir/k.log" --probes-may-follow KTheory && { echo "expected a lost save to fail the build" >&2; exit 1; }
+chmod -R u+w "$project/.holbuild"
+grep -q 'could not save the state at a probe point' "$tmpdir/k.log"
 
 # A marked build that could report no point is refused.
 for flag in --no-checkpoint-saves --skip-proof-steps; do

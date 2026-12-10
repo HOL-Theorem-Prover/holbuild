@@ -4,11 +4,11 @@
    A point is a failing step or a hole.  A hole is an unqualified `cheat` in
    the script's text.  A `cheat` that is a step of the proof plan is a hole
    with a state, saved just before the step; one inside a tactic the plan does
-   not split is compiled as a tactic that reports its point and then cheats,
-   wherever the proof applies it, and has no state.
+   not split is compiled as a tactic that reports its point and then runs the
+   `cheat` in scope, wherever the proof applies it, and has no state.
 
-   Each point is reported as a handle line on stderr, which is the build's
-   log, and a point with a state also leaves `GEN.save`, `GEN.ok` and
+   Each point is reported as a handle line in the points directory's list,
+   which the host prints, and a point with a state also leaves `GEN.save`, `GEN.ok` and
    `GEN.point` (the handle line) in the points directory, for the host to
    store.  Nothing here runs unless a marked build's config file was loaded. *)
 structure HolbuildProbePoints =
@@ -73,17 +73,16 @@ fun next_visit key =
   let val n = 1 + Option.getOpt (Binarymap.peek (!visits_ref, key), 0)
   in visits_ref := Binarymap.insert (!visits_ref, key, n); n end
 
-(* The spans, in TEXT, of the unqualified `cheat` identifiers outside
-   comments, strings and quotations.  A text that binds the name `cheat`
-   (after `val`, `fun`, `fn`, `and`, `rec`, `as` or `of`, or in a pattern,
-   brackets included, ahead of `=>`, `=` or `as`), or opens a structure, has
-   none: its `cheat` is not the tactic. *)
-fun cheat_spans text =
+(* The tokens of TEXT with their spans, outside comments, strings and
+   quotations: identifiers (qualified ones whole), runs of symbols and single
+   punctuation characters. *)
+fun tokens text =
   let
     val n = size text
     fun at i = String.sub (text, i)
     fun has i s = i + size s <= n andalso String.substring (text, i, size s) = s
     fun ident c = Char.isAlphaNum c orelse c = #"_" orelse c = #"'"
+    fun symbolic c = Char.contains "!%&$#+-/:<=>?@\\~^|*" c
     fun comment i depth =
       if i >= n then n
       else if has i "(*" then comment (i + 2) (depth + 1)
@@ -94,6 +93,9 @@ fun cheat_spans text =
       else case at i of #"\\" => string (i + 2) | #"\"" => i + 1 | _ => string (i + 1)
     fun until s i = if i >= n then n else if has i s then i + size s else until s (i + 1)
     fun stop ok j = if j < n andalso ok (at j) then stop ok (j + 1) else j
+    fun long j =
+      let val k = stop ident j
+      in if k + 1 < n andalso at k = #"." andalso Char.isAlpha (at (k + 1)) then long (k + 1) else k end
     fun scan i acc =
       if i >= n then rev acc
       else if has i "(*" then scan (comment (i + 2) 1) acc
@@ -101,79 +103,55 @@ fun cheat_spans text =
       else if has i "`" then scan (until "`" (i + 1)) acc
       else if has i "\226\128\152" then scan (until "\226\128\153" (i + 3)) acc
       else
-        case at i of
-            #"\"" => scan (string (i + 1)) acc
-          | c =>
-              if Char.isAlpha c orelse c = #"_" then
-                let
-                  val j = stop ident i
-                  val qualified = i > 0 andalso (at (i - 1) = #"." orelse at (i - 1) = #"#")
-                  val qualifier = j + 1 < n andalso at j = #"." andalso ident (at (j + 1))
-                  val hole = String.substring (text, i, j - i) = "cheat" andalso
-                             not qualified andalso not qualifier
-                in scan j (if hole then (i, j) :: acc else acc) end
-              else if Char.isDigit c then scan (stop Char.isAlphaNum i) acc
-              else scan (i + 1) acc
+        let
+          val c = at i
+          fun token j = scan j ((String.substring (text, i, j - i), i, j) :: acc)
+        in
+          if c = #"\"" then scan (string (i + 1)) acc
+          else if Char.isAlpha c orelse c = #"_" then token (long i)
+          else if Char.isDigit c then scan (stop Char.isAlphaNum i) acc
+          else if symbolic c then token (stop symbolic i)
+          else if Char.contains "()[]{},;" c then token (i + 1)
+          else scan (i + 1) acc
+        end
   in scan 0 [] end
 
-fun binds_cheat text spans =
+fun is_cheat text (word, a, _) =
+  word = "cheat" andalso not (a > 0 andalso String.sub (text, a - 1) = #"#")
+
+(* Whether the name `cheat` is bound in TOKENS: after `val`, `fun`, `fn`,
+   `and`, `rec`, `as` or `of`, or in a pattern, brackets included, ahead of
+   `=>`, `=` or `as`. *)
+fun binds_cheat text tokens =
   let
-    val n = size text
-    fun ident c = Char.isAlphaNum c orelse c = #"_" orelse c = #"'"
+    val binders = ["val", "fun", "fn", "and", "rec", "as", "of"]
     val stops = ["val", "fun", "in", "end", "let", "and", "of", "then", "else", "fn", "case",
                  "handle", "local", "open", "if", "while", "do", "orelse", "andalso", "rec"]
-    fun word_before i =
-      let
-        fun skip j = if j > 0 andalso Char.isSpace (String.sub (text, j - 1)) then skip (j - 1) else j
-        fun start j = if j > 0 andalso (Char.isAlphaNum (String.sub (text, j - 1)) orelse String.sub (text, j - 1) = #"_") then start (j - 1) else j
-        val e = skip i
-      in String.substring (text, start e, e - start e) end
-    fun after j =
-      let
-        fun pattern_char c = Char.isSpace c orelse Char.contains "(),{}[]_:" c
-        fun word k = if k < n andalso ident (String.sub (text, k)) then word (k + 1) else k
-        fun scan k =
-          if k >= n then false
-          else if pattern_char (String.sub (text, k)) then scan (k + 1)
-          else if ident (String.sub (text, k)) then
-            let
-              val e = word k
-              val w = String.substring (text, k, e - k)
-            in
-              if w = "as" then true
-              else if List.exists (fn kw => kw = w) stops then false
-              else scan e
-            end
+    val pattern_marks = ["(", ")", ",", "{", "}", "[", "]", ":", "::"]
+    fun member word words = List.exists (fn w => w = word) words
+    fun pattern ((word, _, _) :: rest) =
+          if word = "as" orelse word = "=>" orelse word = "=" then true
           else
-            let fun has s = k + size s <= n andalso String.substring (text, k, size s) = s
-            in has "=>" orelse (has "=" andalso not (has "==")) end
-      in scan j end
-    fun binder (a, b) =
-      List.exists (fn w => w = word_before a) ["val", "fun", "fn", "and", "rec", "as", "of"] orelse after b
-  in List.exists binder spans end
+            (member word pattern_marks orelse
+             ((Char.isAlpha (String.sub (word, 0)) orelse String.sub (word, 0) = #"_") andalso not (member word stops)))
+            andalso pattern rest
+      | pattern [] = false
+    fun go previous ((token as (word, _, _)) :: rest) =
+          (is_cheat text token andalso (member previous binders orelse pattern rest)) orelse go word rest
+      | go _ [] = false
+  in go "" tokens end
 
-(* TEXT with the characters of its comments blanked, offsets kept. *)
-fun blank_comments text =
-  let
-    val n = size text
-    fun has i s = i + size s <= n andalso String.substring (text, i, size s) = s
-    fun go i depth acc =
-      if i >= n then String.implode (rev acc)
-      else if has i "(*" then go (i + 2) (depth + 1) (#" " :: #" " :: acc)
-      else if depth > 0 andalso has i "*)" then go (i + 2) (depth - 1) (#" " :: #" " :: acc)
-      else go (i + 1) depth ((if depth > 0 andalso not (Char.isSpace (String.sub (text, i))) then #" " else String.sub (text, i)) :: acc)
-  in go 0 0 [] end
-
-(* A text that opens a structure may bring a `cheat` of its own into scope. *)
-fun opens text =
-  List.exists (fn word => word = "open")
-    (String.tokens (fn c => not (Char.isAlphaNum c orelse c = #"_" orelse c = #"'")) (blank_comments text))
-
+(* The spans, in TEXT, of the unqualified `cheat` identifiers. A text that
+   binds the name or opens a structure has none: its `cheat` is not the
+   tactic. *)
 fun holes text =
   let
-    val spans = cheat_spans text
-    val code = blank_comments text
-  in if binds_cheat code spans orelse opens text then [] else spans end
+    val toks = tokens text
+    val spans = List.mapPartial (fn token as (_, a, b) => if is_cheat text token then SOME (a, b) else NONE) toks
+  in
+    if binds_cheat text toks orelse List.exists (fn (word, _, _) => word = "open") toks then []
+    else spans
+  end
 
 (* Whether PROGRAM is just one `cheat`, possibly in parentheses. *)
 fun is_hole program =
@@ -207,7 +185,7 @@ fun mark_program tactic_text start_pos end_pos program =
       else holes (String.substring (tactic_text, start_pos, end_pos - start_pos))
     fun piece (((a, b), (sa, sb)), (pos, acc)) =
       (b, "(HolbuildProbePoints.hole (" ^ Int.toString (start_pos + sa) ^ ", " ^
-          Int.toString (start_pos + sb) ^ "))" :: String.substring (program, pos, a - pos) :: acc)
+          Int.toString (start_pos + sb) ^ ") cheat)" :: String.substring (program, pos, a - pos) :: acc)
     val (pos, acc) = List.foldl piece (0, []) (ListPair.zip (found, source))
   in
     if not (enabled ()) orelse null found orelse is_hole program orelse length found <> length source then program
@@ -257,9 +235,9 @@ fun append_file path text =
   in (HolbuildBoundedOutput.text (out, text); TextIO.closeOut out) end
 
 (* Reports POINT.  SAVE, when given, saves the state at the path it is
-   given with the text of its .ok file; a save that left no state fails the
-   build.  The handle goes to the host's list, which prints it once the
-   state is stored. *)
+   given with the text of its .ok file; a save that left no state ends the run.
+   The handle goes to the host's list, which prints it once the state is
+   stored. *)
 fun report (point : point) save =
   case !config_ref of
       NONE => ()
@@ -281,7 +259,11 @@ fun report (point : point) save =
                   stored orelse
                   (save (path, identity ^ "\n");
                    HolbuildCheckpointSaveRuntime.file_exists (HolbuildCheckpointSaveRuntime.ok_path path) orelse
-                   raise Fail ("could not save the state at a probe point: " ^ path))
+                   (* A proof's combinators swallow the failure of a step, so a
+                      state lost here ends the run. *)
+                   (HolbuildBoundedOutput.text
+                      (TextIO.stdErr, "holbuild: could not save the state at a probe point: " ^ path ^ "\n");
+                    OS.Process.exit OS.Process.failure))
           val line = handle_line config point visit identity gen (if saved then "saved" else "none")
         in
           if saved andalso not stored then write_file (OS.Path.concat (#points_dir config, base ^ ".point")) line else ();
@@ -299,9 +281,11 @@ val saved_ref : saved option ref = ref NONE
 fun saved_point () = !saved_ref
 
 (* Set by the proof runtime: reports the point of a hole inside an unsplit
-   tactic, given its span and the goal the tactic was applied to. *)
+   tactic, given its span and the goal the tactic was applied to. The hole
+   then runs the `cheat` in scope at its place, which the script may have
+   rebound outside the leaf. *)
 val hole_hook : ((int * int) * Abbrev.goal -> unit) ref = ref (fn _ => ())
 
-fun hole span : Tactical.tactic = fn g => (!hole_hook (span, g); Tactical.cheat g)
+fun hole span (tactic : Tactical.tactic) : Tactical.tactic = fn g => (!hole_hook (span, g); tactic g)
 
 end

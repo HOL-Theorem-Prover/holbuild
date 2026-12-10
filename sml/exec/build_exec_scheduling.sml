@@ -1832,10 +1832,12 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
     val log_table = List.foldl
       (fn ((key, sha), table) => Redblackmap.insert (table, key, sha))
       (Redblackmap.mkDict String.compare) logs
+    (* A marked target served whole from a cache ran nothing and has no log. *)
     fun required_log node =
       TheoryActions.force_node options project node orelse
       ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node) orelse
-      ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
+      (ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node) andalso
+       Option.isSome (Option.join (Redblackmap.peek (log_table, HolbuildBuildPlan.input_key_for keys node))))
     fun restore node =
       let
         val traced = ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node)

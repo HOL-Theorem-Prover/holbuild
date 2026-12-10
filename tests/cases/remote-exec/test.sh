@@ -604,6 +604,18 @@ run trace 0 build --remote-exec "$coordinator" --remote-only --trace-steps BTheo
 require_grep "proof step trace log:" "$tmpdir/trace.log"
 require_grep "holbuild proof-ir trace:" "$tmpdir/trace.log"
 
+# A marked build prints the handles of what the workers ran. A target a worker
+# serves whole from a cache runs nothing, uploads no log and reports no point,
+# and the batch still stands.
+write_theories marked
+run marked-seed 0 build --remote-exec "$coordinator" --remote-only ATheory
+write_action_theorem "$project" B A b_thm "cheat (* marked *)"
+run marked 0 build --remote-exec "$coordinator" --remote-only --probes-may-follow BTheory
+require_grep "remote execution: remote workers finished" "$tmpdir/marked.log"
+require_grep_count 1 "holbuild probe-point.*decl=b_thm" "$tmpdir/marked.log"
+require_no_grep "building locally" "$tmpdir/marked.log"
+write_theories cut
+
 # With --remote-only, a HOL toolchain that no cache holds is an error (exit
 # status 75) rather than a local HOL build.
 fake_hol=$tmpdir/fake-hol

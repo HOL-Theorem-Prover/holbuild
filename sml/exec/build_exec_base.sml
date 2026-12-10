@@ -258,6 +258,10 @@ val probe_config_file = ".holbuild/probe-points"
 val probe_handles_file = "handles"
 val probe_handle_prefix = "holbuild probe-point\t"
 
+(* The most bytes of handles one theory's build may report: its log, which a
+   worker cuts to the head and the last 48 MiB of it, ends with them. *)
+val probe_handles_limit = 32 * 1024 * 1024
+
 (* Whether this build prints the handles it finds in worker logs: a marked one. *)
 val show_probe_handles = ref false
 
