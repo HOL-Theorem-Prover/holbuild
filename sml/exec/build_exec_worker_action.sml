@@ -315,6 +315,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       in
         Base.ensure_dir dir;
         Cache.tool_cache_dir := SOME dir;
+        Cache.tool_cache_name := SOME name;
         dir
       end
     val tool_cache_restore = ref (NONE : {key : string, context_key : string option, files : int} option)

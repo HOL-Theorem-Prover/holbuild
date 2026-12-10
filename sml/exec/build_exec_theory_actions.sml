@@ -123,13 +123,22 @@ fun place_state stored dst =
 
 fun saved_parent path = PolyML.SaveState.showParent path handle _ => NONE
 
+fun saved_module_ids path =
+  case Base.show_module_dependencies of
+      NONE => []
+    | SOME show => show path
+
+fun module_id_hex id =
+  String.concat (map (fn c => StringCvt.padLeft #"0" 2 (Int.fmt StringCvt.HEX (ord c))) (explode id))
+
 (* Probe points (probe_points_runtime.sml).  A marked build's points of one
    source and its deps heap share a store family, which the store evicts as
    a whole.  A point's state goes there as its own file and its whole parent
    chain, hard-linked and named by content, since a later build replaces the
    tree's checkpoints, whose files a saved state names as its parents.  A
    generation is the file POINT.GENERATION.gen naming the states that chain from
-   its first; a point visited again in the same generation adds no state. *)
+   its first and the theory modules (id, digest, name) they load, from which a
+   loader can restore a module the worker's store evicted; a point visited again in the same generation adds no state. *)
 fun probe_family deps_key file_hash =
   Storage.probe_family_prefix ^
   HolbuildHash.string_sha256
@@ -173,7 +182,7 @@ fun saved_chain (root, deps_loaded, store, base_state) point =
                if is_deps parent orelse is_base parent orelse inside parent then path :: within (n + 1) parent
                else raise Base.Error ("a probe point's parent leaves the checkpoint tree: " ^ parent)
            | NONE => raise Base.Error "a probe point's parent chain does not reach the deps heap")
-  in within 0 point end
+  in (checked (fn p => plain p andalso inside p) point; within 0 point) end
 
 fun publish_probe_point confine store family sidecar =
   let
@@ -181,6 +190,11 @@ fun publish_probe_point confine store family sidecar =
     val generation = Path.concat (Path.concat (store, family), Path.file base ^ ".gen")
     val chain = saved_chain confine (base ^ ".save")
     val shas = map HolbuildHash.file_sha256 chain
+    val modules =
+      Redblackset.listItems
+        (Redblackset.addList (Redblackset.empty String.compare,
+           map (fn (id, path) => String.concatWith " " ["module", module_id_hex id, HolbuildHash.file_sha256 path, Path.file path])
+               (List.concat (map saved_module_ids chain))))
   in
     (* A generation, once recorded, names its states for good: a handle already
        printed for it must keep resolving to them.  Of two builds that record
@@ -198,7 +212,7 @@ fun publish_probe_point confine store family sidecar =
             (ListPair.app (fn (src, sha) => store_put store family {sha = sha, src = src, save = true}) (chain, shas);
              let val pending = generation ^ "." ^ HolbuildTempPath.new_token () ^ ".tmp"
              in
-               Base.write_text pending (KV.render (map (fn sha => "state " ^ sha) shas));
+               Base.write_text pending (KV.render (map (fn sha => "state " ^ sha) shas @ modules));
                FS.rename {old = pending, new = generation}
              end))
          handle e => (HolbuildFileLock.release lock; raise e));
@@ -220,8 +234,8 @@ fun tree_digest dir =
         (map (fn path =>
                  let val name = if rel = "" then Path.file path else Path.concat (rel, Path.file path)
                  in
-                   if HolbuildFileUtil.is_dir path then (name ^ "/") :: files name
-                   else [name ^ " " ^ HolbuildHash.file_sha256 path]
+                   if HolbuildFileUtil.is_dir path then (HolbuildSha256.string_hex name ^ "/") :: files name
+                   else [HolbuildSha256.string_hex name ^ " " ^ HolbuildHash.file_sha256 path]
                  end)
              (Storage.children (if rel = "" then dir else Path.concat (dir, rel))))
   in
@@ -257,11 +271,6 @@ fun heap_module_name file = TheoryCache.plain_file_name file andalso String.isSu
 fun store_module_file store path =
   Path.dir path = store andalso heap_module_name (Path.file path) andalso
   (Posix.FileSys.ST.isReg (Posix.FileSys.lstat path) handle OS.SysErr _ => false)
-
-fun saved_module_ids path =
-  case Base.show_module_dependencies of
-      NONE => []
-    | SOME show => show path
 
 fun saved_modules path = map #2 (saved_module_ids path)
 
@@ -680,9 +689,6 @@ fun test_pause var =
           Base.write_text (Path.concat (dir, "reached")) ""; wait ()
         end
 
-fun module_id_hex id =
-  String.concat (map (fn c => StringCvt.padLeft #"0" 2 (Int.fmt StringCvt.HEX (ord c))) (explode id))
-
 (* Runs F, the theory child's run, taking the deps heap when the preload
    asks (write_preload): its SHA-256, if it is a plain file, goes in
    captured_deps_heap, its modules in STORE in captured_heap_modules, and
@@ -1019,7 +1025,20 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           val handles =
             (publish_probe_points (checkpoint_root, deps_loaded, probe_store, FS.fullPath (HolbuildToolchain.base_state tc))
                probe_store family probe_points_dir;
-             if Storage.file_exists handles_path then Base.probe_handles (Base.read_text handles_path) else [])
+             if Storage.file_exists handles_path
+             then
+               let
+                 val handles = Base.probe_handles (Base.read_text handles_path)
+                 fun recorded line =
+                   Base.probe_handle_field "state" line <> "saved" orelse
+                   OS.FileSys.access (Path.concat (Path.concat (probe_store, family),
+                                                   Base.probe_handle_field "point" line ^ "." ^
+                                                   Base.probe_handle_field "gen" line ^ ".gen"), [])
+               in
+                 if List.all recorded handles then handles
+                 else raise Base.Error "a handle names a state that was not stored"
+               end
+             else [])
             handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e)
           val bytes = List.foldl (fn (line, n) => n + size line + 1) 0 handles
         in
@@ -1139,8 +1158,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
              handle e => (remove_promote_scratch (); raise e)))
       handle Base.Error msg =>
         (neutralize_script_output ();
-        check_cancelled ();
         finish_probe_points ();
+        check_cancelled ();
         if TheoryCache.invalid_checkpoint_retryable base_context (#context run_spec) msg then
           let
             val invalid = TheoryCache.hol_context_path (#context run_spec)
@@ -1168,7 +1187,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
             raise failure_error
           end)
     val _ = neutralize_script_output ()
-    val _ = check_cancelled ()
+    val _ = check_cancelled () handle e => (finish_probe_points (); raise e)
     val _ = !Base.after_child_passed build_log
     in finish_probe_points () end)
     val _ =

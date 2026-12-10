@@ -268,6 +268,11 @@ val show_probe_handles = ref false
 fun probe_handles log =
   List.filter (String.isPrefix probe_handle_prefix) (String.fields (fn c => c = #"\n") log)
 
+fun probe_handle_field name line =
+  case List.find (String.isPrefix (name ^ "=")) (String.fields (fn c => c = #"\t") line) of
+      SOME field => String.extract (field, size name + 1, NONE)
+    | NONE => ""
+
 (* The block the host writes at the end of a marked action's log, always, even
    with no handle: the marker line, the handles it stored, the end line.  A
    client takes handles only from the last complete block. *)

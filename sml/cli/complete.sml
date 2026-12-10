@@ -31,7 +31,7 @@ val build_cache_flags =
   ["--fail-fast", "--check-only", "--force", "--force=theory", "--force=project", "--force=full", "--no-cache",
    "--allow-cache-timeout-discrepancy", "--no-stat-cache", "--skip-checkpoints", "--no-checkpoint-saves",
    "--all-checkpoints", "--skip-proof-steps", "--trace-steps", "--retain-debug-artifacts",
-   "--emit-output-hashes", "--warn-unreachable", "--trknl"]
+   "--emit-output-hashes", "--warn-unreachable", "--trknl", "--probes-may-follow"]
 val build_cache_valued =
   [("--proof-scope", Words ["root", "all"]), ("--tactic-timeout", Nothing), ("--heavy-tactic-timeout", Nothing),
    ("--checkpoint-seconds", Nothing),
@@ -41,7 +41,7 @@ fun command name : command =
   case name of
       "build" =>
         {flags = ["--watch", "--dry-run", "--repl-on-failure", "--remote-only", "--detach",
-                  "--speculative-loading", "--probe", "--no-probe", "--probes-may-follow"] @
+                  "--speculative-loading", "--probe", "--no-probe"] @
                  build_cache_flags,
          valued = build_cache_valued @ remote_valued @ [("--priority", Nothing), ("--attach", Nothing)],
          operands = Targets}

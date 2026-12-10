@@ -355,7 +355,7 @@ its own file and its whole parent chain, hard-linked and named by content, and
 a state is saved by a forked copy of the HOL process, so it is no parent of
 the saves that follow it; the chain must stay inside the build's checkpoint
 tree once links are resolved, as regular files (the deps heap may be a link into the checkpoint store), and reach the deps heap or the toolchain's base state, or the build fails, and
-`POINT.GENERATION.gen` names the states a generation is. A generation is a
+`POINT.GENERATION.gen` names the states a generation is and the theory modules, by id, digest and name, that they load, which a loader restores if the worker's module store evicted them. A generation is a
 digest of the action's declared extra inputs, the name and the contents of its
 tool cache, the contents of its scratch inputs and the process environment the
 script ran in (less the temporary directory, the working directory, the home

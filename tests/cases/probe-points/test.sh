@@ -169,6 +169,18 @@ Proof
   (fn {cheat : tactic} => cheat) {cheat = simp[]}
 QED
 
+Theorem type_decl:
+  T
+Proof
+  let type row = {cheat : int} in simp[] end
+QED
+
+Theorem numeric_label:
+  T
+Proof
+  (fn {1 = cheat, ...} => cheat) (simp[], 2)
+QED
+
 Theorem selector_label:
   T
 Proof
@@ -485,6 +497,7 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 # not hide the hole after it.
 [[ -z $(handle_of "$marked" record_binder) && -z $(handle_of "$marked" record_type) ]]
 [[ -z $(handle_of "$marked" record_shorthand) ]]
+[[ -z $(handle_of "$marked" type_decl) && -z $(handle_of "$marked" numeric_label) ]]
 [[ $(handle_of "$marked" cond_hole | wc -l) == 1 ]]
 [[ -z $(handle_of "$marked" pattern_ops) ]]
 [[ $(field "$(handle_of "$marked" string_gap)" kind) == hole ]]
