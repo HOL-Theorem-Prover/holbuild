@@ -308,7 +308,8 @@ def main() -> None:
                 memory.initialize_budget(args.cooperate_margin_gib)
             except (OSError, ValueError) as error:
                 sys.exit(f"initializing {args.cooperate_dir}/budget: {error}")
-    runner.LEGACY_MANIFESTS.retire_records(os.environ["HOLBUILD_CACHE"])
+    if not args.cone_records:
+        runner.LEGACY_MANIFESTS.retire_records(os.environ["HOLBUILD_CACHE"])
     charge = child_charge(args.max_heap)
     try:
         host: telemetry.HostTelemetry | None = telemetry.HostTelemetry(
