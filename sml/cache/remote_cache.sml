@@ -866,8 +866,7 @@ fun action_metadata cache key text =
     metadata_text text known_blobs
   end
 
-(* Reread each replica before replacing it. Optional replica maintenance
-   must not trip the primary's breaker. *)
+(* Optional replica maintenance must not trip the primary's breaker. *)
 fun repair_action_replicas cache {key, text, attempts, should_replace} =
   if tripped () then ()
   else

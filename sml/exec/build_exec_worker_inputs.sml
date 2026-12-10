@@ -1331,6 +1331,11 @@ fun publish_action_entry remote root (spec : action_spec) =
                       HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key))
                    fun lost_blob text =
                      remote_entry_lost_blob remote text handle HolbuildRemoteCache.Unavailable _ => false
+                   fun repair_and_read should_replace =
+                     (HolbuildRemoteCache.repair_action_replicas remote
+                        {key = key, text = manifest, attempts = Cache.remote_theory_publish_attempts,
+                         should_replace = should_replace};
+                      HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key))
                  in
                    if Manifest.retired_theory_manifest key resident orelse matches resident then SOME resident
                    else if remote_entry_lost_blob remote resident then
@@ -1339,10 +1344,7 @@ fun publish_action_entry remote root (spec : action_spec) =
                         writes are best effort, so one still there is reported
                         as the cache being unavailable, not as a conflict. *)
                      (Base.warn ("replacing remote cache entry " ^ key ^ ": the cache no longer holds all of its blobs");
-                      HolbuildRemoteCache.repair_action_replicas remote
-                        {key = key, text = manifest, attempts = Cache.remote_theory_publish_attempts,
-                         should_replace = lost_blob};
-                      case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key) of
+                      case repair_and_read lost_blob of
                           SOME text =>
                             if remote_entry_lost_blob remote text then
                               raise HolbuildRemoteCache.Unavailable
@@ -1356,10 +1358,7 @@ fun publish_action_entry remote root (spec : action_spec) =
                       handle Actions.DatParentHeaderError msg =>
                         (Base.warn ("replacing remote cache entry " ^ key ^ ": " ^ msg);
                          HolbuildRemoteCache.revalidating (fn () =>
-                           (HolbuildRemoteCache.repair_action_replicas remote
-                              {key = key, text = manifest, attempts = Cache.remote_theory_publish_attempts,
-                               should_replace = fn text => text = resident};
-                            HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key)))))
+                           repair_and_read (fn text => text = resident))))
                  end
              | NONE => NONE)
           {key = key, text = manifest}
