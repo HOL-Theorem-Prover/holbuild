@@ -403,15 +403,12 @@ fun write_run_prelude path {prelude_lines, load_dirs, from_loads, loads} =
     TextIO.closeOut out
   end
 
-fun with_run_context project load_dirs prelude_lines from_loads body =
+fun with_run_context project prelude body =
   let
     val context = invocation_sml_file project "holbuild-run-context"
-    val _ = write_run_prelude context
-      {prelude_lines = prelude_lines, load_dirs = load_dirs, from_loads = from_loads,
-       loads = #run_loads project}
     fun cleanup () = HolbuildFileUtil.remove_file context
   in
-    (body context before cleanup ())
+    (write_run_prelude context prelude; body context before cleanup ())
     handle e => (cleanup (); raise e)
   end
 

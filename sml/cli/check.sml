@@ -6,6 +6,7 @@ struct
 structure Build = HolbuildCliBuild
 structure BuildOptions = HolbuildCliBuildOptions
 structure Project = HolbuildCliProjectContext
+structure Base = HolbuildBuildExecBase
 structure TheoryActions = HolbuildBuildExecTheoryActions
 exception Error = HolbuildCliOptions.Error
 
@@ -100,17 +101,17 @@ fun kernel_bypass_findings tc hol components index logical_names =
   end
 
 (* Loading from disk preserves oracle tags. Find axioms by scanning the ancestry. *)
-fun check_script {logical_name, theorem, project_theories, source_findings} =
+fun check_script {source : HolbuildSourceIndex.source, theorem, project_theories, source_findings} =
   let
     val sml_string = HolbuildToolchain.sml_string
-    val theory = TheoryActions.theory_name_from_logical logical_name
+    val theory = TheoryActions.theory_name_from_logical (#logical_name source)
     val selected =
       case theorem of
           NONE => "NONE"
         | SOME name => "SOME " ^ sml_string name
   in
     String.concatWith "\n"
-      [HolbuildToolchain.run_load_line logical_name,
+      [HolbuildToolchain.run_load_line (Base.source_load_stem source),
        "local",
        "  val theory = " ^ sml_string theory,
        "  val selected : string option = " ^ selected,
@@ -162,13 +163,13 @@ fun check_script {logical_name, theorem, project_theories, source_findings} =
   end
 
 (* Fingerprint rows share stdout with build and HOL messages. *)
-fun fingerprint_script logical_names =
+fun fingerprint_script sources =
   let
-    val logical_names = HolbuildBuildPlan.unique_strings logical_names
-    val theories = map TheoryActions.theory_name_from_logical logical_names
+    val sources = Base.unique_by #logical_name sources
+    val theories = map (TheoryActions.theory_name_from_logical o #logical_name) sources
   in
     String.concatWith "\n"
-      (["local"] @ map HolbuildToolchain.run_load_line logical_names @
+      (["local"] @ map (HolbuildToolchain.run_load_line o Base.source_load_stem) sources @
       ["  val theories = " ^ HolbuildToolchain.sml_list theories,
        "  val trace = OS.Process.getEnv \"HOLBUILD_TEST_FINGERPRINT_BACKENDS\" = SOME \"1\"",
        "  val openssl = ref 0",
@@ -236,6 +237,7 @@ fun run_check_script tc cli_jobs build_mode theories make_script =
   (fn context as {project, index, components, logical_names} =>
   let
     val targets = HolbuildBuildPlan.unique_strings logical_names
+    val sources = map (HolbuildCliExecutionPlan.find_theory_source "check" index) logical_names
     val from =
       case targets of
           [target] => SOME target
@@ -244,7 +246,7 @@ fun run_check_script tc cli_jobs build_mode theories make_script =
     val root = HolbuildRuntimePaths.runtime_root ()
     fun load path = "use " ^ HolbuildToolchain.sml_string (OS.Path.concat (root, path)) ^ ";\n"
     val hash_runtime = String.concat (map load ["sml/spawn.sml", "sml/temp_path.sml", "sml/hash.sml"])
-    val _ = HolbuildFileUtil.write_text script_path (hash_runtime ^ make_script context)
+    val _ = HolbuildFileUtil.write_text script_path (hash_runtime ^ make_script context sources)
     fun cleanup () = OS.FileSys.remove script_path handle OS.SysErr _ => ()
     val status =
       HolbuildCliSession.run_check tc project {index = index, components = components} from script_path
@@ -334,7 +336,7 @@ fun check_stored_data tc selections {project, index, components, logical_names} 
       (Redblackset.empty String.compare, project_theory_names hol index)
     val paths = List.foldl (fn (source, acc) =>
       Redblackmap.insert (acc, TheoryActions.theory_name_from_logical (#logical_name source),
-        HolbuildBuildExecBase.one_with_suffix ".dat" (#theory_data (#artifacts source))))
+        Base.one_with_suffix ".dat" (#theory_data (#artifacts source))))
       (Redblackmap.mkDict String.compare) sources
     val summaries : (string, check_data) Redblackmap.dict ref = ref (Redblackmap.mkDict String.compare)
     fun data thy =
@@ -390,19 +392,19 @@ fun check_selectors tc cli_jobs build_mode {with_fingerprints} selectors =
   let
     val selections = map parse_check_selector selectors
     val theories = map #theory selections
-    fun make_script {project, index, components, logical_names} =
+    fun make_script {project, index, components, logical_names} sources =
       let
         val hol = hol_package_id tc project
         val project_theories = project_theory_names hol index
         val bypass_findings = kernel_bypass_findings tc hol components index logical_names
-        fun block (logical_name, {theory = _, theorem}) =
-          check_script {logical_name = logical_name, theorem = theorem,
+        fun block (source : HolbuildSourceIndex.source, {theory = _, theorem}) =
+          check_script {source = source, theorem = theorem,
                         project_theories = project_theories,
-                        source_findings = bypass_findings logical_name}
+                        source_findings = bypass_findings (#logical_name source)}
       in
         "local val HolbuildCheckFailed = ref false in\n" ^
-        String.concat (ListPair.mapEq block (logical_names, selections)) ^
-        fingerprint_script logical_names ^
+        String.concat (ListPair.mapEq block (sources, selections)) ^
+        fingerprint_script sources ^
         "val _ = if !HolbuildCheckFailed then OS.Process.exit OS.Process.failure else ();\nend;\n"
       end
   in
@@ -420,7 +422,7 @@ fun check_fingerprint tc cli_jobs build_mode selectors =
           {theory, theorem = NONE} => theory
         | _ => raise Error "check --fingerprint takes a theory, not THEORY:THEOREM"
   in
-    run_check_script tc cli_jobs build_mode (map theory selectors) (fingerprint_script o #logical_names)
+    run_check_script tc cli_jobs build_mode (map theory selectors) (fn _ => fingerprint_script)
   end
 
 fun run tc cli_jobs args =

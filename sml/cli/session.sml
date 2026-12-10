@@ -15,6 +15,7 @@ struct
 structure Options = HolbuildCliOptions
 structure Build = HolbuildCliBuild
 structure Project = HolbuildCliProjectContext
+structure Base = HolbuildBuildExecBase
 structure LocalBuild = HolbuildBuildExecLocalBuild
 exception Error = Options.Error
 
@@ -187,8 +188,9 @@ fun remote_from_targets tc project from =
                SOME _ => []
              | NONE => raise exn)
 
-fun run_session runner tc project {holstate, context_lines, loads} load_dirs subcommand user_args =
-  HolbuildToolchain.with_run_context project load_dirs context_lines loads
+fun run_session runner tc project {holstate, context_lines, loads} load_dirs run_loads subcommand user_args =
+  HolbuildToolchain.with_run_context project
+    {prelude_lines = context_lines, load_dirs = load_dirs, from_loads = loads, loads = run_loads}
     (fn context => runner (HolbuildToolchain.hol_subcommand_argv tc subcommand @
                            ["--holstate", holstate, context] @ user_args))
 
@@ -213,7 +215,7 @@ fun run_status runner tc cli_jobs build_mode from subcommand user_args =
     val packages = Project.resolved_packages (Project.resolution_for_toolchain tc) project
     val load_dirs = HolbuildToolchain.run_context_load_path_dirs project packages
   in
-    run_session runner tc project start load_dirs subcommand user_args
+    run_session runner tc project start load_dirs (#run_loads project) subcommand user_args
   end
 
 fun run_hol_with runner tc cli_jobs subcommand args =
@@ -245,14 +247,60 @@ fun run_hol_with runner tc cli_jobs subcommand args =
 fun run tc cli_jobs args = run_hol_with HolbuildToolchain.run_reserved tc cli_jobs "run" args
 fun repl tc cli_jobs args = run_hol_with HolbuildToolchain.run_interactive tc cli_jobs "repl" args
 
+fun check_load_stems (index : HolbuildSourceIndex.t) name =
+  let
+    val sources = List.filter (fn source => #logical_name source = name) index
+    val (signatures, implementations) =
+      List.partition (fn source => #kind source = HolbuildSourceIndex.Sig) sources
+    val implementation =
+      case implementations of
+          source :: _ => Base.source_load_stem source
+        | [] => raise Error ("run load has no theory or structure: " ^ name)
+    val interface =
+      case signatures of
+          companion :: _ => Base.source_load_stem companion
+        | [] => implementation
+  in
+    {interface = interface, implementation = implementation}
+  end
+
+fun with_check_loads index names body =
+  let
+    val stems = map (check_load_stems index) names
+    fun split {interface, implementation} = interface <> implementation
+  in
+    if List.exists split stems then
+      let
+        val dir = HolbuildTempPath.temporary "check-loads"
+        fun place from to =
+          (Base.link_or_copy_file from to; Base.place_root_object to)
+        (* Meta.load opens both manifests at one stem. *)
+        fun load_stem (pair as {interface, implementation}) =
+          if split pair then
+            let val stem = OS.Path.concat (dir, OS.Path.file implementation)
+            in
+              place (interface ^ ".ui") (stem ^ ".ui");
+              place (implementation ^ ".uo") (stem ^ ".uo");
+              stem
+            end
+          else implementation
+        fun cleanup () = Base.remove_tree dir
+      in
+        (body (map load_stem stems) before cleanup ())
+        handle e => (cleanup (); raise e)
+      end
+    else body (map #implementation stems)
+  end
+
 fun run_check tc project (prepared as {index, ...}) theory_opt script =
   let
     val from = case theory_opt of SOME theory => FromTheory theory | NONE => NoFrom
     (* A configured run heap could keep an older copy of a checked theory. *)
     val start = run_start tc project (fn () => prepared) false from
+    val load_dirs = HolbuildSourceIndex.existing_object_dirs index
   in
-    run_session HolbuildToolchain.run_reserved tc project start
-      (HolbuildSourceIndex.existing_object_dirs index) "run" [script]
+    with_check_loads index (#run_loads project)
+      (fn loads => run_session HolbuildToolchain.run_reserved tc project start load_dirs loads "run" [script])
   end
 
 end
