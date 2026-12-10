@@ -320,6 +320,11 @@ fun record config (point : point) save =
     append_file (OS.Path.concat (#points_dir config, handles_file)) line
   end
 
+fun end_run e =
+  (HolbuildBoundedOutput.text
+     (TextIO.stdErr, "holbuild: could not record a probe point: " ^ General.exnMessage e ^ "\n");
+   OS.Process.exit OS.Process.failure)
+
 (* Reports POINT.  SAVE, when given, saves the state at the path it is
    given with the text of its .ok file.  The handle goes to the host's list,
    which prints it once the state is stored.  A proof's combinators swallow
@@ -331,10 +336,7 @@ fun report point save =
     | SOME config =>
         record config point save
         handle Interrupt => raise Interrupt
-             | e =>
-                 (HolbuildBoundedOutput.text
-                    (TextIO.stdErr, "holbuild: could not record a probe point: " ^ General.exnMessage e ^ "\n");
-                  OS.Process.exit OS.Process.failure)
+             | e => end_run e
 
 (* What a state saved at a point holds for a call that loads it: the
    theorem's statement as a goal, the proof path it stands at, the open goals

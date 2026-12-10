@@ -23,6 +23,8 @@ cat > "$project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
 
+type cheat = int;
+
 val label_record = {cheat = 1};
 val accepts = fn (t : tactic) => true;
 
@@ -167,6 +169,12 @@ Theorem record_shorthand:
   T
 Proof
   (fn {cheat : tactic} => cheat) {cheat = simp[]}
+QED
+
+Theorem type_named_cheat:
+  T
+Proof
+  (fn (x : cheat) => simp[]) 1
 QED
 
 Theorem type_decl:
@@ -527,6 +535,7 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 # not hide the hole after it.
 [[ -z $(handle_of "$marked" record_binder) && -z $(handle_of "$marked" record_type) ]]
 [[ -z $(handle_of "$marked" record_shorthand) ]]
+[[ -z $(handle_of "$marked" type_named_cheat) ]]
 [[ -z $(handle_of "$marked" type_decl) && -z $(handle_of "$marked" numeric_label) ]]
 [[ -z $(handle_of "$marked" exception_decl) && -z $(handle_of "$marked" datatype_decl) ]]
 [[ -z $(handle_of "$marked" parameterized_type_decl) ]]

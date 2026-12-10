@@ -166,7 +166,7 @@ fun saved_chain (root, deps_loaded, store, base_state) point =
     fun is_base path = FS.fullPath path = base_state handle OS.SysErr _ => false
     fun is_deps path = path = deps_loaded
     fun deps_heap_ok path =
-      regular path andalso (plain path orelse String.isPrefix (store ^ "/") (FS.fullPath path))
+      regular path andalso (inside path orelse String.isPrefix (store ^ "/") (FS.fullPath path))
     fun counted n = if n > probe_chain_limit then raise Base.Error "a probe point's parent chain is too long" else ()
     fun checked ok path =
       if ok path then path else raise Base.Error ("a probe point's state is not a regular file of the checkpoint tree: " ^ path)

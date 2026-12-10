@@ -1341,6 +1341,8 @@ fun probe_point kind path span note saved count goals =
                        goal :: _ => render_goal (#put buffer) goal
                      | [] => #put buffer "<no open goals>\n")
                   handle GoalOutputLimit => ()
+                       | Interrupt => raise Interrupt
+                       | e => HolbuildProbePoints.end_run e
           fun save ({path, goals, focus, application} : probe_state) (save_path, ok_text) =
             (HolbuildProbePoints.saved_ref :=
                SOME {statement = project_history goalStack.initial_goal, goals = goals, focus = focus,
@@ -1945,7 +1947,13 @@ fun raise_body_timeout saved path proof_step e =
    else (let val failed = !failed_leaf_ref
          in
            restore_runtime_state saved;
-           Option.app (fn step => probe_failed_step (SOME (outer_state path proof_step)) step) failed;
+           (case failed of
+                SOME step => probe_failed_step (SOME (outer_state path proof_step)) step
+              | NONE =>
+                  if HolbuildProbePoints.enabled ()
+                  then (Option.app (fn emit => emit (SOME (outer_state path proof_step))) (!suppressed_failure_diagnostic_ref);
+                        suppressed_failure_diagnostic_ref := NONE)
+                  else ());
            failed_leaf_ref := NONE;
            save_with_failure_diagnostic e (fn () => ())
          end);
@@ -2029,7 +2037,12 @@ fun construct_plan_leaves display_index steps =
               case Binarymap.peek (!compiled_leaves_ref, compile_key) of
                   SOME compiled => compiled
                 | NONE =>
-                    let val compiled = reporting (fn () => compile label marked)
+                    let
+                      (* Marked text the compiler rejects, where the leaf as
+                         written compiles, runs as written, without its holes. *)
+                      val compiled = reporting (fn () =>
+                        if marked = program then compile label program
+                        else compile label marked handle Interrupt => raise Interrupt | _ => compile label program)
                     in compiled_leaves_ref := Binarymap.insert (!compiled_leaves_ref, compile_key, compiled);
                        compiled
                     end

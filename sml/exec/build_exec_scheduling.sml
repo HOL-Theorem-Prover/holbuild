@@ -1761,8 +1761,6 @@ fun hold_probe_log required path =
   (Mutex.lock printed_probe_mutex;
    held_probe_logs := (path, required) :: !held_probe_logs;
    Mutex.unlock printed_probe_mutex)
-fun drop_probe_logs () =
-  (Mutex.lock printed_probe_mutex; held_probe_logs := []; Mutex.unlock printed_probe_mutex)
 fun print_probe_logs () =
   let
     val logs = rev (!held_probe_logs) before held_probe_logs := []
@@ -1872,7 +1870,6 @@ fun restore_finished_build_logs (options : ProofSetup.build_options) tc project 
 (* Logs belong to this execution, not the cached theory entry. *)
 fun restore_remote_build_logs (options : ProofSetup.build_options) tc project plan keys toolchain_key logs runs =
   let
-    val _ = drop_probe_logs ()
     val log_table = List.foldl
       (fn ((key, sha), table) => Redblackmap.insert (table, key, sha))
       (Redblackmap.mkDict String.compare) logs
