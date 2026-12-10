@@ -300,8 +300,7 @@ fun import args =
           fun validate_action source key =
             case #get_action source key of
                 SOME text =>
-                  ignore (HolbuildBuildExecTheoryCache.cache_manifest_blobs_from_lines key
-                            (HolbuildBuildExecTheoryCache.cache_manifest_lines text))
+                  ignore (HolbuildBuildExecTheoryCache.cache_manifest_contract key text)
               | NONE => raise Error ("archive action missing: " ^ key)
           fun copy {source, keys} =
             let

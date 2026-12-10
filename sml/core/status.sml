@@ -606,7 +606,7 @@ fun start_node status (identity as {key, label, ...} : node_identity) =
              else ())
         end)
 
-fun finish_node status (identity as {key, label, ...} : node_identity) outcome =
+fun finish_node status (identity as {key, label, ...} : node_identity) outcome built_remotely =
   with_lock status
     (fn () =>
         let
@@ -628,8 +628,9 @@ fun finish_node status (identity as {key, label, ...} : node_identity) outcome =
              if json_mode () then
                emit_json "node_finished"
                  (json_node_fields identity @
-                  [json_string_field "outcome" (outcome_text outcome),
-                   json_int_field "finished" (!finished),
+                  [json_string_field "outcome" (outcome_text outcome)] @
+                  json_optional_bool_field "built_remotely" (if built_remotely then SOME true else NONE) @
+                  [json_int_field "finished" (!finished),
                    json_int_field "total" total])
              else if enabled then redraw status
              else if quiet_mode () then ()

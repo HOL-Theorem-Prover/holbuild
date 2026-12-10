@@ -44,10 +44,15 @@ fun variant_text HolbuildHolToolchainConfig.StandardKernel = "standard"
 
 fun atom text = Int.toString (size text) ^ ":" ^ text
 fun fields values = String.concatWith "|" (map atom values)
-fun snapshot_text WorkingTreeSnapshot = "working-tree"
-  | snapshot_text (GitSnapshot {git, rev}) = fields ["git-v1", git, rev]
-  | snapshot_text (ToolchainSnapshot {git, rev, kernel_variant}) =
-      fields ["toolchain-v1", git, rev, variant_text kernel_variant]
+local
+  fun snapshot_text_with show_git WorkingTreeSnapshot = "working-tree"
+    | snapshot_text_with show_git (GitSnapshot {git, rev}) = fields ["git-v1", show_git git, rev]
+    | snapshot_text_with show_git (ToolchainSnapshot {git, rev, kernel_variant}) =
+        fields ["toolchain-v1", show_git git, rev, variant_text kernel_variant]
+in
+  val snapshot_text = snapshot_text_with (fn git => git)
+  val snapshot_description = snapshot_text_with HolbuildRemoteCacheConfig.node_identity
+end
 fun definition_text RootManifest = "root-manifest"
   | definition_text (DependencyManifest {dependency}) =
       fields ["dependency-manifest", dependency]
@@ -59,13 +64,19 @@ fun origin_text RootOrigin = "root"
   | origin_text (ShimOrigin {dependency, from}) =
       "shim:" ^ dependency ^ " from " ^ from
   | origin_text (ImplicitHolOrigin {git, rev, kernel_variant}) =
-      "implicit-hol:" ^ variant_text kernel_variant ^ ":" ^ git ^ "@" ^ rev
-fun retrieval_text WorkingTreeRetrieval = "working-tree"
-  | retrieval_text (DeclaredGitRetrieval {git}) = "declared-git:" ^ git
-  | retrieval_text (AlternateGitRetrieval {declared_git, retrieval_git}) =
-      "alternate-git:" ^ retrieval_git ^ " (declared " ^ declared_git ^ ")"
-  | retrieval_text (TrustedPathRetrieval {path}) = "trusted-path:" ^ path
-  | retrieval_text ToolchainCacheRetrieval = "toolchain-cache"
+      "implicit-hol:" ^ variant_text kernel_variant ^ ":" ^
+      HolbuildRemoteCacheConfig.node_identity git ^ "@" ^ rev
+local
+  fun retrieval_text_with show_git WorkingTreeRetrieval = "working-tree"
+    | retrieval_text_with show_git (DeclaredGitRetrieval {git}) = "declared-git:" ^ show_git git
+    | retrieval_text_with show_git (AlternateGitRetrieval {declared_git, retrieval_git}) =
+        "alternate-git:" ^ show_git retrieval_git ^ " (declared " ^ show_git declared_git ^ ")"
+    | retrieval_text_with _ (TrustedPathRetrieval {path}) = "trusted-path:" ^ path
+    | retrieval_text_with _ ToolchainCacheRetrieval = "toolchain-cache"
+in
+  val retrieval_text = retrieval_text_with (fn git => git)
+  val retrieval_description = retrieval_text_with HolbuildRemoteCacheConfig.node_identity
+end
 
 fun content_definition_text RootManifest = "root-manifest"
   | content_definition_text (DependencyManifest _) = "dependency-manifest"

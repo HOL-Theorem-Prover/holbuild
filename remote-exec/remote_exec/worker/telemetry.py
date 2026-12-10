@@ -10,11 +10,12 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import IO, Any
 
 from remote_exec.formats import PHASE_FIELDS, sanitize_detail
-from remote_exec.memory_shadow import DEFAULT_CHARGE_MIB, STARTUP_SECONDS
+from remote_exec.memory_shadow import DEFAULT_CHARGE_MIB, STARTUP_SECONDS, start_memory_decision
 
 from . import lifecycle
 
@@ -49,29 +50,24 @@ class HostMemory:
                     meminfo[match[1]] = int(match[2]) * 1024
         total = meminfo.get("MemTotal")
         budget = None if total is None else total - reserve(total)
-        reserved = starting = leases = 0
-        if directory is None:
-            return cls(total, meminfo.get("MemAvailable"), budget, reserved, starting, leases)
-        # Match holbuild's lock order or a probe can take a newly created lease before its owner.
-        with contextlib.suppress(FileNotFoundError), open(os.path.join(directory, "lock")) as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
-            with contextlib.suppress(FileNotFoundError), open(os.path.join(directory, "budget")) as file:
-                budget = int(file.read())
-            for name in os.listdir(directory):
-                if not name.startswith("lease-"):
-                    continue
-                with contextlib.suppress(FileNotFoundError), open(os.path.join(directory, name)) as lease:
-                    try:
-                        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        continue  # nobody holds it: its child is gone
-                    except BlockingIOError:
-                        pass
-                    charge = int(lease.read())
-                    reserved += charge
-                    leases += 1
-                    if time.time() - os.fstat(lease.fileno()).st_mtime < STARTUP_SECONDS:
-                        starting += charge
-        return cls(total, meminfo.get("MemAvailable"), budget, reserved, starting, leases)
+        memory = cls(total, meminfo.get("MemAvailable"), budget, 0, 0, 0)
+        if directory is not None:
+            # Match holbuild's lock order before checking whether a lease is held.
+            with contextlib.suppress(FileNotFoundError), open(os.path.join(directory, "lock")) as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return memory.with_leases(Path(directory))
+        return memory
+
+    def with_leases(self, directory: Path) -> "HostMemory":
+        budget = self.budget
+        with contextlib.suppress(FileNotFoundError):
+            budget = int((directory / "budget").read_text())
+        charges = list(_held_charges(directory.glob("lease-*")))
+        return replace(
+            self, budget=budget, reserved=sum(charge.bytes for charge in charges),
+            starting=_starting_bytes(charges),
+            leases=len(charges),
+        )
 
     def shortfall(self, charge: int) -> str | None:
         # With no held lease or budget, exec-action's own admission decides.
@@ -88,6 +84,142 @@ class HostMemory:
                 f"starting, is below {charge // MIB} MiB plus {margin // MIB} MiB kept free"
             )
         return None
+
+
+@dataclass(frozen=True)
+class _HeldCharge:
+    path: Path
+    bytes: int
+    age: float
+
+    def session(self) -> int | None:
+        with contextlib.suppress(ProcessLookupError, ValueError):
+            return os.getsid(int(self.path.name.split("-")[1], 16))
+        return None
+
+
+def _locked_files(paths: Iterator[Path]) -> Iterator[tuple[Path, IO[str]]]:
+    for path in paths:
+        with contextlib.suppress(FileNotFoundError), path.open() as file:
+            try:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield path, file
+
+
+def _held_charges(paths: Iterator[Path]) -> Iterator[_HeldCharge]:
+    for path, file in _locked_files(paths):
+        yield _HeldCharge(path, int(file.read()), time.time() - os.fstat(file.fileno()).st_mtime)
+
+
+def _starting_bytes(charges: list[_HeldCharge]) -> int:
+    return sum(charge.bytes for charge in charges if charge.age < STARTUP_SECONDS)
+
+
+@contextlib.contextmanager
+def _directory_lock(directory: Path) -> Iterator[None]:
+    with (directory / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+class CheckMemory:
+    def __init__(self, directory: str) -> None:
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+
+    def initialize_budget(self, margin_gib: int) -> None:
+        total = HostMemory.read(None).total
+        if total is None or (budget := total - margin_gib * GIB) <= 0:
+            raise ValueError("MemTotal must exceed the cooperate margin")
+        path = self.directory / "budget"
+        content = f"{budget}\n"
+        with _directory_lock(self.directory):
+            with contextlib.suppress(FileNotFoundError):
+                if path.read_text() == content:
+                    return
+            descriptor, name = tempfile.mkstemp(prefix=".budget-", dir=self.directory)
+            try:
+                with os.fdopen(descriptor, "w") as file:
+                    file.write(content)
+                os.replace(name, path)
+            finally:
+                Path(name).unlink(missing_ok=True)
+
+    def _shortfall(self, memory: HostMemory) -> str | None:
+        leases = list(_held_charges(self.directory.glob("lease-*")))
+        sessions = {lease.session() for lease in leases}
+        starting = _starting_bytes(leases)
+        for path, file in _locked_files(self.directory.glob("pending-start-*")):
+            if int(file.read()) in sessions:
+                path.unlink()
+            else:
+                starting += DEFAULT_CHARGE_MIB * MIB
+        decision = start_memory_decision(memory.available, starting)
+        return None if decision == "pass" else decision
+
+    def shortfall(self) -> str | None:
+        with _directory_lock(self.directory):
+            return self._shortfall(HostMemory.read(None))
+
+    @contextlib.contextmanager
+    def reserve(self) -> Iterator["PendingStart"]:
+        with _directory_lock(self.directory):
+            memory = HostMemory.read(None)
+            start = PendingStart(memory.available, self._shortfall(memory))
+            try:
+                if start.refusal is None:
+                    descriptor, name = tempfile.mkstemp(prefix="pending-start-", dir=self.directory)
+                    start.path = Path(name)
+                    start.file = os.fdopen(descriptor, "w")
+                    fcntl.flock(start.file, fcntl.LOCK_EX)
+                    start.file.write("0")
+                    start.file.flush()
+                yield start
+            except BaseException:
+                start.close()
+                raise
+
+
+@dataclass
+class PendingStart:
+    available: int | None
+    refusal: str | None
+    file: IO[str] | None = None
+    path: Path | None = None
+
+    def close(self) -> None:
+        if self.file is not None and self.path is not None:
+            self.path.unlink(missing_ok=True)
+            self.file.close()
+            self.file = None
+
+    def track(self, process: subprocess.Popen[bytes]) -> None:
+        assert self.file is not None
+        self.file.seek(0)
+        self.file.write(str(process.pid))
+        self.file.flush()
+        threading.Thread(target=self._until_lease, args=(process,), daemon=True).start()
+
+    def _until_lease(self, process: subprocess.Popen[bytes]) -> None:
+        assert self.path is not None
+        directory = self.path.parent
+        try:
+            while process.poll() is None:
+                with _directory_lock(directory):
+                    if not self.path.exists() or any(
+                        lease.session() == process.pid for lease in _held_charges(directory.glob("lease-*"))
+                    ):
+                        self.close()
+                        return
+                try:
+                    process.wait(timeout=0.05)
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if self.file is not None:
+                with _directory_lock(directory):
+                    self.close()
 
 
 def child_charge(max_heap: int | None) -> int:
@@ -138,16 +270,19 @@ class HostReport:
 
 
 class HostTelemetry:
-    def __init__(self, cooperate_dir: str | None, charge: int, rank: int = 0) -> None:
+    def __init__(self, cooperate_dir: str | None, charge: int, rank: int = 0, *, checks_only: bool = False) -> None:
         with open(BOOT_ID) as file:
             self.id = file.read().strip()
         self.rank = rank
         self.cooperate_dir = cooperate_dir
         self.charge = charge
+        self.checks_only = checks_only
         self.lock = threading.Lock()
         self.cpu: tuple[float, int, int] | None = None  # when, idle and total of the CPU sample measured from
 
     def report(self) -> HostReport | None:
+        if self.checks_only:
+            return None
         # A heartbeat must renew its lease even while a child holds the admission lock.
         try:
             memory = HostMemory.read(self.cooperate_dir, wait=False)

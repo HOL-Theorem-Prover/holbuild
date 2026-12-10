@@ -2445,6 +2445,9 @@ wave. A replacement batch submitted by `--attach` defaults to
 A coordinator that supports check routing also requires a single action in the batch.
 Both options are accepted on local builds and have no effect there.
 
+Fleet operators can add [check workers](remote-exec/README.md#check-workers)
+to resume eligible checks on the host that saved their checkpoint.
+
 `build --remote-exec URL --speculative-loading[=N]` lets a theory load ahead
 of its parents. A worker with nothing ready to build at the batch's priority or
 higher (in the same tier or an earlier one) may take a theory whose

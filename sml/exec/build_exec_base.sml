@@ -533,21 +533,12 @@ in
     end
 end
 
-(* The v3, v4 and v5 stores use the HOL directory and the exact toolchain
-   key: rebuilding HOL in the same directory can change its base state id.
-   Each new prefix isolates the store from older workers that can still
-   replace modules in the previous ones.  Remote lookups keep using
-   module_remote_key. *)
-fun exact_module_store prefix tc =
+(* The exact toolchain key isolates modules when HOL is rebuilt in place. *)
+fun module_store tc =
   Path.concat (module_stores (),
-               prefix ^ HolbuildHash.string_sha256
+               "v5-" ^ HolbuildHash.string_sha256
                           (Path.mkAbsolute {path = #holdir tc, relativeTo = FS.getDir ()} ^ "\n" ^
                            exact_toolchain_key tc))
-
-fun module_store tc = exact_module_store "v5-" tc
-
-val legacy_exact_module_store_prefixes = ["v4-", "v3-"]
-fun module_store_v2 holdir = Path.concat (module_stores (), "v2-" ^ module_store_id holdir)
 
 (* Held by the worker process whose writer is filling a store
    (write_missing_modules); the cache cap's sweep leaves that store alone. *)
@@ -988,9 +979,15 @@ fun parse_extra_output_action path expected_owner text =
 fun recorded_extra_outputs project node =
   let val path = extra_output_action_path project node
   in
-    if extra_output_registry_path_exists path then
-      parse_extra_output_action path (extra_output_owner node) (read_text path)
-    else []
+    if not (extra_output_registry_path_exists path) then []
+    else
+      let val outputs = parse_extra_output_action path (extra_output_owner node) (read_text path)
+      in
+        if package node = HolbuildProject.root_package_name project then outputs
+        else
+          List.filter (String.isPrefix (HolbuildBuildPlan.extra_output_path node "." ^ "/") o normalize_path)
+            outputs
+      end
   end
 
 fun member_string value values = List.exists (fn existing => existing = value) values
@@ -1019,32 +1016,20 @@ fun claim_extra_outputs project node outputs =
     handle e => (List.app remove_file (!created); raise e)
   end
 
-(* Whether OWNER is a dependency's theory and OUTPUT is outside the project's
-   .holbuild/packages, so in the dependency's own sources (a checkout other
-   projects may share, an override path, HOL's tree), where 0.14.63 and
-   0.14.64 put its extra outputs.  Such a file is not this project's to
-   remove: the tree there may since track a file at that path. *)
-fun legacy_dependency_output project (ExtraOutputOwner {package, ...}) output =
-  package <> HolbuildProject.package_name (HolbuildProject.project_package project) andalso
-  not (String.isPrefix
-         (Path.concat(Path.concat(project_artifact_root project, ".holbuild/packages"), package ^ "/extra-outputs") ^ "/")
-         output)
-
 fun release_extra_output project owner strict output =
   let val claim_path = extra_output_claim_path project output
   in
     case read_extra_output_claim project output of
         SOME existing =>
           if same_extra_output_owner (owner, existing) then
-            ((if legacy_dependency_output project owner output then () else remove_file output);
+            (remove_file output;
              remove_file claim_path)
           else if strict then
             raise Error ("refusing to remove extra output owned by " ^
                          extra_output_owner_text existing ^ ": " ^ output)
           else ()
       | NONE =>
-          if strict andalso not (legacy_dependency_output project owner output) andalso
-             extra_output_registry_path_exists output then
+          if strict andalso extra_output_registry_path_exists output then
             raise Error ("extra output has no ownership record; refusing to remove: " ^ output)
           else ()
   end

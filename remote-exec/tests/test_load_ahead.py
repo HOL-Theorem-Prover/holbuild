@@ -36,8 +36,9 @@ from helpers import (
 )
 
 from remote_exec import coordinator as coordinator_module
+from remote_exec.formats import Result
 from remote_exec.coordinator import sql
-from remote_exec.coordinator import CLAIM_RECHECK_SECONDS, Coordinator, RankEntry, Ranking, Wake, _claim_rank
+from remote_exec.coordinator import CLAIM_RECHECK_SECONDS, ClaimWaiter, Coordinator, RankEntry, Ranking, Wake, _claim_rank
 
 
 async def claim_ahead(
@@ -530,13 +531,15 @@ async def test_a_failed_parent_cancels_the_child_claimed_ahead_of_it(http: httpx
 
 
 async def test_a_requeued_parent_revokes_the_child_claimed_ahead(
-    http: httpx.AsyncClient, cache: FakeCache, remote_exec_engine: AsyncEngine
+    http: httpx.AsyncClient, cache: FakeCache, remote_exec_engine: AsyncEngine, coordinator: Coordinator
 ) -> None:
     await submit(http, ["p1", "p2", "c", "d"], [("c", "p1"), ("c", "p2"), ("d", "p1")], speculative_loading="4")
     await build(http, cache, "p1")
     await claim_named(http, "p2")
     d = await claim_named(http, "d")
-    c = await claim_ahead(http)
+    host = {"id": "h"}
+    coordinator.report_worker("h", "check", ["standard"], kind="check", host_workers=1)
+    c = await claim(http, worker="ahead", ahead=True, host=host)
     assert c is not None and (c["theory"], c["ahead_parents"]) == ("pkg:c", parents("p2"))
 
     cache.keys.discard(ac_key("p1"))
@@ -544,6 +547,22 @@ async def test_a_requeued_parent_revokes_the_child_claimed_ahead(
     assert (await complete(http, d, missing)).status_code == 200
     assert await ahead_state(remote_exec_engine, "c") == ("waiting", "no", 0, 2)
     assert (await http.post(f"/v1/work/{c['attempt_token']}/heartbeat", headers=WORKER)).status_code == 409
+
+    now = coordinator.clock()
+    restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    restarted.clock = lambda: now
+    await restarted.record_startup()
+    restarted.report_worker("h", "check", ["standard"], kind="check", host_workers=1)
+    assert not restarted.hosts.has_room("h", "ordinary", now)
+    response = await restarted.complete(
+        UUID(c["attempt_token"]), Result(spec("c"), None, "failed", "unavailable", None, None, None),
+    )
+    assert not response
+    restored = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    restored.clock = lambda: now + timedelta(seconds=100)
+    await restored.record_startup()
+    restored.report_worker("h", "check", ["standard"], kind="check", host_workers=1)
+    assert not restored.hosts.has_room("h", "ordinary", restored.clock())
 
 
 async def test_an_action_waiting_ahead_holds_one_burst_worker_of_the_demand_until_it_waits_no_more(
@@ -1103,8 +1122,8 @@ async def test_a_better_ranked_waiter_that_cant_claim_ahead_leaves_the_claims_ah
     loop = asyncio.get_running_loop()
     plain, capable = loop.create_future(), loop.create_future()
     coordinator.claim_waiters += [
-        (["standard"], _claim_rank(["standard"], None), plain, False),  # a warm worker's, ranked first
-        (["high", "standard"], _claim_rank(["high", "standard"], "host-b"), capable, True),
+        ClaimWaiter(["standard"], _claim_rank(["standard"], None), plain, False),  # a warm worker's, ranked first
+        ClaimWaiter(["high", "standard"], _claim_rank(["high", "standard"], "host-b"), capable, True),
     ]
 
     # A change that may make actions claimable ahead wakes the claim that can take them.

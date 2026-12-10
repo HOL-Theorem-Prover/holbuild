@@ -25,7 +25,7 @@ depends_on = ["remote_exec.memory_shadow"]
 
 [[interfaces]]
 from = ["remote_exec.memory_shadow"]
-expose = ["DEFAULT_CHARGE_MIB", "STARTUP_SECONDS", "MEMORY_FLOOR", "MEMORY_WINDOW", "MemoryDecision", "MemoryReading", "StartMemory", "StartSample", "memory_gate"]
+expose = ["DEFAULT_CHARGE_MIB", "STARTUP_SECONDS", "MEMORY_FLOOR", "MEMORY_WINDOW", "MemoryDecision", "MemoryReading", "StartMemory", "StartSample", "memory_gate", "start_memory_decision"]
 
 [[modules]]
 path = "remote_exec.membership"
@@ -42,7 +42,7 @@ expose = ["blob_key", "cache_nodes", "node_identity", "preferred_identities", "r
 
 [[interfaces]]
 from = ["remote_exec.formats"]
-expose = ["Batch", "DISK_FLOOR", "FormatError", "INLINE_HEX", "InlineBlob", "MAX_HOST_RANK", "PHASE_FIELDS", "Result", "SHA256", "parse_batch", "parse_result", "sanitize_detail"]
+expose = ["AheadParent", "Batch", "DISK_FLOOR", "FormatError", "InlineBlob", "MAX_HOST_RANK", "MAX_PG_INT", "PHASE_FIELDS", "POST_RESULT_SECONDS", "PROCESS_STOP_GRACE_SECONDS", "Result", "SHA256", "WorkerKind", "parse_batch", "parse_result", "sanitize_detail"]
 
 [[interfaces]]
 from = ["remote_exec.membership"]

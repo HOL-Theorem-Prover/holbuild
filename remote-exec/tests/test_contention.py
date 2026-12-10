@@ -22,7 +22,7 @@ async def test_a_deeper_build_of_another_batch_passed_over_is_logged_once_with_t
     host = asdict(make_host_report("1f2e3d4c-host", disk_free=100 << 30))
     body = {"tier": "standard", "worker": "1f2e3d4c/w1", "host": host}
     # A worker of the host not seen lately, which the line doesn't count.
-    coordinator.hosts.workers.setdefault("1f2e3d4c-host", {})["1f2e3d4c/gone"] = (
+    coordinator.hosts.workers.setdefault("1f2e3d4c-host", {})["1f2e3d4c/gone"] = hosts_module.WorkerSighting(
         coordinator.clock() - timedelta(seconds=hosts_module.HOST_REPORT_SECONDS), ("standard",)
     )
     for name in ["a1", "a2"]:

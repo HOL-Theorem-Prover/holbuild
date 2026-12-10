@@ -114,7 +114,8 @@ fun spec_token context text =
   if text <> "" andalso not (CharVector.exists (fn c => Char.isSpace c orelse Char.isCntrl c) text)
   then text
   else raise Base.Error ("action-spec: " ^ context ^ " can't run remotely: " ^
-                    HolbuildHash.quote text ^ " is empty or contains whitespace")
+                    HolbuildHash.quote (HolbuildRemoteCacheConfig.node_identity text) ^
+                    " is empty or contains whitespace")
 
 fun is_theory_node node = #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript
 
@@ -140,7 +141,8 @@ fun excluded_reason plan node =
 fun remote_entry_satisfies remote (options : ProofSetup.build_options) project plan node input_key =
   let
     val requested = ProofSetup.tactic_timeout (TheoryActions.checkpoint_policy_for_node options project node)
-    val usable = TheoryCache.manifest_timeout_satisfies (#allow_cache_timeout_discrepancy options) requested
+    val usable = TheoryCache.current_theory_manifest input_key
+      (TheoryCache.manifest_timeout_satisfies (#allow_cache_timeout_discrepancy options) requested)
   in
     case HolbuildRemoteCache.get_action_using usable remote input_key of
         NONE => false

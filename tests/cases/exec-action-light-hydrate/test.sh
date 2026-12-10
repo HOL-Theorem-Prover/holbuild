@@ -209,9 +209,16 @@ asks_dependencies_first && { echo "a named target's spec asks for the dependenci
 hydrated first 2 2
 c_manifest_read_once first
 
-# Resuming from it on a fresh host, a failing check installs nothing.
+# A host resuming from it can fetch C's current manifest over an obsolete copy.
+# A failing check installs nothing.
+sed 's/^blob sml /blob sml-template /' "$worker_cache/actions/$c_key/manifest" > "$tmpdir/retired-c"
+require_grep '^blob sml-template ' "$tmpdir/retired-c"
+rm -rf "$worker_cache"
+link_hol_toolchain_cache "$worker_cache"
+mkdir -p "$worker_cache/actions/$c_key"
+mv "$tmpdir/retired-c" "$worker_cache/actions/$c_key/manifest"
 write_t 'ALL_TAC >> FAIL_TAC "resumed failure"'
-worker resume-fail
+worker resume-fail keep
 expect_exec_action resume-fail 1 "status=failed" "failure=proof"
 require_grep "resumed failure" "$tmpdir/resume-fail.log"
 hydrated resume-fail 2 0

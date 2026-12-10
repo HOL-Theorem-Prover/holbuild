@@ -99,6 +99,11 @@ jobs:
             'import sys; from remote_exec.worker import Releases; print(Releases("/opt/holbuild-releases", "file:///source.tar.gz", "", None).holbuild(sys.argv[1]))' "$version"
           docker run --rm -v releases:/opt/holbuild-releases holbuild-remote-exec \
             "/opt/holbuild-releases/v$version/bin/holbuild" --version
+      - name: Check shared cache and drain across three worker containers
+        run: |
+          version=$(sed -n 's/.*version = "\([^"]*\)".*/\1/p' sml/version.sml)
+          bash remote-exec/tests/check-worker-layout.sh holbuild-remote-exec \
+            "/opt/holbuild-releases/v$version/bin/holbuild" http://127.0.0.1:8090
       - name: Bake the latest release into the image and find it the way a worker does
         run: |
           version=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/v||' | sort -V | tail -n 1)

@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import contextlib
 import errno
 import fcntl
@@ -6,6 +7,7 @@ import hashlib
 import io
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tarfile
@@ -13,24 +15,32 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import IO, Any
 
 import pytest
+import httpx
+import uvicorn
+from starlette.types import Receive, Scope, Send
 
+from remote_exec.app import create_app
 from remote_exec.auth import cache_discovery_token
 from remote_exec.cache import blob_key
-from remote_exec.formats import DISK_FLOOR, parse_result
+from remote_exec.coordinator import Coordinator as FleetCoordinator
+from remote_exec.coordinator.locality import theory_key
+from remote_exec.formats import DISK_FLOOR, AheadParent, InlineBlob, parse_result
 from remote_exec.worker import cli, client, lifecycle, runner
 from remote_exec.worker.cli import parse_args
-from remote_exec.worker.client import ClaimResult, Coordinator
+from remote_exec.worker.client import Claim, ClaimResult, Coordinator
 from remote_exec.worker.protection import Protection
 from remote_exec.worker.releases import SOLVER_ENV, CacheUnavailable, MissingSpec, Releases, Unreleased, exec_action_env
 from remote_exec.worker.runner import DRAINING, exec_action_command, failed_record, run_one
 from remote_exec.worker import telemetry as telemetry_module
 from remote_exec.worker.telemetry import HostTelemetry, Phases, free_bytes, runs_hol
+import helpers
 from worker_host import GIB, Host, exit_state, wait_for_file
 from worker_server import RECORD, SPEC, Server
 
@@ -118,7 +128,11 @@ while [ "$#" -gt 0 ]; do
   fi
   shift
 done
-[ -z "$HOLBUILD_FAKE_HOLD" ] || {{ sleep "$HOLBUILD_FAKE_HOLD"; : > "$HOLBUILD_FAKE_LOG.released"; }}
+if [ -n "$HOLBUILD_FAKE_HOLD" ]; then
+  sleep "$HOLBUILD_FAKE_HOLD"
+  while [ -n "$HOLBUILD_FAKE_UNLOCK" ] && [ ! -e "$HOLBUILD_FAKE_UNLOCK" ]; do sleep 0.01; done
+  : > "$HOLBUILD_FAKE_LOG.released"
+fi
 # HOLBUILD_FAKE_PUBLISHED: how the upload after a publication=pending result ended, said before the lock goes
 if [ -n "$HOLBUILD_FAKE_PUBLISHED" ]; then
   echo "$HOLBUILD_FAKE_PUBLISHED" > "$result_file.published.tmp"
@@ -298,8 +312,8 @@ def worker_args(tmp_path: Path, server: Server, *extra: str) -> argparse.Namespa
     )
 
 
-def claim() -> dict[str, object]:
-    return {"attempt_token": "t1", "spec_sha256": SPEC, "input_key": "6" * 64, "theory": "pkg:A", "lease_s": 3}
+def claim() -> Claim:
+    return Claim(attempt_token="t1", spec_sha256=SPEC, input_key="6" * 64, theory="pkg:A", lease_s=3)
 
 
 def run_default_action(tmp_path: Path, server: Server) -> bool:
@@ -324,6 +338,98 @@ def running_worker(tmp_path: Path, server: Server, drain: str, *extra: str) -> I
         finally:
             if process.poll() is None:
                 lifecycle.stop_group(process)
+
+
+def test_check_worker_waits_for_starting_charges_before_claiming(
+    host: Host, tmp_path: Path, server: Server, logs: tuple[Path, Path],
+) -> None:
+    stage_release(tmp_path, server, "1.2.3")
+    host.lease(3 * GIB, age_s=0)
+    host.available(8192 << 20)
+    server.next_claim = claim()
+    with running_worker(
+        tmp_path, server, "5", "--checks-only", "--host-workers", "16", "--cooperate-dir", str(host.dir),
+    ) as process:
+        deadline = time.monotonic() + 5
+        while not server.reports and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert server.reports, (tmp_path / "worker.log").read_text()
+        assert not server.claims
+        assert not logs[1].exists()
+        host.available(9216 << 20)
+        wait_for_file(logs[1])
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
+    assert len(server.claims) == 1
+    assert parse_result(server.completed[0]).status == "built"
+
+
+@pytest.mark.parametrize(("mib", "starting", "refusal"), [
+    (6143, False, "under_floor"),
+    (6144, False, None),
+    (8192, True, "starting_charges"),
+    (9216, True, None),
+])
+def test_check_worker_rechecks_memory_on_a_held_lease(
+    host: Host, tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    mib: int, starting: bool, refusal: str | None,
+) -> None:
+    stage_release(tmp_path, server, "1.2.3")
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+    host.available(mib << 20)
+    if starting:
+        host.lease(3 * GIB, age_s=0)
+    args = worker_args(
+        tmp_path, server, "--checks-only", "--host-workers", "16", "--cooperate-dir", str(host.dir),
+    )
+    run_one(
+        Coordinator(server.url, "w"), args, releases(tmp_path, server),
+        Protection(None, None), claim(), Phases(),
+    )
+    reported, = map(parse_result, server.completed)
+    assert logs[1].exists() == (refusal is None)
+    if refusal is None:
+        assert reported.status == "built"
+    else:
+        assert reported.failure == "memory_refused"
+        assert reported.detail == refusal
+
+
+def test_eight_check_workers_start_only_four_actions_under_memory_pressure(
+    host: Host, tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage_release(tmp_path, server, "1.2.3")
+    host.available(16 * GIB)
+    unlock = tmp_path / "unlock"
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("HOLBUILD_FAKE_HOLD", "0")
+    monkeypatch.setenv("HOLBUILD_FAKE_UNLOCK", str(unlock))
+    start = threading.Barrier(8)
+
+    def run(index: int) -> bool:
+        args = worker_args(
+            tmp_path, server, "--checks-only", "--host-workers", "32", "--cooperate-dir", str(host.dir),
+            "--name", f"check-{index}",
+        )
+        worker = Coordinator(server.url, "w")
+        action = replace(claim(), attempt_token=f"token-{index}", lease_s=30)
+        start.wait(timeout=10)
+        return run_one(worker, args, releases(tmp_path, server), Protection(None, None), action, Phases())
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        actions = [pool.submit(run, index) for index in range(8)]
+        try:
+            deadline = time.monotonic() + 15
+            while len(server.completed) < 8 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            reported = list(map(parse_result, server.completed))
+            assert [r.detail for r in reported if r.failure == "memory_refused"] == ["starting_charges"] * 4
+            assert sum(r.status == "built" for r in reported) == 4
+            assert len(logs[1].read_text().splitlines()) == 4
+        finally:
+            unlock.touch()
+        for action in actions:
+            action.result(timeout=10)
 
 
 # What the worker reports of an action it stopped at its drain deadline.
@@ -493,7 +599,7 @@ def test_a_result_with_nothing_pending_reports_no_upload(
 ) -> None:
     stage_release(tmp_path, server, "0.15.41")
     run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-            Protection(None, None), {**claim(), "lease_s": 30}, Phases())
+            Protection(None, None), replace(claim(), lease_s=30), Phases())
     assert server.completed == [RECORD]
     assert server.published == []
 
@@ -517,7 +623,7 @@ def test_start_memory_is_sampled_after_the_legacy_launch_guard(
                 info = os.fstat(locked.fileno())
                 identity = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
                 waiter = ["->", "POSIX", "ADVISORY", "READ", str(process.pid), identity]
-                server.next_claim = {**claim(), "lease_s": 30}
+                server.next_claim = replace(claim(), lease_s=30)
                 waiting.set()
                 deadline = time.monotonic() + 10
                 while not any(line.split()[1:7] == waiter for line in Path("/proc/locks").read_text().splitlines()):
@@ -548,13 +654,27 @@ def test_a_stalled_upload_is_stopped_at_the_post_result_bound_and_reported_faile
     (tmp_path / "cache").mkdir()
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr(runner, "POST_RESULT_SECONDS", 1.0)
+    probe_lock = runner.released
+    lock_probe_entered = False
+
+    def probe_after_stop(lock: str) -> bool:
+        nonlocal lock_probe_entered
+        lock_probe_entered = True
+        deadline = time.monotonic() + 10
+        while not probe_lock(lock):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        return True
+
+    monkeypatch.setattr(runner, "released", probe_after_stop)
     reaper = runner.Reaper(lifecycle.Drain(), str(tmp_path / "cache" / "action.lock"))
     started = time.monotonic()
     run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-            Protection(None, None), {**claim(), "lease_s": 30}, Phases(), reaper=reaper)
+            Protection(None, None), replace(claim(), lease_s=30), Phases(), reaper=reaper)
     assert time.monotonic() - started < 30
     # Never handed to the reaper: it held the action root until it was stopped.
-    assert not reaper.busy()
+    assert lock_probe_entered
+    assert reaper.running is None
     deadline = time.monotonic() + 10
     while not server.published and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -585,7 +705,7 @@ def test_a_pending_result_first_read_after_exec_action_exited_still_reports_its_
 
     monkeypatch.setattr(runner, "read_result", after_exit)
     run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-            Protection(None, None), {**claim(), "lease_s": 30}, Phases())
+            Protection(None, None), replace(claim(), lease_s=30), Phases())
     assert withheld
     assert server.completed == ([PENDING_RECORD] if status == 200 else [])
     assert server.published == [("t1", True, 0)]
@@ -602,7 +722,7 @@ def test_pending_upload_is_reported_in_cleanup_when_completion_raises(
 
     with pytest.raises(RuntimeError, match="complete answered 400"):
         run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-                Protection(None, None), {**claim(), "lease_s": 30}, Phases())
+                Protection(None, None), replace(claim(), lease_s=30), Phases())
 
     assert not server.completed
     assert server.published == [("t1", False, 0)]
@@ -615,7 +735,7 @@ def test_an_exec_action_gone_between_its_result_and_its_upload_end_reports_the_u
     stage_release(tmp_path, server, "0.15.41")
     monkeypatch.setenv("HOLBUILD_FAKE_RECORD", PENDING_RECORD)
     run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-            Protection(None, None), {**claim(), "lease_s": 30}, Phases())
+            Protection(None, None), replace(claim(), lease_s=30), Phases())
     deadline = time.monotonic() + 10
     while not server.published and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -673,7 +793,7 @@ def test_an_outline_exec_action_published_is_reported_once_before_the_result(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     stage_release(tmp_path, server, "1.2.3")
-    server.next_claim = {**claim(), "pipeline": True}
+    server.next_claim = replace(claim(), pipeline=True)
     monkeypatch.setenv("HOLBUILD_FAKE_OUTLINE", "1")
     with running_worker(tmp_path, server, "0") as process:
         deadline = time.monotonic() + 20
@@ -731,7 +851,7 @@ def test_exec_action_is_stopped_on_time_after_its_result_while_the_result_is_sti
 
     def run() -> None:
         run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-                Protection(None, None), {**claim(), "lease_s": 30}, Phases())
+                Protection(None, None), replace(claim(), lease_s=30), Phases())
         done.set()
 
     thread = threading.Thread(target=run, daemon=True)
@@ -826,7 +946,7 @@ def test_exec_action_starts_only_once_the_protection_enable_sent_alongside_the_s
 
     unavailable = run_one(
         Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-        Protection(None, server.url), {**claim(), "lease_s": 30}, Phases(),  # a lease outlasting the slow answer
+        Protection(None, server.url), replace(claim(), lease_s=30), Phases(),  # a lease outlasting the slow answer
     )
 
     if slow:
@@ -869,7 +989,7 @@ def test_protection_stays_on_between_back_to_back_actions_and_goes_off_once_a_cl
 ) -> None:
     stage_release(tmp_path, server, "1.2.3")
     server.next_claim = claim()
-    server.queued_claims = [{**claim(), "attempt_token": "t2"}]
+    server.queued_claims = [replace(claim(), attempt_token="t2")]
     monkeypatch.setenv("ECS_AGENT_URI", server.url)
     with running_worker(tmp_path, server, "0") as process:
         deadline = time.monotonic() + 20
@@ -984,7 +1104,7 @@ def scripted_main(
     monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "w")
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr(cli, "parse_args", lambda: worker_args(tmp_path, server, *args))
-    monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_: None)
+    monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_, **__: None)
     monkeypatch.setattr(runner, "wait_for_disk", lambda *_, **_kwargs: None)
     monkeypatch.setattr(cli, "CLAIM_RETRY_SECONDS", 0.01)
     monkeypatch.setattr(cli, "IDLE_EXIT_SECONDS", idle_exit)
@@ -1080,6 +1200,41 @@ def test_a_burst_worker_that_ran_an_action_exits_at_its_first_empty_claim(
         spilled=spilled,
     )
     assert events == ["claim", "run", "on:True", "claim", "off"]
+
+
+def test_check_worker_keeps_polling_without_ecs_protection(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage_release(tmp_path, server, "1.2.3")
+    switch = tmp_path / "protection"
+    requested = tmp_path / "protection-requested"
+    switch.write_text(f"#!/bin/sh\ntouch '{requested}'\n")
+    switch.chmod(0o755)
+    monkeypatch.setenv("ECS_AGENT_URI", server.url)
+    monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "w")
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(cli, "IDLE_EXIT_SECONDS", 0)
+    monkeypatch.setattr(cli, "CLAIM_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(cli, "parse_args", lambda: worker_args(
+        tmp_path, server, "--tier", "high", "--also-claim", "standard", "--claim-wait-seconds", "0",
+        "--checks-only", "--host-workers", "32", "--cooperate-dir", str(tmp_path / "cooperate-check"),
+        "--protection-cmd", str(switch), "--holbuild-source-url", f"file://{tmp_path}/holbuild-{{version}}.tar.gz",
+    ))
+    server.next_claim = claim()
+    take = Coordinator.claim
+
+    def stop_after_empty_polls(coordinator: Coordinator, *args, **kwargs) -> ClaimResult:
+        if len(server.claims) == 3:
+            raise KeyboardInterrupt
+        return take(coordinator, *args, **kwargs)
+
+    monkeypatch.setattr(Coordinator, "claim", stop_after_empty_polls)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main()
+    assert len(server.claims) == 3
+    assert all(request["kind"] == "check" and request["tier"] == "high" for request in server.claims)
+    assert len(server.completed) == 1 and parse_result(server.completed[0]).status == "built"
+    assert not server.protection and not requested.exists()
 
 
 def test_a_burst_worker_exits_only_once_its_claims_found_no_work_for_the_idle_exit_time(
@@ -1241,7 +1396,7 @@ def test_worker_runs_the_action_on_the_release_that_exported_it(
     switch.chmod(0o755)
     extra = [] if worker_heap is None else ["--max-heap", str(worker_heap)]
     args = worker_args(tmp_path, server, "--protection-cmd", str(switch), *extra)
-    claimed = {**claim(), "spec_sha256": digest, "max_heap_mb": batch_heap}
+    claimed = replace(claim(), spec_sha256=digest, max_heap_mb=batch_heap)
 
     run_one(
         Coordinator(server.url, "w"), args, releases(tmp_path, server), Protection(str(switch), None), claimed, Phases()
@@ -1301,7 +1456,7 @@ def test_worker_hands_the_spec_it_fetched_to_releases_that_take_it_if_it_has_its
     # Unverified: a corrupt body, which exec-action is left to fetch again.
     digest = hashlib.sha256(text.encode()).hexdigest() if verified else SPEC
     server.zstd_specs[digest] = text
-    claimed = {**claim(), "spec_sha256": digest}
+    claimed = replace(claim(), spec_sha256=digest)
 
     run_one(
         Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
@@ -1315,8 +1470,8 @@ def test_worker_hands_the_spec_it_fetched_to_releases_that_take_it_if_it_has_its
     assert (spec.read_text() if spec.exists() else None) == (text if handed else None)
 
 
-def inline(*contents: bytes) -> list[dict[str, str]]:
-    return [{"sha256": hashlib.sha256(content).hexdigest(), "hex": content.hex()} for content in contents]
+def inline(*contents: bytes) -> tuple[InlineBlob, ...]:
+    return tuple(InlineBlob(hashlib.sha256(content).hexdigest(), content.hex()) for content in contents)
 
 
 def test_a_claim_carrying_its_files_runs_without_fetching_its_spec_and_hands_exec_action_the_rest(
@@ -1325,8 +1480,10 @@ def test_a_claim_carrying_its_files_runs_without_fetching_its_spec_and_hands_exe
     release_tarball(tmp_path / "holbuild-0.15.55.tar.gz", "0.15.55")
     text = b"holbuild-action-spec-v1\nholbuild-version=0.15.55\n"
     digest = hashlib.sha256(text).hexdigest()
-    corrupt = {"sha256": "8" * 64, "hex": "00"}
-    claimed = {**claim(), "spec_sha256": digest, "inline": [*inline(text, b"script"), corrupt]}
+    corrupt = InlineBlob("8" * 64, "00")
+    server.next_claim = replace(claim(), spec_sha256=digest, inline=(*inline(text, b"script"), corrupt))
+    claimed = Coordinator(server.url, "w").claim(["standard"], "w", 0, Phases()).action
+    assert claimed is not None
 
     run_one(
         Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
@@ -1347,7 +1504,9 @@ def test_an_inline_spec_that_does_not_match_its_digest_is_fetched(
     text = "holbuild-action-spec-v1\nholbuild-version=0.15.55\n"
     digest = hashlib.sha256(text.encode()).hexdigest()
     server.specs[digest] = text
-    claimed = {**claim(), "spec_sha256": digest, "inline": [{"sha256": digest, "hex": b"forged".hex()}]}
+    server.next_claim = replace(claim(), spec_sha256=digest, inline=(InlineBlob(digest, b"forged".hex()),))
+    claimed = Coordinator(server.url, "w").claim(["standard"], "w", 0, Phases()).action
+    assert claimed is not None
 
     run_one(
         Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
@@ -1365,7 +1524,7 @@ def test_inline_files_a_release_cannot_take_or_the_worker_cannot_write_are_left_
 ) -> None:
     release_tarball(tmp_path / f"holbuild-{version}.tar.gz", version)
     text = f"holbuild-action-spec-v1\nholbuild-version={version}\n".encode()
-    claimed = {**claim(), "spec_sha256": hashlib.sha256(text).hexdigest(), "inline": inline(text, b"script")}
+    claimed = replace(claim(), spec_sha256=hashlib.sha256(text).hexdigest(), inline=inline(text, b"script"))
     staged = []
 
     def full_scratch(path: str, mode: str = "r") -> IO[bytes] | IO[str]:
@@ -1423,7 +1582,7 @@ def test_the_result_is_reported_when_it_is_written_without_polling(
     coordinator = Coordinator(server.url, "w")
     thread = run_in_background(lambda: run_one(
         coordinator, worker_args(tmp_path, server), releases(tmp_path, server), Protection(None, None),
-        {**claim(), "lease_s": 120}, Phases(),
+        replace(claim(), lease_s=120), Phases(),
     ))
     try:
         deadline = time.monotonic() + 15
@@ -1448,7 +1607,7 @@ def test_an_exec_action_that_exits_without_a_result_is_seen_at_once(
 
     run_one(
         Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-        Protection(None, None), {**claim(), "lease_s": 120}, Phases(),
+        Protection(None, None), replace(claim(), lease_s=120), Phases(),
     )
 
     # The fake runs 2 s before it is killed; a poll would have looked again after 30.
@@ -1489,21 +1648,30 @@ def test_worker_reports_whether_the_spec_saves_checkpoints(
     assert server.completed == [RECORD + added]
 
 
-@pytest.mark.parametrize(("extra", "line"), [
-    ({"batch_id": "b1"}, f"running pkg:A ({'6' * 64}) in batch b1"),
-    ({}, f"running pkg:A ({'6' * 64})"),  # a coordinator before 0.14.80 names no batch
+@pytest.mark.parametrize(("batch_id", "line"), [
+    ("b1", f"running pkg:A ({'6' * 64}) in batch b1"),
+    (None, f"running pkg:A ({'6' * 64})"),  # a coordinator before 0.14.80 names no batch
 ])
 def test_worker_logs_the_action_it_runs_with_its_batch(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], capsys: pytest.CaptureFixture[str],
-    extra: dict[str, str], line: str,
+    batch_id: str | None, line: str,
 ) -> None:
     stage_release(tmp_path, server, "1.2.3")
 
-    run_one(
-        Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-        Protection(None, None), {**claim(), **extra}, Phases(),
+    expected = replace(claim(), batch_id=batch_id)
+    server.next_claim = (
+        f'{{"attempt_token":"t1","theory":"pkg:A","spec_sha256":"{SPEC}","input_key":"{"6" * 64}","lease_s":3}}'
+        if batch_id is None else expected
     )
+    coordinator = Coordinator(server.url, "w")
+    phases = Phases()
+    action = coordinator.claim(["standard"], "w", 0, phases).action
+    assert action is not None and action == expected
 
+    run_one(coordinator, worker_args(tmp_path, server), releases(tmp_path, server),
+            Protection(None, None), action, phases)
+
+    assert server.completed == [RECORD]
     assert line in capsys.readouterr().err.splitlines()
 
 
@@ -1528,7 +1696,7 @@ def test_an_action_with_cone_records_off_still_retries_an_owed_generation_bump(
     assert legacy.records(None)
 
 
-AHEAD_PARENTS = [{"input_key": "7" * 64, "spec_sha256": "8" * 64}, {"input_key": "9" * 64, "spec_sha256": "a" * 64}]
+AHEAD_PARENTS = (AheadParent("7" * 64, "8" * 64), AheadParent("9" * 64, "a" * 64))
 
 
 def test_worker_passes_an_ahead_claims_late_parents_to_exec_action(
@@ -1541,7 +1709,7 @@ def test_worker_passes_an_ahead_claims_late_parents_to_exec_action(
         worker_args(tmp_path, server, "--cone-records"),
         releases(tmp_path, server),
         Protection(None, None),
-        {**claim(), "ahead_parents": AHEAD_PARENTS},
+        replace(claim(), ahead_parents=AHEAD_PARENTS),
         Phases(),
     )
 
@@ -1562,7 +1730,7 @@ def test_worker_limits_only_an_ahead_claims_wait_for_its_parents(
         worker_args(tmp_path, server, "--ahead-wait-seconds", "180"),
         releases(tmp_path, server),
         Protection(None, None),
-        {**claim(), "ahead_parents": AHEAD_PARENTS[:1] if ahead else []},
+        replace(claim(), ahead_parents=AHEAD_PARENTS[:1] if ahead else ()),
         Phases(),
     )
 
@@ -1596,7 +1764,7 @@ def test_worker_passes_a_claim_s_flag_to_a_release_that_takes_it(
         worker_args(tmp_path, server),
         releases(tmp_path, server),
         Protection(None, None),
-        {**claim(), field: value},
+        replace(claim(), **{field: value}),
         Phases(),
     )
 
@@ -1640,7 +1808,7 @@ def test_an_ahead_claim_for_a_release_without_ahead_mode_is_abandoned_unrun(
         worker_args(tmp_path, server),
         releases(tmp_path, server),
         Protection(None, None),
-        {**claim(), "ahead_parents": AHEAD_PARENTS},
+        replace(claim(), ahead_parents=AHEAD_PARENTS),
         Phases(),
     )
 
@@ -2035,7 +2203,7 @@ def test_a_worker_reports_its_host_short_of_memory_as_it_starts_waiting_and_not_
     args = worker_args(tmp_path, server)
     args.cooperate_dir = str(host.dir)
     monkeypatch.setattr(cli, "parse_args", lambda: args)
-    monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_: reporter)
+    monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_, **__: reporter)
     host.available(10 * GIB)
     host.lease(3 * GIB)
 
@@ -2067,7 +2235,7 @@ def test_heartbeats_go_on_while_the_result_is_posted(
     server.unavailable = 2  # retried after 1 s and 2 s more, while the lease is renewed every 2 s
 
     run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-            Protection(None, None), {**claim(), "lease_s": 6}, Phases())
+            Protection(None, None), replace(claim(), lease_s=6), Phases())
 
     assert server.completed == [RECORD]
     first, last = server.lease_posts.index("complete"), len(server.lease_posts) - 1
@@ -2177,9 +2345,7 @@ def test_worker_stops_an_action_when_process_tree_anonymous_memory_exceeds_cap(
 ) -> None:
     release_tarball(tmp_path / "holbuild-1.2.3.tar.gz", "1.2.3")
     server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\ntarget pkg:ATheory\n"
-    capped = claim()
-    if heap is not None:
-        capped["max_heap_mb"] = heap
+    capped = replace(claim(), max_heap_mb=heap)
     monkeypatch.setenv("HOLBUILD_FAKE_HANG", "1")
     cache = tmp_path / "cache"
     current_log = cache / "action/.holbuild/logs/current/pkg/ATheory/build.log"
@@ -2326,6 +2492,106 @@ def test_worker_caps_memory_after_the_result_and_reaper_handoff(
         reaper.stop()
     assert "worker RssAnon cap exceeded" in log.read_text()
     assert server.completed == [RECORD]
+
+
+@pytest.mark.parametrize("mode", ["steady", "restart", "drain"])
+async def test_real_worker_keeps_host_room_until_the_action_root_unlocks(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    coordinator: FleetCoordinator, cache: helpers.FakeCache, telemetry: tuple[HostTelemetry, Path], mode: str,
+) -> None:
+    observer, _ = telemetry
+    home = {"id": observer.id}
+    check = {"tier": "standard", "worker": "check", "kind": "check", "host_workers": 1, "host": home}
+    cache_dir = tmp_path / "cache"
+    unlock = tmp_path / "unlock"
+    monkeypatch.setenv("HOLBUILD_CACHE", str(cache_dir))
+    monkeypatch.setenv("HOLBUILD_FAKE_LOCK", "1")
+    monkeypatch.setenv("HOLBUILD_FAKE_HOLD", "0")
+    monkeypatch.setenv("HOLBUILD_FAKE_UNLOCK", str(unlock))
+    monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "60")
+    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", helpers.result("running", "failed", "proof", publication="pending"))
+    stage_release(tmp_path, server, "1.2.3")
+    server.specs[helpers.spec("running")] = server.specs[SPEC]
+    app = create_app(coordinator, coordinator.settings)
+
+    async def current_app(scope: Scope, receive: Receive, send: Send) -> None:
+        await app(scope, receive, send)
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        endpoint = uvicorn.Server(uvicorn.Config(current_app, log_level="error", lifespan="off", interface="asgi3", ws="none"))
+        serving = asyncio.create_task(endpoint.serve(sockets=[listener]))
+        worker = Coordinator(url, helpers.WORKER_TOKEN, observer)
+        reaper = runner.Reaper(worker.drain, str(cache_dir / "action.lock"))
+        action = None
+        try:
+            await helpers.wait_until(lambda: endpoint.started, 3)
+            async with httpx.AsyncClient(base_url=url, trust_env=False) as http:
+                await helpers.submit_as(http, "seed", "repeat")
+                seed = await helpers.claim(http, worker="ordinary", host=home)
+                cache.keys.add(helpers.ac_key("seed"))
+                assert (await helpers.complete(
+                    http, seed["attempt_token"], helpers.result("seed", "built", checkpoint_target="true"),
+                )).is_success
+                assert (await http.post("/v1/work/report", json=check, headers=helpers.WORKER)).is_success
+                running = await helpers.submit(http, ["running"], probe="false")
+                picked = await asyncio.to_thread(worker.claim, ["standard"], "ordinary", 0, Phases())
+                assert picked.action is not None and picked.action.theory == "pkg:running"
+                action = asyncio.create_task(asyncio.to_thread(
+                    run_one, worker, worker_args(tmp_path, server, "--name", "ordinary"), releases(tmp_path, server),
+                    Protection(None, None), picked.action, Phases(), reaper=reaper,
+                ))
+                async with asyncio.timeout(12):
+                    while (await helpers.states(http, running))["running"] != "failed":
+                        await asyncio.sleep(0.01)
+                pid = int(Path(f"{logs[1]}.pid").read_text())
+                assert not runner.released(str(cache_dir / "action.lock"))
+
+                if mode == "drain":
+                    with worker.drain.installed():
+                        signal.raise_signal(signal.SIGTERM)
+                    await helpers.wait_until(lambda: coordinator.hosts.draining(observer.id, "ordinary"), 3)
+                    assert not runner.released(str(cache_dir / "action.lock"))
+
+                if mode == "restart":
+                    restarted = FleetCoordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+                    await restarted.record_startup()
+                    key = theory_key("pkg:repeat", None)
+                    restarted.locality_index.ran_on(observer.id, key)
+                    restarted.locality_index.remember_saver(observer.id, key)
+                    app = create_app(restarted, restarted.settings)
+                    reading = helpers.make_host_report(observer.id)
+                    restarted.report_host(reading)
+                first_edit = await helpers.submit_as(http, "first-edit", "repeat")
+                async with asyncio.timeout(3):
+                    while (await helpers.states(http, str(first_edit)))["repeat"] != "ready":
+                        await asyncio.sleep(0.01)
+                assert (await helpers.post_claim(http, check)).status_code == 204
+
+                unlock.touch()
+                await asyncio.wait_for(asyncio.shield(action), 5)
+                assert reaper.busy() and Path(f"/proc/{pid}").exists()
+                await asyncio.to_thread(worker.report, ["standard"], "ordinary")
+                response = await helpers.post_claim(http, check)
+                assert response.status_code == 200 and response.json()["last_host"]
+
+                await asyncio.to_thread(reaper.stop)
+                assert not Path(f"/proc/{pid}").exists()
+                assert (await helpers.complete(
+                    http, response.json()["attempt_token"], helpers.result("first-edit", "failed", "memory_refused"),
+                )).is_success
+                await helpers.submit_as(http, "second-edit", "repeat")
+                response = await helpers.post_claim(http, check)
+                assert response.status_code == 200 and response.json()["last_host"]
+        finally:
+            unlock.touch()
+            if action is not None:
+                await asyncio.gather(action, return_exceptions=True)
+            await asyncio.to_thread(reaper.stop)
+            worker.close()
+            endpoint.should_exit = True
+            await serving
 
 
 def test_bootstrap_spec_uses_second_node_when_primary_is_unreachable(tmp_path: Path, server: Server) -> None:
@@ -2517,7 +2783,7 @@ def test_worker_refreshes_bootstrap_membership_after_memory_and_claim_waits(
     args = worker_args(tmp_path, server)
     args.cooperate_dir = str(tmp_path / "cooperate")
     monkeypatch.setattr(cli, "parse_args", lambda: args)
-    monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_: None)
+    monkeypatch.setattr(telemetry_module, "HostTelemetry", lambda *_, **__: None)
     events: list[str] = []
     monkeypatch.setattr(runner, "wait_for_memory", lambda *_, **_kwargs: events.append("memory") or False)
     monkeypatch.setattr(Coordinator, "claim", lambda *_: events.append("claim") or ClaimResult(action=claim()))

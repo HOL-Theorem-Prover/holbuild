@@ -143,6 +143,15 @@ find "$tmpdir/strong-archive/holbuild-cache/actions" -name manifest -exec \
   sed -i 's/^proof-timeout=none$/proof-timeout=2.5/' {} +
 tar -cf "$strong_archive" -C "$tmpdir/strong-archive" holbuild-cache
 
+mkdir "$tmpdir/missing-timeout"
+tar -xf "$archive" -C "$tmpdir/missing-timeout"
+find "$tmpdir/missing-timeout/holbuild-cache/actions" -name manifest -exec \
+  sed -i '/^proof-timeout=/d' {} +
+missing_timeout_archive=$tmpdir/missing-timeout.hbx
+tar -cf "$missing_timeout_archive" -C "$tmpdir/missing-timeout" holbuild-cache
+expect_failure missing-timeout 'cache manifest missing proof-timeout' \
+  env HOLBUILD_CACHE="$tmpdir/missing-timeout-cache" "$HOLBUILD_BIN" import "$missing_timeout_archive"
+
 assert_strong_timeout() {
   local cache=$1
   python3 - "$cache" <<'PYTHON'

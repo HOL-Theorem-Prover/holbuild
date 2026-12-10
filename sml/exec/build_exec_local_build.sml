@@ -870,7 +870,7 @@ fun report_up_to_date_node status project keys node =
     case #kind (HolbuildBuildPlan.source_of node) of
         HolbuildSourceIndex.TheoryScript => Base.remove_tree (Checkpoints.stage_dir project input_key)
       | _ => ();
-    HolbuildStatus.finish_node status identity HolbuildStatus.UpToDate
+    HolbuildStatus.finish_node status identity HolbuildStatus.UpToDate (TheoryCache.ran_remotely input_key)
   end
 
 (* Previously settled nodes keep their digests; the caller reports remote failures. *)
@@ -890,7 +890,8 @@ fun build_one is_settled is_failed speculated dat_hash_cache status options tc p
     in
       (* Its outputs are final now; a digest taken earlier may be stale. *)
       HolbuildBuildPlan.forget_output_digest plan node;
-      HolbuildStatus.finish_node status identity outcome;
+      HolbuildStatus.finish_node status identity outcome
+        (TheoryCache.ran_remotely (HolbuildBuildPlan.input_key_for keys node));
       outcome
     end
 

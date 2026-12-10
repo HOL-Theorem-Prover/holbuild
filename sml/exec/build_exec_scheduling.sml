@@ -1821,7 +1821,7 @@ fun restore_finished_build_logs (options : ProofSetup.build_options) tc project 
   end
 
 (* Logs belong to this execution, not the cached theory entry. *)
-fun restore_remote_build_logs (options : ProofSetup.build_options) tc project plan keys toolchain_key logs =
+fun restore_remote_build_logs (options : ProofSetup.build_options) tc project plan keys toolchain_key logs runs =
   let
     val log_table = List.foldl
       (fn ((key, sha), table) => Redblackmap.insert (table, key, sha))
@@ -1834,8 +1834,9 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
         val required = required_log node
         val key = HolbuildBuildPlan.input_key_for keys node
         val reported = Redblackmap.peek (log_table, key)
+        val reported_sha = Option.join reported
         val log =
-          Option.mapPartial (fetch_remote_build_log project node) (Option.join reported)
+          Option.mapPartial (fetch_remote_build_log project node) reported_sha
           handle e as HolbuildRemoteCache.Unavailable _ => if required then raise e else NONE
         val reason =
           (if Option.isSome reported then "could not fetch the remote build log for "
@@ -1844,8 +1845,16 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
         case log of
             NONE =>
               if required then raise Base.Error reason
-              else (if Option.isSome (Option.join reported) then Base.warn reason else (); NONE)
-          | SOME path => SOME (node, traced, path)
+              else (if Option.isSome reported_sha then Base.warn reason else (); NONE)
+          | SOME path =>
+              let
+                val ran = required andalso
+                  (case reported_sha of
+                       SOME sha => List.exists (fn run => run = (key, sha)) runs
+                     | NONE => false)
+              in
+                SOME (node, traced, path, ran)
+              end
       end
     (* Check all required logs before printing any trace: a missing one may
        send the whole build back to local execution. *)
@@ -1854,7 +1863,7 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
       (HolbuildBuildPlan.selected_nodes plan)
     (* Clear every required target first, even if an earlier log is missing. *)
     val _ = List.app (fn node =>
-      if TheoryActions.force_node options project node orelse ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node) then
+      if required_log node then
         let val dir = Checkpoints.current_log_dir (Base.project_artifact_root project) (Base.package node) (Base.logical_name node)
         in Base.remove_file (Checkpoints.current_build_log dir); Base.remove_file (Checkpoints.current_proof_trace_log dir) end
       else ()) theories
@@ -1872,17 +1881,27 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
       Redblackmap.inDomain (log_table, HolbuildBuildPlan.input_key_for keys node)
     val restored = restore_all (List.filter required_log theories)
     val restored = restored @ restore_all (List.filter optional_log theories)
-    fun report (node, traced, path) =
-      (if not traced then ()
-       else
+    fun note_run (node, _, path, ran) =
+      let val key = HolbuildBuildPlan.input_key_for keys node
+      in
+        if ran then
+          (TheoryCache.note_remote_run key;
+           if HolbuildStatus.json_mode () andalso TheoryCache.echo_child_logs ()
+           then HolbuildStatus.message_stdout (Base.read_text path) else ())
+        else TheoryCache.forget_remote_run key
+      end
+    fun report (node, traced, path, _) =
+      if not traced then ()
+      else
         let val trace = Checkpoints.current_proof_trace_log
                           (Checkpoints.current_log_dir (Base.project_artifact_root project) (Base.package node) (Base.logical_name node))
         in
           ignore (TheoryCache.preserve_log path trace);
           Option.app HolbuildStatus.message_stdout (HolbuildTheoryDiagnostics.summarize_trace_steps path);
           HolbuildStatus.message_stdout ("proof step trace log: " ^ trace ^ "\n")
-        end)
+        end
   in
+    List.app note_run restored;
     List.app report restored
   end
 

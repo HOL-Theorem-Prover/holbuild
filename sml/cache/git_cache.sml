@@ -47,6 +47,16 @@ fun command_output command =
 
 fun run command = (ignore (command_output command); ())
 
+val display_git = HolbuildRemoteCacheConfig.node_identity
+
+fun run_remote git command describe =
+  run command handle e as Error _ =>
+    let val url = display_git git
+    in
+      (* Git's own diagnostics can contain credentials, for example in traces. *)
+      if url = git then raise e else die ("command failed: " ^ describe url)
+    end
+
 fun trim text =
   let
     fun ws c = Char.isSpace c
@@ -134,11 +144,12 @@ fun clone_remote git dir =
   let
     val _ = HolbuildOffline.require_online "clone a dependency mirror"
     val tmp = dir ^ ".tmp-" ^ HolbuildFileLock.current_pid_text ()
+    fun command url = HolbuildOffline.git_command () ^ " clone --bare " ^ quote url ^ " " ^ quote tmp
   in
     remove_temp_dirs {dir = Path.dir dir, prefix = Path.file dir ^ ".tmp-"};
-    (run (HolbuildOffline.git_command () ^ " clone --bare " ^ quote git ^ " " ^ quote tmp);
+    (run_remote git (command git) command;
      let val out = TextIO.openOut (dir ^ ".holbuild-url")
-     in TextIO.output(out, git ^ "\n"); TextIO.closeOut out end;
+     in TextIO.output(out, display_git git ^ "\n"); TextIO.closeOut out end;
      FS.rename {old = tmp, new = dir})
     handle e => (remove_if_exists tmp; raise e)
   end
@@ -163,7 +174,9 @@ fun ensure_commit git rev =
             (HolbuildOffline.require_online ("fetch dependency revision " ^ rev);
              if path_exists remote then () else clone_remote git remote;
              if has_commit remote rev then ()
-             else run (HolbuildOffline.git_command () ^ " -C " ^ quote remote ^ " fetch origin " ^ quote rev)));
+             else
+               let val command = HolbuildOffline.git_command () ^ " -C " ^ quote remote ^ " fetch origin " ^ quote rev
+               in run_remote git command (fn url => command ^ " (remote " ^ quote url ^ ")") end));
     (remote, verify_commit remote rev)
   end
 

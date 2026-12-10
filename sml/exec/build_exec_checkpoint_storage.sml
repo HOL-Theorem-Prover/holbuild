@@ -92,28 +92,6 @@ fun theorem_checkpoints_for_deps_root base deps_key =
 fun declaration_checkpoints_for_deps_root base deps_key =
   Path.concat(base ^ ".decls", deps_key)
 
-fun remove_legacy_checkpoint_family base =
-  let
-    val dir = Path.dir base
-    val prefix = Path.file base ^ "."
-    fun checkpoint_entry name =
-      String.isPrefix prefix name andalso
-      (Base.has_suffix ".save" name orelse Base.has_suffix ".save.ok" name)
-    fun remove_entry name =
-      if checkpoint_entry name then Base.remove_file (Path.concat(dir, name)) else ()
-    val stream = FS.openDir dir
-      handle OS.SysErr _ => raise Fail "holbuild checkpoint directory missing"
-    fun close () = FS.closeDir stream handle _ => ()
-    fun loop () =
-      case FS.readDir stream of
-          NONE => ()
-        | SOME name => (remove_entry name; loop ())
-  in
-    (loop (); close ())
-    handle e => (close (); raise e)
-  end
-  handle Fail "holbuild checkpoint directory missing" => ()
-
 fun remove_theorem_checkpoints_for_deps base deps_key =
   Base.remove_tree (theorem_checkpoints_for_deps_root base deps_key)
 
@@ -326,8 +304,7 @@ fun remove_deps_checkpoint_family base deps_key deps_loaded =
 
 fun remove_checkpoint_family base =
   with_unlinked_store_eviction (base_deps_loaded_paths base) (fn () =>
-    (remove_legacy_checkpoint_family base;
-     Base.remove_trees [base ^ ".theorems", base ^ ".decls", base ^ ".deps"]))
+    Base.remove_trees [base ^ ".theorems", base ^ ".decls", base ^ ".deps"])
 
 fun contains_failed_prefix_ok path =
   if not (path_exists path) then false
@@ -402,26 +379,6 @@ fun checkpoint_marker_base path =
       SOME (Path.concat(Path.dir path, Base.drop_suffix ".theorems" name))
     else if Base.has_suffix ".decls" name then
       SOME (Path.concat(Path.dir path, Base.drop_suffix ".decls" name))
-    (* Older holbuild versions saved a .final_context.save beside each theory
-       checkpoint; it still belongs to that family, so cleaning removes it. *)
-    else if Base.has_suffix ".final_context.save.ok.tmp" name then
-      SOME (Path.concat(Path.dir path, Base.drop_suffix ".final_context.save.ok.tmp" name))
-    else if Base.has_suffix ".final_context.save.ok.bak" name then
-      SOME (Path.concat(Path.dir path, Base.drop_suffix ".final_context.save.ok.bak" name))
-    else if Base.has_suffix ".final_context.save.ok" name then
-      SOME (Path.concat(Path.dir path, Base.drop_suffix ".final_context.save.ok" name))
-    else if Base.has_suffix ".final_context.save.tmp" name then
-      SOME (Path.concat(Path.dir path, Base.drop_suffix ".final_context.save.tmp" name))
-    else if Base.has_suffix ".final_context.save.bak" name then
-      SOME (Path.concat(Path.dir path, Base.drop_suffix ".final_context.save.bak" name))
-    else if Base.has_suffix ".final_context.save.meta" name then
-      SOME (Path.concat(Path.dir path, Base.drop_suffix ".final_context.save.meta" name))
-    else if Base.has_suffix ".final_context.save.prefix" name then
-      SOME (Path.concat(Path.dir path, Base.drop_suffix ".final_context.save.prefix" name))
-    else if Base.has_suffix ".final_context.save.steps" name then
-      SOME (Path.concat(Path.dir path, Base.drop_suffix ".final_context.save.steps" name))
-    else if Base.has_suffix ".final_context.save" name then
-      SOME (Path.concat(Path.dir path, Base.drop_suffix ".final_context.save" name))
     else NONE
   end
 
@@ -441,7 +398,6 @@ fun checkpoint_family_base path =
 
 fun remove_checkpoint_family_base_without_store_eviction base =
   (Base.remove_trees [base ^ ".theorems", base ^ ".decls", base ^ ".deps"];
-   Base.remove_checkpoint (base ^ ".final_context.save");
    Base.remove_checkpoint base)
 
 fun remove_checkpoint_family_base base =
@@ -492,30 +448,18 @@ fun collect_checkpoint_families_from paths =
   end
 
 fun checkpoint_family_artifact_roots base =
-  let val final_context = base ^ ".final_context.save"
-  in
-    [base,
-     base ^ ".ok",
-     base ^ ".tmp",
-     base ^ ".ok.tmp",
-     base ^ ".bak",
-     base ^ ".ok.bak",
-     base ^ ".meta",
-     base ^ ".prefix",
-     base ^ ".steps",
-     base ^ ".theorems",
-     base ^ ".decls",
-     base ^ ".deps",
-     final_context,
-     final_context ^ ".ok",
-     final_context ^ ".tmp",
-     final_context ^ ".ok.tmp",
-     final_context ^ ".bak",
-     final_context ^ ".ok.bak",
-     final_context ^ ".meta",
-     final_context ^ ".prefix",
-     final_context ^ ".steps"]
-  end
+  [base,
+   base ^ ".ok",
+   base ^ ".tmp",
+   base ^ ".ok.tmp",
+   base ^ ".bak",
+   base ^ ".ok.bak",
+   base ^ ".meta",
+   base ^ ".prefix",
+   base ^ ".steps",
+   base ^ ".theorems",
+   base ^ ".decls",
+   base ^ ".deps"]
 
 fun collect_checkpoint_family base =
   List.find (fn ({base = family_base, ...} : checkpoint_family) => family_base = base)
@@ -571,9 +515,8 @@ fun checkpoint_family_root_exists base =
 
 (* Discover checkpoint family topology without measuring artifact sizes.  Marker
    directories can contain thousands of heap segments, so stop as soon as one
-   checkpoint artifact proves that the family is non-empty.  Ordinary save
-   files and sidecars outside marker directories must also be included: older
-   holbuild versions can leave either layout behind. *)
+   checkpoint artifact proves that the family is non-empty.  Loose save
+   files also count towards retention budgets. *)
 fun checkpoint_tree_has_artifact path =
   if not (path_exists path) then false
   else if FS.isDir path handle OS.SysErr _ => false then
@@ -684,9 +627,7 @@ fun write_checkpoint_index_atomically (index as {dir, ...} : checkpoint_index) =
   in
     (HolbuildBoundedOutput.text (output, checkpoint_index_text index);
      TextIO.closeOut output;
-     Base.rename_replace {old = tmp, new = path};
-     Base.remove_file (Path.concat(dir, ".index-v1.tmp"));
-     Base.remove_file (Path.concat(dir, ".index-v1")))
+     Base.rename_replace {old = tmp, new = path})
     handle e => (close_output (); Base.remove_file tmp; raise e)
   end
 

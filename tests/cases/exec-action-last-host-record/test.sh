@@ -24,9 +24,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
-start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
-server_pids+=("$server_pid")
-requests=$tmpdir/server/requests.log
+if [[ -n ${HOLBUILD_LAYOUT_REMOTE_URL:-} ]]; then
+  remote_url=$HOLBUILD_LAYOUT_REMOTE_URL
+  ln -s "$HOLBUILD_LAYOUT_DIR/remote" "$tmpdir/remote"
+  requests=$HOLBUILD_LAYOUT_DIR/remote-server/requests.log
+else
+  start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
+  server_pids+=("$server_pid")
+  requests=$tmpdir/server/requests.log
+fi
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
@@ -76,7 +82,7 @@ worker() {
   tail -n +"$((before + 1))" "$requests" > "$tmpdir/$name.requests"
 }
 
-host_a=$tmpdir/host-a
+host_a=${HOLBUILD_LAYOUT_SHARED:-$tmpdir/host-a}
 host_b=$tmpdir/host-b
 
 # export_t VERSION [OPTION...]: T's spec in the cache as $spec, and A built
@@ -227,6 +233,83 @@ done < <(sed -n 's/^blob=\([0-9a-f]*\) .*/\1/p' "$tmpdir/v1.record")
 rec=$(record "$host_a")
 [[ -n "$rec" ]] || { echo "v2-last left no record" >&2; exit 1; }
 cp "$rec" "$tmpdir/v2.record"
+
+if [[ -n ${HOLBUILD_LAYOUT_SHARED:-} ]]; then
+  restore_during_sweep() {
+    local name=$1 slot=$2 sweeper=$3
+    local gate=$tmpdir/$name-gate
+    mkdir "$gate"
+    (
+      HOLBUILD_LAYOUT_SLOT=$slot HOLBUILD_TEST_PREFIX_SELECTED_PAUSE=$gate worker "$name" "$host_a" --last-host
+      printf '%s\n' "$worker_status" > "$gate/status"
+    ) &
+    local restore=$!
+    server_pids+=("$restore")
+    wait_for_exec_action_marker "$gate/reached" "$restore"
+    local sweep_cache=$HOLBUILD_LAYOUT_DIR/$name-sweep
+    local store=$HOLBUILD_LAYOUT_SHARED/checkpoint-store
+    local family
+    family=$(dirname "$(dirname "$rec")")
+    mkdir "$sweep_cache" "$store/$name-old" "$store/$name-new"
+    ln -s "$store" "$sweep_cache/checkpoint-store"
+    ln -s "$HOLBUILD_LAYOUT_SHARED/locks" "$sweep_cache/locks"
+    truncate -s 2G "$store/$name-old/heap" "$store/$name-new/heap"
+    touch -t 200001010000 "$store/$name-old"
+    touch -t 200101010000 "$family"
+    touch -t 200201010000 "$store/$name-new"
+    local sweep_status=0
+    HOLBUILD_LAYOUT_SLOT=$sweeper HOLBUILD_LAYOUT_SWEEP_CACHE=$sweep_cache \
+      timeout 20 "$HOLBUILD_BIN" exec-action --sweep-only --cache-limit-gb 1 --cache-reserve-gb 0 \
+      --cache-min-free-gb 0 > "$gate/sweep.log" 2>&1 || sweep_status=$?
+    if (( sweep_status )) || [[ -e "$store/$name-old" || -e "$store/$name-new" || ! -f "$rec" ]]; then
+      cat "$gate/sweep.log" >&2
+      echo "peer sweep did not remove both spare families and preserve the paused restore's record" >&2
+      exit 1
+    fi
+    touch "$gate/release"
+    wait "$restore"
+    unset 'server_pids[${#server_pids[@]}-1]'
+    worker_status=$(cat "$gate/status")
+    from_record "$name"
+    same_failure "$name"
+    printf 'Restored on %s while %s swept the shared cache\n' "$slot" "$sweeper"
+  }
+
+  for i in 0 1; do
+    cp "$tmpdir/v1.record" "$rec"
+    restore_during_sweep "check-$i" "check-$i" ordinary
+    if cmp -s "$tmpdir/v1.record" "$rec"; then
+      echo "check-$i left the ordinary worker's old record unchanged" >&2
+      exit 1
+    fi
+    restore_during_sweep "ordinary-$i" ordinary "check-$i"
+  done
+  if [[ -n ${HOLBUILD_LAYOUT_IMAGE:-} ]]; then
+    pause=$(cat <<SML
+(fn goal =>
+  let
+    val gate = "$HOLBUILD_LAYOUT_DIR/claim-gate/"
+    val () = TextIO.closeOut (TextIO.openOut (gate ^ "reached"))
+    fun wait 0 = raise Fail "check worker test gate timed out"
+      | wait tries =
+          if OS.FileSys.access (gate ^ "release", []) then ()
+          else (OS.Process.sleep (Time.fromMilliseconds 100); wait (tries - 1))
+    val () = wait 600
+  in
+    FAIL_TAC "second failure" goal
+  end)
+SML
+    )
+    write_t "ALL_TAC >> $pause"
+    export_t v2-claim
+    write_t 'ALL_TAC >> ALL_TAC >> FAIL_TAC "third failure"'
+    export_t v3
+    rm "$rec"
+    bash "$HOLBUILD_ROOT/remote-exec/tests/check-worker-layout.sh" --claim-handoffs \
+      "$tmpdir/batch-v1.txt" "$tmpdir/batch-v2-claim.txt" "$tmpdir/batch-v3.txt" "$rec"
+  fi
+  exit 0
+fi
 
 # Planted records: each is refused, counted and deleted, and the check
 # fails as the clean run did.

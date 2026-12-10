@@ -415,7 +415,9 @@ fun timeout_equal (NONE, NONE) = true
   | timeout_equal (SOME a, SOME b) = Real.== (a, b)
   | timeout_equal _ = false
 
-val legacy_default_proof_timeout = Manifest.legacy_default_proof_timeout
+(* Installed theory metadata and checkpoint sidecars without this field
+   predate configurable timeouts. *)
+val legacy_default_proof_timeout = SOME 2.5
 
 datatype proof_timeout_field =
     ProofTimeoutAbsent
@@ -511,6 +513,9 @@ fun cache_manifest_proof_timeout lines =
 fun manifest_timeout_satisfies allow_discrepancy requested text =
   cache_timeout_satisfies allow_discrepancy requested (cache_manifest_proof_timeout (cache_manifest_lines text))
   handle _ => true
+
+fun current_theory_manifest key usable text =
+  not (Manifest.retired_theory_manifest key text) andalso usable text
 
 fun cache_manifest_contract key text =
   Manifest.cache_manifest_contract key text
@@ -613,8 +618,12 @@ fun publish_theory_action_seen fits_remote_parents seen remote (request as {key,
   let
     val incoming = cache_manifest_contract key text
     val initial_resident = !seen
+    val retired = Manifest.retired_theory_manifest key
     fun read () = (seen := HolbuildRemoteCache.get_action remote key; !seen)
     fun conflict detail = HolbuildCacheBackend.Conflict ("remote theory action " ^ key ^ ": " ^ detail)
+    fun repair_replicas should_replace =
+      HolbuildRemoteCache.repair_action_replicas remote
+        {key = key, text = text, attempts = remote_theory_publish_attempts, should_replace = should_replace}
     fun compatible_contract resident_text =
       let val resident = cache_manifest_contract key resident_text
       in
@@ -632,11 +641,15 @@ fun publish_theory_action_seen fits_remote_parents seen remote (request as {key,
           case HolbuildRemoteCache.required read of
               NONE => retry "action missing after publication"
             | SOME observed_text =>
-                let val observed = compatible_contract observed_text
-                in
-                  if Manifest.timeout_at_least_as_strong (#proof_timeout observed) (#proof_timeout incoming) then result
-                  else retry "weaker proof-timeout observed after publication"
-                end
+                if retired observed_text then
+                  raise HolbuildRemoteCache.Unavailable
+                    ("could not replace remote cache entry " ^ key ^ ", which still uses a retired format")
+                else
+                  let val observed = compatible_contract observed_text
+                  in
+                    if Manifest.timeout_at_least_as_strong (#proof_timeout observed) (#proof_timeout incoming) then result
+                    else retry "weaker proof-timeout observed after publication"
+                  end
         fun publish_missing () =
           case HolbuildRemoteCache.publish_action remote request of
               result as HolbuildCacheBackend.Published => verify result
@@ -653,28 +666,33 @@ fun publish_theory_action_seen fits_remote_parents seen remote (request as {key,
         case resident of
             NONE => publish_missing ()
           | SOME resident_text =>
-              let val resident = compatible_contract resident_text
-              in
-                if Manifest.timeout_at_least_as_strong (#proof_timeout resident) (#proof_timeout incoming) then
-                  HolbuildCacheBackend.AlreadyPresent
-                else if Manifest.timeout_at_least_as_strong (#proof_timeout incoming) (#proof_timeout resident) then
-                  replace_weaker ()
-                else
-                  conflict "proof-timeout contracts are incomparable"
-              end
+              if retired resident_text then
+                (Base.warn ("replacing remote cache entry " ^ key ^ ": it uses a retired format");
+                 repair_replicas retired;
+                 verify HolbuildCacheBackend.Published)
+              else
+                let val resident = compatible_contract resident_text
+                in
+                  if Manifest.timeout_at_least_as_strong (#proof_timeout resident) (#proof_timeout incoming) then
+                    HolbuildCacheBackend.AlreadyPresent
+                  else if Manifest.timeout_at_least_as_strong (#proof_timeout incoming) (#proof_timeout resident) then
+                    replace_weaker ()
+                  else
+                    conflict "proof-timeout contracts are incomparable"
+                end
       end
     val result = attempt remote_theory_publish_attempts initial_resident
     fun weaker resident_text =
-      let val resident = compatible_contract resident_text
-      in not (Manifest.timeout_at_least_as_strong (#proof_timeout resident) (#proof_timeout incoming)) end
+      retired resident_text orelse
+      (let val resident = compatible_contract resident_text
+       in not (Manifest.timeout_at_least_as_strong (#proof_timeout resident) (#proof_timeout incoming)) end)
       handle Base.Error detail => raise HolbuildRemoteCache.Error detail
            | Manifest.Error detail => raise HolbuildRemoteCache.Error detail
     val _ =
       if Option.isSome initial_resident andalso Option.isSome (#proof_timeout incoming) andalso
          (case result of HolbuildCacheBackend.Published => true
                        | HolbuildCacheBackend.AlreadyPresent => true | _ => false) then
-        HolbuildRemoteCache.repair_action_replicas remote
-          {key = key, text = text, attempts = remote_theory_publish_attempts, should_replace = weaker}
+        repair_replicas weaker
       else ()
   in
     result
@@ -711,6 +729,13 @@ val remote_copied_keys = HolbuildSyncSet.create ()
 val note_remote_copy = HolbuildSyncSet.add remote_copied_keys
 val copied_from_remote = HolbuildSyncSet.member remote_copied_keys
 
+(* The forced or traced theories whose restored log is the one a remote
+   worker's HOL run reported with its latest done in this process. *)
+val remote_run_keys = HolbuildSyncSet.create ()
+val note_remote_run = HolbuildSyncSet.add remote_run_keys
+val forget_remote_run = HolbuildSyncSet.remove remote_run_keys
+val ran_remotely = HolbuildSyncSet.member remote_run_keys
+
 (* The keys of the actions a remote batch this process follows reported
    done: their entries must be in the remote cache, maybe on the finishing
    worker's node only, so they are read as required (HolbuildRemoteCache.
@@ -743,7 +768,8 @@ fun with_demand_key key f = HolbuildSyncSet.with_member demand_keys key f
 fun copy_remote_cache_entry_with preferred fits usable root remote key =
   let
     val local_cache = HolbuildFSCacheBackend.filesystem root
-    fun lookup () = HolbuildRemoteCache.get_action_using usable remote key
+    val restorable = current_theory_manifest key usable
+    fun lookup () = HolbuildRemoteCache.get_action_using restorable remote key
     fun copy_manifest manifest =
       (HolbuildFSCacheBackend.ensure_layout local_cache;
        (* Before the copy, which a build worker may restore as soon as
@@ -758,7 +784,7 @@ fun copy_remote_cache_entry_with preferred fits usable root remote key =
          | _ => true)
     fun first () =
       case preferred of
-          SOME manifest => if usable manifest then preferred else lookup ()
+          SOME manifest => if restorable manifest then preferred else lookup ()
         | NONE => lookup ()
     fun copy () =
       case first () of
@@ -822,9 +848,12 @@ val hydrate_remote_cache_key_using = hydrate_remote_cache_key_with NONE
 fun ensure_local_cache_entry_with preferred usable root key =
   case HolbuildCache.get_action root key of
       SOME text =>
-        if usable text then SOME text
-        else if hydrate_remote_cache_key_with preferred usable root key then HolbuildCache.get_action root key
-        else SOME text
+        let val retired = Manifest.retired_theory_manifest key text
+        in
+          if not retired andalso usable text then SOME text
+          else if hydrate_remote_cache_key_with preferred usable root key then HolbuildCache.get_action root key
+          else if retired then NONE else SOME text
+        end
     | NONE => if hydrate_remote_cache_key_with preferred usable root key then HolbuildCache.get_action root key else NONE
 
 val ensure_local_cache_entry_using = ensure_local_cache_entry_with NONE

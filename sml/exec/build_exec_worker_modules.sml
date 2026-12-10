@@ -1044,33 +1044,6 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
      published = !published, trace = module_store_trace {files = !listing, expected = expected_names, run = !run}}
   end
 
-(* A new store takes just the base-theories list from the newest older
-   store that has one (v4, v3, then v2).  This lets the first preload fetch
-   modules from the remote cache without inheriting older workers' module
-   files. *)
-fun seed_module_store tc =
-  let
-    val store = Base.module_store tc
-    fun base_theories dir = OS.Path.concat (dir, Shared.module_store_base_theories)
-    val file = base_theories store
-  in
-    if Checkpoints.file_exists file then ()
-    else
-      case List.find Checkpoints.file_exists
-             (map (fn prefix => base_theories (Base.exact_module_store prefix tc))
-                  Base.legacy_exact_module_store_prefixes @
-              [base_theories (Base.module_store_v2 (#holdir tc))]) of
-          NONE => ()
-        | SOME old =>
-            let val tmp = Actions.store_temp file
-            in
-              Base.ensure_dir store;
-              (Base.copy_binary old tmp; OS.FileSys.rename {old = tmp, new = file})
-              handle e => (Base.remove_file tmp; raise e)
-            end
-  end
-  handle e => Base.warn ("theory module store not seeded: " ^ General.exnMessage e)
-
 fun no_module_write why =
   {installed = 0, missing = 0, probed = 0, fetched = 0, published = 0,
    trace = " modules_writer=none:" ^ why}
@@ -1090,13 +1063,12 @@ fun module_write_result preparation_ms f =
 fun fill_module_store remote root tc wanted deadline =
   module_write_result 0 (fn () =>
     if Shared.module_writer_supported tc then
-      (seed_module_store tc; write_missing_modules remote root tc (expected_modules (fn _ => NONE) root tc wanted) deadline)
+      write_missing_modules remote root tc (expected_modules (fn _ => NONE) root tc wanted) deadline
     else no_module_write "unsupported")
 
 fun prepare_module_writer remote tc cone =
   let
     val started = Time.now ()
-    val _ = seed_module_store tc
     val expectations as {expected, theories, base_theories} : module_expectations = cone ()
     val files = map OS.Path.file (HolbuildCache.children (Base.module_store tc))
     val missing = missing_modules files expected
@@ -1169,7 +1141,6 @@ fun prefetch_modules remote root tc cone =
   else
     let
       val store = Base.module_store tc
-      val _ = seed_module_store tc
       val {expected, base_theories, ...} : module_expectations = cone ()
       val probed_file = OS.Path.concat (store, module_store_probed_missing)
       fun probed () =

@@ -74,7 +74,7 @@ cp "${action_files[0]}" "$original_action"
 cp "${cas_files[0]}" "$original_archive"
 published_put_count=$(grep -c '^PUT ' "$request_log")
 
-rm -rf "$cache/hol-toolchains"
+rm "$(dirname "$published_holdir")/theory-toolchain"
 restore_log=$tmpdir/restore.log
 (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol) > "$restore_log" 2>&1
 restored_holdir=$(tail -n 1 "$restore_log")
@@ -82,6 +82,7 @@ restored_holdir=$(tail -n 1 "$restore_log")
 [[ $(wc -l < "$build_count") -eq 1 ]]
 require_file "$restored_holdir/bin/hol"
 require_file "$(dirname "$restored_holdir")/build.ok"
+require_file "$(dirname "$restored_holdir")/theory-toolchain"
 [[ -x "$restored_holdir/bin/hol" ]]
 [[ -x "$restored_holdir/bin/Holmake" ]]
 [[ -L "$restored_holdir/sigobj/Runtime.uo" ]]
@@ -302,6 +303,8 @@ with tarfile.open(destination, "w", format=tarfile.PAX_FORMAT, pax_headers={}) a
             continue
         if mutation == "missing-holmake" and name == "hol/bin/Holmake":
             continue
+        if mutation == "missing-theory-toolchain" and name == "theory-toolchain":
+            continue
         if mutation == "wrong-identity" and name == manifest_name:
             data = manifest_bytes
             member.size = len(data)
@@ -447,9 +450,8 @@ fun make_stale () =
   (write marker ""; write (entry_file "archive-blob") (env "ORIGINAL_BLOB" ^ "\n");
    OS.FileSys.remove stamp handle OS.SysErr _ => ());
 (* Each call stands for a new action's process. *)
-val req = {git = "", rev = "", kernel_variant = HolbuildHolToolchainConfig.StandardKernel};
 fun reconcile () =
-  (HolbuildHolSharedCache.reconciled_keys := []; HolbuildHolSharedCache.reconcile_with_published req k);
+  (HolbuildHolSharedCache.reconciled_keys := []; HolbuildHolSharedCache.reconcile_with_published k);
 (* Whether another process could take the usage lease in MODE now. *)
 fun lease_free mode =
   OS.Process.isSuccess (OS.Process.system ("python3 " ^ env "RECONCILE_TMP" ^ "/lock_probe.py " ^
@@ -575,7 +577,7 @@ val _ = assert "replaced toolchain has no analyser"
 val _ = assert "left the old toolchain or a staged archive behind" (not (leftovers ()));
 
 val _ = make_stale ();
-val _ = HolbuildHolSharedCache.reconcile_with_published req k;
+val _ = HolbuildHolSharedCache.reconcile_with_published k;
 val _ = assert "compared again in the same process" (exists marker andalso not (exists stamp));
 val _ = write stamp "";
 val _ = reconcile ();
@@ -666,7 +668,7 @@ invalid_restore corrupt-heap 'failed final validation'
 
 # A builder that rejects an archive replaces it with its own local build.
 python3 "$tmpdir/mutate_archive.py" \
-  "$original_archive" "$tmpdir/mutated-replace.tar" "${action_files[0]}" "$remote_root/cas" corrupt-heap
+  "$original_archive" "$tmpdir/mutated-replace.tar" "${action_files[0]}" "$remote_root/cas" missing-theory-toolchain
 cp "${action_files[0]}" "$tmpdir/rejected-action"
 rm -rf "$cache/hol-toolchains"
 builds_before_replace=$(wc -l < "$build_count")

@@ -4,6 +4,7 @@ local
   structure Base = HolbuildBuildExecBase
   structure Checkpoints = HolbuildBuildExecCheckpointStorage
   structure Cache = HolbuildBuildExecTheoryCache
+  structure Manifest = HolbuildTheoryCacheManifest
   structure ProofSetup = HolbuildBuildExecProofSetup
   structure Actions = HolbuildBuildExecTheoryActions
   structure Scheduling = HolbuildBuildExecScheduling
@@ -96,10 +97,11 @@ fun spec_key_value text =
       SOME field => field
     | NONE => reject_spec ("malformed spec line: " ^ text)
 
-fun spec_toolchain line (git, rev, kernel) =
-  case (spec_key_value git, spec_key_value rev, spec_key_value kernel) of
-      (("git", g), ("rev", r), ("kernel", k)) => {git = g, rev = r, kernel = k}
-    | _ => reject_spec ("malformed toolchain line: " ^ line)
+fun spec_toolchain [git, rev, kernel] =
+      (case (KV.value "git" git, KV.value "rev" rev, KV.value "kernel" kernel) of
+           (SOME g, SOME r, SOME k) => {git = g, rev = r, kernel = k}
+         | _ => reject_spec "malformed toolchain line")
+  | spec_toolchain _ = reject_spec "malformed toolchain line"
 
 fun spec_load_order text (tier, package, dir) =
   let fun field "." = "" | field value = value
@@ -167,7 +169,7 @@ fun parse_action_spec bundle text : action_spec =
     fun line text =
       if dep_line text then inline_deps := true else
       case tokens text of
-          ["toolchain", git, rev, kernel] => toolchain := SOME (spec_toolchain text (git, rev, kernel))
+          "toolchain" :: fields => toolchain := SOME (spec_toolchain fields)
         | ["target", t] => target := SOME t
         | ["source", package, path, sha256, size] =>
             source := SOME (package, {path = path, sha256 = sha256, size = size})
@@ -968,13 +970,19 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
             val path = Base.in_root root stem
             (* The remote's manifest is read, not copied with its blobs, as
                checked_cache_entry would copy them. *)
+            fun read_remote () =
+              case HolbuildRemoteCache.required
+                     (fn () => HolbuildRemoteCache.get_action_using
+                         (not o Manifest.retired_theory_manifest key) remote key) of
+                  SOME text => (remember key text; text)
+                | NONE => raise Base.Error ("cache entry " ^ key ^ " not found")
             val source_text =
               case HolbuildCache.get_action cache key of
-                  SOME text => text
-                | NONE =>
-                    case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key) of
-                        SOME text => (remember key text; text)
-                      | NONE => raise Base.Error ("cache entry " ^ key ^ " not found")
+                  SOME text =>
+                    if Manifest.retired_theory_manifest key text then
+                      (ignore (Cache.drop_cache_manifest_if_unchanged cache key text); read_remote ())
+                    else text
+                | NONE => read_remote ()
             (* As checked_cache_entry does, a manifest with a transient stage
                mldep is dropped, so a retry finds the remote's entry. *)
             val _ =
@@ -1177,8 +1185,9 @@ fun hydrate_action_root remote root resident (spec : action_spec) mode =
    take: one meeting its timeout contract.  A weaker one, which a build
    with other proof options left, is replaced by building. *)
 fun action_built remote (spec : action_spec) =
-  Option.isSome (HolbuildRemoteCache.get_action_using
-                   (Cache.manifest_timeout_satisfies false (#tactic_timeout spec)) remote (#input_key spec))
+  let val key = #input_key spec
+      val usable = Cache.current_theory_manifest key (Cache.manifest_timeout_satisfies false (#tactic_timeout spec))
+  in Option.isSome (HolbuildRemoteCache.get_action_using usable remote key) end
 
 (* Step 4: the action's own entry restores with full validation, the
    remote's when the local copy doesn't fit the restored parents and differs
@@ -1320,7 +1329,7 @@ fun publish_action_entry remote root (spec : action_spec) =
                    fun lost_blob text =
                      remote_entry_lost_blob remote text handle HolbuildRemoteCache.Unavailable _ => false
                  in
-                   if matches resident then SOME resident
+                   if Manifest.retired_theory_manifest key resident orelse matches resident then SOME resident
                    else if remote_entry_lost_blob remote resident then
                      (* Written only to the nodes whose entry lost a blob: another
                         may hold a restorable entry, which must stay.  The
