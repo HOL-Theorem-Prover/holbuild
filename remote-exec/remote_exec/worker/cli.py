@@ -218,10 +218,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("REMOTE_EXEC_BAKED_RELEASES", "/opt/holbuild-baked"),
         help="preinstalled releases root, checked before downloading (default: %(default)s)",
     )
+    release_floor = ".".join(map(str, MIN_SANDBOX_RELEASE))
     parser.add_argument(
         "--min-release", type=min_release,
-        default=os.environ.get("REMOTE_EXEC_MIN_RELEASE", ".".join(map(str, MIN_SANDBOX_RELEASE))),
-        help=f"refuse actions of older holbuild releases, minimum {'.'.join(map(str, MIN_SANDBOX_RELEASE))} "
+        default=os.environ.get("REMOTE_EXEC_MIN_RELEASE", release_floor),
+        help=f"refuse actions of older holbuild releases, minimum {release_floor} "
         "(default: %(default)s, set by $REMOTE_EXEC_MIN_RELEASE if present)",
     )
     parser.add_argument(
