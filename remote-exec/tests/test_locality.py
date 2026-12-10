@@ -600,18 +600,30 @@ async def test_a_holder_claiming_unwoken_during_a_hold_takes_its_build_before_be
     assert locality_counts(coordinator, "hit_theory", "held_waits") == {"hit_theory": 1, "held_waits": 1}
 
 
-async def test_a_claim_passing_over_a_held_build_wakes_a_holder_that_began_waiting_after_the_hold(
-    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
+@pytest.mark.parametrize("with_other_build", [False, True])
+async def test_a_claim_passing_over_a_held_build_wakes_one_holder(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+    with_other_build: bool,
 ) -> None:
+    monkeypatch.setattr(holds_module, "LOCALITY_HOLD_SECONDS", 30)
     coordinator.settings.warm_workers = 3
     await run_on(http, cache, "c", "b0", "b", D1)
-    batch_id = await submit_as(http, "b1", "b")
+    batch_id = await submit_as(http, "b1", "b", priority=1)
     assert await claim_on(http, "a") is None  # the hold begins; nobody waits on c yet
+    if with_other_build:
+        await submit_as(http, "a1", "a")
     wake = standard_waiters(coordinator, "c")["c"]
+    second = asyncio.get_running_loop().create_future()
+    coordinator.claim_waiters.append(ClaimWaiter(["standard"], _claim_rank(["standard"], "c"), second, False))
 
-    assert await claim_on(http, "a") is None
+    claimed = await claim_on(http, "a")
 
     assert wake.result() == Wake("standard", False, batch_id, "pkg:b")
+    if not with_other_build:
+        assert not second.done()
+    elif second.done():
+        assert second.result() != wake.result()
+    assert (claimed["theory"] if claimed else None) == ("pkg:a" if with_other_build else None)
 
 
 async def test_the_end_of_a_hold_wakes_a_waiting_claim_for_the_build_left(
