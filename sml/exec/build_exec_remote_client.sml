@@ -85,7 +85,7 @@ fun remote_proof_error policy (action : Base.theory_action) log
 fun remote_proof_failure (options : ProofSetup.build_options) tc project plan keys toolchain_key node spans {kind, log_sha256} =
   let
     fun diagnose node =
-      case Base.detail_time_phase "build.remote_failure.log" (fn () => Scheduling.fetch_remote_build_log project node log_sha256) of
+      case Base.detail_time_phase "build.remote_failure.log" (fn () => Scheduling.fetch_remote_build_log options project node log_sha256) of
           NONE => NONE
         | SOME log =>
             SOME (remote_proof_error (TheoryActions.checkpoint_policy_for_node options project node)

@@ -1771,11 +1771,15 @@ fun download_remote_log log log_sha256 =
               | _ => (Base.remove_file log; NONE))
    handle e => (Base.remove_file log; raise e))
 
-fun fetch_remote_log log log_sha256 =
-  Option.map (fn path => (report_probe_handles path; path)) (download_remote_log log log_sha256)
+(* MARKED: the log is a marked action's, whose host wrote the block of
+   handles; any other log, a dependency's say, may hold a script's own. *)
+fun fetch_remote_log marked log log_sha256 =
+  Option.map (fn path => ((if marked then report_probe_handles path else ()); path))
+             (download_remote_log log log_sha256)
 
-fun fetch_remote_build_log project node log_sha256 =
+fun fetch_remote_build_log (options : ProofSetup.build_options) project node log_sha256 =
   fetch_remote_log
+    (ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node))
     (Checkpoints.current_build_log
       (Checkpoints.current_log_dir (Base.project_artifact_root project) (Base.package node) (Base.logical_name node)))
     log_sha256
@@ -1785,7 +1789,7 @@ fun fetch_remote_batch_log project log_sha256 =
   if not (HolbuildHash.valid_sha256 log_sha256)
   then raise Base.Error ("the coordinator named a malformed log hash: " ^ log_sha256)
   else
-    fetch_remote_log
+    fetch_remote_log false
       (OS.Path.concat(OS.Path.concat(Base.project_artifact_root project, ".holbuild/logs/remote"), log_sha256 ^ ".log"))
       log_sha256
 
@@ -1817,7 +1821,7 @@ fun restore_finished_build_logs (options : ProofSetup.build_options) tc project 
                  let
                    val marked = ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
                  in
-                   (if Option.isSome (fetch_remote_build_log project node sha) orelse not marked then ()
+                   (if Option.isSome (fetch_remote_build_log options project node sha) orelse not marked then ()
                     else raise Base.Error ("could not fetch the remote build log for " ^ Base.package node ^ ":" ^ Base.logical_name node))
                    handle Thread.Interrupt => raise Thread.Interrupt
                         | e => if marked then raise e else ()
@@ -1849,7 +1853,7 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
         val reported = Redblackmap.peek (log_table, key)
         val reported_sha = Option.join reported
         val log =
-          Option.mapPartial (fetch_remote_build_log project node) reported_sha
+          Option.mapPartial (fetch_remote_build_log options project node) reported_sha
           handle e as HolbuildRemoteCache.Unavailable _ => if required then raise e else NONE
         val reason =
           (if Option.isSome reported then "could not fetch the remote build log for "

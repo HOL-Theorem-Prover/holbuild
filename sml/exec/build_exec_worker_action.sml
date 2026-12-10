@@ -1502,8 +1502,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val late = List.filter (fn (dep, _) => not (cached (#key dep))) named
       in
         if null late then run_plain spec tc false pipelined
-        else if #check_only spec orelse #probe_points spec then
-          raise Inputs.ActionFailed (Inputs.AheadAbandoned, "a check-only or marked action does not load ahead of its parents")
+        else if #check_only spec then
+          raise Inputs.ActionFailed (Inputs.AheadAbandoned, "a check-only action does not load ahead of its parents")
+        else if #probe_points spec then
+          raise Inputs.ActionFailed (Inputs.AheadAbandoned, "a marked action does not load ahead of its parents")
         else load_ahead spec tc late pipelined
       end
     (* PIPELINED: the action builds pipelined, so it may load a late

@@ -297,6 +297,38 @@ fun neutralize_probe_lines text =
     (map (fn line => if String.isPrefix "holbuild probe-point" line then " " ^ line else line)
          (String.fields (fn c => c = #"\n") text))
 
+(* The same for the log at PATH, in place: the script's own lines can then
+   not be mistaken for the block the host writes after them. *)
+fun neutralize_probe_log path =
+  let
+    val tmp = path ^ ".neutral"
+    val input = TextIO.openIn path
+    val output = TextIO.openOut tmp
+    fun copy changed =
+      case TextIO.inputLine input of
+          NONE => changed
+        | SOME line =>
+            let val neutral = neutralize_probe_lines line
+            in TextIO.output (output, neutral); copy (changed orelse neutral <> line) end
+    val changed = copy false handle e => (TextIO.closeIn input; TextIO.closeOut output; raise e)
+  in
+    TextIO.closeIn input;
+    TextIO.closeOut output;
+    (if changed then
+       let
+         val back = TextIO.openIn tmp
+         val out = TextIO.openOut path
+         fun copy_back () =
+           case TextIO.inputLine back of
+               NONE => ()
+             | SOME line => (TextIO.output (out, line); copy_back ())
+       in
+         (copy_back (); TextIO.closeIn back; TextIO.closeOut out)
+         handle e => (TextIO.closeIn back; TextIO.closeOut out; raise e)
+       end
+     else ()) before remove_file tmp
+  end
+
 fun remove_checkpoint path = HolbuildCheckpointStore.remove_checkpoint path
 
 fun checkpoint_ok_text kind fields = HolbuildCheckpointStore.ok_text kind fields

@@ -73,7 +73,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                             if is_proof then diagnose_proof node (spans node) kind sha
                             else Option.map (fn path => TheoryCache.error_with_captured_output
                                        (worker_failure name kind) (SOME (TheoryCache.RetainedLog path)))
-                                   (Scheduling.fetch_remote_build_log project node sha))) log_sha256
+                                   (Scheduling.fetch_remote_build_log build_options project node sha))) log_sha256
                   fun without_log () =
                     let val e = Base.Error (missing_log ^ ": " ^ name ^ " (" ^ kind ^ ")")
                     in
@@ -113,7 +113,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
           (case node_with_input_key input_key of
                NONE => Scheduling.report_batch_log project theory sha
              | SOME node =>
-                 case Scheduling.fetch_remote_build_log project node sha of
+                 case Scheduling.fetch_remote_build_log build_options project node sha of
                      NONE => warn_log (": " ^ HolbuildBuildPlan.logical_name node)
                    | SOME path => HolbuildStatus.message_stderr (TheoryCache.child_log_detail path ^ "\n"))
           handle HolbuildRemoteCache.Unavailable reason => warn reason

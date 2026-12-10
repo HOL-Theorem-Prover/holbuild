@@ -141,22 +141,35 @@ val probe_chain_limit = 100000
 (* The states a point's state chains from: its parents inside the build's
    checkpoint tree, down to the deps heap this build saved or restored, or
    to the toolchain's base state where it has none, then what those chain
-   from, which the toolchain and the host's own heaps made.  A parent outside
+   from, which the toolchain and the host's own heaps made.  A state saved
+   inside the tree is a regular file there, not a link the script put in its
+   place; the deps heap may be a link into the checkpoint store, and the
+   states beyond it are regular files wherever they are.  A parent outside
    the tree, one that cannot be read, a chain that is too long or one that
    reaches neither the deps heap nor the base state is no state to store. *)
-fun saved_chain (root, deps_loaded, base_state) point =
+fun saved_chain (root, deps_loaded, store, base_state) point =
   let
+    fun file_kind stat path = Posix.FileSys.ST.isReg (stat path) handle OS.SysErr _ => false
+    val plain = file_kind Posix.FileSys.lstat
+    val regular = file_kind Posix.FileSys.stat
     fun inside parent =
       String.isPrefix (root ^ "/") parent andalso
       not (List.exists (fn part => part = "..") (String.fields (fn c => c = #"/") parent))
     fun is_base path = FS.fullPath path = base_state handle OS.SysErr _ => false
+    fun is_deps path = path = deps_loaded
+    fun deps_heap_ok path =
+      regular path andalso (plain path orelse String.isPrefix (store ^ "/") (FS.fullPath path))
     fun counted n = if n > probe_chain_limit then raise Base.Error "a probe point's parent chain is too long" else ()
-    fun beyond n path = (counted n; path :: (case saved_parent path of SOME parent => beyond (n + 1) parent | NONE => []))
+    fun checked ok path =
+      if ok path then path else raise Base.Error ("a probe point's state is not a regular file of the checkpoint tree: " ^ path)
+    fun beyond n path =
+      (counted n; checked regular path :: (case saved_parent path of SOME parent => beyond (n + 1) parent | NONE => []))
     fun within n path =
       (counted n;
-       if path = deps_loaded orelse is_base path then beyond n path
+       if is_deps path then checked deps_heap_ok path :: (case saved_parent path of SOME parent => beyond (n + 1) parent | NONE => [])
+       else if is_base path then beyond n path
        else
-         case PolyML.SaveState.showParent path of
+         case (checked plain path; PolyML.SaveState.showParent path) of
              SOME parent =>
                if inside parent orelse is_base parent then path :: within (n + 1) parent
                else raise Base.Error ("a probe point's parent leaves the checkpoint tree: " ^ parent)
@@ -208,7 +221,7 @@ fun tree_digest dir =
         (map (fn path =>
                  let val name = if rel = "" then Path.file path else Path.concat (rel, Path.file path)
                  in
-                   if HolbuildFileUtil.is_dir path then files name
+                   if HolbuildFileUtil.is_dir path then (name ^ "/") :: files name
                    else [name ^ " " ^ HolbuildHash.file_sha256 path]
                  end)
              (Storage.children (if rel = "" then dir else Path.concat (dir, rel))))
@@ -998,12 +1011,15 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
       else
         let
           val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
+          val current_log = Storage.current_build_log log_dir
+          val log = if Storage.file_exists build_log andalso Storage.file_exists current_log then current_log else build_log
+          val _ = if Storage.file_exists log then Base.neutralize_probe_log log else ()
           val handles =
-            (publish_probe_points (checkpoint_root, deps_loaded, FS.fullPath (HolbuildToolchain.base_state tc)) probe_store family probe_points_dir;
+            (publish_probe_points (checkpoint_root, deps_loaded, probe_store, FS.fullPath (HolbuildToolchain.base_state tc))
+               probe_store family probe_points_dir;
              if Storage.file_exists handles_path then Base.probe_handles (Base.read_text handles_path) else [])
             handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e)
           val bytes = List.foldl (fn (line, n) => n + size line + 1) 0 handles
-          val logs = [Storage.current_build_log log_dir, build_log]
         in
           if bytes > Base.probe_handles_limit
           then raise Base.Error ("the probe points of " ^ logical ^ " are " ^ Int.toString bytes ^
@@ -1011,11 +1027,11 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           else ();
           Base.remove_file handles_path;
           List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n")) handles;
-          Option.app
-            (fn path =>
-                let val out = TextIO.openAppend path
-                in (HolbuildBoundedOutput.text (out, Base.probe_block handles); TextIO.closeOut out) end)
-            (List.find Storage.file_exists logs)
+          if Storage.file_exists log
+          then
+            let val out = TextIO.openAppend log
+            in (HolbuildBoundedOutput.text (out, Base.probe_block handles); TextIO.closeOut out) end
+          else ()
         end
     fun describe_failure msg =
       if Storage.file_exists timeout_marker then tactic_timeout_error ()

@@ -151,6 +151,18 @@ Proof
   TRY (conj_tac >- ALL_TAC) >> conj_tac >> simp[]
 QED
 
+Theorem record_binder:
+  T
+Proof
+  (fn {tac = cheat} => cheat) {tac = simp[]}
+QED
+
+Theorem record_type:
+  T
+Proof
+  (fn (r : {cheat : int}) => simp[]) {cheat = 1}
+QED
+
 Theorem selector_label:
   T
 Proof
@@ -175,6 +187,49 @@ Theorem open_select:
 Proof
   conj_tac >- ALL_TAC >- simp[]
 QED
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/NScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "N";
+
+Theorem no_match:
+  T /\ T
+Proof
+  conj_tac >~ [`F`] >> simp[]
+QED
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/OScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "O";
+
+Theorem bad_arg:
+  T
+Proof
+  metis_tac [SPEC ``1`` TRUTH]
+QED
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/PScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "P";
+
+Theorem swapped:
+  T
+Proof
+  cheat
+QED
+
+val _ = OS.Process.system
+  ("for f in " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)) ^
+   "/*.save; do rm -f $f; ln -s /etc/hostname $f; done");
 
 val _ = export_theory();
 SML
@@ -385,6 +440,7 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 # A hole is judged by where `cheat` stands: in an expression it is a hole even
 # beside `=`, a pattern with operators in it binds it, and a string gap does
 # not hide the hole after it.
+[[ -z $(handle_of "$marked" record_binder) && -z $(handle_of "$marked" record_type) ]]
 [[ $(handle_of "$marked" cond_hole | wc -l) == 1 ]]
 [[ -z $(handle_of "$marked" pattern_ops) ]]
 [[ $(field "$(handle_of "$marked" string_gap)" kind) == hole ]]
@@ -452,6 +508,20 @@ failed=$(handles "$tmpdir/b.log" | head -n 1)
 build "$tmpdir/l.log" --probes-may-follow LTheory && { echo "expected a failure" >&2; exit 1; }
 opened=$(handle_of "$tmpdir/l.log" open_select | head -n 1)
 [[ $(field "$opened" kind) == failed && $(field "$opened" state) == saved && -n $(own_state "$opened") ]]
+
+# A selector that matches no goal, and a leaf whose tactic cannot be
+# constructed, are failing steps too.
+build "$tmpdir/n.log" --probes-may-follow NTheory && { echo "expected a failure" >&2; exit 1; }
+unmatched=$(handle_of "$tmpdir/n.log" no_match | head -n 1)
+[[ $(field "$unmatched" kind) == failed && $(field "$unmatched" state) == saved ]]
+build "$tmpdir/o.log" --probes-may-follow OTheory && { echo "expected a failure" >&2; exit 1; }
+unbuilt=$(handle_of "$tmpdir/o.log" bad_arg | head -n 1)
+[[ $(field "$unbuilt" kind) == failed && $(field "$unbuilt" note) == construction && $(field "$unbuilt" state) == saved ]]
+
+# A state the script replaced with a link is not stored.
+build "$tmpdir/p.log" --probes-may-follow PTheory && { echo "expected a replaced state to fail the build" >&2; exit 1; }
+grep -q 'not a regular file of the checkpoint tree' "$tmpdir/p.log"
+require_no_grep '^holbuild probe-point' "$tmpdir/p.log"
 
 # Points in several theorems of one file, whose context saves the time gate
 # skips, store and load: no state hangs under another.

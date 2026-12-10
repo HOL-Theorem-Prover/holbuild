@@ -120,19 +120,28 @@ fun tokens text =
   in scan 0 [] end
 
 (* A `cheat` that is the tactic: neither a record selector, which follows a
-   `#`, nor a record label, which is followed by `=` inside braces or after a
-   comma. *)
-fun is_cheat previous rest (word, _, _) =
+   `#`, nor a record label, which is followed by `=` or `:` inside braces or
+   after a comma. *)
+fun is_cheat previous in_record rest (word, _, _) =
   word = "cheat" andalso not (String.isSuffix "#" previous) andalso
-  not ((previous = "{" orelse previous = ",") andalso
-       (case rest of ("=", _, _) :: _ => true | _ => false))
+  not (in_record andalso (previous = "{" orelse previous = ",") andalso
+       (case rest of (next, _, _) :: _ => next = "=" orelse next = ":" | [] => false))
+
+(* The brackets open around a token: STACK updated for WORD. *)
+fun brackets stack word =
+  if word = "(" orelse word = "[" orelse word = "{" then word :: stack
+  else if word = ")" orelse word = "]" orelse word = "}" then (case stack of _ :: rest => rest | [] => [])
+  else stack
+
+fun in_braces ("{" :: _) = true
+  | in_braces _ = false
 
 (* Whether the name `cheat` is bound in TOKENS: an occurrence of it is a
    binder when, going back over what a pattern is made of (names, brackets,
    commas, `:`, `::`, `->`, `*`, `~`), the first other token is a word that
    starts a pattern (`val`, `fun`, `fn`, `and`, `rec`, `as`, `of`, `handle`
-   or `|`).  Anything else before it, an operator, `=>`, `=`, `in`, `then`,
-   puts it in an expression. *)
+   or `|`), a record field's `=` after its label included.  Anything else
+   before it, an operator, `=>`, `=`, `in`, `then`, puts it in an expression. *)
 fun binds_cheat tokens =
   let
     val starts = ["val", "fun", "fn", "and", "rec", "as", "of", "handle", "|"]
@@ -143,17 +152,21 @@ fun binds_cheat tokens =
     fun member word words = List.exists (fn w => w = word) words
     fun name word = Char.isAlpha (String.sub (word, 0)) orelse String.sub (word, 0) = #"_"
     val words = Vector.fromList (map #1 tokens)
+    fun field_label i = i >= 2 andalso name (Vector.sub (words, i - 1)) andalso
+                        (Vector.sub (words, i - 2) = "{" orelse Vector.sub (words, i - 2) = ",")
     fun pattern_start i =
       i >= 0 andalso
       (let val word = Vector.sub (words, i)
        in member word starts orelse
-          ((member word pattern_marks orelse (name word andalso not (member word reserved))) andalso
+          ((member word pattern_marks orelse (name word andalso not (member word reserved)) orelse
+            (word = "=" andalso field_label i)) andalso
            pattern_start (i - 1))
        end)
-    fun go i previous ((token as (word, _, _)) :: rest) =
-          (is_cheat previous rest token andalso pattern_start (i - 1)) orelse go (i + 1) word rest
-      | go _ _ [] = false
-  in go 0 "" tokens end
+    fun go i stack previous ((token as (word, _, _)) :: rest) =
+          (is_cheat previous (in_braces stack) rest token andalso pattern_start (i - 1)) orelse
+          go (i + 1) (brackets stack word) word rest
+      | go _ _ _ [] = false
+  in go 0 [] "" tokens end
 
 (* The spans, in TEXT, of the unqualified `cheat` identifiers. A text that
    binds the name or opens a structure has none: its `cheat` is not the
@@ -161,10 +174,11 @@ fun binds_cheat tokens =
 fun holes text =
   let
     val toks = tokens text
-    fun found previous ((token as (word, a, b)) :: rest) =
-          (if is_cheat previous rest token then [(a, b)] else []) @ found word rest
-      | found _ [] = []
-    val spans = found "" toks
+    fun found stack previous ((token as (word, a, b)) :: rest) =
+          (if is_cheat previous (in_braces stack) rest token then [(a, b)] else []) @
+          found (brackets stack word) word rest
+      | found _ _ [] = []
+    val spans = found [] "" toks
   in
     if binds_cheat toks orelse List.exists (fn (word, _, _) => word = "open") toks then []
     else spans

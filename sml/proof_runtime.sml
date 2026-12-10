@@ -1418,6 +1418,21 @@ fun probe_structural_failure path proof_step =
       else probe_failed_step NONE step
     end
 
+(* A leaf whose tactic cannot be constructed fails the proof before its first
+   step: the point is that leaf, with the state of the proof's start. *)
+fun probe_construction_failure proof_step =
+  if not (HolbuildProbePoints.enabled ()) then ()
+  else
+    let
+      val goals = history_top_goals () handle _ => []
+      val start_pos = HolbuildProofIr.step_start proof_step
+      val end_pos = HolbuildProofIr.step_end proof_step
+      val application = HolbuildProofIr.step_label proof_step ^ " " ^ step_source (start_pos, end_pos)
+    in
+      probe_point "failed" [] (SOME (start_pos, end_pos)) "construction"
+        (SOME (probe_state_here [] application (length goals))) (length goals) goals
+    end
+
 fun probe_hole_step proof_step =
   case proof_step of
       HolbuildProofIr.StepTactic {start_pos, end_pos, program, ...} =>
@@ -2020,7 +2035,9 @@ fun construct_plan_leaves display_index steps =
             with_plan_position d (HolbuildProofIr.step_kind proof_step) label (start_pos, end_pos) (fn () =>
               built_leaves_ref :=
                 Binarymap.insert (!built_leaves_ref, key,
-                                  with_tactic_timeout label program (fn () => construct compiled) ()))
+                                  (with_tactic_timeout label program (fn () => construct compiled) ()
+                                   handle Interrupt => raise Interrupt
+                                        | e => (probe_construction_failure proof_step; raise e))))
           end
       end
     fun tactic label program = CompiledTactic (compile_tactic label program)
@@ -2181,7 +2198,8 @@ fun run_built_steps resume_after_path display_index steps =
           val close_display = d + HolbuildProofIr.display_line_count proof_step - 1
           val entering_from_resume = not (!resume_reached_ref)
           val selected_count = if entering_from_resume then 1
-            else push_select_focus label (HolbuildProofIr.step_start proof_step) (HolbuildProofIr.step_end proof_step) selector
+            else (push_select_focus label (HolbuildProofIr.step_start proof_step) (HolbuildProofIr.step_end proof_step) selector
+                  handle e => (probe_structural_failure path proof_step; raise e))
           val result = ((if selected_count = 0 then () else run_list (d + 1) (path @ [HolbuildProofIr.PathSelect]) 0 body); NONE) handle e => SOME e
         in
           case result of

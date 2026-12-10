@@ -936,8 +936,8 @@ A failing step and a hole that is a step of the proof save a state in the host's
 a hole inside a tactic the plan does not split has a handle and no state.
 A marked build replays every proof it runs instead of resuming from a checkpoint, so that it reports every point.
 A generation is a digest of the action's declared extra inputs, its tool cache's name and contents, its scratch inputs' contents and the script's environment.
-A state is saved by a forked copy of the HOL process and stored with its parent chain, which must stay inside the build's checkpoint tree and reach the deps heap or the toolchain's base state, or the build fails.
-A failure that a TRY, a repeat or an alternative recovers is no failing step of the proof and gets no point; the failure that ends the proof does, a structural step that leaves goals open included.
+A state is saved by a forked copy of the HOL process and stored with its parent chain, which must stay inside the build's checkpoint tree, as regular files, and reach the deps heap or the toolchain's base state, or the build fails.
+A failure that a TRY, a repeat or an alternative recovers is no failing step of the proof and gets no point; the failure that ends the proof does, a structural step that leaves goals open, a selector that matches no goal and a leaf whose tactic cannot be constructed included.
 A marked action on a worker whose parents are late is abandoned instead of run ahead.
 A theory served whole from a cache reports no points.
 A hole reports the goals its own step applies to.
