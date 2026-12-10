@@ -91,7 +91,8 @@ fun require_trusted_branches {git, rev = revision} =
     val branches =
       case List.find (fn (url, _) => url = git) (trusted_repositories ()) of
           SOME (_, refs) => refs
-        | NONE => raise Rejected ("exec-action HOL repository is not trusted by this worker: " ^ git)
+        | NONE => raise Rejected ("exec-action HOL repository is not trusted by this worker: " ^
+                                  HolbuildRemoteCacheConfig.node_identity git)
     val cache = HolbuildCacheConfig.cache_root ()
     val _ = HolbuildGitCache.ensure_dir cache
     val graphs = OS.Path.concat(OS.FileSys.fullPath cache, "toolchain-trust")
@@ -125,7 +126,11 @@ fun require_trusted_branches {git, rev = revision} =
            (if String.isPrefix "https://" git then ["--filter=tree:0"] else []) @ ["--", git] @
            map (fn branch => "+refs/heads/" ^ branch ^ ":refs/heads/" ^ branch) branches)
       in
-        if success fetched then () else raise Error ("cannot fetch trusted HOL branches: " ^ #output fetched)
+        if success fetched then ()
+        else
+          let val url = HolbuildRemoteCacheConfig.node_identity git
+          in raise Error ("cannot fetch trusted HOL branches" ^
+                          (if url = git then ": " ^ #output fetched else " from " ^ url)) end
       end
   in
     if trusted () then () else

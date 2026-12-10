@@ -397,7 +397,7 @@ fun parse_run_spec text : run_spec =
     fun file path sha256 size = {path = path, sha256 = sha256, size = size}
     fun line text =
       case String.tokens (fn c => c = #" ") text of
-          ["toolchain", git, rev, kernel] => set toolchain "toolchain" (WorkerInputs.spec_toolchain text (git, rev, kernel))
+          "toolchain" :: fields => set toolchain "toolchain" (WorkerInputs.spec_toolchain fields)
         | ["context", name] => set context "context" (name, NONE)
         | ["context", name, stem, key] => set context "context" (name, SOME {target = name, stem = stem, key = key})
         | ["file", "library", path, sha256, size] => push libraries (file path sha256 size)
