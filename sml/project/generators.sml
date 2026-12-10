@@ -358,11 +358,11 @@ fun settled_files cached_hash package =
         if HolbuildStatCache.stat_ident path = SOME stamp then value
         else die ("generator file changed while reading: " ^ path)
       end
-    fun snapshot path =
+    fun snapshot lookup path =
       let
         val stamp = file_stamp path
         val hash =
-          case cached_hash path stamp of
+          case lookup path stamp of
               SOME hash => hash
             | NONE => read_stamped path stamp (file_hash "generator file")
       in
@@ -377,20 +377,37 @@ fun settled_files cached_hash package =
         let
           val metadata_stamp = file_stamp metadata
           val text = read_stamped metadata metadata_stamp File.read_text_by_line
-          val files = map snapshot (map (abs_under root) (HolbuildProject.generator_inputs generator) @ outputs)
-          fun hash_of label path =
-            case List.find (fn (p, _) => p = path) files of
-                SOME (_, (_, hash)) => hash
-              | NONE => file_hash label path
-          val key = input_key_with hash_of package dep_results generator
-        in
-          if metadata_lines_up_to_date hash_of package generator key (HolbuildKVCodec.lines text) then
-            let val hash = hash_text text
+          val lines = HolbuildKVCodec.lines text
+          val paths = map (abs_under root) (HolbuildProject.generator_inputs generator) @ outputs
+          fun verify lookup =
+            let
+              val files = map (snapshot lookup) paths
+              fun hash_of label path =
+                case List.find (fn (p, _) => p = path) files of
+                    SOME (_, (_, hash)) => hash
+                  | NONE => file_hash label path
+              val key = input_key_with hash_of package dep_results generator
             in
-              ((HolbuildProject.generator_name generator, hash) :: dep_results,
-               {metadata = (metadata, (metadata_stamp, hash)), files = files} :: settled, unsettled)
+              if metadata_lines_up_to_date hash_of package generator key lines then SOME files else NONE
             end
-          else not_settled ()
+          val used_cache = ref false
+          fun lookup path stamp =
+            case cached_hash path stamp of
+                hit as SOME _ => (used_cache := true; hit)
+              | NONE => NONE
+          val verified =
+            case verify lookup of
+                NONE => if !used_cache then verify (fn _ => fn _ => NONE) else NONE
+              | result => result
+        in
+          case verified of
+              NONE => not_settled ()
+            | SOME files =>
+                let val hash = hash_text text
+                in
+                  ((HolbuildProject.generator_name generator, hash) :: dep_results,
+                   {metadata = (metadata, (metadata_stamp, hash)), files = files} :: settled, unsettled)
+                end
         end
         handle Error _ => not_settled ()
              | IO.Io _ => not_settled ()

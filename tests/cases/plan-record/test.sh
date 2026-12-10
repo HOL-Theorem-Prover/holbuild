@@ -684,6 +684,27 @@ outputs = ["data/generated.dat"]'
   for file in input generated; do
     require_grep "/data/$file.dat>" "$damaged"
   done
+
+  # A valid-looking digest on an unchanged stamp can only be detected by
+  # comparing it with the generator's key.
+  awk -F '\t' 'BEGIN { OFS = FS } NR == 2 { $7 = sprintf("%064d", 0) } { print }' \
+    "$stats" > "$stats.damaged"
+  mv "$stats.damaged" "$stats"
+  rm -r "$p/.holbuild/plan"
+  expect_plan "$missing" "$p" GeneratedTheory
+  require_no_grep 'plan record not written' "$tmpdir/plan.log"
+
+  local repaired=$tmpdir/generator-repaired.trace
+  trace_generator_plan "$p" "$repaired" ATheory "$missing"
+  for file in input generated; do
+    require_no_grep "/data/$file.dat>" "$repaired"
+  done
+
+  same_stat_edit "$p/data/input.dat" data edit
+  sleep 1.1
+  local ctime=$tmpdir/generator-ctime.trace
+  trace_generator_plan "$p" "$ctime" BTheory "$missing"
+  require_grep "/data/input.dat>" "$ctime"
 }
 
 # A toolchain whose stamp moved is hashed again rather than trusted. The
