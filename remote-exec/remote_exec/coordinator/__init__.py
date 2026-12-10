@@ -353,6 +353,7 @@ class Coordinator:
         # and whether it was for a claim ahead) and whether they may claim ahead, oldest first (the tie-breaker
         # within a host); see claim.
         self.made_ready = 0
+        self.check_ready: Counter[str] = Counter()
         self.claim_waiters: list[ClaimWaiter] = []
         self.claiming: Counter[tuple[str, str]] = Counter()  # the claims under way, by host and worker
         self.ahead_workers: set[tuple[str, str]] = set()  # the workers, by host, whose last claim could claim ahead
@@ -676,7 +677,7 @@ class Coordinator:
                     if disconnected is not None and await disconnected():
                         return None
                     continue
-                seen = (self.made_ready, self.ahead_changes if ahead else 0)
+                seen = self._claim_generation(kind, host_id, ahead=ahead)
                 # Refresh ahead candidates before evaluating the scale-in line.
                 read = await self._ahead_candidates() if ahead else None
                 if ahead and disconnected is not None and await disconnected():
@@ -708,7 +709,7 @@ class Coordinator:
                     woken = None
                     return await self._answer_claim(claimed, disconnected, tracking)
                 woken = loop.create_future()
-                if (self.made_ready, self.ahead_changes if ahead else 0) == seen:
+                if self._claim_generation(kind, host_id, ahead=ahead) == seen:
                     waiter = ClaimWaiter(tiers, rank, woken, ahead, worker, kind)
                     self.claim_waiters.append(waiter)
                     try:
@@ -731,6 +732,11 @@ class Coordinator:
                 del self.claiming[claiming]
             if woken is not None:
                 self._pass_wake(woken)
+
+    def _claim_generation(self, kind: WorkerKind, host_id: str | None, *, ahead: bool) -> tuple[int, int]:
+        if kind == "check":
+            return self.check_ready[host_id] if host_id is not None else 0, 0
+        return self.made_ready, self.ahead_changes if ahead else 0
 
     def _claim_eligibility(
         self, tiers: list[str], rank: ClaimRank, wake: Wake | None, worker: str, host_id: str | None,
@@ -828,6 +834,8 @@ class Coordinator:
         Hint-only tiers exclude runs and restrict ready builds to this host's holds.
         The first hold expiry sets the next claim time if other hosts hold the remaining builds."""
         host_id, disconnected = ctx.host_id, ctx.disconnected
+        if ctx.kind == "check" and host_id is None:
+            return None, None
         started = asyncio.get_running_loop().time()
         key = tuple(tiers)
         ranking = await self._current_ranking(key)
@@ -839,6 +847,8 @@ class Coordinator:
                 return claimed, None
         while True:
             if disconnected is not None and await disconnected():
+                return None, None
+            if ctx.kind == "check" and self._check_preference(ranking, ctx, self.clock()) is None:
                 return None, None
             row = None
             try:
@@ -1382,6 +1392,8 @@ class Coordinator:
             check = ranking.checks.get(entry.key)
             if check is None or entry.key in ranking.exhausted or entry.tier in ctx.hint_only:
                 continue
+            if ctx.kind == "check" and self.locality_index.last_host.get(check.theory) != ctx.host_id:
+                continue
             route = self._usable_check(check, ctx, now)
             if route is not None and route.offers(ctx.host_id, ctx.kind) and (
                 ctx.kind == "check" or ctx.host_id in route.hosts
@@ -1427,6 +1439,8 @@ class Coordinator:
                 ranking.heap.remove(entry)
                 heapq.heapify(ranking.heap)
                 preferred = None
+            elif ctx.kind == "check":
+                break
             else:
                 entry = heapq.heappop(ranking.heap)
             key = entry.key
@@ -1441,13 +1455,10 @@ class Coordinator:
                     continue
                 if not route.offers(host_id, ctx.kind):
                     held.append(entry)
-                    if route.until is not None:
+                    if ctx.kind == "ordinary" and route.until is not None:
                         deadline = asyncio.get_running_loop().time() + max(0, (route.until - self.clock()).total_seconds())
                         held_until = deadline if held_until is None else min(held_until, deadline)
                     continue
-            elif ctx.kind == "check":
-                held.append(entry)
-                continue
             # Try the wake hint or held tiers only on their first matching candidate.
             hinted, fits = None, check is not None and route.ordinary_bypass(host_id)
             if check is None and hint is not None and entry.neg_priority == hint_priority:
@@ -1497,6 +1508,9 @@ class Coordinator:
             put_back_held()
             if (claimed := await self._try_lock_build(conn, ranking, ctx, kept, selection)) is not None:
                 return claimed, None, None
+            if ctx.kind == "check":
+                now = self.clock()
+                preferred = self._check_preference(ranking, ctx, now)
         put_back_held()
         return None, held_until, None
 
@@ -2266,6 +2280,9 @@ class Coordinator:
     def _offer_check(
         self, check: ReadyCheck, route: CheckRouting, now: datetime, *, saver_only: bool = False,
     ) -> bool:
+        # A saver can still be reading its ranking when the offer arrives.
+        if (saver := route.saver) is not None and route.offers(saver, "check"):
+            self.check_ready[saver] += 1
         waiters = (
             w for w in self.claim_waiters
             if not w.wake.done() and check.tier in w.tiers and route.offers(w.rank.host_id, w.kind)
@@ -3499,6 +3516,9 @@ class Coordinator:
 
     def _forget_silent_hosts(self, now: datetime) -> None:
         forgotten = self.hosts.forget_silent(now)
+        if forgotten:
+            for host in self.check_ready.keys() - self.hosts.check_workers.keys():
+                del self.check_ready[host]
         self.ahead_workers = {(h, w) for h, w in self.ahead_workers if w in self.hosts.workers.get(h, ())}
         index = self.locality_index
         gone = index.expired_hosts(now, self.hosts.workers.keys() | self.hosts.check_workers.keys())
