@@ -523,7 +523,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         fun count (name, n) = if !n > 0 then [(name, LargeInt.fromInt (!n))] else []
         val drops = count ("rstdropn", Actions.dropped_checkpoints) @ count ("rstmodrejn", Actions.rejected_heap_modules) @
                     count ("pubckptn", Actions.published_checkpoints) @ count ("pubgetn", Actions.publish_remote_reads) @
-                    count ("pubrecwhy", Actions.published_record)
+                    count ("pubrecwhy", Actions.published_record) @ count ("manifestbumps", HolbuildCache.manifest_bumps)
         val admission = if admitted = 0 then [] else [("holadmit", admission_ms)]
         val active =
           case if early then !hol_phase_start else NONE of
@@ -738,11 +738,17 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            leaves the dependencies' records unread until they are wanted. *)
         val cone_record = if cone_records andalso light_hydrate then Option.map (Run.cone_record_path cache root tc) (#deps_bundle spec) else NONE
         val generation = Option.mapPartial (fn _ => Run.cone_generation cache) cone_record
+        fun mark_cone_phase name = phases := (name, 1) :: !phases
         val known_cone =
           case (cone_record, generation) of
-              (SOME path, SOME settled) => Run.read_cone_record cache path settled
+              (SOME path, SOME settled) =>
+                (case Run.read_cone_record cache path settled of
+                     Run.ConeRecorded cone => (mark_cone_phase "conehit"; SOME cone)
+                   | Run.ConeStale => (mark_cone_phase "conestale"; NONE)
+                   | Run.ConeUnsettled => (mark_cone_phase "coneskip"; NONE)
+                   | Run.ConeAbsent => NONE)
+            | (SOME _, NONE) => (mark_cone_phase "coneskip"; NONE)
             | _ => NONE
-        val _ = if isSome known_cone then phases := ("conehit", 1) :: !phases else ()
         (* The saved state starts loading once the source is in place: on a
            recorded cone, before the light hydrate's dependency walk. *)
         fun start_preload () =
@@ -862,10 +868,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                               (SOME path, SOME settled, SOME cone, SOME {hints, ...}) =>
                                 (* An empty base list is the probe's fallback, not the toolchain's. *)
                                 if not disk_manifest andalso Binarymap.numItems (hints ()) = 0 andalso
-                                   not (null (!base_loaded)) andalso
-                                   (Actions.test_pause "HOLBUILD_TEST_CONE_WRITE_PAUSE";
-                                    Run.write_cone_record cache path settled cone)
-                                then phases := ("conewrite", 1) :: !phases else ()
+                                   not (null (!base_loaded))
+                                then
+                                  (Actions.test_pause "HOLBUILD_TEST_CONE_WRITE_PAUSE";
+                                   phases := (if Run.write_cone_record cache path settled cone then "conewrite"
+                                              else "coneskip", 1) :: !phases)
+                                else ()
                             | _ => ()
                       in
                         (cutoff, if disk_manifest then NONE
@@ -2082,7 +2090,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
          " modules_ms=" ^ LargeInt.toString ms ^
          " modules_installed=" ^ Int.toString installed ^ "/" ^ Int.toString missing ^
          " modules_probed=" ^ Int.toString probed ^ " modules_fetched=" ^ Int.toString fetched ^
-         " modules_published=" ^ Int.toString published ^ trace ^ "\n")
+         " modules_published=" ^ Int.toString published ^
+         " manifestbumps=" ^ Int.toString (!HolbuildCache.manifest_bumps) ^ trace ^ "\n")
   in
     case failure of
         NONE => 0

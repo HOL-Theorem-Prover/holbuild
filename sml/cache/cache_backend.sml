@@ -84,6 +84,8 @@ sig
   (* Runs a manifest replacement, drop or eviction under that lock, the
      generation changed first. *)
   val with_manifest_mutation : t -> (unit -> 'a) -> 'a
+  (* The generation bumps this process made. *)
+  val manifest_bumps : int ref
   val touch_action : t -> string -> unit
   val with_action_publish_lock : t -> string -> (unit -> 'a) -> (unit -> 'a) -> 'a
   (* Waits for a concurrent publisher before running the callback. *)

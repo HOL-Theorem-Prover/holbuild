@@ -570,6 +570,41 @@ Proof
   ACCEPT_TAC TRUTH >> FAIL_TAC "should be skipped over []"
 QED'
 
+if [[ "${HOLBUILD_TEST_REQUIRE_TACTIC_LEAF_SOURCE:-}" == 1 ]]; then
+  check_case succeeds lexical_leaf_bindings 'open BasicProvers;
+val map_every = Tactical.MAP_EVERY;
+fun MAP_EVERY _ _ = NO_TAC;
+fun sg _ = ACCEPT_TAC TRUTH;
+fun rename _ = ACCEPT_TAC TRUTH;
+structure bossLib = struct end;
+
+Theorem source_map_every:
+  T
+Proof
+  map_every (fn _ => ALL_TAC) [(), ()] >>
+  map_every ACCEPT_TAC [TRUTH]
+QED
+
+Theorem source_map_first:
+  T
+Proof
+  MAP_FIRST ACCEPT_TAC [TRUTH]
+QED
+
+Theorem source_subgoal_and_rename:
+  T /\ T
+Proof
+  CONJ_TAC >- ((sg `F`)) >> ((rename [`F`]))
+QED
+
+Theorem source_suffices_by:
+  T
+Proof
+  `T` suffices_by simp[] >> ACCEPT_TAC TRUTH
+QED
+'
+fi
+
 check_case fails parser_recovery_compat 'Theorem parser_recovery:
   T
 Proof
