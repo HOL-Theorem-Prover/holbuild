@@ -202,15 +202,15 @@ fun export_file_hash seed =
        (f () before Mutex.unlock mutex)
        handle e => (Mutex.unlock mutex; raise e))
     fun hash path =
-      case HolbuildStatCache.stat_ident path of
-          NONE => HolbuildHash.file_sha256 path
+      case HolbuildStatCache.regular_ident path of
+          NONE => raise Base.Error ("not a regular file: " ^ path)
         | SOME ident =>
             let
               val cached = locked (fn () => Redblackmap.peek (!hashes, path))
               fun compute () =
                 let val digest = HolbuildHash.file_sha256 path
                 in
-                  case HolbuildStatCache.stat_ident path of
+                  case HolbuildStatCache.regular_ident path of
                       SOME final_ident =>
                         if not (HolbuildStatCache.same_ident (ident, final_ident)) then
                           raise Base.Error ("file changed while exporting: " ^ path)
@@ -773,7 +773,7 @@ fun action_spec_flags (options : ProofSetup.build_options) project plan named_ta
 fun checkout_action (plan_record : HolbuildPlanRecord.t) options tc project plan keys toolchain_key node : exported_spec =
   let
     val root = Base.project_artifact_root project
-    val action_toolchain_key = HolbuildToolchain.action_toolchain_key tc (fn _ => toolchain_key)
+    val action_toolchain_key = #action_toolchain_key plan_record
     val context = {root = root, plan = plan, keys = keys, action_toolchain_key = action_toolchain_key,
                    runtime = ProofSetup.runtime_identity (), toolchain_line = spec_toolchain_line tc project}
     val action = TheoryActions.theory_action root plan keys toolchain_key "" node
