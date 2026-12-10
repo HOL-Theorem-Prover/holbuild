@@ -555,7 +555,7 @@ fun expected_modules installed_parents root tc {deps, loads} : module_expectatio
                 val parents =
                   case installed_parents (Base.in_root root b) of
                       SOME names => names
-                    | NONE => map #1 (Binarymap.listItems (Actions.parse_dat_parent_hashes (Actions.read_dat_header (Base.in_root root (b ^ ".dat")))))
+                    | NONE => map #1 (Binarymap.listItems (Actions.read_dat_parent_hashes (Base.in_root root (b ^ ".dat"))))
                 val (seen', order') = List.foldl visit (Binaryset.add (seen, name), order) parents
               in
                 (seen', (name, b) :: order')
@@ -610,7 +610,9 @@ fun cached_module_cone saved installed_parents root tc wanted () =
   in saved := SOME cone; cone end
 
 fun cone_module_names tc cone =
-  if store_lists_base_theories tc then SOME (map #1 (#expected (cone () : module_expectations))) else NONE
+  (if store_lists_base_theories tc then SOME (map #1 (#expected (cone () : module_expectations))) else NONE)
+  handle Actions.DatParentHeaderError msg =>
+    (Base.warn ("theory modules not counted: " ^ msg); NONE)
 
 fun inferred_heap_missing tc key dependency_identity cone_names text =
   if not (store_lists_base_theories tc) then NONE

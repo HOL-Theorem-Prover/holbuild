@@ -616,7 +616,7 @@ fun drop_stale_dep_copies revalidate remote (spec : spec_deps) wanted =
     List.exists (fn (_, dropped) => !dropped) checks
   end
 
-fun dat_records_parent path = records_parent (Actions.parse_dat_parent_hashes (Actions.read_dat_header path))
+fun dat_records_parent path = records_parent (Actions.read_dat_parent_hashes path)
 
 fun deps_by_parent_name (spec : spec_deps) =
   List.foldl
@@ -641,7 +641,7 @@ fun spec_parent_hashes_match known root (spec : spec_deps) data_path =
       (fn stem =>
           let val path = Base.in_root root (stem ^ ".dat")
           in case known path of SOME hash => SOME hash | NONE => Checkpoints.cached_file_hash dat_hashes path end)
-      (Binarymap.listItems (Actions.parse_dat_parent_hashes (Actions.read_dat_header data_path)))
+      (Binarymap.listItems (Actions.read_dat_parent_hashes data_path))
   end
 
 (* The time each step of a hydrate took, summed over repeats; exec-action
@@ -861,12 +861,15 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
           [sig_hash, HolbuildHash.string_sha256 sml_text,
            HolbuildHash.string_sha256 (Base.manifest_text [path ^ ".sig"]),
            HolbuildHash.string_sha256 (Base.manifest_text (uo_lines path metadata))]
+        val dat_parents = Binarymap.listItems (Actions.read_dat_parent_hashes (path ^ ".dat"))
+          handle Actions.DatParentHeaderError msg =>
+            (ignore (Cache.drop_cache_manifest_if_unchanged (Cache.cache_root ()) key source_text);
+             raise ActionFailed (InputMissing ["theory " ^ key], "dependency " ^ target ^ ": " ^ msg))
       in
         Resident.put resident path
           (Resident.Theory {target = target, key = key, source = HolbuildHash.string_sha256 source_text,
                             parents = parents, mldeps = mldeps, dat_hash = Checkpoints.written_dat_hash (path ^ ".dat") sml_text,
-                            dat_parents = Binarymap.listItems (Actions.parse_dat_parent_hashes (Actions.read_dat_header (path ^ ".dat"))),
-                            hashes = hashes})
+                            dat_parents = dat_parents, hashes = hashes})
       end
     fun restorable f (dep as {target, key, ...}) =
       HolbuildRemoteCache.required (fn () => f dep)
@@ -1201,6 +1204,7 @@ fun action_already_done known remote root (spec : action_spec) =
           extra_outputs = SOME (#extra_outputs spec), requested_timeout = #tactic_timeout spec};
        SOME (spec_parent_hashes_match known root (theory_spec_deps spec) (Base.in_root root data_path)))
       handle e as HolbuildRemoteCache.Unavailable _ => raise e
+           | Actions.DatParentHeaderError msg => (Cache.cache_trace ("cache miss: " ^ #logical spec ^ " (" ^ msg ^ ")"); NONE)
            | _ => NONE
     (* The remote cache may hold a copy its origin has since replaced, which
        the local one matches: on a parent misfit, ask it to check. *)
@@ -1253,6 +1257,7 @@ fun resident_misfits_parents remote root (spec : action_spec) resident =
       | NONE => false
   end
   handle e as HolbuildRemoteCache.Unavailable _ => raise e
+       | e as Actions.DatParentHeaderError _ => raise e
        | _ => false
 
 (* Whether the remote's entry for the action differs from the worker's, MINE,
@@ -1344,9 +1349,17 @@ fun publish_action_entry remote root (spec : action_spec) =
                                 ("could not replace remote cache entry " ^ key ^ ", whose blobs the cache lost")
                             else SOME text
                         | NONE => NONE)
-                   else if resident_misfits_parents remote root spec resident then
-                     replace "its recorded parents differ from the cache's"
-                   else SOME resident
+                   else
+                     ((if resident_misfits_parents remote root spec resident then
+                         replace "its recorded parents differ from the cache's"
+                       else SOME resident)
+                      handle Actions.DatParentHeaderError msg =>
+                        (Base.warn ("replacing remote cache entry " ^ key ^ ": " ^ msg);
+                         HolbuildRemoteCache.revalidating (fn () =>
+                           (HolbuildRemoteCache.repair_action_replicas remote
+                              {key = key, text = manifest, attempts = Cache.remote_theory_publish_attempts,
+                               should_replace = fn text => text = resident};
+                            HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key)))))
                  end
              | NONE => NONE)
           {key = key, text = manifest}

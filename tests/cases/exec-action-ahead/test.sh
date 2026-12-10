@@ -310,6 +310,21 @@ grep -qE '^phase-ms=(.*,)?hydrate:[0-9]+,' "$tmpdir/reuse.result" || {
 repeated=$(exec_action_phases reuse | cut -d: -f1 | sort | uniq -d)
 [[ -z "$repeated" ]] || { echo "phase-ms repeats $repeated:" >&2; cat "$tmpdir/reuse.result" >&2; exit 1; }
 
+# A final parent arriving with an unreadable header abandons the ahead run.
+mv "$tmpdir/remote/ac/$ac_A" "$tmpdir/ac-A"
+mv "$tmpdir/remote/ac/$ac_B" "$tmpdir/ac-B"
+worker_start bad-header "$spec_B" --ahead-parent "$key_A:$spec_A"
+await_marker bad-header waiting-ATheory
+truncate_cached_theory_header "$tmpdir/worker-a" "$key_A"
+python3 "$SCRIPT_DIR/../../fixtures/remote_cache_entry.py" \
+  "$tmpdir/worker-a" "$key_A" "$tmpdir/remote/cas" "$tmpdir/ac-A-truncated"
+mv "$tmpdir/ac-A-truncated" "$tmpdir/remote/ac/$ac_A"
+worker_wait bad-header
+expect bad-header 3 "failure=ahead-abandoned"
+require_grep 'invalid theory parent header' "$tmpdir/bad-header.log"
+mv "$tmpdir/ac-A" "$tmpdir/remote/ac/$ac_A"
+mv "$tmpdir/ac-B" "$tmpdir/remote/ac/$ac_B"
+
 # A parent published by the time the run starts is no reason to load ahead.
 run_exec_action_in_worker_dir late "$spec_C" --ahead-parent "$key_B:$spec_B"
 expect late 0 "status=built"

@@ -866,8 +866,8 @@ fun action_metadata cache key text =
     metadata_text text known_blobs
   end
 
-(* Repair only resident entries the caller identifies as weaker compatible
-   copies. Optional replica maintenance must not trip the primary's breaker. *)
+(* Reread each replica before replacing it. Optional replica maintenance
+   must not trip the primary's breaker. *)
 fun repair_action_replicas cache {key, text, attempts, should_replace} =
   if tripped () then ()
   else
@@ -875,17 +875,18 @@ fun repair_action_replicas cache {key, text, attempts, should_replace} =
       val download = temp_path "action-repair-get"
       val upload = temp_path "action-repair-put"
       fun cleanup () = (File.remove_file download; File.remove_file upload)
+      val get = action_get ()
       fun repair url =
         let
           fun warning detail =
             warn_restore_once ("could not reconcile cache replica " ^ redact_userinfo url ^ ": " ^ detail)
           fun request method path call = traced method url path call
           fun loop remaining =
-            case request "GET" download (fn () => get_status {url = url, dst = download, timeout = stall_timeout_seconds}) of
+            case request "GET" download (fn () => get {url = url, dst = download, timeout = stall_timeout_seconds}) of
                 HolbuildHttp.Response 404 => ()
               | HolbuildHttp.Response 200 =>
                   if not (should_replace (#manifest (metadata_manifest (File.read_text download)))) then ()
-                  else if remaining = 0 then warning "weaker timeout contract remains after repair"
+                  else if remaining = 0 then warning "entry still needs repair"
                   else
                     (case request "PUT" upload (fn () => put_status [] {url = url, src = upload}) of
                          HolbuildHttp.Response code =>

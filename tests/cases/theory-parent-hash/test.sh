@@ -13,7 +13,7 @@ cleanup() {
     kill "$server_pid" 2>/dev/null || true
     wait "$server_pid" 2>/dev/null || true
   fi
-  rm -rf "$tmpdir"
+  cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
@@ -33,33 +33,27 @@ fun assert message condition = if condition then () else fail message
 
 val hash_a = "0123456789abcdef0123456789abcdef01234567"
 val hash_b = "abcdef0123456789abcdef0123456789abcdef01"
-val hash_dup_first = "1111111111111111111111111111111111111111"
-val hash_dup_second = "2222222222222222222222222222222222222222"
-val invalid_hash = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
-
-val crafted_dat =
-  String.concat
-    ["noise before ",
-     "(\"A\" . \"", hash_a, "\") ",
-     "(\"B\"\n\t.\r \"", hash_b, "\") ",
-     "(\"Bad\" . \"", invalid_hash, "\") ",
-     "(\"Short\" . \"123\") ",
-     "(\"Dup\" . \"", hash_dup_first, "\") ",
-     "(\"Dup\" . \"", hash_dup_second, "\") ",
-     "noise after"]
-
-val hashes = HolbuildBuildExecTheoryActions.parse_dat_parent_hashes crafted_dat
-fun recorded name = Binarymap.peek (hashes, name)
-
-val _ = assert "A hash was not parsed" (recorded "A" = SOME hash_a)
-val _ = assert "B hash with whitespace was not parsed" (recorded "B" = SOME hash_b)
-val _ = assert "invalid hash should be skipped" (recorded "Bad" = NONE)
-val _ = assert "short hash should be skipped" (recorded "Short" = NONE)
-val _ = assert "duplicate parent should keep first occurrence" (recorded "Dup" = SOME hash_dup_first)
-val _ = assert "unexpected parser map size" (Binarymap.numItems hashes = 3)
-
 val cache = valOf (OS.Process.getEnv "HOLBUILD_CACHE")
 val ready = valOf (OS.Process.getEnv "HOLBUILD_TEST_LOCK_READY")
+val dat = ready ^ ".dat"
+fun read text =
+  (HolbuildBuildExecBase.write_text dat text;
+   HolbuildBuildExecTheoryActions.read_dat_parent_hashes dat)
+fun rejects text =
+  (ignore (read text); false)
+  handle HolbuildBuildExecTheoryActions.DatParentHeaderError _ => true
+fun header parents = "(theory (\"Child\" " ^ parents ^ ") (core-data\n"
+val a = "(\"A\" . \"" ^ hash_a ^ "\")"
+val b = "(\"B\"\n\t.\r \"" ^ hash_b ^ "\")"
+val hashes = read (header ("(\"min\" . \"\") ; bootstrap\n" ^ b ^ a))
+val _ = assert "parent hashes with trivia were not read"
+  (Binarymap.listItems hashes = [("A", hash_a), ("B", hash_b)])
+val _ = assert "unexpectedly accepted an invalid parent header"
+  (List.all rejects
+    [header ("(\"min\" . \"" ^ hash_a ^ "\")"), header "(\"A\" . \"123\")",
+     header (a ^ a), "(theory (\"Child\"" ^ a ^ ") (core-data",
+     "noise before " ^ header a])
+
 val key = String.implode (List.tabulate (64, fn _ => #"a"))
 val _ = HolbuildBuildExecBase.write_text ready "ready"
 val _ = assert "busy publisher left the rejected manifest behind"
@@ -344,6 +338,20 @@ event = [event for event in events if event.get("event") == "build_finished"][-1
 if event.get("built") != 0 or event.get("from_cache") != 1 or event.get("unchanged") != 1:
     raise SystemExit(f"ordering-only dependency prevented a cache restore: {event}")
 PY
+
+# Check-only must execute the proof and leave the malformed cache entry alone.
+# A regular restore must rebuild it as a plain miss, then restore the replacement.
+ordering_key=$(sed -n 's/^input_key=//p' "$ordering_metadata")
+rm "$ordering_project/.holbuild/obj/src/BTheory.dat"
+truncate_cached_theory_header "$HOLBUILD_CACHE" "$ordering_key"
+(cd "$ordering_project" && "$HOLBUILD_BIN" build --check-only BTheory) > "$tmpdir/bad-check.log" 2>&1
+require_grep 'BTheory built' "$tmpdir/bad-check.log"
+(cd "$ordering_project" && HOLBUILD_CACHE_TRACE=1 "$HOLBUILD_BIN" build BTheory) > "$tmpdir/bad-restore.log" 2>&1
+require_grep 'cache miss: BTheory .*invalid theory parent header' "$tmpdir/bad-restore.log"
+require_grep 'BTheory built' "$tmpdir/bad-restore.log"
+rm "$ordering_project/.holbuild/obj/src/BTheory.dat"
+(cd "$ordering_project" && "$HOLBUILD_BIN" build BTheory) > "$tmpdir/repaired-restore.log" 2>&1
+require_grep 'BTheory restored from cache' "$tmpdir/repaired-restore.log"
 
 # A child's key names its parents' keys, not their outputs, so a parent whose
 # build is not reproducible meets the child's cache entry with a different

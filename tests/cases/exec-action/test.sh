@@ -349,6 +349,29 @@ for hash in $entry_blobs; do
   fi
 done
 
+# A truncated remote header is an input miss for its children. The owner
+# rebuilds and replaces the bad entry so a second worker gets a cache hit.
+truncate_cached_theory_header "$tmpdir/worker-again" "$key_a"
+python3 "$SCRIPT_DIR/../../fixtures/remote_cache_entry.py" \
+  "$tmpdir/worker-again" "$key_a" "$remote_root/cas" "$remote_root/ac/$ac_a"
+cp "$remote_root/ac/$ac_a" "$tmpdir/bad-entry"
+worker bad-parent "$spec_b"
+expect bad-parent 3 "failure=input-missing" "missing=theory $key_a"
+require_grep 'invalid theory parent header' "$tmpdir/bad-parent.result"
+worker bad-resident "$spec_a"
+expect bad-resident 0 "status=built"
+require_grep 'replacing remote cache entry .*invalid theory parent header' "$tmpdir/bad-resident.log"
+worker repaired-resident "$spec_a"
+expect repaired-resident 0 "status=cached"
+
+# A stale copy of the truncated entry is not a reason to overwrite a valid one.
+cp "$tmpdir/bad-entry" "$control/ac-stale-$ac_a"
+: > "$request_log"
+worker stale-bad-resident "$spec_a"
+expect stale-bad-resident 0
+require_grep "^$ac_a$" "$control/no-cache-gets"
+require_no_grep "^PUT /ac/$ac_a$" "$request_log"
+
 # A worker that still holds an entry the remote lost publishes it again
 # before reporting it cached.
 rm "$remote_root/ac/$ac_a"
