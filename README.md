@@ -25,9 +25,9 @@ values, structures, signatures, or functors with that prefix.
 ### HOL revision compatibility
 
 The same holbuild executable supports the current HOL pin in `vendor/hol/REV`
-and the legacy compatibility floor recorded in `tests/HOL_LEGACY_TACTICS_REV`.
-CI covers those two revisions but does not guarantee compatibility with every
-intervening or future HOL commit.
+and the legacy compatibility floor recorded in `tests/HOL_LEGACY_TACTICS_REV`
+(`d456022724bd61e57303339e998313b6580c592d`). CI covers those two revisions;
+this is not a guarantee for every intervening or future HOL commit.
 Theory-module loading is also checked against the HOL revision in
 `tests/HOL_THEORY_MODULES_REV`, which includes the optional loader API; the
 main and legacy jobs continue checking `.dat`-loader compatibility.
