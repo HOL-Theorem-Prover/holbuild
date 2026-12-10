@@ -314,20 +314,24 @@ fun run_once mode tc cli_jobs prepared
                   HolbuildPlanRecord.Written => ()
                 | HolbuildPlanRecord.NotWritten reason => say ("plan record not written: " ^ reason)
           in
-            if generator_ran () then say "plan record not written: a generator ran"
-            else
-              (last_plan_record := built;
-               if record_mode = HolbuildPlanRecord.Off then ()
-               else if defer_write andalso (record_mode <> HolbuildPlanRecord.Check orelse !planning_ahead)
-               then pending_plan_write := write_now
-               else write_now ())
+            last_plan_record := built;
+            if record_mode = HolbuildPlanRecord.Off then ()
+            else if defer_write andalso (record_mode <> HolbuildPlanRecord.Check orelse !planning_ahead)
+            then pending_plan_write := write_now
+            else write_now ()
           end
         fun full {reason, record} =
           let
             val _ = say ("full (" ^ reason ^ ")")
             val members = HolbuildPlanRecord.member_kinds graph
-            val planned as ({index, targets, plan, toolchain_key, ...}, _, keys) =
-              with_options (prepare_plan (Project.prepare_source_index "build" resolution project))
+            fun prepare () = with_options (prepare_plan (Project.prepare_source_index "build" resolution project))
+            val initial = prepare ()
+            val (planned as ({index, targets, plan, toolchain_key, ...}, _, keys), unsettled) =
+              if probes_may_follow andalso generator_ran () then
+                let val runs = !HolbuildGenerators.runs
+                    val settled = prepare ()
+                in (settled, runs <> !HolbuildGenerators.runs) end
+              else (initial, generator_ran ())
             fun record_plan () =
               case stale_source_owner planned of
                   SOME owner =>
@@ -339,7 +343,10 @@ fun run_once mode tc cli_jobs prepared
                                   stamps = Binarymap.mkDict String.compare, index = index,
                                   targets = targets, toolchain_key = toolchain_key})
                     NONE plan (keys ())
-            val _ = if record then record_plan () else ()
+            val _ = if record then
+                      if unsettled then say "plan record not written: a generator ran"
+                      else record_plan ()
+                    else ()
           in
             planned
           end

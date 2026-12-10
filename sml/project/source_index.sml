@@ -913,11 +913,13 @@ fun is_path_target token =
 fun existing_full_path path =
   SOME (OS.FileSys.fullPath path) handle OS.SysErr _ => NONE
 
+fun path_target_candidates token =
+  if has_suffix ".sml" token orelse has_suffix ".sig" token then [token]
+  else [token, token ^ ".sml"]
+
 fun path_target_logical_name sources token =
   let
-    val candidates =
-      if has_suffix ".sml" token orelse has_suffix ".sig" token then [token]
-      else [token, token ^ ".sml"]
+    val candidates = path_target_candidates token
     val wanted = List.mapPartial existing_full_path candidates
     val wanted_files = map OS.Path.file candidates
     fun matches (source : source) =
