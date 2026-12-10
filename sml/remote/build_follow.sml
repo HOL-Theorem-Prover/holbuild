@@ -26,12 +26,13 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
     val misfit = ref false
     fun on_change (key, state, failure, log, detail) =
       (logs := List.filter (fn (k, _) => k <> key) (!logs);
-       proofs := List.filter (fn k => k <> key) (!proofs);
-       (case (state, failure) of
-            ("failed", SOME kind) => if is_proof_failure kind then proofs := key :: !proofs else ()
-          | _ => ());
        if state = "cancelled" then ()
-       else seen := (key, log) :: List.filter (fn (k, _) => k <> key) (!seen);
+       else
+         (proofs := List.filter (fn k => k <> key) (!proofs);
+          (case (state, failure) of
+               ("failed", SOME kind) => if is_proof_failure kind then proofs := key :: !proofs else ()
+             | _ => ());
+          seen := (key, log) :: List.filter (fn (k, _) => k <> key) (!seen));
        if state = "done" then (on_done key; logs := (key, log) :: !logs)
        else if state = "failed" then note_failure () else ();
        Option.app (fn text =>

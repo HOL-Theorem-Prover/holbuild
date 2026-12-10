@@ -473,6 +473,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            | e => log_failed (General.exnMessage e)
     fun upload_log () =
       if !HolbuildActionSandbox.child_completed then upload_log_from false (build_log ()) else NONE
+    fun log_failure_kind () =
+      if Option.isSome (!log_unavailable) then Inputs.UnavailableFailure else Inputs.PublishFailure
     (* On a marked action, a line after the handles, which the log's tail keeps,
        is bounded so it cannot push them out, and cannot start a handle or a
        block of its own. *)
@@ -1492,6 +1494,15 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
              (if Inputs.drop_stale_dep_copies false remote (Inputs.theory_spec_deps spec) (Inputs.dat_records_parent (Base.in_root root (#data_path (#outputs spec))))
               then raise Inputs.ActionFailed (Inputs.PublishFailure, "built against out-of-date local copies of its parents")
               else ();
+              (* A marked action's log holds the handles: uploaded before the
+                 entry is published, and the worker's own entry dropped when
+                 it fails, so that the retry runs the action. *)
+              (if #probe_points spec andalso not (Option.isSome (phase "log" upload_log))
+               then
+                 (ignore (Cache.drop_cache_manifest_if_unchanged (Cache.cache_root ()) (#input_key spec)
+                            (Inputs.local_entry_manifest (#input_key spec)));
+                  raise Inputs.ActionFailed (log_failure_kind (), "could not upload the required build log"))
+               else ());
               phase "publish" (fn () => Inputs.check_remote_publication remote root spec);
               Option.app (fn {pair_key, ...} => Run.publish_early_cutoff remote pair_key (#input_key spec)) cutoff));
            set_write_modules ());
@@ -1961,8 +1972,6 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         publish_tools_now ();
         record_share t0
       end
-    fun log_failure_kind () =
-      if Option.isSome (!log_unavailable) then Inputs.UnavailableFailure else Inputs.PublishFailure
     fun report_outcome status normal_failure =
       let
         val reported = Option.isSome (!early_result)

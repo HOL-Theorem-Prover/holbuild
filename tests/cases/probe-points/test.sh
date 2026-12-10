@@ -560,6 +560,22 @@ val _ = OS.Process.system ("echo junk >> " ^ $points_dir_sml ^ "/handles");
 val _ = export_theory();
 SML
 
+cat > "$project/src/LinkedScript.sml" <<SML
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Linked";
+
+Theorem linked_handles:
+  T
+Proof
+  cheat
+QED
+
+val _ = OS.Process.system
+  ("cd " ^ $points_dir_sml ^ " && mv handles handles.real && ln -s handles.real handles");
+
+val _ = export_theory();
+SML
+
 cat > "$project/src/DanglingScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Dangling";
@@ -1040,7 +1056,7 @@ grep -q 'not one the runtime could have written' "$tmpdir/t.log"
 require_no_grep '^holbuild probe-point' "$tmpdir/t.log"
 build "$tmpdir/renamed.log" --probes-may-follow RenamedTheory && { echo "expected a handle with another point name to fail the build" >&2; exit 1; }
 grep -q 'not one the runtime could have written' "$tmpdir/renamed.log"
-for case in Retheory:retheory Junk:junk Dangling:dangling BadPath:badpath EmptyPath:emptypath; do
+for case in Retheory:retheory Junk:junk Dangling:dangling Linked:linked BadPath:badpath EmptyPath:emptypath; do
   build "$tmpdir/${case#*:}.log" --probes-may-follow "${case%%:*}Theory" && { echo "expected ${case%%:*} to fail the build" >&2; exit 1; }
   grep -q 'could have written\|no handle\|not a regular file' "$tmpdir/${case#*:}.log"
   require_no_grep '^holbuild probe-point' "$tmpdir/${case#*:}.log"

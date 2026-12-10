@@ -283,6 +283,9 @@ fun stat_identity st =
              SysWord.toString (Posix.FileSys.inoToWord (Posix.FileSys.ST.ino st)))
   else NONE
 
+(* The device and inode of the regular file at PATH, none for a link or another entry. *)
+fun file_identity path = stat_identity (Posix.FileSys.lstat path) handle OS.SysErr _ => NONE
+
 (* PATH opened once, without waiting for a writer, and the device and inode of
    the opened file, which must be a regular file: a pipe or another file put
    at the path meanwhile is neither waited on nor read.  Raises Error with
@@ -314,7 +317,9 @@ fun read_probe_handles path =
             then raise Error ("the probe points of a theory are over the limit of " ^
                               Int.toString probe_handles_limit ^ " bytes of handles")
             else loop input (piece :: pieces) (total + size piece)
-    val (input, _) = open_regular path "the probe handles file is not a regular file"
+    val what = "the probe handles file is not a regular file"
+    val (input, opened) = open_regular path what
+    val () = if file_identity path = SOME opened then () else (TextIO.closeIn input; raise Error what)
   in
     loop input [] 0 before TextIO.closeIn input
     handle e => ((TextIO.closeIn input handle _ => ()); raise e)
@@ -472,7 +477,6 @@ fun echoed_log text =
 fun echoed_child_output text =
   if !show_probe_handles then neutralize_probe_lines text else text
 
-fun file_identity path = stat_identity (Posix.FileSys.lstat path) handle OS.SysErr _ => NONE
 
 (* The marked builds' logs, each with the identity of the file the host
    created for its child's output before the child started, which the
