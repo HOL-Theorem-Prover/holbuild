@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
+import asyncpg
 import httpx
 import pytest
 from pydantic import TypeAdapter
@@ -4731,6 +4732,74 @@ async def test_a_full_run_cap_skips_admission_and_candidate_scans(
 
     with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", before_execute):
         assert await asyncio.gather(*(claim(http) for _ in range(20))) == [None] * 20
+
+
+RUN_PRECHECK_PREFIX = "SELECT EXISTS (SELECT 1 FROM actions WHERE state = 'ready' AND class = 'run'"
+
+
+async def test_waiting_run_claims_share_a_negative_precheck_that_outlasts_its_ttl(
+    coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator.settings.claim_ranking_seconds = 0.5
+    loop = asyncio.get_running_loop()
+    wall = loop.time
+    reads = 0
+    monkeypatch.setattr(loop, "time", lambda: wall() + reads)
+
+    def finish_slow_read(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        nonlocal reads
+        if statement.startswith(RUN_PRECHECK_PREFIX):
+            reads += 1
+
+    with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", finish_slow_read):
+        assert await asyncio.gather(*(
+            coordinator.claim(["standard"], f"worker-{i}") for i in range(4)
+        )) == [None] * 4
+    assert reads == 1
+
+
+async def test_run_precheck_does_not_read_after_a_waiting_claims_host_fills(
+    http: httpx.AsyncClient, coordinator: Coordinator,
+) -> None:
+    tiers = ["standard"]
+    coordinator.settings.run_floor = 0
+    coordinator.report_host(make_host_report("home"))
+    coordinator.report_worker("home", "check", tiers, kind="check", host_workers=1)
+    held, queued, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    reads = polls = 0
+
+    async def hold_precheck(_driver_connection: asyncpg.Connection) -> None:
+        held.set()
+        await resume.wait()
+
+    def after_execute(conn, _cursor, statement: str, *_args: object) -> None:
+        nonlocal reads
+        if statement.startswith(RUN_PRECHECK_PREFIX):
+            reads += 1
+            if reads == 1:
+                conn.connection.dbapi_connection.run_async(hold_precheck)
+
+    async def disconnected() -> bool:
+        nonlocal polls
+        polls += 1
+        if polls == 2:
+            queued.set()
+        return False
+
+    with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", after_execute):
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            first = group.create_task(coordinator.claim(tiers, "first"))
+            await held.wait()
+            second = group.create_task(coordinator.claim(
+                ["high", "standard"], "second", host_id="home", disconnected=disconnected,
+            ))
+            await queued.wait()
+            await submit(http, ["fill"], probe="false")
+            assert await coordinator.claim(tiers, "filling", host_id="home") is not None
+            resume.set()
+            assert await first is None
+            assert await second is None
+    assert reads == 1
 
 
 async def test_zero_run_slots_pauses_runs_and_keeps_builds_claimable(

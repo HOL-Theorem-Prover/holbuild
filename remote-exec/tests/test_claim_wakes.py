@@ -380,21 +380,36 @@ async def test_successive_revocations_wake_ordinary_room_waiters(
     for name in ("run-first", "run-second"):
         await submit_as(http, name, name, action_class="run")
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
+    woken, resume = asyncio.Event(), asyncio.Event()
+    polls = 0
+
+    async def disconnected() -> bool:
+        nonlocal polls
+        polls += 1
+        if polls == 2:
+            woken.set()
+            await resume.wait()
+        return False
 
     async with asyncio.timeout(5), asyncio.TaskGroup() as group:
-        waiting = {
-            group.create_task(coordinator.claim(tiers, worker, 30, host_id="home"))
-            for worker in ("waiting-first", "waiting-second")
-        }
-        await wait_until(lambda: len(coordinator.claim_waiters) == len(waiting), 2)
+        first = group.create_task(coordinator.claim(tiers, "waiting-first", 30, disconnected, host_id="home"))
+        await wait_until(lambda: len(coordinator.claim_waiters) == 1, 2)
+        second = group.create_task(coordinator.claim(tiers, "waiting-second", 30, host_id="home"))
+        await wait_until(lambda: len(coordinator.claim_waiters) == 2, 2)
         await backdate_leases(coordinator.engine, "first")
         assert await coordinator.cancel(batches["first"]) == "cancelled"
-        done, pending = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
-        assert len(done) == 1
+        await woken.wait()
+        coordinator.report_host(make_host_report("home"))
+        coordinator.report_worker("home", "check", tiers, kind="check", host_workers=2)
+        assert len(coordinator.claim_waiters) == 1
+        resume.set()
+        first_claim = await first
+        assert first_claim is not None
         await backdate_leases(coordinator.engine, "second")
         assert await coordinator.cancel(batches["second"]) == "cancelled"
-        claims = [task.result() for task in done] + await asyncio.gather(*pending)
-        assert {claim.theory for claim in claims if claim is not None} == {"pkg:run-first", "pkg:run-second"}
+        second_claim = await second
+        assert second_claim is not None
+        assert {first_claim.theory, second_claim.theory} == {"pkg:run-first", "pkg:run-second"}
 
 
 @pytest.mark.parametrize("ahead", [False, True])

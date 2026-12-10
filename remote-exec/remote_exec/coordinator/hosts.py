@@ -299,10 +299,14 @@ class HostTracker:
         return {host for host, base in self.host_bases.items() if counts[host] >= base}
 
     def has_room(self, host: str, kind: WorkerKind, now: datetime) -> bool:
+        return self.free_room(host, kind, now) != 0
+
+    def free_room(self, host: str, kind: WorkerKind, now: datetime) -> int | None:
+        """Return None for a host without a room limit."""
         limit = self._room_limit(host, kind)
-        return limit is None or sum(
-            lease.host == host for lease in self._active_children(now, include_pending=True)
-        ) < limit
+        return None if limit is None else max(
+            0, limit - sum(lease.host == host for lease in self._active_children(now, include_pending=True)),
+        )
 
     def admit(
         self, token: UUID, grant: HostLease, now: datetime,

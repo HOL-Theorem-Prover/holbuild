@@ -2873,8 +2873,9 @@ async def test_drain_during_claim_leaves_recheck_available_to_sibling(
     assert sibling is not None and sibling.theory == "pkg:repeat"
 
 
+@pytest.mark.parametrize("with_replacement", [False, True])
 async def test_claim_uses_a_new_ranking_if_checkout_waited_through_a_release(
-    http: httpx.AsyncClient, coordinator: Coordinator,
+    http: httpx.AsyncClient, coordinator: Coordinator, with_replacement: bool,
 ) -> None:
     coordinator.settings.claim_ranking_seconds = 3600
     await submit(http, ["normal"])
@@ -2883,6 +2884,10 @@ async def test_claim_uses_a_new_ranking_if_checkout_waited_through_a_release(
 
     async def release_priority(_driver_connection: asyncpg.Connection) -> None:
         await submit(http, ["urgent"], priority=1)
+        if with_replacement:
+            assert await coordinator.claim(
+                ["standard"], "ranking-reader", disconnected=AsyncMock(return_value=True),
+            ) is None
 
     def at_checkout(connection: sa.engine.AdaptedConnection, *_args: object) -> None:
         nonlocal released

@@ -364,7 +364,7 @@ class Coordinator:
         # within a host); see claim.
         self.made_ready = 0
         self.ordinary_ready: Counter[str] = Counter()
-        self.waiting_for_room: set[str] = set()
+        self.waiting_for_room: dict[str, int] = {}  # free slots already announced to ordinary waiters
         self.check_ready: Counter[str] = Counter()
         self.claim_waiters: list[ClaimWaiter] = []
         self.claiming: Counter[tuple[str, str]] = Counter()  # the claims under way, by host and worker
@@ -746,7 +746,7 @@ class Coordinator:
         if host is None or self.hosts.has_room(host, kind, now):
             return True
         if kind == "ordinary":
-            self.waiting_for_room.add(host)
+            self.waiting_for_room[host] = 0
         return False
 
     def _claim_eligibility(
@@ -999,15 +999,19 @@ class Coordinator:
         )
         params = {"tiers": tiers, "classes": ["run"], "run_slots": slots}
         key = (tuple(tiers), slots)
+        loop = asyncio.get_running_loop()
         async with self.run_precheck:
-            now = asyncio.get_running_loop().time()
-            if (found := self.no_runs.get(key)) is not None and now - found < self.settings.claim_ranking_seconds:
+            if (found := self.no_runs.get(key)) is not None and loop.time() - found < self.settings.claim_ranking_seconds:
+                return None, False
+            if disconnected is not None and await disconnected():
+                return None, False
+            if not self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
                 return None, False
             changed = self.runs_changed
             async with self.engine.connect() as conn:
                 if not await conn.scalar(available, params):
                     if changed == self.runs_changed:
-                        self.no_runs[key] = now
+                        self.no_runs[key] = loop.time()
                     return None, False
         # Only one connection per process may wait for cross-replica run admission. Builds bypass this gate.
         async with self.run_admission:
@@ -1082,9 +1086,12 @@ class Coordinator:
             )
             if not admission.allowed:
                 if ctx.kind == "ordinary":
-                    self.waiting_for_room.add(reading.host)
+                    self.waiting_for_room[reading.host] = 0
                 return None
             room = admission.observation
+            announced = self.waiting_for_room.get(reading.host, 0)
+            if announced > 0 and (vacant := self.hosts.free_room(reading.host, "ordinary", now)) is not None:
+                self.waiting_for_room[reading.host] = min(announced, vacant)
         if ctx.observation is not None:
             ctx.observation.token = token
             ctx.observation.held_check = (
@@ -2276,7 +2283,7 @@ class Coordinator:
     def _waiter_available(self, waiter: ClaimWaiter, full: set[str]) -> bool:
         host = waiter.rank.host_id
         if host in full:
-            self.waiting_for_room.add(host)
+            self.waiting_for_room[host] = 0
             return False
         return self.hosts.quarantine(host, self.clock, kind=waiter.kind) is None
 
@@ -2371,28 +2378,31 @@ class Coordinator:
             self._wake_claim(row.tier, batch_id=batch_id, theory=theory, ready=ready)
 
     def _wake_freed_room(self, host: str | None) -> None:
-        if (
-            host is None or host not in self.waiting_for_room
-            or not self.hosts.has_room(host, "ordinary", self.clock())
-            or self.hosts.quarantine(host, self.clock) is not None
-        ):
+        if host is None or host not in self.waiting_for_room:
             return
-        self.waiting_for_room.remove(host)
+        announced = self.waiting_for_room[host]
+        vacant = self.hosts.free_room(host, "ordinary", self.clock())
+        if vacant is not None and vacant <= announced:
+            self.waiting_for_room[host] = vacant
+            return
+        if self.hosts.quarantine(host, self.clock) is not None:
+            return
+        del self.waiting_for_room[host]
         self.ordinary_ready[host] += 1
-        repolled: set[tuple[tuple[str, ...], bool]] = set()
+        repolled: Counter[tuple[tuple[str, ...], bool]] = Counter()
         for waiter in self.claim_waiters[:]:
             if (
                 waiter.kind != "ordinary" or waiter.rank.host_id != host or waiter.wake.done()
             ):
                 continue
             profile = (tuple(waiter.tiers), waiter.ahead)
-            if profile in repolled:
-                self.waiting_for_room.add(host)
+            if vacant is not None and repolled[profile] >= vacant - announced:
+                self.waiting_for_room[host] = vacant
                 continue
             # Recheck all the worker's tiers without giving it a build wake's priority.
             waiter.wake.set_result(None)
             self.claim_waiters.remove(waiter)
-            repolled.add(profile)
+            repolled[profile] += 1
 
     def _forget_ranked_check(self, key: tuple[UUID, str]) -> None:
         batch_id, input_key = key
@@ -3580,7 +3590,7 @@ class Coordinator:
         if forgotten:
             for host in self.check_ready.keys() - self.hosts.check_workers.keys():
                 del self.check_ready[host]
-            for host in self.waiting_for_room - self.hosts.host_bases.keys():
+            for host in self.waiting_for_room.keys() - self.hosts.host_bases.keys():
                 self._wake_freed_room(host)
             for host in self.ordinary_ready.keys() - self.hosts.host_bases.keys() - self.hosts.workers.keys():
                 del self.ordinary_ready[host]
