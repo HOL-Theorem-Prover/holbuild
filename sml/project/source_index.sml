@@ -733,8 +733,7 @@ fun sources_of ({sources, ...} : discovery) = sources
 fun existing_object_dirs (index : t) =
   let
     fun add_source (source, dirs) =
-      List.foldl (fn (path, acc) => Redblackset.add (acc, dirname path))
-        dirs (#objects (#artifacts source))
+      Redblackset.addList (dirs, map dirname (#objects (#artifacts source)))
     val dirs = List.foldl add_source (Redblackset.empty String.compare) index
   in
     List.filter HolbuildFileUtil.is_dir (Redblackset.listItems dirs)

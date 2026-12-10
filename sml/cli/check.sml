@@ -215,16 +215,14 @@ fun with_check_targets tc cli_jobs build_mode theories inspect =
     val project = HolbuildToolchain.time_phase "project.discover" Project.load
     val {index, ...} = Project.prepare_source_index "check" (Project.resolution_for_toolchain tc) project
     val logical_names = map (#logical_name o HolbuildCliExecutionPlan.find_theory_source "check" index) theories
-    val targets = HolbuildBuildPlan.unique_strings logical_names
-    val _ = Build.prebuild build_mode tc cli_jobs (BuildOptions.prebuild_request {for_check = true} targets)
-    fun rediscover () = HolbuildToolchain.time_phase "check.project.rediscover" Project.load
-    val project = rediscover ()
+    fun prebuild_and_rediscover targets =
+      (Build.prebuild build_mode tc cli_jobs (BuildOptions.prebuild_request {for_check = true} targets);
+       HolbuildToolchain.time_phase "check.project.rediscover" Project.load)
+    val project = prebuild_and_rediscover (HolbuildBuildPlan.unique_strings logical_names)
     val project =
       case #run_loads project of
           [] => project
-        | loads =>
-            (Build.prebuild build_mode tc cli_jobs (BuildOptions.prebuild_request {for_check = true} loads);
-             rediscover ())
+        | loads => prebuild_and_rediscover loads
     val {index, components} = Project.prepare_source_index "check" (Project.resolution_for_toolchain tc) project
   in
     inspect {project = project, index = index, components = components,
@@ -247,7 +245,7 @@ fun run_check_script tc cli_jobs build_mode theories make_script =
     fun load path = "use " ^ HolbuildToolchain.sml_string (OS.Path.concat (root, path)) ^ ";\n"
     val hash_runtime = String.concat (map load ["sml/spawn.sml", "sml/temp_path.sml", "sml/hash.sml"])
     val _ = HolbuildFileUtil.write_text script_path (hash_runtime ^ make_script context sources)
-    fun cleanup () = OS.FileSys.remove script_path handle OS.SysErr _ => ()
+    fun cleanup () = HolbuildFileUtil.remove_file script_path
     val status =
       HolbuildCliSession.run_check tc project {index = index, components = components} from script_path
       handle e => (cleanup (); raise e)

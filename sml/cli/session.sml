@@ -66,12 +66,12 @@ fun resolve_from_theory tc {index, components} theory =
                           raise Error ("--from " ^ theory ^ ": " ^ HolbuildBuildPlan.unknown_target_message unknown)
     val node = from_theory_node plan target
   in
-    {index = index, components = components, plan = plan, node = node}
+    {plan = plan, node = node}
   end
 
-fun from_theory_state tc project prepared theory =
+fun from_theory_state tc project (prepared as {index, components}) theory =
   let
-    val {index, components, plan, node} = resolve_from_theory tc prepared theory
+    val {plan, node} = resolve_from_theory tc prepared theory
     val keys = Build.default_build_input_keys tc project index components plan
   in
     LocalBuild.run_from_state tc project plan keys node
