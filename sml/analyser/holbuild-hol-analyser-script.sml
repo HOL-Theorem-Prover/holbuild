@@ -29,6 +29,10 @@ fun load_poly_hol_context () =
   end;
 
 load_poly_hol_context ();
+val _ =
+  if List.exists (fn name => name = "ProofStepPlan") (Meta.loaded ()) orelse
+     Option.isSome (Meta.findMod "ProofStepPlan") then ()
+  else raise Fail "unsupported HOL revision: selected checkout lacks ProofStepPlan; update the HOL pin";
 Meta.quiet_load := true;
 
 fun quiet_holsource_use raw_file =
@@ -47,6 +51,7 @@ fun quiet_holsource_use raw_file =
   end;
 
 Meta.loadPlan quiet_holsource_use "TacticParse";
+Meta.loadPlan quiet_holsource_use "ProofStepPlan";
 
 use_hol("tools/Holmake/deps/Holdep_tokens.sig");
 use_hol("tools/Holmake/deps/Holdep_tokens.sml");
@@ -59,19 +64,7 @@ use_root "sml/spawn.sml";
 use_root "sml/temp_path.sml";
 use_root "sml/hash.sml";
 use_root "sml/proof_ir_types.sml";
-use_root "sml/proof_ir.sml";
 
-(* ProofStepPlan is an upstream extension under development.  Load the shared
-   adapter when the selected project HOL provides it, while retaining the old
-   planner for earlier HOL revisions. *)
-val have_shared_proof_step_plan =
-  ((Meta.loadPlan quiet_holsource_use "ProofStepPlan"; true)
-   handle _ => false);
-val _ =
-  if OS.Process.getEnv "HOLBUILD_REQUIRE_SHARED_PROOF_STEP_PLAN" = SOME "1" andalso
-     not have_shared_proof_step_plan then
-    raise Fail "selected HOL does not provide ProofStepPlan"
-  else ();
 (* As with the tactic ABI boundary, inspect the installed signature rather
    than ordering revisions or emitting errors from an ill-typed probe.  Strip
    whitespace so harmless signature formatting changes do not affect selection.
@@ -87,14 +80,10 @@ fun parser_has_token_spans () =
   in
     HolbuildTacticParseCapabilities.has_token_spans text
   end;
-val _ =
-  if have_shared_proof_step_plan then
-    (use_src (if parser_has_token_spans () then
-                "tactic_parse_adapter_token_spans.sml"
-              else "tactic_parse_adapter_legacy.sml");
-     use_src "proof_step_plan_adapter_shared.sml")
-  else
-    use_src "proof_step_plan_adapter_legacy.sml";
+use_src (if parser_has_token_spans () then
+           "tactic_parse_adapter_token_spans.sml"
+         else "tactic_parse_adapter_legacy.sml");
+use_src "proof_step_plan_adapter_shared.sml";
 
 use_src "analysis_protocol.sml";
 use_src "dependency_extract.sml";

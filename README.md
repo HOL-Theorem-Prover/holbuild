@@ -24,20 +24,13 @@ values, structures, signatures, or functors with that prefix.
 
 ### HOL revision compatibility
 
-The same holbuild executable supports the current HOL pin in `vendor/hol/REV`
-and the legacy compatibility floor recorded in `tests/HOL_LEGACY_TACTICS_REV`
-(`e395eb6e69054ff6f7cef9d1107fd1a04dd5848f`). CI covers those two revisions;
-this is not a guarantee for every intervening or future HOL commit.
-Theory-module loading is also checked against the HOL revision in
-`tests/HOL_THEORY_MODULES_REV`, which includes the optional loader API; the
-main and legacy jobs continue checking `.dat`-loader compatibility.
+holbuild requires HOL with the `ProofStepPlan` API. CI tests the HOL revision
+in `vendor/hol/REV` with `.dat` loading and the revision in
+`tests/HOL_THEORY_MODULES_REV` with theory-module loading.
 
-Compatibility boundaries select implementations by the installed HOL API,
-not branch names or revision ordering. In particular, the analyser retains its
-legacy planner when `ProofStepPlan` is absent and supports both shared-parser
-constructor shapes, before and after HOL added combinator-token spans. Small
-adapter tests cover both shapes without adding a third HOL toolchain to CI.
-The new token annotations do not change existing proof-step labels or extents.
+The analyser selects a tactic parser adapter based on the installed
+`TacticParse` API. It supports the constructor shapes before and after HOL
+added combinator-token spans, with the same proof-step labels and extents.
 
 On HOL and Poly/ML versions supporting theory modules, holbuild
 automatically keeps each loaded theory's decoded data in a module under
@@ -3028,9 +3021,9 @@ A release is breaking if, compared with the latest published release:
 
 - the golden key dump (`tests/golden/key-dumps`) changed, so cache keys
   changed and consumers on the old release share no cache entries with it;
-- a commit in it carries a `Breaking-change:` trailer, which a pull request
-  that changes a default, a command-line option or the `holproject.toml`
-  schema in a way consumers must adapt to adds to one of its commits:
+- a commit in it carries a `Breaking-change:` trailer. Add one to a commit
+  when consumers must adapt to a change in defaults, command-line options,
+  the `holproject.toml` schema, or supported HOL revisions.
 
   ```text
   Breaking-change: export writes a full source capsule unless given --closure
