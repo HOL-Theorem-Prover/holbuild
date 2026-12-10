@@ -133,6 +133,19 @@ open(path, "w").write("\n".join(lines))
 PY
 }
 
+# require_one_coordinator_connection LINES: the coordinator requests logged
+# after line LINES are the fast path's warm-up, its submission and its
+# events, all on the connection the warm-up opened while the action's files
+# uploaded.
+require_one_coordinator_connection() {
+  tail -n +$(($1 + 1)) "$state/connections.log" | awk '
+    { port[NR] = $1; request[NR] = $2 " " $3 }
+    END { exit !(NR == 3 && request[1] == "GET /v1/batches" && request[2] ~ /^POST \/v1\/batches\?/ &&
+                 request[3] ~ /^GET \/v1\/batches\/[^\/]+\/events$/ && port[1] == port[2] && port[2] == port[3]) }' ||
+    { echo "the fast path's coordinator requests did not share one connection:" >&2
+      tail -n +$(($1 + 1)) "$state/connections.log" >&2; return 1; }
+}
+
 # The first check sends A and B, of which no record is written; the second
 # sends B alone and writes the record the third uses.
 write_b 0
@@ -157,14 +170,9 @@ write_b 2u
 requests_before=$(wc -l < "$state/requests.log")
 connections_before=$(wc -l < "$state/connections.log")
 HOLBUILD_TIMING_LOG="$tmpdir/fast.timing" check fast 0
-# The submission and its events reuse the coordinator connection opened
-# while the action's files uploaded.
-tail -n +$((connections_before + 1)) "$state/connections.log" | awk '
-  { port[NR] = $1; request[NR] = $2 " " $3 }
-  END { exit !(NR == 3 && request[1] == "GET /v1/batches" && request[2] ~ /^POST \/v1\/batches\?/ &&
-               request[3] ~ /^GET \/v1\/batches\/[^\/]+\/events$/ && port[1] == port[2] && port[2] == port[3]) }' ||
-  { echo "the fast path's coordinator requests did not share one connection:" >&2
-    tail -n +$((connections_before + 1)) "$state/connections.log" >&2; exit 1; }
+require_one_coordinator_connection "$connections_before"
+# The submission's wait for the warm-up is timed.
+require_grep "name=remote_exec.warm" "$tmpdir/fast.timing"
 # The changed outputs download once, while the logs restore.
 [[ $(awk '/^batch ran$/ { gets = 0 } /^GET \/ac\// { gets++ } END { print gets }' "$request_log") -eq 1 ]] ||
   { echo "the passed action's outputs were not looked up once:" >&2; cat "$request_log" >&2; exit 1; }
@@ -184,9 +192,11 @@ write_b 3u A 'FAIL_TAC "edit 3u"'
 mkfifo "$tmpdir/fail-plan-gate"
 cp "$project/.holbuild/command-sources" "$tmpdir/sources-before"
 requests_before=$(wc -l < "$state/requests.log")
+connections_before=$(wc -l < "$state/connections.log")
 HOLBUILD_TEST_RESUBMIT_PLAN_GATE=$tmpdir/fail-plan-gate \
   HOLBUILD_TIMING_LOG="$tmpdir/fast-fail.timing" check fast-fail 1 --json --no-probe
 require_submit_probes "$state/requests.log" "$requests_before" false
+require_one_coordinator_connection "$connections_before"
 # The edited script's hash is one line added to the planned sources' record.
 python3 - "$tmpdir/sources-before" "$project/.holbuild/command-sources" "$(sha256sum "$project/src/BScript.sml" | cut -d' ' -f1)" <<'PY'
 import sys

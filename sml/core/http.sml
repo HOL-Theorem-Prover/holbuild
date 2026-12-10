@@ -698,7 +698,7 @@ fun run_streaming easy key pending on_data =
 fun stream_once admission {url, headers, body, connect_timeout, max_time, on_data} =
   (HolbuildOffline.require_online "send an HTTP request";
    enter admission;
-   (let
+   ((let
       val handle_ as {easy, errors, no_ca_directory} = new_handle ()
       val key = Foreign.Memory.malloc 0w1
       val pending = ref []
@@ -740,7 +740,7 @@ fun stream_once admission {url, headers, body, connect_timeout, max_time, on_dat
       handle e => (release (); raise e)
     end
     before leave ())
-   handle e => (leave (); raise e))
+    handle e => (leave (); raise e)))
 
 fun stream admission args =
   stream_once admission args

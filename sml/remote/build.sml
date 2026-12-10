@@ -233,7 +233,8 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
     val warming =
       Option.map (fn _ => TheoryActions.start_in_background (fn () => HolbuildRemoteExec.warm url))
         (HolbuildResubmit.ready ())
-    fun warmed () = Option.app (fn {wait, ...} => ignore (wait ())) warming
+    fun warmed () =
+      Option.app (fn {wait, ...} => HolbuildToolchain.time_phase "remote_exec.warm" (fn () => ignore (wait ()))) warming
     val presubmitted =
       HolbuildResubmit.send
         {spec_dir = OS.Path.concat (HolbuildProject.artifact_root project, ".holbuild/action-specs"), jobs = jobs}
