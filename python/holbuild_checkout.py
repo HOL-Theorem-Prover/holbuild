@@ -235,6 +235,7 @@ class _Record:
     members: tuple[_Member, ...]
     watches: tuple[_Watch, ...]
     files: tuple[_File, ...]
+    inputs: tuple[_File, ...]
     input_dirs: tuple[_Directory, ...]
 
     @classmethod
@@ -246,24 +247,29 @@ class _Record:
         members: list[_Member] = []
         watches: list[_Watch] = []
         files: list[_File] = []
+        inputs: list[_File] = []
         input_dirs: list[_Directory] = []
         for line in lines[:-2]:
             match line[:1], line[1:].split("\x01"):
                 case "M", [member, kind] if kind in ("d", "f", "n"):
                     members.append(_Member(Path(member), kind))
                 case "D", [directory, stamp, racy, entries]:
+                    names = tuple(_items(entries))
+                    if any(len(name) < 2 or name[0] not in "dDfFl" for name in names):
+                        raise _Decline("watch entry")
                     watches.append(
                         _Watch(
                             Path(directory),
                             _Stamp.parse(stamp),
                             _racy(racy),
-                            tuple(_items(entries)),
+                            names,
                         )
                     )
-                case (("f" | "u"), [file, stamp, racy, digest]) if _DIGEST.fullmatch(
-                    digest
-                ):
-                    files.append(
+                case (kind, [file, stamp, racy, digest]) if kind in (
+                    "f",
+                    "u",
+                ) and _DIGEST.fullmatch(digest):
+                    (files if kind == "f" else inputs).append(
                         _File(Path(file), _Stamp.parse(stamp), _racy(racy), digest)
                     )
                 case "d", [directory, stamp, racy]:
@@ -289,8 +295,8 @@ class _Record:
             or path.name != f"{fingerprint}-{identity_hash}"
             or not all(_DIGEST.fullmatch(value) for value in (argv, env, deps_key))
             or single.keys() != set("FITSnapxzCN")
-            or not {Path(executable), Path(poly), Path(script)}
-            <= {file.path for file in files}
+            or Path(script) not in {file.path for file in files}
+            or not {Path(executable), Path(poly)} <= {file.path for file in inputs}
         ):
             raise _Decline("record identity")
         return cls(
@@ -309,6 +315,7 @@ class _Record:
             tuple(members),
             tuple(watches),
             tuple(files),
+            tuple(inputs),
             tuple(input_dirs),
         )
 
@@ -328,6 +335,7 @@ class _Record:
                 for directory in self.input_dirs
             )
             and all(file.matches() for file in self.files if file.path != script)
+            and all(file.matches() for file in self.inputs)
         )
 
 

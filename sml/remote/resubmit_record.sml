@@ -222,6 +222,8 @@ fun resolved_path path =
   OS.FileSys.fullPath path
   handle e as OS.SysErr (_, SOME code) => if code = Posix.Error.noent then "" else raise e
 
+fun absolute cwd path = if OS.Path.isAbsolute path then path else OS.Path.concat (cwd, path)
+
 fun capture project graph (tc : HolbuildToolchain.t) arguments : checkout =
   let
     val executable = HolbuildRuntimePaths.executable_path ()
@@ -257,9 +259,8 @@ fun capture project graph (tc : HolbuildToolchain.t) arguments : checkout =
       (executable :: poly :: HolbuildToolchain.hol tc :: HolbuildToolchain.base_state tc ::
        HolbuildHolSharedCache.theory_toolchain_for_holdir (#holdir tc) ::
        runtime @ existing @ !TheoryCache.scratch_input_files)
-    fun absolute path = if OS.Path.isAbsolute path then path else OS.Path.concat (cwd, path)
-    fun binding arg = let val path = absolute arg in (path, resolved_path path) end
-    val scratch = map (fn (arg, used) => (absolute arg, used)) (!TheoryCache.scratch_input_bindings)
+    fun binding arg = let val path = absolute cwd arg in (path, resolved_path path) end
+    val scratch = map (fn (arg, used) => (absolute cwd arg, used)) (!TheoryCache.scratch_input_bindings)
     val target_paths = List.concat (map SI.path_target_candidates (List.filter SI.is_path_target arguments))
     val bindings = map binding (HolbuildRuntimePaths.compile_source_root :: runtime_candidates @ target_paths) @ scratch
     val _ = List.app (fn (path, used) => if resolved_path path = used then () else changed path) scratch
@@ -318,7 +319,8 @@ fun write project argv (plan_record : PR.t) (checkout : checkout option) plan_si
             else ()
     val {hol, state, racy, ...} = #toolchain plan_record
     val scratch = !TheoryCache.scratch_input_files
-    val identity = identity argv {runtime = runtime, action_toolchain_key = action_toolchain_key}
+    val identity = identity argv {runtime = runtime, action_toolchain_key = action_toolchain_key} @
+      (case checkout of SOME {invocation, ...} => ["checkout-argv=" ^ #argv invocation] | NONE => [])
     val record =
       {fingerprint = #fingerprint plan_record,
        identity = identity, checkout = checkout,
@@ -333,13 +335,37 @@ fun write project argv (plan_record : PR.t) (checkout : checkout option) plan_si
     save project record
   end
 
-fun write_checkout project tc argv last_plan_record snapshot options plan keys toolchain_key =
+fun checkout_for_plan targets plan node (plan_record : PR.t) ({invocation, absent, files, bindings} : checkout) =
+  let
+    val source = BP.source_of node
+    val path = #source_path source
+    val real = resolved_path path
+    fun names_source target =
+      let
+        val candidates = SI.path_target_candidates target
+        fun agreed candidate =
+          List.exists (fn (old, resolved) => absolute (#cwd invocation) candidate = old andalso real = resolved) bindings
+      in List.exists (fn candidate => OS.Path.file candidate = OS.Path.file path) candidates andalso
+         List.exists agreed candidates end
+    val _ =
+      if real <> "" andalso List.all (fn (alias, resolved) => resolved_path alias = resolved) bindings andalso
+         List.all names_source (List.filter SI.is_path_target targets)
+      then () else raise PR.Unrecordable ("a checkout path changed before recording " ^ path)
+    val read_as_input = List.exists (fn (input, _) => input = path) (BP.input_hashes plan)
+    val inputs = if read_as_input then List.filter (fn {path = input, ...} => path = input) (#files plan_record)
+                 else []
+  in
+    {invocation = invocation, absent = absent,
+     files = inputs @ List.filter (fn {path = input, ...} => input <> path) files, bindings = bindings}
+  end
+
+fun write_checkout project tc argv targets last_plan_record snapshot options plan keys toolchain_key =
   case (last_plan_record, snapshot, BP.root_nodes plan) of
       (SOME plan_record, SOME snapshot, [node]) =>
         if not (RemoteClient.is_theory_node node) orelse Option.isSome (RemoteClient.excluded_reason plan node)
         then ()
         else recording (fn () =>
-          write project argv plan_record (SOME snapshot)
+          write project argv plan_record (SOME (checkout_for_plan targets plan node plan_record snapshot))
             {selected = length (BP.selected_nodes plan), universe = length (BP.universe_nodes plan)}
             {runtime = HolbuildBuildExecProofSetup.runtime_identity (),
              action_toolchain_key = HolbuildToolchain.action_toolchain_key tc (fn _ => toolchain_key)}
@@ -560,10 +586,8 @@ fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
                             else decline ("extra-input directory changed: " ^ path)
                | NONE => decline ("extra-input directory vanished: " ^ path))
           (#input_dirs record);
-        List.foldl
-          (fn ({path, stamp = recorded, racy, hash}, held) =>
-             if path = script then held
-             else
+        let
+          fun check_file ({path, stamp = recorded, racy, hash}, held) =
                case PR.stamp path of
                    NONE => decline ("file vanished: " ^ path)
                  | SOME st =>
@@ -571,8 +595,10 @@ fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
                      else if (HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)) = hash andalso
                              (case PR.stamp path of SOME after_hash => same_stamp (st, after_hash) | NONE => false)
                      then false
-                     else decline ("file changed: " ^ path))
-          true (#files record @ (case #checkout record of SOME {files, ...} => files | NONE => []))
+                     else decline ("file changed: " ^ path)
+          val kept_files = List.filter (fn {path, ...} => path <> script) (#files record)
+          val inputs = case #checkout record of SOME {files, ...} => files | NONE => []
+        in List.foldl check_file true (kept_files @ inputs) end
         before mark "cone"
       end
     (* A change in the cone is the reason given, as without the overlap. *)
