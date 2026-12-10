@@ -81,13 +81,14 @@ async def completed_read_race(url: str, freshness: str) -> None:
                 await asyncio.sleep(0)
             assert not callbacks_ran
             print("completed read observed before callbacks", flush=True)
-            return await coordinator._current_ranking(key, after=after)
+            return (await coordinator._current_ranking(key, after=after)).ranking
 
         later = asyncio.create_task(late())
         await asyncio.sleep(0)  # queue late before allowing the shared read to finish
         go.set()
         first, fresh = await asyncio.gather(early, later)
-        assert first is not fresh
+        assert first.ranking is not fresh
+        assert first.published == (freshness == "after")
         assert fresh.forgotten >= forgotten and fresh.at >= after
         assert calls == 2
         assert key not in coordinator.ranking_reads
@@ -137,7 +138,8 @@ async def test_cancelled_ranking_waiters_leave_read_shared_and_slot_cleared(
         monkeypatch.setattr(coordinator, "_rank", rank)
         await coordinator._current_ranking(key)
     else:
-        assert coordinator.rankings[key] is results[0]
+        assert results[0].published
+        assert coordinator.rankings[key] is results[0].ranking
         if not cancel_all:
             assert results[1] is results[0]
 
@@ -193,7 +195,7 @@ async def test_completed_read_left_in_slot_is_replaced(
 
     monkeypatch.setattr(asyncio, "shield", refuse_stale)
     fresh = await coordinator._current_ranking(key)
-    assert fresh.forgotten == coordinator.rankings_forgotten
+    assert fresh.published and fresh.ranking.forgotten == coordinator.rankings_forgotten
     assert key not in coordinator.ranking_reads
 
 
