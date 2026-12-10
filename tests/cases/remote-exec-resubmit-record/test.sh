@@ -822,3 +822,39 @@ local_code=0
 [[ $local_code -eq 1 ]] || { cat "$tmpdir/marked-local.log" >&2; exit 1; }
 require_grep 'marked local failure' "$tmpdir/marked-local.log"
 validate_marked accept build "${marked_options[@]}" BTheory
+
+# The option spelling and the previous target's bytes can both stay the same
+# while another file becomes the one --scratch-input selects.
+rm -f "$record_dir"/*
+printf 'old scratch\n' > "$tmpdir/scratch-old"
+printf 'new scratch\n' > "$tmpdir/scratch-new"
+ln -s "$tmpdir/scratch-old" "$tmpdir/scratch-link"
+check marked-scratch 1 "${marked_options[@]}" --scratch-input "$tmpdir/scratch-link"
+python_marked accept --scratch-input "$tmpdir/scratch-link"
+ln -sfn "$tmpdir/scratch-new" "$tmpdir/scratch-link"
+reject_marked scratch-retarget --scratch-input "$tmpdir/scratch-link"
+resubmit marked-scratch-retarget declined "a checkout path changed"
+
+# Turning off plan-cache writes still leaves a checkout record at a verdict.
+rm -f "$record_dir"/*
+rm -rf "$project/.holbuild/plan"
+HOLBUILD_PLAN_RECORD=off check marked-no-plan 1 "${marked_options[@]}"
+HOLBUILD_PLAN_RECORD=off python_marked accept
+[[ ! -e "$project/.holbuild/plan" ]]
+
+# Select a runtime through an installed path. Redirecting it must decline
+# even when the new root has an identical runtime marker and source files.
+rm -f "$record_dir"/*
+(
+  installed=$tmpdir/installed
+  mkdir -p "$installed/bin" "$installed/share" "$tmpdir/runtime-alt"
+  cp "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$installed/bin/holbuild"
+  export REAL_HOLBUILD_BIN=$installed/bin/holbuild
+  ln -s "$HOLBUILD_ROOT" "$installed/share/holbuild"
+  ln -s "$HOLBUILD_ROOT/sml" "$tmpdir/runtime-alt/sml"
+  check marked-runtime 1 "${marked_options[@]}"
+  python_marked accept
+  ln -sfn "$tmpdir/runtime-alt" "$installed/share/holbuild"
+  reject_marked runtime-retarget
+  resubmit marked-runtime-retarget declined "a checkout path changed"
+)
