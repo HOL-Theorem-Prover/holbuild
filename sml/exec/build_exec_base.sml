@@ -268,17 +268,34 @@ val show_probe_handles = ref false
 fun probe_handles log =
   List.filter (String.isPrefix probe_handle_prefix) (String.fields (fn c => c = #"\n") log)
 
-(* The line the host writes at the end of a marked action's log before the
-   handles it stored: a handle counts for a client only after it. *)
+(* The block the host writes at the end of a marked action's log, always, even
+   with no handle: the marker line, the handles it stored, the end line.  A
+   client takes handles only from the last complete block. *)
 val probe_block_marker = "holbuild probe-points:"
+val probe_block_end = "holbuild probe-points-end"
+
+fun probe_block handles =
+  String.concat (map (fn line => "\n" ^ line) (probe_block_marker :: handles @ [probe_block_end]))
 
 fun probe_handle_block log =
-  rev (List.foldl
-         (fn (line, block) =>
-             if line = probe_block_marker then []
-             else if String.isPrefix probe_handle_prefix line then line :: block
-             else block)
-         [] (String.fields (fn c => c = #"\n") log))
+  let
+    fun step (line, (open_block, done)) =
+      if line = probe_block_marker then (SOME [], done)
+      else if line = probe_block_end then (NONE, case open_block of SOME block => SOME (rev block) | NONE => done)
+      else
+        (case open_block of
+             SOME block => if String.isPrefix probe_handle_prefix line then (SOME (line :: block), done) else (open_block, done)
+           | NONE => (open_block, done))
+  in
+    getOpt (#2 (List.foldl step (NONE, NONE) (String.fields (fn c => c = #"\n") log)), [])
+  end
+
+(* Text from a script or a failure message, where no line may look like a
+   marker or a handle. *)
+fun neutralize_probe_lines text =
+  String.concatWith "\n"
+    (map (fn line => if String.isPrefix "holbuild probe-point" line then " " ^ line else line)
+         (String.fields (fn c => c = #"\n") text))
 
 fun remove_checkpoint path = HolbuildCheckpointStore.remove_checkpoint path
 

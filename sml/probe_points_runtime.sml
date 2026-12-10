@@ -87,7 +87,12 @@ fun tokens text =
       else comment (i + 1) depth
     fun string i =
       if i >= n then n
-      else case at i of #"\\" => string (i + 2) | #"\"" => i + 1 | _ => string (i + 1)
+      else
+        case at i of
+            #"\\" => if i + 1 < n andalso Char.isSpace (at (i + 1)) then gap (i + 2) else string (i + 2)
+          | #"\"" => i + 1
+          | _ => string (i + 1)
+    and gap i = if i >= n then n else if at i = #"\\" then string (i + 1) else gap (i + 1)
     fun until s i = if i >= n then n else if has i s then i + size s else until s (i + 1)
     fun stop ok j = if j < n andalso ok (at j) then stop ok (j + 1) else j
     fun long j =
@@ -122,27 +127,33 @@ fun is_cheat previous rest (word, _, _) =
   not ((previous = "{" orelse previous = ",") andalso
        (case rest of ("=", _, _) :: _ => true | _ => false))
 
-(* Whether the name `cheat` is bound in TOKENS: after `val`, `fun`, `fn`,
-   `and`, `rec`, `as` or `of`, or in a pattern, brackets included, ahead of
-   `=>`, `=` or `as`. *)
+(* Whether the name `cheat` is bound in TOKENS: an occurrence of it is a
+   binder when, going back over what a pattern is made of (names, brackets,
+   commas, `:`, `::`, `->`, `*`, `~`), the first other token is a word that
+   starts a pattern (`val`, `fun`, `fn`, `and`, `rec`, `as`, `of`, `handle`
+   or `|`).  Anything else before it, an operator, `=>`, `=`, `in`, `then`,
+   puts it in an expression. *)
 fun binds_cheat tokens =
   let
-    val binders = ["val", "fun", "fn", "and", "rec", "as", "of"]
-    val stops = ["val", "fun", "in", "end", "let", "and", "of", "then", "else", "fn", "case",
-                 "handle", "local", "open", "if", "while", "do", "orelse", "andalso", "rec"]
-    val pattern_marks = ["(", ")", ",", "{", "}", "[", "]", ":", "::"]
+    val starts = ["val", "fun", "fn", "and", "rec", "as", "of", "handle", "|"]
+    val reserved = ["in", "end", "let", "then", "else", "if", "while", "do", "orelse", "andalso", "case",
+                    "local", "open", "raise", "datatype", "type", "structure", "signature", "functor",
+                    "struct", "sig", "where", "withtype", "abstype", "exception", "infix", "infixr", "nonfix"]
+    val pattern_marks = ["(", ")", ",", "{", "}", "[", "]", ":", "::", "->", "*", "~", "#"]
     fun member word words = List.exists (fn w => w = word) words
-    fun pattern ((word, _, _) :: rest) =
-          if word = "as" orelse word = "=>" orelse word = "=" then true
-          else
-            (member word pattern_marks orelse
-             ((Char.isAlpha (String.sub (word, 0)) orelse String.sub (word, 0) = #"_") andalso not (member word stops)))
-            andalso pattern rest
-      | pattern [] = false
-    fun go previous ((token as (word, _, _)) :: rest) =
-          (is_cheat previous rest token andalso (member previous binders orelse pattern rest)) orelse go word rest
-      | go _ [] = false
-  in go "" tokens end
+    fun name word = Char.isAlpha (String.sub (word, 0)) orelse String.sub (word, 0) = #"_"
+    val words = Vector.fromList (map #1 tokens)
+    fun pattern_start i =
+      i >= 0 andalso
+      (let val word = Vector.sub (words, i)
+       in member word starts orelse
+          ((member word pattern_marks orelse (name word andalso not (member word reserved))) andalso
+           pattern_start (i - 1))
+       end)
+    fun go i previous ((token as (word, _, _)) :: rest) =
+          (is_cheat previous rest token andalso pattern_start (i - 1)) orelse go (i + 1) word rest
+      | go _ _ [] = false
+  in go 0 "" tokens end
 
 (* The spans, in TEXT, of the unqualified `cheat` identifiers. A text that
    binds the name or opens a structure has none: its `cheat` is not the
@@ -239,6 +250,17 @@ fun write_file path text =
 fun append_file path text =
   let val out = TextIO.openAppend path
   in (HolbuildBoundedOutput.text (out, text); TextIO.closeOut out) end
+
+(* Runs F in a forked copy of this process and waits for it.  A state saved
+   in this process becomes the newest in Poly's hierarchy, the parent of every
+   later save; the copy saves it and leaves this process's hierarchy as it was. *)
+fun in_forked_process f =
+  case Posix.Process.fork () of
+      NONE => ((f (); Posix.Process.exit 0w0) handle _ => Posix.Process.exit 0w1)
+    | SOME pid =>
+        (case Posix.Process.waitpid (Posix.Process.W_CHILD pid, []) of
+             (_, Posix.Process.W_EXITED) => ()
+           | _ => raise Fail "the process saving a probe point's state failed")
 
 fun record config (point : point) save =
   let

@@ -352,11 +352,15 @@ state just before it, saved on every visit. A hole inside a tactic the proof
 plan does not split has a handle and no state. The states go into the host's
 checkpoint store, in one family per source file, deps heap and runtime: each is
 its own file and its whole parent chain, hard-linked and named by content, and
+a state is saved by a forked copy of the HOL process, so it is no parent of
+the saves that follow it; the chain must stay inside the build's checkpoint
+tree and reach the deps heap or the toolchain's base state, or the build fails, and
 `POINT.GENERATION.gen` names the states a generation is. A generation is a
-digest of the action's declared extra inputs, its tool cache, the contents of
-its scratch inputs and the process environment the script ran in (less the
-temporary directory, the working directory and the `HOLBUILD_` variables read
-only to run a build, which the host lists), so a
+digest of the action's declared extra inputs, the name and the contents of its
+tool cache, the contents of its scratch inputs and the process environment the
+script ran in (less the temporary directory, the working directory, the home
+directory where the action runs in a private one, and the `HOLBUILD_` variables
+read only to run a build, which the host lists), so a
 rerun with the same ones is the same generation and adds no state, and one with
 others is a second generation of the same point. The build's later checks do not
 delete them, and the store's eviction removes a family at a time. A marked
@@ -368,7 +372,8 @@ binds that name itself. A timeout inside `TRY` saves the state where the
 outermost combinator started its body, and the handle keeps the failed step's
 point and says so. A failure that a `TRY`, a repeat or an alternative recovers
 is no failing step of the proof and gets no point: the failure that ends the
-proof does, captured with its goals where it fails. A marked target is never run speculatively ahead of its
+proof does, captured with its goals where it fails, a `>-` that leaves its
+goals open and a case count that does not match included. A marked target is never run speculatively ahead of its
 plan, which would run its proofs without reporting; on a worker, a marked
 action whose parents are late is abandoned like a check-only one. A hole reports the goals
 its own step applies to, and a step with none has no hole to report. A failed
@@ -377,7 +382,7 @@ still reports the step. A marked build refuses `--no-checkpoint-saves` and
 `--skip-proof-steps`, which would drop the states, the tracing kernel, a target
 that is not pure, and a target outside the proof scope. Handles print only for a marked build,
 after the states they name are stored, and a worker log cut for its size keeps
-them. A marked action never answers before its log is uploaded, and runs neither ahead of its parents nor pipelined, which would run its proofs without reporting. A state that cannot be saved or stored fails the build rather than print its handle, a save lost inside `TRY` included, as do handles over 32 MiB for one theory, a failed one too. The build stores the states first, then prints the handles and ends its log with them after a line `holbuild probe-points:`, so a cut of a long worker log keeps them and the client reads handles only from that block; the failure line after it is cut to 64 KiB. A text that opens a structure or binds `cheat` itself, comments, strings and quotations aside, has no hole, and a hole runs the `cheat` in scope at its place, which the script may have rebound outside the text. A theory served whole from a cache by a worker uploads no log and reports no point. The switch is off by default and in no cache key; a build
+them. A marked action never answers before its log is uploaded, and runs neither ahead of its parents nor pipelined, which would run its proofs without reporting. A state that cannot be saved or stored fails the build rather than print its handle, a save lost inside `TRY` included, as do handles over 32 MiB for one theory, a failed one too. The build stores the states first, then prints the handles and ends its log with a block, the line `holbuild probe-points:`, the handles and the line `holbuild probe-points-end`, always written, so a cut of a long worker log keeps it and the client reads handles only from the last complete block; on a marked action the failure line after it is cut to 64 KiB and indented where it would look like a handle or a block line. A text that opens a structure or binds `cheat` itself, comments, strings and quotations aside, has no hole (an occurrence is a binder when the first token before it, past names, brackets, commas and type marks, is `val`, `fun`, `fn`, `and`, `rec`, `as`, `of`, `handle` or `|`), and a hole runs the `cheat` in scope at its place, which the script may have rebound outside the text. A theory served whole from a cache by a worker uploads no log and reports no point. The switch is off by default and in no cache key; a build
 without it prints no handle and saves no extra state, and with
 `--remote-exec` the workers store the states and the client prints the handles
 from their logs.

@@ -142,6 +142,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       end
     val log_unavailable = ref NONE
     val log_required = ref false
+    val marked_action = ref false
     val fallback = ref NONE
     (* The records of the dependencies a light hydrate didn't install,
        until they are. *)
@@ -471,10 +472,15 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            | e => log_failed (General.exnMessage e)
     fun upload_log () =
       if !HolbuildActionSandbox.child_completed then upload_log_from false (build_log ()) else NONE
-    (* A line after the handles, which the log's tail keeps, is bounded so it cannot push them out. *)
+    (* On a marked action, a line after the handles, which the log's tail keeps,
+       is bounded so it cannot push them out, and cannot start a handle or a
+       block of its own. *)
+    fun marked_line line =
+      Base.neutralize_probe_lines
+        (if size line > 65536 then String.substring (line, 0, 65536) ^ "..." else line)
     fun append_to_log path line =
       let
-        val line = if size line > 65536 then String.substring (line, 0, 65536) ^ "..." else line
+        val line = if !marked_action then marked_line line else line
         val _ = Base.ensure_parent path
         val out = TextIO.openAppend path
       in
@@ -688,6 +694,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ = Base.source_load_timing_option := #source_load_timing spec
         val forced = #force spec orelse #trace_steps spec
         val _ = log_required := (forced orelse #probe_points spec)
+        val _ = marked_action := #probe_points spec
         val _ = Cache.publish_builds_remotely := false
         val tc = verified_toolchain
           (fn () => phase "toolchain" (fn () => toolchain (#toolchain spec)))

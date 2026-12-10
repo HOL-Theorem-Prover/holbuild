@@ -1345,9 +1345,10 @@ fun probe_point kind path span note saved count goals =
             (HolbuildProbePoints.saved_ref :=
                SOME {statement = project_history goalStack.initial_goal, goals = goals, focus = focus,
                      path = path_text path, application = application};
-             HolbuildCheckpointSaveRuntime.save_checkpoint
-               {label = "probe_point", default_share = false, path = save_path, ok_text = ok_text,
-                depth = if !failed_prefix_resume_active_ref then depth - 1 else depth})
+             HolbuildProbePoints.in_forked_process (fn () =>
+               HolbuildCheckpointSaveRuntime.save_checkpoint
+                 {label = "probe_point", default_share = false, path = save_path, ok_text = ok_text,
+                  depth = if !failed_prefix_resume_active_ref then depth - 1 else depth}))
         in
           HolbuildProbePoints.report
             {kind = kind, decl = name, decl_start = start, path = path_text path,
@@ -1396,6 +1397,26 @@ fun probe_failed_step outer ({path, span, goals, application} : failed_step) =
   probe_point "failed" path span (if Option.isSome outer then "outer-combinator" else "")
     (SOME (Option.getOpt (outer, probe_state_here path application (length goals))))
     (length goals) goals
+
+(* A structural step that fails (selected goals left open, a case count that
+   does not match) is a failing step of the proof too: it is reported as a
+   step is, at once or, inside a combinator that may recover, by the
+   combinator that finally fails, while its goals are still in place. *)
+fun probe_structural_failure path proof_step =
+  if not (HolbuildProbePoints.enabled ()) then ()
+  else
+    let
+      val {goals, generated_count, ...} = active_focus_snapshot "structural" handle _ =>
+        {goals = [], total_count = 0, generated_count = 0, tail_count = 0}
+      val start_pos = HolbuildProofIr.step_start proof_step
+      val end_pos = HolbuildProofIr.step_end proof_step
+      val step = {path = path, span = SOME (start_pos, end_pos), goals = take_goals generated_count goals,
+                  application = HolbuildProofIr.step_label proof_step ^ " " ^ step_source (start_pos, end_pos)}
+    in
+      if !suppress_expected_failure_diagnostics_ref
+      then suppressed_failure_diagnostic_ref := SOME (fn outer => probe_failed_step outer step)
+      else probe_failed_step NONE step
+    end
 
 fun probe_hole_step proof_step =
   case proof_step of
@@ -2170,7 +2191,7 @@ fun run_built_steps resume_after_path display_index steps =
                    (case mode of
                         HolbuildProofIr.SelectSolve => (HolbuildProofIr.step_start proof_step, HolbuildProofIr.step_end proof_step)
                       | _ => (HolbuildProofIr.step_end proof_step, HolbuildProofIr.step_end proof_step))
-                   (fn () => close_focus label mode);
+                   (fn () => (close_focus label mode handle e => (probe_structural_failure path proof_step; raise e)));
                  d + HolbuildProofIr.display_line_count proof_step)
         end)
     and run_each d path proof_step body =
@@ -2217,8 +2238,8 @@ fun run_built_steps resume_after_path display_index steps =
         val resume_frame = if !resume_reached_ref then NONE else resume_case_frame()
         (* Like plain THENL (NULL_OK_LT), cases on no goals do nothing. *)
         val _ = if Option.isSome resume_frame orelse count = 0 orelse case_count = count then ()
-                else raise Fail (String.concat ["case count mismatch: ", Int.toString case_count,
-                                                " cases for ", Int.toString count, " focused goals"])
+                else (probe_structural_failure path proof_step; raise Fail (String.concat ["case count mismatch: ", Int.toString case_count,
+                                                " cases for ", Int.toString count, " focused goals"]))
         fun run_one_case body_display n remaining prior body =
           let
             val label = "case " ^ Int.toString n

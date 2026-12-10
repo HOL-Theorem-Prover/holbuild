@@ -24,6 +24,7 @@ open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
 
 val label_record = {cheat = 1};
+val accepts = fn (t : tactic) => true;
 
 Theorem step_hole:
   T /\ T
@@ -124,6 +125,32 @@ Proof
   TRY (FAIL_TAC "recovered") >> simp[]
 QED
 
+Theorem cond_hole:
+  T
+Proof
+  SUBGOAL_THEN ``T`` (fn th => (if accepts cheat = true then cheat else ALL_TAC))
+  >- simp[]
+QED
+
+Theorem pattern_ops:
+  T
+Proof
+  (fn (cheat : Tactical.tactic, n : int) => cheat) (simp[], ~1)
+QED
+
+Theorem string_gap:
+  T
+Proof
+  SUBGOAL_THEN ``T`` (fn th => (print "a\   \"; cheat))
+  >- simp[]
+QED
+
+Theorem recovered_select:
+  T /\ T
+Proof
+  TRY (conj_tac >- ALL_TAC) >> conj_tac >> simp[]
+QED
+
 Theorem selector_label:
   T
 Proof
@@ -134,6 +161,44 @@ Theorem attributed[simp]:
   T
 Proof
   cheat
+QED
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/LScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "L";
+
+Theorem open_select:
+  T /\ T
+Proof
+  conj_tac >- ALL_TAC >- simp[]
+QED
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/MScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "M";
+
+Theorem first_hole:
+  T /\ T
+Proof
+  conj_tac >- cheat >- simp[]
+QED
+
+Theorem second_hole:
+  T /\ T
+Proof
+  conj_tac >- simp[] >- cheat
+QED
+
+Theorem plain:
+  T
+Proof
+  simp[]
 QED
 
 val _ = export_theory();
@@ -317,11 +382,24 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 # its handle.
 [[ $(field "$(handle_of "$marked" string_open)" kind) == hole ]]
 
+# A hole is judged by where `cheat` stands: in an expression it is a hole even
+# beside `=`, a pattern with operators in it binds it, and a string gap does
+# not hide the hole after it.
+[[ $(handle_of "$marked" cond_hole | wc -l) == 1 ]]
+[[ -z $(handle_of "$marked" pattern_ops) ]]
+[[ $(field "$(handle_of "$marked" string_gap)" kind) == hole ]]
+
 # A failure that a TRY recovers is no failing step of the proof.
 [[ -z $(handle_of "$marked" recovered) ]]
 
-# The handles also end the build's log, last, for a log cut to keep.
-[[ $(tail -n 1 "$project/.holbuild/logs/current/probe-points/ATheory/build.log") == "$(handles "$marked" | tail -n 1)" ]]
+# A step of a combinator that recovers is no point either.
+[[ -z $(handle_of "$marked" recovered_select) ]]
+
+# The log ends with a block holding the handles, for a log cut to keep.
+block() { awk '/^holbuild probe-points:$/ {b = 1; next} /^holbuild probe-points-end$/ {b = 0} b' "$1"; }
+log=$project/.holbuild/logs/current/probe-points/ATheory/build.log
+[[ $(tail -n 1 "$log") == "holbuild probe-points-end" ]]
+[[ $(block "$log") == "$(handles "$marked")" ]]
 
 # A step hole in a proof with attributes has a state.
 attributed=$(handle_of "$marked" attributed)
@@ -369,6 +447,19 @@ build "$tmpdir/b.log" --probes-may-follow BTheory && { echo "expected a failure"
 failed=$(handles "$tmpdir/b.log" | head -n 1)
 [[ $(field "$failed" kind) == failed && $(field "$failed" state) == saved ]]
 [[ $(state_value "$failed" 'Int.toString (!counter)') == 1 ]]
+
+# A structural step that leaves its goals open is a failing step with a state.
+build "$tmpdir/l.log" --probes-may-follow LTheory && { echo "expected a failure" >&2; exit 1; }
+opened=$(handle_of "$tmpdir/l.log" open_select | head -n 1)
+[[ $(field "$opened" kind) == failed && $(field "$opened" state) == saved && -n $(own_state "$opened") ]]
+
+# Points in several theorems of one file, whose context saves the time gate
+# skips, store and load: no state hangs under another.
+HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 build "$tmpdir/m.log" --probes-may-follow MTheory
+[[ $(handles "$tmpdir/m.log" | wc -l) == 2 ]]
+for name in first_hole second_hole; do
+  [[ $(state_value "$(handle_of "$tmpdir/m.log" "$name")" 'Theory.current_theory ()') == M ]]
+done
 
 # A timeout inside TRY saves at the outer combinator, and the handle says so.
 build "$tmpdir/d.log" --probes-may-follow --tactic-timeout 0.5 DTheory && { echo "expected a failure" >&2; exit 1; }

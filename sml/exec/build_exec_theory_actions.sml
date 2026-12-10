@@ -136,13 +136,38 @@ fun probe_family deps_key file_hash =
     (HolbuildKVCodec.render ["holbuild-probe-points-v1", "deps=" ^ deps_key, "file=" ^ file_hash,
                              "runtime=" ^ ProofSetup.runtime_identity ()])
 
-fun saved_chain path = path :: (case saved_parent path of SOME parent => saved_chain parent | NONE => [])
+val probe_chain_limit = 100000
 
-fun publish_probe_point store family sidecar =
+(* The states a point's state chains from: its parents inside the build's
+   checkpoint tree, down to the deps heap this build saved or restored, or
+   to the toolchain's base state where it has none, then what those chain
+   from, which the toolchain and the host's own heaps made.  A parent outside
+   the tree, one that cannot be read, a chain that is too long or one that
+   reaches neither the deps heap nor the base state is no state to store. *)
+fun saved_chain (root, deps_loaded, base_state) point =
+  let
+    fun inside parent =
+      String.isPrefix (root ^ "/") parent andalso
+      not (List.exists (fn part => part = "..") (String.fields (fn c => c = #"/") parent))
+    fun is_base path = FS.fullPath path = base_state handle OS.SysErr _ => false
+    fun counted n = if n > probe_chain_limit then raise Base.Error "a probe point's parent chain is too long" else ()
+    fun beyond n path = (counted n; path :: (case saved_parent path of SOME parent => beyond (n + 1) parent | NONE => []))
+    fun within n path =
+      (counted n;
+       if path = deps_loaded orelse is_base path then beyond n path
+       else
+         case PolyML.SaveState.showParent path of
+             SOME parent =>
+               if inside parent orelse is_base parent then path :: within (n + 1) parent
+               else raise Base.Error ("a probe point's parent leaves the checkpoint tree: " ^ parent)
+           | NONE => raise Base.Error "a probe point's parent chain does not reach the deps heap")
+  in within 0 point end
+
+fun publish_probe_point confine store family sidecar =
   let
     val base = Base.drop_suffix ".point" sidecar
     val generation = Path.concat (Path.concat (store, family), Path.file base ^ ".gen")
-    val chain = saved_chain (base ^ ".save")
+    val chain = saved_chain confine (base ^ ".save")
     val shas = map HolbuildHash.file_sha256 chain
   in
     (* A generation, once recorded, names its states for good: a handle already
@@ -171,26 +196,46 @@ fun publish_probe_point store family sidecar =
     Base.remove_file sidecar
   end
 
-fun publish_probe_points store family points_dir =
-  List.app (publish_probe_point store family)
+fun publish_probe_points confine store family points_dir =
+  List.app (publish_probe_point confine store family)
     (List.filter (Base.has_suffix ".point") (Storage.children points_dir))
 
+(* The files under DIR with their contents' hashes, in name order. *)
+fun tree_digest dir =
+  let
+    fun files rel =
+      List.concat
+        (map (fn path =>
+                 let val name = if rel = "" then Path.file path else Path.concat (rel, Path.file path)
+                 in
+                   if HolbuildFileUtil.is_dir path then files name
+                   else [name ^ " " ^ HolbuildHash.file_sha256 path]
+                 end)
+             (Storage.children (if rel = "" then dir else Path.concat (dir, rel))))
+  in
+    Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare, files ""))
+  end
+
 (* What the script can read of its run, besides its environment: the
-   action's declared extra inputs, the contents of its scratch inputs and the
-   name of its tool cache.  The child digests its own environment but for the
-   variables listed here: those that name a path of this run or are read only
-   to run a build.  Poly stamps every save, so equal runs never give equal
-   bytes; a point is one generation for as long as this is the same. *)
+   action's declared extra inputs, the contents of its scratch inputs and of
+   the tool cache it sees, and that cache's name.  The child digests its own
+   environment but for the variables listed here: those that name a path of
+   this run or are read only to run a build.  Poly stamps every save, so
+   equal runs never give equal bytes; a point is one generation for as long
+   as this is the same. *)
 fun probe_inputs (action : Base.theory_action) =
   String.concatWith ","
     (Option.getOpt (#inputs_key action, "") ::
      Option.getOpt (!TheoryCache.tool_cache_name, "") ::
+     String.concatWith ";" (case !TheoryCache.tool_cache_dir of SOME dir => tree_digest dir | NONE => []) ::
      map HolbuildHash.file_sha256 (!TheoryCache.scratch_input_paths))
 
-val probe_plumbing =
-  ["TMPDIR=", "TMP=", "TEMP=", "PWD=", "OLDPWD=", "_=", "HOME=", "HOLBUILD_ACTION_ROOT=",
+(* HOME is the host's own only where the action runs in a private home. *)
+fun probe_plumbing () =
+  ["TMPDIR=", "TMP=", "TEMP=", "PWD=", "OLDPWD=", "_=", "HOLBUILD_ACTION_ROOT=",
    "HOLBUILD_TOOL_CACHE_DIR=", "HOLBUILD_SCRATCH_INPUT=", "HOLBUILD_EARLY_FAILURE=",
    "HOLBUILD_SOURCE_LOAD_CONTEXT=", Base.report_missing_loads_env ^ "="] @
+  (if HolbuildActionSandbox.active () then ["HOME="] else []) @
   HolbuildPlanRecord.execution_env_prefixes
 
 (* A module file a shared heap may list: not one of a store's control
@@ -796,7 +841,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
                        "family=" ^ family,
                        "file=" ^ source_hash, "deps=" ^ deps_key,
                        "runtime=" ^ ProofSetup.runtime_identity (), "inputs=" ^ probe_inputs action,
-                       "plumbing=" ^ String.concatWith "," probe_plumbing,
+                       "plumbing=" ^ String.concatWith "," (probe_plumbing ()),
                        "action=" ^ input_key,
                        "attempt=" ^ HolbuildTempPath.new_token ()]))
       else ()
@@ -954,7 +999,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
         let
           val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
           val handles =
-            (publish_probe_points probe_store family probe_points_dir;
+            (publish_probe_points (checkpoint_root, deps_loaded, FS.fullPath (HolbuildToolchain.base_state tc)) probe_store family probe_points_dir;
              if Storage.file_exists handles_path then Base.probe_handles (Base.read_text handles_path) else [])
             handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e)
           val bytes = List.foldl (fn (line, n) => n + size line + 1) 0 handles
@@ -969,10 +1014,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           Option.app
             (fn path =>
                 let val out = TextIO.openAppend path
-                in (if null handles then ()
-                        else HolbuildBoundedOutput.text
-                               (out, "\n" ^ Base.probe_block_marker ^ String.concat (map (fn line => "\n" ^ line) handles));
-                        TextIO.closeOut out) end)
+                in (HolbuildBoundedOutput.text (out, Base.probe_block handles); TextIO.closeOut out) end)
             (List.find Storage.file_exists logs)
         end
     fun describe_failure msg =
