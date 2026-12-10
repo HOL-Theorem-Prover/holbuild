@@ -85,6 +85,12 @@ Proof
   let val cheat = simp[] in cheat end
 QED
 
+Theorem binds_list:
+  T
+Proof
+  (case [simp[]] of [cheat] => cheat | _ => ALL_TAC)
+QED
+
 Theorem attributed[simp]:
   T
 Proof
@@ -221,6 +227,7 @@ unsplit=$(handle_of "$marked" unsplit_hole)
 # scope, is left as it is and the proof still checks.
 [[ $(handle_of "$marked" listed_holes | wc -l) == 2 ]]
 [[ $(handle_of "$marked" listed_holes | while read -r line; do field "$line" note; done | sort -u) == nested ]]
+[[ $(handle_of "$marked" listed_holes | while read -r line; do field "$line" goals; done | sort -u) == 1 ]]
 [[ -z $(handle_of "$marked" in_local) ]]
 
 # A hole is reported for the goals its step applies to, not the tail goals
@@ -232,6 +239,7 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 
 # A proof that binds the name cheat has no hole and still checks.
 [[ -z $(handle_of "$marked" binds_cheat) ]]
+[[ -z $(handle_of "$marked" binds_list) ]]
 
 # A step hole in a proof with attributes has a state.
 attributed=$(handle_of "$marked" attributed)
@@ -306,3 +314,44 @@ for flag in --no-checkpoint-saves --skip-proof-steps; do
   build "$tmpdir/refused.log" --probes-may-follow "$flag" ATheory && { echo "expected $flag to be refused" >&2; exit 1; }
   grep -q -- '--probes-may-follow' "$tmpdir/refused.log"
 done
+
+# An impure target and one outside the proof scope are refused, not marked.
+cat >> "$project/holproject.toml" <<'TOML'
+
+[actions.GTheory]
+impure = true
+TOML
+cat > "$project/src/GScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "G";
+Theorem impure_thm:
+  T
+Proof
+  simp[]
+QED
+val _ = export_theory();
+SML
+build "$tmpdir/impure.log" --probes-may-follow GTheory && { echo "expected an impure target to be refused" >&2; exit 1; }
+grep -q 'cannot mark the impure action GTheory' "$tmpdir/impure.log"
+
+dep=$tmpdir/dep
+write_simple_project "$dep" probe-dep
+cat > "$dep/src/HScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "H";
+Theorem dep_thm:
+  T
+Proof
+  cheat
+QED
+val _ = export_theory();
+SML
+dep_rev=$(init_git_repo "$dep")
+cat >> "$project/holproject.toml" <<TOML
+
+[dependencies.probe-dep]
+git = "$dep"
+rev = "$dep_rev"
+TOML
+build "$tmpdir/scope.log" --probes-may-follow HTheory && { echo "expected a target outside the proof scope to be refused" >&2; exit 1; }
+grep -q 'cannot mark HTheory, outside the proof scope' "$tmpdir/scope.log"

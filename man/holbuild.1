@@ -943,6 +943,7 @@ The build refuses
 .BR \-\-skip\-proof\-steps ,
 a target that is not pure and a target outside the proof scope.
 Handles print only for a marked build, after their states are stored, and survive a cut worker log.
+A state that cannot be stored fails the build.
 Off by default; no key depends on it, and a build without it prints no handle and saves no extra state.
 .TP
 .B \-\-retain\-debug\-artifacts

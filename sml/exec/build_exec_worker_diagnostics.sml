@@ -476,16 +476,23 @@ val log_upload_limit = 64 * 1024 * 1024
 val log_head_bytes = 16 * 1024 * 1024
 val log_tail_bytes = log_upload_limit - log_head_bytes
 
-(* The probe-point handles of the log, which the cut may drop and the client
-   prints from the log alone. *)
-fun cut_handles src =
+(* The whole probe-point handles of SRC that lie, even in part, between its
+   first HEAD and last TAIL bytes, which the cut drops and the client prints
+   from the log alone. *)
+fun cut_handles src head tail =
   let
+    val total = Position.toInt (FS.fileSize src)
     val input = TextIO.openIn src
-    fun lines acc =
+    fun lines pos acc =
       case TextIO.inputLine input of
-          SOME line => lines (if String.isPrefix Base.probe_handle_prefix line then String.substring (line, 0, size line - 1) :: acc else acc)
-        | NONE => rev acc
-  in lines [] before TextIO.closeIn input end
+          NONE => rev acc
+        | SOME line =>
+            let
+              val next = pos + size line
+              val text = if String.isSuffix "\n" line then String.substring (line, 0, size line - 1) else line
+              val kept = next > head andalso pos < total - tail andalso Base.whole_handle text
+            in lines next (if kept then text :: acc else acc) end
+  in lines 0 [] before TextIO.closeIn input end
 
 fun write_truncated_log src dst =
   let
@@ -508,7 +515,7 @@ fun write_truncated_log src dst =
      BinIO.output (out, Byte.stringToBytes marker);
      ignore (Posix.IO.lseek (fd, total - Position.fromInt log_tail_bytes, Posix.IO.SEEK_SET));
      copy log_tail_bytes;
-     BinIO.output (out, Byte.stringToBytes (String.concat (map (fn line => "\n" ^ line) (cut_handles src))));
+     BinIO.output (out, Byte.stringToBytes (String.concat (map (fn line => "\n" ^ line) (cut_handles src log_head_bytes log_tail_bytes))));
      BinIO.closeOut out;
      Posix.IO.close fd)
     handle e => (BinIO.closeOut out handle _ => (); Posix.IO.close fd handle _ => (); raise e)

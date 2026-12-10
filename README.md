@@ -345,7 +345,7 @@ unqualified `cheat`, prints a handle on standard output: a line starting with
 `holbuild probe-point` of tab-separated `key=value` fields (theory,
 declaration, proof path, hole span as offsets in the declaration's tactic
 text, visit, focused goal and the number of focused goals, file hash, deps heap key, runtime identity,
-generation, whether a state was saved). A failing step and a hole that is a
+generation, whether a state was saved, and a closing `end=1`, which a line cut short lacks). A failing step and a hole that is a
 step of the proof save a state, whatever the proof's attributes: the failing
 step's is the state its failed-prefix checkpoint would hold, a hole's is the
 state just before it, saved on every visit. A hole inside a tactic the proof
@@ -372,7 +372,8 @@ still reports the step. A marked build refuses `--no-checkpoint-saves` and
 `--skip-proof-steps`, which would drop the states, a target that is not pure,
 and a target outside the proof scope. Handles print only for a marked build,
 after the states they name are stored, and a worker log cut for its size keeps
-them. The switch is off by default and in no cache key; a build
+them. A marked action never answers before its log is uploaded, and a state
+that cannot be stored fails the build rather than print its handle. The switch is off by default and in no cache key; a build
 without it prints no handle and saves no extra state, and with
 `--remote-exec` the workers store the states and the client prints the handles
 from their logs.

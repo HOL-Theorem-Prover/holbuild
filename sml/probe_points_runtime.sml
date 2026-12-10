@@ -22,7 +22,7 @@ fun enabled () = Option.isSome (!config_ref)
 
 (* The host of a marked build writes this file in the script's stage
    directory; any other build has none. *)
-val config_file = "holbuild-probe-points"
+val config_file = ".holbuild/probe-points"
 
 (* What the script can read of its run: the action's declared extra inputs
    and the process environment but for the variables of the build's own
@@ -71,8 +71,8 @@ fun next_visit key =
 
 (* The spans, in TEXT, of the unqualified `cheat` identifiers outside
    comments, strings and quotations.  A text that binds the name `cheat`
-   (after `val`, `fun`, `fn`, `and`, `rec`, `as` or `of`, or in a pattern
-   ahead of `=>`, `=` or `as`) has none: its `cheat` is not the tactic. *)
+   (after `val`, `fun`, `fn`, `and`, `rec`, `as` or `of`, or in a pattern,
+   brackets included, ahead of `=>`, `=` or `as`) has none: its `cheat` is not the tactic. *)
 fun cheat_spans text =
   let
     val n = size text
@@ -102,7 +102,7 @@ fun cheat_spans text =
               if Char.isAlpha c orelse c = #"_" then
                 let
                   val j = stop ident i
-                  val qualified = i > 0 andalso at (i - 1) = #"."
+                  val qualified = i > 0 andalso (at (i - 1) = #"." orelse at (i - 1) = #"#")
                   val qualifier = j + 1 < n andalso at j = #"." andalso ident (at (j + 1))
                   val hole = String.substring (text, i, j - i) = "cheat" andalso
                              not qualified andalso not qualifier
@@ -125,7 +125,7 @@ fun binds_cheat text spans =
       in String.substring (text, start e, e - start e) end
     fun after j =
       let
-        fun pattern_char c = Char.isSpace c orelse Char.contains "(),{}_:" c
+        fun pattern_char c = Char.isSpace c orelse Char.contains "(),{}[]_:" c
         fun word k = if k < n andalso ident (String.sub (text, k)) then word (k + 1) else k
         fun scan k =
           if k >= n then false
@@ -219,7 +219,7 @@ fun handle_line (config : config) (point : point) visit identity gen state =
        ("goal", escape (#goal point)),
        ("file", #file_hash config), ("deps", #deps_key config), ("runtime", #runtime config),
        ("family", #family config), ("point", identity), ("gen", gen), ("state", state), ("note", #note point),
-       ("action", #action config), ("attempt", #attempt config)]
+       ("action", #action config), ("attempt", #attempt config), ("end", "1")]
   in
     "holbuild probe-point" ^ String.concat (map (fn (key, value) => "\t" ^ key ^ "=" ^ value) fields) ^ "\n"
   end

@@ -1740,13 +1740,16 @@ fun node_with_input_key plan keys =
    fetched log is read on more than one path (restore, diagnosis, follow), so
    each handle prints once. *)
 val printed_probe_handles = ref (Redblackset.empty String.compare)
+val printed_probe_mutex = Mutex.mutex ()
+fun first_print line =
+  (Mutex.lock printed_probe_mutex;
+   (not (Redblackset.member (!printed_probe_handles, line))
+    before printed_probe_handles := Redblackset.add (!printed_probe_handles, line))
+   before Mutex.unlock printed_probe_mutex)
 fun report_probe_handles path =
   if not (!Base.show_probe_handles) then ()
   else List.app
-    (fn line =>
-        if Redblackset.member (!printed_probe_handles, line) then ()
-        else (printed_probe_handles := Redblackset.add (!printed_probe_handles, line);
-              HolbuildStatus.message_stdout (line ^ "\n")))
+    (fn line => if first_print line then HolbuildStatus.message_stdout (line ^ "\n") else ())
     (Base.probe_handles (Base.read_text path))
 
 (* A failure's log its batch event carried (log_inline) is in the local

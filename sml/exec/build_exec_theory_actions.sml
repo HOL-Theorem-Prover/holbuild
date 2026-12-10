@@ -753,17 +753,22 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
       else ()
     val _ = Base.remove_file timeout_marker
     val probe_config = Path.concat(stage, Base.probe_config_file)
+    val probe_store = Storage.share_store (HolbuildCache.cache_root ())
     val probe_points_dir = checkpoint_base ^ ".points"
     val source_hash = HolbuildHash.string_sha256 original_source
     val family = probe_family deps_key source_hash
     val _ = Base.remove_file probe_config
     val _ =
       if ProofSetup.probe_points_enabled policy then
-        (Base.remove_tree probe_points_dir;
+        (Storage.lease_store_family probe_store family;
+         (* A reused generation saves nothing, so the family's age is refreshed here. *)
+         (if OS.FileSys.access (Path.concat (probe_store, family), []) then OS.FileSys.setTime (Path.concat (probe_store, family), NONE) else ());
+         Base.remove_tree probe_points_dir;
          Base.ensure_parent (Path.concat(probe_points_dir, "point"));
+         Base.ensure_parent probe_config;
          Base.write_text probe_config
            (KV.render ["points_dir=" ^ probe_points_dir,
-                       "generations_dir=" ^ Path.concat (Storage.share_store (HolbuildCache.cache_root ()), family),
+                       "generations_dir=" ^ Path.concat (probe_store, family),
                        "family=" ^ family,
                        "file=" ^ source_hash, "deps=" ^ deps_key,
                        "runtime=" ^ ProofSetup.runtime_identity (), "inputs=" ^ Option.getOpt (#inputs_key action, ""), "action=" ^ input_key,
@@ -906,10 +911,10 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
     fun finish_probe_points () =
       if not (ProofSetup.probe_points_enabled policy) then ()
       else
-        (publish_probe_points (Storage.share_store (HolbuildCache.cache_root ())) family probe_points_dir;
+        (publish_probe_points probe_store family probe_points_dir;
          List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n"))
            (Base.probe_handles (Base.read_text build_log handle IO.Io _ => "")))
-        handle e => Base.warn ("could not store probe points: " ^ General.exnMessage e)
+        handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e)
     fun describe_failure msg =
       if Storage.file_exists timeout_marker then tactic_timeout_error ()
       else if null boundaries andalso null termination_diagnostics andalso
@@ -919,7 +924,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
     (* Only a normal child on a checkpoint is eligible. A cold child can
        be waiting for the deps-heap capture during the same run. *)
     val on_ready =
-      if fresh_preload orelse speculative orelse ProofSetup.repl_on_failure policy orelse not (ProofSetup.checkpoint_saves_enabled policy)
+      if fresh_preload orelse speculative orelse ProofSetup.repl_on_failure policy orelse not (ProofSetup.checkpoint_saves_enabled policy) orelse
+         ProofSetup.probe_points_enabled policy
       then NONE
       else early_failure
     fun observed_admission () = (TheoryCache.admission_totals (), (!TheoryCache.hol_children_admitted, !TheoryCache.hol_children_admission_ms))

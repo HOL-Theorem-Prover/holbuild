@@ -1416,7 +1416,7 @@ fun probe_hole_step proof_step =
 
 fun probe_nested_hole (span, goal) =
   probe_point "hole" (!current_path_ref) (SOME span) "nested" NONE
-    (length (history_top_goals () handle _ => [])) [goal]
+    1 [goal]
 
 fun save_with_failure_diagnostic e diagnostic =
   case early_failure_path e of
