@@ -272,9 +272,11 @@ fun record_scratch_input_hash root recorded =
         end
         handle _ => ()
 
-fun file_line hash_file role path from =
+fun file_line_with hash_file size_file role path from =
   String.concatWith " "
-    ["file", role, path, hash_file from, Position.toString (FS.fileSize from)]
+    ["file", role, path, hash_file from, Position.toString (size_file from)]
+
+fun file_line hash_file = file_line_with hash_file FS.fileSize
 
 fun dep_theory_line root keys token label dep =
   String.concatWith " "
@@ -300,14 +302,14 @@ fun theory_load_spec_line token (Base.LoadTheory name) = "load theory " ^ token 
 
 fun bool_option name value = "option " ^ name ^ "=" ^ ProofSetup.bool_text value
 
-fun dependency_spec_lines hash_file root plan keys token deps =
+fun dependency_spec_lines_with spec_file root plan keys token deps =
   let
     val theory_deps = List.filter is_theory_node deps
     val libraries = List.filter (not o is_theory_node) deps
     (* A library's key comes from its planned source hash, which the action
        text doesn't carry, so the file shipped must be the one planned. *)
     fun library_line lib =
-      let val line = file_line hash_file "library" (token (library_source_path lib)) (Base.source_file lib)
+      let val line = spec_file "library" (token (library_source_path lib)) (Base.source_file lib)
       in
         if List.nth (String.tokens Char.isSpace line, 3) = HolbuildBuildPlan.source_hash plan lib then line
         else raise Base.Error ("library changed since the build was planned: " ^ Base.source_file lib)
@@ -323,6 +325,8 @@ fun dependency_spec_lines hash_file root plan keys token deps =
        map (load_order_spec_line plan token) libraries,
      library_files = map Base.source_file libraries}
   end
+
+fun dependency_spec_lines hash_file = dependency_spec_lines_with (file_line hash_file)
 
 type spec_parts =
   {runtime : string, toolchain_line : string, deps_key : string, target : string list,
@@ -370,7 +374,7 @@ fun bundle_checkout_parts (parts as {runtime, toolchain_line, deps_key, target, 
            SOME blob)
   end
 
-fun action_spec_parts hash_file bundle {root, plan, keys, action_toolchain_key, runtime, toolchain_line} policy
+fun action_spec_parts spec_file bundle {root, plan, keys, action_toolchain_key, runtime, toolchain_line} policy
                       {theorem_checkpoints, forced, skip_checkpoints, pipeline, install_dependencies_first}
                       (action : Base.theory_action) node : spec_parts =
   let
@@ -378,9 +382,9 @@ fun action_spec_parts hash_file bundle {root, plan, keys, action_toolchain_key, 
     val token = spec_token context
     val {sig_path, sml_path, data_path} = #outputs action
     val input_lines =
-      map (fn {path, from} => file_line hash_file "input" (token path) from) (#inputs action)
+      map (fn {path, from} => spec_file "input" (token path) from) (#inputs action)
     val {library_lines, dep_lines, lib_lines, library_files} =
-      dependency_spec_lines hash_file root plan keys token (HolbuildBuildPlan.transitive_project_deps plan node)
+      dependency_spec_lines_with spec_file root plan keys token (HolbuildBuildPlan.transitive_project_deps plan node)
     val deps =
       bundle
         (library_lines @ dep_lines @ lib_lines @ map (theory_load_spec_line token) (#loads action))
@@ -444,7 +448,7 @@ fun action_spec_assemble ({runtime, toolchain_line, deps_key, target, body, opti
 (* Omit default options to preserve specs from older clients. *)
 fun action_spec_text hash_file bundle context policy flags (action : Base.theory_action) node action_text =
   let
-    val parts = action_spec_parts hash_file bundle context policy flags action node
+    val parts = action_spec_parts (file_line hash_file) bundle context policy flags action node
     val source = #source_file action
   in
     {parts = parts,
@@ -772,7 +776,7 @@ fun action_spec_flags (options : ProofSetup.build_options) project plan named_ta
 
 (* Keep dependency lines inline here. Recording a verdict must not publish
    a spec or leave a temporary dependency bundle in the checkout. *)
-fun checkout_action options tc project plan keys toolchain_key node : exported_spec =
+fun checkout_action (plan_record : HolbuildPlanRecord.t) options tc project plan keys toolchain_key node : exported_spec =
   let
     val root = Base.project_artifact_root project
     val action_toolchain_key = HolbuildToolchain.action_toolchain_key tc (fn _ => toolchain_key)
@@ -780,11 +784,22 @@ fun checkout_action options tc project plan keys toolchain_key node : exported_s
                    runtime = ProofSetup.runtime_identity (), toolchain_line = spec_toolchain_line tc project}
     val action = TheoryActions.theory_action root plan keys toolchain_key "" node
     val config = TheoryActions.build_config_lines_for_node options project
-    val {parts, ...} = HolbuildBuildPlan.action_parts_with plan config action_toolchain_key keys node
+    val {parts, text} = HolbuildBuildPlan.action_parts_with plan config action_toolchain_key keys node
+    val _ = if HolbuildToolchain.hash_text text = #input_key action then ()
+            else raise HolbuildPlanRecord.Unrecordable "the action inputs changed after planning"
+    val files = Redblackmap.fromList String.compare (map (fn file => (#path file, file)) (#files plan_record))
+    val inputs = Redblackmap.fromList String.compare (HolbuildBuildPlan.input_hashes plan)
+    fun spec_file role path from =
+      case Redblackmap.peek (files, from) of
+          SOME {hash, stamp = {size, ...}, ...} =>
+            if role <> "input" orelse Redblackmap.peek (inputs, from) = SOME hash then
+              file_line_with (fn _ => hash) (fn _ => Position.fromInt size) role path from
+            else raise HolbuildPlanRecord.Unrecordable ("input changed after planning: " ^ from)
+        | NONE => raise HolbuildPlanRecord.Unrecordable ("no planned file stamp for " ^ from)
     val policy = TheoryActions.checkpoint_policy_for_node options project node
     val flags = action_spec_flags options project plan true (LocalBuild.pipeline_switched_on ())
                   (installs_dependencies_first plan) policy node
-    val spec_parts = action_spec_parts HolbuildBuildPlan.file_hash (fn lines => {lines = lines, files = []})
+    val spec_parts = action_spec_parts spec_file (fn lines => {lines = lines, files = []})
                        context policy flags action node
   in
     {node = node, action_parts = parts, spec_parts = spec_parts}
