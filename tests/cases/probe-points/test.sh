@@ -263,6 +263,20 @@ Proof
   (ALL_TAC : tactic) THEN cheat
 QED
 
+Theorem datatype_first_constructor:
+  T
+Proof
+  let val u = accepts cheat datatype d = cheat in simp[] end
+QED
+
+infix 1 cheat;
+
+Theorem op_infix:
+  T
+Proof
+  TRY (op cheat)
+QED
+
 val _ = export_theory();
 SML
 
@@ -640,6 +654,8 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 [[ $(field "$(handle_of "$marked" type_and_hole)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" postfix_type_hole)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" infix_after_type)" kind) == hole ]]
+[[ -z $(handle_of "$marked" datatype_first_constructor) ]]
+[[ $(field "$(handle_of "$marked" op_infix)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" type_variable_named_cheat)" kind) == hole ]]
 [[ $(handle_of "$marked" cond_hole | wc -l) == 1 ]]
 [[ -z $(handle_of "$marked" pattern_ops) ]]

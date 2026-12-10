@@ -1860,8 +1860,9 @@ fun settle_all work items =
     case !first of SOME e => raise e | NONE => ()
   end
 
-(* A passing theory's log can still report a proof step that needed a retry. *)
-fun restore_finished_build_logs (options : ProofSetup.build_options) tc project plan keys toolchain_key logs owned failed =
+(* A passing theory's log can still report a proof step that needed a retry;
+   with MARKED_ONLY, only the logs of marked targets are fetched. *)
+fun restore_finished_build_logs (options : ProofSetup.build_options) tc project plan keys toolchain_key logs owned failed marked_only =
   let
     val theories = List.filter
       (fn node => #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript)
@@ -1875,6 +1876,8 @@ fun restore_finished_build_logs (options : ProofSetup.build_options) tc project 
                  let
                    val marked = ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
                  in
+                   if marked_only andalso not marked then ()
+                   else
                    (case fetch_passed_build_log options project node
                            (List.exists (fn log => log = (key, sha)) owned andalso not (List.exists (fn k => k = key) failed)) sha of
                         SOME _ => ()

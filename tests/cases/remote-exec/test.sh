@@ -2362,6 +2362,18 @@ rm "$state/keep-going" "$state/drop-failed-log" "$state/strip-probe-block"
 expect_exit unchecked-failed 1 "$status"
 require_grep "has no complete probe-points block" "$tmpdir/unchecked-failed.log"
 require_no_grep "building BadTheory locally" "$tmpdir/unchecked-failed.log"
+# The same when the batch was cancelled after the passing target finished.
+printf '(* cancelled *)\n' >> "$tmpdir/unchecked-failed/src/HealthyScript.sml"
+: > "$state/keep-going"
+: > "$state/stopped"
+echo rxuncheckedfailed:HealthyTheory > "$state/strip-probe-block"
+status=0
+in_copy unchecked-failed --remote-cache "$remote_url" build --remote-exec "$coordinator" \
+  --probes-may-follow BadTheory HealthyTheory > "$tmpdir/unchecked-cancelled.log" 2>&1 || status=$?
+rm "$state/keep-going" "$state/stopped" "$state/strip-probe-block"
+expect_exit unchecked-cancelled 1 "$status"
+require_grep "has no complete probe-points block" "$tmpdir/unchecked-cancelled.log"
+require_no_grep "building locally" "$tmpdir/unchecked-cancelled.log"
 
 # Two independent proof failures retain both logs and restore the healthy
 # branch; descendants are skipped rather than reported as extra failures.

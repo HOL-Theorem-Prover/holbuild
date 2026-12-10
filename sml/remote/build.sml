@@ -355,6 +355,11 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
           HolbuildRemoteBuildRecovery.for_plan
             {url = url, build_options = build_options, tc = tc, project = project,
              plan = plan, keys = keys, toolchain_key = toolchain_key}
+        fun fetch_finished_logs marked_only logs failed =
+          HolbuildToolchain.time_phase "remote_exec.logs" (fn () =>
+            Scheduling.restore_finished_build_logs build_options tc project plan keys toolchain_key logs (reported ()) failed marked_only)
+        fun settle_logs marked_only logs failed =
+          (fetch_finished_logs marked_only logs failed; Scheduling.require_probe_blocks ())
         val submitted_keys = ref ([] : string list)
         fun finish fast skip in_batch batch_id =
           let
@@ -403,15 +408,14 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                 val reason = batch_status reason
               in
                 case retry_batch proof_failure reason {misfit = misfit, fast = fast, batch_id = batch_id, seen = seen_logs, logs = logs} of
-                    SOME forced => export_and_submit false NONE skip forced
+                    SOME forced => (settle_logs true logs failed; export_and_submit false NONE skip forced)
                   | NONE =>
                       let
                         val skip = skip @ failed
                         val build_deferred = not fail_fast andalso not (null (!deferred))
                         val _ = if build_deferred then () else restore_after_failures settled skip
                         val _ = HolbuildHolSharedCache.local_build_needed := false
-                        fun restore_finished_logs () = HolbuildToolchain.time_phase "remote_exec.logs" (fn () =>
-                          Scheduling.restore_finished_build_logs build_options tc project plan keys toolchain_key logs (reported ()) failed)
+                        fun restore_finished_logs () = fetch_finished_logs false logs failed
                         fun deferred_errors () =
                           if not build_deferred then []
                           else (submit_deferred settled skip; [])
@@ -422,10 +426,10 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                           proof_failed reason failures (#spans failure_spans) early restore_finished_logs deferred_errors
                         else
                           (List.app report_failed_log failures;
+                           settle_logs false logs failed;
                            List.app (fn (_, e) => HolbuildStatus.message_stderr
                                        ("holbuild: remote execution: " ^ Scheduling.build_error_message e ^ "\n"))
                              (deferred_errors ());
-                           restore_finished_logs ();
                            if remote_only then List.app report_failed_theory failures else ();
                            fall_back reason)
                       end
@@ -438,6 +442,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                                else HolbuildStatus.message_stderr ("holbuild: remote " ^ theory ^ ": " ^ kind ^ "\n");
                                report_failed_log log))
                            cancelled_logs;
+                  settle_logs true logs [];
                   (* Whoever cancelled it stopped this work, so a --remote-only
                      build doesn't ask for it to be built locally instead. *)
                   if remote_only then raise Error ("remote execution: " ^ reason) else fall_back reason

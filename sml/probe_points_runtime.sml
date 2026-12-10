@@ -137,11 +137,13 @@ fun type_head decl word =
 
 (* Whether a name that follows PREVIOUS in a type, datatype or exception
    declaration is declared there: after its keyword, `and`, a constructor's
-   `|`, a type variable or the parentheses around some.  After `=` or `of` it
-   is a type, or a datatype's first constructor, which is left unmarked
-   whichever it is: marked text the compiler rejects runs as written. *)
-fun declared previous =
+   `|`, a type variable or the parentheses around some, or after `=` in a
+   datatype (KIND is the keyword of the declaration, which `and` continues),
+   its first constructor.  After `=` in a type, or after `of`, it is a type
+   that is no binder. *)
+fun declared kind previous =
   member previous ["type", "withtype", "eqtype", "datatype", "abstype", "exception", "and", "|", ")"] orelse
+  (previous = "=" andalso member kind ["datatype", "abstype"]) orelse
   String.isPrefix "'" previous
 
 (* Whether a token after PREVIOUS, with the brackets STACK open, is in a type:
@@ -201,11 +203,12 @@ fun binds_cheat tokens =
             (word = "=" andalso field_label i)) andalso
            pattern_start (i - 1))
        end)
-    fun go i stack previous decl ((token as (word, _, _)) :: rest) =
-          (is_cheat stack previous rest token andalso (if decl then declared previous else pattern_start (i - 1))) orelse
-          go (i + 1) (brackets stack previous decl word) (carry stack previous decl word) (type_head decl word) rest
-      | go _ _ _ _ [] = false
-  in go 0 [] "" false tokens end
+    fun go i kind stack previous decl ((token as (word, _, _)) :: rest) =
+          (is_cheat stack previous rest token andalso (if decl then declared kind previous else pattern_start (i - 1))) orelse
+          go (i + 1) (if member word ["type", "withtype", "eqtype", "datatype", "abstype", "exception"] then word else kind)
+             (brackets stack previous decl word) (carry stack previous decl word) (type_head decl word) rest
+      | go _ _ _ _ _ [] = false
+  in go 0 "" [] "" false tokens end
 
 (* The spans, in TEXT, of the unqualified `cheat` identifiers, an `op cheat`
    whole, none in a type declaration. A text that
@@ -256,7 +259,7 @@ fun mark_program tactic_text start_pos end_pos program =
       else holes (String.substring (tactic_text, start_pos, end_pos - start_pos))
     fun piece (((a, b), (sa, sb)), (pos, acc)) =
       (b, "(HolbuildProbePoints.hole (" ^ Int.toString (start_pos + sa) ^ ", " ^
-          Int.toString (start_pos + sb) ^ ") cheat)" :: String.substring (program, pos, a - pos) :: acc)
+          Int.toString (start_pos + sb) ^ ") (op cheat))" :: String.substring (program, pos, a - pos) :: acc)
     val (pos, acc) = List.foldl piece (0, []) (ListPair.zip (found, source))
   in
     if not (enabled ()) orelse null found orelse is_hole program orelse length found <> length source then program

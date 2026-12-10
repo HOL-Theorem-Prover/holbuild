@@ -215,7 +215,7 @@ fun publish_probe_point confine module_store store family sidecar =
     val shas = map HolbuildHash.file_sha256 chain
     val loaded = List.concat (map saved_module_ids chain)
     val _ =
-      case List.find (fn (id, path) => not (store_module_file module_store path andalso module_file_has_id (id, path))) loaded of
+      case List.find (fn (id, path) => not (store_module_file module_store path andalso module_file_id path = SOME id)) loaded of
           SOME (_, path) => raise Base.Error ("a probe point's state loads a module that is not in the theory module store as it names it: " ^ path)
         | NONE => ()
     val modules =
