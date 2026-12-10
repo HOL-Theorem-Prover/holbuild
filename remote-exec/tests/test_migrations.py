@@ -273,3 +273,25 @@ async def test_inline_payload_migration_overlapping_a_transaction_gives_way_to_i
         assert await version(remote_exec_engine) == target
     finally:
         await asyncio.to_thread(migrate, remote_exec_engine, "head")
+
+
+async def test_batch_deadline_column_preserves_existing_batches_and_old_inserts(
+    remote_exec_engine: AsyncEngine,
+) -> None:
+    await asyncio.to_thread(migrate, remote_exec_engine, "0020", downgrade=True)
+    try:
+        batches = sa.table("batches", sa.column("id", sa.Uuid()), sa.column("deadline_at", sa.DateTime(timezone=True)))
+        existing = await legacy_batch(remote_exec_engine)
+        await asyncio.to_thread(migrate, remote_exec_engine, "0021")
+        new = await legacy_batch(remote_exec_engine)
+        ids = sa.select(batches.c.id).where(batches.c.id.in_((existing, new)))
+        async with remote_exec_engine.connect() as conn:
+            assert {row.id: row.deadline_at for row in await conn.execute(ids.add_columns(batches.c.deadline_at))} == {
+                existing: None, new: None,
+            }
+        await asyncio.to_thread(migrate, remote_exec_engine, "0020", downgrade=True)
+        async with remote_exec_engine.connect() as conn:
+            assert set(await conn.scalars(ids)) == {existing, new}
+        assert await version(remote_exec_engine) == "0020"
+    finally:
+        await asyncio.to_thread(migrate, remote_exec_engine, "head")

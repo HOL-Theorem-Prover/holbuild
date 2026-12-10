@@ -1426,6 +1426,13 @@ migration-only image with `0020` still applied. To start an image predating
 `0020`, first run `alembic downgrade 0019` with the migration image. The
 downgrade removes only the summary indexes.
 
+Migration `0021` adds nullable `batches.deadline_at`. Deploy and qualify
+the migration-only image before deploying a coordinator that uses the column.
+That coordinator can roll back to the migration-only image with `0021` still
+applied. To start an older image that runs migrations at startup, first
+downgrade to `0020` using the migration image, after stopping coordinators
+that use the column.
+
 ## Local test fleet
 
 `local-fleet` runs a command against a private fleet built from one holbuild
