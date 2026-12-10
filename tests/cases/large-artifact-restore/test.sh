@@ -57,9 +57,10 @@ import subprocess
 import sys
 
 root = Path(sys.argv[1])
+header = b'(theory ("Large" '
 parent = b'("Parent" . "0123456789abcdef0123456789abcdef01234567")'
 for size in (3200000, 3500000):
-    data = b'(theory ("Large" ' + b" " * 65530 + parent + b") (core-data\n"
+    data = header.ljust(65530) + parent + b") (core-data\n"
     source = root / "LargeTheory.dat"
     source.write_bytes(data + b"x" * (size - len(data)))
     # Poly/ML 5.9.2's inputAll abort is sensitive to GC scheduling. Repeating
