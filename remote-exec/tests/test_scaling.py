@@ -2874,29 +2874,38 @@ async def test_drain_during_claim_leaves_recheck_available_to_sibling(
 
 
 @pytest.mark.parametrize("with_replacement", [False, True])
-async def test_claim_uses_a_new_ranking_if_checkout_waited_through_a_release(
-    http: httpx.AsyncClient, coordinator: Coordinator, with_replacement: bool,
+@pytest.mark.parametrize("release_at", ["disconnect-check", "checkout"])
+async def test_claim_reselects_when_a_release_drops_its_ranking(
+    http: httpx.AsyncClient, coordinator: Coordinator, with_replacement: bool, release_at: str,
 ) -> None:
     coordinator.settings.claim_ranking_seconds = 3600
+    coordinator.settings.run_slots = 0
     await submit(http, ["normal"])
     assert await coordinator.claim(["standard"], "disconnected", disconnected=AsyncMock(return_value=True)) is None
     released = False
 
-    async def release_priority(_driver_connection: asyncpg.Connection) -> None:
+    async def release_priority() -> None:
         await submit(http, ["urgent"], priority=1)
         if with_replacement:
             assert await coordinator.claim(
                 ["standard"], "ranking-reader", disconnected=AsyncMock(return_value=True),
             ) is None
 
+    async def disconnected() -> bool:
+        nonlocal released
+        if release_at == "disconnect-check" and not released:
+            released = True
+            await release_priority()
+        return False
+
     def at_checkout(connection: sa.engine.AdaptedConnection, *_args: object) -> None:
         nonlocal released
-        if not released:
+        if release_at == "checkout" and not released:
             released = True
-            connection.run_async(release_priority)
+            connection.run_async(lambda _: release_priority())
 
     with sql_listener(coordinator.engine.sync_engine, "checkout", at_checkout):
-        picked = await coordinator.claim(["standard"], "worker")
+        picked = await coordinator.claim(["standard"], "worker", disconnected=disconnected)
     assert picked is not None and picked.theory == "pkg:urgent"
 
 

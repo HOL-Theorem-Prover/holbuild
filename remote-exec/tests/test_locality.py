@@ -882,7 +882,7 @@ async def test_a_hint_only_claim_whose_held_build_a_claim_ahead_goes_before_leav
     monkeypatch.setattr(coordinator, "_claim_ahead", claim_ahead)
     outranked = SimpleNamespace(above=lambda *_: [], deepest={}, deeper=lambda batch, *_: batch == held)
     coordinator.settings.claim_ranking_seconds = 3600
-    ranking = await coordinator._current_ranking(("high",))
+    ranking, _ = await coordinator._current_ranking(("high",))
 
     ctx = ClaimCtx("w", host_id="host-1", hint_only=frozenset({"high"}), held_tiers=frozenset({"high"}))
     claimed, _ = await coordinator._claim(["high"], ctx, outranked)
@@ -954,7 +954,7 @@ async def test_a_hold_ends_only_for_the_build_it_held(http: httpx.AsyncClient, c
     """An ended hold of another theory, left after another process's claim took the held build, doesn't keep claims
     from passing over the batch's next build."""
     key = (await submit_as(http, "b1", "b"), "standard")
-    ranking = await coordinator._current_ranking(("standard",))
+    ranking, _ = await coordinator._current_ranking(("standard",))
     now = asyncio.get_running_loop().time()
 
     coordinator.holds.builds[key] = Hold(now - 1, now - 0.5, "pkg:gone")

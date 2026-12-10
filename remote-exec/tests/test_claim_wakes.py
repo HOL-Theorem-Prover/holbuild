@@ -13,7 +13,7 @@ import pytest
 import sqlalchemy as sa
 
 from remote_exec import coordinator as coordinator_module
-from remote_exec.coordinator import Claim, ClaimCtx, ClaimWaiter, Coordinator, Ranking, Wake, _claim_rank, sql
+from remote_exec.coordinator import Claim, ClaimCtx, ClaimWaiter, Coordinator, Wake, _claim_rank, sql
 from remote_exec.coordinator.hosts import HostReport
 from remote_exec.formats import parse_batch
 from helpers import (
@@ -160,13 +160,13 @@ async def test_a_recount_retries_a_claim_reading_an_old_ranking(
     ranked, resume = asyncio.Event(), asyncio.Event()
     current_ranking = coordinator._current_ranking
 
-    async def pause_first_read(tiers: tuple[str, ...], *, after: float = 0) -> Ranking:
-        ranking = await current_ranking(tiers, after=after)
+    async def pause_first_read(tiers: tuple[str, ...], *, after: float = 0) -> coordinator_module._RankingRead:
+        reading = await current_ranking(tiers, after=after)
         if not ranked.is_set():
-            assert not ranking.heap
+            assert not reading.ranking.heap
             ranked.set()
             await resume.wait()
-        return ranking
+        return reading
 
     monkeypatch.setattr(coordinator, "_current_ranking", pause_first_read)
     waiting = asyncio.create_task(coordinator.claim(["standard"], "worker", 30))
@@ -241,7 +241,7 @@ async def test_idle_check_parks_without_checkout_or_foreign_hold_deadline(
     foreign, = coordinator.holds.checks.values()
     assert coordinator.check_routes[foreign.key].hosts == frozenset({"home"})
     coordinator.settings.claim_ranking_seconds = 3600
-    ranking = await coordinator._current_ranking(tuple(tiers))
+    ranking, _ = await coordinator._current_ranking(tuple(tiers))
     heap = ranking.heap.copy()
     checkouts = 0
 
@@ -300,13 +300,13 @@ async def test_check_claim_wakes_for_its_saver(
     ranked, resume = asyncio.Event(), asyncio.Event()
     current_ranking = coordinator._current_ranking
 
-    async def pause_first_read(tiers: tuple[str, ...], *, after: float = 0) -> Ranking:
-        ranking = await current_ranking(tiers, after=after)
+    async def pause_first_read(tiers: tuple[str, ...], *, after: float = 0) -> coordinator_module._RankingRead:
+        reading = await current_ranking(tiers, after=after)
         if not ranked.is_set():
-            assert not ranking.heap
+            assert not reading.ranking.heap
             ranked.set()
             await resume.wait()
-        return ranking
+        return reading
 
     if release == "during-read":
         coordinator.settings.claim_ranking_seconds = 0

@@ -273,6 +273,11 @@ class _BuildAttempt:
     needs_connection: bool = False
 
 
+class _RankingRead(NamedTuple):
+    ranking: Ranking
+    published: bool
+
+
 class ClaimRank(NamedTuple):
     """How a waiting claim ranks for wakes and deferral, least first: standard work packs onto warm workers first,
     then reported hosts of lower rank, then fuller burst hosts, so a partly drained one loses work to full ones and
@@ -370,7 +375,7 @@ class Coordinator:
         self.claiming: Counter[tuple[str, str]] = Counter()  # the claims under way, by host and worker
         self.ahead_workers: set[tuple[str, str]] = set()  # the workers, by host, whose last claim could claim ahead
         self.rankings: dict[tuple[str, ...], Ranking] = {}  # the build claims' shared rankings, by tiers
-        self.ranking_reads: dict[tuple[str, ...], asyncio.Task[Ranking]] = {}
+        self.ranking_reads: dict[tuple[str, ...], asyncio.Task[_RankingRead]] = {}
         self.run_admission = asyncio.Lock()  # wait before checkout; the DB advisory lock still spans replicas
         # When a run claim of (tiers, slots) last found none to take: every claim asks, so a "no" is reused for as
         # long as a ranking read is, until a run is made ready or a run lease ends (_runs_changed).
@@ -854,7 +859,7 @@ class Coordinator:
             return None, None
         started = asyncio.get_running_loop().time()
         key = tuple(tiers)
-        ranking = await self._current_ranking(key)
+        ranking, published = await self._current_ranking(key)
         run_tiers = [] if ctx.kind == "check" else [t for t in tiers if t not in ctx.hint_only]
         floor = min(self.settings.run_floor, self.settings.run_slots)
         if floor > 0 and run_tiers:
@@ -867,12 +872,13 @@ class Coordinator:
                 return None, None
             attempt = await self._claim_build(None, ranking, ctx, notified_holds, outranked)
             if attempt.needs_connection:
-                was_shared = self.rankings.get(key) is ranking
                 try:
                     async with self.engine.begin() as conn:
                         current = self.rankings.get(key)
-                        # A read already invalidated before checkout may serve its original claim once.
-                        if current is None and not was_shared:
+                        if current is not None:
+                            published = True
+                        elif not published:
+                            # A read invalidated before publication may serve its original claim once.
                             current = ranking
                         if current is not None:
                             ranking = current
@@ -888,7 +894,7 @@ class Coordinator:
                         self._put_back_hold(*row.hold)
                     raise
                 if current is None:
-                    ranking = await self._current_ranking(key)
+                    ranking, published = await self._current_ranking(key)
                     continue
             if (row := attempt.row) is not None:
                 if claimed is None:
@@ -980,7 +986,7 @@ class Coordinator:
             # Refresh outside the transaction: waiting here with a connection could starve the shared read.
             if self.rankings.get(key) is ranking:
                 self.rankings.pop(key)
-            ranking = await self._current_ranking(key, after=started)
+            ranking, published = await self._current_ranking(key, after=started)
 
     async def _claim_run(
         self, tiers: list[str], ctx: ClaimCtx, slots: int, *, builds_first: bool = False,
@@ -2167,7 +2173,7 @@ class Coordinator:
             before += slots
         return kept
 
-    async def _current_ranking(self, key: tuple[str, ...], *, after: float = 0) -> "Ranking":
+    async def _current_ranking(self, key: tuple[str, ...], *, after: float = 0) -> _RankingRead:
         """Share one read per tier key, fresh enough for invalidations seen on entry and ``after``.
 
         An empty ranking stays valid for the TTL, until a release invalidates it. An exhausted nonempty ranking
@@ -2182,16 +2188,19 @@ class Coordinator:
                 and asyncio.get_running_loop().time() - ranking.at < self.settings.claim_ranking_seconds
                 and (ranking.heap or not ranking.ranked) and ranking.at >= after
             ):
-                return ranking
+                return _RankingRead(ranking, published=True)
             read = self.ranking_reads.get(key)
             if read is None or read.done():
 
-                async def rank() -> Ranking:
+                async def rank() -> _RankingRead:
                     try:
                         async with self.engine.connect() as conn:
                             ranking = await self._rank(conn, key)
-                        self._keep_ranking(key, ranking)
-                        return ranking
+                        # The snapshot may predate a release that invalidated this read.
+                        published = ranking.forgotten == self.rankings_forgotten
+                        if published:
+                            self.rankings[key] = ranking
+                        return _RankingRead(ranking, published)
                     finally:
                         # Clear before completion: awaiting a done stale read never yields to a cleanup callback.
                         if self.ranking_reads.get(key) is asyncio.current_task():
@@ -2200,16 +2209,16 @@ class Coordinator:
                 read = asyncio.get_running_loop().create_task(rank())
                 self.ranking_reads[key] = read
 
-                def done(task: asyncio.Task[Ranking]) -> None:
+                def done(task: asyncio.Task[_RankingRead]) -> None:
                     # Observe failures even when every shielded caller was cancelled.
                     if not task.cancelled():
                         task.exception()
 
                 read.add_done_callback(done)
             # Cancellation belongs to the caller; the read still serves other claims.
-            ranking = await asyncio.shield(read)
-            if ranking.forgotten >= forgotten and ranking.at >= after:
-                return ranking
+            result = await asyncio.shield(read)
+            if result.ranking.forgotten >= forgotten and result.ranking.at >= after:
+                return result
 
     async def _rank(self, conn: AsyncConnection, key: tuple[str, ...]) -> "Ranking":
         at = asyncio.get_running_loop().time()
@@ -2239,12 +2248,6 @@ class Coordinator:
         )
         ranking.cap_priorities(self.settings.priority_cap)
         return ranking
-
-    def _keep_ranking(self, key: tuple[str, ...], ranking: "Ranking") -> None:
-        """Share ``ranking`` with later claims, unless a release dropped a ranking while it was read, since its
-        snapshot may predate the actions that release made ready."""
-        if ranking.forgotten == self.rankings_forgotten:
-            self.rankings[key] = ranking
 
     def _runs_changed(self) -> None:
         """Drop the run claims' cached "no": a run was made ready or a run slot came free."""
