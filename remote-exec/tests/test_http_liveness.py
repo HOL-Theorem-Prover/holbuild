@@ -96,12 +96,25 @@ async def serve(url: str, *, check_workers: bool) -> None:
             nonlocal checkouts
             checkouts += 1
 
+        def parked_check_wakes() -> set[asyncio.Future]:
+            return {waiter.wake for waiter in coordinator.claim_waiters if waiter.kind == "check"}
+
         @app.get("/_test/check-load")
         async def check_load() -> CheckLoad:
             return CheckLoad(
-                sum(w.kind == "check" for w in coordinator.claim_waiters), checkouts,
+                len(parked_check_wakes()), checkouts,
                 any(route.hosts == frozenset({"foreign-saver"}) for route in coordinator.check_routes.values()),
             )
+
+        @app.post("/_test/park-long-checks")
+        async def park_long_checks() -> None:
+            short_waits = parked_check_wakes()
+            coordinator_module.CLAIM_RECHECK_SECONDS = 60
+            while True:
+                waits = parked_check_wakes()
+                if len(waits) == CHECK_HOSTS * CHECKS_PER_HOST and waits.isdisjoint(short_waits):
+                    return
+                await asyncio.sleep(0.01)
 
     async def parked_base_wakes() -> list[asyncio.Future]:
         while True:
@@ -228,6 +241,8 @@ async def check_worker_herd(http: httpx.AsyncClient) -> None:
             assert loaded.held
             assert loaded.checkouts - parked.checkouts < 180
             assert probe_max < 2, f"queue or completion took {probe_max:.3f}s"
+            response = await http.post("/_test/park-long-checks")
+            assert response.status_code == 200, response.text
             target = await submit_as(http, "local-repeat", "repeat-checks-0")
             done, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_COMPLETED, timeout=2)
             assert len(done) == 1 and done <= set(workers[:CHECKS_PER_HOST])
