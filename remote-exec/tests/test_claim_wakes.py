@@ -18,7 +18,7 @@ from remote_exec.coordinator.hosts import HostReport
 from remote_exec.formats import parse_batch
 from helpers import (
     FakeCache, ac_key, backdate_leases, batch_text, claim, claim_named, complete, complete_built, input_key,
-    make_host_report, result, sql_listener, submit, submit_as, wait_until,
+    make_host_report, pause_first_empty_ranking, result, sql_listener, submit, submit_as, wait_until,
 )
 
 
@@ -158,17 +158,7 @@ async def test_a_recount_retries_a_claim_reading_an_old_ranking(
     coordinator.settings.claim_ranking_seconds = 3600
     coordinator.settings.run_slots = 0
     ranked, resume = asyncio.Event(), asyncio.Event()
-    current_ranking = coordinator._current_ranking
-
-    async def pause_first_read(tiers: tuple[str, ...], *, after: float = 0) -> coordinator_module._RankingRead:
-        reading = await current_ranking(tiers, after=after)
-        if not ranked.is_set():
-            assert not reading.ranking.heap
-            ranked.set()
-            await resume.wait()
-        return reading
-
-    monkeypatch.setattr(coordinator, "_current_ranking", pause_first_read)
+    pause_first_empty_ranking(coordinator, monkeypatch, ranked, resume)
     waiting = asyncio.create_task(coordinator.claim(["standard"], "worker", 30))
     try:
         await asyncio.wait_for(ranked.wait(), 5)
@@ -298,19 +288,9 @@ async def test_check_claim_wakes_for_its_saver(
         coordinator.report_worker("home", "seeder", tiers, idle=True)
 
     ranked, resume = asyncio.Event(), asyncio.Event()
-    current_ranking = coordinator._current_ranking
-
-    async def pause_first_read(tiers: tuple[str, ...], *, after: float = 0) -> coordinator_module._RankingRead:
-        reading = await current_ranking(tiers, after=after)
-        if not ranked.is_set():
-            assert not reading.ranking.heap
-            ranked.set()
-            await resume.wait()
-        return reading
-
     if release == "during-read":
         coordinator.settings.claim_ranking_seconds = 0
-        monkeypatch.setattr(coordinator, "_current_ranking", pause_first_read)
+        pause_first_empty_ranking(coordinator, monkeypatch, ranked, resume)
     if release == "replica":
         coordinator.settings.claim_ranking_seconds = 0.05
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 0.05 if release == "replica" else 60)

@@ -19,6 +19,8 @@ if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
     from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+    from remote_exec.coordinator import _RankingRead
+
 CLIENT_TOKEN = "client-secret"
 WORKER_TOKEN = "worker-secret"
 CLIENT = {"Authorization": f"Bearer {CLIENT_TOKEN}"}
@@ -53,6 +55,21 @@ class ExplainResult(BaseModel):
 
 _EXPLAIN_RESULTS = TypeAdapter(list[ExplainResult])
 
+
+def pause_first_empty_ranking(
+    coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, ranked: asyncio.Event, resume: asyncio.Event,
+) -> None:
+    current_ranking = coordinator._current_ranking
+
+    async def pause_first_read(tiers: tuple[str, ...], *, after: float = 0) -> _RankingRead:
+        reading = await current_ranking(tiers, after=after)
+        if not ranked.is_set():
+            assert not reading.ranking.heap
+            ranked.set()
+            await resume.wait()
+        return reading
+
+    monkeypatch.setattr(coordinator, "_current_ranking", pause_first_read)
 
 async def explain(
     connection: AsyncConnection, statement: Executable, parameters: Mapping[str, SqlParameter], *,

@@ -1908,10 +1908,12 @@ class Coordinator:
         ):
             return
         # The most any kept host holds, this one's included: a build held for this host is held for no other.
-        if (best := self._best_level(theory, entry.tier, "", kept)) > 0:
-            holders = {h for h in kept(entry.tier) if h != host_id and self.locality_index.level(h, theory) == best}
-            if self._wake_holder(entry.tier, head[0], theory, holders):
-                notified_holds[head] = hold
+        best = self._best_level(theory, entry.tier, "", kept)
+        if best <= 0:
+            return
+        holders = {h for h in kept(entry.tier) if h != host_id and self.locality_index.level(h, theory) == best}
+        if self._wake_holder(entry.tier, head[0], theory, holders):
+            notified_holds[head] = hold
 
     def _wake_holder(self, tier: str, batch_id: UUID, theory: str, holders: set[str]) -> bool:
         waiter = min(
@@ -1920,7 +1922,7 @@ class Coordinator:
                 if w.kind == "ordinary" and tier in w.tiers and not w.wake.done() and w.rank.host_id in holders
                 and self._waiter_has_room(w, self.clock())
             ),
-            key=lambda w: w[1],
+            key=lambda w: w.rank,
             default=None,
         )
         if waiter is None:
@@ -2580,21 +2582,22 @@ class Coordinator:
         self, woken: asyncio.Future[Wake | None], reading: records.ClaimReading | None = None, *, ahead: bool = False,
     ) -> None:
         """Hand the wake of a claim leaving without trying, if it got one, to the next claim it was for."""
-        if woken.done() and not woken.cancelled():
-            wake = woken.result()
-            if wake is None:
-                if reading is not None and reading.host is not None:
-                    self._pass_room_wake(reading, ahead=ahead)
-                return
-            if wake.check is not None:
-                if (check := self.holds.checks.get(wake.check.key)) is not None:
-                    self._wake_check(check)
-                return
-            taken = self._build_leases(wake.tier) - wake.leases_at_dispatch
-            self._wake_claim(
-                wake.tier, ahead=wake.ahead, batch_id=wake.batch_id, theory=wake.theory,
-                ready=max(1, wake.ready - taken), new_ready=False,
-            )
+        if not woken.done() or woken.cancelled():
+            return
+        wake = woken.result()
+        if wake is None:
+            if reading is not None and reading.host is not None:
+                self._pass_room_wake(reading, ahead=ahead)
+            return
+        if wake.check is not None:
+            if (check := self.holds.checks.get(wake.check.key)) is not None:
+                self._wake_check(check)
+            return
+        taken = self._build_leases(wake.tier) - wake.leases_at_dispatch
+        self._wake_claim(
+            wake.tier, ahead=wake.ahead, batch_id=wake.batch_id, theory=wake.theory,
+            ready=max(1, wake.ready - taken), new_ready=False,
+        )
 
     def _pass_room_wake(self, reading: records.ClaimReading, *, ahead: bool) -> None:
         now = self.clock()
