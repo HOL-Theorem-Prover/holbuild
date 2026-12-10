@@ -15,21 +15,23 @@ fun is_dir path = FS.isDir path handle OS.SysErr _ => false
 val has_prefix = String.isPrefix
 val has_suffix = String.isSuffix
 
-fun with_input path f =
-  let val input = TextIO.openIn path
-  in (f input before TextIO.closeIn input)
-     handle e => ((TextIO.closeIn input handle _ => ()); raise e)
-  end
+fun with_input_stream input f =
+  (f input before TextIO.closeIn input)
+  handle e => ((TextIO.closeIn input handle _ => ()); raise e)
+
+fun with_input path f = with_input_stream (TextIO.openIn path) f
 
 (* inputAll can abort on multi-MB files in a fresh Poly/ML 5.9.2 process. *)
-fun read_text path =
-  with_input path (fn input =>
+fun read_text_and_close input =
+  with_input_stream input (fn input =>
     let
       fun loop pieces =
         case TextIO.inputN (input, 65536) of
             "" => String.concat (rev pieces)
           | piece => loop (piece :: pieces)
     in loop [] end)
+
+fun read_text path = read_text_and_close (TextIO.openIn path)
 
 (* Read linewise and keep close failures from masking read failures. *)
 fun read_text_by_line path =
