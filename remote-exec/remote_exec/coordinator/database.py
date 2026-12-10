@@ -50,12 +50,10 @@ def create_database_engine(settings: Settings, statement_timeout_s: int) -> Asyn
     async def probe(connection: _DriverConnection) -> None:
         try:
             _ = await connection.execute(probe_sql, timeout=_PROBE_TIMEOUT_S)
-        except OSError as error:
-            raise InvalidatePoolError() from error
         except Exception as error:
-            if not connection.is_closed():
-                raise
-            raise InvalidatePoolError() from error
+            if isinstance(error, OSError) or connection.is_closed():
+                raise InvalidatePoolError() from error
+            raise
 
     def checkout(connection: AdaptedConnection, record: ConnectionPoolEntry, _proxy: PoolProxiedConnection) -> None:
         if record in fresh:

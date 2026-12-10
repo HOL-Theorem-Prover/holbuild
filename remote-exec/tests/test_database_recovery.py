@@ -144,9 +144,8 @@ async def test_scale_drops_silent_in_flight_socket_and_releases_lock(
     def shorten_driver_deadline(
         _dialect: Dialect, _record: ConnectionPoolEntry, _args: list[str], params: dict[str, float]
     ) -> None:
-        if "command_timeout" in params:
-            assert params["command_timeout"] > 60
-            params["command_timeout"] = 0.3
+        assert params["command_timeout"] > 60
+        params["command_timeout"] = 0.3
 
     if not cancel:
         sa.event.listen(coordinator.engine.sync_engine, "do_connect", shorten_driver_deadline, once=True)
