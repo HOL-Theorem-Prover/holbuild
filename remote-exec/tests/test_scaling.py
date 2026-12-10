@@ -811,7 +811,7 @@ async def test_a_new_wave_refills_the_live_burst_hosts_at_once_and_only_more_wai
 
 
 async def test_a_wave_after_a_lull_refills_the_live_hosts_at_once_with_a_theory_s_upload_pending(
-    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """At the shipped timers (the 60 s scale-down and 180 s scale-up holds, LOCALITY_HOLD_SECONDS and
     PUBLICATION_CAP_SECONDS unchanged): after a dip, h1's last worker fails ``a0`` and answers before uploading its
@@ -834,31 +834,37 @@ async def test_a_wave_after_a_lull_refills_the_live_hosts_at_once_with_a_theory_
     await fleet.finish("h2-w0")
     host, token, name = fleet.leases.pop("h1-w0")
     record = result(name, "failed", "proof", deps_key="d" * 64, checkpoint_target="true", publication="pending")
-    assert (await complete(http, token, record)).status_code == 200
-    assert coordinator.holds.prefix_publication(f"pkg:{name}").host == host
+    # Publication deadlines and hold durations use the loop clock.
+    loop = asyncio.get_running_loop()
+    tick = loop.time()
+    with monkeypatch.context() as patch:
+        patch.setattr(loop, "time", lambda: tick)
+        assert (await complete(http, token, record)).status_code == 200
+        assert coordinator.holds.prefix_publication(f"pkg:{name}").host == host
 
-    fleet.at(100)
-    await submit_as(http, "a0-edit", name)
-    await submit(http, [f"b{i}" for i in range(6)])
-    # The 7 builds fit the 8 slots the hosts' workers, still seen, hold: no host is added for them.
-    assert await fleet.desired() == 7
-    for i in range(4, 8):
-        await fleet.run("h2", f"h2-w{i}")
-    assert all(theory.startswith("b") for host, _, theory in fleet.leases.values() if host == "h2")
-    await fleet.run("h1", "h1-w4")
-    assert fleet.leases["h1-w4"][2] == name
-    for i in range(5, 7):
-        await fleet.run("h1", f"h1-w{i}")
-    assert sorted(theory for _, _, theory in fleet.leases.values()) == [name] + [f"b{i}" for i in range(6)]
-    # Held for h1's upload from h2's claims until h1's next worker took it, not to the cap.
-    assert coordinator.locality.pending_hit == 1 and coordinator.locality.pending_held == 1
-    assert coordinator.locality.pending_held_ms_total < 1000
-    assert await fleet.desired() == 7
-    for second in (150, 279):
-        fleet.at(second)
-        await fleet.heartbeat()
+        fleet.at(100)
+        await submit_as(http, "a0-edit", name)
+        await submit(http, [f"b{i}" for i in range(6)])
+        # The 7 builds fit the 8 slots the hosts' workers, still seen, hold: no host is added for them.
         assert await fleet.desired() == 7
-    await published(http, token)
+        for i in range(4, 8):
+            await fleet.run("h2", f"h2-w{i}")
+        assert all(theory.startswith("b") for host, _, theory in fleet.leases.values() if host == "h2")
+        tick += 0.1
+        await fleet.run("h1", "h1-w4")
+        assert fleet.leases["h1-w4"][2] == name
+        for i in range(5, 7):
+            await fleet.run("h1", f"h1-w{i}")
+        assert sorted(theory for _, _, theory in fleet.leases.values()) == [name] + [f"b{i}" for i in range(6)]
+        # Held for h1's upload from h2's claims until h1's next worker took it, not to the cap.
+        assert coordinator.locality.pending_hit == 1 and coordinator.locality.pending_held == 1
+        assert coordinator.locality.pending_held_ms_total < 1000
+        assert await fleet.desired() == 7
+        for second in (150, 279):
+            fleet.at(second)
+            await fleet.heartbeat()
+            assert await fleet.desired() == 7
+        await published(http, token)
     assert coordinator.locality.pending_finished == 1
 
 
@@ -957,6 +963,13 @@ async def test_memory_refusal_skips_a_parked_sibling_even_after_room_frees(
         local = retry_host == "home"
         assert ordinary["theory"] == "pkg:repeat" and ordinary["last_host"] is local
         assert (await complete(http, ordinary["attempt_token"], result("edit", "failed", "proof"))).is_success
+        # The summary uses Postgres timestamps. Give the retry an in-window wait without moving its lease.
+        async with coordinator.engine.begin() as conn:
+            await conn.execute(
+                records.attempts.update()
+                .where(records.attempt_token == UUID(ordinary["attempt_token"]))
+                .values(ready_at=records.attempt_leased - timedelta(milliseconds=100))
+            )
         summary = await coordinator.check_summary(since, coordinator.clock())
         assert summary.hits == int(local)
         assert summary.misses == ({} if local else {"memory_refused": 1})
