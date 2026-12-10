@@ -1,7 +1,6 @@
 """Counts derived from persisted checks and the two admission observations."""
 
 from collections import defaultdict, deque
-from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime
 from statistics import median, quantiles
@@ -10,12 +9,15 @@ from uuid import UUID
 import sqlalchemy as sa
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncConnection
+from sqlalchemy.sql.selectable import FromClause
 
 from remote_exec.memory_shadow import MEMORY_WINDOW, MemoryDecision, MemoryReading, memory_gate
 
 from . import records as r
 from .export import CHECK_WINDOW, check_attempt_before, peer_checks, read_rows, saving_attempt_before
 from .holds import LOCALITY_HOLD_SECONDS
+
+__all__ = ["CheckSummary", "summarize", "totals", "judged_checks", "memory_grants", "room_counts", "resume_counts"]
 
 RESULTLESS = (
     "give_back",
@@ -157,55 +159,177 @@ def totals(since: datetime, until: datetime) -> sa.Select[tuple[int, int, int]]:
     )
 
 
-class HostObservation(BaseModel):
-    host: str
-    at: datetime
-    available: int | None
-    workers: int | None
-
-
-def host_observations(until: datetime) -> sa.CompoundSelect[tuple[str, datetime, int, int]]:
-    workers = r.attempt_workers
-    unknown_size = sa.literal(None, r.integer).label("workers")
-    claim = sa.select(
-        r.attempt_host,
-        r.attempt_claim_read.label("at"),
-        r.attempt_claim_mem.label("available"),
-        unknown_size,
-    ).where(r.attempt_host.is_not(None), r.attempt_claim_read <= until)
-    start = sa.select(
-        r.attempt_host,
-        r.attempt_start_read.label("at"),
-        r.attempt_start_mem.label("available"),
-        unknown_size,
-    ).where(r.attempt_host.is_not(None), r.attempt_start_read <= until)
-    size = sa.select(
-        r.attempt_host,
-        r.attempt_leased.label("at"),
-        sa.literal(None, r.number).label("available"),
-        workers.label("workers"),
-    ).where(r.attempt_host.is_not(None), r.attempt_leased <= until, workers.is_not(None))
-    return claim.union_all(start, size).order_by("at")
-
-
 class MemoryGrant(BaseModel):
     attempt_token: UUID
     prior_saver: str
     leased_at: datetime
-    ended_at: datetime | None
+    read_at: datetime | None
+    available: int | None
+    workers: int
 
 
-def memory_grants(until: datetime) -> sa.Select[tuple[UUID, str, datetime, datetime]]:
-    ended = sa.func.coalesce(r.attempt_lease_deadline(until), r.attempt_end, type_=r.ts)
-    return (
-        sa.select(r.attempt_token, r.attempt_prior, r.attempt_leased, ended.label("ended_at"))
-        .select_from(r.batches.join(r.attempts, r.attempt_batch == r.batch_id))
+def _marked_grant(batch: sa.ColumnElement[UUID], source: FromClause) -> sa.ColumnElement[bool]:
+    return sa.select(r.batch_mark).where(r.batch_id == batch).correlate(source).scalar_subquery().is_not(None)
+
+
+def _replay_grants(since: datetime, until: datetime) -> sa.Subquery:
+    savers = (
+        sa.select(r.attempt_prior, sa.func.min(r.attempt_leased, type_=r.ts).label("first_grant"))
         .where(
-            r.batch_mark.is_not(None),
-            r.attempt_leased <= until,
+            r.attempt_leased.between(since, until),
             r.attempt_prior.is_not(None),
+            _marked_grant(r.attempt_batch, r.attempts),
         )
-        .order_by(r.attempt_leased, r.attempt_token)
+        .group_by(r.attempt_prior)
+        .subquery("savers")
+    )
+    saver = r.alias_column(savers, r.attempt_prior)
+    previous = r.attempts.alias("previous_grant")
+    previous_at = r.alias_column(previous, r.attempt_leased)
+    has_previous = sa.exists(
+        sa.select(previous_at)
+        .where(
+            r.alias_column(previous, r.attempt_prior) == saver,
+            previous_at > r.attempt_leased - MEMORY_WINDOW,
+            previous_at < r.attempt_leased,
+            _marked_grant(r.alias_column(previous, r.attempt_batch), previous),
+        )
+        .correlate(r.attempts, savers)
+    )
+    # At a gap of at least one charge window the replay state is empty.
+    anchor = (
+        sa.select(r.attempt_leased)
+        .where(
+            r.attempt_prior == saver,
+            r.attempt_leased <= r.alias_column(savers, sa.column("first_grant", r.ts)),
+            _marked_grant(r.attempt_batch, r.attempts),
+            ~has_previous,
+        )
+        .correlate(savers)
+        .order_by(r.attempt_leased.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    grants = (
+        sa.select(r.attempt_token, r.attempt_prior, r.attempt_leased)
+        .where(r.attempt_prior == saver, r.attempt_leased.between(anchor, until))
+        .where(_marked_grant(r.attempt_batch, r.attempts))
+        .correlate(savers)
+        .offset(0)
+        .lateral()
+    )
+    return sa.select(grants).select_from(savers.join(grants, sa.true())).subquery("replay_grants")
+
+
+def _latest_reading(
+    grants: sa.Subquery, time: sa.ColumnElement[datetime], available: sa.ColumnElement[int]
+) -> sa.Select[tuple[datetime, int]]:
+    at = r.alias_column(grants, r.attempt_leased)
+    return (
+        sa.select(time.label("read_at"), available.label("available"))
+        .where(
+            r.attempt_host == r.alias_column(grants, r.attempt_prior),
+            time.between(at - MEMORY_WINDOW, at),
+            available.is_not(None),
+        )
+        .correlate(grants)
+        .order_by(time.desc())
+        .limit(1)
+    )
+
+
+def memory_grants(since: datetime, until: datetime) -> sa.Select[tuple[UUID, str, datetime, datetime, int, int]]:
+    grants = _replay_grants(since, until)
+    saver = r.alias_column(grants, r.attempt_prior)
+    at = r.alias_column(grants, r.attempt_leased)
+    token = r.alias_column(grants, r.attempt_token)
+    workers = (
+        sa.select(r.attempt_workers)
+        .where(r.attempt_host == saver, r.attempt_leased <= at, r.attempt_workers.is_not(None))
+        .correlate(grants)
+        .order_by(r.attempt_leased.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    samples = (
+        _latest_reading(grants, r.attempt_claim_read, r.attempt_claim_mem)
+        .union_all(_latest_reading(grants, r.attempt_start_read, r.attempt_start_mem))
+        .subquery()
+    )
+    read_at = sa.column("read_at", r.ts)
+    available = sa.column("available", r.number)
+    reading = sa.select(samples).order_by(r.alias_column(samples, read_at).desc()).limit(1).lateral()
+    return (
+        sa.select(
+            token,
+            saver,
+            at,
+            r.alias_column(reading, read_at),
+            r.alias_column(reading, available),
+            sa.func.coalesce(workers, 0, type_=r.integer).label("workers"),
+        )
+        .select_from(grants.outerjoin(reading, sa.true()))
+        .order_by(at, token)
+    )
+
+
+def _peer_coverage(choices: sa.CTE, since: datetime, until: datetime) -> sa.Subquery:
+    peers = peer_checks(until, lower=since - CHECK_WINDOW).subquery()
+    timeline = (
+        sa.select(
+            r.alias_column(choices, r.attempt_token),
+            r.alias_column(choices, r.attempt_locality),
+            r.alias_column(choices, r.attempt_leased),
+        )
+        .union_all(
+            sa.select(
+                sa.literal(None, r.uuid),
+                r.alias_column(peers, r.attempt_locality),
+                r.alias_column(peers, r.event_at),
+            )
+        )
+        .subquery()
+    )
+    at = r.alias_column(timeline, r.attempt_leased)
+    token = r.alias_column(timeline, r.attempt_token)
+    is_peer = token.is_(None)
+    # Attempts sort before peer completions at the same instant.
+    prior_peer = (
+        sa.func.max(at, type_=r.ts)
+        .filter(is_peer)
+        .over(partition_by=r.alias_column(timeline, r.attempt_locality), order_by=(at, is_peer), rows=(None, -1))
+    )
+    return sa.select(token, (prior_peer >= at - CHECK_WINDOW).is_(True).label("peer_covered")).subquery()
+
+
+def _chosen_attempts(since: datetime, until: datetime) -> sa.CTE:
+    outcome = r.attempt_outcome
+    chosen = (
+        sa.select(
+            r.attempt_batch,
+            r.attempt_token,
+            r.attempt_host,
+            r.attempt_locality,
+            r.attempt_leased,
+            sa.or_(r.attempt_end <= until, r.attempt_lease_deadline(until) <= until).is_(True).label("finished"),
+            r.attempt_prior,
+            r.attempt_target,
+            sa.column("dispatch", r.string),
+            sa.column("ready_at", r.ts),
+            (outcome.not_in(RESULTLESS) & (r.attempt_end <= until)).is_(True).label("ran"),
+            ((outcome == "memory_refused") & (r.attempt_end <= until)).is_(True).label("refused"),
+        )
+        .where(r.attempt_batch == r.batch_id, r.attempt_leased <= until)
+        .correlate(r.batches)
+        .order_by(sa.desc("ran"), r.attempt_leased.desc(), r.attempt_token.desc())
+        .limit(1)
+        .lateral()
+    )
+    return (
+        sa.select(chosen)
+        .select_from(r.batches.join(chosen, sa.true()))
+        .where(submitted_checks(since, until))
+        .cte("judged")
     )
 
 
@@ -229,77 +353,51 @@ def judged_checks(
         bool,
     ]
 ]:
-    outcome = sa.column("outcome", r.string)
-    choices = (
-        sa.select(
-            r.attempt_batch,
-            r.attempt_token,
-            r.attempt_host,
-            r.attempt_locality,
-            r.attempt_leased,
-            sa.or_(r.attempt_end <= until, r.attempt_lease_deadline(until) <= until).is_(True).label("finished"),
-            sa.column("prior_saver", r.string),
-            sa.column("target", r.string),
-            sa.column("dispatch", r.string),
-            sa.column("ready_at", r.ts),
-            (outcome.not_in(RESULTLESS) & (r.attempt_end <= until)).is_(True).label("ran"),
-            ((outcome == "memory_refused") & (r.attempt_end <= until)).is_(True).label("refused"),
-        )
-        .select_from(r.batches.join(r.attempts, r.attempt_batch == r.batch_id))
-        .where(submitted_checks(since, until), r.attempt_leased <= until)
-        .distinct(r.attempt_batch)
-        .order_by(r.attempt_batch, sa.desc("ran"), r.attempt_leased.desc(), r.attempt_token.desc())
-        .subquery("judged")
-    )
+    choices = _chosen_attempts(since, until)
     batch = r.alias_column(choices, r.attempt_batch)
     host = r.alias_column(choices, r.attempt_host)
     key = r.alias_column(choices, r.attempt_locality)
-    prior = r.alias_column(choices, sa.column("prior_saver", r.string))
+    prior = r.alias_column(choices, r.attempt_prior)
     ready = r.alias_column(choices, sa.column("ready_at", r.ts))
     at = r.alias_column(choices, r.attempt_leased)
     saving = saving_attempt_before(key, at).correlate(choices).lateral("saving")
-    previous = check_attempt_before(key, at, other=batch).correlate(choices).scalar_subquery()
-    covered = sa.exists(
-        sa.select(r.attempt_token).where(
-            r.attempt_token == previous,
-            r.attempt_leased >= at - CHECK_WINDOW,
-        )
+    covered = (
+        check_attempt_before(key, at, other=batch)
+        .where(r.attempt_leased >= at - CHECK_WINDOW)
+        .correlate(choices)
+        .order_by(None)
+        .limit(None)
+        .exists()
     )
-    peers = peer_checks(until, lower=since - CHECK_WINDOW).cte("peer_checks").prefix_with("MATERIALIZED")
-    peer_at = r.alias_column(peers, r.event_at)
-    peer_covered = sa.exists(
-        sa.select(r.alias_column(peers, r.event_batch)).where(
-            r.alias_column(peers, r.attempt_locality) == key,
-            r.alias_column(peers, r.event_batch) != batch,
-            peer_at >= at - CHECK_WINDOW,
-            peer_at < at,
-        )
-    )
+    token = r.alias_column(choices, r.attempt_token)
+    coverage = _peer_coverage(choices, since, until)
     refused_before = sa.exists(
         sa.select(r.attempt_token).where(
             r.attempt_batch == batch,
             r.attempt_leased < at,
-            outcome == "memory_refused",
+            r.attempt_outcome == "memory_refused",
         )
     )
     return (
         sa.select(
-            r.alias_column(choices, r.attempt_token),
+            token,
             host,
             prior,
-            r.alias_column(choices, sa.column("target", r.string)),
+            r.alias_column(choices, r.attempt_target),
             r.alias_column(choices, sa.column("dispatch", r.string)),
             ready,
             at,
             r.alias_column(choices, sa.column("finished", r.boolean)),
             r.alias_column(choices, sa.column("ran", r.boolean)),
-            (covered | peer_covered).label("covered"),
+            (covered | r.alias_column(coverage, sa.column("peer_covered", r.boolean))).label("covered"),
             r.alias_column(saving, r.attempt_host).label("saver"),
             r.alias_column(saving, r.attempt_token).is_not(None).label("has_save"),
             refused_before.label("refused_before"),
             r.alias_column(choices, sa.column("refused", r.boolean)),
         )
-        .select_from(choices.outerjoin(saving, sa.true()))
+        .select_from(
+            choices.join(coverage, r.alias_column(coverage, r.attempt_token) == token).outerjoin(saving, sa.true())
+        )
         .order_by(at)
     )
 
@@ -316,7 +414,7 @@ def room_counts(since: datetime, until: datetime) -> sa.Select[tuple[int, int, i
         .select_from(r.attempts)
         .where(
             r.attempt_leased.between(since, until),
-            sa.column("kind", r.string) == "ordinary",
+            r.attempt_kind == sa.literal("ordinary", r.string, literal_execute=True),
             r.attempt_host.is_not(None),
         )
         .group_by(workers)
@@ -331,7 +429,7 @@ def resume_counts(since: datetime, until: datetime) -> sa.Select[tuple[str, int]
         .select_from(r.attempts)
         .where(
             r.attempt_leased.between(since, until),
-            sa.column("kind", r.string) == "check",
+            r.attempt_kind == sa.literal("check", r.string, literal_execute=True),
             kind.is_not(None),
         )
         .group_by(kind)
@@ -357,24 +455,17 @@ class Observation:
         self.since = since
         self.summary = CheckSummary(checks.checks, checks.shape_checks, checks.satisfied_by_peer)
         self.starts: defaultdict[str, HostStarts] = defaultdict(HostStarts)
-        self.readings: dict[str, MemoryReading] = {}
-        self.workers: dict[str, int] = {}
         self.memory: dict[UUID, tuple[int, MemoryDecision]] = {}
         self.first: list[float] = []
         self.recheck: list[float] = []
 
-    def observe_host(self, row: HostObservation) -> None:
-        if row.workers is not None:
-            self.workers[row.host] = row.workers
-        if row.available is not None:
-            self.readings[row.host] = MemoryReading(row.at, row.available)
-
     def observe_grant(self, row: MemoryGrant) -> None:
-        saver = row.prior_saver
-        workers = self.workers.get(saver, 0)
-        decision = self.starts[saver].evaluate(row, self.readings.get(saver))
+        reading = (
+            MemoryReading(row.read_at, row.available) if row.read_at is not None and row.available is not None else None
+        )
+        decision = self.starts[row.prior_saver].evaluate(row, reading)
         if row.leased_at >= self.since:
-            self.memory[row.attempt_token] = workers, decision
+            self.memory[row.attempt_token] = row.workers, decision
 
     def observe(self, row: CheckRow) -> None:
         result = self.summary
@@ -401,16 +492,8 @@ async def summarize(conn: AsyncConnection, since: datetime, until: datetime) -> 
     total = CheckCounts.model_validate((await conn.execute(totals(since, until))).mappings().one())
     observation = Observation(total, since)
     if total.checks:
-        async with (
-            aclosing(read_rows(conn, host_observations(until), HostObservation)) as readings,
-            aclosing(read_rows(conn, memory_grants(until), MemoryGrant)) as grants,
-        ):
-            reading = await anext(readings, None)
-            async for grant in grants:
-                while reading is not None and reading.at <= grant.leased_at:
-                    observation.observe_host(reading)
-                    reading = await anext(readings, None)
-                observation.observe_grant(grant)
+        async for grant in read_rows(conn, memory_grants(since, until), MemoryGrant):
+            observation.observe_grant(grant)
     async for row in read_rows(conn, judged_checks(since, until), CheckRow):
         observation.observe(row)
     summary = observation.summary
