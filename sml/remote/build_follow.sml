@@ -90,7 +90,15 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                    case error of SOME e => e | NONE => without_log (),
                    Option.isSome previous andalso not (HolbuildStatus.json_mode ()))
                 end
-        val settled = (restore_finished_logs (); NONE) handle Thread.Interrupt => raise Thread.Interrupt | e => SOME e
+        fun fetch_failure_log ({input_key, log_sha256, ...} : HolbuildRemoteExec.action_failure) =
+          case (node_with_input_key input_key, log_sha256) of
+              (SOME node, SOME sha) => Scheduling.fetch_marked_failure_log build_options project node sha
+            | _ => ()
+        fun settle work = (work (); NONE) handle Thread.Interrupt => raise Thread.Interrupt | e => SOME e
+        val settled =
+          case settle restore_finished_logs of
+              NONE => settle (fn () => Scheduling.settle_all fetch_failure_log failures)
+            | first => (ignore (settle (fn () => Scheduling.settle_all fetch_failure_log failures)); first)
         val _ = Scheduling.require_probe_blocks ()
         val diagnosed = map diagnose failures
         val later_errors = later ()

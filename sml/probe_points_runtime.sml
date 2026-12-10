@@ -128,11 +128,12 @@ fun member word words = List.exists (fn w => w = word) words
 
 fun is_name word = Char.isAlpha (String.sub (word, 0)) orelse member (String.str (String.sub (word, 0))) ["_", "'"]
 
-(* Whether WORD is in a type, datatype or exception declaration: DECL says the
+(* Whether WORD is in a type, datatype, exception or fixity declaration (whose
+   names no hole is, and none is bound by): DECL says the
    words since its keyword were all type syntax, which only a reserved word
    (`in`, `end`, `val`, ..), `;`, `=>` or `:=` ends. *)
 fun type_head decl word =
-  member word ["type", "withtype", "eqtype", "datatype", "abstype", "exception"] orelse
+  member word ["type", "withtype", "eqtype", "datatype", "abstype", "exception", "infix", "infixr", "nonfix"] orelse
   (decl andalso not (member word reserved) andalso not (member word [";", "=>", ":="]))
 
 (* Whether a name that follows PREVIOUS in a type, datatype or exception
@@ -156,12 +157,17 @@ fun in_type stack previous =
 val infix_words = ["THEN", "THENL", "THEN1", "THEN_LT", "ORELSE", "ORELSE_LT", "THENC", "ORELSEC", "o", "before",
                    "handle", "as", "mod", "div"]
 
+(* Whether WORD, after PREVIOUS in a declaration, is the `datatype` of a
+   replication (`datatype t = datatype u`), after which comes a type, not a
+   name the declaration binds. *)
+fun replicates previous word = previous = "=" andalso word = "datatype"
+
 (* What the next token sees as the one before it, when WORD follows PREVIOUS
    with STACK open: a name inside a type, or the parenthesis that closes a
    type's bracket, goes on the type, as in the postfix `tactic cheat`, so it
    is `:`, unless it is an infix, which ends it. *)
 fun carry stack previous decl word =
-  if decl then word
+  if decl then (if replicates previous word then ":" else word)
   else if word = ")" andalso (case stack of (_, typed) :: _ => typed | [] => false) then ":"
   else if in_type stack previous andalso is_name word andalso not (member word reserved) andalso
           not (member word infix_words)
@@ -211,8 +217,9 @@ fun binds_cheat tokens =
     val declarations = ["type", "withtype", "eqtype", "datatype", "abstype", "exception"]
     fun go i kind eq stack previous decl ((token as (word, _, _)) :: rest) =
           (is_cheat stack previous rest token andalso (if decl then declared kind eq previous else pattern_start (i - 1))) orelse
-          go (i + 1) (if member word declarations then word else kind)
-             (if member word declarations orelse word = "and" then false else eq orelse word = "=")
+          go (i + 1) (if member word declarations andalso not (replicates previous word) then word else kind)
+             (if (member word declarations andalso not (replicates previous word)) orelse word = "and" then false
+              else eq orelse word = "=")
              (brackets stack previous decl word) (carry stack previous decl word) (type_head decl word) rest
       | go _ _ _ _ _ _ [] = false
   in go 0 "" false [] "" false tokens end

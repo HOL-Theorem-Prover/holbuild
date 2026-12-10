@@ -274,6 +274,27 @@ val probe_attempt = ref (NONE : string option)
 val probe_storage_failed = ref false
 fun probe_attempt_id () = getOpt (!probe_attempt, HolbuildTempPath.new_token ())
 
+(* The handles file a script's build left at PATH, read only if it is a
+   regular file and no larger than the limit, so that neither a pipe nor a
+   huge file costs the host more than the limit. *)
+fun read_probe_handles path =
+  let
+    val _ = if Posix.FileSys.ST.isReg (Posix.FileSys.lstat path) then ()
+            else raise Error "the probe handles file is not a regular file"
+    fun loop input pieces total =
+      case TextIO.inputN (input, 65536) of
+          "" => String.concat (rev pieces)
+        | piece =>
+            if total + size piece > probe_handles_limit
+            then raise Error ("the probe points of a theory are over the limit of " ^
+                              Int.toString probe_handles_limit ^ " bytes of handles")
+            else loop input (piece :: pieces) (total + size piece)
+    val input = TextIO.openIn path
+  in
+    loop input [] 0 before TextIO.closeIn input
+    handle e => ((TextIO.closeIn input handle _ => ()); raise e)
+  end
+
 fun probe_handles log =
   List.filter (String.isPrefix probe_handle_prefix) (String.fields (fn c => c = #"\n") log)
 
@@ -294,11 +315,11 @@ val probe_handle_names =
    state that is saved or none. *)
 fun valid_probe_handle family line =
   let
-    fun digest name = let val v = probe_handle_field name line in size v = 64 andalso CharVector.all Char.isHexDigit v end
     val names = map (fn field => hd (String.fields (fn c => c = #"=") field)) (tl (String.fields (fn c => c = #"\t") line))
   in
     names = probe_handle_names andalso probe_handle_field "family" line = family andalso
-    digest "point" andalso digest "gen" andalso
+    HolbuildHash.valid_sha256 (probe_handle_field "point" line) andalso
+    HolbuildHash.valid_sha256 (probe_handle_field "gen" line) andalso
     List.exists (fn state => probe_handle_field "state" line = state) ["saved", "none"]
   end
 
@@ -343,26 +364,24 @@ fun echoed_log text =
 fun echoed_child_output text =
   if !show_probe_handles then neutralize_probe_lines text else text
 
-(* The same for the log at PATH, in place through a temporary file the script
-   cannot name: the script's own lines can then not be mistaken for the
-   block the host writes after them. *)
+(* The same for the log at PATH, always replaced by the host's own copy made
+   through a temporary file the script cannot name: the script's own lines
+   can then not be mistaken for the block the host writes after them, and a
+   link the script put in the log's place is gone. *)
 fun neutralize_probe_log path =
   let
     val tmp = temp_near path
     val input = TextIO.openIn path
     val output = TextIO.openOut tmp
-    fun copy changed =
+    fun copy () =
       case TextIO.inputLine input of
-          NONE => changed
-        | SOME line =>
-            let val neutral = neutralize_probe_lines line
-            in HolbuildBoundedOutput.text (output, neutral); copy (changed orelse neutral <> line) end
-    val changed = copy false handle e => (TextIO.closeIn input; TextIO.closeOut output; raise e)
+          NONE => ()
+        | SOME line => (HolbuildBoundedOutput.text (output, neutralize_probe_lines line); copy ())
+    val () = copy () handle e => (TextIO.closeIn input; TextIO.closeOut output; raise e)
   in
     TextIO.closeIn input;
     TextIO.closeOut output;
-    if changed then OS.FileSys.rename {old = tmp, new = path} else remove_file tmp;
-    changed
+    OS.FileSys.rename {old = tmp, new = path}
   end
 
 fun remove_checkpoint path = HolbuildCheckpointStore.remove_checkpoint path

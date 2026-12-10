@@ -1045,7 +1045,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
       ignore (TheoryCache.finalize_current_log build_log (SOME (Storage.current_build_log log_dir)))
     fun neutralize_script_output () =
       if ProofSetup.probe_points_enabled policy andalso Storage.file_exists build_log
-      then (if Base.neutralize_probe_log build_log then refresh_current_log () else ())
+      then (Base.neutralize_probe_log build_log; refresh_current_log ())
       else ()
     (* Stores the states the build saved, then prints its probe-point handles
        and ends the build's log with them, where a cut of the log keeps them
@@ -1061,7 +1061,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           val handles =
             (let
                val handles =
-                 if Storage.file_exists handles_path then Base.probe_handles (Base.read_text handles_path) else []
+                 if Storage.file_exists handles_path then Base.probe_handles (Base.read_probe_handles handles_path) else []
                val saved = List.filter (fn line => Base.probe_handle_field "state" line = "saved") handles
              in
                if List.all (Base.valid_probe_handle family) handles then ()
@@ -1074,12 +1074,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
                else raise Base.Error "a handle names a state that was not stored"
              end
              handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
-          val bytes = List.foldl (fn (line, n) => n + size line + 1) 0 handles
         in
-          if bytes > Base.probe_handles_limit
-          then raise Base.Error ("the probe points of " ^ logical ^ " are " ^ Int.toString bytes ^
-                                 " bytes of handles, over the limit of " ^ Int.toString Base.probe_handles_limit)
-          else ();
           Base.remove_file handles_path;
           List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n")) handles;
           if Storage.file_exists build_log

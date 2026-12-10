@@ -1816,6 +1816,13 @@ fun fetch_remote_build_log (options : ProofSetup.build_options) project node log
     (ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node))
     (node_build_log project node) log_sha256
 
+(* A failed marked target's log, fetched and its block held before any
+   diagnosis of a failure can fail on another log or build locally. *)
+fun fetch_marked_failure_log (options : ProofSetup.build_options) project node log_sha256 =
+  if ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
+  then ignore (fetch_remote_build_log options project node log_sha256)
+  else ()
+
 (* The log of a passing target: for a marked one, RAN says an action of this
    build reported it, so it must hold a complete block when the handles print. *)
 fun fetch_passed_build_log (options : ProofSetup.build_options) project node ran log_sha256 =

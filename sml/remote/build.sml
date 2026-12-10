@@ -94,7 +94,8 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
                    what .holbuild/command-sources holds, as when it went
                    back to the record's content after another build saw
                    it changed: only a plan says what changed then. *)
-                if input_key <> #input_key ready orelse not (HolbuildRemoteBuildFollow.is_proof_failure kind) orelse
+                if !Base.show_probe_handles orelse input_key <> #input_key ready orelse
+                   not (HolbuildRemoteBuildFollow.is_proof_failure kind) orelse
                    not (#stamps_held ready) orelse
                    (HolbuildHash.file_sha256 (#script ready) handle _ => "") <> #hash ready
                 then ()

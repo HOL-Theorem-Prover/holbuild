@@ -287,6 +287,20 @@ Proof
   let val u = accepts cheat datatype d = cheat in simp[] end
 QED
 
+datatype cheat = Cheat_D;
+
+Theorem datatype_replication:
+  T
+Proof
+  let datatype d = datatype cheat in cheat end
+QED
+
+Theorem nonfix_cheat:
+  T
+Proof
+  let nonfix cheat in cheat end
+QED
+
 infix 1 cheat;
 
 Theorem op_infix:
@@ -444,6 +458,38 @@ QED
 val _ = OS.Process.system
   ("for f in " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)) ^
    "/*.save; do rm -f $f; ln -s /etc/hostname $f; done");
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/JScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "J";
+
+Theorem linked_log:
+  T
+Proof
+  cheat
+QED
+
+val _ = OS.Process.system "rm -f holbuild-build.log && ln -s /dev/null holbuild-build.log";
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/UScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "U";
+
+Theorem fifo_handles:
+  T
+Proof
+  cheat
+QED
+
+val _ = OS.Process.system
+  ("rm -f " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)) ^ "/handles && mkfifo " ^
+   #points_dir (valOf (!HolbuildProbePoints.config_ref)) ^ "/handles");
 
 val _ = export_theory();
 SML
@@ -675,6 +721,8 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 [[ $(field "$(handle_of "$marked" paren_type_hole)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" paren_type_datatype)" kind) == hole ]]
 [[ -z $(handle_of "$marked" datatype_first_constructor) ]]
+[[ $(field "$(handle_of "$marked" datatype_replication)" kind) == hole ]]
+[[ $(field "$(handle_of "$marked" nonfix_cheat)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" op_infix)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" type_variable_named_cheat)" kind) == hole ]]
 [[ $(handle_of "$marked" cond_hole | wc -l) == 1 ]]
@@ -779,6 +827,17 @@ require_no_grep '^holbuild probe-point' "$tmpdir/t.log"
 build "$tmpdir/v.log" --probes-may-follow VTheory && { echo "expected a state no handle reports to fail the build" >&2; exit 1; }
 grep -q 'a state was left that no handle reports' "$tmpdir/v.log"
 require_no_grep '^holbuild probe-point' "$tmpdir/v.log"
+
+# A handles file that is no regular file is not read.
+build "$tmpdir/u.log" --probes-may-follow UTheory && { echo "expected a handles pipe to fail the build" >&2; exit 1; }
+grep -q 'not a regular file' "$tmpdir/u.log"
+require_no_grep '^holbuild probe-point' "$tmpdir/u.log"
+
+# A link the script put in the log's place is replaced by the host's copy,
+# which ends with the block.
+build "$tmpdir/j.log" --probes-may-follow JTheory
+[[ $(tail -n 1 "$project/.holbuild/logs/current/probe-points/JTheory/build.log") == "holbuild probe-points-end" ]]
+[[ $(handles "$project/.holbuild/logs/current/probe-points/JTheory/build.log" | wc -l) == 1 ]]
 
 # A state the script replaced with a link is not stored.
 build "$tmpdir/p.log" --probes-may-follow PTheory && { echo "expected a replaced state to fail the build" >&2; exit 1; }

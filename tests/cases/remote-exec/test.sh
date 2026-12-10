@@ -133,7 +133,8 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
      { [[ -e "$state/drop-failed-log" ]] && [[ \$status -ne 0 ]]; }; then
     rm -f "$remote_root/cas/\$(result_log_hash "$tmpdir/worker.result")"
   fi
-  if [[ -e "$state/optional-log-outage" && \$theory == *:ATheory ]]; then
+  if [[ -e "$state/optional-log-outage" && \$theory == *:ATheory ]] ||
+     { [[ -e "$state/log-outage" ]] && [[ \$theory == "\$(< "$state/log-outage")" ]]; }; then
     echo 500 > "$tmpdir/cache-control/cas-get-status-\$(result_log_hash "$tmpdir/worker.result")"
   fi
   fail_if_missing "$state/fail-missing-built" "\$theory"
@@ -2374,6 +2375,29 @@ rm "$state/keep-going" "$state/stopped" "$state/strip-probe-block"
 expect_exit unchecked-cancelled 1 "$status"
 require_grep "has no complete probe-points block" "$tmpdir/unchecked-cancelled.log"
 require_no_grep "building locally" "$tmpdir/unchecked-cancelled.log"
+
+# Every failed marked target's log is fetched before the first fetch failure
+# stops the diagnosis: the second target's handles still print.
+copy_nondet marked-failures rxmarkedfailures
+for name in Bad1 Bad2; do
+  lower=$(echo "$name" | tr 'A-Z' 'a-z')
+  cat > "$tmpdir/marked-failures/src/${name}Script.sml" <<SML
+Theory $name
+Ancestors bool
+Theorem $lower: F
+Proof
+  ACCEPT_TAC TRUTH
+QED
+SML
+done
+: > "$state/keep-going"
+echo rxmarkedfailures:Bad1Theory > "$state/log-outage"
+status=0
+in_copy marked-failures --remote-cache "$remote_url" build --remote-exec "$coordinator" \
+  --probes-may-follow Bad1Theory Bad2Theory > "$tmpdir/marked-failures.log" 2>&1 || status=$?
+rm "$state/keep-going" "$state/log-outage"
+expect_exit marked-failures 1 "$status"
+require_grep_count 1 "holbuild probe-point.*decl=bad2" "$tmpdir/marked-failures.log"
 
 # Two independent proof failures retain both logs and restore the healthy
 # branch; descendants are skipped rather than reported as extra failures.
