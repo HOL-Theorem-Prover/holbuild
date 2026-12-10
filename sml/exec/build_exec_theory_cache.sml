@@ -160,6 +160,7 @@ val tool_cache_dir : string option ref = ref NONE
    omit them, so scratch contents must not affect build outputs.
    Children see the corresponding paths, staged on a worker, in HOLBUILD_SCRATCH_INPUT. *)
 val scratch_input_files : string list ref = ref []
+val scratch_input_bindings : (string * string) list ref = ref []
 val scratch_input_paths : string list ref = ref []
 
 fun source_load_context policy_target start =

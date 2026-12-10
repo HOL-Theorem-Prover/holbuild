@@ -389,6 +389,8 @@ from their logs.
 
 A marked build of one theory also keeps the checkout's inputs in
 `.holbuild/resubmit/` when it reaches a verdict, including a proof failure.
+It does so even with `HOLBUILD_PLAN_RECORD=off`. Marked builds do not
+support `--watch`.
 Install the standalone Python module with `pip install ./python`. Its
 `holbuild_checkout.validate_checkout` function checks the record against the
 same build invocation and the current checkout without starting a process.
