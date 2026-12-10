@@ -44,7 +44,8 @@ fails having written what it found missing to `missing` (which is removed), as
 "theory <input key>" or "blob <sha256>", and on a second line the others it found missing,
 comma-separated, the batch fails for resubmission naming them, as the coordinator does, and its
 final events are recorded as STATE/<id>.events for a later read.  Otherwise
-the cancel answers that it cancelled the batch.  Every request is logged to
+the cancel answers that it cancelled the batch.  `cancel-gate` holds the
+cancel reply until the test removes it, for up to 5 seconds.  Every request is logged to
 STATE/requests.log, with its User-Agent to STATE/agents.log, and each POST
 /v1/batches's Holbuild-Batch-Id header to STATE/submitted-ids, its Holbuild-Checkout header to
 STATE/submitted-checkouts.  A batch's inline files are kept as STATE/<id>.inline/<sha256>, for RUN to hand
@@ -91,15 +92,22 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def cancel(self) -> None:
+        for _ in range(500):
+            if not (state / "cancel-gate").exists():
+                break
+            time.sleep(0.01)
+        if (state / "ended").exists():
+            return self.answer(200, {"state": "done"})
+        if (state / "down").exists():
+            return self.answer(503, {"detail": "restarting"})
+        return self.answer(200, {"state": "cancelled"})
+
     def do_POST(self):
         self.log_request_line()
         body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
         if self.path.startswith("/v1/batches/") and self.path.endswith("/cancel"):
-            if (state / "ended").exists():
-                return self.answer(200, {"state": "done"})
-            if (state / "down").exists():
-                return self.answer(503, {"detail": "restarting"})
-            return self.answer(200, {"state": "cancelled"})
+            return self.cancel()
         path, _, query = self.path.partition("?")
         if path != "/v1/batches":
             return self.answer(404, {"detail": "Not Found"})
