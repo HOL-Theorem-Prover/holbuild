@@ -464,11 +464,13 @@ fun analyser_source_dir () =
       SOME path => path
     | NONE => Path.concat(HolbuildRuntimePaths.runtime_root (), "sml/analyser")
 
-val analyser_source_hash = memo_by (ref NONE) analyser_source_dir (fn dir =>
+fun analyser_source_hash_with hash dir =
   HolbuildHash.string_sha256
     (String.concatWith "\n"
-       (map (fn rel => rel ^ "=" ^ HolbuildHash.file_sha256 (Path.concat(dir, rel)))
-            analyser_source_files)))
+       (map (fn rel => rel ^ "=" ^ hash (Path.concat(dir, rel))) analyser_source_files))
+
+val analyser_source_hash = memo_by (ref NONE) analyser_source_dir
+  (analyser_source_hash_with HolbuildHash.file_sha256)
 
 fun analyser_key_material () =
   String.concatWith "\n"
