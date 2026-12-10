@@ -279,10 +279,9 @@ fun run_once mode tc cli_jobs prepared
                       (fn () => HolbuildProjectGraph.resolve {project = project, resolution = resolution})
         val _ =
           if probes_may_follow then
-            (last_checkout := Option.mapPartial #checkout (HolbuildResubmit.ready ());
-             if Option.isSome (!last_checkout) then ()
-             else HolbuildResubmit.recording (fn () =>
-                    last_checkout := SOME (HolbuildResubmit.capture project tc targets)))
+            (last_checkout := NONE;
+             HolbuildResubmit.recording (fn () =>
+               last_checkout := SOME (HolbuildResubmit.capture project tc targets)))
           else ()
         val record_dir = HolbuildPlanRecord.record_dir project
         val fingerprint = HolbuildPlanRecord.fingerprint

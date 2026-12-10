@@ -324,6 +324,7 @@ class _Record:
         return (
             self.checkout.script == script
             and script.is_file()
+            and _readable(script)
             and all(_absent(path) for path in self.absent)
             and all(binding.matches() for binding in self.bindings)
             and all(_kind(member.path) == member.kind for member in self.members)
