@@ -290,7 +290,7 @@ fun check_second (equations, induction) =
      Option.isSome (DefnBase.lookup_indn ``second``) andalso
      not (DB.Unknown = #loc (#2 (valOf (DB.lookup {Thy="-", Name="second_def"})))) andalso
      Term.aconv (boolSyntax.rhs (Thm.concl
-       (computeLib.CBV_CONV (computeLib.the_compset ()) ``second 2``))) ``second 2``
+       (computeLib.EVAL_CONV ``second 2``))) ``second 2``
   then () else raise Fail "incorrect definition registration";
 
 Definition second_def[nocompute,induction=second_steps,resume_test]:

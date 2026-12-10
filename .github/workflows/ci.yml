@@ -161,7 +161,7 @@ jobs:
           HOLBUILD_TEST_REQUIRE_TACTIC_LEAF_SOURCE: '0'
         run: >-
           make HOLDIR="$HOLDIR" test
-          TESTS="proof-attributes tactic-parse-compatibility tactic-leaf-compatibility proof-step-runtime-semantics proof-ir-branch-composition-behavior failed-goal-printer failed-prefix-structural-edit checkpoint-recovery termination-diagnostics smt-tactic-timeout metis-tactic-timeout"
+          TESTS="proof-attributes tactic-parse-compatibility tactic-leaf-compatibility proof-step-runtime-semantics proof-ir-branch-composition-behavior failed-goal-printer failed-prefix-structural-edit checkpoint-recovery recovered-theorem-blocks termination-diagnostics smt-tactic-timeout metis-tactic-timeout"
 
   theory-modules:
     runs-on: ubuntu-latest
