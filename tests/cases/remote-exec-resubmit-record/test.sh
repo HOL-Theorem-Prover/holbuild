@@ -788,9 +788,8 @@ reset_marked_record
 
 mv "$project/src/input.txt" "$tmpdir/marked-input"
 mkfifo "$project/src/input.txt"
-# The ordinary build must scan afresh to drop the now-unused input.
+# The old plan and the quick route must both decline the now-unused input.
 sed -i '/^val _ = holbuild_extra_deps /d' "$project/src/BScript.sml"
-mv "$project/.holbuild/plan" "$tmpdir/marked-old-plan"
 reject_marked fifo-input
 resubmit marked-fifo-input declined "not a regular file: $project/src/input.txt"
 rm "$project/src/input.txt"
@@ -885,6 +884,20 @@ python_marked accept --scratch-input "$tmpdir/scratch-link"
 ln -sfn "$tmpdir/scratch-new" "$tmpdir/scratch-link"
 reject_marked scratch-retarget --scratch-input "$tmpdir/scratch-link"
 resubmit marked-scratch-retarget declined "a checkout path changed"
+
+# Replace the scratch file after its option was parsed, before capture.
+rm -f "$record_dir/"* "$project/.holbuild/plan/"*
+scratch_gate=$tmpdir/scratch-record-gate
+mkfifo "$scratch_gate"
+HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE=$scratch_gate check marked-scratch-fifo 75 \
+  "${marked_options[@]}" --scratch-input "$tmpdir/scratch-new" &
+gated=$!
+timeout 120 bash -c 'exec 3>"$1"; mv "$2" "$2.saved"; mkfifo "$2"' _ "$scratch_gate" "$tmpdir/scratch-new"
+wait "$gated"
+require_grep "not a regular file: $tmpdir/scratch-new" "$tmpdir/marked-scratch-fifo.log"
+rm "$tmpdir/scratch-new"
+mv "$tmpdir/scratch-new.saved" "$tmpdir/scratch-new"
+python_marked decline --scratch-input "$tmpdir/scratch-new"
 
 # Turning off plan-cache writes still leaves a checkout record at a verdict.
 rm -f "$record_dir"/*

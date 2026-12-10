@@ -392,8 +392,11 @@ fun run_once mode tc cli_jobs prepared
               handle HolbuildPlanRecord.Fall reason => full {reason = reason, record = true}
         val _ = if probes_may_follow then
                   (last_checkout := NONE;
-                   HolbuildResubmit.recording (fn () =>
-                     last_checkout := SOME (HolbuildResubmit.capture project tc targets)))
+                   Option.app (fn (record : HolbuildPlanRecord.t) =>
+                     HolbuildResubmit.recording (fn () =>
+                       last_checkout := SOME (HolbuildResubmit.capture project tc targets
+                         {toolchain_key = #toolchain_key (#1 planned),
+                          action_toolchain_key = #action_toolchain_key record}))) (!last_plan_record))
                 else ()
       in
         planned

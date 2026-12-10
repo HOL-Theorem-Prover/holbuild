@@ -37,9 +37,13 @@ fun ident_of_stat st : ident =
    mtime_ns = Time.toNanoseconds (Posix.FileSys.ST.mtime st),
    ctime_ns = Time.toNanoseconds (Posix.FileSys.ST.ctime st)}
 
-fun stat_ident path =
-  SOME (ident_of_stat (Posix.FileSys.stat path))
+fun stat_where accepts path =
+  let val info = Posix.FileSys.stat path
+  in if accepts info then SOME (ident_of_stat info) else NONE end
   handle _ => NONE
+
+val stat_ident = stat_where (fn _ => true)
+val regular_ident = stat_where Posix.FileSys.ST.isReg
 
 (* A same-size edit in the timestamp tick of a scan may keep its stamp. *)
 fun racy_at start_ns ({mtime_ns, ctime_ns, ...} : ident) =
