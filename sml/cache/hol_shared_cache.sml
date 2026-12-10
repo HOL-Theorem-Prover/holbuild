@@ -22,8 +22,6 @@ val analyser_source_files =
    "dependency_extract.sml",
    "theory_span_extract.sml",
    "../proof_ir_types.sml",
-   "../proof_ir.sml",
-   "proof_step_plan_adapter_legacy.sml",
    "proof_step_plan_adapter_shared.sml",
    "tactic_parse_capabilities.sml",
    "tactic_parse_adapter_legacy.sml",

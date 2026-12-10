@@ -28,7 +28,6 @@ on:
       - sml/temp_path.sml
       - sml/hash.sml
       - sml/proof_ir_types.sml
-      - sml/proof_ir.sml
       - sml/analyser/**
       - vendor/hol/**
       - tests/lib.sh

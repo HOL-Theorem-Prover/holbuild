@@ -1,9 +1,22 @@
-structure HolbuildAnalyserProofStepPlanAdapter =
+structure HolbuildAnalyserProofStepPlanAdapter : sig
+  val steps : string -> HolbuildProofIr.step list
+end =
 struct
 
 open TacticParse
 
-val shared = true
+fun parse_tactic_expr source =
+  let
+    val fed = ref false
+    fun read _ = if !fed then "" else (fed := true; source)
+    fun ignore_parse_error _ _ _ = ()
+    val result = HOLSourceParser.parseSML "<holbuild proof ir tactic>" read ignore_parse_error HOLSourceParser.initialScope
+  in
+    case #parseDec result () of
+        SOME (HOLSourceAST.DecExp e) => e
+      | NONE => HOLSourceAST.ExpEmpty 0
+      | _ => raise Fail "expected tactic expression"
+  end
 
 fun trim_space text =
   let
@@ -196,7 +209,7 @@ fun strip_group (Group (_, _, tactic)) = strip_group tactic
    solve Select, which solve_first keeps as it is. *)
 fun is_first_prove source span =
   case strip_group (TacticParse.parseTacticBlock
-                      (HolbuildProofIrPlanner.parse_tactic_expr (source_text source span))) of
+                      (parse_tactic_expr (source_text source span))) of
       FirstProve _ => true
     | _ => false
 
@@ -299,7 +312,7 @@ and convert_step source step =
 
 fun steps source =
   let
-    val expression = HolbuildProofIrPlanner.parse_tactic_expr source
+    val expression = parse_tactic_expr source
     val plan = ProofStepPlan.fromTactic (TacticParse.parseTacticBlock expression)
   in
     convert_plan source plan
