@@ -864,22 +864,32 @@ class Coordinator:
             attempt = await self._claim_build(None, ranking, ctx, outranked)
             row = None
             if attempt.needs_connection:
+                was_shared = self.rankings.get(key) is ranking
                 try:
                     async with self.engine.begin() as conn:
                         if not self._has_claim_room(host_id, ctx.kind, self.clock()):
                             return None, None
-                        attempt = await self._claim_build(conn, ranking, ctx, outranked)
-                        row = attempt.row
-                        if row is not None:
-                            last_host = host_id is not None and self.locality_index.level(
-                                host_id, theory_key(row.theory, row.checkout)
-                            ) == 3
-                            claimed = await self._lease(conn, row, ctx, last_host=last_host)
+                        current = self.rankings.get(key)
+                        # A read already invalidated before checkout may serve its original claim once.
+                        if current is None and not was_shared:
+                            current = ranking
+                        if current is not None:
+                            ranking = current
+                            attempt = await self._claim_build(conn, ranking, ctx, outranked)
+                            row = attempt.row
+                            if row is not None:
+                                last_host = host_id is not None and self.locality_index.level(
+                                    host_id, theory_key(row.theory, row.checkout)
+                                ) == 3
+                                claimed = await self._lease(conn, row, ctx, last_host=last_host)
                 except BaseException:
                     if row is not None and row.hold is not None:  # the build stays ready
                         ranking.theories.setdefault(row.hold[0], theory_key(row.theory, row.checkout))
                         self._put_back_hold(*row.hold)
                     raise
+                if current is None:
+                    ranking = await self._current_ranking(key)
+                    continue
             if row is not None and claimed is None:
                 self._forget_rankings(None, {row.tier})
                 if row.hold is not None:
@@ -2302,7 +2312,9 @@ class Coordinator:
         if (check := self.holds.checks.get(key)) is not None:
             self._wake_check(check)
 
-    def _wake_check(self, check: ReadyCheck, *, changed_only: bool = False) -> bool:
+    def _wake_check(
+        self, check: ReadyCheck, *, changed_only: bool = False, new_ready: bool = False,
+    ) -> bool:
         now = self.clock()
         route = self._route_check(check, now)
         previous = self.check_routes.get(check.key)
@@ -2312,11 +2324,11 @@ class Coordinator:
             return False
         if route.hosts:
             for host in route.hosts:
-                if previous is None or not previous.offers(host, "ordinary") or (
+                if new_ready or previous is None or not previous.offers(host, "ordinary") or (
                     route.ordinary_bypass(host) and not previous.ordinary_bypass(host)
                 ):
                     self.ordinary_ready[host] += 1
-        elif previous is None or previous.hosts:
+        elif new_ready or previous is None or previous.hosts:
             self.made_ready += 1
         return self._offer_check(check, route, now)
 
@@ -2351,7 +2363,10 @@ class Coordinator:
     def _wake_ready(self, batch_id: UUID, row: sa.Row[Any], ready: int) -> None:
         theory = theory_key(row.theory, row.checkout)
         if self.hosts.host_bases and row.check_mark is not None:
-            self._wake_check(ReadyCheck(batch_id, row.tier, row.input_key, theory, row.claimable_at, row.last_claimed_at))
+            self._wake_check(
+                ReadyCheck(batch_id, row.tier, row.input_key, theory, row.claimable_at, row.last_claimed_at),
+                new_ready=True,
+            )
         else:
             self._wake_claim(row.tier, batch_id=batch_id, theory=theory, ready=ready)
 
@@ -2371,11 +2386,13 @@ class Coordinator:
             ):
                 continue
             profile = (tuple(waiter.tiers), waiter.ahead)
-            if profile not in repolled:
-                # Recheck all the worker's tiers without giving it a build wake's priority.
-                waiter.wake.set_result(None)
-                self.claim_waiters.remove(waiter)
-                repolled.add(profile)
+            if profile in repolled:
+                self.waiting_for_room.add(host)
+                continue
+            # Recheck all the worker's tiers without giving it a build wake's priority.
+            waiter.wake.set_result(None)
+            self.claim_waiters.remove(waiter)
+            repolled.add(profile)
 
     def _forget_ranked_check(self, key: tuple[UUID, str]) -> None:
         batch_id, input_key = key

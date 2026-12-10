@@ -2515,6 +2515,37 @@ async def test_an_expiring_hold_leased_during_count_is_deducted_once(
     assert coordinator.ready_builds == coordinator.claimable["standard"] == 1
 
 
+async def test_releasing_a_peer_repolls_an_in_flight_claim_for_a_fleet_open_check(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await save_repeat(http, cache)
+    blocker = UUID(await submit(http, ["edit"], probe="false"))
+    assert await claim(http, worker="blocking-peer") is not None
+    coordinator.report_host(make_host_report("away"))
+    coordinator.report_worker("away", "away-check", ["standard"], kind="check", host_workers=16)
+    batch = await submit_as(http, "edit", "repeat")
+    coordinator.settings.run_slots = 0
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
+    before_park, resume = asyncio.Event(), asyncio.Event()
+    polls = 0
+
+    async def disconnected() -> bool:
+        nonlocal polls
+        polls += 1
+        if polls == 2:
+            before_park.set()
+            await resume.wait()
+        return False
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        waiting = group.create_task(coordinator.claim(["standard"], "worker", 30, disconnected=disconnected))
+        await before_park.wait()
+        assert await coordinator.cancel(blocker) == "cancelled"
+        resume.set()
+        leased = await waiting
+        assert leased is not None and leased.batch_id == batch
+
+
 @pytest.mark.parametrize(("release", "transition"), [
     ("cancel", "lease"), ("cancel", "give_back"), ("cancel", "cancel"), ("expire", "cancel"),
 ])
@@ -2840,6 +2871,28 @@ async def test_drain_during_claim_leaves_recheck_available_to_sibling(
         ) is None
     sibling = await coordinator.claim(["standard"], "sibling", host_id="home", kind="check")
     assert sibling is not None and sibling.theory == "pkg:repeat"
+
+
+async def test_claim_uses_a_new_ranking_if_checkout_waited_through_a_release(
+    http: httpx.AsyncClient, coordinator: Coordinator,
+) -> None:
+    coordinator.settings.claim_ranking_seconds = 3600
+    await submit(http, ["normal"])
+    assert await coordinator.claim(["standard"], "disconnected", disconnected=AsyncMock(return_value=True)) is None
+    released = False
+
+    async def release_priority(_driver_connection: asyncpg.Connection) -> None:
+        await submit(http, ["urgent"], priority=1)
+
+    def at_checkout(connection: sa.engine.AdaptedConnection, *_args: object) -> None:
+        nonlocal released
+        if not released:
+            released = True
+            connection.run_async(release_priority)
+
+    with sql_listener(coordinator.engine.sync_engine, "checkout", at_checkout):
+        picked = await coordinator.claim(["standard"], "worker")
+    assert picked is not None and picked.theory == "pkg:urgent"
 
 
 @pytest.mark.parametrize("held", [True, False])

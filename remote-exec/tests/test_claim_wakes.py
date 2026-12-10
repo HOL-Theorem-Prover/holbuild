@@ -366,28 +366,35 @@ async def test_ordinary_waiter_wakes_when_a_check_releases_host_room(
         assert next_claim is not None and next_claim.theory == "pkg:build"
 
 
-async def test_revoking_an_expired_lease_wakes_an_ordinary_room_waiter(
+async def test_successive_revocations_wake_ordinary_room_waiters(
     http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tiers = ["standard"]
     coordinator.report_host(make_host_report("home"))
-    coordinator.report_worker("home", "check", tiers, kind="check", host_workers=1)
-    batch = await submit_as(http, "expired", "expired")
-    leased = await coordinator.claim(tiers, "working", host_id="home")
-    assert leased is not None and leased.batch_id == batch
-    await submit(http, ["next"], probe="false")
+    coordinator.report_worker("home", "check", tiers, kind="check", host_workers=2)
+    batches = {name: await submit_as(http, name, name) for name in ("first", "second")}
+    for name, batch in batches.items():
+        leased = await coordinator.claim(tiers, name, host_id="home")
+        assert leased is not None and leased.batch_id == batch
+    coordinator.settings.run_slots = coordinator.settings.run_floor = 2
+    for name in ("run-first", "run-second"):
+        await submit_as(http, name, name, action_class="run")
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
 
-    waiting = asyncio.create_task(coordinator.claim(tiers, "waiting", 30, host_id="home"))
-    try:
-        await wait_until(lambda: bool(coordinator.claim_waiters), 2)
-        await backdate_leases(coordinator.engine)
-        assert await coordinator.cancel(batch) == "cancelled"
-        next_claim = await asyncio.wait_for(waiting, 2)
-        assert next_claim is not None and next_claim.theory == "pkg:next"
-    finally:
-        waiting.cancel()
-        await asyncio.gather(waiting, return_exceptions=True)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        waiting = {
+            group.create_task(coordinator.claim(tiers, worker, 30, host_id="home"))
+            for worker in ("waiting-first", "waiting-second")
+        }
+        await wait_until(lambda: len(coordinator.claim_waiters) == len(waiting), 2)
+        await backdate_leases(coordinator.engine, "first")
+        assert await coordinator.cancel(batches["first"]) == "cancelled"
+        done, pending = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+        assert len(done) == 1
+        await backdate_leases(coordinator.engine, "second")
+        assert await coordinator.cancel(batches["second"]) == "cancelled"
+        claims = [task.result() for task in done] + await asyncio.gather(*pending)
+        assert {claim.theory for claim in claims if claim is not None} == {"pkg:run-first", "pkg:run-second"}
 
 
 @pytest.mark.parametrize("ahead", [False, True])
