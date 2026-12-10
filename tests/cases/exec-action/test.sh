@@ -679,11 +679,30 @@ expect c 0
 grep -qE "^phase-ms=(.*,)?hydinstn:[1-9][0-9]*(,|\$)" "$tmpdir/c.result" || {
   echo "worker c counted no install:" >&2; cat "$tmpdir/c.result" >&2; exit 1; }
 [[ $(stat -c %i "$stem_a.dat") != "$inode_a" ]] || { echo "worker c kept A after its entry changed" >&2; exit 1; }
-touch "$tmpdir/worker-c/action/.holbuild/obj/stray"
-rm "$tmpdir/worker-c/action-resident"
+# The previous reader could retain a malformed dependency with no recorded
+# parent hashes. Its record still matches the local manifest and installed files.
+worker_cache=$tmpdir/worker-c
+truncate_cached_theory_header "$worker_cache" "$key_a"
+legacy_manifest=$worker_cache/actions/$key_a/manifest
+legacy_dat=$(awk '$1 == "blob" && $2 == "dat" { print $3 }' "$legacy_manifest")
+legacy_source=$(sha256sum "$legacy_manifest" | cut -d' ' -f1)
+cp --remove-destination "$worker_cache/blobs/$legacy_dat" "$stem_a.dat"
+cp "$remote_root/ac/$ac_a" "$tmpdir/valid-a"
+python3 "$SCRIPT_DIR/../../fixtures/remote_cache_entry.py" \
+  "$worker_cache" "$key_a" "$remote_root/cas" "$remote_root/ac/$ac_a"
+awk -v stem="$stem_a" -v source="$legacy_source" '
+  BEGIN { FS = OFS = "\t" }
+  NR == 1 { $0 = "holbuild-action-resident-v1" }
+  $1 == "theory" && $2 == stem { $5 = source; $9 = "-" }
+  { print }
+' "$worker_cache/action-resident" > "$worker_cache/legacy-records"
+mv "$worker_cache/legacy-records" "$worker_cache/action-resident"
+touch "$worker_cache/action/.holbuild/obj/stray"
 worker c "$spec_a2"
-expect c 0
-[[ ! -e "$tmpdir/worker-c/action/.holbuild/obj/stray" ]] || { echo "worker c kept a root it has no records of" >&2; exit 1; }
+expect c 3 "failure=input-missing" "missing=theory $key_a"
+require_grep 'invalid theory parent header' "$tmpdir/c.result"
+mv "$tmpdir/valid-a" "$remote_root/ac/$ac_a"
+[[ ! -e "$worker_cache/action/.holbuild/obj/stray" ]] || { echo "worker c kept an outdated root" >&2; exit 1; }
 # A release that keeps no records removes the root around its actions; the
 # records go once the root is emptied, even when the action then fails.
 rm -rf "$tmpdir/worker-c/action"

@@ -697,23 +697,28 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
                     SOME text => if hydrated orelse text <> existing then materialize false text else TheoryCache.CacheMiss
                   | NONE => TheoryCache.CacheMiss
               end
-            (* A failed copy may have met an entry another build just published. *)
-            fun from_remote () =
-              (ignore (HolbuildRemoteCache.revalidating hydrate_remote);
-               case HolbuildCache.get_action root input_key of
-                   SOME text => if text <> existing then materialize false text else TheoryCache.CacheMiss
-                 | NONE => TheoryCache.CacheMiss)
+            fun discard () = ignore (TheoryCache.drop_cache_manifest_if_unchanged root input_key existing)
             fun reject (misfit, reason) =
               (TheoryCache.cache_trace ("cache miss: " ^ Base.logical_name node ^ " " ^ TheoryCache.cache_key_role ^ "=" ^
                             input_key ^ " (" ^ reason ^ ")");
                parents_differ := (!parents_differ orelse misfit);
                TheoryCache.remove_failed_cache_outputs (#no_checkpoint_saves options) project node;
-               ignore (TheoryCache.drop_cache_manifest_if_unchanged root input_key existing);
+               discard ();
                if not retry then TheoryCache.CacheMiss
                else
-                 case HolbuildCache.get_action root input_key of
-                     NONE => from_remote ()
-                   | SOME text => if text = existing then TheoryCache.CacheMiss else materialize false text)
+                 let
+                   val candidate =
+                     case HolbuildCache.get_action root input_key of
+                         NONE => (ignore (HolbuildRemoteCache.revalidating hydrate_remote);
+                                  HolbuildCache.get_action root input_key)
+                       | current => current
+                 in
+                   case candidate of
+                       SOME text =>
+                         if text <> existing then materialize false text
+                         else (if misfit then () else discard (); TheoryCache.CacheMiss)
+                     | NONE => TheoryCache.CacheMiss
+                 end)
           in
             case TheoryCache.materialize_theory_cache (#no_checkpoint_saves options) (#verify_cache options) allow_timeout_discrepancy
                    project plan input_key (ProofSetup.tactic_timeout policy) (ProofSetup.trknl_enabled policy) node of

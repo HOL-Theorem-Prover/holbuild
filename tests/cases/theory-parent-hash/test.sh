@@ -340,15 +340,24 @@ if event.get("built") != 0 or event.get("from_cache") != 1 or event.get("unchang
 PY
 
 # Check-only must execute the proof and leave the malformed cache entry alone.
-# A regular restore must rebuild it as a plain miss, then restore the replacement.
+# A replica serving the same bad entry must not block local cache repair.
+remote_control=$tmpdir/remote-control
+start_remote_cache_server "$tmpdir/remote" "$tmpdir/remote-server" "$remote_control"
 ordering_key=$(sed -n 's/^input_key=//p' "$ordering_metadata")
 rm "$ordering_project/.holbuild/obj/src/BTheory.dat"
 truncate_cached_theory_header "$HOLBUILD_CACHE" "$ordering_key"
 (cd "$ordering_project" && "$HOLBUILD_BIN" build --check-only BTheory) > "$tmpdir/bad-check.log" 2>&1
 require_grep 'BTheory built' "$tmpdir/bad-check.log"
-(cd "$ordering_project" && HOLBUILD_CACHE_TRACE=1 "$HOLBUILD_BIN" build BTheory) > "$tmpdir/bad-restore.log" 2>&1
+ordering_ac=$(exec_action_cache_key "$ordering_key")
+mkdir -p "$tmpdir/remote/"{ac,cas}
+python3 "$SCRIPT_DIR/../../fixtures/remote_cache_entry.py" \
+  "$HOLBUILD_CACHE" "$ordering_key" "$tmpdir/remote/cas" "$tmpdir/remote/ac/$ordering_ac"
+(cd "$ordering_project" && HOLBUILD_CACHE_TRACE=1 \
+  "$HOLBUILD_BIN" --remote-cache "$remote_url" build BTheory) > "$tmpdir/bad-restore.log" 2>&1
 require_grep 'cache miss: BTheory .*invalid theory parent header' "$tmpdir/bad-restore.log"
 require_grep 'BTheory built' "$tmpdir/bad-restore.log"
+require_grep "^$ordering_ac$" "$remote_control/no-cache-gets"
+rm "$remote_control/no-cache-gets"
 rm "$ordering_project/.holbuild/obj/src/BTheory.dat"
 (cd "$ordering_project" && "$HOLBUILD_BIN" build BTheory) > "$tmpdir/repaired-restore.log" 2>&1
 require_grep 'BTheory restored from cache' "$tmpdir/repaired-restore.log"
@@ -437,8 +446,6 @@ done
 # remote entry built against the parent being restored.  Dropping the local
 # entry must fall back to the remote one rather than rebuild (which
 # --remote-only, the fleet's mode, can't do).
-remote_control=$tmpdir/remote-control
-start_remote_cache_server "$tmpdir/remote" "$tmpdir/remote-server" "$remote_control"
 fallback_project=$tmpdir/fallback-project
 cp -r "$nondet_project" "$fallback_project"
 rm -rf "$fallback_project/.holbuild"
