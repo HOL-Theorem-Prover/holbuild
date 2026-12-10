@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,8 +53,10 @@ class _Stamp:
         return cls(int(dev, 16), int(ino, 16), int(size), int(mtime), int(ctime))
 
     @classmethod
-    def read(cls, path: Path) -> _Stamp:
+    def read(cls, path: Path, *, regular: bool = False) -> _Stamp:
         st = path.stat()
+        if regular and not stat.S_ISREG(st.st_mode):
+            raise _Decline(f"not a regular file: {path}")
         return cls(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
@@ -121,12 +124,12 @@ class _File:
     digest: str
 
     def matches(self) -> bool:
-        stamp = _Stamp.read(self.path)
+        stamp = _Stamp.read(self.path, regular=True)
         if not self.racy and stamp == self.stamp:
             return True
         with self.path.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        return digest == self.digest and stamp == _Stamp.read(self.path)
+        return digest == self.digest and stamp == _Stamp.read(self.path, regular=True)
 
 
 def _readable(path: Path) -> bool:

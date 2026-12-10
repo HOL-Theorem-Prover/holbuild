@@ -706,7 +706,7 @@ write_marked() {
   sed -i '/^Ancestors /a Libs CheckoutLib\n\nfun holbuild_extra_deps (_ : string list) = ()\nval _ = holbuild_extra_deps ["input.txt"]' "$project/src/BScript.sml"
 }
 validate_marked() {
-  PYTHONPATH="$HOLBUILD_ROOT/python" python3 - "$project" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$@" <<'PY'
+  PYTHONPATH="$HOLBUILD_ROOT/python" timeout 30 python3 - "$project" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$@" <<'PY'
 import os
 import shutil
 import sys
@@ -784,6 +784,17 @@ reset_marked_record
 echo changed > "$project/src/input.txt"
 reject_marked extra-input
 echo original > "$project/src/input.txt"
+reset_marked_record
+
+mv "$project/src/input.txt" "$tmpdir/marked-input"
+mkfifo "$project/src/input.txt"
+# The ordinary build must scan afresh to drop the now-unused input.
+sed -i '/^val _ = holbuild_extra_deps /d' "$project/src/BScript.sml"
+HOLBUILD_PLAN_RECORD=off reject_marked fifo-input
+resubmit marked-fifo-input declined "not a regular file: $project/src/input.txt"
+rm "$project/src/input.txt"
+mv "$tmpdir/marked-input" "$project/src/input.txt"
+write_marked edit 'FAIL_TAC "marked edit"'
 reset_marked_record
 
 reject_marked option --tactic-timeout=4
