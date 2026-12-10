@@ -85,8 +85,7 @@ import sys
 actions = []
 for action in (pathlib.Path(sys.argv[1]) / "ac").glob("*"):
     data = action.read_bytes()
-    if (b"manifest-text-v1\nholbuild-cache-action-v4\n" in data or
-            b"manifest-text-v1\nholbuild-cache-action-v3\n" in data):
+    if b"manifest-text-v1\nholbuild-cache-action-v4\n" in data:
         actions.append(action)
 if len(actions) != 1:
     raise SystemExit(f"expected one remote theory action, found {len(actions)}")
@@ -117,6 +116,8 @@ if mutation == "timeout":
         manifest,
         count=1,
     )
+elif mutation == "missing-timeout":
+    manifest, count = re.subn(rb"(?m)^proof-timeout=[^\n]*\n", b"", manifest, count=1)
 elif mutation == "blank":
     manifest, count = manifest.replace(
         b"load-metadata-v1\n", b"load-metadata-v1\n\n", 1
@@ -178,8 +179,7 @@ for action in (root / "ac").glob("*"):
     if marker not in text:
         continue
     manifest = text.split(marker, 1)[1]
-    if not manifest.startswith(("holbuild-cache-action-v4\n",
-                                "holbuild-cache-action-v3\n")):
+    if not manifest.startswith("holbuild-cache-action-v4\n"):
         continue
     fields = [line.split("=", 1)[1]
               for line in manifest.splitlines()
@@ -305,6 +305,17 @@ cmp "$equal_action_before" "$equal_action" || {
   exit 1
 }
 
+# A client rebuild restores the contract on a retired remote entry with intact blobs.
+mutate_remote_manifest "$equal_action" missing-timeout
+retired_remote=$tmpdir/retired-remote
+retired_remote_cache=$tmpdir/cache-retired-remote
+write_project "$retired_remote"
+link_hol_toolchain_cache "$retired_remote_cache"
+run_traced_build "$retired_remote" "$retired_remote_cache" \
+  --remote-cache "$remote_url" build --tactic-timeout 180 ATheory > "$tmpdir/retired-remote.log" 2>&1
+require_grep 'ATheory built' "$tmpdir/retired-remote.log"
+assert_remote_proof_timeout 180.0
+
 third=$tmpdir/third
 write_project "$third"
 cat > "$third/.holconfig.toml" <<TOML
@@ -329,6 +340,18 @@ if grep -q "ATheory built" "$third_log"; then
   cat "$third_log" >&2
   exit 1
 fi
+
+third_manifest=$(find "$third_cache/actions" -name manifest)
+require_grep '^holbuild-cache-action-v4$' "$third_manifest"
+sed -i 's/^holbuild-cache-action-v4$/holbuild-cache-action-v3/' "$third_manifest"
+retired_local=$tmpdir/retired-local
+write_project "$retired_local"
+retired_local_log=$tmpdir/retired-local.log
+run_traced_build "$retired_local" "$third_cache" --remote-cache "$remote_url" \
+  build --tactic-timeout 180 ATheory > "$retired_local_log" 2>&1 ||
+  { cat "$retired_local_log" >&2; exit 1; }
+require_grep 'ATheory restored from cache' "$retired_local_log"
+require_grep '^holbuild-cache-action-v4$' "$third_manifest"
 
 fourth=$tmpdir/fourth
 write_project "$fourth"

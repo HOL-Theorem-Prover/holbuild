@@ -31,16 +31,27 @@ fun timeout_satisfies (requested : real option) built =
             SOME built_seconds => built_seconds <= requested_seconds
           | NONE => false
 
-(* Older cache/checkpoint/action metadata predates explicit proof-timeout
-   fields. Those artifacts were produced under the historical CLI default. *)
-val legacy_default_proof_timeout = SOME 2.5
-
 fun extra_path_from_blob_role role =
   if String.isPrefix "extra:" role then
     SOME (HolbuildAnalysisProtocol.unescape (String.extract(role, size "extra:", NONE)))
   else NONE
 
 val cache_manifest_lines = HolbuildKVCodec.lines
+
+fun retired_theory_manifest input_key text =
+  let
+    val lines = cache_manifest_lines text
+    val retired =
+      case lines of
+          "holbuild-cache-action-v3" :: _ => true
+        | "holbuild-cache-action-v4" :: _ =>
+            not (Option.isSome (HolbuildKVCodec.find "proof-timeout" lines)) orelse
+            List.exists (String.isPrefix "blob sml-template ") lines
+        | _ => false
+  in
+    retired andalso HolbuildKVCodec.find "kind" lines = SOME "theory" andalso
+    HolbuildKVCodec.find "input_key" lines = SOME input_key
+  end
 
 fun is_hex_digit c =
   (#"0" <= c andalso c <= #"9") orelse
@@ -61,7 +72,7 @@ fun require_sha256 role hash =
   else raise Error ("cache manifest invalid " ^ role ^ " blob hash: " ^ hash)
 
 fun known_blob_role role =
-  role = "sig" orelse role = "sml" orelse role = "sml-template" orelse
+  role = "sig" orelse role = "sml" orelse
   role = "dat" orelse role = "trace" orelse Option.isSome (extra_path_from_blob_role role)
 
 fun add_manifest_blob role hash blobs =
@@ -76,11 +87,6 @@ fun blob_from_manifest role blobs =
   case List.find (fn (role', _) => role' = role) blobs of
       SOME (_, hash) => hash
     | NONE => raise Error ("cache manifest missing blob role: " ^ role)
-
-fun sml_blob_from_manifest blobs =
-  case List.find (fn (role, _) => role = "sml") blobs of
-      SOME (_, hash) => hash
-    | NONE => blob_from_manifest "sml-template" blobs
 
 fun transient_stage_mldep dep = String.isSubstring "/.holbuild/stage/" dep
 
@@ -101,7 +107,7 @@ fun add_mldep dep deps =
 fun add_parent parent parents = add_mldep parent parents
 
 fun parse_cache_manifest_line input_key line (saw_header, saw_input, saw_kind, saw_metadata, blobs, parents, mldeps) =
-  if line = "holbuild-cache-action-v4" orelse line = "holbuild-cache-action-v3" then
+  if line = "holbuild-cache-action-v4" then
     if saw_header then raise Error "cache manifest duplicate header"
     else (true, saw_input, saw_kind, saw_metadata, blobs, parents, mldeps)
   else if line = "holbuild-cache-action-v2" then
@@ -145,7 +151,7 @@ fun cache_manifest_blobs_from_lines input_key lines =
         val _ = reject_transient_cache_mldeps stable_mldeps
     in
       {sig_hash = blob_from_manifest "sig" blobs,
-       sml_hash = sml_blob_from_manifest blobs,
+       sml_hash = blob_from_manifest "sml" blobs,
        dat_hash = blob_from_manifest "dat" blobs,
        trace_hash = Option.map #2 (List.find (fn (role, _) => role = "trace") blobs),
        extra_hashes =
@@ -215,13 +221,17 @@ fun explicit_cache_manifest_proof_timeouts lines =
 
 fun cache_manifest_proof_timeout lines =
   case explicit_cache_manifest_proof_timeouts lines of
-      [] => legacy_default_proof_timeout
+      [] => raise Error "cache manifest missing proof-timeout"
     | [timeout] => timeout
     | _ => raise Error "cache manifest duplicate proof-timeout"
 
 fun cache_manifest_proof_timeout_text input_key text =
-  (cache_manifest_blobs_from_lines input_key (cache_manifest_lines text);
-   cache_manifest_proof_timeout (cache_manifest_lines text))
+  let
+    val lines = cache_manifest_lines text
+    val _ = cache_manifest_blobs_from_lines input_key lines
+  in
+    cache_manifest_proof_timeout lines
+  end
 
 fun cache_manifest_contract input_key text =
   let

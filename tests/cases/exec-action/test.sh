@@ -356,6 +356,17 @@ worker "$(basename "$built_worker" | sed 's/^worker-//')" "$spec_a"
 expect "$(basename "$built_worker" | sed 's/^worker-//')" 0 "status=cached"
 require_file "$remote_root/ac/$ac_a"
 
+# An obsolete resident with all its blobs should be replaced after rebuilding.
+retired_cache=$tmpdir/retired-cache
+mkdir -p "$retired_cache/actions/$key_a"
+ln -s "$built_worker/blobs" "$retired_cache/blobs"
+sed '/^proof-timeout=/d' "$built_worker/actions/$key_a/manifest" > "$retired_cache/actions/$key_a/manifest"
+python3 "$SCRIPT_DIR/../../fixtures/remote_cache_entry.py" \
+  "$retired_cache" "$key_a" "$remote_root/cas" "$remote_root/ac/$ac_a"
+worker retired-resident "$spec_a"
+expect retired-resident 0 "status=built"
+require_grep '^proof-timeout=' "$remote_root/ac/$ac_a"
+
 # Likewise for a blob of the entry the remote lost.
 lost_blob=$(grep -oE '[0-9a-f]{64}' "$remote_root/ac/$ac_a" | while read -r h; do
               [[ -f "$remote_root/cas/$h" ]] && { echo "$h"; break; }; done)
