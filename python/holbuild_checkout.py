@@ -202,7 +202,7 @@ class _Directory:
 
 def _absent(path: Path) -> bool:
     try:
-        path.lstat()
+        _ = path.lstat()
     except FileNotFoundError:
         return True
     return False
