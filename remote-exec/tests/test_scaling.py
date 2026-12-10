@@ -187,6 +187,69 @@ def scaled_coordinator(coordinator: Coordinator, tmp_path: Path, script: str) ->
     return scaled, calls
 
 
+@pytest.mark.parametrize("warm_running", [False, True])
+async def test_sustained_warm_memory_pressure_scales_burst_for_ready_work(
+    coordinator: Coordinator, tmp_path: Path, warm_running: bool,
+) -> None:
+    scaled, calls = scaled_coordinator(coordinator, tmp_path, "")
+    scaled.settings.warm_workers = 3 if warm_running else 1
+    scaled.settings.max_burst_workers = 60
+    scaled.settings.lease_seconds = 120
+    scaled.settings.scale_down_hold_s = 60
+    now = START
+    scaled.clock = lambda: now
+    warm = make_host_report("warm")
+    blocked = replace(
+        warm, mem_total=16_400_000_000, mem_available=1_450_000_000, budget=13_200_000_000,
+        reserved=3_221_225_472, leases=1, memory_short=True,
+    )
+    app = app_module.create_app(scaled, scaled.settings)
+    async with httpx.AsyncClient(transport=Settled(app, scaled), base_url="http://coordinator.test") as http:
+        if warm_running:
+            await submit(http, ["parent", "child"], [("child", "parent")])
+            assert await claim(http, worker="warm-0", host=asdict(warm)) is not None
+        ready = 2 if warm_running else 1
+        await submit(http, [f"ready-{i}" for i in range(ready)])
+
+        async def report(second: int, host: HostReport) -> None:
+            nonlocal now
+            now = START + timedelta(seconds=second)
+            for worker in range(scaled.settings.warm_workers):
+                body = app_module.ReportRequest(
+                    worker=f"warm-{worker}", tier="standard", host=host, idle=not (warm_running and worker == 0),
+                )
+                response = await http.post("/v1/work/report", json=body.model_dump(), headers=WORKER)
+                assert response.status_code == 204
+
+        brief = replace(blocked, mem_available=7 << 30)
+        for second in (0, 10, 20):
+            await report(second, brief)
+            await scaled.scale()
+        now = START + timedelta(seconds=30)
+        assert (await scaled.queue()).desired_burst_workers == 0
+        await report(30, warm)
+
+        for second in (40, 50, 60):
+            await report(second, blocked)
+            await scaled.scale()
+        assert calls.read_text().split() == ["0"]
+        await report(70, blocked)
+        status = await scaled.queue()
+        assert status.counts.ready_standard == ready
+        assert status.counts.running_standard == int(warm_running)
+        assert status.desired_burst_workers == ready
+        await scaled.scale()
+        assert calls.read_text().split() == ["0", str(ready)]
+
+        burst = make_host_report("burst", rank=1)
+        assert await claim(http, "high", "burst-0", also_claim=["standard"], host=asdict(burst)) is not None
+        await report(71, warm)
+        assert (await scaled.queue()).desired_burst_workers == ready
+        now = START + timedelta(seconds=131)
+        await scaled.scale()
+        assert calls.read_text().split() == ["0", str(ready), "0"]
+
+
 async def test_sweep_runs_the_scale_command_when_the_held_target_changes_and_keeps_it_across_restarts(
     http: httpx.AsyncClient, coordinator: Coordinator, tmp_path: Path
 ) -> None:
