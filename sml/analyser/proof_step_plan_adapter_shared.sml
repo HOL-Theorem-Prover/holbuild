@@ -111,7 +111,11 @@ and step_span step =
     | HolbuildProofIr.StepTry {start_pos, end_pos, ...} =>
         (start_pos, end_pos)
 
-val leaf_program = HolbuildTacticLeafProgram.bind source_text required_span
+fun mapped_program source (function, argument) =
+  "(" ^ source_text source function ^ ") (" ^
+  source_text source (required_span "mapped argument" argument) ^ ")"
+
+val leaf_program = HolbuildTacticLeafProgram.bind source_text mapped_program
 
 fun leaf_label source tactic =
   case HolbuildTacticParseAdapter.view tactic of

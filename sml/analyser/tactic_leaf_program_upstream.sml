@@ -1,7 +1,7 @@
 structure HolbuildTacticLeafProgram =
 struct
 
-fun bind source_text required_span =
+fun bind source_text mapped_program =
   let
     open TacticParse
 
@@ -23,8 +23,7 @@ fun bind source_text required_span =
             (* MapEvery does not retain the operator spelling. Reprinting it as
                MAP_EVERY can pick up a different binding from map_every. *)
             MapEvery (function, [argument]) =>
-              "(" ^ source_text source function ^ ") (" ^
-              source_text source (required_span "mapped argument" argument) ^ ")"
+              mapped_program source (function, argument)
           | Group (_, span, inner) =>
               (* Complete calls can name script-local tactics. *)
               if binds_tactic_name inner then source_text source span else upstream ()

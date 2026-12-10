@@ -1,7 +1,7 @@
 structure HolbuildTacticLeafProgram =
 struct
 
-fun bind source_text required_span =
+fun bind source_text mapped_program =
   let
     open TacticParse
 
@@ -22,8 +22,7 @@ fun bind source_text required_span =
                  "bossLib.qsuff_tac " ^ source_text source quotation
              | _ => (case tactic of
                MapEvery (function, [argument]) =>
-                 "(" ^ source_text source function ^ ") (" ^
-                 source_text source (required_span "mapped argument" argument) ^ ")"
+                 mapped_program source (function, argument)
              | Subgoal quotation =>
                  "BasicProvers.subgoal " ^ source_text source quotation
              | Rename patterns =>

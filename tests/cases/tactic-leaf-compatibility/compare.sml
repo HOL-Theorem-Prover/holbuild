@@ -18,9 +18,10 @@ val upstream_steps = HolbuildAnalyserProofStepPlanAdapter.steps;
 fun program steps source = HolbuildProofIr.step_program (hd (steps source));
 val mapped = "map_every ACCEPT_TAC [TRUTH]";
 val suffices = "`T` suffices_by simp[]";
+val local_mapped = program local_steps mapped;
 val _ =
-  if program local_steps mapped = "(ACCEPT_TAC) (TRUTH)" andalso
-     program upstream_steps mapped = program local_steps mapped andalso
+  if local_mapped = "(ACCEPT_TAC) (TRUTH)" andalso
+     program upstream_steps mapped = local_mapped andalso
      program local_steps suffices = "bossLib.qsuff_tac `T`" andalso
      program upstream_steps suffices = "BasicProvers.suffices_byA (`T`, Tactical.ALL_TAC)"
   then ()

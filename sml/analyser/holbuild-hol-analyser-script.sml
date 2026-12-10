@@ -67,18 +67,16 @@ fun has_module name =
 
 val have_tactic_leaf_source = has_module "TacticLeafSource";
 val have_shared_proof_step_plan = has_module "ProofStepPlan";
-val _ =
-  case (OS.Process.getEnv "HOLBUILD_REQUIRE_TACTIC_LEAF_SOURCE",
-        have_tactic_leaf_source) of
-      (SOME "1", false) => raise Fail "selected HOL does not provide TacticLeafSource"
-    | (SOME "0", true) => raise Fail "selected HOL provides TacticLeafSource"
+fun check_module_requirement env_var name available =
+  case (OS.Process.getEnv env_var, available) of
+      (SOME "1", false) => raise Fail ("selected HOL does not provide " ^ name)
+    | (SOME "0", true) => raise Fail ("selected HOL provides " ^ name)
     | _ => ();
-val _ =
-  case (OS.Process.getEnv "HOLBUILD_REQUIRE_SHARED_PROOF_STEP_PLAN",
-        have_shared_proof_step_plan) of
-      (SOME "1", false) => raise Fail "selected HOL does not provide ProofStepPlan"
-    | (SOME "0", true) => raise Fail "selected HOL provides ProofStepPlan"
-    | _ => ();
+
+val _ = check_module_requirement "HOLBUILD_REQUIRE_TACTIC_LEAF_SOURCE"
+  "TacticLeafSource" have_tactic_leaf_source;
+val _ = check_module_requirement "HOLBUILD_REQUIRE_SHARED_PROOF_STEP_PLAN"
+  "ProofStepPlan" have_shared_proof_step_plan;
 val _ =
   if have_shared_proof_step_plan then Meta.loadPlan quiet_holsource_use "ProofStepPlan"
   else ();
