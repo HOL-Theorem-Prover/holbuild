@@ -171,10 +171,10 @@ fun saved_chain (root, deps_loaded, store, base_state) point =
     fun checked ok path =
       if ok path then path else raise Base.Error ("a probe point's state is not a regular file of the checkpoint tree: " ^ path)
     fun beyond n path =
-      (counted n; checked regular path :: (case saved_parent path of SOME parent => beyond (n + 1) parent | NONE => []))
+      (counted n; checked regular path :: (case PolyML.SaveState.showParent path of SOME parent => beyond (n + 1) parent | NONE => []))
     fun within n path =
       (counted n;
-       if is_deps path then checked deps_heap_ok path :: (case saved_parent path of SOME parent => beyond (n + 1) parent | NONE => [])
+       if is_deps path then checked deps_heap_ok path :: (case PolyML.SaveState.showParent path of SOME parent => beyond (n + 1) parent | NONE => [])
        else if is_base path then beyond n path
        else
          case (checked (fn p => plain p andalso inside p) path; PolyML.SaveState.showParent path) of
@@ -1193,7 +1193,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
     val _ =
       if ProofSetup.trace_steps policy then
         if HolbuildStatus.json_mode () then
-          HolbuildStatus.message_stdout (Base.read_text build_log handle _ => "")
+          HolbuildStatus.message_stdout (Base.echoed_log (Base.read_text build_log handle _ => ""))
         else
           (case TheoryCache.retained_or_ephemeral_output (HolbuildStatus.retain_debug_artifacts ())
                   (TheoryCache.stage_build_output stage) (Storage.current_proof_trace_log log_dir) of

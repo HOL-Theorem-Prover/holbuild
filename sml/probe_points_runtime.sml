@@ -127,18 +127,18 @@ fun member word words = List.exists (fn w => w = word) words
 
 fun is_name word = Char.isAlpha (String.sub (word, 0)) orelse String.sub (word, 0) = #"_"
 
-(* Whether WORD, after a type, datatype or exception declaration's keyword and
-   names, is still in its head: DECL says the words since the keyword were
-   names, `=`, commas and parentheses. *)
+(* Whether WORD is in a type, datatype or exception declaration: DECL says the
+   words since its keyword were all type syntax, which only a reserved word
+   (`in`, `end`, `val`, ..), `;`, `=>` or `:=` ends. *)
 fun type_head decl word =
   member word ["type", "withtype", "eqtype", "datatype", "abstype", "exception"] orelse
-  (decl andalso (member word ["=", "(", ")", ","] orelse (is_name word andalso not (member word reserved))))
+  (decl andalso not (member word reserved) andalso not (member word [";", "=>", ":="]))
 
 (* A `cheat` that is the tactic: neither a record selector, which follows a
-   `#`, nor a record label, which after `{` or a comma is followed by `=`, or
+   `#`, nor one after `op`, nor a record label, which after `{` or a comma is followed by `=`, or
    by `:` in a record type. *)
 fun is_cheat previous record rest (word, _, _) =
-  word = "cheat" andalso not (String.isSuffix "#" previous) andalso
+  word = "cheat" andalso not (String.isSuffix "#" previous) andalso previous <> "op" andalso
   not (case record of
            SOME typed =>
              (previous = "{" orelse previous = ",") andalso
@@ -146,12 +146,12 @@ fun is_cheat previous record rest (word, _, _) =
          | NONE => false)
 
 (* The brackets open around a token, each with whether it stands in a type
-   (after `:`, `->` or `*` or a type declaration's `=`, or inside one): STACK
+   (after `:`, `->` or `*`, in a type declaration, or inside one): STACK
    updated for WORD, which follows PREVIOUS; DECL is as for type_head after
    PREVIOUS. *)
 fun brackets stack previous decl word =
   if word = "(" orelse word = "[" orelse word = "{" then
-    (word, member previous [":", "->", "*"] orelse (previous = "=" andalso decl) orelse
+    (word, member previous [":", "->", "*"] orelse decl orelse
            (case stack of (_, typed) :: _ => typed | [] => false)) :: stack
   else if word = ")" orelse word = "]" orelse word = "}" then (case stack of _ :: rest => rest | [] => [])
   else stack

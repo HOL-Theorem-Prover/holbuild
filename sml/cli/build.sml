@@ -613,7 +613,11 @@ fun run identity_prefix tc cli_jobs args =
         raise Error "--detach and --attach exclude each other"
       else ()
     fun execute mode =
-      (prebuild mode tc cli_jobs parsed;
+      ((prebuild mode tc cli_jobs parsed;
+        HolbuildBuildExecScheduling.print_probe_logs ())
+       handle Thread.Interrupt => raise Thread.Interrupt
+            | e => ((HolbuildBuildExecScheduling.print_probe_logs () handle Thread.Interrupt => raise Thread.Interrupt | _ => ());
+                    raise e);
        if gc_after andalso not detach then HolbuildCliGc.automatic (SOME o Project.load) else ())
   in
     case url of

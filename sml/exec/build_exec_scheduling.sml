@@ -1746,17 +1746,33 @@ fun first_print line =
    (not (Redblackset.member (!printed_probe_handles, line))
     before printed_probe_handles := Redblackset.add (!printed_probe_handles, line))
    before Mutex.unlock printed_probe_mutex)
-fun print_probe_handles handles =
-  if not (!Base.show_probe_handles) then ()
-  else List.app (fn line => if first_print line then HolbuildStatus.message_stdout (line ^ "\n") else ()) handles
-fun report_probe_handles path =
-  print_probe_handles (getOpt (Base.probe_handle_block (Base.read_text path), []))
 (* A marked action that finished and passed always ends its log with a block,
    so a log without one is a worker that never checked for points. *)
 fun passed_probe_handles path =
   case Base.probe_handle_block (Base.read_text path) of
       SOME handles => handles
     | NONE => raise Base.Error "a marked build's log has no complete probe-points block: the worker did not check for probe points"
+
+(* The logs of marked actions fetched so far, each with whether it must hold a
+   block: their handles print together once the build ends, so none prints
+   before every required log is known good. *)
+val held_probe_logs : (string * bool) list ref = ref []
+fun hold_probe_log required path =
+  (Mutex.lock printed_probe_mutex;
+   held_probe_logs := (path, required) :: !held_probe_logs;
+   Mutex.unlock printed_probe_mutex)
+fun drop_probe_logs () =
+  (Mutex.lock printed_probe_mutex; held_probe_logs := []; Mutex.unlock printed_probe_mutex)
+fun print_probe_logs () =
+  let
+    val logs = rev (!held_probe_logs) before held_probe_logs := []
+    val blocks = map (fn (path, required) =>
+                        if required then passed_probe_handles path
+                        else getOpt (Base.probe_handle_block (Base.read_text path), [])) logs
+  in
+    if not (!Base.show_probe_handles) then ()
+    else List.app (List.app (fn line => if first_print line then HolbuildStatus.message_stdout (line ^ "\n") else ())) blocks
+  end
 
 (* A failure's log its batch event carried (log_inline) is in the local
    blob store already. *)
@@ -1780,7 +1796,7 @@ fun download_remote_log log log_sha256 =
 (* MARKED: the log is a marked action's, whose host wrote the block of
    handles; any other log, a dependency's say, may hold a script's own. *)
 fun fetch_remote_log marked log log_sha256 =
-  Option.map (fn path => ((if marked then report_probe_handles path else ()); path))
+  Option.map (fn path => ((if marked then hold_probe_log false path else ()); path))
              (download_remote_log log log_sha256)
 
 fun node_build_log project node =
@@ -1792,12 +1808,12 @@ fun fetch_remote_build_log (options : ProofSetup.build_options) project node log
     (ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node))
     (node_build_log project node) log_sha256
 
-(* The log of a passing target: for a marked one it must hold a complete block,
-   which the caller prints once every required log is in. *)
+(* The log of a passing target: for a marked one it must hold a complete block
+   when the handles print. *)
 fun fetch_passed_build_log (options : ProofSetup.build_options) project node log_sha256 =
   let val marked = ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
   in
-    Option.map (fn path => ((if marked then ignore (passed_probe_handles path) else ()); path))
+    Option.map (fn path => ((if marked then hold_probe_log true path else ()); path))
                (download_remote_log (node_build_log project node) log_sha256)
   end
 
@@ -1839,7 +1855,7 @@ fun restore_finished_build_logs (options : ProofSetup.build_options) tc project 
                    val marked = ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
                  in
                    (case fetch_passed_build_log options project node sha of
-                        SOME path => if marked then print_probe_handles (passed_probe_handles path) else ()
+                        SOME _ => ()
                       | NONE =>
                           if not marked then ()
                           else raise Base.Error ("could not fetch the remote build log for " ^ Base.package node ^ ":" ^ Base.logical_name node))
@@ -1856,6 +1872,7 @@ fun restore_finished_build_logs (options : ProofSetup.build_options) tc project 
 (* Logs belong to this execution, not the cached theory entry. *)
 fun restore_remote_build_logs (options : ProofSetup.build_options) tc project plan keys toolchain_key logs runs =
   let
+    val _ = drop_probe_logs ()
     val log_table = List.foldl
       (fn ((key, sha), table) => Redblackmap.insert (table, key, sha))
       (Redblackmap.mkDict String.compare) logs
@@ -1937,12 +1954,8 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
           Option.app HolbuildStatus.message_stdout (HolbuildTheoryDiagnostics.summarize_trace_steps path);
           HolbuildStatus.message_stdout ("proof step trace log: " ^ trace ^ "\n")
         end
-    fun print_handles (node, _, path, _) =
-      if ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
-      then print_probe_handles (passed_probe_handles path) else ()
   in
     List.app note_run restored;
-    List.app print_handles restored;
     List.app report restored
   end
 

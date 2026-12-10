@@ -187,6 +187,18 @@ Proof
   let datatype shape = cheat | other in simp[] end
 QED
 
+Theorem datatype_record_arg:
+  T
+Proof
+  let datatype shape = Plain | Boxed of {cheat : int} in cheat end
+QED
+
+Theorem op_cheat:
+  T
+Proof
+  (op cheat) >> simp[]
+QED
+
 Theorem parameterized_type_decl:
   T
 Proof
@@ -518,6 +530,8 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 [[ -z $(handle_of "$marked" type_decl) && -z $(handle_of "$marked" numeric_label) ]]
 [[ -z $(handle_of "$marked" exception_decl) && -z $(handle_of "$marked" datatype_decl) ]]
 [[ -z $(handle_of "$marked" parameterized_type_decl) ]]
+[[ $(field "$(handle_of "$marked" datatype_record_arg)" kind) == hole ]]
+[[ -z $(handle_of "$marked" op_cheat) ]]
 [[ $(handle_of "$marked" cond_hole | wc -l) == 1 ]]
 [[ -z $(handle_of "$marked" pattern_ops) ]]
 [[ $(field "$(handle_of "$marked" string_gap)" kind) == hole ]]
