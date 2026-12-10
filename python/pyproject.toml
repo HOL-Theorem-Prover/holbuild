@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "holbuild-checkout"
+version = "0.1.0"
+description = "In-process validation of holbuild checkout records"
+requires-python = ">=3.11"
+
+[tool.setuptools]
+py-modules = ["holbuild_checkout"]
