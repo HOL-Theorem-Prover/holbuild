@@ -609,6 +609,9 @@ fun run identity_prefix tc cli_jobs args =
          submitted it, not to one that attaches. *)
       else if probes_may_follow andalso Option.isSome attach then
         raise Error "--probes-may-follow marks the batch it submits: remove --attach"
+      (* A detached build reports no log, so no handle. *)
+      else if probes_may_follow andalso detach then
+        raise Error "--probes-may-follow prints the handles from the batch it follows: remove --detach"
       else if detach andalso Option.isSome attach then
         raise Error "--detach and --attach exclude each other"
       else ()

@@ -137,12 +137,14 @@ fun type_head decl word =
 
 (* Whether a name that follows PREVIOUS in a type, datatype or exception
    declaration is declared there: after its keyword, `and`, a constructor's
-   `|`, a type variable or the parentheses around some, or after `=` in a
-   datatype (KIND is the keyword of the declaration, which `and` continues),
-   its first constructor.  After `=` in a type, or after `of`, it is a type
-   that is no binder. *)
-fun declared kind previous =
-  member previous ["type", "withtype", "eqtype", "datatype", "abstype", "exception", "and", "|", ")"] orelse
+   `|`, a type variable or the parentheses around some before the `=` (EQ
+   says it was seen), or after `=` in a datatype (KIND is the keyword of the
+   declaration, which `and` continues), its first constructor.  After `=` in
+   a type, or after `of`, or after parentheses that follow the `=`, it is a
+   type that is no binder. *)
+fun declared kind eq previous =
+  member previous ["type", "withtype", "eqtype", "datatype", "abstype", "exception", "and", "|"] orelse
+  (previous = ")" andalso not eq) orelse
   (previous = "=" andalso member kind ["datatype", "abstype"]) orelse
   String.isPrefix "'" previous
 
@@ -155,11 +157,14 @@ val infix_words = ["THEN", "THENL", "THEN1", "THEN_LT", "ORELSE", "ORELSE_LT", "
                    "handle", "as", "mod", "div"]
 
 (* What the next token sees as the one before it, when WORD follows PREVIOUS
-   with STACK open: a name inside a type goes on the type, as in the postfix
-   `tactic cheat`, so it is `:`, unless it is an infix, which ends it. *)
+   with STACK open: a name inside a type, or the parenthesis that closes a
+   type's bracket, goes on the type, as in the postfix `tactic cheat`, so it
+   is `:`, unless it is an infix, which ends it. *)
 fun carry stack previous decl word =
-  if not decl andalso in_type stack previous andalso is_name word andalso not (member word reserved) andalso
-     not (member word infix_words)
+  if decl then word
+  else if word = ")" andalso (case stack of (_, typed) :: _ => typed | [] => false) then ":"
+  else if in_type stack previous andalso is_name word andalso not (member word reserved) andalso
+          not (member word infix_words)
   then ":" else word
 
 (* A `cheat` that is the tactic: neither in a type, nor a record selector,
@@ -203,12 +208,14 @@ fun binds_cheat tokens =
             (word = "=" andalso field_label i)) andalso
            pattern_start (i - 1))
        end)
-    fun go i kind stack previous decl ((token as (word, _, _)) :: rest) =
-          (is_cheat stack previous rest token andalso (if decl then declared kind previous else pattern_start (i - 1))) orelse
-          go (i + 1) (if member word ["type", "withtype", "eqtype", "datatype", "abstype", "exception"] then word else kind)
+    val declarations = ["type", "withtype", "eqtype", "datatype", "abstype", "exception"]
+    fun go i kind eq stack previous decl ((token as (word, _, _)) :: rest) =
+          (is_cheat stack previous rest token andalso (if decl then declared kind eq previous else pattern_start (i - 1))) orelse
+          go (i + 1) (if member word declarations then word else kind)
+             (if member word declarations orelse word = "and" then false else eq orelse word = "=")
              (brackets stack previous decl word) (carry stack previous decl word) (type_head decl word) rest
-      | go _ _ _ _ _ [] = false
-  in go 0 "" [] "" false tokens end
+      | go _ _ _ _ _ _ [] = false
+  in go 0 "" false [] "" false tokens end
 
 (* The spans, in TEXT, of the unqualified `cheat` identifiers, an `op cheat`
    whole, none in a type declaration. A text that

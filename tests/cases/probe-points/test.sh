@@ -263,6 +263,18 @@ Proof
   (fn (x : bool cheat) => cheat) []
 QED
 
+Theorem paren_type_hole:
+  T
+Proof
+  (fn (x : (bool) cheat) => cheat) []
+QED
+
+Theorem paren_type_datatype:
+  T
+Proof
+  let datatype d = C of (bool) cheat in cheat end
+QED
+
 Theorem infix_after_type:
   T
 Proof
@@ -660,6 +672,8 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 [[ $(field "$(handle_of "$marked" type_and_hole)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" postfix_type_hole)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" infix_after_type)" kind) == hole ]]
+[[ $(field "$(handle_of "$marked" paren_type_hole)" kind) == hole ]]
+[[ $(field "$(handle_of "$marked" paren_type_datatype)" kind) == hole ]]
 [[ -z $(handle_of "$marked" datatype_first_constructor) ]]
 [[ $(field "$(handle_of "$marked" op_infix)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" type_variable_named_cheat)" kind) == hole ]]
@@ -832,6 +846,8 @@ done
 # Only the build that submits a batch knows it was marked.
 build "$tmpdir/refused.log" --remote-exec http://127.0.0.1:1 --attach 0123 --probes-may-follow ATheory && { echo "expected --attach to be refused" >&2; exit 1; }
 grep -q -- '--probes-may-follow marks the batch it submits' "$tmpdir/refused.log"
+build "$tmpdir/refused.log" --remote-exec http://127.0.0.1:1 --detach --probes-may-follow ATheory && { echo "expected --detach to be refused" >&2; exit 1; }
+grep -q -- '--probes-may-follow prints the handles' "$tmpdir/refused.log"
 
 # An impure target and one outside the proof scope are refused, not marked.
 cat >> "$project/holproject.toml" <<'TOML'

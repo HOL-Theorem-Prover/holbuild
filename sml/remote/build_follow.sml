@@ -196,7 +196,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                   {name = "remote_exec.first_failure", status = "ok",
                    ms = Time.toMilliseconds (Time.- (Time.now (), follow_start)), fields = []}))
         fun queue_failure (key, kind, sha) =
-          if is_proof_failure kind andalso
+          if is_proof_failure kind andalso not (#probes_may_follow build_options) andalso
              not (Redblackset.member (!early_queued, key))
           then (early_queued := Redblackset.add (!early_queued, key); #add early_pool (key, kind, sha))
           else ()
