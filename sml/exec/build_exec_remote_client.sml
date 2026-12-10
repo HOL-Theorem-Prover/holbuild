@@ -776,7 +776,7 @@ fun action_spec_flags (options : ProofSetup.build_options) project plan named_ta
 
 (* Keep dependency lines inline here. Recording a verdict must not publish
    a spec or leave a temporary dependency bundle in the checkout. *)
-fun checkout_action (plan_record : HolbuildPlanRecord.t) options tc project plan keys toolchain_key node : exported_spec =
+fun checkout_action (plan_record : HolbuildPlanRecord.t) options tc project plan keys toolchain_key named_targets node : exported_spec =
   let
     val root = Base.project_artifact_root project
     val action_toolchain_key = #action_toolchain_key plan_record
@@ -797,7 +797,7 @@ fun checkout_action (plan_record : HolbuildPlanRecord.t) options tc project plan
             else raise HolbuildPlanRecord.Unrecordable ("input changed after planning: " ^ from)
         | NONE => raise HolbuildPlanRecord.Unrecordable ("no planned file stamp for " ^ from)
     val policy = TheoryActions.checkpoint_policy_for_node options project node
-    val flags = action_spec_flags options project plan true (LocalBuild.pipeline_switched_on ())
+    val flags = action_spec_flags options project plan named_targets (LocalBuild.pipeline_switched_on ())
                   (installs_dependencies_first plan) policy node
     val spec_parts = action_spec_parts spec_file (fn lines => {lines = lines, files = []})
                        context policy flags action node

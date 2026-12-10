@@ -419,7 +419,8 @@ fun write_checkout project tc argv targets last_plan_record snapshot options pla
             {selected = length (BP.selected_nodes plan), universe = length (BP.universe_nodes plan)}
             {runtime = HolbuildBuildExecProofSetup.runtime_identity (),
              action_toolchain_key = #action_toolchain_key plan_record}
-            (RemoteClient.checkout_action plan_record options tc project plan keys toolchain_key node))
+            (RemoteClient.checkout_action plan_record options tc project plan keys toolchain_key
+                                          (not (null targets)) node))
     | _ => ()
 
 fun on_local_failure plan record_verdict run =
@@ -518,19 +519,20 @@ fun checkout_record project (tc : HolbuildToolchain.t) =
     val argv = argv_stamp ()
     fun load path =
       let
-        val record = Option.map decode (PR.read_optional path)
+        val (input, _) = Base.open_regular path "not a regular re-submit record"
+        val record = decode (HolbuildFileUtil.read_text_and_close input)
       in
         case record of
-            SOME (value as {checkout = SOME {invocation, ...}, ...}) =>
+            {checkout = SOME {invocation, ...}, ...} =>
               if #argv invocation = argv andalso #cwd invocation = cwd andalso
                  #executable invocation = executable andalso #holdir invocation = #holdir tc andalso
                  #poly invocation = poly andalso
                  #env invocation = environment_stamp (#env_skip invocation) (#env_names invocation) andalso
-                 OS.Path.file path = record_name (#fingerprint value) (#identity value)
-              then SOME value else NONE
+                 OS.Path.file path = record_name (#fingerprint record) (#identity record)
+              then SOME record else NONE
           | _ => NONE
       end
-      handle PR.Error _ => NONE
+      handle Base.Error _ => NONE | IO.Io _ => NONE | OS.SysErr _ => NONE | PR.Error _ => NONE
     fun find [] = decline "no matching re-submit record"
       | find (path :: rest) = case load path of SOME record => record | NONE => find rest
     val paths = PR.records_newest_first (record_dir project)
