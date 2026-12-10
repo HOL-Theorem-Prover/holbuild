@@ -8,7 +8,7 @@ from typing import Literal, NamedTuple
 from uuid import UUID
 
 from remote_exec.formats import DISK_FLOOR, POST_RESULT_SECONDS, PROCESS_STOP_GRACE_SECONDS, Result, WorkerKind
-from remote_exec.memory_shadow import MEMORY_FLOOR
+from remote_exec.memory_shadow import MEMORY_FLOOR, MEMORY_WINDOW
 
 from .models import INFRA_FAILURES, MAX_LEASE_HOSTS, RAN_FAILURES, CheckWorkerStatus, HostReport, Quarantine
 from .records import CheckHostBase, RecentRoomAttempt, RestoredLease, Room
@@ -66,6 +66,19 @@ class WorkerActivity:
     draining: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class HostObservation:
+    at: datetime
+    report: HostReport
+    short_since: datetime | None
+
+    def sustained_memory_short(self, now: datetime) -> bool:
+        return (
+            self.short_since is not None and self.at - self.short_since >= MEMORY_WINDOW
+            and (now - self.at).total_seconds() < HOST_REPORT_SECONDS
+        )
+
+
 @dataclass(frozen=True)
 class RoomAdmission:
     allowed: bool
@@ -74,7 +87,7 @@ class RoomAdmission:
 
 class HostTracker:
     def __init__(self, checks_above_base_per_32: int = 3) -> None:
-        self.reports: dict[str, tuple[datetime, HostReport]] = {}
+        self.reports: dict[str, HostObservation] = {}
         self.workers: dict[str, dict[str, WorkerSighting]] = {}
         self.check_workers: dict[str, dict[str, WorkerSighting]] = {}
         self.host_bases: dict[str, int] = {}
@@ -100,8 +113,12 @@ class HostTracker:
         if previous is None and len(self.reports) >= MAX_HOSTS:
             return False
         if previous is not None and report.cpu_idle_pct is None:
-            report = replace(report, cpu_idle_pct=previous[1].cpu_idle_pct)
-        self.reports[report.id] = (clock(), report)
+            report = replace(report, cpu_idle_pct=previous.report.cpu_idle_pct)
+        now = clock()
+        short_since = now if report.memory_short else None
+        if short_since is not None and previous is not None and now - previous.at < MEMORY_WINDOW:
+            short_since = previous.short_since or now
+        self.reports[report.id] = HostObservation(now, report, short_since)
         return True
 
     def seen(
@@ -113,7 +130,7 @@ class HostTracker:
             return False
         at = clock()
         report = self.reports.get(host_id)
-        rank = 0 if report is None else report[1].rank
+        rank = 0 if report is None else report.report.rank
         activity = self.activity.setdefault(
             (host_id, worker), WorkerActivity(at, rank, tuple(tiers), kind=kind),
         )
@@ -394,7 +411,7 @@ class HostTracker:
             host for host, worker in self.spans.active if worker is None
         }:
             report = self.reports.get(host)
-            rank = 0 if report is None else report[1].rank
+            rank = 0 if report is None else report.report.rank
             state = "quarantined" if self.quarantine(host, lambda: now) is not None else None
             self.spans.observe(host, None, None, rank, state, now)
 
@@ -429,9 +446,9 @@ class HostTracker:
         entry = self.reports.get(host)
         if entry is None:
             return False
-        at, report = entry
+        report = entry.report
         return (
-            (now - at).total_seconds() < HOST_REPORT_SECONDS
+            (now - entry.at).total_seconds() < HOST_REPORT_SECONDS
             and report.mem_available is not None
             and report.mem_available >= MEMORY_FLOOR
         )
@@ -440,8 +457,8 @@ class HostTracker:
         self, host_id: str, clock: Callable[[], datetime], *, kind: WorkerKind = "ordinary",
     ) -> Quarantine | None:
         entry = self.reports.get(host_id)
-        if entry is not None and (clock() - entry[0]).total_seconds() < HOST_REPORT_SECONDS:
-            free = entry[1].disk_free
+        if entry is not None and (clock() - entry.at).total_seconds() < HOST_REPORT_SECONDS:
+            free = entry.report.disk_free
             if free is not None and free < DISK_FLOOR:
                 return "disk"
         if self._failing(host_id, kind):
@@ -487,11 +504,24 @@ class HostTracker:
                         warm += "high" not in tiers
         return warm, burst
 
+    def memory_blocked_warm_workers(self, now: datetime) -> int:
+        blocked = {
+            host for host, observation in self.reports.items()
+            if observation.sustained_memory_short(now) and self.quarantine(host, lambda: now) is None
+        }
+        if not blocked:
+            return 0
+        leased = {(lease.host, lease.worker) for lease in self._room_leases(now) if lease.kind != "check"}
+        return sum(
+            "high" not in sighting.tiers and (host, worker) not in leased
+            for host in blocked for worker, sighting in self.ordinary_workers(host)
+        )
+
     def memory_short(self, host_id: str, clock: Callable[[], datetime]) -> bool:
         entry = self.reports.get(host_id)
         return (
-            entry is not None and bool(entry[1].memory_short)
-            and (clock() - entry[0]).total_seconds() < HOST_REPORT_SECONDS
+            entry is not None and bool(entry.report.memory_short)
+            and (clock() - entry.at).total_seconds() < HOST_REPORT_SECONDS
         )
 
     def forget_silent(self, now: datetime) -> bool:
@@ -514,9 +544,8 @@ class HostTracker:
             if host in self.check_workers or host in active or host in self.restored_bases_until
         }
         reports = {
-            host: (at, report)
-            for host, (at, report) in self.reports.items()
-            if (now - at).total_seconds() < HOST_REPORT_SECONDS or host in self.workers
+            host: observation for host, observation in self.reports.items()
+            if (now - observation.at).total_seconds() < HOST_REPORT_SECONDS or host in self.workers
         }
         forgotten |= len(bases) < len(self.host_bases) or len(reports) < len(self.reports)
         self.host_bases = bases

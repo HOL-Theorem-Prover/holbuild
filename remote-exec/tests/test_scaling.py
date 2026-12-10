@@ -187,6 +187,55 @@ def scaled_coordinator(coordinator: Coordinator, tmp_path: Path, script: str) ->
     return scaled, calls
 
 
+async def test_shadow_counts_sustained_warm_memory_pressure_without_scaling(
+    coordinator: Coordinator, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    scaled, calls = scaled_coordinator(coordinator, tmp_path, "")
+    scaled.settings.warm_workers = 3
+    scaled.settings.max_burst_workers = 60
+    scaled.settings.lease_seconds = 120
+    scaled.settings.scale_down_hold_s = 60
+    caplog.set_level(logging.INFO, logger="uvicorn.scaling")
+    now = START
+    scaled.clock = lambda: now
+    warm = make_host_report("warm")
+    short = replace(warm, mem_available=1_450_000_000, leases=1, memory_short=True)
+    app = app_module.create_app(scaled, scaled.settings)
+    async with httpx.AsyncClient(transport=Settled(app, scaled), base_url="http://coordinator.test") as http:
+        await submit(http, ["parent", "child"], [("child", "parent")])
+        assert await claim(http, worker="warm-0", host=asdict(warm)) is not None
+        await submit(http, ["ready-0", "ready-1"])
+        for second, host, candidate, blocked in (
+            (0, short, 0, 0),
+            (10, short, 0, 0),
+            (20, short, 0, 0),
+            (30, warm, 0, 0),
+            (40, short, 0, 0),
+            (70, short, 0, 0),
+            (80, short, 0, 0),
+            (90, short, 0, 0),
+            (100, short, 2, 2),
+            (101, warm, 2, 0),
+            (161, warm, 0, 0),
+        ):
+            now = START + timedelta(seconds=second)
+            for worker in range(3):
+                body = app_module.ReportRequest(worker=f"warm-{worker}", tier="standard", host=host, idle=worker != 0)
+                response = await http.post("/v1/work/report", json=body.model_dump(), headers=WORKER)
+                assert response.status_code == 204
+            caplog.clear()
+            await scaled.scale()
+            assert any(
+                f"would-target={candidate} target=0 candidate-demand={blocked} demand=0 blocked-warm={blocked} "
+                in message for message in caplog.messages
+            )
+            status = await scaled.queue()
+            assert status.counts.ready_standard == 2
+            assert status.counts.running_standard == 1
+            assert status.desired_burst_workers == 0
+    assert calls.read_text().split() == ["0"]
+
+
 async def test_sweep_runs_the_scale_command_when_the_held_target_changes_and_keeps_it_across_restarts(
     http: httpx.AsyncClient, coordinator: Coordinator, tmp_path: Path
 ) -> None:
