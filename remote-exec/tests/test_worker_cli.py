@@ -6,7 +6,6 @@ import pytest
 
 from remote_exec.worker import telemetry
 from remote_exec.worker.cli import parse_args
-from remote_exec.worker.releases import MIN_SANDBOX_RELEASE
 
 COORDINATOR_ARGS = ["--coordinator", "http://coordinator.test", "--cache-limit-gb", "1"]
 ARGS = [*COORDINATOR_ARGS, "--remote-cache", "http://cache.test"]
@@ -52,13 +51,13 @@ def test_a_worker_takes_one_heap_sharing_mode() -> None:
         parse_args([*ARGS, "--share-heaps", "--share-deps-heap"])
 
 
-def test_min_release_is_a_release_no_older_than_mandatory_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_min_release_is_a_release_at_or_above_the_worker_floor(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("REMOTE_EXEC_MIN_RELEASE", raising=False)
-    assert parse_args(ARGS).min_release == MIN_SANDBOX_RELEASE
-    assert parse_args([*ARGS, "--min-release", "0.14.92"]).min_release == (0, 14, 92)
-    monkeypatch.setenv("REMOTE_EXEC_MIN_RELEASE", "0.14.92")
-    assert parse_args(ARGS).min_release == (0, 14, 92)
-    for bad in ("0.13.57", "0.14", "x"):
+    assert parse_args(ARGS).min_release == (0, 15, 41)
+    assert parse_args([*ARGS, "--min-release", "0.15.42"]).min_release == (0, 15, 42)
+    monkeypatch.setenv("REMOTE_EXEC_MIN_RELEASE", "0.15.42")
+    assert parse_args(ARGS).min_release == (0, 15, 42)
+    for bad in ("0.15.40", "0.15", "x"):
         with pytest.raises(SystemExit):
             parse_args([*ARGS, "--min-release", bad])
 

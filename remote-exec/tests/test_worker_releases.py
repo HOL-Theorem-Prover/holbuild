@@ -9,7 +9,7 @@ import pytest
 
 from remote_exec.worker import releases
 from remote_exec.worker.lifecycle import Drain, DrainStopped
-from remote_exec.worker.releases import CacheUnavailable, Releases
+from remote_exec.worker.releases import CacheUnavailable, Releases, Unreleased
 
 SPEC = "5" * 64
 REMOTE_EXEC_DIR = Path(__file__).resolve().parents[1]
@@ -44,6 +44,14 @@ def test_worker_module_entry_point() -> None:
         [sys.executable, "-E", "-S", "-m", "remote_exec.worker", "--help"], cwd=REMOTE_EXEC_DIR, text=True,
     )
     assert "--holbuild-releases-dir" in help_output
+
+
+def test_old_release_is_rejected_before_install(tmp_path: Path) -> None:
+    root = tmp_path / "releases"
+    loader = Releases(str(root), "unused", "", None)
+    with pytest.raises(Unreleased, match=r"minimum release 0\.15\.41"):
+        loader.holbuild("0.15.40")
+    assert not root.exists()
 
 
 def refused(command: list[str]) -> subprocess.CompletedProcess[bytes]:

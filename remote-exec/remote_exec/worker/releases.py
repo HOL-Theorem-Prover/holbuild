@@ -21,8 +21,7 @@ from .lifecycle import Drain, DrainStopped, stop_group
 
 RELEASE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 COMPLETE = ".complete"
-MIN_SANDBOX_RELEASE = (0, 13, 58)
-MIN_TOOLCHAIN_SANDBOX_RELEASE = (0, 14, 0)
+MIN_SANDBOX_RELEASE = (0, 15, 41)
 SOLVER_ENV = (
     "HOL4_Z3_EXECUTABLE", "HOL4_CVC_EXECUTABLE", "HOL4_CSDP_EXECUTABLE", "HOL4_EPROVER_EXECUTABLE",
     "HOL4_VAMPIRE_EXECUTABLE", "HOL4_ZIPPERPOSITION_EXECUTABLE", "HOL4_JAVA_EXECUTABLE", "HOL4_KODKODI",
@@ -47,7 +46,7 @@ class MissingSpec(RuntimeError):
     """Every remote cache returned 404 for the action spec."""
 
 
-def exec_action_env(*, version: str, discovery_config: str | None = None) -> dict[str, str]:
+def exec_action_env(*, discovery_config: str | None = None) -> dict[str, str]:
     # Keep the worker's coordinator token out of build environments.
     env = {
         name: value
@@ -58,27 +57,17 @@ def exec_action_env(*, version: str, discovery_config: str | None = None) -> dic
     }
     if discovery_config is not None:
         env["HOLBUILD_REMOTE_CACHE_DISCOVERY_CURL_CONFIG"] = discovery_config
-    if tuple(map(int, version.split("."))) < MIN_TOOLCHAIN_SANDBOX_RELEASE:
-        name = "HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES"
-        entries = env.get(name, "").split()
-        if "*" in entries:
-            remaining = [entry for entry in entries if entry != "*"]
-            if remaining:
-                env[name] = " ".join(remaining)
-            else:
-                # Older clients lack toolchain confinement; retain their canonical HOL default.
-                del env[name]
     return env
 
 
 @functools.cache
-def check_sandbox(executable: str, version: str) -> None:
+def check_sandbox(executable: str) -> None:
     subprocess.run(
         [executable, "sandbox-check"],
         check=True,
         stdin=subprocess.DEVNULL,
         timeout=30,
-        env=exec_action_env(version=version),
+        env=exec_action_env(),
     )
 
 
@@ -186,19 +175,18 @@ class Releases:
         """Raise Unreleased for versions the worker cannot obtain or run."""
         if not RELEASE.fullmatch(version):
             raise Unreleased(f"holbuild {version!r} is not a release version")
-        if tuple(map(int, version.split("."))) < MIN_SANDBOX_RELEASE:
-            raise Unreleased(f"holbuild {version} predates mandatory action isolation")
-        if tuple(map(int, version.split("."))) < self.min_release:
-            floor = ".".join(map(str, self.min_release))
+        minimum = max(MIN_SANDBOX_RELEASE, self.min_release)
+        if tuple(map(int, version.split("."))) < minimum:
+            floor = ".".join(map(str, minimum))
             raise Unreleased(f"holbuild {version} is older than this worker's minimum release {floor}")
         baked = os.path.join(self.baked_root, f"v{version}", "bin", "holbuild")
         if os.path.isfile(baked) and os.access(baked, os.X_OK):
-            check_sandbox(baked, version)
+            check_sandbox(baked)
             return baked
         directory = os.path.join(self.root, f"v{version}")
         executable = os.path.join(directory, "bin", "holbuild")
         if os.path.exists(os.path.join(directory, COMPLETE)):
-            check_sandbox(executable, version)
+            check_sandbox(executable)
             return executable
         os.makedirs(self.root, exist_ok=True)
         with open(os.path.join(self.root, f"v{version}.lock"), "a") as lock:
@@ -206,7 +194,7 @@ class Releases:
                 fcntl.flock(lock, fcntl.LOCK_EX)
             if not os.path.exists(os.path.join(directory, COMPLETE)):
                 self._build(version, directory)
-        check_sandbox(executable, version)
+        check_sandbox(executable)
         return executable
 
     def newest(self, minimum: tuple[int, int, int]) -> tuple[str, str] | None:

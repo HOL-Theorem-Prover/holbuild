@@ -99,9 +99,8 @@ def min_release(text: str) -> tuple[int, int, int]:
         raise argparse.ArgumentTypeError(f"{text} is not a release version")
     major, minor, patch = map(int, text.split("."))
     if (major, minor, patch) < MIN_SANDBOX_RELEASE:
-        raise argparse.ArgumentTypeError(
-            f"{text} predates mandatory action isolation ({'.'.join(map(str, MIN_SANDBOX_RELEASE))})"
-        )
+        floor = ".".join(map(str, MIN_SANDBOX_RELEASE))
+        raise argparse.ArgumentTypeError(f"{text} is older than the minimum supported release {floor}")
     return (major, minor, patch)
 
 
@@ -179,15 +178,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     sharing.add_argument(
         "--share-deps-heap",
         action="store_true",
-        help="holbuild exec-action --share-deps-heap, for workers serving users who don't trust each other; "
-        "actions of releases before 0.14.99 share nothing",
+        help="holbuild exec-action --share-deps-heap",
     )
     parser.add_argument(
         "--upload-before-result",
         action=argparse.BooleanOptionalAction,
         default=os.environ.get("REMOTE_EXEC_UPLOAD_BEFORE_RESULT", "").lower() in ("1", "true", "yes"),
-        help="have a failed check upload the failed prefix it left before its result, as releases before 0.15.41 "
-        "do, rather than answer first and hold the theory's next builds for this host while it uploads "
+        help="have a failed check upload the failed prefix it left before its result, "
+        "rather than answer first and hold the theory's next builds for this host while it uploads "
         "(default: $REMOTE_EXEC_UPLOAD_BEFORE_RESULT, else off)",
     )
     parser.add_argument(
@@ -223,8 +221,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--min-release", type=min_release,
         default=os.environ.get("REMOTE_EXEC_MIN_RELEASE", ".".join(map(str, MIN_SANDBOX_RELEASE))),
-        help="refuse actions of holbuild releases older than this one, itself no older than the default "
-        "(default: $REMOTE_EXEC_MIN_RELEASE or %(default)s)",
+        help=f"refuse actions of older holbuild releases, minimum {'.'.join(map(str, MIN_SANDBOX_RELEASE))} "
+        "(default: %(default)s, set by $REMOTE_EXEC_MIN_RELEASE if present)",
     )
     parser.add_argument(
         "--holbuild-source-url",
