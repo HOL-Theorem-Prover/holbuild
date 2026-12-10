@@ -5,6 +5,7 @@ import json
 import logging
 import time
 from collections import Counter, deque
+from contextlib import AbstractAsyncContextManager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from collections.abc import AsyncIterator
@@ -2055,8 +2056,26 @@ async def test_a_claim_woken_ahead_takes_nothing_ahead_once_the_line_moved_past_
     assert tried == []  # the woken claim's own check, not the one at its lease, kept it from claiming ahead
 
 
+@contextlib.asynccontextmanager
+async def hold_batch_turn(
+    coordinator: Coordinator, batch_id: UUID, monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[asyncio.Event]:
+    enter = coordinator.batch_turns.enter
+    waiting = asyncio.Event()
+
+    def observe(batch: UUID, *, shared: bool = False, wait: bool = False) -> AbstractAsyncContextManager[None]:
+        if batch == batch_id:
+            waiting.set()
+        return enter(batch, shared=shared, wait=wait)
+
+    async with enter(batch_id):
+        with monkeypatch.context() as patch:
+            patch.setattr(coordinator.batch_turns, "enter", observe)
+            yield waiting
+
+
 async def test_a_claim_ahead_waiting_for_its_batchs_turn_takes_nothing_once_the_line_moved_past_its_burst_host(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """While host-a's a1 stays away past TURNAROUND_SECONDS, the line for claims ahead takes in host-b, whose claim
     waits for the batch's turn behind another claim; a1 comes back meanwhile, and the claim leases nothing."""
@@ -2070,14 +2089,13 @@ async def test_a_claim_ahead_waiting_for_its_batchs_turn_takes_nothing_once_the_
     clock = coordinator.clock
     later = clock() + timedelta(seconds=coordinator_module.TURNAROUND_SECONDS + 1)
     coordinator.clock = lambda: later
-    turn = coordinator._ahead_turn(batch_id)
-    await turn.__aenter__()
-    tail = asyncio.create_task(coordinator.claim(burst, "b0", 0.5, host_id="host-b", ahead=True))
-    await wait_until(lambda: coordinator.ahead_turns[batch_id].claims == 2 or tail.done())
-    assert not tail.done()
-    coordinator.clock = clock
-    await turn.__aexit__(None, None, None)
-    assert await asyncio.wait_for(tail, 10) is None
+    async with asyncio.TaskGroup() as claims:
+        async with hold_batch_turn(coordinator, batch_id, monkeypatch) as waiting:
+            tail = claims.create_task(coordinator.claim(burst, "b0", 0.5, host_id="host-b", ahead=True))
+            await asyncio.wait_for(waiting.wait(), 5)
+            assert not tail.done()
+            coordinator.clock = clock
+        assert await asyncio.wait_for(tail, 5) is None
     child = await coordinator.claim(burst, "a1", host_id="host-a", ahead=True)
     assert child is not None and child.theory == "pkg:b"
 
@@ -2448,9 +2466,9 @@ async def test_a_disconnected_claim_after_its_ahead_turn_leases_nothing(
 
     monkeypatch.setattr(coordinator, "_lease", unexpected_lease)
     async with asyncio.TaskGroup() as claims:
-        async with coordinator._ahead_turn(batch_id):
+        async with hold_batch_turn(coordinator, batch_id, monkeypatch) as queued:
             waiting = claims.create_task(coordinator.claim(["standard"], "w", 30, gone, ahead=True))
-            await wait_until(lambda: coordinator.ahead_turns[batch_id].claims == 2 or waiting.done(), 5)
+            await asyncio.wait_for(queued.wait(), 5)
             assert not waiting.done()
             disconnected = True
         assert await asyncio.wait_for(waiting, 5) is None
