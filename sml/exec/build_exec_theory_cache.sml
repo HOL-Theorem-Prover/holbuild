@@ -65,12 +65,12 @@ fun child_log_detail path =
     if HolbuildStatus.json_mode () then
       String.concatWith "\n"
         ["--- child log tail ---",
-         tail_text path,
+         Base.echoed_log (tail_text path),
          "--- end child log tail ---"]
     else
       String.concatWith "\n"
         ["--- child log tail ---",
-         tail_text path,
+         Base.echoed_log (tail_text path),
          "--- end child log tail ---",
          "child log: " ^ path]
   else if HolbuildStatus.json_mode () then

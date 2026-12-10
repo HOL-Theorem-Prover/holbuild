@@ -274,6 +274,9 @@ val probe_attempt = ref (NONE : string option)
 val probe_storage_failed = ref false
 fun probe_attempt_id () = getOpt (!probe_attempt, HolbuildTempPath.new_token ())
 
+(* Whether something, a dangling link included, is at PATH. *)
+fun lexists path = (ignore (Posix.FileSys.lstat path); true) handle OS.SysErr _ => false
+
 (* The handles file a script's build left at PATH, read only if it is a
    regular file and no larger than the limit, so that neither a pipe nor a
    huge file costs the host more than the limit. *)
@@ -310,14 +313,16 @@ val probe_handle_names =
    "family", "point", "gen", "state", "note", "action", "attempt"]
 
 (* Whether LINE, a handle a script's build left, is one this build's runtime
-   could have written for the store family FAMILY: the runtime's fields in
-   its order, the family, SHA-256 digests as point and generation names and a
-   state that is saved or none. *)
-fun valid_probe_handle family line =
+   could have written: the runtime's fields in its order, those this attempt
+   configured (EXPECTED: its family, file, dependencies, runtime, action and
+   attempt) with their values, SHA-256 digests as point and generation names
+   and a state that is saved or none. *)
+fun valid_probe_handle expected line =
   let
     val names = map (fn field => hd (String.fields (fn c => c = #"=") field)) (tl (String.fields (fn c => c = #"\t") line))
   in
-    names = probe_handle_names andalso probe_handle_field "family" line = family andalso
+    names = probe_handle_names andalso
+    List.all (fn (name, value) => probe_handle_field name line = value) expected andalso
     HolbuildHash.valid_sha256 (probe_handle_field "point" line) andalso
     HolbuildHash.valid_sha256 (probe_handle_field "gen" line) andalso
     List.exists (fn state => probe_handle_field "state" line = state) ["saved", "none"]
@@ -364,12 +369,15 @@ fun echoed_log text =
 fun echoed_child_output text =
   if !show_probe_handles then neutralize_probe_lines text else text
 
-(* The same for the log at PATH, always replaced by the host's own copy made
-   through a temporary file the script cannot name: the script's own lines
-   can then not be mistaken for the block the host writes after them, and a
-   link the script put in the log's place is gone. *)
+(* The same for the log at PATH, which must still be the regular file the
+   child's output went to (a script that removed or replaced it fails the
+   build): replaced by the host's own copy made through a temporary file the
+   script cannot name, so that the script's own lines can not be mistaken for
+   the block the host writes after them. *)
 fun neutralize_probe_log path =
   let
+    val _ = if (Posix.FileSys.ST.isReg (Posix.FileSys.lstat path) handle OS.SysErr _ => false) then ()
+            else raise Error "the build log is not the regular file of the build"
     val tmp = temp_near path
     val input = TextIO.openIn path
     val output = TextIO.openOut tmp

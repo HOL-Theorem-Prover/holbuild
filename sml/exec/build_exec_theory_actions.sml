@@ -882,6 +882,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
     val probe_points_dir = checkpoint_base ^ ".points"
     val source_hash = HolbuildHash.string_sha256 original_source
     val family = probe_family deps_key source_hash
+    val probe_attempt = if ProofSetup.probe_points_enabled policy then Base.probe_attempt_id () else ""
     val _ = Base.remove_file probe_config
     val _ =
       if ProofSetup.probe_points_enabled policy then
@@ -896,7 +897,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
                        "runtime=" ^ ProofSetup.runtime_identity (), "inputs=" ^ probe_inputs action,
                        "plumbing=" ^ String.concatWith "," (probe_plumbing ()),
                        "action=" ^ input_key,
-                       "attempt=" ^ Base.probe_attempt_id ()]))
+                       "attempt=" ^ probe_attempt]))
       else ()
     val termination_repl = ProofSetup.termination_repl_output policy (SOME timeout_marker)
     fun clear_termination_repl () = Option.app Base.remove_checkpoint termination_repl
@@ -1043,15 +1044,21 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
            f ()))
     fun refresh_current_log () =
       ignore (TheoryCache.finalize_current_log build_log (SOME (Storage.current_build_log log_dir)))
-    fun neutralize_script_output () =
-      if ProofSetup.probe_points_enabled policy andalso Storage.file_exists build_log
+    (* STRICT: the log must be there, as after a child that passed; a failed
+       child may have left none. *)
+    fun neutralize_script_output strict =
+      if ProofSetup.probe_points_enabled policy andalso (strict orelse Base.lexists build_log)
       then (Base.neutralize_probe_log build_log; refresh_current_log ())
+           handle e => (Base.probe_storage_failed := true; raise e)
       else ()
     (* Stores the states the build saved, then prints its probe-point handles
        and ends the build's log with them, where a cut of the log keeps them
        (a worker's failure line may follow, which is bounded).  A state that
        cannot be stored fails the build before any handle is out, and so do
        handles over the limit that cut keeps. *)
+    fun expected_handle_fields () =
+      [("family", family), ("file", source_hash), ("deps", deps_key), ("runtime", ProofSetup.runtime_identity ()),
+       ("action", input_key), ("attempt", probe_attempt)]
     fun store_probe_points () =
       if not (ProofSetup.probe_points_enabled policy) then ()
       else
@@ -1064,7 +1071,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
                  if Storage.file_exists handles_path then Base.probe_handles (Base.read_probe_handles handles_path) else []
                val saved = List.filter (fn line => Base.probe_handle_field "state" line = "saved") handles
              in
-               if List.all (Base.valid_probe_handle family) handles then ()
+               if List.all (Base.valid_probe_handle (expected_handle_fields ())) handles then ()
                else raise Base.Error "a handle the build left is not one the runtime could have written";
                publish_probe_points (checkpoint_root, deps_loaded, probe_store, FS.fullPath (HolbuildToolchain.base_state tc))
                  (Base.module_store tc) probe_store family probe_points_dir (map generation_name saved);
@@ -1077,11 +1084,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
         in
           Base.remove_file handles_path;
           List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n")) handles;
-          if Storage.file_exists build_log
-          then
-            let val out = TextIO.openAppend build_log
-            in (HolbuildBoundedOutput.text (out, Base.probe_block handles); TextIO.closeOut out; refresh_current_log ()) end
-          else ()
+          let val out = TextIO.openAppend build_log
+          in (HolbuildBoundedOutput.text (out, Base.probe_block handles); TextIO.closeOut out; refresh_current_log ()) end
         end
     fun finish_probe_points () = store_probe_points () handle e => (Base.probe_storage_failed := true; raise e)
     fun describe_failure msg =
@@ -1187,7 +1191,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
               before remove_promote_scratch ())
              handle e => (remove_promote_scratch (); raise e)))
       handle Base.Error msg =>
-        (neutralize_script_output ();
+        (neutralize_script_output false;
         finish_probe_points ();
         check_cancelled ();
         if TheoryCache.invalid_checkpoint_retryable base_context (#context run_spec) msg then
@@ -1216,7 +1220,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           in
             raise failure_error
           end)
-    val _ = neutralize_script_output ()
+    val _ = neutralize_script_output true
     val _ = check_cancelled () handle e => (finish_probe_points (); raise e)
     val _ = !Base.after_child_passed build_log
     in finish_probe_points () end)

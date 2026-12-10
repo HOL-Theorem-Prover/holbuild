@@ -168,7 +168,7 @@ fun replicates previous word = previous = "=" andalso word = "datatype"
    is `:`, unless it is an infix, which ends it. *)
 fun carry stack previous decl word =
   if decl then (if replicates previous word then ":" else word)
-  else if word = ")" andalso (case stack of (_, typed) :: _ => typed | [] => false) then ":"
+  else if member word [")", "}"] andalso (case stack of (_, typed) :: _ => typed | [] => false) then ":"
   else if in_type stack previous andalso is_name word andalso not (member word reserved) andalso
           not (member word infix_words)
   then ":" else word

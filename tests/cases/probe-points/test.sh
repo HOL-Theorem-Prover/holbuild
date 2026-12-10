@@ -275,6 +275,12 @@ Proof
   let datatype d = C of (bool) cheat in cheat end
 QED
 
+Theorem record_type_val:
+  T
+Proof
+  let val (x : {a : int} cheat) = [] in cheat end
+QED
+
 Theorem infix_after_type:
   T
 Proof
@@ -473,6 +479,21 @@ Proof
 QED
 
 val _ = OS.Process.system "rm -f holbuild-build.log && ln -s /dev/null holbuild-build.log";
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/WScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "W";
+
+Theorem removed_log:
+  T
+Proof
+  cheat
+QED
+
+val _ = OS.Process.system "rm -f holbuild-build.log";
 
 val _ = export_theory();
 SML
@@ -720,6 +741,7 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 [[ $(field "$(handle_of "$marked" infix_after_type)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" paren_type_hole)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" paren_type_datatype)" kind) == hole ]]
+[[ $(field "$(handle_of "$marked" record_type_val)" kind) == hole ]]
 [[ -z $(handle_of "$marked" datatype_first_constructor) ]]
 [[ $(field "$(handle_of "$marked" datatype_replication)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" nonfix_cheat)" kind) == hole ]]
@@ -833,11 +855,11 @@ build "$tmpdir/u.log" --probes-may-follow UTheory && { echo "expected a handles 
 grep -q 'not a regular file' "$tmpdir/u.log"
 require_no_grep '^holbuild probe-point' "$tmpdir/u.log"
 
-# A link the script put in the log's place is replaced by the host's copy,
-# which ends with the block.
-build "$tmpdir/j.log" --probes-may-follow JTheory
-[[ $(tail -n 1 "$project/.holbuild/logs/current/probe-points/JTheory/build.log") == "holbuild probe-points-end" ]]
-[[ $(handles "$project/.holbuild/logs/current/probe-points/JTheory/build.log" | wc -l) == 1 ]]
+# A build log the script replaced with a link, or removed, fails the build.
+build "$tmpdir/j.log" --probes-may-follow JTheory && { echo "expected a replaced log to fail the build" >&2; exit 1; }
+grep -q 'not the regular file of the build' "$tmpdir/j.log"
+build "$tmpdir/w.log" --probes-may-follow WTheory && { echo "expected a removed log to fail the build" >&2; exit 1; }
+grep -q 'not the regular file of the build' "$tmpdir/w.log"
 
 # A state the script replaced with a link is not stored.
 build "$tmpdir/p.log" --probes-may-follow PTheory && { echo "expected a replaced state to fail the build" >&2; exit 1; }

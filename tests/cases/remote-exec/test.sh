@@ -2399,6 +2399,17 @@ rm "$state/keep-going" "$state/log-outage"
 expect_exit marked-failures 1 "$status"
 require_grep_count 1 "holbuild probe-point.*decl=bad2" "$tmpdir/marked-failures.log"
 
+# A marked batch that fails a proof and something else is built locally.
+: > "$state/keep-going"
+echo rxmarkedfailures:Bad2Theory > "$state/memory-failure"
+printf '(* mixed *)\n' >> "$tmpdir/marked-failures/src/Bad1Script.sml"
+status=0
+in_copy marked-failures --remote-cache "$remote_url" build --remote-exec "$coordinator" \
+  --probes-may-follow Bad1Theory Bad2Theory > "$tmpdir/marked-mixed.log" 2>&1 || status=$?
+rm "$state/keep-going" "$state/memory-failure"
+expect_exit marked-mixed 1 "$status"
+require_grep "building locally" "$tmpdir/marked-mixed.log"
+
 # Two independent proof failures retain both logs and restore the healthy
 # branch; descendants are skipped rather than reported as extra failures.
 copy_nondet multi-failure rxmultifailure

@@ -44,6 +44,16 @@ fun note_done build_options node_with_input_key add key =
 
 fun is_proof_failure kind = kind = "proof" orelse kind = "tactic-timeout"
 
+(* Fetches the log of every failed marked target, whatever fails meanwhile, so
+   that its block is held before anything is diagnosed or built locally. *)
+fun fetch_failure_logs build_options project node_with_input_key failures =
+  Scheduling.settle_all
+    (fn ({input_key, log_sha256, ...} : HolbuildRemoteExec.action_failure) =>
+        case (node_with_input_key input_key, log_sha256) of
+            (SOME node, SOME sha) => Scheduling.fetch_marked_failure_log build_options project node sha
+          | _ => ())
+    failures
+
 fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, node_with_input_key,
               prefetch_keys, deferred, record_pending, remote_only, build_theory_locally} =
   let
@@ -90,15 +100,11 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                    case error of SOME e => e | NONE => without_log (),
                    Option.isSome previous andalso not (HolbuildStatus.json_mode ()))
                 end
-        fun fetch_failure_log ({input_key, log_sha256, ...} : HolbuildRemoteExec.action_failure) =
-          case (node_with_input_key input_key, log_sha256) of
-              (SOME node, SOME sha) => Scheduling.fetch_marked_failure_log build_options project node sha
-            | _ => ()
         fun settle work = (work (); NONE) handle Thread.Interrupt => raise Thread.Interrupt | e => SOME e
         val settled =
-          case settle restore_finished_logs of
-              NONE => settle (fn () => Scheduling.settle_all fetch_failure_log failures)
-            | first => (ignore (settle (fn () => Scheduling.settle_all fetch_failure_log failures)); first)
+          case (settle restore_finished_logs, settle (fn () => fetch_failure_logs build_options project node_with_input_key failures)) of
+              (NONE, second) => second
+            | (first, _) => first
         val _ = Scheduling.require_probe_blocks ()
         val diagnosed = map diagnose failures
         val later_errors = later ()
