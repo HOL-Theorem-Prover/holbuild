@@ -299,6 +299,17 @@ fun read_probe_handles path =
 fun probe_handles log =
   List.filter (String.isPrefix probe_handle_prefix) (String.fields (fn c => c = #"\n") log)
 
+(* The handles file's lines: the runtime writes nothing else to it. *)
+fun probe_handles_of_file text =
+  let val lines = List.filter (fn line => line <> "") (String.fields (fn c => c = #"\n") text)
+  in
+    if List.all (String.isPrefix probe_handle_prefix) lines then lines
+    else raise Error "the probe handles file holds a line that is no handle"
+  end
+
+(* Whether anything, a dangling link included, is at PATH. *)
+fun path_present path = (ignore (Posix.FileSys.lstat path); true) handle OS.SysErr _ => false
+
 fun probe_handle_field name line =
   case List.find (String.isPrefix (name ^ "=")) (String.fields (fn c => c = #"\t") line) of
       SOME field => String.extract (field, size name + 1, NONE)
@@ -317,8 +328,13 @@ val probe_handle_names =
    and a state that is saved or none. *)
 fun valid_probe_handle expected line =
   let
-    fun digits text = text <> "" andalso CharVector.all Char.isDigit text
-    fun number text = if digits text then Int.fromString text else NONE
+    (* A number as Int.toString writes it. *)
+    fun number text =
+      case Int.fromString text handle Overflow => NONE of
+          SOME n => if Int.toString n = text andalso n >= 0 then SOME n else NONE
+        | NONE => NONE
+    fun digits text = Option.isSome (number text)
+    fun member name names = List.exists (fn n => n = name) names
     fun span text =
       text = "" orelse
       (case String.fields (fn c => c = #"-") text of
@@ -342,12 +358,28 @@ fun valid_probe_handle expected line =
            [value "deps", value "file", value "kind", value "decl", value "decl_start", value "path", value "span",
             value "visit", value "goals",
             HolbuildSha256.string_hex (String.implode (unescaped (String.explode (value "goal")))), value "runtime"])
-    (* A proof path: steps, selections and the like, from the root. *)
-    fun path_component text =
-      List.exists (fn name => text = name) ["select", "try"] orelse
-      (case String.fields (fn c => c = #":") text of
-           [name, n] => digits n andalso List.exists (fn m => m = name) ["step", "each", "case", "alternative", "repeat"]
-         | _ => false)
+    (* A proof path, as the proof walker makes it: a step, then alternately
+       what a combinator adds (an each, case, alternative or repeat with its
+       number, a select or a try) and a step in it, from the root. *)
+    fun component text =
+      case String.fields (fn c => c = #":") text of
+          [name] => if member name ["select", "try"] then SOME false else NONE
+        | [name, n] =>
+            (case number n of
+                 SOME n =>
+                   if name = "step" then SOME true
+                   else if member name ["each", "repeat"] orelse (member name ["case", "alternative"] andalso n >= 1)
+                   then SOME false else NONE
+               | NONE => NONE)
+        | _ => NONE
+    fun alternating step kinds =
+      case kinds of
+          [] => true
+        | kind :: rest => kind = step andalso alternating (not step) rest
+    fun proof_path path =
+      path = "" orelse
+      (let val kinds = map component (String.fields (fn c => c = #"/") path)
+       in List.all Option.isSome kinds andalso alternating true (map valOf kinds) end)
     val saved = value "state" = "saved"
     val spanned = value "span" <> ""
     (* The points the runtime reports, with the note, state and span each
@@ -358,6 +390,7 @@ fun valid_probe_handle expected line =
       case (value "kind", value "note") of
           ("failed", "") => saved
         | ("failed", "outer-combinator") => saved
+        | ("failed", "after-failure") => saved
         | ("failed", "construction") => saved andalso spanned
         | ("hole", "") => saved andalso spanned andalso value "goals" <> "0"
         | ("hole", "nested") => not saved andalso spanned andalso value "goals" = "1"
@@ -367,7 +400,7 @@ fun valid_probe_handle expected line =
     map (fn field => hd (String.fields (fn c => c = #"=") field)) fields = probe_handle_names andalso
     List.all (fn (name, expected) => value name = expected) expected andalso
     value "point" = point_identity andalso HolbuildHash.valid_sha256 (value "gen") andalso
-    (value "path" = "" orelse List.all path_component (String.fields (fn c => c = #"/") (value "path"))) andalso
+    proof_path (value "path") andalso
     (saved orelse value "state" = "none") andalso point_shape andalso
     digits (value "decl_start") andalso digits (value "goals") andalso
     (case number (value "visit") of SOME visit => visit >= 1 | NONE => false) andalso
@@ -415,16 +448,14 @@ fun echoed_log text =
 fun echoed_child_output text =
   if !show_probe_handles then neutralize_probe_lines text else text
 
-(* The device and inode of the regular file at PATH, if it is one. *)
-fun file_identity path =
-  let val st = Posix.FileSys.lstat path
-  in
-    if Posix.FileSys.ST.isReg st
-    then SOME (SysWord.toString (Posix.FileSys.devToWord (Posix.FileSys.ST.dev st)) ^ "." ^
-               SysWord.toString (Posix.FileSys.inoToWord (Posix.FileSys.ST.ino st)))
-    else NONE
-  end
-  handle OS.SysErr _ => NONE
+(* The device and inode of a regular file, from its status. *)
+fun stat_identity st =
+  if Posix.FileSys.ST.isReg st
+  then SOME (SysWord.toString (Posix.FileSys.devToWord (Posix.FileSys.ST.dev st)) ^ "." ^
+             SysWord.toString (Posix.FileSys.inoToWord (Posix.FileSys.ST.ino st)))
+  else NONE
+
+fun file_identity path = stat_identity (Posix.FileSys.lstat path) handle OS.SysErr _ => NONE
 
 (* The marked builds' logs, each with the identity of the file the host
    created for its child's output before the child started, which the
@@ -447,18 +478,6 @@ fun create_child_log path =
    with_marked_logs (fn () =>
      marked_logs := map (fn (p, id) => if p = path then (p, file_identity path) else (p, id)) (!marked_logs)))
 
-(* Fails unless the marked log at PATH is still the regular file the host
-   created for the child's output (a script that removed it, or replaced it
-   with another file, fails the build); no check for an unmarked one.  Run
-   before anything reads the log, a replaced one being no file to open. *)
-fun check_child_log path =
-  case (file_identity path, with_marked_logs (fn () => List.find (fn (p, _) => p = path) (!marked_logs))) of
-      (_, NONE) => ()
-    | (NONE, _) => raise Error "the build log is not the regular file of the build"
-    | (SOME _, SOME (_, NONE)) => raise Error "the build log was not created for the build"
-    | (SOME now, SOME (_, SOME created)) =>
-        if now = created then () else raise Error "the build log is not the file the build wrote to"
-
 (* What replaces a log the host rejected, which may hold a script's own block
    of handles. *)
 fun reject_probe_log path reason =
@@ -467,24 +486,42 @@ fun reject_probe_log path reason =
 
 (* The marked log at PATH, replaced by the host's own copy made through a
    temporary file the script cannot name, so that the script's own lines can
-   not be mistaken for the block the host writes after them. *)
+   not be mistaken for the block the host writes after them.  It must be the
+   regular file the host created for the child's output (a script that
+   removed it, or replaced it with another file, fails the build): opened
+   once, without waiting for a writer, and the opened file's device and
+   inode compared, so that a pipe or another file put in its place is
+   neither waited on nor copied.  An unmarked log is left alone. *)
 fun neutralize_probe_log path =
-  let
-    val _ = check_child_log path
-    val tmp = temp_near path
-    val input = TextIO.openIn path
-    val output = TextIO.openOut tmp
-    fun copy () =
-      case TextIO.inputLine input of
-          NONE => ()
-        | SOME line => (HolbuildBoundedOutput.text (output, neutralize_probe_lines line); copy ())
-    val () = copy () handle e => (TextIO.closeIn input; TextIO.closeOut output; raise e)
-  in
-    TextIO.closeIn input;
-    TextIO.closeOut output;
-    OS.FileSys.rename {old = tmp, new = path};
-    set_marked_log path (file_identity path)
-  end
+  case with_marked_logs (fn () => List.find (fn (p, _) => p = path) (!marked_logs)) of
+      NONE => ()
+    | SOME (_, registered) =>
+        let
+          val fd =
+            Posix.FileSys.openf (path, Posix.FileSys.O_RDONLY, Posix.FileSys.O.nonblock)
+            handle OS.SysErr _ => raise Error "the build log is not the regular file of the build"
+          val () =
+            (case (stat_identity (Posix.FileSys.fstat fd), registered) of
+                 (NONE, _) => raise Error "the build log is not the regular file of the build"
+               | (SOME _, NONE) => raise Error "the build log was not created for the build"
+               | (SOME opened, SOME created) =>
+                   if opened = created then () else raise Error "the build log is not the file the build wrote to")
+            handle e => (Posix.IO.close fd; raise e)
+          val input =
+            TextIO.mkInstream (TextIO.StreamIO.mkInstream (Posix.IO.mkTextReader {fd = fd, name = path, initBlkMode = true}, ""))
+          val tmp = temp_near path
+          val output = TextIO.openOut tmp
+          fun copy () =
+            case TextIO.inputLine input of
+                NONE => ()
+              | SOME line => (HolbuildBoundedOutput.text (output, neutralize_probe_lines line); copy ())
+          val () = copy () handle e => (TextIO.closeIn input; TextIO.closeOut output; raise e)
+        in
+          TextIO.closeIn input;
+          TextIO.closeOut output;
+          OS.FileSys.rename {old = tmp, new = path};
+          set_marked_log path (file_identity path)
+        end
 
 fun remove_checkpoint path = HolbuildCheckpointStore.remove_checkpoint path
 

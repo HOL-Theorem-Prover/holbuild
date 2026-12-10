@@ -315,6 +315,12 @@ Proof
   let type 'a alias = 'a cheat in cheat end
 QED
 
+Theorem built_hole:
+  T
+Proof
+  ALL_TAC >> ACCEPT_TAC (prove (``T``, cheat))
+QED
+
 Theorem product_then_name:
   T
 Proof
@@ -477,6 +483,54 @@ Proof
 QED
 
 val _ = OS.Process.system ("rm -rf " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)));
+
+val _ = export_theory();
+SML
+
+points_dir_sml='#points_dir (valOf (!HolbuildProbePoints.config_ref))'
+cat > "$project/src/RetheoryScript.sml" <<SML
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Retheory";
+
+Theorem other_theory:
+  T
+Proof
+  cheat
+QED
+
+val _ = OS.Process.system
+  ("sed -i 's/\\ttheory=[^\\t]*/\\ttheory=Other/' " ^ $points_dir_sml ^ "/handles");
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/JunkScript.sml" <<SML
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Junk";
+
+Theorem junk_line:
+  T
+Proof
+  cheat
+QED
+
+val _ = OS.Process.system ("echo junk >> " ^ $points_dir_sml ^ "/handles");
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/DanglingScript.sml" <<SML
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Dangling";
+
+Theorem dangling_handles:
+  T
+Proof
+  cheat
+QED
+
+val _ = OS.Process.system
+  ("rm -f " ^ $points_dir_sml ^ "/handles && ln -s /nonexistent " ^ $points_dir_sml ^ "/handles");
 
 val _ = export_theory();
 SML
@@ -840,6 +894,8 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 [[ $(field "$(handle_of "$marked" op_infix)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" type_variable_argument)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" product_then_name)" kind) == hole ]]
+[[ $(handle_of "$marked" built_hole | wc -l) == 1 ]]
+[[ $(field "$(handle_of "$marked" built_hole)" path) == step:1 ]]
 [[ $(field "$(handle_of "$marked" type_variable_named_cheat)" kind) == hole ]]
 [[ $(handle_of "$marked" cond_hole | wc -l) == 1 ]]
 [[ -z $(handle_of "$marked" pattern_ops) ]]
@@ -909,13 +965,14 @@ failed=$(handles "$tmpdir/b.log" | head -n 1)
 build "$tmpdir/l.log" --probes-may-follow LTheory && { echo "expected a failure" >&2; exit 1; }
 opened=$(handle_of "$tmpdir/l.log" open_select | head -n 1)
 [[ $(field "$opened" kind) == failed && $(field "$opened" state) == saved && -n $(own_state "$opened") ]]
+[[ $(field "$opened" note) == after-failure ]]
 
 # A selector that matches no goal, and a leaf whose tactic cannot be
 # constructed, are failing steps too.
 build "$tmpdir/n.log" --probes-may-follow NTheory && { echo "expected a failure" >&2; exit 1; }
 unmatched=$(handle_of "$tmpdir/n.log" no_match | head -n 1)
 [[ $(field "$unmatched" kind) == failed && $(field "$unmatched" state) == saved ]]
-[[ $(field "$unmatched" path) == step:1 ]]
+[[ $(field "$unmatched" path) == step:1 && -z $(field "$unmatched" note) ]]
 build "$tmpdir/o.log" --probes-may-follow OTheory && { echo "expected a failure" >&2; exit 1; }
 unbuilt=$(handle_of "$tmpdir/o.log" bad_arg | head -n 1)
 [[ $(field "$unbuilt" kind) == failed && $(field "$unbuilt" note) == construction && $(field "$unbuilt" state) == saved ]]
@@ -942,6 +999,11 @@ grep -q 'not one the runtime could have written' "$tmpdir/t.log"
 require_no_grep '^holbuild probe-point' "$tmpdir/t.log"
 build "$tmpdir/renamed.log" --probes-may-follow RenamedTheory && { echo "expected a handle with another point name to fail the build" >&2; exit 1; }
 grep -q 'not one the runtime could have written' "$tmpdir/renamed.log"
+for case in Retheory:retheory Junk:junk Dangling:dangling; do
+  build "$tmpdir/${case#*:}.log" --probes-may-follow "${case%%:*}Theory" && { echo "expected ${case%%:*} to fail the build" >&2; exit 1; }
+  grep -q 'could have written\|no handle\|not a regular file' "$tmpdir/${case#*:}.log"
+  require_no_grep '^holbuild probe-point' "$tmpdir/${case#*:}.log"
+done
 build "$tmpdir/gone.log" --probes-may-follow GoneTheory && { echo "expected a removed points directory to fail the build" >&2; exit 1; }
 grep -q 'could not record or save a probe point' "$tmpdir/gone.log"
 require_no_grep '^holbuild probe-point' "$tmpdir/gone.log"

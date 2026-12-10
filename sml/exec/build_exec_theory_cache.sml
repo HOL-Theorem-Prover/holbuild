@@ -30,8 +30,13 @@ fun tail_text path =
   else
     let
       val tmp = HolbuildTempPath.temporary "log-tail"
-      val _ = OS.Process.system ("tail -c 65536 " ^ HolbuildToolchain.quote path ^
-                                 " 2>/dev/null | tail -n 80 > " ^ HolbuildToolchain.quote tmp)
+      (* A marked build's tail holds no handle or block line, and it is
+         filtered before the cut, which could leave half of one. *)
+      val clipped =
+        if !Base.show_probe_handles
+        then "grep -a -v '^holbuild probe-point' " ^ HolbuildToolchain.quote path ^ " | tail -c 65536"
+        else "tail -c 65536 " ^ HolbuildToolchain.quote path
+      val _ = OS.Process.system (clipped ^ " 2>/dev/null | tail -n 80 > " ^ HolbuildToolchain.quote tmp)
       val text = Base.read_text tmp handle _ => ""
       val _ = Base.remove_file tmp
     in
@@ -238,7 +243,7 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
     val ended = Time.toMilliseconds (Time.now ())
     val _ = observation := {started = #started (!observation), outcome = SOME {status = status, ended = ended}}
     val _ = hol_children_ms := Option.map (fn ms => ms + child_time (started, ended)) (!hol_children_ms)
-    val _ = Base.check_child_log log handle Base.Error _ => raise Base.Error error_message
+    val _ = Base.neutralize_probe_log log handle Base.Error _ => raise Base.Error error_message
     val detail_log = finalize_current_log log current_log
   in
     if HolbuildToolchain.success status then

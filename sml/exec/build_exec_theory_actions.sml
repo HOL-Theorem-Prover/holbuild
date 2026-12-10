@@ -156,12 +156,11 @@ val probe_chain_limit = 100000
    A parent outside the tree, one that cannot be read, a chain that is too
    long, a deps heap with another parent, or a chain that reaches neither the
    deps heap nor the base state is no state to store. *)
-fun saved_chain (root, deps_loaded, store, base_state) point =
+fun saved_chain (real_root, deps_loaded, store, base_state) point =
   let
     fun file_kind stat path = Posix.FileSys.ST.isReg (stat path) handle OS.SysErr _ => false
     val plain = file_kind Posix.FileSys.lstat
     val regular = file_kind Posix.FileSys.stat
-    val real_root = FS.fullPath root
     fun inside path = String.isPrefix (real_root ^ "/") (FS.fullPath path) handle OS.SysErr _ => false
     fun is_base path = FS.fullPath path = base_state handle OS.SysErr _ => false
     fun is_deps path = path = deps_loaded
@@ -899,6 +898,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
                        "action=" ^ input_key,
                        "attempt=" ^ probe_attempt]))
       else ()
+    (* The tree the states must stay inside, as it is before the child runs. *)
+    val probe_root = if ProofSetup.probe_points_enabled policy then FS.fullPath checkpoint_root else checkpoint_root
     val termination_repl = ProofSetup.termination_repl_output policy (SOME timeout_marker)
     fun clear_termination_repl () = Option.app Base.remove_checkpoint termination_repl
     val _ = clear_termination_repl ()
@@ -1060,7 +1061,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
        cannot be stored fails the build before any handle is out, and so do
        handles over the limit that cut keeps. *)
     fun expected_handle_fields () =
-      [("family", family), ("file", source_hash), ("deps", deps_key), ("runtime", ProofSetup.runtime_identity ()),
+      [("theory", String.substring (#logical action, 0, size (#logical action) - size "Theory")),
+       ("family", family), ("file", source_hash), ("deps", deps_key), ("runtime", ProofSetup.runtime_identity ()),
        ("action", input_key), ("attempt", probe_attempt)]
     fun store_probe_points () =
       if not (ProofSetup.probe_points_enabled policy) then ()
@@ -1074,12 +1076,12 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           val handles =
             (let
                val handles =
-                 if Storage.file_exists handles_path then Base.probe_handles (Base.read_probe_handles handles_path) else []
+                 if Base.path_present handles_path then Base.probe_handles_of_file (Base.read_probe_handles handles_path) else []
                val saved = List.filter (fn line => Base.probe_handle_field "state" line = "saved") handles
              in
                if List.all (Base.valid_probe_handle (expected_handle_fields ())) handles then ()
                else raise Base.Error "a handle the build left is not one the runtime could have written";
-               publish_probe_points (checkpoint_root, deps_loaded, probe_store, FS.fullPath (HolbuildToolchain.base_state tc))
+               publish_probe_points (probe_root, deps_loaded, probe_store, FS.fullPath (HolbuildToolchain.base_state tc))
                  (Base.module_store tc) probe_store family probe_points_dir (map generation_name saved);
                if List.all (fn line => OS.FileSys.access (Path.concat (Path.concat (probe_store, family), generation_name line ^ ".gen"), []))
                            saved
