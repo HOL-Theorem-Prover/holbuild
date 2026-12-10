@@ -149,6 +149,17 @@ fun declared previous =
 fun in_type stack previous =
   member previous [":", "->", "*"] orelse (case stack of (_, typed) :: _ => typed | [] => false)
 
+val infix_words = ["THEN", "THENL", "THEN1", "THEN_LT", "ORELSE", "ORELSE_LT", "THENC", "ORELSEC", "o", "before",
+                   "handle", "as", "mod", "div"]
+
+(* What the next token sees as the one before it, when WORD follows PREVIOUS
+   with STACK open: a name inside a type goes on the type, as in the postfix
+   `tactic cheat`, so it is `:`, unless it is an infix, which ends it. *)
+fun carry stack previous decl word =
+  if not decl andalso in_type stack previous andalso is_name word andalso not (member word reserved) andalso
+     not (member word infix_words)
+  then ":" else word
+
 (* A `cheat` that is the tactic: neither in a type, nor a record selector,
    which follows a `#`, nor a record label, which after `{` or a comma is
    followed by `=`. *)
@@ -192,7 +203,7 @@ fun binds_cheat tokens =
        end)
     fun go i stack previous decl ((token as (word, _, _)) :: rest) =
           (is_cheat stack previous rest token andalso (if decl then declared previous else pattern_start (i - 1))) orelse
-          go (i + 1) (brackets stack previous decl word) word (type_head decl word) rest
+          go (i + 1) (brackets stack previous decl word) (carry stack previous decl word) (type_head decl word) rest
       | go _ _ _ _ [] = false
   in go 0 [] "" false tokens end
 
@@ -205,7 +216,7 @@ fun holes text =
     val toks = tokens text
     fun found stack (previous, start) decl ((token as (word, a, b)) :: rest) =
           (if not decl andalso is_cheat stack previous rest token then [(if previous = "op" then start else a, b)] else []) @
-          found (brackets stack previous decl word) (word, a) (type_head decl word) rest
+          found (brackets stack previous decl word) (carry stack previous decl word, a) (type_head decl word) rest
       | found _ _ _ [] = []
     val spans = found [] ("", 0) false toks
   in

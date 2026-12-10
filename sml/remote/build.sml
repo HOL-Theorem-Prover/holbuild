@@ -391,7 +391,8 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                   case log_error of
                       SOME reason => fall_back reason
                     | NONE =>
-                        (HolbuildStatus.message_stderr ("holbuild: remote execution: " ^ HolbuildRemoteBuildFollow.progress_message progress ^ "\n");
+                        (Scheduling.require_probe_blocks ();
+                         HolbuildStatus.message_stderr ("holbuild: remote execution: " ^ HolbuildRemoteBuildFollow.progress_message progress ^ "\n");
                          if not (null (!deferred)) then submit_deferred settled []
                          else if not (null skip) then restore_after_failures NONE skip
                          else restore skip logs settled)
@@ -486,6 +487,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
               [] =>
                 (record_pending ();
                  let val logs = restore_carried ()
+                     val _ = Scheduling.require_probe_blocks ()
                  in
                    if not (null (!deferred)) then submit_deferred settled skip
                    else if not (null skip) then restore_after_failures settled skip

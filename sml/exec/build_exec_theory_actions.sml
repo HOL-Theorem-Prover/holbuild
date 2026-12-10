@@ -268,24 +268,31 @@ fun publish_probe_points confine module_store store family points_dir allowed =
             | NONE => List.app (publish_probe_point confine module_store store family) sidecars
   end
 
-(* The files under DIR with their contents' hashes, in name order; a link or
-   other special file is named and not followed. *)
+(* The files under DIR with their contents' hashes, in name order; a link is
+   named with its target text and followed to the contents it resolves to
+   (a directory once, so a loop ends), and a special file is only named. *)
 fun tree_digest dir =
   let
-    fun files rel =
+    fun files seen rel =
       List.concat
         (map (fn path =>
                  let
                    val name = if rel = "" then Path.file path else Path.concat (rel, Path.file path)
-                   val kind = Posix.FileSys.lstat path
+                   val label = HolbuildSha256.string_hex name
+                   val link = Posix.FileSys.ST.isLink (Posix.FileSys.lstat path)
+                   val target = if link then " -> " ^ HolbuildSha256.string_hex (Posix.FileSys.readlink path) else ""
+                   val kind = Posix.FileSys.stat path handle OS.SysErr _ => Posix.FileSys.lstat path
+                   val real = OS.FileSys.fullPath path handle OS.SysErr _ => path
                  in
-                   if Posix.FileSys.ST.isDir kind then (HolbuildSha256.string_hex name ^ "/") :: files name
-                   else if Posix.FileSys.ST.isReg kind then [HolbuildSha256.string_hex name ^ " " ^ HolbuildHash.file_sha256 path]
-                   else [HolbuildSha256.string_hex name ^ " other"]
+                   if Posix.FileSys.ST.isDir kind then
+                     (label ^ target ^ "/") ::
+                     (if List.exists (fn p => p = real) seen then [] else files (real :: seen) name)
+                   else if Posix.FileSys.ST.isReg kind then [label ^ target ^ " " ^ HolbuildHash.file_sha256 path]
+                   else [label ^ target ^ " other"]
                  end)
              (Storage.children (if rel = "" then dir else Path.concat (dir, rel))))
   in
-    Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare, files ""))
+    Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare, files [OS.FileSys.fullPath dir] ""))
   end
 
 (* What the script can read of its run, besides its environment: the

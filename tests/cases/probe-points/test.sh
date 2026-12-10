@@ -249,6 +249,20 @@ Proof
   cheat
 QED
 
+type 'a cheat = 'a list;
+
+Theorem postfix_type_hole:
+  T
+Proof
+  (fn (x : bool cheat) => cheat) []
+QED
+
+Theorem infix_after_type:
+  T
+Proof
+  (ALL_TAC : tactic) THEN cheat
+QED
+
 val _ = export_theory();
 SML
 
@@ -624,6 +638,8 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 [[ $(field "$(handle_of "$marked" op_cheat)" kind) == hole ]]
 [[ $(handle_of "$marked" type_rhs_hole | wc -l) == 1 ]]
 [[ $(field "$(handle_of "$marked" type_and_hole)" kind) == hole ]]
+[[ $(field "$(handle_of "$marked" postfix_type_hole)" kind) == hole ]]
+[[ $(field "$(handle_of "$marked" infix_after_type)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" type_variable_named_cheat)" kind) == hole ]]
 [[ $(handle_of "$marked" cond_hole | wc -l) == 1 ]]
 [[ -z $(handle_of "$marked" pattern_ops) ]]

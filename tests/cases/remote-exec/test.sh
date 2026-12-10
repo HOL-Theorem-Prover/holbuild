@@ -129,7 +129,8 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
   cp "$tmpdir/worker.result" "$state/result-\$key"
   [[ "\$(cat "$state/memory-failure" 2>/dev/null)" != "\$theory" ]] ||
     sed -i 's/^failure=.*/failure=memory/' "$state/result-\$key"
-  if [[ -e "$state/drop-log" ]] || { [[ -e "$state/drop-success-log" ]] && [[ \$status -eq 0 ]]; }; then
+  if [[ -e "$state/drop-log" ]] || { [[ -e "$state/drop-success-log" ]] && [[ \$status -eq 0 ]]; } ||
+     { [[ -e "$state/drop-failed-log" ]] && [[ \$status -ne 0 ]]; }; then
     rm -f "$remote_root/cas/\$(result_log_hash "$tmpdir/worker.result")"
   fi
   if [[ -e "$state/optional-log-outage" && \$theory == *:ATheory ]]; then
@@ -624,11 +625,12 @@ write_action_theorem "$project" B A b_thm "cheat (* unchecked *)"
 run unchecked 1 build --remote-exec "$coordinator" --remote-only --probes-may-follow BTheory
 rm "$state/strip-probe-block"
 require_grep "has no complete probe-points block" "$tmpdir/unchecked.log"
-# It is no fallback to a local build either when another log's fetch fails.
+# It is no fallback to a local build either when another marked log's fetch
+# fails, and the check comes before the failed batch's local diagnosis.
 write_theories unchecked-fallback
 echo rx:BTheory > "$state/strip-probe-block"
 : > "$state/optional-log-outage"
-run unchecked-fallback 1 build --remote-exec "$coordinator" --probes-may-follow BTheory
+run unchecked-fallback 1 build --remote-exec "$coordinator" --probes-may-follow ATheory BTheory
 rm "$state/strip-probe-block" "$state/optional-log-outage"
 require_grep "has no complete probe-points block" "$tmpdir/unchecked-fallback.log"
 require_no_grep "building locally" "$tmpdir/unchecked-fallback.log"
@@ -2330,6 +2332,36 @@ batch=$(batch_ids local-cas-detach)
 require_grep '^action .* rxlocalcas:LocalDetachedTheory$' "$state/$batch.batch"
 run_remote_copy local-cas-attach local-cas --remote-cache "$remote_url" build --remote-exec "$coordinator" \
   --remote-only --attach "$batch" LocalDetachedTheory
+
+# A failed batch checks the marked logs of its passing targets before it
+# builds a failed theory locally.
+copy_nondet unchecked-failed rxuncheckedfailed
+cat > "$tmpdir/unchecked-failed/src/BadScript.sml" <<'SML'
+Theory Bad
+Ancestors bool
+Theorem bad: F
+Proof
+  ACCEPT_TAC TRUTH
+QED
+SML
+cat > "$tmpdir/unchecked-failed/src/HealthyScript.sml" <<'SML'
+Theory Healthy
+Ancestors bool
+Theorem healthy: T
+Proof
+  ACCEPT_TAC TRUTH
+QED
+SML
+: > "$state/keep-going"
+: > "$state/drop-failed-log"
+echo rxuncheckedfailed:HealthyTheory > "$state/strip-probe-block"
+status=0
+in_copy unchecked-failed --remote-cache "$remote_url" build --remote-exec "$coordinator" \
+  --probes-may-follow BadTheory HealthyTheory > "$tmpdir/unchecked-failed.log" 2>&1 || status=$?
+rm "$state/keep-going" "$state/drop-failed-log" "$state/strip-probe-block"
+expect_exit unchecked-failed 1 "$status"
+require_grep "has no complete probe-points block" "$tmpdir/unchecked-failed.log"
+require_no_grep "building BadTheory locally" "$tmpdir/unchecked-failed.log"
 
 # Two independent proof failures retain both logs and restore the healthy
 # branch; descendants are skipped rather than reported as extra failures.

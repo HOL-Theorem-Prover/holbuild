@@ -90,9 +90,10 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                    case error of SOME e => e | NONE => without_log (),
                    Option.isSome previous andalso not (HolbuildStatus.json_mode ()))
                 end
+        val settled = (restore_finished_logs (); NONE) handle Thread.Interrupt => raise Thread.Interrupt | e => SOME e
+        val _ = Scheduling.require_probe_blocks ()
         val diagnosed = map diagnose failures
         val later_errors = later ()
-        val _ = restore_finished_logs ()
         fun report (SOME identity, _, e, _) =
               HolbuildStatus.report_remote_failure identity (Scheduling.build_error_message e)
                 (Scheduling.build_error_debug_artifacts e)
@@ -102,6 +103,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                  else e)
       in
         List.app report diagnosed;
+        (case settled of SOME e => raise e | NONE => ());
         HolbuildHolSharedCache.local_build_needed := (!needs_local orelse !HolbuildHolSharedCache.local_build_needed);
         Scheduling.raise_build_failures (map final_error diagnosed @ later_errors)
       end
