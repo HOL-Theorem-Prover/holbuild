@@ -227,12 +227,27 @@ fun holes text =
     else spans
   end
 
-(* Whether PROGRAM is just one `cheat`, possibly in parentheses. *)
+(* Whether TEXT holds only spaces, parentheses and comments. *)
+fun blank text =
+  let
+    val n = size text
+    fun has i s = i + size s <= n andalso String.substring (text, i, size s) = s
+    fun comment i depth =
+      i < n andalso
+      (if has i "(*" then comment (i + 2) (depth + 1)
+       else if has i "*)" then (if depth = 1 then plain (i + 2) else comment (i + 2) (depth - 1))
+       else comment (i + 1) depth)
+    and plain i =
+      i >= n orelse
+      (if has i "(*" then comment (i + 2) 1
+       else if Char.isSpace (String.sub (text, i)) orelse has i "(" orelse has i ")" then plain (i + 1)
+       else false)
+  in plain 0 end
+
+(* Whether PROGRAM is just one `cheat`, possibly in parentheses and comments. *)
 fun is_hole program =
   case holes program of
-      [(a, b)] =>
-        CharVector.all (fn c => Char.isSpace c orelse c = #"(" orelse c = #")")
-          (String.substring (program, 0, a) ^ String.extract (program, b, NONE))
+      [(a, b)] => blank (String.substring (program, 0, a)) andalso blank (String.extract (program, b, NONE))
     | _ => false
 
 fun span_text (a, b) = Int.toString a ^ "-" ^ Int.toString b

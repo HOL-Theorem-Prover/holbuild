@@ -175,7 +175,7 @@ fun saved_chain (root, deps_loaded, store, base_state) point =
     fun within n path =
       (counted n;
        if is_deps path then
-         checked deps_heap_ok path ::
+         OS.FileSys.fullPath (checked deps_heap_ok path) ::
          (case PolyML.SaveState.showParent path of
               SOME parent => if is_base parent then within (n + 1) parent
                              else raise Base.Error ("a probe point's deps heap has a parent other than the base state: " ^ parent)

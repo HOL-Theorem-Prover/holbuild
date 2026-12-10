@@ -249,6 +249,12 @@ Proof
   cheat
 QED
 
+Theorem commented_hole:
+  T
+Proof
+  (cheat (* todo *))
+QED
+
 type 'a cheat = 'a list;
 
 Theorem postfix_type_hole:
@@ -676,6 +682,7 @@ log=$project/.holbuild/logs/current/probe-points/ATheory/build.log
 # A step hole in a proof with attributes has a state.
 attributed=$(handle_of "$marked" attributed)
 [[ $(field "$attributed" state) == saved && -n $(own_state "$attributed") ]]
+[[ $(field "$(handle_of "$marked" commented_hole)" state) == saved ]]
 
 # The same source in the same run state is one generation of the point and
 # adds no stored state.

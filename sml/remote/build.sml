@@ -447,9 +447,10 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                      build doesn't ask for it to be built locally instead. *)
                   if remote_only then raise Error ("remote execution: " ^ reason) else fall_back reason
                 end
-            | HolbuildRemoteExec.Unfollowable reason => abandon batch_id (batch_status reason)
+            | HolbuildRemoteExec.Unfollowable reason => (settle_logs true logs []; abandon batch_id (batch_status reason))
             | HolbuildRemoteExec.Unreachable reason =>
                 (* Reattachment expects a build that can restore outputs. *)
+                (settle_logs true logs [];
                 if remote_only
                 then fall_back (with_progress reason progress ^
                                 (if check_only then "" else
@@ -458,7 +459,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                                  (case speculative_loading of
                                       SOME n => " --speculative-loading=" ^ Int.toString n
                                     | NONE => "")))
-                else abandon batch_id (with_progress reason progress)
+                else abandon batch_id (with_progress reason progress))
           end
         (* An attached build can't retry a restore miss without starting a batch of its own. *)
         and restore skip logs settled =
