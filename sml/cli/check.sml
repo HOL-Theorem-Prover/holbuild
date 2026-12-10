@@ -216,7 +216,14 @@ fun with_check_targets tc cli_jobs build_mode theories inspect =
     val logical_names = map (#logical_name o HolbuildCliExecutionPlan.find_theory_source "check" index) theories
     val targets = HolbuildBuildPlan.unique_strings logical_names
     val _ = Build.prebuild build_mode tc cli_jobs (BuildOptions.prebuild_request {for_check = true} targets)
-    val project = HolbuildToolchain.time_phase "check.project.rediscover" Project.load
+    fun rediscover () = HolbuildToolchain.time_phase "check.project.rediscover" Project.load
+    val project = rediscover ()
+    val project =
+      case #run_loads project of
+          [] => project
+        | loads =>
+            (Build.prebuild build_mode tc cli_jobs (BuildOptions.prebuild_request {for_check = true} loads);
+             rediscover ())
     val {index, components} = Project.prepare_source_index "check" (Project.resolution_for_toolchain tc) project
   in
     inspect {project = project, index = index, components = components,
@@ -240,7 +247,7 @@ fun run_check_script tc cli_jobs build_mode theories make_script =
     val _ = HolbuildFileUtil.write_text script_path (hash_runtime ^ make_script context)
     fun cleanup () = OS.FileSys.remove script_path handle OS.SysErr _ => ()
     val status =
-      HolbuildCliSession.run_check tc cli_jobs build_mode from script_path
+      HolbuildCliSession.run_check tc project {index = index, components = components} from script_path
       handle e => (cleanup (); raise e)
   in
     cleanup ();
@@ -318,11 +325,8 @@ fun read_check_data path theory : check_data =
   handle HolbuildBuildExecLocalBuild.BadTheoryData => raise Error ("malformed theory data: " ^ path)
        | Subscript => raise Error ("invalid string index in theory data: " ^ path)
 
-fun check_stored_data tc cli_jobs build_mode selections {project, index, components, logical_names} =
+fun check_stored_data tc selections {project, index, components, logical_names} =
   let
-    val run_loads = #run_loads project
-    val _ = if null run_loads then () else
-      Build.prebuild build_mode tc cli_jobs (BuildOptions.prebuild_request {for_check = true} run_loads)
     val hol = hol_package_id tc project
     val bypass_findings = kernel_bypass_findings tc hol components index logical_names
     val sources = List.filter HolbuildNames.is_theory_source index
@@ -406,7 +410,7 @@ fun check_selectors tc cli_jobs build_mode {with_fingerprints} selectors =
       run_check_script tc cli_jobs build_mode theories make_script
     else
       with_check_targets tc cli_jobs build_mode theories
-        (check_stored_data tc cli_jobs build_mode selections)
+        (check_stored_data tc selections)
   end
 
 fun check_fingerprint tc cli_jobs build_mode selectors =
