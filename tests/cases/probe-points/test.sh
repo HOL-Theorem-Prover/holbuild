@@ -91,6 +91,18 @@ Proof
   (case [simp[]] of [cheat] => cheat | _ => ALL_TAC)
 QED
 
+Theorem opens_cheat:
+  T
+Proof
+  let open Tactical in simp[] >> (cheat ORELSE ALL_TAC) end
+QED
+
+Theorem commented_binder:
+  T
+Proof
+  (fn (* the tactic *) cheat => cheat) (simp[])
+QED
+
 Theorem attributed[simp]:
   T
 Proof
@@ -240,6 +252,10 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 # A proof that binds the name cheat has no hole and still checks.
 [[ -z $(handle_of "$marked" binds_cheat) ]]
 [[ -z $(handle_of "$marked" binds_list) ]]
+[[ -z $(handle_of "$marked" opens_cheat) && -z $(handle_of "$marked" commented_binder) ]]
+
+# The handles also end the build's log, last, for a log cut to keep.
+[[ $(tail -n 1 "$project/.holbuild/logs/current/probe-points/ATheory/build.log") == "$(handles "$marked" | tail -n 1)" ]]
 
 # A step hole in a proof with attributes has a state.
 attributed=$(handle_of "$marked" attributed)

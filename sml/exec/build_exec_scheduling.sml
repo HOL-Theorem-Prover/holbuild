@@ -1812,11 +1812,14 @@ fun restore_finished_build_logs (options : ProofSetup.build_options) tc project 
       (fn (node, table) => Redblackmap.insert (table, HolbuildBuildPlan.input_key_for keys node, node))
       (Redblackmap.mkDict String.compare) theories
     fun restore (key, SOME sha) =
-          ((case Redblackmap.peek (nodes, key) of
-                SOME node => ignore (fetch_remote_build_log project node sha)
-              | NONE => ())
-           handle Thread.Interrupt => raise Thread.Interrupt
-                | _ => ())
+          (case Redblackmap.peek (nodes, key) of
+               SOME node =>
+                 (ignore (fetch_remote_build_log project node sha)
+                  handle Thread.Interrupt => raise Thread.Interrupt
+                       | e =>
+                           if ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
+                           then raise e else ())
+             | NONE => ())
       | restore (_, NONE) = ()
   in
     Base.detail_time_phase "build.remote_failure.finished_logs"
@@ -1830,7 +1833,9 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
       (fn ((key, sha), table) => Redblackmap.insert (table, key, sha))
       (Redblackmap.mkDict String.compare) logs
     fun required_log node =
-      TheoryActions.force_node options project node orelse ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node)
+      TheoryActions.force_node options project node orelse
+      ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node) orelse
+      ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
     fun restore node =
       let
         val traced = ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node)

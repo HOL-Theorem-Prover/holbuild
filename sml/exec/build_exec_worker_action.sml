@@ -685,7 +685,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ = target := (#package spec, #logical spec)
         val _ = Base.source_load_timing_option := #source_load_timing spec
         val forced = #force spec orelse #trace_steps spec
-        val _ = log_required := forced
+        val _ = log_required := (forced orelse #probe_points spec)
         val _ = Cache.publish_builds_remotely := false
         val tc = verified_toolchain
           (fn () => phase "toolchain" (fn () => toolchain (#toolchain spec)))
@@ -693,12 +693,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         (* The client marks what only it knows (targets, --all-checkpoints);
            what the spec shows is checked here too, so an ineligible spec builds plain. *)
         val pipelined =
-          pipeline andalso #pipeline spec andalso not forced andalso null (#extra_outputs spec) andalso
+          pipeline andalso #pipeline spec andalso not forced andalso not (#probe_points spec) andalso null (#extra_outputs spec) andalso
           not (#check_only spec) andalso
           LocalBuild.has_context_tactics tc
         val _ = base_loaded := Run.base_loaded_modules tc
       in
-        if forced orelse null ahead_parents then run_plain spec tc forced pipelined else run_ahead spec tc pipelined
+        if forced orelse #probe_points spec orelse null ahead_parents then run_plain spec tc forced pipelined else run_ahead spec tc pipelined
       end
     (* Deferred proofs run after the script's later declarations. They can
        time out or exhaust the heap even when they fit in place. *)

@@ -24,6 +24,10 @@ fun enabled () = Option.isSome (!config_ref)
    directory; any other build has none. *)
 val config_file = ".holbuild/probe-points"
 
+(* The file of the points dir that holds the handles of the run, one per
+   line, for the host to print. *)
+val handles_file = "handles"
+
 (* What the script can read of its run: the action's declared extra inputs
    and the process environment but for the variables of the build's own
    plumbing.  Poly stamps every save, so equal runs never give equal bytes;
@@ -72,7 +76,8 @@ fun next_visit key =
 (* The spans, in TEXT, of the unqualified `cheat` identifiers outside
    comments, strings and quotations.  A text that binds the name `cheat`
    (after `val`, `fun`, `fn`, `and`, `rec`, `as` or `of`, or in a pattern,
-   brackets included, ahead of `=>`, `=` or `as`) has none: its `cheat` is not the tactic. *)
+   brackets included, ahead of `=>`, `=` or `as`), or opens a structure, has
+   none: its `cheat` is not the tactic. *)
 fun cheat_spans text =
   let
     val n = size text
@@ -147,9 +152,28 @@ fun binds_cheat text spans =
       List.exists (fn w => w = word_before a) ["val", "fun", "fn", "and", "rec", "as", "of"] orelse after b
   in List.exists binder spans end
 
+(* TEXT with the characters of its comments blanked, offsets kept. *)
+fun blank_comments text =
+  let
+    val n = size text
+    fun has i s = i + size s <= n andalso String.substring (text, i, size s) = s
+    fun go i depth acc =
+      if i >= n then String.implode (rev acc)
+      else if has i "(*" then go (i + 2) (depth + 1) (#" " :: #" " :: acc)
+      else if depth > 0 andalso has i "*)" then go (i + 2) (depth - 1) (#" " :: #" " :: acc)
+      else go (i + 1) depth ((if depth > 0 andalso not (Char.isSpace (String.sub (text, i))) then #" " else String.sub (text, i)) :: acc)
+  in go 0 0 [] end
+
+(* A text that opens a structure may bring a `cheat` of its own into scope. *)
+fun opens text =
+  List.exists (fn word => word = "open")
+    (String.tokens (fn c => not (Char.isAlphaNum c orelse c = #"_" orelse c = #"'")) (blank_comments text))
+
 fun holes text =
-  let val spans = cheat_spans text
-  in if binds_cheat text spans then [] else spans end
+  let
+    val spans = cheat_spans text
+    val code = blank_comments text
+  in if binds_cheat code spans orelse opens text then [] else spans end
 
 (* Whether PROGRAM is just one `cheat`, possibly in parentheses. *)
 fun is_hole program =
@@ -219,7 +243,7 @@ fun handle_line (config : config) (point : point) visit identity gen state =
        ("goal", escape (#goal point)),
        ("file", #file_hash config), ("deps", #deps_key config), ("runtime", #runtime config),
        ("family", #family config), ("point", identity), ("gen", gen), ("state", state), ("note", #note point),
-       ("action", #action config), ("attempt", #attempt config), ("end", "1")]
+       ("action", #action config), ("attempt", #attempt config)]
   in
     "holbuild probe-point" ^ String.concat (map (fn (key, value) => "\t" ^ key ^ "=" ^ value) fields) ^ "\n"
   end
@@ -228,9 +252,14 @@ fun write_file path text =
   let val out = TextIO.openOut path
   in (HolbuildBoundedOutput.text (out, text); TextIO.closeOut out) end
 
+fun append_file path text =
+  let val out = TextIO.openAppend path
+  in (HolbuildBoundedOutput.text (out, text); TextIO.closeOut out) end
+
 (* Reports POINT.  SAVE, when given, saves the state at the path it is
-   given with the text of its .ok file; the handle says state=saved only if
-   that left the state. *)
+   given with the text of its .ok file; a save that left no state fails the
+   build.  The handle goes to the host's list, which prints it once the
+   state is stored. *)
 fun report (point : point) save =
   case !config_ref of
       NONE => ()
@@ -251,11 +280,12 @@ fun report (point : point) save =
               | SOME save =>
                   stored orelse
                   (save (path, identity ^ "\n");
-                   HolbuildCheckpointSaveRuntime.file_exists (HolbuildCheckpointSaveRuntime.ok_path path))
+                   HolbuildCheckpointSaveRuntime.file_exists (HolbuildCheckpointSaveRuntime.ok_path path) orelse
+                   raise Fail ("could not save the state at a probe point: " ^ path))
           val line = handle_line config point visit identity gen (if saved then "saved" else "none")
         in
           if saved andalso not stored then write_file (OS.Path.concat (#points_dir config, base ^ ".point")) line else ();
-          HolbuildBoundedOutput.text (TextIO.stdErr, line)
+          append_file (OS.Path.concat (#points_dir config, handles_file)) line
         end
 
 (* What a state saved at a point holds for a call that loads it: the

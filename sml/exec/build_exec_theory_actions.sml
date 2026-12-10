@@ -146,17 +146,25 @@ fun publish_probe_point store family sidecar =
   in
     (* A generation, once recorded, names its states for good: a handle already
        printed for it must keep resolving to them.  Of two builds that record
-       it at once, the first to link its file in wins; the other's states stay
-       in the family unreferenced, until the family goes. *)
+       it at once, one holds its lock and stores the states, and the other
+       finds it recorded. *)
     if OS.FileSys.access (generation, []) then ()
     else
-      let val pending = generation ^ "." ^ HolbuildTempPath.new_token () ^ ".tmp"
+      let
+        val lock_path = generation ^ ".lock"
+        val _ = Base.ensure_parent lock_path
+        val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = lock_path}
       in
-        ListPair.app (fn (src, sha) => store_add store family {sha = sha, src = src, save = true}) (chain, shas);
-        Base.write_text pending (KV.render (map (fn sha => "state " ^ sha) shas));
-        (Posix.FileSys.link {old = pending, new = generation}
-         handle e as OS.SysErr _ => if OS.FileSys.access (generation, []) then () else raise e);
-        Base.remove_file pending
+        ((if OS.FileSys.access (generation, []) then ()
+          else
+            (ListPair.app (fn (src, sha) => store_add store family {sha = sha, src = src, save = true}) (chain, shas);
+             let val pending = generation ^ "." ^ HolbuildTempPath.new_token () ^ ".tmp"
+             in
+               Base.write_text pending (KV.render (map (fn sha => "state " ^ sha) shas));
+               FS.rename {old = pending, new = generation}
+             end))
+         handle e => (HolbuildFileLock.release lock; raise e));
+        HolbuildFileLock.release lock
       end;
     Base.remove_checkpoint (base ^ ".save");
     Base.remove_file sidecar
@@ -907,14 +915,29 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
       end
     val build_log = Path.concat(stage, "holbuild-build.log")
     val failure_message = "hol run failed while building theory script"
-    (* Prints the build's probe-point handles and stores the states it saved. *)
+    (* Stores the states the build saved, then prints its probe-point handles
+       and ends the build's log with them, last, where a cut of the log keeps
+       them.  A state that cannot be stored fails the build before any handle
+       is out. *)
     fun finish_probe_points () =
       if not (ProofSetup.probe_points_enabled policy) then ()
       else
-        (publish_probe_points probe_store family probe_points_dir;
-         List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n"))
-           (Base.probe_handles (Base.read_text build_log handle IO.Io _ => "")))
-        handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e)
+        let
+          val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
+          val handles =
+            (publish_probe_points probe_store family probe_points_dir;
+             Base.probe_handles (Base.read_text handles_path handle IO.Io _ => ""))
+            handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e)
+          val logs = [Storage.current_build_log log_dir, build_log]
+        in
+          Base.remove_file handles_path;
+          List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n")) handles;
+          Option.app
+            (fn path =>
+                let val out = TextIO.openAppend path
+                in (TextIO.output (out, String.concat (map (fn line => "\n" ^ line) handles)); TextIO.closeOut out) end)
+            (List.find Storage.file_exists logs)
+        end
     fun describe_failure msg =
       if Storage.file_exists timeout_marker then tactic_timeout_error ()
       else if null boundaries andalso null termination_diagnostics andalso
