@@ -182,16 +182,17 @@ fun drop_suffix suffix path =
   if has_suffix suffix path then String.substring(path, 0, size path - size suffix)
   else raise Error ("expected suffix " ^ suffix ^ " in " ^ path)
 
-fun object_stem_with_suffix suffix dep =
-  drop_suffix suffix (one_with_suffix suffix (#objects (source_artifacts dep)))
+fun source_load_stem ({kind, logical_name, artifacts, ...} : HolbuildSourceIndex.source) =
+  let val objects = #objects artifacts
+  in
+    case kind of
+        HolbuildSourceIndex.TheoryScript =>
+          drop_suffix ".uo" (one_with_suffix (logical_name ^ ".uo") objects)
+      | HolbuildSourceIndex.Sml => drop_suffix ".uo" (one_with_suffix ".uo" objects)
+      | HolbuildSourceIndex.Sig => drop_suffix ".ui" (one_with_suffix ".ui" objects)
+  end
 
-fun load_stem dep =
-  case #kind (HolbuildBuildPlan.source_of dep) of
-      HolbuildSourceIndex.TheoryScript =>
-        drop_suffix ".uo" (one_with_suffix (HolbuildBuildPlan.logical_name dep ^ ".uo")
-                                          (#objects (source_artifacts dep)))
-    | HolbuildSourceIndex.Sml => object_stem_with_suffix ".uo" dep
-    | HolbuildSourceIndex.Sig => object_stem_with_suffix ".ui" dep
+val load_stem = source_load_stem o HolbuildBuildPlan.source_of
 
 (* Keep the first occurrence in load order. *)
 fun unique_by key values =

@@ -730,6 +730,15 @@ fun inventory_package_name (inventory : package_inventory) = #package_name inven
 fun inventories_of ({inventories, ...} : discovery) = inventories
 fun sources_of ({sources, ...} : discovery) = sources
 
+fun existing_object_dirs (index : t) =
+  let
+    fun add_source (source, dirs) =
+      Redblackset.addList (dirs, map dirname (#objects (#artifacts source)))
+    val dirs = List.foldl add_source (Redblackset.empty String.compare) index
+  in
+    List.filter HolbuildFileUtil.is_dir (Redblackset.listItems dirs)
+  end
+
 fun kind_string kind =
   case kind of
       TheoryScript => "theory"
