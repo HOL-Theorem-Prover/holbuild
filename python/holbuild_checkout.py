@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shutil
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -66,6 +67,7 @@ def _racy(value: str) -> bool:
 class _Invocation:
     cwd: Path
     executable: Path
+    poly: Path
     argv: str
     env_skip: tuple[str, ...]
     env_names: tuple[str, ...]
@@ -89,7 +91,7 @@ class _Invocation:
             for name, value in environment.items()
             if name in self.env_names or name.startswith("HOLBUILD_")
         )
-        return self.env == _digest(
+        if self.env != _digest(
             sorted(
                 (
                     entry
@@ -99,7 +101,16 @@ class _Invocation:
                 ),
                 key=os.fsencode,
             )
+        ):
+            return False
+        command = environment.get("HOLBUILD_POLY", "poly")
+        if "/" in command:
+            command = str(cwd / command)
+        search_path = os.pathsep.join(
+            str(cwd / entry) for entry in os.get_exec_path(environment)
         )
+        poly = shutil.which(command, path=search_path)
+        return poly is not None and Path(poly).resolve(strict=True) == self.poly
 
 
 @dataclass(frozen=True)
@@ -265,7 +276,7 @@ class _Record:
                     raise _Decline("record entry")
         (fingerprint,) = single["F"]
         (identity,) = single["I"]
-        (cwd, executable, _, argv, env_skip, env_names, env) = single["C"]
+        (cwd, executable, _, poly, argv, env_skip, env_names, env) = single["C"]
         (absent, bindings) = single["N"]
         (script, _, _, _, _, _, _) = single["S"]
         (theory, _) = single["n"]
@@ -278,7 +289,8 @@ class _Record:
             or path.name != f"{fingerprint}-{identity_hash}"
             or not all(_DIGEST.fullmatch(value) for value in (argv, env, deps_key))
             or single.keys() != set("FITSnapxzCN")
-            or not {Path(executable), Path(script)} <= {file.path for file in files}
+            or not {Path(executable), Path(poly), Path(script)}
+            <= {file.path for file in files}
         ):
             raise _Decline("record identity")
         return cls(
@@ -286,6 +298,7 @@ class _Record:
             _Invocation(
                 Path(cwd),
                 Path(executable),
+                Path(poly),
                 argv,
                 tuple(_items(env_skip)),
                 tuple(_items(env_names)),

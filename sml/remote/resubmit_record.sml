@@ -42,7 +42,7 @@ fun record_dir project =
   OS.Path.concat (OS.Path.concat (HolbuildProject.artifact_root project, ".holbuild"), "resubmit")
 
 type invocation =
-  {cwd : string, executable : string, holdir : string,
+  {cwd : string, executable : string, holdir : string, poly : string,
    argv : string, env_skip : string list, env_names : string list, env : string}
 
 type checkout =
@@ -110,8 +110,8 @@ fun encode ({fingerprint, identity, checkout, toolchain = {hol, state, racy}, me
       PR.line "z" [Int.toString selected, Int.toString universe]] @
      (case checkout of
           NONE => []
-        | SOME {invocation = {cwd, executable, holdir, argv, env_skip, env_names, env}, absent, files, bindings} =>
-            [PR.line "C" [PR.check_text cwd, PR.check_text executable, PR.check_text holdir, argv,
+        | SOME {invocation = {cwd, executable, holdir, poly, argv, env_skip, env_names, env}, absent, files, bindings} =>
+            [PR.line "C" [PR.check_text cwd, PR.check_text executable, PR.check_text holdir, PR.check_text poly, argv,
                           PR.items env_skip, PR.items env_names, env],
              PR.line "N" [PR.items absent, PR.items (map (fn (path, real) => PR.parts [path, real]) bindings)]] @
             map (fn {path, stamp, racy, hash} =>
@@ -159,8 +159,8 @@ fun decode text : record =
               | (#"x", [values]) => scratch := SOME (split values)
               | (#"z", [selected, universe]) =>
                   plan_size := SOME {selected = PR.parse_int selected, universe = PR.parse_int universe}
-              | (#"C", [cwd, executable, holdir, argv, env_skip, env_names, env]) =>
-                  invocation := SOME {cwd = cwd, executable = executable, holdir = holdir, argv = argv, env_skip = split env_skip,
+              | (#"C", [cwd, executable, holdir, poly, argv, env_skip, env_names, env]) =>
+                  invocation := SOME {cwd = cwd, executable = executable, holdir = holdir, poly = poly, argv = argv, env_skip = split env_skip,
                                       env_names = split env_names, env = env}
               | (#"N", [paths, bindings]) =>
                   absent := SOME (split paths, map (fn item =>
@@ -225,13 +225,15 @@ fun resolved_path path =
 fun capture project graph (tc : HolbuildToolchain.t) arguments : checkout =
   let
     val executable = HolbuildRuntimePaths.executable_path ()
+    val poly = HolbuildHolSharedCache.poly_executable_path ()
     val cwd = OS.FileSys.getDir ()
     val env_skip = PR.execution_env_prefixes
     val env_names =
       SI.sort_unique_strings
-        (["HOLDIR", "HOME", "PATH", "XDG_CACHE_HOME", "HOLBUILD_TIMING_SOURCE_LOADS"] @
+        (["HOLDIR", "HOME", "PATH", "LD_LIBRARY_PATH", "LD_PRELOAD", "XDG_CACHE_HOME",
+          "HOLBUILD_TIMING_SOURCE_LOADS"] @
          Binaryset.listItems (!HolbuildManifestUtil.path_env_names))
-    val invocation = {cwd = cwd, executable = executable, holdir = #holdir tc, argv = argv_stamp (),
+    val invocation = {cwd = cwd, executable = executable, holdir = #holdir tc, poly = poly, argv = argv_stamp (),
                       env_skip = env_skip, env_names = env_names, env = environment_stamp env_skip env_names}
     val read_manifests =
       case !HolbuildManifestUtil.checkout_reads of
@@ -252,13 +254,14 @@ fun capture project graph (tc : HolbuildToolchain.t) arguments : checkout =
       if Option.isSome digest = present path then () else changed path) (Binarymap.listItems read_manifests)
     val runtime = map (fn path => OS.Path.concat (root, path)) HolbuildBuildExecProofSetup.runtime_source_files
     val paths = SI.sort_unique_strings
-      (executable :: HolbuildToolchain.hol tc :: HolbuildToolchain.base_state tc ::
+      (executable :: poly :: HolbuildToolchain.hol tc :: HolbuildToolchain.base_state tc ::
        HolbuildHolSharedCache.theory_toolchain_for_holdir (#holdir tc) ::
        runtime @ existing @ !TheoryCache.scratch_input_files)
     fun absolute path = if OS.Path.isAbsolute path then path else OS.Path.concat (cwd, path)
     fun binding arg = let val path = absolute arg in (path, resolved_path path) end
     val scratch = map (fn (arg, used) => (absolute arg, used)) (!TheoryCache.scratch_input_bindings)
-    val bindings = map binding (HolbuildRuntimePaths.compile_source_root :: runtime_candidates @ arguments) @ scratch
+    val target_paths = List.concat (map SI.path_target_candidates (List.filter SI.is_path_target arguments))
+    val bindings = map binding (HolbuildRuntimePaths.compile_source_root :: runtime_candidates @ target_paths) @ scratch
     val _ = List.app (fn (path, used) => if resolved_path path = used then () else changed path) scratch
     val scan = Time.toNanoseconds (Time.now ())
     fun stamp path = case PR.stamp path of SOME stamp => stamp | NONE => raise PR.Unrecordable ("cannot stat " ^ path)
@@ -439,6 +442,7 @@ fun checkout_record project (tc : HolbuildToolchain.t) =
   let
     val cwd = OS.FileSys.getDir ()
     val executable = HolbuildRuntimePaths.executable_path ()
+    val poly = HolbuildHolSharedCache.poly_executable_path ()
     val argv = argv_stamp ()
     fun load path =
       let
@@ -448,6 +452,7 @@ fun checkout_record project (tc : HolbuildToolchain.t) =
             SOME (value as {checkout = SOME {invocation, ...}, ...}) =>
               if #argv invocation = argv andalso #cwd invocation = cwd andalso
                  #executable invocation = executable andalso #holdir invocation = #holdir tc andalso
+                 #poly invocation = poly andalso
                  #env invocation = environment_stamp (#env_skip invocation) (#env_names invocation) andalso
                  OS.Path.file path = record_name (#fingerprint value) (#identity value)
               then SOME value else NONE

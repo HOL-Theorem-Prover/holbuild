@@ -391,6 +391,8 @@ support `--watch`.
 Install the standalone Python module with `pip install ./python`. Its
 `holbuild_checkout.validate_checkout` function checks the record against the
 same build invocation and the current checkout without starting a process.
+Marked records require the exact argument list, including any
+submission-only flags, so a caller need not reparse holbuild's command line.
 It returns no record when the inputs cannot be verified. The build or probe
 request still needs to check the edited script's own dependency declarations.
 
@@ -2586,7 +2588,7 @@ build restored the batch's outputs: the stats
 and hashes of the files and directories its plan read, the script's
 dependency facts, and the parts of its action that the script's text doesn't
 decide. Records are kept per command line and toolchain, keyed on the
-build's inputs and its identity. The parsed `--json`, `--priority`,
+build's inputs and its identity. For unmarked builds, the parsed `--json`, `--priority`,
 `--speculative-loading`, `--probe` and `--no-probe` flags don't change
 which record a build uses. The batch uses the current priority,
 speculative-loading cap and probe mark.

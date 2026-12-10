@@ -92,7 +92,7 @@ check() {
   local name=$1 code=$2 status=0
   shift 2
   (cd "$project" && echo "$BASHPID" > "$tmpdir/$name.pid" && HOLBUILD_COMMAND_RECORD="$tmpdir/$name.json" exec env HOLBUILD_COMMAND_RECORD_PID=$BASHPID \
-     "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" build --remote-exec "$coordinator" ${REMOTE_ONLY---remote-only} "$@" BTheory) \
+     "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" build --remote-exec "$coordinator" ${REMOTE_ONLY---remote-only} "$@" "${build_target:-BTheory}") \
     > "$tmpdir/$name.log" 2>&1 || status=$?
   if [[ $status -ne $code ]]; then
     echo "$name exited $status, wanted $code" >&2
@@ -729,7 +729,7 @@ python_marked() {
   local expected=$1
   shift
   validate_marked "$expected" --remote-cache "$remote_url" build --remote-exec "$coordinator" --remote-only \
-    "${marked_options[@]}" "$@" BTheory
+    "${marked_options[@]}" "$@" "${build_target:-BTheory}"
 }
 write_marked first 'FAIL_TAC "marked first"'
 check marked-first 1 "${marked_options[@]}"
@@ -858,3 +858,54 @@ rm -f "$record_dir"/*
   reject_marked runtime-retarget
   resubmit marked-runtime-retarget declined "a checkout path changed"
 )
+
+rm -f "$record_dir"/*
+(
+  mkdir "$tmpdir/targets" "$tmpdir/alternate"
+  build_target=$tmpdir/targets/BScript
+  cp "$project/src/BScript.sml" "$tmpdir/alternate/BScript.sml"
+  ln -s "$project/src/BScript.sml" "$build_target.sml"
+  check marked-path-target 1 "${marked_options[@]}"
+  python_marked accept
+  ln -sfn "$tmpdir/alternate/BScript.sml" "$build_target.sml"
+  reject_marked path-retarget
+  resubmit marked-path-retarget declined "a checkout path changed"
+  require_grep 'build target path is not a known source' "$tmpdir/marked-path-retarget.log"
+)
+
+rm -f "$record_dir"/*
+(
+  poly=$(command -v "${HOLBUILD_POLY:-poly}")
+  export HOLBUILD_POLY=$tmpdir/poly-link
+  ln -s "$(realpath "$poly")" "$HOLBUILD_POLY"
+  check marked-poly 1 "${marked_options[@]}"
+  python_marked accept
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$(realpath "$poly")" > "$tmpdir/poly-other"
+  chmod +x "$tmpdir/poly-other"
+  ln -sfn "$tmpdir/poly-other" "$HOLBUILD_POLY"
+  python_marked decline
+  check marked-poly-retarget 75 "${marked_options[@]}"
+  require_grep 'toolchain' "$tmpdir/marked-poly-retarget.log"
+)
+
+# A cold generator must not prevent a record for the theory that loaded it.
+rm -f "$record_dir"/*
+mkdir "$project/gen"
+printf 'structure CheckoutGenerated = struct end\n' > "$project/generated.in"
+sed -i 's/^members = \["src"\]/members = ["src", "gen"]/' "$project/holproject.toml"
+cat >> "$project/holproject.toml" <<'TOML'
+
+[[generate]]
+name = "copy"
+command = ["cp", "generated.in", "gen/CheckoutGenerated.sml"]
+inputs = ["generated.in"]
+outputs = ["gen/CheckoutGenerated.sml"]
+TOML
+write_marked gen 'FAIL_TAC "marked generator"'
+sed -i 's/^Libs CheckoutLib$/Libs CheckoutLib CheckoutGenerated/' "$project/src/BScript.sml"
+check marked-generator 1 "${marked_options[@]}"
+require_file "$project/gen/CheckoutGenerated.sml"
+python_marked accept
+sed -i 's/marked generator/marked generator edit/' "$project/src/BScript.sml"
+check marked-generator-edit 1 "${marked_options[@]}"
+resubmit marked-generator-edit submitted
