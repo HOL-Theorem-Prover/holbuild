@@ -41,6 +41,7 @@ from helpers import (
 )
 from remote_exec.app import create_app
 from remote_exec.coordinator import Coordinator
+from remote_exec.coordinator import records as r
 from remote_exec.coordinator.export import (
     ActionEventRow,
     ActionRow,
@@ -1540,11 +1541,10 @@ async def test_summary_replays_memory_readings_and_same_saver_starts(
         shifts["launch"] = -launch_age - 1
     await retime_grants(coordinator, at, shifts)
     if launch_age is not None:
-        history = sa.table("attempts", sa.column("action_key"), sa.column("start_read_at", sa.DateTime(timezone=True)))
         async with coordinator.engine.begin() as conn:
             await conn.execute(
-                history.update()
-                .where(history.c.action_key == input_key("launch"))
+                r.attempts.update()
+                .where(r.attempt_key == input_key("launch"))
                 .values(start_read_at=at - timedelta(seconds=launch_age))
             )
     counts = (await summary(http, at - timedelta(seconds=5))).json()

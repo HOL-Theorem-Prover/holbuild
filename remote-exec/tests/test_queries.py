@@ -34,6 +34,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from remote_exec import coordinator as coordinator_module
+from remote_exec.coordinator import records as r
 from remote_exec.coordinator import sql
 
 # The shape of a gate batch: its actions, the first ROOTS of which have no parents, and each later one up to FAN
@@ -789,16 +790,22 @@ async def seed_observation_week(engine: AsyncEngine, until: datetime) -> None:
             "FROM batches b JOIN actions a ON a.batch_id = b.id AND a.input_key = 'key' "
             "WHERE b.check_mark IS NULL OR mod(extract(epoch from b.created_at)::int, 8) <> 2"
         ), {"start": start})
-        await conn.execute(sa.text(
-            "UPDATE attempts SET prior_saver = 'host0' WHERE leased_at BETWEEN :lower AND :upper"
-        ), {"lower": until - timedelta(minutes=80), "upper": until - timedelta(minutes=55)})
-        await conn.execute(sa.text(
-            "UPDATE attempts SET host_workers = NULL WHERE host = 'host0' AND leased_at >= :lower"
-        ), {"lower": until - timedelta(days=1)})
-        await conn.execute(sa.text(
-            "UPDATE attempts SET kind = 'check', resume_kind = 'context' "
-            "WHERE leased_at >= :lower AND mod(extract(epoch from leased_at)::int, 8) = 4"
-        ), {"lower": until - timedelta(hours=1)})
+        await conn.execute(
+            r.attempts.update()
+            .where(r.attempt_leased.between(until - timedelta(minutes=80), until - timedelta(minutes=55)))
+            .values(prior_saver="host0")
+        )
+        await conn.execute(
+            r.attempts.update()
+            .where(r.attempt_host == "host0", r.attempt_leased >= until - timedelta(days=1))
+            .values(host_workers=None)
+        )
+        leased_epoch = sa.cast(sa.extract("epoch", r.attempt_leased), r.integer)
+        await conn.execute(
+            r.attempts.update()
+            .where(r.attempt_leased >= until - timedelta(hours=1), leased_epoch % 8 == 4)
+            .values(kind="check", resume_kind="context")
+        )
         await conn.execute(sa.text(
             "INSERT INTO leases (attempt_token, batch_id, input_key, worker, expires_at) "
             "SELECT attempt_token, batch_id, action_key, worker, leased_at + interval '1 minute' "
@@ -839,7 +846,6 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
     # Generate a week at one completed lease per second and probe one populated hour.
     until = datetime(2026, 12, 8, tzinfo=UTC)
     since = until - timedelta(hours=1)
-    from remote_exec.coordinator import records as r
     from remote_exec.coordinator import export, summary
 
     await seed_observation_week(observations, until)

@@ -215,6 +215,7 @@ def _replay_grants(since: datetime, until: datetime) -> sa.Subquery:
         .where(r.attempt_prior == saver, r.attempt_leased.between(anchor, until))
         .where(_marked_grant(r.attempt_batch, r.attempts))
         .correlate(savers)
+        # Keep PostgreSQL from flattening the per-saver scan into the outer join.
         .offset(0)
         .lateral()
     )
