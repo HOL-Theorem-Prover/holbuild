@@ -571,11 +571,18 @@ fun cancel_within max_time_seconds url batch_id =
           SOME headers =>
             libcurl_response headers {url = target, body = SOME "", max_time = SOME max_time_seconds}
         | NONE =>
-            (* A second interrupt can be sent to the whole process group. *)
-            split_status (#output (HolbuildSpawn.run_with_blocked_signals [Posix.Signal.int, Posix.Signal.term]
-              {program = "curl",
-               args = curl_args target ["--max-time", Int.toString max_time_seconds, "-X", "POST", "-w", "\n%{http_code}"],
-               stderr = HolbuildSpawn.Merge}))
+            let
+              (* Keep curl alive if the process group is interrupted during cancellation. *)
+              val {output, ...} =
+                HolbuildSpawn.run_with_blocked_signals [Posix.Signal.int, Posix.Signal.term]
+                  {program = "curl",
+                   args = curl_args target
+                     ["--max-time", Int.toString max_time_seconds, "-X", "POST",
+                      "-w", "\n%{http_code}"],
+                   stderr = HolbuildSpawn.Merge}
+            in
+              split_status output
+            end
   in
     if status >= 200 andalso status < 300 then
       json_string_field "state" (String.concatWith "\n" lines) = SOME "cancelled"
