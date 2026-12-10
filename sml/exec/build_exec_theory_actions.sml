@@ -384,6 +384,20 @@ fun failure_detail policy (action : Base.theory_action) source_text boundaries t
     detail ^ TheoryCache.retained_log_reference failure_output
   end
 
+exception DatParentHeaderError of string
+
+fun read_dat_parent_hashes path =
+  let
+    fun bad msg = raise DatParentHeaderError ("invalid theory parent header in " ^ path ^ ": " ^ msg)
+    fun insert ({thy = "min", hash = ""}, parents) = parents
+      | insert ({thy = "min", ...}, _) = bad "nonempty bootstrap parent hash"
+      | insert ({thy, hash}, parents) = Binarymap.insert (parents, thy, hash)
+  in
+    case DatHeader.read_parents path of
+        DatHeader.Success parents => List.foldl insert (Binarymap.mkDict String.compare) parents
+      | DatHeader.Failure msg => bad msg
+  end
+
 fun install_theory_stage check_cancelled cache_allowed policy {stage, logical, source_file, input_key, outputs,
                                                               staged_extra_outputs, generated_metadata, log_dir} =
   let
@@ -391,6 +405,7 @@ fun install_theory_stage check_cancelled cache_allowed policy {stage, logical, s
     val staged_sig = Storage.staged_theory_file stage logical ".sig"
     val staged_sml = Storage.staged_theory_file stage logical ".sml"
     val staged_dat = Storage.staged_theory_file stage logical ".dat"
+    val _ = read_dat_parent_hashes staged_dat
     val staged_trace = Storage.staged_theory_file stage logical ".tr.gz"
     val trace_path = Base.drop_suffix ".dat" data_path ^ ".tr.gz"
     val _ =
@@ -1112,20 +1127,6 @@ fun insert_first_string_dict (dict, key, value) =
   case Binarymap.peek (dict, key) of
       SOME _ => dict
     | NONE => Binarymap.insert (dict, key, value)
-
-exception DatParentHeaderError of string
-
-fun read_dat_parent_hashes path =
-  let
-    fun bad msg = raise DatParentHeaderError ("invalid theory parent header in " ^ path ^ ": " ^ msg)
-    fun insert ({thy = "min", hash = ""}, parents) = parents
-      | insert ({thy = "min", ...}, _) = bad "nonempty bootstrap parent hash"
-      | insert ({thy, hash}, parents) = Binarymap.insert (parents, thy, hash)
-  in
-    case DatHeader.read_parents path of
-        DatHeader.Success parents => List.foldl insert (Binarymap.mkDict String.compare) parents
-      | DatHeader.Failure msg => bad msg
-  end
 
 fun parent_hash_metadata_lines plan node =
   case #kind (HolbuildBuildPlan.source_of node) of

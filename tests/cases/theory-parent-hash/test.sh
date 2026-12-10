@@ -537,3 +537,46 @@ fits_log=$tmpdir/fits-restore.log
 require_grep "BTheory restored from" "$fits_log"
 [[ ! -e "$remote_control/no-cache-gets" ]] || {
   echo "a build with no misfit asked the cache to check entries:" >&2; cat "$remote_control/no-cache-gets" >&2; exit 1; }
+
+
+# HOL's export normalizer can preserve a parent hash that the header reader rejects.
+invalid_project=$tmpdir/invalid-export
+invalid_cache=$tmpdir/invalid-export-cache
+link_hol_toolchain_cache "$invalid_cache"
+write_simple_project "$invalid_project" invalid-export
+cat > "$invalid_project/src/InvalidScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Invalid";
+val _ = save_thm ("example", TRUTH);
+val _ = export_theory ();
+
+fun rewrite path old replacement =
+  let
+    val input = TextIO.openIn path
+    val text = TextIO.inputAll input before TextIO.closeIn input
+    val (prefix, suffix) = Substring.position old (Substring.full text)
+    val _ = if Substring.isEmpty suffix then raise Fail ("missing " ^ old) else ()
+    val output = TextIO.openOut path
+  in
+    TextIO.output (output, Substring.string prefix ^ replacement ^
+      Substring.string (Substring.triml (size old) suffix));
+    TextIO.closeOut output
+  end;
+
+val dat = ".hol/objs/InvalidTheory.dat";
+val sml = ".hol/objs/InvalidTheory.sml";
+val old_hash = SHA1.sha1_file {filename = dat};
+val _ = rewrite dat "\"Invalid\"" "\"Invalid\" (\"Unexpected\" . \"short\")";
+val _ = rewrite sml old_hash (SHA1.sha1_file {filename = dat});
+SML
+: > "$request_log"
+invalid_log=$tmpdir/invalid-export.log
+if (cd "$invalid_project" && HOLBUILD_CACHE="$invalid_cache" \
+  "$HOLBUILD_BIN" --remote-cache "$remote_url" build InvalidTheory) > "$invalid_log" 2>&1; then
+  echo "built a theory with a malformed parent header" >&2
+  exit 1
+fi
+require_grep 'invalid theory parent header' "$invalid_log"
+[[ ! -e "$invalid_project/.holbuild/obj/src/InvalidTheory.dat" ]]
+[[ -z "$(find "$invalid_cache" -path '*/actions/*/manifest' -print -quit)" ]]
+require_no_grep '^PUT /ac/' "$request_log"
