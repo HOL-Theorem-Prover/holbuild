@@ -361,7 +361,11 @@ delete them, and the store's eviction removes a family at a time. A marked
 build replays every proof it runs instead of resuming from a checkpoint, so it
 reports every point; a theory served whole from a cache runs no proof and
 reports none. A nested hole in a proof inside `local`, whose tactics are built
-in the local scope, is not marked. The switch is off by default and in no cache key; a build
+in the local scope, is not marked, and neither is a `cheat` in a tactic that
+binds that name itself. A timeout inside `TRY` saves the state where the
+outermost combinator started its body, and the handle keeps the failed step's
+point and says so. A marked target is never run speculatively ahead of its
+plan, which would run its proofs without reporting. The switch is off by default and in no cache key; a build
 without it prints no handle and saves no extra state, and with
 `--remote-exec` the workers store the states and the client prints the handles
 from their logs.

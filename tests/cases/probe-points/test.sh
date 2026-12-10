@@ -67,6 +67,12 @@ Proof
 QED
 end
 
+Theorem binds_cheat:
+  T
+Proof
+  let val cheat = simp[] in cheat end
+QED
+
 Theorem attributed[simp]:
   T
 Proof
@@ -114,6 +120,20 @@ Theorem timed_out:
   T
 Proof
   TRY (fn g => let fun loop (n : int) = loop (n + 1) in loop 0 end)
+  >> simp[]
+QED
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/EScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "E";
+
+Theorem timed_changed:
+  T /\ T
+Proof
+  TRY (conj_tac >> (fn g => let fun loop (n : int) = loop (n + 1) in loop 0 end))
   >> simp[]
 QED
 
@@ -178,6 +198,9 @@ unsplit=$(handle_of "$marked" unsplit_hole)
 [[ $(handle_of "$marked" listed_holes | while read -r line; do field "$line" note; done | sort -u) == nested ]]
 [[ -z $(handle_of "$marked" in_local) ]]
 
+# A proof that binds the name cheat has no hole and still checks.
+[[ -z $(handle_of "$marked" binds_cheat) ]]
+
 # A step hole in a proof with attributes has a state.
 attributed=$(handle_of "$marked" attributed)
 [[ $(field "$attributed" state) == saved && -n $(own_state "$attributed") ]]
@@ -229,3 +252,10 @@ failed=$(handles "$tmpdir/b.log" | head -n 1)
 build "$tmpdir/d.log" --probes-may-follow --tactic-timeout 0.5 DTheory && { echo "expected a failure" >&2; exit 1; }
 timed=$(handle_of "$tmpdir/d.log" timed_out | head -n 1)
 [[ $(field "$timed" state) == saved && $(field "$timed" note) == outer-combinator ]]
+
+# The handle keeps the point of the failed step; the state holds the outer
+# combinator's goal, from which a replay starts.
+build "$tmpdir/e.log" --probes-may-follow --tactic-timeout 0.5 ETheory && { echo "expected a failure" >&2; exit 1; }
+changed=$(handle_of "$tmpdir/e.log" timed_changed | head -n 1)
+[[ $(field "$changed" note) == outer-combinator && $(field "$changed" goals) == 2 ]]
+[[ $(state_value "$changed" 'Int.toString (length (#goals (valOf (HolbuildProbePoints.saved_point ()))))') == 1 ]]

@@ -1183,7 +1183,7 @@ fun pipelinable (options : ProofSetup.build_options) project plan node =
   in
     (not (ProofSetup.theorem_checkpoints_enabled policy) orelse
      not (#all_checkpoints options orelse TheoryActions.force_target_node (#force_targets options) node)) andalso
-    not (ProofSetup.trace_steps policy) andalso
+    not (ProofSetup.trace_steps policy) andalso not (ProofSetup.probe_points_enabled policy) andalso
     not (ProofSetup.repl_on_failure policy) andalso not (ProofSetup.trknl_enabled policy) andalso not (ProofSetup.checks_only policy) andalso
     null (Base.source_extra_output_declarations plan node) andalso not (Base.always_reexecute node)
   end

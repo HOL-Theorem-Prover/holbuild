@@ -127,8 +127,8 @@ fun saved_parent path = PolyML.SaveState.showParent path handle _ => NONE
    a whole.  A point's state goes there as its own file and its whole parent
    chain, hard-linked and named by content, since a later build replaces the
    tree's checkpoints, whose files a saved state names as its parents.  A
-   generation is the file POINT.RUNSTATE.gen naming the states that chain from
-   its first; a point visited again in the same run state adds no state. *)
+   generation is the file POINT.GENERATION.gen naming the states that chain from
+   its first; a point visited again in the same generation adds no state. *)
 fun probe_family deps_key file_hash =
   Storage.probe_family_prefix ^
   HolbuildHash.string_sha256
@@ -145,11 +145,19 @@ fun publish_probe_point store family sidecar =
     val shas = map HolbuildHash.file_sha256 chain
   in
     (* A generation, once recorded, names its states for good: a handle already
-       printed for it must keep resolving to them. *)
+       printed for it must keep resolving to them.  Of two builds that record
+       it at once, the first to link its file in wins; the other's states stay
+       in the family unreferenced, until the family goes. *)
     if OS.FileSys.access (generation, []) then ()
     else
-      (ListPair.app (fn (src, sha) => store_add store family {sha = sha, src = src, save = true}) (chain, shas);
-       Base.write_text generation (KV.render (map (fn sha => "state " ^ sha) shas)));
+      let val pending = generation ^ "." ^ HolbuildTempPath.new_token () ^ ".tmp"
+      in
+        ListPair.app (fn (src, sha) => store_add store family {sha = sha, src = src, save = true}) (chain, shas);
+        Base.write_text pending (KV.render (map (fn sha => "state " ^ sha) shas));
+        (Posix.FileSys.link {old = pending, new = generation}
+         handle e as OS.SysErr _ => if OS.FileSys.access (generation, []) then () else raise e);
+        Base.remove_file pending
+      end;
     Base.remove_checkpoint (base ^ ".save");
     Base.remove_file sidecar
   end
@@ -751,7 +759,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
     val _ = Base.remove_file probe_config
     val _ =
       if ProofSetup.probe_points_enabled policy then
-        (Base.ensure_parent (Path.concat(probe_points_dir, "point"));
+        (Base.remove_tree probe_points_dir;
+         Base.ensure_parent (Path.concat(probe_points_dir, "point"));
          Base.write_text probe_config
            (KV.render ["points_dir=" ^ probe_points_dir,
                        "generations_dir=" ^ Path.concat (Storage.share_store (HolbuildCache.cache_root ()), family),

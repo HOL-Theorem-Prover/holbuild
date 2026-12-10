@@ -34,7 +34,9 @@ fun generation inputs =
     fun read entry = not (List.exists (fn prefix => String.isPrefix prefix entry) plumbing)
   in
     HolbuildSha256.string_hex
-      (String.concatWith "\n" (inputs :: Listsort.sort String.compare (List.filter read (Posix.ProcEnv.environ ()))))
+      (String.concat
+         (map HolbuildSha256.string_hex
+            (inputs :: Listsort.sort String.compare (List.filter read (Posix.ProcEnv.environ ())))))
   end
 
 fun load stage_dir =
@@ -68,8 +70,11 @@ fun next_visit key =
   in visits_ref := Binarymap.insert (!visits_ref, key, n); n end
 
 (* The spans, in TEXT, of the unqualified `cheat` identifiers outside
-   comments, strings and quotations. *)
-fun holes text =
+   comments, strings and quotations.  A text that binds the name `cheat`
+   (after `val`, `fun`, `fn`, `and`, `rec`, `as` or `of`, or in a pattern
+   ahead of `=>`, `=`, `:`, `::` or `as`) has none: its `cheat` is not
+   the tactic. *)
+fun cheat_spans text =
   let
     val n = size text
     fun at i = String.sub (text, i)
@@ -106,6 +111,31 @@ fun holes text =
               else if Char.isDigit c then scan (stop Char.isAlphaNum i) acc
               else scan (i + 1) acc
   in scan 0 [] end
+
+fun binds_cheat text spans =
+  let
+    val n = size text
+    fun word_before i =
+      let
+        fun skip j = if j > 0 andalso Char.isSpace (String.sub (text, j - 1)) then skip (j - 1) else j
+        fun start j = if j > 0 andalso (Char.isAlphaNum (String.sub (text, j - 1)) orelse String.sub (text, j - 1) = #"_") then start (j - 1) else j
+        val e = skip i
+      in String.substring (text, start e, e - start e) end
+    fun after j =
+      let
+        fun skip k = if k < n andalso (Char.isSpace (String.sub (text, k)) orelse String.sub (text, k) = #")" orelse String.sub (text, k) = #",") then skip (k + 1) else k
+        val k = skip j
+        fun has s = k + size s <= n andalso String.substring (text, k, size s) = s
+      in has "=>" orelse has "::" orelse has ":" orelse (has "=" andalso not (has "==")) orelse
+         (has "as" andalso (k + 2 >= n orelse not (Char.isAlphaNum (String.sub (text, k + 2)))))
+      end
+    fun binder (a, b) =
+      List.exists (fn w => w = word_before a) ["val", "fun", "fn", "and", "rec", "as", "of"] orelse after b
+  in List.exists binder spans end
+
+fun holes text =
+  let val spans = cheat_spans text
+  in if binds_cheat text spans then [] else spans end
 
 (* Whether PROGRAM is just one `cheat`, possibly in parentheses. *)
 fun is_hole program =
