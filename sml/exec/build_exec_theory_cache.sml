@@ -187,6 +187,7 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
   let
     val log = Path.concat(stage, log_name)
     val _ = Base.ensure_parent log
+    val _ = Base.create_child_log log
     val _ = create_current_log_link log current_log
     val started = Time.toMilliseconds (Time.now ())
     val _ = observation := {started = SOME started, outcome = NONE}

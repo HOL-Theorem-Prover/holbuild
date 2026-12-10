@@ -362,11 +362,11 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
         fun capture work = (work (); NONE) handle Thread.Interrupt => raise Thread.Interrupt | e => SOME e
         (* Fetches the marked logs, passing and FAILURES', whatever fails meanwhile,
            and checks every block before a fetch error is raised. *)
-        fun fetch_marked_logs marked_only logs failed failures =
+        fun fetch_marked_logs strict marked_only logs failed failures =
           (capture (fn () => fetch_finished_logs marked_only logs failed),
-           capture (fn () => HolbuildRemoteBuildFollow.fetch_failure_logs build_options project node_with_input_key failures))
+           capture (fn () => HolbuildRemoteBuildFollow.fetch_failure_logs strict build_options project node_with_input_key failures))
         fun settle_logs marked_only logs failed failures =
-          let val (first, second) = fetch_marked_logs marked_only logs failed failures
+          let val (first, second) = fetch_marked_logs true marked_only logs failed failures
           in
             Scheduling.require_probe_blocks ();
             case (case first of NONE => second | _ => first) of SOME e => raise e | NONE => ()
@@ -374,7 +374,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
         (* The logs of the actions a batch reported that its done ones lack: the failed. *)
         fun unfetched seen logs = List.filter (fn (key, _) => not (List.exists (fn (k, _) => k = key) logs)) seen
         fun check_marked_logs logs failed failures =
-          (ignore (fetch_marked_logs true logs failed failures); Scheduling.require_probe_blocks ())
+          (ignore (fetch_marked_logs false true logs failed failures); Scheduling.require_probe_blocks ())
         val submitted_keys = ref ([] : string list)
         fun finish fast skip in_batch batch_id =
           let

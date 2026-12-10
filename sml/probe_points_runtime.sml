@@ -24,10 +24,8 @@ fun enabled () = Option.isSome (!config_ref)
    directory; any other build has none. *)
 val config_file = ".holbuild/probe-points"
 
-(* The files of the points dir that hold the device and inode of the log this
-   process writes to, and that the run could not record a point (the host
-   fails the build then, as a worker's internal failure). *)
-val log_identity_file = "log-id"
+(* The file of the points dir that says the run could not record a point (the
+   host fails the build then, as a worker's internal failure). *)
 val failed_file = "failed"
 
 (* The file of the points dir that holds the handles of the run, one per
@@ -63,22 +61,11 @@ fun load stage_dir =
               file_hash = field "file", deps_key = field "deps", runtime = field "runtime",
               generation = generation (field "inputs") (String.fields (fn c => c = #",") (field "plumbing")), action = field "action", attempt = field "attempt"}
       end
-    fun note_log ({points_dir, ...} : config) =
-      let
-        val st = Posix.FileSys.fstat (Posix.FileSys.wordToFD 0w1)
-        val out = TextIO.openOut (OS.Path.concat (points_dir, log_identity_file))
-      in
-        TextIO.output (out, SysWord.toString (Posix.FileSys.devToWord (Posix.FileSys.ST.dev st)) ^ "." ^
-                            SysWord.toString (Posix.FileSys.inoToWord (Posix.FileSys.ST.ino st)));
-        TextIO.closeOut out
-      end
-      handle _ => ()
   in
     config_ref :=
       (case path of
            SOME path => if OS.FileSys.access (path, []) then configure (read path) else NONE
-         | NONE => NONE);
-    Option.app note_log (!config_ref)
+         | NONE => NONE)
   end
 
 val visits_ref : (string, int) Binarymap.dict ref = ref (Binarymap.mkDict String.compare)

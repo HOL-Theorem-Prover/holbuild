@@ -1817,10 +1817,18 @@ fun fetch_remote_build_log (options : ProofSetup.build_options) project node log
     (node_build_log project node) log_sha256
 
 (* A failed marked target's log, fetched and its block held before any
-   diagnosis of a failure can fail on another log or build locally. *)
-fun fetch_marked_failure_log (options : ProofSetup.build_options) project node log_sha256 =
+   diagnosis of a failure can fail on another log or build locally.  A log
+   the cache lacks is an error where STRICT, and otherwise left to the
+   diagnosis of a proof failure, which builds the theory locally. *)
+fun fetch_marked_failure_log strict (options : ProofSetup.build_options) project node log_sha256 =
   if ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
-  then ignore (fetch_remote_build_log options project node log_sha256)
+  then
+    (case fetch_remote_build_log options project node log_sha256 of
+         SOME _ => ()
+       | NONE =>
+           if strict
+           then raise Base.Error ("could not fetch the remote build log for " ^ Base.package node ^ ":" ^ Base.logical_name node)
+           else ())
   else ()
 
 (* The log of a passing target: for a marked one, RAN says an action of this

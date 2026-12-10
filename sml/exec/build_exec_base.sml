@@ -256,7 +256,6 @@ fun checkpoint_ok_path path = HolbuildCheckpointStore.ok_path path
    probe_points_runtime.sml's). *)
 val probe_config_file = ".holbuild/probe-points"
 val probe_handles_file = "handles"
-val probe_log_identity_file = "log-id"
 val probe_failed_file = "failed"
 val probe_handle_prefix = "holbuild probe-point\t"
 
@@ -319,19 +318,25 @@ val probe_handle_names =
 fun valid_probe_handle expected line =
   let
     fun digits text = text <> "" andalso CharVector.all Char.isDigit text
+    fun number text = if digits text then Int.fromString text else NONE
     fun span text =
-      text = "" orelse (case String.fields (fn c => c = #"-") text of [a, b] => digits a andalso digits b | _ => false)
+      text = "" orelse
+      (case String.fields (fn c => c = #"-") text of
+           [a, b] => (case (number a, number b) of (SOME a, SOME b) => a < b | _ => false)
+         | _ => false)
     fun value name = probe_handle_field name line
     val fields = tl (String.fields (fn c => c = #"\t") line)
+    (* The notes the runtime gives each kind of point. *)
+    fun noted kind notes = value "kind" = kind andalso List.exists (fn note => value "note" = note) notes
   in
     List.all (CharVector.exists (fn c => c = #"=")) fields andalso
     map (fn field => hd (String.fields (fn c => c = #"=") field)) fields = probe_handle_names andalso
     List.all (fn (name, expected) => value name = expected) expected andalso
     HolbuildHash.valid_sha256 (value "point") andalso HolbuildHash.valid_sha256 (value "gen") andalso
     List.exists (fn state => value "state" = state) ["saved", "none"] andalso
-    List.exists (fn kind => value "kind" = kind) ["failed", "hole"] andalso
-    List.exists (fn note => value "note" = note) ["", "outer-combinator", "construction", "nested"] andalso
-    digits (value "decl_start") andalso digits (value "visit") andalso digits (value "goals") andalso
+    (noted "failed" ["", "outer-combinator", "construction"] orelse noted "hole" ["", "nested"]) andalso
+    digits (value "decl_start") andalso digits (value "goals") andalso
+    (case number (value "visit") of SOME visit => visit >= 1 | NONE => false) andalso
     span (value "span")
   end
 
@@ -376,8 +381,7 @@ fun echoed_log text =
 fun echoed_child_output text =
   if !show_probe_handles then neutralize_probe_lines text else text
 
-(* The device and inode of the file at PATH, as the child's runtime records
-   those of its output (probe_points_runtime.sml's log_identity). *)
+(* The device and inode of the regular file at PATH, if it is one. *)
 fun file_identity path =
   let val st = Posix.FileSys.lstat path
   in
@@ -388,22 +392,32 @@ fun file_identity path =
   end
   handle OS.SysErr _ => NONE
 
+(* The identity of each child's log as the host created it, before the child
+   started, which its output then went to. *)
+val log_identities : (string * string) list ref = ref []
+
+fun create_child_log path =
+  (TextIO.closeOut (TextIO.openOut path);
+   log_identities := (path, valOf (file_identity path)) :: List.filter (fn (p, _) => p <> path) (!log_identities))
+
+(* What replaces a log the host rejected, which may hold a script's own block
+   of handles. *)
+fun reject_probe_log path reason =
+  (remove_file path; write_text path ("holbuild: the build log was rejected: " ^ reason ^ "\n"))
+  handle _ => ()
+
 (* The same for the log at PATH, which must still be the regular file the
-   child's output went to, the one whose identity the runtime recorded in
-   IDENTITY_FILE, which REQUIRED says a child that ran has left (a script that removed it, or replaced it with
-   another file, fails the build): replaced by the host's own copy made
-   through a temporary file the script cannot name, so that the script's own
-   lines can not be mistaken for the block the host writes after them. *)
-fun neutralize_probe_log identity_file required path =
+   host created for the child's output (a script that removed it, or replaced
+   it with another file, fails the build): replaced by the host's own copy
+   made through a temporary file the script cannot name, so that the script's
+   own lines can not be mistaken for the block the host writes after them. *)
+fun neutralize_probe_log path =
   let
-    val recorded = if Posix.FileSys.access (identity_file, []) handle OS.SysErr _ => false
-                   then SOME (String.concat (String.tokens Char.isSpace (read_text identity_file))) else NONE
-    val _ = case (file_identity path, recorded) of
+    val _ = case (file_identity path, List.find (fn (p, _) => p = path) (!log_identities)) of
                 (NONE, _) => raise Error "the build log is not the regular file of the build"
-              | (SOME now, SOME written) =>
-                  if now = written then () else raise Error "the build log is not the file the build wrote to"
-              | (SOME _, NONE) =>
-                  if required then raise Error "the build's log identity was not recorded" else ()
+              | (SOME now, SOME (_, created)) =>
+                  if now = created then () else raise Error "the build log is not the file the build wrote to"
+              | (SOME _, NONE) => ()
     val tmp = temp_near path
     val input = TextIO.openIn path
     val output = TextIO.openOut tmp

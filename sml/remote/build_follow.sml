@@ -51,11 +51,11 @@ fun failure_logs (failures : HolbuildRemoteExec.action_failure list) =
 (* Fetches the log of every failed marked target among LOGS, whatever fails
    meanwhile, so that its block is held before anything is diagnosed or built
    locally. *)
-fun fetch_failure_logs build_options project node_with_input_key logs =
+fun fetch_failure_logs strict build_options project node_with_input_key logs =
   Scheduling.settle_all
     (fn (input_key, log_sha256) =>
         case (node_with_input_key input_key, log_sha256) of
-            (SOME node, SOME sha) => Scheduling.fetch_marked_failure_log build_options project node sha
+            (SOME node, SOME sha) => Scheduling.fetch_marked_failure_log strict build_options project node sha
           | _ => ())
     logs
 
@@ -107,7 +107,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                 end
         fun settle work = (work (); NONE) handle Thread.Interrupt => raise Thread.Interrupt | e => SOME e
         val settled =
-          case (settle restore_finished_logs, settle (fn () => fetch_failure_logs build_options project node_with_input_key (failure_logs failures))) of
+          case (settle restore_finished_logs, settle (fn () => fetch_failure_logs false build_options project node_with_input_key (failure_logs failures))) of
               (NONE, second) => second
             | (first, _) => first
         val _ = Scheduling.require_probe_blocks ()

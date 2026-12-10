@@ -1044,12 +1044,14 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
            f ()))
     fun refresh_current_log () =
       ignore (TheoryCache.finalize_current_log build_log (SOME (Storage.current_build_log log_dir)))
-    (* RAN: the child ran its script to its end, so it recorded its log's identity. *)
-    fun neutralize_script_output ran =
+    fun neutralize_script_output () =
       if ProofSetup.probe_points_enabled policy
-      then (Base.neutralize_probe_log (Path.concat (probe_points_dir, Base.probe_log_identity_file)) ran build_log;
-            refresh_current_log ())
-           handle e => (Base.probe_storage_failed := true; raise e)
+      then (Base.neutralize_probe_log build_log; refresh_current_log ())
+           handle e =>
+             (Base.probe_storage_failed := true;
+              Base.reject_probe_log build_log (case e of Base.Error reason => reason | _ => General.exnMessage e);
+              refresh_current_log ();
+              raise e)
       else ()
     (* Stores the states the build saved, then prints its probe-point handles
        and ends the build's log with them, where a cut of the log keeps them
@@ -1193,7 +1195,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
               before remove_promote_scratch ())
              handle e => (remove_promote_scratch (); raise e)))
       handle Base.Error msg =>
-        ((neutralize_script_output false)
+        ((neutralize_script_output ())
           handle Base.Error reason => raise Base.Error (msg ^ "\n" ^ reason);
         finish_probe_points ();
         check_cancelled ();
@@ -1223,7 +1225,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           in
             raise failure_error
           end)
-    val _ = neutralize_script_output true
+    val _ = neutralize_script_output ()
     val _ = check_cancelled () handle e => (finish_probe_points (); raise e)
     val _ = !Base.after_child_passed build_log
     in finish_probe_points () end)

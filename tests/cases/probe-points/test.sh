@@ -508,7 +508,8 @@ Proof
   cheat
 QED
 
-val _ = OS.Process.system "echo other > other.log && mv other.log holbuild-build.log";
+val _ = OS.Process.system
+  "printf 'holbuild probe-points:\\nholbuild probe-point\\tdecl=forged\\nholbuild probe-points-end\\n' > other.log && mv other.log holbuild-build.log";
 
 val _ = export_theory();
 SML
@@ -892,6 +893,7 @@ build "$tmpdir/w.log" --probes-may-follow WTheory && { echo "expected a removed 
 grep -q 'not the regular file of the build' "$tmpdir/w.log"
 build "$tmpdir/x.log" --probes-may-follow XTheory && { echo "expected a swapped log to fail the build" >&2; exit 1; }
 grep -q 'not the file the build wrote to' "$tmpdir/x.log"
+require_no_grep 'forged' "$project/.holbuild/logs/current/probe-points/XTheory/build.log"
 build "$tmpdir/y.log" --probes-may-follow YTheory && { echo "expected a failed proof with no log to fail the build" >&2; exit 1; }
 grep -q 'not the regular file of the build' "$tmpdir/y.log"
 require_no_grep '^holbuild probe-point' "$tmpdir/y.log"
