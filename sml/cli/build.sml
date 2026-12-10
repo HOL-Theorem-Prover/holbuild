@@ -281,7 +281,7 @@ fun run_once mode tc cli_jobs prepared
             (last_checkout := Option.mapPartial #checkout (HolbuildResubmit.ready ());
              if Option.isSome (!last_checkout) then ()
              else HolbuildResubmit.recording (fn () =>
-                    last_checkout := SOME (HolbuildResubmit.capture project graph tc targets)))
+                    last_checkout := SOME (HolbuildResubmit.capture project tc targets)))
           else ()
         val record_dir = HolbuildPlanRecord.record_dir project
         val fingerprint = HolbuildPlanRecord.fingerprint

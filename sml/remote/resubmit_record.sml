@@ -134,6 +134,11 @@ fun decode text : record =
     val complete = ref false
     val members = ref [] val dirs = ref [] val files = ref [] val input_dirs = ref []
     val split = PR.split_items
+    fun watch_entries text =
+      let val entries = split text
+      in if List.all (fn entry => size entry > 1 andalso
+                       Char.contains "dDfFlo" (String.sub (entry, 0))) entries
+         then entries else PR.bad "watch entry" end
     fun deps [loads, uses, extra_deps, extra_outputs, holdep_mentions] =
           {loads = split loads, uses = split uses, extra_deps = split extra_deps,
            extra_outputs = split extra_outputs, holdep_mentions = split holdep_mentions}
@@ -169,7 +174,7 @@ fun decode text : record =
               | (#"M", [path, kind]) => members := (path, kind) :: !members
               | (#"D", [path, st, racy, entries]) =>
                   dirs := {path = path, stamp = PR.parse_stamp st, racy = PR.parse_bool racy,
-                           entries = split entries} :: !dirs
+                           entries = watch_entries entries} :: !dirs
               | (tag, [path, st, racy, hash]) =>
                   if tag = #"f" orelse tag = #"u" then
                     let val into = if tag = #"f" then files else identity_files
@@ -224,7 +229,7 @@ fun resolved_path path =
 
 fun absolute cwd path = if OS.Path.isAbsolute path then path else OS.Path.concat (cwd, path)
 
-fun capture project graph (tc : HolbuildToolchain.t) arguments : checkout =
+fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments : checkout =
   let
     val executable = HolbuildRuntimePaths.executable_path ()
     val poly = HolbuildHolSharedCache.poly_executable_path ()
@@ -244,7 +249,7 @@ fun capture project graph (tc : HolbuildToolchain.t) arguments : checkout =
     val root = HolbuildRuntimePaths.runtime_root ()
     val runtime_candidates = HolbuildRuntimePaths.runtime_candidates executable
     val optional_paths = SI.sort_unique_strings
-      (PR.checkout_manifest_paths project graph @ map #1 (Binarymap.listItems read_manifests) @
+      (map #1 (Binarymap.listItems read_manifests) @
        map HolbuildRuntimePaths.runtime_marker runtime_candidates @
        [HolbuildHolSharedCache.hol_source_manifest_for_holdir (#holdir tc)])
     val (existing, absent) = List.partition present optional_paths
@@ -255,14 +260,20 @@ fun capture project graph (tc : HolbuildToolchain.t) arguments : checkout =
     val _ = List.app (fn (path, digest) =>
       if Option.isSome digest = present path then () else changed path) (Binarymap.listItems read_manifests)
     val runtime = map (fn path => OS.Path.concat (root, path)) HolbuildBuildExecProofSetup.runtime_source_files
+    val analyser_override = Option.map (absolute cwd) (OS.Process.getEnv "HOLBUILD_ANALYSER_SRC")
+    val analyser =
+      case analyser_override of
+          NONE => []
+        | SOME dir => map (fn path => OS.Path.concat (dir, path)) HolbuildHolSharedCache.analyser_source_files
     val paths = SI.sort_unique_strings
       (executable :: poly :: HolbuildToolchain.hol tc :: HolbuildToolchain.base_state tc ::
        HolbuildHolSharedCache.theory_toolchain_for_holdir (#holdir tc) ::
-       runtime @ existing @ !TheoryCache.scratch_input_files)
+       runtime @ analyser @ existing @ !TheoryCache.scratch_input_files)
     fun binding arg = let val path = absolute cwd arg in (path, resolved_path path) end
     val scratch = map (fn (arg, used) => (absolute cwd arg, used)) (!TheoryCache.scratch_input_bindings)
     val target_paths = List.concat (map SI.path_target_candidates (List.filter SI.is_path_target arguments))
-    val bindings = map binding (HolbuildRuntimePaths.compile_source_root :: runtime_candidates @ target_paths) @ scratch
+    val bindings = map binding (HolbuildRuntimePaths.compile_source_root :: runtime_candidates @ target_paths @
+                   (case analyser_override of SOME dir => [dir] | NONE => [])) @ scratch
     val _ = List.app (fn (path, used) => if resolved_path path = used then () else changed path) scratch
     val scan = Time.toNanoseconds (Time.now ())
     fun stamp path = case PR.stamp path of SOME stamp => stamp | NONE => raise PR.Unrecordable ("cannot stat " ^ path)
@@ -278,6 +289,13 @@ fun capture project graph (tc : HolbuildToolchain.t) arguments : checkout =
         else changed path
       end
     val files = map file paths
+    fun digest path =
+      case List.find (fn entry => #path entry = path) files of
+          SOME entry => #hash entry
+        | NONE => changed path
+    val _ = Option.app (fn dir =>
+      if HolbuildHolSharedCache.analyser_source_hash_with digest dir = HolbuildHolSharedCache.analyser_source_hash ()
+      then () else changed dir) analyser_override
     val _ = if HolbuildRuntimePaths.select_runtime_root executable = root then () else changed root
   in
     {invocation = invocation, absent = absent, bindings = bindings, files = files}
@@ -394,7 +412,8 @@ fun on_local_failure plan record_verdict run =
 (* ---- The fast path ---- *)
 
 type ready =
-  {input_key : string, spec_sha256 : string, text : string,
+  {input_key : string, text : string,
+   submission : unit -> {text : string, bundle : {hash : string, text : string} option},
    script : string, hash : string, name : string, scratch : (string * string) list,
    plan_size : {selected : int, universe : int}, stamps_held : bool, checkout : checkout option, record_verdict : unit -> unit}
 
@@ -531,10 +550,17 @@ fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
         val input_key = HolbuildToolchain.hash_text action_text
         val scratch = map (fn path => (path, HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)))
                         (#scratch record)
-        val text =
-          RemoteClient.action_spec_assemble (#spec record)
+        fun assemble parts =
+          RemoteClient.action_spec_assemble parts
             {input_key = input_key, action_text = action_text, source_hash = hash,
              source_size = Position.fromInt size, scratch_hashes = map #2 scratch}
+        val text = assemble (#spec record)
+        fun submission () =
+          if Option.isSome (#checkout record) then
+            (case RemoteClient.bundle_checkout_parts (#spec record) of
+                 (parts, SOME blob) => {text = assemble parts, bundle = SOME blob}
+               | (_, NONE) => {text = text, bundle = NONE})
+          else {text = text, bundle = NONE}
         val _ = mark_at at "assemble"
         (* The full path sends no action whose outputs are current here, nor
            one a cache holds: it restores it.  `send` asks the remote cache. *)
@@ -548,7 +574,7 @@ fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
           else ()
         val _ = mark_at at "caches"
       in
-        {input_key = input_key, hash = hash, scratch = scratch, text = text}
+        {input_key = input_key, hash = hash, scratch = scratch, text = text, submission = submission}
       end
     val action = TheoryActions.start_in_background action
     (* The directories whose stat held, whose entries' modes are checked
@@ -603,9 +629,9 @@ fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
       end
     (* A change in the cone is the reason given, as without the overlap. *)
     val stamps_held = cone () handle e => (#stop action (); raise e)
-    val ({input_key, hash, scratch, text}, _) = #wait action ()
+    val ({input_key, hash, scratch, text, submission}, _) = #wait action ()
   in
-    Ready {input_key = input_key, spec_sha256 = HolbuildHash.string_sha256 text, text = text,
+    Ready {input_key = input_key, text = text, submission = submission,
            script = script, hash = hash, name = #name record, scratch = scratch, plan_size = #plan_size record,
            stamps_held = stamps_held, checkout = #checkout record,
            record_verdict = fn () => Option.app (fn _ => recording (fn () => save project record)) (#checkout record)}
@@ -670,21 +696,30 @@ fun small_file path =
 fun send {spec_dir, jobs} submit =
   case ready () of
       NONE => NONE
-    | SOME {input_key, spec_sha256, text, script, hash, name, scratch, ...} =>
+    | SOME {input_key, submission, script, hash, name, scratch, ...} =>
         (let
            val remote =
              case HolbuildRemoteCacheConfig.url () of
                  SOME url => HolbuildRemoteCache.remote url
                | NONE => decline "no remote cache"
+           val {text, bundle} = submission ()
+           val spec_sha256 = HolbuildHash.string_sha256 text
            val spec = OS.Path.concat (spec_dir, spec_sha256)
+           val bundle_file = Option.map (fn {hash, text} =>
+             {path = HolbuildTempPath.temporary "resubmit-deps", hash = hash, text = text}) bundle
            val files = (script, hash) :: scratch
-           val hashes = (spec, spec_sha256) :: files
+           val hashes = (spec, spec_sha256) :: files @
+             (case bundle_file of SOME {path, hash, ...} => [(path, hash)] | NONE => [])
            fun hash_of path =
              case List.find (fn (file, _) => file = path) hashes of
                  SOME (_, hash) => hash
                | NONE => raise Fail ("no hash for " ^ path)
-           fun remove () = HolbuildFileUtil.remove_file spec
-           val _ = (Base.ensure_dir spec_dir; Base.write_text spec text)
+           fun remove () =
+             (HolbuildFileUtil.remove_file spec;
+              Option.app (fn {path, ...} => HolbuildFileUtil.remove_file path) bundle_file)
+           val _ = (Base.ensure_dir spec_dir; Base.write_text spec text;
+                    Option.app (fn {path, text, ...} => Base.write_text path text) bundle_file)
+                   handle e => (remove (); raise e)
            (* The lookup overlaps the upload, which a hit stops: blobs uploaded for a cached action are harmless. *)
            val hit = ref false
            val cached = TheoryActions.start_in_background (fn () =>
