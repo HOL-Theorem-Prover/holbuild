@@ -784,6 +784,25 @@ reset_marked_record
 reject_marked option --tactic-timeout=4
 reset_marked_record
 
+chmod 000 "$project/src/BScript.sml"
+reject_marked unreadable-script
+chmod 644 "$project/src/BScript.sml"
+reset_marked_record
+
+# The worker read the staging inputs uploaded at submit, not the live file
+# present when the client wrote its verdict record.
+rm -f "$record_dir"/*
+write_marked input-race 'FAIL_TAC "marked input during submit"'
+printf 'printf "changed input of a different size\\n" > %q\n' "$project/src/input.txt" > "$state/on-submit"
+check marked-input-race 1 "${marked_options[@]}"
+rm "$state/on-submit"
+printf 'original\n' > "$project/src/input.txt"
+python_marked accept
+write_marked input-after-race 'FAIL_TAC "marked input restored"'
+check marked-input-after-race 1 "${marked_options[@]}"
+resubmit marked-input-after-race submitted
+reset_marked_record
+
 # Simulate a same-stat write during the scan's timestamp tick. Only the
 # digest disagrees, so accepting the racy stamp would miss the change.
 python3 - "${record[0]}" "$project/src/AScript.sml" <<'PY'
@@ -826,6 +845,17 @@ local_code=0
 require_grep 'marked local failure' "$tmpdir/marked-local.log"
 validate_marked accept build "${marked_options[@]}" BTheory
 
+rm -f "$record_dir"/*
+sed -i '/^Theorem /,$d' "$project/src/BScript.sml"
+printf 'val _ = raise Fail "marked local top-level failure"\n' >> "$project/src/BScript.sml"
+local_code=0
+(cd "$project" && "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" build "${marked_options[@]}" BTheory) \
+  > "$tmpdir/marked-local-top-level.log" 2>&1 || local_code=$?
+[[ $local_code -eq 1 ]] || { cat "$tmpdir/marked-local-top-level.log" >&2; exit 1; }
+require_grep 'marked local top-level failure' "$tmpdir/marked-local-top-level.log"
+validate_marked accept build "${marked_options[@]}" BTheory
+write_marked scratch 'FAIL_TAC "marked scratch failure"'
+
 # The option spelling and the previous target's bytes can both stay the same
 # while another file becomes the one --scratch-input selects.
 rm -f "$record_dir"/*
@@ -850,11 +880,12 @@ HOLBUILD_PLAN_RECORD=off python_marked accept
 rm -f "$record_dir"/*
 (
   installed=$tmpdir/installed
-  mkdir -p "$installed/bin" "$installed/share" "$tmpdir/runtime-alt"
+  mkdir -p "$installed/bin" "$installed/share" "$installed/sml" "$tmpdir/runtime-alt"
   cp "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$installed/bin/holbuild"
   export REAL_HOLBUILD_BIN=$installed/bin/holbuild
   ln -s "$HOLBUILD_ROOT" "$installed/share/holbuild"
   ln -s "$HOLBUILD_ROOT/sml" "$tmpdir/runtime-alt/sml"
+  ln -s "$tmpdir/absent-runtime-marker" "$installed/sml/holbuild_runtime.sml"
   check marked-runtime 1 "${marked_options[@]}"
   python_marked accept
   ln -sfn "$tmpdir/runtime-alt" "$installed/share/holbuild"
@@ -996,6 +1027,30 @@ members = ["src"]
 TOML
 check marked-shim 1 "${marked_options[@]}"
 python_marked accept
+
+rm -f "$record_dir"/*
+write_marked manifest-race-base 'FAIL_TAC "marked manifest race baseline"'
+check marked-manifest-race-base 1 "${marked_options[@]}" --verbose
+write_marked manifest-race 'ACCEPT_TAC a_thm'
+cp "$leaf/holproject.toml" "$tmpdir/race-manifest"
+gate=$tmpdir/manifest-plan-gate
+mkfifo "$gate"
+HOLBUILD_TEST_RESUBMIT_PLAN_GATE=$gate check marked-manifest-race 0 "${marked_options[@]}" --verbose &
+gated=$!
+timeout 120 bash -c 'exec 3>"$1"; printf "\n# edited during the quick route\n" >> "$2"; printf "new input\n" > "$3"' \
+  _ "$gate" "$leaf/holproject.toml" "$project/src/input.txt"
+wait "$gated"
+resubmit marked-manifest-race declined "the plan's input key differs"
+python_marked decline --verbose
+cp "$tmpdir/race-manifest" "$leaf/holproject.toml"
+python_marked decline --verbose
+check marked-after-manifest-race 0 "${marked_options[@]}" --verbose
+python_marked accept --verbose
+printf 'original\n' > "$project/src/input.txt"
+
+rm -f "$record_dir"/*
+write_marked preferred-manifest 'FAIL_TAC "marked preferred manifest"'
+check marked-before-preferred-manifest 1 "${marked_options[@]}"
 cp "$leaf/holproject.toml" "$leaf/holbuild.toml"
 reject_marked preferred-dependency-manifest
 resubmit marked-preferred-dependency-manifest declined 'a configuration file appeared'

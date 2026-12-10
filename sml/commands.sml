@@ -120,7 +120,7 @@ fun main raw_args =
      val _ = OS.Process.atExit HolbuildFSCacheBackend.flush_growth
      val _ = HolbuildStatus.set_json_mode (List.exists (fn s => s = "--json") raw_args)
      val _ = if List.exists (fn s => s = "--probes-may-follow") raw_args
-             then HolbuildManifestUtil.track_checkout_reads () else ()
+             then (HolbuildResubmit.track_executable (); HolbuildManifestUtil.track_checkout_reads ()) else ()
      val runtime_options = Options.runtime_options raw_args
      val _ =
        if HolbuildHelp.handle_global raw_args then
