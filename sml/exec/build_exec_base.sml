@@ -401,9 +401,8 @@ fun valid_probe_handle expected line =
           [] => true
         | kind :: rest => kind = step andalso alternating (not step) rest
     fun proof_path path =
-      path = "" orelse
-      (let val kinds = map component (String.fields (fn c => c = #"/") path)
-       in List.all Option.isSome kinds andalso alternating true (map valOf kinds) andalso length kinds mod 2 = 1 end)
+      let val kinds = map component (String.fields (fn c => c = #"/") path)
+      in List.all Option.isSome kinds andalso alternating true (map valOf kinds) andalso length kinds mod 2 = 1 end
     val saved = value "state" = "saved"
     val spanned = value "span" <> ""
     (* The points the runtime reports, with the note, state and span each

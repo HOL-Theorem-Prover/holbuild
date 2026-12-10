@@ -81,23 +81,28 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
       let
         val _ = HolbuildStatus.message_stderr ("holbuild: remote execution: " ^ reason ^ "\n")
         val needs_local = ref false
-        fun diagnose ({input_key, kind, log_sha256, ...} : HolbuildRemoteExec.action_failure) =
-          case node_with_input_key input_key of
+        fun fetch_diagnosis ({input_key, kind, log_sha256, ...} : HolbuildRemoteExec.action_failure) =
+          Option.map (fn node =>
+            let
+              val name = HolbuildBuildPlan.logical_name node
+              val is_proof = is_proof_failure kind
+              val previous = if is_proof then Option.mapPartial (fn sha => early (input_key, sha)) log_sha256 else NONE
+              val error =
+                case previous of
+                    SOME _ => previous
+                  | NONE =>
+                      Option.mapPartial (fn sha => HolbuildToolchain.time_phase "remote_exec.report" (fn () =>
+                        if is_proof then diagnose_proof node (spans node) kind sha
+                        else Option.map (fn path => TheoryCache.error_with_captured_output
+                                   (worker_failure name kind) (SOME (TheoryCache.RetainedLog path)))
+                               (Scheduling.fetch_remote_build_log build_options project node sha))) log_sha256
+            in (node, name, is_proof, previous, error) end)
+            (node_with_input_key input_key)
+        fun diagnose ({input_key, kind, ...} : HolbuildRemoteExec.action_failure) fetched =
+          case fetched of
               NONE => (NONE, input_key, Base.Error ("failed remote action " ^ input_key ^ ": " ^ kind), false)
-            | SOME node =>
+            | SOME (node, name, is_proof, previous, error) =>
                 let
-                  val name = HolbuildBuildPlan.logical_name node
-                  val is_proof = is_proof_failure kind
-                  val previous = if is_proof then Option.mapPartial (fn sha => early (input_key, sha)) log_sha256 else NONE
-                  val error =
-                    case previous of
-                        SOME _ => previous
-                      | NONE =>
-                          Option.mapPartial (fn sha => HolbuildToolchain.time_phase "remote_exec.report" (fn () =>
-                            if is_proof then diagnose_proof node (spans node) kind sha
-                            else Option.map (fn path => TheoryCache.error_with_captured_output
-                                       (worker_failure name kind) (SOME (TheoryCache.RetainedLog path)))
-                                   (Scheduling.fetch_remote_build_log build_options project node sha))) log_sha256
                   fun without_log () =
                     let val e = Base.Error (missing_log ^ ": " ^ name ^ " (" ^ kind ^ ")")
                     in
@@ -121,7 +126,14 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
             | (first, _) => first
         val _ = Scheduling.require_probe_blocks ()
         val _ = case settled of SOME e => raise e | NONE => ()
-        val diagnosed = map diagnose failures
+        val fetch_error = ref NONE
+        fun fetch failure =
+          fetch_diagnosis failure
+          handle Thread.Interrupt => raise Thread.Interrupt
+               | e => (if Option.isSome (!fetch_error) then () else fetch_error := SOME e; NONE)
+        val fetched = map fetch failures
+        val _ = case !fetch_error of SOME e => raise e | NONE => ()
+        val diagnosed = ListPair.map (fn (failure, fetched) => diagnose failure fetched) (failures, fetched)
         val later_errors = later ()
         fun report (SOME identity, _, e, _) =
               HolbuildStatus.report_remote_failure identity (Scheduling.build_error_message e)
