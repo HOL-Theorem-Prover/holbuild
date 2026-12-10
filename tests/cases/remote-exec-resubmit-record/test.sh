@@ -689,3 +689,136 @@ require_grep '^Triviality replaced_statement:' "$project/src/BScript.sml"
 rm "$state/on-submit"
 sed -i 's/replaced_statement/invalid_statement/' "$project/src/BScript.sml"
 check_statement_failure statement-type invalid_statement
+
+# A marked verdict supplies the same checkout record to the quick route and
+# to a caller that cannot launch holbuild. Start with a two-action failure.
+project=$tmpdir/marked
+write_simple_project "$project" marked
+write_action_theorem "$project" A bool a_thm 'simp[]'
+mkdir "$project/src/lib"
+echo 'structure CheckoutLib = struct end' > "$project/src/lib/CheckoutLib.sml"
+echo original > "$project/src/input.txt"
+write_marked() {
+  write_b "$1" A "$2"
+  sed -i '/^Ancestors /a Libs CheckoutLib\n\nfun holbuild_extra_deps (_ : string list) = ()\nval _ = holbuild_extra_deps ["input.txt"]' "$project/src/BScript.sml"
+}
+validate_marked() {
+  PYTHONPATH="$HOLBUILD_ROOT/python" python3 - "$project" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$@" <<'PY'
+import os
+import shutil
+import sys
+from pathlib import Path
+
+from holbuild_checkout import validate_checkout
+
+project, executable, expected, *argv = sys.argv[1:]
+build_environment = dict(os.environ)
+os.environ["PATH"] = ""
+assert shutil.which("holbuild") is None
+record = validate_checkout(
+    Path(project), cwd=Path(project), script=Path("src/BScript.sml"),
+    executable=Path(executable), argv=argv, environment=build_environment,
+)
+assert (record is not None) == (expected == "accept"), record
+if record:
+    assert record.theory == "marked:BTheory", record
+PY
+}
+marked_options=(--probes-may-follow)
+python_marked() {
+  local expected=$1
+  shift
+  validate_marked "$expected" --remote-cache "$remote_url" build --remote-exec "$coordinator" --remote-only \
+    "${marked_options[@]}" "$@" BTheory
+}
+write_marked first 'FAIL_TAC "marked first"'
+check marked-first 1 "${marked_options[@]}"
+resubmit marked-first declined "no re-submit record"
+python_marked accept
+record_dir=$project/.holbuild/resubmit
+record=("$record_dir"/*)
+[[ ${#record[@]} -eq 1 ]]
+cp "${record[0]}" "$tmpdir/marked-original"
+
+write_marked edit 'FAIL_TAC "marked edit"'
+python_marked accept
+check marked-edit 1 "${marked_options[@]}"
+resubmit marked-edit submitted
+
+reset_marked_record() {
+  rm -f "$record_dir"/*
+  cp "$tmpdir/marked-original" "${record[0]}"
+}
+reject_marked() {
+  local name=$1
+  shift
+  python_marked decline "$@"
+  check "marked-$name" 1 "${marked_options[@]}" "$@"
+  resubmit "marked-$name" declined
+}
+
+cp "$project/src/AScript.sml" "$tmpdir/marked-A"
+echo '(* changed ancestor *)' >> "$project/src/AScript.sml"
+reject_marked ancestor
+cp "$tmpdir/marked-A" "$project/src/AScript.sml"
+reset_marked_record
+
+cp "$project/src/lib/CheckoutLib.sml" "$project/src/CheckoutLib.sml"
+reject_marked shadow
+rm "$project/src/CheckoutLib.sml"
+reset_marked_record
+
+mv "$project/src/lib/CheckoutLib.sml" "$tmpdir/marked-lib"
+reject_marked removed
+mv "$tmpdir/marked-lib" "$project/src/lib/CheckoutLib.sml"
+reset_marked_record
+
+echo changed > "$project/src/input.txt"
+reject_marked extra-input
+echo original > "$project/src/input.txt"
+reset_marked_record
+
+reject_marked option --tactic-timeout=4
+reset_marked_record
+
+# Simulate a same-stat write during the scan's timestamp tick. Only the
+# digest disagrees, so accepting the racy stamp would miss the change.
+python3 - "${record[0]}" "$project/src/AScript.sml" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+record, ancestor = Path(sys.argv[1]), Path(sys.argv[2])
+st = ancestor.stat()
+stamp = "\x03".join(map(str, (f"{st.st_dev:X}", f"{st.st_ino:X}", st.st_size, st.st_mtime_ns, st.st_ctime_ns)))
+lines = os.fsdecode(record.read_bytes()).split("\n")
+for i, line in enumerate(lines):
+    if line.startswith(f"f{ancestor}\x01"):
+        lines[i] = "\x01".join((f"f{ancestor}", stamp, "1", "0" * 64))
+        break
+else:
+    raise AssertionError("no ancestor stamp")
+record.write_bytes(os.fsencode("\n".join(lines)))
+PY
+reject_marked racy
+resubmit marked-racy declined "file changed: $project/src/AScript.sml"
+
+# A first passing build (even without a usable previous record) leaves one.
+rm -f "$record_dir"/*
+write_marked pass 'ACCEPT_TAC a_thm'
+check marked-pass 0 "${marked_options[@]}"
+python_marked accept
+echo "PASS marked verdict records and the in-process validator agree"
+
+rm -f "$record_dir"/*
+check marked-cached-pass 0 "${marked_options[@]}"
+python_marked accept
+
+rm -f "$record_dir"/*
+write_marked local-failure 'FAIL_TAC "marked local failure"'
+local_code=0
+(cd "$project" && "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" build "${marked_options[@]}" BTheory) \
+  > "$tmpdir/marked-local.log" 2>&1 || local_code=$?
+[[ $local_code -eq 1 ]] || { cat "$tmpdir/marked-local.log" >&2; exit 1; }
+require_grep 'marked local failure' "$tmpdir/marked-local.log"
+validate_marked accept build "${marked_options[@]}" BTheory

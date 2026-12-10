@@ -127,11 +127,33 @@ fun required_string_array_field context table name =
              SOME xs => xs
            | NONE => die (context ^ "." ^ name ^ " must be a string array"))
 
+val checkout_reads = ref (NONE : (string, string option) Binarymap.dict option)
+
+fun track_checkout_reads () = checkout_reads := SOME (Binarymap.mkDict String.compare)
+
+fun checkout_read path digest =
+  case !checkout_reads of
+      NONE => ()
+    | SOME reads =>
+        if Option.isSome (Binarymap.peek (reads, path)) then ()
+        else checkout_reads := SOME (Binarymap.insert (reads, path, digest))
+
+fun read_table path =
+  case !checkout_reads of
+      NONE => TOML.fromFile path
+    | SOME _ =>
+        let val text = HolbuildFileUtil.read_text path
+        in checkout_read path (SOME (HolbuildHash.string_sha256 text)); TOML.fromString text end
+
+val path_env_names = ref (Binaryset.empty String.compare)
+
 fun env_name_char c = Char.isAlphaNum c orelse c = #"_"
 fun env_value context name =
   if name = "" then die (context ^ " contains empty environment variable reference")
   else case OS.Process.getEnv name of
-           SOME value => value
+           SOME value =>
+             (if Option.isSome (!checkout_reads) then path_env_names := Binaryset.add (!path_env_names, name) else ();
+              value)
          | NONE => die (context ^ " references unset environment variable " ^ name)
 
 fun expand_env context text =

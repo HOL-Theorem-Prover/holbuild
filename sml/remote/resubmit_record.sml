@@ -41,9 +41,17 @@ val format = "holbuild-resubmit-record-v3"
 fun record_dir project =
   OS.Path.concat (OS.Path.concat (HolbuildProject.artifact_root project, ".holbuild"), "resubmit")
 
+type invocation =
+  {cwd : string, executable : string, holdir : string,
+   argv : string, env_skip : string list, env_names : string list, env : string}
+
+type checkout =
+  {invocation : invocation, absent : string list, files : PR.file list, targets : (string * string) list}
+
 type record =
   {fingerprint : string,
    identity : string list,
+   checkout : checkout option,
    toolchain : {hol : PR.stamp, state : PR.stamp, racy : bool},
    members : (string * string) list,
    dirs : PR.dir list,
@@ -84,7 +92,7 @@ fun record_name fingerprint identity =
 
 (* ---- Encoding, as the plan record's ---- *)
 
-fun encode ({fingerprint, identity, toolchain = {hol, state, racy}, members, dirs, files, input_dirs,
+fun encode ({fingerprint, identity, checkout, toolchain = {hol, state, racy}, members, dirs, files, input_dirs,
              script = {path, cache_path, deps}, name, metadata, action = {head, tail},
              spec = {runtime, toolchain_line, deps_key, target, body, options, timing, files = spec_files},
              scratch, plan_size = {selected, universe}} : record) =
@@ -100,6 +108,14 @@ fun encode ({fingerprint, identity, toolchain = {hol, state, racy}, members, dir
                    PR.items target, PR.items body, PR.items options, PR.items timing, PR.items spec_files],
       PR.line "x" [PR.items scratch],
       PR.line "z" [Int.toString selected, Int.toString universe]] @
+     (case checkout of
+          NONE => []
+        | SOME {invocation = {cwd, executable, holdir, argv, env_skip, env_names, env}, absent, files, targets} =>
+            [PR.line "C" [PR.check_text cwd, PR.check_text executable, PR.check_text holdir, argv,
+                          PR.items env_skip, PR.items env_names, env],
+             PR.line "N" [PR.items absent, PR.items (map (fn (path, real) => PR.parts [path, real]) targets)]] @
+            map (fn {path, stamp, racy, hash} =>
+                   PR.line "u" [PR.check_text path, PR.stamp_text stamp, PR.bool_text racy, hash]) files) @
      map (fn (path, kind) => PR.line "M" [PR.check_text path, kind]) members @
      map (fn {path, stamp, racy, entries} =>
             PR.line "D" [PR.check_text path, PR.stamp_text stamp, PR.bool_text racy, PR.items entries]) dirs @
@@ -114,6 +130,7 @@ fun decode text : record =
     val fingerprint = ref NONE val identity = ref NONE val toolchain = ref NONE val script = ref NONE
     val action = ref NONE val spec = ref NONE val scratch = ref NONE val name = ref NONE val metadata = ref NONE
     val plan_size = ref NONE
+    val invocation = ref NONE val absent = ref NONE val identity_files = ref []
     val complete = ref false
     val members = ref [] val dirs = ref [] val files = ref [] val input_dirs = ref []
     val split = PR.split_items
@@ -142,12 +159,22 @@ fun decode text : record =
               | (#"x", [values]) => scratch := SOME (split values)
               | (#"z", [selected, universe]) =>
                   plan_size := SOME {selected = PR.parse_int selected, universe = PR.parse_int universe}
+              | (#"C", [cwd, executable, holdir, argv, env_skip, env_names, env]) =>
+                  invocation := SOME {cwd = cwd, executable = executable, holdir = holdir, argv = argv, env_skip = split env_skip,
+                                      env_names = split env_names, env = env}
+              | (#"N", [paths, targets]) =>
+                  absent := SOME (split paths, map (fn item =>
+                    case PR.split_parts item of [path, real] => (path, real) | _ => PR.bad "checkout target")
+                    (split targets))
               | (#"M", [path, kind]) => members := (path, kind) :: !members
               | (#"D", [path, st, racy, entries]) =>
                   dirs := {path = path, stamp = PR.parse_stamp st, racy = PR.parse_bool racy,
                            entries = split entries} :: !dirs
-              | (#"f", [path, st, racy, hash]) =>
-                  files := {path = path, stamp = PR.parse_stamp st, racy = PR.parse_bool racy, hash = hash} :: !files
+              | (tag, [path, st, racy, hash]) =>
+                  if tag = #"f" orelse tag = #"u" then
+                    let val into = if tag = #"f" then files else identity_files
+                    in into := {path = path, stamp = PR.parse_stamp st, racy = PR.parse_bool racy, hash = hash} :: !into end
+                  else PR.bad ("line " ^ str tag)
               | (#"d", [path, st, racy]) =>
                   input_dirs := {path = path, stamp = PR.parse_stamp st, racy = PR.parse_bool racy} :: !input_dirs
               | (#"b", [_, _]) => ()
@@ -161,18 +188,114 @@ fun decode text : record =
   in
     if not (!complete) then PR.bad "the record ends early"
     else
-      {fingerprint = get (!fingerprint), identity = get (!identity), toolchain = get (!toolchain),
+      {fingerprint = get (!fingerprint), identity = get (!identity),
+       checkout = (case (!invocation, !absent) of
+                       (NONE, NONE) => NONE
+                     | (SOME invocation, SOME (absent, targets)) =>
+                         SOME {invocation = invocation, absent = absent, targets = targets, files = rev (!identity_files)}
+                     | _ => PR.bad "checkout stamps"),
+       toolchain = get (!toolchain),
        members = rev (!members), dirs = rev (!dirs), files = rev (!files), input_dirs = rev (!input_dirs),
        script = get (!script), name = get (!name), metadata = get (!metadata), action = get (!action), spec = get (!spec), scratch = get (!scratch),
        plan_size = get (!plan_size)}
   end
+
+fun environment_stamp excluded names =
+  let
+    fun included entry =
+      List.exists (fn name => String.isPrefix (name ^ "=") entry) names orelse
+      (String.isPrefix "HOLBUILD_" entry andalso
+       not (List.exists (fn prefix => String.isPrefix prefix entry) excluded))
+  in
+    HolbuildHash.string_sha256
+      (String.concatWith "\000" (BP.sort_strings (List.filter included (Posix.ProcEnv.environ ()))))
+  end
+
+fun argv_stamp () = HolbuildHash.string_sha256 (String.concatWith "\000" (CommandLine.arguments ()))
+
+fun present path =
+  (ignore (Posix.FileSys.lstat path); true)
+  handle e as OS.SysErr (_, SOME code) =>
+    if code = Posix.Error.noent then false else raise e
+
+fun resolved_target path =
+  OS.FileSys.fullPath path
+  handle e as OS.SysErr (_, SOME code) => if code = Posix.Error.noent then "" else raise e
+
+fun capture project graph (tc : HolbuildToolchain.t) arguments : checkout =
+  let
+    val executable = HolbuildRuntimePaths.executable_path ()
+    val cwd = OS.FileSys.getDir ()
+    val env_skip = PR.execution_env_prefixes
+    val env_names =
+      SI.sort_unique_strings
+        (["HOLDIR", "HOME", "PATH", "XDG_CACHE_HOME", "HOLBUILD_TIMING_SOURCE_LOADS"] @
+         Binaryset.listItems (!HolbuildManifestUtil.path_env_names))
+    val invocation = {cwd = cwd, executable = executable, holdir = #holdir tc, argv = argv_stamp (),
+                      env_skip = env_skip, env_names = env_names, env = environment_stamp env_skip env_names}
+    val read_manifests =
+      case !HolbuildManifestUtil.checkout_reads of
+          NONE => raise PR.Unrecordable "no manifest read facts"
+        | SOME reads => reads
+    val root = HolbuildRuntimePaths.runtime_root ()
+    val runtime_prefix = OS.Path.dir (OS.Path.dir executable)
+    val runtime_candidates = [OS.Path.concat (runtime_prefix, "share/holbuild"), runtime_prefix] @
+      (case HolbuildRuntimePaths.compile_datadir of SOME dir => [dir] | NONE => [])
+    val optional_paths = SI.sort_unique_strings
+      (PR.checkout_manifest_paths project graph @ map #1 (Binarymap.listItems read_manifests) @
+       map (fn dir => OS.Path.concat (dir, "sml/holbuild_runtime.sml")) runtime_candidates @
+       [HolbuildHolSharedCache.hol_source_manifest_for_holdir (#holdir tc)])
+    val (existing, absent) = List.partition present optional_paths
+    fun changed path = raise PR.Unrecordable ("changed while scanning " ^ path)
+    val _ =
+      if HolbuildProject.find_manifest_from (HolbuildProject.source_dir ()) = SOME (#manifest project)
+      then () else changed (#manifest project)
+    val _ = List.app (fn (path, digest) =>
+      if Option.isSome digest = present path then () else changed path) (Binarymap.listItems read_manifests)
+    val runtime = map (fn path => OS.Path.concat (root, path)) HolbuildBuildExecProofSetup.runtime_source_files
+    val paths = SI.sort_unique_strings
+      (executable :: HolbuildToolchain.hol tc :: HolbuildToolchain.base_state tc ::
+       HolbuildHolSharedCache.theory_toolchain_for_holdir (#holdir tc) ::
+       runtime @ existing @ !TheoryCache.scratch_input_files)
+    val targets =
+      map (fn arg => let val path = OS.Path.mkAbsolute {path = arg, relativeTo = cwd}
+                     in (path, resolved_target path) end) arguments
+    val scan = Time.toNanoseconds (Time.now ())
+    fun stamp path = case PR.stamp path of SOME stamp => stamp | NONE => raise PR.Unrecordable ("cannot stat " ^ path)
+    fun file path =
+      let
+        val before_hash = stamp path
+        val hash = HolbuildHash.file_sha256 path
+        val after_hash = stamp path
+      in
+        if HolbuildStatCache.same_ident (before_hash, after_hash) andalso
+           (case Binarymap.peek (read_manifests, path) of SOME expected => expected = SOME hash | NONE => true)
+        then {path = path, stamp = before_hash, racy = PR.racy_at scan before_hash, hash = hash}
+        else changed path
+      end
+  in
+    {invocation = invocation, absent = absent, targets = targets, files = map file paths}
+  end
+
+fun save project (record : record) =
+  let val dir = record_dir project
+  in
+    PR.write_record (OS.Path.concat (dir, record_name (#fingerprint record) (#identity record))) (encode record);
+    PR.prune_records dir
+  end
+
+fun recording f =
+  f () handle Thread.Interrupt => raise Thread.Interrupt
+       | e => if HolbuildStatus.verbose_mode ()
+              then HolbuildStatus.message_stderr ("holbuild: re-submit record not written: " ^ General.exnMessage e ^ "\n")
+              else ()
 
 (* ---- Writing ---- *)
 
 (* The record of a check whose batch held only the action EXPORTED, of the
    plan whose plan record is PLAN_RECORD and that selected PLAN_SIZE's
    sources. *)
-fun write project argv (plan_record : PR.t) plan_size {runtime, action_toolchain_key}
+fun write project argv (plan_record : PR.t) (checkout : checkout option) plan_size {runtime, action_toolchain_key}
           ({node, action_parts, spec_parts} : RemoteClient.exported_spec) =
   let
     val source = BP.source_of node
@@ -193,25 +316,56 @@ fun write project argv (plan_record : PR.t) plan_size {runtime, action_toolchain
     val identity = identity argv {runtime = runtime, action_toolchain_key = action_toolchain_key}
     val record =
       {fingerprint = #fingerprint plan_record,
-       identity = identity,
+       identity = identity, checkout = checkout,
        toolchain = {hol = hol, state = state, racy = racy},
-       members = #members plan_record, dirs = #dirs plan_record, files = #files plan_record,
+       members = #members plan_record, dirs = #dirs plan_record,
+       files = #files plan_record,
        input_dirs = #input_dirs plan_record,
        script = {path = path, cache_path = BP.dependency_cache_path source, deps = deps},
        name = BP.package node ^ ":" ^ BP.logical_name node, metadata = TheoryCache.metadata_path project node,
        action = action_parts, spec = spec_parts, scratch = scratch, plan_size = plan_size}
   in
-    PR.write_record (OS.Path.concat (record_dir project, record_name (#fingerprint plan_record) identity))
-      (encode record);
-    PR.prune_records (record_dir project)
+    save project record
   end
+
+fun write_checkout project tc argv last_plan_record snapshot options plan keys toolchain_key =
+  case (last_plan_record, snapshot, BP.root_nodes plan) of
+      (SOME plan_record, SOME snapshot, [node]) =>
+        if not (RemoteClient.is_theory_node node) orelse Option.isSome (RemoteClient.excluded_reason plan node)
+        then ()
+        else recording (fn () =>
+          write project argv plan_record (SOME snapshot)
+            {selected = length (BP.selected_nodes plan), universe = length (BP.universe_nodes plan)}
+            {runtime = HolbuildBuildExecProofSetup.runtime_identity (),
+             action_toolchain_key = HolbuildToolchain.action_toolchain_key tc (fn _ => toolchain_key)}
+            (RemoteClient.checkout_action options tc project plan keys toolchain_key node))
+    | _ => ()
+
+fun on_local_failure plan record_verdict run =
+  case BP.root_nodes plan of
+      [root] =>
+        let
+          val failed = ref false
+          val key = BP.key root
+          fun observe (failed_key, msg) =
+            if failed_key = key andalso
+               (case J.failure_kind msg of
+                    "proof_failure" => true | "tactic_timeout" => true | "termination_failure" => true
+                  | "type_error" => true | "parse_error" => true | _ => false)
+            then failed := true else ()
+        in
+          J.observing_local_failure observe run
+          handle Thread.Interrupt => raise Thread.Interrupt
+               | e => (if !failed then record_verdict () else (); raise e)
+        end
+    | _ => run ()
 
 (* ---- The fast path ---- *)
 
 type ready =
   {input_key : string, spec_sha256 : string, text : string,
    script : string, hash : string, name : string, scratch : (string * string) list,
-   plan_size : {selected : int, universe : int}, stamps_held : bool}
+   plan_size : {selected : int, universe : int}, stamps_held : bool, checkout : checkout option, record_verdict : unit -> unit}
 
 datatype attempt = Ready of ready | Declined of string
 
@@ -235,18 +389,14 @@ fun mark_at at name =
 val marked = ref (Time.now ())
 fun mark name = mark_at marked name
 
-(* The action the record says a check of FINGERPRINT would send now, or why
-   it can't say. *)
-fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint, argv} =
+fun legacy_record project (tc : HolbuildToolchain.t) argv plan_identity =
   let
-    val _ = mark "inputs"
+    val {graph, fingerprint} = plan_identity ()
     val action_toolchain_key =
       HolbuildToolchain.action_toolchain_key tc (fn _ => decline "a tracing kernel keys on the exact toolchain")
     val runtime = HolbuildBuildExecProofSetup.runtime_identity ()
     val current = identity argv {runtime = runtime, action_toolchain_key = action_toolchain_key}
     val dir = record_dir project
-    (* Without a record for this identity, the newest for these inputs says
-       which part of the identity changed. *)
     val text =
       case PR.read_optional (OS.Path.concat (dir, record_name fingerprint current)) of
           SOME text => text
@@ -278,8 +428,53 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint, argv} =
            else decline "holbuild changed")
         (current, #identity record)
       handle ListPair.UnequalLengths => decline "malformed re-submit record: identity"
-    val _ = if PR.member_kinds graph = #members record then ()
-            else decline "a package member appeared or vanished"
+  in
+    if PR.member_kinds graph = #members record then record
+    else decline "a package member appeared or vanished"
+  end
+
+fun checkout_record project (tc : HolbuildToolchain.t) =
+  let
+    val cwd = OS.FileSys.getDir ()
+    val executable = HolbuildRuntimePaths.executable_path ()
+    val argv = argv_stamp ()
+    fun load path =
+      let
+        val record = Option.map decode (PR.read_optional path)
+      in
+        case record of
+            SOME (value as {checkout = SOME {invocation, ...}, ...}) =>
+              if #argv invocation = argv andalso #cwd invocation = cwd andalso
+                 #executable invocation = executable andalso #holdir invocation = #holdir tc andalso
+                 #env invocation = environment_stamp (#env_skip invocation) (#env_names invocation) andalso
+                 OS.Path.file path = record_name (#fingerprint value) (#identity value)
+              then SOME value else NONE
+          | _ => NONE
+      end
+      handle PR.Error _ => NONE
+    fun find [] = decline "no matching re-submit record"
+      | find (path :: rest) = case load path of SOME record => record | NONE => find rest
+    val paths = PR.records_newest_first (record_dir project)
+    val record =
+      if null paths then decline "no re-submit record" else find paths
+    val _ = mark "read"
+  in
+    case #checkout record of
+        SOME {absent, targets, ...} =>
+          if List.exists present absent then decline "a configuration file appeared"
+          else if List.exists (fn (path, recorded) => resolved_target path <> recorded) targets
+          then decline "a target path changed"
+          else if List.exists (fn (path, recorded) => PR.member_kind path <> recorded) (#members record)
+          then decline "a package member appeared or vanished" else record
+      | NONE => decline "no marked re-submit record"
+  end
+
+fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
+  let
+    val _ = mark "inputs"
+    val record =
+      if !Base.show_probe_handles then checkout_record project tc
+      else legacy_record project tc argv plan_identity
     val _ = mark "identity"
     val {path = script, cache_path, deps} = #script record
     val recorded_hash = Option.map #hash (List.find (fn {path, ...} => path = script) (#files record))
@@ -327,18 +522,23 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint, argv} =
        as the plan record's are. *)
     fun cone () =
       let
+        val kept = Binaryset.addList (Binaryset.empty String.compare, map #path (#files record))
+        val marked = Option.isSome (#checkout record)
         val held =
           List.mapPartial
             (fn {path, stamp = recorded, racy, entries} =>
-               case PR.stamp path of
+               if marked andalso Binaryset.member (kept, path) andalso not (SI.is_dir path) then NONE
+               else case PR.stamp path of
                    NONE => decline ("directory vanished: " ^ path)
                  | SOME st =>
                      if not racy andalso same_stamp (st, recorded) then SOME (path, entries)
-                     else if (SI.observed_entries path handle SI.Error _ => decline ("cannot list " ^ path)) = entries
+                     else if (not marked orelse SI.is_dir path) andalso
+                             (SI.observed_entries path handle SI.Error _ => decline ("cannot list " ^ path)) = entries andalso
+                             (not marked orelse (case PR.stamp path of
+                                  SOME after_list => same_stamp (st, after_list) | NONE => false))
                      then NONE
                      else decline ("files added, removed or renamed in " ^ path))
             (#dirs record)
-        val kept = Binaryset.addList (Binaryset.empty String.compare, map #path (#files record))
       in
         List.app
           (fn dir =>
@@ -361,9 +561,11 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint, argv} =
                    NONE => decline ("file vanished: " ^ path)
                  | SOME st =>
                      if not racy andalso same_stamp (st, recorded) then held
-                     else if (HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)) = hash then false
+                     else if (HolbuildHash.file_sha256 path handle _ => decline ("cannot read " ^ path)) = hash andalso
+                             (case PR.stamp path of SOME after_hash => same_stamp (st, after_hash) | NONE => false)
+                     then false
                      else decline ("file changed: " ^ path))
-          true (#files record)
+          true (#files record @ (case #checkout record of SOME {files, ...} => files | NONE => []))
         before mark "cone"
       end
     (* A change in the cone is the reason given, as without the overlap. *)
@@ -372,7 +574,8 @@ fun attempt {project, graph, tc : HolbuildToolchain.t, fingerprint, argv} =
   in
     Ready {input_key = input_key, spec_sha256 = HolbuildHash.string_sha256 text, text = text,
            script = script, hash = hash, name = #name record, scratch = scratch, plan_size = #plan_size record,
-           stamps_held = stamps_held}
+           stamps_held = stamps_held, checkout = #checkout record,
+           record_verdict = fn () => Option.app (fn _ => recording (fn () => save project record)) (#checkout record)}
   end
   handle Decline reason => Declined reason
 

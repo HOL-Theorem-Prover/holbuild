@@ -260,6 +260,7 @@ fun run_once mode tc cli_jobs prepared
       end
     val pending_plan_write = ref (fn () => ())
     val last_plan_record = ref (NONE : HolbuildPlanRecord.t option)
+    val last_checkout = ref (NONE : HolbuildResubmit.checkout option)
     val plan_dropped = ref false
     val planning_ahead = ref false
     fun write_pending_plan () =
@@ -276,6 +277,13 @@ fun run_once mode tc cli_jobs prepared
         val _ = last_plan_record := NONE
         val graph = time "build.graph.resolve"
                       (fn () => HolbuildProjectGraph.resolve {project = project, resolution = resolution})
+        val _ =
+          if probes_may_follow then
+            (last_checkout := Option.mapPartial #checkout (HolbuildResubmit.ready ());
+             if Option.isSome (!last_checkout) then ()
+             else HolbuildResubmit.recording (fn () =>
+                    last_checkout := SOME (HolbuildResubmit.capture project graph tc targets)))
+          else ()
         val record_dir = HolbuildPlanRecord.record_dir project
         val fingerprint = HolbuildPlanRecord.fingerprint
                             {project = project, graph = graph, holdir = #holdir tc,
@@ -430,12 +438,20 @@ fun run_once mode tc cli_jobs prepared
           time "build.execute"
             (fn () => HolbuildBuildExecScheduling.build options tc project plan toolchain_key jobs)
         val initial as ({plan, ...}, _, _) = plan_build_with false
-        val (({plan = actual, toolchain_key = actual_key, ...}, actual_options, _), _) =
+        val (({plan = actual, toolchain_key = actual_key, ...}, actual_options, actual_keys), _) =
           plan_after_source_owners false execute initial
           handle e => (HolbuildCommandSummary.observe_plan project plan; raise e)
         val _ = HolbuildCommandSummary.observe_plan project actual
       in
-        execute (actual_options, actual, actual_key)
+        let fun run () = execute (actual_options, actual, actual_key)
+        in
+          if not probes_may_follow then run ()
+          else
+            let fun write () =
+              HolbuildResubmit.write_checkout project tc (CommandLine.arguments ()) (!last_plan_record) (!last_checkout)
+                actual_options actual (actual_keys ()) actual_key
+            in HolbuildResubmit.on_local_failure actual write run; write () end
+        end
       end
     fun export_action_specs upload () =
       let val ({plan, toolchain_key, ...}, build_options, keys) = plan_build_with false
@@ -469,7 +485,8 @@ fun run_once mode tc cli_jobs prepared
                  fail_fast = fail_fast, check_only = check_only, skip_checkpoints = skip_checkpoints,
                  prepared_or_watch = prepared_or_watch,
                  planning_ahead = planning_ahead, plan_dropped = plan_dropped, pending_plan_write = pending_plan_write,
-                 last_plan_record = last_plan_record, plan_build_with = plan_build_with,
+                 last_plan_record = last_plan_record, last_checkout = last_checkout,
+                 plan_build_with = plan_build_with,
                  plan_after_source_owners = plan_after_source_owners, build_theory_locally = build_theory_locally,
                  write_pending_plan = write_pending_plan, execute_build = execute_build} remote))
   end
