@@ -261,10 +261,10 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments :
       if Option.isSome digest = present path then () else changed path) (Binarymap.listItems read_manifests)
     val runtime = map (fn path => OS.Path.concat (root, path)) HolbuildBuildExecProofSetup.runtime_source_files
     val analyser_override = Option.map (absolute cwd) (OS.Process.getEnv "HOLBUILD_ANALYSER_SRC")
-    val analyser =
-      case analyser_override of
-          NONE => []
-        | SOME dir => map (fn path => OS.Path.concat (dir, path)) HolbuildHolSharedCache.analyser_source_files
+    val analyser_dir = Option.getOpt (analyser_override, OS.Path.concat (root, "sml/analyser"))
+    val analyser_root = OS.FileSys.fullPath analyser_dir
+    val analyser = map (fn path => OS.Path.mkCanonical (OS.Path.concat (analyser_root, path)))
+                       HolbuildHolSharedCache.analyser_source_files
     val paths = SI.sort_unique_strings
       (executable :: poly :: HolbuildToolchain.hol tc :: HolbuildToolchain.base_state tc ::
        HolbuildHolSharedCache.theory_toolchain_for_holdir (#holdir tc) ::
@@ -272,8 +272,8 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments :
     fun binding arg = let val path = absolute cwd arg in (path, resolved_path path) end
     val scratch = map (fn (arg, used) => (absolute cwd arg, used)) (!TheoryCache.scratch_input_bindings)
     val target_paths = List.concat (map SI.path_target_candidates (List.filter SI.is_path_target arguments))
-    val bindings = map binding (HolbuildRuntimePaths.compile_source_root :: runtime_candidates @ target_paths @
-                   (case analyser_override of SOME dir => [dir] | NONE => [])) @ scratch
+    val bindings = (analyser_dir, analyser_root) ::
+                   (map binding (HolbuildRuntimePaths.compile_source_root :: runtime_candidates @ target_paths) @ scratch)
     val _ = List.app (fn (path, used) => if resolved_path path = used then () else changed path) scratch
     val scan = Time.toNanoseconds (Time.now ())
     fun stamp path = case PR.stamp path of SOME stamp => stamp | NONE => raise PR.Unrecordable ("cannot stat " ^ path)
@@ -293,10 +293,13 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments :
       case List.find (fn entry => #path entry = path) files of
           SOME entry => #hash entry
         | NONE => changed path
-    val _ = Option.app (fn dir =>
-      if HolbuildHolSharedCache.analyser_source_hash_with digest dir = HolbuildHolSharedCache.analyser_source_hash ()
-      then () else changed dir) analyser_override
-    val _ = if HolbuildRuntimePaths.select_runtime_root executable = root then () else changed root
+    val _ = if resolved_path analyser_dir = analyser_root andalso
+               HolbuildHolSharedCache.analyser_source_hash_with (digest o OS.Path.mkCanonical) analyser_root =
+               HolbuildHolSharedCache.analyser_source_hash ()
+            then () else changed analyser_dir
+    val _ = if HolbuildRuntimePaths.select_runtime_root executable = root andalso
+               HolbuildBuildExecProofSetup.runtime_files_match digest
+            then () else changed root
   in
     {invocation = invocation, absent = absent, bindings = bindings, files = files}
   end
