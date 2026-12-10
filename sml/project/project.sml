@@ -203,7 +203,7 @@ fun parse_table_at table {manifest, root, artifact_root, graph_artifact_root, lo
   end
 
 fun parse_at args =
-  parse_table_at (TOML.fromFile (#manifest args)) args
+  parse_table_at (HolbuildManifestUtil.read_table (#manifest args)) args
   handle Error msg => die (#manifest args ^ ": " ^ msg)
        | IO.Io {cause, ...} =>
            die (#manifest args ^ ": cannot read manifest: " ^ General.exnMessage cause)

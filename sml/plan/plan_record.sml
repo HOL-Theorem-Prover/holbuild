@@ -439,6 +439,23 @@ fun recorded_env_var entry =
   String.isPrefix "HOLBUILD_" entry andalso
   not (List.exists (fn prefix => String.isPrefix prefix entry) execution_env_prefixes)
 
+(* Include absent candidates, since creation can change manifest selection. *)
+fun checkout_manifest_paths (project : HolbuildProject.t) graph =
+  let
+    fun candidates root = map (fn name => OS.Path.concat (root, name)) HolbuildManifestUtil.manifest_filenames
+    fun search dir =
+      if dir = #root project then []
+      else if OS.Path.dir dir = dir then []
+      else candidates dir @ search (OS.Path.dir dir)
+    val from = OS.Path.mkAbsolute {path = HolbuildProject.source_dir (), relativeTo = OS.FileSys.getDir ()}
+  in
+    SI.sort_unique_strings
+      (OS.Path.concat (#root project, ".holconfig.toml") :: search from @
+       List.concat (map (fn package => HolbuildProject.package_manifest package ::
+                                       candidates (HolbuildProject.package_root package))
+                        (List.filter (not o is_hol_package) (HolbuildProjectGraph.packages graph))))
+  end
+
 (* An argument naming a file names it through any links it follows, which
    no recorded stat covers. *)
 fun argument_text arg =
@@ -482,15 +499,16 @@ fun fingerprint {project : HolbuildProject.t, graph, holdir, kernel_variant, tar
 fun inputs_part fingerprint =
   Substring.string (Substring.takel (fn c => c <> #"-") (Substring.full fingerprint))
 
+fun member_kind path =
+  if HolbuildFileUtil.is_dir path then "d"
+  else if HolbuildFileUtil.readable path then "f"
+  else "n"
+
 fun member_kinds graph =
   let
-    fun kind path =
-      if HolbuildFileUtil.is_dir path then "d"
-      else if HolbuildFileUtil.readable path then "f"
-      else "n"
     fun members package =
       map (fn member => let val path = HolbuildProject.abs_under (HolbuildProject.package_root package) member
-                        in (path, kind path) end)
+                        in (path, member_kind path) end)
         (HolbuildProject.package_members package)
   in
     List.concat (map members (List.filter (not o is_hol_package) (HolbuildProjectGraph.packages graph)))
