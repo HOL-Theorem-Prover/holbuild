@@ -275,13 +275,36 @@ val probe_attempt = ref (NONE : string option)
 val probe_storage_failed = ref false
 fun probe_attempt_id () = getOpt (!probe_attempt, HolbuildTempPath.new_token ())
 
+(* The device and inode of a regular file, from its status. *)
+fun stat_identity st =
+  if Posix.FileSys.ST.isReg st
+  then SOME (SysWord.toString (Posix.FileSys.devToWord (Posix.FileSys.ST.dev st)) ^ "." ^
+             SysWord.toString (Posix.FileSys.inoToWord (Posix.FileSys.ST.ino st)))
+  else NONE
+
+(* PATH opened once, without waiting for a writer, and the device and inode of
+   the opened file, which must be a regular file: a pipe or another file put
+   at the path meanwhile is neither waited on nor read.  Raises Error with
+   WHAT otherwise. *)
+fun open_regular path what =
+  let
+    val fd =
+      Posix.FileSys.openf (path, Posix.FileSys.O_RDONLY, Posix.FileSys.O.nonblock)
+      handle OS.SysErr _ => raise Error what
+    val identity =
+      case stat_identity (Posix.FileSys.fstat fd) of
+          SOME identity => identity
+        | NONE => (Posix.IO.close fd; raise Error what)
+  in
+    (TextIO.mkInstream (TextIO.StreamIO.mkInstream (Posix.IO.mkTextReader {fd = fd, name = path, initBlkMode = true}, "")),
+     identity)
+  end
+
 (* The handles file a script's build left at PATH, read only if it is a
    regular file and no larger than the limit, so that neither a pipe nor a
    huge file costs the host more than the limit. *)
 fun read_probe_handles path =
   let
-    val _ = if Posix.FileSys.ST.isReg (Posix.FileSys.lstat path) then ()
-            else raise Error "the probe handles file is not a regular file"
     fun loop input pieces total =
       case TextIO.inputN (input, 65536) of
           "" => String.concat (rev pieces)
@@ -290,7 +313,7 @@ fun read_probe_handles path =
             then raise Error ("the probe points of a theory are over the limit of " ^
                               Int.toString probe_handles_limit ^ " bytes of handles")
             else loop input (piece :: pieces) (total + size piece)
-    val input = TextIO.openIn path
+    val (input, _) = open_regular path "the probe handles file is not a regular file"
   in
     loop input [] 0 before TextIO.closeIn input
     handle e => ((TextIO.closeIn input handle _ => ()); raise e)
@@ -360,7 +383,8 @@ fun valid_probe_handle expected line =
             HolbuildSha256.string_hex (String.implode (unescaped (String.explode (value "goal")))), value "runtime"])
     (* A proof path, as the proof walker makes it: a step, then alternately
        what a combinator adds (an each, case, alternative or repeat with its
-       number, a select or a try) and a step in it, from the root. *)
+       number, a select or a try) and a step in it, from the root, ending in
+       a step. *)
     fun component text =
       case String.fields (fn c => c = #":") text of
           [name] => if member name ["select", "try"] then SOME false else NONE
@@ -379,7 +403,7 @@ fun valid_probe_handle expected line =
     fun proof_path path =
       path = "" orelse
       (let val kinds = map component (String.fields (fn c => c = #"/") path)
-       in List.all Option.isSome kinds andalso alternating true (map valOf kinds) end)
+       in List.all Option.isSome kinds andalso alternating true (map valOf kinds) andalso length kinds mod 2 = 1 end)
     val saved = value "state" = "saved"
     val spanned = value "span" <> ""
     (* The points the runtime reports, with the note, state and span each
@@ -448,13 +472,6 @@ fun echoed_log text =
 fun echoed_child_output text =
   if !show_probe_handles then neutralize_probe_lines text else text
 
-(* The device and inode of a regular file, from its status. *)
-fun stat_identity st =
-  if Posix.FileSys.ST.isReg st
-  then SOME (SysWord.toString (Posix.FileSys.devToWord (Posix.FileSys.ST.dev st)) ^ "." ^
-             SysWord.toString (Posix.FileSys.inoToWord (Posix.FileSys.ST.ino st)))
-  else NONE
-
 fun file_identity path = stat_identity (Posix.FileSys.lstat path) handle OS.SysErr _ => NONE
 
 (* The marked builds' logs, each with the identity of the file the host
@@ -497,18 +514,13 @@ fun neutralize_probe_log path =
       NONE => ()
     | SOME (_, registered) =>
         let
-          val fd =
-            Posix.FileSys.openf (path, Posix.FileSys.O_RDONLY, Posix.FileSys.O.nonblock)
-            handle OS.SysErr _ => raise Error "the build log is not the regular file of the build"
+          val (input, opened) = open_regular path "the build log is not the regular file of the build"
           val () =
-            (case (stat_identity (Posix.FileSys.fstat fd), registered) of
-                 (NONE, _) => raise Error "the build log is not the regular file of the build"
-               | (SOME _, NONE) => raise Error "the build log was not created for the build"
-               | (SOME opened, SOME created) =>
+            (case registered of
+                 NONE => raise Error "the build log was not created for the build"
+               | SOME created =>
                    if opened = created then () else raise Error "the build log is not the file the build wrote to")
-            handle e => (Posix.IO.close fd; raise e)
-          val input =
-            TextIO.mkInstream (TextIO.StreamIO.mkInstream (Posix.IO.mkTextReader {fd = fd, name = path, initBlkMode = true}, ""))
+            handle e => (TextIO.closeIn input; raise e)
           val tmp = temp_near path
           val output = TextIO.openOut tmp
           fun copy () =

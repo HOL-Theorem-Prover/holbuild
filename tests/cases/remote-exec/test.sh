@@ -1809,6 +1809,23 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "late cancel
   remote_json "resubmitted-$name" "${marked:-}" ${marked:+"$local_log"}
 done
 
+# A marked build doesn't need the log a cancelled attempt left behind, which
+# none of its own actions reported: the first batch's log is gone from the
+# store and the build still passes.
+mv "$remote_root/cas/$first_sha" "$tmpdir/first-log.blob"
+echo "(* late *)" >> "$project/src/BScript.sml"
+late_key=$(exec_action_client action-spec BTheory | action_field - rxf:BTheory 2)
+n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
+{
+  record_action "$late_key" rxf:BTheory cancelled null "$first_sha"
+  printf '{"type": "batch", "state": "failed", "failure": "resubmit: an action is still missing theory %s after 3 attempts"}\n' "$late_key"
+} > "$state/b$((n + 1)).events"
+run resubmitted-late-marked 0 build --remote-exec "$coordinator" --remote-only --probes-may-follow BTheory
+rm "$state/b$((n + 1)).events"
+mv "$tmpdir/first-log.blob" "$remote_root/cas/$first_sha"
+require_grep "resubmitting" "$tmpdir/resubmitted-late-marked.log"
+require_no_grep "could not fetch the remote build log" "$tmpdir/resubmitted-late-marked.log"
+
 for flag in --force=project --force=full --force --force-project --force-full; do
   : > "$state/results"
   run force-scope 0 build --remote-exec "$coordinator" --remote-only "$flag" BTheory

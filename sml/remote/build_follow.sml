@@ -120,6 +120,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
               (NONE, second) => second
             | (first, _) => first
         val _ = Scheduling.require_probe_blocks ()
+        val _ = case settled of SOME e => raise e | NONE => ()
         val diagnosed = map diagnose failures
         val later_errors = later ()
         fun report (SOME identity, _, e, _) =
@@ -131,7 +132,6 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                  else e)
       in
         List.app report diagnosed;
-        (case settled of SOME e => raise e | NONE => ());
         HolbuildHolSharedCache.local_build_needed := (!needs_local orelse !HolbuildHolSharedCache.local_build_needed);
         Scheduling.raise_build_failures (map final_error diagnosed @ later_errors)
       end

@@ -504,6 +504,45 @@ val _ = OS.Process.system
 val _ = export_theory();
 SML
 
+cat > "$tmpdir/forge.py" <<'PY'
+import hashlib, re, sys
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+def unescape(text):
+    return re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t", "r": "\r", "\\": "\\"}.get(m.group(1), m.group(0)), text)
+
+path = sys.argv[1]
+names = ["deps", "file", "kind", "decl", "decl_start", "path", "span", "visit", "goals"]
+lines = []
+for line in open(path).read().split("\n"):
+    if not line:
+        continue
+    head, *fields = line.split("\t")
+    pairs = [field.split("=", 1) for field in fields]
+    value = dict(pairs)
+    value["path"] += "/try"
+    value["point"] = sha("\n".join([value[n] for n in names] + [sha(unescape(value["goal"])), value["runtime"]]))
+    lines.append("\t".join([head] + [k + "=" + value[k] for k, _ in pairs]))
+open(path, "w").write("\n".join(lines) + "\n")
+PY
+
+cat > "$project/src/BadPathScript.sml" <<SML
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "BadPath";
+
+Theorem bad_path:
+  T
+Proof
+  cheat
+QED
+
+val _ = OS.Process.system ("python3 -I $tmpdir/forge.py " ^ $points_dir_sml ^ "/handles");
+
+val _ = export_theory();
+SML
+
 cat > "$project/src/JunkScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Junk";
@@ -999,7 +1038,7 @@ grep -q 'not one the runtime could have written' "$tmpdir/t.log"
 require_no_grep '^holbuild probe-point' "$tmpdir/t.log"
 build "$tmpdir/renamed.log" --probes-may-follow RenamedTheory && { echo "expected a handle with another point name to fail the build" >&2; exit 1; }
 grep -q 'not one the runtime could have written' "$tmpdir/renamed.log"
-for case in Retheory:retheory Junk:junk Dangling:dangling; do
+for case in Retheory:retheory Junk:junk Dangling:dangling BadPath:badpath; do
   build "$tmpdir/${case#*:}.log" --probes-may-follow "${case%%:*}Theory" && { echo "expected ${case%%:*} to fail the build" >&2; exit 1; }
   grep -q 'could have written\|no handle\|not a regular file' "$tmpdir/${case#*:}.log"
   require_no_grep '^holbuild probe-point' "$tmpdir/${case#*:}.log"

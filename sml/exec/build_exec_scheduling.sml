@@ -1890,17 +1890,21 @@ fun restore_finished_build_logs (options : ProofSetup.build_options) tc project 
                SOME node =>
                  let
                    val marked = ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
+                   val reported = List.exists (fn log => log = (key, sha)) owned
+                   (* Only a log an action of this build reported is required. *)
+                   val required = marked andalso reported
                  in
                    if marked_only andalso not marked then ()
                    else
                    (case fetch_passed_build_log options project node
-                           (List.exists (fn log => log = (key, sha)) owned andalso not (List.exists (fn k => k = key) failed)) sha of
+                           (reported andalso not (List.exists (fn k => k = key) failed)) sha of
                         SOME _ => ()
                       | NONE =>
-                          if not marked then ()
-                          else raise Base.Error ("could not fetch the remote build log for " ^ Base.package node ^ ":" ^ Base.logical_name node))
+                          if required
+                          then raise Base.Error ("could not fetch the remote build log for " ^ Base.package node ^ ":" ^ Base.logical_name node)
+                          else ())
                    handle Thread.Interrupt => raise Thread.Interrupt
-                        | e => if marked then raise e else ()
+                        | e => if required then raise e else ()
                  end
              | NONE => ())
       | restore (_, NONE) = ()
@@ -1915,12 +1919,21 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
     val log_table = List.foldl
       (fn ((key, sha), table) => Redblackmap.insert (table, key, sha))
       (Redblackmap.mkDict String.compare) logs
-    (* A marked target served whole from a cache ran nothing and has no log. *)
+    (* A marked target served whole from a cache ran nothing and has no log,
+       and a log carried from a cancelled attempt is none an action of this
+       build reported. *)
+    fun reported_by_build node =
+      let val key = HolbuildBuildPlan.input_key_for keys node
+      in
+        case Option.join (Redblackmap.peek (log_table, key)) of
+            SOME sha => List.exists (fn log => log = (key, sha)) owned
+          | NONE => false
+      end
     fun required_log node =
       TheoryActions.force_node options project node orelse
       ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node) orelse
       (ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node) andalso
-       Option.isSome (Option.join (Redblackmap.peek (log_table, HolbuildBuildPlan.input_key_for keys node))))
+       reported_by_build node)
     fun restore node =
       let
         val traced = ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node)
@@ -1932,10 +1945,7 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
           (case reported_sha of
                SOME sha => List.exists (fn run => run = (key, sha)) runs
              | NONE => false)
-        val owns = required andalso
-          (case reported_sha of
-               SOME sha => List.exists (fn log => log = (key, sha)) owned
-             | NONE => false)
+        val owns = required andalso reported_by_build node
         val log =
           Option.mapPartial (fetch_passed_build_log options project node owns) reported_sha
           handle e as HolbuildRemoteCache.Unavailable _ => if required then raise e else NONE
