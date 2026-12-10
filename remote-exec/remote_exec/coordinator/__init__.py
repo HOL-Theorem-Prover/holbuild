@@ -25,12 +25,13 @@ from uuid import UUID, uuid4
 import asyncpg
 import httpx
 import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from remote_exec.cache import cache_nodes, node_identity, ranked_nodes
 from remote_exec.formats import PHASE_FIELDS, AheadParent, Batch, Result, WorkerKind
 
 from . import records, sql
+from .database import create_database_engine
 from .holds import CheckRouting, Holds, publication_cap
 from .hosts import HOST_REPORT_SECONDS, RESULT_ROOM_TTL, FinishingAction, HostLease, HostTracker, revoked_room_ttl
 from .locality import LocalityIndex, theory_key
@@ -77,7 +78,8 @@ RELEASE_SLOW_SECONDS = 5.0  # a release pass that takes this long is logged
 
 # A statement, or a transaction left idle, that runs longer than this is ended by the database, so one stuck
 # query can't hold a connection, or the locks it took, for good.
-DATABASE_STATEMENT_TIMEOUT = "60s"
+DATABASE_STATEMENT_TIMEOUT_S = 60
+DATABASE_STATEMENT_TIMEOUT = f"{DATABASE_STATEMENT_TIMEOUT_S}s"
 
 # A scale command that runs longer than this is killed, so it can't stall the sweep.
 SCALE_CMD_TIMEOUT_S = 60
@@ -425,19 +427,7 @@ class Coordinator:
     @classmethod
     def from_settings(cls, settings: Settings) -> "Coordinator":
         return cls(
-            create_async_engine(
-                settings.database_url,
-                pool_pre_ping=True,
-                pool_size=settings.database_pool_size,
-                max_overflow=0,
-                pool_timeout=settings.database_pool_timeout_s,
-                connect_args={
-                    "server_settings": {
-                        "statement_timeout": DATABASE_STATEMENT_TIMEOUT,
-                        "idle_in_transaction_session_timeout": DATABASE_STATEMENT_TIMEOUT,
-                    }
-                },
-            ),
+            create_database_engine(settings, DATABASE_STATEMENT_TIMEOUT_S),
             # Every connection stays open between requests, so bursts of them don't each open a new TLS connection;
             # for a minute, where httpx closes them after 5 s (the cache nodes' Caddy keeps them 5 min).
             httpx.AsyncClient(
