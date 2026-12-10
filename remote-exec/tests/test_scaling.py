@@ -245,11 +245,7 @@ async def test_shadow_counts_sustained_warm_memory_pressure_without_scaling(
                 assert (await http.post(f"/v1/work/{token}/heartbeat", headers=WORKER)).status_code == 200
             if second == 141:
                 await complete_built(http, cache, token, "parent")
-            workers = ["warm-1"]
-            if second <= 100:
-                workers.append("warm-2")
-            if second > 100:
-                workers.append("warm-3")
+            workers = ["warm-1", "warm-2" if second <= 100 else "warm-3"]
             if second >= 141:
                 workers.append("warm-0")
             for worker in workers:
