@@ -238,6 +238,7 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
     val ended = Time.toMilliseconds (Time.now ())
     val _ = observation := {started = #started (!observation), outcome = SOME {status = status, ended = ended}}
     val _ = hol_children_ms := Option.map (fn ms => ms + child_time (started, ended)) (!hol_children_ms)
+    val _ = Base.check_child_log log handle Base.Error _ => raise Base.Error error_message
     val detail_log = finalize_current_log log current_log
   in
     if HolbuildToolchain.success status then

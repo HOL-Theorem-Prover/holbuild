@@ -1031,6 +1031,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           failure_output
       end
     val build_log = Path.concat(stage, "holbuild-build.log")
+    val _ = if ProofSetup.probe_points_enabled policy then Base.mark_child_log build_log else ()
     val failure_message = "hol run failed while building theory script"
     (* The run holds the lease of its point family from the child's start to
        the handles' printing, and refreshes the family's age, since a reused

@@ -149,14 +149,14 @@ fun type_head decl word =
    type that is no binder. *)
 fun declared kind eq previous =
   member previous ["type", "withtype", "eqtype", "datatype", "abstype", "exception", "and", "|"] orelse
-  (previous = ")" andalso not eq) orelse
-  (previous = "=" andalso member kind ["datatype", "abstype"]) orelse
-  String.isPrefix "'" previous
+  ((previous = ")" orelse String.isPrefix "'" previous) andalso not eq) orelse
+  (previous = "=" andalso member kind ["datatype", "abstype"])
 
 (* Whether a token after PREVIOUS, with the brackets STACK open, is in a type:
-   after `:`, `->` or `*`, or inside a bracket of one. *)
+   after `:` or `->` (a `*` in a type is carried on as `:`, one that
+   multiplies is not), or inside a bracket of one. *)
 fun in_type stack previous =
-  member previous [":", "->", "*"] orelse (case stack of (_, typed) :: _ => typed | [] => false)
+  member previous [":", "->"] orelse (case stack of (_, typed) :: _ => typed | [] => false)
 
 val infix_words = ["THEN", "THENL", "THEN1", "THEN_LT", "ORELSE", "ORELSE_LT", "THENC", "ORELSEC", "o", "before",
                    "handle", "as", "mod", "div"]
@@ -173,8 +173,8 @@ fun replicates previous word = previous = "=" andalso word = "datatype"
 fun carry stack previous decl word =
   if decl then (if replicates previous word then ":" else word)
   else if member word [")", "}"] andalso (case stack of (_, typed) :: _ => typed | [] => false) then ":"
-  else if in_type stack previous andalso is_name word andalso not (member word reserved) andalso
-          not (member word infix_words)
+  else if in_type stack previous andalso (word = "*" orelse
+          (is_name word andalso not (member word reserved) andalso not (member word infix_words)))
   then ":" else word
 
 (* A `cheat` that is the tactic: neither in a type, nor a record selector,

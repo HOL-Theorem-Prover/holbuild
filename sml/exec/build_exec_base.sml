@@ -326,15 +326,26 @@ fun valid_probe_handle expected line =
          | _ => false)
     fun value name = probe_handle_field name line
     val fields = tl (String.fields (fn c => c = #"\t") line)
-    (* The notes the runtime gives each kind of point. *)
-    fun noted kind notes = value "kind" = kind andalso List.exists (fn note => value "note" = note) notes
+    val saved = value "state" = "saved"
+    val spanned = value "span" <> ""
+    (* The points the runtime reports, with the note, state and span each
+       kind has: a failed step is always saved, a construction failure has
+       its leaf's span, a step-level hole is saved, a nested hole has one
+       goal and no state; every hole has its span. *)
+    val point_shape =
+      case (value "kind", value "note") of
+          ("failed", "") => saved
+        | ("failed", "outer-combinator") => saved
+        | ("failed", "construction") => saved andalso spanned
+        | ("hole", "") => saved andalso spanned andalso value "goals" <> "0"
+        | ("hole", "nested") => not saved andalso spanned andalso value "goals" = "1"
+        | _ => false
   in
     List.all (CharVector.exists (fn c => c = #"=")) fields andalso
     map (fn field => hd (String.fields (fn c => c = #"=") field)) fields = probe_handle_names andalso
     List.all (fn (name, expected) => value name = expected) expected andalso
     HolbuildHash.valid_sha256 (value "point") andalso HolbuildHash.valid_sha256 (value "gen") andalso
-    List.exists (fn state => value "state" = state) ["saved", "none"] andalso
-    (noted "failed" ["", "outer-combinator", "construction"] orelse noted "hole" ["", "nested"]) andalso
+    (saved orelse value "state" = "none") andalso point_shape andalso
     digits (value "decl_start") andalso digits (value "goals") andalso
     (case number (value "visit") of SOME visit => visit >= 1 | NONE => false) andalso
     span (value "span")
@@ -392,13 +403,38 @@ fun file_identity path =
   end
   handle OS.SysErr _ => NONE
 
-(* The identity of each child's log as the host created it, before the child
-   started, which its output then went to. *)
-val log_identities : (string * string) list ref = ref []
+(* The marked builds' logs, each with the identity of the file the host
+   created for its child's output before the child started, which the
+   child's output then went to.  A marked log with no such file is
+   as wrong as one replaced. *)
+val marked_logs : (string * string option) list ref = ref []
+val marked_logs_lock = Mutex.mutex ()
+
+fun with_marked_logs f =
+  (Mutex.lock marked_logs_lock; (f () before Mutex.unlock marked_logs_lock)
+   handle e => (Mutex.unlock marked_logs_lock; raise e))
+
+fun set_marked_log path identity =
+  with_marked_logs (fn () => marked_logs := (path, identity) :: List.filter (fn (p, _) => p <> path) (!marked_logs))
+
+fun mark_child_log path = set_marked_log path NONE
 
 fun create_child_log path =
   (TextIO.closeOut (TextIO.openOut path);
-   log_identities := (path, valOf (file_identity path)) :: List.filter (fn (p, _) => p <> path) (!log_identities))
+   with_marked_logs (fn () =>
+     marked_logs := map (fn (p, id) => if p = path then (p, file_identity path) else (p, id)) (!marked_logs)))
+
+(* Fails unless the marked log at PATH is still the regular file the host
+   created for the child's output (a script that removed it, or replaced it
+   with another file, fails the build); no check for an unmarked one.  Run
+   before anything reads the log, a replaced one being no file to open. *)
+fun check_child_log path =
+  case (file_identity path, with_marked_logs (fn () => List.find (fn (p, _) => p = path) (!marked_logs))) of
+      (_, NONE) => ()
+    | (NONE, _) => raise Error "the build log is not the regular file of the build"
+    | (SOME _, SOME (_, NONE)) => raise Error "the build log was not created for the build"
+    | (SOME now, SOME (_, SOME created)) =>
+        if now = created then () else raise Error "the build log is not the file the build wrote to"
 
 (* What replaces a log the host rejected, which may hold a script's own block
    of handles. *)
@@ -406,18 +442,12 @@ fun reject_probe_log path reason =
   (remove_file path; write_text path ("holbuild: the build log was rejected: " ^ reason ^ "\n"))
   handle _ => ()
 
-(* The same for the log at PATH, which must still be the regular file the
-   host created for the child's output (a script that removed it, or replaced
-   it with another file, fails the build): replaced by the host's own copy
-   made through a temporary file the script cannot name, so that the script's
-   own lines can not be mistaken for the block the host writes after them. *)
+(* The marked log at PATH, replaced by the host's own copy made through a
+   temporary file the script cannot name, so that the script's own lines can
+   not be mistaken for the block the host writes after them. *)
 fun neutralize_probe_log path =
   let
-    val _ = case (file_identity path, List.find (fn (p, _) => p = path) (!log_identities)) of
-                (NONE, _) => raise Error "the build log is not the regular file of the build"
-              | (SOME now, SOME (_, created)) =>
-                  if now = created then () else raise Error "the build log is not the file the build wrote to"
-              | (SOME _, NONE) => ()
+    val _ = check_child_log path
     val tmp = temp_near path
     val input = TextIO.openIn path
     val output = TextIO.openOut tmp
@@ -429,7 +459,8 @@ fun neutralize_probe_log path =
   in
     TextIO.closeIn input;
     TextIO.closeOut output;
-    OS.FileSys.rename {old = tmp, new = path}
+    OS.FileSys.rename {old = tmp, new = path};
+    set_marked_log path (file_identity path)
   end
 
 fun remove_checkpoint path = HolbuildCheckpointStore.remove_checkpoint path

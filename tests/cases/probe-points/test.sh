@@ -307,6 +307,20 @@ Proof
   let nonfix cheat in cheat end
 QED
 
+type 'a cheat = 'a list;
+
+Theorem type_variable_argument:
+  T
+Proof
+  let type 'a alias = 'a cheat in cheat end
+QED
+
+Theorem product_then_name:
+  T
+Proof
+  let fun g (t : tactic) = 3 val n = 2 * g ALL_TAC in cheat end
+QED
+
 infix 1 cheat;
 
 Theorem op_infix:
@@ -494,6 +508,21 @@ Proof
 QED
 
 val _ = OS.Process.system "rm -f holbuild-build.log";
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/PipeScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Pipe";
+
+Theorem fifo_log:
+  T
+Proof
+  cheat
+QED
+
+val _ = OS.Process.system "rm -f holbuild-build.log && mkfifo holbuild-build.log";
 
 val _ = export_theory();
 SML
@@ -777,6 +806,8 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 [[ $(field "$(handle_of "$marked" datatype_replication)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" nonfix_cheat)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" op_infix)" kind) == hole ]]
+[[ $(field "$(handle_of "$marked" type_variable_argument)" kind) == hole ]]
+[[ $(field "$(handle_of "$marked" product_then_name)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" type_variable_named_cheat)" kind) == hole ]]
 [[ $(handle_of "$marked" cond_hole | wc -l) == 1 ]]
 [[ -z $(handle_of "$marked" pattern_ops) ]]
@@ -891,6 +922,8 @@ build "$tmpdir/j.log" --probes-may-follow JTheory && { echo "expected a replaced
 grep -q 'not the regular file of the build' "$tmpdir/j.log"
 build "$tmpdir/w.log" --probes-may-follow WTheory && { echo "expected a removed log to fail the build" >&2; exit 1; }
 grep -q 'not the regular file of the build' "$tmpdir/w.log"
+build "$tmpdir/pipe.log" --probes-may-follow PipeTheory && { echo "expected a log replaced by a pipe to fail the build" >&2; exit 1; }
+grep -q 'not the regular file of the build' "$tmpdir/pipe.log"
 build "$tmpdir/x.log" --probes-may-follow XTheory && { echo "expected a swapped log to fail the build" >&2; exit 1; }
 grep -q 'not the file the build wrote to' "$tmpdir/x.log"
 require_no_grep 'forged' "$project/.holbuild/logs/current/probe-points/XTheory/build.log"
