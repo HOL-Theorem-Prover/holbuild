@@ -10,7 +10,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 # A worker's marked action ends the log it uploads with the handles of its
-# points, once their states are stored, and always uploads a log.
+# points, once their states are stored, and always uploads a log where it ran.
 
 tmpdir=$(make_temp_dir)
 server_pid=""
@@ -39,6 +39,12 @@ worker built "$spec_a"
 expect_exec_action built 0 "status=built"
 [[ $(log_of built | tail -n 1) == $'holbuild probe-point\t'*$'\tstate=saved\t'* ]]
 [[ $(log_of built | grep -c $'^holbuild probe-point\t') == 1 ]]
+
+# The same marked action again is served from the cache: it runs nothing,
+# uploads no log and reports no point.
+worker cached "$spec_a"
+expect_exec_action cached 0 "status=cached"
+require_no_grep '^log=' "$tmpdir/cached.result"
 
 worker failed "$spec_b" --inline-log
 expect_exec_action failed 1 "status=failed" "failure=proof"

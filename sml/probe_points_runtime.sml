@@ -28,21 +28,6 @@ val config_file = ".holbuild/probe-points"
    line, for the host to print. *)
 val handles_file = "handles"
 
-(* What the script can read of its run: the action's declared extra inputs
-   and the process environment but for the variables of the build's own
-   plumbing.  Poly stamps every save, so equal runs never give equal bytes;
-   a point is one generation for as long as this is the same. *)
-fun generation inputs =
-  let
-    val plumbing = ["HOLBUILD_", "TMPDIR=", "TMP=", "TEMP=", "PWD=", "OLDPWD=", "_="]
-    fun read entry = not (List.exists (fn prefix => String.isPrefix prefix entry) plumbing)
-  in
-    HolbuildSha256.string_hex
-      (String.concat
-         (map HolbuildSha256.string_hex
-            (inputs :: Listsort.sort String.compare (List.filter read (Posix.ProcEnv.environ ())))))
-  end
-
 fun load stage_dir =
   let
     val path = Option.map (fn dir => OS.Path.concat (dir, config_file)) stage_dir
@@ -58,7 +43,7 @@ fun load stage_dir =
       in
         SOME {points_dir = field "points_dir", generations_dir = field "generations_dir", family = field "family",
               file_hash = field "file", deps_key = field "deps", runtime = field "runtime",
-              generation = generation (field "inputs"), action = field "action", attempt = field "attempt"}
+              generation = field "generation", action = field "action", attempt = field "attempt"}
       end
   in
     config_ref :=
@@ -116,13 +101,13 @@ fun tokens text =
         end
   in scan 0 [] end
 
-fun is_cheat text (word, a, _) =
-  word = "cheat" andalso not (a > 0 andalso String.sub (text, a - 1) = #"#")
+(* A `cheat` that does not follow a `#`, which makes it a record label. *)
+fun is_cheat previous (word, _, _) = word = "cheat" andalso not (String.isSuffix "#" previous)
 
 (* Whether the name `cheat` is bound in TOKENS: after `val`, `fun`, `fn`,
    `and`, `rec`, `as` or `of`, or in a pattern, brackets included, ahead of
    `=>`, `=` or `as`. *)
-fun binds_cheat text tokens =
+fun binds_cheat tokens =
   let
     val binders = ["val", "fun", "fn", "and", "rec", "as", "of"]
     val stops = ["val", "fun", "in", "end", "let", "and", "of", "then", "else", "fn", "case",
@@ -137,7 +122,7 @@ fun binds_cheat text tokens =
             andalso pattern rest
       | pattern [] = false
     fun go previous ((token as (word, _, _)) :: rest) =
-          (is_cheat text token andalso (member previous binders orelse pattern rest)) orelse go word rest
+          (is_cheat previous token andalso (member previous binders orelse pattern rest)) orelse go word rest
       | go _ [] = false
   in go "" tokens end
 
@@ -147,9 +132,12 @@ fun binds_cheat text tokens =
 fun holes text =
   let
     val toks = tokens text
-    val spans = List.mapPartial (fn token as (_, a, b) => if is_cheat text token then SOME (a, b) else NONE) toks
+    fun found previous ((token as (word, a, b)) :: rest) =
+          (if is_cheat previous token then [(a, b)] else []) @ found word rest
+      | found _ [] = []
+    val spans = found "" toks
   in
-    if binds_cheat text toks orelse List.exists (fn (word, _, _) => word = "open") toks then []
+    if binds_cheat toks orelse List.exists (fn (word, _, _) => word = "open") toks then []
     else spans
   end
 
@@ -234,41 +222,46 @@ fun append_file path text =
   let val out = TextIO.openAppend path
   in (HolbuildBoundedOutput.text (out, text); TextIO.closeOut out) end
 
+fun record config (point : point) save =
+  let
+    val visit =
+      next_visit (String.concatWith "\n"
+                    [#decl point, Int.toString (#decl_start point), #path point,
+                     span_option (#span point), #kind point])
+    val identity = identity config point visit
+    val gen = #generation config
+    val base = identity ^ "." ^ gen
+    val stored = OS.FileSys.access (OS.Path.concat (#generations_dir config, base ^ ".gen"), [])
+    val path = OS.Path.concat (#points_dir config, base ^ ".save")
+    val saved =
+      case save of
+          NONE => false
+        | SOME save =>
+            stored orelse
+            (save (path, identity ^ "\n");
+             HolbuildCheckpointSaveRuntime.file_exists (HolbuildCheckpointSaveRuntime.ok_path path) orelse
+             raise Fail ("no state was saved at " ^ path))
+    val line = handle_line config point visit identity gen (if saved then "saved" else "none")
+  in
+    if saved andalso not stored then write_file (OS.Path.concat (#points_dir config, base ^ ".point")) line else ();
+    append_file (OS.Path.concat (#points_dir config, handles_file)) line
+  end
+
 (* Reports POINT.  SAVE, when given, saves the state at the path it is
-   given with the text of its .ok file; a save that left no state ends the run.
-   The handle goes to the host's list, which prints it once the state is
-   stored. *)
-fun report (point : point) save =
+   given with the text of its .ok file.  The handle goes to the host's list,
+   which prints it once the state is stored.  A proof's combinators swallow
+   the failure of a step they run, so a point that cannot be recorded, and a
+   state that cannot be saved, end the run. *)
+fun report point save =
   case !config_ref of
       NONE => ()
     | SOME config =>
-        let
-          val visit =
-            next_visit (String.concatWith "\n"
-                          [#decl point, Int.toString (#decl_start point), #path point,
-                           span_option (#span point), #kind point])
-          val identity = identity config point visit
-          val gen = #generation config
-          val base = identity ^ "." ^ gen
-          val stored = OS.FileSys.access (OS.Path.concat (#generations_dir config, base ^ ".gen"), [])
-          val path = OS.Path.concat (#points_dir config, base ^ ".save")
-          val saved =
-            case save of
-                NONE => false
-              | SOME save =>
-                  stored orelse
-                  (save (path, identity ^ "\n");
-                   HolbuildCheckpointSaveRuntime.file_exists (HolbuildCheckpointSaveRuntime.ok_path path) orelse
-                   (* A proof's combinators swallow the failure of a step, so a
-                      state lost here ends the run. *)
-                   (HolbuildBoundedOutput.text
-                      (TextIO.stdErr, "holbuild: could not save the state at a probe point: " ^ path ^ "\n");
-                    OS.Process.exit OS.Process.failure))
-          val line = handle_line config point visit identity gen (if saved then "saved" else "none")
-        in
-          if saved andalso not stored then write_file (OS.Path.concat (#points_dir config, base ^ ".point")) line else ();
-          append_file (OS.Path.concat (#points_dir config, handles_file)) line
-        end
+        record config point save
+        handle Interrupt => raise Interrupt
+             | e =>
+                 (HolbuildBoundedOutput.text
+                    (TextIO.stdErr, "holbuild: could not record a probe point: " ^ General.exnMessage e ^ "\n");
+                  OS.Process.exit OS.Process.failure)
 
 (* What a state saved at a point holds for a call that loads it: the
    theorem's statement as a goal, the proof path it stands at, the open goals

@@ -23,6 +23,8 @@ cat > "$project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
 
+val label_record = {cheat = 1};
+
 Theorem step_hole:
   T /\ T
 Proof
@@ -114,6 +116,12 @@ Theorem qualified_binder:
   T
 Proof
   (fn (x, cheat : Tactical.tactic) => cheat) ((), simp[])
+QED
+
+Theorem selector_label:
+  T
+Proof
+  (fn g => (ignore (# cheat label_record); simp[] g))
 QED
 
 Theorem attributed[simp]:
@@ -297,7 +305,7 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 [[ -z $(handle_of "$marked" binds_cheat) ]]
 [[ -z $(handle_of "$marked" binds_list) ]]
 [[ -z $(handle_of "$marked" opens_cheat) && -z $(handle_of "$marked" commented_binder) ]]
-[[ -z $(handle_of "$marked" qualified_binder) ]]
+[[ -z $(handle_of "$marked" qualified_binder) && -z $(handle_of "$marked" selector_label) ]]
 
 # An `open` inside a string is no structure opened: the hole there still has
 # its handle.
@@ -381,7 +389,7 @@ grep -q 'rebound cheat' "$tmpdir/i.log"
 # A state that cannot be saved ends the build, even inside TRY.
 build "$tmpdir/k.log" --probes-may-follow KTheory && { echo "expected a lost save to fail the build" >&2; exit 1; }
 chmod -R u+w "$project/.holbuild"
-grep -q 'could not save the state at a probe point' "$tmpdir/k.log"
+grep -q 'could not record a probe point' "$tmpdir/k.log"
 
 # A marked build that could report no point is refused.
 for flag in --no-checkpoint-saves --skip-proof-steps; do

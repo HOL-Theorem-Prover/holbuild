@@ -175,6 +175,28 @@ fun publish_probe_points store family points_dir =
   List.app (publish_probe_point store family)
     (List.filter (Base.has_suffix ".point") (Storage.children points_dir))
 
+(* What the script can read of its run: the action's declared extra inputs,
+   the contents of its scratch inputs and the process environment but for the
+   plumbing of the build (the temporary directory, the working directory and
+   the HOLBUILD_ variables read only to run a build).  Poly stamps every save,
+   so equal runs never give equal bytes; a point is one generation for as long
+   as this is the same. *)
+fun probe_generation (action : Base.theory_action) =
+  let
+    val plumbing = ["TMPDIR=", "TMP=", "TEMP=", "PWD=", "OLDPWD=", "_="]
+    fun read entry =
+      not (List.exists (fn prefix => String.isPrefix prefix entry) plumbing) andalso
+      (not (String.isPrefix "HOLBUILD_" entry) orelse HolbuildPlanRecord.recorded_env_var entry)
+    val scratch = map HolbuildHash.file_sha256 (!TheoryCache.scratch_input_paths)
+  in
+    HolbuildHash.string_sha256
+      (String.concatWith "\n"
+         (map HolbuildHash.string_sha256
+            (Option.getOpt (#inputs_key action, "") :: scratch @
+             Redblackset.listItems
+                (Redblackset.addList (Redblackset.empty String.compare, List.filter read (Posix.ProcEnv.environ ()))))))
+  end
+
 (* A module file a shared heap may list: not one of a store's control
    files (module_store_unsupported, module_store_base_theories). *)
 fun heap_module_name file = TheoryCache.plain_file_name file andalso String.isSuffix ".pmo" file
@@ -769,10 +791,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
     val _ = Base.remove_file probe_config
     val _ =
       if ProofSetup.probe_points_enabled policy then
-        (Storage.lease_store_family probe_store family;
-         (* A reused generation saves nothing, so the family's age is refreshed here. *)
-         (if OS.FileSys.access (Path.concat (probe_store, family), []) then OS.FileSys.setTime (Path.concat (probe_store, family), NONE) else ());
-         Base.remove_tree probe_points_dir;
+        (Base.remove_tree probe_points_dir;
          Base.ensure_parent (Path.concat(probe_points_dir, "point"));
          Base.ensure_parent probe_config;
          Base.write_text probe_config
@@ -780,7 +799,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
                        "generations_dir=" ^ Path.concat (probe_store, family),
                        "family=" ^ family,
                        "file=" ^ source_hash, "deps=" ^ deps_key,
-                       "runtime=" ^ ProofSetup.runtime_identity (), "inputs=" ^ Option.getOpt (#inputs_key action, ""), "action=" ^ input_key,
+                       "runtime=" ^ ProofSetup.runtime_identity (), "generation=" ^ probe_generation action,
+                       "action=" ^ input_key,
                        "attempt=" ^ HolbuildTempPath.new_token ()]))
       else ()
     val termination_repl = ProofSetup.termination_repl_output policy (SOME timeout_marker)
@@ -916,41 +936,44 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
       end
     val build_log = Path.concat(stage, "holbuild-build.log")
     val failure_message = "hol run failed while building theory script"
+    (* The run holds the lease of its point family from the child's start to
+       the handles' printing, and refreshes the family's age, since a reused
+       generation saves nothing. *)
+    fun leased f =
+      if not (ProofSetup.probe_points_enabled policy) then f ()
+      else
+        Storage.with_store_family_lease probe_store family (fn () =>
+          ((if OS.FileSys.access (Path.concat (probe_store, family), [])
+            then OS.FileSys.setTime (Path.concat (probe_store, family), NONE) else ());
+           f ()))
     (* Stores the states the build saved, then prints its probe-point handles
-       and ends the build's log with them, last, where a cut of the log keeps
-       them.  A state that cannot be stored fails the build before any handle
-       is out, and so do handles over the limit a worker's cut log keeps (for a
-       PASSED build).  The family's lease, taken before the run, ends here. *)
-    fun finish_probe_points passed =
+       and ends the build's log with them, where a cut of the log keeps them
+       (a worker's failure line may follow, which is bounded).  A state that
+       cannot be stored fails the build before any handle is out, and so do
+       handles over the limit that cut keeps. *)
+    fun finish_probe_points () =
       if not (ProofSetup.probe_points_enabled policy) then ()
       else
         let
           val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
-          fun finish () =
-            let
-              val handles =
-                (publish_probe_points probe_store family probe_points_dir;
-                 Base.probe_handles (Base.read_text handles_path handle IO.Io _ => ""))
-                handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e)
-              val logs = [Storage.current_build_log log_dir, build_log]
-              val bytes = List.foldl (fn (line, n) => n + size line + 1) 0 handles
-              val _ =
-                if passed andalso bytes > Base.probe_handles_limit
-                then raise Base.Error ("the probe points of " ^ logical ^ " are " ^ Int.toString bytes ^
-                                       " bytes of handles, over the limit of " ^ Int.toString Base.probe_handles_limit)
-                else ()
-            in
-              Base.remove_file handles_path;
-              List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n")) handles;
-              Option.app
-                (fn path =>
-                    let val out = TextIO.openAppend path
-                    in (TextIO.output (out, String.concat (map (fn line => "\n" ^ line) handles)); TextIO.closeOut out) end)
-                (List.find Storage.file_exists logs)
-            end
+          val handles =
+            (publish_probe_points probe_store family probe_points_dir;
+             Base.probe_handles (Base.read_text handles_path handle IO.Io _ => ""))
+            handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e)
+          val bytes = List.foldl (fn (line, n) => n + size line + 1) 0 handles
+          val logs = [Storage.current_build_log log_dir, build_log]
         in
-          (finish () handle e => (Storage.release_store_family probe_store family; raise e));
-          Storage.release_store_family probe_store family
+          if bytes > Base.probe_handles_limit
+          then raise Base.Error ("the probe points of " ^ logical ^ " are " ^ Int.toString bytes ^
+                                 " bytes of handles, over the limit of " ^ Int.toString Base.probe_handles_limit)
+          else ();
+          Base.remove_file handles_path;
+          List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n")) handles;
+          Option.app
+            (fn path =>
+                let val out = TextIO.openAppend path
+                in (TextIO.output (out, String.concat (map (fn line => "\n" ^ line) handles)); TextIO.closeOut out) end)
+            (List.find Storage.file_exists logs)
         end
     fun describe_failure msg =
       if Storage.file_exists timeout_marker then tactic_timeout_error ()
@@ -1044,6 +1067,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           end)
     (* Only a fresh preload saves the deps heap, and waits to hand it over. *)
     val captures = capture andalso fresh_preload
+    val _ = leased (fn () =>
+    let
     val _ =
       (check_cancelled ();
        TheoryCache.validate_hol_context (#context run_spec);
@@ -1054,7 +1079,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
              handle e => (remove_promote_scratch (); raise e)))
       handle Base.Error msg =>
         (check_cancelled ();
-        finish_probe_points false;
+        finish_probe_points ();
         if TheoryCache.invalid_checkpoint_retryable base_context (#context run_spec) msg then
           let
             val invalid = TheoryCache.hol_context_path (#context run_spec)
@@ -1083,7 +1108,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           end)
     val _ = check_cancelled ()
     val _ = !Base.after_child_passed build_log
-    val _ = finish_probe_points true
+    in finish_probe_points () end)
     val _ =
       if ProofSetup.trace_steps policy then
         if HolbuildStatus.json_mode () then

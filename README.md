@@ -353,8 +353,9 @@ plan does not split has a handle and no state. The states go into the host's
 checkpoint store, in one family per source file, deps heap and runtime: each is
 its own file and its whole parent chain, hard-linked and named by content, and
 `POINT.GENERATION.gen` names the states a generation is. A generation is a
-digest of the action's declared extra inputs and the process environment the
-script ran in (less holbuild's own variables and the temporary directory), so a
+digest of the action's declared extra inputs, the contents of its scratch inputs
+and the process environment the script ran in (less the temporary directory and
+the `HOLBUILD_` variables read only to run a build), so a
 rerun with the same ones is the same generation and adds no state, and one with
 others is a second generation of the same point. The build's later checks do not
 delete them, and the store's eviction removes a family at a time. A marked
@@ -372,7 +373,7 @@ still reports the step. A marked build refuses `--no-checkpoint-saves` and
 `--skip-proof-steps`, which would drop the states, the tracing kernel, a target
 that is not pure, and a target outside the proof scope. Handles print only for a marked build,
 after the states they name are stored, and a worker log cut for its size keeps
-them. A marked action never answers before its log is uploaded, and runs neither ahead of its parents nor pipelined, which would run its proofs without reporting. A state that cannot be saved or stored fails the build rather than print its handle, a save lost inside `TRY` included, as do handles over 32 MiB for one theory. The build stores the states first, then prints the handles and ends its log with them, so a cut of a long worker log keeps them. A text that opens a structure or binds `cheat` itself, comments, strings and quotations aside, has no hole, and a hole runs the `cheat` in scope at its place, which the script may have rebound outside the text. A theory served whole from a cache by a worker uploads no log and reports no point. The switch is off by default and in no cache key; a build
+them. A marked action never answers before its log is uploaded, and runs neither ahead of its parents nor pipelined, which would run its proofs without reporting. A state that cannot be saved or stored fails the build rather than print its handle, a save lost inside `TRY` included, as do handles over 32 MiB for one theory, a failed one too. The build stores the states first, then prints the handles and ends its log with them, so a cut of a long worker log keeps them. A text that opens a structure or binds `cheat` itself, comments, strings and quotations aside, has no hole, and a hole runs the `cheat` in scope at its place, which the script may have rebound outside the text. A theory served whole from a cache by a worker uploads no log and reports no point. The switch is off by default and in no cache key; a build
 without it prints no handle and saves no extra state, and with
 `--remote-exec` the workers store the states and the client prints the handles
 from their logs.

@@ -1814,11 +1814,14 @@ fun restore_finished_build_logs (options : ProofSetup.build_options) tc project 
     fun restore (key, SOME sha) =
           (case Redblackmap.peek (nodes, key) of
                SOME node =>
-                 (ignore (fetch_remote_build_log project node sha)
-                  handle Thread.Interrupt => raise Thread.Interrupt
-                       | e =>
-                           if ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
-                           then raise e else ())
+                 let
+                   val marked = ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
+                 in
+                   (if Option.isSome (fetch_remote_build_log project node sha) orelse not marked then ()
+                    else raise Base.Error ("could not fetch the remote build log for " ^ Base.package node ^ ":" ^ Base.logical_name node))
+                   handle Thread.Interrupt => raise Thread.Interrupt
+                        | e => if marked then raise e else ()
+                 end
              | NONE => ())
       | restore (_, NONE) = ()
   in

@@ -604,11 +604,8 @@ run trace 0 build --remote-exec "$coordinator" --remote-only --trace-steps BTheo
 require_grep "proof step trace log:" "$tmpdir/trace.log"
 require_grep "holbuild proof-ir trace:" "$tmpdir/trace.log"
 
-# A marked build prints the handles of what the workers ran. A target a worker
-# serves whole from a cache runs nothing, uploads no log and reports no point,
-# and the batch still stands.
+# A marked build prints the handles of what the workers ran.
 write_theories marked
-run marked-seed 0 build --remote-exec "$coordinator" --remote-only ATheory
 write_action_theorem "$project" B A b_thm "cheat (* marked *)"
 run marked 0 build --remote-exec "$coordinator" --remote-only --probes-may-follow BTheory
 require_grep "remote execution: remote workers finished" "$tmpdir/marked.log"
