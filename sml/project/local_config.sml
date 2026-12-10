@@ -112,10 +112,10 @@ fun gc_config table =
 fun parse root =
   let val path = Path.concat(root, ".holconfig.toml")
   in
-    if not (HolbuildFileUtil.readable path) then empty
+    if not (HolbuildFileUtil.readable path) then (HolbuildManifestUtil.checkout_read path NONE; empty)
     else
       let
-        val table = TOML.fromFile path
+        val table = HolbuildManifestUtil.read_table path
         val _ = validate table
         val (excludes, globs) = build_exclusions table
         val build = table_field table ["build"]
