@@ -321,21 +321,26 @@ class _Record:
 
     def matches(self, script: Path) -> bool:
         kept = {file.path for file in self.files}
+        checked_script = self.checkout.script
         return (
-            self.checkout.script == script
+            checked_script.resolve(strict=True) == script
             and script.is_file()
             and _readable(script)
             and all(_absent(path) for path in self.absent)
             and all(binding.matches() for binding in self.bindings)
             and all(_kind(member.path) == member.kind for member in self.members)
             and all(
-                watch.matches(kept) for watch in self.watches if watch.path != script
+                watch.matches(kept)
+                for watch in self.watches
+                if watch.path != checked_script
             )
             and all(
                 not directory.racy and _Stamp.read(directory.path) == directory.stamp
                 for directory in self.input_dirs
             )
-            and all(file.matches() for file in self.files if file.path != script)
+            and all(
+                file.matches() for file in self.files if file.path != checked_script
+            )
             and all(file.matches() for file in self.inputs)
         )
 
@@ -360,7 +365,7 @@ def validate_checkout(
     try:
         cwd = (cwd if cwd is not None else Path.cwd()).resolve(strict=True)
         executable = (cwd / executable).resolve(strict=True)
-        script = Path(os.path.abspath(cwd / script))
+        script = (cwd / script).resolve(strict=True)
         directory = cwd / artifact_root / ".holbuild" / "resubmit"
         records = sorted(
             (

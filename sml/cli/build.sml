@@ -276,12 +276,6 @@ fun run_once mode tc cli_jobs prepared
         val _ = last_plan_record := NONE
         val graph = time "build.graph.resolve"
                       (fn () => HolbuildProjectGraph.resolve {project = project, resolution = resolution})
-        val _ =
-          if probes_may_follow then
-            (last_checkout := NONE;
-             HolbuildResubmit.recording (fn () =>
-               last_checkout := SOME (HolbuildResubmit.capture project tc targets)))
-          else ()
         val record_dir = HolbuildPlanRecord.record_dir project
         val fingerprint = HolbuildPlanRecord.fingerprint
                             {project = project, graph = graph, holdir = #holdir tc,
@@ -392,13 +386,19 @@ fun run_once mode tc cli_jobs prepared
               | _ => ();
             planned
           end
-      in
-        case attempt of
+        val planned = case attempt of
             HolbuildPlanRecord.Fallback reason =>
               full {reason = reason, record = probes_may_follow orelse record_mode <> HolbuildPlanRecord.Off}
           | HolbuildPlanRecord.Restored restored_plan =>
               restored restored_plan
               handle HolbuildPlanRecord.Fall reason => full {reason = reason, record = true}
+        val _ = if probes_may_follow then
+                  (last_checkout := NONE;
+                   HolbuildResubmit.recording (fn () =>
+                     last_checkout := SOME (HolbuildResubmit.capture project tc targets)))
+                else ()
+      in
+        planned
       end
     val prepared_or_watch = Option.isSome prepared orelse watch
     val use_prepared = prepared_or_watch andalso not probes_may_follow
