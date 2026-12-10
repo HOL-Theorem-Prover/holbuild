@@ -84,10 +84,11 @@ val have_shared_proof_step_plan =
   ((Meta.loadPlan quiet_holsource_use "ProofStepPlan"; true)
    handle _ => false);
 val _ =
-  if OS.Process.getEnv "HOLBUILD_REQUIRE_SHARED_PROOF_STEP_PLAN" = SOME "1" andalso
-     not have_shared_proof_step_plan then
-    raise Fail "selected HOL does not provide ProofStepPlan"
-  else ();
+  case (OS.Process.getEnv "HOLBUILD_REQUIRE_SHARED_PROOF_STEP_PLAN",
+        have_shared_proof_step_plan) of
+      (SOME "1", false) => raise Fail "selected HOL does not provide ProofStepPlan"
+    | (SOME "0", true) => raise Fail "selected HOL provides ProofStepPlan"
+    | _ => ();
 (* As with the tactic ABI boundary, inspect the installed signature rather
    than ordering revisions or emitting errors from an ill-typed probe.  Strip
    whitespace so harmless signature formatting changes do not affect selection.
