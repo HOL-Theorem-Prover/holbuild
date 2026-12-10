@@ -1044,11 +1044,11 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
            f ()))
     fun refresh_current_log () =
       ignore (TheoryCache.finalize_current_log build_log (SOME (Storage.current_build_log log_dir)))
-    (* STRICT: the log must be there, as after a child that passed; a failed
-       child may have left none. *)
-    fun neutralize_script_output strict =
-      if ProofSetup.probe_points_enabled policy andalso (strict orelse Base.lexists build_log)
-      then (Base.neutralize_probe_log build_log; refresh_current_log ())
+    (* RAN: the child ran its script to its end, so it recorded its log's identity. *)
+    fun neutralize_script_output ran =
+      if ProofSetup.probe_points_enabled policy
+      then (Base.neutralize_probe_log (Path.concat (probe_points_dir, Base.probe_log_identity_file)) ran build_log;
+            refresh_current_log ())
            handle e => (Base.probe_storage_failed := true; raise e)
       else ()
     (* Stores the states the build saved, then prints its probe-point handles
@@ -1063,6 +1063,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
       if not (ProofSetup.probe_points_enabled policy) then ()
       else
         let
+          val _ = if Storage.file_exists (Path.concat (probe_points_dir, Base.probe_failed_file))
+                  then raise Base.Error "the build could not record or save a probe point" else ()
           val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
           fun generation_name line = Base.probe_handle_field "point" line ^ "." ^ Base.probe_handle_field "gen" line
           val handles =
@@ -1191,7 +1193,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
               before remove_promote_scratch ())
              handle e => (remove_promote_scratch (); raise e)))
       handle Base.Error msg =>
-        (neutralize_script_output false;
+        ((neutralize_script_output false)
+          handle Base.Error reason => raise Base.Error (msg ^ "\n" ^ reason);
         finish_probe_points ();
         check_cancelled ();
         if TheoryCache.invalid_checkpoint_retryable base_context (#context run_spec) msg then

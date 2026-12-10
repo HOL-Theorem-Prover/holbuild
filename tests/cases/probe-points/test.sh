@@ -498,6 +498,36 @@ val _ = OS.Process.system "rm -f holbuild-build.log";
 val _ = export_theory();
 SML
 
+cat > "$project/src/XScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "X";
+
+Theorem swapped_log:
+  T
+Proof
+  cheat
+QED
+
+val _ = OS.Process.system "echo other > other.log && mv other.log holbuild-build.log";
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/YScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Y";
+
+val _ = OS.Process.system "rm -f holbuild-build.log";
+
+Theorem removed_then_failed:
+  F
+Proof
+  cheat THEN ACCEPT_TAC TRUTH
+QED
+
+val _ = export_theory();
+SML
+
 cat > "$project/src/UScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "U";
@@ -860,6 +890,11 @@ build "$tmpdir/j.log" --probes-may-follow JTheory && { echo "expected a replaced
 grep -q 'not the regular file of the build' "$tmpdir/j.log"
 build "$tmpdir/w.log" --probes-may-follow WTheory && { echo "expected a removed log to fail the build" >&2; exit 1; }
 grep -q 'not the regular file of the build' "$tmpdir/w.log"
+build "$tmpdir/x.log" --probes-may-follow XTheory && { echo "expected a swapped log to fail the build" >&2; exit 1; }
+grep -q 'not the file the build wrote to' "$tmpdir/x.log"
+build "$tmpdir/y.log" --probes-may-follow YTheory && { echo "expected a failed proof with no log to fail the build" >&2; exit 1; }
+grep -q 'not the regular file of the build' "$tmpdir/y.log"
+require_no_grep '^holbuild probe-point' "$tmpdir/y.log"
 
 # A state the script replaced with a link is not stored.
 build "$tmpdir/p.log" --probes-may-follow PTheory && { echo "expected a replaced state to fail the build" >&2; exit 1; }
