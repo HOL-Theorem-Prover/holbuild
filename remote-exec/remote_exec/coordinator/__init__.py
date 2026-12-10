@@ -265,6 +265,14 @@ class _BuildSelection(NamedTuple):
     chosen: tuple[int, bool]
 
 
+@dataclass(frozen=True)
+class _BuildAttempt:
+    row: Claimed | None = None
+    held_until: float | None = None
+    stopped: RankEntry | None = None
+    needs_connection: bool = False
+
+
 class ClaimRank(NamedTuple):
     """How a waiting claim ranks for wakes and deferral, least first: standard work packs onto warm workers first,
     then reported hosts of lower rank, then fuller burst hosts, so a partly drained one loses work to full ones and
@@ -853,30 +861,25 @@ class Coordinator:
                 return None, None
             if not self._has_claim_room(host_id, ctx.kind, self.clock()):
                 return None, None
-            if ctx.kind == "check" and self._check_preference(ranking, ctx, self.clock()) is None:
-                return None, None
+            attempt = await self._claim_build(None, ranking, ctx, outranked)
             row = None
-            try:
-                async with contextlib.AsyncExitStack() as transaction:
-                    conn: AsyncConnection | None = None
-
-                    async def connection() -> AsyncConnection:
-                        nonlocal conn
-                        if conn is None:
-                            conn = await transaction.enter_async_context(self.engine.begin())
-                        return conn
-
-                    row, held_until, stopped = await self._claim_build(connection, ranking, ctx, outranked)
-                    if row is not None:
-                        last_host = host_id is not None and self.locality_index.level(
-                            host_id, theory_key(row.theory, row.checkout)
-                        ) == 3
-                        claimed = await self._lease(await connection(), row, ctx, last_host=last_host)
-            except BaseException:
-                if row is not None and row.hold is not None:  # the build stays ready
-                    ranking.theories.setdefault(row.hold[0], theory_key(row.theory, row.checkout))
-                    self._put_back_hold(*row.hold)
-                raise
+            if attempt.needs_connection:
+                try:
+                    async with self.engine.begin() as conn:
+                        if not self._has_claim_room(host_id, ctx.kind, self.clock()):
+                            return None, None
+                        attempt = await self._claim_build(conn, ranking, ctx, outranked)
+                        row = attempt.row
+                        if row is not None:
+                            last_host = host_id is not None and self.locality_index.level(
+                                host_id, theory_key(row.theory, row.checkout)
+                            ) == 3
+                            claimed = await self._lease(conn, row, ctx, last_host=last_host)
+                except BaseException:
+                    if row is not None and row.hold is not None:  # the build stays ready
+                        ranking.theories.setdefault(row.hold[0], theory_key(row.theory, row.checkout))
+                        self._put_back_hold(*row.hold)
+                    raise
             if row is not None and claimed is None:
                 self._forget_rankings(None, {row.tier})
                 if row.hold is not None:
@@ -907,6 +910,7 @@ class Coordinator:
                 if row.contention is not None:
                     self._log_contention(row.contention)
                 return claimed, None
+            held_until, stopped = attempt.held_until, attempt.stopped
             if held_until is not None:
                 return None, held_until
             if stopped is not None and (not ranking.ranked or ranking.at >= started):
@@ -1426,9 +1430,9 @@ class Coordinator:
         return min(preferred, default=None)
 
     async def _claim_build(
-        self, connection: Callable[[], Awaitable[AsyncConnection]], ranking: "Ranking", ctx: ClaimCtx,
+        self, conn: AsyncConnection | None, ranking: "Ranking", ctx: ClaimCtx,
         outranked: Outranking | None = None,
-    ) -> tuple[Claimed | None, float | None, RankEntry | None]:
+    ) -> _BuildAttempt:
         host_id, hint = ctx.host_id, ctx.hint
         hint_only, held_tiers = ctx.hint_only, ctx.held_tiers
 
@@ -1503,7 +1507,7 @@ class Coordinator:
                 heapq.heappush(ranking.heap, entry)
                 put_back_held()
                 # Held builds rank before claims ahead too, so a claim that left some waits for their holds to end.
-                return None, held_until, entry
+                return _BuildAttempt(held_until=held_until, stopped=entry)
             passed = None
             local = None
             if check is None:
@@ -1519,28 +1523,33 @@ class Coordinator:
             only_held = check is None and (tier in hint_only or (
                 local is not None and self._held_here(ranking, local.key, host_id, kept)
             ))
+            if local is None and check is None and (until := self._held(ranking, entry, host_id, kept)) is not None:
+                held.append(entry)
+                held_until = until if held_until is None else min(held_until, until)
+                continue
+            if conn is None:
+                # Checkout may change the room, routing and ranking. Select again before charging the lock.
+                held.append(entry)
+                put_back_held()
+                return _BuildAttempt(needs_connection=True)
             if local is not None:
                 ranking.heap[ranking.heap.index(local)] = entry
                 heapq.heapify(ranking.heap)
                 self._wake_holders(ranking, entry, host_id, kept)
                 passed, entry = key, local
-            elif check is None and (until := self._held(ranking, entry, host_id, kept)) is not None:
-                held.append(entry)
-                held_until = until if held_until is None else min(held_until, until)
-                continue
             competitor = self._competitor(ranking, entry.batch_id, host_id, hint_only, competitor_kept)
             selection = _BuildSelection(entry, passed, only_held, competitor, (ranking.running_priority, ranking.capped))
             put_back_held()
-            if (claimed := await self._try_lock_build(connection, ranking, ctx, kept, selection)) is not None:
-                return claimed, None, None
+            if (claimed := await self._try_lock_build(conn, ranking, ctx, kept, selection)) is not None:
+                return _BuildAttempt(row=claimed)
             if ctx.kind == "check":
                 now = self.clock()
                 preferred = self._check_preference(ranking, ctx, now)
         put_back_held()
-        return None, held_until, None
+        return _BuildAttempt(held_until=held_until)
 
     async def _try_lock_build(
-        self, connection: Callable[[], Awaitable[AsyncConnection]], ranking: Ranking, ctx: ClaimCtx,
+        self, conn: AsyncConnection, ranking: Ranking, ctx: ClaimCtx,
         kept: Callable[[str], set[str]], selection: _BuildSelection,
     ) -> Claimed | None:
         entry, passed, only_held, competitor, chosen = selection
@@ -1554,7 +1563,6 @@ class Coordinator:
         # Take the hold before the lock can yield to another claim.
         hold = self.holds.take(key)
         try:
-            conn = await connection()
             # Never lock a batch after an action: batch writers take those locks in the opposite order.
             locked = await self._lock_unleased(
                 conn, sql.CLAIM_ACTION, {"batch_id": batch_id, "class": "build", "tier": tier},
@@ -2614,7 +2622,7 @@ class Coordinator:
         self.holds.refusing_hosts.update(
             (key, host) for key, host in effects.refusals.items() if key in self.holds.pending_refusals
         )
-        self.hosts.mark_revoked(effects.revoked)
+        affected_hosts = self.hosts.mark_revoked(effects.revoked)
         self._forget_outlined(effects.revoked)
         for batch_id in effects.closed:
             self.missing_inputs.pop(batch_id, None)
@@ -2633,6 +2641,8 @@ class Coordinator:
             self.holds.checks.pop(key, None)
             self._clear_check_wake(key)
             self._forget_ranked_check(key)
+        for host in affected_hosts:
+            self._wake_freed_room(host)
 
     async def _wake_revocation_peers(self, batch_id: UUID, releases: set[records.BuildRelease]) -> None:
         if releases and self.hosts.host_bases:

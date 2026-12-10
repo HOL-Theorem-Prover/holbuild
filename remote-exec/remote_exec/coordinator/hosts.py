@@ -215,11 +215,14 @@ class HostTracker:
                 del self.leases[retired]
                 self.revoked.discard(retired)
 
-    def mark_revoked(self, tokens: dict[UUID, datetime | None]) -> None:
+    def mark_revoked(self, tokens: dict[UUID, datetime | None]) -> set[str]:
+        hosts: set[str] = set()
         for token, deadline in tokens.items():
             if token in self.leases or token in self.pending:
                 self.revoked.add(token)
-            self._move_to_finishing(token, deadline, revoked=True)
+            if (host := self._move_to_finishing(token, deadline, revoked=True)) is not None:
+                hosts.add(host)
+        return hosts
 
     def room_lease(self, token: UUID) -> HostLease | RestoredLease | None:
         lease = self.leases.get(token) or self.pending.get(token)
@@ -246,7 +249,7 @@ class HostTracker:
         # Completion is visible before a worker can release its action root.
         self._move_to_finishing(token, now + RESULT_ROOM_TTL if spawned else None)
 
-    def _move_to_finishing(self, token: UUID, deadline: datetime | None, *, revoked: bool = False) -> None:
+    def _move_to_finishing(self, token: UUID, deadline: datetime | None, *, revoked: bool = False) -> str | None:
         origin = self.room_lease(token)
         self.restored_leases.pop(token, None)
         if deadline is not None and origin is not None and origin.host is not None:
@@ -256,6 +259,7 @@ class HostTracker:
         for leases in (self.leases, self.pending):
             if (lease := leases.get(token)) is not None:
                 leases[token] = replace(lease, room_active=False)
+        return origin.host if origin is not None else None
 
     def worker_idle(self, host: str, worker: str) -> None:
         self.finishing.pop((host, worker), None)

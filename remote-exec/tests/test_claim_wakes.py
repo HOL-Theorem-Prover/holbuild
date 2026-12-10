@@ -366,6 +366,30 @@ async def test_ordinary_waiter_wakes_when_a_check_releases_host_room(
         assert next_claim is not None and next_claim.theory == "pkg:build"
 
 
+async def test_revoking_an_expired_lease_wakes_an_ordinary_room_waiter(
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tiers = ["standard"]
+    coordinator.report_host(make_host_report("home"))
+    coordinator.report_worker("home", "check", tiers, kind="check", host_workers=1)
+    batch = await submit_as(http, "expired", "expired")
+    leased = await coordinator.claim(tiers, "working", host_id="home")
+    assert leased is not None and leased.batch_id == batch
+    await submit(http, ["next"], probe="false")
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
+
+    waiting = asyncio.create_task(coordinator.claim(tiers, "waiting", 30, host_id="home"))
+    try:
+        await wait_until(lambda: bool(coordinator.claim_waiters), 2)
+        await backdate_leases(coordinator.engine)
+        assert await coordinator.cancel(batch) == "cancelled"
+        next_claim = await asyncio.wait_for(waiting, 2)
+        assert next_claim is not None and next_claim.theory == "pkg:next"
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+
+
 @pytest.mark.parametrize("ahead", [False, True])
 async def test_passing_a_wake_preserves_its_kind_and_normal_generation(
     coordinator: Coordinator, ahead: bool

@@ -5166,6 +5166,29 @@ async def test_concurrent_claims_sharing_a_ranking_take_the_last_cap_slot_once(
     assert sorted(c.theory for c in claimed if c is not None) == ["pkg:n1", "pkg:p1"]
 
 
+async def test_failed_claim_checkout_does_not_consume_a_priority_slot(
+    http: httpx.AsyncClient, coordinator: Coordinator,
+) -> None:
+    coordinator.settings.priority_cap = 1
+    coordinator.settings.claim_ranking_seconds = 3600
+    coordinator.settings.run_slots = 0
+    await submit(http, ["normal"])
+    await submit(http, ["urgent"], priority=1)
+
+    async def disconnected() -> bool:
+        return True
+
+    assert await coordinator.claim(["standard"], "disconnected", disconnected=disconnected) is None
+
+    def fail_checkout(*_args: object) -> None:
+        raise sa.exc.TimeoutError("test pool checkout")
+
+    with sql_listener(coordinator.engine.sync_engine, "checkout", fail_checkout):
+        with pytest.raises(sa.exc.TimeoutError, match="test pool checkout"):
+            await coordinator.claim(["standard"], "timed-out")
+    await claim_named(http, "urgent")
+
+
 async def test_priority_work_takes_every_slot_when_no_priority_zero_build_is_ready(
     http: httpx.AsyncClient, coordinator: Coordinator
 ) -> None:

@@ -2801,8 +2801,9 @@ async def test_check_routing_publishes_changes_at_grant_commit(
         assert summary.dispatch["target_busy" if busy else "target_full"] == 1
 
 
+@pytest.mark.parametrize("during_checkout", [False, True])
 async def test_drain_during_claim_leaves_recheck_available_to_sibling(
-    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, during_checkout: bool,
 ) -> None:
     await save_repeat(http, cache)
     now = coordinator.clock()
@@ -2813,13 +2814,30 @@ async def test_drain_during_claim_leaves_recheck_available_to_sibling(
     await submit_as(http, "edit", "repeat")
     await submit(http, ["unrelated"], probe="false")
 
-    async def report_drain_during_claim() -> bool:
+    def drain(*_args: object) -> None:
         coordinator.report_worker("home", "draining", ["standard"], kind="check", draining=True)
+
+    async def report_drain_during_claim() -> bool:
+        drain()
         return False
 
-    assert await coordinator.claim(
-        ["standard"], "draining", host_id="home", kind="check", disconnected=report_drain_during_claim,
-    ) is None
+    if during_checkout:
+        assert await coordinator.claim(
+            ["standard"], "draining", host_id="home", kind="check", disconnected=AsyncMock(return_value=True),
+        ) is None
+
+        def watch_action_locks(_conn, statement, *_args: object) -> None:
+            assert statement is not sql.CLAIM_ACTION
+
+        with (
+            sql_listener(coordinator.engine.sync_engine, "checkout", drain),
+            sql_listener(coordinator.engine.sync_engine, "before_execute", watch_action_locks),
+        ):
+            assert await coordinator.claim(["standard"], "draining", host_id="home", kind="check") is None
+    else:
+        assert await coordinator.claim(
+            ["standard"], "draining", host_id="home", kind="check", disconnected=report_drain_during_claim,
+        ) is None
     sibling = await coordinator.claim(["standard"], "sibling", host_id="home", kind="check")
     assert sibling is not None and sibling.theory == "pkg:repeat"
 
