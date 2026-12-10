@@ -160,8 +160,10 @@ async def test_a_recount_retries_a_claim_reading_an_old_ranking(
     ranked, resume = asyncio.Event(), asyncio.Event()
     current_ranking = coordinator._current_ranking
 
-    async def pause_first_read(tiers: tuple[str, ...], *, after: float = 0) -> Ranking:
-        ranking = await current_ranking(tiers, after=after)
+    async def pause_first_read(
+        tiers: tuple[str, ...], *, after: float = 0, ctx: ClaimCtx | None = None,
+    ) -> Ranking:
+        ranking = await current_ranking(tiers, after=after, ctx=ctx)
         if not ranked.is_set():
             assert not ranking.heap
             ranked.set()
@@ -300,8 +302,10 @@ async def test_check_claim_wakes_for_its_saver(
     ranked, resume = asyncio.Event(), asyncio.Event()
     current_ranking = coordinator._current_ranking
 
-    async def pause_first_read(tiers: tuple[str, ...], *, after: float = 0) -> Ranking:
-        ranking = await current_ranking(tiers, after=after)
+    async def pause_first_read(
+        tiers: tuple[str, ...], *, after: float = 0, ctx: ClaimCtx | None = None,
+    ) -> Ranking:
+        ranking = await current_ranking(tiers, after=after, ctx=ctx)
         if not ranked.is_set():
             assert not ranking.heap
             ranked.set()

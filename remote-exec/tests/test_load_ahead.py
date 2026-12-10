@@ -321,6 +321,27 @@ def test_a_missed_build_lock_reverses_the_priority_and_sibling_charges() -> None
     assert sibling in ranking.heap
 
 
+
+def test_rolling_back_a_build_preserves_a_concurrent_grants_charge() -> None:
+    at = datetime.now(UTC)
+    first = RankEntry(-2, 1, False, at, at, uuid4(), 0, "standard", None)
+    sibling = first._replace(tier_position=1, tier="high")
+    ranking = Ranking(0.0, 0, [sibling], {first.key, sibling.key}, set(), 1, {}, {})
+    charge = ranking.charge_build(first, first.key, at + timedelta(seconds=1), priority_cap=3)
+    current = next(entry for entry in ranking.heap if entry.key == first.key)
+    ranking.heap.remove(current)
+    second_at = at + timedelta(seconds=2)
+    ranking.charge_build(current, current.key, second_at, priority_cap=3)
+
+    ranking.rollback_build(charge)
+
+    assert ranking.running_priority == 2 and ranking.capped
+    assert {entry.key: (entry.running, entry.last_claimed) for entry in ranking.heap} == {
+        first.key: (2, second_at),
+        sibling.key: (2, second_at),
+    }
+
+
 async def test_a_ready_build_waits_for_a_claim_ahead_of_a_higher_priority_of_any_tier(
     http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: AsyncEngine
 ) -> None:

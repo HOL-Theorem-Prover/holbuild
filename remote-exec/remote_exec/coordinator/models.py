@@ -407,9 +407,12 @@ class RankEntry(NamedTuple):
         return self.batch_id, self.tier
 
 
-class BuildCharge(NamedTuple):
+@dataclass(frozen=True)
+class BuildCharge:
     entry: RankEntry
+    counted: RankEntry
     theory: str | None
+    depth: tuple[int, int] | None
     sibling_restore: tuple[RankEntry, RankEntry] | None
 
 
@@ -429,7 +432,7 @@ class Ranking:
     capped: bool = False
     checks: dict[tuple[UUID, str], "ReadyCheck"] = field(default_factory=dict)
 
-    def replace_entry(self, entry: RankEntry, by: RankEntry) -> None:
+    def replace_entry(self, entry: RankEntry, by: RankEntry) -> bool:
         if self.capped:
             by = by._replace(neg_priority=0)
         # Match without priority, which a concurrent claim may have capped.
@@ -437,7 +440,8 @@ class Ranking:
             if current[1:] == entry[1:]:
                 self.heap[i] = by
                 heapq.heapify(self.heap)
-                return
+                return True
+        return False
 
     def cap_priorities(self, priority_cap: int) -> None:
         if self.capped or self.running_priority < priority_cap:
@@ -449,7 +453,8 @@ class Ranking:
     def charge_build(
         self, entry: RankEntry, key: tuple[UUID, str], now: datetime, priority_cap: int,
     ) -> BuildCharge:
-        heapq.heappush(self.heap, entry._replace(running=entry.running + 1, claimed=True, last_claimed=now))
+        counted_entry = entry._replace(running=entry.running + 1, claimed=True, last_claimed=now)
+        heapq.heappush(self.heap, counted_entry)
         # Both tiers of one batch share its running count for fair ranking.
         sibling = next(
             (e for e in self.heap if e.batch_id == entry.batch_id and e.tier != entry.tier and e.key not in self.exhausted),
@@ -461,22 +466,36 @@ class Ranking:
             self.replace_entry(sibling, counted)
             sibling_restore = (counted, sibling)
         theory = self.theories.pop(key, None)
-        self.depths.pop(key, None)
+        depth = self.depths.pop(key, None)
         if entry.neg_priority != 0:
             self.running_priority += 1
             self.cap_priorities(priority_cap)
-        return BuildCharge(entry, theory, sibling_restore)
+        return BuildCharge(entry, counted_entry, theory, depth, sibling_restore)
 
-    def restore_build_theory(self, charge: BuildCharge) -> None:
-        if charge.theory is not None:
-            self.theories.setdefault(charge.entry.key, charge.theory)
+    def rollback_entry(self, counted: RankEntry, before: RankEntry) -> bool:
+        for i, current in enumerate(self.heap):
+            if current.key == counted.key:
+                latest = current[1:] == counted[1:]
+                restored = before if latest else current._replace(running=current.running - 1)
+                self.heap[i] = restored._replace(neg_priority=0) if self.capped else restored
+                heapq.heapify(self.heap)
+                return latest
+        return False
+
+    def rollback_build(self, charge: BuildCharge) -> None:
+        self.uncharge_build(charge)
+        if self.rollback_entry(charge.counted, charge.entry) and charge.entry.key not in self.exhausted:
+            if charge.theory is not None:
+                self.theories.setdefault(charge.entry.key, charge.theory)
+            if charge.depth is not None:
+                self.depths.setdefault(charge.entry.key, charge.depth)
 
     def uncharge_build(self, charge: BuildCharge) -> None:
         # A miss releases the priority slot. The ranking's cap lasts until its next read.
         if charge.entry.neg_priority != 0:
             self.running_priority -= 1
         if charge.sibling_restore is not None:
-            self.replace_entry(*charge.sibling_restore)
+            self.rollback_entry(*charge.sibling_restore)
 
 
 @dataclass(frozen=True)
@@ -494,7 +513,6 @@ class Claimed:
     checkout: str | None = field(default=None, kw_only=True)
     claimable_at: datetime | None = field(default=None, kw_only=True)
     check: "ReadyCheck | None" = field(default=None, kw_only=True)
-    contention: "Contention | None" = None  # logged once its lease commits; see Coordinator._contention
 
 
 @dataclass(frozen=True)

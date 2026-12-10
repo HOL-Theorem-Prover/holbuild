@@ -424,13 +424,13 @@ async def test_failed_shared_rankings_return_503_without_per_claim_fallbacks(
     rank = coordinator._rank
     current_ranking = coordinator._current_ranking
 
-    async def join_ranking(key: tuple[str, ...], *, after: float = 0) -> Any:
+    async def join_ranking(key: tuple[str, ...], *, after: float = 0, ctx: ClaimCtx | None = None) -> Any:
         nonlocal claimers
         claimers += 1
         if claimers == 20:
             joined.set()
         # Enter the shared read before yielding to the task that releases its failure.
-        return await current_ranking(key, after=after)
+        return await current_ranking(key, after=after, ctx=ctx)
 
     async def failing_once(conn: Any, key: tuple[str, ...]) -> Any:
         nonlocal calls
@@ -2404,9 +2404,9 @@ async def test_a_disconnected_ahead_claim_after_candidates_read_leases_nothing(
     disconnected = False
     ahead_candidates = coordinator._ahead_candidates
 
-    async def queued() -> Any:
+    async def queued(ctx: ClaimCtx | None = None) -> Any:
         reading.set()
-        return await ahead_candidates()
+        return await ahead_candidates(ctx)
 
     async def gone() -> bool:
         return disconnected
@@ -2549,6 +2549,119 @@ async def test_a_claim_skips_database_work_when_its_host_fills_during_a_lock_wai
             assert leased is not None and leased.theory == "pkg:fill"
             filled = True
         assert await waiting is None
+
+
+
+@pytest.mark.parametrize("stage", ["checkout", "busy-key", "free-key", "empty-commit", "run-read", "ahead-parents"])
+async def test_a_full_host_stops_speculative_sql_and_leaves_work_for_other_hosts(
+    http: httpx.AsyncClient, coordinator: Coordinator, stage: str,
+) -> None:
+    tiers = ["standard"]
+    coordinator.settings.run_floor = 0
+    coordinator.settings.run_slots = 1 if stage == "run-read" else 0
+    coordinator.settings.claim_ranking_seconds = 30
+    coordinator.report_worker("home", "check", tiers, kind="check", host_workers=1)
+    await submit(http, ["fill"], probe="false")
+    token = await claim_named(http, "fill")
+    assert (await complete(http, token, result("fill", "failed", "memory"))).status_code == 200
+    ahead = stage == "ahead-parents"
+    if ahead:
+        await submit(http, ["parent", "work"], [("work", "parent")], speculative_loading="1")
+        await claim_named(http, "parent")
+    elif stage == "run-read":
+        await submit(http, ["work"], **{"class": "run"})
+    else:
+        await submit(http, ["seed"], priority="2")
+        await submit(http, ["work", "second"], priority="1")
+        await claim_named(http, "seed")
+    expected = {
+        "checkout": None,
+        "busy-key": sql.LOCK_KEY, "free-key": sql.KEY_LEASED,
+        "empty-commit": sql.CLAIM_ACTION, "run-read": sql.READY_BUILD, "ahead-parents": sql.AHEAD_PARENTS,
+    }[stage]
+    armed = True
+    filled = False
+    empty_transaction: sa.engine.Connection | None = None
+    statements_after_fill: list[sa.Executable] = []
+    checkouts_after_fill = 0
+
+    async def fill_host(_connection: asyncpg.Connection) -> None:
+        nonlocal armed, filled
+        armed = False
+        lease = await coordinator.claim(["high"], "filling", host_id="home")
+        assert lease is not None and lease.theory == "pkg:fill"
+        filled = True
+
+    def after_statement(
+        conn: sa.engine.Connection, _cursor: sa.engine.interfaces.DBAPICursor, _statement: str,
+        _parameters: object, context: sa.engine.ExecutionContext, _executemany: bool,
+    ) -> None:
+        nonlocal empty_transaction
+        if filled and context.compiled is not None:
+            statements_after_fill.append(context.compiled.statement)
+        elif armed and context.compiled is not None and context.compiled.statement is expected:
+            if stage == "empty-commit":
+                empty_transaction = conn
+            else:
+                conn.connection.dbapi_connection.run_async(fill_host)
+
+    def checkout(connection: sa.engine.interfaces.DBAPIConnection, *_: object) -> None:
+        nonlocal checkouts_after_fill
+        if filled:
+            checkouts_after_fill += 1
+        elif stage == "checkout" and armed:
+            connection.run_async(fill_host)
+
+    def before_commit(conn: sa.engine.Connection) -> None:
+        if conn is empty_transaction:
+            conn.connection.dbapi_connection.run_async(fill_host)
+
+    engine = coordinator.engine.sync_engine
+    async with coordinator.engine.begin() as blocker:
+        if stage == "busy-key":
+            for name in ("work", "second"):
+                assert await blocker.scalar(sql.LOCK_KEY, {"key": input_key(name), "spec": spec(name)})
+        elif stage == "empty-commit":
+            await blocker.execute(sa.select(records.actions.c.input_key).where(
+                records.actions.c.input_key.in_([input_key("work"), input_key("second")]),
+            ).with_for_update())
+        with (
+            sql_listener(engine, "after_cursor_execute", after_statement),
+            sql_listener(engine, "commit", before_commit),
+            sql_listener(engine, "checkout", checkout),
+        ):
+            assert await coordinator.claim(tiers, "contender", host_id="home", ahead=ahead) is None
+    assert filled
+    assert statements_after_fill == []
+    assert checkouts_after_fill == 0
+    with sql_listener(engine, "after_cursor_execute", after_statement):
+        peer = await coordinator.claim(tiers, "peer", ahead=ahead)
+    assert peer is not None and peer.theory in {"pkg:work", "pkg:second"}
+    if stage in {"checkout", "busy-key", "free-key"}:
+        assert sql.CLAIM_CANDIDATES not in statements_after_fill
+
+
+async def test_a_claim_can_finish_writing_its_grant_after_reserving_the_last_room(
+    http: httpx.AsyncClient, coordinator: Coordinator,
+) -> None:
+    tiers = ["standard"]
+    coordinator.report_worker("home", "check", tiers, kind="check", host_workers=1)
+    batch_id = await submit(http, ["a", "b"], probe="false")
+    contender_checked = False
+
+    async def try_remaining_work(_: asyncpg.Connection) -> None:
+        nonlocal contender_checked
+        contender_checked = True
+        assert await coordinator.claim(tiers, "contender", host_id="home") is None
+
+    def before_grant(conn, _cursor, statement, _parameters, _context, _executemany) -> None:
+        if statement.startswith("UPDATE actions SET") and "last_claimed_at" in statement:
+            conn.connection.dbapi_connection.run_async(try_remaining_work)
+
+    with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", before_grant):
+        claim = await coordinator.claim(tiers, "first", host_id="home")
+    assert contender_checked and claim is not None
+    assert (await states(http, batch_id)) == {"a": "running", "b": "ready"}
 
 
 async def test_a_waiting_claim_ends_empty_after_its_wait(http: httpx.AsyncClient) -> None:
