@@ -438,30 +438,6 @@ fun recorded_env_var entry =
   String.isPrefix "HOLBUILD_" entry andalso
   not (List.exists (fn prefix => String.isPrefix prefix entry) execution_env_prefixes)
 
-(* Include absent candidates, since creation can change manifest selection. *)
-fun checkout_manifest_paths (project : HolbuildProject.t) graph =
-  let
-    fun candidates root =
-      let
-        val selected = HolbuildManifestUtil.select_manifest_in root
-        fun consulted [] = []
-          | consulted (name :: rest) =
-              let val path = OS.Path.concat (root, name)
-              in path :: (if SOME path = selected then [] else consulted rest) end
-      in consulted HolbuildManifestUtil.manifest_filenames end
-    fun search dir =
-      if dir = #root project then []
-      else if OS.Path.dir dir = dir then []
-      else candidates dir @ search (OS.Path.dir dir)
-    val from = OS.Path.mkAbsolute {path = HolbuildProject.source_dir (), relativeTo = OS.FileSys.getDir ()}
-  in
-    SI.sort_unique_strings
-      (OS.Path.concat (#root project, ".holconfig.toml") :: search from @
-       List.concat (map (fn package => HolbuildProject.package_manifest package ::
-                                       candidates (HolbuildProject.package_root package))
-                        (List.filter (not o is_hol_package) (HolbuildProjectGraph.packages graph))))
-  end
-
 (* An argument naming a file names it through any links it follows, which
    no recorded stat covers. *)
 fun argument_text arg =

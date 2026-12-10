@@ -255,7 +255,7 @@ class _Record:
                     members.append(_Member(Path(member), kind))
                 case "D", [directory, stamp, racy, entries]:
                     names = tuple(_items(entries))
-                    if any(len(name) < 2 or name[0] not in "dDfFl" for name in names):
+                    if any(len(name) < 2 or name[0] not in "dDfFlo" for name in names):
                         raise _Decline("watch entry")
                     watches.append(
                         _Watch(

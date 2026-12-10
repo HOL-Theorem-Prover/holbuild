@@ -124,7 +124,7 @@ fun parent dir =
 fun find_manifest_from dir =
   let
     fun loop d =
-      case HolbuildManifestUtil.select_manifest_in d of
+      case HolbuildManifestUtil.select_checkout_manifest_in d of
           SOME manifest => SOME manifest
         | NONE =>
             let val p = parent d
@@ -400,17 +400,19 @@ fun dependency_local_path project dep = dependency_local_path_with standard_reso
 
 (* NONE for a git dependency whose directory has no manifest (or is not
    materialized yet); explicit shim manifests are returned as declared. *)
-fun dependency_manifest (project as {manifest = project_manifest, graph_artifact_root, ...} : t) dep =
+fun dependency_manifest_with select (project as {manifest = project_manifest, graph_artifact_root, ...} : t) dep =
   case dep of
       dep as Dependency {name, source = GitSource _, ...} =>
         if hol_toolchain_dependency dep then SOME (HolbuildBuiltinManifests.holdir_manifest_name)
         else
           (case override_path (#overrides project) name of
-               SOME path => HolbuildManifestUtil.select_manifest_in path
-             | NONE => HolbuildManifestUtil.select_manifest_in
+               SOME path => select path
+             | NONE => select
                          (Path.concat(Path.concat(Path.concat(graph_artifact_root, ".holbuild"), "src"), name)))
     | Dependency {source = FromSource {manifest, ...}, ...} =>
         SOME (abs_under (manifest_root project_manifest) manifest)
+
+val dependency_manifest = dependency_manifest_with HolbuildManifestUtil.select_manifest_in
 
 fun heap_kind_to_string HeapImage = "heap"
   | heap_kind_to_string (ExecutableImage {main}) = "executable main=" ^ main
@@ -484,7 +486,7 @@ fun local_dependency_project_with resolution (project : t) (dep as Dependency {n
           SOME path => path
         | NONE => die ("dependency " ^ name ^ " has no local path; add path or .holconfig.toml override")
     val dep_manifest =
-      case dependency_manifest project dep of
+      case dependency_manifest_with HolbuildManifestUtil.select_checkout_manifest_in project dep of
           SOME manifest => manifest
         | NONE => die ("dependency " ^ name ^ " manifest not found: no " ^
                        HolbuildManifestUtil.manifest_filenames_text ^ " in " ^ dep_root)

@@ -20,8 +20,11 @@ fun exists path =
   (FS.access(path, []) orelse FS.isLink path) handle OS.SysErr _ => false
 
 (* The manifest to use for the project rooted at dir, if it has one. *)
-fun select_manifest_in dir =
-  List.find exists (map (fn name => Path.concat(dir, name)) manifest_filenames)
+fun select_manifest_in_with absent dir =
+  List.find (fn path => exists path orelse (absent path; false))
+    (map (fn name => Path.concat(dir, name)) manifest_filenames)
+
+fun select_manifest_in dir = select_manifest_in_with (fn _ => ()) dir
 
 fun lookup table key = TOML.lookupInTable table key
 fun key_text key = String.concatWith "." key
@@ -140,6 +143,8 @@ fun checkout_read path digest =
     | SOME reads =>
         if Option.isSome (Binarymap.peek (reads, path)) then ()
         else checkout_reads := SOME (Binarymap.insert (reads, path, digest))
+
+fun select_checkout_manifest_in dir = select_manifest_in_with (fn path => checkout_read path NONE) dir
 
 fun read_table path =
   case !checkout_reads of

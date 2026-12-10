@@ -710,6 +710,9 @@ write_marked edit 'FAIL_TAC "marked edit"'
 python_marked accept
 check marked-edit 1 "${marked_options[@]}"
 resubmit marked-edit submitted
+marked_batch=$(awk '/^holbuild: remote batch / {print $NF; exit}' "$tmpdir/marked-edit.log")
+marked_spec=$(awk '$1 == "action" {print $4; exit}' "$state/$marked_batch.batch")
+require_grep '^deps-bundle ' "$tmpdir/remote/cas/$marked_spec"
 
 reset_marked_record() {
   rm -f "$record_dir"/*
@@ -920,4 +923,45 @@ else:
     raise AssertionError("no watched source directory")
 record.write_bytes(os.fsencode("\n".join(lines)))
 PY
-python_marked decline
+reject_marked bad-watch-entry
+resubmit marked-bad-watch-entry declined 'no matching re-submit record'
+
+rm -f "$record_dir"/*
+(
+  cp -a "$HOLBUILD_ROOT/sml" "$tmpdir/alternate-sml"
+  export HOLBUILD_ANALYSER_SRC=$tmpdir/alternate-sml/analyser
+  check marked-analyser 1 "${marked_options[@]}"
+  python_marked accept
+  printf '\n(* analyser source edit *)\n' >> "$HOLBUILD_ANALYSER_SRC/analyser_main.sml"
+  python_marked decline
+)
+
+rm -f "$record_dir"/*
+leaf=$tmpdir/leaf
+write_simple_project "$leaf" leaf
+mkdir -p "$leaf/shim/src"
+ln -s "$tmpdir/unused-shim-manifest" "$leaf/shim/holbuild.toml"
+cat >> "$project/holbuild.toml" <<'TOML'
+
+[dependencies.leaf]
+git = "https://example.invalid/leaf.git"
+rev = "1111111111111111111111111111111111111111"
+
+[dependencies.shim]
+from = "leaf"
+path = "shim"
+manifest = "named-shim.toml"
+TOML
+printf '[overrides.leaf]\npath = "%s"\n' "$leaf" > "$project/.holconfig.toml"
+cat > "$project/named-shim.toml" <<'TOML'
+[project]
+name = "shim"
+
+[build]
+members = ["src"]
+TOML
+check marked-shim 1 "${marked_options[@]}"
+python_marked accept
+cp "$leaf/holproject.toml" "$leaf/holbuild.toml"
+reject_marked preferred-dependency-manifest
+resubmit marked-preferred-dependency-manifest declined 'a configuration file appeared'
