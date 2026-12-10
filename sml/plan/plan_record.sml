@@ -442,7 +442,14 @@ fun recorded_env_var entry =
 (* Include absent candidates, since creation can change manifest selection. *)
 fun checkout_manifest_paths (project : HolbuildProject.t) graph =
   let
-    fun candidates root = map (fn name => OS.Path.concat (root, name)) HolbuildManifestUtil.manifest_filenames
+    fun candidates root =
+      let
+        val selected = HolbuildManifestUtil.select_manifest_in root
+        fun consulted [] = []
+          | consulted (name :: rest) =
+              let val path = OS.Path.concat (root, name)
+              in path :: (if SOME path = selected then [] else consulted rest) end
+      in consulted HolbuildManifestUtil.manifest_filenames end
     fun search dir =
       if dir = #root project then []
       else if OS.Path.dir dir = dir then []
