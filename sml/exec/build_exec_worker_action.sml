@@ -471,8 +471,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            | e => log_failed (General.exnMessage e)
     fun upload_log () =
       if !HolbuildActionSandbox.child_completed then upload_log_from false (build_log ()) else NONE
+    (* A line after the handles, which the log's tail keeps, is bounded so it cannot push them out. *)
     fun append_to_log path line =
       let
+        val line = if size line > 65536 then String.substring (line, 0, 65536) ^ "..." else line
         val _ = Base.ensure_parent path
         val out = TextIO.openAppend path
       in
@@ -698,7 +700,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           LocalBuild.has_context_tactics tc
         val _ = base_loaded := Run.base_loaded_modules tc
       in
-        if forced orelse #probe_points spec orelse null ahead_parents then run_plain spec tc forced pipelined else run_ahead spec tc pipelined
+        if forced orelse null ahead_parents then run_plain spec tc forced pipelined else run_ahead spec tc pipelined
       end
     (* Deferred proofs run after the script's later declarations. They can
        time out or exhaust the heap even when they fit in place. *)
@@ -1493,8 +1495,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val late = List.filter (fn (dep, _) => not (cached (#key dep))) named
       in
         if null late then run_plain spec tc false pipelined
-        else if #check_only spec then
-          raise Inputs.ActionFailed (Inputs.AheadAbandoned, "a check-only action does not load ahead of its parents")
+        else if #check_only spec orelse #probe_points spec then
+          raise Inputs.ActionFailed (Inputs.AheadAbandoned, "a check-only or marked action does not load ahead of its parents")
         else load_ahead spec tc late pipelined
       end
     (* PIPELINED: the action builds pipelined, so it may load a late

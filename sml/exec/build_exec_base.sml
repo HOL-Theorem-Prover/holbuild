@@ -268,6 +268,18 @@ val show_probe_handles = ref false
 fun probe_handles log =
   List.filter (String.isPrefix probe_handle_prefix) (String.fields (fn c => c = #"\n") log)
 
+(* The line the host writes at the end of a marked action's log before the
+   handles it stored: a handle counts for a client only after it. *)
+val probe_block_marker = "holbuild probe-points:"
+
+fun probe_handle_block log =
+  rev (List.foldl
+         (fn (line, block) =>
+             if line = probe_block_marker then []
+             else if String.isPrefix probe_handle_prefix line then line :: block
+             else block)
+         [] (String.fields (fn c => c = #"\n") log))
+
 fun remove_checkpoint path = HolbuildCheckpointStore.remove_checkpoint path
 
 fun checkpoint_ok_text kind fields = HolbuildCheckpointStore.ok_text kind fields

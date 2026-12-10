@@ -175,27 +175,23 @@ fun publish_probe_points store family points_dir =
   List.app (publish_probe_point store family)
     (List.filter (Base.has_suffix ".point") (Storage.children points_dir))
 
-(* What the script can read of its run: the action's declared extra inputs,
-   the contents of its scratch inputs and the process environment but for the
-   plumbing of the build (the temporary directory, the working directory and
-   the HOLBUILD_ variables read only to run a build).  Poly stamps every save,
-   so equal runs never give equal bytes; a point is one generation for as long
-   as this is the same. *)
-fun probe_generation (action : Base.theory_action) =
-  let
-    val plumbing = ["TMPDIR=", "TMP=", "TEMP=", "PWD=", "OLDPWD=", "_="]
-    fun read entry =
-      not (List.exists (fn prefix => String.isPrefix prefix entry) plumbing) andalso
-      (not (String.isPrefix "HOLBUILD_" entry) orelse HolbuildPlanRecord.recorded_env_var entry)
-    val scratch = map HolbuildHash.file_sha256 (!TheoryCache.scratch_input_paths)
-  in
-    HolbuildHash.string_sha256
-      (String.concatWith "\n"
-         (map HolbuildHash.string_sha256
-            (Option.getOpt (#inputs_key action, "") :: scratch @
-             Redblackset.listItems
-                (Redblackset.addList (Redblackset.empty String.compare, List.filter read (Posix.ProcEnv.environ ()))))))
-  end
+(* What the script can read of its run, besides its environment: the
+   action's declared extra inputs, the contents of its scratch inputs and the
+   name of its tool cache.  The child digests its own environment but for the
+   variables listed here: those that name a path of this run or are read only
+   to run a build.  Poly stamps every save, so equal runs never give equal
+   bytes; a point is one generation for as long as this is the same. *)
+fun probe_inputs (action : Base.theory_action) =
+  String.concatWith ","
+    (Option.getOpt (#inputs_key action, "") ::
+     Option.getOpt (!TheoryCache.tool_cache_name, "") ::
+     map HolbuildHash.file_sha256 (!TheoryCache.scratch_input_paths))
+
+val probe_plumbing =
+  ["TMPDIR=", "TMP=", "TEMP=", "PWD=", "OLDPWD=", "_=", "HOME=", "HOLBUILD_ACTION_ROOT=",
+   "HOLBUILD_TOOL_CACHE_DIR=", "HOLBUILD_SCRATCH_INPUT=", "HOLBUILD_EARLY_FAILURE=",
+   "HOLBUILD_SOURCE_LOAD_CONTEXT=", Base.report_missing_loads_env ^ "="] @
+  HolbuildPlanRecord.execution_env_prefixes
 
 (* A module file a shared heap may list: not one of a store's control
    files (module_store_unsupported, module_store_base_theories). *)
@@ -799,7 +795,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
                        "generations_dir=" ^ Path.concat (probe_store, family),
                        "family=" ^ family,
                        "file=" ^ source_hash, "deps=" ^ deps_key,
-                       "runtime=" ^ ProofSetup.runtime_identity (), "generation=" ^ probe_generation action,
+                       "runtime=" ^ ProofSetup.runtime_identity (), "inputs=" ^ probe_inputs action,
+                       "plumbing=" ^ String.concatWith "," probe_plumbing,
                        "action=" ^ input_key,
                        "attempt=" ^ HolbuildTempPath.new_token ()]))
       else ()
@@ -958,7 +955,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
           val handles =
             (publish_probe_points probe_store family probe_points_dir;
-             Base.probe_handles (Base.read_text handles_path handle IO.Io _ => ""))
+             if Storage.file_exists handles_path then Base.probe_handles (Base.read_text handles_path) else [])
             handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e)
           val bytes = List.foldl (fn (line, n) => n + size line + 1) 0 handles
           val logs = [Storage.current_build_log log_dir, build_log]
@@ -972,7 +969,10 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           Option.app
             (fn path =>
                 let val out = TextIO.openAppend path
-                in (TextIO.output (out, String.concat (map (fn line => "\n" ^ line) handles)); TextIO.closeOut out) end)
+                in (if null handles then ()
+                        else HolbuildBoundedOutput.text
+                               (out, "\n" ^ Base.probe_block_marker ^ String.concat (map (fn line => "\n" ^ line) handles));
+                        TextIO.closeOut out) end)
             (List.find Storage.file_exists logs)
         end
     fun describe_failure msg =

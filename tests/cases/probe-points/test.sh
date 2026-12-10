@@ -118,6 +118,12 @@ Proof
   (fn (x, cheat : Tactical.tactic) => cheat) ((), simp[])
 QED
 
+Theorem recovered:
+  T
+Proof
+  TRY (FAIL_TAC "recovered") >> simp[]
+QED
+
 Theorem selector_label:
   T
 Proof
@@ -310,6 +316,9 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 # An `open` inside a string is no structure opened: the hole there still has
 # its handle.
 [[ $(field "$(handle_of "$marked" string_open)" kind) == hole ]]
+
+# A failure that a TRY recovers is no failing step of the proof.
+[[ -z $(handle_of "$marked" recovered) ]]
 
 # The handles also end the build's log, last, for a log cut to keep.
 [[ $(tail -n 1 "$project/.holbuild/logs/current/probe-points/ATheory/build.log") == "$(handles "$marked" | tail -n 1)" ]]

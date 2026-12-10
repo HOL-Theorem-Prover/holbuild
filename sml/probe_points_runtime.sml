@@ -28,6 +28,18 @@ val config_file = ".holbuild/probe-points"
    line, for the host to print. *)
 val handles_file = "handles"
 
+(* What the script can read of its run: INPUTS, which the host digests of
+   the action, and the process environment but for the entries that start
+   with one of PLUMBING. *)
+fun generation inputs plumbing =
+  let fun read entry = not (List.exists (fn prefix => String.isPrefix prefix entry) plumbing)
+  in
+    HolbuildSha256.string_hex
+      (String.concat
+         (map HolbuildSha256.string_hex
+            (inputs :: Listsort.sort String.compare (List.filter read (Posix.ProcEnv.environ ())))))
+  end
+
 fun load stage_dir =
   let
     val path = Option.map (fn dir => OS.Path.concat (dir, config_file)) stage_dir
@@ -43,7 +55,7 @@ fun load stage_dir =
       in
         SOME {points_dir = field "points_dir", generations_dir = field "generations_dir", family = field "family",
               file_hash = field "file", deps_key = field "deps", runtime = field "runtime",
-              generation = field "generation", action = field "action", attempt = field "attempt"}
+              generation = generation (field "inputs") (String.fields (fn c => c = #",") (field "plumbing")), action = field "action", attempt = field "attempt"}
       end
   in
     config_ref :=
@@ -87,6 +99,7 @@ fun tokens text =
       else if has i "``" then scan (until "``" (i + 2)) acc
       else if has i "`" then scan (until "`" (i + 1)) acc
       else if has i "\226\128\152" then scan (until "\226\128\153" (i + 3)) acc
+      else if has i "\226\128\156" then scan (until "\226\128\157" (i + 3)) acc
       else
         let
           val c = at i
@@ -101,8 +114,13 @@ fun tokens text =
         end
   in scan 0 [] end
 
-(* A `cheat` that does not follow a `#`, which makes it a record label. *)
-fun is_cheat previous (word, _, _) = word = "cheat" andalso not (String.isSuffix "#" previous)
+(* A `cheat` that is the tactic: neither a record selector, which follows a
+   `#`, nor a record label, which is followed by `=` inside braces or after a
+   comma. *)
+fun is_cheat previous rest (word, _, _) =
+  word = "cheat" andalso not (String.isSuffix "#" previous) andalso
+  not ((previous = "{" orelse previous = ",") andalso
+       (case rest of ("=", _, _) :: _ => true | _ => false))
 
 (* Whether the name `cheat` is bound in TOKENS: after `val`, `fun`, `fn`,
    `and`, `rec`, `as` or `of`, or in a pattern, brackets included, ahead of
@@ -122,7 +140,7 @@ fun binds_cheat tokens =
             andalso pattern rest
       | pattern [] = false
     fun go previous ((token as (word, _, _)) :: rest) =
-          (is_cheat previous token andalso (member previous binders orelse pattern rest)) orelse go word rest
+          (is_cheat previous rest token andalso (member previous binders orelse pattern rest)) orelse go word rest
       | go _ [] = false
   in go "" tokens end
 
@@ -133,7 +151,7 @@ fun holes text =
   let
     val toks = tokens text
     fun found previous ((token as (word, a, b)) :: rest) =
-          (if is_cheat previous token then [(a, b)] else []) @ found word rest
+          (if is_cheat previous rest token then [(a, b)] else []) @ found word rest
       | found _ [] = []
     val spans = found "" toks
   in

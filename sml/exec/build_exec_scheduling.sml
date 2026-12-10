@@ -1750,7 +1750,7 @@ fun report_probe_handles path =
   if not (!Base.show_probe_handles) then ()
   else List.app
     (fn line => if first_print line then HolbuildStatus.message_stdout (line ^ "\n") else ())
-    (Base.probe_handles (Base.read_text path))
+    (Base.probe_handle_block (Base.read_text path))
 
 (* A failure's log its batch event carried (log_inline) is in the local
    blob store already. *)
