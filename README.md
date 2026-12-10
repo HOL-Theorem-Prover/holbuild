@@ -462,7 +462,9 @@ Common global options:
 - `--prefetch-concurrency N`: how many remote cache entries a build copies into
   the local cache at once, ahead of the build workers. Defaults to 50 or twice
   the build's jobs, whichever is larger; also limits remote-cache existence
-  checks before batch export. Only used with a remote cache.
+  checks before batch export and concurrent reads when fetching published
+  theory value modules, which have a separate maximum of 16. Only used with a
+  remote cache.
 
 ### Offline builds
 
