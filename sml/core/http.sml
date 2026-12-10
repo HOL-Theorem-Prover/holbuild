@@ -3,6 +3,9 @@ struct
 
 
 exception Error of string
+exception PoolBusy
+
+datatype admission = WaitForSlot | NoWait
 
 datatype result = Response of int   (* HTTP status *)
                 | Failed of string  (* transport error *)
@@ -426,12 +429,14 @@ fun pump m =
       end
   end
 
-fun enter () =
+fun enter admission =
   with_pool_lock (fn () =>
     let
       fun wait () =
         if !in_flight < max_requests then in_flight := !in_flight + 1
-        else (ConditionVar.wait (pool_changed, pool_mutex); wait ())
+        else case admission of
+                 WaitForSlot => (ConditionVar.wait (pool_changed, pool_mutex); wait ())
+               | NoWait => raise PoolBusy
     in
       wait ()
     end)
@@ -513,7 +518,7 @@ fun with_file path mode f =
 (* Open the files after admission so waiting requests hold no descriptors. *)
 fun request_once {url, timeout, files} =
   (HolbuildOffline.require_online "send an HTTP request";
-   enter ();
+   enter WaitForSlot;
    (files (fn {output, set_options} =>
       let
         val handle_ as {easy, ...} = new_handle ()
@@ -690,9 +695,9 @@ fun run_streaming easy key pending on_data =
     end)
 
 (* Match curl command output and timeout semantics for coordinator requests. *)
-fun stream_once {url, headers, body, connect_timeout, max_time, on_data} =
+fun stream_once admission {url, headers, body, connect_timeout, max_time, on_data} =
   (HolbuildOffline.require_online "send an HTTP request";
-   enter ();
+   enter admission;
    (let
       val handle_ as {easy, errors, no_ca_directory} = new_handle ()
       val key = Foreign.Memory.malloc 0w1
@@ -737,8 +742,8 @@ fun stream_once {url, headers, body, connect_timeout, max_time, on_data} =
     before leave ())
    handle e => (leave (); raise e))
 
-fun stream args =
-  stream_once args
-  handle CaDirectoryNeeded => (clear_ca_directory := false; stream_once args)
+fun stream admission args =
+  stream_once admission args
+  handle CaDirectoryNeeded => (clear_ca_directory := false; stream_once admission args)
 
 end

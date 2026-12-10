@@ -320,6 +320,10 @@ class Handler(BaseHTTPRequestHandler):
             (state / f"{parts[3]}.events").write_text("".join(json.dumps(event) + "\n" for event in snapshot + [final]))
 
 
-server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+class Server(ThreadingHTTPServer):
+    request_queue_size = 128
+
+
+server = Server(("127.0.0.1", 0), Handler)
 pathlib.Path(sys.argv[1]).write_text(str(server.server_address[1]))
 server.serve_forever()

@@ -93,3 +93,15 @@ class CancelInterruptTest(unittest.TestCase):
 
 unittest.main(argv=[sys.argv[0]])
 PY
+
+if [[ -z ${HOLBUILD_TEST_LIBCURL:-} ]]; then
+  echo 'action key - - interrupt:ATheory' > "$state/cancel-busy.batch"
+  (
+    cd "${HOLBUILD_ROOT:-$SCRIPT_DIR/../../..}"
+    HOLBUILD_CANCEL_TEST_URL=$coordinator HOLBUILD_CANCEL_TEST_STATE=$state \
+      HOLBUILD_KEEP_BATCH_ON_INTERRUPT=0 \
+      timeout 25 "${HOLBUILD_POLY:-poly}" --script "$SCRIPT_DIR/cancel-busy.sml"
+  ) > "$tmpdir/busy.log" 2>&1 || { cat "$tmpdir/busy.log" >&2; exit 1; }
+  require_grep '^holbuild: cancelled remote batch cancel-busy$' "$tmpdir/busy.log"
+  require_grep '^POST /v1/batches/cancel-busy/cancel curl/' "$state/agents.log"
+fi
