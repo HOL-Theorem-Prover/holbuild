@@ -2672,15 +2672,14 @@ class Coordinator:
         if finished or cleared_room:
             self._wake_freed_room(host_id)
 
-    def _burst_demand(self, counts: QueueCounts, *, memory_blocked_warm: int = 0) -> int:
+    def _burst_demand(self, counts: QueueCounts, unavailable_warm: int, unavailable_burst: int) -> int:
         """Exclude unavailable capacity while keeping the burst slots for running ahead work."""
-        warm, burst = self.hosts.quarantined_workers(self.clock)
         demand = burst_demand(
-            counts, max(0, self.settings.warm_workers - warm - memory_blocked_warm),
+            counts, max(0, self.settings.warm_workers - unavailable_warm),
             self.settings.max_burst_workers, self.settings.run_slots,
         )
         ahead = counts.waiting_ahead_standard + counts.waiting_ahead_high
-        return min(self.settings.max_burst_workers, demand + burst) if demand > ahead else demand
+        return min(self.settings.max_burst_workers, demand + unavailable_burst) if demand > ahead else demand
 
     def report_phases(self, report: PhaseReport) -> None:
         """Take a worker's report of where its time went."""
@@ -3488,7 +3487,8 @@ class Coordinator:
             counts = await self._read_counts(conn, sql.COUNT_UNFINISHED)
         now = self.clock()
         self._forget_silent_hosts(now)
-        samples.append((now, self._burst_demand(counts)))
+        warm, burst = self.hosts.quarantined_workers(lambda: now)
+        samples.append((now, self._burst_demand(counts, warm, burst)))
         desired = self._held_burst_target(samples, now)
         hosts = [
             HostStatus(
@@ -3642,10 +3642,11 @@ class Coordinator:
                 counts = await self._read_counts(conn, sql.COUNT_ACTIVE)
             now = self.clock()
             self._forget_silent_hosts(now)
-            demand = self._burst_demand(counts)
+            warm, burst = self.hosts.quarantined_workers(lambda: now)
+            demand = self._burst_demand(counts, warm, burst)
             scale_cmd = self.settings.scale_cmd
-            blocked = self.hosts.memory_blocked_warm_workers(now) if scale_cmd is not None else 0
-            shadow_demand = self._burst_demand(counts, memory_blocked_warm=blocked) if blocked else demand
+            blocked = self.hosts.memory_blocked_warm_workers(now, self.claiming.keys()) if scale_cmd is not None else 0
+            shadow_demand = self._burst_demand(counts, warm + blocked, burst) if blocked else demand
             async with self.engine.begin() as conn:
                 await conn.execute(
                     sa.text("DELETE FROM burst_demand WHERE at < CAST(:now AS timestamptz) - make_interval(secs => :hold)"),

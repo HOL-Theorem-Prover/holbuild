@@ -197,11 +197,22 @@ async def test_shadow_counts_sustained_warm_memory_pressure_without_scaling(
     scaled.settings.lease_seconds = 120
     scaled.settings.scale_down_hold_s = 60
     caplog.set_level(logging.INFO, logger="uvicorn.scaling")
+    scale_cmd = scaled.settings.scale_cmd
+    scaled.settings.scale_cmd = None
     now = START
     scaled.clock = lambda: now
     warm = make_host_report("warm")
     short = replace(warm, mem_available=1_450_000_000, leases=1, memory_short=True)
     identity_only = HostReport(id=warm.id)
+    sampled = False
+
+    async def sample_before_disconnect() -> bool:
+        nonlocal sampled
+        if not sampled:
+            sampled = True
+            await scaled.scale()
+        return True
+
     app = app_module.create_app(scaled, scaled.settings)
     async with httpx.AsyncClient(transport=Settled(app, scaled), base_url="http://coordinator.test") as http:
         await submit(http, ["parent", "child"], [("child", "parent")])
@@ -209,6 +220,7 @@ async def test_shadow_counts_sustained_warm_memory_pressure_without_scaling(
         assert leased is not None
         token = leased["attempt_token"]
         await submit(http, ["ready-0", "ready-1"])
+        scaled.settings.scale_cmd = scale_cmd
         for second, host, candidate, blocked in (
             (0, short, 0, 0),
             (10, short, 0, 0),
@@ -223,7 +235,7 @@ async def test_shadow_counts_sustained_warm_memory_pressure_without_scaling(
             (110, short, 2, 2),
             (120, short, 2, 2),
             (130, short, 2, 1),
-            (131, short, 2, 2),
+            (131, short, 2, 1),
             (141, short, 3, 3),
             (171, identity_only, 3, 0),
             (202, warm, 0, 0),
@@ -245,13 +257,19 @@ async def test_shadow_counts_sustained_warm_memory_pressure_without_scaling(
                 response = await http.post("/v1/work/report", json=body.model_dump(), headers=WORKER)
                 assert response.status_code == 204
             caplog.clear()
-            await scaled.scale()
-            assert any(
-                f"would-target={candidate} target=0 candidate-demand={blocked} demand=0 blocked-warm={blocked} "
-                in message for message in caplog.messages
-            )
+            if second == 131:
+                assert await scaled.claim(
+                    ["standard"], "warm-1", host_id=warm.id, disconnected=sample_before_disconnect,
+                ) is None
+            else:
+                await scaled.scale()
+            ready = 2 if second < 141 else 3
+            assert [record.getMessage() for record in caplog.records if record.name == "uvicorn.scaling"] == [
+                f"would-target={candidate} target=0 candidate-demand={blocked} demand=0 "
+                f"blocked-warm={blocked} ready-standard={ready}"
+            ]
             status = await scaled.queue()
-            assert status.counts.ready_standard == (2 if second < 141 else 3)
+            assert status.counts.ready_standard == ready
             assert status.counts.running_standard == int(second < 141)
             assert status.desired_burst_workers == 0
     assert calls.read_text().split() == ["0"]
