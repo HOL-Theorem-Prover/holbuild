@@ -22,28 +22,30 @@ struct
                   | NONE => name)
       end
 
+  fun runtime_candidates executable =
+    let val prefix = OS.Path.dir (OS.Path.dir executable)
+    in [OS.Path.concat (prefix, "share/holbuild"), prefix] @
+       (case compile_datadir of SOME dir => [dir] | NONE => []) end
+
+  fun runtime_marker root = OS.Path.concat (root, "sml/holbuild_runtime.sml")
+
+  fun select_runtime_root executable =
+    let
+      fun has_runtime root = OS.FileSys.access (runtime_marker root, [OS.FileSys.A_READ])
+        handle OS.SysErr _ => false
+    in
+      case List.find has_runtime (runtime_candidates executable) of
+          SOME dir => OS.FileSys.fullPath dir
+        | NONE => compile_source_root
+    end handle OS.SysErr _ => compile_source_root
+
   (* Exported executables retain compile-time values; resolve data only when run. *)
   fun runtime_root () =
     case !resolved_root of
         SOME root => root
       | NONE =>
-        let
-          fun has_runtime root =
-            OS.FileSys.access (OS.Path.concat (root, "sml/holbuild_runtime.sml"),
-                               [OS.FileSys.A_READ])
-            handle OS.SysErr _ => false
-          val root =
-            (let val prefix = OS.Path.concat (OS.Path.dir (executable_path ()), "..")
-             in case List.find has_runtime
-                       ([OS.Path.concat (prefix, "share/holbuild"), prefix] @
-                        (case compile_datadir of SOME dir => [dir] | NONE => [])) of
-                    SOME dir => OS.FileSys.fullPath dir
-                  | NONE => compile_source_root
-             end handle OS.SysErr _ => compile_source_root)
-        in
-          resolved_root := SOME root;
-          root
-        end
+          let val root = select_runtime_root (executable_path ()) handle OS.SysErr _ => compile_source_root
+          in resolved_root := SOME root; root end
 end
 
 fun path_join (a, b) = OS.Path.concat(a, b);
