@@ -745,6 +745,12 @@ record=("$record_dir"/*)
 [[ ${#record[@]} -eq 1 ]]
 cp "${record[0]}" "$tmpdir/marked-original"
 
+mv "${record[0]}" "$tmpdir/marked-saved-record"
+mkfifo "${record[0]}"
+python_marked decline
+rm "${record[0]}"
+mv "$tmpdir/marked-saved-record" "${record[0]}"
+
 write_marked edit 'FAIL_TAC "marked edit"'
 python_marked accept
 check marked-edit 1 "${marked_options[@]}"

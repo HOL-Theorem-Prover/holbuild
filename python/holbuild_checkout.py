@@ -7,8 +7,10 @@ import os
 import re
 import shutil
 import stat
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
+from io import BufferedReader
 from pathlib import Path
 
 __all__ = ["CheckoutRecord", "validate_checkout"]
@@ -20,6 +22,16 @@ _FINGERPRINT = re.compile(r"[0-9a-f]{64}-[0-9a-f]{64}")
 
 class _Decline(ValueError):
     pass
+
+
+@contextmanager
+def _open_regular(path: Path) -> Generator[BufferedReader, None, None]:
+    with open(
+        path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)
+    ) as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise _Decline(f"not a regular file: {path}")
+        yield stream
 
 
 def _digest(items: Sequence[str]) -> str:
@@ -127,7 +139,7 @@ class _File:
         stamp = _Stamp.read(self.path, regular=True)
         if not self.racy and stamp == self.stamp:
             return True
-        with self.path.open("rb") as stream:
+        with _open_regular(self.path) as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         return digest == self.digest and stamp == _Stamp.read(self.path, regular=True)
 
@@ -243,7 +255,8 @@ class _Record:
 
     @classmethod
     def load(cls, path: Path) -> _Record:
-        header, *lines = os.fsdecode(path.read_bytes()).split("\n")
+        with _open_regular(path) as stream:
+            header, *lines = os.fsdecode(stream.read()).split("\n")
         if header != _FORMAT or lines[-2:] != ["E", ""]:
             raise _Decline("record format")
         single: dict[str, list[str]] = {}
