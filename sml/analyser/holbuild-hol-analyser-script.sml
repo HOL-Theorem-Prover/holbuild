@@ -61,17 +61,29 @@ use_root "sml/hash.sml";
 use_root "sml/proof_ir_types.sml";
 use_root "sml/proof_ir.sml";
 
-(* ProofStepPlan is an upstream extension under development.  Load the shared
-   adapter when the selected project HOL provides it, while retaining the old
-   planner for earlier HOL revisions. *)
-val have_shared_proof_step_plan =
-  ((Meta.loadPlan quiet_holsource_use "ProofStepPlan"; true)
-   handle _ => false);
+fun has_module name =
+  List.exists (fn loaded => loaded = name) (Meta.loaded ()) orelse
+  Option.isSome (Meta.findMod name);
+
+val have_tactic_leaf_source = has_module "TacticLeafSource";
+val have_shared_proof_step_plan = has_module "ProofStepPlan";
+fun check_module_requirement env_var name available =
+  case (OS.Process.getEnv env_var, available) of
+      (SOME "1", false) => raise Fail ("selected HOL does not provide " ^ name)
+    | (SOME "0", true) => raise Fail ("selected HOL provides " ^ name)
+    | _ => ();
+
+val _ = check_module_requirement "HOLBUILD_REQUIRE_TACTIC_LEAF_SOURCE"
+  "TacticLeafSource" have_tactic_leaf_source;
+val _ = check_module_requirement "HOLBUILD_REQUIRE_SHARED_PROOF_STEP_PLAN"
+  "ProofStepPlan" have_shared_proof_step_plan;
 val _ =
-  if OS.Process.getEnv "HOLBUILD_REQUIRE_SHARED_PROOF_STEP_PLAN" = SOME "1" andalso
-     not have_shared_proof_step_plan then
-    raise Fail "selected HOL does not provide ProofStepPlan"
+  if have_shared_proof_step_plan then Meta.loadPlan quiet_holsource_use "ProofStepPlan"
   else ();
+val _ =
+  if have_tactic_leaf_source then Meta.loadPlan quiet_holsource_use "TacticLeafSource"
+  else ();
+
 (* As with the tactic ABI boundary, inspect the installed signature rather
    than ordering revisions or emitting errors from an ill-typed probe.  Strip
    whitespace so harmless signature formatting changes do not affect selection.
@@ -92,6 +104,8 @@ val _ =
     (use_src (if parser_has_token_spans () then
                 "tactic_parse_adapter_token_spans.sml"
               else "tactic_parse_adapter_legacy.sml");
+     use_src (if have_tactic_leaf_source then "tactic_leaf_program_upstream.sml"
+              else "tactic_leaf_program_local.sml");
      use_src "proof_step_plan_adapter_shared.sml")
   else
     use_src "proof_step_plan_adapter_legacy.sml";

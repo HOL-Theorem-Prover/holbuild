@@ -98,6 +98,8 @@ jobs:
         env:
           TMPDIR: ${{ runner.temp }}
           HOLBUILD_TEST_JOBS: ${{ inputs.test-jobs || '4' }}
+          HOLBUILD_TEST_REQUIRE_SHARED_PROOF_STEP_PLAN: '1'
+          HOLBUILD_TEST_REQUIRE_TACTIC_LEAF_SOURCE: '0'
         run: make HOLDIR="$HOLDIR" test
 
   legacy-tactics:
@@ -157,9 +159,11 @@ jobs:
           TMPDIR: ${{ runner.temp }}
           HOLBUILD_TEST_JOBS: ${{ inputs.test-jobs || '4' }}
           HOLBUILD_TEST_HOL_REV: ${{ steps.legacy-hol4-pin.outputs.hol4-ref }}
+          HOLBUILD_TEST_REQUIRE_SHARED_PROOF_STEP_PLAN: '0'
+          HOLBUILD_TEST_REQUIRE_TACTIC_LEAF_SOURCE: '0'
         run: >-
           make HOLDIR="$HOLDIR" test
-          TESTS="proof-attributes tactic-parse-compatibility proof-step-runtime-semantics proof-ir-branch-composition-behavior failed-goal-printer failed-prefix-structural-edit checkpoint-recovery recovered-theorem-blocks termination-diagnostics smt-tactic-timeout metis-tactic-timeout"
+          TESTS="proof-attributes tactic-parse-compatibility tactic-leaf-compatibility proof-step-runtime-semantics proof-ir-branch-composition-behavior failed-goal-printer failed-prefix-structural-edit checkpoint-recovery recovered-theorem-blocks termination-diagnostics smt-tactic-timeout metis-tactic-timeout"
 
   theory-modules:
     runs-on: ubuntu-latest
@@ -200,12 +204,15 @@ jobs:
           HOLBUILD_TEST_REQUIRE_THEORY_MODULES: '1'
           HOLBUILD_TEST_REQUIRE_MODULE_HEAPS: '1'
           HOLBUILD_TEST_REQUIRE_STAGED_TERMINATION: '1'
+          HOLBUILD_TEST_REQUIRE_SHARED_PROOF_STEP_PLAN: '1'
+          HOLBUILD_TEST_REQUIRE_TACTIC_LEAF_SOURCE: '1'
         run: >-
           tests/run.sh theory-modules basic-theory checkpoint-extra-inputs termination-diagnostics
           checkpoint-recovery exec-action exec-action-share-heaps exec-action-share-heaps-forged exec-action-last-host-record exec-action-answer-before-upload
           deps-heap-modules
           preload-large-theory-sharing source-load-timing pipeline-suspend-groups local-proof-steps check-promote-modules theory-module-refusal
           check-only theory-module-headers exec-action-light-hydrate hol-artifact-layout failed-goal-printer
+          tactic-leaf-compatibility new-ir-hol-run-differential
 
       - name: Save theory-module HOL toolchain cache
         if: steps.module-hol-toolchain-cache.outputs.cache-hit != 'true'
