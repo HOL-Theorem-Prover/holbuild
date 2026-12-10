@@ -4,6 +4,7 @@ import asyncio
 from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 
 import httpx
 import pytest
@@ -14,8 +15,8 @@ from remote_exec.coordinator import Claim, ClaimCtx, ClaimWaiter, Coordinator, R
 from remote_exec.coordinator.hosts import HostReport
 from remote_exec.formats import parse_batch
 from helpers import (
-    FakeCache, ac_key, backdate_leases, batch_text, claim_named, complete, complete_built, input_key, result,
-    submit, wait_until,
+    FakeCache, ac_key, backdate_leases, batch_text, claim, claim_named, complete, complete_built, input_key,
+    make_host_report, result, submit, submit_as, wait_until,
 )
 
 
@@ -214,6 +215,120 @@ async def test_ahead_changes_retry_only_capable_inflight_claims(
         await asyncio.wait_for(wait_until(lambda: len(coordinator.claim_waiters) == 1), 2)
         assert attempts == (2 if ahead else 1)
         assert coordinator.made_ready == 0
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+
+
+async def test_idle_check_parks_without_checkout_or_foreign_hold_deadline(
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tiers = ["standard"]
+    home = make_host_report("home")
+    await submit_as(http, "seed", "repeat")
+    source = await claim(http, worker="seeder", host=asdict(home))
+    assert source is not None
+    assert (await complete(http, source["attempt_token"], result(
+        "seed", "failed", "proof", publication="pending",
+    ))).is_success
+    coordinator.report_worker("home", "home-check", tiers, kind="check", host_workers=16)
+    coordinator.report_host(make_host_report("away"))
+    coordinator.report_worker("away", "away-check", tiers, kind="check", host_workers=16)
+    await submit_as(http, "edit", "repeat")
+    await submit(http, ["build"], probe="false")
+    foreign, = coordinator.holds.checks.values()
+    assert coordinator.check_routes[foreign.key].hosts == frozenset({"home"})
+    coordinator.settings.claim_ranking_seconds = 3600
+    ranking = await coordinator._current_ranking(tuple(tiers))
+    heap = ranking.heap.copy()
+    checkouts = 0
+
+    def checked_out(*_args: object) -> None:
+        nonlocal checkouts
+        checkouts += 1
+
+    attempt = coordinator._claim
+    attempts: list[tuple[Claim | None, float | None]] = []
+
+    async def claim_during_wakes(tiers: list[str], ctx: ClaimCtx, *args: object) -> tuple[Claim | None, float | None]:
+        value = await attempt(tiers, ctx, *args)
+        if not attempts:
+            coordinator._wake_claim("standard")
+            coordinator._wake_check(foreign)
+        attempts.append(value)
+        return value
+
+    monkeypatch.setattr(coordinator, "_claim", claim_during_wakes)
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
+    sa.event.listen(coordinator.engine.sync_engine, "checkout", checked_out)
+    waiting = asyncio.create_task(coordinator.claim(tiers, "away-check", 30, host_id="away", kind="check"))
+    try:
+        await wait_until(lambda: bool(coordinator.claim_waiters), 2)
+        assert checkouts == 0
+        assert attempts == [(None, None)]
+        assert ranking.heap == heap
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        sa.event.remove(coordinator.engine.sync_engine, "checkout", checked_out)
+
+
+@pytest.mark.parametrize("release", ["ready", "room", "during-read", "replica"])
+async def test_check_claim_wakes_for_its_saver(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+    monkeypatch: pytest.MonkeyPatch, release: str,
+) -> None:
+    home = make_host_report("home")
+    tiers = ["standard"]
+    await submit_as(http, "seed", "repeat")
+    source = await claim(http, worker="seeder", host=asdict(home))
+    assert source is not None
+    cache.keys.add(ac_key("seed"))
+    assert (await complete(http, source["attempt_token"], result(
+        "seed", "built", checkpoint_target="true",
+    ))).is_success
+    coordinator.report_worker("home", "check", tiers, kind="check", host_workers=1)
+    if release == "room":
+        await submit_as(http, "edit", "repeat")
+        route, = coordinator.check_routes.values()
+        assert route.unavailable == "target_full"
+    else:
+        coordinator.report_worker("home", "seeder", tiers, idle=True)
+
+    ranked, resume = asyncio.Event(), asyncio.Event()
+    current_ranking = coordinator._current_ranking
+
+    async def pause_first_read(tiers: tuple[str, ...], *, after: float = 0) -> Ranking:
+        ranking = await current_ranking(tiers, after=after)
+        if not ranked.is_set():
+            assert not ranking.heap
+            ranked.set()
+            await resume.wait()
+        return ranking
+
+    if release == "during-read":
+        coordinator.settings.claim_ranking_seconds = 0
+        monkeypatch.setattr(coordinator, "_current_ranking", pause_first_read)
+    if release == "replica":
+        coordinator.settings.claim_ranking_seconds = 0.05
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 0.05 if release == "replica" else 60)
+    waiting = asyncio.create_task(coordinator.claim(tiers, "check", 30, host_id="home", kind="check"))
+    try:
+        if release == "during-read":
+            await asyncio.wait_for(ranked.wait(), 2)
+        else:
+            await wait_until(lambda: bool(coordinator.claim_waiters), 2)
+        if release == "room":
+            coordinator.report_worker("home", "seeder", tiers, idle=True)
+        elif release == "replica":
+            peer = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+            await peer.submit(parse_batch(batch_text(["edit"], theories={"edit": "repeat"})), "default")
+            await peer.released()
+        else:
+            await submit_as(http, "edit", "repeat")
+        resume.set()
+        leased = await asyncio.wait_for(waiting, 2)
+        assert leased is not None and leased.theory == "pkg:repeat" and leased.last_host
     finally:
         waiting.cancel()
         await asyncio.gather(waiting, return_exceptions=True)

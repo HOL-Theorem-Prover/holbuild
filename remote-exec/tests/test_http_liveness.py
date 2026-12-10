@@ -7,25 +7,44 @@ import sys
 import time
 from collections import defaultdict
 from contextlib import AsyncExitStack
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
+import pytest
 import sqlalchemy as sa
 import uvicorn
+from pydantic import TypeAdapter
 
+from remote_exec import coordinator as coordinator_module
 from remote_exec.app import ReportRequest, create_app
 from remote_exec.coordinator import Coordinator
-from helpers import CLIENT, WORKER, FakeCache, ac_key, input_key, make_settings, post_claim, result, submit, submit_as
+from helpers import (
+    CLIENT, WORKER, FakeCache, ac_key, complete, input_key, make_settings, post_claim, result, submit, submit_as,
+)
 
 
-async def test_400_claimers_keep_http_live(coordinator: Coordinator) -> None:
+CHECK_HOSTS = 20
+CHECKS_PER_HOST = 8
+CHECK_RECHECK_SECONDS = 0.5
+
+
+@dataclass(frozen=True)
+class CheckLoad:
+    waiters: int
+    checkouts: int
+    held: bool
+
+
+@pytest.mark.parametrize("check_workers", [False, True], ids=["400-ordinary", "160-check"])
+async def test_claimers_keep_http_live(coordinator: Coordinator, check_workers: bool) -> None:
     # A timeout on the server loop cannot interrupt a non-yielding completed-task retry.
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("REMOTE_EXEC_", "HOLBUILD_REMOTE_CACHE_"))}
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
     process = await asyncio.create_subprocess_exec(
         sys.executable, str(Path(__file__).resolve()),
-        coordinator.engine.url.render_as_string(hide_password=False), env=env,
+        coordinator.engine.url.render_as_string(hide_password=False), str(int(check_workers)), env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
     )
     communicating = None
@@ -38,16 +57,17 @@ async def test_400_claimers_keep_http_live(coordinator: Coordinator) -> None:
             assert address.startswith("http://127.0.0.1:"), address
             limits = httpx.Limits(max_connections=490, max_keepalive_connections=490)
             async with httpx.AsyncClient(base_url=address, limits=limits, timeout=4, trust_env=False) as http:
-                await herd(http)
+                await (check_worker_herd if check_workers else herd)(http)
     finally:
         if process.returncode is None:
             process.kill()
         output, _ = await communicating if communicating else await process.communicate()
         print(output.decode(), end="")
-    assert b"400 HTTP waiters" in output and b"completed stale ranking installed" in output, output.decode()
+    if not check_workers:
+        assert b"400 HTTP waiters" in output and b"completed stale ranking installed" in output, output.decode()
 
 
-async def serve(url: str) -> None:
+async def serve(url: str, *, check_workers: bool) -> None:
     """Serve the normal coordinator pool independently of the HTTP load generator."""
     settings = make_settings(url, cache_url="http://cache.test")
     coordinator = Coordinator.from_settings(settings)
@@ -66,6 +86,22 @@ async def serve(url: str) -> None:
         ))
     app = create_app(coordinator, settings)
     full_host_waits: list[asyncio.Future] = []
+
+    if check_workers:
+        coordinator_module.CLAIM_RECHECK_SECONDS = CHECK_RECHECK_SECONDS
+        checkouts = 0
+
+        @sa.event.listens_for(coordinator.engine.sync_engine, "checkout")
+        def checked_out(*_args: object) -> None:
+            nonlocal checkouts
+            checkouts += 1
+
+        @app.get("/_test/check-load")
+        async def check_load() -> CheckLoad:
+            return CheckLoad(
+                sum(w.kind == "check" for w in coordinator.claim_waiters), checkouts,
+                any(route.hosts == frozenset({"foreign-saver"}) for route in coordinator.check_routes.values()),
+            )
 
     async def parked_base_wakes() -> list[asyncio.Future]:
         while True:
@@ -123,6 +159,82 @@ async def serve(url: str) -> None:
 
 def host_report(host: str) -> dict:
     return {"id": host, "mem_available": 18 << 30, "memory_short": False, "disk_free": 100 << 30}
+
+
+async def check_worker_herd(http: httpx.AsyncClient) -> None:
+    """Keep parked checkers across shared ranking rechecks and ordinary releases."""
+    for host in ("foreign-saver", "checks-0"):
+        await submit_as(http, f"seed-{host}", f"repeat-{host}")
+        source = await post_claim(http, {"tier": "standard", "worker": f"seeder-{host}", "host": host_report(host)})
+        assert source.status_code == 200 and source.json()["theory"] == f"pkg:repeat-{host}", source.text
+        response = await complete(http, source.json()["attempt_token"], result(
+            f"seed-{host}", "failed", "proof", publication="pending",
+        ))
+        assert response.status_code == 200, response.text
+    response = await http.post("/v1/work/report", headers=WORKER, json={
+        "tier": "standard", "worker": "foreign-check", "kind": "check",
+        "host_workers": 32, "host": host_report("foreign-saver"),
+    })
+    assert response.status_code == 204, response.text
+    await submit_as(http, "foreign-repeat", "repeat-foreign-saver")
+
+    read = TypeAdapter(CheckLoad)
+
+    async def load() -> CheckLoad:
+        response = await http.get("/_test/check-load")
+        assert response.status_code == 200, response.text
+        return read.validate_json(response.content)
+
+    async def check_worker(host: int, slot: int) -> httpx.Response:
+        response = await post_claim(http, {
+            "tier": "high", "also_claim": ["standard"], "kind": "check", "wait_s": 20,
+            "worker": f"check-{host}-{slot}", "host": host_report(f"checks-{host}"), "host_workers": 32,
+        }, timeout=25)
+        assert response.status_code == 200, response.text
+        return response
+
+    async with asyncio.TaskGroup() as group:
+        before = await load()
+        workers = [
+            group.create_task(check_worker(host, slot))
+            for host in range(CHECK_HOSTS) for slot in range(CHECKS_PER_HOST)
+        ]
+        async with asyncio.timeout(10):
+            while (parked := await load()).waiters != len(workers):
+                await asyncio.sleep(0.01)
+            assert parked.checkouts - before.checkouts < 80
+            assert parked.held
+            started = time.monotonic()
+            probe_max = 0.0
+            for i in range(12):
+                name = f"ordinary-{i}"
+                await submit(http, [name], probe="false")
+                response = await post_claim(http, {"tier": "standard", "worker": "ordinary", "wait_s": 1})
+                assert response.status_code == 200 and response.json()["theory"] == f"pkg:{name}", response.text
+                assert (await http.put(f"/_test/cache/{ac_key(name)}")).is_success
+                at = time.monotonic()
+                response = await complete(http, response.json()["attempt_token"], result(name, "built"))
+                probe_max = max(probe_max, time.monotonic() - at)
+                assert response.status_code == 200, response.text
+                at = time.monotonic()
+                response = await http.get("/v1/queue", headers=CLIENT)
+                probe_max = max(probe_max, time.monotonic() - at)
+                assert response.status_code == 200, response.text
+                await asyncio.sleep(CHECK_RECHECK_SECONDS / 5)
+            assert time.monotonic() - started > 2 * CHECK_RECHECK_SECONDS
+            loaded = await load()
+            assert loaded.held
+            assert loaded.checkouts - parked.checkouts < 180
+            assert probe_max < 2, f"queue or completion took {probe_max:.3f}s"
+            target = await submit_as(http, "local-repeat", "repeat-checks-0")
+            done, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_COMPLETED, timeout=2)
+            assert len(done) == 1 and done <= set(workers[:CHECKS_PER_HOST])
+            leased = next(iter(done)).result().json()
+            assert leased["batch_id"] == str(target) and leased["last_host"]
+        for task in workers:
+            task.cancel()
+    print(f"check workers: {len(workers)} parked, initial pool checkouts={parked.checkouts - before.checkouts}, "
+          f"under load={loaded.checkouts - parked.checkouts}, max probe={probe_max:.3f}s", flush=True)
 
 
 async def herd(http: httpx.AsyncClient) -> None:
@@ -291,4 +403,4 @@ async def herd(http: httpx.AsyncClient) -> None:
 
 if __name__ == "__main__":
     uvicorn.Config("remote_exec.app:app").setup_event_loop()
-    asyncio.run(serve(sys.argv[1]))
+    asyncio.run(serve(sys.argv[1], check_workers=sys.argv[2] == "1"))
