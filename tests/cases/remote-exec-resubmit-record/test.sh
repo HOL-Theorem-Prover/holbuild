@@ -66,6 +66,7 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
   fi
   [[ \$status -eq 0 ]] || exit 1
 done
+echo "batch ran" >> "$request_log"
 SH
 chmod +x "$tmpdir/run-batch"
 start_stub_coordinator "$state" "$tmpdir/run-batch"
@@ -154,7 +155,19 @@ resubmit memory submitted
 batches_before=$(ls "$state"/*.batch | wc -l)
 write_b 2u
 requests_before=$(wc -l < "$state/requests.log")
+connections_before=$(wc -l < "$state/connections.log")
 HOLBUILD_TIMING_LOG="$tmpdir/fast.timing" check fast 0
+# The submission and its events reuse the coordinator connection opened
+# while the action's files uploaded.
+tail -n +$((connections_before + 1)) "$state/connections.log" | awk '
+  { port[NR] = $1; request[NR] = $2 " " $3 }
+  END { exit !(NR == 3 && request[1] == "GET /v1/batches" && request[2] ~ /^POST \/v1\/batches\?/ &&
+               request[3] ~ /^GET \/v1\/batches\/[^\/]+\/events$/ && port[1] == port[2] && port[2] == port[3]) }' ||
+  { echo "the fast path's coordinator requests did not share one connection:" >&2
+    tail -n +$((connections_before + 1)) "$state/connections.log" >&2; exit 1; }
+# The changed outputs download once, while the logs restore.
+[[ $(awk '/^batch ran$/ { gets = 0 } /^GET \/ac\// { gets++ } END { print gets }' "$request_log") -eq 1 ]] ||
+  { echo "the passed action's outputs were not looked up once:" >&2; cat "$request_log" >&2; exit 1; }
 require_submit_probes "$state/requests.log" "$requests_before" true
 resubmit fast submitted
 ! grep -q "name=action_spec.export" "$tmpdir/fast.timing" || { echo "the full path exported" >&2; exit 1; }

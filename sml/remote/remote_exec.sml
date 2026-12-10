@@ -266,6 +266,20 @@ fun submit_with_query wait_unreachable url params maxheap checkout probe batch_t
     outcome
   end
 
+(* Opens libcurl's connection to the coordinator ahead of a submission, which
+   then skips the connection and TLS setup: the coordinator answers a GET of
+   /v1/batches with 405 at once.  Does nothing when the curl command sends the
+   requests or every connection is busy. *)
+fun warm url =
+  if HolbuildOffline.enabled () then ()
+  else
+    case libcurl_headers () of
+        SOME headers =>
+          (ignore (libcurl_response HolbuildHttp.NoWait headers
+                     {url = endpoint url "/v1/batches", body = NONE, max_time = SOME connect_timeout_seconds})
+           handle HolbuildHttp.PoolBusy => ())
+      | NONE => ()
+
 fun submit wait_unreachable url maxheap batch_text =
   submit_with_query wait_unreachable url [] maxheap NONE NONE batch_text
 
