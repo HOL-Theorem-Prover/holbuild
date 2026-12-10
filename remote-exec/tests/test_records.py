@@ -189,12 +189,21 @@ async def test_export_check_seed_survives_an_in_flight_check_retry(
     }
 
 
-@pytest.mark.parametrize("age", (timedelta(0), timedelta(minutes=45)), ids=["covered", "older"])
+@pytest.mark.parametrize(
+    ("gap", "covered"),
+    [
+        (timedelta(0), False),
+        (timedelta(seconds=30), True),
+        (timedelta(minutes=30), True),
+        (timedelta(minutes=30, microseconds=1), False),
+    ],
+)
 async def test_peer_finished_check_supplies_later_coverage_and_export_seed(
     http: httpx.AsyncClient,
     coordinator: Coordinator,
     cache: FakeCache,
-    age: timedelta,
+    gap: timedelta,
+    covered: bool,
 ) -> None:
     original = batch_text(["save"], theories={"save": "theory"})
     await submit_text(http, original, params={"probe": "false"}, checkout=CHECKOUT)
@@ -204,28 +213,30 @@ async def test_peer_finished_check_supplies_later_coverage_and_export_seed(
     assert (await complete(http, saver, result("save", "built", checkpoint_target="true"))).is_success
     assert (await http.get(f"/v1/batches/{peer}", headers=CLIENT)).json()["state"] == "done"
 
-    async with coordinator.engine.begin() as conn:
-        await conn.execute(
-            sa.text(
-                "UPDATE batches SET created_at = created_at - CAST(:age AS interval), ended_at = ended_at - CAST(:age AS interval) WHERE id = :id"
-            ),
-            {"age": age, "id": peer},
-        )
-        await conn.execute(
-            sa.text("UPDATE action_events SET at = at - CAST(:age AS interval) WHERE batch_id = :id"),
-            {"age": age, "id": peer},
-        )
-
     since = datetime.now(UTC)
     await submit_text(http, batch_text(["repeat"], theories={"repeat": "theory"}), checkout=CHECKOUT)
     leased = (await claim_on(http, "home"))["attempt_token"]
     await complete_built(http, cache, leased, "repeat")
+    peer_at = (await attempts(coordinator))[UUID(leased)].leased_at - gap
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(
+            sa.text(
+                "UPDATE batches SET created_at = CAST(:at AS timestamptz) - interval '1 second', "
+                "ended_at = :at WHERE id = :id"
+            ),
+            {"at": peer_at, "id": peer},
+        )
+        await conn.execute(
+            sa.text("UPDATE action_events SET at = :at WHERE batch_id = :id AND kind = 'finished_by_peer'"),
+            {"at": peer_at, "id": peer},
+        )
+
     data = await summary(http, since)
     assert data.is_success, data.text
     report = data.json()
-    assert report["rechecks"] == report["hits"] == int(not age)
+    assert report["rechecks"] == report["hits"] == int(covered)
     rows = await export(coordinator, since)
-    assert [row.batch_id for row in rows if row.type == "check_seed"] == [peer]
+    assert [row.batch_id for row in rows if row.type == "check_seed"] == ([peer] if gap else [])
     assert next(row for row in rows if row.type == "saving_seed").attempt_token == UUID(saver)
 
 
@@ -1429,11 +1440,13 @@ async def retime_grants(
 
 
 @pytest.mark.parametrize("occupied_mib", (5120, 8192))
+@pytest.mark.parametrize("occupied_at", (-40, -34))
 async def test_memory_shadow_replays_the_same_slots_across_windows(
     http: httpx.AsyncClient,
     coordinator: Coordinator,
     cache: FakeCache,
     occupied_mib: int,
+    occupied_at: int,
 ) -> None:
     coordinator.settings.locality = False
     await submit_text(http, batch_text(["first"], theories={"first": "check"}))
@@ -1449,15 +1462,16 @@ async def test_memory_shadow_replays_the_same_slots_across_windows(
         await submit_text(http, batch_text([name], theories={name: "check"}))
         available = (occupied_mib << 20) if name == "occupied" else 8 * GIB
         assert await claim(http, worker=f"w{i}", host={"id": "home", "mem_available": available}) is not None
-    await retime_grants(coordinator, since, {"first": -70, "occupied": -40, "before": -5, "after": 5})
+    await retime_grants(coordinator, since, {"first": -70, "occupied": occupied_at, "before": -5, "after": 5})
     counts = (await summary(http, since)).json()
     broad = (await summary(http, since - timedelta(seconds=41))).json()
     refused = int(occupied_mib == 5120)
+    passed = int(occupied_at == -34 and not refused)
     assert counts["checks"] == 1
     assert counts["memory"]["16"] == {
-        "passed": 0,
+        "passed": passed,
         "under_floor": 0,
-        "starting_charges": 1,
+        "starting_charges": 1 - passed,
         "no_evidence": 0,
     }
     assert broad["memory"]["16"] == {
@@ -1475,6 +1489,7 @@ async def test_memory_shadow_replays_the_same_slots_across_windows(
         (8192, 10, 10, "starting_charges"),
         (9216, 10, 10, "passed"),
         (8192, 10, 30, "passed"),
+        (9216, 30, None, "passed"),
         (9216, 31, None, "no_evidence"),
         (9216, 75, None, "no_evidence"),
     ],

@@ -1409,6 +1409,11 @@ either order. An older coordinator refuses a batch with `inline` lines, and
 holbuild sends the batch again without them, once; it ignores a result's
 `log-inline`, and an older worker ignores a claim's `inline`.
 
+Migration `0020` builds indexes for the check summary concurrently. Apply it
+before serving summary requests with the new coordinator. To run the migration
+command from an older image, first run `alembic downgrade 0019` with the new
+image. The downgrade removes only the summary indexes.
+
 ## Local test fleet
 
 `local-fleet` runs a command against a private fleet built from one holbuild

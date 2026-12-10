@@ -790,6 +790,16 @@ async def seed_observation_week(engine: AsyncEngine, until: datetime) -> None:
             "WHERE b.check_mark IS NULL OR mod(extract(epoch from b.created_at)::int, 8) <> 2"
         ), {"start": start})
         await conn.execute(sa.text(
+            "UPDATE attempts SET prior_saver = 'host0' WHERE leased_at BETWEEN :lower AND :upper"
+        ), {"lower": until - timedelta(minutes=80), "upper": until - timedelta(minutes=55)})
+        await conn.execute(sa.text(
+            "UPDATE attempts SET host_workers = NULL WHERE host = 'host0' AND leased_at >= :lower"
+        ), {"lower": until - timedelta(days=1)})
+        await conn.execute(sa.text(
+            "UPDATE attempts SET kind = 'check', resume_kind = 'context' "
+            "WHERE leased_at >= :lower AND mod(extract(epoch from leased_at)::int, 8) = 4"
+        ), {"lower": until - timedelta(hours=1)})
+        await conn.execute(sa.text(
             "INSERT INTO leases (attempt_token, batch_id, input_key, worker, expires_at) "
             "SELECT attempt_token, batch_id, action_key, worker, leased_at + interval '1 minute' "
             "FROM attempts WHERE leased_at >= :recent AND mod(extract(epoch from leased_at)::int, 4) = 0"
@@ -846,6 +856,13 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
     live_room = r.live_room_leases()
     recent_room = r.recent_room_attempts(until - timedelta(seconds=122), timedelta(seconds=62))
     check_hosts = r.recent_check_hosts(until - timedelta(seconds=120))
+    summary_budgets = [
+        (summary.totals(since, until), 20_000),
+        (summary.judged_checks(since, until), 120_000),
+        (summary.memory_grants(since, until), 100_000),
+        (summary.room_counts(since, until), 10_000),
+        (summary.resume_counts(since, until), 10_000),
+    ]
     statements = [
         r.lease_action(batch, grant.key, grant.worker, ahead=False),
         r.grant_statement(grant, 60),
@@ -864,9 +881,6 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
         live_room, recent_room, check_hosts, r.expired_spans(sa.literal(since)),
         export.saving_seed_page(since, until), export.check_seed_page(since, until),
         export.peer_checks(until, lower=since - export.CHECK_WINDOW),
-        summary.totals(since, until), summary.judged_checks(since, until),
-        summary.host_observations(until), summary.memory_grants(until),
-        summary.room_counts(since, until), summary.resume_counts(since, until),
     ]
     async with observations.begin() as conn:
         await conn.execute(r.store_batch(
@@ -902,6 +916,10 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
             elif statement is check_hosts:
                 assert result.plan.actual_rows == 1
                 assert result.plan.rows_handled() <= 1_000
+        for statement, budget in summary_budgets:
+            result = await explain(conn, statement, {}, buffers=True)
+            rows = round(result.plan.rows_handled())
+            assert 0 < rows <= budget, f"{rows} rows handled, budget {budget}"
         assert await conn.scalar(
             sa.select(r.attempts.c.ready_at).where(r.attempt_token == token)
         ) == until
@@ -914,6 +932,7 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
     memory = report.memory[32]
     assert report.checks == 1801
     assert report.satisfied_by_peer == 450
+    assert report.resume_kinds == {"context": 450}
     assert (
         memory.passed + memory.under_floor + memory.starting_charges + memory.no_evidence
         == report.checks - report.satisfied_by_peer
