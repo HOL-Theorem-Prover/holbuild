@@ -144,16 +144,19 @@ fun declared previous =
   member previous ["type", "withtype", "eqtype", "datatype", "abstype", "exception", "and", "|", ")"] orelse
   String.isPrefix "'" previous
 
-(* A `cheat` that is the tactic: neither a record selector, which follows a
-   `#`, nor one after `op`, nor a record label, which after `{` or a comma is followed by `=`, or
-   by `:` in a record type. *)
-fun is_cheat previous record rest (word, _, _) =
-  word = "cheat" andalso not (String.isSuffix "#" previous) andalso previous <> "op" andalso
-  not (case record of
-           SOME typed =>
-             (previous = "{" orelse previous = ",") andalso
-             (case rest of (next, _, _) :: _ => next = "=" orelse (typed andalso next = ":") | [] => false)
-         | NONE => false)
+(* Whether a token after PREVIOUS, with the brackets STACK open, is in a type:
+   after `:`, `->` or `*`, or inside a bracket of one. *)
+fun in_type stack previous =
+  member previous [":", "->", "*"] orelse (case stack of (_, typed) :: _ => typed | [] => false)
+
+(* A `cheat` that is the tactic: neither in a type, nor a record selector,
+   which follows a `#`, nor one after `op`, nor a record label, which after
+   `{` or a comma is followed by `=`. *)
+fun is_cheat stack previous rest (word, _, _) =
+  word = "cheat" andalso not (in_type stack previous) andalso not (String.isSuffix "#" previous) andalso previous <> "op" andalso
+  not (case (stack, rest) of
+           (("{", _) :: _, ("=", _, _) :: _) => previous = "{" orelse previous = ","
+         | _ => false)
 
 (* The brackets open around a token, each with whether it stands in a type
    (after `:`, `->` or `*`, in a type declaration, or inside one): STACK
@@ -161,13 +164,9 @@ fun is_cheat previous record rest (word, _, _) =
    PREVIOUS. *)
 fun brackets stack previous decl word =
   if word = "(" orelse word = "[" orelse word = "{" then
-    (word, member previous [":", "->", "*"] orelse decl orelse
-           (case stack of (_, typed) :: _ => typed | [] => false)) :: stack
+    (word, decl orelse in_type stack previous) :: stack
   else if word = ")" orelse word = "]" orelse word = "}" then (case stack of _ :: rest => rest | [] => [])
   else stack
-
-fun record (("{", typed) :: _) = SOME typed
-  | record _ = NONE
 
 (* Whether the name `cheat` is bound in TOKENS: an occurrence of it is a
    binder when, going back over what a pattern is made of (names, brackets,
@@ -192,7 +191,7 @@ fun binds_cheat tokens =
            pattern_start (i - 1))
        end)
     fun go i stack previous decl ((token as (word, _, _)) :: rest) =
-          (is_cheat previous (record stack) rest token andalso (if decl then declared previous else pattern_start (i - 1))) orelse
+          (is_cheat stack previous rest token andalso (if decl then declared previous else pattern_start (i - 1))) orelse
           go (i + 1) (brackets stack previous decl word) word (type_head decl word) rest
       | go _ _ _ _ [] = false
   in go 0 [] "" false tokens end
@@ -204,7 +203,7 @@ fun holes text =
   let
     val toks = tokens text
     fun found stack previous decl ((token as (word, a, b)) :: rest) =
-          (if is_cheat previous (record stack) rest token then [(a, b)] else []) @
+          (if is_cheat stack previous rest token then [(a, b)] else []) @
           found (brackets stack previous decl word) word (type_head decl word) rest
       | found _ _ _ [] = []
     val spans = found [] "" false toks
@@ -331,8 +330,8 @@ fun record config (point : point) save =
   end
 
 fun end_run e =
-  (HolbuildBoundedOutput.text
-     (TextIO.stdErr, "holbuild: could not record a probe point: " ^ General.exnMessage e ^ "\n");
+  ((HolbuildBoundedOutput.text
+      (TextIO.stdErr, "holbuild: could not record a probe point: " ^ General.exnMessage e ^ "\n") handle _ => ());
    OS.Process.exit OS.Process.failure)
 
 (* Reports POINT.  SAVE, when given, saves the state at the path it is

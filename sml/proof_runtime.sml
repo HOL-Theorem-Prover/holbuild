@@ -2222,9 +2222,16 @@ fun run_built_steps resume_after_path display_index steps =
           val close_display = d + HolbuildProofIr.display_line_count proof_step - 1
           val entering_from_resume = not (!resume_reached_ref)
           val selected_count = if entering_from_resume then 1
-            else (step_failure_reported_ref := false;
+            else
+              let
+                val old_path = !current_path_ref
+                val _ = current_path_ref := path
+                val _ = step_failure_reported_ref := false
+                val count =
                   push_select_focus label (HolbuildProofIr.step_start proof_step) (HolbuildProofIr.step_end proof_step) selector
-                  handle e => ((if !step_failure_reported_ref then () else probe_structural_failure path proof_step); raise e))
+                  handle e => ((if !step_failure_reported_ref then () else probe_structural_failure path proof_step);
+                               current_path_ref := old_path; raise e)
+              in current_path_ref := old_path; count end
           val result = ((if selected_count = 0 then () else run_list (d + 1) (path @ [HolbuildProofIr.PathSelect]) 0 body); NONE) handle e => SOME e
         in
           case result of

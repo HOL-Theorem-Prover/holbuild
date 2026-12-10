@@ -696,6 +696,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val forced = #force spec orelse #trace_steps spec
         val _ = log_required := (forced orelse #probe_points spec)
         val _ = marked_action := #probe_points spec
+        val _ = Base.probe_attempt := SOME attempt_id
         val _ = Cache.publish_builds_remotely := false
         val tc = verified_toolchain
           (fn () => phase "toolchain" (fn () => toolchain (#toolchain spec)))

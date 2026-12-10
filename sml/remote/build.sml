@@ -409,7 +409,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                         val _ = if build_deferred then () else restore_after_failures settled skip
                         val _ = HolbuildHolSharedCache.local_build_needed := false
                         fun restore_finished_logs () = HolbuildToolchain.time_phase "remote_exec.logs" (fn () =>
-                          Scheduling.restore_finished_build_logs build_options tc project plan keys toolchain_key logs)
+                          Scheduling.restore_finished_build_logs build_options tc project plan keys toolchain_key logs (runs ()) failed)
                         fun deferred_errors () =
                           if not build_deferred then []
                           else (submit_deferred settled skip; [])

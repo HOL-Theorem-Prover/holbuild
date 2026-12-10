@@ -150,12 +150,12 @@ val probe_chain_limit = 100000
 (* The states a point's state chains from: its parents inside the build's
    checkpoint tree, down to the deps heap this build saved or restored, or
    to the toolchain's base state where it has none, then what those chain
-   from, which the toolchain and the host's own heaps made.  A state saved
-   inside the tree is a regular file there, not a link the script put in its
-   place; the deps heap may be a link into the checkpoint store, and the
-   states beyond it are regular files wherever they are.  A parent outside
-   the tree, one that cannot be read, a chain that is too long or one that
-   reaches neither the deps heap nor the base state is no state to store. *)
+   from, which the toolchain made.  A state saved inside the tree is a
+   regular file there, not a link the script put in its place; the deps heap
+   may be a link into the checkpoint store, and its parent is the base state.
+   A parent outside the tree, one that cannot be read, a chain that is too
+   long, a deps heap with another parent, or a chain that reaches neither the
+   deps heap nor the base state is no state to store. *)
 fun saved_chain (root, deps_loaded, store, base_state) point =
   let
     fun file_kind stat path = Posix.FileSys.ST.isReg (stat path) handle OS.SysErr _ => false
@@ -174,7 +174,12 @@ fun saved_chain (root, deps_loaded, store, base_state) point =
       (counted n; checked regular path :: (case PolyML.SaveState.showParent path of SOME parent => beyond (n + 1) parent | NONE => []))
     fun within n path =
       (counted n;
-       if is_deps path then checked deps_heap_ok path :: (case PolyML.SaveState.showParent path of SOME parent => beyond (n + 1) parent | NONE => [])
+       if is_deps path then
+         checked deps_heap_ok path ::
+         (case PolyML.SaveState.showParent path of
+              SOME parent => if is_base parent then within (n + 1) parent
+                             else raise Base.Error ("a probe point's deps heap has a parent other than the base state: " ^ parent)
+            | NONE => raise Base.Error "a probe point's deps heap has no parent")
        else if is_base path then beyond n path
        else
          case (checked (fn p => plain p andalso inside p) path; PolyML.SaveState.showParent path) of
@@ -861,7 +866,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
                        "runtime=" ^ ProofSetup.runtime_identity (), "inputs=" ^ probe_inputs action,
                        "plumbing=" ^ String.concatWith "," (probe_plumbing ()),
                        "action=" ^ input_key,
-                       "attempt=" ^ HolbuildTempPath.new_token ()]))
+                       "attempt=" ^ Base.probe_attempt_id ()]))
       else ()
     val termination_repl = ProofSetup.termination_repl_output policy (SOME timeout_marker)
     fun clear_termination_repl () = Option.app Base.remove_checkpoint termination_repl
@@ -1030,13 +1035,14 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
                let
                  val handles = Base.probe_handles (Base.read_text handles_path)
                  fun recorded line =
-                   Base.probe_handle_field "state" line <> "saved" orelse
+                   Base.valid_probe_handle family line andalso
+                   (Base.probe_handle_field "state" line <> "saved" orelse
                    OS.FileSys.access (Path.concat (Path.concat (probe_store, family),
                                                    Base.probe_handle_field "point" line ^ "." ^
-                                                   Base.probe_handle_field "gen" line ^ ".gen"), [])
+                                                   Base.probe_handle_field "gen" line ^ ".gen"), []))
                in
                  if List.all recorded handles then handles
-                 else raise Base.Error "a handle names a state that was not stored"
+                 else raise Base.Error "a handle is malformed or names a state that was not stored"
                end
              else [])
             handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e)

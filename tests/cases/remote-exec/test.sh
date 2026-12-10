@@ -118,6 +118,13 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
   else
     "\${worker[@]}" >> "$tmpdir/worker.log" 2>&1 || status=\$?
   fi
+  if [[ -e "$state/strip-probe-block" ]]; then
+    old_log=\$(result_log_hash "$tmpdir/worker.result")
+    sed '/^holbuild probe-point/d' "$remote_root/cas/\$old_log" > "$tmpdir/stripped.log"
+    new_log=\$(sha256sum "$tmpdir/stripped.log" | cut -d' ' -f1)
+    cp "$tmpdir/stripped.log" "$remote_root/cas/\$new_log"
+    sed -i "s/^log=\$old_log [0-9]*/log=\$new_log \$(wc -c < "$tmpdir/stripped.log")/" "$tmpdir/worker.result"
+  fi
   echo "\$theory \$(grep '^status=' "$tmpdir/worker.result")" >> "$state/results"
   cp "$tmpdir/worker.result" "$state/result-\$key"
   [[ "\$(cat "$state/memory-failure" 2>/dev/null)" != "\$theory" ]] ||
@@ -611,6 +618,12 @@ run marked 0 build --remote-exec "$coordinator" --remote-only --probes-may-follo
 require_grep "remote execution: remote workers finished" "$tmpdir/marked.log"
 require_grep_count 1 "holbuild probe-point.*decl=b_thm" "$tmpdir/marked.log"
 require_no_grep "building locally" "$tmpdir/marked.log"
+# A worker whose log holds no block did not check for points.
+write_action_theorem "$project" B A b_thm "cheat (* unchecked *)"
+: > "$state/strip-probe-block"
+run unchecked 1 build --remote-exec "$coordinator" --remote-only --probes-may-follow BTheory
+rm "$state/strip-probe-block"
+require_grep "has no complete probe-points block" "$tmpdir/unchecked.log"
 write_theories cut
 
 # With --remote-only, a HOL toolchain that no cache holds is an error (exit

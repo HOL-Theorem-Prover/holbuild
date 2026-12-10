@@ -207,6 +207,12 @@ Proof
   let type 'cheat box = 'cheat list in cheat end
 QED
 
+Theorem type_and_hole:
+  T
+Proof
+  (fn (x : cheat) => cheat) 1
+QED
+
 Theorem op_cheat:
   T
 Proof
@@ -306,6 +312,53 @@ val _ = OS.Process.system
   ("d=$(mktemp -d) && cp -a " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)) ^
    "/. $d && rm -rf " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)) ^
    " && ln -s $d " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)));
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/SScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "S";
+
+Theorem forged_parent:
+  T
+Proof
+  cheat
+QED
+
+val _ =
+  let
+    val points = #points_dir (valOf (!HolbuildProbePoints.config_ref))
+    val deps_dir = String.substring (points, 0, size points - size ".points") ^ ".deps"
+    val dir = OS.FileSys.openDir deps_dir
+    val deps = deps_dir ^ "/" ^ valOf (OS.FileSys.readDir dir) ^ "/deps_loaded.save"
+    val parent = valOf (PolyML.SaveState.showParent deps)
+    val here = OS.FileSys.getDir () ^ "/"
+    val copy = here ^ String.implode (List.tabulate (size parent - size here, fn _ => #"x"))
+  in
+    OS.FileSys.closeDir dir;
+    OS.Process.system
+      ("cp " ^ parent ^ " " ^ copy ^ " && cp " ^ deps ^ " " ^ deps ^ ".forged && " ^
+       "OLD=" ^ parent ^ " NEW=" ^ copy ^ " perl -0777 -i -pe 's/\\Q$ENV{OLD}\\E/$ENV{NEW}/g' " ^ deps ^ ".forged && " ^
+       "mv " ^ deps ^ ".forged " ^ deps)
+  end;
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/TScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "T";
+
+Theorem forged_handle:
+  T
+Proof
+  cheat
+QED
+
+val _ = OS.Process.system
+  ("printf 'holbuild probe-point\tfamily=x\tpoint=../x\tgen=00\tstate=saved\n' >> " ^
+   #points_dir (valOf (!HolbuildProbePoints.config_ref)) ^ "/handles");
 
 val _ = export_theory();
 SML
@@ -547,6 +600,7 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 [[ -z $(handle_of "$marked" parameterized_type_decl) ]]
 [[ $(field "$(handle_of "$marked" datatype_record_arg)" kind) == hole ]]
 [[ -z $(handle_of "$marked" op_cheat) ]]
+[[ $(field "$(handle_of "$marked" type_and_hole)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" type_variable_named_cheat)" kind) == hole ]]
 [[ $(handle_of "$marked" cond_hole | wc -l) == 1 ]]
 [[ -z $(handle_of "$marked" pattern_ops) ]]
@@ -621,6 +675,7 @@ opened=$(handle_of "$tmpdir/l.log" open_select | head -n 1)
 build "$tmpdir/n.log" --probes-may-follow NTheory && { echo "expected a failure" >&2; exit 1; }
 unmatched=$(handle_of "$tmpdir/n.log" no_match | head -n 1)
 [[ $(field "$unmatched" kind) == failed && $(field "$unmatched" state) == saved ]]
+[[ $(field "$unmatched" path) == step:1 ]]
 build "$tmpdir/o.log" --probes-may-follow OTheory && { echo "expected a failure" >&2; exit 1; }
 unbuilt=$(handle_of "$tmpdir/o.log" bad_arg | head -n 1)
 [[ $(field "$unbuilt" kind) == failed && $(field "$unbuilt" note) == construction && $(field "$unbuilt" state) == saved ]]
@@ -636,6 +691,15 @@ nested=$(handle_of "$tmpdir/r.log" nested_arg | head -n 1)
 build "$tmpdir/q.log" --probes-may-follow QTheory && { echo "expected a moved points directory to fail the build" >&2; exit 1; }
 grep -q 'not a regular file of the checkpoint tree' "$tmpdir/q.log"
 require_no_grep '^holbuild probe-point' "$tmpdir/q.log"
+
+# A deps heap the script replaced with one that has another parent is not
+# followed to it, and a handle the script wrote is not trusted.
+build "$tmpdir/s.log" --probes-may-follow STheory && { echo "expected a forged parent to fail the build" >&2; exit 1; }
+grep -q 'deps heap has a parent other than the base state' "$tmpdir/s.log"
+require_no_grep '^holbuild probe-point' "$tmpdir/s.log"
+build "$tmpdir/t.log" --probes-may-follow TTheory && { echo "expected a forged handle to fail the build" >&2; exit 1; }
+grep -q 'a handle is malformed' "$tmpdir/t.log"
+require_no_grep '^holbuild probe-point' "$tmpdir/t.log"
 
 # A state the script replaced with a link is not stored.
 build "$tmpdir/p.log" --probes-may-follow PTheory && { echo "expected a replaced state to fail the build" >&2; exit 1; }

@@ -265,6 +265,11 @@ val probe_handles_limit = 32 * 1024 * 1024
 (* Whether this build prints the handles it finds in worker logs: a marked one. *)
 val show_probe_handles = ref false
 
+(* The attempt a worker's action runs as, which its handles name; a local
+   build has none and gives each theory's build its own. *)
+val probe_attempt = ref (NONE : string option)
+fun probe_attempt_id () = getOpt (!probe_attempt, HolbuildTempPath.new_token ())
+
 fun probe_handles log =
   List.filter (String.isPrefix probe_handle_prefix) (String.fields (fn c => c = #"\n") log)
 
@@ -272,6 +277,19 @@ fun probe_handle_field name line =
   case List.find (String.isPrefix (name ^ "=")) (String.fields (fn c => c = #"\t") line) of
       SOME field => String.extract (field, size name + 1, NONE)
     | NONE => ""
+
+(* Whether LINE, a handle a script's build left, is one this build's runtime
+   could have written for the store family FAMILY: fields of `name=value`, the
+   family, hexadecimal point and generation names, a state that is saved or
+   none. *)
+fun valid_probe_handle family line =
+  let fun hex name = let val v = probe_handle_field name line in v <> "" andalso CharVector.all Char.isHexDigit v end
+  in
+    List.all (CharVector.exists (fn c => c = #"="))
+             (tl (String.fields (fn c => c = #"\t") line)) andalso
+    probe_handle_field "family" line = family andalso hex "point" andalso hex "gen" andalso
+    List.exists (fn state => probe_handle_field "state" line = state) ["saved", "none"]
+  end
 
 (* The block the host writes at the end of a marked action's log, always, even
    with no handle: the marker line, the handles it stored, the end line.  A
