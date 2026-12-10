@@ -418,17 +418,19 @@ fun heap_kind_to_string HeapImage = "heap"
 fun heap_to_string (Heap {name, output, objects, kind}) =
   name ^ " (" ^ heap_kind_to_string kind ^ ") -> " ^ output ^ " [" ^ String.concatWith ", " objects ^ "]"
 
+val display_git = HolbuildRemoteCacheConfig.node_identity
+
 fun dependency_to_string project (dep as Dependency {name, source, ...}) =
   let
     fun field label value =
       case value of NONE => [] | SOME s => [label ^ "=" ^ s]
     val override = override_path (#overrides project) name
-    val override_git_value = override_git (#overrides project) name
+    val override_git_value = Option.map display_git (override_git (#overrides project) name)
     val local_path = dependency_local_path project dep
     val resolved_manifest = dependency_manifest project dep
     val source_fields =
       case source of
-          GitSource {git, rev} => ["git=" ^ git, "rev=" ^ rev]
+          GitSource {git, rev} => ["git=" ^ display_git git, "rev=" ^ rev]
         | FromSource {from, path, manifest} => ["from=" ^ from, "path=" ^ path, "manifest=" ^ manifest]
     val fields =
       source_fields @ field "override" override @ field "override-git" override_git_value @ field "local" local_path @
@@ -438,7 +440,7 @@ fun dependency_to_string project (dep as Dependency {name, source, ...}) =
   end
 
 fun override_to_string (OverridePath {name, path}) = name ^ " path -> " ^ path
-  | override_to_string (OverrideGit {name, git}) = name ^ " git -> " ^ git
+  | override_to_string (OverrideGit {name, git}) = name ^ " git -> " ^ display_git git
 
 fun project_package ({root, artifact_root, graph_artifact_root, manifest, definition, name, members, excludes, exclude_globs, roots, root_groups, groups, action_policies, generators, install_dependencies_first, ...} : t) =
   let
@@ -706,11 +708,11 @@ fun describe_with resolution (project : t) =
               HolbuildPackageProvenance.origin_text
                 (HolbuildPackageProvenance.origin provenance) ^ "\n");
        print ("package-snapshot: " ^ name ^ " " ^
-              HolbuildPackageProvenance.snapshot_text (#snapshot provenance) ^ "\n");
+              HolbuildPackageProvenance.snapshot_description (#snapshot provenance) ^ "\n");
        print ("package-definition-provenance: " ^ name ^ " " ^
               HolbuildPackageProvenance.definition_text (#definition provenance) ^ "\n");
        print ("package-retrieval: " ^ name ^ " " ^
-              HolbuildPackageProvenance.retrieval_text (#retrieval provenance) ^ "\n");
+              HolbuildPackageProvenance.retrieval_description (#retrieval provenance) ^ "\n");
        print ("package-source-root: " ^ name ^ " " ^
               HolbuildPackageProvenance.source_root provenance ^ "\n");
        print ("package-root: " ^ name ^ " " ^ root ^ "\n"))
