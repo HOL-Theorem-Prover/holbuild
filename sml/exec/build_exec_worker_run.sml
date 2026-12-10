@@ -244,23 +244,30 @@ fun cone_generation cache =
                 | HolbuildFileLock.Error message => (Base.warn ("no cone generation: " ^ message); NONE))
     | settled => settled
 
-fun parse_cone_record generation text : cone_cutoff option =
+fun parse_cone_record text : {generation : string, cone : cone_cutoff} option =
   case KV.lines text of
       header :: recorded :: output :: skips =>
         let val skipped = map (KV.value "skip") skips
         in
-          if header <> cone_record_header orelse recorded <> "generation=" ^ generation orelse
-             List.exists (not o Option.isSome) skipped
-          then NONE
-          else Option.map (fn key => {deps_output_key = key, skipped = map valOf skipped}) (KV.value "deps-output" output)
+          case (KV.value "generation" recorded, KV.value "deps-output" output) of
+              (SOME generation, SOME key) =>
+                if header <> cone_record_header orelse List.exists (not o Option.isSome) skipped then NONE
+                else SOME {generation = generation, cone = {deps_output_key = key, skipped = map valOf skipped}}
+            | _ => NONE
         end
     | _ => NONE
 
+(* A record a generation bump left behind is stale, as is one read while the
+   manifests moved. *)
+datatype cone_record = ConeRecorded of cone_cutoff | ConeStale | ConeAbsent
+
 (* GENERATION is cone_generation's, read before. *)
-fun read_cone_record cache path generation : cone_cutoff option =
-  case (parse_cone_record generation (Base.read_text path) handle IO.Io _ => NONE) of
-      NONE => NONE
-    | found => if settled_generation cache = SOME generation then found else NONE
+fun read_cone_record cache path generation =
+  case (parse_cone_record (Base.read_text path) handle IO.Io _ => NONE) of
+      NONE => ConeAbsent
+    | SOME {generation = recorded, cone} =>
+        if recorded = generation andalso settled_generation cache = SOME generation then ConeRecorded cone
+        else ConeStale
 
 (* Written only if the manifests stayed settled at GENERATION, read before
    the cutoff was computed; a failed write leaves the next action to walk. *)

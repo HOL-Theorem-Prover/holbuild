@@ -495,7 +495,7 @@ def wait_for_free_legacy_lock(cache: Path) -> None:
 
 
 def test_an_older_release_runs_under_the_legacy_manifests_lock_with_the_generation_bumped_around_it(
-    tmp_path: Path,
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
     cache = tmp_path / "cache"
     (cache / "action-locks").mkdir(parents=True)
@@ -517,9 +517,13 @@ def test_an_older_release_runs_under_the_legacy_manifests_lock_with_the_generati
     second.wait()
     wait_for_free_legacy_lock(cache)
     assert generation(cache) not in ("", started)
+    assert capsys.readouterr().err.splitlines() == [
+        "cone records: generation bumped before holbuild 0.15.52 started",
+        "cone records: generation bumped after the last older release exited",
+    ]
 
 
-def test_a_worker_start_retires_every_cone_record_on_its_host(tmp_path: Path) -> None:
+def test_a_worker_start_without_cone_records_retires_every_cone_record_on_its_host(tmp_path: Path) -> None:
     cache = tmp_path / "cache"
     legacy = runner.LegacyManifests()
     legacy.retire_records(str(cache))

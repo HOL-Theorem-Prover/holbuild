@@ -847,11 +847,14 @@ batched removal can't take a manifest written at the key later. A worker
 takes a record only while that lock is free and the generation is the
 recorded one, before and after reading it, and writes one only if the
 generation it read before the hydrate is still current, the lock free (phases
-`conehit`, `conewrite`). Free means no other process holds
+`conehit`, `conewrite`; `conestale` for a record of an older generation,
+`coneskip` for one looked for or written while the manifests weren't settled,
+and `manifestbumps` for the generation changes the action made). Free means no other process holds
 `manifests.lock` or `legacy-manifests.lock`, which the fleet worker holds while
 a release older than the records changes manifests (`--cone-records` turns
 records on; the fleet worker passes it once its operator sets
-`REMOTE_EXEC_CONE_RECORDS=1`, and changes the generation as it starts).
+`REMOTE_EXEC_CONE_RECORDS=1`, and changes the generation as it starts
+without it).
 On a hit the saved state starts loading once the spec's own files are in
 place, and the hydrate still removes outdated copies, but reads a
 dependency's record only when a later step asks for one,

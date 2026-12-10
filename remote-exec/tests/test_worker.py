@@ -1675,6 +1675,15 @@ def test_worker_logs_the_action_it_runs_with_its_batch(
     assert line in capsys.readouterr().err.splitlines()
 
 
+@pytest.mark.parametrize(("args", "bumped"), [((), True), (("--cone-records",), False)])
+def test_only_a_worker_without_cone_records_bumps_the_generation_as_it_starts(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, args: tuple[str, ...], bumped: bool,
+) -> None:
+    monkeypatch.setattr(runner, "LEGACY_MANIFESTS", runner.LegacyManifests())
+    scripted_main(tmp_path, server, monkeypatch, [True], 0, args=args)
+    assert (tmp_path / "cache" / "action-locks" / "manifests.generation").exists() == bumped
+
+
 def test_an_action_with_cone_records_off_still_retries_an_owed_generation_bump(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:

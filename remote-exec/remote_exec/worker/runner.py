@@ -211,7 +211,7 @@ class LegacyManifests:
     """Keep cone records unused while a release that replaces manifests without bumping their generation runs.
 
     While such a process or the rest of its session runs, and until the generation bump owed as the first one starts,
-    after the last one exits and as the worker starts succeeds, the worker holds a shared lock on the cache's
+    after the last one exits and as a worker without cone records starts succeeds, the worker holds a shared lock on the cache's
     legacy-manifests.lock. A bump with no space for a new token removes the old one; one that can't do either is
     retried before the next action and the next older release, which isn't started until it succeeds. One descriptor per process, since closing
     any other descriptor of the file would drop the process's lock.
@@ -220,11 +220,11 @@ class LegacyManifests:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.running = 0
-        self.owed = False
+        self.owed: str | None = None
         self.fd: int | None = None
 
     @staticmethod
-    def _bump(locks: str) -> None:
+    def _bump(locks: str, cause: str) -> None:
         fd = os.open(os.path.join(locks, "manifests.lock"), os.O_RDWR | os.O_CREAT, 0o666)
         try:
             fcntl.lockf(fd, fcntl.LOCK_EX)
@@ -241,6 +241,7 @@ class LegacyManifests:
                     os.remove(generation)
         finally:
             os.close(fd)
+        print(f"cone records: generation bumped {cause}", file=sys.stderr)
 
     def _hold(self, locks: str) -> None:
         if self.fd is not None:
@@ -257,19 +258,20 @@ class LegacyManifests:
     def _settle(self, locks: str) -> None:
         if self.owed:
             try:
-                self._bump(locks)
-                self.owed = False
+                self._bump(locks, self.owed)
+                self.owed = None
             except OSError as error:
                 print(f"cone records stay off: {error}", file=sys.stderr)
-        if self.running == 0 and not self.owed and self.fd is not None:
+        if self.running == 0 and self.owed is None and self.fd is not None:
             os.close(self.fd)
             self.fd = None
 
     def retire_records(self, cache: str) -> None:
-        """Bump the generation as the worker starts, since an earlier worker without this guard may have run older releases."""
+        """Bump the generation as a worker without cone records starts: an earlier worker without this guard, such as
+        a rollback's, may have run older releases, and records come back on only after such a start."""
         locks = os.path.join(cache, "action-locks")
         with self.lock:
-            self.owed = True
+            self.owed = "as a worker without cone records started"
             try:
                 self._hold(locks)
             except OSError as error:
@@ -281,13 +283,13 @@ class LegacyManifests:
         with self.lock:
             if cache:
                 self._settle(os.path.join(cache, "action-locks"))
-            return not self.owed
+            return self.owed is None
 
     def _leave(self, locks: str) -> None:
         with self.lock:
             self.running -= 1
             if self.running == 0:
-                self.owed = True
+                self.owed = "after the last older release exited"
             self._settle(locks)
 
     def _leave_after(self, process: subprocess.Popen[Any], locks: str) -> None:
@@ -325,7 +327,8 @@ class LegacyManifests:
         with self.lock:
             self._hold(locks)
             if self.running == 0:
-                self.owed = True  # a worker killed before the last one's exit leaves no records of before it valid
+                # a worker killed before the last one's exit leaves no records of before it valid
+                self.owed = f"before holbuild {version} started"
             self.running += 1
             self._settle(locks)
             if self.owed:
