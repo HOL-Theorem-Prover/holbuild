@@ -5,18 +5,20 @@ from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from uuid import UUID
 
+import asyncpg
 import httpx
 import pytest
 import sqlalchemy as sa
 
 from remote_exec import coordinator as coordinator_module
-from remote_exec.coordinator import Claim, ClaimCtx, ClaimWaiter, Coordinator, Ranking, Wake, _claim_rank
+from remote_exec.coordinator import Claim, ClaimCtx, ClaimWaiter, Coordinator, Ranking, Wake, _claim_rank, records, sql
 from remote_exec.coordinator.hosts import HostReport
 from remote_exec.formats import parse_batch
 from helpers import (
     FakeCache, ac_key, backdate_leases, batch_text, claim, claim_named, complete, complete_built, input_key,
-    make_host_report, result, submit, submit_as, wait_until,
+    make_host_report, result, sql_listener, submit, submit_as, wait_until,
 )
 
 
@@ -366,8 +368,10 @@ async def test_ordinary_waiter_wakes_when_a_check_releases_host_room(
         assert next_claim is not None and next_claim.theory == "pkg:build"
 
 
+@pytest.mark.parametrize("disconnect_first", [False, True])
 async def test_successive_revocations_wake_ordinary_room_waiters(
     http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+    disconnect_first: bool,
 ) -> None:
     tiers = ["standard"]
     coordinator.report_host(make_host_report("home"))
@@ -389,6 +393,7 @@ async def test_successive_revocations_wake_ordinary_room_waiters(
         if polls == 2:
             woken.set()
             await resume.wait()
+            return disconnect_first
         return False
 
     async with asyncio.timeout(5), asyncio.TaskGroup() as group:
@@ -404,12 +409,49 @@ async def test_successive_revocations_wake_ordinary_room_waiters(
         assert len(coordinator.claim_waiters) == 1
         resume.set()
         first_claim = await first
+        if disconnect_first:
+            assert first_claim is None
+            second_claim = await second
+            assert second_claim is not None and second_claim.theory in {"pkg:run-first", "pkg:run-second"}
+            return
         assert first_claim is not None
         await backdate_leases(coordinator.engine, "second")
         assert await coordinator.cancel(batches["second"]) == "cancelled"
         second_claim = await second
         assert second_claim is not None
         assert {first_claim.theory, second_claim.theory} == {"pkg:run-first", "pkg:run-second"}
+
+
+async def test_a_missed_lock_stops_searching_when_another_claim_fills_the_host(
+    http: httpx.AsyncClient, coordinator: Coordinator,
+) -> None:
+    tiers = ["standard"]
+    coordinator.settings.run_slots = 0
+    coordinator.settings.claim_ranking_seconds = 30
+    coordinator.report_worker("home", "check", tiers, kind="check", host_workers=1)
+    blocked = await submit_as(http, "blocked", "blocked", priority=3)
+    filling = await submit_as(http, "filling", "filling", priority=2)
+    leftover = await submit_as(http, "leftover", "leftover", priority=1)
+    tried: list[UUID] = []
+
+    async def fill_host(_connection: asyncpg.Connection) -> None:
+        leased = await coordinator.claim(tiers, "winner", host_id="home")
+        assert leased is not None and leased.batch_id == filling
+
+    def after_action_lock(conn, _cursor, _statement, _parameters, context, _executemany) -> None:
+        if context.compiled.statement is sql.CLAIM_ACTION:
+            batch_id = context.compiled_parameters[0]["batch_id"]
+            tried.append(batch_id)
+            if tried == [blocked]:
+                conn.connection.dbapi_connection.run_async(fill_host)
+
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(sa.select(records.actions.c.batch_id).where(
+            records.actions.c.batch_id == blocked,
+        ).with_for_update())
+        with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", after_action_lock):
+            assert await coordinator.claim(tiers, "contender", host_id="home") is None
+    assert tried[0] == blocked and filling in tried and leftover not in tried
 
 
 @pytest.mark.parametrize("ahead", [False, True])
