@@ -164,7 +164,10 @@ fun command_text "build" =
     \by the coordinator's workers and restored from the remote cache. Needs\n\
     \--remote-cache. A closure that can't run remotely or an unreachable\n\
     \coordinator builds locally; --remote-only fails instead, with exit\n\
-    \status 75. --detach submits the batch and exits; --attach follows a\n\
+    \status 75. With --remote-only, --no-materialize verifies stored theories\n\
+    \without installing compiled outputs locally. Declared extra outputs and\n\
+    \worker logs are still restored. It excludes --check-only, --detach,\n\
+    \--attach and --emit-output-hashes. --detach submits the batch and exits; --attach follows a\n\
     \submitted batch and restores it. --probe marks remote builds as checks;\n\
     \--no-probe clears the mark. By default, holbuild marks the first wave\n\
     \of a followed build with checkpoints enabled. A replacement batch\n\

@@ -138,18 +138,19 @@ fun excluded_reason plan node =
             | NONE => NONE
 
 (* Passes over replicas whose timeout contract is too weak, as a restore does. *)
-fun remote_entry_satisfies remote (options : ProofSetup.build_options) project plan node input_key =
+fun verified_remote_entry allow_revalidation remote (options : ProofSetup.build_options) project plan node input_key =
   let
     val requested = ProofSetup.tactic_timeout (TheoryActions.checkpoint_policy_for_node options project node)
     val usable = TheoryCache.current_theory_manifest input_key
       (TheoryCache.manifest_timeout_satisfies (#allow_cache_timeout_discrepancy options) requested)
   in
-    case HolbuildRemoteCache.get_action_using usable remote input_key of
-        NONE => false
-      | SOME text =>
-          LocalBuild.entry_satisfies options project plan node input_key
-            (fn sha => HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.blob_present remote sha)) text
+    Option.mapPartial (Option.filter (LocalBuild.entry_satisfies options project plan node input_key
+      (fn sha => HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.blob_present remote sha))))
+      (HolbuildRemoteCache.get_action_using_with allow_revalidation usable remote input_key)
   end
+
+fun remote_entry_satisfies remote options project plan node input_key =
+  Option.isSome (verified_remote_entry true remote options project plan node input_key)
 
 fun remote_available remote options project plan node input_key publish =
   remote_entry_satisfies remote options project plan node input_key orelse
@@ -710,6 +711,62 @@ fun upload_spec_files hash_file remote jobs {known, learn, stopped} files =
            ignore (failing_on_pool remote jobs "uploading to remote cache" "files" uploaded files))
   end
 
+datatype verified_entry = Installed | LocalEntry of string | RemoteEntry of string
+
+type verified_cone = (string, verified_entry) Redblackmap.dict
+val no_verified_entries : verified_cone = Redblackmap.mkDict String.compare
+
+fun local_theory_entries (options : ProofSetup.build_options) project plan dat_hash_cache no_materialize local_resumable is_forced actions =
+  let
+    (* A check-only theory's verdict comes from its outputs, a pass this
+       build has, or a worker: its parents may not be installed here yet,
+       so a cache entry can't be checked against them (check_only_verdict). *)
+    fun check_only (node, _) = TheoryActions.check_only_node options node
+    fun local_blobs (node, action) =
+      if not local_resumable orelse is_forced (node, action) then NONE
+      else if check_only (node, action) andalso TheoryCache.checked_verdict (#input_key action) then SOME (Installed, [])
+      else if
+        (case Storage.current_metadata (TheoryCache.metadata_path project node) of
+             SOME text =>
+               TheoryActions.metadata_input_key_matches (#input_key action) text andalso
+               TheoryActions.metadata_timeout_satisfies (#allow_cache_timeout_discrepancy options)
+                 (TheoryActions.checkpoint_policy_for_node options project node) node text andalso
+               TheoryActions.installed_output_matches dat_hash_cache node text andalso
+               (not no_materialize orelse List.all Base.extra_output_registry_path_exists
+                  (Base.source_extra_output_paths plan node))
+           | NONE => false)
+      then SOME (Installed, [])
+      else if check_only (node, action) then NONE
+      else
+        case HolbuildCache.get_action (HolbuildCache.cache_root ()) (#input_key action) of
+            NONE => NONE
+          | SOME text =>
+              if LocalBuild.entry_satisfies options project plan node (#input_key action) (fn _ => true) text
+              then SOME (LocalEntry text, HolbuildCacheTransfer.unique_blobs text)
+              else NONE
+  in
+      Base.detail_time_phase "action_spec.export.built_here" (fn () =>
+        let
+          (* Parallel reads overlap page-cache misses for theory metadata. *)
+          val blobs_of = Array.array (length actions, NONE)
+          val _ =
+            Base.detail_time_phase "action_spec.export.built_here.keys" (fn () =>
+              ProofSetup.parallel_all Scheduling.remote_probe_width (fn (i, action) => Array.update (blobs_of, i, local_blobs action))
+                (ListPair.zip (List.tabulate (length actions, fn i => i), actions)))
+          val prepared = ListPair.zip (actions, Array.foldr op:: [] blobs_of)
+          val blobs = Base.unique_strings (List.concat (List.mapPartial (Option.map #2 o #2) prepared))
+          val verified =
+            Base.detail_time_phase "action_spec.export.built_here.verified_blobs" (fn () =>
+              Binaryset.addList (Binaryset.empty String.compare, HolbuildCache.verified_blobs (HolbuildCache.cache_root ()) blobs))
+          fun classify ((action, SOME (entry, hashes)), (here, other)) =
+                if List.all (fn hash => Binaryset.member (verified, hash)) hashes
+                then ((action, entry) :: here, other) else (here, action :: other)
+            | classify ((action, NONE), (here, other)) = (here, action :: other)
+        in
+          List.foldr classify ([], []) prepared
+        end)
+  end
+
 (* Writes the ActionSpec of every theory in the plan the remote cache can't
    satisfy, or whose input key is in forced, uploads them and their sources
    with upload, removes the spec files unless keep_specs, and returns the
@@ -731,7 +788,7 @@ fun upload_spec_files hash_file remote jobs {known, learn, stopped} files =
    dependencies before HOL starts, which a fresh preload, the usual start of
    such a theory, needs. *)
 fun export_action_specs (options : ProofSetup.build_options) tc project plan keys toolchain_key jobs
-      {upload, keep_specs, local_resumable, forced, skip, defer, publish, ledger, named_targets} =
+      {upload, keep_specs, local_resumable, forced, skip, defer, publish, ledger, no_materialize, named_targets} =
   let
     val root = Base.project_artifact_root project
     val {hash = hash_file, recorded} = export_file_hash (scratch_input_seed root)
@@ -775,56 +832,23 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
               | NONE => ())
         actions
     val failing = failing_on_pool remote jobs
-    val dat_hash_cache = Storage.new_file_hash_cache ()
-    (* Materialized theories and valid local cache entries need no worker.
-       Dependencies of exported actions still go through the publication
-       pass below: a worker cannot restore from the client's local cache. *)
     fun is_forced (node, action) =
       TheoryActions.force_node options project node orelse
       ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node) orelse
       List.exists (fn key => key = #input_key action) forced
-    (* A check-only theory's verdict comes from its outputs, a pass this
-       build has, or a worker: its parents may not be installed here yet,
-       so a cache entry can't be checked against them (check_only_verdict). *)
     fun check_only (node, _) = TheoryActions.check_only_node options node
-    fun local_blobs (node, action) =
-      if not local_resumable orelse is_forced (node, action) then NONE
-      else if check_only (node, action) andalso TheoryCache.checked_verdict (#input_key action) then SOME []
-      else if
-        (case Storage.current_metadata (TheoryCache.metadata_path project node) of
-             SOME text =>
-               TheoryActions.metadata_input_key_matches (#input_key action) text andalso
-               TheoryActions.metadata_timeout_satisfies (#allow_cache_timeout_discrepancy options)
-                 (TheoryActions.checkpoint_policy_for_node options project node) node text andalso
-               TheoryActions.installed_output_matches dat_hash_cache node text
-           | NONE => false)
-      then SOME []
-      else if check_only (node, action) then NONE
-      else
-        case HolbuildCache.get_action (HolbuildCache.cache_root ()) (#input_key action) of
-            NONE => NONE
-          | SOME text =>
-              if LocalBuild.entry_satisfies options project plan node (#input_key action) (fn _ => true) text
-              then SOME (HolbuildCacheTransfer.unique_blobs text)
-              else NONE
-    val (here_actions, other_actions) =
-      Base.detail_time_phase "action_spec.export.built_here" (fn () =>
-        let
-          (* Parallel reads overlap page-cache misses for theory metadata. *)
-          val blobs_of = Array.array (length actions, NONE)
-          val _ =
-            Base.detail_time_phase "action_spec.export.built_here.keys" (fn () =>
-              ProofSetup.parallel_all Scheduling.remote_probe_width (fn (i, action) => Array.update (blobs_of, i, local_blobs action))
-                (ListPair.zip (List.tabulate (length actions, fn i => i), actions)))
-          val prepared = ListPair.zip (actions, Array.foldr op:: [] blobs_of)
-          val blobs = Base.unique_strings (List.concat (List.mapPartial #2 prepared))
-          val verified =
-            Base.detail_time_phase "action_spec.export.built_here.verified_blobs" (fn () =>
-              Binaryset.addList (Binaryset.empty String.compare, HolbuildCache.verified_blobs (HolbuildCache.cache_root ()) blobs))
-          fun built_here (_, NONE) = false
-            | built_here (_, SOME hashes) = List.all (fn hash => Binaryset.member (verified, hash)) hashes
-          val (here, other) = List.partition built_here prepared
-        in (map #1 here, map #1 other) end)
+    val verified = ref no_verified_entries
+    fun remember (key, entry) =
+      (Mutex.lock ledger_mutex;
+       (verified := Redblackmap.insert (!verified, key, entry); Mutex.unlock ledger_mutex)
+       handle e => (Mutex.unlock ledger_mutex; raise e))
+    val dat_hash_cache = Storage.new_file_hash_cache ()
+    val (here, other_actions) =
+      local_theory_entries options project plan dat_hash_cache no_materialize local_resumable is_forced actions
+    val here_actions = map #1 here
+    val _ = if no_materialize then
+              List.app (fn ((_, {input_key}), entry) => remember (input_key, entry)) here
+            else ()
     fun key_set list = Binaryset.addList (Binaryset.empty String.compare, list)
     fun meets set (node, _) =
       Binaryset.numItems set > 0 andalso
@@ -840,7 +864,12 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
       Base.detail_time_phase "action_spec.export.remote_check" (fn () =>
         failing "checking remote cache" "theories" (fn remote => fn (node, action) =>
                     not (is_forced (node, action)) andalso not (check_only (node, action)) andalso
-                    remote_entry_satisfies remote options project plan node (#input_key action))
+                    (if no_materialize then
+                       case HolbuildRemoteCache.required (fn () =>
+                              verified_remote_entry true remote options project plan node (#input_key action)) of
+                           SOME text => (remember (#input_key action, RemoteEntry text); true)
+                         | NONE => false
+                     else remote_entry_satisfies remote options project plan node (#input_key action)))
                 actions)
     (* Early cutoff aliases the entry of the theory's last build, so one
        without a usable entry gains nothing from waiting. *)
@@ -1004,12 +1033,135 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
   in
     {batch = KV.render (action_batch_header :: action_lines),
      deferred = map (HolbuildBuildPlan.key o #1) deferred, record = record,
-     exported = exported,
-     prefetch = List.mapPartial (fn (node, action) =>
+     exported = exported, verified = !verified,
+     prefetch = if no_materialize then [] else List.mapPartial (fn (node, action) =>
                                    if Base.cache_enabled node andalso not (TheoryActions.force_node options project node) andalso
                                       not (TheoryActions.check_only_node options node)
                                    then SOME (#input_key action) else NONE)
                                 other_actions}
+  end
+
+fun restore_declared_extras project plan node input_key entry remote =
+  let
+    val paths = Base.source_extra_output_paths plan node
+    fun copy src manifest =
+      let
+        val {extra_hashes, ...} =
+          TheoryCache.cache_manifest_blobs_from_lines input_key (TheoryCache.cache_manifest_lines manifest)
+      in
+        List.all (fn (path, hash) => src {hash = hash, dst = HolbuildBuildPlan.extra_output_path node path}) extra_hashes
+      end
+    fun hit HolbuildCacheBackend.Hit = true | hit _ = false
+    fun fetch request = hit (HolbuildCache.fetch_blob (HolbuildCache.cache_root ()) request)
+    fun download {hash, dst} =
+      let
+        val tmp = Base.temp_near dst
+        fun fetch () =
+          (Base.ensure_parent dst;
+           if hit (HolbuildRemoteCache.required
+                     (fn () => HolbuildRemoteCache.fetch_unlisted_blob remote {hash = hash, dst = tmp}))
+           then (Base.rename_replace {old = tmp, new = dst}; true)
+           else false)
+      in
+        (fetch () before Base.remove_file tmp)
+        handle e => (Base.remove_file tmp; raise e)
+      end
+    val _ = Base.claim_extra_outputs project node paths
+    val installed =
+      case entry of
+          Installed => true
+        | LocalEntry manifest => copy fetch manifest
+        | RemoteEntry manifest => copy download manifest
+  in
+    if installed then (Base.record_materialized_extra_outputs project node paths; true) else false
+  end
+
+(* Export hits are live checks from this command. A fast batch skips export,
+   and a submitted action always needs a new check after its worker finishes. *)
+fun verify_cone options project plan keys jobs verified submitted failed =
+  let
+    val remote = HolbuildRemoteCache.remote (valOf (HolbuildRemoteCacheConfig.url ()))
+    val nodes = HolbuildBuildPlan.selected_nodes plan
+    fun input_key node = HolbuildBuildPlan.input_key_for keys node
+    val submitted = Binaryset.addList (Binaryset.empty String.compare, submitted)
+    val failed = Binaryset.addList (Binaryset.empty String.compare, failed)
+    fun in_batch node = Binaryset.member (submitted, input_key node)
+    fun failed_node node = Binaryset.member (failed, input_key node)
+    fun include_node (node, cone) =
+      if failed_node node orelse
+         List.exists (fn dep => Binaryset.member (cone, HolbuildBuildPlan.key dep))
+           (HolbuildBuildPlan.direct_project_deps plan node)
+      then Binaryset.add (cone, HolbuildBuildPlan.key node)
+      else cone
+    val failed_cone = List.foldl include_node (Binaryset.empty String.compare) nodes
+    fun blocked node = Binaryset.member (failed_cone, HolbuildBuildPlan.key node)
+    val theories = List.filter (fn node => is_theory_node node andalso not (blocked node)) nodes
+    fun carried node = if in_batch node then NONE else Redblackmap.peek (verified, input_key node)
+    val unknown = List.filter (fn node => not (in_batch node orelse Option.isSome (carried node))) theories
+    val (here, _) =
+      local_theory_entries options project plan (Storage.new_file_hash_cache ()) true true (fn _ => false)
+        (map (fn node => (node, {input_key = input_key node})) unknown)
+    val verified_here = List.foldl
+      (fn (((_, {input_key}), entry), table) => Redblackmap.insert (table, input_key, entry))
+      no_verified_entries here
+    fun check remote (node, outcome) =
+      let
+        val key = input_key node
+        val submitted = in_batch node
+        fun lookup () =
+          Option.map RemoteEntry (verified_remote_entry (not submitted) remote options project plan node key)
+        fun extra entry =
+          let
+            val built =
+              case entry of Installed => HolbuildStatus.UpToDate
+                          | LocalEntry _ => HolbuildStatus.Restored
+                          | RemoteEntry _ => HolbuildStatus.RestoredRemote
+          in
+            if restore_declared_extras project plan node key entry remote
+            then (outcome := built; true)
+            else false
+          end
+        fun check () =
+          case lookup () of SOME entry => extra entry | NONE => false
+      in
+        case carried node of
+            SOME entry => extra entry
+          | NONE =>
+              case Redblackmap.peek (verified_here, key) of
+                  SOME entry => extra entry
+                | NONE =>
+                    HolbuildRemoteCache.required (fn () =>
+                      check () orelse submitted andalso HolbuildRemoteCache.revalidating check)
+      end
+    val checks = map (fn node => (node, ref HolbuildStatus.UpToDate)) theories
+    val misses = failing_on_pool remote jobs "verifying remote build" "theories" check checks
+    val missing = List.foldl (fn ((node, _), set) => Binaryset.add (set, HolbuildBuildPlan.key node))
+                             (Binaryset.empty String.compare) misses
+    val unavailable = List.foldl (fn (node, cone) =>
+      if Binaryset.member (missing, HolbuildBuildPlan.key node) then Binaryset.add (cone, HolbuildBuildPlan.key node)
+      else include_node (node, cone)) failed_cone nodes
+    val outcomes = List.foldl (fn ((node, outcome), table) => Redblackmap.insert (table, HolbuildBuildPlan.key node, !outcome))
+                             (Redblackmap.mkDict String.compare) checks
+    val status = HolbuildStatus.create {total = length nodes, jobs = jobs}
+    fun report node =
+      let
+        val key = HolbuildBuildPlan.key node
+        val identity = Base.status_identity node
+      in
+        if Binaryset.member (missing, key) then
+          HolbuildStatus.fail status identity (LocalBuild.not_in_remote_cache (Base.logical_name node))
+        else if failed_node node then HolbuildStatus.fail status identity "remote build failed"
+        else if Binaryset.member (unavailable, key) then HolbuildStatus.skip status identity "an unavailable dependency"
+        else
+          (HolbuildStatus.start_node status identity;
+           HolbuildStatus.finish_node status identity
+             (Option.getOpt (Redblackmap.peek (outcomes, key), HolbuildStatus.UpToDate))
+             (TheoryCache.ran_remotely (input_key node)))
+      end
+  in
+    List.app report nodes;
+    HolbuildStatus.finish status;
+    map (input_key o #1) misses
   end
 
 val run_spec_header = "holbuild-run-spec-v1"

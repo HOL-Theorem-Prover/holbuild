@@ -40,7 +40,7 @@ val build_cache_valued =
 fun command name : command =
   case name of
       "build" =>
-        {flags = ["--watch", "--dry-run", "--repl-on-failure", "--remote-only", "--detach",
+        {flags = ["--watch", "--dry-run", "--repl-on-failure", "--remote-only", "--no-materialize", "--detach",
                   "--speculative-loading", "--probe", "--no-probe"] @
                  build_cache_flags,
          valued = build_cache_valued @ remote_valued @ [("--priority", Nothing), ("--attach", Nothing)],

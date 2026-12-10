@@ -651,6 +651,11 @@ val restore_misses_mutex = Mutex.mutex ()
 
 fun not_in_remote_cache name = name ^ " is not in the remote cache, and --remote-only builds nothing locally"
 
+fun note_restore_miss miss =
+  (Mutex.lock restore_misses_mutex;
+   restore_misses := miss :: !restore_misses;
+   Mutex.unlock restore_misses_mutex)
+
 fun take_restore_misses () =
   (Mutex.lock restore_misses_mutex;
    (!restore_misses before (restore_misses := []; Mutex.unlock restore_misses_mutex)))
@@ -763,9 +768,7 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
              TheoryCache.CacheRestored built_timeout => restore_from_cache built_timeout
            | TheoryCache.CacheMiss =>
                (if #restore_only options then
-                  (Mutex.lock restore_misses_mutex;
-                   restore_misses := (input_key, !parents_differ) :: !restore_misses;
-                   Mutex.unlock restore_misses_mutex)
+                  note_restore_miss (input_key, !parents_differ)
                 else ();
                 build_from_source ())))
     fun reuse_outputs text =
@@ -805,9 +808,7 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
       then (TheoryCache.note_checked_verdict input_key; HolbuildStatus.UpToDate)
       else if cache_restore_allowed andalso cached_entry_fits () then HolbuildStatus.Restored
       else if #restore_only options then
-        (Mutex.lock restore_misses_mutex;
-         restore_misses := (input_key, false) :: !restore_misses;
-         Mutex.unlock restore_misses_mutex;
+        (note_restore_miss (input_key, false);
          HolbuildHolSharedCache.local_build_needed := true;
          raise Base.Error (not_in_remote_cache (Base.logical_name node)))
       else

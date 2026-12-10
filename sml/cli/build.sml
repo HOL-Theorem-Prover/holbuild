@@ -55,7 +55,7 @@ datatype build_mode =
   | RemoteExec of HolbuildRemoteBuild.request
 
 fun remote_prebuild_mode url remote_only =
-  RemoteExec {url = url, remote_only = remote_only, detach = false, attach = NONE, priority = 0,
+  RemoteExec {url = url, remote_only = remote_only, no_materialize = false, detach = false, attach = NONE, priority = 0,
               speculative_loading = NONE, probe = NONE, resubmit_args = "prebuild" :: CommandLine.arguments ()}
 
 fun default_node_timeouts proof_scope (project : HolbuildProject.t) index entry_plan plan =
@@ -434,7 +434,7 @@ fun run_once mode tc cli_jobs prepared
         time "action_spec.export"
           (fn () => HolbuildBoundedOutput.print (#batch (HolbuildBuildExecRemoteClient.export_action_specs build_options tc project plan (keys ()) toolchain_key jobs
                              {upload = upload, keep_specs = true, local_resumable = false, forced = [], skip = [], defer = false,
-                              publish = [], ledger = false, named_targets = not (null targets)})))
+                              publish = [], ledger = false, no_materialize = false, named_targets = not (null targets)})))
       end
     fun planned_runs () =
       if null targets then NONE
@@ -572,13 +572,19 @@ fun run identity_prefix tc cli_jobs args =
     val resubmit_args = identity_prefix @ args
     val args = BuildOptions.split_action_operands args
     val ({url, remote_only, detach, attach}, args) = BuildOptions.split_remote_exec_flags args
-    val parsed as ({dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves, ...}, _) =
+    val no_materialize = ref false
+    val args = Options.split_switches [("--no-materialize", no_materialize)] args
+    val parsed as ({dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves, emit_output_hashes, ...}, _) =
       BuildOptions.split_flags args
     (* Automatic GC evicts and reindexes checkpoints, which a build under
        --no-checkpoint-saves leaves as they were. *)
     val gc_after = not dry_run andalso not no_checkpoint_saves
     val _ =
-      if watch andalso HolbuildStatus.json_mode () then
+      if !no_materialize andalso not remote_only then
+        raise Error "--no-materialize needs --remote-only"
+      else if !no_materialize andalso (check_only orelse detach orelse Option.isSome attach orelse emit_output_hashes) then
+        raise Error "--no-materialize excludes --check-only, --detach, --attach and --emit-output-hashes"
+      else if watch andalso HolbuildStatus.json_mode () then
         raise Error "--json does not support build --watch yet"
       else if watch andalso dry_run then
         raise Error "--watch does not support --dry-run"
@@ -606,7 +612,7 @@ fun run identity_prefix tc cli_jobs args =
   in
     case url of
         SOME url =>
-          execute (RemoteExec {url = url, remote_only = remote_only, detach = detach, attach = attach,
+          execute (RemoteExec {url = url, remote_only = remote_only, no_materialize = !no_materialize, detach = detach, attach = attach,
                                priority = priority, speculative_loading = speculative_loading, probe = probe,
                                resubmit_args = resubmit_args})
       | NONE => if watch then build_watch tc cli_jobs parsed else execute BuildTargets

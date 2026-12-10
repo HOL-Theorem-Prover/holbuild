@@ -797,7 +797,7 @@ fun metadata_text manifest blobs =
      [manifest_marker ^ manifest])
 
 (* If a GET sees only unusable replicas, revalidate once in case the origin has a newer manifest. *)
-fun fetch_action_using usable cache key =
+fun fetch_action_using allow_revalidation usable cache key =
   let
     val tmp = temp_path "action"
     fun cleanup () = File.remove_file tmp
@@ -813,8 +813,8 @@ fun fetch_action_using usable cache key =
           else (passed_over := true; false)
         end handle _ => true))
     val get = action_get ()
-    fun again () = !passed_over andalso not (reads_revalidate ())
-    fun revalidated () = revalidating (fn () => fetch_action_using usable cache key)
+    fun again () = allow_revalidation andalso !passed_over andalso not (reads_revalidate ())
+    fun revalidated () = revalidating (fn () => fetch_action_using false usable cache key)
     val result =
       curl_get_urls_by get usable_body {urls = action_urls cache key, dst = tmp, timeout = stall_timeout_seconds}
       before cleanup ()
@@ -832,9 +832,12 @@ fun fetch_action_using usable cache key =
 fun remember_action cache {blobs, manifest} =
   (List.app (remember_blob cache) blobs; manifest)
 
-fun fetch_action cache key = fetch_action_using (fn _ => true) cache key
+fun fetch_action cache key = fetch_action_using true (fn _ => true) cache key
 
-fun get_action_using usable cache key = Option.map (remember_action cache) (fetch_action_using usable cache key)
+fun get_action_using_with allow_revalidation usable cache key =
+  Option.map (remember_action cache) (fetch_action_using allow_revalidation usable cache key)
+
+val get_action_using = get_action_using_with true
 
 fun get_action cache key = get_action_using (fn _ => true) cache key
 

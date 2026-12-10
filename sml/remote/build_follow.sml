@@ -45,7 +45,7 @@ fun note_done build_options node_with_input_key add key =
 fun is_proof_failure kind = kind = "proof" orelse kind = "tactic-timeout"
 
 fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, node_with_input_key,
-              prefetch_keys, deferred, record_pending, remote_only, build_theory_locally} =
+              prefetch_keys, deferred, record_pending, remote_only, no_materialize, build_theory_locally} =
   let
     fun diagnose_proof node spans kind sha =
       HolbuildBuildExecRemoteClient.remote_proof_failure build_options tc project plan keys toolchain_key node
@@ -133,15 +133,15 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
       HolbuildRemoteExec.while_followed url batch_id (fn () =>
       let
         val outside_batch =
-          if null batch_keys then []
+          if no_materialize orelse null batch_keys then []
           else
             let val in_batch = Redblackset.addList (Redblackset.empty String.compare, batch_keys)
             in List.filter (fn key => not (Redblackset.member (in_batch, key))) (!prefetch_keys) end
         val {add, drain, stop} =
-          Scheduling.start_remote_exec_prefetch build_options project node_with_input_key jobs
-            outside_batch
+          if no_materialize then {add = ignore, drain = fn () => (), stop = fn () => ()}
+          else Scheduling.start_remote_exec_prefetch build_options project node_with_input_key jobs outside_batch
         val settled =
-          (if null batch_keys then NONE else SOME (Scheduling.start_settled_check
+          (if no_materialize orelse null batch_keys then NONE else SOME (Scheduling.start_settled_check
              (Scheduling.remote_restore_options true build_options) tc project plan
              keys toolchain_key jobs batch_keys (!deferred)))
           handle e => (stop (); raise e)
