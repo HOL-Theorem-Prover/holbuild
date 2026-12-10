@@ -2512,7 +2512,11 @@ async def test_a_claim_skips_database_work_when_its_host_fills_during_a_lock_wai
 ) -> None:
     tiers = ["standard"]
     coordinator.settings.run_floor = 0
+    coordinator.settings.claim_ranking_seconds = 30
     coordinator.report_worker("home", "check", tiers, kind="check", host_workers=1)
+    await submit(http, ["fill"], probe="false")
+    token = await claim_named(http, "fill")
+    assert (await complete(http, token, result("fill", "failed", "memory"))).is_success
     if ahead:
         batch_id = UUID(await submit(http, ["a", "b"], [("b", "a")], speculative_loading="1", priority="1"))
         await claim_named(http, "a")
@@ -2524,13 +2528,19 @@ async def test_a_claim_skips_database_work_when_its_host_fills_during_a_lock_wai
         await submit(http, ["run"], **{"class": "run"})
         blocker_query = sa.select(sa.func.pg_advisory_xact_lock(1752132706, 1))
         lock_sql = "pg_advisory_xact_lock"
+    await coordinator._current_ranking(tuple(tiers))
+    if ahead:
+        await coordinator._ahead_candidates()
     acquiring = asyncio.Event()
     filled = False
+    waiting: asyncio.Task[Claim | None] | None = None
 
     def observe(
         _conn: sa.engine.Connection, _cursor: sa.engine.interfaces.DBAPICursor, statement: str,
         _parameters: object, context: sa.engine.ExecutionContext, _executemany: bool,
     ) -> None:
+        if asyncio.current_task() is not waiting:
+            return
         if lock_sql in statement:
             acquiring.set()
         if filled and context.compiled is not None:
@@ -2538,18 +2548,32 @@ async def test_a_claim_skips_database_work_when_its_host_fills_during_a_lock_wai
                 sql.READY_BUILD, sql.RUN_AVAILABLE, sql.COUNT_WAITING_AHEAD, sql.CLAIM_AHEAD_ACTION,
             )
 
+    def no_refresh(
+        _conn: sa.engine.Connection, _cursor: sa.engine.interfaces.DBAPICursor, _statement: str,
+        _parameters: object, context: sa.engine.ExecutionContext, _executemany: bool,
+    ) -> None:
+        if context.compiled is not None:
+            assert context.compiled.statement is not sql.AHEAD_CANDIDATES
+            if context.compiled.statement is sql.CLAIM_CANDIDATES:
+                assert context.compiled_parameters[0]["classes"] == ["run"]
+
     async with asyncio.timeout(5), asyncio.TaskGroup() as group, contextlib.AsyncExitStack() as listeners:
         async with coordinator.engine.begin() as blocker:
             await blocker.execute(blocker_query)
             listeners.enter_context(sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", observe))
             waiting = group.create_task(coordinator.claim(tiers, "waiting", host_id="home", ahead=ahead))
             await acquiring.wait()
-            await submit(http, ["fill"], probe="false")
-            leased = await coordinator.claim(tiers, "filling", host_id="home")
+            leased = await coordinator.claim(["high"], "filling", host_id="home")
             assert leased is not None and leased.theory == "pkg:fill"
             filled = True
         assert await waiting is None
-
+    if not ahead:
+        assert (("standard",), coordinator.settings.run_slots) not in coordinator.no_runs
+    with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", no_refresh):
+        peer = await coordinator.claim(tiers, "peer", host_id="away", ahead=ahead)
+    assert peer is not None
+    assert peer.theory == ("pkg:b" if ahead else "pkg:run")
+    assert bool(peer.ahead_parents) == ahead
 
 
 @pytest.mark.parametrize("stage", ["checkout", "busy-key", "free-key", "empty-commit", "run-read", "ahead-parents"])

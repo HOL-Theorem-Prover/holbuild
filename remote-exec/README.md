@@ -643,6 +643,8 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   Shared reads publish their result and clear their slot before completing:
   a stale completed task must not keep callers spinning while its cleanup waits.
   When an ordinary slot opens, only workers on that host recheck for room.
+  Pending grants count when choosing who to wake. The packing cutoff uses
+  committed room.
   A claim whose host fills before admission stops starting speculative queries
   and hands any unused wake to another eligible waiter. Shared reads can
   finish for other hosts. A lease that has reserved room can finish its grant.

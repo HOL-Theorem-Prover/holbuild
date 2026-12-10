@@ -292,10 +292,10 @@ class HostTracker:
             return base
         return base + base * self.checks_above_base_per_32 // 32
 
-    def hosts_at_base(self, now: datetime) -> set[str]:
+    def hosts_at_base(self, now: datetime, *, include_pending: bool = False) -> set[str]:
         if not self.host_bases:
             return set()
-        counts = Counter(lease.host for lease in self._active_children(now))
+        counts = Counter(lease.host for lease in self._active_children(now, include_pending=include_pending))
         return {host for host, base in self.host_bases.items() if counts[host] >= base}
 
     def has_room(self, host: str, kind: WorkerKind, now: datetime) -> bool:

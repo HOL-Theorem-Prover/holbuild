@@ -485,17 +485,24 @@ async def test_passing_a_wake_preserves_its_kind_and_normal_generation(
     assert coordinator.made_ready == (0 if ahead else 1)
 
 
-@pytest.mark.parametrize("change", ["ahead-read", "before-selection", "draining-check", "packing-line"])
+@pytest.mark.parametrize("change", [
+    "ahead-read", "before-selection", "draining-check", "drain-after-action-lock", "drain-after-key-read",
+    "packing-line",
+])
 async def test_a_delivered_wake_reaches_a_worker_that_can_claim(
     http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, change: str,
 ) -> None:
     ahead = change in ("ahead-read", "packing-line")
-    checking = change == "draining-check"
+    checking = change.startswith("drain")
+    drain_during = {
+        "drain-after-action-lock": sql.CLAIM_ACTION, "drain-after-key-read": sql.CHECK_KEY_STATE,
+    }.get(change)
     moving_line = change == "packing-line"
     tiers = ["high", "standard"] if moving_line else ["standard"]
     second_host = "a" if checking else "b"
     kind = "check" if checking else "ordinary"
     coordinator.settings.run_slots = 0
+    coordinator.settings.claim_ranking_seconds = 30
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
     if checking:
         await submit_as(http, "seed", "repeat")
@@ -518,6 +525,7 @@ async def test_a_delivered_wake_reaches_a_worker_that_can_claim(
         assert (await complete(http, token, result("fill", "failed", "memory"))).is_success
 
     delivered: asyncio.Future[Wake | None] | None = None
+    first: asyncio.Task[Claim | None] | None = None
     changed = False
 
     async def change_after_dispatch() -> None:
@@ -535,7 +543,7 @@ async def test_a_delivered_wake_reaches_a_worker_that_can_claim(
             assert fill is not None and fill.theory == "pkg:fill"
 
     async def disconnected() -> bool:
-        if not ahead and delivered is not None and delivered.done() and not changed:
+        if not ahead and drain_during is None and delivered is not None and delivered.done() and not changed:
             await change_after_dispatch()
         return False
 
@@ -547,10 +555,14 @@ async def test_a_delivered_wake_reaches_a_worker_that_can_claim(
         _parameters: sa.engine.interfaces._DBAPIAnyExecuteParams, context: sa.engine.ExecutionContext,
         _executemany: bool,
     ) -> None:
-        if (
-            ahead and delivered is not None and delivered.done() and not changed
-            and context.compiled is not None and context.compiled.statement is sql.AHEAD_CANDIDATES
-        ):
+        if context.compiled is None:
+            return
+        statement = context.compiled.statement
+        if changed and drain_during is not None:
+            assert asyncio.current_task() is not first
+            assert statement is not sql.CLAIM_CANDIDATES
+        pause_at = sql.AHEAD_CANDIDATES if ahead else drain_during
+        if statement is pause_at and asyncio.current_task() is first and delivered is not None and delivered.done() and not changed:
             conn.connection.dbapi_connection.run_async(change_during_read)
 
     async with asyncio.timeout(3), asyncio.TaskGroup() as group:
@@ -576,6 +588,128 @@ async def test_a_delivered_wake_reaches_a_worker_that_can_claim(
             assert changed and leased is not None and leased.batch_id == batch
             assert not parked.done()
             parked.cancel()
+
+
+@pytest.mark.parametrize("outcome", ["peer", "rollback", "packing-line", "deferral"])
+async def test_pending_room_withholds_wakes_from_the_full_host(
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    tiers = ["standard"]
+    burst = outcome == "packing-line"
+    coordinator.settings.run_slots = 0
+    coordinator.settings.warm_workers = 1
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
+    coordinator.report_worker("a", "capacity", tiers, kind="check", host_workers=1)
+    for worker in ("a1", "a2"):
+        coordinator.report_worker("a", worker, tiers)
+    await submit(http, ["fill"], probe="false")
+    token = await claim_named(http, "fill")
+    assert (await complete(http, token, result("fill", "failed", "memory"))).is_success
+    pending, finish = asyncio.Event(), asyncio.Event()
+    filler: asyncio.Task[Claim | None] | None = None
+
+    async def hold_grant(_connection: asyncpg.Connection) -> None:
+        pending.set()
+        await finish.wait()
+
+    def before_grant(
+        conn: sa.engine.Connection, _cursor: sa.engine.interfaces.DBAPICursor, statement: str,
+        _parameters: sa.engine.interfaces._DBAPIAnyExecuteParams, _context: sa.engine.ExecutionContext,
+        _executemany: bool,
+    ) -> None:
+        if asyncio.current_task() is filler and statement.startswith("UPDATE actions SET") and "last_claimed_at" in statement:
+            conn.connection.dbapi_connection.run_async(hold_grant)
+
+    async with asyncio.timeout(4), asyncio.TaskGroup() as group:
+        local = [group.create_task(coordinator.claim(tiers, worker, 30, host_id="a")) for worker in ("a1", "a2")]
+        await wait_until(lambda: len(coordinator.claim_waiters) == 2, 2)
+        with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", before_grant):
+            filler = group.create_task(coordinator.claim([*tiers, "high"], "filler", host_id="a"))
+            await pending.wait()
+            peer = None
+            if outcome in ("peer", "packing-line"):
+                peer_tiers = ["high", *tiers] if burst else tiers
+                coordinator.report_host(make_host_report("b", rank=int(burst)))
+                coordinator.report_worker("b", "b1", peer_tiers)
+                if burst:
+                    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 0.5)
+                peer = group.create_task(coordinator.claim(peer_tiers, "b1", 30, host_id="b", host_rank=int(burst)))
+                await wait_until(lambda: len(coordinator.claim_waiters) == 3, 2)
+            wakes = {w.worker: w.wake for w in coordinator.claim_waiters}
+            if outcome == "deferral":
+                replica = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+                target = await replica.submit(parse_batch(batch_text(["target"])), "default", probe=False)
+            else:
+                target = UUID(await submit(http, ["target"], probe="false"))
+            assert not wakes["a1"].done() and not wakes["a2"].done()
+            if outcome == "rollback":
+                filler.cancel()
+                await asyncio.gather(filler, return_exceptions=True)
+                assert sum(wakes[worker].done() for worker in ("a1", "a2")) == 1
+                done, _ = await asyncio.wait(local, return_when=asyncio.FIRST_COMPLETED)
+                leased = next(iter(done)).result()
+            elif outcome == "deferral":
+                coordinator.settings.claim_ranking_seconds = 0
+                leased = await coordinator.claim(tiers, "b1", host_id="b")
+            else:
+                assert peer is not None
+                if burst:
+                    assert not wakes["b1"].done()
+                    finish.set()
+                    assert await filler is not None
+                leased = await peer
+            assert leased is not None and leased.batch_id == target
+            for task in [*local, filler]:
+                if not task.done():
+                    task.cancel()
+
+
+async def test_ahead_wake_passes_on_when_committed_room_changes_the_packing_line(
+    coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tiers = ["high", "standard"]
+    coordinator.settings.run_slots = 1
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
+    coordinator.report_worker("a", "capacity", tiers, kind="check", host_workers=1)
+    for host in ("a", "b"):
+        coordinator.report_host(make_host_report(host, rank=1))
+        coordinator.report_worker(host, host, tiers, ahead=True)
+    replica = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    filled = False
+
+    async def fill_host(_connection: asyncpg.Connection) -> None:
+        nonlocal filled
+        await replica.submit(parse_batch(batch_text(["fill"])), "default", action_class="run")
+        fill = await coordinator.claim(["standard"], "filler", host_id="a")
+        assert fill is not None and fill.theory == "pkg:fill"
+        assert coordinator._above_line(_claim_rank(tiers, "a", 1), "standard", ahead=True)
+        filled = True
+
+    def after_parents(
+        conn: sa.engine.Connection, _cursor: sa.engine.interfaces.DBAPICursor, _statement: str,
+        _parameters: sa.engine.interfaces._DBAPIAnyExecuteParams, context: sa.engine.ExecutionContext,
+        _executemany: bool,
+    ) -> None:
+        if not filled and context.compiled is not None and context.compiled.statement is sql.AHEAD_PARENTS:
+            conn.connection.dbapi_connection.run_async(fill_host)
+
+    async with asyncio.timeout(4), asyncio.TaskGroup() as group:
+        first = group.create_task(coordinator.claim(tiers, "a", 30, host_id="a", host_rank=1, ahead=True))
+        await wait_until(lambda: len(coordinator.claim_waiters) == 1, 2)
+        second = group.create_task(coordinator.claim(tiers, "b", 30, host_id="b", host_rank=1, ahead=True))
+        await wait_until(lambda: len(coordinator.claim_waiters) == 2, 2)
+        await replica.submit(parse_batch(batch_text(["parent", "child"], [("child", "parent")])), "default", ahead_cap=1)
+        parent = await replica.claim(["standard"], "parent")
+        assert parent is not None and parent.theory == "pkg:parent"
+        coordinator.ahead_read = None
+        with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", after_parents):
+            wakes = {w.worker: w.wake for w in coordinator.claim_waiters}
+            assert coordinator._wake_claim("standard", ahead=True)
+            assert wakes["a"].done() and not wakes["b"].done()
+            await wait_until(lambda: filled, 2)
+            child = await second
+            assert child is not None and child.theory == "pkg:child" and child.ahead_parents
+        first.cancel()
 
 
 @pytest.mark.parametrize("ended", ["built", "failed", "expired"])

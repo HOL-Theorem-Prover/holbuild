@@ -785,7 +785,11 @@ class Coordinator:
         return False
 
     def _require_claim_room(self, ctx: ClaimCtx) -> None:
-        if ctx.host_id is not None and not self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
+        host = ctx.host_id
+        if host is not None and (
+            (ctx.kind == "check" and self.hosts.draining(host, ctx.worker))
+            or not self._has_claim_room(host, ctx.kind, self.clock())
+        ):
             raise _RoomLost
 
     @contextlib.asynccontextmanager
@@ -802,15 +806,12 @@ class Coordinator:
         disconnected: Callable[[], Awaitable[bool]] | None, *, ahead: bool, observation: ClaimObservation,
         kind: WorkerKind,
     ) -> tuple[list[str], list[str], ClaimCtx]:
-        if host_id is not None and (
-            (kind == "check" and self.hosts.draining(host_id, worker))
-            or not self._has_claim_room(host_id, kind, self.clock())
-        ):
-            raise _RoomLost
+        ctx = ClaimCtx(
+            worker, host_id=host_id, worker_tiers=tiers, disconnected=disconnected, observation=observation, kind=kind,
+        )
+        self._require_claim_room(ctx)
         if kind == "check":
-            return tiers, [], ClaimCtx(
-                worker, host_id=host_id, worker_tiers=tiers, disconnected=disconnected, observation=observation, kind=kind,
-            )
+            return tiers, [], ctx
         eligible = self._eligible_tiers(tiers, rank, wake, ahead_only=False)
         ahead_tiers = self._eligible_tiers(tiers, rank, wake, ahead_only=True) if ahead else []
         hint, held_tiers = None, frozenset[str]()
@@ -825,11 +826,7 @@ class Coordinator:
         # Deferred tiers can take only the build held for this host.
         hint_only = held_tiers.difference(eligible)
         claim_tiers = [tier for tier in tiers if tier in eligible or tier in hint_only]
-        ctx = ClaimCtx(
-            worker, host_id=host_id, hint=hint, hint_only=hint_only, held_tiers=held_tiers,
-            worker_tiers=tiers, disconnected=disconnected, observation=observation,
-        )
-        return claim_tiers, ahead_tiers, ctx
+        return claim_tiers, ahead_tiers, replace(ctx, hint=hint, hint_only=hint_only, held_tiers=held_tiers)
 
     def _eligible_tiers(self, tiers: list[str], rank: ClaimRank, wake: Wake | None, *, ahead_only: bool) -> list[str]:
         if wake is None or (wake.ahead and not ahead_only):
@@ -1105,6 +1102,7 @@ class Coordinator:
         A plain claim of an action a claim ahead left waiting isn't one ahead; one abandoned stays so. Its waiting
         children, which may now be claimed ahead, are left to the claims ahead's next read (see _ahead_candidates):
         a large batch's plain claims would otherwise have every claim of a worker that loads ahead read again."""
+        self._require_claim_room(ctx)
         token = uuid4()
         reading = (
             ctx.observation.reading if ctx.observation is not None
@@ -1120,7 +1118,6 @@ class Coordinator:
                 or row.tier in ctx.hint_only and not route.ordinary_bypass(reading.host)
             )
         ):
-            self._require_claim_room(ctx)
             return None
         key = theory_key(row.theory, row.checkout)
         saver = self.locality_index.last_host.get(key)
@@ -1317,6 +1314,7 @@ class Coordinator:
                 ).all()
                 ahead_parents = tuple(AheadParent(p.input_key, p.spec_sha256) for p in parents)
                 if not kept(tier):  # the line moved past this host while it waited for the batch's lock
+                    self._require_claim_room(ctx)
                     return None
                 claimed = await self._lease(
                     conn.raw,
@@ -1471,8 +1469,6 @@ class Coordinator:
         route = self._route_check(check, now, include_pending=True)
         if ctx.kind != "check" or ctx.host_id is None:
             return route
-        if self.hosts.draining(ctx.host_id, ctx.worker):
-            return replace(route, unavailable="target_down")
         if ctx.failure_probe and route.saver == ctx.host_id and route.unavailable == "target_down":
             unavailable = self.hosts.saver_unavailable(
                 ctx.host_id, check.tier, now, include_pending=True, failure_probe=True,
@@ -2505,7 +2501,7 @@ class Coordinator:
         """Wake the best compatible waiter, using locality only inside the scale-in line."""
         if new_ready and not ahead:
             self.made_ready += 1
-        full = self.hosts.hosts_at_base(self.clock())
+        full = self.hosts.hosts_at_base(self.clock(), include_pending=True)
         compatible = [
             w for w in self.claim_waiters
             if w.kind == "ordinary" and tier in w.tiers and not w.wake.done() and (w.ahead or not ahead)
@@ -2544,7 +2540,7 @@ class Coordinator:
         if self._above_line(rank, tier, ahead=ahead_only):
             return True
         enough = 1 if ahead_only else max(1, self.claimable.get(tier, 0))
-        full = self.hosts.hosts_at_base(self.clock())
+        full = self.hosts.hosts_at_base(self.clock(), include_pending=True)
         better = 0
         for waiter in self.claim_waiters:
             if (
