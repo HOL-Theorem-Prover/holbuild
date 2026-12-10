@@ -193,9 +193,25 @@ assert all(not p['newly_observed_sources'] for p in plans[1:3]), plans
 PYCODE
 
 watch_log=$tmpdir/watch-marked.log
-(trap - INT; cd "$project" && exec "$WATCH_HOLBUILD_BIN" build --watch --probes-may-follow ATheory) >"$watch_log" 2>&1 &
+mkdir "$tmpdir/bin"
+cat > "$tmpdir/bin/inotifywait" <<'SH'
+#!/usr/bin/env bash
+args=()
+for arg in "$@"; do
+  if [[ $arg != -q ]]; then args+=("$arg"); fi
+done
+exec "$WATCH_INOTIFY" "${args[@]}" 2>>"$WATCH_READY"
+SH
+chmod +x "$tmpdir/bin/inotifywait"
+(
+  trap - INT
+  export WATCH_INOTIFY=$(command -v inotifywait) WATCH_READY=$tmpdir/watch-ready
+  export PATH="$tmpdir/bin:$PATH"
+  cd "$project" && exec "$WATCH_HOLBUILD_BIN" build --watch --probes-may-follow ATheory
+) >"$watch_log" 2>&1 &
 watch_pid=$!
 wait_for_log_count 'waiting for changes' "$watch_log" 1 90 "$watch_pid"
+wait_for_log_count 'Watches established' "$tmpdir/watch-ready" 2 45 "$watch_pid"
 record_dir=$project/.holbuild/resubmit
 records=("$record_dir"/*)
 [[ ${#records[@]} -eq 1 ]]

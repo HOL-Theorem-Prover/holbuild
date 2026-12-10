@@ -357,7 +357,7 @@ fun bundled_deps root lines =
 
 fun bundle_checkout_parts (parts as {runtime, toolchain_line, deps_key, target, body, options, timing, files} : spec_parts) =
   let
-    val (inputs, rest) = List.partition (String.isPrefix "input ") body
+    val (inputs, rest) = List.partition (String.isPrefix "file input ") body
     val (outputs, deps) = List.partition (String.isPrefix "output ") rest
   in
     case dependency_bundle deps of
