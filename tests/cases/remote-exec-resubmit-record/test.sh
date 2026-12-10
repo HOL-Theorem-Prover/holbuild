@@ -91,8 +91,15 @@ write_b() {
 check() {
   local name=$1 code=$2 status=0
   shift 2
-  (cd "$project" && echo "$BASHPID" > "$tmpdir/$name.pid" && HOLBUILD_COMMAND_RECORD="$tmpdir/$name.json" exec env HOLBUILD_COMMAND_RECORD_PID=$BASHPID \
-     "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" build --remote-exec "$coordinator" ${REMOTE_ONLY---remote-only} "$@" "${build_target:-BTheory}") \
+  local target=${build_target-BTheory}
+  local -a deadline=()
+  if [[ -n ${check_deadline:-} ]]; then deadline=(timeout -k 5 "$check_deadline"); fi
+  (cd "$project" && HOLBUILD_COMMAND_RECORD="$tmpdir/$name.json" exec "${deadline[@]}" bash -c '
+    echo "$BASHPID" > "$1"
+    shift
+    HOLBUILD_COMMAND_RECORD_PID=$BASHPID exec "$@"
+  ' _ "$tmpdir/$name.pid" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" build \
+    --remote-exec "$coordinator" ${REMOTE_ONLY---remote-only} "$@" ${target:+"$target"}) \
     > "$tmpdir/$name.log" 2>&1 || status=$?
   if [[ $status -ne $code ]]; then
     echo "$name exited $status, wanted $code" >&2
@@ -748,7 +755,8 @@ cp "${record[0]}" "$tmpdir/marked-original"
 mv "${record[0]}" "$tmpdir/marked-saved-record"
 mkfifo "${record[0]}"
 python_marked decline
-rm "${record[0]}"
+check_deadline=60 check marked-fifo-record 1 "${marked_options[@]}"
+resubmit marked-fifo-record declined "no matching re-submit record"
 mv "$tmpdir/marked-saved-record" "${record[0]}"
 
 write_marked edit 'FAIL_TAC "marked edit"'
@@ -1091,3 +1099,18 @@ check marked-before-preferred-manifest 1 "${marked_options[@]}"
 cp "$leaf/holproject.toml" "$leaf/holbuild.toml"
 reject_marked preferred-dependency-manifest
 resubmit marked-preferred-dependency-manifest declined 'a configuration file appeared'
+
+# The project supplies the only root. Both submissions must use its policy.
+sed -i '/^members = /a roots = ["src/BScript.sml"]' "$project/holbuild.toml"
+rm -f "$record_dir"/*
+write_marked implicit 'FAIL_TAC "marked implicit root"'
+build_target= check marked-implicit 1 "${marked_options[@]}"
+resubmit marked-implicit declined 'no re-submit record'
+write_marked implicit-edit 'FAIL_TAC "edited implicit root"'
+build_target= check marked-implicit-edit 1 "${marked_options[@]}"
+resubmit marked-implicit-edit submitted
+for name in marked-implicit marked-implicit-edit; do
+  batch=$(awk '/^holbuild: remote batch / {print $NF; exit}' "$tmpdir/$name.log")
+  spec=$(awk '$1 == "action" && $5 == "marked:BTheory" {print $4; exit}' "$state/$batch.batch")
+  require_grep '^option install-dependencies-first=true$' "$tmpdir/remote/cas/$spec"
+done
