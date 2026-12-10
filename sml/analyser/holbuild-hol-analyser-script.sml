@@ -61,10 +61,26 @@ use_root "sml/hash.sml";
 use_root "sml/proof_ir_types.sml";
 use_root "sml/proof_ir.sml";
 
+val have_tactic_leaf_source =
+  List.exists (fn name => name = "TacticLeafSource") (Meta.loaded ()) orelse
+  Option.isSome (Meta.findMod "TacticLeafSource");
+val _ =
+  if have_tactic_leaf_source then Meta.loadPlan quiet_holsource_use "TacticLeafSource"
+  else ();
+val _ =
+  case OS.Process.getEnv "HOLBUILD_REQUIRE_TACTIC_LEAF_SOURCE" of
+      SOME "1" => if have_tactic_leaf_source then ()
+                  else raise Fail "selected HOL does not provide TacticLeafSource"
+    | SOME "0" => if have_tactic_leaf_source then
+                    raise Fail "selected HOL provides TacticLeafSource"
+                  else ()
+    | _ => ();
+
 (* ProofStepPlan is an upstream extension under development.  Load the shared
    adapter when the selected project HOL provides it, while retaining the old
    planner for earlier HOL revisions. *)
 val have_shared_proof_step_plan =
+  have_tactic_leaf_source orelse
   ((Meta.loadPlan quiet_holsource_use "ProofStepPlan"; true)
    handle _ => false);
 val _ =
@@ -92,6 +108,8 @@ val _ =
     (use_src (if parser_has_token_spans () then
                 "tactic_parse_adapter_token_spans.sml"
               else "tactic_parse_adapter_legacy.sml");
+     use_src (if have_tactic_leaf_source then "tactic_leaf_program_upstream.sml"
+              else "tactic_leaf_program_local.sml");
      use_src "proof_step_plan_adapter_shared.sml")
   else
     use_src "proof_step_plan_adapter_legacy.sml";
