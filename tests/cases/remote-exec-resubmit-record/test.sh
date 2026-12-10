@@ -790,7 +790,8 @@ mv "$project/src/input.txt" "$tmpdir/marked-input"
 mkfifo "$project/src/input.txt"
 # The ordinary build must scan afresh to drop the now-unused input.
 sed -i '/^val _ = holbuild_extra_deps /d' "$project/src/BScript.sml"
-HOLBUILD_PLAN_RECORD=off reject_marked fifo-input
+mv "$project/.holbuild/plan" "$tmpdir/marked-old-plan"
+reject_marked fifo-input
 resubmit marked-fifo-input declined "not a regular file: $project/src/input.txt"
 rm "$project/src/input.txt"
 mv "$tmpdir/marked-input" "$project/src/input.txt"
