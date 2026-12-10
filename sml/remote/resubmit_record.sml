@@ -229,9 +229,23 @@ fun resolved_path path =
 
 fun absolute cwd path = if OS.Path.isAbsolute path then path else OS.Path.concat (cwd, path)
 
+val started_executable = ref (NONE : (string * PR.stamp) option)
+
+fun track_executable () =
+  let val path = HolbuildRuntimePaths.executable_path ()
+  in
+    started_executable := Option.mapPartial
+      (fn stamp =>
+         case PR.stamp "/proc/self/exe" of
+             NONE => SOME (path, stamp)
+           | SOME running => if HolbuildStatCache.same_ident (running, stamp) then SOME (path, stamp) else NONE)
+      (PR.stamp path)
+  end handle OS.SysErr _ => started_executable := NONE
+
 fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments : checkout =
   let
-    val executable = HolbuildRuntimePaths.executable_path ()
+    val (executable, startup_stamp) =
+      case !started_executable of SOME image => image | NONE => raise PR.Unrecordable "cannot identify the running holbuild"
     val poly = HolbuildHolSharedCache.poly_executable_path ()
     val cwd = OS.FileSys.getDir ()
     val env_skip = PR.execution_env_prefixes
@@ -247,7 +261,7 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments :
           NONE => raise PR.Unrecordable "no manifest read facts"
         | SOME reads => reads
     val root = HolbuildRuntimePaths.runtime_root ()
-    val runtime_candidates = HolbuildRuntimePaths.runtime_candidates executable
+    val {root = selected_root, tried = runtime_candidates} = HolbuildRuntimePaths.runtime_selection executable
     val optional_paths = SI.sort_unique_strings
       (map #1 (Binarymap.listItems read_manifests) @
        map HolbuildRuntimePaths.runtime_marker runtime_candidates @
@@ -259,6 +273,7 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments :
       then () else changed (#manifest project)
     val _ = List.app (fn (path, digest) =>
       if Option.isSome digest = present path then () else changed path) (Binarymap.listItems read_manifests)
+    val _ = if selected_root = root then () else changed root
     val runtime = map (fn path => OS.Path.concat (root, path)) HolbuildBuildExecProofSetup.runtime_source_files
     val analyser_override = Option.map (absolute cwd) (OS.Process.getEnv "HOLBUILD_ANALYSER_SRC")
     val analyser_dir = Option.getOpt (analyser_override, OS.Path.concat (root, "sml/analyser"))
@@ -284,6 +299,7 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments :
         val after_hash = stamp path
       in
         if HolbuildStatCache.same_ident (before_hash, after_hash) andalso
+           (path <> executable orelse HolbuildStatCache.same_ident (before_hash, startup_stamp)) andalso
            (case Binarymap.peek (read_manifests, path) of SOME expected => expected = SOME hash | NONE => true)
         then {path = path, stamp = before_hash, racy = PR.racy_at scan before_hash, hash = hash}
         else changed path
@@ -297,7 +313,7 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments :
                HolbuildHolSharedCache.analyser_source_hash_with (digest o OS.Path.mkCanonical) analyser_root =
                HolbuildHolSharedCache.analyser_source_hash ()
             then () else changed analyser_dir
-    val _ = if HolbuildRuntimePaths.select_runtime_root executable = root andalso
+    val _ = if HolbuildRuntimePaths.runtime_selection executable = {root = root, tried = runtime_candidates} andalso
                HolbuildBuildExecProofSetup.runtime_files_match digest
             then () else changed root
   in
@@ -390,7 +406,7 @@ fun write_checkout project tc argv targets last_plan_record snapshot options pla
             {selected = length (BP.selected_nodes plan), universe = length (BP.universe_nodes plan)}
             {runtime = HolbuildBuildExecProofSetup.runtime_identity (),
              action_toolchain_key = HolbuildToolchain.action_toolchain_key tc (fn _ => toolchain_key)}
-            (RemoteClient.checkout_action options tc project plan keys toolchain_key node))
+            (RemoteClient.checkout_action plan_record options tc project plan keys toolchain_key node))
     | _ => ()
 
 fun on_local_failure plan record_verdict run =
@@ -398,15 +414,10 @@ fun on_local_failure plan record_verdict run =
       [root] =>
         let
           val failed = ref false
-          val key = BP.key root
-          fun observe (failed_key, msg) =
-            if failed_key = key andalso
-               (case J.failure_kind msg of
-                    "proof_failure" => true | "tactic_timeout" => true | "termination_failure" => true
-                  | "type_error" => true | "parse_error" => true | _ => false)
-            then failed := true else ()
+          val target = (BP.package root, BP.relative_path root, BP.logical_name root)
+          fun observe verdict = if verdict = target then failed := true else ()
         in
-          J.observing_local_failure observe run
+          TheoryActions.observing_script_failure observe run
           handle Thread.Interrupt => raise Thread.Interrupt
                | e => (if !failed then record_verdict () else (); raise e)
         end
@@ -418,7 +429,7 @@ type ready =
   {input_key : string, text : string,
    submission : unit -> {text : string, bundle : {hash : string, text : string} option},
    script : string, hash : string, name : string, scratch : (string * string) list,
-   plan_size : {selected : int, universe : int}, stamps_held : bool, checkout : checkout option, record_verdict : unit -> unit}
+   plan_size : {selected : int, universe : int}, stamps_held : bool, record_verdict : unit -> unit}
 
 datatype attempt = Ready of ready | Declined of string
 
@@ -636,7 +647,7 @@ fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
   in
     Ready {input_key = input_key, text = text, submission = submission,
            script = script, hash = hash, name = #name record, scratch = scratch, plan_size = #plan_size record,
-           stamps_held = stamps_held, checkout = #checkout record,
+           stamps_held = stamps_held,
            record_verdict = fn () => Option.app (fn _ => recording (fn () => save project record)) (#checkout record)}
   end
   handle Decline reason => Declined reason

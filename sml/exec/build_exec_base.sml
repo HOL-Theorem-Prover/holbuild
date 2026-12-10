@@ -860,6 +860,7 @@ fun phase_mark_line name =
 (* This stage file runs after the preload, including on checkpoint resume. *)
 val script_start_file = "holbuild-script-start.sml"
 val generated_script_file = ".hol/holbuild-script.sml"
+val script_active_file = ".hol/holbuild-script-active"
 
 fun write_theory_script_start path source_file =
   (* QUse checks for parse errors after evaluating the translated declaration.
@@ -870,14 +871,18 @@ fun write_theory_script_start path source_file =
      if_structure_has "QUse" ["failOnError"] "val HolbuildQUseFailOnError = QUse.failOnError;",
      "val _ = let",
      "  val file = " ^ HolbuildToolchain.sml_string (Path.file source_file),
+     "  val active = " ^ HolbuildToolchain.sml_string script_active_file,
+     "  val marked = OS.FileSys.access (" ^ HolbuildToolchain.sml_string probe_config_file ^ ", [])",
      "  fun parse_error msg = (TextIO.print msg; OS.Process.exit OS.Process.failure)",
      "  val input = HOLFileSys.openIn " ^ HolbuildToolchain.sml_string generated_script_file,
+     "  val _ = if marked then TextIO.closeOut (TextIO.openOut active) else ()",
      "  val {read, fileline, eof} = HOLSource.streamToReader {quietOpen = false, print = parse_error} file input",
      "  fun line () = #line (fileline ()) + 1",
      "in",
      "  while not (eof ()) do (",
      "    PolyML.compiler (read, [PolyML.Compiler.CPFileName file, PolyML.Compiler.CPLineNo line]) ();",
      "    if !HolbuildQUseFailOnError andalso QUse.hadError () then OS.Process.exit OS.Process.failure else ());",
+     "  if marked then OS.FileSys.remove active else ();",
      "  HOLFileSys.closeIn input",
      "end;", ""])
 

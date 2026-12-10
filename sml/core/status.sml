@@ -751,15 +751,6 @@ fun emit_node_failure (identity : node_identity) msg artifacts =
      json_failure_field_for_node (#key identity) msg @
      json_debug_artifacts_fields artifacts)
 
-val local_failure = ref (fn (_ : string, _ : string) => ())
-
-fun observing_local_failure observe run =
-  let val previous = !local_failure
-  in
-    local_failure := observe;
-    (run () before local_failure := previous) handle e => (local_failure := previous; raise e)
-  end
-
 fun fail_with_debug_artifacts status (identity as {key, label, ...} : node_identity) msg artifacts =
   (with_lock status
      (fn () =>
@@ -779,7 +770,7 @@ fun fail_with_debug_artifacts status (identity as {key, label, ...} : node_ident
                  TextIO.flushOut TextIO.stdOut)
               else ())
          end);
-   if failures_suppressed () then () else (!command_failure (label, msg); !local_failure (key, msg));
+   if failures_suppressed () then () else !command_failure (label, msg);
    (* A diagnostic of several lines starts on a line of its own, as a remote
       one does, so that its "theorem: T (line N)" line stands alone. *)
    if failure_printed () then

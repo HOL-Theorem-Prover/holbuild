@@ -211,7 +211,7 @@ chmod +x "$tmpdir/bin/inotifywait"
   trap - INT
   export WATCH_INOTIFY=$(command -v inotifywait) WATCH_READY=$tmpdir/watch-ready
   export PATH="$tmpdir/bin:$PATH"
-  cd "$project" && exec "$tmpdir/bin/holbuild" build --watch --probes-may-follow ATheory
+  cd "$project" && exec "$tmpdir/bin/holbuild" --verbose build --watch --probes-may-follow ATheory
 ) >"$watch_log" 2>&1 &
 watch_pid=$!
 wait_for_log_count 'waiting for changes' "$watch_log" 1 90 "$watch_pid"
@@ -231,6 +231,7 @@ records=("$record_dir"/*)
 [[ ${#records[@]} -eq 1 ]]
 if cmp -s "${records[0]}" "$tmpdir/passing-record"; then
   echo "the failing marked watch iteration kept the passing record" >&2
+  cat "$watch_log" >&2
   exit 1
 fi
 require_file "${records[0]}"
@@ -244,6 +245,19 @@ records=("$record_dir"/*)
 [[ ${#records[@]} -eq 1 ]]
 if ! cmp -s "${records[0]}" "$tmpdir/failing-record"; then
   echo "the watch iteration recorded new runtime bytes with the old runtime identity" >&2
+  exit 1
+fi
+wait_for_log_count 'Watches established' "$tmpdir/watch-ready" 6 45 "$watch_pid"
+cp "$HOLBUILD_ROOT/sml/proof_runtime.sml" "$tmpdir/share/holbuild/sml/proof_runtime.sml"
+cp "$WATCH_HOLBUILD_BIN" "$tmpdir/bin/holbuild.replacement"
+mv "$tmpdir/bin/holbuild.replacement" "$tmpdir/bin/holbuild"
+write_action_theorem "$project" A bool trivial 'FAIL_TAC "marked watch after executable replacement"'
+wait_for_log_count 'waiting for changes' "$watch_log" 4 45 "$watch_pid"
+require_grep 'marked watch after executable replacement' "$watch_log"
+records=("$record_dir"/*)
+[[ ${#records[@]} -eq 1 ]]
+if ! cmp -s "${records[0]}" "$tmpdir/failing-record"; then
+  echo "the running watch process recorded a replacement executable" >&2
   exit 1
 fi
 kill -INT "$watch_pid"

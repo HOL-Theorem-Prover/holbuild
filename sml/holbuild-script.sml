@@ -29,15 +29,19 @@ struct
 
   fun runtime_marker root = OS.Path.concat (root, "sml/holbuild_runtime.sml")
 
-  fun select_runtime_root executable =
+  fun runtime_selection executable =
     let
       fun has_runtime root = OS.FileSys.access (runtime_marker root, [OS.FileSys.A_READ])
         handle OS.SysErr _ => false
+      fun select tried [] = {root = compile_source_root, tried = rev (compile_source_root :: tried)}
+        | select tried (dir :: rest) =
+            if has_runtime dir then {root = OS.FileSys.fullPath dir, tried = rev (dir :: tried)}
+            else select (dir :: tried) rest
     in
-      case List.find has_runtime (runtime_candidates executable) of
-          SOME dir => OS.FileSys.fullPath dir
-        | NONE => compile_source_root
-    end handle OS.SysErr _ => compile_source_root
+      select [] (runtime_candidates executable)
+    end handle OS.SysErr _ => {root = compile_source_root, tried = [compile_source_root]}
+
+  fun select_runtime_root executable = #root (runtime_selection executable)
 
   (* Exported executables retain compile-time values; resolve data only when run. *)
   fun runtime_root () =
