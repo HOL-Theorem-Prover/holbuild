@@ -387,10 +387,10 @@ without it prints no handle and saves no extra state, and with
 `--remote-exec` the workers store the states and the client prints the handles
 from their logs.
 
-A marked build of one theory also keeps the checkout's inputs in
-`.holbuild/resubmit/` when it reaches a verdict, including a proof failure.
-It does so even with `HOLBUILD_PLAN_RECORD=off`. Marked builds do not
-support `--watch`.
+A marked build of one theory eligible for remote execution also keeps the
+checkout's inputs in `.holbuild/resubmit/` when it reaches a verdict,
+including a proof failure. It does so even with `HOLBUILD_PLAN_RECORD=off`
+and after each verdict in `--watch` mode.
 Install the standalone Python module with `pip install ./python`. Its
 `holbuild_checkout.validate_checkout` function checks the record against the
 same build invocation and the current checkout without starting a process.

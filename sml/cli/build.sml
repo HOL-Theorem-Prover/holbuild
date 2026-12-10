@@ -402,8 +402,9 @@ fun run_once mode tc cli_jobs prepared
               handle HolbuildPlanRecord.Fall reason => full {reason = reason, record = true}
       end
     val prepared_or_watch = Option.isSome prepared orelse watch
+    val use_prepared = prepared_or_watch andalso not probes_may_follow
     fun plan_build_with defer_write =
-      with_unreachable_warning (if prepared_or_watch then with_options (prepare_plan (prepared_sources ()))
+      with_unreachable_warning (if use_prepared then with_options (prepare_plan (prepared_sources ()))
                                 else plan_with_record defer_write false)
     fun plan_after_source_owners defer_write build_owners
           (initial as ({index, entry_plan, plan, components, toolchain_key, ...} : HolbuildRemoteBuild.planned,
@@ -418,7 +419,7 @@ fun run_once mode tc cli_jobs prepared
             | NONE => false
       in
         (if rebuilt then with_unreachable_warning
-           (if prepared_or_watch then with_options (prepare_plan (Project.prepare_source_index "build" resolution project))
+           (if use_prepared then with_options (prepare_plan (Project.prepare_source_index "build" resolution project))
             else plan_with_record defer_write true)
          else initial, rebuilt)
       end
@@ -456,7 +457,7 @@ fun run_once mode tc cli_jobs prepared
           if not probes_may_follow then run ()
           else
             let fun write () =
-              HolbuildResubmit.write_checkout project tc (CommandLine.arguments ()) (!last_plan_record) (!last_checkout)
+              HolbuildResubmit.write_checkout project tc (CommandLine.arguments ()) targets (!last_plan_record) (!last_checkout)
                 actual_options actual (actual_keys ()) actual_key
             in HolbuildResubmit.on_local_failure actual write run; write () end
         end
@@ -562,14 +563,18 @@ fun current_watch_state resolution previous_paths =
       | (SOME msg, NONE) => raise Error ("could not compute watch set: " ^ msg)
       | (NONE, _) => raise exn
 
-fun build_watch tc cli_jobs parsed =
+fun build_watch tc cli_jobs (parsed as ({probes_may_follow, ...}, _)) =
   let
     val resolution = Project.resolution_for_toolchain tc
     val _ = HolbuildWatch.ensure_inotifywait ()
     (* Each build checks a check-only theory afresh. *)
     fun attempt prepared =
       (HolbuildBuildExecTheoryCache.forget_checked_verdicts ();
-       run_once BuildTargets tc cli_jobs prepared parsed; ())
+       if probes_may_follow then
+         (HolbuildManifestUtil.track_checkout_reads ();
+          run_once BuildTargets (Project.effective_toolchain (#kernel_variant tc) NONE (#maxheap tc) cli_jobs)
+            cli_jobs NONE parsed; ())
+       else (run_once BuildTargets tc cli_jobs prepared parsed; ()))
       handle exn =>
         case build_iteration_error_message exn of
             SOME msg => HolbuildBuildExecBase.warn ("build failed: " ^ msg)
@@ -618,8 +623,6 @@ fun run identity_prefix tc cli_jobs args =
         raise Error "--watch does not support --dry-run"
       else if watch andalso repl_on_failure then
         raise Error "--watch does not support --repl-on-failure"
-      else if watch andalso probes_may_follow then
-        raise Error "--watch does not support --probes-may-follow"
       else if Option.isSome batch_priority andalso not (Option.isSome url) then
         raise Error "--priority needs --remote-exec URL"
       else if Option.isSome speculative_loading andalso not (Option.isSome url) then

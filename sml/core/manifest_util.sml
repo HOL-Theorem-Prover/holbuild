@@ -128,8 +128,11 @@ fun required_string_array_field context table name =
            | NONE => die (context ^ "." ^ name ^ " must be a string array"))
 
 val checkout_reads = ref (NONE : (string, string option) Binarymap.dict option)
+val path_env_names = ref (Binaryset.empty String.compare)
 
-fun track_checkout_reads () = checkout_reads := SOME (Binarymap.mkDict String.compare)
+fun track_checkout_reads () =
+  (checkout_reads := SOME (Binarymap.mkDict String.compare);
+   path_env_names := Binaryset.empty String.compare)
 
 fun checkout_read path digest =
   case !checkout_reads of
@@ -144,8 +147,6 @@ fun read_table path =
     | SOME _ =>
         let val text = HolbuildFileUtil.read_text path
         in checkout_read path (SOME (HolbuildHash.string_sha256 text)); TOML.fromString text end
-
-val path_env_names = ref (Binaryset.empty String.compare)
 
 fun env_name_char c = Char.isAlphaNum c orelse c = #"_"
 fun env_value context name =
