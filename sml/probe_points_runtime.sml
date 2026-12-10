@@ -111,7 +111,8 @@ fun tokens text =
           fun token j = scan j ((String.substring (text, i, j - i), i, j) :: acc)
         in
           if c = #"\"" then scan (string (i + 1)) acc
-          else if Char.isAlpha c orelse c = #"_" then token (long i)
+          else if Char.isAlpha c orelse c = #"_" orelse (c = #"'" andalso i + 1 < n andalso ident (at (i + 1)))
+          then token (long i)
           else if Char.isDigit c then scan (stop Char.isAlphaNum i) acc
           else if symbolic c then token (stop symbolic i)
           else if Char.contains "()[]{},;" c then token (i + 1)
@@ -125,7 +126,7 @@ val reserved = ["val", "fun", "fn", "in", "end", "let", "then", "else", "if", "w
 
 fun member word words = List.exists (fn w => w = word) words
 
-fun is_name word = Char.isAlpha (String.sub (word, 0)) orelse String.sub (word, 0) = #"_"
+fun is_name word = Char.isAlpha (String.sub (word, 0)) orelse member (String.str (String.sub (word, 0))) ["_", "'"]
 
 (* Whether WORD is in a type, datatype or exception declaration: DECL says the
    words since its keyword were all type syntax, which only a reserved word
@@ -133,6 +134,15 @@ fun is_name word = Char.isAlpha (String.sub (word, 0)) orelse String.sub (word, 
 fun type_head decl word =
   member word ["type", "withtype", "eqtype", "datatype", "abstype", "exception"] orelse
   (decl andalso not (member word reserved) andalso not (member word [";", "=>", ":="]))
+
+(* Whether a name that follows PREVIOUS in a type, datatype or exception
+   declaration is declared there: after its keyword, `and`, a constructor's
+   `|`, a type variable or the parentheses around some.  After `=` or `of` it
+   is a type, or a datatype's first constructor, which is left unmarked
+   whichever it is: marked text the compiler rejects runs as written. *)
+fun declared previous =
+  member previous ["type", "withtype", "eqtype", "datatype", "abstype", "exception", "and", "|", ")"] orelse
+  String.isPrefix "'" previous
 
 (* A `cheat` that is the tactic: neither a record selector, which follows a
    `#`, nor one after `op`, nor a record label, which after `{` or a comma is followed by `=`, or
@@ -182,7 +192,7 @@ fun binds_cheat tokens =
            pattern_start (i - 1))
        end)
     fun go i stack previous decl ((token as (word, _, _)) :: rest) =
-          (is_cheat previous (record stack) rest token andalso (decl orelse pattern_start (i - 1))) orelse
+          (is_cheat previous (record stack) rest token andalso (if decl then declared previous else pattern_start (i - 1))) orelse
           go (i + 1) (brackets stack previous decl word) word (type_head decl word) rest
       | go _ _ _ _ [] = false
   in go 0 [] "" false tokens end

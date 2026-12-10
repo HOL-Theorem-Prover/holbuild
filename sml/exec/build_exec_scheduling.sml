@@ -1746,30 +1746,39 @@ fun first_print line =
    (not (Redblackset.member (!printed_probe_handles, line))
     before printed_probe_handles := Redblackset.add (!printed_probe_handles, line))
    before Mutex.unlock printed_probe_mutex)
-(* A marked action that finished and passed always ends its log with a block,
-   so a log without one is a worker that never checked for points. *)
-fun passed_probe_handles path =
-  case Base.probe_handle_block (Base.read_text path) of
-      SOME handles => handles
-    | NONE => raise Base.Error "a marked build's log has no complete probe-points block: the worker did not check for probe points"
-
-(* The logs of marked actions fetched so far, each with whether it must hold a
-   block: their handles print together once the build ends, so none prints
-   before every required log is known good. *)
-val held_probe_logs : (string * bool) list ref = ref []
+(* The logs of marked actions fetched so far, each with the handles of its
+   block read when it was fetched (NONE where it holds no complete one) and
+   whether it must hold one, since the file is replaced by the next fetch of
+   that theory's log.  The handles print together once the build ends. A
+   marked action that finished and passed always ends its log with a block, so
+   such a log without one is a worker that never checked for points: the
+   build fails, after the handles of every other log are out. *)
+val held_probe_logs : (string * string list option * bool) list ref = ref []
 fun hold_probe_log required path =
-  (Mutex.lock printed_probe_mutex;
-   held_probe_logs := (path, required) :: !held_probe_logs;
-   Mutex.unlock printed_probe_mutex)
+  let val block = Base.probe_handle_block (Base.read_text path) handle _ => NONE
+  in
+    Mutex.lock printed_probe_mutex;
+    held_probe_logs := (path, block, required) :: !held_probe_logs;
+    Mutex.unlock printed_probe_mutex
+  end
 fun print_probe_logs () =
   let
     val logs = rev (!held_probe_logs) before held_probe_logs := []
-    val blocks = map (fn (path, required) =>
-                        if required then passed_probe_handles path
-                        else getOpt (Base.probe_handle_block (Base.read_text path), [])) logs
+    fun superseded (path, _, _) later = List.exists (fn (p, _, _) => p = path) later
+    fun missing [] = []
+      | missing ((entry as (path, block, required)) :: later) =
+          (if required andalso not (Option.isSome block) andalso not (superseded entry later) then [path] else []) @ missing later
   in
-    if not (!Base.show_probe_handles) then ()
-    else List.app (List.app (fn line => if first_print line then HolbuildStatus.message_stdout (line ^ "\n") else ())) blocks
+    if !Base.show_probe_handles
+    then List.app (fn (_, block, _) =>
+                     List.app (fn line => if first_print line then HolbuildStatus.message_stdout (line ^ "\n") else ())
+                              (getOpt (block, [])))
+                  logs
+    else ();
+    case missing logs of
+        [] => ()
+      | path :: _ =>
+          raise Base.Error ("a marked build's log has no complete probe-points block: the worker did not check for probe points (" ^ path ^ ")")
   end
 
 (* A failure's log its batch event carried (log_inline) is in the local

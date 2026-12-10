@@ -86,6 +86,10 @@ val failed_goal_state_printed_ref = ref false
 val suppress_expected_failure_diagnostics_ref = ref false
 type probe_state = {path : HolbuildProofIr.proof_path, goals : Abbrev.goal list, focus : int, application : string}
 val suppressed_failure_diagnostic_ref = ref (NONE : (probe_state option -> unit) option)
+
+(* Whether a step's failure was reported since this was last cleared, so a
+   structural step that applies a tactic does not report one failure twice. *)
+val step_failure_reported_ref = ref false
 val compiled_tactic_ref = ref (fn () => Tactical.ALL_TAC)
 val compiled_list_tactic_ref = ref (fn () => Tactical.ALL_LT)
 val proof_history_ref = ref (NONE : goalStack.gstk History.history option)
@@ -1472,6 +1476,7 @@ fun emit_step_failure_diagnostic label goals here outer e =
    combinator started the body instead. *)
 fun report_step_failure_with_goals label goals e =
   let val here = if HolbuildProbePoints.enabled () then SOME (failed_step_now label goals) else NONE
+      val _ = step_failure_reported_ref := true
   in
     case (e, !suppress_expected_failure_diagnostics_ref) of
         (TacticTimeout _, true) =>
@@ -2217,8 +2222,9 @@ fun run_built_steps resume_after_path display_index steps =
           val close_display = d + HolbuildProofIr.display_line_count proof_step - 1
           val entering_from_resume = not (!resume_reached_ref)
           val selected_count = if entering_from_resume then 1
-            else (push_select_focus label (HolbuildProofIr.step_start proof_step) (HolbuildProofIr.step_end proof_step) selector
-                  handle e => (probe_structural_failure path proof_step; raise e))
+            else (step_failure_reported_ref := false;
+                  push_select_focus label (HolbuildProofIr.step_start proof_step) (HolbuildProofIr.step_end proof_step) selector
+                  handle e => ((if !step_failure_reported_ref then () else probe_structural_failure path proof_step); raise e))
           val result = ((if selected_count = 0 then () else run_list (d + 1) (path @ [HolbuildProofIr.PathSelect]) 0 body); NONE) handle e => SOME e
         in
           case result of

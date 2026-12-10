@@ -201,6 +201,12 @@ Proof
   let datatype shape = Plain | Boxed of {cheat : int} in cheat end
 QED
 
+Theorem type_variable_named_cheat:
+  T
+Proof
+  let type 'cheat box = 'cheat list in cheat end
+QED
+
 Theorem op_cheat:
   T
 Proof
@@ -541,6 +547,7 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 [[ -z $(handle_of "$marked" parameterized_type_decl) ]]
 [[ $(field "$(handle_of "$marked" datatype_record_arg)" kind) == hole ]]
 [[ -z $(handle_of "$marked" op_cheat) ]]
+[[ $(field "$(handle_of "$marked" type_variable_named_cheat)" kind) == hole ]]
 [[ $(handle_of "$marked" cond_hole | wc -l) == 1 ]]
 [[ -z $(handle_of "$marked" pattern_ops) ]]
 [[ $(field "$(handle_of "$marked" string_gap)" kind) == hole ]]
