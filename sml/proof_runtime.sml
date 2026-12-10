@@ -1420,7 +1420,7 @@ fun probe_structural_failure path proof_step =
 
 (* A leaf whose tactic cannot be constructed fails the proof before its first
    step: the point is that leaf, with the state of the proof's start. *)
-fun probe_construction_failure proof_step =
+fun probe_construction_failure path proof_step =
   if not (HolbuildProbePoints.enabled ()) then ()
   else
     let
@@ -1429,8 +1429,8 @@ fun probe_construction_failure proof_step =
       val end_pos = HolbuildProofIr.step_end proof_step
       val application = HolbuildProofIr.step_label proof_step ^ " " ^ step_source (start_pos, end_pos)
     in
-      probe_point "failed" [] (SOME (start_pos, end_pos)) "construction"
-        (SOME (probe_state_here [] application (length goals))) (length goals) goals
+      probe_point "failed" path (SOME (start_pos, end_pos)) "construction"
+        (SOME (probe_state_here path application (length goals))) (length goals) goals
     end
 
 fun probe_hole_step proof_step =
@@ -2010,8 +2010,10 @@ fun construct_plan_leaves display_index steps =
     val compile_keys = ref no_keys
     fun construct (CompiledTactic make) = BuiltTactic (make ())
       | construct (CompiledListTactic make) = BuiltListTactic (make ())
-    fun build d proof_step start_pos end_pos label program kind compile =
+    fun build path d proof_step start_pos end_pos label program kind compile =
       let
+        fun reporting f =
+          f () handle Interrupt => raise Interrupt | e => (probe_construction_failure path proof_step; raise e)
         val key = leaf_key start_pos end_pos program
         val marked =
           if in_local_with_factory program then program
@@ -2027,7 +2029,7 @@ fun construct_plan_leaves display_index steps =
               case Binarymap.peek (!compiled_leaves_ref, compile_key) of
                   SOME compiled => compiled
                 | NONE =>
-                    let val compiled = compile label marked
+                    let val compiled = reporting (fn () => compile label marked)
                     in compiled_leaves_ref := Binarymap.insert (!compiled_leaves_ref, compile_key, compiled);
                        compiled
                     end
@@ -2035,46 +2037,50 @@ fun construct_plan_leaves display_index steps =
             with_plan_position d (HolbuildProofIr.step_kind proof_step) label (start_pos, end_pos) (fn () =>
               built_leaves_ref :=
                 Binarymap.insert (!built_leaves_ref, key,
-                                  (with_tactic_timeout label program (fn () => construct compiled) ()
-                                   handle Interrupt => raise Interrupt
-                                        | e => (probe_construction_failure proof_step; raise e))))
+                                  (reporting (with_tactic_timeout label program (fn () => construct compiled)))))
           end
       end
     fun tactic label program = CompiledTactic (compile_tactic label program)
     fun list_tactic label program = CompiledListTactic (compile_list_tactic label program)
-    fun walk_list _ [] = ()
-      | walk_list d (proof_step :: rest) =
-          (walk d proof_step; walk_list (d + HolbuildProofIr.display_line_count proof_step) rest)
-    and walk_headed_bodies d bodies =
-      ignore (List.foldl (fn (body, line) =>
-                            (walk_list (line + 1) body;
-                             line + 1 + HolbuildProofIr.display_line_count_list body))
-                         d bodies)
-    and walk d proof_step =
+    fun walk_list path i d [] = ()
+      | walk_list path i d (proof_step :: rest) =
+          (walk (path @ [HolbuildProofIr.PathStep i]) d proof_step;
+           walk_list path (i + 1) (d + HolbuildProofIr.display_line_count proof_step) rest)
+    and walk_headed_bodies path component d bodies =
+      ignore (List.foldl (fn (body, (n, line)) =>
+                            (walk_list (path @ [component n]) 0 (line + 1) body;
+                             (n + 1, line + 1 + HolbuildProofIr.display_line_count_list body)))
+                         (1, d) bodies)
+    and walk path d proof_step =
       case proof_step of
           HolbuildProofIr.StepTactic {start_pos, end_pos, label, program} =>
-            build d proof_step start_pos end_pos label program "tactic" tactic
+            build path d proof_step start_pos end_pos label program "tactic" tactic
         | HolbuildProofIr.StepList {start_pos, end_pos, label, program} =>
-            build d proof_step start_pos end_pos label program "list_tactic" list_tactic
-        | HolbuildProofIr.StepEach {body, ...} => walk_list (d + 1) body
+            build path d proof_step start_pos end_pos label program "list_tactic" list_tactic
+        | HolbuildProofIr.StepEach {body, ...} =>
+            walk_list (path @ [HolbuildProofIr.PathEach 0]) 0 (d + 1) body
         | HolbuildProofIr.StepSelect {start_pos, end_pos, selector, body, ...} =>
             ((case HolbuildProofIr.selector_program selector of
                   NONE => ()
                 | SOME program =>
-                    build d proof_step start_pos end_pos (HolbuildProofIr.step_label proof_step) program
+                    build path d proof_step start_pos end_pos (HolbuildProofIr.step_label proof_step) program
                           "tactic" tactic);
-             walk_list (d + 1) body)
-        | HolbuildProofIr.StepRepeat {body, ...} => walk_list (d + 1) body
-        | HolbuildProofIr.StepTry {body, ...} => walk_list (d + 1) body
-        | HolbuildProofIr.StepCases {cases, ...} => walk_headed_bodies (d + 1) cases
-        | HolbuildProofIr.StepChoice {alternatives, ...} => walk_headed_bodies (d + 1) alternatives
+             walk_list (path @ [HolbuildProofIr.PathSelect]) 0 (d + 1) body)
+        | HolbuildProofIr.StepRepeat {body, ...} =>
+            walk_list (path @ [HolbuildProofIr.PathRepeat 0]) 0 (d + 1) body
+        | HolbuildProofIr.StepTry {body, ...} =>
+            walk_list (path @ [HolbuildProofIr.PathTry]) 0 (d + 1) body
+        | HolbuildProofIr.StepCases {cases, ...} =>
+            walk_headed_bodies path HolbuildProofIr.PathCase (d + 1) cases
+        | HolbuildProofIr.StepChoice {alternatives, ...} =>
+            walk_headed_bodies path HolbuildProofIr.PathAlternative (d + 1) alternatives
     fun keep_only keys dict =
       Binarymap.foldl (fn (key, _, kept) =>
                          if Option.isSome (Binarymap.peek (keys, key)) then kept
                          else #1 (Binarymap.remove (kept, key)))
                       dict dict
   in
-    walk_list display_index steps;
+    walk_list [] 0 display_index steps;
     built_leaves_ref := keep_only (!leaf_keys) (!built_leaves_ref);
     leaf_uses_ref := keep_only (!leaf_keys) (!leaf_uses_ref);
     compiled_leaves_ref := keep_only (!compile_keys) (!compiled_leaves_ref)

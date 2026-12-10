@@ -580,7 +580,7 @@ fun run identity_prefix tc cli_jobs args =
     val resubmit_args = identity_prefix @ args
     val args = BuildOptions.split_action_operands args
     val ({url, remote_only, detach, attach}, args) = BuildOptions.split_remote_exec_flags args
-    val parsed as ({dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves, ...}, _) =
+    val parsed as ({dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves, probes_may_follow, ...}, _) =
       BuildOptions.split_flags args
     (* Automatic GC evicts and reindexes checkpoints, which a build under
        --no-checkpoint-saves leaves as they were. *)
@@ -605,6 +605,10 @@ fun run identity_prefix tc cli_jobs args =
          only a batch this build submits and follows is known to match. *)
       else if check_only andalso (detach orelse Option.isSome attach) then
         raise Error "--check-only takes its verdicts from the batch it submits: remove --detach or --attach"
+      (* Whether a batch was submitted marked is known to the build that
+         submitted it, not to one that attaches. *)
+      else if probes_may_follow andalso Option.isSome attach then
+        raise Error "--probes-may-follow marks the batch it submits: remove --attach"
       else if detach andalso Option.isSome attach then
         raise Error "--detach and --attach exclude each other"
       else ()

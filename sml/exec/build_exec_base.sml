@@ -309,24 +309,13 @@ fun neutralize_probe_log path =
           NONE => changed
         | SOME line =>
             let val neutral = neutralize_probe_lines line
-            in TextIO.output (output, neutral); copy (changed orelse neutral <> line) end
+            in HolbuildBoundedOutput.text (output, neutral); copy (changed orelse neutral <> line) end
     val changed = copy false handle e => (TextIO.closeIn input; TextIO.closeOut output; raise e)
   in
     TextIO.closeIn input;
     TextIO.closeOut output;
-    (if changed then
-       let
-         val back = TextIO.openIn tmp
-         val out = TextIO.openOut path
-         fun copy_back () =
-           case TextIO.inputLine back of
-               NONE => ()
-             | SOME line => (TextIO.output (out, line); copy_back ())
-       in
-         (copy_back (); TextIO.closeIn back; TextIO.closeOut out)
-         handle e => (TextIO.closeIn back; TextIO.closeOut out; raise e)
-       end
-     else ()) before remove_file tmp
+    if changed then OS.FileSys.rename {old = tmp, new = path} else remove_file tmp;
+    changed
   end
 
 fun remove_checkpoint path = HolbuildCheckpointStore.remove_checkpoint path

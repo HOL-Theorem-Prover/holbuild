@@ -152,9 +152,8 @@ fun saved_chain (root, deps_loaded, store, base_state) point =
     fun file_kind stat path = Posix.FileSys.ST.isReg (stat path) handle OS.SysErr _ => false
     val plain = file_kind Posix.FileSys.lstat
     val regular = file_kind Posix.FileSys.stat
-    fun inside parent =
-      String.isPrefix (root ^ "/") parent andalso
-      not (List.exists (fn part => part = "..") (String.fields (fn c => c = #"/") parent))
+    val real_root = FS.fullPath root
+    fun inside path = String.isPrefix (real_root ^ "/") (FS.fullPath path) handle OS.SysErr _ => false
     fun is_base path = FS.fullPath path = base_state handle OS.SysErr _ => false
     fun is_deps path = path = deps_loaded
     fun deps_heap_ok path =
@@ -169,9 +168,9 @@ fun saved_chain (root, deps_loaded, store, base_state) point =
        if is_deps path then checked deps_heap_ok path :: (case saved_parent path of SOME parent => beyond (n + 1) parent | NONE => [])
        else if is_base path then beyond n path
        else
-         case (checked plain path; PolyML.SaveState.showParent path) of
+         case (checked (fn p => plain p andalso inside p) path; PolyML.SaveState.showParent path) of
              SOME parent =>
-               if inside parent orelse is_base parent then path :: within (n + 1) parent
+               if is_deps parent orelse is_base parent orelse inside parent then path :: within (n + 1) parent
                else raise Base.Error ("a probe point's parent leaves the checkpoint tree: " ^ parent)
            | NONE => raise Base.Error "a probe point's parent chain does not reach the deps heap")
   in within 0 point end
@@ -1001,6 +1000,12 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           ((if OS.FileSys.access (Path.concat (probe_store, family), [])
             then OS.FileSys.setTime (Path.concat (probe_store, family), NONE) else ());
            f ()))
+    fun refresh_current_log () =
+      ignore (TheoryCache.finalize_current_log build_log (SOME (Storage.current_build_log log_dir)))
+    fun neutralize_script_output () =
+      if ProofSetup.probe_points_enabled policy andalso Storage.file_exists build_log
+      then (if Base.neutralize_probe_log build_log then refresh_current_log () else ())
+      else ()
     (* Stores the states the build saved, then prints its probe-point handles
        and ends the build's log with them, where a cut of the log keeps them
        (a worker's failure line may follow, which is bounded).  A state that
@@ -1011,9 +1016,6 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
       else
         let
           val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
-          val current_log = Storage.current_build_log log_dir
-          val log = if Storage.file_exists build_log andalso Storage.file_exists current_log then current_log else build_log
-          val _ = if Storage.file_exists log then Base.neutralize_probe_log log else ()
           val handles =
             (publish_probe_points (checkpoint_root, deps_loaded, probe_store, FS.fullPath (HolbuildToolchain.base_state tc))
                probe_store family probe_points_dir;
@@ -1027,10 +1029,10 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           else ();
           Base.remove_file handles_path;
           List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n")) handles;
-          if Storage.file_exists log
+          if Storage.file_exists build_log
           then
-            let val out = TextIO.openAppend log
-            in (HolbuildBoundedOutput.text (out, Base.probe_block handles); TextIO.closeOut out) end
+            let val out = TextIO.openAppend build_log
+            in (HolbuildBoundedOutput.text (out, Base.probe_block handles); TextIO.closeOut out; refresh_current_log ()) end
           else ()
         end
     fun describe_failure msg =
@@ -1136,7 +1138,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
               before remove_promote_scratch ())
              handle e => (remove_promote_scratch (); raise e)))
       handle Base.Error msg =>
-        (check_cancelled ();
+        (neutralize_script_output ();
+        check_cancelled ();
         finish_probe_points ();
         if TheoryCache.invalid_checkpoint_retryable base_context (#context run_spec) msg then
           let
@@ -1164,6 +1167,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           in
             raise failure_error
           end)
+    val _ = neutralize_script_output ()
     val _ = check_cancelled ()
     val _ = !Base.after_child_passed build_log
     in finish_probe_points () end)

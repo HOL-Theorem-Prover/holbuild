@@ -120,21 +120,28 @@ fun tokens text =
   in scan 0 [] end
 
 (* A `cheat` that is the tactic: neither a record selector, which follows a
-   `#`, nor a record label, which is followed by `=` or `:` inside braces or
-   after a comma. *)
-fun is_cheat previous in_record rest (word, _, _) =
+   `#`, nor a record label, which after `{` or a comma is followed by `=`, or
+   by `:` in a record type. *)
+fun is_cheat previous record rest (word, _, _) =
   word = "cheat" andalso not (String.isSuffix "#" previous) andalso
-  not (in_record andalso (previous = "{" orelse previous = ",") andalso
-       (case rest of (next, _, _) :: _ => next = "=" orelse next = ":" | [] => false))
+  not (case record of
+           SOME typed =>
+             (previous = "{" orelse previous = ",") andalso
+             (case rest of (next, _, _) :: _ => next = "=" orelse (typed andalso next = ":") | [] => false)
+         | NONE => false)
 
-(* The brackets open around a token: STACK updated for WORD. *)
-fun brackets stack word =
-  if word = "(" orelse word = "[" orelse word = "{" then word :: stack
+(* The brackets open around a token, each with whether it stands in a type
+   (after `:`, `->` or `*`, or inside one): STACK updated for WORD, which
+   follows PREVIOUS. *)
+fun brackets stack previous word =
+  if word = "(" orelse word = "[" orelse word = "{" then
+    (word, List.exists (fn mark => mark = previous) [":", "->", "*"] orelse
+           (case stack of (_, typed) :: _ => typed | [] => false)) :: stack
   else if word = ")" orelse word = "]" orelse word = "}" then (case stack of _ :: rest => rest | [] => [])
   else stack
 
-fun in_braces ("{" :: _) = true
-  | in_braces _ = false
+fun record (("{", typed) :: _) = SOME typed
+  | record _ = NONE
 
 (* Whether the name `cheat` is bound in TOKENS: an occurrence of it is a
    binder when, going back over what a pattern is made of (names, brackets,
@@ -163,8 +170,8 @@ fun binds_cheat tokens =
            pattern_start (i - 1))
        end)
     fun go i stack previous ((token as (word, _, _)) :: rest) =
-          (is_cheat previous (in_braces stack) rest token andalso pattern_start (i - 1)) orelse
-          go (i + 1) (brackets stack word) word rest
+          (is_cheat previous (record stack) rest token andalso pattern_start (i - 1)) orelse
+          go (i + 1) (brackets stack previous word) word rest
       | go _ _ _ [] = false
   in go 0 [] "" tokens end
 
@@ -175,8 +182,8 @@ fun holes text =
   let
     val toks = tokens text
     fun found stack previous ((token as (word, a, b)) :: rest) =
-          (if is_cheat previous (in_braces stack) rest token then [(a, b)] else []) @
-          found (brackets stack word) word rest
+          (if is_cheat previous (record stack) rest token then [(a, b)] else []) @
+          found (brackets stack previous word) word rest
       | found _ _ [] = []
     val spans = found [] "" toks
   in
@@ -236,10 +243,10 @@ fun span_option (SOME span) = span_text span
   | span_option NONE = ""
 
 fun identity ({deps_key, file_hash, runtime, ...} : config)
-             ({decl, decl_start, path, span, goal_count, goal, ...} : point) visit =
+             ({kind, decl, decl_start, path, span, goal_count, goal, ...} : point) visit =
   HolbuildSha256.string_hex
     (String.concatWith "\n"
-       [deps_key, file_hash, decl, Int.toString decl_start, path, span_option span,
+       [deps_key, file_hash, kind, decl, Int.toString decl_start, path, span_option span,
         Int.toString visit, Int.toString goal_count, HolbuildSha256.string_hex goal, runtime])
 
 fun handle_line (config : config) (point : point) visit identity gen state =

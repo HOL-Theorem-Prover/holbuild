@@ -163,6 +163,12 @@ Proof
   (fn (r : {cheat : int}) => simp[]) {cheat = 1}
 QED
 
+Theorem record_shorthand:
+  T
+Proof
+  (fn {cheat : tactic} => cheat) {cheat = simp[]}
+QED
+
 Theorem selector_label:
   T
 Proof
@@ -217,6 +223,37 @@ QED
 val _ = export_theory();
 SML
 
+cat > "$project/src/RScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "R";
+
+Theorem nested_arg:
+  T /\ T
+Proof
+  conj_tac >- simp[] >- metis_tac [SPEC ``1`` TRUTH]
+QED
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/QScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Q";
+
+Theorem moved:
+  T
+Proof
+  cheat
+QED
+
+val _ = OS.Process.system
+  ("d=$(mktemp -d) && cp -a " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)) ^
+   "/. $d && rm -rf " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)) ^
+   " && ln -s $d " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)));
+
+val _ = export_theory();
+SML
+
 cat > "$project/src/PScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "P";
@@ -264,6 +301,12 @@ open HolKernel Parse boolLib bossLib;
 val _ = new_theory "I";
 
 val cheat = FAIL_TAC "rebound cheat";
+
+Theorem rebound_step:
+  T
+Proof
+  cheat
+QED
 
 Theorem rebound:
   T
@@ -441,6 +484,7 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 # beside `=`, a pattern with operators in it binds it, and a string gap does
 # not hide the hole after it.
 [[ -z $(handle_of "$marked" record_binder) && -z $(handle_of "$marked" record_type) ]]
+[[ -z $(handle_of "$marked" record_shorthand) ]]
 [[ $(handle_of "$marked" cond_hole | wc -l) == 1 ]]
 [[ -z $(handle_of "$marked" pattern_ops) ]]
 [[ $(field "$(handle_of "$marked" string_gap)" kind) == hole ]]
@@ -518,6 +562,18 @@ build "$tmpdir/o.log" --probes-may-follow OTheory && { echo "expected a failure"
 unbuilt=$(handle_of "$tmpdir/o.log" bad_arg | head -n 1)
 [[ $(field "$unbuilt" kind) == failed && $(field "$unbuilt" note) == construction && $(field "$unbuilt" state) == saved ]]
 
+# A leaf nested in a selector that cannot be constructed names its own position.
+build "$tmpdir/r.log" --probes-may-follow RTheory && { echo "expected a failure" >&2; exit 1; }
+nested=$(handle_of "$tmpdir/r.log" nested_arg | head -n 1)
+[[ $(field "$nested" kind) == failed && $(field "$nested" note) == construction ]]
+[[ $(field "$nested" path) == step:2/select/step:0 && $(field "$nested" state) == saved ]]
+
+# A state under a directory the script replaced with a link out of the tree is
+# not stored.
+build "$tmpdir/q.log" --probes-may-follow QTheory && { echo "expected a moved points directory to fail the build" >&2; exit 1; }
+grep -q 'not a regular file of the checkpoint tree' "$tmpdir/q.log"
+require_no_grep '^holbuild probe-point' "$tmpdir/q.log"
+
 # A state the script replaced with a link is not stored.
 build "$tmpdir/p.log" --probes-may-follow PTheory && { echo "expected a replaced state to fail the build" >&2; exit 1; }
 grep -q 'not a regular file of the checkpoint tree' "$tmpdir/p.log"
@@ -556,6 +612,16 @@ chosen=$(handle_of "$tmpdir/f.log" choice_fails | head -n 1)
 build "$tmpdir/i.log" --probes-may-follow ITheory && { echo "expected the rebound cheat to fail the build" >&2; exit 1; }
 grep -q 'rebound cheat' "$tmpdir/i.log"
 
+# A hole whose rebound cheat then fails is a point, and the failure of its own
+# step another, each with its own state.
+rebound_points=$(handle_of "$tmpdir/i.log" rebound_step)
+[[ $(wc -l <<<"$rebound_points") == 2 ]]
+rebound_hole=$(grep -aP '\tkind=hole\t' <<<"$rebound_points")
+rebound_failed=$(grep -aP '\tkind=failed\t' <<<"$rebound_points")
+[[ $(field "$rebound_hole" point) != $(field "$rebound_failed" point) ]]
+[[ -n $(own_state "$rebound_hole") && -n $(own_state "$rebound_failed") ]]
+[[ $(own_state "$rebound_hole") != $(own_state "$rebound_failed") ]]
+
 # A state that cannot be saved ends the build, even inside TRY.
 build "$tmpdir/k.log" --probes-may-follow KTheory && { echo "expected a lost save to fail the build" >&2; exit 1; }
 chmod -R u+w "$project/.holbuild"
@@ -566,6 +632,10 @@ for flag in --no-checkpoint-saves --skip-proof-steps; do
   build "$tmpdir/refused.log" --probes-may-follow "$flag" ATheory && { echo "expected $flag to be refused" >&2; exit 1; }
   grep -q -- '--probes-may-follow' "$tmpdir/refused.log"
 done
+
+# Only the build that submits a batch knows it was marked.
+build "$tmpdir/refused.log" --remote-exec http://127.0.0.1:1 --attach 0123 --probes-may-follow ATheory && { echo "expected --attach to be refused" >&2; exit 1; }
+grep -q -- '--probes-may-follow marks the batch it submits' "$tmpdir/refused.log"
 
 # An impure target and one outside the proof scope are refused, not marked.
 cat >> "$project/holproject.toml" <<'TOML'

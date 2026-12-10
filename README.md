@@ -354,7 +354,7 @@ checkpoint store, in one family per source file, deps heap and runtime: each is
 its own file and its whole parent chain, hard-linked and named by content, and
 a state is saved by a forked copy of the HOL process, so it is no parent of
 the saves that follow it; the chain must stay inside the build's checkpoint
-tree, as regular files (the deps heap may be a link into the checkpoint store), and reach the deps heap or the toolchain's base state, or the build fails, and
+tree once links are resolved, as regular files (the deps heap may be a link into the checkpoint store), and reach the deps heap or the toolchain's base state, or the build fails, and
 `POINT.GENERATION.gen` names the states a generation is. A generation is a
 digest of the action's declared extra inputs, the name and the contents of its
 tool cache, the contents of its scratch inputs and the process environment the
@@ -379,7 +379,7 @@ action whose parents are late is abandoned like a check-only one. A hole reports
 its own step applies to, and a step with none has no hole to report. A failed
 step is captured where it fails, so a choice that restores its state afterwards
 still reports the step. A marked build refuses `--no-checkpoint-saves` and
-`--skip-proof-steps`, which would drop the states, the tracing kernel, a target
+`--skip-proof-steps`, which would drop the states, the tracing kernel, `--attach`, since only the build that submitted a batch knows it was marked, a target
 that is not pure, and a target outside the proof scope. Handles print only for a marked build,
 after the states they name are stored, and a worker log cut for its size keeps
 them. A marked action never answers before its log is uploaded, and runs neither ahead of its parents nor pipelined, which would run its proofs without reporting. A state that cannot be saved or stored fails the build rather than print its handle, a save lost inside `TRY` included, as do handles over 32 MiB for one theory, a failed one too. The build stores the states first, then prints the handles and ends its log with a block, the line `holbuild probe-points:`, the handles and the line `holbuild probe-points-end`, always written after the host has indented any line of the script's own output that looks like a handle or a block line, so a cut of a long worker log keeps it and the client reads handles only from the last complete block of a marked action's log; on a marked action the failure line after it is cut to 64 KiB and indented where it would look like a handle or a block line. A text that opens a structure or binds `cheat` itself, comments, strings and quotations aside, has no hole (an occurrence is a binder when the first token before it, past names, brackets, commas, type marks and a record field's `=`, is `val`, `fun`, `fn`, `and`, `rec`, `as`, `of`, `handle` or `|`), and a hole runs the `cheat` in scope at its place, which the script may have rebound outside the text. A theory served whole from a cache by a worker uploads no log and reports no point. The switch is off by default and in no cache key; a build
