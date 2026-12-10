@@ -745,6 +745,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 (case Run.read_cone_record cache path settled of
                      Run.ConeRecorded cone => (SOME cone, ["conehit"])
                    | Run.ConeStale => (NONE, ["conestale"])
+                   | Run.ConeUnsettled => (NONE, ["coneskip"])
                    | Run.ConeAbsent => (NONE, []))
             | (SOME _, NONE) => (NONE, ["coneskip"])
             | _ => (NONE, [])
@@ -2081,7 +2082,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
          " modules_ms=" ^ LargeInt.toString ms ^
          " modules_installed=" ^ Int.toString installed ^ "/" ^ Int.toString missing ^
          " modules_probed=" ^ Int.toString probed ^ " modules_fetched=" ^ Int.toString fetched ^
-         " modules_published=" ^ Int.toString published ^ trace ^ "\n")
+         " modules_published=" ^ Int.toString published ^
+         " manifestbumps=" ^ Int.toString (!HolbuildCache.manifest_bumps) ^ trace ^ "\n")
   in
     case failure of
         NONE => 0

@@ -257,17 +257,18 @@ fun parse_cone_record text : {generation : string, cone : cone_cutoff} option =
         end
     | _ => NONE
 
-(* A record a generation bump left behind is stale, as is one read while the
-   manifests moved. *)
-datatype cone_record = ConeRecorded of cone_cutoff | ConeStale | ConeAbsent
+(* A record a generation bump left behind is stale; one read while the
+   manifests stopped being settled is unsettled. *)
+datatype cone_record = ConeRecorded of cone_cutoff | ConeStale | ConeUnsettled | ConeAbsent
 
 (* GENERATION is cone_generation's, read before. *)
 fun read_cone_record cache path generation =
   case (parse_cone_record (Base.read_text path) handle IO.Io _ => NONE) of
       NONE => ConeAbsent
     | SOME {generation = recorded, cone} =>
-        if recorded = generation andalso settled_generation cache = SOME generation then ConeRecorded cone
-        else ConeStale
+        if recorded <> generation then ConeStale
+        else if settled_generation cache = SOME generation then ConeRecorded cone
+        else ConeUnsettled
 
 (* Written only if the manifests stayed settled at GENERATION, read before
    the cutoff was computed; a failed write leaves the next action to walk. *)

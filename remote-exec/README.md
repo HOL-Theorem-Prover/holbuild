@@ -981,7 +981,9 @@ change. The worker passes the flag only with `REMOTE_EXEC_CONE_RECORDS=1`
 changes manifests unseen through older releases, so set the variable only once
 every worker sharing a host's cache runs a guarded image, and unset it before
 rolling back to one without the guard. Coming back from such a rollback, start
-the guarded workers with the variable unset first, then set it. Use the
+the guarded workers with the variable unset first, and set it only once every
+worker sharing a host's cache logged `cone records: generation bumped as a
+worker without cone records started`. Use the
 variable rather than the flag, which an older image would refuse.
 
 The guard is always on. While a release older than 0.15.53 runs (an action,

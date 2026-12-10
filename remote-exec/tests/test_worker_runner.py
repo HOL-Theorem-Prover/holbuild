@@ -533,7 +533,9 @@ def test_a_worker_start_without_cone_records_retires_every_cone_record_on_its_ho
     assert legacy_lock_state(cache) == "free" and legacy.records(str(cache))
 
 
-def test_a_failed_generation_bump_keeps_cone_records_off_until_one_succeeds(tmp_path: Path) -> None:
+def test_a_failed_generation_bump_keeps_cone_records_off_until_one_succeeds(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
     cache = tmp_path / "cache"
     blocked = cache / "action-locks" / "manifests.generation"
     blocked.mkdir(parents=True)  # os.replace onto a directory fails, as a write to a full disk would
@@ -541,8 +543,10 @@ def test_a_failed_generation_bump_keeps_cone_records_off_until_one_succeeds(tmp_
 
     legacy.retire_records(str(cache))
     assert legacy_lock_state(cache) == "held" and not legacy.records(str(cache))
+    assert "generation bumped" not in capsys.readouterr().err
     blocked.rmdir()
     assert legacy.records(str(cache))
+    assert capsys.readouterr().err == "cone records: generation bumped as a worker without cone records started\n"
     assert legacy_lock_state(cache) == "free" and generation(cache) != ""
 
 

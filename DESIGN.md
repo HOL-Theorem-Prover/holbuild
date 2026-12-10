@@ -849,7 +849,9 @@ recorded one, before and after reading it, and writes one only if the
 generation it read before the hydrate is still current, the lock free (phases
 `conehit`, `conewrite`; `conestale` for a record of an older generation,
 `coneskip` for one looked for or written while the manifests weren't settled,
-and `manifestbumps` for the generation changes the action made). Free means no other process holds
+and `manifestbumps` for the generation changes the action made before its
+result; its `after the result` line gives the total, its last cap sweep's
+included). Free means no other process holds
 `manifests.lock` or `legacy-manifests.lock`, which the fleet worker holds while
 a release older than the records changes manifests (`--cone-records` turns
 records on; the fleet worker passes it once its operator sets
