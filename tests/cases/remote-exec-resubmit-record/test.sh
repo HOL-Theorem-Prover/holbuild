@@ -837,6 +837,17 @@ rm -f "$record_dir"/*
   reject_marked path-retarget
   resubmit marked-path-retarget declined "a checkout path changed"
   require_grep 'build target path is not a known source' "$tmpdir/marked-path-retarget.log"
+
+  rm -f "$record_dir/"* "$project/.holbuild/plan/"*
+  ln -sfn "$project/src/BScript.sml" "$build_target.sml"
+  gate=$tmpdir/target-record-gate
+  mkfifo "$gate"
+  HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE=$gate check marked-path-raced 1 "${marked_options[@]}" &
+  gated=$!
+  timeout 120 bash -c 'exec 3>"$1"; ln -sfn "$2" "$3"' _ "$gate" "$tmpdir/alternate/BScript.sml" "$build_target.sml"
+  wait "$gated"
+  ln -sfn "$project/src/BScript.sml" "$build_target.sml"
+  python_marked decline
 )
 
 rm -f "$record_dir"/*
@@ -875,3 +886,38 @@ python_marked accept
 sed -i 's/marked generator/marked generator edit/' "$project/src/BScript.sml"
 check marked-generator-edit 1 "${marked_options[@]}"
 resubmit marked-generator-edit submitted
+
+rm -f "$record_dir"/*
+mv "$project/holproject.toml" "$project/holbuild.toml"
+ln -s "$tmpdir/unused-manifest" "$project/holproject.toml"
+check marked-priority-one 1 "${marked_options[@]}" --priority=1
+check marked-priority-two 1 "${marked_options[@]}" --priority=2
+python_marked accept --priority=1
+python_marked accept --priority=2
+
+rm -f "$record_dir"/*
+sed -i 's/\["input.txt"\]/["input.txt", "BScript.sml"]/' "$project/src/BScript.sml"
+check marked-script-input 1 "${marked_options[@]}"
+python_marked accept
+sed -i 's/marked generator edit/marked script input edit/' "$project/src/BScript.sml"
+reject_marked script-as-input
+resubmit marked-script-as-input declined "file changed: $project/src/BScript.sml"
+
+python3 - "$record_dir" "$project/src" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+record, = Path(sys.argv[1]).iterdir()
+prefix = f"D{sys.argv[2]}\x01"
+lines = os.fsdecode(record.read_bytes()).split("\n")
+for i, line in enumerate(lines):
+    if line.startswith(prefix):
+        path, stamp, _, entries = line.split("\x01")
+        lines[i] = "\x01".join((path, stamp, "0", entries + "\x02"))
+        break
+else:
+    raise AssertionError("no watched source directory")
+record.write_bytes(os.fsencode("\n".join(lines)))
+PY
+python_marked decline

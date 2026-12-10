@@ -191,3 +191,19 @@ assert plans[1]['changed_sources'], plans
 assert not plans[2]['changed_sources'], plans
 assert all(not p['newly_observed_sources'] for p in plans[1:3]), plans
 PYCODE
+
+watch_log=$tmpdir/watch-marked.log
+(trap - INT; cd "$project" && exec "$WATCH_HOLBUILD_BIN" build --watch --probes-may-follow ATheory) >"$watch_log" 2>&1 &
+watch_pid=$!
+wait_for_log_count 'waiting for changes' "$watch_log" 1 90 "$watch_pid"
+record_dir=$project/.holbuild/resubmit
+records=("$record_dir"/*)
+[[ ${#records[@]} -eq 1 ]]
+cp "${records[0]}" "$tmpdir/passing-record"
+write_action_theorem "$project" A bool trivial 'FAIL_TAC "marked watch failure"'
+wait_for_log_count 'waiting for changes' "$watch_log" 2 45 "$watch_pid"
+require_grep 'marked watch failure' "$watch_log"
+! cmp -s "${records[0]}" "$tmpdir/passing-record"
+require_file "${records[0]}"
+kill -INT "$watch_pid"
+wait_for_exit "$watch_pid" 10

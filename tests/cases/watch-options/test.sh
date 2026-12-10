@@ -35,4 +35,3 @@ check_reject() {
 check_reject watch-dry-run "--watch does not support --dry-run" build --watch --dry-run
 check_reject watch-repl "--watch does not support --repl-on-failure" build --watch --repl-on-failure
 check_reject watch-json "--json does not support build --watch yet" --json build --watch
-check_reject watch-probes "--watch does not support --probes-may-follow" build --watch --probes-may-follow
