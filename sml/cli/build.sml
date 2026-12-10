@@ -319,7 +319,8 @@ fun run_once mode tc cli_jobs prepared
             if generator_ran () then say "plan record not written: a generator ran"
             else
               (last_plan_record := built;
-               if defer_write andalso (record_mode <> HolbuildPlanRecord.Check orelse !planning_ahead)
+               if record_mode = HolbuildPlanRecord.Off then ()
+               else if defer_write andalso (record_mode <> HolbuildPlanRecord.Check orelse !planning_ahead)
                then pending_plan_write := write_now
                else write_now ())
           end
@@ -387,7 +388,8 @@ fun run_once mode tc cli_jobs prepared
           end
       in
         case attempt of
-            HolbuildPlanRecord.Fallback reason => full {reason = reason, record = record_mode <> HolbuildPlanRecord.Off}
+            HolbuildPlanRecord.Fallback reason =>
+              full {reason = reason, record = probes_may_follow orelse record_mode <> HolbuildPlanRecord.Off}
           | HolbuildPlanRecord.Restored restored_plan =>
               restored restored_plan
               handle HolbuildPlanRecord.Fall reason => full {reason = reason, record = true}
@@ -609,6 +611,8 @@ fun run identity_prefix tc cli_jobs args =
         raise Error "--watch does not support --dry-run"
       else if watch andalso repl_on_failure then
         raise Error "--watch does not support --repl-on-failure"
+      else if watch andalso probes_may_follow then
+        raise Error "--watch does not support --probes-may-follow"
       else if Option.isSome batch_priority andalso not (Option.isSome url) then
         raise Error "--priority needs --remote-exec URL"
       else if Option.isSome speculative_loading andalso not (Option.isSome url) then

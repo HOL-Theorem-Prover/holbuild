@@ -198,12 +198,12 @@ def _absent(path: Path) -> bool:
 
 
 @dataclass(frozen=True)
-class _TargetPath:
+class _Binding:
     path: Path
     resolved: str
 
     @classmethod
-    def parse(cls, text: str) -> _TargetPath:
+    def parse(cls, text: str) -> _Binding:
         path, resolved = text.split("\x03")
         return cls(Path(path), resolved)
 
@@ -220,7 +220,7 @@ class _Record:
     checkout: CheckoutRecord
     invocation: _Invocation
     absent: tuple[Path, ...]
-    targets: tuple[_TargetPath, ...]
+    bindings: tuple[_Binding, ...]
     members: tuple[_Member, ...]
     watches: tuple[_Watch, ...]
     files: tuple[_File, ...]
@@ -266,7 +266,7 @@ class _Record:
         (fingerprint,) = single["F"]
         (identity,) = single["I"]
         (cwd, executable, _, argv, env_skip, env_names, env) = single["C"]
-        (absent, targets) = single["N"]
+        (absent, bindings) = single["N"]
         (script, _, _, _, _, _, _) = single["S"]
         (theory, _) = single["n"]
         (_, _, deps_key, _, _, _, _, _) = single["p"]
@@ -292,7 +292,7 @@ class _Record:
                 env,
             ),
             tuple(map(Path, _items(absent))),
-            tuple(map(_TargetPath.parse, _items(targets))),
+            tuple(map(_Binding.parse, _items(bindings))),
             tuple(members),
             tuple(watches),
             tuple(files),
@@ -305,7 +305,7 @@ class _Record:
             self.checkout.script == script
             and script.is_file()
             and all(_absent(path) for path in self.absent)
-            and all(target.matches() for target in self.targets)
+            and all(binding.matches() for binding in self.bindings)
             and all(_kind(member.path) == member.kind for member in self.members)
             and all(
                 watch.matches(kept) for watch in self.watches if watch.path != script

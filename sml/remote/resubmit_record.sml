@@ -46,7 +46,7 @@ type invocation =
    argv : string, env_skip : string list, env_names : string list, env : string}
 
 type checkout =
-  {invocation : invocation, absent : string list, files : PR.file list, targets : (string * string) list}
+  {invocation : invocation, absent : string list, files : PR.file list, bindings : (string * string) list}
 
 type record =
   {fingerprint : string,
@@ -110,10 +110,10 @@ fun encode ({fingerprint, identity, checkout, toolchain = {hol, state, racy}, me
       PR.line "z" [Int.toString selected, Int.toString universe]] @
      (case checkout of
           NONE => []
-        | SOME {invocation = {cwd, executable, holdir, argv, env_skip, env_names, env}, absent, files, targets} =>
+        | SOME {invocation = {cwd, executable, holdir, argv, env_skip, env_names, env}, absent, files, bindings} =>
             [PR.line "C" [PR.check_text cwd, PR.check_text executable, PR.check_text holdir, argv,
                           PR.items env_skip, PR.items env_names, env],
-             PR.line "N" [PR.items absent, PR.items (map (fn (path, real) => PR.parts [path, real]) targets)]] @
+             PR.line "N" [PR.items absent, PR.items (map (fn (path, real) => PR.parts [path, real]) bindings)]] @
             map (fn {path, stamp, racy, hash} =>
                    PR.line "u" [PR.check_text path, PR.stamp_text stamp, PR.bool_text racy, hash]) files) @
      map (fn (path, kind) => PR.line "M" [PR.check_text path, kind]) members @
@@ -162,10 +162,10 @@ fun decode text : record =
               | (#"C", [cwd, executable, holdir, argv, env_skip, env_names, env]) =>
                   invocation := SOME {cwd = cwd, executable = executable, holdir = holdir, argv = argv, env_skip = split env_skip,
                                       env_names = split env_names, env = env}
-              | (#"N", [paths, targets]) =>
+              | (#"N", [paths, bindings]) =>
                   absent := SOME (split paths, map (fn item =>
-                    case PR.split_parts item of [path, real] => (path, real) | _ => PR.bad "checkout target")
-                    (split targets))
+                    case PR.split_parts item of [path, real] => (path, real) | _ => PR.bad "checkout path")
+                    (split bindings))
               | (#"M", [path, kind]) => members := (path, kind) :: !members
               | (#"D", [path, st, racy, entries]) =>
                   dirs := {path = path, stamp = PR.parse_stamp st, racy = PR.parse_bool racy,
@@ -191,8 +191,8 @@ fun decode text : record =
       {fingerprint = get (!fingerprint), identity = get (!identity),
        checkout = (case (!invocation, !absent) of
                        (NONE, NONE) => NONE
-                     | (SOME invocation, SOME (absent, targets)) =>
-                         SOME {invocation = invocation, absent = absent, targets = targets, files = rev (!identity_files)}
+                     | (SOME invocation, SOME (absent, bindings)) =>
+                         SOME {invocation = invocation, absent = absent, bindings = bindings, files = rev (!identity_files)}
                      | _ => PR.bad "checkout stamps"),
        toolchain = get (!toolchain),
        members = rev (!members), dirs = rev (!dirs), files = rev (!files), input_dirs = rev (!input_dirs),
@@ -218,7 +218,7 @@ fun present path =
   handle e as OS.SysErr (_, SOME code) =>
     if code = Posix.Error.noent then false else raise e
 
-fun resolved_target path =
+fun resolved_path path =
   OS.FileSys.fullPath path
   handle e as OS.SysErr (_, SOME code) => if code = Posix.Error.noent then "" else raise e
 
@@ -238,12 +238,10 @@ fun capture project graph (tc : HolbuildToolchain.t) arguments : checkout =
           NONE => raise PR.Unrecordable "no manifest read facts"
         | SOME reads => reads
     val root = HolbuildRuntimePaths.runtime_root ()
-    val runtime_prefix = OS.Path.dir (OS.Path.dir executable)
-    val runtime_candidates = [OS.Path.concat (runtime_prefix, "share/holbuild"), runtime_prefix] @
-      (case HolbuildRuntimePaths.compile_datadir of SOME dir => [dir] | NONE => [])
+    val runtime_candidates = HolbuildRuntimePaths.runtime_candidates executable
     val optional_paths = SI.sort_unique_strings
       (PR.checkout_manifest_paths project graph @ map #1 (Binarymap.listItems read_manifests) @
-       map (fn dir => OS.Path.concat (dir, "sml/holbuild_runtime.sml")) runtime_candidates @
+       map HolbuildRuntimePaths.runtime_marker runtime_candidates @
        [HolbuildHolSharedCache.hol_source_manifest_for_holdir (#holdir tc)])
     val (existing, absent) = List.partition present optional_paths
     fun changed path = raise PR.Unrecordable ("changed while scanning " ^ path)
@@ -257,9 +255,11 @@ fun capture project graph (tc : HolbuildToolchain.t) arguments : checkout =
       (executable :: HolbuildToolchain.hol tc :: HolbuildToolchain.base_state tc ::
        HolbuildHolSharedCache.theory_toolchain_for_holdir (#holdir tc) ::
        runtime @ existing @ !TheoryCache.scratch_input_files)
-    val targets =
-      map (fn arg => let val path = OS.Path.mkAbsolute {path = arg, relativeTo = cwd}
-                     in (path, resolved_target path) end) arguments
+    fun absolute path = if OS.Path.isAbsolute path then path else OS.Path.concat (cwd, path)
+    fun binding arg = let val path = absolute arg in (path, resolved_path path) end
+    val scratch = map (fn (arg, used) => (absolute arg, used)) (!TheoryCache.scratch_input_bindings)
+    val bindings = map binding (HolbuildRuntimePaths.compile_source_root :: runtime_candidates @ arguments) @ scratch
+    val _ = List.app (fn (path, used) => if resolved_path path = used then () else changed path) scratch
     val scan = Time.toNanoseconds (Time.now ())
     fun stamp path = case PR.stamp path of SOME stamp => stamp | NONE => raise PR.Unrecordable ("cannot stat " ^ path)
     fun file path =
@@ -273,8 +273,10 @@ fun capture project graph (tc : HolbuildToolchain.t) arguments : checkout =
         then {path = path, stamp = before_hash, racy = PR.racy_at scan before_hash, hash = hash}
         else changed path
       end
+    val files = map file paths
+    val _ = if HolbuildRuntimePaths.select_runtime_root executable = root then () else changed root
   in
-    {invocation = invocation, absent = absent, targets = targets, files = map file paths}
+    {invocation = invocation, absent = absent, bindings = bindings, files = files}
   end
 
 fun save project (record : record) =
@@ -460,10 +462,10 @@ fun checkout_record project (tc : HolbuildToolchain.t) =
     val _ = mark "read"
   in
     case #checkout record of
-        SOME {absent, targets, ...} =>
+        SOME {absent, bindings, ...} =>
           if List.exists present absent then decline "a configuration file appeared"
-          else if List.exists (fn (path, recorded) => resolved_target path <> recorded) targets
-          then decline "a target path changed"
+          else if List.exists (fn (path, recorded) => resolved_path path <> recorded) bindings
+          then decline "a checkout path changed"
           else if List.exists (fn (path, recorded) => PR.member_kind path <> recorded) (#members record)
           then decline "a package member appeared or vanished" else record
       | NONE => decline "no marked re-submit record"
