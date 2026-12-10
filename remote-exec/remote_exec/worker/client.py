@@ -196,7 +196,11 @@ class _WorkerReport:
 class _ClaimRequest(_WorkerReport):
     wait_s: float
     phases: dict[str, float]
-    ahead: bool
+
+
+@dataclass(frozen=True, kw_only=True)
+class _AheadClaimRequest(_ClaimRequest):
+    ahead: bool = True
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -350,7 +354,8 @@ class Coordinator:
         self.spilled = False
         try:
             with phases.timed("claim"):
-                body = _ClaimRequest(
+                request = _AheadClaimRequest if self.load_ahead else _ClaimRequest
+                body = request(
                     tier=tiers[0],
                     also_claim=tiers[1:],
                     worker=worker,
@@ -359,7 +364,6 @@ class Coordinator:
                     kind=self.kind,
                     host_workers=self.host_workers,
                     host=self._host_report(),
-                    ahead=self.load_ahead,
                 )
                 reply = self._post_json("/v1/work/claim", body, 30 + wait_s)
         except COORDINATOR_ERRORS as error:

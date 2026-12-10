@@ -55,7 +55,7 @@ def test_claim_asks_the_coordinator_to_wait(server: Server) -> None:
     phases.add("hol", 1.5)
     assert Coordinator(server.url, "w").claim(["standard", "high"], "w", 20, phases).timed_out
     assert server.claims == [{
-        "tier": "standard", "also_claim": ["high"], "worker": "w", "wait_s": 20, "phases": report, "host": None, "kind": "ordinary", "host_workers": None, "ahead": False,
+        "tier": "standard", "also_claim": ["high"], "worker": "w", "wait_s": 20, "phases": report, "host": None, "kind": "ordinary", "host_workers": None,
     }]
 
 
@@ -192,10 +192,11 @@ def test_a_drained_claim_closes_its_connection(server: Server) -> None:
     assert len(set(server.peers)) == 2
 
 
-@pytest.mark.parametrize("proxied", [False, True])
+@pytest.mark.parametrize(("proxied", "keep_alive"), [(False, True), (False, False), (True, False)])
 def test_a_claim_times_out_reading_its_body_after_the_headers_arrive(
-    server: Server, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], proxied: bool,
+    server: Server, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], proxied: bool, keep_alive: bool,
 ) -> None:
+    server.keep_alive = keep_alive
     if proxied:
         monkeypatch.delenv("NO_PROXY", raising=False)
         monkeypatch.setenv("no_proxy", "")

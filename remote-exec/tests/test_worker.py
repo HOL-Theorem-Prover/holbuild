@@ -1658,11 +1658,20 @@ def test_worker_logs_the_action_it_runs_with_its_batch(
 ) -> None:
     stage_release(tmp_path, server, "1.2.3")
 
-    run_one(
-        Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-        Protection(None, None), replace(claim(), batch_id=batch_id), Phases(),
+    expected = replace(claim(), batch_id=batch_id)
+    server.next_claim = (
+        f'{{"attempt_token":"t1","theory":"pkg:A","spec_sha256":"{SPEC}","input_key":"{"6" * 64}","lease_s":3}}'
+        if batch_id is None else expected
     )
+    coordinator = Coordinator(server.url, "w")
+    phases = Phases()
+    action = coordinator.claim(["standard"], "w", 0, phases).action
+    assert action is not None and action == expected
 
+    run_one(coordinator, worker_args(tmp_path, server), releases(tmp_path, server),
+            Protection(None, None), action, phases)
+
+    assert server.completed == [RECORD]
     assert line in capsys.readouterr().err.splitlines()
 
 

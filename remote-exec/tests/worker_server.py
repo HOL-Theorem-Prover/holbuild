@@ -37,7 +37,7 @@ class Server:
     disconnect_complete: bool = False
     unavailable: int = 0  # how many more completes answer 502, as a proxy does while the coordinator restarts
     cut_short: bool = False  # whether /cas/ answers close the connection before the body they announce is sent
-    next_claim: Claim | None = None
+    next_claim: Claim | str | None = None
     queued_claims: list[Claim] = field(default_factory=list)  # next_claim's successors, in order
     claim_started: threading.Event = field(default_factory=threading.Event)
     hold_claim: threading.Event | None = None
@@ -123,7 +123,7 @@ def server() -> Iterator[Server]:
                 claimed, state.next_claim = state.next_claim, state.queued_claims.pop(0) if state.queued_claims else None
                 if claimed is None:
                     return self.reply(state.claim_status, headers={"Holbuild-Spilled": "1"} if state.spilled else None)
-                return self.reply(200, json.dumps(asdict(claimed)))
+                return self.reply(200, claimed if isinstance(claimed, str) else json.dumps(asdict(claimed)))
             if self.path == "/v1/work/report":
                 state.reports.append(json.loads(body))
                 return self.reply(state.report_status)
