@@ -642,6 +642,11 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   Refreshing an exhausted ranking waits outside the claim transaction.
   Shared reads publish their result and clear their slot before completing:
   a stale completed task must not keep callers spinning while its cleanup waits.
+  When an ordinary slot opens, only workers on that host recheck for room.
+  Pending grants count when choosing who to wake. The packing cutoff uses
+  committed room. A worker that cannot use a wake at poll entry passes it on.
+  A build poll opens a transaction only if the ranking offers eligible work
+  and selects again after checking out a connection.
   Ahead-only notifications wake capable claims without making ordinary idle
   workers retry, and peer batches invalidate ahead reads only when they opted in.
   Claims select with `FOR UPDATE SKIP LOCKED`,
