@@ -257,8 +257,8 @@ class HostTracker:
             if (lease := leases.get(token)) is not None:
                 leases[token] = replace(lease, room_active=False)
 
-    def worker_idle(self, host: str, worker: str) -> bool:
-        return self.finishing.pop((host, worker), None) is not None
+    def worker_idle(self, host: str, worker: str) -> None:
+        self.finishing.pop((host, worker), None)
 
     def expire_finishing(self, now: datetime) -> set[str]:
         expired = {key for key, action in self.finishing.items() if action.expires_at <= now}

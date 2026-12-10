@@ -5159,14 +5159,11 @@ async def test_concurrent_claims_sharing_a_ranking_take_the_last_cap_slot_once(
     coordinator.settings.claim_ranking_seconds = 3600
     await submit(http, ["n1", "n2"])
     await submit(http, ["p1", "p2"], priority="1")
-    ranking = await coordinator._current_ranking(("standard",))
-    async with coordinator.engine.begin() as first, coordinator.engine.begin() as second:
-        # The first claim awaits its lock while the second picks from the same ranking.
-        ctx = ClaimCtx("")
-        claimed = await asyncio.gather(
-            coordinator._claim_build(first, ranking, ctx), coordinator._claim_build(second, ranking, ctx)
-        )
-        assert sorted(c.theory for c, *_ in claimed if c is not None) == ["pkg:n1", "pkg:p1"]
+    await coordinator._current_ranking(("standard",))
+    claimed = await asyncio.gather(
+        coordinator.claim(["standard"], "first"), coordinator.claim(["standard"], "second")
+    )
+    assert sorted(c.theory for c in claimed if c is not None) == ["pkg:n1", "pkg:p1"]
 
 
 async def test_priority_work_takes_every_slot_when_no_priority_zero_build_is_ready(

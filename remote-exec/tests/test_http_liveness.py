@@ -26,12 +26,14 @@ from helpers import (
 
 CHECK_HOSTS = 20
 CHECKS_PER_HOST = 8
+IDLE_ORDINARY_WORKERS = 96
 CHECK_RECHECK_SECONDS = 0.5
 
 
 @dataclass(frozen=True)
 class CheckLoad:
     waiters: int
+    ordinary_waiters: int
     checkouts: int
     held: bool
 
@@ -101,8 +103,9 @@ async def serve(url: str, *, check_workers: bool) -> None:
 
         @app.get("/_test/check-load")
         async def check_load() -> CheckLoad:
+            checks = len(parked_check_wakes())
             return CheckLoad(
-                len(parked_check_wakes()), checkouts,
+                checks, len(coordinator.claim_waiters) - checks, checkouts,
                 any(route.hosts == frozenset({"foreign-saver"}) for route in coordinator.check_routes.values()),
             )
 
@@ -208,39 +211,58 @@ async def check_worker_herd(http: httpx.AsyncClient) -> None:
         assert response.status_code == 200, response.text
         return response
 
+    async def idle_ordinary(index: int) -> None:
+        response = await post_claim(http, {
+            "tier": "high", "worker": f"idle-ordinary-{index}", "wait_s": 20, "ahead": bool(index % 2),
+        }, timeout=25)
+        assert response.status_code == 204, response.text
+
     async with asyncio.TaskGroup() as group:
         before = await load()
         workers = [
             group.create_task(check_worker(host, slot))
             for host in range(CHECK_HOSTS) for slot in range(CHECKS_PER_HOST)
         ]
+        ordinary = [group.create_task(idle_ordinary(index)) for index in range(IDLE_ORDINARY_WORKERS)]
         async with asyncio.timeout(10):
-            while (parked := await load()).waiters != len(workers):
+            while (parked := await load()).waiters != len(workers) or parked.ordinary_waiters != len(ordinary):
                 await asyncio.sleep(0.01)
-            assert parked.checkouts - before.checkouts < 80
             assert parked.held
             started = time.monotonic()
-            probe_max = 0.0
+            queue_max = 0.0
+            claim_max = 0.0
+            complete_max = 0.0
+            producer = host_report("checks-0")
             for i in range(12):
                 name = f"ordinary-{i}"
                 await submit(http, [name], probe="false")
-                response = await post_claim(http, {"tier": "standard", "worker": "ordinary", "wait_s": 1})
+                at = time.monotonic()
+                response = await post_claim(http, {
+                    "tier": "standard", "worker": "ordinary", "wait_s": 1, "host": producer,
+                })
+                claim_max = max(claim_max, time.monotonic() - at)
                 assert response.status_code == 200 and response.json()["theory"] == f"pkg:{name}", response.text
                 assert (await http.put(f"/_test/cache/{ac_key(name)}")).is_success
                 at = time.monotonic()
                 response = await complete(http, response.json()["attempt_token"], result(name, "built"))
-                probe_max = max(probe_max, time.monotonic() - at)
+                complete_max = max(complete_max, time.monotonic() - at)
                 assert response.status_code == 200, response.text
                 at = time.monotonic()
                 response = await http.get("/v1/queue", headers=CLIENT)
-                probe_max = max(probe_max, time.monotonic() - at)
+                queue_max = max(queue_max, time.monotonic() - at)
                 assert response.status_code == 200, response.text
                 await asyncio.sleep(CHECK_RECHECK_SECONDS / 5)
             assert time.monotonic() - started > 2 * CHECK_RECHECK_SECONDS
             loaded = await load()
             assert loaded.held
-            assert loaded.checkouts - parked.checkouts < 180
-            assert probe_max < 2, f"queue or completion took {probe_max:.3f}s"
+            initial_checkouts = parked.checkouts - before.checkouts
+            load_checkouts = loaded.checkouts - parked.checkouts
+            print(f"mixed claims: initial checkouts={initial_checkouts}, under load={load_checkouts}, "
+                  f"claim={claim_max:.3f}s, complete={complete_max:.3f}s, queue={queue_max:.3f}s max", flush=True)
+            assert load_checkouts < 250
+            assert initial_checkouts < 100
+            assert claim_max < 2, f"working claim took {claim_max:.3f}s"
+            assert max(complete_max, queue_max) < 2, f"complete={complete_max:.3f}s queue={queue_max:.3f}s"
             response = await http.post("/_test/park-long-checks")
             assert response.status_code == 200, response.text
             target = await submit_as(http, "local-repeat", "repeat-checks-0")
@@ -248,10 +270,8 @@ async def check_worker_herd(http: httpx.AsyncClient) -> None:
             assert len(done) == 1 and done <= set(workers[:CHECKS_PER_HOST])
             leased = next(iter(done)).result().json()
             assert leased["batch_id"] == str(target) and leased["last_host"]
-        for task in workers:
+        for task in [*workers, *ordinary]:
             task.cancel()
-    print(f"check workers: {len(workers)} parked, initial pool checkouts={parked.checkouts - before.checkouts}, "
-          f"under load={loaded.checkouts - parked.checkouts}, max probe={probe_max:.3f}s", flush=True)
 
 
 async def herd(http: httpx.AsyncClient) -> None:

@@ -334,6 +334,38 @@ async def test_check_claim_wakes_for_its_saver(
         await asyncio.gather(waiting, return_exceptions=True)
 
 
+async def test_ordinary_waiter_wakes_when_a_check_releases_host_room(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tiers = ["standard"]
+    home = make_host_report("home")
+    await submit_as(http, "seed", "repeat")
+    source = await claim(http, worker="seeder", host=asdict(home))
+    assert source is not None
+    cache.keys.add(ac_key("seed"))
+    assert (await complete(http, source["attempt_token"], result(
+        "seed", "built", checkpoint_target="true",
+    ))).is_success
+    coordinator.report_worker("home", "seeder", tiers, idle=True)
+    coordinator.report_worker("home", "check", tiers, kind="check", host_workers=1)
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
+
+    async with asyncio.TaskGroup() as group:
+        ordinary = group.create_task(coordinator.claim(tiers, "ordinary", 30, host_id="home", ahead=True))
+        check = group.create_task(coordinator.claim(tiers, "check", 30, host_id="home", kind="check"))
+        await wait_until(lambda: len(coordinator.claim_waiters) == 2, 2)
+        await submit_as(http, "edit", "repeat")
+        leased = await asyncio.wait_for(check, 2)
+        assert leased is not None and leased.theory == "pkg:repeat"
+
+        await submit(http, ["build"], probe="false")
+        await complete_built(http, cache, str(leased.attempt_token), "edit")
+        assert not ordinary.done()
+        coordinator.report_worker("home", "check", tiers, idle=True, kind="check", host_workers=1)
+        next_claim = await asyncio.wait_for(ordinary, 2)
+        assert next_claim is not None and next_claim.theory == "pkg:build"
+
+
 @pytest.mark.parametrize("ahead", [False, True])
 async def test_passing_a_wake_preserves_its_kind_and_normal_generation(
     coordinator: Coordinator, ahead: bool
