@@ -278,16 +278,23 @@ fun probe_handle_field name line =
       SOME field => String.extract (field, size name + 1, NONE)
     | NONE => ""
 
+(* The fields of a handle, in the order the runtime writes them
+   (probe_points_runtime.sml's handle_line). *)
+val probe_handle_names =
+  ["theory", "decl", "decl_start", "path", "span", "visit", "kind", "goals", "goal", "file", "deps", "runtime",
+   "family", "point", "gen", "state", "note", "action", "attempt"]
+
 (* Whether LINE, a handle a script's build left, is one this build's runtime
-   could have written for the store family FAMILY: fields of `name=value`, the
-   family, hexadecimal point and generation names, a state that is saved or
-   none. *)
+   could have written for the store family FAMILY: the runtime's fields in
+   its order, the family, SHA-256 digests as point and generation names and a
+   state that is saved or none. *)
 fun valid_probe_handle family line =
-  let fun hex name = let val v = probe_handle_field name line in v <> "" andalso CharVector.all Char.isHexDigit v end
+  let
+    fun digest name = let val v = probe_handle_field name line in size v = 64 andalso CharVector.all Char.isHexDigit v end
+    val names = map (fn field => hd (String.fields (fn c => c = #"=") field)) (tl (String.fields (fn c => c = #"\t") line))
   in
-    List.all (CharVector.exists (fn c => c = #"="))
-             (tl (String.fields (fn c => c = #"\t") line)) andalso
-    probe_handle_field "family" line = family andalso hex "point" andalso hex "gen" andalso
+    names = probe_handle_names andalso probe_handle_field "family" line = family andalso
+    digest "point" andalso digest "gen" andalso
     List.exists (fn state => probe_handle_field "state" line = state) ["saved", "none"]
   end
 

@@ -213,6 +213,12 @@ Proof
   (fn (x : cheat) => cheat) 1
 QED
 
+Theorem type_rhs_hole:
+  T
+Proof
+  let type alias = cheat in cheat end
+QED
+
 Theorem op_cheat:
   T
 Proof
@@ -599,7 +605,8 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 [[ -z $(handle_of "$marked" exception_decl) && -z $(handle_of "$marked" datatype_decl) ]]
 [[ -z $(handle_of "$marked" parameterized_type_decl) ]]
 [[ $(field "$(handle_of "$marked" datatype_record_arg)" kind) == hole ]]
-[[ -z $(handle_of "$marked" op_cheat) ]]
+[[ $(field "$(handle_of "$marked" op_cheat)" kind) == hole ]]
+[[ $(handle_of "$marked" type_rhs_hole | wc -l) == 1 ]]
 [[ $(field "$(handle_of "$marked" type_and_hole)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" type_variable_named_cheat)" kind) == hole ]]
 [[ $(handle_of "$marked" cond_hole | wc -l) == 1 ]]
@@ -698,7 +705,7 @@ build "$tmpdir/s.log" --probes-may-follow STheory && { echo "expected a forged p
 grep -q 'deps heap has a parent other than the base state' "$tmpdir/s.log"
 require_no_grep '^holbuild probe-point' "$tmpdir/s.log"
 build "$tmpdir/t.log" --probes-may-follow TTheory && { echo "expected a forged handle to fail the build" >&2; exit 1; }
-grep -q 'a handle is malformed' "$tmpdir/t.log"
+grep -q 'not one the runtime could have written' "$tmpdir/t.log"
 require_no_grep '^holbuild probe-point' "$tmpdir/t.log"
 
 # A state the script replaced with a link is not stored.

@@ -189,17 +189,40 @@ fun saved_chain (root, deps_loaded, store, base_state) point =
            | NONE => raise Base.Error "a probe point's parent chain does not reach the deps heap")
   in (checked (fn p => plain p andalso inside p) point; within 0 point) end
 
-fun publish_probe_point confine store family sidecar =
+(* A module file a shared heap may list: not one of a store's control
+   files (module_store_unsupported, module_store_base_theories). *)
+fun heap_module_name file = TheoryCache.plain_file_name file andalso String.isSuffix ".pmo" file
+
+fun store_module_file store path =
+  Path.dir path = store andalso heap_module_name (Path.file path) andalso
+  (Posix.FileSys.ST.isReg (Posix.FileSys.lstat path) handle OS.SysErr _ => false)
+
+fun saved_modules path = map #2 (saved_module_ids path)
+
+fun module_file_id path =
+  HolbuildModuleVerification.read_id path handle IO.Io _ => NONE
+
+fun module_file_has_id (id, path) =
+  case module_file_id path of
+      SOME found => found = id
+    | NONE => Storage.file_exists path
+
+fun publish_probe_point confine module_store store family sidecar =
   let
     val base = Base.drop_suffix ".point" sidecar
     val generation = Path.concat (Path.concat (store, family), Path.file base ^ ".gen")
     val chain = saved_chain confine (base ^ ".save")
     val shas = map HolbuildHash.file_sha256 chain
+    val loaded = List.concat (map saved_module_ids chain)
+    val _ =
+      case List.find (fn (id, path) => not (store_module_file module_store path andalso module_file_has_id (id, path))) loaded of
+          SOME (_, path) => raise Base.Error ("a probe point's state loads a module that is not in the theory module store as it names it: " ^ path)
+        | NONE => ()
     val modules =
       Redblackset.listItems
         (Redblackset.addList (Redblackset.empty String.compare,
            map (fn (id, path) => String.concatWith " " ["module", module_id_hex id, HolbuildHash.file_sha256 path, Path.file path])
-               (List.concat (map saved_module_ids chain))))
+               loaded))
   in
     (* A generation, once recorded, names its states for good: a handle already
        printed for it must keep resolving to them.  Of two builds that record
@@ -227,20 +250,30 @@ fun publish_probe_point confine store family sidecar =
     Base.remove_file sidecar
   end
 
-fun publish_probe_points confine store family points_dir =
-  List.app (publish_probe_point confine store family)
-    (List.filter (Base.has_suffix ".point") (Storage.children points_dir))
+(* Stores the states of the sidecars in POINTS_DIR, each of which must be one
+   of ALLOWED, the point and generation names of the handles that report a saved state. *)
+fun publish_probe_points confine module_store store family points_dir allowed =
+  let val sidecars = List.filter (Base.has_suffix ".point") (Storage.children points_dir)
+  in
+    case List.find (fn sidecar => not (List.exists (fn name => name = Base.drop_suffix ".point" (Path.file sidecar)) allowed)) sidecars of
+        SOME sidecar => raise Base.Error ("a state was left that no handle reports: " ^ Path.file sidecar)
+      | NONE => List.app (publish_probe_point confine module_store store family) sidecars
+  end
 
-(* The files under DIR with their contents' hashes, in name order. *)
+(* The files under DIR with their contents' hashes, in name order; a link or
+   other special file is named and not followed. *)
 fun tree_digest dir =
   let
     fun files rel =
       List.concat
         (map (fn path =>
-                 let val name = if rel = "" then Path.file path else Path.concat (rel, Path.file path)
+                 let
+                   val name = if rel = "" then Path.file path else Path.concat (rel, Path.file path)
+                   val kind = Posix.FileSys.lstat path
                  in
-                   if HolbuildFileUtil.is_dir path then (HolbuildSha256.string_hex name ^ "/") :: files name
-                   else [HolbuildSha256.string_hex name ^ " " ^ HolbuildHash.file_sha256 path]
+                   if Posix.FileSys.ST.isDir kind then (HolbuildSha256.string_hex name ^ "/") :: files name
+                   else if Posix.FileSys.ST.isReg kind then [HolbuildSha256.string_hex name ^ " " ^ HolbuildHash.file_sha256 path]
+                   else [HolbuildSha256.string_hex name ^ " other"]
                  end)
              (Storage.children (if rel = "" then dir else Path.concat (dir, rel))))
   in
@@ -268,24 +301,6 @@ fun probe_plumbing () =
    "HOLBUILD_SOURCE_LOAD_CONTEXT=", Base.report_missing_loads_env ^ "="] @
   (if HolbuildActionSandbox.active () then ["HOME="] else []) @
   HolbuildPlanRecord.execution_env_prefixes
-
-(* A module file a shared heap may list: not one of a store's control
-   files (module_store_unsupported, module_store_base_theories). *)
-fun heap_module_name file = TheoryCache.plain_file_name file andalso String.isSuffix ".pmo" file
-
-fun store_module_file store path =
-  Path.dir path = store andalso heap_module_name (Path.file path) andalso
-  (Posix.FileSys.ST.isReg (Posix.FileSys.lstat path) handle OS.SysErr _ => false)
-
-fun saved_modules path = map #2 (saved_module_ids path)
-
-fun module_file_id path =
-  HolbuildModuleVerification.read_id path handle IO.Io _ => NONE
-
-fun module_file_has_id (id, path) =
-  case module_file_id path of
-      SOME found => found = id
-    | NONE => Storage.file_exists path
 
 (* The local heap store checks for missing modules and module ids. The
    shared store also has a digest for each module in its heap manifest. *)
@@ -1027,25 +1042,23 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
       else
         let
           val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
+          fun generation_name line = Base.probe_handle_field "point" line ^ "." ^ Base.probe_handle_field "gen" line
           val handles =
-            (publish_probe_points (checkpoint_root, deps_loaded, probe_store, FS.fullPath (HolbuildToolchain.base_state tc))
-               probe_store family probe_points_dir;
-             if Storage.file_exists handles_path
-             then
-               let
-                 val handles = Base.probe_handles (Base.read_text handles_path)
-                 fun recorded line =
-                   Base.valid_probe_handle family line andalso
-                   (Base.probe_handle_field "state" line <> "saved" orelse
-                   OS.FileSys.access (Path.concat (Path.concat (probe_store, family),
-                                                   Base.probe_handle_field "point" line ^ "." ^
-                                                   Base.probe_handle_field "gen" line ^ ".gen"), []))
-               in
-                 if List.all recorded handles then handles
-                 else raise Base.Error "a handle is malformed or names a state that was not stored"
-               end
-             else [])
-            handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e)
+            (let
+               val handles =
+                 if Storage.file_exists handles_path then Base.probe_handles (Base.read_text handles_path) else []
+               val saved = List.filter (fn line => Base.probe_handle_field "state" line = "saved") handles
+             in
+               if List.all (Base.valid_probe_handle family) handles then ()
+               else raise Base.Error "a handle the build left is not one the runtime could have written";
+               publish_probe_points (checkpoint_root, deps_loaded, probe_store, FS.fullPath (HolbuildToolchain.base_state tc))
+                 (Base.module_store tc) probe_store family probe_points_dir (map generation_name saved);
+               if List.all (fn line => OS.FileSys.access (Path.concat (Path.concat (probe_store, family), generation_name line ^ ".gen"), []))
+                           saved
+               then handles
+               else raise Base.Error "a handle names a state that was not stored"
+             end
+             handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
           val bytes = List.foldl (fn (line, n) => n + size line + 1) 0 handles
         in
           if bytes > Base.probe_handles_limit

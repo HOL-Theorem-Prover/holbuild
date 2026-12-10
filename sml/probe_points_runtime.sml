@@ -150,10 +150,10 @@ fun in_type stack previous =
   member previous [":", "->", "*"] orelse (case stack of (_, typed) :: _ => typed | [] => false)
 
 (* A `cheat` that is the tactic: neither in a type, nor a record selector,
-   which follows a `#`, nor one after `op`, nor a record label, which after
-   `{` or a comma is followed by `=`. *)
+   which follows a `#`, nor a record label, which after `{` or a comma is
+   followed by `=`. *)
 fun is_cheat stack previous rest (word, _, _) =
-  word = "cheat" andalso not (in_type stack previous) andalso not (String.isSuffix "#" previous) andalso previous <> "op" andalso
+  word = "cheat" andalso not (in_type stack previous) andalso not (String.isSuffix "#" previous) andalso
   not (case (stack, rest) of
            (("{", _) :: _, ("=", _, _) :: _) => previous = "{" orelse previous = ","
          | _ => false)
@@ -196,17 +196,18 @@ fun binds_cheat tokens =
       | go _ _ _ _ [] = false
   in go 0 [] "" false tokens end
 
-(* The spans, in TEXT, of the unqualified `cheat` identifiers. A text that
+(* The spans, in TEXT, of the unqualified `cheat` identifiers, an `op cheat`
+   whole, none in a type declaration. A text that
    binds the name or opens a structure has none: its `cheat` is not the
    tactic. *)
 fun holes text =
   let
     val toks = tokens text
-    fun found stack previous decl ((token as (word, a, b)) :: rest) =
-          (if is_cheat stack previous rest token then [(a, b)] else []) @
-          found (brackets stack previous decl word) word (type_head decl word) rest
+    fun found stack (previous, start) decl ((token as (word, a, b)) :: rest) =
+          (if not decl andalso is_cheat stack previous rest token then [(if previous = "op" then start else a, b)] else []) @
+          found (brackets stack previous decl word) (word, a) (type_head decl word) rest
       | found _ _ _ [] = []
-    val spans = found [] "" false toks
+    val spans = found [] ("", 0) false toks
   in
     if binds_cheat toks orelse List.exists (fn (word, _, _) => word = "open") toks then []
     else spans
