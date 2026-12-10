@@ -72,6 +72,7 @@ INDEXES = (
 def upgrade() -> None:
     with op.get_context().autocommit_block():
         for index in INDEXES:
+            # A failed concurrent build can leave an invalid index with this name.
             op.drop_index(index.name, if_exists=True, postgresql_concurrently=True)
             op.create_index(
                 index.name,
