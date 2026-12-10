@@ -3,7 +3,8 @@
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from datetime import timedelta
 from types import SimpleNamespace
@@ -12,6 +13,8 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import AsyncEngine
 from helpers import (
     CLIENT,
     D1,
@@ -678,14 +681,15 @@ async def test_a_build_that_waited_out_its_hold_is_not_passed_over_again(
 
 
 async def held_in_a_busier_batch(
-    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, *, context_only: bool = False
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, *,
+    context_only: bool = False, extra_theories: tuple[str, ...] = (),
 ) -> tuple[str, str]:
     """A batch of ``x`` and ``y`` with one of them leased, whose other build, returned with the batch, is held for
     host-1, which alone ran its theory (or holds its context), after a cold claim from host-3 found it. The hold lasts
     30 s, so it is still on when the test's own claims come, however slow the runner."""
     monkeypatch.setattr(holds_module, "LOCALITY_HOLD_SECONDS", 30)
     coordinator.settings.warm_workers = 3
-    batch_id = await submit(http, ["x", "y"])
+    batch_id = await submit(http, ["x", "y", *extra_theories])
     leased = await claim_on(http, "host-2")
     assert leased is not None
     theory = "pkg:y" if leased["theory"] == "pkg:x" else "pkg:x"
@@ -1003,30 +1007,31 @@ async def test_a_claim_swapping_past_a_held_build_wakes_a_holder_that_began_wait
     assert wake.result() == Wake("standard", False, held, "pkg:b")
 
 
+@asynccontextmanager
+async def lock_held_build(engine: AsyncEngine, batch_id: UUID, theory: str) -> AsyncIterator[None]:
+    async with engine.begin() as conn:
+        result = await conn.execute(
+            sa.text("SELECT 1 FROM actions WHERE batch_id = :batch_id AND theory = :theory FOR NO KEY UPDATE"),
+            {"batch_id": batch_id, "theory": theory},
+        )
+        assert result.scalar_one() == 1
+        yield
+
+
 async def test_a_claim_swapping_within_its_band_to_a_build_held_for_its_host_takes_no_other_build_of_its_batch(
-    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, remote_exec_engine: AsyncEngine
 ) -> None:
-    """``a1`` is held for host-4, whose claim, woken for another tier, swaps to it past ``b1``, the head; another
-    process's claim took ``a1`` since the ranking was read, so the lock finds a build of another theory: host-4's claim
-    leaves it and takes ``b1``."""
+    """The host swaps to its held build, but another claim has its row locked. It leaves the next build in that
+    batch and takes the head of the ranking."""
     await run_on(http, cache, "host-4", "a0", "a", D2)
     await submit_as(http, "b1", "b")
-    held = await submit_as(http, "a1", "a")
+    held = UUID(await submit(http, ["a", "z"]))
     coordinator.settings.warm_workers = 5
     now = asyncio.get_running_loop().time()
     coordinator.holds.builds[(held, "standard")] = Hold(now, now + 60, "pkg:a")
-    lock = coordinator._lock_unleased
-
-    async def next_build(*args: Any) -> Any:
-        locked = await lock(*args)
-        if locked is None or locked.row.theory == "pkg:b":
-            return locked
-        return locked._replace(row=SimpleNamespace(**{**locked.row._mapping, "theory": "pkg:z"}))
-
-    monkeypatch.setattr(coordinator, "_lock_unleased", next_build)
-
     ctx = ClaimCtx("host-4-w", host_id="host-4", hint=(uuid4(), "high", "pkg:h"))
-    claimed, _ = await coordinator._claim(["standard"], ctx)
+    async with lock_held_build(remote_exec_engine, held, "pkg:a"):
+        claimed, _ = await coordinator._claim(["standard"], ctx)
 
     assert claimed is not None and claimed.theory == "pkg:b"
 
@@ -1070,28 +1075,20 @@ async def test_a_holder_claiming_unwoken_tries_each_tier_with_a_held_build(
 
 @pytest.mark.parametrize("woken", [False, True])
 async def test_a_holder_swapping_to_its_held_build_takes_no_other_build_of_its_batch(
-    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, woken: bool
+    http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch, woken: bool,
 ) -> None:
-    """Another process's claim took the held build since the ranking was read, so the lock finds the batch's next
-    build, of another theory: host-1's claim, unwoken or woken for the held build, leaves it and takes ``a1``, the
-    head."""
-    batch_id, theory = await held_in_a_busier_batch(http, coordinator, monkeypatch)
+    """A claim must skip the held build locked by another connection. Its host leaves the batch's next build
+    and takes the ranking head with or without a wake hint."""
+    batch_id, theory = await held_in_a_busier_batch(http, coordinator, monkeypatch, extra_theories=("z",))
     await submit_as(http, "a1", "a")
-    lock = coordinator._lock_unleased
 
-    async def next_build(*args: Any) -> Any:
-        locked = await lock(*args)
-        if locked is None or locked.row.theory == "pkg:a":
-            return locked
-        return locked._replace(row=SimpleNamespace(**{**locked.row._mapping, "theory": "pkg:z"}))
-
-    monkeypatch.setattr(coordinator, "_lock_unleased", next_build)
-
-    if woken:
-        hint = (UUID(batch_id), "standard", theory)
-        claimed, _ = await coordinator._claim(["standard"], ClaimCtx("host-1-w", host_id="host-1", hint=hint))
-    else:
-        claimed = await coordinator.claim(["standard"], "host-1-w", 0, host_id="host-1")
+    async with lock_held_build(remote_exec_engine, UUID(batch_id), theory):
+        if woken:
+            hint = (UUID(batch_id), "standard", theory)
+            claimed, _ = await coordinator._claim(["standard"], ClaimCtx("host-1-w", host_id="host-1", hint=hint))
+        else:
+            claimed = await coordinator.claim(["standard"], "host-1-w", 0, host_id="host-1")
 
     assert claimed is not None and claimed.theory == "pkg:a"
 

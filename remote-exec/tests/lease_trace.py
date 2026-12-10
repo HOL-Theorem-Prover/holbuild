@@ -63,7 +63,7 @@ COORDINATOR_FILE = Path(coordinator_module.__file__).resolve()
 LIBRARIES = {Path(sysconfig.get_path(name)).resolve() for name in ("stdlib", "platstdlib", "purelib", "platlib")}
 # A wrapped method whose transactions a helper it calls opens: (helper, method).
 NESTED = {
-    ("_claim", "claim"),
+    ("_grant_ready_build", "claim"),
     ("_claim_run", "claim"),
     ("_claim_ahead_in", "claim"),
     ("_end_lease", "give_back"),
@@ -133,8 +133,7 @@ _writer: ContextVar[Writer | None] = ContextVar("lease_trace_writer", default=No
 
 
 def _openers() -> set[str]:
-    """The coordinator's functions that open a connection themselves (``self.engine.begin`` or ``.connect`` in their
-    own body, nested functions aside)."""
+    """Coordinator methods that own the connection scope, including the revocation context manager."""
     names: set[str] = set()
     for function in ast.walk(ast.parse(COORDINATOR_FILE.read_text())):
         if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
@@ -144,11 +143,9 @@ def _openers() -> set[str]:
             node = todo.pop()
             if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
                 continue
-            if (
-                isinstance(node, ast.Attribute)
-                and node.attr in ("begin", "connect")
-                and isinstance(node.value, ast.Attribute)
-                and node.value.attr == "engine"
+            if isinstance(node, ast.Attribute) and (
+                (node.attr in ("begin", "connect") and isinstance(node.value, ast.Attribute) and node.value.attr == "engine")
+                or (node.attr == "_revoking_transaction" and isinstance(node.value, ast.Name) and node.value.id == "self")
             ):
                 names.add(function.name)
             todo.extend(ast.iter_child_nodes(node))
