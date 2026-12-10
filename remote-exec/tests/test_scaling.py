@@ -53,6 +53,7 @@ from helpers import (
     submit,
     submit_as,
     wait_until,
+    watch_batch_turn,
 )
 
 
@@ -2599,6 +2600,7 @@ async def test_a_late_peer_wake_cannot_restore_an_old_check(
 
 async def test_a_delayed_ready_write_cannot_wake_a_cancelled_check(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     await save_repeat(http, cache)
     coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
@@ -2621,18 +2623,23 @@ async def test_a_delayed_ready_write_cannot_wake_a_cancelled_check(
         sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", mark_ready_connection),
         sql_listener(coordinator.engine.sync_engine, "checkin", delay_checkin),
     ):
-        submitting = asyncio.create_task(http.post(
-            "/v1/batches", content=batch_text(["edit"], theories={"edit": "repeat"}),
-            headers={**CLIENT, "Holbuild-Batch-Id": str(batch_id)},
-        ))
-        try:
-            await asyncio.wait_for(returned.wait(), 2)
-            assert await coordinator.cancel(batch_id) == "cancelled"
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            submitting = tasks.create_task(http.post(
+                "/v1/batches", content=batch_text(["edit"], theories={"edit": "repeat"}),
+                headers={**CLIENT, "Holbuild-Batch-Id": str(batch_id)},
+            ))
+            try:
+                await returned.wait()
+                with watch_batch_turn(coordinator, batch_id, monkeypatch) as requested:
+                    cancelling = tasks.create_task(coordinator.cancel(batch_id))
+                    await requested.wait()
+                    assert not cancelling.done()
+            finally:
+                resume.set()
+            assert await cancelling == "cancelled"
             made_ready = coordinator.made_ready
-        finally:
-            resume.set()
-            assert (await asyncio.wait_for(submitting, 2)).status_code == 201
-    assert coordinator.made_ready == made_ready
+            assert (await submitting).status_code == 201
+            assert coordinator.made_ready == made_ready
     key = batch_id, input_key("edit")
     assert key not in coordinator.holds.checks
     assert key not in coordinator.check_timers

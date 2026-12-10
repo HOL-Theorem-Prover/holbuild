@@ -6,11 +6,24 @@ from uuid import UUID
 import httpx
 import pytest_asyncio
 import sqlalchemy as sa
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, ExecutionContext
+from sqlalchemy.engine.interfaces import DBAPICursor
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from helpers import CLIENT, WORKER, FakeCache, ac_key, claim, complete, input_key, make_settings, sql_listener, submit
-from helpers import post_claim, result
+from helpers import (
+    CLIENT,
+    WORKER,
+    FakeCache,
+    ac_key,
+    claim,
+    complete,
+    input_key,
+    make_settings,
+    post_claim,
+    result,
+    sql_listener,
+    submit,
+)
 from remote_exec.app import create_app
 from remote_exec.coordinator import Coordinator
 from remote_exec.formats import parse_result
@@ -67,7 +80,14 @@ async def test_batch_waiters_leave_connections_for_other_work_and_cancel(
 
     locking_children = asyncio.Event()
 
-    def before_execute(_conn: Connection, _cursor: object, statement: str, *_args: object) -> None:
+    def before_execute(
+        _conn: Connection,
+        _cursor: DBAPICursor,
+        statement: str,
+        _params: tuple[str, ...],
+        _context: ExecutionContext,
+        _executemany: bool,
+    ) -> None:
         if "ORDER BY a.input_key FOR UPDATE OF a" in statement:
             locking_children.set()
 
@@ -119,7 +139,12 @@ async def test_cancel_runs_before_later_successful_completions(fleet: Fleet, cac
     cancel_started = asyncio.Event()
 
     def before_execute(
-        conn: Connection, _cursor: object, statement: str, params: tuple[str, ...], *_args: object
+        conn: Connection,
+        _cursor: DBAPICursor,
+        statement: str,
+        params: tuple[str, ...],
+        _context: ExecutionContext,
+        _executemany: bool,
     ) -> None:
         if "ORDER BY a.input_key FOR UPDATE OF a" in statement and input_key("first") in params:
             first_holds_batch.set()

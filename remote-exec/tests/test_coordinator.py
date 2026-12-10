@@ -5,7 +5,6 @@ import json
 import logging
 import time
 from collections import Counter, deque
-from contextlib import AbstractAsyncContextManager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from collections.abc import AsyncIterator
@@ -56,6 +55,7 @@ from helpers import (
     submit,
     submit_text,
     wait_until,
+    watch_batch_turn,
 )
 
 
@@ -2060,17 +2060,8 @@ async def test_a_claim_woken_ahead_takes_nothing_ahead_once_the_line_moved_past_
 async def hold_batch_turn(
     coordinator: Coordinator, batch_id: UUID, monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[asyncio.Event]:
-    enter = coordinator.batch_turns.enter
-    waiting = asyncio.Event()
-
-    def observe(batch: UUID, *, shared: bool = False, wait: bool = False) -> AbstractAsyncContextManager[None]:
-        if batch == batch_id:
-            waiting.set()
-        return enter(batch, shared=shared, wait=wait)
-
-    async with enter(batch_id):
-        with monkeypatch.context() as patch:
-            patch.setattr(coordinator.batch_turns, "enter", observe)
+    async with coordinator.batch_turns.enter(batch_id):
+        with watch_batch_turn(coordinator, batch_id, monkeypatch) as waiting:
             yield waiting
 
 
