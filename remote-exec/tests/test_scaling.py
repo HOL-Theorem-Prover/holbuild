@@ -44,6 +44,7 @@ from helpers import (
     claim,
     complete,
     complete_built,
+    database_now,
     input_key,
     make_host_report,
     post_claim,
@@ -1967,7 +1968,8 @@ async def test_new_single_flight_turn_replaces_the_savers_busy_release(
         assert home is not None and home["batch_id"] == str(repeat) and home["last_host"]
     else:
         assert off_saver is not None and off_saver["batch_id"] == str(repeat)
-        assert (await coordinator.check_summary(since, coordinator.clock())).dispatch["target_not_waiting"] == 1
+        summary = await coordinator.check_summary(since, await database_now(coordinator.engine))
+        assert summary.dispatch["target_not_waiting"] == 1
 
 
 async def test_new_turn_starts_without_the_previous_upload_wait(
@@ -2192,7 +2194,7 @@ async def test_released_recheck_stays_open_when_its_saver_recovers(
     else:
         edited = await claim(http, worker="away", host=asdict(make_host_report("away")))
         assert edited["theory"] == "pkg:seed" and not edited["last_host"]
-        summary = await coordinator.check_summary(since, coordinator.clock())
+        summary = await coordinator.check_summary(since, await database_now(coordinator.engine))
         assert summary.dispatch[reason] == 1
 
 
