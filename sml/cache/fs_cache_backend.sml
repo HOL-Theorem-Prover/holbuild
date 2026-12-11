@@ -224,16 +224,19 @@ fun refresh_resident_blob cache hash =
 
 fun install_blob cache hash (request as {old, ...}) =
   let
-    fun link_new () = (Posix.FileSys.link request; true)
-      handle e as OS.SysErr (_, SOME err) =>
-        if err = Posix.Error.exist then false else raise e
+    fun install () =
+      (Posix.FileSys.link request; remove_file old; HolbuildCacheBackend.Published)
+      handle e as OS.SysErr (_, err) =>
+        if err = SOME Posix.Error.xdev then raise e
+        else if refresh_resident_blob cache hash orelse
+                (* A concurrent repair may have replaced a corrupt resident. *)
+                (err = SOME Posix.Error.exist andalso refresh_resident_blob cache hash) then
+          (remove_file old; HolbuildCacheBackend.AlreadyPresent)
+        else (FS.rename request; HolbuildCacheBackend.Published)
   in
     Posix.FileSys.chmod (old, blob_mode);
     Posix.FileSys.utime (old, NONE);
-    if link_new () then (remove_file old; HolbuildCacheBackend.Published)
-    else if refresh_resident_blob cache hash then
-      (remove_file old; HolbuildCacheBackend.AlreadyPresent)
-    else (FS.rename request; HolbuildCacheBackend.Published)
+    install ()
   end
 
 fun commit_blob cache hash request =

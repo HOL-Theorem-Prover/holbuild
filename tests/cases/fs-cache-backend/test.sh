@@ -41,7 +41,47 @@ fun replace_text path text = (OS.FileSys.remove path; write_text path text)
 fun inode path = Posix.FileSys.ST.ino (Posix.FileSys.stat path)
 fun mode path = Posix.FileSys.S.toWord (Posix.FileSys.ST.mode (Posix.FileSys.stat path))
 
-val _ = (let
+local
+  open HolbuildCacheBackend
+  structure Backend = HolbuildFSCacheBackend
+in
+fun denied_links () =
+  let
+    val cache = Backend.filesystem (join (tmp, "cache"))
+    val _ = Backend.ensure_layout cache
+    val bytes = "permission fallback\n"
+    val hash = HolbuildHash.string_sha256 bytes
+    val blob = Backend.blob_path cache hash
+    val dst = join (tmp, "restored")
+    val src = join (tmp, "staged")
+    fun check_copy () =
+      assert "permission-denied restore did not copy verified bytes"
+        (Backend.restore_blob cache {hash = hash, dst = dst} = Hit andalso
+         HolbuildHash.file_sha256 dst = hash andalso inode dst <> inode blob)
+    fun check_published result =
+      assert "permission-denied publication did not install a verified read-only blob"
+        (result = Published andalso Backend.verify_blob cache hash andalso mode blob = 0wx124)
+  in
+    write_text blob bytes;
+    check_copy ();
+    OS.FileSys.remove blob;
+    write_text src bytes;
+    check_published (Backend.publish_blob cache {hash = hash, src = src});
+    check_copy ();
+    OS.FileSys.remove blob;
+    check_published (Backend.consume_verified_blob cache {hash = hash, src = src});
+    let val resident = inode blob
+    in
+      write_text src bytes;
+      assert "permission-denied consumption replaced a valid resident"
+        (Backend.consume_verified_blob cache {hash = hash, src = src} = AlreadyPresent andalso
+         inode blob = resident andalso not (OS.FileSys.access (src, [])))
+    end
+  end
+end
+
+val _ = (if OS.Process.getEnv "FS_CACHE_BACKEND_TEST_DENIED_LINKS" = SOME "1" then denied_links ()
+else let
 val cache = HolbuildFSCacheBackend.filesystem (join (tmp, "cache"));
 val _ = HolbuildFSCacheBackend.ensure_layout cache;
 val source = join (tmp, "source");
@@ -344,6 +384,20 @@ PATH="$tmpdir/no-sha:$tmpdir/bin:$PATH" FS_CACHE_BACKEND_TEST_TMP="$tmpdir/fallb
   exit 1
 }
 grep -q "filesystem cache backend tests passed" "$tmpdir/fallback.log"
+
+if [[ $(uname -s) == Linux ]]; then
+  mkdir "$tmpdir/denied-links"
+  (
+    umask 022
+    unset HOLBUILD_NO_BLOB_HARDLINKS
+    export FS_CACHE_BACKEND_TEST_DENIED_LINKS=1 FS_CACHE_BACKEND_TEST_TMP="$tmpdir/denied-links"
+    strace -f -qq -e trace=chmod,fchmodat,link,linkat \
+      -e inject=chmod,fchmodat:error=EPERM:when=1 -e inject=link,linkat:error=EPERM \
+      -o "$tmpdir/denied-links.trace" "${HOLBUILD_POLY:-poly}" --script "$tmpdir/fs-cache-backend-test.sml"
+  ) > "$tmpdir/denied-links.log" 2>&1 || { cat "$tmpdir/denied-links.log" >&2; exit 1; }
+  require_grep 'chmod.*blobs/.*EPERM.*INJECTED' "$tmpdir/denied-links.trace"
+  require_grep 'link.*restored.*EPERM.*INJECTED' "$tmpdir/denied-links.trace"
+fi
 
 # With no space for a new generation, a manifest drop still goes ahead and
 # takes the old generation with it.

@@ -900,7 +900,7 @@ Local path-sensitive files are regenerated or rebased during materialization. Th
 prototype currently publishes simple theory bundles containing adjacent
 `Theory.sig`, `Theory.sml`, and `Theory.dat` files. The target model also
 publishes validated successor-ready checkpoint state for shareable dependencies.
-On a cache hit, holbuild copies blobs into local `.holbuild/`, writes local
+On a cache hit, holbuild restores blobs into local `.holbuild/`, writes local
 `.uo/.ui` load manifests plus `HOLFileSys` remap copies, and materializes the checkpoint/state
 needed by downstream actions. Missing or corrupt cache entries warn and fall back
 to source build. Cache manifests that contain transient `.holbuild/stage` mldeps
@@ -913,12 +913,15 @@ Large theory artifacts are read in 64 KiB pieces to avoid Poly/ML 5.9.2's
 small-heap whole-file allocation failure. Initializer path relocation keeps
 unmatched substring spans rather than allocating a list entry per character.
 
-Cache blobs are materialized by an in-process copy. Reflink clones only help on
-copy-on-write filesystems and cost a `cp` process per blob, which is slower than
-copying small theory files.
+Client theory restore hard-links read-only `.dat`, `.sig`, and `.tr.gz` blobs
+into `.holbuild/obj/` after verifying them through a temporary link at the
+destination. It then atomically renames the link into place. When the filesystem
+refuses the link, or `HOLBUILD_NO_BLOB_HARDLINKS=1` is set, restore copies and
+verifies those blobs. Other theory artifacts, worker theory restores, and
+generic blob fetches also use in-process copies.
 
-The blobs linked rather than copied are a build's `--scratch-input` files on a
-worker: each can be large and is the same for many actions, so `exec-action`
+Workers also link a build's `--scratch-input` files. Each can be large and is
+shared by many actions, so `exec-action`
 links the local cache's read-only blob into the action root as
 `.holbuild/scratch/<sha256>`, and the theory child reads it there. Its hash
 was checked when it entered the cache. On the same file system the link is a
@@ -934,11 +937,14 @@ input left the cache fails as the worker's fault, so the action is retried and
 the retry fetches the input again.
 
 Cache-to-cache transfers verify a resident filesystem blob before fetching it
-again. A missing or corrupt blob is fetched into a transfer-owned temporary
-file, verified by the source backend, and renamed into the destination cache.
-When the filesystems differ, publication falls back to a validated copy.
-Ordinary publication still validates its input; only transfer-owned, verified
-temporary files use the consuming operation.
+again. The source backend verifies a missing or corrupt blob in a transfer-owned
+temporary file before the destination cache consumes it. Publication makes the
+temporary file read-only and links it into the cache. It retains a valid
+resident inode and refreshes its mtime. If the link cannot be made and no
+valid resident remains, publication atomically renames the file into place,
+replacing any corrupt resident. A cross-filesystem transfer first makes a
+verified copy on the destination filesystem. Ordinary publication validates
+its input too.
 
 Action-spec and run-spec export share file hashes across specs and source uploads
 within that export. Reuse requires unchanged device, inode, size, mtime and ctime;
@@ -953,11 +959,8 @@ export construct context metadata. Fetch-only calls and cache hits avoid that
 work. Run exports upload their sources on every call rather than
 using the persistent upload ledger, since they have no missing-input resubmission.
 
-Avoid hardlinking cache blobs into project `.holbuild/`: even if cache blobs are meant
-to be immutable, project outputs are the local materialized build view and should
-not be able to mutate global cache contents by accident. Build actions must never
-mutate installed cache-derived outputs in place. Write
-to staging locations and atomically install validated outputs. Concurrent source
+Build actions write to staging locations and atomically install validated
+outputs so they can replace existing read-only links. Concurrent source
 builds for the same action key serialize cache publication with a per-action
 cache lock; losing publishers skip publication because the local source build has
 already succeeded. Cache materialization still treats any missing, locked, or

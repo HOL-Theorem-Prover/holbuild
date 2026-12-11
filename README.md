@@ -1446,9 +1446,10 @@ $HOLBUILD_CACHE/analysis/             # sources' dependency analyses
 Restored theory data (`.dat`), signatures (`.sig`), and proof traces
 (`.tr.gz`) are hard-linked to verified, read-only cache blobs when the
 filesystem permits it. Set `HOLBUILD_NO_BLOB_HARDLINKS=1` to copy those
-files on restore. Use a separate cache for builds outside your trust
-boundary, since a process running as you can change the shared inode's
-permissions.
+files on future restores. Use a fresh worktree and a separate cache for
+builds outside your trust boundary. Existing hard links survive a cache
+change or opt-out, and a process running as you can change a shared
+inode's permissions.
 
 Planning analyses each source for its dependencies (its `load`s, `use`s,
 Holdep mentions and declared extra inputs and outputs) and keeps the result in
