@@ -762,6 +762,54 @@ python_marked() {
   validate_marked "$expected" --remote-cache "$remote_url" build --remote-exec "$coordinator" --remote-only \
     "${marked_options[@]}" "$@" "${build_target:-BTheory}"
 }
+
+check_unverifiable_runtime() {
+  local name=$1
+  write_marked "$name" 'FAIL_TAC "unverifiable runtime verdict"'
+  check "$name-first" 1 "${marked_options[@]}"
+  require_grep 'unverifiable runtime verdict' "$tmpdir/$name-first.log"
+  local records=("$project/.holbuild/resubmit/"*)
+  [[ ${#records[@]} -eq 1 ]]
+  awk -F '\001' '/^C/ && NF == 9 && $9 == "" { found = 1 } END { exit !found }' "${records[0]}"
+  python_marked decline
+  check "$name-repeat" 1 "${marked_options[@]}"
+  resubmit "$name-repeat" declined "cannot confirm the Poly/ML runtime"
+}
+
+configured_poly=$(realpath "$(command -v "${HOLBUILD_POLY:-poly}")")
+(
+  cp -a "$project" "$tmpdir/opaque-checkout"
+  project=$tmpdir/opaque-checkout
+  export HOLBUILD_POLY=$tmpdir/opaque-poly HOLBUILD_CACHE=$tmpdir/opaque-cache
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$configured_poly" > "$HOLBUILD_POLY"
+  chmod +x "$HOLBUILD_POLY"
+  check marked-opaque-unseeded 75 "${marked_options[@]}"
+  key=$(sed -nE 's/.*toolchain key ([[:xdigit:]]{64}).*/\1/p' "$tmpdir/marked-opaque-unseeded.log")
+  [[ $key =~ ^[[:xdigit:]]{64}$ ]]
+  entry=$HOLBUILD_CACHE/hol-toolchains/$key
+  mkdir -p "$entry"
+  # The wrapper delegates to the original runtime. Reuse its prebuilt HOL
+  # images from a separate cache entry, leaving the shared cache untouched.
+  for file in hol build.ok theory-toolchain hol-source.manifest.toml hol-source.members analysers; do
+    ln -s "${HOLDIR%/*}/$file" "$entry/$file"
+  done
+  check_unverifiable_runtime marked-opaque
+)
+
+can_trace_poly() {
+  local loader_env
+  loader_env=$(compgen -e | awk '$0 == "GLIBC_TUNABLES" || ($0 ~ /^LD_/ && $0 != "LD_LIBRARY_PATH")')
+  [[ -z $loader_env && ! -e /etc/ld.so.preload && ! -L /etc/ld.so.preload ]] || return 1
+  [[ $(head -c 4 "$configured_poly") == $'\x7fELF' ]] || return 1
+  LD_DEBUG=libs "$configured_poly" -v >/dev/null 2>"$tmpdir/poly-loader.log" || return 1
+  grep -Eq 'calling init: .*/libpolyml[.]so[.]' "$tmpdir/poly-loader.log"
+}
+
+if ! can_trace_poly; then
+  check_unverifiable_runtime marked-configured-poly
+  exit 0
+fi
+
 write_marked first 'FAIL_TAC "marked first"'
 check marked-first 1 "${marked_options[@]}"
 resubmit marked-first declined "no re-submit record"
@@ -808,7 +856,7 @@ reject_marked() {
 }
 
 for damage in T z a x stamp-time stamp-device stamp-inode stamp-size file-digest input-digest deps-digest runtime-digest \
-    missing-script duplicate-N missing-executable missing-poly missing-poly-runtime input-path \
+    missing-script duplicate-N missing-executable missing-poly missing-poly-runtime wrong-poly-runtime input-path \
     legacy-row blank-line missing-tag no-final-newline; do
   reset_marked_record
   python3 - "${record[0]}" "$damage" "$project/src/input.txt" <<'PY'
@@ -847,6 +895,12 @@ elif damage == "duplicate-N":
 elif damage == "missing-script":
     script = lines[row_index(b"S")][1:].split(b"\x01", 1)[0]
     del lines[row_index(b"f" + script + b"\x01")]
+elif damage == "wrong-poly-runtime":
+    index = row_index(b"C")
+    invocation = lines[index].split(b"\x01")
+    del lines[row_index(b"u" + invocation[8] + b"\x01")]
+    invocation[8] = invocation[3]
+    lines[index] = b"\x01".join(invocation)
 elif damage in ("missing-executable", "missing-poly", "missing-poly-runtime", "input-digest", "input-path"):
     invocation = lines[row_index(b"C")].split(b"\x01")
     field = {"missing-poly": 3, "missing-poly-runtime": 8}.get(damage, 1)
@@ -1172,8 +1226,8 @@ rm -f "$record_dir"/*
 # unchanged. Keep this install private to the test.
 rm -f "$record_dir"/*
 (
-  poly=$(command -v "${HOLBUILD_POLY:-poly}")
-  read -r soname library < <(ldd "$poly" | awk '$1 ~ /^libpolyml[.]so[.]/ && $2 == "=>" {print $1, $3}')
+  library=$(awk -F '\001' '/^C/ { print $9 }' "$tmpdir/marked-original")
+  soname=${library##*/}
   mkdir "$tmpdir/selected-lib" "$tmpdir/earlier-lib"
   cp "$library" "$tmpdir/selected-lib/$soname"
   export LD_LIBRARY_PATH="$tmpdir/earlier-lib:$tmpdir/selected-lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

@@ -622,7 +622,7 @@ fun build_watch tc cli_jobs (parsed as ({probes_may_follow, ...}, _)) =
     loop NONE
   end
 
-fun run identity_prefix tc cli_jobs args =
+fun run identity_prefix toolchain cli_jobs args =
   let
     val _ = HolbuildDiagnosticLimits.validate ()
     val (batch_priority, args) = BuildOptions.split_build_priority args
@@ -635,6 +635,10 @@ fun run identity_prefix tc cli_jobs args =
     val ({url, remote_only, detach, attach}, args) = BuildOptions.split_remote_exec_flags args
     val parsed as ({dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves, probes_may_follow, ...}, _) =
       BuildOptions.split_flags args
+    val _ = if probes_may_follow then
+              (HolbuildResubmit.track_executable (); HolbuildHolSharedCache.track_poly_selection ();
+               HolbuildManifestUtil.track_checkout_reads ()) else ()
+    val tc = toolchain ()
     (* Automatic GC evicts and reindexes checkpoints, which a build under
        --no-checkpoint-saves leaves as they were. *)
     val gc_after = not dry_run andalso not no_checkpoint_saves

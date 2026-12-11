@@ -39,6 +39,8 @@ structure J = HolbuildStatus
 
 val format = "holbuild-resubmit-record-v3"
 
+fun poly_runtime_library path = String.isPrefix "libpolyml.so." (OS.Path.file path)
+
 fun record_dir project =
   OS.Path.concat (OS.Path.concat (HolbuildProject.artifact_root project, ".holbuild"), "resubmit")
 
@@ -244,6 +246,8 @@ fun decode {marked} text : record =
                               not (stamped (#executable invocation) inputs andalso stamped (#poly invocation) inputs) orelse
                               (#poly_runtime invocation <> "" andalso
                                not (OS.Path.isAbsolute (#poly_runtime invocation) andalso
+                                    poly_runtime_library (#poly_runtime invocation) andalso
+                                    #poly_runtime invocation <> #poly invocation andalso
                                     stamped (#poly_runtime invocation) inputs)) orelse
                               (marked andalso not (stamped (#path script) (!files)))
                            then PR.bad "checkout stamps"
@@ -301,7 +305,7 @@ local
           then SOME (String.extract (line, size prefix, NONE)) else NONE) trace
       val loaded = after "calling init: "
       val library =
-        case List.filter (String.isPrefix "libpolyml.so." o OS.Path.file) loaded of
+        case List.filter poly_runtime_library loaded of
             [path] => path
           | _ => raise Unobserved
       val paths = SI.sort_unique_strings (loaded @ after "trying file=" @ after "search cache=")

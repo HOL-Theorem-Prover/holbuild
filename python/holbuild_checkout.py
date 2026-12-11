@@ -192,8 +192,12 @@ class _Invocation:
     poly_runtime: str
 
     def runtime_row_valid(self, input_paths: set[str]) -> bool:
+        runtime = Path(self.poly_runtime)
         return not self.poly_runtime or (
-            Path(self.poly_runtime).is_absolute() and self.poly_runtime in input_paths
+            runtime.is_absolute()
+            and runtime.name.startswith("libpolyml.so.")
+            and runtime != self.poly
+            and self.poly_runtime in input_paths
         )
 
     def matches(
