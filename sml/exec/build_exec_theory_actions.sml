@@ -853,6 +853,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
     val source_hash = HolbuildHash.string_sha256 original_source
     val family = probe_family deps_key source_hash
     val probe_attempt = if ProofSetup.probe_points_enabled policy then Base.probe_attempt_id () else ""
+    fun tactic_span decl first last = String.concatWith ":" (map Int.toString [decl, first, last])
     val _ = Base.remove_file probe_config
     val _ =
       if ProofSetup.probe_points_enabled policy then
@@ -867,6 +868,12 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
                        "runtime=" ^ ProofSetup.runtime_identity (), "inputs=" ^ probe_inputs action,
                        "plumbing=" ^ String.concatWith "," (probe_plumbing ()),
                        "action=" ^ input_key,
+                       "tactic_spans=" ^
+                         String.concatWith ","
+                           (map (fn ({theorem_start, tactic_start, tactic_end, ...} : HolbuildTheoryCheckpoints.boundary) =>
+                                   tactic_span theorem_start tactic_start tactic_end) boundaries @
+                            map (fn ({definition_start, tactic_start, tactic_end, ...} : HolbuildTheoryCheckpoints.termination) =>
+                                   tactic_span definition_start tactic_start tactic_end) termination_diagnostics),
                        "attempt=" ^ probe_attempt]))
       else ()
     (* The tree the states must stay inside, as it is before the child runs. *)
@@ -1025,6 +1032,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           val _ = if Storage.file_exists (Path.concat (probe_points_dir, Base.probe_failed_file))
                   then raise Base.Error "the build could not record or save a probe point" else ()
           val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
+          val execution_path = Path.concat (probe_points_dir, Base.proof_executions_file)
+          val executions = if Storage.file_exists execution_path then Base.read_text execution_path else ""
           val handles =
             (let val handles = if Storage.file_exists handles_path then Base.probe_handles (Base.read_text handles_path) else []
              in publish_probe_points probe_store family probe_points_dir; handles end
@@ -1033,7 +1042,13 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           Base.remove_file handles_path;
           List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n")) handles;
           let val out = TextIO.openAppend build_log
-          in (HolbuildBoundedOutput.text (out, Base.probe_block handles); TextIO.closeOut out; refresh_current_log ()) end
+          in
+            (HolbuildBoundedOutput.text (out, Base.proof_execution_block probe_attempt executions);
+             HolbuildBoundedOutput.text (out, Base.probe_block handles);
+             TextIO.closeOut out;
+             refresh_current_log ())
+            handle e => ((TextIO.closeOut out handle _ => ()); raise e)
+          end
         end
     fun finish_probe_points () = store_probe_points () handle e => (Base.probe_storage_failed := true; raise e)
     fun describe_failure msg =
