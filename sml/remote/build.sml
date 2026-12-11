@@ -371,7 +371,8 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                     (record_pending ();
                      (* A passed batch's outputs download while its logs restore. *)
                      List.app (HolbuildRemoteBuildFollow.note_done build_options node_with_input_key
-                                 (case result of (HolbuildRemoteExec.Done, _) => #add fast_downloads | _ => ignore)) done;
+                                 (case result of (HolbuildRemoteExec.Done, _) => #add fast_downloads | _ => ignore))
+                       (Base.unique_strings done);
                      (result, logs, seen, misfit,
                       Option.map (fn {settled, ...} => HolbuildToolchain.time_phase "remote_exec.settled" settled) fast_settled,
                       {spans = fn _ => NONE, drain = fn () => (), stop = fn () => ()}, fn _ => NONE))
@@ -395,7 +396,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                      NONE)
                     handle Base.Error reason => SOME reason
                          | HolbuildRemoteCache.Unavailable reason => SOME reason
-                  val _ = #drain fast_downloads ()
+                  val _ = HolbuildToolchain.time_phase "remote_exec.hydrate" (#drain fast_downloads)
                 in
                   case log_error of
                       SOME reason => fall_back reason

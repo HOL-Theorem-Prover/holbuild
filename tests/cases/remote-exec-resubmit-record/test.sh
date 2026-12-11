@@ -173,6 +173,7 @@ HOLBUILD_TIMING_LOG="$tmpdir/fast.timing" check fast 0
 require_one_coordinator_connection "$connections_before"
 # The submission's wait for the warm-up is timed.
 require_grep "name=remote_exec.warm" "$tmpdir/fast.timing"
+require_grep "name=remote_exec.hydrate" "$tmpdir/fast.timing"
 # The changed outputs download once, while the logs restore.
 [[ $(awk '/^batch ran$/ { gets = 0 } /^GET \/ac\// { gets++ } END { print gets }' "$request_log") -eq 1 ]] ||
   { echo "the passed action's outputs were not looked up once:" >&2; cat "$request_log" >&2; exit 1; }
