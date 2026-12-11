@@ -1,0 +1,175 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.* FROM unnest(CAST($1 AS text[])) k (input_key) CROSS JOIN LATERAL (\n    SELECT input_key, theory, state, tier, attempts, interruptions, last_failure, log_sha256, failure_detail,\n       last_claimed_at, finished_at, worker, CAST(timings AS text) AS timings, encode(display_log, 'hex') AS log_inline\n    FROM actions\n    WHERE batch_id = (SELECT CAST($2 AS uuid)) AND input_key = k.input_key\n    OFFSET 0\n) a\nORDER BY a.theory, a.input_key\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "input_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "input_key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "theory",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "theory"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "tier",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "tier"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "interruptions",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "interruptions"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "last_failure",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "last_failure"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "log_sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "log_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "failure_detail",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "failure_detail"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "last_claimed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "last_claimed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "finished_at"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "worker",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "worker"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "timings",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "log_inline",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "496110275a3d5bc89a1b106e08c70a89b3950c3c3725a552b7e03022f0a65a34"
+}

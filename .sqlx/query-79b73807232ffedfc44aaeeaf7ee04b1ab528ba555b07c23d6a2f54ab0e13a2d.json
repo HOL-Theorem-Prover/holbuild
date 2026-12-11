@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE actions SET state = 'cancelled'\nWHERE batch_id = $1 AND state IN ('waiting', 'ready', 'running')\nRETURNING input_key\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "input_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "input_key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "79b73807232ffedfc44aaeeaf7ee04b1ab528ba555b07c23d6a2f54ab0e13a2d"
+}

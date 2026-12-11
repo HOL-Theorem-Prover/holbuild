@@ -12,11 +12,11 @@ pub struct SubmitReply {
 
 /// GET /v1/batches/{id} reply.
 #[derive(Debug, Deserialize, Serialize)]
-pub struct BatchReply {
+pub struct BatchReply<A = ActionEvent> {
     pub batch_id: String,
     #[serde(flatten)]
     pub outcome: BatchEvent,
-    pub actions: Vec<ActionEvent>,
+    pub actions: Vec<A>,
 }
 
 /// POST /v1/batches/{id}/cancel reply.
@@ -77,8 +77,8 @@ pub struct ActionEvent {
 /// A nonempty line from GET /v1/batches/{id}/events.
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum BatchStreamEvent {
-    Action(Box<ActionEvent>),
+pub enum BatchStreamEvent<A = ActionEvent> {
+    Action(Box<A>),
     Batch(BatchEvent),
 }
 

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO actions (batch_id, input_key, ac_key, spec_sha256, theory, remaining_deps, state, tier,\n                     critical_depth, descendant_count, class)\nSELECT $1, input_key, ac_key, spec_sha256, theory, remaining_deps, 'waiting', tier, critical_depth, descendant_count, $2\nFROM unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::int[], $8::text[], $9::int[], $10::int[])\n    AS a(input_key, ac_key, spec_sha256, theory, remaining_deps, tier, critical_depth, descendant_count)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Int4Array",
+        "TextArray",
+        "Int4Array",
+        "Int4Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2fd7459827bcd1a1219892819a19b862bfefa605cb26043848ab37999a9ce634"
+}

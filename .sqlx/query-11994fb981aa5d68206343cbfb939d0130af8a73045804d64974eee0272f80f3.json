@@ -1,0 +1,37 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH locked AS (\n    SELECT package, theory, profile FROM peak_hints WHERE profile = $1\n      AND (package, theory) IN (SELECT * FROM unnest($2::text[], $3::text[]))\n    ORDER BY package, theory, profile FOR UPDATE\n)\nUPDATE peak_hints h SET updated_at = now() FROM locked l\nWHERE (h.package, h.theory, h.profile) = (l.package, l.theory, l.profile)\nRETURNING h.package || ':' || h.theory AS \"theory!\", h.peak_rss_mb\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "theory!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "peak_rss_mb",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "peak_hints",
+            "name": "peak_rss_mb"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null,
+      false
+    ]
+  },
+  "hash": "11994fb981aa5d68206343cbfb939d0130af8a73045804d64974eee0272f80f3"
+}

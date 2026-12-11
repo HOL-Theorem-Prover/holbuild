@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO action_events (batch_id, action_key, at, kind, left_state)\nSELECT $1, action_key, statement_timestamp(), $2, $3 FROM unnest($4::text[]) AS e(action_key)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3aec6906d0e6675216b2beae65c5108b043412f059ef775ac0ff12f14d82f438"
+}

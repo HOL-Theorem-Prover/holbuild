@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO batches (id, state, profile, max_heap_mb, fail_fast, priority, ahead_cap, checkout, check_mark, ended_at)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $2 = 'done' THEN now() END)\nON CONFLICT (id) DO NOTHING\nRETURNING id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Int4",
+        "Bool",
+        "Int4",
+        "Int4",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f03c68f380c24d7c09c197707c04c83131e727158e008b23445a01d3c0f9dd8b"
+}

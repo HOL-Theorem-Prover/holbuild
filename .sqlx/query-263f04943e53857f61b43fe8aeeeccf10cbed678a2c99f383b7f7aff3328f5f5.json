@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT input_key, held_by, held_since FROM (\n    SELECT l.input_key, l.batch_id AS held_by, (\n        SELECT h.last_claimed_at FROM actions h WHERE h.batch_id = l.batch_id AND h.input_key = l.input_key\n    ) AS held_since, (\n        SELECT a.state = 'ready' AND a.class = 'build' AND a.spec_sha256 = (\n            SELECT h.spec_sha256 FROM actions h WHERE h.batch_id = l.batch_id AND h.input_key = l.input_key\n        )\n        FROM actions a WHERE a.batch_id = (SELECT CAST($1 AS uuid)) AND a.input_key = l.input_key\n    ) AS held\n    FROM leases l\n    WHERE l.expires_at > now() AND l.batch_id <> (SELECT CAST($1 AS uuid))\n) live\nWHERE held\nORDER BY input_key, held_since, held_by\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "input_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "leases",
+            "name": "input_key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "held_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "leases",
+            "name": "batch_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "held_since",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "263f04943e53857f61b43fe8aeeeccf10cbed678a2c99f383b7f7aff3328f5f5"
+}
