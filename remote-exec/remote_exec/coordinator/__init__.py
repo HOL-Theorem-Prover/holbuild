@@ -2355,10 +2355,7 @@ class Coordinator:
         outlined = list(self.outlined_tokens)
         try:
             async with self.engine.connect() as conn:
-                ahead = [
-                    await conn.scalar(sql.COUNT_WAITING_AHEAD, {"batch_id": batch, "outlined": outlined})
-                    for batch in batches
-                ]
+                ahead = [await sql.count_waiting_ahead(conn, batch, outlined) for batch in batches]
         except DATABASE_UNAVAILABLE:
             logger.warning("claim contention line logged without its counts", exc_info=True)
             claims_logger.info(contention.line(self.settings.priority_cap, None))
