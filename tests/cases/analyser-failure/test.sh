@@ -260,11 +260,12 @@ fun path name = OS.Path.concat (tmp, name);
 fun write name text = D.write_file (path name) text;
 fun attempts () = length (String.tokens (fn c => c = #"\n") (D.read_all (path "attempts")));
 fun reset mode = (write "mode" mode; write "attempts" "");
-val policy =
+fun policy_with probe_points =
   HolbuildBuildExecProofSetup.CheckpointPolicy {checkpoint = false, theorem_checkpoints = false, checkpoint_saves = true, checkpoint_target = false,
                       checkpoint_seconds = 2.0, proof_steps = true, tactic_timeout = NONE, heavy_tactic_timeout = NONE,
                       trace_steps = false, repl_on_failure = false, trknl = false,
-                      promote_preload = false, check_only = false};
+                      promote_preload = false, check_only = false, probe_points = probe_points};
+val policy = policy_with false;
 val action =
   {input_key = "", deps_key = "", inputs_key = NONE, package = "p", logical = "A",
    relative_path = "AScript.sml", source_file = path "AScript.sml", source_name = "AScript.sml",
@@ -296,6 +297,13 @@ val _ = assert "killed proof-IR span request: no further analysis" (attempts () 
 val failed_plans = checkpoints "failure";
 val _ = assert "failed proof-IR span request: no checkpoints" (null (#theorem_checkpoints failed_plans));
 val _ = assert "failed proof-IR span request: no further analysis" (attempts () = 1);
+
+(* A marked build must report every point: without the analysis it fails. *)
+val marked = policy_with true;
+val _ = (reset "failure"; HolbuildBuildExecLocalBuild.source_spans_for_action marked action "";
+         raise Fail "marked build without instrumentation accepted")
+  handle HolbuildBuildExecBase.Error text =>
+    assert "marked build names the missing analysis" (String.isSubstring "cannot report probe points" text);
 
 val _ = print "span planning tests passed\n";
 SML

@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 import httpx
 from pydantic import BaseModel, Field, SecretStr, TypeAdapter
-from sqlalchemy import Executable, TextClause, event, text
+from sqlalchemy import DateTime, Executable, TextClause, event, func, select, text
 
 from remote_exec.coordinator import Coordinator, HostReport, Settings
 
@@ -31,6 +31,12 @@ D2 = "e" * 64
 
 SqlScalar = str | int | float | UUID | datetime | timedelta | None
 SqlParameter = SqlScalar | Sequence[SqlScalar | tuple[SqlScalar, ...]]
+
+
+async def database_now(engine: AsyncEngine) -> datetime:
+    async with engine.connect() as conn:
+        result = await conn.execute(select(func.clock_timestamp(type_=DateTime(timezone=True))))
+        return result.scalar_one()
 
 
 class ExplainNode(BaseModel):

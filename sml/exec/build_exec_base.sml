@@ -257,6 +257,59 @@ fun theory_load_line _ (LoadTheory name) = load_project_line name
 
 fun checkpoint_ok_path path = HolbuildCheckpointStore.ok_path path
 
+(* The file a marked build's host writes in the script's stage directory, and
+   the lines of a build log that are probe-point handles (both are
+   probe_points_runtime.sml's). *)
+val probe_config_file = ".holbuild/probe-points"
+val probe_handles_file = "handles"
+val probe_failed_file = "failed"
+
+(* Whether this build prints the handles it finds in worker logs: a marked one. *)
+val show_probe_handles = ref false
+
+(* The attempt a worker's action runs as, which its handles name; a local
+   build has none and gives each theory's build its own. *)
+val probe_attempt = ref (NONE : string option)
+fun probe_attempt_id () = getOpt (!probe_attempt, HolbuildTempPath.new_token ())
+
+(* Whether storing a marked action's states or handles failed: the host's
+   failure, whatever the child's status. *)
+val probe_storage_failed = ref false
+
+fun probe_handles text = List.filter (fn line => line <> "") (String.fields (fn c => c = #"\n") text)
+
+(* The block the host writes at the end of a marked action's log, always, even
+   with no handle: the marker line, the handles it stored, the end line.  A
+   client takes handles only from the last complete block, which a truncated
+   log's cut through the block is not. *)
+val probe_block_marker = "holbuild probe-points:"
+val probe_block_end = "holbuild probe-points-end"
+
+fun probe_block handles =
+  String.concat (map (fn line => "\n" ^ line) (probe_block_marker :: handles @ [probe_block_end]))
+
+fun probe_handle_block log =
+  let
+    fun step (line, (open_block, done)) =
+      if line = probe_block_marker then (SOME [], done)
+      else if String.isPrefix "... [holbuild: truncated" line then (NONE, done)
+      else if line = probe_block_end then (NONE, case open_block of SOME block => SOME (rev block) | NONE => done)
+      else
+        (case open_block of
+             SOME block => (SOME (line :: block), done)
+           | NONE => (open_block, done))
+  in
+    #2 (List.foldl step (NONE, NONE) (String.fields (fn c => c = #"\n") log))
+  end
+
+(* A marked build prints its handles itself, so a log it echoes carries none
+   of the host's marker, handle or end lines. *)
+fun echoed_log text =
+  if not (!show_probe_handles) then text
+  else String.concatWith "\n"
+    (List.filter (fn line => not (String.isPrefix "holbuild probe-point" line))
+                 (String.fields (fn c => c = #"\n") text))
+
 fun remove_checkpoint path = HolbuildCheckpointStore.remove_checkpoint path
 
 fun checkpoint_ok_text kind fields = HolbuildCheckpointStore.ok_text kind fields

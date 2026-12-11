@@ -214,6 +214,7 @@ fun runtime_prelude config =
        if_structure_missing "HolbuildSha256" (use_runtime_source "sml/sha256.sml"),
        use_runtime_source "sml/proof_ir_types.sml",
        use_checkpoint_save_runtime (),
+       use_runtime_source "sml/probe_points_runtime.sml",
        use_runtime_source "sml/tactic_compat_runtime.sml",
        use_runtime (proof_ir_runtime_helper_path ())]
     val load_line =

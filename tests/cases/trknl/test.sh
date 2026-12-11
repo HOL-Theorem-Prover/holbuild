@@ -49,6 +49,12 @@ if [[ "$traced_holdir" == "$HOLDIR" ]]; then
   exit 1
 fi
 
+# A build marked --probes-may-follow refuses the tracing kernel.
+marked_status=0
+(cd "$project" && trknl_holbuild build --trknl --probes-may-follow ATheory) > "$tmpdir/marked.log" 2>&1 || marked_status=$?
+[[ $marked_status != 0 ]] || { cat "$tmpdir/marked.log" >&2; exit 1; }
+require_grep 'probes-may-follow needs the standard kernel' "$tmpdir/marked.log"
+
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 state=$tmpdir/coordinator
 mkdir -p "$state"

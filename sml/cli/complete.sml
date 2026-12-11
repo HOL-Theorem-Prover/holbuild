@@ -31,7 +31,7 @@ val build_cache_flags =
   ["--fail-fast", "--check-only", "--force", "--force=theory", "--force=project", "--force=full", "--no-cache",
    "--allow-cache-timeout-discrepancy", "--skip-checkpoints", "--no-checkpoint-saves",
    "--all-checkpoints", "--skip-proof-steps", "--trace-steps", "--retain-debug-artifacts",
-   "--emit-output-hashes", "--warn-unreachable", "--trknl"]
+   "--emit-output-hashes", "--warn-unreachable", "--trknl", "--probes-may-follow"]
 val build_cache_valued =
   [("--proof-scope", Words ["root", "all"]), ("--tactic-timeout", Nothing), ("--heavy-tactic-timeout", Nothing),
    ("--checkpoint-seconds", Nothing),

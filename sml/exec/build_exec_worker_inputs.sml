@@ -72,7 +72,7 @@ type action_spec =
    proof_steps : bool, tactic_timeout : real option,
    heavy_tactic_timeout : real option option,
    theorem_checkpoints : bool, checkpoint_target : bool, skip_checkpoints : bool, promote_preload : bool,
-   check_only : bool, no_checkpoint_saves : bool,
+   check_only : bool, no_checkpoint_saves : bool, probe_points : bool,
    checkpoint_seconds : real, force : bool, trace_steps : bool,
    pipeline : bool, tool_cache : string option, scratch_inputs : string list, source_load_timing : bool,
    install_dependencies_first : bool, action_text : string}
@@ -242,6 +242,7 @@ fun parse_action_spec bundle text : action_spec =
      promote_preload = optional_bool "promote-preload" false,
      check_only = optional_bool "check-only" false,
      no_checkpoint_saves = optional_bool "no-checkpoint-saves" false,
+     probe_points = optional_bool "probes-may-follow" false,
      checkpoint_seconds =
        (case find_option "checkpoint-seconds" of
             SOME v =>
@@ -315,6 +316,8 @@ fun verify_action_spec (spec : action_spec) =
     check (#runtime spec = ProofSetup.runtime_identity ()) "spec is for different holbuild runtime sources";
     check (#kernel (#toolchain spec) = "stdknl") "spec is for a tracing kernel";
     check (not (#trace_steps spec) orelse #proof_steps spec) "trace-steps requires proof-steps";
+    check (not (#probe_points spec) orelse (#proof_steps spec andalso not (#no_checkpoint_saves spec)))
+      "probes-may-follow requires proof-steps and checkpoint saves";
     check (sha256_text (#deps_key spec)) "deps-key is not a SHA-256";
     check (List.all (sha256_text o #key) (#deps spec)) "a dependency's key is not a SHA-256";
     (* File hashes name blobs in the cache, so they must not be paths. *)
@@ -455,7 +458,8 @@ fun spec_policy (spec : action_spec) =
                     repl_on_failure = false,
                     trknl = false,
                     promote_preload = #promote_preload spec,
-                    check_only = #check_only spec}
+                    check_only = #check_only spec,
+                    probe_points = #probe_points spec}
   end
 
 fun spec_action_here (spec : action_spec) source_file : Base.theory_action =

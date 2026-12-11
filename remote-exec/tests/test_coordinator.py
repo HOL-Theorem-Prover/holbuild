@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 import time
 from collections import Counter, deque
 from dataclasses import asdict
@@ -1421,14 +1422,15 @@ async def test_wakes_pack_compatible_hosts_with_fifo_ties(
 async def test_tail_hosts_empty_once_demand_falls_after_a_peak_ran_every_theory_on_them(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)  # only wakes end the waits in time
+    # Idle slots stay available across all submissions, even if a tail worker never receives another wake.
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", math.inf)
     hosts, slots, theories, demand = [f"host-{i}" for i in range(4)], 3, 12, 6
     running: deque[tuple[str, str, Claim]] = deque()
     claimed: asyncio.Queue[tuple[str, Claim]] = asyncio.Queue()
     waiting: list[asyncio.Task[None]] = []
 
     async def free_slot(host: str) -> None:
-        claim = await coordinator.claim(["standard"], host, 30, host_id=host, host_rank=1)
+        claim = await coordinator.claim(["standard"], host, math.inf, host_id=host, host_rank=1)
         assert claim is not None
         await claimed.put((host, claim))
 
@@ -1440,27 +1442,31 @@ async def test_tail_hosts_empty_once_demand_falls_after_a_peak_ran_every_theory_
         claim = await coordinator.claim(["standard"], host, host_id=host, host_rank=1)
         assert claim is not None
         running.append((host, f"peak-{claim.theory.removeprefix('pkg:t')}", claim))
-    assert len(running) == len(hosts) * slots
+    capacity = len(hosts) * slots
+    assert len(running) == capacity
     tail_leases = []
-    for step in range(48):
-        while len(running) >= demand:
-            host, name, claim = running.popleft()
-            await complete_built(http, cache, str(claim.attempt_token), name)
-            waiting.append(asyncio.create_task(free_slot(host)))
-        for host in hosts:
-            leases = sum(h == host for h, _, _ in running)
-            coordinator.report_host(make_host_report(host, leases=leases, rank=1))
-            for slot in range(slots):
-                coordinator.report_worker(host, f"{host}-{slot}", ["standard"])
-        await asyncio.sleep(0.05)
-        name = f"s{step}"
-        await submit_text(http, batch_text([name], theories={name: f"t{step % theories}"}))
-        host, claim = await asyncio.wait_for(claimed.get(), 10)
-        running.append((host, f"s{step}", claim))
-        tail_leases.append(sum(h in hosts[2:] for h, _, _ in running))
-    for task in waiting:
-        task.cancel()
-    await asyncio.gather(*waiting, return_exceptions=True)
+    try:
+        for step in range(48):
+            while len(running) >= demand:
+                host, name, claim = running.popleft()
+                await complete_built(http, cache, str(claim.attempt_token), name)
+                waiting.append(asyncio.create_task(free_slot(host)))
+            for host in hosts:
+                leases = sum(h == host for h, _, _ in running)
+                coordinator.report_host(make_host_report(host, leases=leases, rank=1))
+                for slot in range(slots):
+                    coordinator.report_worker(host, f"{host}-{slot}", ["standard"])
+            free_slots = capacity - len(running)
+            await wait_until(lambda: len(coordinator.claim_waiters) == free_slots, timeout=10)
+            name = f"s{step}"
+            await submit_text(http, batch_text([name], theories={name: f"t{step % theories}"}))
+            host, claim = await asyncio.wait_for(claimed.get(), 10)
+            running.append((host, name, claim))
+            tail_leases.append(sum(h in hosts[2:] for h, _, _ in running))
+    finally:
+        for task in waiting:
+            task.cancel()
+        await asyncio.gather(*waiting, return_exceptions=True)
     assert tail_leases[-12:] == [0] * 12, tail_leases
 
 

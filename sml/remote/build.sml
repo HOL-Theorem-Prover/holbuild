@@ -95,7 +95,8 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
                    what .holbuild/command-sources holds, as when it went
                    back to the record's content after another build saw
                    it changed: only a plan says what changed then. *)
-                if input_key <> #input_key ready orelse not (HolbuildRemoteBuildFollow.is_proof_failure kind) orelse
+                if !Base.show_probe_handles orelse input_key <> #input_key ready orelse
+                   not (HolbuildRemoteBuildFollow.is_proof_failure kind) orelse
                    not (#stamps_held ready) orelse
                    (HolbuildHash.file_sha256 (#script ready) handle _ => "") <> #hash ready
                 then ()
@@ -403,7 +404,8 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                   val _ = HolbuildToolchain.time_phase "remote_exec.hydrate" (#drain fast_downloads)
                 in
                   case log_error of
-                      SOME reason => fall_back reason
+                      (* A local build could be served from the cache and run no proof. *)
+                      SOME reason => if !Base.show_probe_handles then raise Base.Error reason else fall_back reason
                     | NONE =>
                         (HolbuildStatus.message_stderr ("holbuild: remote execution: " ^ HolbuildRemoteBuildFollow.progress_message progress ^ "\n");
                          if not (null (!deferred)) then submit_deferred settled []
@@ -434,11 +436,11 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                         if proof_failure then
                           proof_failed reason failures (#spans failure_spans) early restore_finished_logs deferred_errors
                         else
-                          (List.app report_failed_log failures;
+                          (restore_finished_logs ();
+                           List.app report_failed_log failures;
                            List.app (fn (_, e) => HolbuildStatus.message_stderr
                                        ("holbuild: remote execution: " ^ Scheduling.build_error_message e ^ "\n"))
                              (deferred_errors ());
-                           restore_finished_logs ();
                            if remote_only then List.app report_failed_theory failures else ();
                            fall_back reason)
                       end
