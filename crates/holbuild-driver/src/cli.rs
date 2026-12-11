@@ -348,10 +348,33 @@ fn validate(invocation: &Invocation) -> Result<()> {
     if matches!(command, "run" | "repl") && invocation.value("from").is_some_and(String::is_empty) {
         bail!("--from requires THEORY");
     }
+    if command == "check" {
+        validate_check_mode(invocation)?;
+    }
     if command == "build" {
         return validate_build(invocation);
     }
     warn_deprecated_flags(invocation)
+}
+
+fn validate_check_mode(invocation: &Invocation) -> Result<()> {
+    let first_selector = invocation
+        .options
+        .index_of("operands")
+        .unwrap_or(usize::MAX);
+    let mut modes: Vec<_> = ["fingerprint", "with-fingerprints"]
+        .into_iter()
+        .filter_map(|flag| invocation.flag_index(flag).map(|index| (index, flag)))
+        .collect();
+    modes.sort_unstable();
+    if let Some((_, (_, flag))) = modes
+        .into_iter()
+        .enumerate()
+        .find(|&(position, (index, _))| position > 0 || index > first_selector)
+    {
+        bail!("unknown check option: --{flag}");
+    }
+    Ok(())
 }
 
 fn warn_deprecated_flags(invocation: &Invocation) -> Result<()> {

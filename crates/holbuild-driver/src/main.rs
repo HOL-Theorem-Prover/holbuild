@@ -202,7 +202,12 @@ fn buildhol(invocation: &Invocation) -> Result<()> {
 }
 
 pub(crate) fn build(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
-    build_and_inspect(invocation, &invocation.targets, summary, |_, _, _| Ok(()))
+    build_and_inspect(
+        invocation,
+        RequestedTargets::Build(&invocation.targets),
+        summary,
+        |_, _, _| Ok(()),
+    )
 }
 
 /// The project's dependency graph and its HOL toolchain, built if missing.
@@ -245,7 +250,7 @@ impl<'a> Resolved<'a> {
 /// Builds REQUESTED, then hands the built plan to INSPECT.
 pub(crate) fn build_and_inspect(
     invocation: &Invocation,
-    requested: &[String],
+    requested: RequestedTargets<'_>,
     summary: &mut Summary,
     inspect: impl FnOnce(&Project, &Plan<'_>, &Toolchain) -> Result<()>,
 ) -> Result<()> {
@@ -300,7 +305,7 @@ pub(crate) fn build_and_inspect(
     let targets = LocalTargets {
         requested,
         first_word: invocation.first_word.as_deref(),
-        warn_unreachable: requested.is_empty() && invocation.flag("warn-unreachable"),
+        warn_unreachable: requested.names().is_empty() && invocation.flag("warn-unreachable"),
         dry_run,
     };
     if let Some(work) = run.build(&graph, &targets, summary, inspect)?
@@ -312,11 +317,37 @@ pub(crate) fn build_and_inspect(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum RequestedTargets<'a> {
+    Build(&'a [String]),
+    Check(&'a [String]),
+}
+
+impl<'a> RequestedTargets<'a> {
+    fn names(self) -> &'a [String] {
+        match self {
+            Self::Build(names) | Self::Check(names) => names,
+        }
+    }
+}
+
 struct LocalTargets<'a> {
-    requested: &'a [String],
+    requested: RequestedTargets<'a>,
     first_word: Option<&'a str>,
     warn_unreachable: bool,
     dry_run: bool,
+}
+
+impl LocalTargets<'_> {
+    fn resolve(&self, graph: &Graph<'_>, sources: &[sources::Source]) -> Result<Vec<usize>> {
+        match self.requested {
+            RequestedTargets::Build(names) => graph.targets(sources, names, self.first_word),
+            RequestedTargets::Check(names) => names
+                .iter()
+                .map(|name| targets::find_theory("check", sources, name))
+                .collect(),
+        }
+    }
 }
 
 struct LocalExecution<'a> {
@@ -348,9 +379,7 @@ impl LocalExecution<'_> {
         let start = files::start_observations();
         let fingerprint = graph.planning_inputs(self.toolchain)?;
         let inventory = graph.inventory(self.toolchain)?;
-        let resolve = |sources: &[sources::Source]| {
-            graph.targets(sources, request.requested, request.first_word)
-        };
+        let resolve = |sources: &[sources::Source]| request.resolve(graph, sources);
         let discover = |record: &mut PlanRecord| {
             let sources = record.discover(&inventory)?;
             let targets = resolve(&sources).inspect_err(|_| record.explain_full())?;
@@ -360,7 +389,7 @@ impl LocalExecution<'_> {
             self.holbuild,
             self.options.mode,
             &fingerprint,
-            request.requested,
+            request.requested.names(),
             start,
         )?;
         let (mut sources, mut targets) = record
@@ -402,7 +431,7 @@ impl LocalExecution<'_> {
         let inputs = PlanningInputs {
             sources,
             targets,
-            target_args: request.requested,
+            target_args: request.requested.names(),
         };
         let keys = timing::value("build.keys", || record.keys(&plan, self.toolchain));
         record.explain(&plan, &keys);
@@ -586,7 +615,7 @@ impl LocalExecution<'_> {
             cache: &self.cache,
             cache_policy: &self.cache_policy,
             tactic_timeouts: &tactic_timeouts,
-            check_only: request.is_some_and(|request| !request.requested.is_empty())
+            check_only: request.is_some_and(|request| !request.requested.names().is_empty())
                 && self.options.kind == ExecutionKind::CheckOnly,
             remote_settled: &std::collections::BTreeSet::new(),
             remote_checks: &std::collections::BTreeSet::new(),
@@ -596,7 +625,7 @@ impl LocalExecution<'_> {
                 self.project,
                 self.hol,
                 &build,
-                !request.requested.is_empty(),
+                !request.requested.names().is_empty(),
             );
             self.run_planned(&build, summary, &specs, record)
         } else {

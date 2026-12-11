@@ -61,7 +61,7 @@ pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> 
     }
     crate::build_and_inspect(
         invocation,
-        &image.objects,
+        crate::RequestedTargets::Build(&image.objects),
         summary,
         |project, plan, toolchain| export(invocation, project, toolchain, image, plan),
     )

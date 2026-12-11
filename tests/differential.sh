@@ -128,6 +128,7 @@ compare_cli deprecated-proof-flag-order build --skip-goalfrag --new-ir A
 compare_cli archive-modes export --closure --sources-only -o out.hbx
 compare_cli archive-import-usage import
 compare_cli check-selector check --fingerprint MissingTheory:theorem
+compare_cli check-option-after-theory check MissingTheory --fingerprint
 compare_cli execution-plan-usage execution-plan
 compare_cli artifact-image-usage heap
 compare_cli mistyped-cache-command cache gcc

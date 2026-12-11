@@ -2,7 +2,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use holbuild_core::{ChildOutput, ChildSpec, Supervised};
+use holbuild_core::{ChildOutput, ChildSpec};
 
 use super::audit::bare_theory;
 use crate::cli::Invocation;
@@ -94,7 +94,7 @@ pub(super) fn run(
         script.path().into(),
     ]);
     let lease = crate::session::reserve(invocation)?;
-    let result = Supervised::spawn_with_reservation(
+    let result = crate::timing::run(
         &ChildSpec {
             program: tc.holdir.join("bin/hol").into(),
             args,
@@ -105,8 +105,7 @@ pub(super) fn run(
             mutation_lease: None,
         },
         lease.as_ref(),
-    )?
-    .wait()?;
+    )?;
     if result.code != 0 {
         bail!(super::CheckFailed);
     }

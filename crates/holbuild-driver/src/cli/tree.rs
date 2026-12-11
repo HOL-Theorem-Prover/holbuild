@@ -25,11 +25,7 @@ pub(super) fn tree() -> Command {
             session("run", "Run HOL with project context"),
             command("execution-plan", "Inspect a proof-step execution plan")
                 .arg(operand("THEORY:[KIND:]NAME")),
-            remote(command("check", "Check for oracles, axioms and hypotheses")).args([
-                flag("fingerprint"),
-                flag("with-fingerprints"),
-                operands("SELECTOR"),
-            ]),
+            check(),
             command(
                 "buildhol",
                 "Build or reuse the declared HOL and print its path",
@@ -56,6 +52,20 @@ fn command(name: &'static str, about: &'static str) -> Command {
         .about(about)
         .after_help(REFERENCE)
         .args_override_self(true)
+}
+
+fn check() -> Command {
+    remote(command("check", "Check for oracles, axioms and hypotheses"))
+        .override_usage(concat!(
+            "holbuild [GLOBAL OPTIONS] check THEORY[:THEOREM] [THEORY[:THEOREM] ...]\n",
+            "       holbuild [GLOBAL OPTIONS] check --fingerprint THEORY [THEORY ...]\n",
+            "       holbuild [GLOBAL OPTIONS] check --with-fingerprints THEORY[:THEOREM] [...]",
+        ))
+        .args([
+            flag("fingerprint"),
+            flag("with-fingerprints"),
+            operands("THEORY[:THEOREM]"),
+        ])
 }
 
 fn flag(name: &'static str) -> Arg {
