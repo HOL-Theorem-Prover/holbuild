@@ -54,7 +54,7 @@ run() {
     use_case_cache "$TMP/cache-$side"
     cd "$P/$sub" || exit
     HOLBUILD_DUMP_KEYS="$out/portable.keys" HOLBUILD_DUMP_KEYS_TOOLCHAIN_KEY=golden-toolchain-v1 \
-      "$bin" -j1 "$@" > "$out/stdout" 2> "$out/stderr"
+      "$bin" -j"${BUILD_JOBS:-1}" "$@" > "$out/stdout" 2> "$out/stderr"
     echo "exit=$?" > "$out/status"
   )
   sed -i -E 's/finished in [0-9.]+s/finished/; s/"elapsed_ms":[0-9]+/"elapsed_ms":0/; s/elapsed=[0-9.]+s/elapsed=0s/' "$out/stdout"
@@ -92,12 +92,12 @@ compare() {
   rm -rf "$P/.holbuild"
   run base "$BASE_BIN" "$out/base" "$sub" build "$@"
   if [[ $(cat "$out/base/status") == exit=0 ]]; then
-    (use_case_cache "$TMP/cache-base"; cd "$P/$sub" && HOLBUILD_DUMP_KEYS="$out/base/real.keys" "$BASE_BIN" -j1 build "$@" > /dev/null 2>&1)
+    (use_case_cache "$TMP/cache-base"; cd "$P/$sub" && HOLBUILD_DUMP_KEYS="$out/base/real.keys" "$BASE_BIN" -j"${BUILD_JOBS:-1}" build "$@" > /dev/null 2>&1)
   fi
   rm -rf "$P/.holbuild"
   run new "$NEW_BIN" "$out/new" "$sub" build "$@"
   if [[ $(cat "$out/new/status") == exit=0 ]]; then
-    (use_case_cache "$TMP/cache-new"; cd "$P/$sub" && HOLBUILD_DUMP_KEYS="$out/new/real.keys" "$NEW_BIN" -j1 build "$@" > /dev/null 2>&1)
+    (use_case_cache "$TMP/cache-new"; cd "$P/$sub" && HOLBUILD_DUMP_KEYS="$out/new/real.keys" "$NEW_BIN" -j"${BUILD_JOBS:-1}" build "$@" > /dev/null 2>&1)
   fi
   verdict "$name" "$out/base" "$out/new"
 }
@@ -530,6 +530,10 @@ if exported=$(
 else
   failed=1
 fi
+theory_chain theory-chain-pipelined
+replace_once "$P/src/StemScript.sml" 'simp[]' '(OS.Process.sleep (Time.fromSeconds 1); ACCEPT_TAC TRUTH)'
+BUILD_JOBS=4 HOLBUILD_PIPELINE=on compare theory-chain-pipelined . --skip-checkpoints --skip-proof-steps
+
 # Both runs use the same source and per-side cache. Each starts without outputs.
 project theory-cache
 write_action_theorem "$P" Cached "" cached "ACCEPT_TAC TRUTH"
@@ -537,6 +541,7 @@ compare theory-cache-publish . --skip-checkpoints
 compare theory-cache-restore . --skip-checkpoints
 compare theory-cache-disabled . --skip-checkpoints --no-cache
 compare theory-cache-force . --skip-checkpoints --force
+
 theory_chain theory-manifest-timeouts
 cat >> "$P/holproject.toml" <<'TOML'
 tactic_timeout = 4.0
