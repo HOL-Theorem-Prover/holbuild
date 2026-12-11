@@ -11,7 +11,8 @@ exception Error of string
 
 type request =
   {url : string, remote_only : bool, detach : bool, attach : string option, priority : int,
-   speculative_loading : int option, probe : bool option, resubmit_args : string list}
+   batch_deadline : IntInf.int option, speculative_loading : int option,
+   probe : bool option, resubmit_args : string list}
 
 type planned =
   {index : HolbuildSourceIndex.t, targets : string list, entry_plan : HolbuildBuildPlan.t option,
@@ -190,7 +191,8 @@ fun build_input_keys tc project options plan key =
 fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_checkpoints, prepared_or_watch,
            planning_ahead, plan_dropped, pending_plan_write, last_plan_record, write_pending_plan,
            plan_build_with, plan_after_source_owners, build_theory_locally, execute_build}
-          ({url, remote_only, detach, attach, priority, speculative_loading, probe, resubmit_args} : request) =
+          ({url, remote_only, detach, attach, priority, batch_deadline, speculative_loading, probe,
+            resubmit_args} : request) =
   let
     val _ =
       if Option.isSome (HolbuildRemoteCacheConfig.url ()) then ()
@@ -220,6 +222,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
           HolbuildRemoteExec.submit_with_query (remote_only orelse detach) url
             ((if fail_fast then ["fail_fast=true"] else []) @
              (if priority = 0 then [] else ["priority=" ^ Int.toString priority]) @
+             (case batch_deadline of SOME n => ["deadline_s=" ^ IntInf.toString n] | NONE => []) @
              (case speculative_loading of
                   SOME n => ["speculative_loading=" ^ Int.toString n]
                 | NONE => []))

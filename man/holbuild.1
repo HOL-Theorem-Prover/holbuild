@@ -166,6 +166,14 @@ Accepts
 .B \-\-remote\-exec
 .I URL
 .RB [ \-\-remote\-only ].
+Fingerprint modes run their HOL session on a worker when given a coordinator.
+Without configured run loads, the remote cache holds clean reports and
+fingerprint rows. Failed checks and checks with configured loads return session
+output on every invocation.
+.B \-\-remote\-only
+requires a coordinator.
+.BI \-\-priority " N"
+sets the build and check batch priorities.
 .RS
 .TP
 .B \-\-fingerprint \fITHEORY\fR ...
@@ -204,7 +212,7 @@ in the same HOL session.
 The exit status is the check's.
 .RE
 .TP
-.B buildhol \fR[\fB\-\-trknl\fR]
+.B buildhol \fR[\fB\-\-trknl\fR] [\fB\-\-remote\-only\fR]
 Build or reuse the declared HOL tree and print its path.
 A configured remote cache restores toolchains and publishes successful local
 builds automatically.
@@ -215,6 +223,8 @@ is passed to HOL's
 when the toolchain is built here.
 .B \-\-trknl
 selects the tracing kernel.
+.B \-\-remote\-only
+prints the path to a ready local toolchain or exits 75.
 .TP
 .BI heap " NAME " [ \-\-remote\-exec " URL " [ \-\-remote\-only ]]
 Build a heap the manifest configures.
@@ -550,8 +560,9 @@ is required in each:
 .IP
 .nf
 run\-action \-\-remote\-exec URL [\-\-remote\-only] \-\-outputs\-dir D [\-\-profile P]
-    \-\-script S [\-\-support F]... [\-\-load L]... \-\-output N...
-    [\-\-option timeout=SECONDS] [\-\-closure] TARGET...
+    \-\-script S [\-\-support F]... [\-\-load L]... [\-\-stage T]...
+    (\-\-output N... | \-\-streams) [\-\-option timeout=SECONDS]
+    [\-\-closure] [\-\-priority N] TARGET...
 run\-action \-\-fetch\-only \-\-outputs\-dir D \-\-script S ... TARGET...
 run\-action \-\-export\-only \-\-script S ... TARGET...
 .fi
@@ -591,6 +602,23 @@ The script to run.
 .BI \-\-support " F"
 A file the script reads, under the script's directory.
 May be repeated.
+.TP
+.BI \-\-stage " T"
+With the single target hol:bool, make a cached theory and its ancestors
+available to the script's own loads. Omit an unavailable closure with a
+diagnostic. Exit 75 if staged inputs disappear after planning.
+.TP
+.B \-\-streams
+Run every time and fetch STDOUT, STDERR and STATUS in place of declared outputs.
+STATUS holds
+.IR "exit N" ,
+.I timeout
+or
+.IR queued\-timeout .
+Script timeouts return partial output. Queued timeouts have empty streams.
+.TP
+.BI \-\-priority " N"
+The batch's priority with the coordinator (default 0).
 .TP
 .BI \-\-load " L"
 A library to load before the script, in order.
@@ -991,6 +1019,14 @@ fail instead of building locally, with exit status 75.
 .TP
 .BI \-\-priority " N"
 The batch's priority with the coordinator (default 0).
+.TP
+.BI \-\-batch\-deadline " SECONDS"
+Request a shorter lifetime for each new remote build batch the client follows.
+The value is a positive integer and overrides
+.BR HOLBUILD_BATCH_DEADLINE_SECONDS .
+Detached builds ignore the variable and reject this option.
+The coordinator caps the value at its global batch lifetime and controls
+whether it is logged or enforced.
 .TP
 .BR \-\-probe " | " \-\-no\-probe
 Set or clear the check mark on remote build submissions.

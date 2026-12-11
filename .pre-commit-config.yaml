@@ -24,7 +24,6 @@ repos:
           (?x)^remote-exec/remote_exec/(
             alembic/.* |
             app\.py |
-            coordinator/__init__\.py |
             worker/(cli|lifecycle|protection|releases|runner|telemetry)\.py
           )$
       # Project-wide checks still run for deletions and hook config changes.

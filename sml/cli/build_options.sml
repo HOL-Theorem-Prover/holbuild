@@ -251,6 +251,25 @@ fun split_build_priority args =
     Options.split_value "--priority" "--priority requires an integer between 0 and 2147483647" (SOME o parse) NONE args
   end
 
+val batch_deadline_env = "HOLBUILD_BATCH_DEADLINE_SECONDS"
+
+fun batch_deadline_seconds label value =
+  let
+    fun invalid () = raise Error (label ^ " must be a positive integer number of seconds")
+    val valid = size value > 0 andalso CharVector.all Char.isDigit value
+  in
+    case if valid then IntInf.fromString value else NONE of
+        SOME n => if n > 0 then n else invalid ()
+      | NONE => invalid ()
+  end
+
+fun default_batch_deadline () =
+  Option.map (batch_deadline_seconds batch_deadline_env) (OS.Process.getEnv batch_deadline_env)
+
+fun split_batch_deadline args =
+  Options.split_value "--batch-deadline" "--batch-deadline requires seconds"
+    (SOME o batch_deadline_seconds "--batch-deadline") NONE args
+
 fun split_speculative_loading args =
   let
     fun invalid value =

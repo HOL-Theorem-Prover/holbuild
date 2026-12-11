@@ -719,6 +719,41 @@ def test_run_slots_defaults_to_thirty_and_rejects_negative_values(coordinator: C
         Settings(**settings, run_slots=-1)
 
 
+@pytest.mark.parametrize("queue", ["healthy", "busy", "starved", "old_grant", "give_back", "unheld"])
+async def test_ready_starvation_requires_backlog_and_no_recent_claims(
+    http: httpx.AsyncClient, coordinator: Coordinator, queue: str, caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = datetime.now(UTC)
+    if queue == "healthy":
+        now += timedelta(minutes=20)
+    first_sample = now - timedelta(seconds=601)
+    coordinator.clock = lambda: first_sample
+    await submit(http, ["a"] if queue == "busy" else ["a", "b", "c"])
+    if queue == "busy":
+        assert await claim(http, worker="warm", host={"id": "warm", "rank": 0}) is not None
+    await coordinator.scale()
+    coordinator.clock = lambda: first_sample + timedelta(seconds=599)
+    await coordinator.scale()
+    assert not any(line.startswith("ready_starved ") for line in caplog.messages)
+
+    if queue == "healthy":
+        assert await claim(http, worker="warm-1") is not None
+        assert await claim(http, worker="warm-2") is not None
+    if queue in {"old_grant", "give_back", "unheld"}:
+        grant = await claim(http)
+        assert grant is not None
+        update = records.attempts.update().where(records.attempt_token == UUID(grant["attempt_token"]))
+        async with coordinator.engine.begin() as conn:
+            if queue == "old_grant":
+                await conn.execute(update.values(leased_at=sa.func.now() - timedelta(seconds=601)))
+            else:
+                await conn.execute(update.values(outcome=queue))
+    coordinator.clock = lambda: first_sample + timedelta(seconds=600)
+    await coordinator.scale()
+    warnings = [line for line in caplog.messages if line.startswith("ready_starved ")]
+    assert bool(warnings) == (queue not in {"healthy", "busy"})
+
+
 async def test_batch_intake_scales_without_waiting_for_sweep_or_scale_command(
     http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
