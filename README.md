@@ -942,12 +942,12 @@ the package's own, and the package's extra inputs that name its declared outputs
 by path or through a directory or glob, read them there. The action must
 produce every declaration. Extra outputs participate in up-to-date checks and
 cache publication/restoration, and `holbuild clean TARGET` removes them. Holbuild records ownership lazily and
-rejects another action that attempts to materialize the same path. A file already
-at a declared path with no ownership record, as after deleting `.holbuild` or
-copying the project without it, is taken over and replaced. As with
-ordinary outputs, cleaning followed
-by a normal build may restore them from cache; use existing no-cache or impure /
-always-reexecute controls when source execution is required.
+rejects another action that attempts to materialize the same path. Holbuild
+takes ownership of an unclaimed file at a declared path. During a build or
+cache restore, an existing regular file with identical contents stays in
+place. Holbuild replaces symlinks with regular files. A normal build after
+cleaning may restore the outputs from cache. To require source execution, use
+the no-cache, impure, or always-reexecute controls.
 
 When such an action needs source execution, holbuild reruns its script from the
 start: script checkpoints retain ML state, not the files the script wrote.
@@ -1673,6 +1673,17 @@ registry. Remote cache contents are trusted build inputs: cache hits can load
 Poly/ML objects, and restored toolchains execute cached binaries. Use an
 authenticated HTTPS endpoint with trusted writers. Content hashes detect
 corruption but do not authenticate the cache publisher.
+
+A checkout is trusted too, its `.holbuild` directory included. Plan records,
+dependency metadata (the `.key` files that decide up-to-date checks and early
+cutoff), installed objects, checkpoints and re-submit records are read without
+being authenticated, and a build publishes to the local and remote caches
+under keys derived from them. Theory scripts and the ML they load also run
+unconfined, as the calling user locally and as the worker's user on remote
+workers. So whoever can write a checkout can get outputs of their choosing
+published under a genuine key; holbuild doesn't guard against that. Build
+checkouts you don't trust only against caches and remote workers that trusted
+builds don't restore from, and confine them at the operating-system level.
 
 holbuild talks to the remote cache through libcurl (7.68 or later, with an
 asynchronous DNS resolver), loaded at run time: `libcurl.so.4` on Linux, the

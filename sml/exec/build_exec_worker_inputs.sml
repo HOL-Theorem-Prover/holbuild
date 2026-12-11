@@ -579,9 +579,11 @@ fun restore_spec_theory_using preferred remote {files, named} resolver
         {outputs = {sig_path = stem_path ^ ".sig", sml_path = stem_path ^ ".sml", data_path = stem_path ^ ".dat"},
          (* Apart from the sources, so a restored output never replaces an
             input the action fetched by its hash; the build reads none. *)
-         extra_destination = fn decl =>
+         install_extra = fn (decl, hash) =>
            if escapes decl then raise Base.Error ("cache entry " ^ key ^ " has an extra output outside the action root: " ^ decl)
-           else Base.in_root files (Base.normalize_path (String.concatWith "/" [".holbuild/action-extra", key, decl])),
+           else
+             let val path = String.concatWith "/" [".holbuild/action-extra", key, decl]
+             in fetch_spec_blob remote {hash = hash, dst = Base.in_root files (Base.normalize_path path)} end,
          write_manifests = write_manifests}
       handle e as ActionFailed (InputMissing _, _) =>
         (ignore (Cache.drop_cache_manifest_if_unchanged cache key manifest_text);
@@ -1197,12 +1199,15 @@ fun action_already_done known remote root (spec : action_spec) =
   let
     val {sig_path, sml_path, data_path} = #outputs spec
     val stem = Base.drop_suffix ".dat" data_path
-    (* SOME fits once restored, NONE when the restore fails. *)
     fun restored () =
-      (restore_spec_theory remote root (spec_resolver (theory_spec_deps spec))
-         {key = #input_key spec, subject = #package spec ^ ":" ^ #logical spec, stem = stem,
-          extra_outputs = SOME (#extra_outputs spec), requested_timeout = #tactic_timeout spec};
-       SOME (spec_parent_hashes_match known root (theory_spec_deps spec) (Base.in_root root data_path)))
+      let
+        val deps = theory_spec_deps spec
+        val () = ignore (restore_spec_theory remote root (spec_resolver deps)
+          {key = #input_key spec, subject = #package spec ^ ":" ^ #logical spec, stem = stem,
+           extra_outputs = SOME (#extra_outputs spec), requested_timeout = #tactic_timeout spec})
+      in
+        SOME (spec_parent_hashes_match known root deps (Base.in_root root data_path))
+      end
       handle e as HolbuildRemoteCache.Unavailable _ => raise e
            | Actions.DatParentHeaderError msg => (Cache.cache_trace ("cache miss: " ^ #logical spec ^ " (" ^ msg ^ ")"); NONE)
            | _ => NONE

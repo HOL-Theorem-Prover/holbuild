@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
@@ -95,6 +95,27 @@ def sql_listener(engine: Engine, name: str, callback: Callable[..., None]) -> It
         yield
     finally:
         event.remove(engine, name, callback)
+
+
+@contextmanager
+def watch_batch_turn(
+    coordinator: Coordinator, batch_id: UUID, monkeypatch: pytest.MonkeyPatch, *, requests: int = 1,
+) -> Iterator[asyncio.Event]:
+    enter = coordinator.batch_turns.enter
+    requested = asyncio.Event()
+    remaining = requests
+
+    def observe(batch: UUID, *, shared: bool = False) -> AbstractAsyncContextManager[None]:
+        nonlocal remaining
+        if batch == batch_id:
+            remaining -= 1
+            if remaining == 0:
+                requested.set()
+        return enter(batch, shared=shared)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(coordinator.batch_turns, "enter", observe)
+        yield requested
 
 
 def input_key(name: str) -> str:

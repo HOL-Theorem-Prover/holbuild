@@ -95,12 +95,10 @@ def test_failed_clear_preserves_the_spell_start(server: Server, unanswered: bool
     assert protection.on and protection.since == since
 
 
-def test_an_ecs_enable_sets_a_window_from_its_request_that_refused_renewals_keep(server: Server) -> None:
+def test_a_refused_ecs_renewal_keeps_the_existing_window(server: Server) -> None:
     protection = Protection(None, server.url)
-    before = time.monotonic()
     assert protection.set(enabled=True)
     until = protection.until
-    assert before + 180 * 60 <= until <= time.monotonic() + 180 * 60
     server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
     assert protection.set(enabled=True)
     assert protection.on and protection.until == until
@@ -122,8 +120,12 @@ def test_a_refused_protection_renewal_after_its_window_lapses(
     assert protection.on is False
 
 
-def test_ecs_task_protection_is_set_and_cleared(server: Server) -> None:
-    protection = Protection(None, server.url)
+@pytest.mark.parametrize("minutes", [None, 10])
+def test_ecs_task_protection_is_set_for_its_window_and_cleared(server: Server, minutes: int | None) -> None:
+    protection = Protection(None, server.url) if minutes is None else Protection(None, server.url, minutes=minutes)
+    window = 180 if minutes is None else minutes
+    before = time.monotonic()
     protection.set(enabled=True)
+    assert before + window * 60 <= protection.until <= time.monotonic() + window * 60
     protection.set(enabled=False)
-    assert server.protection == [{"ProtectionEnabled": True, "ExpiresInMinutes": 180}, {"ProtectionEnabled": False}]
+    assert server.protection == [{"ProtectionEnabled": True, "ExpiresInMinutes": window}, {"ProtectionEnabled": False}]

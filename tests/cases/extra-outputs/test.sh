@@ -27,6 +27,19 @@ SML
   } > "$project/src/${theory}Script.sml"
 }
 
+output_stamp() {
+  python3 -c 'import os, sys; st = os.lstat(sys.argv[1]); print(st.st_ino, st.st_mtime_ns, st.st_ctime_ns)' "$1"
+}
+
+require_output_unchanged() {
+  local operation=$1
+  cmp "$expected" "$output"
+  if [[ $(output_stamp "$output") != "$output_before" ]]; then
+    echo "$operation replaced or modified the matching extra output" >&2
+    exit 1
+  fi
+}
+
 project=$tmpdir/project
 write_simple_project "$project" extra-outputs
 cat > "$project/src/AScript.sml" <<'SML'
@@ -64,11 +77,62 @@ require_file "$output"
 require_grep "deterministic result" "$output"
 require_grep "restored from cache" "$tmpdir/restore.log"
 
+expected=$tmpdir/expected.nsv
+cp "$output" "$expected"
 (cd "$project" && "$HOLBUILD_BIN" clean ATheory) > "$tmpdir/clean.log" 2>&1
 require_no_file "$output"
-(cd "$project" && "$HOLBUILD_BIN" build ATheory) > "$tmpdir/restore-after-clean.log" 2>&1
-require_file "$output"
-require_grep "restored from cache" "$tmpdir/restore-after-clean.log"
+cp "$expected" "$output"
+touch -t 200001010000 "$output"
+output_before=$(output_stamp "$output")
+(cd "$project" && HOLBUILD_CACHE_TRACE=1 "$HOLBUILD_BIN" check ATheory) > "$tmpdir/check-restore.log" 2>&1
+require_grep "cache hit: ATheory" "$tmpdir/check-restore.log"
+require_output_unchanged "cache restore during check"
+(cd "$project" && "$HOLBUILD_BIN" clean ATheory) > "$tmpdir/clean-after-check.log" 2>&1
+require_no_file "$output"
+
+cp "$expected" "$output"
+output_before=$(output_stamp "$output")
+(cd "$project" && "$HOLBUILD_BIN" build --force ATheory) > "$tmpdir/forced.log" 2>&1
+require_grep "ATheory built" "$tmpdir/forced.log"
+require_output_unchanged "local build"
+
+blob_hash=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$expected")
+blob=$HOLBUILD_CACHE/blobs/$blob_hash
+for fault in corrupt missing; do
+  require_file "$blob"
+  rm "$metadata" "$blob"
+  if [[ "$fault" == corrupt ]]; then
+    printf 'corrupt\n' > "$blob"
+  fi
+  log=$tmpdir/$fault-blob.log
+  (cd "$project" && HOLBUILD_CACHE_TRACE=1 "$HOLBUILD_BIN" build ATheory) > "$log" 2>&1
+  require_grep "cache miss: ATheory.*$blob_hash" "$log"
+  require_grep "ATheory built" "$log"
+  require_output_unchanged "rebuild after $fault cache blob"
+done
+
+for mode in restore local; do
+  args=()
+  result='restored from cache'
+  if [[ "$mode" == local ]]; then
+    args=(--force)
+    result='built'
+  fi
+  for existing in different symlink; do
+    log=$tmpdir/$mode-$existing.log
+    (cd "$project" && "$HOLBUILD_BIN" clean ATheory) > "$log" 2>&1
+    require_no_file "$output"
+    if [[ "$existing" == different ]]; then
+      printf 'different result\n' > "$output"
+    else
+      ln -s "$expected" "$output"
+    fi
+    (cd "$project" && "$HOLBUILD_BIN" build "${args[@]}" ATheory) >> "$log" 2>&1
+    require_grep "ATheory $result" "$log"
+    [[ ! -L "$output" ]] || { echo "$mode left the extra output as a symlink" >&2; exit 1; }
+    cmp "$expected" "$output"
+  done
+done
 
 archive=$tmpdir/extra-output.hbx
 (cd "$project" && "$HOLBUILD_BIN" export -o "$archive" ATheory) > "$tmpdir/export.log" 2>&1
