@@ -820,28 +820,38 @@ async def test_a_report_with_an_expired_lease_s_token_naming_another_running_act
     assert (await http.post(f"/v1/work/{tokens['b']}/heartbeat", headers=WORKER)).status_code == 200
 
 
+@pytest.mark.parametrize("earlier_completion", [False, True])
 async def test_lease_expiring_on_every_attempt_fails_the_batch(
-    http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: Any
+    http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: Any, earlier_completion: bool
 ) -> None:
     batch_id = await submit(http, ["a"])
+    expired_workers = []
     for worker in ("w1", "w2", "w3"):
         claimed = (
             await post_claim(http, {"tier": "standard", "worker": worker})
         ).json()
         assert claimed["theory"] == "pkg:a"
+        if worker == "w1" and earlier_completion:
+            record = result("a", "failed", "publish", proof_attempt="0123456789ABCDEF")
+            assert (await complete(http, claimed["attempt_token"], record)).status_code == 200
+            continue
+        expired_workers.append(worker)
         await backdate_leases(remote_exec_engine)
         await coordinator.sweep()
         if worker == "w2":
             action = (await batch(http, batch_id))["actions"][0]
             assert (action["state"], action["last_failure"], action["failure_detail"]) == (
-                "ready", "lease expired", "w1, w2"
+                "ready", "lease expired", ", ".join(expired_workers)
             )
 
     assert await claim(http) is None
     status = await batch(http, batch_id)
-    assert (status["state"], status["failure"]) == ("failed", "pkg:a: lease expired 3 times: w1, w2, w3")
+    detail = ", ".join(expired_workers)
+    assert (status["state"], status["failure"]) == ("failed", f"pkg:a: lease expired 3 times: {detail}")
     action = status["actions"][0]
-    assert (action["last_failure"], action["failure_detail"]) == ("lease expired 3 times", "w1, w2, w3")
+    assert (action["last_failure"], action["failure_detail"]) == ("lease expired 3 times", detail)
+    assert "proof_attempt" not in action
+    assert action["log_sha256"] == ("a" * 64 if earlier_completion else None)
 
 
 async def test_a_lease_whose_claim_never_reached_its_worker_goes_back_when_it_claims_again(
@@ -1064,11 +1074,16 @@ async def test_the_copies_of_a_build_are_done_by_a_release_and_no_claim_takes_on
     copies = [await submit(http, ["a", "c"], [("c", "a")]) for _ in range(3)]
     monkeypatch.setattr(coordinator, "request_release", lambda batch_id=None: None)
 
-    await complete_built(http, cache, token, "a")
+    run_id = "0123456789ABCDEF"
+    cache.keys.add(ac_key("a"))
+    assert (await complete(http, token, result("a", "built", proof_attempt=run_id))).status_code == 200
     assert [await states(http, copy) for copy in copies] == [{"a": "ready", "c": "waiting"}] * 3
     assert await claim(http) is None
     await coordinator.release()
     assert [await states(http, copy) for copy in copies] == [{"a": "done", "c": "ready"}] * 3
+    for copy in copies:
+        a = next(action for action in (await batch(http, copy))["actions"] if action["theory"] == "pkg:a")
+        assert (a["log_sha256"], a["proof_attempt"]) == ("a" * 64, run_id)
     assert coordinator.peers_done == {}
 
 

@@ -540,7 +540,7 @@ STATEMENTS = [
     Statement("SELECT ahead_cap, max_heap_mb FROM batches", lambda f: {"id": f.fresh}, 100),
     Statement(
         sql.FINISH_PEERS,
-        lambda f: {"logs": ["log"], "batch_id": f.steady, "keys": f.steady_arrival.keys("ready")[:1]},
+        lambda f: {"logs": ["log"], "proof_attempts": [None], "batch_id": f.steady, "keys": f.steady_arrival.keys("ready")[:1]},
         11_000,
     ),
     Statement("UPDATE leases SET expires_at = now() + make_interval", lambda f: {"lease": 120, "token": f.token}, 100),
@@ -549,7 +549,7 @@ STATEMENTS = [
     Statement("SELECT failure IS NOT NULL FROM batches WHERE id = :id", lambda f: {"id": f.fresh}, 100),
     Statement("DELETE FROM leases WHERE attempt_token = :token RETURNING input_key", lambda f: {"token": f.token}, 100),
     Statement(
-        "UPDATE actions SET log_sha256 = COALESCE(:log, log_sha256) WHERE",
+        sql.KEEP_REVOKED_LOG,
         lambda f: {**lease(f), "log": "b" * 64, "spec": "s"},
         10_000,
     ),
@@ -560,7 +560,7 @@ STATEMENTS = [
     ),
     Statement("SELECT a.input_key, a.spec_sha256, a.theory, a.tier, a.attempts, a.interruptions", lease, 11_000),
     Statement(
-        "UPDATE actions SET log_sha256 = CASE WHEN CAST(:failed AS boolean)",
+        sql.COMPLETE_ACTION,
         lambda f: {**lease(f), "failed": False, "log": "log", "failure": None, "detail": None, "timings": json.dumps({"total": 1.0}),
                    "log_inline": None},
         10_000,
@@ -643,7 +643,7 @@ STATEMENTS = [
         "UPDATE actions SET critical_depth = :depth", lambda f: {**lease(f), "depth": 2, "descendants": 2}, 10_000
     ),
     Statement(
-        "UPDATE actions SET state = 'waiting', ready_at = NULL WHERE batch_id = :batch_id",
+        "UPDATE actions SET state = 'waiting', ready_at = NULL, display_timings = NULL",
         lambda f: {"batch_id": f.fresh, "input_key": key(0)},
         10_000,
     ),

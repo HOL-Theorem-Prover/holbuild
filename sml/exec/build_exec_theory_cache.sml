@@ -30,14 +30,18 @@ fun tail_text path =
   else
     let
       val tmp = HolbuildTempPath.temporary "log-tail"
-      (* A marked build's tail holds no handle or block line, and it is
-         filtered before the cut, which could leave half of one. *)
-      val clipped =
-        if !Base.show_probe_handles
-        then "grep -a -v '^holbuild probe-point' " ^ HolbuildToolchain.quote path ^ " | tail -c 65536"
-        else "tail -c 65536 " ^ HolbuildToolchain.quote path
-      val _ = OS.Process.system (clipped ^ " 2>/dev/null | tail -n 80 > " ^ HolbuildToolchain.quote tmp)
-      val text = Base.read_text tmp handle _ => ""
+      val quoted_path = HolbuildToolchain.quote path
+      fun clip command =
+        (ignore (OS.Process.system
+           (command ^ " 2>/dev/null | tail -n 80 > " ^ HolbuildToolchain.quote tmp));
+         Base.read_text tmp handle _ => "")
+      val tail = clip ("tail -c 65536 " ^ quoted_path)
+      val text =
+        if Base.has_proof_log_metadata tail then
+          let val patterns = String.concat
+            (map (fn prefix => " -e " ^ HolbuildToolchain.quote ("^" ^ prefix)) Base.proof_log_metadata_prefixes)
+          in clip ("grep -a -v" ^ patterns ^ " " ^ quoted_path ^ " 2>/dev/null | tail -c 65536") end
+        else tail
       val _ = Base.remove_file tmp
     in
       text
@@ -70,12 +74,12 @@ fun child_log_detail path =
     if HolbuildStatus.json_mode () then
       String.concatWith "\n"
         ["--- child log tail ---",
-         Base.echoed_log (tail_text path),
+         tail_text path,
          "--- end child log tail ---"]
     else
       String.concatWith "\n"
         ["--- child log tail ---",
-         Base.echoed_log (tail_text path),
+         tail_text path,
          "--- end child log tail ---",
          "child log: " ^ path]
   else if HolbuildStatus.json_mode () then

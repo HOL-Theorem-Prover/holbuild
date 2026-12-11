@@ -15,7 +15,8 @@ structure HolbuildProbePoints =
 struct
 
 type config = {points_dir : string, generations_dir : string, family : string, file_hash : string,
-               deps_key : string, runtime : string, generation : string, action : string, attempt : string}
+               deps_key : string, runtime : string, generation : string, action : string, attempt : string,
+               tactic_spans : (int, int * int) Binarymap.dict}
 
 val config_ref : config option ref = ref NONE
 fun enabled () = Option.isSome (!config_ref)
@@ -31,6 +32,7 @@ val failed_file = "failed"
 (* The file of the points dir that holds the handles of the run, one per
    line, for the host to print. *)
 val handles_file = "handles"
+val executions_file = "executions"
 
 (* What the script can read of its run: INPUTS, which the host digests of
    the action, and the process environment but for the entries that start
@@ -56,10 +58,19 @@ fun load stage_dir =
           case List.find (String.isPrefix (name ^ "=")) lines of
               SOME line => String.extract (line, size name + 1, NONE)
             | NONE => raise Fail ("probe points config lacks " ^ name)
+        fun add_span (span, spans) =
+          case String.tokens (fn c => c = #":") span of
+              [decl, first, last] =>
+                Binarymap.insert (spans, valOf (Int.fromString decl),
+                                  (valOf (Int.fromString first), valOf (Int.fromString last)))
+            | _ => raise Fail "invalid proof span in probe points config"
       in
         SOME {points_dir = field "points_dir", generations_dir = field "generations_dir", family = field "family",
               file_hash = field "file", deps_key = field "deps", runtime = field "runtime",
-              generation = generation (field "inputs") (String.fields (fn c => c = #",") (field "plumbing")), action = field "action", attempt = field "attempt"}
+              generation = generation (field "inputs") (String.fields (fn c => c = #",") (field "plumbing")),
+              action = field "action", attempt = field "attempt",
+              tactic_spans = List.foldl add_span (Binarymap.mkDict Int.compare)
+                (String.tokens (fn c => c = #",") (field "tactic_spans"))}
       end
   in
     config_ref :=
@@ -293,6 +304,40 @@ fun report point save =
         record config point save
         handle Interrupt => raise Interrupt
              | e => end_run e
+
+datatype execution_end = Finished | Failed | Retried
+val execution_count = ref 0
+val failed_execution : int option ref = ref NONE
+
+fun execution_span decl relative =
+  Option.map (fn (first, last) =>
+    case relative of
+        SOME (start, stop) => (first + start, first + stop)
+      | NONE => (first, last))
+    (Option.mapPartial (fn {tactic_spans, ...} => Binarymap.peek (tactic_spans, decl)) (!config_ref))
+
+fun append_execution text =
+  let val {points_dir, ...} = valOf (!config_ref)
+  in
+    append_file (OS.Path.concat (points_dir, executions_file)) (text ^ "\n")
+    handle Interrupt => raise Interrupt | e => end_run e
+  end
+
+fun record_execution (first, last) began ended excluded outcome =
+  let val index = !execution_count
+  in
+    append_execution (String.concatWith "\t"
+      ["holbuild proof-execution", Int.toString first, Int.toString last,
+       LargeInt.toString (Time.toMicroseconds began),
+       LargeInt.toString (Time.toMicroseconds ended),
+       LargeInt.toString (Time.toMicroseconds excluded),
+       case outcome of Finished => "finished" | Retried => "retried" | Failed => "failed"]);
+    execution_count := index + 1;
+    failed_execution := (case outcome of Failed => SOME index | _ => NONE)
+  end
+
+fun report_failed_execution index =
+  append_execution ("holbuild proof-report\t" ^ Int.toString index)
 
 (* What a state saved at a point holds for a call that loads it: the
    theorem's statement as a goal, the proof path it stands at, the open goals

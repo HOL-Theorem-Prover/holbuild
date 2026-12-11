@@ -584,7 +584,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           Diagnostics.result_text (spec_sha256, !input_key)
             {status = status, failure = failure, memory_cause = !Diagnostics.memory_cause, wall_ms = wall_ms, phases = phases,
              peak = !peak, log = log, log_inline = inline_log_hex failure log log_path, log_error = !log_error,
-             fallback = !fallback, pending = pending}
+             fallback = !fallback, pending = pending,
+             proof_attempt = if !Base.proof_footer_written andalso Option.isSome log then SOME attempt_id else NONE}
       in
         (case failure of
              SOME (_, msg) => HolbuildStatus.message_stderr ("holbuild: exec-action failed: " ^ msg ^ "\n")

@@ -263,7 +263,120 @@ fun checkpoint_ok_path path = HolbuildCheckpointStore.ok_path path
    probe_points_runtime.sml's). *)
 val probe_config_file = ".holbuild/probe-points"
 val probe_handles_file = "handles"
+val proof_executions_file = "executions"
 val probe_failed_file = "failed"
+
+(* Worker uploads retain the last 48 MiB, including this entire footer. *)
+val proof_log_footer_limit = 47 * 1024 * 1024
+
+fun read_probe_sidecar path limit =
+  let
+    val invalid = Error ("not a regular probe file: " ^ OS.Path.file path)
+    fun regular status = if Posix.FileSys.ST.isReg status then status else raise invalid
+    fun identity status = (Posix.FileSys.ST.dev status, Posix.FileSys.ST.ino status)
+    fun read expected =
+      let
+        val (input, opened) = HolbuildFileUtil.open_regular path
+        fun chunks remaining parts =
+          case TextIO.inputN (input, Int.min (65536, remaining + 1)) of
+              "" => String.concat (rev parts)
+            | part => if size part > remaining then raise Error "the proof timing and probe points exceed the retained log tail"
+                      else chunks (remaining - size part) (part :: parts)
+      in
+        ((if identity expected = identity opened andalso identity opened = identity (regular (Posix.FileSys.lstat path))
+          then chunks limit [] else raise invalid)
+         before TextIO.closeIn input)
+        handle e => ((TextIO.closeIn input handle _ => ()); raise e)
+      end
+    val status = SOME (regular (Posix.FileSys.lstat path))
+      handle e as OS.SysErr (_, code) => if code = SOME Posix.Error.noent then NONE else raise e
+  in
+    case status of NONE => "" | SOME status => read status
+  end
+
+fun fold_sidecar_lines f initial text =
+  let
+    fun scan rest acc =
+      if Substring.isEmpty rest then acc
+      else
+        let val (row, suffix) = Substring.position "\n" rest
+        in scan (Substring.triml 1 suffix) (f (row, acc)) end
+  in
+    scan (Substring.full text) initial
+  end
+
+fun read_proof_executions path =
+  let
+    val invalid = Error "invalid proof execution row"
+    val report_prefix = "holbuild proof-report\t"
+    val max_digits = 20
+    val max_row_size = size "holbuild proof-execution" + 6 + 5 * max_digits + size "reported-failure"
+    fun natural text =
+      if size text > max_digits then raise invalid
+      else
+        case LargeInt.fromString text of
+            SOME n => if n >= 0 andalso LargeInt.toString n = text then n else raise invalid
+          | NONE => raise invalid
+    fun status_of row =
+      case String.fields (fn c => c = #"\t") row of
+          ["holbuild proof-execution", first, last, began, ended, excluded, status] =>
+            if natural first <= natural last andalso natural ended - natural began >= natural excluded andalso
+               List.exists (fn state => status = state) ["finished", "failed", "reported-failure", "retried"]
+            then status else raise invalid
+        | _ => raise invalid
+    val text = read_probe_sidecar path proof_log_footer_limit
+    val _ = if text = "" orelse String.isSuffix "\n" text then () else raise invalid
+    (* A diagnostic may select a failure after more executions were recorded. *)
+    val no_reports = Redblackset.empty Int.compare
+    fun selection (row, (index, reports)) =
+      if Substring.isPrefix report_prefix row then
+        let
+          val number = Substring.triml (size report_prefix) row
+          val _ = if Substring.size number <= max_digits then () else raise invalid
+          val reported = natural (Substring.string number)
+        in
+          if reported < LargeInt.fromInt index
+          then (index, Redblackset.add (reports, LargeInt.toInt reported))
+          else raise invalid
+        end
+      else (index + 1, reports)
+    val reports =
+      if String.isSubstring report_prefix text then #2 (fold_sidecar_lines selection (0, no_reports) text)
+      else no_reports
+    fun check (row, (index, from, parts)) =
+      let
+        val (_, start, length) = Substring.base row
+        fun before_edit position = Substring.substring (text, from, position - from) :: parts
+      in
+        if Substring.isPrefix report_prefix row then (index, start + length + 1, before_edit start)
+        else
+          let
+            val _ = if length <= max_row_size then () else raise invalid
+            val status = status_of (Substring.string row)
+          in
+            if Redblackset.member (reports, index) then
+              if status = "failed" then
+                (index + 1, start + length,
+                 Substring.full "reported-failure" :: before_edit (start + length - size status))
+              else raise invalid
+            else (index + 1, from, parts)
+          end
+      end
+    val (_, from, parts) = fold_sidecar_lines check (0, 0, []) text
+  in
+    if null parts then text
+    else Substring.concat (rev (Substring.extract (text, from, NONE) :: parts))
+  end
+
+fun probe_handles text =
+  let
+    fun keep (row, handles) =
+      if Substring.isPrefix "holbuild probe-point\t" row then Substring.string row :: handles
+      else
+        handles
+  in
+    rev (fold_sidecar_lines keep [] text)
+  end
 
 (* Whether this build prints the handles it finds in worker logs: a marked one. *)
 val show_probe_handles = ref false
@@ -276,8 +389,7 @@ fun probe_attempt_id () = getOpt (!probe_attempt, HolbuildTempPath.new_token ())
 (* Whether storing a marked action's states or handles failed: the host's
    failure, whatever the child's status. *)
 val probe_storage_failed = ref false
-
-fun probe_handles text = List.filter (fn line => line <> "") (String.fields (fn c => c = #"\n") text)
+val proof_footer_written = ref false
 
 (* The block the host writes at the end of a marked action's log, always, even
    with no handle: the marker line, the handles it stored, the end line.  A
@@ -288,6 +400,9 @@ val probe_block_end = "holbuild probe-points-end"
 
 fun probe_block handles =
   String.concat (map (fn line => "\n" ^ line) (probe_block_marker :: handles @ [probe_block_end]))
+
+fun proof_execution_block run_id rows =
+  "\nholbuild proof-executions-v1\t" ^ run_id ^ "\n" ^ rows ^ "holbuild proof-executions-end\n"
 
 fun probe_handle_block log =
   let
@@ -303,12 +418,15 @@ fun probe_handle_block log =
     #2 (List.foldl step (NONE, NONE) (String.fields (fn c => c = #"\n") log))
   end
 
-(* A marked build prints its handles itself, so a log it echoes carries none
-   of the host's marker, handle or end lines. *)
+val proof_log_metadata_prefixes = ["holbuild probe-point", "holbuild proof-execution"]
+
+fun has_proof_log_metadata text =
+  List.exists (fn prefix => String.isSubstring prefix text) proof_log_metadata_prefixes
+
 fun echoed_log text =
-  if not (!show_probe_handles) then text
+  if not (has_proof_log_metadata text) then text
   else String.concatWith "\n"
-    (List.filter (fn line => not (String.isPrefix "holbuild probe-point" line))
+    (List.filter (fn line => not (List.exists (fn prefix => String.isPrefix prefix line) proof_log_metadata_prefixes))
                  (String.fields (fn c => c = #"\n") text))
 
 fun remove_checkpoint path = HolbuildCheckpointStore.remove_checkpoint path

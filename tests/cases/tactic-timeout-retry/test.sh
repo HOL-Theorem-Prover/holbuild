@@ -29,6 +29,7 @@ open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
 
 val calls = ref 0;
+fun warmup_tac g = (OS.Process.sleep (Time.fromMilliseconds 50); ALL_TAC g);
 fun stall_tac g =
   (calls := !calls + 1;
    OS.Process.sleep (Time.fromReal (if !calls = 1 then 3.0 else $retry_sleep));
@@ -37,13 +38,19 @@ fun stall_tac g =
 Theorem t:
   T /\\ T
 Proof
-  CONJ_TAC >- (stall_tac >> simp[]) >> simp[]
+  warmup_tac >> CONJ_TAC >- (stall_tac >> simp[]) >> simp[]
 QED
 
 Theorem u:
   T
 Proof
   simp[]
+QED
+
+Theorem selected:
+  T
+Proof
+  ALL_TAC >~ [\`T\`] >> simp[]
 QED
 
 val _ = export_theory();
@@ -53,13 +60,89 @@ SML
 # (a) A step that stalled once passes on its retry; the proof goes on, and the
 # theory's build log records the retry.
 write_project "$tmpdir/stalled" 0.0
-(cd "$tmpdir/stalled" && "$HOLBUILD_BIN" build ATheory) > "$tmpdir/stalled.log" 2>&1 ||
+(cd "$tmpdir/stalled" && "$HOLBUILD_BIN" build --probes-may-follow ATheory) > "$tmpdir/stalled.log" 2>&1 ||
   { cat "$tmpdir/stalled.log" >&2; exit 1; }
 require_grep "ATheory built" "$tmpdir/stalled.log"
 build_log=$tmpdir/stalled/.holbuild/logs/current/retry/ATheory/build.log
 require_grep "^holbuild tactic timeout retry passed: stall_tac (budget 1.0s; retry [0-9.]* ms wall; GC during first attempt [0-9.]* ms)$" "$build_log"
 [[ $(grep -c "tactic timeout retry passed" "$build_log") -eq 1 ]] || { cat "$build_log" >&2; exit 1; }
 require_grep $'^holbuild slow-proof-step\tt\t[0-9]*\tstep\tok\t[0-9.]*\t1000.000\tstall_tac$' "$build_log"
+
+PYTHONPATH="$HOLBUILD_ROOT/python" python3 - "$tmpdir/stalled/src/AScript.sml" "$build_log" <<'PY'
+import sys
+from pathlib import Path
+
+from holbuild_checkout import ProofExecutionOutcome, ProofRun, deducted_proof_time_us
+
+script = Path(sys.argv[1]).read_bytes()
+log = Path(sys.argv[2]).read_text()
+run_id = log.rsplit("\nholbuild proof-executions-v1\t", 1)[1].splitlines()[0]
+run = ProofRun.from_log(log, run_id=run_id)
+assert run is not None
+steps = run.executions
+assert len(steps) == 10, steps
+warmup, _, first, retry, *_ = steps
+assert script[warmup.start_byte:warmup.end_byte] == b"warmup_tac"
+assert first.outcome is ProofExecutionOutcome.RETRIED
+assert retry.outcome is ProofExecutionOutcome.FINISHED
+assert first.start_byte == retry.start_byte and first.end_byte == retry.end_byte
+assert script[retry.start_byte:retry.end_byte] == b"stall_tac"
+assert first.ended_us <= retry.began_us
+assert first.ended_us - first.began_us > retry.ended_us - retry.began_us
+assert deducted_proof_time_us(steps, retry.start_byte) == sum(
+    step.ended_us - step.began_us for step in steps[3:]
+)
+# An edit at the next theorem only requires the cheap tactic in that proof.
+cheap = steps[6]
+assert warmup.ended_us - warmup.began_us > cheap.ended_us - cheap.began_us
+assert deducted_proof_time_us(steps, script.index(b"Theorem u:")) == sum(
+    step.ended_us - step.began_us for step in steps[6:]
+)
+# One selector application counts. Its earlier matching scan does not.
+assert script[steps[8].start_byte:steps[8].end_byte] == b"[`T`]"
+
+PY
+
+# A selector whose matching scan itself times out reports its last attempt.
+write_manifest "$tmpdir/selector"
+cat > "$tmpdir/selector/src/PickerScript.sml" <<'SML'
+Theory Picker
+Ancestors bool
+
+structure Q =
+struct
+  open Q
+  fun RENAME_TAC patterns goal =
+    (OS.Process.sleep (Time.fromSeconds 3); Q.RENAME_TAC patterns goal)
+end
+
+Theorem pick:
+  T
+Proof
+  ALL_TAC >~ [`T`] >> simp[]
+QED
+SML
+if (cd "$tmpdir/selector" && "$HOLBUILD_BIN" build --probes-may-follow PickerTheory) >"$tmpdir/selector.log" 2>&1; then
+  cat "$tmpdir/selector.log" >&2
+  exit 1
+fi
+require_grep 'tactic timed out after 1.0s while building PickerTheory' "$tmpdir/selector.log"
+PYTHONPATH="$HOLBUILD_ROOT/python" python3 - "$tmpdir/selector/.holbuild/logs/current/retry/PickerTheory/build.log" <<'PY'
+import sys
+from pathlib import Path
+
+from holbuild_checkout import ProofExecutionOutcome, ProofRun, deducted_proof_time_us
+
+log = Path(sys.argv[1]).read_text()
+run_id = log.rsplit("\nholbuild proof-executions-v1\t", 1)[1].splitlines()[0]
+run = ProofRun.from_log(log, run_id=run_id)
+assert run is not None
+initial, retry = run.executions[-2:]
+assert initial.outcome is ProofExecutionOutcome.RETRIED
+assert retry.outcome is ProofExecutionOutcome.REPORTED_FAILURE
+assert initial.start_byte == retry.start_byte and initial.end_byte == retry.end_byte
+assert deducted_proof_time_us(run.executions, retry.start_byte) == retry.ended_us - retry.began_us
+PY
 
 # (b) A step whose retry needs more than half the budget fails as it did
 # without the retry: the full budget in the message and in the marker.
