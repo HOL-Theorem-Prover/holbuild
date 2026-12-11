@@ -288,7 +288,11 @@ impl RemoteBuild<'_> {
         } else {
             None
         };
-        let log = fs::read(&path)?;
+        let bytes = fs::read(&path)?;
+        let log = String::from_utf8_lossy(&bytes);
+        let terminal = log
+            .split_once("\nholbuild: pipeline: building plain:")
+            .map_or(log.as_ref(), |(terminal, _)| terminal);
         let heading = if action.last_failure.as_deref() == Some("tactic-timeout") {
             "tactic timed out"
         } else {
@@ -300,7 +304,7 @@ impl RemoteBuild<'_> {
             source_name: node.source_name.as_deref().unwrap_or(&source.relative_path),
             path: &path,
             retain_log: build.options.mode != Mode::Json || build.options.retain_debug_artifacts,
-            log: &String::from_utf8_lossy(&log),
+            log: terminal,
             timeout: None,
             scan: scan.as_ref(),
             trace_steps: build.options.tracing.steps,

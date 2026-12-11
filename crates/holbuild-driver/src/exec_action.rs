@@ -1,6 +1,7 @@
 mod child;
 mod diagnostics;
 mod inputs;
+mod log;
 mod path;
 mod resident;
 mod run;
@@ -11,7 +12,7 @@ mod trust;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
 use std::num::NonZeroU32;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -21,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use holbuild_core::{
-    ActionFailure, ActionResult, ActionSpec, InlineBlob, MissingInput, MissingKind, RecordLock,
-    ResultLog, ResultStatus, SpecToolchain, file_sha256, sha256_hex,
+    ActionFailure, ActionResult, ActionSpec, MissingInput, MissingKind, RecordLock, ResultStatus,
+    SpecDirective, SpecOption, SpecSwitch, SpecToolchain, sha256_hex,
 };
 
 use crate::cache_gc::WorkerCap;
@@ -43,7 +44,6 @@ use resident::Resident;
 use run::RunStage;
 use spec::RunPlan;
 
-const MAX_INLINE_LOG: u64 = 64 * 1024;
 const RUN_LOG: &str = ".holbuild/run.log";
 const POST_RESULT_BUDGET: Duration = Duration::from_secs(100);
 
@@ -56,6 +56,7 @@ struct Options {
     cached_spec: Option<PathBuf>,
     blobs: Vec<PathBuf>,
     inline_log: bool,
+    pipeline: bool,
     heaps: HeapSharing,
     cache_root: PathBuf,
     cache_url: Option<String>,
@@ -141,6 +142,7 @@ impl Options {
                 .map(PathBuf::from)
                 .collect(),
             inline_log: invocation.flag("inline-log"),
+            pipeline: invocation.flag("pipeline"),
             heaps: if invocation.flag("share-deps-heap") {
                 HeapSharing::Deps
             } else if invocation.flag("share-heaps") {
@@ -160,8 +162,13 @@ fn run(options: Options) -> Result<()> {
     let started = Instant::now();
     let started_ms = now_ms();
     let cache_dir = &options.cache_root;
-    let root = ActionRoot::new(cache_dir)?;
-    let reset_ms = now_ms().saturating_sub(started_ms);
+    let lock = action_lock(cache_dir)?;
+    let cap_started = now_ms();
+    options.cap.sweep(cache_dir, false);
+    let cap_ms = now_ms().saturating_sub(cap_started);
+    let reset_started = now_ms();
+    let root = ActionRoot::new(cache_dir, lock)?;
+    let reset_ms = now_ms().saturating_sub(reset_started);
     let log_path = root.path.join(RUN_LOG);
     let cancel = Arc::new(Cancellation::default());
     let signal = cancel.clone();
@@ -169,22 +176,36 @@ fn run(options: Options) -> Result<()> {
     let mut result = ActionResult::new(options.spec.clone(), None, ResultStatus::Built);
     result.phases_ms.insert("started".to_owned(), started_ms);
     result.phases_ms.insert("reset".to_owned(), reset_ms);
-    let cap_started = now_ms();
-    options.cap.sweep(cache_dir, false);
-    result
-        .phases_ms
-        .insert("cap".to_owned(), now_ms().saturating_sub(cap_started));
+    result.phases_ms.insert("cap".to_owned(), cap_ms);
     let mut publications = WorkerPublications::default();
-    let cache = open_cache("exec-action", options.cache_url.as_deref());
+    let cache = open_cache("exec-action", options.cache_url.as_deref()).map(|mut cache| {
+        let cancel = Arc::clone(&cancel);
+        cache.retry_worker_requests(move || cancel.stopped());
+        cache
+    });
     let outcome = match &cache {
         Ok(cache) => {
             let files = WorkerFiles::new(&root.path, cache, cache_dir, &cancel, &root.resident);
-            let mut outcome = execute(&options, &files, &mut result, &mut publications);
+            let mut requires_log = false;
+            let mut outcome = execute(
+                &options,
+                &files,
+                &mut result,
+                &mut publications,
+                &mut requires_log,
+            );
             if interrupt.stopped() {
                 outcome = Err(fail(ActionFailure::Unavailable, "interrupted"));
             }
             if log_path.is_file() {
-                outcome = publish_action_log(&options, cache, &log_path, &mut result, outcome);
+                outcome = log::publish(
+                    options.inline_log,
+                    requires_log,
+                    cache,
+                    &log_path,
+                    &mut result,
+                    outcome,
+                );
             }
             if !interrupt.stopped() && outcome.is_err() {
                 publications.publish_before_result(cache, &mut result);
@@ -219,13 +240,32 @@ fn run(options: Options) -> Result<()> {
     }
 }
 
+fn cache_failure(error: &anyhow::Error, otherwise: ActionFailure) -> ActionFailure {
+    if error.is::<crate::theory_cache::RemoteRepairFailed>()
+        || error.chain().any(|cause| {
+            cause.downcast_ref::<io::Error>().is_some_and(|error| {
+                error.get_ref().is_some_and(
+                    <dyn std::error::Error + Send + Sync>::is::<holbuild_core::CacheUnavailable>,
+                )
+            })
+        })
+    {
+        ActionFailure::Unavailable
+    } else {
+        otherwise
+    }
+}
+
 fn record_outcome(result: &mut ActionResult, outcome: Result<ResultStatus>) -> ResultStatus {
     let error = match outcome {
         Ok(status) => return status,
         Err(error) => error,
     };
     let known = error.downcast_ref::<Failure>();
-    let kind = known.map_or(ActionFailure::Internal, |failure| failure.kind);
+    let kind = known.map_or_else(
+        || cache_failure(&error, ActionFailure::Internal),
+        |failure| failure.kind,
+    );
     result.memory_cause = known
         .and_then(|failure| failure.memory_cause)
         .map(str::to_owned);
@@ -288,8 +328,7 @@ struct ActionRoot {
 }
 
 impl ActionRoot {
-    fn new(cache: &Path) -> Result<Self> {
-        let lock = action_lock(cache)?;
+    fn new(cache: &Path, lock: RecordLock) -> Result<Self> {
         let path = cache.join("action");
         let checkpoints = cache.join("checkpoints");
         let resident = Mutex::new(Resident::take(&path)?);
@@ -380,6 +419,7 @@ fn execute(
     files: &WorkerFiles<'_>,
     result: &mut ActionResult,
     publications: &mut WorkerPublications,
+    requires_log: &mut bool,
 ) -> Result<ResultStatus> {
     let cache = files.cache;
     let cache_dir = files.local.root;
@@ -391,6 +431,15 @@ fn execute(
     let spec = read_spec(options, cache, root)?;
     result.input_key = Some(spec::key(&spec).to_owned());
     spec::validate(&spec)?;
+    *requires_log = spec.directives.iter().any(|directive| {
+        matches!(
+            directive,
+            SpecDirective::Option(SpecOption::Switch(
+                SpecSwitch::Force | SpecSwitch::TraceSteps,
+                true
+            ))
+        )
+    });
     trust::require(&spec.toolchain, cache_dir)?;
     let holbuild_core::SpecIdentity::Run { run_key } = &spec.identity else {
         result.phases_ms.insert("rebuilt".to_owned(), 0);
@@ -432,8 +481,14 @@ fn worker_toolchain(spec: &SpecToolchain, files: &WorkerFiles<'_>) -> Result<Too
         })
         .collect();
     environment.extend(private_environment(files.root)?);
-    Toolchain::ensure_for_action(&source, files.local.root, files.cache, environment)
-        .map_err(|error| fail(ActionFailure::Toolchain, error.to_string()))
+    Toolchain::ensure_for_action(&source, files.local.root, files.cache, environment).map_err(
+        |error| {
+            fail(
+                cache_failure(&error, ActionFailure::Toolchain),
+                format!("{error:#}"),
+            )
+        },
+    )
 }
 
 fn read_spec(options: &Options, cache: &CacheClient, root: &Path) -> Result<ActionSpec> {
@@ -455,70 +510,6 @@ fn read_spec(options: &Options, cache: &CacheClient, root: &Path) -> Result<Acti
         fs::read_to_string(path)?
     };
     text.parse().map_err(reject)
-}
-
-fn publish_action_log(
-    options: &Options,
-    cache: &CacheClient,
-    path: &Path,
-    result: &mut ActionResult,
-    outcome: Result<ResultStatus>,
-) -> Result<ResultStatus> {
-    result.phases_ms.insert("logstart".to_owned(), now_ms());
-    let failure = outcome
-        .as_ref()
-        .err()
-        .and_then(|error| error.downcast_ref::<Failure>());
-    let final_failure = failure.is_some_and(|failure| failure.kind.is_final());
-    if let Some(failure) = failure
-        && let Ok(mut log) = fs::OpenOptions::new().append(true).open(path)
-    {
-        writeln!(log, "\nholbuild: exec-action failed: {failure}").ok();
-    }
-    let published = publish_log(cache, path, options.inline_log && final_failure);
-    result.phases_ms.insert("logend".to_owned(), now_ms());
-    match published {
-        Ok(log) => {
-            result.log = log;
-            if final_failure && result.log.is_none() {
-                return Err(fail(
-                    ActionFailure::Publish,
-                    format!(
-                        "could not upload the build log of a {} failure",
-                        failure.expect("a final failure").kind
-                    ),
-                ));
-            }
-        }
-        Err(error) if final_failure => {
-            return Err(fail(
-                ActionFailure::Publish,
-                format!("could not upload the build log: {error:#}"),
-            ));
-        }
-        Err(error) => eprintln!("holbuild: warning: could not publish the action log: {error:#}"),
-    }
-    outcome
-}
-
-fn publish_log(cache: &CacheClient, path: &Path, inline: bool) -> Result<Option<ResultLog>> {
-    let sha256 = file_sha256(path)?;
-    if !cache.put_blob(&sha256, path)? {
-        return Ok(None);
-    }
-    let size = fs::metadata(path)?.len();
-    let inline = if inline && size <= MAX_INLINE_LOG {
-        InlineBlob::new(fs::read(path)?)
-            .ok()
-            .filter(|blob| blob.sha256() == sha256)
-    } else {
-        None
-    };
-    Ok(Some(ResultLog {
-        sha256,
-        size: Some(size),
-        inline,
-    }))
 }
 
 #[derive(Debug)]

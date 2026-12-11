@@ -67,6 +67,26 @@ pub(crate) struct PipelineRun<'a> {
     pub(crate) on_outline: &'a (dyn Fn(Result<Arc<Outline>, String>) + Sync),
 }
 
+pub(crate) struct WorkerPipeline<'a> {
+    pub(crate) pruning: bool,
+    pub(crate) publish: &'a (dyn Fn(&Path, &TheoryMetadata) -> Result<()> + Sync),
+}
+
+#[derive(Clone, Copy)]
+enum Speculation<'a> {
+    Local(&'a PipelineRun<'a>),
+    Worker(&'a WorkerPipeline<'a>),
+}
+
+impl Speculation<'_> {
+    fn settings(self) -> (usize, bool) {
+        match self {
+            Self::Local(run) => (run.threads, run.pruning),
+            Self::Worker(run) => (1, run.pruning),
+        }
+    }
+}
+
 pub(crate) struct WorkerChild<'a> {
     pub(crate) env: Vec<(OsString, OsString)>,
     pub(crate) checkpoint_root: PathBuf,
@@ -134,7 +154,7 @@ struct TheoryRun<'a> {
     loads: &'a [String],
     toolchain: &'a Toolchain,
     options: &'a ExecutionOptions,
-    pipeline: Option<&'a PipelineRun<'a>>,
+    pipeline: Option<Speculation<'a>>,
     source_name: String,
     toolchain_source_name: Option<&'a str>,
     source_text: String,
@@ -218,10 +238,24 @@ impl<'a> Theory<'a> {
     pub(crate) fn evaluate(
         &self,
         request: &TheoryRequest<'_>,
-        heap: Option<&LocalHeap>,
+        pipeline: Option<&WorkerPipeline<'_>>,
         install_inputs: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<Option<TheoryMetadata>> {
-        self.execute(request, None, heap, install_inputs)?;
+        self.execute(
+            request,
+            pipeline.map(Speculation::Worker),
+            None,
+            install_inputs,
+        )?;
+        if pipeline.is_some() && !self.stage.join("holbuild-outline/finalized").is_file() {
+            return Err(diagnostics::Failure {
+                detail: "the pipelined build ended before its deferred proofs were finalized"
+                    .to_owned(),
+                child_signal: false,
+                retained_log: None,
+            }
+            .into());
+        }
         if self.check_only {
             return Ok(None);
         }
@@ -234,7 +268,7 @@ impl<'a> Theory<'a> {
         pipeline: &PipelineRun<'_>,
     ) -> Result<Self> {
         self.log = self.stage_root.join("attempt.log");
-        let result = self.execute(request, Some(pipeline), None, |root| {
+        let result = self.execute(request, Some(Speculation::Local(pipeline)), None, |root| {
             self.install_inputs(pipeline.node, root)
         });
         if result.is_err() {
@@ -267,7 +301,7 @@ impl<'a> Theory<'a> {
     fn execute(
         &self,
         request: &TheoryRequest<'_>,
-        pipeline: Option<&PipelineRun<'_>>,
+        pipeline: Option<Speculation<'_>>,
         heap: Option<&LocalHeap>,
         install_inputs: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<()> {
@@ -285,7 +319,11 @@ impl<'a> Theory<'a> {
             has_extra_outputs,
         } = *request;
         let base_state = toolchain.holdir.join("bin/hol.state");
-        self.prepare(&base_state, pipeline.map(|run| run.threads), install_inputs)?;
+        self.prepare(
+            &base_state,
+            pipeline.map(|run| run.settings().0),
+            install_inputs,
+        )?;
         let source_text = fs::read_to_string(&source.path)?;
         write_atomic(
             &self.stage.join(source.path.file_name().unwrap_or_default()),
@@ -314,14 +352,7 @@ impl<'a> Theory<'a> {
             timeout_marker: self.stage.join("holbuild-tactic-timeout.txt"),
         };
         let mut scan = instrument
-            .then(|| {
-                let started = self.worker.map(|_| Instant::now());
-                let analysed = self.proof_analysis(analysis, &run.source_text);
-                if let Some((worker, started)) = self.worker.zip(started) {
-                    worker.phases.analysed(started.elapsed());
-                }
-                analysed
-            })
+            .then(|| self.proof_analysis(analysis, &run.source_text))
             .transpose()?;
         let placed = heap.and_then(|heap| {
             heap.restore(&run.checkpoint, &run.base_state).inspect_err(|error| {
@@ -475,7 +506,13 @@ impl<'a> Theory<'a> {
                 &checkpoints,
                 staged,
             );
-            let prefix = self.worker.and_then(|worker| worker.prefix);
+            let prefix = self.worker.and_then(|worker| {
+                if run.pipeline.is_some() {
+                    None
+                } else {
+                    worker.prefix
+                }
+            });
             if let Some(prefix) = prefix.filter(|_| !run.has_extra_outputs)
                 && let Err(error) = prefix.restore(&script, &run.base_state)
             {
@@ -486,7 +523,7 @@ impl<'a> Theory<'a> {
             }
             let deferrals = run.pipeline.map(|pipeline| {
                 let proofs: Vec<_> = scan.proofs.iter().map(|step| &step.declaration).collect();
-                Deferrals::new(&run.source_text, &proofs, pipeline.pruning)
+                Deferrals::new(&run.source_text, &proofs, pipeline.settings().1)
             });
             let status = self.run_selected(run, Some(&script), deferrals.as_ref());
             if run.checkpoint_mode.saves() {
@@ -510,7 +547,7 @@ impl<'a> Theory<'a> {
             let definitions = Deferrals::new(
                 &run.source_text,
                 &proofs.iter().collect::<Vec<_>>(),
-                pipeline.pruning,
+                pipeline.settings().1,
             );
             let rewritten = definitions.splice(&run.source_text, &proofs);
             let text = prelude::script_source(&run.source_name, &rewritten);
@@ -788,18 +825,23 @@ impl<'a> Theory<'a> {
         };
         let ahead = run
             .pipeline
-            .and_then(|pipeline| {
-                pipeline
-                    .ahead
-                    .map(|work| Ahead::new(work, pipeline.plan, &self.holbuild_dir.join("outline")))
+            .and_then(|pipeline| match pipeline {
+                Speculation::Local(pipeline) => pipeline.ahead.map(|work| {
+                    Ahead::new(work, pipeline.plan, &self.holbuild_dir.join("outline"))
+                }),
+                Speculation::Worker(_) => None,
             })
             .transpose()?;
-        let capture = self.worker.and_then(|worker| worker.capture.as_ref());
+        let capture = if run.pipeline.is_some() {
+            None
+        } else {
+            self.worker.and_then(|worker| worker.capture.as_ref())
+        };
         let modules = capture.is_none()
             && (run.checkpoint_mode == TheoryCheckpoint::SaveContext || ahead.is_some())
             && supports_module_heaps(&run.base_state)?;
         let mut loads = run.loads.to_vec();
-        if let Some(pipeline) = run.pipeline {
+        if let Some(Speculation::Local(pipeline)) = run.pipeline {
             loads = match &ahead {
                 Some(ahead) => ahead.loads(pipeline.view, loads),
                 None => map_loads(pipeline.view, loads),
@@ -828,7 +870,12 @@ impl<'a> Theory<'a> {
 
     fn proof_analysis(&self, analysis: &Analysis<'_>, text: &str) -> Result<ProofAnalysis> {
         let logical = &self.source.logical;
-        let mut result = match ProofAnalysis::scan(analysis, &self.source.path, self.cancel) {
+        let started = self.worker.map(|_| Instant::now());
+        let analysed = ProofAnalysis::scan(analysis, &self.source.path, self.cancel);
+        if let Some((worker, started)) = self.worker.zip(started) {
+            worker.phases.analysed(started.elapsed());
+        }
+        let mut result = match analysed {
             Ok(scan) => scan,
             Err(error) => {
                 self.cancel.check()?;
@@ -969,7 +1016,8 @@ impl<'a> Theory<'a> {
         })?;
         drop(reservation);
         let status = crate::timing::detail("build.exec.node.child_run", || match run.pipeline {
-            Some(pipeline) => self.watch_pipeline(run, pipeline, ahead, child),
+            Some(Speculation::Local(pipeline)) => self.watch_pipeline(run, pipeline, ahead, child),
+            Some(Speculation::Worker(pipeline)) => self.watch_worker_outline(pipeline, child),
             None => Ok(child.wait()?),
         });
         if let Some((worker, started)) = self.worker.zip(started) {
@@ -1024,16 +1072,45 @@ impl<'a> Theory<'a> {
         view: &OutlineView,
         finished: &AtomicBool,
     ) {
-        let marker = self.stage.join("holbuild-outline/ready");
-        while !finished.load(Ordering::Acquire) && !marker.is_file() {
-            thread::sleep(Duration::from_millis(30));
-        }
-        if marker.is_file() {
+        if self.outline_ready(finished) {
             let result = self
                 .publish_outline(pipeline, view)
                 .map_err(|error| error.to_string());
             (pipeline.on_outline)(result);
         }
+    }
+
+    fn watch_worker_outline(
+        &self,
+        pipeline: &WorkerPipeline<'_>,
+        child: Supervised,
+    ) -> Result<holbuild_core::Finished> {
+        let finished = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let observer = scope.spawn(|| {
+                if self.outline_ready(&finished)
+                    && let Err(error) = self
+                        .export_metadata()
+                        .and_then(|metadata| (pipeline.publish)(&self.stage, &metadata))
+                {
+                    eprintln!("holbuild: warning: not publishing the outline: {error:#}");
+                }
+            });
+            let status = child.wait();
+            finished.store(true, Ordering::Release);
+            observer
+                .join()
+                .map_err(|_| io::Error::other("outline watcher panicked"))?;
+            Ok(status?)
+        })
+    }
+
+    fn outline_ready(&self, finished: &AtomicBool) -> bool {
+        let marker = self.stage.join("holbuild-outline/ready");
+        while !finished.load(Ordering::Acquire) && !marker.is_file() {
+            thread::sleep(Duration::from_millis(30));
+        }
+        marker.is_file()
     }
 
     fn failure(

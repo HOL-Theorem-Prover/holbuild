@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -32,6 +33,7 @@ pub struct CacheClient {
     config: Option<CurlConfig>,
     breaker: Mutex<CacheBreaker>,
     trace: bool,
+    worker_retry: Option<WorkerRetry>,
 }
 
 /// How far to walk the ring and whether to bypass stale proxies.
@@ -85,6 +87,7 @@ impl CacheClient {
             config: self.config.clone(),
             breaker: Mutex::default(),
             trace: self.trace,
+            worker_retry: self.worker_retry.clone(),
         }
     }
 
@@ -113,7 +116,24 @@ impl CacheClient {
             config,
             breaker: Mutex::default(),
             trace,
+            worker_retry: None,
         }
+    }
+
+    /// Controls one-node outage retries for worker requests.
+    pub fn retry_worker_requests(&mut self, cancelled: impl Fn() -> bool + Send + Sync + 'static) {
+        let delays = std::env::var("HOLBUILD_TEST_CACHE_RETRY_DELAYS").map_or_else(
+            |_| vec![1, 2, 4, 8, 15, 15, 15, 15, 15],
+            |text| {
+                text.split(',')
+                    .filter_map(|delay| delay.parse().ok())
+                    .collect()
+            },
+        );
+        self.worker_retry = Some(WorkerRetry {
+            delays: delays.into_iter().map(Duration::from_secs).collect(),
+            cancelled: Arc::new(cancelled),
+        });
     }
 
     /// # Errors
@@ -310,7 +330,7 @@ impl CacheClient {
                 other => match from_response::<String>(object, node, &Method::GET, other) {
                     Attempt::Miss => (),
                     Attempt::Transport(message) => outage = Some(message),
-                    Attempt::Transient(error) => outage = Some(error.to_string()),
+                    Attempt::Transient(error) => outage = Some(error),
                     error => return error.value(),
                 },
             }
@@ -318,6 +338,56 @@ impl CacheClient {
         outage.map_or(Ok(None), |why| {
             Err(io::Error::new(io::ErrorKind::WouldBlock, why))
         })
+    }
+
+    /// Confirms a CAS payload can be read before skipping a repair upload.
+    /// A transport outage leaves the payload unconfirmed.
+    ///
+    /// # Errors
+    /// HTTP errors other than temporary server failures, or an invalid digest.
+    pub fn confirm_blob_payload(&self, digest: &str, size: u64) -> io::Result<bool> {
+        let result = self.blob_payload_present(digest, size, false);
+        match result {
+            Ok(found) => Ok(found),
+            Err(error)
+                if error
+                    .get_ref()
+                    .is_some_and(<dyn std::error::Error + Send + Sync>::is::<CacheUnavailable>) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Checks the whole payload, including when a node answers HEAD for a lost blob.
+    /// A required read searches for a copy on the ring and reports an outage if
+    /// the cache cannot establish the payload is gone.
+    ///
+    /// # Errors
+    /// Returns HTTP and transport errors or an invalid digest.
+    pub fn blob_payload_present(
+        &self,
+        digest: &str,
+        size: u64,
+        required: bool,
+    ) -> io::Result<bool> {
+        check_digest(digest)?;
+        self.read(
+            &Object::blob(digest, Some(size)),
+            &Method::GET,
+            CacheRead {
+                required,
+                revalidate: false,
+            },
+            true,
+            || None,
+            |response| {
+                io::copy(&mut response.into_body().into_reader(), &mut io::sink())?;
+                Ok(Some(()))
+            },
+        )
+        .map(|found| found.is_some())
     }
 
     /// Checks that every blob named by an action is available.
@@ -525,22 +595,25 @@ impl CacheClient {
         let outcome = read_routes(
             &routes,
             policy.required,
+            self.worker_retry.is_none(),
             complete_probe,
-            |node| match ask(node) {
-                Ok(response) if response.status() == StatusCode::OK => use_response(response)
-                    .map_or_else(
-                        |error| body_failure(object, node, method, error),
-                        |result| {
-                            if result.is_none() && self.trace {
-                                eprintln!(
-                                    "holbuild: remote cache {method} {}: entry passed over",
-                                    object.url(node)
-                                );
-                            }
-                            result.map_or(Attempt::Rejected, Attempt::Hit)
-                        },
-                    ),
-                other => from_response(object, node, method, other),
+            |node| {
+                self.retry(routes.len(), || match ask(node) {
+                    Ok(response) if response.status() == StatusCode::OK => use_response(response)
+                        .map_or_else(
+                            |error| body_failure(object, node, method, error),
+                            |result| {
+                                if result.is_none() && self.trace {
+                                    eprintln!(
+                                        "holbuild: remote cache {method} {}: entry passed over",
+                                        object.url(node)
+                                    );
+                                }
+                                result.map_or(Attempt::Rejected, Attempt::Hit)
+                            },
+                        ),
+                    other => from_response(object, node, method, other),
+                })
             },
             |node| {
                 let response = self.request(
@@ -565,7 +638,11 @@ impl CacheClient {
             outcome.transport_error(),
             Instant::now(),
         );
-        if !policy.required && !report_outages && outcome.retryable_write() {
+        if self.worker_retry.is_none()
+            && !policy.required
+            && !report_outages
+            && outcome.retryable_write()
+        {
             return Ok(None);
         }
         outcome.value()
@@ -588,23 +665,61 @@ impl CacheClient {
         let nodes = self.nodes();
         let routes = self.ring.ranked(&nodes, object.digest);
         let outcome = write_routes(&routes, |node| {
-            let body = match body() {
-                Ok(body) => body,
-                Err(error) => return Attempt::Invalid(error),
-            };
-            match self.request(object, node, &Method::PUT, headers.clone(), body) {
-                Ok(response) if matches!(response.status().as_u16(), 200 | 201 | 204) => {
-                    drain_response(response);
-                    Attempt::Hit(())
+            self.retry(routes.len(), || {
+                let body = match body() {
+                    Ok(body) => body,
+                    Err(error) => return Attempt::Invalid(error),
+                };
+                match self.request(object, node, &Method::PUT, headers.clone(), body) {
+                    Ok(response) if matches!(response.status().as_u16(), 200 | 201 | 204) => {
+                        drain_response(response);
+                        Attempt::Hit(())
+                    }
+                    other => from_response(object, node, &Method::PUT, other),
                 }
-                other => from_response(object, node, &Method::PUT, other),
-            }
+            })
         });
         self.breaker.lock().expect("cache breaker").record(
             ticket,
             outcome.transport_error(),
             Instant::now(),
         );
+        outcome
+    }
+
+    fn retry<T>(&self, routes: usize, mut run: impl FnMut() -> Attempt<T>) -> Attempt<T> {
+        let start = Instant::now();
+        let mut outcome = run();
+        let Some(retry) = self.worker_retry.as_ref().filter(|_| routes == 1) else {
+            return outcome;
+        };
+        let window: Duration = retry.delays.iter().sum();
+        for delay in &retry.delays {
+            let Some(error) = outcome.outage() else {
+                break;
+            };
+            if (retry.cancelled)() || start.elapsed().saturating_add(*delay) > window {
+                break;
+            }
+            eprintln!(
+                "holbuild: remote cache {} {}; retrying in {} s",
+                error.request,
+                error.cause,
+                delay.as_secs()
+            );
+            let end = Instant::now() + *delay;
+            while !(retry.cancelled)() {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                thread::sleep(left.min(Duration::from_secs(1)));
+            }
+            if (retry.cancelled)() {
+                break;
+            }
+            outcome = run();
+        }
         outcome
     }
 
@@ -669,21 +784,79 @@ fn content_length(headers: &HeaderMap) -> u64 {
         .unwrap_or_default()
 }
 
+#[derive(Clone)]
+struct WorkerRetry {
+    delays: Vec<Duration>,
+    cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+/// An unanswered cache request or a temporary HTTP failure.
+#[derive(Debug)]
+pub struct CacheUnavailable {
+    request: String,
+    cause: Outage,
+}
+
+#[derive(Debug)]
+enum Outage {
+    Transport(String),
+    Status(u16),
+}
+
+impl fmt::Display for Outage {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transport(error) => write!(out, "got no answer: {error}"),
+            Self::Status(code) => write!(out, "answered HTTP {code}"),
+        }
+    }
+}
+
+impl fmt::Display for CacheUnavailable {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.cause {
+            Outage::Transport(error) => write!(
+                out,
+                "no answer from the remote cache to {}: {error}",
+                self.request
+            ),
+            Outage::Status(code) => write!(
+                out,
+                "remote cache server error: HTTP {code} for {}",
+                self.request
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CacheUnavailable {}
+
 enum Attempt<T> {
     Hit(T),
     Miss,
     Rejected,
-    Transport(String),
-    Transient(io::Error),
+    Transport(CacheUnavailable),
+    Transient(CacheUnavailable),
     Invalid(io::Error),
 }
 
 impl<T> Attempt<T> {
     fn transport_error(&self) -> Option<&str> {
-        if let Self::Transport(message) = self {
+        if let Self::Transport(CacheUnavailable {
+            cause: Outage::Transport(message),
+            ..
+        }) = self
+        {
             Some(message)
         } else {
             None
+        }
+    }
+
+    fn outage(&self) -> Option<&CacheUnavailable> {
+        match self {
+            Self::Transport(error) | Self::Transient(error) => Some(error),
+            _ => None,
         }
     }
 
@@ -699,8 +872,8 @@ impl<T> Attempt<T> {
         match self {
             Self::Hit(result) => Ok(Some(result)),
             Self::Miss | Self::Rejected => Ok(None),
-            Self::Transport(message) => Err(io::Error::other(message)),
-            Self::Transient(error) | Self::Invalid(error) => Err(error),
+            Self::Transport(error) | Self::Transient(error) => Err(io::Error::other(error)),
+            Self::Invalid(error) => Err(error),
         }
     }
 }
@@ -708,6 +881,7 @@ impl<T> Attempt<T> {
 fn read_routes<T>(
     nodes: &[&CacheNode],
     required: bool,
+    retry_transient_once: bool,
     complete_probe: impl Fn() -> Option<T>,
     mut ask: impl FnMut(&CacheNode) -> Attempt<T>,
     probe: impl Fn(&CacheNode) -> Attempt<()> + Sync,
@@ -726,7 +900,7 @@ fn read_routes<T>(
             Some(Attempt::Invalid(error)) => Attempt::Invalid(error),
             Some(Attempt::Rejected) => unreachable!(),
         };
-        if nodes.len() == 1 && answer.transient_http() {
+        if retry_transient_once && nodes.len() == 1 && answer.transient_http() {
             answer = ask(node);
         }
         match answer {
@@ -837,7 +1011,10 @@ fn body_failure<T>(
         .get_ref()
         .is_some_and(<dyn std::error::Error + Send + Sync>::is::<ureq::Error>)
     {
-        return Attempt::Transport(format!("{method} {} failed: {error}", object.url(node)));
+        return Attempt::Transport(CacheUnavailable {
+            request: format!("{method} {}", object.url(node)),
+            cause: Outage::Transport(error.to_string()),
+        });
     }
     Attempt::Invalid(error)
 }
@@ -866,17 +1043,27 @@ fn from_response<T>(
     let url = object.url(node);
     let response = match result {
         Ok(response) => response,
-        Err(error) => return Attempt::Transport(format!("{method} {url} failed: {error}")),
+        Err(error) => {
+            return Attempt::Transport(CacheUnavailable {
+                request: format!("{method} {url}"),
+                cause: Outage::Transport(error.to_string()),
+            });
+        }
     };
     let status = drain_response(response);
     if status == StatusCode::NOT_FOUND && method != Method::PUT {
         return Attempt::Miss;
     }
-    let message = io::Error::other(format!("HTTP {} from {url}", status.as_u16()));
     if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-        Attempt::Transient(message)
+        Attempt::Transient(CacheUnavailable {
+            request: format!("{method} {url}"),
+            cause: Outage::Status(status.as_u16()),
+        })
     } else {
-        Attempt::Invalid(message)
+        Attempt::Invalid(io::Error::other(format!(
+            "HTTP {} from {url}",
+            status.as_u16()
+        )))
     }
 }
 
@@ -923,7 +1110,10 @@ mod tests {
     use std::io::{self, Cursor};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{Attempt, CacheNode, CacheRing, decode, encode_frames, read_routes, write_routes};
+    use super::{
+        Attempt, CacheNode, CacheRing, CacheUnavailable, Outage, decode, encode_frames,
+        read_routes, write_routes,
+    };
 
     #[test]
     fn required_reads_probe_every_replica_but_only_get_an_existing_blob() {
@@ -941,7 +1131,14 @@ mod tests {
         };
         for (required, head, expected) in [(false, false, 1), (true, false, 7), (true, true, 6)] {
             calls.store(0, Ordering::Relaxed);
-            let result = read_routes(&routes, required, || head.then_some(()), request, request);
+            let result = read_routes(
+                &routes,
+                required,
+                true,
+                || head.then_some(()),
+                request,
+                request,
+            );
             assert_eq!(result.value().unwrap().is_some(), required);
             assert_eq!(calls.load(Ordering::Relaxed), expected);
         }
@@ -956,9 +1153,15 @@ mod tests {
             let result = write_routes(&routes, |_| {
                 requests += 1;
                 match requests {
-                    2 if answers_second => Attempt::Transient(io::Error::other("HTTP 503")),
+                    2 if answers_second => Attempt::Transient(CacheUnavailable {
+                        request: "PUT".to_owned(),
+                        cause: Outage::Status(503),
+                    }),
                     3 => Attempt::Hit(()),
-                    _ => Attempt::Transport("connection refused".to_owned()),
+                    _ => Attempt::Transport(CacheUnavailable {
+                        request: "PUT".to_owned(),
+                        cause: Outage::Transport("connection refused".to_owned()),
+                    }),
                 }
             });
             assert_eq!(requests, expected);

@@ -37,6 +37,8 @@ pub(crate) struct RestoredTheory {
     pub(crate) manifest: TheoryManifest,
 }
 
+type ReplaceResident<'a> = &'a dyn Fn(&RemoteAction) -> Result<bool>;
+
 struct WorkerManifests {
     local_text: String,
     local: TheoryManifest,
@@ -437,7 +439,10 @@ impl<'a> TheoryCache<'a> {
                 .find(|blob| blob.digest() == digest)
                 .map(CacheBlob::size);
             let staged = NamedTempFile::new_in(&tmp)?.into_temp_path();
-            if !remote.fetch_blob(digest, size, &staged)? {
+            if !remote
+                .fetch_blob(digest, size, &staged)
+                .with_context(|| format!("cannot fetch blob {digest}"))?
+            {
                 if !policy.revalidate {
                     return self.hydrate(
                         remote,
@@ -509,6 +514,31 @@ impl<'a> TheoryCache<'a> {
         }
     }
 
+    pub(crate) fn publish_worker_outline(
+        &self,
+        key: &str,
+        subject: &str,
+        files: &TheoryFiles<'_>,
+        metadata: &TheoryMetadata,
+        remote: &CacheClient,
+    ) -> Result<()> {
+        if let Some(text) = read_optional(&self.local.action(key).join("manifest"))? {
+            self.local.drop_if_unchanged(key, &text)?;
+        }
+        self.store(key, subject, files, metadata)?;
+        let text = fs::read_to_string(self.local.action(key).join("manifest"))?;
+        let manifest = TheoryManifest::parse(&text, key)?;
+        let record = self.upload_entry_blobs(text, &manifest, |digest, _, path| {
+            Ok(remote.put_blob(digest, path)?)
+        })?;
+        if let Some(record) = record
+            && remote.put_action(key, &record)?
+        {
+            return Ok(());
+        }
+        bail!("the remote cache refused its entry")
+    }
+
     pub(crate) fn publish_worker(
         &self,
         key: &str,
@@ -516,7 +546,7 @@ impl<'a> TheoryCache<'a> {
         files: &TheoryFiles<'_>,
         metadata: &TheoryMetadata,
         validate: impl FnOnce(&Path) -> Result<()>,
-        replace: impl Fn(&RemoteAction) -> Result<bool>,
+        replace: ReplaceResident<'_>,
     ) -> Result<()> {
         if let Some(entry) = self.local_with_mismatched_parents(key, validate)? {
             self.local.drop_if_unchanged(key, &entry.text)?;
@@ -524,7 +554,7 @@ impl<'a> TheoryCache<'a> {
         self.store(key, subject, files, metadata)?;
         if let Some(remote) = self.remote {
             let local = fs::read_to_string(self.local.action(key).join("manifest"))?;
-            self.publish_remote_with(remote, key, local, replace)?;
+            self.publish_remote_with(remote, key, local, Some(replace))?;
         }
         Ok(())
     }
@@ -680,7 +710,7 @@ impl<'a> TheoryCache<'a> {
         &self,
         key: &str,
         accept: impl FnOnce(&TheoryManifest) -> bool,
-        parents_match: impl FnOnce(&Path) -> Result<bool>,
+        parents_match: impl Fn(&Path) -> Result<bool>,
     ) -> Result<bool> {
         let Some(remote) = self.remote else {
             return Ok(false);
@@ -701,29 +731,43 @@ impl<'a> TheoryCache<'a> {
         }
         let policy = CacheRead {
             revalidate: true,
-            required: true,
+            required: false,
         };
         let resident = remote.get_action(key, policy, |_| true)?;
-        if resident
-            .as_ref()
-            .is_some_and(|entry| !without_timeout(&text).eq(without_timeout(&entry.manifest)))
+        let compatible = |entry: &RemoteAction| {
+            let theirs = TheoryManifest::parse(&entry.manifest, key)?;
+            if !outputs_equal_except_dat(&parsed, &theirs) {
+                return Ok(false);
+            }
+            let digest = &theirs.blobs["dat"];
+            if digest == &parsed.blobs["dat"] {
+                return Ok(true);
+            }
+            let stage = tempfile::tempdir_in(self.local.root)?;
+            let dat = stage.path().join("resident.dat");
+            Ok(remote.fetch_blob(digest, None, &dat)? && parents_match(&dat)?)
+        };
+        if let Some(entry) = &resident
+            && !without_timeout(&text).eq(without_timeout(&entry.manifest))
+            && !compatible(entry)?
         {
             return Ok(false);
         }
-        let stage = tempfile::tempdir_in(self.local.root)?;
-        let probe = stage.path().join("blob");
         let Some(record) = self.upload_entry_blobs(text, &parsed, |digest, size, path| {
-            let present = resident.is_some() && remote.fetch_blob(digest, Some(size), &probe)?;
+            let present = resident
+                .as_ref()
+                .is_some_and(|entry| entry.blobs.iter().any(|blob| blob.digest() == digest))
+                && remote.confirm_blob_payload(digest, size)?;
             Ok(present || remote.put_blob(digest, path)?)
         })?
         else {
             return Ok(false);
         };
-        self.publish_remote_action(remote, key, &record, &parsed, resident, policy)
+        self.publish_remote_action(remote, key, &record, &parsed, resident, compatible)
     }
 
     fn publish_remote(&self, remote: &CacheClient, key: &str, local: String) -> Result<()> {
-        self.publish_remote_with(remote, key, local, |_| Ok(false))
+        self.publish_remote_with(remote, key, local, None)
     }
 
     fn publish_remote_with(
@@ -731,7 +775,7 @@ impl<'a> TheoryCache<'a> {
         remote: &CacheClient,
         key: &str,
         local: String,
-        replace: impl Fn(&RemoteAction) -> Result<bool>,
+        replace: Option<ReplaceResident<'_>>,
     ) -> Result<()> {
         let manifest = TheoryManifest::parse(&local, key)?;
         let policy = CacheRead {
@@ -739,15 +783,8 @@ impl<'a> TheoryCache<'a> {
             required: false,
         };
         let mut resident = remote.get_action(key, policy, |_| true)?;
-        let replace_resident = if let Some(entry) = &resident {
-            !retired(key, &entry.manifest)
-                && !without_timeout(&local).eq(without_timeout(&entry.manifest))
-                && replace(entry)?
-        } else {
-            false
-        };
-        if !replace_resident {
-            needs_remote_action(key, &local, &manifest, resident.as_ref())?;
+        if replace.is_none() {
+            needs_remote_action(key, &local, &manifest, resident.as_ref(), |_| Ok(false))?;
         }
         let Some(record) = self.upload_entry_blobs(local, &manifest, |digest, _, path| {
             Ok(remote.put_blob(digest, path)?)
@@ -755,12 +792,40 @@ impl<'a> TheoryCache<'a> {
         else {
             return Ok(());
         };
-        if replace_resident {
-            eprintln!(
-                "holbuild: warning: replacing remote cache entry {key}: its recorded parents differ from the cache's"
-            );
+        let replace_for = |entry: &RemoteAction| -> Result<Option<&'static str>> {
+            let Some(replace) = &replace else {
+                return Ok(None);
+            };
+            if retired(key, &entry.manifest)
+                || without_timeout(&record.manifest).eq(without_timeout(&entry.manifest))
+            {
+                return Ok(None);
+            }
+            if worker_entry_lost_payload(remote, entry)? {
+                return Ok(Some("the cache no longer holds all of its blobs"));
+            }
+            if replace(entry)? {
+                return Ok(Some("its recorded parents differ from the cache's"));
+            }
+            Ok(None)
+        };
+        let reason = resident.as_ref().map(&replace_for).transpose()?.flatten();
+        if reason.is_none()
+            && replace.is_some()
+            && needs_remote_action(key, &record.manifest, &manifest, resident.as_ref(), |_| {
+                Ok(false)
+            })
+            .is_err()
+        {
+            self.local.drop_if_unchanged(key, &record.manifest)?;
+            bail!("the remote cache holds different outputs for the action");
+        }
+        if let Some(reason) = reason {
+            eprintln!("holbuild: warning: replacing remote cache entry {key}: {reason}");
             self.repair_replicas(remote, key, &record, |entry| {
-                replace(entry).map_err(io::Error::other)
+                replace_for(entry)
+                    .map(|reason| reason.is_some())
+                    .map_err(io::Error::other)
             });
             resident = remote.get_action(
                 key,
@@ -770,8 +835,13 @@ impl<'a> TheoryCache<'a> {
                 },
                 |_| true,
             )?;
+            if let Some(entry) = &resident
+                && worker_entry_lost_payload(remote, entry)?
+            {
+                return Err(RemoteRepairFailed(key.to_owned()).into());
+            }
         }
-        if self.publish_remote_action(remote, key, &record, &manifest, resident, policy)?
+        if self.publish_remote_action(remote, key, &record, &manifest, resident, |_| Ok(false))?
             && self.trace
         {
             eprintln!("holbuild: remote cache published: {key}");
@@ -807,12 +877,12 @@ impl<'a> TheoryCache<'a> {
         record: &RemoteAction,
         manifest: &TheoryManifest,
         mut resident: Option<RemoteAction>,
-        policy: CacheRead,
+        compatible: impl Fn(&RemoteAction) -> Result<bool>,
     ) -> Result<bool> {
         let repair = resident.is_some() && manifest.metadata.proof_timeout.is_some();
         let required = CacheRead {
             required: true,
-            ..policy
+            revalidate: true,
         };
         if resident
             .as_ref()
@@ -835,11 +905,23 @@ impl<'a> TheoryCache<'a> {
             }
         }
         for attempt in 0..=3 {
-            if !needs_remote_action(key, &record.manifest, manifest, resident.as_ref())? {
+            if !needs_remote_action(
+                key,
+                &record.manifest,
+                manifest,
+                resident.as_ref(),
+                &compatible,
+            )? {
                 if repair {
                     self.repair_replicas(remote, key, record, |entry| {
-                        needs_remote_action(key, &record.manifest, manifest, Some(entry))
-                            .map_err(io::Error::other)
+                        needs_remote_action(
+                            key,
+                            &record.manifest,
+                            manifest,
+                            Some(entry),
+                            &compatible,
+                        )
+                        .map_err(io::Error::other)
                     });
                 }
                 return Ok(true);
@@ -876,6 +958,7 @@ fn needs_remote_action(
     local: &str,
     incoming: &TheoryManifest,
     resident: Option<&RemoteAction>,
+    compatible: impl FnOnce(&RemoteAction) -> Result<bool>,
 ) -> Result<bool> {
     let Some(resident) = resident else {
         return Ok(true);
@@ -884,11 +967,48 @@ fn needs_remote_action(
         return Ok(true);
     }
     let existing = TheoryManifest::parse(&resident.manifest, key)?;
-    if !without_timeout(local).eq(without_timeout(&resident.manifest)) {
+    if !without_timeout(local).eq(without_timeout(&resident.manifest)) && !compatible(resident)? {
         bail!("resident manifest differs outside proof-timeout");
     }
     Ok(incoming.metadata.proof_timeout.unwrap_or(f64::INFINITY)
         < existing.metadata.proof_timeout.unwrap_or(f64::INFINITY))
+}
+
+fn worker_entry_lost_payload(remote: &CacheClient, entry: &RemoteAction) -> io::Result<bool> {
+    for blob in &entry.blobs {
+        if !remote.blob_payload_present(blob.digest(), blob.size(), true)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[derive(Debug)]
+pub(crate) struct RemoteRepairFailed(String);
+
+impl std::fmt::Display for RemoteRepairFailed {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "could not replace remote cache entry {}, whose blobs the cache lost",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for RemoteRepairFailed {}
+
+fn outputs_equal_except_dat(left: &TheoryManifest, right: &TheoryManifest) -> bool {
+    left.metadata.parents == right.metadata.parents
+        && left.metadata.mldeps == right.metadata.mldeps
+        && left
+            .blobs
+            .iter()
+            .filter(|(role, _)| role.as_str() != "dat")
+            .eq(right
+                .blobs
+                .iter()
+                .filter(|(role, _)| role.as_str() != "dat"))
 }
 
 fn without_timeout(text: &str) -> impl Iterator<Item = &str> {

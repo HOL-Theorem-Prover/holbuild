@@ -1,5 +1,6 @@
 mod cutoff;
 mod hydrate;
+mod pipeline;
 mod policy;
 mod preloads;
 mod shared;
@@ -9,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use holbuild_core::{
     ActionFailure, ActionResult, ActionSpec, CacheClient, CacheRead, RemoteAction, ResultStatus,
     file_sha256,
@@ -207,12 +208,10 @@ impl Execution<'_, '_> {
             extra_inputs_key: extra_inputs_key.as_deref(),
             has_extra_outputs: !plan.extra_outputs.is_empty(),
         };
-        let evaluated = evaluate(
-            &theory,
-            &request,
-            inputs,
-            plan,
-            &root.join(RUN_LOG),
+        let evaluated = pipeline::Evaluation::new(&theory, &request, inputs, plan).run(
+            cache,
+            policy,
+            self.options,
             self.result,
         );
         restore.record(&mut self.result.phases_ms);
@@ -274,7 +273,7 @@ fn action_cached(
     {
         return Ok(true);
     }
-    cached_with_parents(inputs, plan, policy, light)
+    cached_with_parents(inputs, plan, policy, light, false)
 }
 
 fn cached_with_parents(
@@ -282,11 +281,12 @@ fn cached_with_parents(
     plan: &TheorySpec<'_>,
     policy: &WorkerPolicy,
     light: Option<&LightInputs>,
+    required: bool,
 ) -> Result<bool> {
     let remote = inputs.cache;
     for revalidate in [false, true] {
         let read = CacheRead {
-            required: true,
+            required,
             revalidate,
         };
         let Some(entry) = cache_entry(remote, plan, policy, read)? else {
@@ -329,7 +329,11 @@ fn with_entry_dat(
     }
     let stage = tempfile::tempdir_in(inputs.root)?;
     let dat = stage.path().join("resident.dat");
-    Ok(inputs.cache.fetch_blob(digest, None, &dat)? && inspect(&dat)?)
+    Ok(inputs
+        .cache
+        .fetch_blob(digest, None, &dat)
+        .with_context(|| format!("cannot fetch blob {digest}"))?
+        && inspect(&dat)?)
 }
 
 fn resident_misfit(
@@ -409,11 +413,16 @@ fn publish(
                 );
                 Ok(())
             },
-            |entry| resident_misfit(inputs, cache, plan, entry),
+            &|entry| resident_misfit(inputs, cache, plan, entry),
         )
-        .map_err(|error| fail(ActionFailure::Publish, error.to_string()))?;
+        .map_err(|error| {
+            fail(
+                super::cache_failure(&error, ActionFailure::Publish),
+                format!("{error:#}"),
+            )
+        })?;
     let check_started = now_ms();
-    let available = cached_with_parents(inputs, plan, policy, None);
+    let available = cached_with_parents(inputs, plan, policy, None, true);
     result
         .phases_ms
         .insert("check".to_owned(), now_ms().saturating_sub(check_started));
@@ -438,17 +447,21 @@ fn toolchain(action: &ActionSpec, inputs: &WorkerFiles<'_>) -> Result<Toolchain>
 }
 
 fn evaluate(
-    theory: &Theory<'_>,
-    request: &TheoryRequest<'_>,
-    inputs: &WorkerFiles<'_>,
-    plan: &TheorySpec<'_>,
-    log: &Path,
+    evaluation: &pipeline::Evaluation<'_>,
+    pipeline: Option<&crate::theory::WorkerPipeline<'_>>,
     result: &mut ActionResult,
 ) -> Result<Option<crate::theory_manifest::TheoryMetadata>> {
+    let pipeline::Evaluation {
+        theory,
+        request,
+        inputs,
+        plan,
+        log,
+    } = evaluation;
     let before = diagnostics::oom_kills();
     let started = now_ms();
     result.phases_ms.insert("holstart".to_owned(), started);
-    let evaluated = theory.evaluate(request, None, |stage| {
+    let evaluated = theory.evaluate(request, pipeline, |stage| {
         WorkerFiles::stage_theory_inputs(
             stage,
             &inputs.package_root(plan.package),

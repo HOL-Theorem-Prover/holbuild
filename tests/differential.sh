@@ -1013,6 +1013,20 @@ SML
   else
     failed=1
   fi
+  theory_chain fleet-theory
+  write_action_theorem "$P" Leaf bool leaf "simp[]"
+  cat >> "$P/holproject.toml" <<'TOML'
+
+[actions.LeafTheory]
+deps = ["StemTheory"]
+TOML
+  if fleet_theory dependency-base "$BASE_BIN" "$ROOT" \
+     && fleet_theory dependency-new "$NEW_BIN" "$ROOT"; then
+    verdict fleet-order-only-dependency "$TMP/out/fleet-theory/dependency-base" \
+      "$TMP/out/fleet-theory/dependency-new"
+  else
+    failed=1
+  fi
   theory_chain fleet-client-cutoff
   if fleet_theory cutoff-base "$BASE_BIN" "$ROOT" LeafTheory '' client-cutoff; then
     write_action_theorem "$P" Stem bool stem "simp[]"

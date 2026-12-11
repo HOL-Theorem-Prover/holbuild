@@ -785,8 +785,13 @@ impl SpecDependencies<'_> {
     }
 
     pub(crate) fn loads(&self, node: &Node<'_>, library: bool) -> Result<Vec<SpecDirective>> {
+        let loads: Box<dyn Iterator<Item = &Load>> = if library {
+            Box::new(node.loads.iter())
+        } else {
+            Box::new(node.preloads())
+        };
         let mut directives = Vec::new();
-        for load in &node.loads {
+        for load in loads {
             let (kind, name) = match load {
                 Load::Theory(name) => (SpecLoad::Theory, name.clone()),
                 Load::Library(name) => (SpecLoad::Library, name.clone()),

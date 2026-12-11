@@ -16,7 +16,7 @@ mod version;
 mod wire;
 mod worker_wire;
 
-pub use cache_client::{CacheClient, CacheRead};
+pub use cache_client::{CacheClient, CacheRead, CacheUnavailable};
 pub use cache_discovery::CacheDiscovery;
 pub use cache_wire::{CacheBlob, RemoteAction, remote_action_key};
 pub use curl_config::CurlConfig;
