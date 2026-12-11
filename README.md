@@ -25,18 +25,18 @@ values, structures, signatures, or functors with that prefix.
 ### HOL revision compatibility
 
 The same holbuild executable supports the current HOL pin in `vendor/hol/REV`
-and the legacy compatibility floor recorded in `tests/HOL_LEGACY_TACTICS_REV`
-(`d456022724bd61e57303339e998313b6580c592d`). CI covers those two revisions;
-this is not a guarantee for every intervening or future HOL commit.
+and the legacy compatibility floor recorded in `tests/HOL_LEGACY_TACTICS_REV`.
+CI runs the full suite at the current pin and the same focused tactic tests at
+the compatibility floor and at `tests/HOL_PROOF_STEP_PLAN_REV` (`9783a499`),
+which has `ProofStepPlan` and predates `TacticLeafSource`.
 Theory-module loading is also checked against the HOL revision in
-`tests/HOL_THEORY_MODULES_REV`, which includes the optional loader API; the
-main and legacy jobs continue checking `.dat`-loader compatibility.
+`tests/HOL_THEORY_MODULES_REV`, which includes the optional loader API.
 
 Compatibility boundaries select implementations by the installed HOL API,
 not branch names or revision ordering. In particular, the analyser retains its
 legacy planner when `ProofStepPlan` is absent and supports both shared-parser
 constructor shapes, before and after HOL added combinator-token spans. Small
-adapter tests cover both shapes without adding a third HOL toolchain to CI.
+adapter tests cover both shapes.
 The new token annotations do not change existing proof-step labels or extents.
 
 On HOL and Poly/ML versions supporting theory modules, holbuild
@@ -462,7 +462,9 @@ Common global options:
 - `--prefetch-concurrency N`: how many remote cache entries a build copies into
   the local cache at once, ahead of the build workers. Defaults to 50 or twice
   the build's jobs, whichever is larger; also limits remote-cache existence
-  checks before batch export. Only used with a remote cache.
+  checks before batch export and concurrent reads when fetching published
+  theory value modules, which have a separate maximum of 16. Only used with a
+  remote cache.
 
 ### Offline builds
 

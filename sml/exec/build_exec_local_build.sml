@@ -625,7 +625,7 @@ fun early_cutoff_metadata deps_key dat_hash_cache allow_timeout_discrepancy poli
         if (case deps_key toolchain_key plan node of
                 SOME key => HolbuildKVCodec.find "deps_output_key" (HolbuildKVCodec.lines text) = SOME key
               | NONE => false) andalso
-           TheoryActions.theory_parent_hashes_match dat_hash_cache plan node (SOME text)
+           TheoryActions.theory_parent_hashes_match dat_hash_cache plan node text
         then SOME text
         else NONE
 
@@ -676,15 +676,19 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
     fun materialize_valid_cache () =
       let
         val root = TheoryCache.cache_root ()
-        fun cached_parents_differ text =
+        fun parent_rejection path =
+          (if TheoryActions.dat_parent_hashes_match dat_hash_cache plan node path then NONE
+           else SOME (true, "parent outputs differ"))
+          handle TheoryActions.DatParentHeaderError msg => SOME (false, msg)
+        fun cached_parent_rejection text =
           let
             val {dat_hash, ...} = TheoryCache.cache_manifest_blobs_from_lines input_key (TheoryCache.cache_manifest_lines text)
           in
-            HolbuildCache.verify_blob root dat_hash andalso
-            not (TheoryActions.dat_parent_hashes_match dat_hash_cache plan node (HolbuildCache.blob_path root dat_hash))
+            if HolbuildCache.verify_blob root dat_hash then parent_rejection (HolbuildCache.blob_path root dat_hash)
+            else NONE
           end
-          handle _ => false
-        (* A local manifest can have different parent outputs from a replica. Revalidate
+          handle _ => NONE
+        (* A local manifest can be unreadable or differ from a replica. Revalidate
            the remote copy after dropping it, unless a concurrent build has already replaced it. *)
         val usable = TheoryCache.manifest_timeout_satisfies allow_timeout_discrepancy (ProofSetup.tactic_timeout policy)
         fun materialize retry existing =
@@ -699,35 +703,43 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
                     SOME text => if hydrated orelse text <> existing then materialize false text else TheoryCache.CacheMiss
                   | NONE => TheoryCache.CacheMiss
               end
-            (* A failed copy may have met an entry another build just published. *)
-            fun from_remote () =
-              (ignore (HolbuildRemoteCache.revalidating hydrate_remote);
-               case HolbuildCache.get_action root input_key of
-                   SOME text => if text <> existing then materialize false text else TheoryCache.CacheMiss
-                 | NONE => TheoryCache.CacheMiss)
-            fun reject_parents () =
+            fun discard () = TheoryCache.drop_cache_manifest_if_unchanged root input_key existing
+            fun reject (misfit, reason) =
               (TheoryCache.cache_trace ("cache miss: " ^ Base.logical_name node ^ " " ^ TheoryCache.cache_key_role ^ "=" ^
-                            input_key ^ " (parent outputs differ)");
-               parents_differ := true;
+                            input_key ^ " (" ^ reason ^ ")");
+               parents_differ := (!parents_differ orelse misfit);
                TheoryCache.remove_failed_cache_outputs (#no_checkpoint_saves options) project node;
-               ignore (TheoryCache.drop_cache_manifest_if_unchanged root input_key existing);
+               ignore (discard ());
                if not retry then TheoryCache.CacheMiss
                else
-                 case HolbuildCache.get_action root input_key of
-                     NONE => from_remote ()
-                   | SOME text => if text = existing then TheoryCache.CacheMiss else materialize false text)
+                 let
+                   val candidate =
+                     case HolbuildCache.get_action root input_key of
+                         NONE => (ignore (HolbuildRemoteCache.revalidating hydrate_remote);
+                                  HolbuildCache.get_action root input_key)
+                       | current => current
+                   val latest =
+                     if not misfit andalso candidate = SOME existing andalso not (discard ())
+                     then HolbuildCache.get_action root input_key
+                     else candidate
+                 in
+                   case latest of
+                       SOME text => if text <> existing then materialize false text else TheoryCache.CacheMiss
+                     | NONE => TheoryCache.CacheMiss
+                 end)
           in
             case TheoryCache.materialize_theory_cache (#no_checkpoint_saves options) (#verify_cache options) allow_timeout_discrepancy
                    project plan input_key (ProofSetup.tactic_timeout policy) (ProofSetup.trknl_enabled policy) node of
                 (* A replica may have a stronger timeout contract; keep the usable local entry while checking. *)
                 TheoryCache.CacheMiss =>
-                  if cached_parents_differ existing then reject_parents ()
-                  (* For an entry too weak for this build, the first lookup
-                     already asked the remote for a usable one. *)
-                  else if retry andalso usable existing then hydrate () else TheoryCache.CacheMiss
+                  (case cached_parent_rejection existing of
+                       SOME rejection => reject rejection
+                     | NONE => if retry andalso usable existing then hydrate () else TheoryCache.CacheMiss)
               | restored as TheoryCache.CacheRestored _ =>
-                  if TheoryActions.theory_parent_hashes_match dat_hash_cache plan node NONE then restored
-                  else reject_parents ()
+                  (case Base.detail_time_phase "build.exec.node.parent_hash_check"
+                          (fn () => parent_rejection (#data_path (Base.theory_outputs node))) of
+                       NONE => restored
+                     | SOME rejection => reject rejection)
           end
       in
         case TheoryCache.ensure_local_cache_entry_using usable root input_key of
@@ -1460,9 +1472,6 @@ fun literal_ml_dependencies text =
     Base.unique_strings (scan (Substring.full text) [])
   end
 
-fun dat_parent_names path =
-  map #1 (Binarymap.listItems (TheoryActions.parse_dat_parent_hashes (TheoryActions.read_dat_header path)))
-
 (* Predict the exact load lines: the child checks them against the arriving manifests. *)
 fun predicted_theory_loads {root, cwd, holdir, base = {loaded, path}, resolve, parents_memo,
                             parent : {logical : string, loads : Base.theory_load list,
@@ -1522,7 +1531,11 @@ fun predicted_theory_loads {root, cwd, holdir, base = {loaded, path}, resolve, p
                       NONE => []
                     | SOME uo =>
                         let val dat = OS.Path.base (OS.FileSys.realPath uo) ^ ".dat"
-                        in if Checkpoints.file_exists dat then map (fn p => p ^ "Theory") (dat_parent_names dat) else [] end
+                        in
+                          if Checkpoints.file_exists dat then
+                            map (fn (p, _) => p ^ "Theory") (Binarymap.listItems (TheoryActions.read_dat_parent_hashes dat))
+                          else []
+                        end
             in
               parents_memo := Binarymap.insert (!parents_memo, name, found);
               found

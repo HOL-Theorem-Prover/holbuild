@@ -235,10 +235,10 @@ fun install_module store {src, name} =
 fun revalidate_module_action remote key =
   HolbuildRemoteCache.revalidating (fn () => HolbuildRemoteCache.get_action remote key)
 
-fun settle_module_actions _ [] = ()
-  | settle_module_actions confirm entries =
+fun settle_module_actions _ _ [] = ()
+  | settle_module_actions width confirm entries =
       (OS.Process.sleep module_confirmation_settle;
-       ProofSetup.parallel_all Scheduling.remote_probe_width confirm entries)
+       ProofSetup.parallel_all width confirm entries)
 
 datatype published_module =
     DownloadedModule of {src : string, name : string}
@@ -280,6 +280,8 @@ fun install_downloaded_module store (file as {src, ...}) =
 fun fetch_published_modules remote {store, staging, wanted, deadline} =
   let
     val remote_required = !HolbuildRemoteCache.fail_closed
+    val probe_width = Scheduling.remote_probe_width
+    val width = Int.min (probe_width, Option.getOpt (!HolbuildRemoteCacheConfig.prefetch_concurrency, probe_width))
     val probe_by = module_confirmation_reserve deadline
     val probes = ref 0
     val installed = ref 0
@@ -313,8 +315,8 @@ fun fetch_published_modules remote {store, staging, wanted, deadline} =
   in
     HolbuildRemoveTree.remove_untrusted staging;
     Base.ensure_dir staging;
-    ProofSetup.parallel_all Scheduling.remote_probe_width (try probe_by probe) wanted;
-    settle_module_actions (try deadline confirm) (!observed);
+    ProofSetup.parallel_all width (try probe_by probe) wanted;
+    settle_module_actions width (try deadline confirm) (!observed);
     HolbuildRemoveTree.remove_untrusted staging;
     {probes = !probes, installed = !installed, unpublished = !unpublished}
   end
@@ -448,7 +450,7 @@ fun converge_modules remote {store, staging, modules, deadline} =
               SOME pending => count (fn () => confirm := pending :: !confirm)
             | NONE => ()) file) modules
   in
-    settle_module_actions (fn pending as (file, _, _, _) =>
+    settle_module_actions Scheduling.remote_probe_width (fn pending as (file, _, _, _) =>
       guarded deadline (fn () => read_back pending) file) (!confirm);
     {installed = !installed, won = !won, published = !published}
   end
@@ -555,7 +557,7 @@ fun expected_modules installed_parents root tc {deps, loads} : module_expectatio
                 val parents =
                   case installed_parents (Base.in_root root b) of
                       SOME names => names
-                    | NONE => map #1 (Binarymap.listItems (Actions.parse_dat_parent_hashes (Actions.read_dat_header (Base.in_root root (b ^ ".dat")))))
+                    | NONE => map #1 (Binarymap.listItems (Actions.read_dat_parent_hashes (Base.in_root root (b ^ ".dat"))))
                 val (seen', order') = List.foldl visit (Binaryset.add (seen, name), order) parents
               in
                 (seen', (name, b) :: order')
@@ -610,7 +612,9 @@ fun cached_module_cone saved installed_parents root tc wanted () =
   in saved := SOME cone; cone end
 
 fun cone_module_names tc cone =
-  if store_lists_base_theories tc then SOME (map #1 (#expected (cone () : module_expectations))) else NONE
+  (if store_lists_base_theories tc then SOME (map #1 (#expected (cone () : module_expectations))) else NONE)
+  handle Actions.DatParentHeaderError msg =>
+    (Base.warn ("theory modules not counted: " ^ msg); NONE)
 
 fun inferred_heap_missing tc key dependency_identity cone_names text =
   if not (store_lists_base_theories tc) then NONE

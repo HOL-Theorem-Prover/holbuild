@@ -1081,6 +1081,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val key = Modules.outline_action_key (#input_key action)
         fun file name = OS.Path.concat (outline_snapshot, name)
         val _ = Modules.snapshot_outline stage logical outline_snapshot
+        val dat = file (logical ^ ".dat")
+        val _ = Actions.read_dat_parent_hashes dat
         val published_sml = file "published.sml"
         val _ = Base.copy_rewriting_path {src = file (logical ^ ".sml"), dst = published_sml,
                                      replacements = Checkpoints.stage_dat_replacements stage logical
@@ -1092,7 +1094,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         (* An entry left from an earlier outline would stay in its place. *)
         HolbuildCache.remove_action cache key;
         Cache.publish_theory_cache (Cache.cache_warning_subject logical (#source_file action)) key (ProofSetup.tactic_timeout policy)
-          (file (logical ^ ".sig")) published_sml (file (logical ^ ".dat")) NONE [] metadata;
+          (file (logical ^ ".sig")) published_sml dat NONE [] metadata;
         let val manifest = Inputs.local_entry_manifest key
         in
           ignore (Inputs.upload_entry_blobs remote (fn _ => false) manifest);
@@ -1477,7 +1479,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         if ProofSetup.checks_only policy then () else
           (phase "check" (fn () =>
              (* The retry restores the remote's parents when local copies are stale. *)
-             (if Inputs.drop_stale_dep_copies false remote (Inputs.theory_spec_deps spec) (Inputs.dat_records_parent (Base.in_root root (#data_path (#outputs spec))))
+             (if Inputs.drop_stale_dep_copies false remote (Inputs.theory_spec_deps spec)
+                   (Inputs.dat_records_parent (Base.in_root root (#data_path (#outputs spec))))
               then raise Inputs.ActionFailed (Inputs.PublishFailure, "built against out-of-date local copies of its parents")
               else ();
               phase "publish" (fn () => Inputs.check_remote_publication remote root spec);
@@ -1698,7 +1701,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                    | e => raise Inputs.action_failed (Inputs.InputMissing ["theory " ^ key])
                                   ("dependency " ^ target ^ " (" ^ key ^ ") is not restorable from the cache: " ^
                                    General.exnMessage e)
-            val recorded = Actions.parse_dat_parent_hashes (Actions.read_dat_header (staged ^ ".dat"))
+            val recorded = Actions.read_dat_parent_hashes (staged ^ ".dat")
+              handle Actions.DatParentHeaderError msg =>
+                if dir = outline_staging then
+                  (Cache.cache_trace ("ignoring outline for " ^ target ^ ": " ^ msg);
+                   raise Inputs.ActionFailed (Inputs.InputMissing ["theory " ^ key], msg))
+                else abandon ("dependency " ^ target ^ ": " ^ msg)
           in
             List.all
               (fn dep =>
@@ -1921,6 +1929,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val result =
           ((run (), NONE)
            handle Inputs.ActionFailed failure => ("failed", SOME failure)
+                | Actions.DatParentHeaderError msg => ("failed", SOME (Inputs.PublishFailure, msg))
                 | HolbuildRemoteCache.Unavailable msg => ("failed", SOME (Inputs.classify_failure Inputs.UnavailableFailure msg))
                 | e => ("failed", SOME (Diagnostics.exception_failure e)))
       in
