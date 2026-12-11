@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
-use holbuild_core::{ActionEvent, CacheClient, InlineBlob};
+use holbuild_core::{ActionEvent, CacheClient, InlineBlob, file_sha256};
 
 use crate::files::{copy_atomic, remove_if_present, write_atomic};
 use crate::plan::Node;
@@ -113,19 +113,25 @@ impl RemoteBuild<'_> {
     }
 
     pub(super) fn fetch_log(&self, action: &ActionEvent) -> Result<Option<PathBuf>> {
+        self.fetch_log_on(self.cache, action)
+    }
+
+    pub(super) fn fetch_log_on(
+        &self,
+        cache: &CacheClient,
+        action: &ActionEvent,
+    ) -> Result<Option<PathBuf>> {
         let Some(hash) = &action.log_sha256 else {
             return Ok(None);
         };
-        let Some(index) = self
-            .specs
-            .keys
-            .iter()
-            .position(|key| key == &action.input_key)
-        else {
+        let Some(node) = self.node_for_key(&action.input_key) else {
             return Ok(None);
         };
-        let path = self.log_path(&self.specs.plan.nodes[index]);
-        fetch(self.cache, action, hash, &path).map(|found| found.then_some(path))
+        let path = self.log_path(node);
+        if file_sha256(&path).is_ok_and(|digest| &digest == hash) {
+            return Ok(Some(path));
+        }
+        fetch(cache, action, hash, &path).map(|found| found.then_some(path))
     }
 }
 

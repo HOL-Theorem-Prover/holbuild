@@ -17,6 +17,8 @@ use holbuild_core::{ActionState, BatchState, CacheClient};
 
 use crate::command_summary::{FleetSummary, Summary};
 use crate::execution_options::CheckpointMode;
+use crate::plan::{Node, Sigobj};
+use crate::project::Graph;
 use crate::remote::{BuildRequest, Coordinator, SubmitKind, SubmitOptions};
 use crate::run_action::NeedsRemote;
 use crate::scheduler::Build;
@@ -29,6 +31,8 @@ use settled::Followed;
 
 pub(crate) struct RemoteBuild<'a> {
     pub(crate) coordinator: &'a Coordinator,
+    pub(crate) graph: &'a Graph<'a>,
+    pub(crate) sigobj: &'a Sigobj<'a>,
     pub(crate) cache: &'a CacheClient,
     pub(crate) specs: &'a SpecExport<'a>,
     pub(crate) options: &'a RemoteOptions,
@@ -44,6 +48,14 @@ struct Selection {
 }
 
 impl RemoteBuild<'_> {
+    fn node_for_key(&self, key: &str) -> Option<&Node<'_>> {
+        self.specs
+            .keys
+            .iter()
+            .position(|candidate| candidate == key)
+            .map(|index| &self.specs.plan.nodes[index])
+    }
+
     pub(crate) fn run(
         &self,
         build: &Build<'_>,

@@ -85,7 +85,7 @@ impl<'a> Build<'a> {
         summary: &mut Summary,
     ) -> Result<u64> {
         if !self.cache.has_remote() || self.cache_policy.disabled {
-            return self.schedule(jobs, status, summary, Mode::Build);
+            return self.schedule(jobs, status, summary, Mode::Build, None);
         }
         let width = self
             .cache_policy
@@ -97,7 +97,7 @@ impl<'a> Build<'a> {
             &candidates,
             width,
             |index| self.prefetch(index, None),
-            || self.schedule(jobs, status, summary, Mode::Build),
+            || self.schedule(jobs, status, summary, Mode::Build, None),
         )
     }
 
@@ -126,7 +126,17 @@ impl<'a> Build<'a> {
         status: &mut Status,
         summary: &mut Summary,
     ) -> Result<u64> {
-        self.schedule(jobs, status, summary, Mode::Restore)
+        self.schedule(jobs, status, summary, Mode::Restore, None)
+    }
+
+    pub(crate) fn restore_after_failure(
+        &self,
+        jobs: usize,
+        status: &mut Status,
+        summary: &mut Summary,
+        blocked: &BTreeSet<usize>,
+    ) -> Result<u64> {
+        self.schedule(jobs, status, summary, Mode::Restore, Some(blocked))
     }
 
     fn schedule(
@@ -135,9 +145,10 @@ impl<'a> Build<'a> {
         status: &mut Status,
         summary: &mut Summary,
         mode: Mode,
+        blocked: Option<&BTreeSet<usize>>,
     ) -> Result<u64> {
         let cancel = &Cancellation::default();
-        let mut schedule = Schedule::new(self, jobs, status, summary, mode)?;
+        let mut schedule = Schedule::new(self, jobs, status, summary, mode, blocked)?;
         let (sender, receiver) = mpsc::channel();
         let result = thread::scope(|scope| {
             loop {
@@ -792,6 +803,7 @@ struct Schedule<'b, 'a, 'run> {
     candidates: BTreeSet<usize>,
     mode: Mode,
     checkpoint_budget: Option<Budget>,
+    recovering: bool,
 }
 
 impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
@@ -801,9 +813,10 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
         status: &'b mut Status,
         summary: &'b mut Summary,
         mode: Mode,
+        blocked: Option<&BTreeSet<usize>>,
     ) -> Result<Self> {
         let nodes = &build.context.plan.nodes;
-        let pending = DependencyQueue::new(nodes);
+        let pending = DependencyQueue::new(nodes, blocked.cloned().unwrap_or_default());
         for (index, node) in nodes.iter().enumerate() {
             if !node.extra_outputs.is_empty() && !build.check_only(node, &pending.dependents[index])
             {
@@ -838,6 +851,7 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
                 && build.options.checkpoints == CheckpointMode::Save)
                 .then(|| Budget::start(build.holbuild, build.checkpoint_limit_gb))
                 .transpose()?,
+            recovering: blocked.is_some(),
         })
     }
 
@@ -919,7 +933,12 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
 
     fn start_status(&mut self, index: usize) -> Result<()> {
         let source = self.build.context.plan.nodes[index].source;
-        self.started.insert(index, self.status.start_node(source)?);
+        let started = if self.recovering {
+            Instant::now()
+        } else {
+            self.status.start_node(source)?
+        };
+        self.started.insert(index, started);
         Ok(())
     }
 
@@ -1324,8 +1343,9 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
         match result {
             Ok(outcome) => {
                 let source = self.build.context.plan.nodes[index].source;
+                let built_remotely = self.build.remote_checks.contains(&self.build.keys[index]);
                 self.status
-                    .finish_node(source, self.started[&index], outcome)?;
+                    .finish_node(source, self.started[&index], outcome, built_remotely)?;
                 self.summary.outcome(outcome);
                 if source.kind == Kind::TheoryScript && outcome != Outcome::Unchanged {
                     self.work += 1;
@@ -1336,6 +1356,10 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
             }
             Err(error) => {
                 self.slots[index].saved = Saved::Failed;
+                if self.recovering {
+                    self.pending.block_dependents(index);
+                    return Ok(());
+                }
                 if self.stopping() {
                     return Ok(());
                 }
@@ -1489,15 +1513,15 @@ struct DependencyQueue {
 }
 
 impl DependencyQueue {
-    fn new(nodes: &[Node<'_>]) -> Self {
+    fn new(nodes: &[Node<'_>], blocked: BTreeSet<usize>) -> Self {
         let mut queue = Self {
             ready: BTreeSet::new(),
             remaining: nodes.iter().map(|node| node.dependencies().len()).collect(),
             dependents: vec![Vec::new(); nodes.len()],
-            blocked: BTreeSet::new(),
+            blocked,
         };
         for (index, node) in nodes.iter().enumerate() {
-            if node.dependencies().is_empty() {
+            if node.dependencies().is_empty() && !queue.blocked.contains(&index) {
                 queue.ready.insert(index);
             }
             for &dep in node.dependencies() {
@@ -1522,7 +1546,7 @@ impl DependencyQueue {
     fn complete(&mut self, node: usize) {
         for &dependent in &self.dependents[node] {
             self.remaining[dependent] -= 1;
-            if self.remaining[dependent] == 0 {
+            if self.remaining[dependent] == 0 && !self.blocked.contains(&dependent) {
                 self.ready.insert(dependent);
             }
         }

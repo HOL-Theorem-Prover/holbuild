@@ -230,7 +230,7 @@ fn run_remote(
         reattach: None,
         detach: false,
     };
-    match coordinator.run_batch(&batch, &submit, summary, || {}, |_| {}) {
+    match coordinator.run_batch(&batch, &submit, summary, || {}, |_, _, _| {}) {
         Ok(outcome) => fetch(options, cache, targets, held, &pending, Some(&outcome))?,
         Err(error) if error.to_string() == "interrupted" => return Err(error),
         Err(error) => {

@@ -302,6 +302,7 @@ pub(crate) fn build_and_inspect(
     };
     let run = LocalExecution {
         invocation,
+        graph: &graph,
         route,
         hol: graph.hol()?,
         remote: remote.as_ref(),
@@ -324,7 +325,7 @@ pub(crate) fn build_and_inspect(
         warn_unreachable: requested.names().is_empty() && invocation.flag("warn-unreachable"),
         dry_run,
     };
-    if let Some(work) = run.build(&graph, &targets, summary, inspect)?
+    if let Some(work) = run.build(&targets, summary, inspect)?
         && !invocation.flag("no-checkpoint-saves")
         && !invocation.flag("watch")
     {
@@ -387,6 +388,7 @@ struct GeneratedSources<'a> {
 
 struct LocalExecution<'a> {
     invocation: &'a Invocation,
+    graph: &'a Graph<'a>,
     route: BuildRoute<'a>,
     hol: &'a project::GitDependency,
     remote: Option<&'a CacheClient>,
@@ -407,11 +409,11 @@ struct LocalExecution<'a> {
 impl LocalExecution<'_> {
     fn build(
         &self,
-        graph: &Graph<'_>,
         request: &LocalTargets<'_>,
         summary: &mut Summary,
         inspect: impl FnOnce(&Project, &Plan<'_>, &Toolchain) -> Result<()>,
     ) -> Result<Option<u64>> {
+        let graph = self.graph;
         let start = files::start_observations();
         let fingerprint = graph.planning_inputs(self.toolchain)?;
         let inventory = graph.inventory(self.toolchain)?;
@@ -771,6 +773,8 @@ impl LocalExecution<'_> {
             SpecExport::check_export(invocation.kernel(), build.cache_policy.disabled)?;
             RemoteBuild {
                 coordinator: &coordinator,
+                graph: self.graph,
+                sigobj: self.sigobj,
                 cache,
                 specs,
                 options,
@@ -787,7 +791,9 @@ impl LocalExecution<'_> {
         {
             return result.map(|_| None);
         }
-        status.finish()?;
+        if result.is_ok() || !matches!(route, BuildRoute::Remote(_)) {
+            status.finish()?;
+        }
         result.map(Some)
     }
 }

@@ -1155,7 +1155,7 @@ Proof
 QED
 SML
 }
-local_hol_runs() { grep -c "kind=run_in_dir_to_file" "$1" || true; }
+local_hol_runs() { grep -cE "kind=run_in_dir_to_file|name=build\.exec\.node\.child_run[[:space:]]" "$1" || true; }
 write_broken one
 : > "$tmpdir/server/requests.log"
 HOLBUILD_TIMING_DETAIL=fine HOLBUILD_TIMING_LOG=$tmpdir/proof.timing run proof 1 build --remote-exec "$coordinator" BTheory
@@ -1404,7 +1404,7 @@ require_grep "^theorem: b_thm (line 4)$" "$tmpdir/proof-timeout.log"
 write_broken two
 write_action_theorem "$project" C bool c_thm 'simp[]'
 touch "$state/drop-log"
-HOLBUILD_TIMING_LOG=$tmpdir/proof-nolog.timing run proof-nolog 1 build --remote-exec "$coordinator" BTheory CTheory
+HOLBUILD_TIMING_DETAIL=fine HOLBUILD_TIMING_LOG=$tmpdir/proof-nolog.timing run proof-nolog 1 build --remote-exec "$coordinator" BTheory CTheory
 rm "$state/drop-log"
 batch=$(batch_ids proof-nolog)
 awk '$1 == "action" { print $5 }' "$state/$batch.batch" | tail -n 1 | grep -qx "rxp:CTheory" ||
@@ -1714,7 +1714,7 @@ SML
 run force-seed 0 build --remote-exec "$coordinator" --remote-only BTheory
 run force-clean 0 clean BTheory
 : > "$state/results"
-HOLBUILD_TIMING_LOG=$tmpdir/force-target.timing run force-target 0 build --remote-exec "$coordinator" --remote-only --force=theory BTheory
+HOLBUILD_TIMING_DETAIL=fine HOLBUILD_TIMING_LOG=$tmpdir/force-target.timing run force-target 0 build --remote-exec "$coordinator" --remote-only --force=theory BTheory
 require_grep 'BTheory restored from cache' "$tmpdir/force-target.log"
 require_grep "^rxf:BTheory status=built$" "$state/results"
 [[ $(wc -l < "$state/results") -eq 1 ]] || { cat "$state/results" >&2; exit 1; }
@@ -1796,7 +1796,7 @@ rm "$state/share-heaps"
 touch "$state/share-heaps"
 for flag in --trace-steps --goalfrag-trace; do
   : > "$state/results"
-  HOLBUILD_TIMING_LOG=$tmpdir/trace-target.timing run trace-target 0 build --remote-exec "$coordinator" --remote-only "$flag" BTheory
+  HOLBUILD_TIMING_DETAIL=fine HOLBUILD_TIMING_LOG=$tmpdir/trace-target.timing run trace-target 0 build --remote-exec "$coordinator" --remote-only "$flag" BTheory
   require_grep '^rxf:ATheory status=built$' "$state/results"
   require_grep '^rxf:BTheory status=built$' "$state/results"
   require_grep 'holbuild proof-ir trace:' "$tmpdir/trace-target.log"
@@ -1875,7 +1875,7 @@ project=$tmpdir/optional-log-project
 write_simple_project "$project" rxoptional
 write_theories optional-log-outage
 touch "$state/optional-log-outage"
-HOLBUILD_TIMING_LOG=$tmpdir/optional-log.timing run optional-log 0 build --remote-exec "$coordinator" --remote-only --force=theory BTheory
+HOLBUILD_TIMING_DETAIL=fine HOLBUILD_TIMING_LOG=$tmpdir/optional-log.timing run optional-log 0 build --remote-exec "$coordinator" --remote-only --force=theory BTheory
 require_grep 'could not fetch the remote build log for rxoptional:ATheory' "$tmpdir/optional-log.log"
 [[ $(local_hol_runs "$tmpdir/optional-log.timing") -eq 0 ]] || { cat "$tmpdir/optional-log.timing" >&2; exit 1; }
 require_grep 'build.execute' "$tmpdir/optional-log.timing"

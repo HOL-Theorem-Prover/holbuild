@@ -40,9 +40,9 @@ impl RemoteBuild<'_> {
         record: &mut impl FnMut(),
     ) -> Result<Followed> {
         if options.detach {
-            let batch = self
-                .coordinator
-                .run_batch(batch, options, summary, record, |_| {})?;
+            let batch =
+                self.coordinator
+                    .run_batch(batch, options, summary, record, |_, _, _| {})?;
             return Ok(Followed::new(batch, BTreeSet::new()));
         }
         let stopped = AtomicBool::new(false);
@@ -82,13 +82,14 @@ impl RemoteBuild<'_> {
                     }
                     record();
                 },
-                |action| {
+                |action, summary, transport| {
                     if action.state == ActionState::Done
                         && let Some(&index) = index.get(action.input_key.as_str())
                         && self.specs.prefetches(index)
                     {
                         prefetch.add(index);
                     }
+                    self.observe_proof_failure(build, action, summary, transport);
                 },
             );
             stopped.store(true, Ordering::Release);

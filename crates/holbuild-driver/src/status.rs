@@ -275,6 +275,7 @@ struct MemoryWait<'a> {
 
 fn failure_kind(message: &str) -> &'static str {
     let labels: &[(&str, &[&str])] = &[
+        ("memory", &[" failed on a remote worker: memory"]),
         ("tactic_timeout", &["tactic timed out"]),
         (
             "termination_failure",
@@ -348,6 +349,8 @@ struct NodeEvent<'a> {
 #[derive(Serialize)]
 struct NodeProgress {
     outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    built_remotely: Option<bool>,
     finished: usize,
     total: usize,
 }
@@ -417,6 +420,7 @@ impl Status {
         source: &Source,
         start: Instant,
         outcome: Outcome,
+        built_remotely: bool,
     ) -> Result<()> {
         let description = match outcome {
             Outcome::Built => {
@@ -439,6 +443,7 @@ impl Status {
                 identity: source.into(),
                 progress: Some(NodeProgress {
                     outcome: description,
+                    built_remotely: built_remotely.then_some(true),
                     finished: self.done(),
                     total: self.total,
                 }),

@@ -15,6 +15,8 @@ pub(crate) struct FleetSummary {
     #[serde(serialize_with = "as_list")]
     fleet_actions: BTreeMap<String, Observation>,
     failures: Vec<Failure>,
+    #[serde(skip)]
+    reported_logs: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     first_failure_at_ms: Option<u128>,
 }
@@ -208,6 +210,25 @@ impl FleetSummary {
                 }),
             );
         }
+    }
+
+    pub(crate) fn diagnosed(&mut self, action: &ActionEvent, message: &str) {
+        let name = action
+            .theory
+            .rsplit_once(':')
+            .map_or(action.theory.as_str(), |(_, leaf)| leaf);
+        self.diagnosed_failure(name, message);
+        if let Some(hash) = &action.log_sha256 {
+            self.reported_logs
+                .insert(action.input_key.clone(), hash.clone());
+        }
+    }
+
+    pub(crate) fn diagnosed_log(&self, action: &ActionEvent) -> bool {
+        action
+            .log_sha256
+            .as_ref()
+            .is_some_and(|hash| self.reported_logs.get(&action.input_key) == Some(hash))
     }
 
     fn retain(&mut self, batch: &str, key: &str, suffix: &str, action: Seen) {

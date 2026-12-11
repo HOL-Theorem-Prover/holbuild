@@ -116,7 +116,7 @@ impl Coordinator {
         options: &SubmitOptions<'_>,
         summary: &mut FleetSummary,
         submitted_action: impl FnOnce(),
-        observe: impl FnMut(&holbuild_core::ActionEvent),
+        observe: impl FnMut(&holbuild_core::ActionEvent, &mut FleetSummary, &HttpClient),
     ) -> Result<BatchOutcome> {
         let stream = HttpClient::new();
         let cancel = stream.clone();
@@ -170,7 +170,14 @@ impl Coordinator {
         let cancel = stream.clone();
         let interrupt = Interrupt::install(|| cancel.cancel())?;
         let result = summary.followed(id, |summary| {
-            self.follow(id, &stream, &interrupt, summary, on_unreachable, |_| {})
+            self.follow(
+                id,
+                &stream,
+                &interrupt,
+                summary,
+                on_unreachable,
+                |_, _, _| {},
+            )
         });
         if interrupt.stopped() {
             self.interrupted(id);
@@ -252,7 +259,7 @@ impl Coordinator {
         interrupt: &Interrupt,
         summary: &mut FleetSummary,
         on_unreachable: OnUnreachable<'_>,
-        mut observe: impl FnMut(&holbuild_core::ActionEvent),
+        mut observe: impl FnMut(&holbuild_core::ActionEvent, &mut FleetSummary, &HttpClient),
     ) -> Result<BatchOutcome> {
         let url = self.service.route(&["v1", "batches", id, "events"]);
         let mut delays = retry_delays().into_iter();
@@ -273,7 +280,7 @@ impl Coordinator {
                 Ok(response) if response.status().is_success() => {
                     match read_stream(response, &mut events, |action| {
                         summary.action(id, action);
-                        observe(action);
+                        observe(action, summary, client);
                     }) {
                         Ok(Some(verdict)) => {
                             events.report_end(id, verdict.state);
