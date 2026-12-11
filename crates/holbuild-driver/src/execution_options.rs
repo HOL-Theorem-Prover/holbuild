@@ -1,10 +1,9 @@
-use std::ffi::OsString;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 
-use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
+use crate::cli::Invocation;
 
 use crate::machine_memory::Cooperation;
 use crate::plan::Node;
@@ -50,8 +49,8 @@ enum TimeoutOverride {
 }
 
 impl TimeoutOverride {
-    fn parse(matches: &ArgMatches, flag: &str) -> Result<Self> {
-        Ok(seconds(matches, flag)?.map_or(Self::Inherit, |value| {
+    fn parse(invocation: &Invocation, flag: &str) -> Result<Self> {
+        Ok(seconds(invocation, flag)?.map_or(Self::Inherit, |value| {
             Self::Set((value > 0.0).then_some(value))
         }))
     }
@@ -80,89 +79,6 @@ pub(crate) struct ExecutionOptions {
 }
 
 impl ExecutionOptions {
-    pub(crate) fn args(command: Command) -> Command {
-        Force::args(command)
-            .arg(
-                Arg::new("no-cache")
-                    .long("no-cache")
-                    .action(ArgAction::SetTrue),
-            )
-            .arg(
-                Arg::new("cooperate-dir")
-                    .long("cooperate-dir")
-                    .value_name("DIR")
-                    .value_parser(value_parser!(OsString)),
-            )
-            .arg(
-                Arg::new("machine-max-mem")
-                    .long("machine-max-mem")
-                    .value_name("MB")
-                    .value_parser(value_parser!(NonZeroU32)),
-            )
-            .arg(
-                Arg::new("child-charge")
-                    .long("child-charge")
-                    .value_name("MB")
-                    .value_parser(value_parser!(NonZeroU32)),
-            )
-            .arg(
-                Arg::new("max-heap")
-                    .long("max-heap")
-                    .value_name("MB")
-                    .value_parser(value_parser!(NonZeroU32)),
-            )
-            .arg(
-                Arg::new("skip-checkpoints")
-                    .long("skip-checkpoints")
-                    .action(ArgAction::SetTrue),
-            )
-            .arg(
-                Arg::new("no-checkpoint-saves")
-                    .long("no-checkpoint-saves")
-                    .action(ArgAction::SetTrue),
-            )
-            .arg(
-                Arg::new("fail-fast")
-                    .long("fail-fast")
-                    .action(ArgAction::SetTrue),
-            )
-            .arg(
-                Arg::new("trace-steps")
-                    .long("trace-steps")
-                    .action(ArgAction::SetTrue),
-            )
-            .arg(
-                Arg::new("all-checkpoints")
-                    .long("all-checkpoints")
-                    .action(ArgAction::SetTrue),
-            )
-            .arg(
-                Arg::new("proof-scope")
-                    .long("proof-scope")
-                    .value_parser(["root", "all"]),
-            )
-            .arg(
-                Arg::new("checkpoint-seconds")
-                    .long("checkpoint-seconds")
-                    .value_name("SECONDS"),
-            )
-            .arg(
-                Arg::new("tactic-timeout")
-                    .long("tactic-timeout")
-                    .value_name("SECONDS"),
-            )
-            .arg(
-                Arg::new("heavy-tactic-timeout")
-                    .long("heavy-tactic-timeout")
-                    .value_name("SECONDS"),
-            )
-            .arg(
-                Arg::new("skip-proof-steps")
-                    .long("skip-proof-steps")
-                    .action(ArgAction::SetTrue),
-            )
-    }
-
     pub(crate) fn tactic_budget(&self, node: &Node<'_>, manifest: Option<f64>) -> TacticBudget {
         let step = if self.proof_enabled(node) {
             self.tactic_timeout.or(manifest)
@@ -198,104 +114,79 @@ impl ExecutionOptions {
         }
     }
 
-    pub(crate) fn read(matches: &ArgMatches) -> Result<Self> {
-        let max_heap = matches.get_one::<NonZeroU32>("max-heap").copied();
+    pub(crate) fn read(invocation: &Invocation) -> Result<Self> {
+        let max_heap = positive(invocation, "max-heap")?;
         let cooperation = Cooperation::configure(
-            matches
-                .get_one::<OsString>("cooperate-dir")
-                .map(PathBuf::from),
-            matches.get_one("machine-max-mem").copied(),
-            matches.get_one("child-charge").copied(),
+            invocation.value("cooperate-dir").map(PathBuf::from),
+            positive(invocation, "machine-max-mem")?,
+            positive(invocation, "child-charge")?,
             max_heap,
         )?;
         Ok(Self {
             cooperation,
             max_heap,
-            heap_store: if matches.get_flag("no-cache") {
+            heap_store: if invocation.flag("no-cache") {
                 HeapStore::Disabled
             } else {
                 HeapStore::Enabled
             },
-            checkpoints: if matches.get_flag("skip-checkpoints") {
+            checkpoints: if invocation.flag("skip-checkpoints") {
                 CheckpointMode::Skip
-            } else if matches.get_flag("no-checkpoint-saves") {
+            } else if invocation.flag("no-checkpoint-saves") {
                 CheckpointMode::ReadOnly
             } else {
                 CheckpointMode::Save
             },
-            scope: if matches.get_flag("skip-proof-steps") {
+            scope: if invocation.flag("skip-proof-steps") {
                 ProofScope::Plain
-            } else if matches
-                .get_one::<String>("proof-scope")
+            } else if invocation
+                .value("proof-scope")
                 .is_some_and(|scope| scope == "all")
             {
                 ProofScope::All
             } else {
                 ProofScope::Root
             },
-            force: Force::read(matches)?,
-            all_checkpoints: matches.get_flag("all-checkpoints"),
-            trace_steps: matches.get_flag("trace-steps"),
-            fail_fast: matches.get_flag("fail-fast"),
-            checkpoint_seconds: seconds(matches, "checkpoint-seconds")?.unwrap_or(2.0),
-            tactic_timeout: TimeoutOverride::parse(matches, "tactic-timeout")?,
-            heavy_tactic_timeout: TimeoutOverride::parse(matches, "heavy-tactic-timeout")?,
+            force: Force::read(invocation)?,
+            all_checkpoints: invocation.flag("all-checkpoints"),
+            trace_steps: invocation.flag("trace-steps"),
+            fail_fast: invocation.flag("fail-fast"),
+            checkpoint_seconds: seconds(invocation, "checkpoint-seconds")?.unwrap_or(2.0),
+            tactic_timeout: TimeoutOverride::parse(invocation, "tactic-timeout")?,
+            heavy_tactic_timeout: TimeoutOverride::parse(invocation, "heavy-tactic-timeout")?,
         })
     }
 }
 
-fn force_alias(name: &'static str, overrides: [&'static str; 3]) -> Arg {
-    Arg::new(name)
-        .long(name)
-        .hide(true)
-        .action(ArgAction::SetTrue)
-        .overrides_with_all(overrides)
-}
-
 impl Force {
-    fn args(command: Command) -> Command {
-        command
-            .arg(
-                Arg::new("force")
-                    .long("force")
-                    .num_args(0..=1)
-                    .require_equals(true)
-                    .default_missing_value("full")
-                    .value_name("LEVEL")
-                    .overrides_with_all(["force-theory", "force-project", "force-full"]),
-            )
-            .arg(force_alias(
-                "force-theory",
-                ["force", "force-project", "force-full"],
-            ))
-            .arg(force_alias(
-                "force-project",
-                ["force", "force-theory", "force-full"],
-            ))
-            .arg(force_alias(
-                "force-full",
-                ["force", "force-theory", "force-project"],
-            ))
-    }
-
-    fn read(matches: &ArgMatches) -> Result<Self> {
-        let force = match matches.get_one::<String>("force").map(String::as_str) {
+    fn read(invocation: &Invocation) -> Result<Self> {
+        let force = match invocation.value("force").map(String::as_str) {
             Some("none") => Self::None,
             Some("target" | "theory") => Self::Targets,
             Some("project") => Self::Project,
             Some("all" | "full") => Self::All,
             Some(_) => bail!("--force must be one of: theory, project, full"),
-            None if matches.get_flag("force-theory") => Self::Targets,
-            None if matches.get_flag("force-project") => Self::Project,
-            None if matches.get_flag("force-full") => Self::All,
+            None if invocation.flag("force-theory") => Self::Targets,
+            None if invocation.flag("force-project") => Self::Project,
+            None if invocation.flag("force-full") => Self::All,
             None => Self::None,
         };
         Ok(force)
     }
 }
 
-fn seconds(matches: &ArgMatches, flag: &str) -> Result<Option<f64>> {
-    let Some(text) = matches.get_one::<String>(flag) else {
+fn positive(invocation: &Invocation, flag: &str) -> Result<Option<NonZeroU32>> {
+    invocation
+        .value(flag)
+        .map(|text| {
+            text.parse()
+                .map_err(|_| anyhow!("--{flag} must be a positive integer"))
+        })
+        .transpose()
+}
+
+fn seconds(invocation: &Invocation, flag: &str) -> Result<Option<f64>> {
+    let Some(text) = invocation.value(flag) else {
         return Ok(None);
     };
     match text.parse::<f64>() {

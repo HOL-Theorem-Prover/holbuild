@@ -4,12 +4,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::Instant;
 
 use anyhow::{Result, anyhow};
 
 use crate::ahead::{Abandoned, AheadWork, Arrival};
 use crate::analysis::Analysis;
 use crate::cancellation::Cancellation;
+use crate::command_summary::Summary;
 use crate::deps_checkpoint::DepsCheckpoint;
 use crate::diagnostics::Failure;
 use crate::execution_options::{CheckpointMode, ExecutionOptions, HeapStore, TacticBudget};
@@ -21,6 +23,7 @@ use crate::outputs::{Outputs, TheoryPaths};
 use crate::plan::Node;
 use crate::project::TacticTimeouts;
 use crate::sources::Kind;
+use crate::status::{Outcome, Status};
 use crate::theory::{PipelineRun, Theory, TheoryInput};
 use crate::theory_keys::TheoryKeys;
 use crate::toolchain::Toolchain;
@@ -33,17 +36,27 @@ pub(crate) struct Build<'a> {
     pub(crate) analysis: &'a Analysis<'a>,
     pub(crate) options: &'a ExecutionOptions,
     pub(crate) tactic_timeouts: &'a TacticTimeouts,
-    pub(crate) verbose: bool,
 }
 
 impl<'a> Build<'a> {
-    pub(crate) fn run(&self, jobs: usize) -> Result<()> {
+    pub(crate) fn run(
+        &self,
+        jobs: usize,
+        status: &mut Status,
+        summary: &mut Summary,
+    ) -> Result<()> {
         let cancel = &Cancellation::default();
-        let mut schedule = Schedule::new(self, jobs)?;
+        let mut schedule = Schedule::new(self, jobs, status, summary)?;
         let (sender, receiver) = mpsc::channel();
         thread::scope(|scope| {
             loop {
                 while let Some(work) = schedule.next_work() {
+                    if work.view.is_none()
+                        && let Err(error) = schedule.start_status(work.index)
+                    {
+                        cancel.stop();
+                        return Err(error);
+                    }
                     let report = sender.clone();
                     let proof_threads = schedule.pipeline.threads;
                     let pruning = schedule.pipeline.pruning;
@@ -153,7 +166,7 @@ impl<'a> Build<'a> {
         }
     }
 
-    fn commit_attempt(&self, index: usize, stage: &Theory<'_>) -> Result<bool> {
+    fn commit_attempt(&self, index: usize, stage: &Theory<'_>) -> Result<Outcome> {
         let plan = self.context.plan;
         let node = &plan.nodes[index];
         stage.commit(plan)?;
@@ -163,7 +176,7 @@ impl<'a> Build<'a> {
             .context
             .metadata(node, self.keys, self.budget(node).step)?;
         outputs.record(&files, node, &self.keys[index], metadata)?;
-        Ok(true)
+        Ok(Outcome::Built)
     }
 
     fn existing(&self, index: usize) -> Option<String> {
@@ -194,7 +207,7 @@ impl<'a> Build<'a> {
             .is_some_and(|text| self.unchanged_inputs(&self.context.plan.nodes[index], &text))
     }
 
-    fn run_node(&self, index: usize, cancel: &Cancellation) -> Result<bool> {
+    fn run_node(&self, index: usize, cancel: &Cancellation) -> Result<Outcome> {
         let plan = self.context.plan;
         let node = &plan.nodes[index];
         let key = &self.keys[index];
@@ -215,7 +228,7 @@ impl<'a> Build<'a> {
                 let metadata = self.context.metadata(node, self.keys, timeout)?;
                 outputs.record(&files, node, key, metadata)?;
             }
-            return Ok(false);
+            return Ok(Outcome::Unchanged);
         }
         let cutoff = theory
             && existing
@@ -240,7 +253,11 @@ impl<'a> Build<'a> {
                 node.source.logical
             );
         }
-        Ok(!cutoff)
+        Ok(if cutoff {
+            Outcome::Unchanged
+        } else {
+            Outcome::Built
+        })
     }
 
     fn budget(&self, node: &Node<'_>) -> TacticBudget {
@@ -304,7 +321,7 @@ struct Speculation {
 }
 
 enum Report<'a> {
-    Built(Result<bool>),
+    Built(Result<Outcome>),
     Waiting(usize),
     Outline(Result<Arc<Outline>, String>),
     Speculated(Result<Theory<'a>>),
@@ -312,6 +329,9 @@ enum Report<'a> {
 
 struct Schedule<'b, 'a, 'run> {
     build: &'b Build<'a>,
+    status: &'b mut Status,
+    summary: &'b mut Summary,
+    started: BTreeMap<usize, Instant>,
     jobs: usize,
     active: usize,
     failure: Option<anyhow::Error>,
@@ -325,12 +345,20 @@ struct Schedule<'b, 'a, 'run> {
 }
 
 impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
-    fn new(build: &'b Build<'a>, jobs: usize) -> Result<Self> {
+    fn new(
+        build: &'b Build<'a>,
+        jobs: usize,
+        status: &'b mut Status,
+        summary: &'b mut Summary,
+    ) -> Result<Self> {
         let nodes = &build.context.plan.nodes;
         let pending = DependencyQueue::new(nodes);
         let rank = Ranking::new(&pending.dependents, jobs > 1);
         Ok(Self {
             build,
+            status,
+            summary,
+            started: BTreeMap::new(),
             jobs,
             active: 0,
             failure: None,
@@ -419,6 +447,12 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
         self.candidates
             .extend(self.pending.dependents[index].iter().copied());
         Work { index, view, ahead }
+    }
+
+    fn start_status(&mut self, index: usize) -> Result<()> {
+        let source = self.build.context.plan.nodes[index].source;
+        self.started.insert(index, self.status.start_node(source)?);
+        Ok(())
     }
 
     fn stopping(&self) -> bool {
@@ -618,7 +652,7 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
                     self.drop_consumers(index, cancel);
                     self.slots[index].outline = None;
                 }
-                self.finish(index, result, cancel);
+                self.finish(index, result, cancel)?;
             }
             Report::Speculated(result) => {
                 self.ahead.remove(&index);
@@ -716,6 +750,7 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
             self.pending.ready.remove(&index);
             let plan = self.build.context.plan;
             self.check_gate(index, || stage.finalized(plan), cancel)?;
+            self.start_status(index)?;
             let result = self.build.commit_attempt(index, &stage);
             if result.is_ok() {
                 self.pipeline
@@ -723,7 +758,7 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
             } else {
                 self.drop_consumers(index, cancel);
             }
-            self.finish(index, result, cancel);
+            self.finish(index, result, cancel)?;
         }
         if self.stopping() {
             for slot in &mut self.slots {
@@ -772,23 +807,27 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
             .max_by_key(|&id| self.rank.key(id))
     }
 
-    fn finish(&mut self, index: usize, result: Result<bool>, cancel: &Cancellation) {
+    fn finish(
+        &mut self,
+        index: usize,
+        result: Result<Outcome>,
+        cancel: &Cancellation,
+    ) -> Result<()> {
         self.focus
             .finish(index, result.is_err(), &self.pending.dependents);
         match result {
-            Ok(built) => {
-                if built {
-                    println!("{} built", self.name(index));
-                } else if self.build.verbose {
-                    println!("{} is up to date", self.name(index));
-                }
+            Ok(outcome) => {
+                let source = self.build.context.plan.nodes[index].source;
+                self.status
+                    .finish_node(source, self.started[&index], outcome)?;
+                self.summary.outcome(outcome);
                 self.slots[index].saved = Saved::Installed;
                 self.pending.complete(index);
             }
             Err(error) => {
                 self.slots[index].saved = Saved::Failed;
                 if self.stopping() {
-                    return;
+                    return Ok(());
                 }
                 if self.build.options.fail_fast {
                     cancel.stop();
@@ -803,6 +842,7 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
                 }
             }
         }
+        Ok(())
     }
 
     fn drop_consumers(&mut self, parent: usize, cancel: &Cancellation) {

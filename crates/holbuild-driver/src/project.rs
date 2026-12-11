@@ -21,6 +21,8 @@ use holbuild_core::ReleaseVersion;
 use indexmap::IndexMap;
 use serde::Deserialize;
 
+use crate::sources::{self, Package, Source};
+
 pub(crate) use actions::ActionRules;
 pub(crate) use dependency::GitDependency;
 use dependency::{Dependency, DependencyFields, Override, OverrideFields};
@@ -334,6 +336,21 @@ impl Project {
 
     pub(crate) fn holbuild_dir(&self) -> PathBuf {
         self.artifact_root.join(".holbuild")
+    }
+
+    /// This package's own sources, without its dependencies'.
+    pub(crate) fn own_sources(&self) -> Result<Vec<Source>> {
+        let package = Arc::new(Package {
+            name: self.name.clone(),
+            root: self.root.clone(),
+            obj_dir: self.holbuild_dir().join("obj"),
+            actions: Arc::clone(&self.actions),
+            generators: Arc::clone(&self.generators),
+            tier: 1,
+            is_project_root: true,
+            toolchain_dir: None,
+        });
+        sources::discover(&self.sources, &package)
     }
 }
 
