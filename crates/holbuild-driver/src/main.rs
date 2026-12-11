@@ -1,14 +1,27 @@
 mod analysis;
+mod cancellation;
 mod cli;
+mod deps_checkpoint;
+mod diagnostics;
+mod execution_options;
 mod files;
 mod kv;
 mod lock;
+mod machine_memory;
 mod outputs;
 mod plan;
+mod prelude;
 mod project;
+mod proof_analysis;
+mod proof_checkpoints;
+mod proof_script;
 mod runtime;
+mod saved_state;
+mod scheduler;
 mod sources;
 mod targets;
+mod theory;
+mod theory_keys;
 mod toolchain;
 
 use std::env;
@@ -24,9 +37,10 @@ use crate::analysis::Analysis;
 use crate::cli::{Invocation, Mode};
 use crate::files::write_atomic;
 use crate::lock::ProjectLock;
-use crate::outputs::Outputs;
 use crate::plan::{Plan, Sigobj};
 use crate::project::{Graph, Project};
+use crate::sources::Kind;
+use crate::theory_keys::TheoryKeys;
 use crate::toolchain::Toolchain;
 
 fn main() -> ExitCode {
@@ -78,33 +92,37 @@ fn build(invocation: Invocation) -> Result<()> {
         &invocation.targets,
         invocation.first_word.as_deref(),
     )?;
-    let analysis = Analysis::new(&toolchain, &cache_root, jobs.unwrap_or_else(default_jobs));
+    let workers = jobs.unwrap_or_else(default_jobs);
+    let analysis = Analysis::new(&toolchain, &cache_root, workers);
     let sigobj = toolchain.holdir.join("sigobj");
     let plan = Plan::new(&sources, &targets, &analysis, &Sigobj(&sigobj))?;
     let keys = plan.input_keys(&toolchain.action_key);
-    dump_keys_if_requested(&plan, &keys)?;
+    let heap_runtime = plan::heap_runtime_key()?;
+    let theory_keys = TheoryKeys {
+        plan: &plan,
+        toolchain: toolchain.exact_key()?,
+        heap_runtime: &heap_runtime,
+    };
+    dump_keys_if_requested(&theory_keys, &keys)?;
     if invocation.dry_run {
         plan.describe(&keys);
         return Ok(());
     }
-    let outputs = Outputs::new(&holbuild_dir, &toolchain);
-    for (node, key) in plan.nodes.iter().zip(&keys) {
-        let node_outputs = outputs.of(&plan, node);
-        if !node.policy.always_reexecute && node_outputs.current(key) {
-            if invocation.verbose {
-                println!("{} is up to date", node.source.logical);
-            }
-            continue;
-        }
-        node_outputs.write_objects()?;
-        outputs.record(&node_outputs, node, key)?;
-        println!("{} built", node.source.logical);
+    let result = scheduler::Build {
+        holbuild: &holbuild_dir,
+        toolchain: &toolchain,
+        keys: &keys,
+        context: &theory_keys,
+        analysis: &analysis,
+        options: &invocation.execution,
+        verbose: invocation.verbose,
     }
+    .run(workers);
     println!(
         "holbuild finished in {:.3}s",
         started.elapsed().as_secs_f64()
     );
-    Ok(())
+    result
 }
 
 fn default_jobs() -> usize {
@@ -114,27 +132,33 @@ fn default_jobs() -> usize {
 /// Writes every planned node's input key to `HOLBUILD_DUMP_KEYS`, under the
 /// toolchain key `HOLBUILD_DUMP_KEYS_TOOLCHAIN_KEY` names if set, so tests can
 /// compare keys across machines.
-fn dump_keys_if_requested(plan: &Plan<'_>, keys: &[String]) -> Result<()> {
+fn dump_keys_if_requested(context: &TheoryKeys<'_>, keys: &[String]) -> Result<()> {
+    let plan = context.plan;
     let Some(path) = env::var_os("HOLBUILD_DUMP_KEYS") else {
         return Ok(());
     };
-    let override_keys = env::var("HOLBUILD_DUMP_KEYS_TOOLCHAIN_KEY")
+    let fixed = env::var("HOLBUILD_DUMP_KEYS_TOOLCHAIN_KEY")
         .ok()
-        .filter(|key| !key.is_empty())
-        .map(|key| plan.input_keys(&key));
-    let mut rows: Vec<(String, &String)> = plan
+        .filter(|key| !key.is_empty());
+    let override_keys = fixed.as_ref().map(|key| plan.input_keys(key));
+    let toolchain_key = match fixed {
+        Some(key) => key,
+        None => context.toolchain.to_owned(),
+    };
+    let dump_keys = override_keys.as_deref().unwrap_or(keys);
+    let mut rows: Vec<(String, String)> = plan
         .nodes
         .iter()
-        .zip(override_keys.as_deref().unwrap_or(keys))
+        .zip(dump_keys)
         .map(|(node, key)| {
-            let source = node.source;
-            (
-                format!(
-                    "{}\0{}\0{}",
-                    source.package.name, source.relative_path, source.logical
-                ),
-                key,
-            )
+            let row = if node.source.kind == Kind::TheoryScript {
+                let deps =
+                    plan.dependency_key(node, dump_keys, &toolchain_key, context.heap_runtime);
+                format!("{key}\t{deps}")
+            } else {
+                key.clone()
+            };
+            (node.source.key(), row)
         })
         .collect();
     rows.sort();

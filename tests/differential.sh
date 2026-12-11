@@ -325,6 +325,33 @@ command = "not-an-array"
 TOML
 compare invalid-generator-template
 
+theory_chain() {
+  project "$1" '[build]
+members = ["src"]
+roots = ["src/LeafScript.sml"]'
+  module src/Helper.sml Helper 'val marker = true'
+  write_action_theorem "$P" Stem "bool" stem "simp[]"
+  cat > "$P/src/LeafScript.sml" <<'SML'
+Theory Leaf
+Ancestors Stem
+Libs Helper
+
+Theorem leaf:
+  T
+Proof
+  if Helper.marker then ACCEPT_TAC StemTheory.stem else NO_TAC
+QED
+SML
+}
+theory_chain theory-chain-plain
+compare theory-chain-plain . --skip-checkpoints --skip-proof-steps
+theory_chain theory-chain-proof-ir
+compare theory-chain-proof-ir . --skip-checkpoints
+
+project theory-static-error
+write_action_theorem "$P" Fail "" fails "unknown_tactic"
+compare theory-static-error . --skip-checkpoints
+
 project command-word
 module src/A.sml A
 module src/check.sml check

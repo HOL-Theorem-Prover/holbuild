@@ -18,6 +18,21 @@ pub fn sha256_hex(data: impl AsRef<[u8]>) -> String {
     hex(&Sha256::digest(data))
 }
 
+/// SHA-256 of successive prefixes ending at the given ascending offsets.
+#[must_use]
+pub fn prefix_sha256s(data: &[u8], offsets: impl IntoIterator<Item = usize>) -> Vec<String> {
+    let mut hasher = Sha256::new();
+    let mut start = 0;
+    offsets
+        .into_iter()
+        .map(|end| {
+            hasher.update(&data[start..end]);
+            start = end;
+            hex(&hasher.clone().finalize())
+        })
+        .collect()
+}
+
 /// The file's SHA-256, in lowercase hex.
 ///
 /// # Errors

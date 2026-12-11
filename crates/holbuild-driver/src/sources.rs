@@ -31,15 +31,12 @@ impl Kind {
         }
     }
 
-    pub(crate) fn artifacts(self, label: &str, has_signature: bool) -> Result<Artifacts> {
+    pub(crate) fn artifacts(self, has_signature: bool) -> Artifacts {
         match self {
-            Self::Sml if has_signature => Ok(Artifacts::Implementation),
-            Self::Sml => Ok(Artifacts::SmlModule),
-            Self::Sig => Ok(Artifacts::Signature),
-            Self::TheoryScript => bail!(
-                "{label}: {} sources are not supported by this build yet",
-                self.name()
-            ),
+            Self::Sml if has_signature => Artifacts::Implementation,
+            Self::Sml => Artifacts::SmlModule,
+            Self::Sig => Artifacts::Signature,
+            Self::TheoryScript => Artifacts::Theory,
         }
     }
 }
@@ -49,6 +46,7 @@ pub(crate) enum Artifacts {
     SmlModule,
     Implementation,
     Signature,
+    Theory,
 }
 
 pub(crate) struct Object {
@@ -57,13 +55,16 @@ pub(crate) struct Object {
 }
 
 impl Artifacts {
+    /// The objects, given the paths or names loaded before the source.
     pub(crate) fn objects(self, mut loads: Vec<String>, source: &Path) -> Vec<Object> {
+        let extension = match self {
+            Self::Theory => return Vec::new(),
+            Self::Signature => "ui",
+            Self::SmlModule | Self::Implementation => "uo",
+        };
         loads.push(source.display().to_string());
         let mut objects = vec![Object {
-            extension: match self {
-                Self::Signature => "ui",
-                Self::SmlModule | Self::Implementation => "uo",
-            },
+            extension,
             text: kv::render(&loads),
         }];
         if matches!(self, Self::SmlModule) {
@@ -129,6 +130,13 @@ impl Source {
         self.package
             .generators
             .ensure(&self.package.root, artifacts, &self.package.name, wanted)
+    }
+
+    pub(crate) fn key(&self) -> String {
+        format!(
+            "{}\0{}\0{}",
+            self.package.name, self.relative_path, self.logical
+        )
     }
 
     pub(crate) fn label(&self) -> String {

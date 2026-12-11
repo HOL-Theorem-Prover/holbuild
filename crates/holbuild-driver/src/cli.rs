@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use clap::{Arg, ArgAction, Command, value_parser};
 
+use crate::execution_options::ExecutionOptions;
 use crate::targets::COMMANDS;
 use crate::toolchain::Kernel;
 
@@ -24,6 +25,7 @@ pub(crate) struct Invocation {
     pub(crate) cache_dir: Option<PathBuf>,
     pub(crate) verbose: bool,
     pub(crate) targets: Vec<String>,
+    pub(crate) execution: ExecutionOptions,
     /// The first word, when `build` was left out and it may be a mistyped command.
     pub(crate) first_word: Option<String>,
 }
@@ -79,7 +81,7 @@ fn command() -> Command {
 }
 
 pub(crate) fn parse() -> Result<Invocation> {
-    let matches = command().get_matches();
+    let matches = ExecutionOptions::args(command()).get_matches();
     let mut targets: Vec<String> = matches
         .get_many::<String>("args")
         .into_iter()
@@ -116,6 +118,7 @@ pub(crate) fn parse() -> Result<Invocation> {
         cache_dir: matches.get_one::<PathBuf>("cache-dir").cloned(),
         verbose: matches.get_flag("verbose"),
         targets,
+        execution: ExecutionOptions::read(&matches)?,
         first_word,
     })
 }

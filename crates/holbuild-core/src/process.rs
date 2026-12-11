@@ -4,11 +4,13 @@ use std::io::{self, Read};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::fs::{FlockOperation, flock};
+use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, setsid, waitid};
 
 /// The name this binary is re-executed under to supervise one child.
@@ -16,6 +18,7 @@ const SUPERVISOR_NAME: &str = "holbuild-supervise";
 /// Exit status when the child could not be started.
 pub const SETUP_FAILED: i32 = 125;
 const KILL_GRACE: Duration = Duration::from_millis(200);
+static LAUNCH: Mutex<()> = Mutex::new(());
 
 /// Where a supervised child's output goes.
 pub enum ChildOutput {
@@ -44,6 +47,11 @@ pub struct Finished {
     pub output: Vec<u8>,
 }
 
+pub struct TimedFinished {
+    pub result: Finished,
+    pub timed_out: bool,
+}
+
 /// Stops a supervised child's whole process group. Dropping every
 /// canceller of a running child cancels it too.
 #[derive(Clone)]
@@ -66,6 +74,17 @@ impl Supervised {
     /// # Errors
     /// Fails if this executable cannot be found or the supervisor cannot be spawned.
     pub fn spawn(spec: &ChildSpec) -> io::Result<Self> {
+        Self::spawn_with_reservation(spec, None)
+    }
+
+    /// The supervisor inherits a locked reservation until the child group exits.
+    ///
+    /// # Errors
+    /// Fails if the supervisor cannot start or the reservation cannot be inherited.
+    pub fn spawn_with_reservation(
+        spec: &ChildSpec,
+        reservation: Option<&File>,
+    ) -> io::Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
         command
             .arg0(SUPERVISOR_NAME)
@@ -75,7 +94,13 @@ impl Supervised {
         if matches!(spec.output, ChildOutput::Capture) {
             command.stdout(Stdio::piped());
         }
-        let mut supervisor = command.spawn()?;
+        let mut supervisor = {
+            let _launch = lock(&LAUNCH);
+            match reservation {
+                Some(lease) => spawn_inheriting(&mut command, lease)?,
+                None => command.spawn()?,
+            }
+        };
         let parent = supervisor.stdin.take();
         Ok(Self {
             supervisor,
@@ -98,6 +123,43 @@ impl Supervised {
         let code = exit_code(self.supervisor.wait()?);
         Ok(Finished { code, output })
     }
+
+    /// Waits until the child finishes or cancels its group at the deadline.
+    ///
+    /// # Errors
+    /// Fails if the supervisor cannot be waited for or its output cannot be read.
+    pub fn wait_until(self, deadline: Instant) -> io::Result<TimedFinished> {
+        let cancel = self.canceller();
+        let (completed, deadline_signal) = mpsc::channel();
+        thread::scope(|scope| {
+            let timer = scope.spawn(move || {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let timed_out =
+                    deadline_signal.recv_timeout(remaining) == Err(RecvTimeoutError::Timeout);
+                if timed_out {
+                    cancel.cancel();
+                }
+                timed_out
+            });
+            let result = self.wait();
+            completed.send(()).ok();
+            let timed_out = timer
+                .join()
+                .map_err(|_| io::Error::other("child deadline thread panicked"))?;
+            Ok(TimedFinished {
+                result: result?,
+                timed_out,
+            })
+        })
+    }
+}
+
+fn spawn_inheriting(command: &mut Command, lease: &File) -> io::Result<Child> {
+    let flags = fcntl_getfd(lease)?;
+    fcntl_setfd(lease, flags.difference(FdFlags::CLOEXEC))?;
+    let child = command.spawn();
+    fcntl_setfd(lease, flags)?;
+    child
 }
 
 fn supervisor_args(spec: &ChildSpec) -> Vec<OsString> {
@@ -279,4 +341,31 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use super::{Canceller, Supervised};
+
+    #[test]
+    fn deadline_cancels_the_parent_pipe() {
+        let mut supervisor = Command::new("/bin/sh")
+            .args(["-c", "read unused; exit 23"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let child = Supervised {
+            canceller: Canceller(Arc::new(Mutex::new(supervisor.stdin.take()))),
+            supervisor,
+        };
+        let finished = child
+            .wait_until(Instant::now() + Duration::from_millis(10))
+            .unwrap();
+        assert!(finished.timed_out);
+        assert_eq!(finished.result.code, 23);
+    }
 }

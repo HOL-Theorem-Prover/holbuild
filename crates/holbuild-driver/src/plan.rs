@@ -1,14 +1,15 @@
 mod inputs;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
-use holbuild_core::{ActionDep, ActionPolicy, ActionText, file_sha256};
+use holbuild_core::{ActionDep, ActionPolicy, ActionText, file_sha256, sha256_hex};
 
 use crate::analysis::{Analysis, Facts, Request};
 use crate::sources::{Artifacts, Kind, Source};
+use crate::{kv, runtime};
 
 /// Build-wide lines in every action text. The theory manifest version is
 /// bumped when that format changes, so every key changes.
@@ -29,10 +30,18 @@ pub(crate) struct Node<'a> {
     pub(crate) source: &'a Source,
     pub(crate) artifacts: Artifacts,
     pub(crate) policy: ActionPolicy,
+    pub(crate) target: bool,
     source_hash: String,
     pub(crate) extra_lines: Vec<String>,
     /// In Holmake's load order.
     pub(crate) loads: Vec<Load>,
+    dependencies: Vec<usize>,
+}
+
+impl Node<'_> {
+    pub(crate) fn dependencies(&self) -> &[usize] {
+        &self.dependencies
+    }
 }
 
 /// A planned source before the plan's nodes are numbered.
@@ -169,44 +178,133 @@ impl<'a> Plan<'a> {
 
     /// Each node's input key, under the given toolchain key.
     pub(crate) fn input_keys(&self, toolchain_key: &str) -> Vec<String> {
-        let mut keys: Vec<String> = Vec::with_capacity(self.nodes.len());
+        let mut keys = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
-            let source = node.source;
-            let deps: Vec<ActionDep> = node
-                .loads
-                .iter()
-                .map(|load| match load {
-                    Load::Theory(name) => ActionDep::HolTheory(name.clone()),
-                    Load::Library(name) => ActionDep::HolLibrary(name.clone()),
-                    Load::Node(index) => {
-                        let dep = self.nodes[*index].source;
-                        ActionDep::Source {
-                            package: dep.package.name.clone(),
-                            logical: dep.logical.clone(),
-                            key: keys[*index].clone(),
-                        }
-                    }
-                })
-                .collect();
-            let config: Vec<&str> = CONFIG
-                .into_iter()
-                .chain(node.extra_lines.iter().map(String::as_str))
-                .collect();
-            let text = ActionText {
-                toolchain: toolchain_key,
-                kind: source.kind.name(),
-                package: &source.package.name,
-                logical: &source.logical,
-                source: &source.relative_path,
-                source_sha256: &node.source_hash,
-                policy: node.policy,
-                config: &config,
-                deps: &deps,
-            };
-            keys.push(text.key());
+            let deps = self.action_deps(node, Some(&keys));
+            let config = node.config();
+            keys.push(node.action_text(toolchain_key, &config, &deps).key());
         }
         keys
     }
+
+    pub(crate) fn self_key(&self, node: &Node<'_>, toolchain_key: &str) -> String {
+        let deps = self.action_deps(node, None);
+        let config = node.config();
+        node.action_text(toolchain_key, &config, &deps).self_key()
+    }
+
+    fn action_deps(&self, node: &Node<'_>, keys: Option<&[String]>) -> Vec<ActionDep> {
+        node.loads
+            .iter()
+            .map(|load| match load {
+                Load::Theory(name) => ActionDep::HolTheory(name.clone()),
+                Load::Library(name) => ActionDep::HolLibrary(name.clone()),
+                Load::Node(index) => {
+                    let dep = self.nodes[*index].source;
+                    ActionDep::Source {
+                        package: dep.package.name.clone(),
+                        logical: dep.logical.clone(),
+                        key: keys.map_or_else(String::new, |keys| keys[*index].clone()),
+                    }
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn dependency_order(&self, node: &Node<'_>) -> Vec<usize> {
+        fn visit(
+            plan: &Plan<'_>,
+            index: usize,
+            seen: &mut BTreeSet<usize>,
+            output: &mut Vec<usize>,
+        ) {
+            if seen.insert(index) {
+                for &dep in &plan.nodes[index].dependencies {
+                    visit(plan, dep, seen, output);
+                }
+                output.push(index);
+            }
+        }
+        let mut order = Vec::new();
+        let mut seen = BTreeSet::new();
+        for &dep in &node.dependencies {
+            visit(self, dep, &mut seen, &mut order);
+        }
+        order
+    }
+
+    pub(crate) fn dependency_key(
+        &self,
+        node: &Node<'_>,
+        keys: &[String],
+        toolchain: &str,
+        heap_runtime: &str,
+    ) -> String {
+        let mut lines = vec![
+            "holbuild-dependency-context-v4".to_owned(),
+            format!("toolchain_key={toolchain}"),
+            format!("runtime={heap_runtime}"),
+        ];
+        lines.extend(
+            self.dependency_order(node)
+                .into_iter()
+                .map(|index| format!("project {} {}", self.nodes[index].source.key(), keys[index])),
+        );
+        lines.extend(self.preload_lines(node));
+        sha256_hex(kv::render(&lines))
+    }
+
+    pub(crate) fn preload_lines(&self, node: &Node<'_>) -> impl Iterator<Item = String> {
+        node.loads.iter().map(|load| match load {
+            Load::Theory(name) => format!("external_theory {name}"),
+            Load::Library(name) => format!("external_lib {name}"),
+            Load::Node(index) => format!("project_load {}", self.nodes[*index].source.label()),
+        })
+    }
+}
+
+impl Node<'_> {
+    fn config(&self) -> Vec<&str> {
+        CONFIG
+            .into_iter()
+            .chain(self.extra_lines.iter().map(String::as_str))
+            .collect()
+    }
+
+    fn action_text<'a>(
+        &'a self,
+        toolchain: &'a str,
+        config: &'a [&'a str],
+        deps: &'a [ActionDep],
+    ) -> ActionText<'a> {
+        ActionText {
+            toolchain,
+            kind: self.source.kind.name(),
+            package: &self.source.package.name,
+            logical: &self.source.logical,
+            source: &self.source.relative_path,
+            source_sha256: &self.source_hash,
+            policy: self.policy,
+            config,
+            deps,
+        }
+    }
+}
+
+pub(crate) fn heap_runtime_key() -> Result<String> {
+    let root = runtime::root();
+    let mut files = runtime::SESSION_FILES.to_vec();
+    files.extend([
+        "sml/checkpoint_save_runtime.sml",
+        "sml/ahead_load_runtime.sml",
+    ]);
+    files.sort_unstable();
+    let mut lines = vec!["holbuild-heap-runtime-v5".to_owned()];
+    for file in files {
+        let hash = file_sha256(&root.join(file))?;
+        lines.push(format!("{file} {hash}"));
+    }
+    Ok(sha256_hex(kv::render(&lines)))
 }
 
 /// `<obj>/<dir>/<name>.uo.deps`, the package's copy of a source's facts.
@@ -292,7 +390,7 @@ impl<'a, 's> Resolver<'a, 's> {
         let source = &self.sources[index];
         let artifacts = source
             .kind
-            .artifacts(&source.label(), self.signature_companion(source).is_some())?;
+            .artifacts(self.signature_companion(source).is_some());
         source.prepare()?;
         Ok((artifacts, file_sha256(&source.path)?))
     }
@@ -439,6 +537,11 @@ fn order<'a>(
                 extra_lines,
                 facts,
             } = found.remove(index).unwrap_or_else(|| unreachable!());
+            let dependencies = facts
+                .iter()
+                .flat_map(ResolvedFact::nodes)
+                .map(|id| position[&id])
+                .collect();
             let mut loads: Vec<Load> = facts
                 .into_iter()
                 .flat_map(|fact| fact.matches)
@@ -447,7 +550,7 @@ fn order<'a>(
                     Resolved::Source(source) => Load::Node(position[&source]),
                 })
                 .collect();
-            let mut seen = std::collections::BTreeSet::new();
+            let mut seen = BTreeSet::new();
             loads.retain(|load| seen.insert(load.clone()));
             loads.sort_by_cached_key(|load| load_order(sources, &sorted, load));
             Node {
@@ -456,9 +559,11 @@ fn order<'a>(
                 policy: sources[*index]
                     .rules()
                     .map_or(ActionPolicy::DEFAULT, |rule| rule.execution),
+                target: targets.contains(index),
                 source_hash,
                 extra_lines,
                 loads,
+                dependencies,
             }
         })
         .collect())
@@ -510,36 +615,38 @@ fn load_order(
         Load::Theory(name) => (0, String::new(), "sigobj".to_owned(), name.clone(), 0),
         Load::Library(name) => (0, String::new(), "sigobj".to_owned(), name.clone(), 1),
         Load::Node(at) => {
-            let source = &sources[sorted[*at]];
-            if source.package.name == "hol" {
-                return (
-                    0,
-                    String::new(),
-                    "sigobj".to_owned(),
-                    source.logical.clone(),
-                    0,
-                );
-            }
-            if let Some(dir) = &source.package.toolchain_dir {
-                return (
-                    0,
-                    String::new(),
-                    crate::project::under(dir, source.relative_dir())
-                        .to_string_lossy()
-                        .into_owned(),
-                    source.logical.clone(),
-                    0,
-                );
-            }
-            (
-                source.package.tier,
-                source.package.name.clone(),
-                source.relative_dir().to_owned(),
-                source.logical.clone(),
-                0,
-            )
+            let (tier, package, dir, name) = source_order(&sources[sorted[*at]]);
+            (tier, package, dir, name, 0)
         }
     }
+}
+
+/// Where Holmake puts a project source among a node's loads.
+pub(crate) fn source_order(source: &Source) -> (usize, String, String, String) {
+    if source.package.name == "hol" {
+        return (
+            0,
+            String::new(),
+            "sigobj".to_owned(),
+            source.logical.clone(),
+        );
+    }
+    if let Some(dir) = &source.package.toolchain_dir {
+        return (
+            0,
+            String::new(),
+            crate::project::under(dir, source.relative_dir())
+                .to_string_lossy()
+                .into_owned(),
+            source.logical.clone(),
+        );
+    }
+    (
+        source.package.tier,
+        source.package.name.clone(),
+        source.relative_dir().to_owned(),
+        source.logical.clone(),
+    )
 }
 
 fn report_graph(sources: &[Source], found: &BTreeMap<usize, Found>) -> Result<()> {

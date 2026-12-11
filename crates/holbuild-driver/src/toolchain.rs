@@ -24,7 +24,7 @@ use crate::runtime;
 const TOOLCHAIN_FORMAT: &str = "holbuild-hol-toolchain-v2";
 const ANALYSER_FORMAT: &str = "holbuild-hol-analyser-v2";
 const ANALYSER_PROTOCOL: &str = "1";
-const ANALYSER_SOURCES: [&str; 20] = [
+pub(crate) const ANALYSER_SOURCES: [&str; 20] = [
     "../sha256.sml",
     "../bounded_output.sml",
     "../spawn.sml",
