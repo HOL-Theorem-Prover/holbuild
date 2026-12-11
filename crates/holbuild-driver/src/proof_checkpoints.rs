@@ -10,7 +10,6 @@ use crate::files::remove_if_present;
 use crate::kv;
 use crate::proof_analysis::{Proof, Termination};
 use crate::runtime::{self, SESSION_FILES};
-use crate::saved_state::resume_parent;
 use crate::sources::Source;
 use crate::toolchain::ANALYSER_SOURCES;
 
@@ -95,21 +94,18 @@ impl Checkpoint {
         {
             return None;
         }
-        let steps = kv::find(&text, "step_count")?.parse().ok()?;
+        let count = kv::find(&text, "step_count")?;
+        if !count.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let steps = count.parse().ok()?;
         (steps == 0 || kv::find(&text, "prefix_signature").is_some()).then_some(steps)
     }
 
-    pub(crate) fn parent(&self) -> Option<PathBuf> {
-        resume_parent(&self.path).ok().flatten().map(|parent| {
-            if parent.is_absolute() {
-                parent
-            } else {
-                self.path.parent().unwrap_or(Path::new(".")).join(parent)
-            }
-        })
-    }
-
     pub(crate) fn usable_marker(&self) -> bool {
+        if !self.path.is_file() {
+            return false;
+        }
         let Ok(found) = fs::read_to_string(self.path.with_added_extension("ok")) else {
             return false;
         };

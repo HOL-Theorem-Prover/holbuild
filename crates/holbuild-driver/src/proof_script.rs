@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -267,12 +266,7 @@ impl<'a> ProofScript<'a> {
             )
     }
 
-    pub(crate) fn failed_replays<'b>(
-        &'b self,
-        base: &Path,
-        deps: Option<&Path>,
-        contexts: &[ContextReplay<'b>],
-    ) -> Vec<FailedReplay<'b>> {
+    pub(crate) fn failed_replays(&self) -> Vec<FailedReplay<'_>> {
         let proofs = self
             .analysis
             .proofs
@@ -302,20 +296,6 @@ impl<'a> ProofScript<'a> {
             })
             .collect();
         replays.sort_unstable_by_key(FailedReplay::boundary);
-        let mut parents: BTreeSet<&Path> = contexts.iter().map(|context| context.path).collect();
-        parents.extend(std::iter::once(base).chain(deps));
-        replays.retain(|replay| {
-            if replay
-                .checkpoint
-                .parent()
-                .is_some_and(|parent| parents.contains(parent.as_path()))
-            {
-                parents.insert(replay.checkpoint.path.as_path());
-                true
-            } else {
-                false
-            }
-        });
         replays
     }
 

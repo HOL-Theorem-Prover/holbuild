@@ -15,6 +15,7 @@ use holbuild_core::{ActionDep, ActionPolicy, ActionText, file_sha256, sha256_hex
 use crate::analysis::{Analysis, Facts, Request};
 use crate::sources::{Artifacts, Kind, Source};
 use crate::{kv, runtime};
+use std::ops::Range;
 
 /// Build-wide lines in every action text. The theory manifest version is
 /// bumped when that format changes, so every key changes.
@@ -39,6 +40,7 @@ pub(crate) struct Node<'a> {
     pub(crate) target: bool,
     source_hash: String,
     pub(crate) extra_lines: Vec<String>,
+    input_lines: Range<usize>,
     pub(crate) staged_inputs: Vec<StagedInput>,
     pub(crate) extra_inputs_key: Option<String>,
     pub(crate) extra_outputs: Vec<String>,
@@ -161,14 +163,26 @@ impl<'a> DraftPlan<'a> {
 
     pub(crate) fn finish_recorded(self, mut record: Option<&mut PlanRecord>) -> Result<Plan<'a>> {
         report_graph(self.sources, &self.found)?;
+        let mut declarations = inputs::Declarations::new(self.sources);
         for (&index, node) in &self.found {
-            inputs::prepare(&self.sources[index], &node.declarations, |observed| {
-                record
-                    .as_deref_mut()
-                    .map_or(Ok(()), |session| session.observe_generator(observed))
-            })?;
+            inputs::prepare(
+                &self.sources[index],
+                &node.declarations,
+                &mut declarations,
+                |observed| {
+                    record
+                        .as_deref_mut()
+                        .map_or(Ok(()), |session| session.observe_generator(observed))
+                },
+            )?;
         }
-        let nodes = order(self.sources, &self.targets, self.found, record)?;
+        let nodes = order(
+            self.sources,
+            &self.targets,
+            self.found,
+            declarations,
+            record,
+        )?;
         crate::extra_outputs::validate_owners(&nodes)?;
         Ok(Plan { nodes })
     }
@@ -246,7 +260,15 @@ impl<'a> Plan<'a> {
 
     pub(crate) fn self_key(&self, node: &Node<'_>, toolchain_key: &str) -> String {
         let deps = self.action_deps(node, None);
-        let config = node.config();
+        let mut config = node.config();
+        let input_key = node
+            .extra_inputs_key
+            .as_ref()
+            .map(|key| format!("extra_inputs={key}"));
+        if let Some(line) = input_key.as_deref() {
+            let range = &node.input_lines;
+            config.splice(CONFIG.len() + range.start..CONFIG.len() + range.end, [line]);
+        }
         node.action_text(toolchain_key, &config, &deps).self_key()
     }
 
@@ -695,6 +717,7 @@ fn order<'a>(
     sources: &'a [Source],
     targets: &[usize],
     mut found: BTreeMap<usize, Found>,
+    mut declarations_index: inputs::Declarations<'a>,
     mut record: Option<&mut PlanRecord>,
 ) -> Result<Vec<Node<'a>>> {
     let mut sorted = Vec::with_capacity(found.len());
@@ -735,7 +758,12 @@ fn order<'a>(
                 .map(|id| position[&id])
                 .collect();
             let loads = node_loads(sources, &sorted, &position, &facts);
-            let inputs = inputs::collect(&sources[*index], &declarations, record.as_deref_mut())?;
+            let inputs = inputs::collect(
+                &sources[*index],
+                &declarations,
+                &mut declarations_index,
+                record.as_deref_mut(),
+            )?;
             let node = Node {
                 source: &sources[*index],
                 source_index: *index,
@@ -746,6 +774,7 @@ fn order<'a>(
                 target: targets.contains(index),
                 source_hash,
                 extra_lines: inputs.lines,
+                input_lines: inputs.input_lines,
                 staged_inputs: inputs.staged,
                 extra_inputs_key: inputs.key,
                 extra_outputs: inputs.extra_outputs,

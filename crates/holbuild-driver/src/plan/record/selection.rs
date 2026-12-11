@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Result, bail};
+use holbuild_core::file_sha256;
 
 use super::catalog::Catalog;
 use super::format::Record;
@@ -62,12 +63,17 @@ fn inspect(
         return Ok(None);
     }
     for path in &record.generator_files {
-        if record
-            .files
-            .get(path)
-            .is_none_or(|file| Stamp::read(path).ok() != Some(file.stamp))
-        {
+        let Some(file) = record.files.get(path) else {
             bail!("a generator's file changed: {}", path.display());
+        };
+        let stamp =
+            Stamp::read(path).map_err(|_| anyhow::anyhow!("file vanished: {}", path.display()))?;
+        if file.racy || stamp != file.stamp {
+            let hash =
+                file_sha256(path).map_err(|_| anyhow::anyhow!("cannot read {}", path.display()))?;
+            if hash != file.hash {
+                bail!("a generator's file changed: {}", path.display());
+            }
         }
     }
     if path == storage.own() && targets != record.roots {

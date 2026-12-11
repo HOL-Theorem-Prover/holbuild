@@ -375,6 +375,7 @@ impl Project {
             tier: 1,
             is_project_root: true,
             toolchain_dir: None,
+            extra_outputs: None,
         });
         sources::discover(&self.sources, &package)
     }

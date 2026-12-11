@@ -417,6 +417,33 @@ compare theory-chain-plain . --skip-checkpoints --skip-proof-steps
 theory_chain theory-chain-proof-ir
 compare theory-chain-proof-ir . --skip-checkpoints
 
+project overlay-input-dep
+overlay_repo="$P"
+write_action_theorem "$P" Writer "" writer "simp[]"
+cat >> "$P/src/WriterScript.sml" <<'SML'
+fun holbuild_extra_outputs (_ : string list) = ()
+val _ = holbuild_extra_outputs ["generated/value.txt", "Generated.sml"]
+fun write path text =
+  let val out = TextIO.openOut path in TextIO.output (out, text); TextIO.closeOut out end
+val _ = write "generated/value.txt" "generated input"
+val _ = write "Generated.sml" "structure Generated = struct end"
+SML
+write_action_theorem "$P" Reader "" reader "simp[]"
+cat >> "$P/src/ReaderScript.sml" <<'SML'
+fun holbuild_extra_deps (_ : string list) = ()
+val _ = holbuild_extra_deps ["generated"]
+val _ = let val input = TextIO.openIn "generated/value.txt"
+            val text = TextIO.inputAll input before TextIO.closeIn input
+        in if text = "generated input" then () else raise Fail text end
+SML
+printf '\n[actions.ReaderTheory]\ndeps = ["WriterTheory"]\n' >> "$P/holproject.toml"
+overlay_rev=$(init_git_repo "$overlay_repo")
+project theory-dependency-input-overlay
+printf '\n[dependencies.overlay-input-dep]\ngit = "%s"\nrev = "%s"\n' \
+  "$overlay_repo" "$overlay_rev" >> "$P/holproject.toml"
+write_action_theorem "$P" Overlay "Reader" overlay "ACCEPT_TAC ReaderTheory.reader"
+compare theory-dependency-input-overlay . --skip-checkpoints OverlayTheory
+
 # Both runs use the same source and per-side cache. Each starts without outputs.
 project theory-cache
 write_action_theorem "$P" Cached "" cached "ACCEPT_TAC TRUTH"

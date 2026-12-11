@@ -321,13 +321,8 @@ impl<'a> Theory<'a> {
                 run.checkpoint.remove_descendants()?;
             }
         }
-        if !run.saves && !run.checkpoint.replayable(&run.base_state) {
-            return Ok(None);
-        }
         loop {
-            let deps = run
-                .checkpoint
-                .marked()
+            let deps = (run.checkpoint.marked() && run.checkpoint.replayable(&run.base_state))
                 .then_some(run.checkpoint.path.as_path());
             let Some((path, status)) = self.try_replay(run, script, deps, policy)? else {
                 break;
@@ -373,7 +368,7 @@ impl<'a> Theory<'a> {
             let contexts = deps.map_or_else(Vec::new, |_| script.context_replays());
             let context = contexts.last();
             let failed = script
-                .failed_replays(&run.base_state, deps, &contexts)
+                .failed_replays()
                 .into_iter()
                 .next_back()
                 .filter(|failed| {
@@ -450,6 +445,7 @@ impl<'a> Theory<'a> {
         for input in &self.node.staged_inputs {
             copy_atomic(&input.from, &self.stage_root.join(&input.relative))?;
         }
+        copy_atomic(&source.path, &self.stage.join(basename.as_ref()))?;
         for output in &self.node.extra_outputs {
             let path = self.stage.join(output);
             fs::create_dir_all(path.parent().unwrap_or(&self.stage))?;

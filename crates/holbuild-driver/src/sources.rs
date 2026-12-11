@@ -95,6 +95,7 @@ pub(crate) struct Package {
     pub(crate) tier: usize,
     pub(crate) is_project_root: bool,
     pub(crate) toolchain_dir: Option<PathBuf>,
+    pub(crate) extra_outputs: Option<OutputRoot>,
 }
 
 /// One source file of a package.

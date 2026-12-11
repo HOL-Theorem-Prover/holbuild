@@ -261,7 +261,7 @@ pub(crate) fn build_and_inspect(
         dry_run,
     };
     let work = run.build(&graph, &targets, summary, inspect)?;
-    if !dry_run {
+    if !dry_run && !invocation.flag("no-checkpoint-saves") {
         cache_gc::automatic(&project, lock, &cache_root, work);
     }
     Ok(())
@@ -298,7 +298,9 @@ impl LocalExecution<'_> {
         inspect: impl FnOnce(&Project, &Plan<'_>, &Toolchain) -> Result<()>,
     ) -> Result<u64> {
         let discover = || {
-            let sources = graph.sources(self.toolchain)?;
+            let sources = timing::detail("build.inventory.construct", || {
+                graph.sources(self.toolchain)
+            })?;
             let targets = graph
                 .targets(&sources, request.requested, request.first_word)
                 .inspect_err(|_| PlanRecord::target_error(self.options.mode))?;

@@ -228,7 +228,9 @@ impl ProofPosition {
             start: start.parse()?,
             boundary: boundary.parse()?,
             tactic: tactic.start.parse()?..tactic.end.parse()?,
-            local: local.parse()?,
+            local: local
+                .parse()
+                .map_err(|_| anyhow::anyhow!("bad analyser in_local: {local}"))?,
             tactic_text: text.to_owned(),
         })
     }
@@ -254,7 +256,7 @@ fn proof_attrs(encoded: &str) -> Result<Vec<ProofAttribute>> {
 mod tests {
     use crate::analysis::split;
 
-    use super::{Proof, ProofPosition, proof_attrs};
+    use super::{Proof, ProofPosition, Termination, proof_attrs};
 
     #[test]
     fn attributes_round_trip_in_order_through_both_protocol_layers() {
@@ -269,6 +271,24 @@ mod tests {
         assert_eq!(attrs[1].arguments, [] as [String; 0]);
         assert_eq!(attrs[2].name, "custom");
         assert_eq!(attrs[2].arguments, ["", value]);
+    }
+
+    #[test]
+    fn recovered_boundaries_preserve_empty_tactics_and_require_boolean_scope() {
+        let text = "theorem marker marker 29 64 64 64 64 attrs prefix false ";
+        let boundary = Proof::parse(&split(text)).unwrap().unwrap();
+        assert_eq!(boundary.position.tactic_text, "");
+        let bad = text.replace(" false ", " truex ");
+        let error = Proof::parse(&split(&bad))
+            .err()
+            .expect("invalid theorem scope");
+        assert_eq!(error.to_string(), "bad analyser in_local: truex");
+        let bad_termination =
+            r"marker marker 1 64 64 5 20 30 50 marker\sn\s=\sn truex simp\s[] marker_ind ";
+        let error = Termination::parse(&split(bad_termination))
+            .err()
+            .expect("invalid termination scope");
+        assert_eq!(error.to_string(), "bad analyser in_local: truex");
     }
 
     #[test]

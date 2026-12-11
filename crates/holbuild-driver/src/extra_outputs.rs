@@ -62,7 +62,15 @@ pub(crate) fn validate_owners(nodes: &[Node<'_>]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn declaration_problem(declaration: &str) -> Option<&'static str> {
+pub(crate) fn declarations(source: &Source) -> impl Iterator<Item = PathBuf> {
+    fs::read_to_string(&source.path)
+        .into_iter()
+        .flat_map(|text| crate::source_directives::extra_outputs(&text))
+        .filter(|path| declaration_problem(path).is_none())
+        .map(|path| under(Path::new(source.relative_dir()), &path))
+}
+
+fn declaration_problem(declaration: &str) -> Option<&'static str> {
     let components = declaration.split(['/', '\\']);
     if declaration.is_empty() {
         Some("contains an empty path")

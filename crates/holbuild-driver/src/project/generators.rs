@@ -157,6 +157,28 @@ impl Generators {
         self.owners.keys().map(String::as_str)
     }
 
+    pub(crate) fn settled(
+        &self,
+        root: &Path,
+        artifacts: &Path,
+        package: &str,
+    ) -> SettledGenerators {
+        let mut results = BTreeMap::new();
+        let mut settled = SettledGenerators::default();
+        for generator in self.order.iter().map(|&index| &self.entries[index]) {
+            let record = generator.receipt(artifacts, package);
+            if let Some(result) = generator.settled_result(root, package, &record, &results) {
+                results.insert(generator.name.as_str(), result);
+                settled.files.extend(generator.files(root, record));
+            } else {
+                settled
+                    .unsettled
+                    .extend(generator.outputs.iter().map(|path| under(root, path)));
+            }
+        }
+        settled
+    }
+
     pub(crate) fn ensure(
         &self,
         root: &Path,
@@ -205,7 +227,12 @@ impl Generators {
 pub(crate) struct GeneratorUse {
     pub(crate) ran: bool,
     pub(crate) files: Vec<PathBuf>,
-    pub(crate) outputs: Vec<PathBuf>,
+}
+
+#[derive(Default)]
+pub(crate) struct SettledGenerators {
+    pub(crate) files: Vec<PathBuf>,
+    pub(crate) unsettled: Vec<PathBuf>,
 }
 
 impl Declaration {
@@ -394,35 +421,60 @@ impl Generator {
         diagnostics: GeneratorDiagnostics,
         observed: &mut GeneratorUse,
     ) -> Result<String> {
-        let stem = artifacts
-            .join("generate")
-            .join(sha256_hex(format!("{package}:{}", self.name)));
-        let record = stem.with_extension("key");
-        observed
-            .files
-            .extend(self.inputs.iter().map(|path| under(root, path)));
-        observed
-            .files
-            .extend(self.outputs.iter().map(|path| under(root, path)));
-        observed.files.push(record.clone());
-        observed
-            .outputs
-            .extend(self.outputs.iter().map(|path| under(root, path)));
-        if let Ok(text) = fs::read_to_string(&record)
-            && self.result_text(root, key).is_ok_and(|current| {
-                current
-                    .lines()
-                    .all(|line| text.lines().any(|entry| entry == line))
-            })
-        {
-            return Ok(sha256_hex(text));
+        let record = self.receipt(artifacts, package);
+        observed.files.extend(self.files(root, record.clone()));
+        if let Some(result) = self.current_result(root, &record, key) {
+            return Ok(result);
         }
-        let log = stem.with_extension("log");
+        let log = record.with_extension("log");
         self.run(root, &log, diagnostics)?;
         observed.ran = true;
         let text = self.result_text(root, key)?;
         write_atomic(&record, &text)?;
         Ok(sha256_hex(text))
+    }
+
+    fn receipt(&self, artifacts: &Path, package: &str) -> PathBuf {
+        artifacts.join("generate").join(format!(
+            "{}.key",
+            sha256_hex(format!("{package}:{}", self.name))
+        ))
+    }
+
+    fn files<'a>(&'a self, root: &'a Path, record: PathBuf) -> impl Iterator<Item = PathBuf> + 'a {
+        self.inputs
+            .iter()
+            .chain(&self.outputs)
+            .map(|path| under(root, path))
+            .chain([record])
+    }
+
+    fn settled_result(
+        &self,
+        root: &Path,
+        package: &str,
+        record: &Path,
+        results: &BTreeMap<&str, String>,
+    ) -> Option<String> {
+        if self
+            .deps
+            .iter()
+            .any(|dep| !results.contains_key(dep.as_str()))
+        {
+            return None;
+        }
+        self.key(root, package, results)
+            .ok()
+            .and_then(|key| self.current_result(root, record, &key))
+    }
+
+    fn current_result(&self, root: &Path, record: &Path, key: &str) -> Option<String> {
+        let text = fs::read_to_string(record).ok()?;
+        let current = self.result_text(root, key).ok()?;
+        current
+            .lines()
+            .all(|line| text.lines().any(|entry| entry == line))
+            .then(|| sha256_hex(text))
     }
 
     fn run(&self, root: &Path, log: &Path, diagnostics: GeneratorDiagnostics) -> Result<()> {

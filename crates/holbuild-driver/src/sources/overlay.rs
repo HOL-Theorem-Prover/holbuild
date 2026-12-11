@@ -6,10 +6,9 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use super::{Filter, Kind, Package, Source, SourceSelection};
-use crate::extra_outputs::{clear_package, declaration_problem};
+use crate::extra_outputs::{clear_package, declarations};
 use crate::files::{remove_tree, write_atomic};
 use crate::project::under;
-use crate::source_directives;
 
 pub(crate) struct OutputRoot {
     root: PathBuf,
@@ -24,11 +23,15 @@ impl OutputRoot {
         }
     }
 
-    fn marker(&self) -> PathBuf {
+    pub(crate) fn path(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn marker(&self) -> PathBuf {
         self.root.with_added_extension("source")
     }
 
-    fn current(&self) -> bool {
+    pub(crate) fn current(&self) -> bool {
         self.root.is_dir()
             && fs::read_to_string(self.marker()).is_ok_and(|text| text == self.identity)
     }
@@ -129,15 +132,11 @@ fn theory_declarations<'a>(
                     .iter()
                     .any(|name| Path::new(name).starts_with(source.relative_dir()))
         })
-        .filter_map(|source| {
-            let text = fs::read_to_string(&source.path).ok()?;
-            let dir = Path::new(source.relative_dir());
-            let outputs = source_directives::extra_outputs(&text)
-                .into_iter()
-                .filter(|path| declaration_problem(path).is_none())
-                .map(|path| under(dir, &path).to_string_lossy().into_owned())
+        .map(|source| {
+            let outputs = declarations(source)
+                .map(|path| path.to_string_lossy().into_owned())
                 .collect();
-            Some((source.relative_path.as_str(), outputs))
+            (source.relative_path.as_str(), outputs)
         })
         .collect()
 }

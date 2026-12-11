@@ -40,7 +40,6 @@ pub(crate) struct Session {
     dependencies_changed: bool,
     generator_ran: bool,
     generator_files: BTreeSet<PathBuf>,
-    generator_outputs: BTreeSet<PathBuf>,
     stale_owner: Option<String>,
     start_ns: i128,
     nodes: BTreeMap<usize, NodeEntry>,
@@ -94,7 +93,6 @@ impl Session {
             dependencies_changed: false,
             generator_ran: false,
             generator_files: BTreeSet::new(),
-            generator_outputs: BTreeSet::new(),
             stale_owner: None,
             start_ns: settings.start_ns,
             nodes: BTreeMap::new(),
@@ -112,7 +110,6 @@ impl Session {
                 self.hash(&path)?;
                 self.generator_files.insert(path);
             }
-            self.generator_outputs.extend(generator.outputs);
         }
         Ok(())
     }
@@ -370,17 +367,7 @@ impl Session {
             if let Some(gate) = std::env::var_os("HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE") {
                 std::fs::read(gate)?;
             }
-            if std::env::var_os("HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE").is_some()
-                && self.generator_files.iter().any(|path| {
-                    Stamp::read(path).ok() != self.files.observed.get(path).map(|file| file.stamp)
-                })
-                && let Some(output) = self.generator_outputs.first()
-            {
-                anyhow::bail!(
-                    "the plan read the output of a generator that would run: {}",
-                    output.display()
-                );
-            }
+            self.verify_generators(settings.sources)?;
             for path in generated_sources(plan) {
                 self.hash(&path)?;
             }
@@ -419,6 +406,37 @@ impl Session {
         if verbose && let Err(error) = result {
             eprintln!("holbuild: plan: plan record not written: {error:#}");
         }
+    }
+
+    fn verify_generators(&mut self, sources: &[Source]) -> Result<()> {
+        let mut packages = BTreeSet::new();
+        for source in sources {
+            let package = &source.package;
+            if !packages.insert(&package.name) {
+                continue;
+            }
+            let artifacts = package.obj_dir.parent().unwrap_or(&package.obj_dir);
+            let settled = package
+                .generators
+                .settled(&package.root, artifacts, &package.name);
+            if let Some(output) = settled
+                .unsettled
+                .iter()
+                .find(|path| self.files.observed.contains_key(*path))
+            {
+                anyhow::bail!(
+                    "the plan read the output of a generator that would run: {}",
+                    output.display()
+                );
+            }
+            for file in settled.files {
+                if !self.files.observed.contains_key(&file) {
+                    self.hash(&file)?;
+                }
+                self.generator_files.insert(file);
+            }
+        }
+        Ok(())
     }
 }
 
