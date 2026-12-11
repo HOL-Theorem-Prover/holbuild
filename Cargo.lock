@@ -444,6 +444,7 @@ dependencies = [
  "holbuild-core",
  "indexmap",
  "memchr",
+ "nix",
  "notify",
  "rustix",
  "serde",

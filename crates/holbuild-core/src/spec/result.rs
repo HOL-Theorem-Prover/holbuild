@@ -417,11 +417,32 @@ impl ActionResult {
 }
 
 fn write_phases(out: &mut fmt::Formatter<'_>, phases: &BTreeMap<String, u64>) -> fmt::Result {
+    const HYDRATE: &[&str] = &[
+        "hydrate",
+        "hydclaim",
+        "hydsetup",
+        "hydprune",
+        "hydprunen",
+        "hydfiles",
+        "hyddeps",
+        "hydcheck",
+        "hydinst",
+        "hydinstn",
+        "hydstale",
+        "hydmisfit",
+        "hydsave",
+        "hydstatn",
+        "hydlightn",
+    ];
     if !phases.is_empty() {
-        let values: Vec<_> = phases
+        let ordered = HYDRATE
             .iter()
-            .map(|(name, time)| format!("{name}:{time}"))
-            .collect();
+            .filter_map(|&name| phases.get(name).map(|time| format!("{name}:{time}")));
+        let remaining = phases
+            .iter()
+            .filter(|(name, _)| !HYDRATE.contains(&name.as_str()))
+            .map(|(name, time)| format!("{name}:{time}"));
+        let values: Vec<_> = ordered.chain(remaining).collect();
         writeln!(out, "phase-ms={}", values.join(","))?;
     }
     Ok(())

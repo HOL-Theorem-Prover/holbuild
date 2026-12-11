@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Result, bail};
 use holbuild_core::{RecordLock, file_sha256, sha256_hex};
 
-use super::{Entry, Kernel, TheoryToolchain, clean_status, source_manifest};
+use super::{Entry, Kernel, TheoryToolchain, clean_status, hardened_git, source_manifest};
 use crate::files::{remove_obsolete_lock_dir, test_signal, write_atomic};
 use crate::kv;
 use crate::project::{GitDependency, display_git, offline, require_online};
@@ -110,7 +110,11 @@ impl Entry {
     }
 
     fn bootstrap(&self, hol: &GitDependency, jobs: Option<usize>) -> Result<TheoryToolchain> {
-        self.checkout(hol)?;
+        if self.environment.is_some() {
+            self.checkout_worker(hol)?;
+        } else {
+            self.checkout(hol)?;
+        }
         let mut sources = BTreeMap::new();
         hash_sources(&self.holdir, Path::new(""), &mut sources)?;
         let mut source_material = String::new();
@@ -118,16 +122,16 @@ impl Entry {
             writeln!(source_material, "{}\t{hash}", path.display())?;
         }
         let hol_source = sha256_hex(source_material);
-        self.run(
-            &self.poly.command,
-            ["--script", "tools/smart-configure.sml"]
-                .map(OsString::from)
-                .to_vec(),
-            &self.holdir,
-            Vec::new(),
-            None,
-        )?;
-        self.compile(jobs)?;
+        let git_dir = self.holdir.join(".git");
+        let git_aside = self.dir.join(".git-bootstrap");
+        if self.environment.is_some() {
+            fs::rename(&git_dir, &git_aside)?;
+        }
+        self.configure_and_compile(jobs)?;
+        if self.environment.is_some() {
+            crate::exec_action::remove_worker_tree(&git_dir)?;
+            fs::rename(git_aside, git_dir)?;
+        }
         source_manifest::generate(self)?;
         let status = clean_status(&self.holdir)?;
         if !status.is_empty() {
@@ -155,7 +159,16 @@ impl Entry {
         Ok(TheoryToolchain { key, hol_source })
     }
 
-    fn compile(&self, jobs: Option<usize>) -> Result<()> {
+    fn configure_and_compile(&self, jobs: Option<usize>) -> Result<()> {
+        self.run(
+            &self.poly.command,
+            ["--script", "tools/smart-configure.sml"]
+                .map(OsString::from)
+                .to_vec(),
+            &self.holdir,
+            Vec::new(),
+            None,
+        )?;
         let mut args = Vec::new();
         if let Some(jobs) = jobs {
             args.extend(["-j".into(), jobs.to_string().into()]);
@@ -185,6 +198,83 @@ impl Entry {
                 self.holdir.display()
             );
         }
+        Ok(())
+    }
+
+    fn checkout_worker(&self, hol: &GitDependency) -> Result<()> {
+        let display = display_git(&hol.git);
+        let git = |cwd: &Path| {
+            let mut command = hardened_git(Path::new("/nonexistent"), "https:file");
+            command.current_dir(cwd);
+            command
+        };
+        let checked = |output: std::process::Output| {
+            if output.status.success() {
+                return Ok(output.stdout);
+            }
+            if display != hol.git {
+                bail!("could not fetch HOL {} from {display}", hol.rev);
+            }
+            bail!(
+                "could not fetch HOL {} from {display}:\n{}",
+                hol.rev,
+                String::from_utf8_lossy(&output.stderr)
+            )
+        };
+        checked(
+            git(&self.dir)
+                .args([
+                    "clone",
+                    "--quiet",
+                    "--no-checkout",
+                    "--no-hardlinks",
+                    "--no-recurse-submodules",
+                    "--",
+                    &hol.git,
+                ])
+                .arg(&self.holdir)
+                .output()?,
+        )?;
+        let git = || git(&self.holdir);
+        let commit = format!("{}^{{commit}}", hol.rev);
+        if !git()
+            .args(["cat-file", "-e", &commit])
+            .output()?
+            .status
+            .success()
+        {
+            checked(
+                git()
+                    .args([
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        "--no-recurse-submodules",
+                        "--",
+                        "origin",
+                        &hol.rev,
+                    ])
+                    .output()?,
+            )?;
+        }
+        checked(
+            git()
+                .args(["checkout", "--quiet", "--detach", &hol.rev])
+                .output()?,
+        )?;
+        let head = checked(
+            git()
+                .args(["rev-parse", "--verify", "HEAD^{commit}"])
+                .output()?,
+        )?;
+        if String::from_utf8_lossy(&head).trim() != hol.rev {
+            bail!(
+                "HOL checkout is not commit {}: {}",
+                hol.rev,
+                self.holdir.display()
+            );
+        }
+        checked(git().args(["update-index", "-q", "--refresh"]).output()?)?;
         Ok(())
     }
 

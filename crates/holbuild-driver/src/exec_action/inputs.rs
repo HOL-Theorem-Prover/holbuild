@@ -1,6 +1,9 @@
+mod dependencies;
 mod light;
+mod phases;
 
 pub(super) use self::light::LightInputs;
+pub(super) use self::phases::HydratePhases;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -22,11 +25,10 @@ use crate::outputs::hol_objs_copy;
 use crate::outputs::resolve_generated_loads;
 use crate::plan::LoadOrder;
 use crate::remote::CacheClient;
-use crate::theory_cache::{TheoryCache, TheoryFiles, TheoryPolicy};
 
-use super::path::{hex_digest, safe_relative};
+use super::path::hex_digest;
 use super::resident::Resident;
-use super::{missing, missing_theory, reject};
+use super::{missing, reject};
 
 pub(super) struct WorkerFiles<'a> {
     pub(super) root: &'a Path,
@@ -138,19 +140,19 @@ impl<'a> WorkerFiles<'a> {
     }
 
     pub(super) fn stage_theory_inputs(
-        &self,
         stage: &Path,
+        package_root: &Path,
         source: &SpecFile,
         lines: &[&SpecDirective],
         extra: &[&str],
     ) -> Result<()> {
         for line in lines {
             if let SpecDirective::File(SpecFileRole::Input, file) = line {
-                self.install_file(file, &stage.join(&file.path))?;
+                copy_atomic(&package_root.join(&file.path), &stage.join(&file.path))?;
             }
         }
         let dir = Path::new(&source.path).parent().unwrap_or(Path::new(""));
-        self.install_file(source, &stage.join(&source.path))?;
+        copy_atomic(&package_root.join(&source.path), &stage.join(&source.path))?;
         for extra in extra {
             let path = stage.join(dir).join(extra);
             fs::create_dir_all(path.parent().expect("extra output has a parent"))?;
@@ -158,91 +160,59 @@ impl<'a> WorkerFiles<'a> {
         Ok(())
     }
 
-    pub(super) fn prepare_theory(
+    pub(super) fn hydrate_files(
         &self,
-        source: PathBuf,
-        dependencies: &[&SpecTheory],
+        package_root: &Path,
         directives: &[&SpecDirective],
     ) -> Result<()> {
-        let mut wanted = BTreeSet::from([source]);
-        wanted.extend(dependencies.iter().map(|dep| self.stem(dep)));
-        wanted.extend(directives.iter().filter_map(|line| match line {
-            SpecDirective::File(SpecFileRole::Library, file) => Some(self.root.join(&file.path)),
-            SpecDirective::Library { stem, object, .. } => {
-                Some(self.library_manifest(stem, *object))
+        for line in directives {
+            if let SpecDirective::File(SpecFileRole::Input, file) = line {
+                self.install_file(file, &package_root.join(&file.path))?;
             }
-            _ => None,
-        }));
-        self.resident
-            .lock()
-            .expect("action resident")
-            .prepare(&wanted)?;
-        Ok(())
+        }
+        self.library_inputs(directives)
     }
 
-    pub(super) fn restore_dependencies(
+    pub(super) fn package_root(&self, package: &str) -> PathBuf {
+        self.root.join(".holbuild/action-src").join(package)
+    }
+
+    pub(super) fn prepare_theory(
         &self,
-        cache: &TheoryCache<'_>,
+        package_root: &Path,
+        source: &SpecFile,
         dependencies: &[&SpecTheory],
         directives: &[&SpecDirective],
-    ) -> Result<u64> {
-        let policy = TheoryPolicy {
-            timeout: None,
-            allow_timeout_discrepancy: true,
-            require_trace: false,
-            required: true,
-        };
-        let mut installed = 0;
-        for dep in dependencies {
-            let stem = self.stem(dep);
-            let manifest = self.local.action(&dep.key).join("manifest");
-            if self.resident.lock().expect("action resident").keep_theory(
-                &stem,
-                &dep.target,
-                &dep.key,
-                &manifest,
-            )? {
-                continue;
-            }
+        phases: &HydratePhases,
+    ) -> Result<()> {
+        let wanted = phases.measure("hydclaim", || {
+            let mut wanted = BTreeSet::from([package_root.join(&source.path)]);
+            wanted.extend(dependencies.iter().map(|dep| self.stem(dep)));
+            wanted.extend(directives.iter().filter_map(|line| match line {
+                SpecDirective::File(SpecFileRole::Input, file) => {
+                    Some(package_root.join(&file.path))
+                }
+                SpecDirective::File(SpecFileRole::Library, file) => {
+                    Some(self.root.join(&file.path))
+                }
+                SpecDirective::Library { stem, object, .. } => {
+                    Some(self.library_manifest(stem, *object))
+                }
+                _ => None,
+            }));
+            wanted
+        });
+        let resident = self.resident.lock().expect("action resident");
+        phases.measure("hydsetup", || resident.discard_record())?;
+        drop(resident);
+        let pruned = phases.measure("hydprune", || {
             self.resident
                 .lock()
                 .expect("action resident")
-                .forget(&stem)?;
-            let sig = stem.with_added_extension("sig");
-            let sml = stem.with_added_extension("sml");
-            let files = TheoryFiles {
-                sig: &sig,
-                sml: &sml,
-                dat: &stem.with_added_extension("dat"),
-                trace: &stem.with_added_extension("tr.gz"),
-                extra: None,
-            };
-            let entry = cache
-                .restore_entry(&dep.key, &dep.target, &policy, &files, |_| Ok(()))?
-                .ok_or_else(|| missing_theory(dep.key.clone()))?;
-            let metadata = &entry.manifest.metadata;
-            for (path, text) in self.theory_objects(&stem, dependencies, directives, metadata)? {
-                write_atomic(&path, &text)?;
-                write_atomic(&hol_objs_copy(&path), &text)?;
-            }
-            let extras = self.root.join(".holbuild/action-extra").join(&dep.key);
-            for (role, digest) in &entry.manifest.blobs {
-                if let Some(name) = role.strip_prefix("extra:") {
-                    let name = crate::analysis::unescape(name);
-                    safe_relative(&name)?;
-                    copy_atomic(&self.local.blob(digest), &extras.join(name))?;
-                }
-            }
-            installed += 1;
-            self.resident.lock().expect("action resident").theory(
-                stem,
-                &dep.target,
-                &dep.key,
-                entry.source,
-                metadata,
-            )?;
-        }
-        Ok(installed)
+                .prepare(&wanted)
+        })?;
+        phases.count("hydprunen", pruned);
+        Ok(())
     }
 
     fn theory_objects(

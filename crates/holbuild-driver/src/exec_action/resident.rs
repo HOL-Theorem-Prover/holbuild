@@ -5,7 +5,8 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use holbuild_core::file_sha256;
+use anyhow::{Context, Result};
+use holbuild_core::{SpecTheory, file_sha256};
 
 use crate::files::{read_optional, remove_if_present, write_atomic};
 use crate::outputs::hol_objs_copy;
@@ -95,15 +96,15 @@ impl Resident {
         Ok(())
     }
 
-    pub(super) fn prepare(&mut self, wanted: &BTreeSet<PathBuf>) -> io::Result<()> {
+    pub(super) fn prepare(&mut self, wanted: &BTreeSet<PathBuf>) -> io::Result<u64> {
         let unwanted: Vec<_> = self
             .entries
             .iter()
             .filter(|(path, entry)| !wanted.contains(*path) || matches!(entry, Entry::Scratch(_)))
             .map(|(path, _)| path.clone())
             .collect();
-        for path in unwanted {
-            self.forget(&path)?;
+        for path in &unwanted {
+            self.forget(path)?;
         }
         let known: BTreeSet<_> = self
             .entries
@@ -119,7 +120,7 @@ impl Resident {
                 super::remove_worker_tree(&path)?;
             }
         }
-        Ok(())
+        Ok(u64::try_from(unwanted.len()).unwrap_or(u64::MAX))
     }
 
     pub(super) fn keep_file(&self, path: &Path, hash: &str) -> bool {
@@ -146,6 +147,67 @@ impl Resident {
             && theory.key == key
             && self.stats.hash(manifest)?.as_deref() == Some(&theory.source)
             && Self::files_present(Theory::files(path)))
+    }
+
+    pub(super) fn restored_file(&self, path: &Path) -> bool {
+        let known = |path: &Path| {
+            matches!(
+                self.entries.get(path),
+                Some(Entry::File(_) | Entry::Manifest(_))
+            ) || (path.extension().is_some_and(|ext| {
+                ["sig", "sml", "dat", "ui", "uo"]
+                    .iter()
+                    .any(|name| ext == *name)
+            }) && matches!(
+                self.entries.get(&path.with_extension("")),
+                Some(Entry::Theory(_))
+            ))
+        };
+        let original = path
+            .parent()
+            .filter(|dir| dir.ends_with(".hol/objs"))
+            .and_then(|dir| dir.parent()?.parent())
+            .zip(path.file_name());
+        known(path)
+            || known(&hol_objs_copy(path))
+            || original.is_some_and(|(dir, name)| known(&dir.join(name)))
+    }
+
+    pub(super) fn misfit_dependencies<'a>(
+        &self,
+        dependencies: &[&'a SpecTheory],
+    ) -> Result<Vec<&'a SpecTheory>> {
+        let mut installed = Vec::with_capacity(dependencies.len());
+        let mut parents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for &dep in dependencies {
+            let Some(Entry::Theory(record)) = self.entries.get(&self.root.join(&dep.stem)) else {
+                return Err(anyhow::anyhow!("no record of dependency {}", dep.stem));
+            };
+            let (_, name) = dep
+                .target
+                .split_once(':')
+                .context("unqualified dependency")?;
+            parents
+                .entry(name.strip_suffix("Theory").unwrap_or(name))
+                .or_default()
+                .push(&record.dat_hash);
+            installed.push((dep, record));
+        }
+        Ok(installed
+            .into_iter()
+            .filter_map(|(dep, record)| {
+                record
+                    .dat_parents
+                    .split(',')
+                    .filter_map(|line| line.split_once('='))
+                    .any(|(name, hash)| {
+                        parents
+                            .get(name)
+                            .is_some_and(|found| found.iter().any(|&parent| parent != hash))
+                    })
+                    .then_some(dep)
+            })
+            .collect())
     }
 
     pub(super) fn cutoff_hashes(

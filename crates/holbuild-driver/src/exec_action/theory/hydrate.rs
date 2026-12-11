@@ -5,13 +5,14 @@ use holbuild_core::ActionResult;
 
 use crate::theory_cache::TheoryCache;
 
-use super::super::inputs::{LightInputs, WorkerFiles};
+use super::super::inputs::{HydratePhases, LightInputs, WorkerFiles};
 use super::spec::TheorySpec;
 
 pub(super) struct Hydration<'a, 'cache> {
     inputs: &'a WorkerFiles<'cache>,
     cache: &'a TheoryCache<'a>,
     plan: &'a TheorySpec<'a>,
+    phases: &'a HydratePhases,
     installed: Mutex<Option<u64>>,
     pub(super) light: Option<LightInputs>,
 }
@@ -22,9 +23,12 @@ impl<'a, 'cache> Hydration<'a, 'cache> {
         cache: &'a TheoryCache<'a>,
         plan: &'a TheorySpec<'a>,
         lazy: bool,
+        phases: &'a HydratePhases,
     ) -> Result<Self> {
         let light = if lazy {
-            inputs.light_inputs(cache, &plan.deps, &plan.files)?
+            phases.measure("hyddeps", || {
+                inputs.light_inputs(cache, &plan.deps, &plan.files)
+            })?
         } else {
             None
         };
@@ -32,13 +36,16 @@ impl<'a, 'cache> Hydration<'a, 'cache> {
             inputs,
             cache,
             plan,
+            phases,
             installed: Mutex::default(),
             light,
         };
         if hydration.light.is_none() {
             hydration.install()?;
         } else {
-            inputs.resident.lock().expect("action resident").save()?;
+            phases.measure("hydsave", || {
+                inputs.resident.lock().expect("action resident").save()
+            })?;
         }
         Ok(hydration)
     }
@@ -48,10 +55,17 @@ impl<'a, 'cache> Hydration<'a, 'cache> {
         if installed.is_none() {
             let resident = &self.inputs.resident;
             resident.lock().expect("action resident").discard_record()?;
-            let count =
-                self.inputs
-                    .restore_dependencies(self.cache, &self.plan.deps, &self.plan.files)?;
-            resident.lock().expect("action resident").save()?;
+            let count = self.phases.measure("hyddeps", || {
+                self.inputs.restore_dependencies(
+                    self.cache,
+                    &self.plan.deps,
+                    &self.plan.files,
+                    self.phases,
+                )
+            })?;
+            self.phases.measure("hydsave", || {
+                resident.lock().expect("action resident").save()
+            })?;
             *installed = Some(count);
         }
         Ok(())

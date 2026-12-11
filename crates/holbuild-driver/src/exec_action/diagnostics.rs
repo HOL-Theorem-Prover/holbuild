@@ -119,6 +119,27 @@ impl Diagnostic {
         Self::classify(default, message, evidence, before, after)
     }
 
+    pub(super) fn append_children_peak(&mut self) {
+        use nix::sys::resource::{UsageWho, getrusage};
+        let Ok(usage) = getrusage(UsageWho::RUSAGE_CHILDREN) else {
+            return;
+        };
+        let units_per_mb = if cfg!(target_vendor = "apple") {
+            1 << 20
+        } else {
+            1 << 10
+        };
+        let peak = usage.max_rss() / units_per_mb;
+        if peak > 0 {
+            use std::fmt::Write as _;
+            write!(
+                self.message,
+                "\nlargest child resident set so far: {peak} MB"
+            )
+            .expect("writes to String succeed");
+        }
+    }
+
     fn classify(
         default: ActionFailure,
         mut message: String,
@@ -155,6 +176,32 @@ impl Diagnostic {
             memory_cause,
         }
     }
+}
+
+pub(super) fn lost_restored_file(
+    root: &Path,
+    diagnostic: &str,
+    log: &Path,
+    restored: impl Fn(&Path) -> bool,
+) -> bool {
+    let lost = |line: &str| {
+        ["Cannot find file ", "Use: non-existent file "]
+            .iter()
+            .flat_map(|prefix| {
+                line.match_indices(prefix)
+                    .map(move |(at, _)| &line[at + prefix.len()..])
+            })
+            .filter_map(|path| path.split_ascii_whitespace().next())
+            .map(|path| Path::new(path.trim_end_matches(['"', '\'', ':'])))
+            .any(|path| path.starts_with(root) && restored(path))
+    };
+    diagnostic.lines().any(lost)
+        || File::open(log).is_ok_and(|file| {
+            BufReader::new(file)
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| lost(&line))
+        })
 }
 
 pub(super) fn child_failure(code: i32, log: &Path) -> (ActionFailure, String) {

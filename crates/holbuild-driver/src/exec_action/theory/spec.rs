@@ -133,10 +133,13 @@ impl<'a> TheorySpec<'a> {
                 qualified(target)?;
                 self.files.push(directive);
             }
-            SpecDirective::Load(kind, name) => match kind {
-                SpecLoad::Object => object(name)?,
-                _ => safe_relative(name)?,
-            },
+            SpecDirective::Load(kind, name) => {
+                match kind {
+                    SpecLoad::Object => object(name)?,
+                    _ => safe_relative(name)?,
+                }
+                self.files.push(directive);
+            }
             SpecDirective::Option(option) => self.policies.push(option),
             SpecDirective::Output(role, path) => {
                 safe_relative(path)?;
@@ -178,6 +181,9 @@ impl<'a> TheorySpec<'a> {
                         holbuild_core::LibraryObject::Implementation => "uo",
                     };
                     write(Path::new(stem).with_added_extension(suffix))?;
+                }
+                SpecDirective::File(SpecFileRole::Input, file) => {
+                    write(source_root.join(&file.path))?;
                 }
                 SpecDirective::File(SpecFileRole::Library, file) => {
                     write(file.path.as_str().into())?;

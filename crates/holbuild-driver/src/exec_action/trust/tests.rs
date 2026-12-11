@@ -3,7 +3,7 @@ use std::path::Path;
 
 use holbuild_core::{ActionFailure, SpecToolchain, sha256_hex};
 
-use super::{check_policy, git};
+use super::{check_policy, hardened_git as git};
 use crate::exec_action::Failure;
 
 #[test]

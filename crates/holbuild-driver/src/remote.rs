@@ -10,8 +10,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use holbuild_core::http_types::{Request, Response, StatusCode};
 use holbuild_core::{
-    BatchEvent, BatchEventReader, BatchState, BatchStreamEvent, BatchSubmission, CancelReply,
-    HttpBody, HttpClient, HttpTimeout, SubmitReply, read_http_text,
+    ActionEvent, ActionState, BatchEvent, BatchEventReader, BatchState, BatchStreamEvent,
+    BatchSubmission, CancelReply, HttpBody, HttpClient, HttpTimeout, SubmitReply, read_http_text,
 };
 use uuid::Uuid;
 
@@ -343,6 +343,58 @@ impl Coordinator {
         } else if self.cancel(id, INTERRUPT_TIME) {
             eprintln!("holbuild: cancelled remote batch {id}");
         }
+    }
+
+    pub(crate) fn late_cancelled_logs(&self, batch: &BatchOutcome) -> Result<Vec<ActionEvent>> {
+        let client = HttpClient::new();
+        let cancel = client.clone();
+        let interrupt = Interrupt::install(move || cancel.cancel())?;
+        let result = self.read_cancelled_logs(batch, &client);
+        if interrupt.stopped() {
+            bail!("interrupted");
+        }
+        match result {
+            Ok(logs) => Ok(logs),
+            Err(error) => {
+                eprintln!(
+                    "holbuild: warning: could not read the logs of remote batch {}: {error:#}",
+                    batch.id
+                );
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    fn read_cancelled_logs(
+        &self,
+        batch: &BatchOutcome,
+        client: &HttpClient,
+    ) -> Result<Vec<ActionEvent>> {
+        let url = self.service.route(&["v1", "batches", &batch.id, "events"]);
+        let request = Request::get(url.as_str()).body(())?;
+        let response = self
+            .service
+            .send(client, request, request_timeout(REQUEST_TIME))?;
+        let status = response.status();
+        let reader = response.into_body().into_reader();
+        if !status.is_success() {
+            bail!(
+                "(HTTP {}): {}",
+                status.as_u16(),
+                read_http_text(reader, REPLY_BYTES)?
+            );
+        }
+        let mut reader = BatchEventReader::new(BufReader::new(reader));
+        let mut logs = Vec::new();
+        while let Some(BatchStreamEvent::Action(action)) = reader.read()? {
+            if action.state == ActionState::Cancelled
+                && action.log_sha256.is_some()
+                && !batch.events.saw_active_log(&action)
+            {
+                logs.push(*action);
+            }
+        }
+        Ok(logs)
     }
 
     fn cancel(&self, id: &str, time: Duration) -> bool {

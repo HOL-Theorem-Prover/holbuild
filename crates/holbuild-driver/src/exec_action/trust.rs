@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -9,6 +9,7 @@ use anyhow::{Result, bail};
 use holbuild_core::{RecordLock, SpecToolchain, sha256_hex};
 
 use super::reject;
+use crate::toolchain::hardened_git;
 
 const HOL: &str = "https://github.com/HOL-Theorem-Prover/HOL";
 const HOL_GIT: &str = "https://github.com/HOL-Theorem-Prover/HOL.git";
@@ -159,7 +160,7 @@ fn trusted(graph: &Path, home: &Path, revision: &str, branches: &[&str]) -> Resu
     if !graph.join("HEAD").is_file() {
         return Ok(false);
     }
-    let kind = git(home, "")
+    let kind = hardened_git(home, "")
         .current_dir(graph)
         .args(["cat-file", "-t", revision])
         .output()?;
@@ -167,7 +168,7 @@ fn trusted(graph: &Path, home: &Path, revision: &str, branches: &[&str]) -> Resu
         return Ok(false);
     }
     for branch in branches {
-        let status = git(home, "")
+        let status = hardened_git(home, "")
             .current_dir(graph)
             .args([
                 "merge-base",
@@ -194,7 +195,7 @@ fn refresh(
 ) -> Result<()> {
     if !graph.join("HEAD").exists() {
         let temp = tempfile::tempdir_in(graphs)?;
-        let initialized = git(home, "")
+        let initialized = hardened_git(home, "")
             .args(["init", "--bare", "--quiet", "--template="])
             .arg(temp.path())
             .output()?;
@@ -206,7 +207,7 @@ fn refresh(
         }
         fs::rename(temp.path(), graph)?;
     }
-    let mut fetch = git(home, "https:file");
+    let mut fetch = hardened_git(home, "https:file");
     fetch.current_dir(graph).args([
         "fetch",
         "--quiet",
@@ -248,37 +249,6 @@ fn safe_url(repository: &str) -> String {
         }
     }
     repository.to_owned()
-}
-
-fn git(home: &Path, protocol: &str) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.env_clear()
-        .envs(env::vars_os().filter(|(name, _)| {
-            let name = name.to_string_lossy();
-            matches!(
-                name.as_ref(),
-                "PATH" | "LANG" | "LC_ALL" | "SSL_CERT_FILE" | "SSL_CERT_DIR" | "CURL_CA_BUNDLE"
-            ) || matches!(
-                name.to_ascii_lowercase().as_str(),
-                "http_proxy" | "https_proxy" | "all_proxy" | "no_proxy"
-            )
-        }))
-        .env("HOME", home)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ASKPASS", "/bin/false")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", protocol)
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "gc.auto=0",
-            "-c",
-            "maintenance.auto=false",
-        ]);
-    cmd
 }
 
 #[cfg(test)]

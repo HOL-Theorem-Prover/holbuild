@@ -201,7 +201,7 @@ impl Cutoff {
     }
 }
 
-fn input_hash(
+pub(super) fn input_hash(
     light: Option<&LightInputs>,
     path: &Path,
     hash: impl FnOnce(&Path) -> io::Result<String>,

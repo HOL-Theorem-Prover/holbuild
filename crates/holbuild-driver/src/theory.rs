@@ -1042,7 +1042,8 @@ impl<'a> Theory<'a> {
         scan: Option<&ProofAnalysis>,
         code: i32,
     ) -> Result<diagnostics::Failure> {
-        let retain_log = run.options.mode != Mode::Json || run.options.retain_debug_artifacts;
+        let retain_log = self.worker.is_none()
+            && (run.options.mode != Mode::Json || run.options.retain_debug_artifacts);
         let log = self.log.with_file_name("instrumented-failure.log");
         let contents = fs::read(&self.log)?;
         let text = String::from_utf8_lossy(&contents);

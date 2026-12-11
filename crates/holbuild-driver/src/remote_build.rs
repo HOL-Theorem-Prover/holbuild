@@ -11,6 +11,7 @@ pub(crate) use generated::GENERATED_REASON;
 pub(crate) use options::{RemoteMode, RemoteOptions};
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use anyhow::Result;
 use holbuild_core::{ActionState, BatchState, CacheClient};
@@ -36,6 +37,7 @@ pub(crate) struct RemoteBuild<'a> {
     pub(crate) cache: &'a CacheClient,
     pub(crate) specs: &'a SpecExport<'a>,
     pub(crate) options: &'a RemoteOptions,
+    pub(crate) later_wave: bool,
     pub(crate) probes: usize,
     pub(crate) prefetch_width: usize,
     pub(crate) quiet: bool,
@@ -135,53 +137,48 @@ impl RemoteBuild<'_> {
         let stage = tempfile::tempdir()?;
         let mut recovery = Recovery::default();
         let mut known = Settlement::default();
+        let mut earlier_logs = logs::EarlierLogs::default();
         loop {
-            let Some(Selection {
-                include,
-                deferred,
-                ledger,
-            }) = self.select(build, detach, recovery.theories(), &known)?
-            else {
+            let Some(selection) = self.select(build, detach, recovery.theories(), &known)? else {
                 eprintln!("holbuild: remote execution: nothing to build remotely");
-                return Ok(known.previous);
+                break;
             };
-            if include.is_empty() {
+            let deferred = &selection.deferred;
+            if selection.include.is_empty() {
                 if deferred.is_empty() {
-                    return Ok(known.previous);
+                    break;
                 }
-                known.finish_deferred(build, self.specs, &deferred);
+                known.finish_deferred(build, self.specs, deferred);
                 continue;
             }
-            let upload = SpecUpload {
-                ledger: Some(&ledger),
-                cache: self.cache,
-                width: self.probes,
-                quiet: self.quiet,
-            };
-            let batch = self.specs.batch(&include, Some(upload), stage.path())?;
             let submit = self.submit_options(
                 &checkout,
                 reattach.clone(),
                 detach,
-                recovery.retried() || known.resolved,
+                self.later_wave || recovery.retried() || known.resolved,
             );
-            let mut outcome = self
-                .submit_live(build, &batch, &include, &submit, summary, &mut || {
-                    ledger.record();
-                    write_record();
-                })
-                .map_err(|error| {
-                    if detach && error.to_string() != "interrupted" {
-                        anyhow::anyhow!("remote execution: {error:#}")
-                    } else {
-                        error
-                    }
-                })?;
-            if recovery.retry_batch(&outcome.batch) {
-                ledger.forget();
+            let mut outcome = self.submit_selection(
+                build,
+                &selection,
+                stage.path(),
+                &submit,
+                summary,
+                &mut write_record,
+            )?;
+            earlier_logs.collect(self.coordinator)?;
+            if recovery.retry_batch(&outcome.batch, self.specs, build.cache)? {
+                earlier_logs.retry(outcome.batch);
+                selection.ledger.forget();
                 continue;
             }
             let batch_state = outcome.batch.verdict.as_ref().map(|verdict| verdict.state);
+            if matches!(
+                batch_state,
+                Some(BatchState::Failed | BatchState::Cancelled)
+            ) {
+                self.restore_carried_logs(&earlier_logs, Some(&outcome.batch));
+            }
+            outcome.earlier_logs = std::mem::take(&mut earlier_logs);
             let continue_after_failure =
                 batch_state == Some(BatchState::Failed) && !self.specs.options.fail_fast;
             if deferred.is_empty()
@@ -194,8 +191,47 @@ impl RemoteBuild<'_> {
                 outcome.reported = true;
             }
             known.record(outcome, self.specs);
-            known.finish_deferred(build, self.specs, &deferred);
+            known.finish_deferred(build, self.specs, deferred);
         }
+        earlier_logs.collect(self.coordinator)?;
+        self.restore_carried_logs(&earlier_logs, None);
+        Ok(known.previous)
+    }
+
+    fn submit_selection(
+        &self,
+        build: &Build<'_>,
+        selection: &Selection,
+        stage: &Path,
+        submit: &SubmitOptions<'_>,
+        summary: &mut FleetSummary,
+        write_record: &mut impl FnMut(),
+    ) -> Result<Followed> {
+        let upload = SpecUpload {
+            ledger: Some(&selection.ledger),
+            cache: self.cache,
+            width: self.probes,
+            quiet: self.quiet,
+        };
+        let batch = self.specs.batch(&selection.include, Some(upload), stage)?;
+        self.submit_live(
+            build,
+            &batch,
+            &selection.include,
+            submit,
+            summary,
+            &mut || {
+                selection.ledger.record();
+                write_record();
+            },
+        )
+        .map_err(|error| {
+            if submit.detach && error.to_string() != "interrupted" {
+                anyhow::anyhow!("remote execution: {error:#}")
+            } else {
+                error
+            }
+        })
     }
 
     fn select(
@@ -297,10 +333,22 @@ impl RemoteBuild<'_> {
             .verdict
             .as_ref()
             .expect("a followed batch has an outcome");
-        let completed = batch
-            .actions()
-            .filter(|action| action.state == ActionState::Done)
-            .map(|action| action.input_key.clone())
+        let completed = self
+            .specs
+            .keys
+            .iter()
+            .enumerate()
+            .filter(|(index, key)| {
+                if build.check_only {
+                    batch
+                        .action(key)
+                        .is_some_and(|action| action.state == ActionState::Done)
+                } else {
+                    self.required_log(&self.specs.plan.nodes[*index])
+                        && followed.worker_log(key).is_some_and(|(_, ran)| ran)
+                }
+            })
+            .map(|(_, key)| key.clone())
             .collect();
         let build = &Build {
             remote_checks: &completed,
@@ -323,7 +371,7 @@ impl RemoteBuild<'_> {
 
     fn report_completed(&self, followed: &Followed) -> Result<()> {
         if !followed.reported {
-            self.restore_completed_logs(&followed.batch)?;
+            self.restore_completed_logs(followed)?;
             eprintln!("holbuild: remote execution: {}", followed.batch.progress());
         }
         Ok(())

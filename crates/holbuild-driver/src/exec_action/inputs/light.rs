@@ -11,8 +11,8 @@ use crate::theory_cache::TheoryCache;
 use crate::theory_keys::theory_digest;
 use crate::theory_manifest::{DAT_TOKEN, TheoryManifest};
 
-use super::{WorkerFiles, missing_theory};
-use crate::exec_action::Failure;
+use super::WorkerFiles;
+use crate::exec_action::{Failure, missing_theory};
 
 pub(in crate::exec_action) struct LightInputs {
     hashes: BTreeMap<PathBuf, String>,
@@ -63,10 +63,10 @@ impl WorkerFiles<'_> {
                             "dependency {} ({}) is not restorable from the cache: {error:#}",
                             dep.target, dep.key
                         ),
-                        missing: Some(MissingInput {
+                        missing: vec![MissingInput {
                             kind: MissingKind::Theory,
                             key: dep.key.clone(),
-                        }),
+                        }],
                         memory_cause: None,
                     }
                     .into()

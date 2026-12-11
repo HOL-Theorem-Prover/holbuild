@@ -16,7 +16,7 @@ use crate::toolchain::hol_run_args;
 
 use super::child::Observation;
 use super::diagnostics::{Diagnostic, child_failure, oom_kills};
-use super::inputs::WorkerFiles;
+use super::inputs::{HydratePhases, WorkerFiles};
 use super::spec::{RunContext, RunPlan, SCRIPT_NAME};
 use super::{Failure, Options, RUN_LOG, fail};
 
@@ -56,15 +56,16 @@ impl RunStage {
         files: &WorkerFiles<'_>,
         result: &mut ActionResult,
     ) -> Result<()> {
-        for file in std::iter::once(&plan.script).chain(plan.support.iter().copied()) {
-            files.install_file(file, &self.src.join(&file.path))?;
-        }
-        for file in &plan.staged {
-            files.install_file(file, &self.root.join(&file.path))?;
-        }
-        files.library_inputs(&plan.files)?;
         let theory_cache = crate::theory_cache::TheoryCache::new(&options.cache_root, Some(cache));
-        files.restore_dependencies(&theory_cache, &plan.dependencies, &plan.files)?;
+        let phases = HydratePhases::default();
+        let hydrate = phases.measure("hydrate", || {
+            phases.measure("hydfiles", || self.install_files(files, plan))?;
+            phases.measure("hyddeps", || {
+                files.restore_dependencies(&theory_cache, &plan.dependencies, &plan.files, &phases)
+            })
+        });
+        phases.record(result);
+        hydrate?;
         let directories = files.load_directories(&plan.dependencies, &plan.files);
         let loads = plan
             .loads
@@ -110,11 +111,21 @@ impl RunStage {
                 kind,
                 message: format!("{message}\n{}", log_tail(&log)),
                 memory_cause,
-                missing: None,
+                missing: Vec::new(),
             }
             .into());
         }
         Ok(())
+    }
+
+    fn install_files(&self, files: &WorkerFiles<'_>, plan: &RunPlan<'_>) -> Result<()> {
+        for file in std::iter::once(&plan.script).chain(plan.support.iter().copied()) {
+            files.install_file(file, &self.src.join(&file.path))?;
+        }
+        for file in &plan.staged {
+            files.install_file(file, &self.root.join(&file.path))?;
+        }
+        files.library_inputs(&plan.files)
     }
 
     fn child(

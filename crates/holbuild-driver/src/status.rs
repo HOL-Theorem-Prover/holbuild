@@ -140,6 +140,24 @@ impl Mode {
         }
     }
 
+    pub(crate) fn stdout_message(self, message: &str) -> io::Result<()> {
+        #[derive(Serialize)]
+        struct Output<'a> {
+            event: &'static str,
+            stream: &'static str,
+            message: &'a str,
+        }
+        if self == Self::Json {
+            emit(&Output {
+                event: "message",
+                stream: "stdout",
+                message,
+            })
+        } else {
+            output(format_args!("{message}"))
+        }
+    }
+
     pub(crate) fn node_failed(
         self,
         source: &Source,

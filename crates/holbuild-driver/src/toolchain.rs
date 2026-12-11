@@ -123,7 +123,7 @@ impl Toolchain {
         jobs: Option<usize>,
         remote: Option<&CacheClient>,
     ) -> Result<Self> {
-        Self::open(hol, cache_root, kernel, |entry, analyser, _| {
+        Self::open(hol, cache_root, kernel, None, |entry, analyser, _| {
             entry.ensure_ready(hol, analyser, jobs, remote, LocalToolchain::Allowed)
         })
     }
@@ -132,11 +132,13 @@ impl Toolchain {
         hol: &GitDependency,
         cache_root: &Path,
         remote: &CacheClient,
+        environment: Vec<(OsString, OsString)>,
     ) -> Result<Self> {
         Self::open(
             hol,
             cache_root,
             Kernel::Standard,
+            Some(environment),
             |entry, analyser, usage| {
                 entry.reconcile(remote, usage, analyser);
                 entry.ensure_ready(hol, analyser, Some(1), Some(remote), LocalToolchain::Adopt)
@@ -150,13 +152,13 @@ impl Toolchain {
         kernel: Kernel,
         remote: Option<&CacheClient>,
     ) -> Result<Self> {
-        Self::open(hol, cache_root, kernel, |entry, analyser, _| {
+        Self::open(hol, cache_root, kernel, None, |entry, analyser, _| {
             entry.ensure_ready(hol, analyser, None, remote, LocalToolchain::Forbidden)
         })
     }
 
     pub(crate) fn cached_for_run(hol: &GitDependency, cache_root: &Path) -> Result<Self> {
-        Self::open(hol, cache_root, Kernel::Standard, |entry, _, _| {
+        Self::open(hol, cache_root, Kernel::Standard, None, |entry, _, _| {
             if entry.validate(hol, true)?
                 && entry.manifest_built()
                 && let Some(theory) = TheoryToolchain::read(&entry.dir.join("theory-toolchain"))
@@ -176,9 +178,11 @@ impl Toolchain {
         hol: &GitDependency,
         cache_root: &Path,
         kernel: Kernel,
+        environment: Option<Vec<(OsString, OsString)>>,
         prepare: impl FnOnce(&Entry, &Analyser, &RecordLock) -> Result<TheoryToolchain>,
     ) -> Result<Self> {
-        let entry = Entry::new(hol, cache_root, kernel)?;
+        let mut entry = Entry::new(hol, cache_root, kernel)?;
+        entry.environment = environment;
         let analyser = Analyser::new(&entry.dir)?;
         let usage = entry.hold_usage()?;
         let theory = prepare(&entry, &analyser, &usage)?;
@@ -248,6 +252,7 @@ struct Entry {
     poly: Poly,
     material: String,
     kernel: Kernel,
+    environment: Option<Vec<(OsString, OsString)>>,
 }
 
 impl Entry {
@@ -266,6 +271,7 @@ impl Entry {
             poly,
             material,
             kernel,
+            environment: None,
         })
     }
 
@@ -285,8 +291,7 @@ impl Entry {
         local: LocalToolchain,
     ) -> Result<TheoryToolchain> {
         let theory_path = self.dir.join("theory-toolchain");
-        // Restore-only can reuse a ready entry without inspecting its checkout.
-        if self.validate(hol, local != LocalToolchain::Forbidden)?
+        if self.validate(hol, local == LocalToolchain::Allowed)?
             && self.manifest_built()
             && analyser.built()
             && let Some(theory) = TheoryToolchain::read(&theory_path)
@@ -302,7 +307,7 @@ impl Entry {
             }
             fs::rename(replaced, &self.dir)?;
         }
-        let theory = if self.validate(hol, true)? {
+        let theory = if self.validate(hol, local != LocalToolchain::Adopt)? {
             TheoryToolchain::read(&theory_path)
         } else {
             None
@@ -490,7 +495,7 @@ impl Entry {
             .map(shell_word)
             .collect::<Vec<_>>()
             .join(" ");
-        let status = Supervised::spawn(&ChildSpec {
+        let mut spec = ChildSpec {
             program: program.as_os_str().to_owned(),
             args,
             env,
@@ -498,7 +503,15 @@ impl Entry {
             output: ChildOutput::File(log.clone()),
             oom_score: None,
             mutation_lease: Some(self.mutation.clone()),
-        })?
+        };
+        let status = if let Some(environment) = &self.environment {
+            let overrides = std::mem::take(&mut spec.env);
+            spec.env.extend(environment.iter().cloned());
+            spec.env.extend(overrides);
+            Supervised::spawn_isolated(&spec, None)?
+        } else {
+            Supervised::spawn(&spec)?
+        }
         .wait()?;
         let content = fs::read(&log)?;
         let text = String::from_utf8_lossy(&content);
@@ -738,6 +751,37 @@ fn clean_status(holdir: &Path) -> Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+pub(crate) fn hardened_git(home: &Path, protocol: &str) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env_clear()
+        .envs(env::vars_os().filter(|(name, _)| {
+            let name = name.to_string_lossy();
+            matches!(
+                name.as_ref(),
+                "PATH" | "LANG" | "LC_ALL" | "SSL_CERT_FILE" | "SSL_CERT_DIR" | "CURL_CA_BUNDLE"
+            ) || matches!(
+                name.to_ascii_lowercase().as_str(),
+                "http_proxy" | "https_proxy" | "all_proxy" | "no_proxy"
+            )
+        }))
+        .env("HOME", home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "/bin/false")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", protocol)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+        ]);
+    cmd
 }
 
 fn executable(path: &Path) -> bool {

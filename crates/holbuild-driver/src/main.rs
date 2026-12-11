@@ -393,6 +393,7 @@ enum BuildRoute<'a> {
 struct PlanUse<'a> {
     targets: Option<&'a LocalTargets<'a>>,
     route: BuildRoute<'a>,
+    rebuilt_sources: bool,
 }
 
 struct GeneratedSources<'a> {
@@ -498,6 +499,7 @@ impl LocalExecution<'_> {
         let purpose = PlanUse {
             targets: Some(request),
             route,
+            rebuilt_sources: rebuilt,
         };
         let work = self.execute(sources, &plan, &keys, purpose, summary, record)?;
         if work.is_some() {
@@ -538,6 +540,7 @@ impl LocalExecution<'_> {
                 BuildRoute::Export => BuildRoute::Local,
                 other => other,
             },
+            rebuilt_sources: false,
         };
         self.execute(sources, &plan, &keys, purpose, summary, || {})?;
         Ok(GeneratedSources {
@@ -705,10 +708,11 @@ impl LocalExecution<'_> {
         sources: &[crate::sources::Source],
         plan: &Plan<'_>,
         keys: &[String],
-        PlanUse { targets, route }: PlanUse<'_>,
+        purpose: PlanUse<'_>,
         summary: &mut Summary,
         record: impl FnOnce(),
     ) -> Result<Option<u64>> {
+        let targets = purpose.targets;
         let theory_keys = TheoryKeys {
             plan,
             toolchain: self.toolchain.exact_key()?,
@@ -744,7 +748,7 @@ impl LocalExecution<'_> {
         };
         let named = targets.is_some_and(|request| !request.requested.names().is_empty());
         let specs = SpecExport::for_build(self.project, self.hol, &build, named);
-        self.run_planned(&build, summary, &specs, route, record)
+        self.run_planned(&build, summary, &specs, purpose, record)
     }
 
     fn run_planned(
@@ -752,9 +756,10 @@ impl LocalExecution<'_> {
         build: &scheduler::Build<'_>,
         summary: &mut Summary,
         specs: &SpecExport<'_>,
-        route: BuildRoute<'_>,
+        purpose: PlanUse<'_>,
         record: impl FnOnce(),
     ) -> Result<Option<u64>> {
+        let route = purpose.route;
         let probes = build.cache_policy.prefetch.unwrap_or(16);
         let status_mode = self.options.mode;
         let invocation = self.invocation;
@@ -792,6 +797,7 @@ impl LocalExecution<'_> {
                 cache,
                 specs,
                 options,
+                later_wave: purpose.rebuilt_sources,
                 probes,
                 prefetch_width: build
                     .cache_policy

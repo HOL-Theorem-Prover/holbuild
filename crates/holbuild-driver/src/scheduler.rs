@@ -150,41 +150,44 @@ impl<'a> Build<'a> {
         let cancel = &Cancellation::default();
         let mut schedule = Schedule::new(self, jobs, status, summary, mode, blocked)?;
         let (sender, receiver) = mpsc::channel();
-        let result = thread::scope(|scope| {
-            loop {
-                while let Some(work) = schedule.next_work() {
-                    if work.view.is_none()
-                        && let Err(error) = schedule.start_status(work.index)
-                    {
+        let execute = || {
+            thread::scope(|scope| {
+                loop {
+                    while let Some(work) = schedule.next_work() {
+                        if work.view.is_none()
+                            && let Err(error) = schedule.start_status(work.index)
+                        {
+                            cancel.stop();
+                            return Err(error);
+                        }
+                        let report = sender.clone();
+                        let proof_threads = schedule.pipeline.threads;
+                        let pruning = schedule.pipeline.pruning;
+                        scope.spawn(move || {
+                            let index = work.index;
+                            let outcome =
+                                self.work(work, mode, proof_threads, pruning, cancel, &report);
+                            report.send((index, outcome)).ok();
+                        });
+                    }
+                    if schedule.active == 0 {
+                        break;
+                    }
+                    let (index, report) = receiver.recv()?;
+                    if let Err(error) = schedule.report(index, report, cancel) {
                         cancel.stop();
                         return Err(error);
                     }
-                    let report = sender.clone();
-                    let proof_threads = schedule.pipeline.threads;
-                    let pruning = schedule.pipeline.pruning;
-                    scope.spawn(move || {
-                        let index = work.index;
-                        let outcome =
-                            self.work(work, mode, proof_threads, pruning, cancel, &report);
-                        report.send((index, outcome)).ok();
-                    });
                 }
-                if schedule.active == 0 {
-                    break;
+                schedule.pipeline.summary();
+                if schedule.failures.is_empty() {
+                    Ok(schedule.work)
+                } else {
+                    Err(build_failures(std::mem::take(&mut schedule.failures)))
                 }
-                let (index, report) = receiver.recv()?;
-                if let Err(error) = schedule.report(index, report, cancel) {
-                    cancel.stop();
-                    return Err(error);
-                }
-            }
-            schedule.pipeline.summary();
-            if schedule.failures.is_empty() {
-                Ok(schedule.work)
-            } else {
-                Err(build_failures(std::mem::take(&mut schedule.failures)))
-            }
-        });
+            })
+        };
+        let result = crate::timing::phase("build.execute", execute);
         if let Some(budget) = schedule.checkpoint_budget {
             budget.finish(result.is_err());
         }

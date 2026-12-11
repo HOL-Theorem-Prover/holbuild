@@ -15,6 +15,7 @@ const FAILED: &str = "hol run failed while building theory script";
 pub(crate) struct Failure {
     pub(crate) detail: String,
     pub(crate) retained_log: Option<PathBuf>,
+    pub(crate) child_signal: bool,
 }
 
 pub(crate) struct FailureReport<'a> {
@@ -49,6 +50,7 @@ impl FailureReport<'_> {
                     log_tail(path)
                 ),
                 retained_log: Some(path.to_owned()),
+                child_signal: self.code > 128,
             };
         }
         let failure = if let Some(timeout) = self.timeout {
@@ -105,6 +107,7 @@ impl FailureReport<'_> {
         Failure {
             detail,
             retained_log: self.retain_log.then(|| self.path.to_owned()),
+            child_signal: self.code > 128,
         }
     }
 }

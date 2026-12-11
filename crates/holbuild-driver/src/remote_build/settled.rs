@@ -13,6 +13,7 @@ use super::{RemoteBuild, prefetch::Prefetch};
 
 pub(super) struct Followed {
     pub(super) batch: BatchOutcome,
+    pub(super) earlier_logs: super::logs::EarlierLogs,
     pub(super) settled: BTreeSet<usize>,
     pub(super) reported: bool,
     pub(super) prior_failure: Option<BatchOutcome>,
@@ -22,6 +23,7 @@ impl Followed {
     pub(super) fn new(batch: BatchOutcome, settled: BTreeSet<usize>) -> Self {
         Self {
             batch,
+            earlier_logs: super::logs::EarlierLogs::default(),
             settled,
             reported: false,
             prior_failure: None,

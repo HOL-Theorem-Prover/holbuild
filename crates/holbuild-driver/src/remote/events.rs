@@ -14,6 +14,7 @@ struct Seen {
     event: ActionEvent,
     order: usize,
     retried: bool,
+    last_active_log: Option<String>,
 }
 
 impl Events {
@@ -41,6 +42,12 @@ impl Events {
         self.actions.get(key).map(|seen| &seen.event)
     }
 
+    pub(super) fn saw_active_log(&self, action: &ActionEvent) -> bool {
+        self.actions
+            .get(&action.input_key)
+            .is_some_and(|seen| seen.last_active_log == action.log_sha256)
+    }
+
     pub(super) fn update(&mut self, action: ActionEvent) {
         let previous = self.action(&action.input_key);
         if previous == Some(&action) {
@@ -66,11 +73,13 @@ impl Events {
                 action.theory
             );
         }
-        let retried = action.attempts > 1
-            || self
-                .actions
-                .get(&action.input_key)
-                .is_some_and(|seen| seen.retried);
+        let previous = self.actions.get(&action.input_key);
+        let retried = action.attempts > 1 || previous.is_some_and(|seen| seen.retried);
+        let last_active_log = if action.state == ActionState::Cancelled {
+            previous.and_then(|seen| seen.last_active_log.clone())
+        } else {
+            action.log_sha256.clone()
+        };
         self.sequence += 1;
         self.actions.insert(
             action.input_key.clone(),
@@ -78,6 +87,7 @@ impl Events {
                 event: action,
                 order: self.sequence,
                 retried,
+                last_active_log,
             },
         );
     }

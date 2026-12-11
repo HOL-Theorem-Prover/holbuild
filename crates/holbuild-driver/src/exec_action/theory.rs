@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use holbuild_core::{
-    ActionFailure, ActionResult, ActionSpec, CacheClient, CacheRead, ResultStatus,
+    ActionFailure, ActionResult, ActionSpec, CacheClient, CacheRead, RemoteAction, ResultStatus,
+    file_sha256,
 };
 
 use crate::analysis::Analysis;
@@ -31,7 +32,7 @@ use self::cutoff::Cutoff;
 use self::hydrate::Hydration;
 use self::policy::WorkerPolicy;
 use self::spec::TheorySpec;
-use super::inputs::WorkerFiles;
+use super::inputs::{HydratePhases, LightInputs, WorkerFiles};
 use super::{
     Failure, HeapSharing, Options, RUN_LOG, WorkerPublications, diagnostics, fail, now_ms, reject,
 };
@@ -72,6 +73,13 @@ struct Execution<'a, 'cache> {
 
 impl Execution<'_, '_> {
     fn run(&mut self) -> Result<ResultStatus> {
+        let phases = HydratePhases::default();
+        let outcome = self.execute(&phases);
+        phases.record(self.result);
+        outcome
+    }
+
+    fn execute(&mut self, phases: &HydratePhases) -> Result<ResultStatus> {
         let action = self.action;
         let inputs = self.inputs;
         let plan = self.plan;
@@ -81,30 +89,44 @@ impl Execution<'_, '_> {
         let remote = inputs.cache;
         let cache = TheoryCache::new(cache_dir, Some(remote));
         let forced = policy.force || policy.execution.tracing.steps;
-        let path = root
-            .join(".holbuild/action-src")
-            .join(plan.package)
-            .join(&plan.source.path);
-        inputs.prepare_theory(path, &plan.deps, &plan.files)?;
-        let source = stage_source(plan, root, inputs)?;
-        inputs.library_inputs(&plan.files)?;
-        let hydration = Hydration::new(inputs, &cache, plan, policy.check_only)?;
-        if !forced && action_cached(inputs, &cache, plan, policy)? {
+        let package_root = inputs.package_root(plan.package);
+        let (source, hydration) = phases.measure("hydrate", || -> Result<_> {
+            inputs.prepare_theory(&package_root, plan.source, &plan.deps, &plan.files, phases)?;
+            let source = phases.measure("hydfiles", || {
+                let source = stage_source(plan, package_root, inputs)?;
+                inputs.hydrate_files(&source.package.root, &plan.files)?;
+                Ok::<_, anyhow::Error>(source)
+            })?;
+            let hydration = Hydration::new(inputs, &cache, plan, policy.check_only, phases)?;
+            Ok((source, hydration))
+        })?;
+        let (cutoff, cached) = phases.measure("cutoff", || -> Result<_> {
+            let cutoff = phases.measure("cutofflocal", || {
+                Cutoff::observe(action, plan, root, hydration.light.as_ref())
+                    .map_err(|error| eprintln!("holbuild: warning: no early cutoff: {error:#}"))
+                    .ok()
+            });
+            let cached = !forced
+                && phases.measure("cutoffremote", || -> Result<bool> {
+                    if phases.measure("cutoffdone", || {
+                        action_cached(inputs, &cache, plan, policy, hydration.light.as_ref())
+                    })? {
+                        return Ok(true);
+                    }
+                    Ok(cutoff.as_ref().is_some_and(|cutoff| {
+                        phases.measure("cutoffpair", || {
+                            reuse_cutoff(cutoff, &cache, inputs, plan, policy, &hydration)
+                        })
+                    }))
+                })?;
+            Ok((cutoff, cached))
+        })?;
+        if cached {
             hydration.install()?;
             hydration.record(self.result);
             return Ok(ResultStatus::Cached);
         }
-        let toolchain = toolchain(action, cache_dir, remote)?;
-        let cutoff = Cutoff::observe(action, plan, root, hydration.light.as_ref())
-            .map_err(|error| {
-                eprintln!("holbuild: warning: no early cutoff: {error:#}");
-            })
-            .ok();
-        if !forced && reuse_cutoff(cutoff.as_ref(), &cache, inputs, plan, policy, &hydration) {
-            hydration.install()?;
-            hydration.record(self.result);
-            return Ok(ResultStatus::Cached);
-        }
+        let toolchain = toolchain(action, inputs)?;
         let status = self.build(&cache, &source, &toolchain, cutoff.as_ref(), &hydration);
         hydration.record(self.result);
         inputs
@@ -241,49 +263,119 @@ fn action_cached(
     cache: &TheoryCache<'_>,
     plan: &TheorySpec<'_>,
     policy: &WorkerPolicy,
+    light: Option<&LightInputs>,
 ) -> Result<bool> {
     if !policy.check_only
         && cache.repair_worker_entry(
             plan.key,
             |manifest| acceptable(plan, policy, manifest),
-            |dat| {
-                let parents = plan.deps.iter().map(|dep| cutoff::parent(inputs.root, dep));
-                Ok(crate::theory_keys::dat_parents_match(
-                    dat,
-                    parents,
-                    crate::theory_keys::dat_hash,
-                )?)
-            },
+            |dat| Ok(parents_match(inputs.root, plan, dat, None)?),
         )?
     {
         return Ok(true);
     }
-    cached(inputs.cache, plan, policy)
+    cached_with_parents(inputs, plan, policy, light)
+}
+
+fn cached_with_parents(
+    inputs: &WorkerFiles<'_>,
+    plan: &TheorySpec<'_>,
+    policy: &WorkerPolicy,
+    light: Option<&LightInputs>,
+) -> Result<bool> {
+    let remote = inputs.cache;
+    for revalidate in [false, true] {
+        let read = CacheRead {
+            required: true,
+            revalidate,
+        };
+        let Some(entry) = cache_entry(remote, plan, policy, read)? else {
+            return Ok(false);
+        };
+        if plan.deps.is_empty()
+            || with_entry_dat(inputs, plan.key, &entry, |dat| {
+                Ok(parents_match(inputs.root, plan, dat, light)?)
+            })?
+        {
+            return Ok(remote.has_blobs(&entry, read)?);
+        }
+    }
+    Ok(false)
+}
+
+fn parents_match(
+    root: &Path,
+    plan: &TheorySpec<'_>,
+    dat: &Path,
+    light: Option<&LightInputs>,
+) -> std::io::Result<bool> {
+    let parents = plan.deps.iter().map(|dep| cutoff::parent(root, dep));
+    crate::theory_keys::dat_parents_match(dat, parents, |path| {
+        cutoff::input_hash(light, path, crate::theory_keys::dat_hash)
+    })
+}
+
+fn with_entry_dat(
+    inputs: &WorkerFiles<'_>,
+    key: &str,
+    entry: &RemoteAction,
+    inspect: impl FnOnce(&Path) -> Result<bool>,
+) -> Result<bool> {
+    let manifest = TheoryManifest::parse(&entry.manifest, key)?;
+    let digest = &manifest.blobs["dat"];
+    let local = inputs.local.blob(digest);
+    if file_sha256(&local).is_ok_and(|hash| &hash == digest) {
+        return inspect(&local);
+    }
+    let stage = tempfile::tempdir_in(inputs.root)?;
+    let dat = stage.path().join("resident.dat");
+    Ok(inputs.cache.fetch_blob(digest, None, &dat)? && inspect(&dat)?)
+}
+
+fn resident_misfit(
+    inputs: &WorkerFiles<'_>,
+    cache: &TheoryCache<'_>,
+    plan: &TheorySpec<'_>,
+    entry: &RemoteAction,
+) -> Result<bool> {
+    with_entry_dat(inputs, plan.key, entry, |dat| {
+        if parents_match(inputs.root, plan, dat, None)? {
+            return Ok(false);
+        }
+        let names = crate::theory_keys::dat_parent_names(dat)?;
+        for dep in &plan.deps {
+            let (name, path) = cutoff::parent(inputs.root, dep);
+            if names.iter().any(|parent| parent == name)
+                && !cache.worker_input_matches_remote(&dep.key, &file_sha256(&path)?)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })
 }
 
 fn reuse_cutoff(
-    cutoff: Option<&Cutoff>,
+    cutoff: &Cutoff,
     cache: &TheoryCache<'_>,
     inputs: &WorkerFiles<'_>,
     plan: &TheorySpec<'_>,
     policy: &WorkerPolicy,
     hydration: &Hydration<'_, '_>,
 ) -> bool {
-    cutoff.is_some_and(|cutoff| {
-        cutoff
-            .reuse(
-                cache,
-                inputs.cache,
-                plan,
-                policy,
-                inputs.root,
-                hydration.light.as_ref(),
-            )
-            .unwrap_or_else(|error| {
-                eprintln!("holbuild: warning: early cutoff failed, building: {error:#}");
-                false
-            })
-    })
+    cutoff
+        .reuse(
+            cache,
+            inputs.cache,
+            plan,
+            policy,
+            inputs.root,
+            hydration.light.as_ref(),
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("holbuild: warning: early cutoff failed, building: {error:#}");
+            false
+        })
 }
 
 fn publish(
@@ -296,7 +388,6 @@ fn publish(
     result: &mut ActionResult,
 ) -> Result<()> {
     let root = inputs.root;
-    let remote = inputs.cache;
     let paths = WorkerOutputs::new(root, plan, theory)?;
     result.phases_ms.insert("publishstart".to_owned(), now_ms());
     let extra: Vec<_> = plan
@@ -306,9 +397,27 @@ fn publish(
         .map(|(declaration, path)| ExtraOutput { declaration, path })
         .collect();
     cache
-        .publish(plan.key, plan.target, &paths.files(&extra), metadata)
+        .publish_worker(
+            plan.key,
+            plan.target,
+            &paths.files(&extra),
+            metadata,
+            |dat| {
+                anyhow::ensure!(
+                    parents_match(root, plan, dat, None)?,
+                    "cached output has stale parents"
+                );
+                Ok(())
+            },
+            |entry| resident_misfit(inputs, cache, plan, entry),
+        )
         .map_err(|error| fail(ActionFailure::Publish, error.to_string()))?;
-    if !cached(remote, plan, policy)? {
+    let check_started = now_ms();
+    let available = cached_with_parents(inputs, plan, policy, None);
+    result
+        .phases_ms
+        .insert("check".to_owned(), now_ms().saturating_sub(check_started));
+    if !available? {
         return Err(fail(
             ActionFailure::Publish,
             "remote cache did not retain the published theory",
@@ -318,8 +427,8 @@ fn publish(
     Ok(())
 }
 
-fn toolchain(action: &ActionSpec, cache_dir: &Path, remote: &CacheClient) -> Result<Toolchain> {
-    let toolchain = super::worker_toolchain(&action.toolchain, cache_dir, remote)?;
+fn toolchain(action: &ActionSpec, inputs: &WorkerFiles<'_>) -> Result<Toolchain> {
+    let toolchain = super::worker_toolchain(&action.toolchain, inputs)?;
     if crate::kv::find(&action.key_text, "toolchain") != Some(toolchain.action_key.as_str()) {
         return Err(reject(
             "the toolchain's identity does not match the action text",
@@ -340,7 +449,13 @@ fn evaluate(
     let started = now_ms();
     result.phases_ms.insert("holstart".to_owned(), started);
     let evaluated = theory.evaluate(request, None, |stage| {
-        inputs.stage_theory_inputs(stage, plan.source, &plan.files, &plan.extra_outputs)
+        WorkerFiles::stage_theory_inputs(
+            stage,
+            &inputs.package_root(plan.package),
+            plan.source,
+            &plan.files,
+            &plan.extra_outputs,
+        )
     });
     let finished = now_ms();
     result.peak_rss_mb = theory.peak_rss_mb();
@@ -361,33 +476,60 @@ fn evaluate(
             )
             .join("holbuild-tactic-timeout.txt");
         let proof = error.downcast_ref::<crate::diagnostics::Failure>();
-        let kind = if marker.is_file() {
+        let signal = proof.is_some_and(|failure| failure.child_signal);
+        let kind = if signal {
+            ActionFailure::Internal
+        } else if marker.is_file() {
             ActionFailure::TacticTimeout
         } else if proof.is_some() {
             ActionFailure::Proof
         } else {
             ActionFailure::Internal
         };
-        let child_failed = matches!(kind, ActionFailure::Proof | ActionFailure::TacticTimeout);
-        let diagnostics::Diagnostic {
-            kind,
-            message,
-            memory_cause,
-        } = diagnostics::Diagnostic::from_failure(
+        let diagnostic = diagnostics::Diagnostic::from_failure(
             kind,
             proof.map_or_else(|| error.to_string(), |failure| failure.detail.clone()),
             log,
             before,
-            child_failed,
+            proof.is_some(),
         );
-        Failure {
-            kind,
-            message,
-            memory_cause,
-            missing: None,
-        }
-        .into()
+        build_failure(inputs, log, diagnostic, signal)
     })
+}
+
+fn build_failure(
+    inputs: &WorkerFiles<'_>,
+    log: &Path,
+    mut diagnostic: diagnostics::Diagnostic,
+    signal: bool,
+) -> anyhow::Error {
+    let resident = inputs.resident.lock().expect("action resident");
+    let lost = diagnostic.kind == ActionFailure::Proof
+        && diagnostics::lost_restored_file(inputs.root, &diagnostic.message, log, |missing| {
+            resident.restored_file(missing)
+        });
+    if lost || signal {
+        if let Err(error) = resident.discard_record() {
+            eprintln!("holbuild: warning: could not discard the action root record: {error}");
+        }
+        if lost {
+            diagnostic.kind = ActionFailure::Internal;
+            diagnostic.message = format!(
+                "the action root lost a file the hydrate restored:\n{}",
+                diagnostic.message
+            );
+        }
+    }
+    if signal || matches!(diagnostic.memory_cause, Some("both" | "kernel-oom")) {
+        diagnostic.append_children_peak();
+    }
+    Failure {
+        kind: diagnostic.kind,
+        message: diagnostic.message,
+        memory_cause: diagnostic.memory_cause,
+        missing: Vec::new(),
+    }
+    .into()
 }
 
 fn cached(remote: &CacheClient, plan: &TheorySpec<'_>, policy: &WorkerPolicy) -> Result<bool> {
@@ -395,14 +537,22 @@ fn cached(remote: &CacheClient, plan: &TheorySpec<'_>, policy: &WorkerPolicy) ->
         required: true,
         revalidate: false,
     };
-    let Some(entry) = remote.get_action(plan.key, read, |entry| {
-        TheoryManifest::parse(&entry.manifest, plan.key)
-            .is_ok_and(|manifest| acceptable(plan, policy, &manifest))
-    })?
-    else {
+    let Some(entry) = cache_entry(remote, plan, policy, read)? else {
         return Ok(false);
     };
     Ok(remote.has_blobs(&entry, read)?)
+}
+
+fn cache_entry(
+    remote: &CacheClient,
+    plan: &TheorySpec<'_>,
+    policy: &WorkerPolicy,
+    read: CacheRead,
+) -> Result<Option<RemoteAction>> {
+    Ok(remote.get_action(plan.key, read, |entry| {
+        TheoryManifest::parse(&entry.manifest, plan.key)
+            .is_ok_and(|manifest| acceptable(plan, policy, &manifest))
+    })?)
 }
 
 fn acceptable(plan: &TheorySpec<'_>, policy: &WorkerPolicy, manifest: &TheoryManifest) -> bool {
@@ -417,15 +567,18 @@ fn acceptable(plan: &TheorySpec<'_>, policy: &WorkerPolicy, manifest: &TheoryMan
         })
 }
 
-fn stage_source(plan: &TheorySpec<'_>, root: &Path, inputs: &WorkerFiles<'_>) -> Result<Source> {
-    let source_dir = root.join(".holbuild/action-src").join(plan.package);
+fn stage_source(
+    plan: &TheorySpec<'_>,
+    source_dir: PathBuf,
+    inputs: &WorkerFiles<'_>,
+) -> Result<Source> {
     let path = source_dir.join(&plan.source.path);
     inputs.install_file(plan.source, &path)?;
     Ok(Source {
         package: Arc::new(Package {
             root: source_dir,
             name: plan.package.to_owned(),
-            obj_dir: root.join(".holbuild/obj"),
+            obj_dir: inputs.root.join(".holbuild/obj"),
             actions: Arc::new(BTreeMap::new()),
             generators: Arc::new(Generators::default()),
             generator_diagnostics: GeneratorDiagnostics::default(),

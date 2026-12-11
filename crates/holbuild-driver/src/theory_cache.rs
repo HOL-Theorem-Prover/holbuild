@@ -37,6 +37,12 @@ pub(crate) struct RestoredTheory {
     pub(crate) manifest: TheoryManifest,
 }
 
+struct WorkerManifests {
+    local_text: String,
+    local: TheoryManifest,
+    remote: TheoryManifest,
+}
+
 pub(crate) struct TheoryFiles<'a> {
     pub(crate) sig: &'a Path,
     pub(crate) sml: &'a Path,
@@ -444,7 +450,7 @@ impl<'a> TheoryCache<'a> {
                         prefetch,
                     );
                 }
-                bail!("source cache blob missing: {digest}");
+                return Err(MissingCacheBlob(digest.clone()).into());
             }
             self.local.publish_verified_blob(digest, staged)?;
         }
@@ -501,6 +507,33 @@ impl<'a> TheoryCache<'a> {
         if let Err(error) = self.alias_entry(old_key, new_key) {
             eprintln!("holbuild: warning: could not alias cache entry: {error:#}");
         }
+    }
+
+    pub(crate) fn publish_worker(
+        &self,
+        key: &str,
+        subject: &str,
+        files: &TheoryFiles<'_>,
+        metadata: &TheoryMetadata,
+        validate: impl FnOnce(&Path) -> Result<()>,
+        replace: impl Fn(&RemoteAction) -> Result<bool>,
+    ) -> Result<()> {
+        if let Some(entry) = self.local_with_mismatched_parents(key, validate)? {
+            self.local.drop_if_unchanged(key, &entry.text)?;
+        }
+        self.store(key, subject, files, metadata)?;
+        if let Some(remote) = self.remote {
+            let local = fs::read_to_string(self.local.action(key).join("manifest"))?;
+            self.publish_remote_with(remote, key, local, replace)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn forget_input(&self, key: &str) -> Result<()> {
+        if let Some(text) = read_optional(&self.local.action(key).join("manifest"))? {
+            self.local.drop_if_unchanged(key, &text)?;
+        }
+        Ok(())
     }
 
     fn alias_entry(&self, old_key: &str, new_key: &str) -> Result<()> {
@@ -597,6 +630,52 @@ impl<'a> TheoryCache<'a> {
         available()
     }
 
+    pub(crate) fn drop_stale_worker_input(&self, key: &str, revalidate: bool) -> Result<bool> {
+        let Some(manifests) = self.worker_manifests(key, revalidate)? else {
+            return Ok(false);
+        };
+        if manifests.local.blobs == manifests.remote.blobs {
+            return Ok(false);
+        }
+        self.local.drop_if_unchanged(key, &manifests.local_text)?;
+        Ok(true)
+    }
+
+    pub(crate) fn worker_input_matches_remote(&self, key: &str, dat: &str) -> Result<bool> {
+        Ok(self.worker_manifests(key, true)?.is_some_and(|manifests| {
+            manifests.local.blobs == manifests.remote.blobs
+                && manifests
+                    .local
+                    .blobs
+                    .get("dat")
+                    .is_some_and(|hash| hash == dat)
+        }))
+    }
+
+    fn worker_manifests(&self, key: &str, revalidate: bool) -> Result<Option<WorkerManifests>> {
+        let Some(remote) = self.remote else {
+            return Ok(None);
+        };
+        let Some(local_text) = read_optional(&self.local.action(key).join("manifest"))? else {
+            return Ok(None);
+        };
+        let read = CacheRead {
+            required: true,
+            revalidate,
+        };
+        let Some(remote) = remote.get_action(key, read, |entry| {
+            TheoryManifest::parse(&entry.manifest, key).is_ok()
+        })?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(WorkerManifests {
+            local: TheoryManifest::parse(&local_text, key)?,
+            remote: TheoryManifest::parse(&remote.manifest, key)?,
+            local_text,
+        }))
+    }
+
     pub(crate) fn repair_worker_entry(
         &self,
         key: &str,
@@ -644,19 +723,54 @@ impl<'a> TheoryCache<'a> {
     }
 
     fn publish_remote(&self, remote: &CacheClient, key: &str, local: String) -> Result<()> {
+        self.publish_remote_with(remote, key, local, |_| Ok(false))
+    }
+
+    fn publish_remote_with(
+        &self,
+        remote: &CacheClient,
+        key: &str,
+        local: String,
+        replace: impl Fn(&RemoteAction) -> Result<bool>,
+    ) -> Result<()> {
         let manifest = TheoryManifest::parse(&local, key)?;
         let policy = CacheRead {
             revalidate: true,
             required: false,
         };
-        let resident = remote.get_action(key, policy, |_| true)?;
-        needs_remote_action(key, &local, &manifest, resident.as_ref())?;
+        let mut resident = remote.get_action(key, policy, |_| true)?;
+        let replace_resident = if let Some(entry) = &resident {
+            !retired(key, &entry.manifest)
+                && !without_timeout(&local).eq(without_timeout(&entry.manifest))
+                && replace(entry)?
+        } else {
+            false
+        };
+        if !replace_resident {
+            needs_remote_action(key, &local, &manifest, resident.as_ref())?;
+        }
         let Some(record) = self.upload_entry_blobs(local, &manifest, |digest, _, path| {
             Ok(remote.put_blob(digest, path)?)
         })?
         else {
             return Ok(());
         };
+        if replace_resident {
+            eprintln!(
+                "holbuild: warning: replacing remote cache entry {key}: its recorded parents differ from the cache's"
+            );
+            self.repair_replicas(remote, key, &record, |entry| {
+                replace(entry).map_err(io::Error::other)
+            });
+            resident = remote.get_action(
+                key,
+                CacheRead {
+                    required: true,
+                    ..policy
+                },
+                |_| true,
+            )?;
+        }
         if self.publish_remote_action(remote, key, &record, &manifest, resident, policy)?
             && self.trace
         {
@@ -890,6 +1004,17 @@ impl std::fmt::Display for InvalidLocalBlob {
 }
 
 impl std::error::Error for InvalidLocalBlob {}
+
+#[derive(Debug)]
+pub(crate) struct MissingCacheBlob(String);
+
+impl std::fmt::Display for MissingCacheBlob {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "source cache blob missing: {}", self.0)
+    }
+}
+
+impl std::error::Error for MissingCacheBlob {}
 
 fn cpu_pressure() -> Option<u64> {
     fs::read_to_string("/proc/pressure/cpu")

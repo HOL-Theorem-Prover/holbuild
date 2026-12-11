@@ -1,6 +1,11 @@
 use std::collections::BTreeSet;
 
+use anyhow::Result;
+
 use crate::remote::BatchOutcome;
+use crate::sources::Kind;
+use crate::theory_cache::TheoryCache;
+use crate::theory_specs::SpecExport;
 
 const MAX_RESUBMISSIONS: usize = 32;
 
@@ -12,20 +17,56 @@ pub(super) struct Recovery {
 }
 
 impl Recovery {
-    pub(super) fn retry_batch(&mut self, batch: &BatchOutcome) -> bool {
+    pub(super) fn retry_batch(
+        &mut self,
+        batch: &BatchOutcome,
+        specs: &SpecExport<'_>,
+        cache: &TheoryCache<'_>,
+    ) -> Result<bool> {
         let Some(verdict) = &batch.verdict else {
-            return false;
+            return Ok(false);
         };
-        if !verdict
+        let Some(reason) = verdict
             .failure
             .as_deref()
-            .is_some_and(|reason| self.note(reason))
-        {
-            return false;
+            .filter(|reason| self.note(reason))
+        else {
+            return Ok(false);
+        };
+        if batch.actions().any(|action| {
+            action
+                .failure_detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("does not match its parents"))
+        }) {
+            let seeds = specs
+                .keys
+                .iter()
+                .enumerate()
+                .filter_map(|(index, key)| {
+                    named(reason, "theory ")
+                        .any(|missing| key == missing)
+                        .then_some(index)
+                })
+                .collect();
+            for index in specs.dependent_cone(&seeds) {
+                if specs.plan.nodes[index].source.kind == Kind::TheoryScript {
+                    self.theories.insert(specs.keys[index].clone());
+                }
+            }
+        }
+        let count = self.theories.len();
+        let suffix = if count == 0 {
+            String::new()
+        } else {
+            format!(" with {count} theories rebuilt or rechecked")
+        };
+        for key in &self.theories {
+            cache.forget_input(key)?;
         }
         let reason = batch.verdict_message(verdict);
-        eprintln!("holbuild: remote execution: {reason}; resubmitting");
-        true
+        eprintln!("holbuild: remote execution: {reason}; resubmitting{suffix}");
+        Ok(true)
     }
 
     fn note(&mut self, reason: &str) -> bool {

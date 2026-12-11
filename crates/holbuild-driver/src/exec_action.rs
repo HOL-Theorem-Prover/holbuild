@@ -229,8 +229,8 @@ fn record_outcome(result: &mut ActionResult, outcome: Result<ResultStatus>) -> R
     result.memory_cause = known
         .and_then(|failure| failure.memory_cause)
         .map(str::to_owned);
-    if let Some(input) = known.and_then(|failure| failure.missing.as_ref()) {
-        result.missing.push(input.clone());
+    if let Some(failure) = known {
+        result.missing.clone_from(&failure.missing);
     }
     eprintln!("holbuild: exec-action failed: {error:#}");
     result.detail = Some(format!("{error:#}"));
@@ -320,7 +320,7 @@ impl Drop for ActionRoot {
     }
 }
 
-fn remove_worker_tree(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_worker_tree(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => clear_action_root(path),
         Ok(_) => fs::remove_file(path),
@@ -405,7 +405,7 @@ fn execute(
     if cached_run(cache, run_key, &plan.outputs)? {
         return Ok(ResultStatus::Cached);
     }
-    let toolchain = worker_toolchain(&spec.toolchain, cache_dir, cache)?;
+    let toolchain = worker_toolchain(&spec.toolchain, files)?;
     if plan.toolchain_key != toolchain.action_key {
         return Err(fail(
             ActionFailure::Toolchain,
@@ -420,16 +420,19 @@ fn execute(
     publication
 }
 
-fn worker_toolchain(
-    spec: &SpecToolchain,
-    cache_dir: &Path,
-    remote: &CacheClient,
-) -> Result<Toolchain> {
+fn worker_toolchain(spec: &SpecToolchain, files: &WorkerFiles<'_>) -> Result<Toolchain> {
     let source = GitDependency {
         git: spec.git.clone(),
         rev: spec.rev.clone(),
     };
-    Toolchain::ensure_for_action(&source, cache_dir, remote)
+    let mut environment: Vec<_> = std::env::vars_os()
+        .filter(|(name, _)| {
+            let name = name.to_string_lossy();
+            !name.starts_with("HOLBUILD_REMOTE_") && !name.starts_with("REMOTE_EXEC_")
+        })
+        .collect();
+    environment.extend(private_environment(files.root)?);
+    Toolchain::ensure_for_action(&source, files.local.root, files.cache, environment)
         .map_err(|error| fail(ActionFailure::Toolchain, error.to_string()))
 }
 
@@ -544,7 +547,7 @@ impl std::error::Error for ReportedFailure {}
 struct Failure {
     kind: ActionFailure,
     message: String,
-    missing: Option<MissingInput>,
+    missing: Vec<MissingInput>,
     memory_cause: Option<&'static str>,
 }
 
@@ -560,7 +563,7 @@ fn fail(kind: ActionFailure, message: impl Into<String>) -> anyhow::Error {
     Failure {
         kind,
         message: message.into(),
-        missing: None,
+        missing: Vec::new(),
         memory_cause: None,
     }
     .into()
@@ -574,10 +577,10 @@ fn missing(key: String) -> anyhow::Error {
     Failure {
         kind: ActionFailure::InputMissing,
         message: format!("missing blob {key}"),
-        missing: Some(MissingInput {
+        missing: vec![MissingInput {
             kind: MissingKind::Blob,
             key,
-        }),
+        }],
         memory_cause: None,
     }
     .into()
@@ -588,10 +591,10 @@ fn missing_theory(key: String) -> anyhow::Error {
         kind: ActionFailure::InputMissing,
         message: format!("the remote cache is missing theory {key}"),
         memory_cause: None,
-        missing: Some(MissingInput {
+        missing: vec![MissingInput {
             kind: MissingKind::Theory,
             key,
-        }),
+        }],
     }
     .into()
 }
