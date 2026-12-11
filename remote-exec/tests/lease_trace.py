@@ -63,7 +63,7 @@ COORDINATOR_FILE = Path(coordinator_module.__file__).resolve()
 LIBRARIES = {Path(sysconfig.get_path(name)).resolve() for name in ("stdlib", "platstdlib", "purelib", "platlib")}
 # A wrapped method whose transactions a helper it calls opens: (helper, method).
 NESTED = {
-    ("_claim", "claim"),
+    ("_grant_ready_build", "claim"),
     ("_claim_run", "claim"),
     ("_claim_ahead_in", "claim"),
     ("_end_lease", "give_back"),
