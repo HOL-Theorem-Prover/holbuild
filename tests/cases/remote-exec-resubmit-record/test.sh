@@ -773,36 +773,72 @@ reject_marked() {
   resubmit "marked-$name" declined
 }
 
-for damage in T z a x stamp-time duplicate-N missing-executable missing-poly; do
+for damage in T z a x stamp-time stamp-device stamp-inode file-digest input-digest deps-digest \
+    missing-script duplicate-N missing-executable missing-poly legacy-row blank-line missing-tag no-final-newline; do
   reset_marked_record
-  python3 - "${record[0]}" "$damage" <<'PY'
+  python3 - "${record[0]}" "$damage" "$project/src/input.txt" <<'PY'
+import os
 import sys
 from pathlib import Path
 
 path, damage = Path(sys.argv[1]), sys.argv[2]
 lines = path.read_bytes().split(b"\n")
-if damage == "duplicate-N":
+
+
+def row_index(prefix: bytes) -> int:
+    index, = (i for i, line in enumerate(lines) if line.startswith(prefix))
+    return index
+
+
+if damage == "legacy-row":
+    lines.insert(-2, b"bold\x01row")
+elif damage == "blank-line":
+    lines.insert(-2, b"")
+elif damage == "missing-tag":
+    lines.insert(-2, b"\x01untagged")
+elif damage == "no-final-newline":
+    lines.pop()
+elif damage == "deps-digest":
+    index = row_index(b"p")
+    fields = lines[index].split(b"\x01")
+    fields[2] = b"invalid"
+    lines[index] = b"\x01".join(fields)
+elif damage == "duplicate-N":
     row, = (line for line in lines if line.startswith(b"N"))
     lines.insert(-2, row)
-elif damage.startswith("missing-"):
-    invocation, = (line[1:].split(b"\x01") for line in lines if line.startswith(b"C"))
-    prefix = b"u" + invocation[1 if damage == "missing-executable" else 3] + b"\x01"
-    index, = (i for i, line in enumerate(lines) if line.startswith(prefix))
-    del lines[index]
+elif damage == "missing-script":
+    script = lines[row_index(b"S")][1:].split(b"\x01", 1)[0]
+    del lines[row_index(b"f" + script + b"\x01")]
+elif damage in ("missing-executable", "missing-poly", "input-digest"):
+    invocation = lines[row_index(b"C")].split(b"\x01")
+    index = row_index(b"u" + invocation[3 if damage == "missing-poly" else 1] + b"\x01")
+    if damage == "input-digest":
+        fields = lines[index].split(b"\x01")
+        lines[index] = b"\x01".join([*fields[:2], b"0", b"invalid"])
+    else:
+        del lines[index]
+elif damage in ("stamp-device", "stamp-inode", "file-digest"):
+    index = row_index(b"f" + os.fsencode(sys.argv[3]) + b"\x01")
+    fields = lines[index].split(b"\x01")
+    if damage == "file-digest":
+        fields[2:] = [b"0", b"invalid"]
+    else:
+        stamp = fields[1].split(b"\x03")
+        stamp[1 if damage == "stamp-inode" else 0] = b"not-hex"
+        fields[1] = b"\x03".join(stamp)
+    lines[index] = b"\x01".join(fields)
 elif damage == "stamp-time":
-    index, = (i for i, line in enumerate(lines) if line.startswith(b"T"))
+    index = row_index(b"T")
     fields = lines[index].split(b"\x01")
     stamp = fields[0].split(b"\x03")
     stamp[3] = b"1_000"
     fields[0] = b"\x03".join(stamp)
     lines[index] = b"\x01".join(fields)
 elif damage in ("a", "x"):
-    field = damage.encode()
-    index, = (i for i, line in enumerate(lines) if line.startswith(field))
-    lines[index] += b"\x01extra"
+    lines[row_index(damage.encode())] += b"\x01extra"
 else:
     field = damage.encode()
-    index, = (i for i, line in enumerate(lines) if line.startswith(field))
+    index = row_index(field)
     _, tail = lines[index].split(b"\x01", 1)
     lines[index] = field + b"invalid\x01" + tail
 path.write_bytes(b"\n".join(lines))
