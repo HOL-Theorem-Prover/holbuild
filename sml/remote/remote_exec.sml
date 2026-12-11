@@ -266,6 +266,20 @@ fun submit_with_query wait_unreachable url params maxheap checkout probe batch_t
     outcome
   end
 
+val warm_max_time_seconds = 2
+
+(* This POST-only route rejects GET immediately, leaving libcurl a connection
+   it can reuse for submission without another TLS handshake. *)
+fun warm url =
+  if HolbuildOffline.enabled () then ()
+  else
+    case libcurl_headers () of
+        SOME headers =>
+          (ignore (libcurl_response HolbuildHttp.NoWait headers
+                     {url = endpoint url "/v1/batches", body = NONE, max_time = SOME warm_max_time_seconds})
+           handle HolbuildHttp.PoolBusy => ())
+      | NONE => ()
+
 fun submit wait_unreachable url maxheap batch_text =
   submit_with_query wait_unreachable url [] maxheap NONE NONE batch_text
 

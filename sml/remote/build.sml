@@ -232,11 +232,18 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
       in
         (response, submit_line (case response of HolbuildRemoteExec.Refused _ => "refused" | _ => "ok"))
       end
+    (* The coordinator connection opens while the fast path uploads. *)
+    val warming =
+      Option.map (fn _ => TheoryActions.start_in_background (fn () => HolbuildRemoteExec.warm url))
+        (HolbuildResubmit.ready ())
     val presubmitted =
       HolbuildResubmit.send
         {spec_dir = OS.Path.concat (HolbuildProject.artifact_root project, ".holbuild/action-specs"), jobs = jobs}
         (fn batch =>
-           let val (response, timing) = submit_batch false batch
+           let
+             val _ =
+               Option.app (fn {wait, ...} => ignore (HolbuildToolchain.time_phase "remote_exec.warm" wait)) warming
+             val (response, timing) = submit_batch false batch
            in
              (* An accepted batch stays registered even if its announcement fails. *)
              (case response of
@@ -358,6 +365,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
             {url = url, build_options = build_options, tc = tc, project = project,
              plan = plan, keys = keys, toolchain_key = toolchain_key}
         val submitted_keys = ref ([] : string list)
+        val fast_downloads = Scheduling.start_remote_exec_prefetch build_options project node_with_input_key jobs []
         fun finish fast skip in_batch batch_id =
           let
             val ((outcome, progress), batch_logs, seen_logs, misfit, settled, failure_spans, early) =
@@ -365,7 +373,10 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                   NONE => follow_live in_batch batch_id
                 | SOME {result, logs, seen, misfit, done} =>
                     (record_pending ();
-                     List.app (HolbuildRemoteBuildFollow.note_done build_options node_with_input_key ignore) done;
+                     (* A passed batch's outputs download while its logs restore. *)
+                     List.app (HolbuildRemoteBuildFollow.note_done build_options node_with_input_key
+                                 (case result of (HolbuildRemoteExec.Done, _) => #add fast_downloads | _ => ignore))
+                       (Base.unique_strings done);
                      (result, logs, seen, misfit,
                       Option.map (fn {settled, ...} => HolbuildToolchain.time_phase "remote_exec.settled" settled) fast_settled,
                       {spans = fn _ => NONE, drain = fn () => (), stop = fn () => ()}, fn _ => NONE))
@@ -389,6 +400,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                      NONE)
                     handle Base.Error reason => SOME reason
                          | HolbuildRemoteCache.Unavailable reason => SOME reason
+                  val _ = HolbuildToolchain.time_phase "remote_exec.hydrate" (#drain fast_downloads)
                 in
                   case log_error of
                       SOME reason => fall_back reason
