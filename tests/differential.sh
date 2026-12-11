@@ -499,6 +499,56 @@ else
   failed=1
 fi
 
+worker_cutoff() (
+  local side=$1 bin=$2 result=$TMP/out/worker-cutoff/$1
+  local pass spec target server_pid=
+  mkdir -p "$result"
+  trap 'cleanup_pids TERM "${server_pid:-}"' EXIT
+  start_remote_cache_server "$TMP/cutoff-remote-$side" "$TMP/cutoff-server-$side" || exit
+  use_case_cache "$TMP/cutoff-worker-$side"
+  cd "$P" || exit
+  for pass in original moved changed; do
+    case $pass in
+      original)
+        write_action_theorem "$P" Stem bool stem "simp[]" ;;
+      moved)
+        write_action_theorem "$P" Stem bool stem "ACCEPT_TAC TRUTH"
+        sed -i '/^Theorem/i (* move the proof to a different source line *)\n' src/StemScript.sml ;;
+      changed)
+        write_action_theorem "$P" Stem bool stem "simp[]"
+        cat >> src/StemScript.sml <<'SML'
+Theorem another:
+  T
+Proof
+  simp[]
+QED
+SML
+        ;;
+    esac
+    rm -rf "$P/.holbuild"
+    "$BASE_BIN" -j1 --remote-cache "$remote_url" action-spec --upload --skip-checkpoints LeafTheory \
+      > "$result/$pass.batch" || exit
+    while read -r spec target; do
+      HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES='*' "$bin" --max-heap 768 \
+        --remote-cache "$remote_url" exec-action "$spec" --cache-limit-gb 1000 \
+        --result "$result/$pass.result" > "$result/$pass.log" 2>&1 ||
+        { cat "$result/$pass.log" "$result/$pass.result" >&2; exit 1; }
+      printf '%s %s %s\n' "$pass" "$target" "$(sed -n 's/^status=//p' "$result/$pass.result")"
+    done < <(awk '$1 == "action" {print $4, $5}' "$result/$pass.batch")
+  done > "$result/verdicts"
+  printf '%s\n' 'original worker-cutoff:StemTheory built' 'original worker-cutoff:LeafTheory built' \
+    'moved worker-cutoff:StemTheory built' 'moved worker-cutoff:LeafTheory cached' \
+    'changed worker-cutoff:StemTheory built' 'changed worker-cutoff:LeafTheory built' \
+    | diff -u - "$result/verdicts"
+)
+
+theory_chain worker-cutoff
+if worker_cutoff base "$BASE_BIN" && worker_cutoff new "$NEW_BIN"; then
+  echo "ok          worker-cutoff"
+else
+  failed=1
+fi
+
 project run-memory-result
 cat > "$P/run.sml" <<'SML'
 val padding = CharVector.tabulate (65536, fn _ => #"x");

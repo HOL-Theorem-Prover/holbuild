@@ -1,3 +1,4 @@
+mod cutoff;
 mod policy;
 mod spec;
 
@@ -20,6 +21,7 @@ use crate::theory_cache::{ExtraOutput, TheoryCache, TheoryFiles};
 use crate::theory_manifest::TheoryManifest;
 use crate::toolchain::{Kernel, Toolchain};
 
+use self::cutoff::Cutoff;
 use self::policy::WorkerPolicy;
 use self::spec::TheorySpec;
 use super::inputs::WorkerFiles;
@@ -77,6 +79,14 @@ pub(super) fn execute(
     if policy.check_only && !forced && cached(remote, &plan, &policy)? {
         return Ok(ResultStatus::Cached);
     }
+    let cutoff = Cutoff::observe(action, &plan, root)
+        .map_err(|error| {
+            eprintln!("holbuild: warning: no early cutoff: {error:#}");
+        })
+        .ok();
+    if !forced && reuse_cutoff(cutoff.as_ref(), &cache, inputs, &plan, &policy) {
+        return Ok(ResultStatus::Cached);
+    }
     let Some(metadata) = evaluate(
         &theory,
         &request,
@@ -88,7 +98,42 @@ pub(super) fn execute(
     else {
         return Ok(ResultStatus::Built);
     };
-    let paths = WorkerOutputs::new(root, &plan, &theory)?;
+    publish(&cache, &plan, &policy, &theory, inputs, &metadata, result)?;
+    if let Some(cutoff) = cutoff {
+        cutoff.publish(remote, plan.key);
+    }
+    Ok(ResultStatus::Built)
+}
+
+fn reuse_cutoff(
+    cutoff: Option<&Cutoff>,
+    cache: &TheoryCache<'_>,
+    inputs: &WorkerFiles<'_>,
+    plan: &TheorySpec<'_>,
+    policy: &WorkerPolicy,
+) -> bool {
+    cutoff.is_some_and(|cutoff| {
+        cutoff
+            .reuse(cache, inputs.cache, plan, policy, inputs.root)
+            .unwrap_or_else(|error| {
+                eprintln!("holbuild: warning: early cutoff failed, building: {error:#}");
+                false
+            })
+    })
+}
+
+fn publish(
+    cache: &TheoryCache<'_>,
+    plan: &TheorySpec<'_>,
+    policy: &WorkerPolicy,
+    theory: &Theory<'_>,
+    inputs: &WorkerFiles<'_>,
+    metadata: &crate::theory_manifest::TheoryMetadata,
+    result: &mut ActionResult,
+) -> Result<()> {
+    let root = inputs.root;
+    let remote = inputs.cache;
+    let paths = WorkerOutputs::new(root, plan, theory)?;
     result.phases_ms.insert("publishstart".to_owned(), now_ms());
     let extra: Vec<_> = plan
         .extra_outputs
@@ -97,16 +142,16 @@ pub(super) fn execute(
         .map(|(declaration, path)| ExtraOutput { declaration, path })
         .collect();
     cache
-        .publish(plan.key, plan.target, &paths.files(&extra), &metadata)
+        .publish(plan.key, plan.target, &paths.files(&extra), metadata)
         .map_err(|error| fail(ActionFailure::Publish, error.to_string()))?;
-    if !cached(remote, &plan, &policy)? {
+    if !cached(remote, plan, policy)? {
         return Err(fail(
             ActionFailure::Publish,
             "remote cache did not retain the published theory",
         ));
     }
     result.phases_ms.insert("publishend".to_owned(), now_ms());
-    Ok(ResultStatus::Built)
+    Ok(())
 }
 
 fn toolchain(action: &ActionSpec, cache_dir: &Path, remote: &CacheClient) -> Result<Toolchain> {
