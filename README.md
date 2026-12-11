@@ -351,7 +351,7 @@ attributes: the failing step's is the state its failed-prefix checkpoint would
 hold, a hole's is the state just before it, saved on every visit. A hole inside
 a tactic the proof plan does not split has a handle and no state. A timeout
 inside `TRY` saves the state where the outermost combinator started its body,
-and the handle says so. A failure inside a choice that restores its state saves the state where the
+and the handle says so. A step applied to several goals (`ALLGOALS`) shows the first of them in its handle, and its state holds them all. A failure inside a choice that restores its state saves the state where the
 choice started, as the failed-prefix checkpoint does, and its handle describes the
 failing step. A hole in a proof inside `local`, whose tactics are built in the
 local scope, is not marked.

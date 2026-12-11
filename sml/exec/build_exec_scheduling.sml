@@ -1738,30 +1738,30 @@ fun node_with_input_key plan keys =
 
 (* A marked build's handles are in the logs of its actions. A log fetched on
    more than one path (restore, diagnosis) prints its handles once, when the
-   build ends; a log that must hold a block and doesn't fails the build. *)
+   build ends; a log that must hold a block and doesn't fails the build at once,
+   before anything falls back to a local build. *)
 val printed_probe_handles = ref (Redblackset.empty String.compare)
-val held_probe_logs : (string * string list option * bool) list ref = ref []
+val held_probe_blocks : string list list ref = ref []
 val probe_mutex = Mutex.mutex ()
 fun hold_probe_log required path =
   let val block = Base.probe_handle_block (Base.read_text path)
   in
+    if required andalso not (Option.isSome block)
+    then raise Base.Error ("the build log of a marked action has no probe-points block: " ^ path)
+    else ();
     Mutex.lock probe_mutex;
-    held_probe_logs := (path, block, required) :: !held_probe_logs;
+    held_probe_blocks := getOpt (block, []) :: !held_probe_blocks;
     Mutex.unlock probe_mutex
   end
 fun print_probe_logs () =
   let
-    val logs = rev (!held_probe_logs) before held_probe_logs := []
+    val blocks = rev (!held_probe_blocks) before held_probe_blocks := []
     fun print line =
       if Redblackset.member (!printed_probe_handles, line) then ()
       else (printed_probe_handles := Redblackset.add (!printed_probe_handles, line);
             HolbuildStatus.message_stdout (line ^ "\n"))
   in
-    List.app (fn (_, block, _) => List.app print (getOpt (block, []))) logs;
-    case List.find (fn (_, block, required) => required andalso not (Option.isSome block)) logs of
-        NONE => ()
-      | SOME (path, _, _) =>
-          raise Base.Error ("the build log of a marked action has no probe-points block: " ^ path)
+    List.app (List.app print) blocks
   end
 
 (* A failure's log its batch event carried (log_inline) is in the local
