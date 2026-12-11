@@ -615,12 +615,7 @@ fn generated_loads(plan: &Plan<'_>, stage: &Path) -> Result<Vec<String>> {
                 |node| {
                     let source = node.source;
                     (
-                        (
-                            source.package.tier,
-                            source.package.name.clone(),
-                            source.relative_dir().to_owned(),
-                            name.clone(),
-                        ),
+                        crate::plan::source_order(source),
                         load_stem(source).display().to_string(),
                     )
                 },

@@ -26,6 +26,7 @@ pub(crate) struct Build<'a> {
     pub(crate) context: &'a TheoryKeys<'a>,
     pub(crate) analysis: &'a Analysis<'a>,
     pub(crate) options: &'a ExecutionOptions,
+    pub(crate) verbose: bool,
 }
 
 impl Build<'_> {
@@ -58,9 +59,7 @@ impl Build<'_> {
                 active -= 1;
                 match outcome {
                     Ok(built) => {
-                        if built {
-                            println!("{} built", nodes[index].source.logical);
-                        }
+                        self.announce(&nodes[index], built);
                         pending.complete(index);
                     }
                     Err(error) => {
@@ -89,6 +88,14 @@ impl Build<'_> {
             }
             failure.map_or(Ok(()), Err)
         })
+    }
+
+    fn announce(&self, node: &Node<'_>, built: bool) {
+        if built {
+            println!("{} built", node.source.logical);
+        } else if self.verbose {
+            println!("{} is up to date", node.source.logical);
+        }
     }
 
     fn run_node(&self, index: usize, cancel: &Cancellation) -> Result<bool> {

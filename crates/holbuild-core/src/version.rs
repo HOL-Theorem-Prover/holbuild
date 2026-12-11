@@ -31,7 +31,8 @@ impl FromStr for ReleaseVersion {
     fn from_str(text: &str) -> Result<Self, String> {
         let parts: Vec<&str> = text.split('.').collect();
         let [major, minor, patch] = parts.as_slice() else {
-            return Err(format!("expected MAJOR.MINOR.PATCH, got {text:?}"));
+            let quoted = text.replace('\'', "'\\''");
+            return Err(format!("expected MAJOR.MINOR.PATCH, got '{quoted}'"));
         };
         Ok(Self {
             major: component("major", major)?,
@@ -71,7 +72,7 @@ mod tests {
     fn malformed_versions_name_the_bad_part() {
         assert_eq!(
             "1.2".parse::<ReleaseVersion>().unwrap_err(),
-            "expected MAJOR.MINOR.PATCH, got \"1.2\""
+            "expected MAJOR.MINOR.PATCH, got '1.2'"
         );
         assert_eq!(
             "1.x.3".parse::<ReleaseVersion>().unwrap_err(),
