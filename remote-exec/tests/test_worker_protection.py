@@ -122,8 +122,12 @@ def test_a_refused_protection_renewal_after_its_window_lapses(
     assert protection.on is False
 
 
-def test_ecs_task_protection_is_set_and_cleared(server: Server) -> None:
-    protection = Protection(None, server.url)
+@pytest.mark.parametrize("minutes", [None, 10])
+def test_ecs_task_protection_is_set_for_its_window_and_cleared(server: Server, minutes: int | None) -> None:
+    protection = Protection(None, server.url) if minutes is None else Protection(None, server.url, minutes=minutes)
+    window = 180 if minutes is None else minutes
+    before = time.monotonic()
     protection.set(enabled=True)
+    assert before + window * 60 <= protection.until <= time.monotonic() + window * 60
     protection.set(enabled=False)
-    assert server.protection == [{"ProtectionEnabled": True, "ExpiresInMinutes": 180}, {"ProtectionEnabled": False}]
+    assert server.protection == [{"ProtectionEnabled": True, "ExpiresInMinutes": window}, {"ProtectionEnabled": False}]

@@ -1110,7 +1110,7 @@ def scripted_main(
     monkeypatch.setattr(cli, "IDLE_EXIT_SECONDS", idle_exit)
     events: list[str] = []
     protection = ScriptedProtection(events, fresh, clears, spells=spells)
-    monkeypatch.setattr(cli, "Protection", lambda *_: protection)
+    monkeypatch.setattr(cli, "Protection", lambda *_, **__: protection)
     works = [True] * claims if isinstance(claims, int) else claims
     left = [ClaimResult(action=claim()) if work else ClaimResult(timed_out=not failed) for work in works]
 

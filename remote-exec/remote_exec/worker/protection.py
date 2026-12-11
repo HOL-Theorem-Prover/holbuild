@@ -8,8 +8,9 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-# ECS can refuse renewals during scale-in. The existing window must outlast the action.
+# ECS can refuse renewals during scale-in. By default the existing window must outlast the action.
 PROTECTION_MINUTES = 180
+MAX_PROTECTION_MINUTES = 2880  # ECS's limit on ExpiresInMinutes
 
 
 class ProtectionRefused(Exception):
@@ -17,9 +18,10 @@ class ProtectionRefused(Exception):
 
 
 class Protection:
-    def __init__(self, command: str | None, ecs_agent_uri: str | None) -> None:
+    def __init__(self, command: str | None, ecs_agent_uri: str | None, *, minutes: int = PROTECTION_MINUTES) -> None:
         self.command = command
         self.ecs_agent_uri = ecs_agent_uri
+        self.minutes = minutes
         # A failed clear or unanswered enable can leave the task's protection unknown.
         self.on: bool | None = False
         self.blocked = False
@@ -49,7 +51,7 @@ class Protection:
             elif self.ecs_agent_uri is not None:
                 body: dict[str, Any] = {"ProtectionEnabled": enabled}
                 if enabled:
-                    body["ExpiresInMinutes"] = PROTECTION_MINUTES
+                    body["ExpiresInMinutes"] = self.minutes
                 request = urllib.request.Request(
                     self.ecs_agent_uri + "/task-protection/v1/state",
                     data=json.dumps(body).encode(),
@@ -78,12 +80,12 @@ class Protection:
                 if enabled:
                     if self.on is False:
                         self.since = sent
-                    self.until = sent + PROTECTION_MINUTES * 60 if self.command is None else math.inf
+                    self.until = sent + self.minutes * 60 if self.command is None else math.inf
                 self.on = None
             return True
         if enabled and self.on is False:
             self.since = sent
         if enabled and self.command is None:
-            self.until = sent + PROTECTION_MINUTES * 60
+            self.until = sent + self.minutes * 60
         self.on = enabled
         return True
