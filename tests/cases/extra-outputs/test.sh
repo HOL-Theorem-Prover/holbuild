@@ -223,6 +223,26 @@ if (cd "$conflict" && "$HOLBUILD_BIN" build ATheory BTheory) > "$tmpdir/conflict
 fi
 require_grep "extra output has multiple owners" "$tmpdir/conflict.log"
 
+# A different script can take over a deleted theory's output. Switching back
+# must restore the returning theory's contents, even with its artifacts present.
+(cd "$conflict" && "$HOLBUILD_BIN" build ATheory) > "$tmpdir/takeover-a.log" 2>&1
+mv "$conflict/src/AScript.sml" "$tmpdir/AScript.sml"
+if ! (cd "$conflict" && "$HOLBUILD_BIN" build BTheory) > "$tmpdir/takeover-b.log" 2>&1; then
+  cat "$tmpdir/takeover-b.log" >&2
+  exit 1
+fi
+require_grep "^B$" "$conflict/src/owned.nsv"
+mv "$conflict/src/BScript.sml" "$tmpdir/BScript.sml"
+mv "$tmpdir/AScript.sml" "$conflict/src/AScript.sml"
+(cd "$conflict" && "$HOLBUILD_BIN" build ATheory) > "$tmpdir/takeover-a-again.log" 2>&1
+require_grep "^A$" "$conflict/src/owned.nsv"
+
+# Release and takeover can run together when the former owner drops its declaration.
+printf 'Theory A\n' > "$conflict/src/AScript.sml"
+mv "$tmpdir/BScript.sml" "$conflict/src/BScript.sml"
+(cd "$conflict" && "$HOLBUILD_BIN" -j2 build ATheory BTheory) > "$tmpdir/takeover-removed-declaration.log" 2>&1
+require_grep "^B$" "$conflict/src/owned.nsv"
+
 # A theory can write an SML source as an extra output, as EmitML code does. In
 # a fresh checkout the source does not exist when the build is planned, so the
 # theory that writes it must run before its users are planned.
