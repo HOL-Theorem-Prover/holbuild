@@ -31,8 +31,8 @@ pub(super) fn tree() -> Command {
                 "Build or reuse the declared HOL and print its path",
             )
             .arg(flag("trknl")),
-            remote(command("heap", "Build a configured heap")).arg(operand("NAME")),
-            remote(command("executable", "Build a configured executable heap"))
+            remote_prebuild(command("heap", "Build a configured heap")).arg(operand("NAME")),
+            remote_prebuild(command("executable", "Build a configured executable heap"))
                 .arg(operand("NAME")),
             command("clean", "Remove local theory outputs").arg(operands("THEORY")),
             export(),
@@ -55,7 +55,7 @@ fn command(name: &'static str, about: &'static str) -> Command {
 }
 
 fn check() -> Command {
-    remote(command("check", "Check for oracles, axioms and hypotheses"))
+    remote_prebuild(command("check", "Check for oracles, axioms and hypotheses"))
         .override_usage(concat!(
             "holbuild [GLOBAL OPTIONS] check THEORY[:THEOREM] [THEORY[:THEOREM] ...]\n",
             "       holbuild [GLOBAL OPTIONS] check --fingerprint THEORY [THEORY ...]\n",
@@ -90,6 +90,13 @@ fn operands(metavar: &'static str) -> Arg {
 
 fn remote(command: Command) -> Command {
     command.args([value("remote-exec", "URL"), flag("remote-only")])
+}
+
+fn remote_prebuild(command: Command) -> Command {
+    remote(command).args([
+        flag("detach").hide(true),
+        value("attach", "BATCH-ID").hide(true),
+    ])
 }
 
 fn globals() -> impl Iterator<Item = Arg> {
@@ -204,7 +211,7 @@ fn session(name: &'static str, about: &'static str) -> Command {
 }
 
 fn export() -> Command {
-    remote(command(
+    remote_prebuild(command(
         "export",
         "Export a package capsule or cached build outputs",
     ))

@@ -39,12 +39,6 @@ pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> 
         .filter(|selector| seen.insert(selector.theory))
         .map(|selector| selector.theory.to_owned())
         .collect::<Vec<_>>();
-    if args.get_one::<String>("remote-exec").is_some() {
-        bail!("holbuild check --remote-exec: not supported by this build yet");
-    }
-    if args.get_flag("remote-only") {
-        bail!("--remote-only needs --remote-exec URL");
-    }
     let run_loads = &inputs.run().loads;
     let mut pending = None;
     crate::build_and_inspect(

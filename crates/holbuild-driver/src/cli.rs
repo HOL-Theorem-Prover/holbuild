@@ -348,6 +348,9 @@ fn validate(invocation: &Invocation) -> Result<()> {
     if matches!(command, "run" | "repl") && invocation.value("from").is_some_and(String::is_empty) {
         bail!("--from requires THEORY");
     }
+    if matches!(command, "check" | "heap" | "executable" | "export") {
+        validate_remote_prebuild(invocation)?;
+    }
     if command == "check" {
         validate_check_mode(invocation)?;
     }
@@ -355,6 +358,19 @@ fn validate(invocation: &Invocation) -> Result<()> {
         return validate_build(invocation);
     }
     warn_deprecated_flags(invocation)
+}
+
+fn validate_remote_prebuild(invocation: &Invocation) -> Result<()> {
+    if invocation.flag("detach") || invocation.value("attach").is_some() {
+        bail!(
+            "{} does not support --detach or --attach",
+            invocation.command
+        );
+    }
+    if invocation.flag("remote-only") && invocation.value("remote-exec").is_none() {
+        bail!("--remote-only needs --remote-exec URL");
+    }
+    Ok(())
 }
 
 fn validate_check_mode(invocation: &Invocation) -> Result<()> {
