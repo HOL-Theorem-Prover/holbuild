@@ -51,13 +51,12 @@ class CancelInterruptTest(unittest.TestCase):
     def test_group_interrupt_during_cancel(self) -> None:
         config = state / "curl.conf"
         gate = state / "cancel-gate"
-        agents = ["curl"] if os.environ.get("HOLBUILD_TEST_LIBCURL") else ["libcurl", "curl"]
-        for agent in agents:
-            with self.subTest(agent=agent):
-                batch = f"cancel-{agent}"
+        for name in ("headers", "connect-timeout"):
+            with self.subTest(config=name):
+                batch = f"cancel-{name}"
                 (state / f"{batch}.batch").write_text("action key - - interrupt:ATheory\n")
                 options = 'header = "Authorization: Bearer stub-token"\n'
-                if agent == "curl":
+                if name == "connect-timeout":
                     options += 'connect-timeout = 10\n'
                 config.write_text(options)
                 path = f"/v1/batches/{batch}"
@@ -88,20 +87,7 @@ class CancelInterruptTest(unittest.TestCase):
                 cancel_agents = [line.removeprefix(prefix) for line in (state / "agents.log").read_text().splitlines()
                                  if line.startswith(prefix)]
                 self.assertEqual(len(cancel_agents), 1, cancel_agents)
-                self.assertEqual(cancel_agents[0].startswith("curl/"), agent == "curl", cancel_agents)
 
 
 unittest.main(argv=[sys.argv[0]])
 PY
-
-if [[ -z ${HOLBUILD_TEST_LIBCURL:-} ]]; then
-  echo 'action key - - interrupt:ATheory' > "$state/cancel-busy.batch"
-  (
-    cd "${HOLBUILD_ROOT:-$SCRIPT_DIR/../../..}"
-    HOLBUILD_CANCEL_TEST_URL=$coordinator HOLBUILD_CANCEL_TEST_STATE=$state \
-      HOLBUILD_KEEP_BATCH_ON_INTERRUPT=0 \
-      timeout 25 "${HOLBUILD_POLY:-poly}" --script "$SCRIPT_DIR/cancel-busy.sml"
-  ) > "$tmpdir/busy.log" 2>&1 || { cat "$tmpdir/busy.log" >&2; exit 1; }
-  require_grep '^holbuild: cancelled remote batch cancel-busy$' "$tmpdir/busy.log"
-  require_grep '^POST /v1/batches/cancel-busy/cancel curl/' "$state/agents.log"
-fi

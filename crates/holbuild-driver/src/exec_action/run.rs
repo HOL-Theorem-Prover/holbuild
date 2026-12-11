@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
@@ -11,10 +10,11 @@ use holbuild_core::{
     ActionFailure, ActionResult, ChildOutput, ChildSpec, ResultStatus, SETUP_FAILED, file_sha256,
 };
 
+use crate::diagnostics::log_tail;
 use crate::remote::{CacheBlob, CacheClient, CacheRead, RemoteAction};
 
 use super::child::Observation;
-use super::diagnostics::{Diagnostic, child_failure, log_tail, oom_kills};
+use super::diagnostics::{Diagnostic, child_failure, oom_kills};
 use super::inputs::WorkerFiles;
 use super::spec::{RunContext, RunPlan, SCRIPT_NAME};
 use super::{Failure, Options, RUN_LOG, fail};
@@ -52,10 +52,9 @@ impl RunStage {
         holdir: &Path,
         options: &Options,
         cache: &CacheClient,
-        inline: BTreeMap<String, &Path>,
+        files: &WorkerFiles<'_>,
         result: &mut ActionResult,
     ) -> Result<()> {
-        let files = WorkerFiles::with_inline(&self.root, cache, inline);
         for file in std::iter::once(&plan.script).chain(plan.support.iter().copied()) {
             files.install_file(file, &self.src.join(&file.path))?;
         }
@@ -77,7 +76,12 @@ impl RunStage {
         let child = self.child(plan, holdir, options.max_heap, &log, &prelude);
         let oom_before = oom_kills();
         let mut observation = Observation::begin();
-        let outcome = observation.run(&child, options.cooperation.as_ref(), plan.timeout);
+        let outcome = observation.run(
+            &child,
+            options.cooperation.as_ref(),
+            plan.timeout,
+            files.cancel,
+        );
         result.phases_ms.extend(observation.phases());
         let outcome = outcome?;
         if outcome.timed_out {

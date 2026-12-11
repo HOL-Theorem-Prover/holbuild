@@ -54,21 +54,14 @@ impl TheoryKeys<'_> {
                     Some(format!("parent_dat={name} {hash}"))
                 }),
         );
-        for (name, path) in node
-            .extra_outputs
-            .iter()
-            .zip(crate::extra_outputs::paths(node))
-        {
-            let hash = file_sha256(&path)?;
-            lines.push(format!("extra_output={hash} {name}"));
-        }
         lines.push(format!("proof_timeout={}", timeout_text(timeout)));
         Ok(lines)
     }
 
     pub(crate) fn outputs_match(&self, node: &Node<'_>, metadata: &str) -> bool {
         let paths = TheoryPaths::new(node);
-        Self::installed_output_matches(node, metadata)
+        crate::extra_outputs::paths(node).all(|path| path.is_file())
+            && Self::installed_output_matches(node, metadata)
             && dat_header(&paths.dat)
                 .is_ok_and(|header| self.parents_match(node, metadata, &header))
     }
@@ -78,7 +71,7 @@ impl TheoryKeys<'_> {
             return true;
         }
         let paths = TheoryPaths::new(node);
-        let installed = if let Some(hash) = kv::find(metadata, "theory_dat") {
+        if let Some(hash) = kv::find(metadata, "theory_dat") {
             dat_hash(&paths.dat).is_ok_and(|current| current == hash)
         } else {
             let owner = node.source.path.to_string_lossy();
@@ -90,21 +83,7 @@ impl TheoryKeys<'_> {
                         .and_then(|text| text.lines().last().map(str::to_owned))
                         .is_some_and(|line| line == owner)
                 })
-        };
-        installed && Self::extra_outputs_match(node, metadata)
-    }
-
-    fn extra_outputs_match(node: &Node<'_>, metadata: &str) -> bool {
-        node.extra_outputs
-            .iter()
-            .zip(crate::extra_outputs::paths(node))
-            .all(|(name, path)| {
-                let expected = kv::values(metadata, "extra_output").find_map(|value| {
-                    let (hash, declaration) = value.split_once(' ')?;
-                    (declaration == name).then_some(hash)
-                });
-                file_sha256(&path).is_ok_and(|hash| expected == Some(hash.as_str()))
-            })
+        }
     }
 
     pub(crate) fn check_cache_parents(&self, node: &Node<'_>, dat: &Path) -> anyhow::Result<()> {
@@ -215,6 +194,14 @@ impl TheoryKeys<'_> {
         }
         Ok(sha256_hex(kv::render(&lines)))
     }
+}
+
+pub(crate) fn dat_parent_names(path: &Path) -> io::Result<Vec<String>> {
+    let header = dat_header(path)?;
+    Ok(parse_dat_parent_hashes(&header)
+        .keys()
+        .map(|&name| name.to_owned())
+        .collect())
 }
 
 fn dat_header(path: &Path) -> io::Result<String> {

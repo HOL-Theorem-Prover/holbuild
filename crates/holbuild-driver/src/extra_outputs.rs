@@ -62,7 +62,22 @@ pub(crate) fn validate_owners(nodes: &[Node<'_>]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn declaration_problem(declaration: &str) -> Option<&'static str> {
+pub(crate) fn declarations(source: &Source) -> impl Iterator<Item = PathBuf> {
+    read_declarations(&source.path)
+        .into_iter()
+        .flatten()
+        .map(|path| under(Path::new(source.relative_dir()), &path))
+}
+
+pub(crate) fn read_declarations(path: &Path) -> io::Result<Vec<String>> {
+    let text = fs::read_to_string(path)?;
+    Ok(crate::source_directives::extra_outputs(&text)
+        .into_iter()
+        .filter(|path| declaration_problem(path).is_none())
+        .collect())
+}
+
+fn declaration_problem(declaration: &str) -> Option<&'static str> {
     let components = declaration.split(['/', '\\']);
     if declaration.is_empty() {
         Some("contains an empty path")

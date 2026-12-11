@@ -80,6 +80,7 @@ impl CacheNode {
 }
 
 /// Configured credential recipients and the permanent fallbacks.
+#[derive(Clone)]
 pub struct CacheRing {
     defaults: Vec<CacheNode>,
     preferred: Vec<CacheNode>,

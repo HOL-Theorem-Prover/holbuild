@@ -5,11 +5,10 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use super::{Filter, Kind, Package, Source, SourceSelection};
-use crate::extra_outputs::{clear_package, declaration_problem};
+use super::{Filter, Kind, Observations, Package, Source, SourceSelection, observations};
+use crate::extra_outputs::{clear_package, read_declarations};
 use crate::files::{remove_tree, write_atomic};
 use crate::project::under;
-use crate::source_directives;
 
 pub(crate) struct OutputRoot {
     root: PathBuf,
@@ -24,11 +23,15 @@ impl OutputRoot {
         }
     }
 
-    fn marker(&self) -> PathBuf {
+    pub(crate) fn path(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn marker(&self) -> PathBuf {
         self.root.with_added_extension("source")
     }
 
-    fn current(&self) -> bool {
+    pub(crate) fn current(&self) -> bool {
         self.root.is_dir()
             && fs::read_to_string(self.marker()).is_ok_and(|text| text == self.identity)
     }
@@ -48,6 +51,8 @@ impl OutputRoot {
         selection: &SourceSelection,
         package: &Arc<Package>,
         tree: &mut Vec<Source>,
+        observed: &mut Observations,
+        fixed_sources: bool,
     ) -> Result<()> {
         if !self.current() {
             return Ok(());
@@ -56,14 +61,22 @@ impl OutputRoot {
             selection,
             package,
             root: &self.root,
+            fixed: false,
         };
         let mut found = Vec::new();
         for member in &selection.members {
             let path = under(&self.root, member);
             if path.is_dir() {
-                filter.scan(&path, &mut found)?;
-            } else if path.is_file() {
-                filter.add(&path, &mut found);
+                filter.scan(&path, &mut found, observed)?;
+            } else {
+                if path.is_file() {
+                    filter.add(&path, &mut found);
+                }
+                if let Some(parent) = path.ancestors().skip(1).find(|parent| parent.is_dir())
+                    && parent.starts_with(&self.root)
+                {
+                    observed.boundary(parent, false);
+                }
             }
         }
         if found.is_empty() {
@@ -71,7 +84,7 @@ impl OutputRoot {
         }
         found.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
         found.dedup_by(|a, b| a.relative_path == b.relative_path);
-        let admitted = admissions(tree, &found).ok_or_else(|| anyhow::anyhow!(
+        let admitted = admissions(tree, &found, observed, fixed_sources).ok_or_else(|| anyhow::anyhow!(
             "the extra-output sources of {} that its theories declare depend on one another without settling, under {}",
             package.name, self.root.display(),
         ))?;
@@ -85,13 +98,18 @@ impl OutputRoot {
     }
 }
 
-fn admissions(tree: &[Source], found: &[Source]) -> Option<BTreeSet<String>> {
+fn admissions(
+    tree: &[Source],
+    found: &[Source],
+    observed: &mut Observations,
+    fixed_sources: bool,
+) -> Option<BTreeSet<String>> {
     let candidates: Vec<_> = found
         .iter()
         .map(|source| source.relative_path.as_str())
         .collect();
-    let tree_declarations = theory_declarations(tree, &candidates);
-    let output_declarations = theory_declarations(found, &candidates);
+    let tree_declarations = theory_declarations(tree, &candidates, observed, fixed_sources);
+    let output_declarations = theory_declarations(found, &candidates, observed, false);
     let mut admitted = BTreeSet::new();
     for _ in 0..=found.len() + 1 {
         let offers: BTreeSet<_> = tree_declarations
@@ -120,6 +138,8 @@ fn admissions(tree: &[Source], found: &[Source]) -> Option<BTreeSet<String>> {
 fn theory_declarations<'a>(
     sources: &'a [Source],
     candidates: &[&str],
+    observed: &mut Observations,
+    fixed: bool,
 ) -> Vec<(&'a str, Vec<String>)> {
     sources
         .iter()
@@ -129,15 +149,26 @@ fn theory_declarations<'a>(
                     .iter()
                     .any(|name| Path::new(name).starts_with(source.relative_dir()))
         })
-        .filter_map(|source| {
-            let text = fs::read_to_string(&source.path).ok()?;
-            let dir = Path::new(source.relative_dir());
-            let outputs = source_directives::extra_outputs(&text)
+        .map(|source| {
+            let stamp = observed.stamp(&source.path, fixed);
+            let declarations = read_declarations(&source.path).ok();
+            if let (Some(stamp), Some(paths)) = (stamp, &declarations) {
+                observed.record(
+                    &source.path,
+                    stamp,
+                    observations::declarations(paths.clone()),
+                );
+            }
+            let outputs = declarations
                 .into_iter()
-                .filter(|path| declaration_problem(path).is_none())
-                .map(|path| under(dir, &path).to_string_lossy().into_owned())
+                .flatten()
+                .map(|path| {
+                    under(Path::new(source.relative_dir()), &path)
+                        .to_string_lossy()
+                        .into_owned()
+                })
                 .collect();
-            Some((source.relative_path.as_str(), outputs))
+            (source.relative_path.as_str(), outputs)
         })
         .collect()
 }

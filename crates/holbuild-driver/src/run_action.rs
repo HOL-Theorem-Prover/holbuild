@@ -26,7 +26,7 @@ use crate::theory_specs::SpecDependencies;
 use crate::toolchain::{Kernel, Toolchain};
 use options::Mode;
 use selection::Selection;
-use specs::{RunInputs, RunSpec};
+use specs::{RunInputs, RunRequest, RunSpec, RunTarget};
 
 #[derive(Debug)]
 pub(crate) struct NeedsRemote(pub(crate) String);
@@ -69,7 +69,8 @@ pub(crate) fn run(mut options: Options, summary: &mut FleetSummary) -> Result<()
         keys: &keys,
     };
     let inputs = RunInputs::read(&options)?;
-    let specs = inputs.specs(&tc, hol, &options, &selection, &dependencies)?;
+    let request = inputs.request(&tc, hol, &options, &selection, &dependencies);
+    let targets = request.targets(&selection.contexts)?;
     drop(lock);
     let remote = &cache;
     let cache = crate::theory_cache::TheoryCache::new(cache_root, Some(remote));
@@ -80,16 +81,16 @@ pub(crate) fn run(mut options: Options, summary: &mut FleetSummary) -> Result<()
         .flat_map(str::split_ascii_whitespace)
         .collect();
     match &options.mode {
-        Mode::Export => export(&project, remote, &cache, &inputs, &specs),
-        Mode::Fetch => fetch(&options, remote, &specs, &held, &BTreeSet::new(), None),
+        Mode::Export => export(&project, remote, &cache, &request, &targets),
+        Mode::Fetch => fetch(&options, remote, &targets, &held, &BTreeSet::new(), None),
         Mode::Run {
             coordinator,
             profile,
         } => run_remote(
             &options,
             remote,
-            &inputs,
-            &specs,
+            &request,
+            &targets,
             (coordinator, profile.as_deref()),
             &held,
             summary,
@@ -124,10 +125,14 @@ fn upload_inputs<'a>(
     Ok(())
 }
 
-fn ready(cache: &crate::theory_cache::TheoryCache<'_>, spec: &RunSpec) -> Result<bool> {
-    for dependency in &spec.theories {
+fn ready(
+    cache: &crate::theory_cache::TheoryCache<'_>,
+    request: &RunRequest<'_>,
+    target: &RunTarget<'_>,
+) -> Result<bool> {
+    for dependency in request.needed(target)? {
         if !cache.require_remote(&dependency.key)? {
-            let context = &spec.action.theory;
+            let context = &target.name;
             let name = &dependency.target;
             let detail = if context == name {
                 context.clone()
@@ -143,20 +148,29 @@ fn ready(cache: &crate::theory_cache::TheoryCache<'_>, spec: &RunSpec) -> Result
     Ok(true)
 }
 
+fn ready_targets<'a, 'b>(
+    cache: &crate::theory_cache::TheoryCache<'_>,
+    request: &RunRequest<'_>,
+    targets: impl IntoIterator<Item = &'a RunTarget<'b>>,
+) -> Result<Vec<&'a RunTarget<'b>>> {
+    let mut selected = Vec::new();
+    for target in targets {
+        if ready(cache, request, target)? {
+            selected.push(target);
+        }
+    }
+    Ok(selected)
+}
+
 fn export(
     project: &Project,
     remote: &CacheClient,
     cache: &crate::theory_cache::TheoryCache<'_>,
-    inputs: &RunInputs,
-    specs: &[RunSpec],
+    request: &RunRequest<'_>,
+    targets: &[RunTarget<'_>],
 ) -> Result<()> {
-    let mut exported = Vec::new();
-    for spec in specs {
-        if ready(cache, spec)? {
-            exported.push(spec);
-        }
-    }
-    upload_inputs(remote, inputs, exported.iter().copied())?;
+    let exported = request.specs(&ready_targets(cache, request, targets.iter())?)?;
+    upload_inputs(remote, request.inputs, &exported)?;
     for spec in &exported {
         let path = project
             .holbuild_dir()
@@ -169,7 +183,7 @@ fn export(
             spec.action.theory, spec.action.input_key, spec.action.spec_sha256
         );
     }
-    if exported.len() != specs.len() {
+    if exported.len() != targets.len() {
         bail!("run-action: some targets aren't built; see above");
     }
     Ok(())
@@ -178,8 +192,8 @@ fn export(
 fn run_remote(
     options: &Options,
     cache: &CacheClient,
-    inputs: &RunInputs,
-    specs: &[RunSpec],
+    request: &RunRequest<'_>,
+    targets: &[RunTarget<'_>],
     service: (&str, Option<&str>),
     held: &BTreeSet<&str>,
     summary: &mut FleetSummary,
@@ -187,45 +201,40 @@ fn run_remote(
     let (endpoint, profile) = service;
     let theory_cache = crate::theory_cache::TheoryCache::new(&options.cache_root, Some(cache));
     let mut uncached = Vec::new();
-    for spec in specs {
-        if !held.contains(spec.action.input_key.as_str())
-            && !cached_run(cache, &spec.action.input_key, &options.outputs)?
+    for target in targets {
+        if !held.contains(target.key.as_str()) && !cached_run(cache, &target.key, &options.outputs)?
         {
-            uncached.push(spec);
+            uncached.push(target);
         }
     }
     if uncached.is_empty() {
-        return fetch(options, cache, specs, held, &BTreeSet::new(), None);
+        return fetch(options, cache, targets, held, &BTreeSet::new(), None);
     }
-    let mut exported = Vec::new();
-    for spec in &uncached {
-        if ready(&theory_cache, spec)? {
-            exported.push(*spec);
-        }
-    }
+    let exported = request.specs(&ready_targets(
+        &theory_cache,
+        request,
+        uncached.iter().copied(),
+    )?)?;
     let refused = exported.len() != uncached.len();
-    let pending = uncached
-        .iter()
-        .map(|spec| spec.action.input_key.as_str())
-        .collect();
+    let pending = uncached.iter().map(|target| target.key.as_str()).collect();
     if exported.is_empty() {
-        fetch(options, cache, specs, held, &pending, None)?;
+        fetch(options, cache, targets, held, &pending, None)?;
         bail!("run-action: some targets aren't built; see above");
     }
-    let batch = export_batch(cache, inputs, &exported)?;
+    let batch = export_batch(cache, request.inputs, &exported)?;
     let coordinator = Coordinator::new(endpoint)?;
     let submit = SubmitOptions {
         kind: SubmitKind::Run { profile },
         max_heap: options.max_heap,
         wait_unreachable: true,
-        reattach: Some(String::new()),
+        reattach: None,
         detach: false,
     };
-    match coordinator.run_batch(&batch, &submit, summary) {
-        Ok(outcome) => fetch(options, cache, specs, held, &pending, Some(&outcome))?,
+    match coordinator.run_batch(&batch, &submit, summary, || {}, |_| {}) {
+        Ok(outcome) => fetch(options, cache, targets, held, &pending, Some(&outcome))?,
         Err(error) if error.to_string() == "interrupted" => return Err(error),
         Err(error) => {
-            fetch(options, cache, specs, held, &pending, None).ok();
+            fetch(options, cache, targets, held, &pending, None).ok();
             return Err(NeedsRemote(format!("remote execution: {error:#}")).into());
         }
     }
@@ -238,9 +247,9 @@ fn run_remote(
 fn export_batch(
     cache: &CacheClient,
     inputs: &RunInputs,
-    exported: &[&RunSpec],
+    exported: &[RunSpec],
 ) -> Result<BatchSubmission> {
-    upload_inputs(cache, inputs, exported.iter().copied())?;
+    upload_inputs(cache, inputs, exported)?;
     let mut batch = BatchSubmission::default();
     for spec in exported {
         let mut file = tempfile::NamedTempFile::new()?;
@@ -254,7 +263,7 @@ fn export_batch(
 fn fetch(
     options: &Options,
     cache: &CacheClient,
-    specs: &[RunSpec],
+    targets: &[RunTarget<'_>],
     held: &BTreeSet<&str>,
     uncached: &BTreeSet<&str>,
     outcome: Option<&BatchOutcome>,
@@ -262,8 +271,8 @@ fn fetch(
     let dir = options.output_dir.as_ref().expect("checked outputs-dir");
     let mut lost = 0;
     let mut fetch_error = None;
-    for spec in specs {
-        let key = spec.action.input_key.as_str();
+    for spec in targets {
+        let key = spec.key.as_str();
         let status = if held.contains(key) {
             "held".to_owned()
         } else {
@@ -293,7 +302,7 @@ fn fetch(
                 }
             }
         };
-        println!("{} {key} {status}", spec.action.theory);
+        println!("{} {key} {status}", spec.name);
     }
     if let Some(error) = fetch_error {
         return Err(error);
@@ -320,12 +329,12 @@ fn fetch(
 fn restore(
     cache: &CacheClient,
     dir: &Path,
-    spec: &RunSpec,
+    spec: &RunTarget<'_>,
     outputs: &[String],
     submitted: bool,
     outcome: Option<&BatchOutcome>,
 ) -> Result<String> {
-    let event = outcome.and_then(|outcome| outcome.action(&spec.action.input_key));
+    let event = outcome.and_then(|outcome| outcome.action(&spec.key));
     if let Some(event) = event
         && event.state == ActionState::Failed
     {

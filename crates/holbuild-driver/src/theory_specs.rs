@@ -1,3 +1,10 @@
+mod export_hashes;
+mod remote_ledger;
+
+pub(crate) use export_hashes::ExportHashes;
+use remote_ledger::Kind as LedgerEntry;
+pub(crate) use remote_ledger::Ledger;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
@@ -10,8 +17,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use holbuild_core::{
     ActionSpec, BatchAction, BatchEdge, BatchSubmission, LibraryObject, ReleaseVersion,
-    SpecDirective, SpecFile, SpecFileRole, SpecIdentity, SpecLoad, SpecOption, SpecOutput,
-    SpecSwitch, SpecTheory, SpecToolchain, file_sha256, sha256_hex,
+    SpecDirective, SpecFileRole, SpecIdentity, SpecLoad, SpecOption, SpecOutput, SpecSwitch,
+    SpecTheory, SpecToolchain, sha256_hex,
 };
 
 use crate::execution_options::{CheckpointMode, ExecutionOptions};
@@ -34,6 +41,7 @@ pub(crate) struct SpecExport<'a> {
     pub(crate) tactic_timeouts: &'a TacticTimeouts,
     pub(crate) allow_timeout_discrepancy: bool,
     pub(crate) named_targets: bool,
+    check_targets: BTreeSet<usize>,
 }
 
 impl<'a> SpecExport<'a> {
@@ -54,6 +62,11 @@ impl<'a> SpecExport<'a> {
             tactic_timeouts: build.tactic_timeouts,
             allow_timeout_discrepancy: build.cache_policy.allow_timeout_discrepancy,
             named_targets,
+            check_targets: if build.check_only {
+                check_targets(build.context.plan)
+            } else {
+                BTreeSet::new()
+            },
         }
     }
 }
@@ -84,7 +97,7 @@ impl SpecExport<'_> {
             crate::project::require_online("upload action specs")?;
         }
         let cache = cache.context("action-spec needs a remote cache: pass --remote-cache URL")?;
-        let include = self.uncached(cache, probes, quiet, &BTreeSet::new())?;
+        let include = self.uncached(cache, probes, quiet, &BTreeSet::new(), &BTreeSet::new())?;
         let directory = self.project.holbuild_dir().join("action-specs");
         print!(
             "{}",
@@ -93,6 +106,7 @@ impl SpecExport<'_> {
                 upload_now.then_some(SpecUpload {
                     cache,
                     width: probes,
+                    ledger: None,
                     quiet
                 }),
                 &directory,
@@ -107,12 +121,15 @@ impl SpecExport<'_> {
         probes: usize,
         quiet: bool,
         forced: &BTreeSet<String>,
+        built_here: &BTreeSet<usize>,
     ) -> Result<BTreeSet<usize>> {
         let mut theories = Vec::new();
         for (index, node) in self.plan.nodes.iter().enumerate() {
             if node.source.kind == Kind::TheoryScript {
                 check_remote(node)?;
-                theories.push(index);
+                if !built_here.contains(&index) {
+                    theories.push(index);
+                }
             }
         }
         if theories.is_empty() || std::env::var("HOLBUILD_OFFLINE").as_deref() == Ok("1") {
@@ -122,35 +139,8 @@ impl SpecExport<'_> {
         if !quiet {
             eprintln!("checking remote cache: 0/{total} theories");
         }
-        let width = total.min(probes);
-        let include = thread::scope(|scope| {
-            let workers: Vec<_> = (0..width)
-                .map(|offset| {
-                    let theories = &theories;
-                    scope.spawn(move || {
-                        theories.iter().skip(offset).step_by(width).try_fold(
-                            Vec::new(),
-                            |mut missing, &index| {
-                                if forced.contains(&self.keys[index])
-                                    || !self.cached(cache, index)?
-                                {
-                                    missing.push(index);
-                                }
-                                Ok::<_, anyhow::Error>(missing)
-                            },
-                        )
-                    })
-                })
-                .collect();
-            let mut include = BTreeSet::new();
-            for worker in workers {
-                include.extend(
-                    worker
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("remote cache check thread panicked"))??,
-                );
-            }
-            Ok::<_, anyhow::Error>(include)
+        let include = select_indices(&theories, probes, |index| {
+            Ok(forced.contains(&self.keys[index]) || !self.cached(cache, index)?)
         })?;
         if !quiet {
             eprintln!("checking remote cache: {total}/{total} theories");
@@ -158,10 +148,83 @@ impl SpecExport<'_> {
         Ok(include)
     }
 
+    pub(crate) fn built_here(
+        &self,
+        build: &crate::scheduler::Build<'_>,
+        probes: usize,
+        forced: &BTreeSet<String>,
+    ) -> Result<BTreeSet<usize>> {
+        let candidates: Vec<_> = self
+            .plan
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(index, node)| {
+                node.source.kind == Kind::TheoryScript
+                    && !forced.contains(&self.keys[*index])
+                    && !self.options.forces(node)
+                    && !self.options.tracing.steps
+            })
+            .map(|(index, _)| index)
+            .collect();
+        select_indices(&candidates, probes, |index| {
+            let node = &self.plan.nodes[index];
+            Ok(build.built_here(index, self.check_targets.contains(&node.source_index())))
+        })
+    }
+
+    pub(crate) fn missing_dependencies(
+        &self,
+        included: &BTreeSet<usize>,
+        built_here: &BTreeSet<usize>,
+        probes: usize,
+        available: impl Fn(usize) -> Result<bool> + Sync,
+    ) -> Result<BTreeSet<usize>> {
+        let mut needed = vec![false; self.plan.nodes.len()];
+        let mut candidates = Vec::new();
+        for (index, node) in self.plan.nodes.iter().enumerate().rev() {
+            if included.contains(&index) {
+                needed[index] = true;
+            } else if needed[index] && built_here.contains(&index) {
+                candidates.push(index);
+            }
+            if needed[index] {
+                for &parent in node.dependencies() {
+                    needed[parent] = true;
+                }
+            }
+        }
+        select_indices(&candidates, probes, |index| Ok(!available(index)?))
+    }
+
+    pub(crate) fn available<C>(
+        &self,
+        cache: &CacheClient,
+        ledger: &Ledger,
+        index: usize,
+        publish: C,
+    ) -> Result<bool>
+    where
+        C: FnOnce() -> Result<bool>,
+    {
+        let key = &self.keys[index];
+        if ledger.knows(LedgerEntry::Theory, key) {
+            return Ok(true);
+        }
+        let found = self.cached(cache, index)? || publish()?;
+        if found {
+            ledger.learn(LedgerEntry::Theory, key);
+        }
+        Ok(found)
+    }
+
     fn cached(&self, cache: &CacheClient, index: usize) -> Result<bool> {
         let key = &self.keys[index];
         let node = &self.plan.nodes[index];
-        if self.options.forces(node) || self.options.tracing.steps {
+        if self.options.forces(node)
+            || self.options.tracing.steps
+            || self.check_targets.contains(&node.source_index())
+        {
             return Ok(false);
         }
         let timeout = self.budget(node).step;
@@ -189,6 +252,11 @@ impl SpecExport<'_> {
         )?)
     }
 
+    pub(crate) fn prefetches(&self, index: usize) -> bool {
+        let node = &self.plan.nodes[index];
+        node.source.kind == Kind::TheoryScript && !self.check_targets.contains(&node.source_index())
+    }
+
     pub(crate) fn batch(
         &self,
         include: &BTreeSet<usize>,
@@ -198,11 +266,12 @@ impl SpecExport<'_> {
         let runtime = crate::runtime::action_identity()?;
         let mut batch = BatchSubmission::default();
         let mut files = BTreeMap::new();
+        let mut hashes = ExportHashes::default();
         for &index in include {
             let node = &self.plan.nodes[index];
             let name = label(node.source);
             let key = self.keys[index].clone();
-            let spec = self.theory(node, &key, &runtime, &mut files)?;
+            let spec = self.theory(node, &key, &runtime, &mut files, &mut hashes)?;
             let text = spec.to_string();
             let digest = sha256_hex(&text);
             let path = directory.join(&digest);
@@ -220,9 +289,31 @@ impl SpecExport<'_> {
             });
         }
         if let Some(upload) = upload {
-            upload.send(&files)?;
+            if let Some(ledger) = upload.ledger {
+                self.record_cached_dependencies(include, ledger);
+            }
+            upload.send(&files, directory)?;
         }
         Ok(batch)
+    }
+
+    fn record_cached_dependencies(&self, include: &BTreeSet<usize>, ledger: &Ledger) {
+        let mut needed = vec![false; self.plan.nodes.len()];
+        for (index, node) in self.plan.nodes.iter().enumerate().rev() {
+            if include.contains(&index) {
+                needed[index] = true;
+            } else if needed[index] && node.source.kind == Kind::TheoryScript {
+                let key = &self.keys[index];
+                if !ledger.knows(LedgerEntry::Theory, key) {
+                    ledger.learn(LedgerEntry::Theory, key);
+                }
+            }
+            if needed[index] {
+                for &parent in node.dependencies() {
+                    needed[parent] = true;
+                }
+            }
+        }
     }
 
     fn edge_parents(
@@ -255,13 +346,14 @@ impl SpecExport<'_> {
         key: &str,
         runtime: &str,
         files: &mut BTreeMap<String, PathBuf>,
+        hashes: &mut ExportHashes,
     ) -> Result<ActionSpec> {
         let src = node.source;
         let action_text = self
             .plan
             .render_action_text(node, self.toolchain_key, self.keys);
         let name = label(src);
-        let file = take_file(&src.path, &src.relative_path, files)?;
+        let file = hashes.take_file(&src.path, &src.relative_path, files)?;
         if file.sha256 != node.source_hash() {
             bail!(
                 "source changed since the build was planned: {}",
@@ -280,7 +372,7 @@ impl SpecExport<'_> {
                 .relative
                 .as_ref()
                 .context("extra input outside its package root")?;
-            let file = take_file(&input.from, &relative.to_string_lossy(), files)?;
+            let file = hashes.take_file(&input.from, &relative.to_string_lossy(), files)?;
             if file.sha256 != input.sha256 {
                 bail!(
                     "extra input files changed since the build was planned: {}",
@@ -295,18 +387,16 @@ impl SpecExport<'_> {
             plan: self.plan,
             keys: self.keys,
         };
-        let mut deps_lines = serialization.dependencies(&deps, files)?.directives();
+        let mut deps_lines = serialization
+            .dependencies(&deps, files, hashes)?
+            .directives();
         deps_lines.extend(serialization.loads(node, false)?);
         self.bundle(deps_lines, &mut directives, files)?;
         self.outputs_and_options(node, &mut directives)?;
         Ok(ActionSpec {
             version: ReleaseVersion::CURRENT,
             runtime: runtime.to_owned(),
-            toolchain: SpecToolchain {
-                git: self.hol.git.clone(),
-                rev: self.hol.rev.clone(),
-                kernel: "stdknl".to_owned(),
-            },
+            toolchain: spec_toolchain(self.hol),
             identity: SpecIdentity::Theory {
                 input_key: key.to_owned(),
                 action_text_sha256: sha256_hex(&action_text),
@@ -341,7 +431,8 @@ impl SpecExport<'_> {
         let budget = self.budget(node);
         let proof = config.proof_enabled(node);
         let trace = proof && config.tracing.steps;
-        let checkpoint = config.all_checkpoints || node.target;
+        let check_only = self.check_targets.contains(&node.source_index());
+        let checkpoint = !check_only && (config.all_checkpoints || node.target);
         lines.extend([
             switch(SpecSwitch::ProofSteps, proof),
             SpecDirective::Option(SpecOption::TacticTimeout(budget.step)),
@@ -357,6 +448,9 @@ impl SpecExport<'_> {
         }
         if matches!(config.checkpoints, CheckpointMode::Skip) {
             lines.push(switch(SpecSwitch::SkipCheckpoints, true));
+        }
+        if check_only {
+            lines.push(switch(SpecSwitch::CheckOnly, true));
         }
         if matches!(config.checkpoints, CheckpointMode::ReadOnly) {
             lines.push(switch(SpecSwitch::NoCheckpointSaves, true));
@@ -374,7 +468,12 @@ impl SpecExport<'_> {
         }
         let theorem_checkpoints =
             config.includes_package(node) && !matches!(config.checkpoints, CheckpointMode::Skip);
-        if !(trace || config.all_checkpoints && theorem_checkpoints)
+        if !check_only
+            && !trace
+            && !((config.all_checkpoints || node.target) && theorem_checkpoints)
+            && node.extra_outputs.is_empty()
+            && !config.tracing.theories
+            && config.kind != crate::execution_options::ExecutionKind::ReplOnFailure
             && std::env::var("HOLBUILD_PIPELINE").as_deref() != Ok("off")
         {
             lines.push(switch(SpecSwitch::Pipeline, true));
@@ -422,6 +521,52 @@ impl SpecExport<'_> {
     }
 }
 
+fn select_indices(
+    candidates: &[usize],
+    width: usize,
+    include: impl Fn(usize) -> Result<bool> + Sync,
+) -> Result<BTreeSet<usize>> {
+    let width = candidates.len().min(width);
+    thread::scope(|scope| {
+        let include = &include;
+        let workers: Vec<_> = (0..width)
+            .map(|offset| {
+                scope.spawn(move || {
+                    let mut selected = Vec::new();
+                    for &index in candidates.iter().skip(offset).step_by(width) {
+                        if include(index)? {
+                            selected.push(index);
+                        }
+                    }
+                    Ok::<_, anyhow::Error>(selected)
+                })
+            })
+            .collect();
+        let mut selected = BTreeSet::new();
+        for worker in workers {
+            selected.extend(worker.join().expect("parallel cache selection")?);
+        }
+        Ok(selected)
+    })
+}
+
+fn check_targets(plan: &Plan<'_>) -> BTreeSet<usize> {
+    let prerequisites: BTreeSet<_> = plan
+        .nodes
+        .iter()
+        .flat_map(Node::dependencies)
+        .copied()
+        .collect();
+    plan.nodes
+        .iter()
+        .enumerate()
+        .filter(|(index, node)| {
+            node.target && node.source.kind == Kind::TheoryScript && !prerequisites.contains(index)
+        })
+        .map(|(_, node)| node.source_index())
+        .collect()
+}
+
 pub(crate) struct SpecDependencies<'a> {
     pub(crate) project: &'a Project,
     pub(crate) plan: &'a Plan<'a>,
@@ -460,6 +605,7 @@ impl SpecDependencies<'_> {
         &self,
         deps: &[usize],
         files: &mut BTreeMap<String, PathBuf>,
+        hashes: &mut ExportHashes,
     ) -> Result<DependencyLines> {
         let (theories, libs): (Vec<_>, Vec<_>) = deps
             .iter()
@@ -468,7 +614,7 @@ impl SpecDependencies<'_> {
         let mut lines = DependencyLines::default();
         for &ix in &libs {
             let src = self.plan.nodes[ix].source;
-            let file = take_file(&src.path, &source_path(src), files)?;
+            let file = hashes.take_file(&src.path, &source_path(src), files)?;
             if file.sha256 != self.plan.nodes[ix].source_hash() {
                 bail!(
                     "library changed since the build was planned: {}",
@@ -618,6 +764,14 @@ pub(crate) fn label(src: &Source) -> String {
     format!("{}:{}", src.package.name, src.logical)
 }
 
+pub(crate) fn spec_toolchain(hol: &GitDependency) -> SpecToolchain {
+    SpecToolchain {
+        git: hol.git.clone(),
+        rev: hol.rev.clone(),
+        kernel: "stdknl".to_owned(),
+    }
+}
+
 pub(crate) fn source_path(src: &Source) -> String {
     format!(
         ".holbuild/action-src/{}/{}",
@@ -626,48 +780,36 @@ pub(crate) fn source_path(src: &Source) -> String {
 }
 
 fn order(src: &Source) -> SpecDirective {
-    let relative = Path::new(&src.relative_path);
-    let dir = relative
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let (tier, package, dir, _) = crate::plan::source_order(src);
+    let field = |name: String| {
+        if name.is_empty() {
+            ".".to_owned()
+        } else {
+            name
+        }
+    };
     SpecDirective::Order {
         target: label(src),
-        tier: src.package.tier as u64,
-        package: src.package.name.clone(),
-        dir: dir.display().to_string(),
+        tier: tier as u64,
+        package: field(package),
+        dir: field(dir),
     }
-}
-
-pub(crate) fn take_file(
-    path: &Path,
-    name: &str,
-    files: &mut BTreeMap<String, PathBuf>,
-) -> Result<SpecFile> {
-    let sha256 = file_sha256(path)?;
-    files
-        .entry(sha256.clone())
-        .or_insert_with(|| path.to_path_buf());
-    Ok(SpecFile {
-        path: token(name)?,
-        sha256,
-        size: fs::metadata(path)?.len(),
-    })
 }
 
 pub(crate) struct SpecUpload<'a> {
     pub(crate) cache: &'a CacheClient,
     pub(crate) width: usize,
     pub(crate) quiet: bool,
+    pub(crate) ledger: Option<&'a Ledger>,
 }
 
 impl SpecUpload<'_> {
-    fn send(&self, files: &BTreeMap<String, PathBuf>) -> Result<()> {
+    fn send(&self, files: &BTreeMap<String, PathBuf>, specs: &Path) -> Result<()> {
         if files.is_empty() {
             return Ok(());
         }
         let start = Instant::now();
-        let result = self.transfer(files);
+        let result = self.transfer(files, specs);
         if let Some(path) = std::env::var_os("HOLBUILD_TIMING_LOG")
             && let Ok(mut log) = fs::OpenOptions::new().append(true).create(true).open(path)
         {
@@ -681,7 +823,7 @@ impl SpecUpload<'_> {
         result
     }
 
-    fn transfer(&self, files: &BTreeMap<String, PathBuf>) -> Result<()> {
+    fn transfer(&self, files: &BTreeMap<String, PathBuf>, specs: &Path) -> Result<()> {
         let total = files.len();
         if !self.quiet {
             eprintln!("uploading to remote cache: 0/{total} files");
@@ -690,11 +832,19 @@ impl SpecUpload<'_> {
         let stopped = AtomicBool::new(false);
         let work = || {
             while let Some((digest, path)) = next_file(&remaining, &stopped) {
+                let ledger = self.ledger.filter(|_| !path.starts_with(specs));
+                if ledger.is_some_and(|ledger| ledger.knows(LedgerEntry::Blob, digest)) {
+                    continue;
+                }
                 let elapsed = Instant::now();
                 let sent = self.cache.put_blob_wait(digest, path, || {
                     !stopped.load(Ordering::Acquire) && elapsed.elapsed() < Duration::from_secs(180)
                 });
-                if !matches!(sent, Ok(true)) && !stopped.swap(true, Ordering::AcqRel) {
+                if matches!(sent, Ok(true)) {
+                    if let Some(ledger) = ledger {
+                        ledger.learn(LedgerEntry::Blob, digest);
+                    }
+                } else if !stopped.swap(true, Ordering::AcqRel) {
                     let message = || format!("could not upload {}", path.display());
                     sent.with_context(message)?;
                     bail!("{}: skipped", message());

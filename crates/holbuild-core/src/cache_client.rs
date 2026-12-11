@@ -1,8 +1,8 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ static PROBE_SLOTS: AtomicUsize = AtomicUsize::new(16);
 pub struct CacheClient {
     http: HttpClient,
     ring: CacheRing,
-    discovery: Option<CacheDiscovery>,
+    discovery: Option<Arc<CacheDiscovery>>,
     config: Option<CurlConfig>,
     breaker: Mutex<CacheBreaker>,
     trace: bool,
@@ -74,6 +74,30 @@ impl<'a> Object<'a> {
 }
 
 impl CacheClient {
+    /// A separate request pool that can be cancelled without interrupting demand reads.
+    #[must_use]
+    pub fn with_transport(&self, http: HttpClient) -> Self {
+        Self {
+            http,
+            ring: self.ring.clone(),
+            discovery: self.discovery.clone(),
+            config: self.config.clone(),
+            breaker: Mutex::default(),
+            trace: self.trace,
+        }
+    }
+
+    #[must_use]
+    pub fn endpoint_key(&self) -> String {
+        let endpoints: Vec<_> = self
+            .ring
+            .permanent()
+            .iter()
+            .map(CacheNode::identity)
+            .collect();
+        crate::sha256_hex(endpoints.join(","))
+    }
+
     #[must_use]
     pub fn new(
         ring: CacheRing,
@@ -84,7 +108,7 @@ impl CacheClient {
         Self {
             http: HttpClient::new(),
             ring,
-            discovery,
+            discovery: discovery.map(Arc::new),
             config,
             breaker: Mutex::default(),
             trace,

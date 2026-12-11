@@ -65,6 +65,18 @@ impl Mode {
         }
     }
 
+    pub(crate) fn message_stderr(self, message: &str) -> io::Result<()> {
+        if self == Self::Json {
+            emit(&MessageEvent {
+                event: "message",
+                stream: "stderr",
+                message,
+            })
+        } else {
+            io::stderr().lock().write_all(message.as_bytes())
+        }
+    }
+
     pub(crate) fn error(self, error: &anyhow::Error) -> io::Result<()> {
         if self == Self::Json {
             let failure = error.downcast_ref::<crate::diagnostics::Failure>();
@@ -121,10 +133,10 @@ impl Mode {
     }
 
     pub(crate) fn resume(self, args: std::fmt::Arguments<'_>) -> io::Result<()> {
-        if matches!(self, Self::Json | Self::Quiet) {
-            Ok(())
-        } else {
-            output(args)
+        match self {
+            Self::Json | Self::Quiet => Ok(()),
+            Self::Redraw => output(format_args!("\r\x1b[0K{args}")),
+            _ => output(args),
         }
     }
 
@@ -148,6 +160,13 @@ impl Mode {
 }
 
 #[derive(Serialize)]
+struct MessageEvent<'a> {
+    event: &'static str,
+    stream: &'static str,
+    message: &'a str,
+}
+
+#[derive(Serialize)]
 struct ErrorEvent<'a> {
     event: &'static str,
     message: &'a str,
@@ -162,14 +181,14 @@ struct DebugArtifacts<'a> {
 }
 
 #[derive(Serialize)]
-struct Failure<'a> {
-    kind: &'static str,
+pub(crate) struct Failure<'a> {
+    pub(crate) kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    theorem: Option<&'a str>,
+    pub(crate) theorem: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source_file: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    source_line: Option<usize>,
+    pub(crate) source_line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     plan_position: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -183,7 +202,7 @@ struct Failure<'a> {
 }
 
 impl<'a> Failure<'a> {
-    fn read(detail: &'a str, source: Option<&'a str>) -> Self {
+    pub(crate) fn read(detail: &'a str, source: Option<&'a str>) -> Self {
         let lines = || {
             detail.lines().filter(|line| {
                 let numbered = line

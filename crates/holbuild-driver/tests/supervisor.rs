@@ -60,10 +60,12 @@ fn lease_is_free(lease: &Path) -> bool {
 #[test]
 fn child_exit_code_is_the_supervisor_exit_code() {
     let dir = tempfile::tempdir().unwrap();
-    let child = supervisor(dir.path(), &[], &shell("exit 7"))
-        .spawn()
-        .unwrap();
-    assert_eq!(finish(child), 7);
+    for code in [7, 127] {
+        let child = supervisor(dir.path(), &[], &shell(&format!("exit {code}")))
+            .spawn()
+            .unwrap();
+        assert_eq!(finish(child), code);
+    }
 }
 
 #[test]

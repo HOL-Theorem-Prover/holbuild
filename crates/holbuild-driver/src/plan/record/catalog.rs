@@ -1,28 +1,32 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 
-use crate::project::MANIFEST_NAMES;
-use crate::sources::{Source, classify};
+use crate::files::{Stamp, readable};
+use crate::project::Inventory;
+use crate::sources::{Observation, Source};
 
-use super::format::{Directory, Package, Record, SourceEntry, Stamped};
-use super::stamp::Stamp;
+use super::format::{Member, MemberKind, Package, Record, SourceEntry};
 
+#[derive(Default)]
 pub(super) struct Catalog {
     pub(super) packages: Vec<Package>,
+    pub(super) members: Vec<Member>,
     pub(super) sources: Vec<SourceEntry>,
-    pub(super) dirs: BTreeMap<PathBuf, Directory>,
+    pub(super) dirs: BTreeMap<PathBuf, Observation>,
 }
 
 impl Catalog {
-    pub(super) fn observe(sources: &[Source], start_ns: i128) -> Self {
-        let packages: Vec<_> = sources
-            .iter()
-            .map(Package::of)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
+    pub(super) fn observe(
+        inventory: &Inventory,
+        sources: &[Source],
+        dirs: BTreeMap<PathBuf, Observation>,
+    ) -> Self {
+        let packages: Vec<_> = inventory
+            .packages()
+            .map(|package| Package::of(package))
             .collect();
         let indices: BTreeMap<_, _> = packages
             .iter()
@@ -39,114 +43,100 @@ impl Catalog {
                 path: source.path.clone(),
             })
             .collect();
-        let parents = sources
-            .iter()
-            .filter_map(|source| source.path.parent())
-            .collect::<BTreeSet<_>>();
-        let dirs = parents
-            .into_iter()
-            .filter_map(|path| Some((path.to_owned(), observe_dir(path, start_ns).ok()?)))
-            .collect();
         Self {
             packages,
+            members: inventory.members().map(observe_member).collect(),
             sources: entries,
             dirs,
         }
     }
 
-    pub(super) fn matches(&self, record: &Record) -> Result<()> {
-        if record.packages != self.packages {
+    pub(super) fn restore(
+        inventory: &Inventory,
+        record: &Record,
+        start: i128,
+    ) -> Result<(Self, Vec<Source>)> {
+        let packages: Vec<_> = inventory.packages().collect();
+        if !packages
+            .iter()
+            .map(|package| Package::of(package))
+            .eq(record.packages.iter().cloned())
+        {
             bail!("packages changed");
         }
+        let members: Vec<_> = inventory.members().map(observe_member).collect();
+        if members != record.members {
+            bail!("a package member appeared or vanished");
+        }
+        let mut dirs = BTreeMap::new();
+        let mut held = BTreeSet::new();
         for (path, old) in &record.dirs {
-            let entries = self.dirs.get(path).map_or(&[][..], |dir| &dir.entries[..]);
-            if old.entries != entries {
-                directory_changed(path, &old.entries, entries)?;
-            }
-        }
-        let stored: BTreeMap<_, _> = record
-            .sources
-            .iter()
-            .map(|entry| ((entry.package, entry.relative.as_str()), entry))
-            .collect();
-        let current: BTreeMap<_, _> = self
-            .sources
-            .iter()
-            .map(|entry| ((entry.package, entry.relative.as_str()), entry))
-            .collect();
-        let different = stored
-            .iter()
-            .find(|(key, entry)| current.get(key) != Some(entry))
-            .or_else(|| {
+            let stamp = Stamp::read(path)
+                .map_err(|_| anyhow::anyhow!("directory vanished: {}", path.display()))?;
+            let entry = if old.stat.racy || stamp != old.stat.stamp {
+                let current = Observation::read(path, stamp, start)
+                    .map_err(|_| anyhow::anyhow!("cannot list {}", path.display()))?;
+                if current.entries != old.entries {
+                    if path.is_dir() {
+                        bail!("sources added, removed or renamed in {}", path.display());
+                    }
+                    bail!("extra outputs declared in {} changed", path.display());
+                }
                 current
-                    .iter()
-                    .find(|(key, entry)| stored.get(key) != Some(entry))
-            });
-        if let Some((_, entry)) = different {
-            let path = &entry.path;
-            let dir = path.parent().unwrap_or(path);
-            bail!("sources added, removed or renamed in {}", dir.display());
+            } else {
+                held.insert(path);
+                old.clone()
+            };
+            dirs.insert(path.clone(), entry);
         }
-        Ok(())
+        for path in held {
+            check_modes(path, &dirs[path].entries, record)?;
+        }
+        let sources = record
+            .sources
+            .iter()
+            .map(|entry| Source {
+                package: Arc::clone(packages[entry.package]),
+                logical: entry.logical.clone(),
+                relative_path: entry.relative.clone(),
+                kind: entry.kind,
+                path: entry.path.clone(),
+            })
+            .collect();
+        let catalog = Self {
+            packages: record.packages.clone(),
+            members,
+            sources: record.sources.clone(),
+            dirs,
+        };
+        Ok((catalog, sources))
     }
 }
 
-fn directory_changed(path: &Path, old: &[String], current: &[String]) -> Result<()> {
-    for old in old {
-        if let Some(name) = old.strip_prefix('F').or_else(|| old.strip_prefix('D'))
-            && current
-                .iter()
-                .any(|entry| entry.get(1..) == Some(name) && entry.starts_with(['f', 'd']))
+fn observe_member(path: PathBuf) -> Member {
+    let kind = if path.is_dir() {
+        MemberKind::Directory
+    } else if readable(&path) {
+        MemberKind::File
+    } else {
+        MemberKind::Missing
+    };
+    Member { path, kind }
+}
+
+fn check_modes(path: &Path, entries: &[String], record: &Record) -> Result<()> {
+    for entry in entries {
+        if let Some(name) = entry.strip_prefix(['F', 'D'])
+            && readable(&path.join(name))
         {
             bail!("an unreadable entry became readable in {}", path.display());
         }
-        if let Some(name) = old.strip_prefix('f')
-            && current
-                .iter()
-                .any(|entry| entry.strip_prefix('F') == Some(name))
-        {
-            bail!("a source became unreadable in {}", path.display());
+        if let Some(name) = entry.strip_prefix('f') {
+            let entry_path = path.join(name);
+            if !record.files.contains_key(&entry_path) && !readable(&entry_path) {
+                bail!("a source became unreadable in {}", path.display());
+            }
         }
     }
-    bail!("sources added, removed or renamed in {}", path.display());
-}
-
-fn observe_dir(path: &Path, start_ns: i128) -> std::io::Result<Directory> {
-    let stamp = Stamp::read(path)?;
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if name.starts_with('.') || name == "_build" {
-            continue;
-        }
-        let interesting = MANIFEST_NAMES.contains(&name) || classify(name).is_some();
-        let kind = entry.file_type()?;
-        if kind.is_symlink() && interesting {
-            entries.push(format!("l{name}"));
-        } else if kind.is_dir() {
-            let tag = if fs::read_dir(entry.path()).is_ok() {
-                'd'
-            } else {
-                'D'
-            };
-            entries.push(format!("{tag}{name}"));
-        } else if interesting {
-            let tag = if File::open(entry.path()).is_ok() {
-                'f'
-            } else {
-                'F'
-            };
-            entries.push(format!("{tag}{name}"));
-        }
-    }
-    entries.sort_unstable();
-    Ok(Directory {
-        stat: Stamped {
-            stamp,
-            racy: stamp.racy_at(start_ns),
-        },
-        entries,
-    })
+    Ok(())
 }

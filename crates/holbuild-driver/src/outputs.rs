@@ -7,7 +7,7 @@ use holbuild_core::file_sha256;
 use crate::execution_options::OutputHashes;
 use crate::files::{remove_if_present, write_atomic};
 use crate::kv;
-use crate::plan::{Load, Node, Plan};
+use crate::plan::{Load, LoadOrder, Node, Plan, source_order};
 use crate::sources::{Artifacts, Kind, Source};
 use crate::toolchain::Toolchain;
 
@@ -62,11 +62,7 @@ impl<'a> Outputs<'a> {
             signature_objects,
             theory: (node.source.kind == Kind::TheoryScript).then(|| TheoryPaths::new(node)),
             extra_outputs: crate::extra_outputs::paths(node).collect(),
-            record: self
-                .holbuild_dir
-                .join("dep")
-                .join(&node.source.package.name)
-                .join(format!("{}.key", node.source.relative_path)),
+            record: record_path(self.holbuild_dir, node.source),
         }
     }
 
@@ -225,6 +221,13 @@ pub(crate) fn hol_objs_copy(path: &Path) -> PathBuf {
         .join(path.file_name().unwrap_or_default())
 }
 
+pub(crate) fn record_path(holbuild: &Path, source: &Source) -> PathBuf {
+    holbuild
+        .join("dep")
+        .join(&source.package.name)
+        .join(format!("{}.key", source.relative_path))
+}
+
 pub(crate) struct TheoryPaths {
     pub(crate) dat: PathBuf,
     pub(crate) sig: PathBuf,
@@ -237,12 +240,13 @@ pub(crate) struct TheoryPaths {
 
 impl TheoryPaths {
     pub(crate) fn new(node: &Node<'_>) -> Self {
-        let script = node
-            .source
-            .package
-            .obj_dir
-            .join(node.source.relative_stem());
-        let suffix = |ext: &str| load_stem(node.source).with_added_extension(ext);
+        Self::for_source(node.source)
+    }
+
+    pub(crate) fn for_source(source: &Source) -> Self {
+        let script = source.package.obj_dir.join(source.relative_stem());
+        let stem = load_stem(source);
+        let suffix = |ext: &str| stem.with_added_extension(ext);
         Self {
             dat: suffix("dat"),
             sig: suffix("sig"),
@@ -271,4 +275,57 @@ impl TheoryPaths {
             })
         })
     }
+}
+
+pub(crate) fn relocate_dat(mut sml: String, stage: &Path, installed: &Path) -> String {
+    let installed = installed.to_string_lossy();
+    sml = sml.replace(stage.to_string_lossy().as_ref(), &installed);
+    for ancestor in stage.ancestors().skip(1) {
+        if let Ok(marker) = fs::read_to_string(ancestor.join(".holpath")) {
+            let name = marker.trim_end_matches('\n');
+            if !name.is_empty()
+                && !name.chars().any(char::is_whitespace)
+                && let Ok(relative) = stage.strip_prefix(ancestor)
+            {
+                let name = format!("$({name})/{}", relative.display());
+                sml = sml.replace(&name, &installed);
+            }
+        }
+    }
+    sml
+}
+
+pub(crate) fn ordered_generated_loads(
+    plan: &Plan<'_>,
+    names: impl IntoIterator<Item = String>,
+) -> Result<Vec<String>> {
+    resolve_generated_loads(names, |name| {
+        Ok(plan
+            .nodes
+            .iter()
+            .find(|node| node.source.logical == name)
+            .map(|node| {
+                let source = node.source;
+                (
+                    source_order(source),
+                    load_stem(source).display().to_string(),
+                )
+            }))
+    })
+}
+
+pub(crate) fn resolve_generated_loads(
+    names: impl IntoIterator<Item = String>,
+    resolve: impl Fn(&str) -> Result<Option<(LoadOrder, String)>>,
+) -> Result<Vec<String>> {
+    let mut loads = names
+        .into_iter()
+        .map(|name| {
+            Ok(resolve(&name)?
+                .unwrap_or_else(|| ((0, String::new(), "sigobj".to_owned(), name.clone()), name)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    loads.sort();
+    loads.dedup();
+    Ok(loads.into_iter().map(|(_, stem)| stem).collect())
 }

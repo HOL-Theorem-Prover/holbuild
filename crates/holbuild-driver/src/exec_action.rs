@@ -7,7 +7,6 @@ mod spec;
 mod theory;
 mod trust;
 
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -15,6 +14,7 @@ use std::io::{self, Write as _};
 use std::num::NonZeroU32;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Result, bail};
@@ -24,6 +24,7 @@ use holbuild_core::{
 };
 
 use crate::cache_gc::WorkerCap;
+use crate::cancellation::{Cancellation, Interrupt};
 use crate::cli::Invocation;
 use crate::execution_options::ExecutionOptions;
 use crate::files::write_atomic;
@@ -33,6 +34,7 @@ use crate::remote::{CacheClient, open_cache};
 use crate::run_action::cached_run;
 use crate::toolchain::Toolchain;
 use child::now_ms;
+use inputs::WorkerFiles;
 use run::RunStage;
 use spec::RunPlan;
 
@@ -103,11 +105,18 @@ fn run(options: Options) -> Result<()> {
     let cache_dir = &options.cache_root;
     let root = ActionRoot::new(cache_dir)?;
     let log_path = root.path.join(RUN_LOG);
+    let cancel = Arc::new(Cancellation::default());
+    let signal = cancel.clone();
+    let interrupt = Interrupt::install(move || signal.stop())?;
     let mut result = ActionResult::new(options.spec.clone(), None, ResultStatus::Built);
     result.phases_ms.insert("started".to_owned(), started_ms);
     options.cap.sweep(cache_dir, false);
     let outcome = open_cache("exec-action", options.cache_url.as_deref()).and_then(|cache| {
-        let outcome = execute(&options, &cache, cache_dir, &root.path, &mut result);
+        let files = WorkerFiles::new(&root.path, &cache, cache_dir, &cancel);
+        let mut outcome = execute(&options, &files, &mut result);
+        if interrupt.stopped() {
+            outcome = Err(fail(ActionFailure::Unavailable, "interrupted"));
+        }
         if log_path.is_file() {
             publish_action_log(&options, &cache, &log_path, &mut result, outcome)
         } else {
@@ -130,15 +139,16 @@ fn run(options: Options) -> Result<()> {
             ResultStatus::Failed(kind)
         }
     };
-    result.phases_ms.insert(
-        "rebuilt".to_owned(),
-        u64::from(result.status == ResultStatus::Built),
-    );
+    if let Some(rebuilt) = result.phases_ms.get_mut("rebuilt") {
+        *rebuilt = u64::from(result.status == ResultStatus::Built);
+    }
     result.max_heap_mb = options.max_heap.map(|heap| u64::from(heap.get()));
     result.wall_ms = u64::try_from(started.elapsed().as_millis()).ok();
     result.phases_ms.insert("finished".to_owned(), now_ms());
     if let Some(path) = options.result {
         write_atomic(&path, &result.to_string())?;
+    } else {
+        print!("{result}");
     }
     let checkpoints = cache_dir.join("checkpoints");
     if fs::symlink_metadata(&checkpoints).is_ok_and(|metadata| metadata.is_dir()) {
@@ -230,20 +240,23 @@ fn private_environment(root: &Path) -> Result<Vec<(OsString, OsString)>> {
 
 fn execute(
     options: &Options,
-    cache: &CacheClient,
-    cache_dir: &Path,
-    root: &Path,
+    files: &WorkerFiles<'_>,
     result: &mut ActionResult,
 ) -> Result<ResultStatus> {
+    let cache = files.cache;
+    let cache_dir = files.local.root;
+    let root = files.root;
     if crate::project::offline() {
         bail!("offline: cannot execute a remote action");
     }
+    files.seed(&options.blobs)?;
     let spec = read_spec(options, cache, root)?;
     result.input_key = Some(spec::key(&spec).to_owned());
     spec::validate(&spec)?;
     trust::require(&spec.toolchain, cache_dir)?;
     let holbuild_core::SpecIdentity::Run { run_key } = &spec.identity else {
-        return theory::execute(&spec, options, cache, cache_dir, root, result);
+        result.phases_ms.insert("rebuilt".to_owned(), 0);
+        return theory::execute(&spec, options, files, result);
     };
     let plan = RunPlan::read(&spec, run_key)?;
     if cached_run(cache, run_key, &plan.outputs)? {
@@ -256,13 +269,8 @@ fn execute(
             "the toolchain's identity does not match the run text",
         ));
     }
-    let inline = options
-        .blobs
-        .iter()
-        .map(|path| Ok((file_sha256(path)?, path.as_path())))
-        .collect::<Result<BTreeMap<_, _>>>()?;
     let stage = RunStage::create(root)?;
-    stage.execute(&plan, &toolchain.holdir, options, cache, inline, result)?;
+    stage.execute(&plan, &toolchain.holdir, options, cache, files, result)?;
     result.phases_ms.insert("publishstart".to_owned(), now_ms());
     let publication = stage.publish(&plan, run_key, cache);
     result.phases_ms.insert("publishend".to_owned(), now_ms());

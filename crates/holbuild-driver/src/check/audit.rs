@@ -32,7 +32,7 @@ pub(super) fn check(
     project: &Project,
     plan: &Plan<'_>,
     selectors: &[Selector<'_>],
-) -> Result<bool> {
+) -> Result<Report> {
     let mut audit = Audit {
         paths: plan
             .nodes
@@ -54,11 +54,28 @@ pub(super) fn check(
         data: BTreeMap::new(),
         bypass: BTreeMap::new(),
     };
-    let mut passed = true;
+    let mut report = Report {
+        lines: Vec::new(),
+        passed: true,
+    };
     for selector in selectors {
-        passed &= audit.report(project, plan, selector)?;
+        audit.report(project, plan, selector, &mut report)?;
     }
-    Ok(passed)
+    Ok(report)
+}
+
+pub(super) struct Report {
+    lines: Vec<String>,
+    passed: bool,
+}
+
+impl Report {
+    pub(super) fn print(self) -> bool {
+        for line in self.lines {
+            println!("{line}");
+        }
+        self.passed
+    }
 }
 
 struct Audit<'a> {
@@ -85,7 +102,8 @@ impl Audit<'_> {
         project: &Project,
         plan: &Plan<'_>,
         selector: &Selector<'_>,
-    ) -> Result<bool> {
+        report: &mut Report,
+    ) -> Result<()> {
         let index = plan
             .nodes
             .iter()
@@ -135,15 +153,15 @@ impl Audit<'_> {
             || selector.theory.to_owned(),
             |name| format!("{}.{name}", selector.theory),
         );
-        for finding in &findings {
-            println!("{finding}");
-        }
-        if findings.is_empty() {
-            println!("{subject}: clean ({})", counted(count, "theorem"));
+        let summary = if findings.is_empty() {
+            format!("{subject}: clean ({})", counted(count, "theorem"))
         } else {
-            println!("{subject}: {}", counted(findings.len(), "finding"));
-        }
-        Ok(findings.is_empty())
+            report.passed = false;
+            format!("{subject}: {}", counted(findings.len(), "finding"))
+        };
+        report.lines.extend(findings);
+        report.lines.push(summary);
+        Ok(())
     }
 
     fn ancestors(

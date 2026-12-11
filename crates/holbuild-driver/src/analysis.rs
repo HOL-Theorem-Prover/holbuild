@@ -9,8 +9,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use holbuild_core::{ChildOutput, ChildSpec, Supervised};
 
+use crate::cancellation::Cancellation;
 use crate::files::write_atomic;
 use crate::kv;
+use crate::machine_memory::MemoryEvents;
 use crate::toolchain::Toolchain;
 use holbuild_core::sha256_hex;
 
@@ -78,6 +80,7 @@ pub(crate) struct Request {
 /// Dependency facts from the project's cache, the shared cache or the analyser.
 pub(crate) struct Analysis<'a> {
     toolchain: &'a Toolchain,
+    worker_env: Option<&'a [(OsString, OsString)]>,
     shared_dir: PathBuf,
     jobs: usize,
 }
@@ -86,9 +89,15 @@ impl<'a> Analysis<'a> {
     pub(crate) fn new(toolchain: &'a Toolchain, cache_root: &Path, jobs: usize) -> Self {
         Self {
             toolchain,
+            worker_env: None,
             shared_dir: cache_root.join("analysis"),
             jobs,
         }
+    }
+
+    pub(crate) fn on_worker(mut self, env: &'a [(OsString, OsString)]) -> Self {
+        self.worker_env = Some(env);
+        self
     }
 
     /// The facts of each request, in order.
@@ -210,10 +219,15 @@ impl<'a> Analysis<'a> {
     }
 
     fn run(&self, files: &[&Path]) -> Result<Vec<Facts>> {
-        parse_response(&self.request(files, &["deps"])?, files)
+        parse_response(&self.request(files, &["deps"], None)?, files)
     }
 
-    pub(crate) fn request(&self, files: &[&Path], wants: &[&str]) -> Result<String> {
+    pub(crate) fn request(
+        &self,
+        files: &[&Path],
+        wants: &[&str],
+        cancel: Option<&Cancellation>,
+    ) -> Result<String> {
         let mut request = ProtocolRequest::new("analyse");
         for (index, file) in files.iter().enumerate() {
             let id = (index + 1).to_string();
@@ -222,13 +236,27 @@ impl<'a> Analysis<'a> {
             fields.extend_from_slice(wants);
             request.line(&fields);
         }
-        self.response(request)
+        self.response(request, cancel)
     }
 
-    pub(crate) fn inspect(&self, command: &str, record: &[&str]) -> Result<Vec<Vec<String>>> {
+    pub(crate) fn inspect(
+        &self,
+        command: &str,
+        record: &[&str],
+        source: &Path,
+    ) -> Result<Vec<Vec<String>>> {
         let mut request = ProtocolRequest::new(command);
         request.line(record);
-        let text = self.response(request)?;
+        let text = self.response(request, None).map_err(|error| {
+            let mut message = error.to_string();
+            if let Ok(text) = fs::read_to_string(source) {
+                crate::diagnostics::annotate_analysed_error(source, &text, &mut message);
+            }
+            anyhow!(
+                "holbuild-hol-analyser failed for {}\n{message}",
+                source.display()
+            )
+        })?;
         let mut lines = text.lines().map(split);
         if lines.next() != Some(vec!["version".to_owned(), PROTOCOL_VERSION.to_owned()]) {
             bail!("analyser response missing version header");
@@ -240,27 +268,37 @@ impl<'a> Analysis<'a> {
         Ok(lines.collect())
     }
 
-    fn response(&self, mut request: ProtocolRequest) -> Result<String> {
+    fn response(
+        &self,
+        mut request: ProtocolRequest,
+        cancel: Option<&Cancellation>,
+    ) -> Result<String> {
         request.line(&["end"]);
         for attempt in 0..=KILL_RETRIES {
-            let (code, response) = self.attempt(&request.0)?;
-            match response {
-                Some(text) => return Ok(text),
-                None if code == SIGKILL_STATUS && attempt < KILL_RETRIES => {
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
+            match self.attempt(&request.0, cancel)? {
+                Ok(text) => return Ok(text),
+                Err(failure) if failure.killed() && attempt < KILL_RETRIES => {
                     eprintln!(
-                        "holbuild-hol-analyser was killed; retrying analyser ({}/{KILL_RETRIES})",
+                        "{failure}\nretrying analyser ({}/{KILL_RETRIES})",
                         attempt + 1
                     );
                     thread::sleep(Duration::from_millis(100 * u64::from(attempt + 1)));
                 }
-                None => bail!("holbuild-hol-analyser failed: exit status {code}"),
+                Err(failure) => bail!("{failure}"),
             }
         }
         bail!("holbuild-hol-analyser failed after {KILL_RETRIES} retries")
     }
 
-    /// The exit code, and the response if the analyser succeeded.
-    fn attempt(&self, request: &str) -> Result<(i32, Option<String>)> {
+    fn attempt(
+        &self,
+        request: &str,
+        cancel: Option<&Cancellation>,
+    ) -> Result<std::result::Result<String, AttemptFailure>> {
+        let before = MemoryEvents::read();
         let dir = tempfile::Builder::new()
             .prefix("holbuild-analyser")
             .tempdir()?;
@@ -287,23 +325,89 @@ impl<'a> Analysis<'a> {
             response_path.clone().into_os_string(),
         ])
         .collect();
-        let finished = Supervised::spawn(&ChildSpec {
+        let spec = ChildSpec {
             program: self.toolchain.analyser.clone().into_os_string(),
             args,
-            env: Vec::new(),
+            env: self.worker_env.unwrap_or_default().to_vec(),
             dir: dir.path().to_path_buf(),
-            output: ChildOutput::File(log.clone()),
+            output: ChildOutput::CaptureSeparate {
+                stderr: log.clone(),
+                wait_status: dir.path().join("wait-status"),
+            },
             oom_score: None,
             mutation_lease: None,
-        })?
-        .wait()?;
-        let output = fs::read(&log).unwrap_or_default();
-        std::io::stderr().write_all(&output).ok();
+        };
+        let spawn = || {
+            if self.worker_env.is_some() {
+                Supervised::spawn_isolated(&spec, None)
+            } else {
+                Supervised::spawn(&spec)
+            }
+        };
+        let (child, registration) = if let Some(cancel) = cancel {
+            let (child, registration) = cancel.launch(dir.path(), spawn)?;
+            (child, Some(registration))
+        } else {
+            (spawn()?, None)
+        };
+        let finished = child.wait()?;
+        drop(registration);
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
+        std::io::stdout().write_all(&finished.output).ok();
+        let stderr = fs::read(&log).unwrap_or_default();
         if finished.code != 0 {
-            return Ok((finished.code, None));
+            return Ok(Err(AttemptFailure {
+                code: finished.code,
+                signal: finished.signal,
+                pressure: before.change(&MemoryEvents::read()),
+                detail: String::from_utf8_lossy(&stderr).into_owned(),
+            }));
+        }
+        if cancel.is_none() {
+            std::io::stderr().write_all(&stderr).ok();
         }
         let response = fs::read_to_string(&response_path).context("analyser wrote no response")?;
-        Ok((0, Some(response)))
+        Ok(Ok(response))
+    }
+}
+
+struct AttemptFailure {
+    code: i32,
+    signal: Option<i32>,
+    pressure: String,
+    detail: String,
+}
+
+impl AttemptFailure {
+    fn killed(&self) -> bool {
+        self.code == SIGKILL_STATUS
+    }
+}
+
+impl std::fmt::Display for AttemptFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "holbuild-hol-analyser failed: ")?;
+        if let Some(signal) = self.signal {
+            write!(out, "signal {signal}")?;
+            if self.killed() {
+                write!(out, " (SIGKILL)")?;
+            }
+        } else {
+            write!(out, "exit status {}", self.code)?;
+            if self.killed() {
+                write!(out, " (SIGKILL-compatible shell status)")?;
+            }
+        }
+        if self.killed() {
+            write!(out, "; kill cause unknown")?;
+        }
+        write!(out, "\n{}", self.pressure)?;
+        if !self.detail.is_empty() {
+            write!(out, "\n{}", self.detail)?;
+        }
+        Ok(())
     }
 }
 
@@ -327,40 +431,107 @@ impl ProtocolRequest {
 }
 
 fn parse_response(text: &str, files: &[&Path]) -> Result<Vec<Facts>> {
-    let mut lines = text.split('\n').filter(|line| !line.is_empty()).map(split);
-    if lines.next() != Some(vec!["version".to_owned(), PROTOCOL_VERSION.to_owned()]) {
-        bail!("analyser response missing version header");
+    let mut lines = text.split('\n').filter(|line| !line.is_empty());
+    match lines.next().map(split).as_deref() {
+        Some([tag, version]) if tag == "version" && version == PROTOCOL_VERSION => {}
+        Some([tag, version]) if tag == "version" => {
+            bail!("unsupported analyser protocol version: {version}")
+        }
+        _ => bail!("analyser response missing version header"),
     }
-    if lines.next() != Some(vec!["ok".to_owned()]) {
+    if lines.next() != Some("ok") {
         bail!("analyser response missing ok header");
     }
-    let mut results = Vec::with_capacity(files.len());
-    let mut current: Option<Facts> = None;
-    for fields in lines.by_ref() {
-        match (fields.as_slice(), current.as_mut()) {
-            ([tag, id], None) if tag == "begin-file" && *id == (results.len() + 1).to_string() => {
-                current = Some(Facts::default());
-            }
-            ([tag, id], Some(_)) if tag == "end-file" && *id == (results.len() + 1).to_string() => {
-                results.extend(current.take());
-            }
-            ([tag], None) if tag == "end" => break,
-            ([field, value], Some(deps)) => deps
-                .add_response_field(field, value.clone())
-                .ok_or_else(|| anyhow!("bad analyser response field: {field}"))?,
-            _ => bail!("bad analyser response line: {}", fields.join(" ")),
+    let mut batch = ResponseFiles {
+        files,
+        results: vec![None; files.len()],
+        open: None,
+    };
+    while let Some(line) = lines.next() {
+        match split(line).as_slice() {
+            [tag, id] if tag == "begin-file" => batch.begin(id)?,
+            [tag, id] if tag == "end-file" => batch.close(id)?,
+            [tag] if tag == "end" => return batch.finish(lines.next().is_some()),
+            [field, value] => batch.field(field, value)?,
+            _ => bail!("bad analyser response line: {line}"),
         }
     }
-    if lines.next().is_some() {
-        bail!("analyser response has trailing records after end");
+    bail!("analyser response missing end")
+}
+
+struct ResponseFiles<'a> {
+    files: &'a [&'a Path],
+    results: Vec<Option<Facts>>,
+    open: Option<(usize, Facts)>,
+}
+
+impl ResponseFiles<'_> {
+    fn begin(&mut self, id: &str) -> Result<()> {
+        if let Some((index, _)) = &self.open {
+            bail!(
+                "analyser response missing end-file for {}",
+                self.files[*index].display()
+            );
+        }
+        let index = id
+            .parse::<usize>()
+            .ok()
+            .filter(|n| n.to_string() == id)
+            .and_then(|n| n.checked_sub(1))
+            .filter(|&i| i < self.results.len())
+            .ok_or_else(|| anyhow!("analyser response has unknown file id: {id}"))?;
+        if self.results[index].is_some() {
+            bail!("analyser response has duplicate file id: {id}");
+        }
+        self.open = Some((index, Facts::default()));
+        Ok(())
     }
-    if results.len() != files.len() {
-        bail!(
-            "analyser response missing file: {}",
-            files[results.len()].display()
-        );
+
+    fn close(&mut self, id: &str) -> Result<()> {
+        let Some((index, deps)) = self.open.take() else {
+            bail!("analyser response end-file without begin-file: {id}");
+        };
+        if id != (index + 1).to_string() {
+            bail!(
+                "analyser response end-file mismatch: {}",
+                self.files[index].display()
+            );
+        }
+        self.results[index] = Some(deps);
+        Ok(())
     }
-    Ok(results)
+
+    fn field(&mut self, field: &str, value: &str) -> Result<()> {
+        let Some((index, deps)) = &mut self.open else {
+            bail!("analyser response field outside file: {field}");
+        };
+        deps.add_response_field(field, value.to_owned())
+            .ok_or_else(|| {
+                anyhow!(
+                    "bad analyser response field for {}: {field}",
+                    self.files[*index].display()
+                )
+            })
+    }
+
+    fn finish(self, trailing_records: bool) -> Result<Vec<Facts>> {
+        if let Some((index, _)) = &self.open {
+            bail!(
+                "analyser response missing end-file for {}",
+                self.files[*index].display()
+            );
+        }
+        if trailing_records {
+            bail!("analyser response has trailing records after end");
+        }
+        self.files
+            .iter()
+            .zip(self.results)
+            .map(|(path, result)| {
+                result.ok_or_else(|| anyhow!("analyser response missing file: {}", path.display()))
+            })
+            .collect()
+    }
 }
 
 pub(crate) fn escape(field: &str) -> String {
@@ -420,16 +591,70 @@ mod tests {
 
     #[test]
     fn responses_parse_per_file_in_order() {
-        let response = "version 1\nok\nbegin-file 1\nload bossLib\nload bossLib\nmention fooTheory\nend-file 1\nbegin-file 2\nend-file 2\nend\n";
-        let deps = parse_response(response, &[Path::new("/a.sml"), Path::new("/b.sml")]).unwrap();
-        assert_eq!(deps[0].loads.iter().collect::<Vec<_>>(), ["bossLib"]);
-        assert_eq!(deps[0].mentions.iter().collect::<Vec<_>>(), ["fooTheory"]);
+        let response = r"version 1
+ok
+begin-file 1
+load Z
+load A
+load A
+use other\sfile.sml
+extra-dep config\sfile
+extra-output result\sfile.nsv
+mention arithTheory
+end-file 1
+begin-file 2
+end-file 2
+begin-file 3
+load B
+end-file 3
+end";
+        let files = ["AScript.sml", "EmptyScript.sml", "BScript.sml"].map(Path::new);
+        let deps = parse_response(response, &files).unwrap();
+        assert_eq!(deps[0].loads.iter().collect::<Vec<_>>(), ["A", "Z"]);
+        assert_eq!(deps[0].uses.iter().collect::<Vec<_>>(), ["other file.sml"]);
+        assert_eq!(
+            deps[0].extra_deps.iter().collect::<Vec<_>>(),
+            ["config file"]
+        );
+        assert_eq!(
+            deps[0].extra_outputs.iter().collect::<Vec<_>>(),
+            ["result file.nsv"]
+        );
+        assert_eq!(deps[0].mentions.iter().collect::<Vec<_>>(), ["arithTheory"]);
         assert_eq!(deps[1], super::Facts::default());
+        assert_eq!(deps[2].loads.iter().collect::<Vec<_>>(), ["B"]);
     }
 
     #[test]
     fn a_missing_file_is_an_error() {
         let error = parse_response("version 1\nok\nend\n", &[Path::new("/a.sml")]).unwrap_err();
         assert_eq!(error.to_string(), "analyser response missing file: /a.sml");
+    }
+
+    #[test]
+    fn malformed_responses_are_rejected() {
+        let cases = [
+            ("ok\nend\n", "missing version header"),
+            ("version 1\nend\n", "missing ok header"),
+            ("version 1\nok\nbegin-file 1\nend-file 1\n", "missing end"),
+            (
+                "version 1\nok\nbegin-file 1\nload A\nend\n",
+                "missing end-file",
+            ),
+            ("version 1\nok\nend\nbegin-file 1\n", "trailing records"),
+            (
+                "version 1\nok\nbegin-file 2\nend-file 2\nend\n",
+                "unknown file id",
+            ),
+            (
+                "version 1\nok\nbegin-file 1\nend-file 1\nbegin-file 1\nend-file 1\nend\n",
+                "duplicate file id",
+            ),
+            ("version 1\nok\nend-file 1\nend\n", "without begin-file"),
+        ];
+        for (text, expected) in cases {
+            let error = parse_response(text, &[Path::new("AScript.sml")]).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 }

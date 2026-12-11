@@ -3,10 +3,7 @@ mod edges;
 mod files;
 mod format;
 mod selection;
-mod stamp;
 mod storage;
-
-pub(crate) use stamp::now as start_plan_record;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -15,19 +12,20 @@ use anyhow::Result;
 use holbuild_core::file_sha256;
 
 use crate::analysis::Facts;
-use crate::sources::Source;
+use crate::project::Inventory;
+use crate::sources::{Observations, Source};
 use crate::status::Mode as StatusMode;
 use crate::timing;
 use crate::toolchain::Toolchain;
 
 use self::catalog::Catalog;
 use self::files::Files;
-use self::format::{NodeEntry, Record, Stamped, ToolchainEntry};
-use self::selection::{Match, Previous};
-use self::stamp::Stamp;
+use self::format::{NodeEntry, Record, ToolchainEntry};
+use self::selection::{Lookup, Match, Previous};
 use self::storage::{Mode, Storage};
 use super::inputs::{Expansion, ExpansionKey};
 use super::{Node, Plan, ResolvedFact};
+use crate::files::{Stamp, Stamped};
 
 pub(crate) struct Session {
     mode: Mode,
@@ -40,66 +38,90 @@ pub(crate) struct Session {
     dependencies_changed: bool,
     generator_ran: bool,
     generator_files: BTreeSet<PathBuf>,
-    generator_outputs: BTreeSet<PathBuf>,
     stale_owner: Option<String>,
     start_ns: i128,
     nodes: BTreeMap<usize, NodeEntry>,
     expansions: BTreeMap<ExpansionKey, Expansion>,
 }
 
+struct PreparedRecord {
+    storage: Storage,
+    record: Record,
+}
+
 pub(crate) struct PlanningInputs<'a> {
     pub(crate) sources: &'a [Source],
     pub(crate) targets: &'a [usize],
     pub(crate) target_args: &'a [String],
-    pub(crate) settings: &'a [String],
-    pub(crate) start_ns: i128,
 }
 
 impl Session {
-    pub(crate) fn target_error(status: StatusMode) {
-        if status == StatusMode::Verbose {
-            let reason = if Mode::read().ok() == Some(Mode::Off) {
-                "plan record is off"
-            } else {
-                "no plan record for these inputs"
-            };
-            eprintln!("holbuild: plan: full ({reason})");
-        }
-    }
-
     pub(crate) fn new(
         holbuild: &Path,
         status: StatusMode,
-        settings: &PlanningInputs<'_>,
+        settings: &[String],
+        target_args: &[String],
+        start_ns: i128,
     ) -> Result<Self> {
         let mode = Mode::read()?;
-        let storage = Storage::new(holbuild, settings.settings, settings.target_args)?;
-        let catalog = Catalog::observe(settings.sources, settings.start_ns);
-        let (previous, full_reason) = if mode == Mode::Off {
-            (None, "plan record is off".to_owned())
-        } else {
-            match Match::find(&storage, &catalog, settings.targets) {
-                Match::Found(previous) => (Some(*previous), String::new()),
-                Match::Missing(reason) => (None, reason),
-            }
-        };
         Ok(Self {
             mode,
             verbose: status == StatusMode::Verbose,
-            storage,
-            catalog,
-            previous,
-            full_reason,
-            files: Files::new(settings.start_ns),
+            storage: Storage::new(holbuild, settings, target_args)?,
+            catalog: Catalog::default(),
+            previous: None,
+            full_reason: "plan record is off".to_owned(),
+            files: Files::new(start_ns),
             dependencies_changed: false,
             generator_ran: false,
             generator_files: BTreeSet::new(),
-            generator_outputs: BTreeSet::new(),
             stale_owner: None,
-            start_ns: settings.start_ns,
+            start_ns,
             nodes: BTreeMap::new(),
             expansions: BTreeMap::new(),
         })
+    }
+
+    pub(crate) fn restore(
+        &mut self,
+        inventory: &Inventory,
+        resolve: impl Fn(&[Source]) -> Result<Vec<usize>>,
+    ) -> Option<(Vec<Source>, Vec<usize>)> {
+        if self.mode == Mode::Off {
+            return None;
+        }
+        let lookup = Lookup {
+            inventory,
+            start: self.start_ns,
+            resolve,
+        };
+        match lookup.find(&self.storage) {
+            Match::Found(restored) => {
+                self.catalog = restored.catalog;
+                self.previous = Some(restored.previous);
+                self.files = restored.files;
+                Some((restored.sources, restored.targets))
+            }
+            Match::Missing(reason) => {
+                self.full_reason = reason;
+                None
+            }
+        }
+    }
+
+    pub(crate) fn discover(&mut self, inventory: &Inventory) -> Result<Vec<Source>> {
+        let mut observations = Observations::new((self.mode != Mode::Off).then_some(self.start_ns));
+        let sources = timing::detail("build.inventory.construct", || {
+            inventory.scan(&mut observations)
+        })?;
+        if self.mode != Mode::Off {
+            self.catalog = Catalog::observe(inventory, &sources, observations.paths);
+        }
+        Ok(sources)
+    }
+
+    pub(crate) fn explain_full(&self) {
+        self.say(&format!("full ({})", self.full_reason));
     }
 
     pub(super) fn observe_generator(
@@ -112,7 +134,6 @@ impl Session {
                 self.hash(&path)?;
                 self.generator_files.insert(path);
             }
-            self.generator_outputs.extend(generator.outputs);
         }
         Ok(())
     }
@@ -179,7 +200,16 @@ impl Session {
                 hash: node.source_hash().to_owned(),
                 key: String::new(),
                 extra_key: node.extra_inputs_key.clone(),
-                config: node.config().into_iter().map(str::to_owned).collect(),
+                config: node
+                    .config()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .chain(
+                        node.source_name
+                            .as_ref()
+                            .map(|name| format!("source-name={name}")),
+                    )
+                    .collect(),
                 deps,
                 edges,
             },
@@ -302,9 +332,8 @@ impl Session {
         ));
     }
 
-    pub(crate) fn restart(&mut self, sources: &[Source], reason: &str) {
+    pub(crate) fn restart(&mut self, reason: &str) {
         self.previous = None;
-        self.catalog = Catalog::observe(sources, self.start_ns);
         reason.clone_into(&mut self.full_reason);
         self.nodes.clear();
         self.files = Files::new(self.start_ns);
@@ -338,25 +367,49 @@ impl Session {
             .collect()
     }
 
-    pub(crate) fn write(
+    pub(crate) fn prepare(
+        self,
+        plan: &Plan<'_>,
+        keys: &[String],
+        toolchain: &Toolchain,
+        settings: &PlanningInputs<'_>,
+    ) -> impl FnOnce() + use<> {
+        let verbose = self.verbose;
+        let prepared = self.snapshot(plan, keys, toolchain, settings);
+        move || {
+            let result = prepared.and_then(|prepared| {
+                if let Some(prepared) = prepared {
+                    timing::phase("plan.record.write", || {
+                        prepared.storage.write(&prepared.record)
+                    })?;
+                }
+                Ok(())
+            });
+            if verbose && let Err(error) = result {
+                eprintln!("holbuild: plan: plan record not written: {error:#}");
+            }
+        }
+    }
+
+    fn snapshot(
         mut self,
         plan: &Plan<'_>,
         keys: &[String],
         toolchain: &Toolchain,
         settings: &PlanningInputs<'_>,
-    ) {
+    ) -> Result<Option<PreparedRecord>> {
         if self.mode == Mode::Off {
-            return;
+            return Ok(None);
         }
         if let Some(owner) = &self.stale_owner {
             self.say(&format!(
                 "plan record not written: {owner} writes SML sources and is not up to date"
             ));
-            return;
+            return Ok(None);
         }
         if self.generator_ran {
             self.say("plan record not written: a generator ran");
-            return;
+            return Ok(None);
         }
         for (node, key) in plan.nodes.iter().zip(keys) {
             self.nodes
@@ -365,60 +418,79 @@ impl Session {
                 .key
                 .clone_from(key);
         }
-        let verbose = self.verbose;
-        let result = timing::phase("plan.record.write", || {
-            if let Some(gate) = std::env::var_os("HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE") {
-                std::fs::read(gate)?;
+        if let Some(gate) = std::env::var_os("HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE") {
+            std::fs::read(gate)?;
+        }
+        self.verify_generators(settings.sources)?;
+        for path in generated_sources(plan) {
+            self.hash(&path)?;
+        }
+        self.files
+            .settle(|path| self.generator_files.contains(path))?;
+        let hol = Stamp::read(&toolchain.holdir.join("bin/hol"))?;
+        let state = Stamp::read(&toolchain.holdir.join("bin/hol.state"))?;
+        let record = Record {
+            fingerprint: self.storage.fingerprint.clone(),
+            toolchain: ToolchainEntry {
+                racy: hol.racy_at(self.start_ns) || state.racy_at(self.start_ns),
+                key: toolchain.exact_key()?.to_owned(),
+                hol,
+                state,
+            },
+            action_key: toolchain.action_key.clone(),
+            targets: settings.target_args.to_vec(),
+            roots: settings.targets.to_vec(),
+            input_dirs: self.input_dirs()?,
+            expansions: self.expansions,
+            packages: self.catalog.packages,
+            members: self.catalog.members,
+            sources: self.catalog.sources,
+            dirs: self.catalog.dirs,
+            files: self.files.observed,
+            generator_files: self.generator_files,
+            nodes: self.nodes,
+        };
+        if self
+            .previous
+            .is_some_and(|previous| !previous.sliced && previous.record == record)
+        {
+            return Ok(None);
+        }
+        Ok(Some(PreparedRecord {
+            storage: self.storage,
+            record,
+        }))
+    }
+
+    fn verify_generators(&mut self, sources: &[Source]) -> Result<()> {
+        let mut packages = BTreeSet::new();
+        for source in sources {
+            let package = &source.package;
+            if !packages.insert(&package.name) {
+                continue;
             }
-            if std::env::var_os("HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE").is_some()
-                && self.generator_files.iter().any(|path| {
-                    Stamp::read(path).ok() != self.files.observed.get(path).map(|file| file.stamp)
-                })
-                && let Some(output) = self.generator_outputs.first()
+            let artifacts = package.obj_dir.parent().unwrap_or(&package.obj_dir);
+            let settled = package
+                .generators
+                .settled(&package.root, artifacts, &package.name);
+            if let Some(output) = settled
+                .unsettled
+                .iter()
+                .find(|path| self.files.observed.contains_key(*path))
             {
                 anyhow::bail!(
                     "the plan read the output of a generator that would run: {}",
                     output.display()
                 );
             }
-            for path in generated_sources(plan) {
-                self.hash(&path)?;
+            for file in settled.files {
+                if !self.files.observed.contains_key(&file) {
+                    self.hash(&file)?;
+                }
+                self.generator_files.insert(file);
             }
-            self.files
-                .settle(|path| self.generator_files.contains(path))?;
-            let hol = Stamp::read(&toolchain.holdir.join("bin/hol"))?;
-            let state = Stamp::read(&toolchain.holdir.join("bin/hol.state"))?;
-            let record = Record {
-                fingerprint: self.storage.fingerprint.clone(),
-                toolchain: ToolchainEntry {
-                    racy: hol.racy_at(self.start_ns) || state.racy_at(self.start_ns),
-                    key: toolchain.exact_key()?.to_owned(),
-                    hol,
-                    state,
-                },
-                action_key: toolchain.action_key.clone(),
-                targets: settings.target_args.to_vec(),
-                roots: settings.targets.to_vec(),
-                input_dirs: self.input_dirs()?,
-                expansions: self.expansions,
-                packages: self.catalog.packages,
-                sources: self.catalog.sources,
-                dirs: self.catalog.dirs,
-                files: self.files.observed,
-                generator_files: self.generator_files,
-                nodes: self.nodes,
-            };
-            if self
-                .previous
-                .is_some_and(|previous| !previous.sliced && previous.record == record)
-            {
-                return Ok(());
-            }
-            self.storage.write(&record)
-        });
-        if verbose && let Err(error) = result {
-            eprintln!("holbuild: plan: plan record not written: {error:#}");
         }
+        Ok(())
     }
 }
 

@@ -78,11 +78,13 @@ pub(crate) enum ExecutionKind {
     ReplOnFailure,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct OutputTracing {
     pub(crate) steps: bool,
     pub(crate) theories: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct ExecutionOptions {
     pub(crate) cooperation: Option<Cooperation>,
     pub(crate) environment: ActionEnvironment,
@@ -104,6 +106,14 @@ pub(crate) struct ExecutionOptions {
 }
 
 impl ExecutionOptions {
+    pub(crate) fn for_remote_restore(&self, restore_only: bool) -> Self {
+        let mut options = self.clone();
+        options.force = Force::None;
+        options.tracing.steps = false;
+        options.fail_fast &= !restore_only;
+        options
+    }
+
     pub(crate) fn for_action(
         cooperation: Option<Cooperation>,
         max_heap: Option<NonZeroU32>,

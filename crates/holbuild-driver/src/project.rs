@@ -28,7 +28,7 @@ pub(crate) use dependency::GitDependency;
 use dependency::{Dependency, DependencyFields, Override, OverrideFields};
 pub(crate) use generators::{GeneratorDiagnostics, GeneratorFailure, GeneratorUse, Generators};
 pub(crate) use git::{configure_offline, display_git, offline, require_online};
-pub(crate) use graph::Graph;
+pub(crate) use graph::{Graph, Inventory};
 pub(crate) use snapshot::PackageSnapshot;
 pub(crate) use tactic_timeouts::TacticTimeouts;
 
@@ -64,6 +64,7 @@ pub(crate) struct Project {
 }
 
 /// Which files of the package are its sources, and which it builds by default.
+#[derive(Clone)]
 pub(crate) struct SourceSelection {
     pub(crate) members: Vec<String>,
     /// Package-relative paths, each excluding itself and what is under it.
@@ -138,7 +139,7 @@ struct Build {
     _install_dependencies_first: bool,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Group {
     include: Vec<String>,
@@ -375,8 +376,14 @@ impl Project {
             tier: 1,
             is_project_root: true,
             toolchain_dir: None,
+            extra_outputs: None,
         });
-        sources::discover(&self.sources, &package)
+        sources::discover(
+            &self.sources,
+            &package,
+            &mut sources::Observations::new(None),
+            false,
+        )
     }
 }
 

@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod invalidation_test;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Write as _};
@@ -10,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use holbuild_core::{RecordLock, file_sha256};
 use tempfile::{NamedTempFile, TempPath};
 
-use crate::files::{read_optional, remove_if_present, write_atomic};
+use crate::files::{copy_atomic, read_optional, remove_if_present, write_atomic};
 use crate::kv;
 use crate::theory_manifest::TheoryManifest;
 
@@ -97,13 +100,20 @@ impl FileCache<'_> {
             if !active() {
                 return Ok(false);
             }
-            self.commit(locks, entry, None)?;
+            self.commit(locks, entry, None, BTreeMap::new())?;
             Ok(true)
         })
     }
 
-    pub(crate) fn publish_theory(&self, entry: &CacheEntry, subject: &str) -> Result<()> {
-        self.with_action_lock(&entry.key, |locks| self.commit(locks, entry, Some(subject)))
+    pub(crate) fn publish_theory(
+        &self,
+        entry: &CacheEntry,
+        subject: &str,
+        sources: BTreeMap<String, &Path>,
+    ) -> Result<()> {
+        self.with_action_lock(&entry.key, |locks| {
+            self.commit(locks, entry, Some(subject), sources)
+        })
     }
 
     pub(crate) fn drop_if_unchanged(&self, key: &str, old: &str) -> Result<bool> {
@@ -133,9 +143,22 @@ impl FileCache<'_> {
         body(&locks)
     }
 
-    fn commit(&self, locks: &Path, entry: &CacheEntry, subject: Option<&str>) -> Result<()> {
+    fn commit(
+        &self,
+        locks: &Path,
+        entry: &CacheEntry,
+        subject: Option<&str>,
+        sources: BTreeMap<String, &Path>,
+    ) -> Result<()> {
         let _commit = RecordLock::shared(&locks.join("commit.lock"))?;
         let _manifest = RecordLock::exclusive(&locks.join("manifests.lock"))?;
+        for (digest, source) in sources {
+            let blob = self.blob(&digest);
+            if !blob.is_file() {
+                copy_atomic(source, &blob)?;
+                self.note_growth(fs::metadata(blob)?.len());
+            }
+        }
         self.commit_locked(entry, subject)
     }
 
@@ -185,15 +208,15 @@ impl FileCache<'_> {
         Ok(result)
     }
 
-    pub(crate) fn inventory<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(crate) fn blob_inventory_time(&self) -> Result<SystemTime> {
         let _threads = MUTATING_MANIFEST.lock().expect("cache mutation lock");
-        let path = self.locks()?.join("commit.lock");
-        let _commit = if let Some(lock) = RecordLock::try_exclusive(&path)? {
-            lock
-        } else {
-            RecordLock::exclusive(&path)?
-        };
-        body()
+        let _commit = RecordLock::exclusive(&self.locks()?.join("commit.lock"))?;
+        let dir = self.root.join("blobs");
+        match touch(&dir) {
+            Ok(()) => Ok(fs::metadata(dir)?.modified()?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(SystemTime::UNIX_EPOCH),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(crate) fn evict_blob(&self, body: impl FnOnce() -> Result<bool>) -> Result<bool> {

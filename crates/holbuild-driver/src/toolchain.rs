@@ -103,6 +103,10 @@ struct TheoryToolchain {
 }
 
 impl Toolchain {
+    pub(crate) fn tracing(&self) -> bool {
+        matches!(self.kernel, Kernel::Tracing)
+    }
+
     pub(crate) fn holdir_for(
         hol: &GitDependency,
         cache_root: &Path,
@@ -217,11 +221,19 @@ enum LocalToolchain {
 }
 
 #[derive(Debug)]
-pub(crate) struct NotRestored;
+pub(crate) struct NotRestored {
+    rev: String,
+    key: String,
+    archive: String,
+}
 
 impl std::fmt::Display for NotRestored {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str("HOL toolchain could not be restored from a cache, and --remote-only builds nothing locally")
+        write!(
+            out,
+            "the HOL toolchain could not be restored from a cache, and --remote-only builds nothing locally (HOL rev {}, toolchain key {}, remote archive key {})",
+            self.rev, self.key, self.archive
+        )
     }
 }
 
@@ -272,7 +284,8 @@ impl Entry {
         local: LocalToolchain,
     ) -> Result<TheoryToolchain> {
         let theory_path = self.dir.join("theory-toolchain");
-        if self.validate(hol, local != LocalToolchain::Adopt)?
+        // Restore-only can reuse a ready entry without inspecting its checkout.
+        if self.validate(hol, local != LocalToolchain::Forbidden)?
             && self.manifest_built()
             && analyser.built()
             && let Some(theory) = TheoryToolchain::read(&theory_path)
@@ -313,8 +326,15 @@ impl Entry {
         remote: Option<&CacheClient>,
         local: LocalToolchain,
     ) -> Result<TheoryToolchain> {
+        let key = sha256_hex(&self.material);
+        let refused = |archive| NotRestored {
+            rev: hol.rev.clone(),
+            key: key.clone(),
+            archive,
+        };
         if local == LocalToolchain::Forbidden && remote.is_none() {
-            return Err(NotRestored.into());
+            let identity = ToolchainArchive::identity(&self.dir, &key)?;
+            return Err(refused(holbuild_core::remote_action_key(&identity)).into());
         }
         require_online(&format!(
             "prepare HOL toolchain {} at {}",
@@ -331,13 +351,13 @@ impl Entry {
         if self.dir.exists() {
             fs::remove_dir_all(&self.dir)?;
         }
-        let key = sha256_hex(&self.material);
         let archive = ToolchainArchive::new(remote, &self.dir, &key)?;
         if local == LocalToolchain::Forbidden {
+            let refused = refused(archive.remote_key());
             return match archive.restore_required(&self.dir, |digest| self.finish_restore(digest)) {
                 Ok(Some(theory)) => Ok(theory),
-                Ok(None) => Err(NotRestored.into()),
-                Err(error) => Err(error.context(NotRestored)),
+                Ok(None) => Err(refused.into()),
+                Err(error) => Err(error.context(refused)),
             };
         }
         archive.prepare(

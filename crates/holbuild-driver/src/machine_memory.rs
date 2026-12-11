@@ -220,22 +220,108 @@ fn host_memory() -> HostMemory {
     memory
 }
 
-fn cgroup_memory() -> Option<CgroupMemory> {
-    let dir = match env::var_os("HOLBUILD_TEST_CGROUP") {
-        Some(dir) if dir.is_empty() => return None,
-        Some(dir) => PathBuf::from(dir),
+fn cgroup_dir() -> Option<PathBuf> {
+    match env::var_os("HOLBUILD_TEST_CGROUP") {
+        Some(dir) if dir.is_empty() => None,
+        Some(dir) => Some(PathBuf::from(dir)),
         None => {
             let data = fs::read_to_string("/proc/self/cgroup").ok()?;
             let group = data.lines().find_map(|line| line.strip_prefix("0::"))?;
-            Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/'))
+            Some(Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/')))
         }
-    };
-    dir.ancestors()
+    }
+}
+
+fn cgroup_memory() -> Option<CgroupMemory> {
+    cgroup_dir()?
+        .ancestors()
         .filter_map(read_cgroup)
         .reduce(|a, b| CgroupMemory {
             headroom: a.headroom.min(b.headroom),
             limit: a.limit.min(b.limit),
         })
+}
+
+pub(crate) struct MemoryEvents(Vec<MemoryEventFile>);
+
+struct MemoryEventFile {
+    path: PathBuf,
+    oom: Option<u64>,
+    oom_kill: Option<u64>,
+}
+
+impl MemoryEvents {
+    pub(crate) fn read() -> Self {
+        Self(
+            cgroup_dir()
+                .into_iter()
+                .flat_map(|dir| {
+                    dir.ancestors()
+                        .filter_map(MemoryEventFile::read)
+                        .collect::<Vec<_>>()
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn change(&self, after: &Self) -> String {
+        if self.0.is_empty() {
+            return "cgroup memory.events unavailable".to_owned();
+        }
+        let mut lines = vec!["shared cgroup pressure (not victim attribution):".to_owned()];
+        for prior in &self.0 {
+            let recent = after.0.iter().find(|file| file.path == prior.path);
+            let oom = recent.and_then(|file| file.oom);
+            let oom_kill = recent.and_then(|file| file.oom_kill);
+            let counters = [
+                ("oom", prior.oom, oom),
+                ("oom_kill", prior.oom_kill, oom_kill),
+            ]
+            .into_iter()
+            .filter_map(|(name, prior, recent)| Some(counter_change(name, prior?, recent)))
+            .collect::<Vec<_>>();
+            lines.push(format!("{}: {}", prior.path.display(), counters.join(", ")));
+        }
+        lines.join("\n")
+    }
+}
+
+impl MemoryEventFile {
+    fn read(group: &Path) -> Option<Self> {
+        let path = group.join("memory.events");
+        let text = fs::read_to_string(&path).ok()?;
+        let mut file = Self {
+            path,
+            oom: None,
+            oom_kill: None,
+        };
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            let (Some(name), Some(number), None) = (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            if !number.bytes().all(|byte| byte.is_ascii_digit()) {
+                continue;
+            }
+            match name {
+                "oom" => file.oom = number.parse().ok(),
+                "oom_kill" => file.oom_kill = number.parse().ok(),
+                _ => (),
+            }
+        }
+        (file.oom.is_some() || file.oom_kill.is_some()).then_some(file)
+    }
+}
+
+fn counter_change(name: &str, prior: u64, recent: Option<u64>) -> String {
+    recent.map_or_else(
+        || format!("{name}={prior}->unavailable (delta unknown)"),
+        |recent| {
+            let delta = i128::from(recent) - i128::from(prior);
+            format!("{name}={prior}->{recent} (delta {delta})")
+        },
+    )
 }
 
 fn read_cgroup(dir: &Path) -> Option<CgroupMemory> {

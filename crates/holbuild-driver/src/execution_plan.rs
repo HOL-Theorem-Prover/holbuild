@@ -29,11 +29,12 @@ pub(crate) fn run(invocation: &Invocation) -> Result<()> {
     let file = source.path.to_string_lossy();
     let mut file_record: Vec<&str> = vec!["file", "1", &file];
     file_record.extend_from_slice(selector.wants());
-    let records = analysis.inspect("analyse", &file_record)?;
+    let records = analysis.inspect("analyse", &file_record, &source.path)?;
     let unit = selector.unit(raw, source, &records)?;
     let plan = analysis.inspect(
         "proof-ir-plan",
         &["theorem", "0", unit.name, unit.start, unit.end, unit.tactic],
+        &source.path,
     )?;
     let (count, body) = render(&plan)?;
     let kind = if unit.kind == "termination" {

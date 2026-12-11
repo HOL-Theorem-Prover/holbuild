@@ -1,4 +1,6 @@
 mod action_environment;
+mod ahead;
+mod ahead_prediction;
 mod analysis;
 mod archive;
 mod archive_cli;
@@ -25,9 +27,11 @@ mod fs_cache;
 mod goal_diagnostic;
 mod kv;
 mod local_heap;
+mod local_pipeline;
 mod lock;
 mod machine_memory;
 mod module_store;
+mod outline;
 mod outputs;
 mod plan;
 mod prelude;
@@ -35,6 +39,7 @@ mod project;
 mod project_inputs;
 mod proof_analysis;
 mod proof_checkpoints;
+mod proof_deferrals;
 mod proof_script;
 mod remote;
 mod remote_build;
@@ -52,6 +57,7 @@ mod theory;
 mod theory_cache;
 mod theory_keys;
 mod theory_manifest;
+mod theory_numbering;
 mod theory_specs;
 mod timing;
 mod toolchain;
@@ -77,7 +83,7 @@ use crate::execution_options::{ExecutionKind, ExecutionOptions};
 use crate::files::write_atomic;
 use crate::fs_cache::FileCache;
 use crate::lock::ProjectLock;
-use crate::plan::{DraftPlan, Plan, PlanRecord, PlanningInputs, Sigobj, start_plan_record};
+use crate::plan::{DraftPlan, Plan, PlanRecord, PlanningInputs, Sigobj};
 use crate::project::{GeneratorDiagnostics, Graph, Project, TacticTimeouts};
 use crate::remote::Coordinator;
 use crate::remote_build::{RemoteBuild, RemoteMode, RemoteOptions};
@@ -222,7 +228,7 @@ impl<'a> Resolved<'a> {
             crate::project::offline(),
         )?;
         let hol = graph.hol()?;
-        let toolchain = if invocation.flag("remote-only") && invocation.command == "build" {
+        let toolchain = if invocation.flag("remote-only") {
             Toolchain::restore(hol, cache_root, kernel, remote.as_ref())?
         } else {
             Toolchain::ensure(hol, cache_root, kernel, jobs, remote.as_ref())?
@@ -274,8 +280,21 @@ pub(crate) fn build_and_inspect(
     let analysis = Analysis::new(&toolchain, &cache_root, workers);
     let sigobj_dir = toolchain.holdir.join("sigobj");
     let sigobj = Sigobj(&sigobj_dir);
+    let remote_options = if dry_run || export {
+        None
+    } else {
+        RemoteOptions::read(invocation)?
+    };
+    let route = if export {
+        BuildRoute::Export
+    } else {
+        remote_options
+            .as_ref()
+            .map_or(BuildRoute::Local, BuildRoute::Remote)
+    };
     let run = LocalExecution {
         invocation,
+        route,
         hol: graph.hol()?,
         remote: remote.as_ref(),
         project: &project,
@@ -297,7 +316,10 @@ pub(crate) fn build_and_inspect(
         warn_unreachable: requested.is_empty() && invocation.flag("warn-unreachable"),
         dry_run,
     };
-    if let Some(work) = run.build(&graph, &targets, summary, inspect)? {
+    if let Some(work) = run.build(&graph, &targets, summary, inspect)?
+        && !invocation.flag("no-checkpoint-saves")
+        && !invocation.flag("watch")
+    {
         cache_gc::automatic(&project, lock, &cache_root, work);
     }
     Ok(())
@@ -310,8 +332,28 @@ struct LocalTargets<'a> {
     dry_run: bool,
 }
 
+#[derive(Clone, Copy)]
+enum BuildRoute<'a> {
+    Local,
+    Restore,
+    Export,
+    Remote(&'a RemoteOptions),
+}
+
+#[derive(Clone, Copy)]
+struct PlanUse<'a> {
+    targets: Option<&'a LocalTargets<'a>>,
+    route: BuildRoute<'a>,
+}
+
+struct GeneratedSources<'a> {
+    route: BuildRoute<'a>,
+    rebuilt: bool,
+}
+
 struct LocalExecution<'a> {
     invocation: &'a Invocation,
+    route: BuildRoute<'a>,
     hol: &'a project::GitDependency,
     remote: Option<&'a CacheClient>,
     project: &'a Project,
@@ -336,115 +378,215 @@ impl LocalExecution<'_> {
         summary: &mut Summary,
         inspect: impl FnOnce(&Project, &Plan<'_>, &Toolchain) -> Result<()>,
     ) -> Result<Option<u64>> {
-        let discover = || {
-            let sources = graph.sources(self.toolchain)?;
-            let targets = graph
-                .targets(&sources, request.requested, request.first_word)
-                .inspect_err(|_| PlanRecord::target_error(self.options.mode))?;
-
+        let start = files::start_observations();
+        let fingerprint = graph.planning_inputs(self.toolchain)?;
+        let inventory = graph.inventory(self.toolchain)?;
+        let resolve = |sources: &[sources::Source]| {
+            graph.targets(sources, request.requested, request.first_word)
+        };
+        let discover = |record: &mut PlanRecord| {
+            let sources = record.discover(&inventory)?;
+            let targets = resolve(&sources).inspect_err(|_| record.explain_full())?;
             Ok::<_, anyhow::Error>((sources, targets))
         };
-        let start_ns = start_plan_record();
-        let fingerprint = graph.planning_inputs(self.toolchain)?;
-        let (mut sources, mut targets) = discover()?;
-        let inputs = PlanningInputs {
-            sources: &sources,
-            targets: &targets,
-            target_args: request.requested,
-            settings: &fingerprint,
-            start_ns,
-        };
-        let mut record = PlanRecord::new(self.holbuild, self.options.mode, &inputs)?;
-        let draft = self.draft(&inputs, &mut record)?;
-        let owners = self.stale_source_owners(&sources, draft.owners())?;
-        let plan = if owners.is_empty() || request.dry_run {
-            if let Some(owner) = owners.first() {
-                record.skip_source_owner(&sources[*owner].logical);
-            }
-            draft.finish_recorded(Some(&mut record))?
-        } else {
+        let mut record = PlanRecord::new(
+            self.holbuild,
+            self.options.mode,
+            &fingerprint,
+            request.requested,
+            start,
+        )?;
+        let (mut sources, mut targets) = record
+            .restore(&inventory, resolve)
+            .map_or_else(|| discover(&mut record), Ok)?;
+        let draft = self.draft(&sources, &targets, &mut record)?;
+        let GeneratedSources { route, rebuilt } =
+            self.build_source_owners(&sources, draft.owners(), request, &mut record, summary)?;
+        let plan = if rebuilt {
             drop(draft);
-            record.announce_source_owner(&sources[owners[0]].logical);
-            let plan = Plan::new(&sources, &owners, self.analysis, self.sigobj)?;
-            let keys = plan.input_keys(&self.toolchain.action_key);
-            self.execute(&sources, &plan, &keys, None, summary)?;
-            (sources, targets) = discover()?;
-            record.restart(&sources, "theories that write SML sources ran");
+            record.restart("theories that write SML sources ran");
+            (sources, targets) = discover(&mut record)?;
             self.full_plan(&sources, &targets, &mut record)?
+        } else {
+            draft.finish_recorded(Some(&mut record))?
         };
-        let plan = self.check_record_roots_and_outputs(&sources, &targets, plan, &mut record)?;
+        let rediscovered =
+            if let Some(reason) = self.record_fallback_reason(&plan, &sources, &record)? {
+                record.restart(&reason);
+                Some(discover(&mut record)?)
+            } else {
+                None
+            };
+        let (sources, targets, plan) = if let Some((sources, targets)) = &rediscovered {
+            (
+                sources,
+                targets,
+                self.full_plan(sources, targets, &mut record)?,
+            )
+        } else {
+            (&sources, &targets, plan)
+        };
         let inputs = PlanningInputs {
-            sources: &sources,
-            targets: &targets,
+            sources,
+            targets,
             target_args: request.requested,
-            settings: &fingerprint,
-            start_ns,
         };
         let keys = timing::value("build.keys", || record.keys(&plan, self.toolchain));
         record.explain(&plan, &keys);
         if record.check() {
             record.say("full (checking the plan record)");
-            let full = timing::phase("build.plan", || {
-                Plan::new(&sources, &targets, self.analysis, self.sigobj)
-            })?;
-            plan.compare_record(&full, &keys, &self.toolchain.action_key)?;
+            self.verify_record(&inventory, sources, &plan, &keys, resolve)?;
         }
         record.remember_toolchain(self.toolchain);
-        record.write(&plan, &keys, self.toolchain, &inputs);
+        let record = record.prepare(&plan, &keys, self.toolchain, &inputs);
         if request.warn_unreachable {
-            graph.warn_unreachable(&sources, &plan);
+            graph.warn_unreachable(sources, &plan);
         }
         if request.dry_run {
+            record();
             plan.describe(&keys);
             return Ok(None);
         }
-        let work = self.execute(&sources, &plan, &keys, Some(request), summary)?;
+        let purpose = PlanUse {
+            targets: Some(request),
+            route,
+        };
+        let work = self.execute(sources, &plan, &keys, purpose, summary, record)?;
         if work.is_some() {
             inspect(self.project, &plan, self.toolchain)?;
         }
         Ok(work)
     }
 
-    fn check_record_roots_and_outputs<'a>(
+    fn build_source_owners(
         &self,
-        sources: &'a [crate::sources::Source],
-        targets: &[usize],
-        plan: Plan<'a>,
+        sources: &[sources::Source],
+        candidates: Vec<usize>,
+        request: &LocalTargets<'_>,
         record: &mut PlanRecord,
-    ) -> Result<Plan<'a>> {
-        let reason = if let Some(reason) = record.fallback_reason(&plan) {
-            Some(reason)
-        } else if record.restoring()
-            && self.options.uses_proof_steps()
-            && !TacticTimeouts::covers_roots(self.project, sources, &plan)?
-        {
-            Some("a root with its own tactic timeout is not selected".to_owned())
+        summary: &mut Summary,
+    ) -> Result<GeneratedSources<'_>> {
+        let route = if candidates.is_empty() || request.dry_run {
+            self.route
         } else {
-            None
+            self.route_after_generated(summary)?
         };
-        if let Some(reason) = reason {
-            record.restart(sources, &reason);
-            self.full_plan(sources, targets, record)
-        } else {
-            Ok(plan)
+        let owners = self.stale_source_owners(sources, candidates)?;
+        if owners.is_empty() || request.dry_run {
+            if let Some(&owner) = owners.first() {
+                record.skip_source_owner(&sources[owner].logical);
+            }
+            return Ok(GeneratedSources {
+                route,
+                rebuilt: false,
+            });
         }
+        record.announce_source_owner(&sources[owners[0]].logical);
+        let plan = Plan::new(sources, &owners, self.analysis, self.sigobj)?;
+        let keys = plan.input_keys(&self.toolchain.action_key);
+        let purpose = PlanUse {
+            targets: None,
+            route: match route {
+                BuildRoute::Export => BuildRoute::Local,
+                other => other,
+            },
+        };
+        self.execute(sources, &plan, &keys, purpose, summary, || {})?;
+        Ok(GeneratedSources {
+            route,
+            rebuilt: true,
+        })
+    }
+
+    fn route_after_generated(&self, summary: &mut Summary) -> Result<BuildRoute<'_>> {
+        let BuildRoute::Remote(options) = self.route else {
+            return Ok(self.route);
+        };
+        match &options.mode {
+            RemoteMode::Build => Ok(self.route),
+            RemoteMode::Detach => bail!(
+                "remote execution: {}",
+                crate::remote_build::GENERATED_REASON
+            ),
+            RemoteMode::Attach(batch) => {
+                let cache = self
+                    .remote
+                    .context("--remote-exec needs a remote cache: pass --remote-cache URL")?;
+                let coordinator = Coordinator::new(&options.coordinator)?;
+                options.follow_generated(
+                    &coordinator,
+                    batch,
+                    cache,
+                    self.holbuild,
+                    &mut summary.fleet,
+                )?;
+                Ok(if options.remote_only {
+                    BuildRoute::Restore
+                } else {
+                    BuildRoute::Local
+                })
+            }
+        }
+    }
+
+    fn verify_record(
+        &self,
+        inventory: &project::Inventory,
+        sources: &[sources::Source],
+        plan: &Plan<'_>,
+        keys: &[String],
+        resolve: impl Fn(&[sources::Source]) -> Result<Vec<usize>>,
+    ) -> Result<()> {
+        let full_sources = timing::detail("build.inventory.construct", || {
+            inventory.scan(&mut sources::Observations::new(None))
+        })?;
+        let same = sources.len() == full_sources.len()
+            && sources.iter().zip(&full_sources).all(|(a, b)| {
+                a.path == b.path
+                    && a.package.name == b.package.name
+                    && a.relative_path == b.relative_path
+                    && a.logical == b.logical
+                    && a.kind == b.kind
+            });
+        if !same {
+            bail!("plan record check failed: source inventory differs");
+        }
+        let full_targets = resolve(&full_sources)?;
+        let full = timing::phase("build.plan", || {
+            Plan::new(&full_sources, &full_targets, self.analysis, self.sigobj)
+        })?;
+        plan.compare_record(&full, keys, &self.toolchain.action_key)
+    }
+
+    fn record_fallback_reason(
+        &self,
+        plan: &Plan<'_>,
+        sources: &[sources::Source],
+        record: &PlanRecord,
+    ) -> Result<Option<String>> {
+        if let Some(reason) = record.fallback_reason(plan) {
+            return Ok(Some(reason));
+        }
+        if record.restoring()
+            && self.options.uses_proof_steps()
+            && !TacticTimeouts::covers_roots(self.project, sources, plan)?
+        {
+            return Ok(Some(
+                "a root with its own tactic timeout is not selected".to_owned(),
+            ));
+        }
+        Ok(None)
     }
 
     fn draft<'a>(
         &self,
-        inputs: &PlanningInputs<'a>,
+        sources: &'a [sources::Source],
+        targets: &[usize],
         record: &mut PlanRecord,
     ) -> Result<DraftPlan<'a>> {
         let restored = record.restoring();
-        let mut draft = || {
-            DraftPlan::with_record(
-                inputs.sources,
-                inputs.targets,
-                self.analysis,
-                self.sigobj,
-                Some(record),
-            )
-        };
+        let mut draft =
+            || DraftPlan::with_record(sources, targets, self.analysis, self.sigobj, Some(record));
         if restored {
             draft()
         } else {
@@ -515,18 +657,15 @@ impl LocalExecution<'_> {
         sources: &[crate::sources::Source],
         plan: &Plan<'_>,
         keys: &[String],
-        request: Option<&LocalTargets<'_>>,
+        PlanUse { targets, route }: PlanUse<'_>,
         summary: &mut Summary,
+        record: impl FnOnce(),
     ) -> Result<Option<u64>> {
         let theory_keys = TheoryKeys {
             plan,
             toolchain: self.toolchain.exact_key()?,
             heap_runtime: self.heap_runtime,
         };
-        if request.is_some() {
-            dump_keys_if_requested(&theory_keys, keys)?;
-        }
-        summary.observe(self.project, plan, sources.len());
         let tactic_timeouts = TacticTimeouts::for_project(
             self.project,
             sources,
@@ -534,6 +673,10 @@ impl LocalExecution<'_> {
             self.sigobj,
             self.options.uses_proof_steps(),
         )?;
+        if targets.is_some() && self.invocation.command != "action-spec" {
+            summary.observe(self.project, plan, sources.len());
+            dump_keys_if_requested(&theory_keys, keys)?;
+        }
         let build = scheduler::Build {
             holbuild: self.holbuild,
             cache_root: self.cache_root,
@@ -546,90 +689,75 @@ impl LocalExecution<'_> {
             cache_policy: &self.cache_policy,
             tactic_timeouts: &tactic_timeouts,
             checkpoint_limit_gb: self.project.checkpoint_limit_gb,
-            check_only: request.is_some() && self.options.kind == ExecutionKind::CheckOnly,
+            check_only: targets.is_some_and(|request| !request.requested.is_empty())
+                && self.options.kind == ExecutionKind::CheckOnly,
+            remote_settled: &std::collections::BTreeSet::new(),
+            remote_checks: &std::collections::BTreeSet::new(),
         };
-        if let Some(request) = request {
-            let specs = SpecExport::for_build(
-                self.project,
-                self.hol,
-                &build,
-                !request.requested.is_empty(),
-            );
-            run_planned(
-                self.invocation,
-                &build,
-                summary,
-                &specs,
-                self.remote,
-                self.workers,
-                self.started,
-            )
-        } else {
-            let mut status = status::Status::new(
-                self.options.mode,
-                self.started,
-                plan.nodes.len(),
-                self.workers,
-            );
-            let result = self
-                .cache
-                .with_cpu_pressure(|| build.run(self.workers, &mut status, summary));
-            status.finish()?;
-            result.map(Some)
-        }
+        let named = targets.is_some_and(|request| !request.requested.is_empty());
+        let specs = SpecExport::for_build(self.project, self.hol, &build, named);
+        self.run_planned(&build, summary, &specs, route, record)
     }
-}
 
-fn run_planned(
-    invocation: &Invocation,
-    build: &scheduler::Build<'_>,
-    summary: &mut Summary,
-    specs: &SpecExport<'_>,
-    remote: Option<&CacheClient>,
-    workers: usize,
-    started: Instant,
-) -> Result<Option<u64>> {
-    let probes = build.cache_policy.prefetch.unwrap_or(16);
-    let status_mode = status::Mode::for_matches(&invocation.options);
-    let quiet = status_mode == status::Mode::Quiet;
-    if invocation.command == "action-spec" {
-        SpecExport::check_export(invocation.kernel(), build.cache_policy.disabled)?;
-        specs.print(remote, invocation.flag("upload"), probes, quiet)?;
-        return Ok(None);
-    }
-    let remote_options = RemoteOptions::read(invocation)?;
-    let mut status = status::Status::new(
-        status_mode,
-        started,
-        build.context.plan.nodes.len(),
-        workers,
-    );
-    let result = build.cache.with_cpu_pressure(|| {
-        let Some(options) = &remote_options else {
-            return build.run(workers, &mut status, summary);
-        };
-        let cache =
-            remote.context("--remote-exec needs a remote cache: pass --remote-cache URL")?;
-        let coordinator = Coordinator::new(&options.coordinator)?;
-        SpecExport::check_export(invocation.kernel(), build.cache_policy.disabled)?;
-        RemoteBuild {
-            coordinator: &coordinator,
-            cache,
-            specs,
-            options,
-            probes,
-            quiet,
+    fn run_planned(
+        &self,
+        build: &scheduler::Build<'_>,
+        summary: &mut Summary,
+        specs: &SpecExport<'_>,
+        route: BuildRoute<'_>,
+        record: impl FnOnce(),
+    ) -> Result<Option<u64>> {
+        let probes = build.cache_policy.prefetch.unwrap_or(16);
+        let status_mode = self.options.mode;
+        let invocation = self.invocation;
+        let quiet = status_mode == status::Mode::Quiet;
+        if matches!(route, BuildRoute::Export) {
+            record();
+            SpecExport::check_export(invocation.kernel(), build.cache_policy.disabled)?;
+            specs.print(self.remote, invocation.flag("upload"), probes, quiet)?;
+            return Ok(None);
         }
-        .run(build, workers, &mut status, summary)
-    });
-    if remote_options
-        .as_ref()
-        .is_some_and(|options| matches!(options.mode, RemoteMode::Detach))
-    {
-        return result.map(|_| None);
+        let mut status = status::Status::new(
+            status_mode,
+            self.started,
+            build.context.plan.nodes.len(),
+            self.workers,
+        );
+        let result = build.cache.with_cpu_pressure(|| {
+            let BuildRoute::Remote(options) = route else {
+                record();
+                return if matches!(route, BuildRoute::Restore) {
+                    build.restore_only(self.workers, &mut status, summary)
+                } else {
+                    build.run(self.workers, &mut status, summary)
+                };
+            };
+            let cache = self
+                .remote
+                .context("--remote-exec needs a remote cache: pass --remote-cache URL")?;
+            let coordinator = Coordinator::new(&options.coordinator)?;
+            SpecExport::check_export(invocation.kernel(), build.cache_policy.disabled)?;
+            RemoteBuild {
+                coordinator: &coordinator,
+                cache,
+                specs,
+                options,
+                probes,
+                prefetch_width: build
+                    .cache_policy
+                    .prefetch
+                    .unwrap_or_else(|| (2 * self.workers).max(50)),
+                quiet,
+            }
+            .run(build, self.workers, &mut status, summary, record)
+        });
+        if matches!(route, BuildRoute::Remote(options) if matches!(options.mode, RemoteMode::Detach))
+        {
+            return result.map(|_| None);
+        }
+        status.finish()?;
+        result.map(Some)
     }
-    status.finish()?;
-    result.map(Some)
 }
 
 fn default_jobs() -> usize {

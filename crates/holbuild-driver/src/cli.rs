@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Arg, ArgMatches, Command};
 
+use crate::status::Mode;
 use crate::targets::{COMMANDS, did_you_mean};
 use crate::toolchain::Kernel;
 
@@ -67,6 +68,11 @@ pub(crate) fn parse(words: &[String]) -> Result<Option<Invocation>> {
         command: name,
         options,
     };
+    if invocation.flag("new-ir") {
+        Mode::for_args(words).message_stderr(
+            "holbuild: warning: --new-ir is deprecated and has no effect; proof IR is the default\n",
+        )?;
+    }
     validate(&invocation)?;
     Ok(Some(invocation))
 }

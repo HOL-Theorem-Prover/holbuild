@@ -1,307 +1,243 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-_HOLBUILD_BIN=$1
-_HOLDIR=$2
+HOLBUILD_BIN=$1
+HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
-export HOLBUILD_CACHE=$tmpdir/cache
-mkdir -p "$HOLBUILD_CACHE" "$tmpdir/bin" "$tmpdir/group/child"
+cleanup() {
+  cleanup_pids TERM "${server_pid:-}"
+  cleanup_temp_dir "$tmpdir"
+}
+trap cleanup EXIT
 
-cat > "$tmpdir/bin/analyser" <<'HELPER'
-#!/bin/sh
+export HOLBUILD_CACHE=$tmpdir/cache
+mkdir -p "$HOLBUILD_CACHE/hol-toolchains" "$tmpdir/group/child"
+entry=$(dirname "$HOLDIR")
+if [[ -f "$entry/build.ok" ]]; then
+  cp -a --reflink=auto "$entry" "$HOLBUILD_CACHE/hol-toolchains/"
+fi
+cp -R "$HOLBUILD_ROOT/sml" "$tmpdir/sml"
+export HOLBUILD_ANALYSER_SRC=$tmpdir/sml/analyser HOLBUILD_POLYC=$tmpdir/polyc
+printf '\n(* analyser supervision fixture *)\n' >> "$HOLBUILD_ANALYSER_SRC/analysis_protocol.sml"
+
+cat > "$HOLBUILD_POLYC" <<'HELPER'
+#!/usr/bin/env sh
 set -eu
-state=$(dirname "$(dirname "$0")")
+[ "$1" = -o ]
+cp "$(dirname "$0")/analyser" "$2"
+chmod +x "$2"
+HELPER
+chmod +x "$HOLBUILD_POLYC"
+
+{
+  printf '#!/usr/bin/env bash\nset -euo pipefail\nstate=%q\n' "$tmpdir"
+  cat <<'HELPER'
 request= response= minheap= maxheap=
-while [ "$#" -gt 0 ]; do
+while (( $# )); do
   case "$1" in
     --request) request=$2; shift 2 ;;
     --response) response=$2; shift 2 ;;
     --minheap) minheap=$2; shift 2 ;;
     --maxheap) maxheap=$2; shift 2 ;;
     --gcpercent) shift 2 ;;
+    --version) echo 'holbuild-hol-analyser holbuild-hol-analyser-v2'; exit 0 ;;
     *) exit 79 ;;
   esac
 done
-[ "$minheap" = 128 ] || exit 79
-[ "$maxheap" = 4096 ] || exit 79
-[ -f "$request" ]
-# Stale output from a previous attempt must never reach a retry.
-[ ! -e "$response" ] || exit 78
-printf '%s\n' "$(dirname "$request")" >> "$state/attempts"
-printf 'helper stdout\n'
-printf 'helper stderr\n' >&2
+[[ "$minheap" = 128 && "$maxheap" = 4096 && -f "$request" ]]
+[[ ! -e "$response" ]] || exit 78
 mode=$(cat "$state/mode")
+if [[ "$mode" == spans-* ]] && ! grep -q 'boundaries-recovering' "$request"; then
+  mode=deps
+fi
+printf '%s\n' "$(dirname "$request")" >> "$state/$mode.attempts"
+case "$mode" in
+  success|transient|killed|child-signal|signal|failure|pressure)
+    printf 'helper stdout\n'
+    printf 'helper stderr\n' >&2
+    ;;
+esac
 case "$mode" in
   transient)
-    if [ "$(wc -l < "$state/attempts")" -eq 1 ]; then
+    if [[ $(wc -l < "$state/$mode.attempts") -eq 1 ]]; then
       printf 'stale response\n' > "$response"
       exit 137
     fi ;;
-  killed) exit 137 ;;
-  child-signal) kill -KILL $$ ;;
-  signal) kill -KILL "$PPID"; sleep 2; exit 1 ;;
-  parser) printf 'version 1\nok\nbegin-file 1\nparse-error bad-source\nend-file 1\nend\n' > "$response"; exit 0 ;;
-  terminations-error)
-    printf 'version 1\nok\nbegin-file 1\nparse-error bad-source\nterminations-error bad-source\nend-file 1\nend\n' > "$response"
-    exit 0 ;;
-  failure) exit 2 ;;
+  killed)
+    printf 'version 1\nok\nbegin-file 1\nend-file 1\nend\n' > "$response"
+    exit 137 ;;
+  spans-killed) exit 137 ;;
+  child-signal) sh -c 'kill -KILL $$'; exit $? ;;
+  signal) kill -KILL $$ ;;
+  failure|spans-failure) exit 2 ;;
   pressure)
     printf 'oom 8\noom_kill 5\n' > "$state/group/memory.events"
     exit 2 ;;
-  wait)
-    touch "$state/ready"
-    while :; do sleep 1; done ;;
+  spans-cancel)
+    if grep -q '/BScript.sml ' "$request"; then
+      touch "$state/ready"
+      while :; do sleep 1; done
+    fi
+    for _ in {1..100}; do
+      [[ ! -e "$state/ready" ]] || break
+      sleep 0.02
+    done
+    [[ -e "$state/ready" ]]
+    ;;
   env)
-    printf '%s %s %s %s\n' "${HOLBUILD_ACTION_ROOT-unset}" "$HOME" "${TMPDIR-unset}" \
-      "${REMOTE_EXEC_WORKER_TOKEN-unset}" > "$state/env" ;;
+    if [[ -v HOLBUILD_ACTION_ROOT ]]; then
+      printf '%s %s %s %s\n' "$HOLBUILD_ACTION_ROOT" "$HOME" "$TMPDIR" \
+        "${REMOTE_EXEC_WORKER_TOKEN-unset}" > "$state/env"
+    fi ;;
 esac
-printf 'version 1\nok\nbegin-file 1\nend-file 1\nend\n' > "$response"
+{
+  printf 'version 1\nok\n'
+  while IFS=' ' read -r record id _; do
+    if [[ "$record" = file ]]; then
+      printf 'begin-file %s\n' "$id"
+      case "$mode" in
+        parser) printf 'parse-error bad-source\n' ;;
+        spans-recovered) printf 'parse-error bad-source\nterminations-error bad-termination\n' ;;
+      esac
+      printf 'end-file %s\n' "$id"
+    fi
+  done < "$request"
+  printf 'end\n'
+} > "$response"
 HELPER
-chmod +x "$tmpdir/bin/analyser"
+} > "$tmpdir/analyser"
 
-cat > "$tmpdir/test.sml" <<'SML'
-val root = valOf (OS.Process.getEnv "HOLBUILD_ROOT");
-val tmp = valOf (OS.Process.getEnv "ANALYSER_FAILURE_TEST_TMP");
-val _ = OS.FileSys.chDir root;
-use "sml/holbuild-script.sml";
+project=$tmpdir/project
+write_simple_project "$project" analyser-failure
+export HOLBUILD_TEST_CGROUP=
+log=$tmpdir/build.log
 
-(* Count launches without replacing the real process runner. *)
-structure RealProcessGroup = HolbuildProcessGroup;
-structure HolbuildProcessGroup =
-struct
-  open RealProcessGroup
-  val launches = ref 0
-  fun run_shell_output_cancellable token script =
-    (launches := !launches + 1; RealProcessGroup.run_shell_output_cancellable token script)
-end;
-use "sml/project/dependencies.sml";
-use "sml/plan/theory_spans.sml";
-structure D = HolbuildDependencies;
-structure G = HolbuildProcessGroup;
+select_mode() {
+  local mode=$1
+  printf '%s\n' "$mode" > "$tmpdir/mode"
+  printf '(* fixture: %s *)\nopen HolKernel Parse boolLib bossLib;\nval _ = new_theory "A";\nval _ = export_theory ();\n' \
+    "$mode" > "$project/src/AScript.sml"
+}
 
-fun assert name condition = if condition then () else raise Fail name;
-fun path name = OS.Path.concat (tmp, name);
-fun write name text = D.write_file (path name) text;
-fun read name = D.read_all (path name);
-fun exists name = OS.FileSys.access (path name, []) handle OS.SysErr _ => false;
-fun lines name = String.tokens (fn c => c = #"\n") (read name);
-fun contains text part = String.isSubstring part text;
-fun reset mode = (write "mode" mode; write "attempts" ""; G.launches := 0);
-fun run () = D.run_analyser {analyser = path "bin/analyser", request = "test request\n", capture_stderr = true};
-fun count n = assert ("expected " ^ Int.toString n ^ " attempts") (length (lines "attempts") = n);
-fun unique [] = true
-  | unique (x :: xs) = not (List.exists (fn y => x = y) xs) andalso unique xs;
-fun cleaned () = List.app (fn dir => assert "attempt directory removed"
-  (not (OS.FileSys.access (dir, []) handle OS.SysErr _ => false))) (lines "attempts");
-fun no_tokens () = assert "cancellation tokens released" (null (!G.cancellation_tokens));
-val _ = reset "success";
-val successful = run ();
-val _ = assert "success response" (isSome (#response successful));
-val _ = count 1;
-val _ = cleaned ();
-val _ = reset "transient";
-val recovered = run ();
-val _ = assert "transient kill recovered" (isSome (#response recovered));
-val _ = count 2;
-val _ = assert "retry has fresh state" (unique (lines "attempts"));
-val _ = assert "stdout preserved" (#output recovered = "helper stdout\nhelper stdout\n");
-val _ = assert "stderr preserved on success" (#stderr recovered = "helper stderr\n");
-val _ = cleaned ();
-val _ = no_tokens ();
+check_attempts() {
+  local attempts=$tmpdir/$1.attempts
+  local expected=$2
+  [[ $(wc -l < "$attempts") -eq $expected ]]
+  [[ $(sort -u "$attempts" | wc -l) -eq $expected ]]
+  while IFS= read -r dir; do
+    [[ ! -e "$dir" ]] || { echo "analyser attempt directory remains: $dir" >&2; exit 1; }
+  done < "$attempts"
+}
 
-val _ = reset "killed";
-val failed = run ();
-val _ = count 3;
-val _ = assert "failed response ignored" (#response failed = NONE);
-val _ = assert "shell 137 decoded without asserting signal" (contains (D.analyser_failure failed) "exit status 137");
-val _ = assert "cause unknown" (contains (D.analyser_failure failed) "kill cause unknown");
-val _ = assert "failure stderr retained" (contains (D.analyser_failure failed) "helper stderr");
-val _ = assert "all retries have fresh state" (unique (lines "attempts"));
-val _ = cleaned ();
-
-val _ = reset "child-signal";
-val child_signalled = run ();
-val _ = count 3;
-val _ = assert "child signal mapped to shell status"
-  (contains (D.analyser_failure child_signalled) "exit status 137" andalso
-   contains (#stderr child_signalled) "helper stderr");
-val _ = cleaned ();
-
-val direct = G.run_shell_output "kill -KILL $$";
-val _ = assert "direct signal decoded" (contains (D.analyser_status (#status direct)) "signal 9 (SIGKILL)");
-val _ = assert "direct kill retryable" (D.analyser_killed (#status direct));
-val _ = reset "signal";
-val signalled = run ();
-val _ = count 3;
-val _ = assert "direct kill failure retained" (contains (D.analyser_failure signalled) "signal 9 (SIGKILL)");
-val _ = cleaned ();
-
-val _ = reset "failure";
-val failed = run ();
-val _ = count 1;
-val _ = assert "parser exit not retried" (contains (D.analyser_failure failed) "exit status 2");
-val (_, dependency_failure) = D.analyse_files (path "bin/analyser") [("1", "AScript.sml")];
-val _ = (D.outcome_value dependency_failure; raise Fail "dependency failure accepted")
-  handle D.Error text => assert "dependency diagnostics" (contains text "exit status 2" andalso contains text "helper stderr");
-val _ = D.set_analyser {path = path "bin/analyser", identity = "test"};
-val _ = (HolbuildTheorySpans.run ["boundaries"] "AScript.sml"; raise Fail "span failure accepted")
-  handle HolbuildTheoryCheckpoints.Error text => assert "span diagnostics"
-    (contains text "AScript.sml" andalso contains text "exit status 2" andalso contains text "helper stderr");
-val _ = reset "parser";
-val (_, parser_failure) = D.analyse_files (path "bin/analyser") [("1", "AScript.sml")];
-val _ = (D.outcome_value parser_failure; raise Fail "parser error accepted")
-  handle D.Error text => assert "parser error retained" (contains text "parse-error");
-val _ = count 1;
-
-(* The runner starts with no cgroup support, also covering non-Linux hosts. *)
-val _ = assert "absent cgroups supported" (contains (#pressure failed) "unavailable");
-val _ = write "group/memory.events" "oom 7\noom_kill 3\n";
-val setenv = Foreign.buildCall3
-  (Foreign.getSymbol (Foreign.loadExecutable ()) "setenv",
-   (Foreign.cString, Foreign.cString, Foreign.cInt), Foreign.cInt);
-val _ = setenv ("HOLBUILD_TEST_CGROUP", path "group/child", 1);
-val _ = reset "pressure";
-val pressured = run ();
-val _ = count 1;
-val _ = assert "ancestor counters and deltas" (contains (#pressure pressured) "oom=7->8 (delta 1)" andalso
-  contains (#pressure pressured) "oom_kill=3->5 (delta 2)");
-val _ = assert "shared pressure is not attribution" (contains (#pressure pressured) "not victim attribution");
-val _ = write "group/memory.events" "oom invalid\noom_kill -3\n";
-val _ = assert "malformed optional counters ignored" (null (HolbuildMachineMemory.cgroup_memory_events ()));
-val _ = setenv ("HOLBUILD_TEST_CGROUP", "", 1);
-
-fun await label predicate =
-  let val deadline = Time.+ (Time.now (), Time.fromSeconds 15)
-      fun loop () = if predicate () then () else if Time.>= (Time.now (), deadline)
-                   then raise Fail ("waiting for " ^ label)
-                   else (OS.Process.sleep (Time.fromReal 0.01); loop ())
-  in loop () end;
-fun cancelled_run cancel =
-  let
-    val _ = reset "wait"
-    val _ = if exists "ready" then OS.FileSys.remove (path "ready") else ()
-    val done = ref NONE
-    val worker = Thread.fork (fn () =>
-      ((run (); done := SOME "returned") handle Thread.Interrupt => done := SOME "cancelled"
-        | e => done := SOME (General.exnMessage e)), [])
-    val _ = await "helper ready" (fn () => exists "ready")
-    val _ = cancel worker
-    val _ = await "caller cancellation" (fn () => isSome (!done))
-    val _ = assert "caller cancellation propagated" (!done = SOME "cancelled")
-    val _ = count 1
-  in no_tokens (); cleaned () end;
-val _ = cancelled_run G.kill_thread_children;
-val _ = cancelled_run (fn _ => G.cleanup_active_children ());
-
-(* Deterministic childless gaps: cancel the token before the next launch.
-   No sleep or race is needed to exercise the setup/backoff window. *)
-fun gap cancel =
-  ((G.with_cancellation_token (fn token =>
-      (cancel (Thread.self ());
-       G.run_shell_output_cancellable token ("touch " ^ HolbuildHash.quote (path "unexpected"));
-       raise Fail "cancelled token launched a child"));
-    raise Fail "gap cancellation returned")
-   handle Thread.Interrupt => ());
-val _ = gap G.kill_thread_children;
-val _ = gap (fn _ => G.cleanup_active_children ());
-val _ = assert "no launch after gap cancellation" (not (exists "unexpected"));
-val _ = no_tokens ();
-val _ = G.with_cancellation_token (fn token =>
-  assert "new scope works after prior cancellation"
-    (OS.Process.isSuccess (#status (G.run_shell_output_cancellable token "true"))));
-
-(* Under exec-action, the analyser gets the action's private home and none
-   of the worker's credentials. *)
-val _ = reset "env";
-val _ = OS.FileSys.mkDir (path "action");
-val _ = HolbuildActionSandbox.enable (path "action", path "checkpoints");
-val action_run = run () before HolbuildActionSandbox.disable ();
-val _ = assert "action analyser response" (isSome (#response action_run));
-val action_root = OS.FileSys.fullPath (path "action");
-val action_home = action_root ^ "/.holbuild/sandbox-home";
-val _ = assert "action analyser environment"
-  (read "env" = String.concatWith " " [action_root, action_home, action_home ^ "/tmp", "unset"] ^ "\n");
-
-(* A child's own exit status is its result, even 127; a program that isn't
-   there is the worker's failure. *)
-fun child argv = HolbuildToolchain.run_in_dir_to_file tmp argv (path "child.log");
-val _ = HolbuildActionSandbox.enable (path "action", path "checkpoints");
-val exited = child ["/bin/sh", "-c", "exit 127"];
-val exited_completed = !HolbuildActionSandbox.child_completed;
-val missing = (ignore (child [path "missing"]); false) handle HolbuildActionSandbox.Error _ => true;
-val _ = HolbuildActionSandbox.disable ();
-val _ = assert "child exit 127 is its result"
-  (Posix.Process.fromStatus exited = Posix.Process.W_EXITSTATUS 0w127 andalso exited_completed);
-val _ = assert "missing program never started" missing;
-
-val _ = print "analyser failure tests passed\n";
-SML
-
-ANALYSER_FAILURE_TEST_TMP="$tmpdir" HOLBUILD_TEST_CGROUP= REMOTE_EXEC_WORKER_TOKEN=worker-sentinel \
-  "${HOLBUILD_POLY:-poly}" --error-exit --gcthreads=1 < "$tmpdir/test.sml" > "$tmpdir/test.log" 2>&1 || {
-    tail -100 "$tmpdir/test.log" >&2
+run_fails() {
+  if (cd "$project" && "$HOLBUILD_BIN" "$@") > "$log" 2>&1; then
+    echo "expected analyser failure for $(cat "$tmpdir/mode")" >&2
+    cat "$log" >&2
     exit 1
-  }
-require_grep 'analyser failure tests passed' "$tmpdir/test.log"
+  fi
+}
 
-# A failed or killed span request must stop further full-source analysis for the theory.
-cat > "$tmpdir/spans.sml" <<'SML'
-val root = valOf (OS.Process.getEnv "HOLBUILD_ROOT");
-val tmp = valOf (OS.Process.getEnv "ANALYSER_FAILURE_TEST_TMP");
-val _ = OS.FileSys.chDir root;
-use "sml/holbuild-script.sml";
-structure D = HolbuildDependencies;
+for mode in success transient; do
+  select_mode "$mode"
+  (cd "$project" && "$HOLBUILD_BIN" build --dry-run ATheory) > "$log" 2>&1
+  if [[ "$mode" = transient ]]; then
+    check_attempts "$mode" 2
+    [[ $(grep -c '^helper stdout$' "$log") -eq 2 ]]
+    require_grep 'retrying analyser (1/2)' "$log"
+    [[ $(grep -c '^helper stderr$' "$log") -eq 2 ]]
+  else
+    check_attempts "$mode" 1
+    [[ $(grep -c '^helper stderr$' "$log") -eq 1 ]]
+  fi
+done
 
-fun assert name condition = if condition then () else raise Fail name;
-fun path name = OS.Path.concat (tmp, name);
-fun write name text = D.write_file (path name) text;
-fun attempts () = length (String.tokens (fn c => c = #"\n") (D.read_all (path "attempts")));
-fun reset mode = (write "mode" mode; write "attempts" "");
-val policy =
-  HolbuildBuildExecProofSetup.CheckpointPolicy {checkpoint = false, theorem_checkpoints = false, checkpoint_saves = true, checkpoint_target = false,
-                      checkpoint_seconds = 2.0, proof_steps = true, tactic_timeout = NONE, heavy_tactic_timeout = NONE,
-                      trace_steps = false, repl_on_failure = false, trknl = false,
-                      promote_preload = false, check_only = false};
-val action =
-  {input_key = "", deps_key = "", inputs_key = NONE, package = "p", logical = "A",
-   relative_path = "AScript.sml", source_file = path "AScript.sml", source_name = "AScript.sml",
-   script_dir = tmp, inputs = [], loads = [],
-   outputs = {sig_path = "", sml_path = "", data_path = ""}, extra_outputs = []} : HolbuildBuildExecBase.theory_action;
-val tc : HolbuildToolchain.t = {holdir = tmp, maxheap = NONE, kernel_variant = HolbuildToolchain.StandardKernel};
-val _ = D.set_analyser {path = path "bin/analyser", identity = "test"};
+for mode in killed child-signal signal; do
+  select_mode "$mode"
+  run_fails build --dry-run ATheory
+  check_attempts "$mode" 3
+  require_grep 'helper stderr' "$log"
+  require_grep 'kill cause unknown' "$log"
+  if [[ "$mode" = signal ]]; then
+    require_grep 'signal 9 (SIGKILL)' "$log"
+  else
+    require_grep 'exit status 137' "$log"
+  fi
+done
 
-fun spans mode =
-  (reset mode; HolbuildBuildExecLocalBuild.source_spans_for_action policy action "");
-fun checkpoints mode =
-  (reset mode; HolbuildBuildExecLocalBuild.action_checkpoints tc policy "" action "");
+select_mode failure
+run_fails build --dry-run ATheory
+check_attempts failure 1
+require_grep 'exit status 2' "$log"
+require_grep 'helper stderr' "$log"
+require_grep 'cgroup memory.events unavailable' "$log"
 
-val killed = spans "killed";
-val _ = assert "killed combined request: no boundaries" (not (isSome (#source_boundaries killed)));
-val _ = assert "killed combined request: no further analysis" (attempts () = 3);
-val failed = spans "failure";
-val _ = assert "failed combined request: no boundaries" (not (isSome (#source_boundaries failed)));
-val _ = assert "failed combined request: no further analysis" (attempts () = 1);
-val recovered = spans "terminations-error";
-val _ = assert "parse error keeps recovered boundaries"
-  (case #source_boundaries recovered of SOME {errors, ...} => errors = ["bad-source"] | NONE => false);
-val _ = assert "parse error drops terminations" (null (#termination_diagnostics recovered));
-val _ = assert "parse error needs one analysis" (attempts () = 1);
+select_mode pressure
+export HOLBUILD_TEST_CGROUP=$tmpdir/group/child
+printf 'oom 7\noom_kill 3\n' > "$tmpdir/group/memory.events"
+run_fails build --dry-run ATheory
+check_attempts pressure 1
+require_grep 'shared cgroup pressure (not victim attribution)' "$log"
+require_grep 'oom=7->8 (delta 1), oom_kill=3->5 (delta 2)' "$log"
+printf 'oom invalid\noom_kill -3\n' > "$tmpdir/group/memory.events"
+run_fails build --dry-run ATheory
+check_attempts pressure 2
+require_grep 'cgroup memory.events unavailable' "$log"
+export HOLBUILD_TEST_CGROUP=
 
-val killed_plans = checkpoints "killed";
-val _ = assert "killed proof-IR span request: no checkpoints" (null (#theorem_checkpoints killed_plans));
-val _ = assert "killed proof-IR span request: no further analysis" (attempts () = 3);
-val failed_plans = checkpoints "failure";
-val _ = assert "failed proof-IR span request: no checkpoints" (null (#theorem_checkpoints failed_plans));
-val _ = assert "failed proof-IR span request: no further analysis" (attempts () = 1);
+select_mode parser
+run_fails build --dry-run ATheory
+require_grep 'parse-error' "$log"
+check_attempts parser 1
 
-val _ = print "span planning tests passed\n";
-SML
-ANALYSER_FAILURE_TEST_TMP="$tmpdir" HOLBUILD_TEST_CGROUP= \
-  "${HOLBUILD_POLY:-poly}" --error-exit --gcthreads=1 < "$tmpdir/spans.sml" > "$tmpdir/spans.log" 2>&1 || {
-    tail -100 "$tmpdir/spans.log" >&2
-    exit 1
-  }
-require_grep 'span planning tests passed' "$tmpdir/spans.log"
+for mode in spans-killed spans-failure; do
+  select_mode "$mode"
+  run_fails build --tactic-timeout 1 ATheory
+  require_grep 'cannot enforce requested tactic timeout' "$log"
+  if [[ "$mode" = spans-killed ]]; then
+    check_attempts "$mode" 3
+  else
+    check_attempts "$mode" 1
+    require_grep 'exit status 2' "$log"
+  fi
+done
+
+select_mode spans-recovered
+(cd "$project" && "$HOLBUILD_BIN" build ATheory) > "$log" 2>&1
+check_attempts spans-recovered 1
+require_grep 'using recovered theorem boundaries' "$log"
+require_grep 'bad-source' "$log"
+require_grep 'building without termination goal diagnostics' "$log"
+require_grep 'bad-termination' "$log"
+require_grep 'ATheory built' "$log"
+
+select_mode spans-cancel
+printf 'val _ = raise Fail "stop other analyser";\n' >> "$project/src/AScript.sml"
+printf 'open HolKernel Parse boolLib bossLib;\nval _ = new_theory "B";\nval _ = export_theory ();\n' > "$project/src/BScript.sml"
+status=0
+(cd "$project" && timeout 15 "$HOLBUILD_BIN" -j2 build --fail-fast ATheory BTheory) > "$log" 2>&1 || status=$?
+[[ "$status" -eq 1 && -e "$tmpdir/ready" ]] || { cat "$log" >&2; exit 1; }
+check_attempts spans-cancel 2
+require_grep 'stop other analyser' "$log"
+
+rm "$project/src/BScript.sml"
+select_mode env
+start_remote_cache_server "$tmpdir/remote" "$tmpdir/cache-server"
+batch=$tmpdir/batch
+(cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload ATheory) > "$batch"
+digest=$(awk '$1 == "action" {print $4}' "$batch")
+[[ -n "$digest" ]]
+worker=$tmpdir/worker
+mkdir "$worker"
+(cd "$worker" && HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES='*' REMOTE_EXEC_WORKER_TOKEN=worker-sentinel \
+  "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$digest" --cache-limit-gb 1000) > "$log" 2>&1
+action=$HOLBUILD_CACHE/action
+home=$action/.holbuild/sandbox-home
+expected="$action $home $home/tmp unset"
+if [[ $(cat "$tmpdir/env") != "$expected" ]]; then
+  echo "unexpected analyser environment:" >&2
+  cat "$tmpdir/env" >&2
+  exit 1
+fi

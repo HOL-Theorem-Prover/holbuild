@@ -40,6 +40,17 @@ impl Options {
         if invocation.flag("no-cache") {
             bail!("run-action: a run's context comes from the cache, so --no-cache can't apply");
         }
+        if invocation.value("tactic-timeout").is_some()
+            || invocation.value("heavy-tactic-timeout").is_some()
+            || invocation
+                .value("proof-scope")
+                .is_some_and(|scope| scope == "all")
+            || invocation.flag("new-ir")
+        {
+            bail!(
+                "run-action does not check proof steps: remove --tactic-timeout, --heavy-tactic-timeout, --proof-scope=all and --new-ir"
+            );
+        }
         if invocation.flag("trknl") {
             bail!(
                 "run-action: tracing-kernel actions key on the exact HOL executable and stay local"

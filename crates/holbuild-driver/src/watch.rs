@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use holbuild_core::file_sha256;
-use notify::{Event, EventKind, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::cli::Invocation;
 use crate::project_inputs::{MANIFESTS, ProjectInputs};
@@ -26,20 +26,17 @@ pub(crate) fn build(
     let mut paths = Paths::new(root);
     paths.refresh();
     loop {
-        let sender = wake.clone();
-        let mut watcher = notify::recommended_watcher(move |event| {
-            let _ = sender.send(Some(event));
-        })?;
-        for (root, mode) in paths.watch_roots() {
-            watcher
-                .watch(&root, mode)
-                .with_context(|| format!("could not watch {}", root.display()))?;
-        }
+        let roots = paths.watch_roots();
+        let mut watcher = subscribe(&roots, wake.clone())?;
         let before = paths.snapshot();
         if let Err(error) = run(invocation) {
             eprintln!("holbuild: warning: build failed: {error:#}");
         }
         paths.refresh();
+        let current_roots = paths.watch_roots();
+        if current_roots != roots {
+            watcher = subscribe(&current_roots, wake.clone())?;
+        }
         for event in events.try_iter() {
             unwrap_event(event)?;
         }
@@ -52,7 +49,23 @@ pub(crate) fn build(
             paths.paths.len()
         );
         await_change(&paths, &events)?;
+        drop(watcher);
     }
+}
+
+fn subscribe(
+    roots: &[(PathBuf, RecursiveMode)],
+    sender: mpsc::Sender<WatchEvent>,
+) -> Result<RecommendedWatcher> {
+    let mut watcher = notify::recommended_watcher(move |event| {
+        let _ = sender.send(Some(event));
+    })?;
+    for (root, mode) in roots {
+        watcher
+            .watch(root, *mode)
+            .with_context(|| format!("could not watch {}", root.display()))?;
+    }
+    Ok(watcher)
 }
 
 fn await_change(paths: &Paths, events: &mpsc::Receiver<WatchEvent>) -> Result<()> {
@@ -139,7 +152,7 @@ impl Paths {
         self.paths = inputs;
     }
 
-    fn watch_roots(&self) -> impl Iterator<Item = (PathBuf, RecursiveMode)> {
+    fn watch_roots(&self) -> Vec<(PathBuf, RecursiveMode)> {
         let mut roots = BTreeMap::new();
         for input in &self.paths {
             let (path, mode) = input.watch_root();
@@ -158,12 +171,15 @@ impl Paths {
             .iter()
             .filter_map(|(path, mode)| (*mode == RecursiveMode::Recursive).then_some(path.clone()))
             .collect();
-        roots.into_iter().filter(move |(path, _)| {
-            !path
-                .ancestors()
-                .skip(1)
-                .any(|parent| recursive.contains(parent))
-        })
+        roots
+            .into_iter()
+            .filter(|(path, _)| {
+                !path
+                    .ancestors()
+                    .skip(1)
+                    .any(|parent| recursive.contains(parent))
+            })
+            .collect()
     }
 
     fn includes(&self, path: &Path) -> bool {
