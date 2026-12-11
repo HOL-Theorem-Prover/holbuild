@@ -10,10 +10,12 @@ use crate::analysis::Analysis;
 use crate::cache_cli::BuildCache;
 use crate::cancellation::Cancellation;
 use crate::diagnostics::Failure;
-use crate::execution_options::ExecutionOptions;
+use crate::execution_options::{CheckpointMode, ExecutionOptions, HeapStore, TacticBudget};
 use crate::kv;
+use crate::local_heap::LocalHeap;
 use crate::outputs::{Outputs, TheoryPaths};
 use crate::plan::Node;
+use crate::project::TacticTimeouts;
 use crate::sources::Kind;
 use crate::theory::{Theory, install_load_objects};
 use crate::theory_cache::{TheoryCache, TheoryFiles, TheoryPolicy};
@@ -29,6 +31,7 @@ pub(crate) struct Build<'a> {
     pub(crate) options: &'a ExecutionOptions,
     pub(crate) cache: &'a TheoryCache<'a>,
     pub(crate) cache_policy: &'a BuildCache,
+    pub(crate) tactic_timeouts: &'a TacticTimeouts,
     pub(crate) verbose: bool,
 }
 
@@ -67,7 +70,7 @@ impl Build<'_> {
             return;
         }
         self.cache
-            .prefetch(key, &self.policy(self.options.proof_timeout(node)));
+            .prefetch(key, &self.policy(self.budget(node).step));
     }
 
     fn schedule(&self, jobs: usize) -> Result<u64> {
@@ -132,6 +135,7 @@ impl Build<'_> {
                     }
                 }
             }
+            self.sweep_local_heaps();
             failure.map_or(Ok(work), Err)
         })
     }
@@ -144,7 +148,8 @@ impl Build<'_> {
         let outputs = Outputs::new(self.holbuild, self.toolchain);
         let files = outputs.of(plan, node);
         let theory = node.source.kind == Kind::TheoryScript;
-        let timeout = self.options.proof_timeout(node);
+        let budget = self.budget(node);
+        let timeout = budget.step;
         let existing = files.metadata().filter(|text| {
             !self.forced(node)
                 && !node.policy.always_reexecute
@@ -153,10 +158,17 @@ impl Build<'_> {
                         || timeout_satisfies(timeout, text))
                         && self.context.outputs_match(node, text)))
         });
-        if existing
+        if let Some(text) = existing
             .as_deref()
-            .is_some_and(|text| kv::find(text, "input_key") == Some(key))
+            .filter(|text| kv::find(text, "input_key") == Some(key))
         {
+            if theory
+                && (kv::find(text, "parent_hashes") != Some("v1")
+                    || kv::find(text, "theory_dat").is_none())
+            {
+                let metadata = self.context.metadata(node, self.keys, timeout)?;
+                outputs.record(&files, node, key, metadata)?;
+            }
             return Ok(Outcome::Current);
         }
         let cutoff = theory
@@ -167,7 +179,7 @@ impl Build<'_> {
             let (outcome, built_timeout) = if cutoff {
                 (Outcome::Current, timeout)
             } else {
-                self.run_theory(node, key, timeout, cancel)?
+                self.run_theory(node, key, budget, cancel)?
             };
             (
                 outcome,
@@ -191,7 +203,7 @@ impl Build<'_> {
         &self,
         node: &Node<'_>,
         key: &str,
-        timeout: Option<f64>,
+        budget: TacticBudget,
         cancel: &Cancellation,
     ) -> Result<(Outcome, Option<f64>)> {
         let plan = self.context.plan;
@@ -204,7 +216,7 @@ impl Build<'_> {
             trace: &paths.trace,
             extra: &[],
         };
-        let policy = self.policy(timeout);
+        let policy = self.policy(budget.step);
         let enabled = self.cache_enabled(node);
         if enabled
             && !self.forced(node)
@@ -217,12 +229,14 @@ impl Build<'_> {
         }
         cancel.check()?;
         let context = self.context.output_context(node, self.keys);
-        let metadata = Theory::new(self.holbuild, node, key, cancel).build(
+        let heap = self.local_heap(node);
+        let metadata = Theory::new(self.holbuild, node, key, cancel, budget).build(
             plan,
             self.toolchain,
             self.analysis,
             &context,
             self.options,
+            heap.as_ref(),
         )?;
         if enabled {
             let subject = format!("{subject} ({})", node.source.path.display());
@@ -232,7 +246,24 @@ impl Build<'_> {
     }
 
     fn forced(&self, node: &Node<'_>) -> bool {
-        (self.cache_policy.force && node.target) || self.options.trace_steps
+        self.options.forces(node)
+            || (node.source.kind == Kind::TheoryScript && self.options.trace_steps)
+    }
+
+    fn budget(&self, node: &Node<'_>) -> TacticBudget {
+        let manifest = self
+            .tactic_timeouts
+            .of(node.source, node.source.package.is_project_root);
+        self.options.tactic_budget(node, manifest)
+    }
+
+    fn sweep_local_heaps(&self) {
+        if self.options.heap_store == HeapStore::Enabled
+            && self.options.checkpoints == CheckpointMode::Save
+            && let Err(error) = LocalHeap::sweep()
+        {
+            eprintln!("holbuild: warning: could not sweep the host deps heap store: {error:#}");
+        }
     }
 
     fn cache_enabled(&self, node: &Node<'_>) -> bool {
@@ -246,6 +277,27 @@ impl Build<'_> {
             require_trace: false,
             required: false,
         }
+    }
+
+    fn local_heap(&self, node: &Node<'_>) -> Option<LocalHeap> {
+        if self.options.heap_store == HeapStore::Disabled
+            || !node.policy.cache
+            || !self.options.includes_package(node)
+            || self.options.checkpoints != CheckpointMode::Save
+        {
+            return None;
+        }
+        LocalHeap::for_node(
+            self.holbuild.parent().unwrap_or(Path::new(".")),
+            node,
+            self.keys,
+            self.context,
+            self.toolchain,
+        )
+        .inspect_err(|error| {
+            eprintln!("holbuild: warning: could not find the host store's deps heap: {error:#}");
+        })
+        .ok()
     }
 
     fn unchanged_inputs(&self, node: &Node<'_>, text: &str) -> bool {

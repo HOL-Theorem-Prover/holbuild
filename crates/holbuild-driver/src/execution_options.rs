@@ -16,6 +16,12 @@ pub(crate) enum CheckpointMode {
     Skip,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeapStore {
+    Enabled,
+    Disabled,
+}
+
 #[derive(Clone, Copy)]
 enum ProofScope {
     Plain,
@@ -23,22 +29,64 @@ enum ProofScope {
     All,
 }
 
+#[derive(Clone, Copy)]
+enum Force {
+    None,
+    Targets,
+    Project,
+    All,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TacticBudget {
+    pub(crate) step: Option<f64>,
+    pub(crate) heavy: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+enum TimeoutOverride {
+    Inherit,
+    Set(Option<f64>),
+}
+
+impl TimeoutOverride {
+    fn parse(matches: &ArgMatches, flag: &str) -> Result<Self> {
+        Ok(seconds(matches, flag)?.map_or(Self::Inherit, |value| {
+            Self::Set((value > 0.0).then_some(value))
+        }))
+    }
+
+    fn or(self, default: Option<f64>) -> Option<f64> {
+        match self {
+            Self::Inherit => default,
+            Self::Set(value) => value,
+        }
+    }
+}
+
 pub(crate) struct ExecutionOptions {
     pub(crate) cooperation: Option<Cooperation>,
     pub(crate) max_heap: Option<NonZeroU32>,
+    pub(crate) heap_store: HeapStore,
     pub(crate) checkpoints: CheckpointMode,
     scope: ProofScope,
+    force: Force,
     pub(crate) all_checkpoints: bool,
     pub(crate) trace_steps: bool,
     pub(crate) fail_fast: bool,
     pub(crate) checkpoint_seconds: f64,
-    pub(crate) tactic_timeout: Option<f64>,
-    pub(crate) heavy_tactic_timeout: Option<f64>,
+    tactic_timeout: TimeoutOverride,
+    heavy_tactic_timeout: TimeoutOverride,
 }
 
 impl ExecutionOptions {
     pub(crate) fn args(command: Command) -> Command {
-        command
+        Force::args(command)
+            .arg(
+                Arg::new("no-cache")
+                    .long("no-cache")
+                    .action(ArgAction::SetTrue),
+            )
             .arg(
                 Arg::new("cooperate-dir")
                     .long("cooperate-dir")
@@ -115,20 +163,39 @@ impl ExecutionOptions {
             )
     }
 
-    pub(crate) fn proof_timeout(&self, node: &Node<'_>) -> Option<f64> {
-        if self.proof_enabled(node) {
-            self.tactic_timeout
+    pub(crate) fn tactic_budget(&self, node: &Node<'_>, manifest: Option<f64>) -> TacticBudget {
+        let step = if self.proof_enabled(node) {
+            self.tactic_timeout.or(manifest)
         } else {
             None
-        }
+        };
+        let heavy = step.and_then(|seconds| {
+            let doubled = seconds * 2.0;
+            self.heavy_tactic_timeout
+                .or(doubled.is_finite().then_some(doubled))
+        });
+        TacticBudget { step, heavy }
+    }
+
+    pub(crate) fn uses_proof_steps(&self) -> bool {
+        !matches!(self.scope, ProofScope::Plain)
     }
 
     pub(crate) fn includes_package(&self, node: &Node<'_>) -> bool {
-        matches!(self.scope, ProofScope::All) || node.source.package.tier == 1
+        matches!(self.scope, ProofScope::All) || node.source.package.is_project_root
     }
 
     pub(crate) fn proof_enabled(&self, node: &Node<'_>) -> bool {
-        !matches!(self.scope, ProofScope::Plain) && self.includes_package(node)
+        self.uses_proof_steps() && self.includes_package(node)
+    }
+
+    pub(crate) fn forces(&self, node: &Node<'_>) -> bool {
+        match self.force {
+            Force::None => false,
+            Force::Targets => node.target,
+            Force::Project => node.source.package.is_project_root,
+            Force::All => true,
+        }
     }
 
     pub(crate) fn read(matches: &ArgMatches) -> Result<Self> {
@@ -141,12 +208,14 @@ impl ExecutionOptions {
             matches.get_one("child-charge").copied(),
             max_heap,
         )?;
-        let tactic_timeout = seconds(matches, "tactic-timeout")?.unwrap_or(2.5);
-        let heavy_tactic_timeout =
-            seconds(matches, "heavy-tactic-timeout")?.unwrap_or(tactic_timeout * 2.0);
         Ok(Self {
             cooperation,
             max_heap,
+            heap_store: if matches.get_flag("no-cache") {
+                HeapStore::Disabled
+            } else {
+                HeapStore::Enabled
+            },
             checkpoints: if matches.get_flag("skip-checkpoints") {
                 CheckpointMode::Skip
             } else if matches.get_flag("no-checkpoint-saves") {
@@ -164,16 +233,64 @@ impl ExecutionOptions {
             } else {
                 ProofScope::Root
             },
+            force: Force::read(matches)?,
             all_checkpoints: matches.get_flag("all-checkpoints"),
             trace_steps: matches.get_flag("trace-steps"),
             fail_fast: matches.get_flag("fail-fast"),
             checkpoint_seconds: seconds(matches, "checkpoint-seconds")?.unwrap_or(2.0),
-            tactic_timeout: (tactic_timeout > 0.0).then_some(tactic_timeout),
-            heavy_tactic_timeout: (tactic_timeout > 0.0
-                && heavy_tactic_timeout > 0.0
-                && heavy_tactic_timeout.is_finite())
-            .then_some(heavy_tactic_timeout),
+            tactic_timeout: TimeoutOverride::parse(matches, "tactic-timeout")?,
+            heavy_tactic_timeout: TimeoutOverride::parse(matches, "heavy-tactic-timeout")?,
         })
+    }
+}
+
+fn force_alias(name: &'static str, overrides: [&'static str; 3]) -> Arg {
+    Arg::new(name)
+        .long(name)
+        .hide(true)
+        .action(ArgAction::SetTrue)
+        .overrides_with_all(overrides)
+}
+
+impl Force {
+    fn args(command: Command) -> Command {
+        command
+            .arg(
+                Arg::new("force")
+                    .long("force")
+                    .num_args(0..=1)
+                    .require_equals(true)
+                    .default_missing_value("full")
+                    .value_name("LEVEL")
+                    .overrides_with_all(["force-theory", "force-project", "force-full"]),
+            )
+            .arg(force_alias(
+                "force-theory",
+                ["force", "force-project", "force-full"],
+            ))
+            .arg(force_alias(
+                "force-project",
+                ["force", "force-theory", "force-full"],
+            ))
+            .arg(force_alias(
+                "force-full",
+                ["force", "force-theory", "force-project"],
+            ))
+    }
+
+    fn read(matches: &ArgMatches) -> Result<Self> {
+        let force = match matches.get_one::<String>("force").map(String::as_str) {
+            Some("none") => Self::None,
+            Some("target" | "theory") => Self::Targets,
+            Some("project") => Self::Project,
+            Some("all" | "full") => Self::All,
+            Some(_) => bail!("--force must be one of: theory, project, full"),
+            None if matches.get_flag("force-theory") => Self::Targets,
+            None if matches.get_flag("force-project") => Self::Project,
+            None if matches.get_flag("force-full") => Self::All,
+            None => Self::None,
+        };
+        Ok(force)
     }
 }
 

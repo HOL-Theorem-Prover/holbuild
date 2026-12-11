@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use holbuild_core::{file_sha256, sha256_hex};
 
 use crate::execution_options::timeout_text;
+use crate::files::remove_if_present;
 use crate::kv;
-use crate::proof_analysis::Proof;
+use crate::proof_analysis::{Proof, Termination};
 use crate::runtime::{self, SESSION_FILES};
 use crate::saved_state::resume_parent;
 use crate::sources::Source;
@@ -28,9 +29,52 @@ const PROOF_RUNTIME: [&str; 5] = [
     "sml/deferred_proofs_runtime.sml",
 ];
 
+pub(crate) fn remove_checkpoint(path: &Path) -> io::Result<()> {
+    for suffix in [
+        "ok.tmp",
+        "tmp",
+        "ok.bak",
+        "bak",
+        "ok",
+        "meta",
+        "prefix",
+        "steps",
+        "new",
+        "new.tmp",
+        "new.ok",
+        "new.ok.tmp",
+        "new.meta",
+        "new.meta.tmp",
+        "new.prefix",
+        "new.prefix.tmp",
+    ] {
+        remove_if_present(&path.with_added_extension(suffix))?;
+    }
+    remove_if_present(path)
+}
+
+pub(crate) fn remove_incomplete_residue(path: &Path) -> io::Result<()> {
+    let marker = path.with_added_extension("ok");
+    if marker.is_file() && !path.is_file() {
+        eprintln!(
+            "holbuild: warning: checkpoint metadata exists without checkpoint file; discarding metadata: {}",
+            path.display(),
+        );
+        remove_if_present(&marker)?;
+        remove_if_present(&path.with_added_extension("meta"))?;
+        remove_if_present(&path.with_added_extension("prefix"))?;
+    }
+    Ok(())
+}
+
 pub(crate) struct ProofCheckpoint {
     pub(crate) context: Checkpoint,
     pub(crate) failed: Checkpoint,
+}
+
+pub(crate) struct DefinitionCheckpoint {
+    pub(crate) context: Checkpoint,
+    pub(crate) failed: Option<Checkpoint>,
 }
 
 pub(crate) struct Checkpoint {
@@ -39,10 +83,6 @@ pub(crate) struct Checkpoint {
 }
 
 impl Checkpoint {
-    pub(crate) fn usable(&self, parent: &Path) -> bool {
-        self.usable_marker() && self.parent().as_deref() == Some(parent)
-    }
-
     pub(crate) fn failed_steps(&self) -> Option<usize> {
         if !self.usable_marker() {
             return None;
@@ -69,7 +109,7 @@ impl Checkpoint {
         })
     }
 
-    fn usable_marker(&self) -> bool {
+    pub(crate) fn usable_marker(&self) -> bool {
         let Ok(found) = fs::read_to_string(self.path.with_added_extension("ok")) else {
             return false;
         };
@@ -101,7 +141,8 @@ impl Checkpoint {
 }
 
 pub(crate) struct ProofCheckpoints<'a> {
-    root: PathBuf,
+    theorem_root: PathBuf,
+    definition_root: PathBuf,
     dependencies: &'a str,
     timeout: String,
     runtime: String,
@@ -114,14 +155,16 @@ impl<'a> ProofCheckpoints<'a> {
         dependencies: &'a str,
         timeout: Option<f64>,
     ) -> io::Result<Self> {
-        let root = holbuild
-            .join("checkpoints")
-            .join(&source.package.name)
-            .join(format!("{}.theorems", source.relative_path))
-            .join(dependencies)
-            .join(ENGINE);
+        let package_root = holbuild.join("checkpoints").join(&source.package.name);
+        let family = |suffix| {
+            package_root
+                .join(format!("{}.{suffix}", source.relative_path))
+                .join(dependencies)
+                .join(ENGINE)
+        };
         Ok(Self {
-            root,
+            theorem_root: family("theorems"),
+            definition_root: family("decls"),
             dependencies,
             timeout: timeout_text(timeout),
             runtime: runtime_identity()?,
@@ -129,57 +172,109 @@ impl<'a> ProofCheckpoints<'a> {
     }
 
     pub(crate) fn theorem(&self, proof: &Proof, pre_hash: &str, header: &str) -> ProofCheckpoint {
-        let name = &proof.name;
-        let safe_name = &proof.safe_name;
-        let prefix = &proof.prefix_hash;
-        let dependencies = self.dependencies;
-        let runtime = &self.runtime;
-        let key = sha256_hex(kv::render(&[
-            "holbuild-theorem-checkpoint-key-v2".to_owned(),
-            format!("kind={}", proof.kind),
+        let context = self.context(Context::Theorem(proof), &proof.prefix_hash);
+        let failed = self.failed(proof.position.safe_name.as_str(), pre_hash, header, false);
+        ProofCheckpoint { context, failed }
+    }
+
+    fn failed(
+        &self,
+        safe_name: &str,
+        pre_hash: &str,
+        header: &str,
+        termination: bool,
+    ) -> Checkpoint {
+        let stem = if termination {
+            format!("termination-{safe_name}")
+        } else {
+            safe_name.to_owned()
+        };
+        let properties = [
+            format!("safe_name={safe_name}"),
+            format!("pre_theorem_key={pre_hash}"),
+            format!("header_key={}", sha256_hex(header)),
+            format!("failure_diagnostic_key={ENGINE}:finish_goal_state_v3"),
+            format!("resume_schema_key={ENGINE}:dependency_prefix_history_v4"),
+            LOCATIONS.to_owned(),
+            TERMINATIONS.to_owned(),
+            format!("runtime={}", self.runtime),
+        ];
+        let schema =
+            termination.then_some(["proof_kind=termination", "termination_resume=staged_v1"]);
+        Checkpoint {
+            path: self
+                .theorem_root
+                .join(".failed")
+                .join(format!("{stem}_failed_prefix.save")),
+            marker: self.marker(
+                "failed_prefix",
+                properties
+                    .into_iter()
+                    .chain(schema.into_iter().flatten().map(str::to_owned)),
+            ),
+        }
+    }
+
+    pub(crate) fn definition(
+        &self,
+        definition: &Termination,
+        prefix: &str,
+        staged: Option<(&str, &str)>,
+    ) -> DefinitionCheckpoint {
+        let context = self.context(Context::Definition(definition), prefix);
+        let failed =
+            staged
+                .filter(|_| !definition.induction.is_empty())
+                .map(|(pre_hash, header)| {
+                    self.failed(&definition.position.safe_name, pre_hash, header, true)
+                });
+        DefinitionCheckpoint { context, failed }
+    }
+
+    fn context(&self, context: Context<'_>, prefix: &str) -> Checkpoint {
+        let (root, kind, name, safe_name, boundary, mut lines) = match context {
+            Context::Theorem(proof) => (
+                &self.theorem_root,
+                "theorem_context",
+                &proof.position.name,
+                &proof.position.safe_name,
+                proof.position.boundary,
+                vec![
+                    "holbuild-theorem-checkpoint-key-v2".to_owned(),
+                    format!("kind={}", proof.kind),
+                ],
+            ),
+            Context::Definition(definition) => (
+                &self.definition_root,
+                "definition_context",
+                &definition.position.name,
+                &definition.position.safe_name,
+                definition.position.boundary,
+                vec!["holbuild-declaration-checkpoint-key-v1".to_owned()],
+            ),
+        };
+        lines.extend([
             format!("name={name}"),
             format!("safe_name={safe_name}"),
-            format!("boundary={}", proof.boundary),
-            format!("deps_key={dependencies}"),
+            format!("boundary={boundary}"),
+            format!("deps_key={}", self.dependencies),
             format!("proof_engine={ENGINE}"),
             format!("prefix_key={prefix}"),
             LOCATIONS.to_owned(),
             TERMINATIONS.to_owned(),
-            format!("runtime={runtime}"),
-        ]));
-        let context = Checkpoint {
-            path: self
-                .root
-                .join(prefix)
-                .join(format!("{safe_name}_context.save")),
+            format!("runtime={}", self.runtime),
+        ]);
+        let key = sha256_hex(kv::render(&lines));
+        Checkpoint {
+            path: root.join(prefix).join(format!("{safe_name}_context.save")),
             marker: self.marker(
-                "theorem_context",
+                kind,
                 [
                     format!("prefix_key={prefix}"),
                     format!("checkpoint_key={key}"),
                 ],
             ),
-        };
-        let failed = Checkpoint {
-            path: self
-                .root
-                .join(".failed")
-                .join(format!("{safe_name}_failed_prefix.save")),
-            marker: self.marker(
-                "failed_prefix",
-                [
-                    format!("safe_name={safe_name}"),
-                    format!("pre_theorem_key={pre_hash}"),
-                    format!("header_key={}", sha256_hex(header)),
-                    format!("failure_diagnostic_key={ENGINE}:finish_goal_state_v3"),
-                    format!("resume_schema_key={ENGINE}:dependency_prefix_history_v4"),
-                    LOCATIONS.to_owned(),
-                    TERMINATIONS.to_owned(),
-                    format!("runtime={runtime}"),
-                ],
-            ),
-        };
-        ProofCheckpoint { context, failed }
+        }
     }
 
     fn marker(&self, kind: &str, properties: impl IntoIterator<Item = String>) -> String {
@@ -193,6 +288,12 @@ impl<'a> ProofCheckpoints<'a> {
         lines.extend(properties);
         kv::render(&lines)
     }
+}
+
+#[derive(Clone, Copy)]
+enum Context<'a> {
+    Theorem(&'a Proof),
+    Definition(&'a Termination),
 }
 
 fn runtime_identity() -> io::Result<String> {

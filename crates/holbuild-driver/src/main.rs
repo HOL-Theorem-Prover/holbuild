@@ -13,6 +13,7 @@ mod execution_options;
 mod files;
 mod fs_cache;
 mod kv;
+mod local_heap;
 mod lock;
 mod machine_memory;
 mod outputs;
@@ -52,7 +53,7 @@ use crate::files::write_atomic;
 use crate::fs_cache::FileCache;
 use crate::lock::ProjectLock;
 use crate::plan::{Plan, Sigobj};
-use crate::project::{Graph, Project};
+use crate::project::{Graph, Project, TacticTimeouts};
 use crate::sources::Kind;
 use crate::theory_cache::TheoryCache;
 use crate::theory_keys::TheoryKeys;
@@ -90,10 +91,14 @@ fn run_at(invocation: Invocation, root: &std::path::Path) -> Result<()> {
         CommandKind::Gc(options) => {
             let collection = Collection::new(options.days, options.quiet);
             if matches!(options.scope, GcScope::All | GcScope::Project) {
-                collection.project(&Project::discover(invocation.source_dir)?)?;
+                collection.project(
+                    &Project::discover(invocation.source_dir)?,
+                    root,
+                    options.max_checkpoints_gb,
+                )?;
             }
             if options.scope != GcScope::Project {
-                collection.cache(root, options.scope == GcScope::Toolchains)?;
+                collection.cache(root, options.scope)?;
             }
             Ok(())
         }
@@ -159,8 +164,9 @@ fn build(invocation: &Invocation, cache_root: &Path) -> Result<()> {
     )?;
     let workers = jobs.unwrap_or_else(default_jobs);
     let analysis = Analysis::new(&toolchain, cache_root, workers);
-    let sigobj = toolchain.holdir.join("sigobj");
-    let plan = Plan::new(&sources, &targets, &analysis, &Sigobj(&sigobj))?;
+    let sigobj_dir = toolchain.holdir.join("sigobj");
+    let sigobj = Sigobj(&sigobj_dir);
+    let plan = Plan::new(&sources, &targets, &analysis, &sigobj)?;
     let keys = plan.input_keys(&toolchain.action_key);
     let heap_runtime = plan::heap_runtime_key()?;
     let theory_keys = TheoryKeys {
@@ -168,6 +174,13 @@ fn build(invocation: &Invocation, cache_root: &Path) -> Result<()> {
         toolchain: toolchain.exact_key()?,
         heap_runtime: &heap_runtime,
     };
+    let tactic_timeouts = TacticTimeouts::for_project(
+        &project,
+        &sources,
+        &analysis,
+        &sigobj,
+        invocation.execution.uses_proof_steps(),
+    )?;
     dump_keys_if_requested(&theory_keys, &keys)?;
     if invocation.dry_run {
         plan.describe(&keys);
@@ -175,6 +188,7 @@ fn build(invocation: &Invocation, cache_root: &Path) -> Result<()> {
     }
     let result = cache.with_cpu_pressure(|| {
         scheduler::Build {
+            tactic_timeouts: &tactic_timeouts,
             holbuild: &holbuild_dir,
             toolchain: &toolchain,
             keys: &keys,

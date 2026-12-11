@@ -5,6 +5,7 @@ mod generators;
 mod git;
 mod graph;
 mod snapshot;
+mod tactic_timeouts;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -28,6 +29,7 @@ pub(crate) use generators::Generators;
 pub(crate) use git::{configure_offline, display_git, offline, require_online};
 pub(crate) use graph::Graph;
 pub(crate) use snapshot::PackageSnapshot;
+pub(crate) use tactic_timeouts::TacticTimeouts;
 
 const MANIFEST_NAMES: [&str; 2] = ["holbuild.toml", "holproject.toml"];
 const SUPPORTED_SCHEMA: i64 = 2;
@@ -57,6 +59,7 @@ pub(crate) struct Project {
     pub(crate) jobs: Option<NonZeroUsize>,
     pub(crate) remote_cache: RemoteConfig,
     pub(crate) gc: GcConfig,
+    pub(crate) checkpoint_limit_gb: u64,
 }
 
 /// Which files of the package are its sources, and which it builds by default.
@@ -311,6 +314,11 @@ impl Project {
                 .transpose()?,
             remote_cache: local.remote_cache,
             gc: local.gc,
+            checkpoint_limit_gb: local.build.checkpoint_limit_gb.map_or(Ok(5), |gb| {
+                u64::try_from(gb).ok().filter(|gb| *gb > 0).ok_or_else(|| {
+                    anyhow!(".holconfig.toml build.checkpoint_limit_gb must be a positive integer")
+                })
+            })?,
         })
     }
 
@@ -347,16 +355,8 @@ impl LocalConfig {
         let Ok(text) = fs::read_to_string(&path) else {
             return Ok(Self::default());
         };
-        let config: Self = description::parse_toml(&text, description::ConfigFile::Local)
-            .with_context(|| path.display().to_string())?;
-        let unsupported = [(
-            "build.checkpoint_limit_gb",
-            config.build.checkpoint_limit_gb.is_some(),
-        )];
-        if let Some((field, _)) = unsupported.iter().find(|(_, set)| *set) {
-            bail!(".holconfig.toml {field}: not supported by this build yet");
-        }
-        Ok(config)
+        description::parse_toml(&text, description::ConfigFile::Local)
+            .with_context(|| path.display().to_string())
     }
 }
 

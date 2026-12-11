@@ -37,6 +37,7 @@ impl PackageSnapshot {
             actions: Arc::clone(&project.actions),
             generators: Arc::clone(&project.generators),
             tier: 1,
+            is_project_root: true,
             toolchain_dir: None,
         });
         snapshot.validate_outputs()?;

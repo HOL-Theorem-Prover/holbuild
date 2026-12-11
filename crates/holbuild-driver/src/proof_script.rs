@@ -1,13 +1,17 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use holbuild_core::prefix_sha256s;
 
-use crate::execution_options::{ExecutionOptions, real_text};
+use crate::execution_options::{ExecutionOptions, TacticBudget, real_text};
 use crate::prelude::{script_source, sml_string};
-use crate::proof_analysis::{Proof, ProofAnalysis, Step, Termination};
-use crate::proof_checkpoints::{ProofCheckpoint, ProofCheckpoints};
+use crate::proof_analysis::{Proof, ProofAnalysis, ProofPosition, Step, Termination};
+use crate::proof_checkpoints::{
+    Checkpoint, DefinitionCheckpoint, ProofCheckpoint, ProofCheckpoints,
+};
 use crate::runtime;
 
 const RESUME_THEORY_CPU: &str = "val _ = if Option.isSome (!HolbuildTheoryCpuState.carried) andalso \
@@ -19,12 +23,14 @@ pub(crate) struct ProofScript<'a> {
     filename: &'a str,
     analysis: &'a ProofAnalysis,
     checkpoints: Vec<ProofCheckpoint>,
+    definitions: Vec<Option<DefinitionCheckpoint>>,
     lines: Vec<usize>,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct ScriptPolicy<'a> {
     pub(crate) options: &'a ExecutionOptions,
+    pub(crate) budget: TacticBudget,
     pub(crate) save: bool,
     pub(crate) contexts: bool,
     pub(crate) share: bool,
@@ -35,25 +41,56 @@ pub(crate) struct ContextReplay<'a> {
     pub(crate) path: &'a Path,
     pub(crate) boundary: usize,
     pub(crate) label: &'a str,
+    pub(crate) kind: &'static str,
 }
 
 pub(crate) struct FailedReplay<'a> {
-    step: &'a Step<Proof>,
-    checkpoint: &'a ProofCheckpoint,
+    step: FailedStep<'a>,
+    checkpoint: &'a Checkpoint,
     pub(crate) leaves: usize,
+}
+
+#[derive(Clone, Copy)]
+enum FailedStep<'a> {
+    Theorem(&'a Step<Proof>),
+    Termination(&'a Step<Termination>),
+}
+
+struct ReplaySource<'a> {
+    kind: &'a str,
+    position: &'a ProofPosition,
+    steps: &'a str,
+}
+
+impl<'a> FailedStep<'a> {
+    fn source(self) -> ReplaySource<'a> {
+        let (kind, position, ir) = match self {
+            Self::Theorem(step) => (
+                step.declaration.kind.as_str(),
+                &step.declaration.position,
+                &step.ir,
+            ),
+            Self::Termination(step) => ("termination", &step.declaration.position, &step.ir),
+        };
+        ReplaySource {
+            kind,
+            position,
+            steps: &ir.steps,
+        }
+    }
 }
 
 impl FailedReplay<'_> {
     pub(crate) fn path(&self) -> &Path {
-        &self.checkpoint.failed.path
+        &self.checkpoint.path
     }
 
     pub(crate) fn boundary(&self) -> usize {
-        self.step.declaration.boundary
+        self.step.source().position.boundary
     }
 
     pub(crate) fn label(&self) -> &str {
-        &self.step.declaration.safe_name
+        &self.step.source().position.safe_name
     }
 }
 
@@ -63,18 +100,56 @@ impl<'a> ProofScript<'a> {
         filename: &'a str,
         analysis: &'a ProofAnalysis,
         checkpoints: &ProofCheckpoints<'_>,
+        staged: bool,
     ) -> Self {
         let hashes = prefix_sha256s(
             source.as_bytes(),
-            analysis.proofs.iter().map(|step| step.declaration.start),
+            analysis
+                .proofs
+                .iter()
+                .map(|step| step.declaration.position.start),
         );
+        let definition_hashes = prefix_sha256s(
+            source.as_bytes(),
+            analysis
+                .terminations
+                .iter()
+                .map(|step| step.declaration.position.boundary),
+        );
+        let termination_starts = prefix_sha256s(
+            source.as_bytes(),
+            analysis
+                .terminations
+                .iter()
+                .map(|step| step.declaration.position.start),
+        );
+        let definitions = analysis
+            .terminations
+            .iter()
+            .zip(termination_starts.into_iter().zip(definition_hashes))
+            .map(|(step, (start_hash, prefix))| {
+                let definition = &step.declaration;
+                let header = &source[definition.position.start..definition.position.tactic.start];
+                (!definition.position.local).then(|| {
+                    checkpoints.definition(
+                        definition,
+                        &prefix,
+                        staged.then_some((&start_hash, header)),
+                    )
+                })
+            })
+            .collect();
         let checkpoints = analysis
             .proofs
             .iter()
             .zip(hashes)
             .map(|(step, hash)| {
                 let proof = &step.declaration;
-                checkpoints.theorem(proof, &hash, &source[proof.start..proof.tactic.start])
+                checkpoints.theorem(
+                    proof,
+                    &hash,
+                    &source[proof.position.start..proof.position.tactic.start],
+                )
             })
             .collect();
         Self {
@@ -82,6 +157,7 @@ impl<'a> ProofScript<'a> {
             filename,
             analysis,
             checkpoints,
+            definitions,
             lines: source
                 .match_indices('\n')
                 .map(|(offset, _)| offset + 1)
@@ -91,53 +167,146 @@ impl<'a> ProofScript<'a> {
 
     pub(crate) fn prepare_for_save(&self) -> Result<()> {
         for (step, checkpoint) in self.analysis.proofs.iter().zip(&self.checkpoints) {
-            if !step.declaration.local {
+            if !step.declaration.position.local {
                 checkpoint.context.prepare_for_save()?;
                 checkpoint.failed.prepare_for_save()?;
+            }
+        }
+        for definition in self.definitions.iter().flatten() {
+            definition.context.prepare_for_save()?;
+            if let Some(failed) = &definition.failed {
+                failed.prepare_for_save()?;
             }
         }
         Ok(())
     }
 
-    pub(crate) fn context_replay(&self, parent: &Path) -> Option<ContextReplay<'_>> {
-        self.analysis
-            .proofs
+    pub(crate) fn remove_incomplete_residue(&self) -> io::Result<()> {
+        for (checkpoint, _) in self.contexts() {
+            crate::proof_checkpoints::remove_incomplete_residue(&checkpoint.path)?;
+        }
+        for (step, checkpoint) in self.analysis.proofs.iter().zip(&self.checkpoints) {
+            if step.declaration.allows_failed_prefix() {
+                crate::proof_checkpoints::remove_incomplete_residue(&checkpoint.failed.path)?;
+            }
+        }
+        for failed in self
+            .definitions
             .iter()
-            .zip(&self.checkpoints)
-            .rev()
-            .find_map(|(step, checkpoint)| {
-                let proof = &step.declaration;
-                (!proof.local && checkpoint.context.usable(parent)).then_some(ContextReplay {
-                    path: &checkpoint.context.path,
-                    boundary: proof.boundary,
-                    label: &proof.safe_name,
-                })
-            })
+            .flatten()
+            .filter_map(|definition| definition.failed.as_ref())
+        {
+            crate::proof_checkpoints::remove_incomplete_residue(&failed.path)?;
+        }
+        Ok(())
     }
 
-    pub(crate) fn failed_replay(
-        &self,
-        base: &Path,
-        deps: Option<&Path>,
-    ) -> Option<FailedReplay<'_>> {
+    pub(crate) fn clear_failed_prefixes(&self) -> io::Result<()> {
+        for (step, checkpoint) in self.analysis.proofs.iter().zip(&self.checkpoints) {
+            if !step.declaration.position.local {
+                crate::proof_checkpoints::remove_checkpoint(&checkpoint.failed.path)?;
+            }
+        }
+        for failed in self
+            .definitions
+            .iter()
+            .flatten()
+            .filter_map(|definition| definition.failed.as_ref())
+        {
+            crate::proof_checkpoints::remove_checkpoint(&failed.path)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn context_replays(&self, parent: &Path) -> Vec<ContextReplay<'_>> {
+        let mut candidates: Vec<_> = self.contexts().collect();
+        candidates.sort_unstable_by_key(|(_, context)| context.boundary);
+        let mut parents = BTreeSet::from([parent]);
+        let mut valid = Vec::new();
+        for (checkpoint, replay) in candidates {
+            if checkpoint.usable_marker()
+                && checkpoint
+                    .parent()
+                    .is_some_and(|path| parents.contains(path.as_path()))
+            {
+                parents.insert(replay.path);
+                valid.push(replay);
+            }
+        }
+        valid
+    }
+
+    fn contexts(&self) -> impl Iterator<Item = (&Checkpoint, ContextReplay<'_>)> {
         self.analysis
             .proofs
             .iter()
             .zip(&self.checkpoints)
-            .rev()
-            .find_map(|(step, checkpoint)| {
+            .filter(|(step, _)| !step.declaration.position.local)
+            .map(|(step, checkpoint)| {
                 let proof = &step.declaration;
-                if proof.local || !proof.attrs.is_empty() {
-                    return None;
-                }
-                let leaves = checkpoint.failed.failed_steps()?;
-                let parent = checkpoint.failed.parent()?;
+                (
+                    &checkpoint.context,
+                    ContextReplay {
+                        path: &checkpoint.context.path,
+                        boundary: proof.position.boundary,
+                        label: &proof.position.safe_name,
+                        kind: "theorem-context",
+                    },
+                )
+            })
+            .chain(
+                self.analysis
+                    .terminations
+                    .iter()
+                    .zip(&self.definitions)
+                    .filter_map(|(step, checkpoint)| {
+                        let checkpoint = &checkpoint.as_ref()?.context;
+                        let definition = &step.declaration;
+                        Some((
+                            checkpoint,
+                            ContextReplay {
+                                path: &checkpoint.path,
+                                boundary: definition.position.boundary,
+                                label: &definition.position.safe_name,
+                                kind: "definition-context",
+                            },
+                        ))
+                    }),
+            )
+    }
+
+    pub(crate) fn failed_replays<'b>(
+        &'b self,
+        base: &Path,
+        deps: Option<&Path>,
+        contexts: &[ContextReplay<'b>],
+    ) -> Vec<FailedReplay<'b>> {
+        let proofs = self
+            .analysis
+            .proofs
+            .iter()
+            .zip(&self.checkpoints)
+            .filter(|(step, _)| step.declaration.allows_failed_prefix())
+            .map(|(step, checkpoint)| (FailedStep::Theorem(step), &checkpoint.failed));
+        let terminations = self
+            .analysis
+            .terminations
+            .iter()
+            .zip(&self.definitions)
+            .filter_map(|(step, checkpoint)| {
+                Some((
+                    FailedStep::Termination(step),
+                    checkpoint.as_ref()?.failed.as_ref()?,
+                ))
+            });
+        let mut replays: Vec<_> = proofs
+            .chain(terminations)
+            .filter_map(|(step, checkpoint)| {
+                let leaves = checkpoint.failed_steps()?;
+                let parent = checkpoint.parent()?;
                 let current = parent == base
                     || deps.is_some_and(|deps| {
-                        parent == deps
-                            || self.checkpoints.iter().any(|checkpoint| {
-                                checkpoint.context.path == parent && checkpoint.context.usable(deps)
-                            })
+                        parent == deps || contexts.iter().any(|context| context.path == parent)
                     });
                 current.then_some(FailedReplay {
                     step,
@@ -145,6 +314,9 @@ impl<'a> ProofScript<'a> {
                     leaves,
                 })
             })
+            .collect();
+        replays.sort_unstable_by_key(FailedReplay::boundary);
+        replays
     }
 
     pub(crate) fn render_failed(
@@ -152,15 +324,16 @@ impl<'a> ProofScript<'a> {
         policy: &ScriptPolicy<'_>,
         replay: &FailedReplay<'_>,
     ) -> Result<String> {
-        let proof = &replay.step.declaration;
-        let failed = &replay.checkpoint.failed;
-        let steps = &replay.step.ir.steps;
+        let source = replay.step.source();
+        let position = source.position;
+        let failed = replay.checkpoint;
+        let steps = source.steps;
         let call = format!(
             "HolbuildProofRuntime.finish_failed_prefix {} {} {} {} {} {}",
-            sml_string(&proof.kind),
-            sml_string(&proof.name),
-            proof.start,
-            sml_string(&proof.tactic_text),
+            sml_string(source.kind),
+            sml_string(&position.name),
+            position.start,
+            sml_string(&position.tactic_text),
             sml_string(&failed.path.to_string_lossy()),
             sml_string(&failed.marker),
         );
@@ -169,6 +342,9 @@ impl<'a> ProofScript<'a> {
             self.lines.len() + 2,
             runtime_install(policy)
         );
+        if matches!(replay.step, FailedStep::Termination(_)) {
+            output.push_str(TERMINATION_RUNTIME);
+        }
         writeln!(
             output,
             "#(FILE={})\nval _ = HolbuildProofRuntime.set_theorem_plan (SOME ({steps}));\n\
@@ -176,21 +352,44 @@ impl<'a> ProofScript<'a> {
             sml_string(self.filename)
         )
         .ok();
-        output.push_str(&self.location(proof.start));
+        output.push_str(&self.location(position.start));
+        match replay.step {
+            FailedStep::Theorem(step) => {
+                self.emit_resumed_theorem(&mut output, &step.declaration, &call)?;
+            }
+            FailedStep::Termination(step) => {
+                let definition = &step.declaration;
+                let name = &definition.position.name;
+                let induction = &definition.induction;
+                let at = format!("{} {}", sml_string(name), definition.position.start);
+                writeln!(output, "val _ = HolbuildTerminationDiagnosticsRuntime.begin_definition {at};\n\
+                    val _ = HolbuildTerminationDiagnosticsRuntime.print_goal {at} \
+                    (HolbuildTerminationDiagnosticsRuntime.goal_text (HolbuildProofRuntime.project_history goalStack.initial_goal));\n\
+                    val {name} = {call};\n\
+                    val {induction} = HolbuildTerminationCheckpointRuntime.induction {};\n\
+                    val _ = HolbuildTerminationDiagnosticsRuntime.end_definition {at};",
+                    sml_string(induction),
+                ).ok();
+            }
+        }
+        output.push_str(&self.render_suffix(policy, position.boundary, true));
+        Ok(output)
+    }
+
+    fn emit_resumed_theorem(&self, output: &mut String, proof: &Proof, call: &str) -> Result<()> {
         if proof.kind == "resume" {
-            output.push_str(&self.source[proof.start..proof.tactic.start]);
+            output.push_str(&self.source[proof.position.start..proof.position.tactic.start]);
             write!(output, "(ACCEPT_TAC ({call}))").ok();
-            output.push_str(&self.source[proof.tactic.end..proof.boundary]);
+            output.push_str(&self.source[proof.position.tactic.end..proof.position.boundary]);
             output.push('\n');
         } else {
-            let header = &self.source.as_bytes()[proof.start..proof.tactic.start];
+            let header = &self.source.as_bytes()[proof.position.start..proof.position.tactic.start];
             let colon = header_end(header)
-                .ok_or_else(|| anyhow!("no header colon in theorem {}", proof.name))?;
-            output.push_str(&self.source[proof.start..proof.start + colon]);
+                .ok_or_else(|| anyhow!("no header colon in theorem {}", proof.position.name))?;
+            output.push_str(&self.source[proof.position.start..proof.position.start + colon]);
             writeln!(output, " =\n  ({call});").ok();
         }
-        output.push_str(&self.render_suffix(policy, proof.boundary, true));
-        Ok(output)
+        Ok(())
     }
 
     pub(crate) fn location_text(&self, path: &Path, offset: usize) -> String {
@@ -208,14 +407,15 @@ impl<'a> ProofScript<'a> {
             .proofs
             .iter()
             .zip(&self.checkpoints)
-            .filter(|(step, _)| step.declaration.boundary > offset)
+            .filter(|(step, _)| step.declaration.position.boundary > offset)
             .map(|(step, checkpoint)| Event::Theorem(step, checkpoint))
             .chain(
                 self.analysis
                     .terminations
                     .iter()
-                    .filter(|step| step.declaration.start >= offset)
-                    .map(Event::Termination),
+                    .zip(&self.definitions)
+                    .filter(|(step, _)| step.declaration.position.start >= offset)
+                    .map(|(step, checkpoint)| Event::Termination(step, checkpoint.as_ref())),
             )
             .collect();
         if events.is_empty() && offset == 0 {
@@ -234,9 +434,21 @@ impl<'a> ProofScript<'a> {
         }
         if events
             .iter()
-            .any(|event| matches!(event, Event::Termination(_)))
+            .any(|event| matches!(event, Event::Termination(..)))
         {
             result.push_str(TERMINATION_RUNTIME);
+            if policy.save
+                && self
+                    .definitions
+                    .iter()
+                    .flatten()
+                    .any(|definition| definition.failed.is_some())
+            {
+                let load =
+                    use_file(&runtime::root().join("sml/termination_checkpoint_runtime.sml"));
+                let runtime = if_missing("HolbuildTerminationCheckpointRuntime", &load);
+                writeln!(result, "val _ = {runtime};").ok();
+            }
         }
         writeln!(result, "#(FILE={})", sml_string(self.filename)).ok();
         result.push_str(&self.location(offset));
@@ -250,7 +462,9 @@ impl<'a> ProofScript<'a> {
                 Event::Theorem(step, checkpoint) => {
                     self.emit_theorem(&mut result, step, checkpoint, &code_pragma)
                 }
-                Event::Termination(step) => self.emit_termination(&mut result, step, &code_pragma),
+                Event::Termination(step, checkpoint) => {
+                    self.emit_termination(&mut result, step, checkpoint, &code_pragma, policy)
+                }
             };
             result.push_str(&self.location(position));
         }
@@ -267,32 +481,39 @@ impl<'a> ProofScript<'a> {
     ) -> usize {
         let proof = &step.declaration;
         text.push_str(&begin_theorem(step, checkpoint));
-        text.push_str(&self.location(proof.start));
-        text.push_str(&self.source[proof.start..proof.tactic.start]);
+        text.push_str(&self.location(proof.position.start));
+        text.push_str(&self.source[proof.position.start..proof.position.tactic.start]);
         text.push_str("HolbuildProofRuntime.proof_ir_tactic (fn () => (");
-        text.push_str(&self.source[proof.tactic.clone()]);
+        text.push_str(&self.source[proof.position.tactic.clone()]);
         text.push_str("))");
         let factories =
-            (proof.local || !proof.attrs.is_empty()).then_some(step.ir.factories.as_str());
+            (proof.position.local || !proof.attrs.is_empty()).then_some(step.ir.factories.as_str());
         text.push_str(&factories_arg(code, factories));
-        text.push_str(&self.source[proof.tactic.end..proof.boundary]);
+        text.push_str(&self.source[proof.position.tactic.end..proof.position.boundary]);
         text.push_str("\nval _ = HolbuildProofRuntime.finish_theorem_declaration();\n");
-        proof.boundary
+        proof.position.boundary
     }
 
-    fn emit_termination(&self, text: &mut String, step: &Step<Termination>, code: &str) -> usize {
+    fn emit_termination(
+        &self,
+        text: &mut String,
+        step: &Step<Termination>,
+        checkpoint: Option<&DefinitionCheckpoint>,
+        code: &str,
+        policy: &ScriptPolicy<'_>,
+    ) -> usize {
         let definition = &step.declaration;
-        let name = sml_string(&definition.name);
-        let start = definition.start;
+        let name = sml_string(&definition.position.name);
+        let start = definition.position.start;
         let steps = &step.ir.steps;
-        let tactic_text = sml_string(&definition.tactic_text);
+        let tactic_text = sml_string(&definition.position.tactic_text);
         writeln!(
             text,
             "val _ = HolbuildTerminationDiagnosticsRuntime.begin_definition {name} {start};"
         )
         .ok();
         text.push_str(&self.location(start));
-        text.push_str(&self.source[start..definition.tactic.start]);
+        text.push_str(&self.source[start..definition.position.tactic.start]);
         write!(
             text,
             "(HolbuildTerminationDiagnosticsRuntime.report_goal {name} {start} \
@@ -300,20 +521,44 @@ impl<'a> ProofScript<'a> {
              (HolbuildTacticCompat.delay_tactic (fn () => ("
         )
         .ok();
-        text.push_str(&self.source[definition.tactic.clone()]);
+        text.push_str(&self.source[definition.position.tactic.clone()]);
         text.push_str(")))");
         text.push_str(&factories_arg(
             code,
-            definition.local.then_some(step.ir.factories.as_str()),
+            definition
+                .position
+                .local
+                .then_some(step.ir.factories.as_str()),
         ));
-        text.push_str(" NONE)))");
-        text.push_str(&self.source[definition.tactic.end..definition.boundary]);
+        if let Some(failed) = checkpoint
+            .and_then(|definition| definition.failed.as_ref())
+            .filter(|_| policy.save)
+        {
+            let scope = definition
+                .scope
+                .iter()
+                .map(|attr| sml_string(attr))
+                .collect::<Vec<_>>()
+                .join(", ");
+            write!(
+                text,
+                " (SOME ({}, {}, HolbuildTerminationCheckpointRuntime.prepare {name} [{scope}])))))",
+                sml_string(&failed.path.to_string_lossy()),
+                sml_string(&failed.marker),
+            ).ok();
+        } else {
+            text.push_str(" NONE)))");
+        }
+        text.push_str(&self.source[definition.position.tactic.end..definition.position.boundary]);
         writeln!(
             text,
             "\nval _ = HolbuildTerminationDiagnosticsRuntime.end_definition {name} {start};"
         )
         .ok();
-        definition.boundary
+        if let Some(checkpoint) = checkpoint.filter(|_| policy.contexts) {
+            text.push_str(&save_definition(definition, &checkpoint.context));
+        }
+        definition.position.boundary
     }
 
     fn location(&self, offset: usize) -> String {
@@ -328,6 +573,20 @@ impl<'a> ProofScript<'a> {
             .map_or(0, |previous| self.lines[previous]);
         (line, offset - start)
     }
+}
+
+fn save_definition(definition: &Termination, checkpoint: &Checkpoint) -> String {
+    format!(
+        "val _ = HolbuildProofRuntime.timed_hol_phase \"holsave\" (fn () => \
+         HolbuildCheckpointSaveRuntime.save_context_checkpoint {{label = {}, default_share = false, \
+         path = {}, ok_text = {}, depth = HolbuildRuntime.save_hierarchy_depth ()}});\n",
+        sml_string(&format!(
+            "definition_context:{}",
+            definition.position.safe_name
+        )),
+        sml_string(&checkpoint.path.to_string_lossy()),
+        sml_string(&checkpoint.marker),
+    )
 }
 
 fn header_end(header: &[u8]) -> Option<usize> {
@@ -356,14 +615,14 @@ fn header_end(header: &[u8]) -> Option<usize> {
 
 enum Event<'a> {
     Theorem(&'a Step<Proof>, &'a ProofCheckpoint),
-    Termination(&'a Step<Termination>),
+    Termination(&'a Step<Termination>, Option<&'a DefinitionCheckpoint>),
 }
 
 impl Event<'_> {
     fn start(&self) -> usize {
         match self {
-            Self::Theorem(step, _) => step.declaration.start,
-            Self::Termination(step) => step.declaration.start,
+            Self::Theorem(step, _) => step.declaration.position.start,
+            Self::Termination(step, _) => step.declaration.position.start,
         }
     }
 }
@@ -386,12 +645,12 @@ fn begin_theorem(step: &Step<Proof>, checkpoint: &ProofCheckpoint) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let context = if proof.local {
+    let context = if proof.position.local {
         String::new()
     } else {
         checkpoint.context.path.display().to_string()
     };
-    let failed = if proof.local {
+    let failed = if proof.position.local {
         String::new()
     } else {
         checkpoint.failed.path.display().to_string()
@@ -400,9 +659,9 @@ fn begin_theorem(step: &Step<Proof>, checkpoint: &ProofCheckpoint) -> String {
         "val _ = HolbuildProofRuntime.set_theorem_plan (SOME ({steps}));\n\
          val _ = HolbuildProofRuntime.begin_theorem({}, {}, {}, {}, {}, {}, {}, {}, [{attrs}]);\n",
         sml_string(&proof.kind),
-        sml_string(&proof.name),
-        proof.start,
-        sml_string(&proof.tactic_text),
+        sml_string(&proof.position.name),
+        proof.position.start,
+        sml_string(&proof.position.tactic_text),
         sml_string(&context),
         sml_string(&checkpoint.context.marker),
         sml_string(&failed),
@@ -480,8 +739,8 @@ fn runtime_install(policy: &ScriptPolicy<'_>) -> String {
         policy.contexts,
         policy.share,
         real_text(options.checkpoint_seconds),
-        real(options.tactic_timeout),
-        real(options.heavy_tactic_timeout),
+        real(policy.budget.step),
+        real(policy.budget.heavy),
         sml_string(&policy.timeout_marker.to_string_lossy()),
         options.trace_steps,
     )

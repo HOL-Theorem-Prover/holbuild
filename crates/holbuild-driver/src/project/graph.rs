@@ -441,6 +441,7 @@ impl<'a> Graph<'a> {
             actions: Arc::clone(&project.actions),
             generators: Arc::clone(&project.generators),
             tier: self.tier(project, &mut BTreeSet::new()),
+            is_project_root: project.name == self.root.name,
             toolchain_dir,
         });
         let sources = sources::discover(&project.sources, &package)?;

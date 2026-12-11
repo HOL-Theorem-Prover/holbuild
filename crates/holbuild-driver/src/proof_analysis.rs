@@ -12,15 +12,9 @@ pub(crate) struct ProofIr {
 
 pub(crate) struct Proof {
     pub(crate) kind: String,
-    pub(crate) name: String,
-    pub(crate) safe_name: String,
-    pub(crate) start: usize,
-    pub(crate) boundary: usize,
-    pub(crate) tactic: Range<usize>,
+    pub(crate) position: ProofPosition,
     pub(crate) attrs: Vec<ProofAttribute>,
     pub(crate) prefix_hash: String,
-    pub(crate) local: bool,
-    pub(crate) tactic_text: String,
 }
 
 pub(crate) struct ProofAttribute {
@@ -29,7 +23,14 @@ pub(crate) struct ProofAttribute {
 }
 
 pub(crate) struct Termination {
+    pub(crate) position: ProofPosition,
+    pub(crate) induction: String,
+    pub(crate) scope: Vec<String>,
+}
+
+pub(crate) struct ProofPosition {
     pub(crate) name: String,
+    pub(crate) safe_name: String,
     pub(crate) start: usize,
     pub(crate) boundary: usize,
     pub(crate) tactic: Range<usize>,
@@ -127,6 +128,10 @@ fn take_declaration<T>(declarations: &mut [Option<T>], index: &str, expected: us
 }
 
 impl Proof {
+    pub(crate) fn allows_failed_prefix(&self) -> bool {
+        !self.position.local && self.attrs.is_empty()
+    }
+
     fn parse(fields: &[String]) -> Result<Option<Self>> {
         let [
             kind,
@@ -146,16 +151,18 @@ impl Proof {
             bail!("bad analyser boundary record");
         };
         Ok(Some(Self {
+            position: ProofPosition::parse(
+                name,
+                safe_name,
+                start,
+                boundary,
+                tactic_start.as_str()..tactic_end.as_str(),
+                local,
+                tactic_text,
+            )?,
             kind: kind.clone(),
-            name: name.clone(),
-            safe_name: safe_name.clone(),
-            start: start.parse()?,
-            boundary: boundary.parse()?,
-            tactic: tactic_start.parse()?..tactic_end.parse()?,
             attrs: proof_attrs(attrs)?,
             prefix_hash: prefix_hash.clone(),
-            local: local.parse()?,
-            tactic_text: tactic_text.clone(),
         }))
     }
 }
@@ -164,7 +171,7 @@ impl Termination {
     fn parse(fields: &[String]) -> Result<Option<Self>> {
         let [
             name,
-            _,
+            safe_name,
             start,
             _,
             boundary,
@@ -175,20 +182,51 @@ impl Termination {
             _,
             local,
             tactic_text,
-            _,
-            _,
+            induction,
+            scope,
         ] = fields
         else {
             bail!("bad analyser termination record");
         };
         Ok(Some(Self {
-            name: name.clone(),
+            position: ProofPosition::parse(
+                name,
+                safe_name,
+                start,
+                boundary,
+                tactic_start.as_str()..tactic_end.as_str(),
+                local,
+                tactic_text,
+            )?,
+            induction: induction.clone(),
+            scope: scope
+                .split(',')
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        }))
+    }
+}
+
+impl ProofPosition {
+    fn parse(
+        name: &str,
+        safe_name: &str,
+        start: &str,
+        boundary: &str,
+        tactic: Range<&str>,
+        local: &str,
+        text: &str,
+    ) -> Result<Self> {
+        Ok(Self {
+            name: name.to_owned(),
+            safe_name: safe_name.to_owned(),
             start: start.parse()?,
             boundary: boundary.parse()?,
-            tactic: tactic_start.parse()?..tactic_end.parse()?,
+            tactic: tactic.start.parse()?..tactic.end.parse()?,
             local: local.parse()?,
-            tactic_text: tactic_text.clone(),
-        }))
+            tactic_text: text.to_owned(),
+        })
     }
 }
 
@@ -206,4 +244,50 @@ fn proof_attrs(encoded: &str) -> Result<Vec<ProofAttribute>> {
             }
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::analysis::split;
+
+    use super::{Proof, ProofPosition, proof_attrs};
+
+    #[test]
+    fn attributes_round_trip_in_order_through_both_protocol_layers() {
+        let value = "space tab\tnewline\nbackslash\\";
+        let decoded = split(
+            r"proof-attrs attrs\nflip\ta\tb\nflip\ncustom\t\tspace\\stab\\tnewline\\nbackslash\\\\",
+        );
+        let attrs = proof_attrs(&decoded[1]).unwrap();
+        assert_eq!(attrs[0].name, "flip");
+        assert_eq!(attrs[0].arguments, ["a", "b"]);
+        assert_eq!(attrs[1].name, "flip");
+        assert_eq!(attrs[1].arguments, [] as [String; 0]);
+        assert_eq!(attrs[2].name, "custom");
+        assert_eq!(attrs[2].arguments, ["", value]);
+    }
+
+    #[test]
+    fn failed_prefix_selection_excludes_local_and_attributed_theorems() {
+        let mut candidate = Proof {
+            kind: "theorem".to_owned(),
+            position: ProofPosition {
+                name: "candidate".to_owned(),
+                safe_name: "candidate".to_owned(),
+                start: 0,
+                boundary: 0,
+                tactic: 0..0,
+                local: false,
+                tactic_text: String::new(),
+            },
+            attrs: Vec::new(),
+            prefix_hash: String::new(),
+        };
+        assert!(candidate.allows_failed_prefix());
+        candidate.attrs = proof_attrs("attrs\nexclude_simps\tattr_a_def").unwrap();
+        assert!(!candidate.allows_failed_prefix());
+        candidate.attrs.clear();
+        candidate.position.local = true;
+        assert!(!candidate.allows_failed_prefix());
+    }
 }

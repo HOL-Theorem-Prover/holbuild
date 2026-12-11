@@ -10,15 +10,16 @@ use crate::analysis::Analysis;
 use crate::cancellation::Cancellation;
 use crate::deps_checkpoint::DepsCheckpoint;
 use crate::diagnostics;
-use crate::execution_options::{CheckpointMode, ExecutionOptions, real_text};
+use crate::execution_options::{CheckpointMode, ExecutionOptions, TacticBudget, real_text};
 use crate::files::{copy_atomic, write_atomic};
 use crate::kv;
+use crate::local_heap::{FileStamp, LocalHeap};
 use crate::machine_memory::Cooperation;
 use crate::outputs::{TheoryPaths, hol_objs_copy, load_stem, ordered_load_names};
 use crate::plan::{Node, Plan};
 use crate::prelude;
 use crate::proof_analysis::ProofAnalysis;
-use crate::proof_checkpoints::ProofCheckpoints;
+use crate::proof_checkpoints::{ProofCheckpoints, remove_checkpoint, remove_incomplete_residue};
 use crate::proof_script::{ProofScript, ScriptPolicy};
 use crate::saved_state::supports_module_heaps;
 use crate::theory_manifest::TheoryMetadata;
@@ -31,6 +32,7 @@ pub(crate) struct Theory<'a> {
     holbuild_dir: PathBuf,
     node: &'a Node<'a>,
     cancel: &'a Cancellation,
+    budget: TacticBudget,
 }
 
 struct TheoryRun<'a> {
@@ -53,6 +55,7 @@ impl<'a> Theory<'a> {
         node: &'a Node<'a>,
         key: &str,
         cancel: &'a Cancellation,
+        budget: TacticBudget,
     ) -> Self {
         let stage_root = holbuild_dir.join("stage").join(key);
         let relative = node.source.relative_dir();
@@ -73,6 +76,7 @@ impl<'a> Theory<'a> {
             holbuild_dir: holbuild_dir.to_owned(),
             node,
             cancel,
+            budget,
         }
     }
 
@@ -83,6 +87,7 @@ impl<'a> Theory<'a> {
         analysis: &Analysis<'_>,
         context: &str,
         options: &ExecutionOptions,
+        heap: Option<&LocalHeap>,
     ) -> Result<TheoryMetadata> {
         self.prepare()?;
         let source = self.node.source;
@@ -103,19 +108,21 @@ impl<'a> Theory<'a> {
         };
         let scan = options
             .proof_enabled(self.node)
-            .then(|| self.proof_analysis(analysis, options))
+            .then(|| self.proof_analysis(analysis))
             .transpose()?;
-        let status = if let Some(scan) = &scan {
-            let checkpoints =
-                ProofCheckpoints::new(&self.holbuild_dir, source, context, options.tactic_timeout)?;
-            let script = ProofScript::new(&run.source_text, &run.source_name, scan, &checkpoints);
-            if saves {
-                script.prepare_for_save()?;
-            }
-            self.run_selected(&run, Some(&script))?
-        } else {
-            self.run_selected(&run, None)?
-        };
+        let placed = heap.and_then(|heap| {
+            heap.restore(&run.checkpoint, &run.base_state).inspect_err(|error| {
+                eprintln!("holbuild: warning: could not restore a deps heap from the host store: {error:#}");
+            }).ok().flatten()
+        });
+        let prior = FileStamp::read(&run.checkpoint.path);
+        let status = self.run_proofs(&run, scan.as_ref(), context);
+        if let Some(heap) = heap
+            && let Err(error) = heap.publish(&run.checkpoint, &run.base_state, prior, placed)
+        {
+            eprintln!("holbuild: warning: could not add a deps heap to the host store: {error:#}");
+        }
+        let status = status?;
         if status != 0 {
             return Err(self.failure(&run, scan.as_ref(), status)?.into());
         }
@@ -123,7 +130,7 @@ impl<'a> Theory<'a> {
             io::stdout().write_all(&fs::read(&self.log)?)?;
         }
         self.cancel.check()?;
-        let metadata = self.install(plan, options.proof_timeout(self.node))?;
+        let metadata = self.install(plan, self.budget.step)?;
         drop(fs::remove_file(
             self.log.with_file_name("instrumented-failure.log"),
         ));
@@ -131,43 +138,68 @@ impl<'a> Theory<'a> {
         Ok(metadata)
     }
 
+    fn run_proofs(
+        &self,
+        run: &TheoryRun<'_>,
+        scan: Option<&ProofAnalysis>,
+        context: &str,
+    ) -> Result<i32> {
+        if let Some(scan) = scan {
+            let source = self.node.source;
+            let checkpoints =
+                ProofCheckpoints::new(&self.holbuild_dir, source, context, self.budget.step)?;
+            let staged = fs::read_to_string(
+                run.toolchain
+                    .holdir
+                    .join("src/num/termination/TotalDefn.sig"),
+            )
+            .is_ok_and(|text| text.contains("val complete_definition"));
+            let script = ProofScript::new(
+                &run.source_text,
+                &run.source_name,
+                scan,
+                &checkpoints,
+                staged,
+            );
+            if run.saves {
+                script.prepare_for_save()?;
+            }
+            let status = self.run_selected(run, Some(&script))?;
+            if status == 0 && run.saves {
+                script.clear_failed_prefixes()?;
+            }
+            Ok(status)
+        } else {
+            self.run_selected(run, None)
+        }
+    }
+
     fn run_selected(&self, run: &TheoryRun<'_>, script: Option<&ProofScript<'_>>) -> Result<i32> {
         let resume = run.in_scope && run.options.checkpoints != CheckpointMode::Skip;
-        let deps = (resume && run.checkpoint.usable(&run.base_state))
-            .then_some(run.checkpoint.path.as_path());
         let policy = ScriptPolicy {
             options: run.options,
+            budget: self.budget,
             save: run.saves,
             contexts: run.saves_contexts,
             share: false,
             timeout_marker: &run.timeout_marker,
         };
-        if resume && let Some((path, status)) = self.try_replay(run, script, deps, &policy)? {
-            if status == 0 || !self.checkpoint_load_failed()? {
-                return Ok(status);
-            }
-            let action = if run.options.checkpoints == CheckpointMode::ReadOnly {
-                "not resuming from"
-            } else {
-                "discarding"
-            };
+        if resume {
             if run.saves {
-                for artifact in [
-                    path.clone(),
-                    path.with_added_extension("ok"),
-                    path.with_added_extension("meta"),
-                ] {
-                    match fs::remove_file(artifact) {
-                        Ok(()) => (),
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                        Err(error) => return Err(error.into()),
-                    }
+                remove_incomplete_residue(&run.checkpoint.path)?;
+                if let Some(script) = script {
+                    script.remove_incomplete_residue()?;
                 }
             }
-            eprintln!(
-                "holbuild: warning: {action} checkpoint after failed resume: {}",
-                path.display()
-            );
+            if let Some(status) = self.resume(run, script, &policy)? {
+                return Ok(status);
+            }
+            if run.saves {
+                run.checkpoint.remove_descendants()?;
+                if let Some(script) = script {
+                    script.prepare_for_save()?;
+                }
+            }
         }
         let policy = ScriptPolicy {
             share: run.saves && !run.saves_contexts,
@@ -175,6 +207,63 @@ impl<'a> Theory<'a> {
         };
         self.write_script(script, &policy, &run.source_name, &run.source_text, 0)?;
         self.run_fresh(run)
+    }
+
+    fn resume(
+        &self,
+        run: &TheoryRun<'_>,
+        script: Option<&ProofScript<'_>>,
+        policy: &ScriptPolicy<'_>,
+    ) -> Result<Option<i32>> {
+        let action = if run.saves {
+            "discarding"
+        } else {
+            "not resuming from"
+        };
+        if run.checkpoint.marked() && !run.checkpoint.matches_base(&run.base_state) {
+            let path = &run.checkpoint.path;
+            eprintln!(
+                "holbuild: warning: {action} invalid checkpoint after HOL state load failure: {}",
+                path.display()
+            );
+            if run.saves {
+                remove_checkpoint(path)?;
+                run.checkpoint.remove_descendants()?;
+            }
+        }
+        loop {
+            let deps = run
+                .checkpoint
+                .usable(&run.base_state)
+                .then_some(run.checkpoint.path.as_path());
+            let Some((path, status)) = self.try_replay(run, script, deps, policy)? else {
+                break;
+            };
+            if status == 0 {
+                return Ok(Some(status));
+            }
+            let failed_prefix = path
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == ".failed");
+            let Some(failure) = self.checkpoint_load_failure(failed_prefix)? else {
+                return Ok(Some(status));
+            };
+            if run.saves {
+                remove_checkpoint(&path)?;
+                if !failed_prefix {
+                    run.checkpoint.remove_descendants()?;
+                }
+                if let Some(script) = script {
+                    script.prepare_for_save()?;
+                }
+            }
+            eprintln!("holbuild: warning: {action} {failure}: {}", path.display());
+            if !run.saves {
+                break;
+            }
+        }
+        Ok(None)
     }
 
     fn try_replay(
@@ -186,13 +275,14 @@ impl<'a> Theory<'a> {
     ) -> Result<Option<(PathBuf, i32)>> {
         let source = self.node.source;
         if let Some(script) = script.filter(|_| !run.options.trace_steps) {
-            let context = deps.and_then(|path| script.context_replay(path));
+            let contexts = deps.map_or_else(Vec::new, |path| script.context_replays(path));
+            let context = contexts.last();
             let failed = script
-                .failed_replay(&run.base_state, deps)
+                .failed_replays(&run.base_state, deps, &contexts)
+                .into_iter()
+                .next_back()
                 .filter(|failed| {
-                    context
-                        .as_ref()
-                        .is_none_or(|context| failed.boundary() >= context.boundary)
+                    context.is_none_or(|context| failed.boundary() >= context.boundary)
                 });
             if let Some(failed) = failed {
                 let policy = ScriptPolicy {
@@ -219,8 +309,8 @@ impl<'a> Theory<'a> {
                 )?;
                 let position = script.location_text(&source.path, context.boundary);
                 println!(
-                    "resuming {}\n  from: theorem-context checkpoint after {}\n  continuing at: {position}",
-                    source.logical, context.label
+                    "resuming {}\n  from: {} checkpoint after {}\n  continuing at: {position}",
+                    source.logical, context.kind, context.label
                 );
                 return self.run_replay(run, context.path);
             }
@@ -291,16 +381,12 @@ impl<'a> Theory<'a> {
         self.run(run.toolchain, run.options, &run.base_state, true)
     }
 
-    fn proof_analysis(
-        &self,
-        analysis: &Analysis<'_>,
-        options: &ExecutionOptions,
-    ) -> Result<ProofAnalysis> {
+    fn proof_analysis(&self, analysis: &Analysis<'_>) -> Result<ProofAnalysis> {
         let logical = &self.node.source.logical;
         let mut result = match ProofAnalysis::scan(analysis, &self.node.source.path) {
             Ok(scan) => scan,
             Err(error) => {
-                if let Some(seconds) = options.tactic_timeout {
+                if let Some(seconds) = self.budget.step {
                     bail!(
                         "cannot enforce requested tactic timeout of {}s while building {logical} because theorem instrumentation is unavailable\n{error}",
                         real_text(seconds)
@@ -345,21 +431,33 @@ impl<'a> Theory<'a> {
         write_atomic(&self.stage.join(".hol/holbuild-script.sml"), &text)
     }
 
-    fn checkpoint_load_failed(&self) -> io::Result<bool> {
-        let log = fs::read_to_string(&self.log)?;
-        Ok([
+    fn checkpoint_load_failure(&self, failed_prefix: bool) -> io::Result<Option<&'static str>> {
+        let contents = fs::read(&self.log)?;
+        let log = String::from_utf8_lossy(&contents);
+        let load_failed = [
             "Couldn't load HOL base-state",
             "selected HOL base-state checkpoint is missing",
             "Structure (HolbuildRuntime) has not been declared",
             "Required module missing or changed",
-            "failed-prefix checkpoint cannot rewind",
-            "failed-prefix checkpoint history does not match metadata",
-            "failed-prefix proof path is not present in current proof-ir plan",
-            "invalid proof-ir failed-prefix metadata",
-            "proof-ir dynamic replay mismatch",
         ]
         .iter()
-        .any(|marker| log.contains(marker)))
+        .any(|marker| log.contains(marker));
+        if load_failed {
+            return Ok(Some("invalid checkpoint after HOL state load failure"));
+        }
+        let resume_failed = failed_prefix
+            && (log.is_empty()
+                || [
+                    "failed-prefix checkpoint cannot rewind",
+                    "failed-prefix checkpoint history does not match metadata",
+                    "failed-prefix proof path is not present in current proof-ir plan",
+                    "invalid proof-ir failed-prefix metadata",
+                    "termination checkpoint cannot complete in native scope",
+                    "proof-ir dynamic replay mismatch",
+                ]
+                .iter()
+                .any(|marker| log.contains(marker)));
+        Ok(resume_failed.then_some("failed-prefix checkpoint after failed resume"))
     }
 
     fn run(
@@ -429,7 +527,8 @@ impl<'a> Theory<'a> {
     ) -> Result<diagnostics::Failure> {
         let log = self.log.with_file_name("instrumented-failure.log");
         copy_atomic(&self.log, &log)?;
-        let text = fs::read_to_string(&log)?;
+        let contents = fs::read(&log)?;
+        let text = String::from_utf8_lossy(&contents);
         let timeout = fs::read_to_string(&run.timeout_marker).ok();
         Ok(diagnostics::FailureReport {
             source: self.node.source,

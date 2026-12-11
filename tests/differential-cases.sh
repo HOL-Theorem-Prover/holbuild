@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Compare the action and dependency keys emitted by every theory-bearing
+# invocation in the CLI cases, including invocations that fail after planning.
+set -euo pipefail
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=lib.sh
+source "$root/tests/lib.sh"
+
+if (( $# < 3 )); then
+  echo "usage: tests/differential-cases.sh BASE_HOLBUILD NEW_HOLBUILD HOLDIR [CASE ...]" >&2
+  exit 2
+fi
+base=$(realpath "$1")
+new=$(realpath "$2")
+holdir=$(realpath "$3")
+shift 3
+
+tmp=$(make_temp_dir)
+trap 'cleanup_temp_dir "$tmp"' EXIT
+base_root=$tmp/base-source
+mkdir "$base_root"
+git -C "$root" archive eaf9899285 | tar -xf - -C "$base_root"
+
+# Some cases install or mutate a toolchain. Start with a private copy even
+# when the source toolchain belongs to the machine's shared cache.
+entry=$(dirname "$holdir")
+entry_name=$(basename "$entry")
+[[ -f "$entry/build.ok" ]] || {
+  echo "HOLDIR must be a built holbuild toolchain cache entry" >&2
+  exit 2
+}
+export HOLBUILD_TEST_GLOBAL_CACHE="$tmp/cache"
+mkdir -p "$HOLBUILD_TEST_GLOBAL_CACHE/hol-toolchains"
+cp -a --reflink=auto "$entry" "$HOLBUILD_TEST_GLOBAL_CACHE/hol-toolchains/$entry_name"
+holdir="$HOLBUILD_TEST_GLOBAL_CACHE/hol-toolchains/$entry_name/$(basename "$holdir")"
+
+unset HOLBUILD_CACHE
+for name in $(compgen -e HOLBUILD_REMOTE_) $(compgen -e HOLBUILD_TEST_LIVE_REMOTE_); do
+  unset "$name"
+done
+export HOLBUILD_PLAN_RECORD=check HOLBUILD_CHECKPOINT_EVERY_CONTEXT=1
+export HOLBUILD_CHECK_SALVAGE=1 HOLBUILD_TEST_CGROUP=
+export HOLBUILD_TEST_HOL_REV
+HOLBUILD_TEST_HOL_REV=$(git -C "$holdir" rev-parse HEAD)
+
+wrapper=$tmp/holbuild
+cat > "$wrapper" <<'WRAPPER'
+#!/usr/bin/env bash
+set -euo pipefail
+export HOLBUILD_DUMP_KEYS
+HOLBUILD_DUMP_KEYS=$(mktemp "$HOLBUILD_CASE_KEYS/run.XXXXXX")
+exec "$HOLBUILD_CASE_BINARY" "$@"
+WRAPPER
+chmod +x "$wrapper"
+
+# Cases embed temporary paths in generated theories. Give equivalent
+# fixture directories the same name while running the two sides in turn.
+fixture_env="$tmp/case-env"
+cat > "$fixture_env" <<'ENVIRONMENT'
+mktemp() {
+  if [[ $# == 2 && $1 == -d && $2 == "$TMPDIR/holbuild-test.XXXXXX" ]]; then
+    local index=0
+    until mkdir "$TMPDIR/holbuild-test.$index" 2>/dev/null; do
+      [[ -d "$TMPDIR/holbuild-test.$index" ]] || return 1
+      index=$((index + 1))
+    done
+    printf '%s/holbuild-test.%s\n' "$TMPDIR" "$index"
+  else
+    command mktemp "$@"
+  fi
+}
+ENVIRONMENT
+
+run_case() {
+  local binary=$1 checkout=$2 case_name=$3 mode=$4 output=$5
+  local fixtures="$tmp/fixtures"
+  local runtime="$tmp/runtime"
+  local cache="$tmp/case-cache"
+  rm -rf "$fixtures" "$cache"
+  mkdir -p "$output/keys" "$fixtures"
+  ln -sfn "$checkout" "$runtime"
+  local status=0
+  (
+    export HOLBUILD_ROOT="$runtime" TMPDIR="$fixtures" XDG_CACHE_HOME="$cache" BASH_ENV="$fixture_env"
+    export HOLBUILD_CASE_KEYS="$output/keys" HOLBUILD_CASE_BINARY="$binary"
+    export REAL_HOLBUILD_BIN="$binary"
+    if [[ $mode == portable ]]; then
+      export HOLBUILD_DUMP_KEYS_TOOLCHAIN_KEY=golden-toolchain-v1
+    else
+      unset HOLBUILD_DUMP_KEYS_TOOLCHAIN_KEY
+    fi
+    bash "$runtime/tests/cases/$case_name/test.sh" "$wrapper" "$holdir"
+  ) > "$output/case.log" 2>&1 || status=$?
+  printf '%s\n' "$status" > "$output/status"
+
+  # Preserve the multiset of theory-bearing plans. Cases can launch builds
+  # concurrently, so a sequence numbered by wrapper launch order is unstable.
+  local dump digest label
+  for dump in "$output"/keys/run.*; do
+    [[ -s $dump ]] || continue
+    label=$(awk -F '\t' 'NF == 3 {print $1; exit}' "$dump")
+    [[ -n $label ]] || continue
+    digest=$(sha256sum "$dump")
+    printf '%s\t%s\n' "$label" "${digest%% *}"
+  done | LC_ALL=C sort > "$output/plans"
+}
+
+compare_case() {
+  local name=$1 mode=$2
+  local output="$tmp/results/$name/$mode"
+  run_case "$base" "$base_root" "$name" "$mode" "$output/base"
+  if [[ $name == checkpoint-store-lease && ! -s "$output/base/plans" ]]; then
+    [[ $(cat "$output/base/status") == 0 ]] || return 1
+    printf '%s has no action plans (ported to the Rust lease race test)\n' "$name"
+    return 0
+  fi
+  # The old process case exercised the supervisor directly. Its replacement
+  # also plans a real build, so run that fixture against the base binary too.
+  if [[ $name == process-group-cancellation && ! -s "$output/base/plans" ]]; then
+    [[ $(cat "$output/base/status") == 0 ]] || return 1
+    run_case "$base" "$root" "$name" "$mode" "$output/replacement-base"
+    mv "$output/base" "$output/original-base"
+    mv "$output/replacement-base" "$output/base"
+  fi
+  run_case "$new" "$root" "$name" "$mode" "$output/new"
+  local differences=0
+  if ! diff -u "$output/base/plans" "$output/new/plans"; then
+    differences=1
+  fi
+  for side in base new; do
+    if [[ $(cat "$output/$side/status") != 0 ]]; then
+      printf '%s %s case failed on %s\n' "$name" "$mode" "$side" >&2
+      tail -n 25 "$output/$side/case.log" >&2
+      differences=1
+    fi
+  done
+  if (( differences == 0 )) && [[ -s "$output/base/plans" ]]; then
+    printf 'ok %s %s (%s plans)\n' "$name" "$mode" "$(wc -l < "$output/base/plans")"
+  fi
+  return "$differences"
+}
+
+failed=0
+if (( $# == 0 )); then
+  for test_script in "$base_root"/tests/cases/*/test.sh; do
+    set -- "$@" "$(basename "$(dirname "$test_script")")"
+  done
+fi
+for name in "$@"; do
+  [[ $name != */* && -f "$base_root/tests/cases/$name/test.sh" ]] || {
+    echo "unknown case: $name" >&2
+    exit 2
+  }
+  for mode in portable real; do
+    compare_case "$name" "$mode" || failed=1
+  done
+done
+exit "$failed"

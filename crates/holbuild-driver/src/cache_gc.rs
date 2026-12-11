@@ -1,3 +1,5 @@
+mod checkpoints;
+
 use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -9,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, bail};
 use holbuild_core::RecordLock;
 
+use crate::cache_cli::GcScope;
 use crate::files::{children, write_atomic};
 use crate::fs_cache::{FileCache, blob_refs, read_optional, touch};
 use crate::lock::ProjectLock;
@@ -46,7 +49,7 @@ impl Collection {
         }
     }
 
-    pub(crate) fn cache(&self, root: &Path, toolchains_only: bool) -> Result<()> {
+    pub(crate) fn cache(&self, root: &Path, scope: GcScope) -> Result<()> {
         if !root.exists() {
             println!("cache not found: {}", root.display());
             return Ok(());
@@ -60,7 +63,7 @@ impl Collection {
                 crate::lock::owner_summary(&owner)
             );
         };
-        if toolchains_only {
+        if scope == GcScope::Toolchains {
             let uses = self.toolchains(root)?;
             println!(
                 "cache gc: removed toolchains={} toolchains-busy={}",
@@ -69,6 +72,12 @@ impl Collection {
         } else {
             let counts = self.collect(&FileCache { root }, &mut lock.record)?;
             println!("cache gc: {counts}");
+            if scope != GcScope::Actions {
+                let removed = checkpoints::collect_store(root, self.cutoff)?;
+                if removed > 0 {
+                    eprintln!("checkpoint store gc: removed families={removed}");
+                }
+            }
         }
         Ok(())
     }
@@ -346,7 +355,7 @@ pub(crate) fn automatic(project: &Project, lock: ProjectLock, root: &Path, work:
         return;
     }
     let collection = Collection::new(DEFAULT_DAYS, false);
-    let project_result = collection.automatic_project(project, work);
+    let project_result = collection.automatic_project(project, root, work);
     drop(lock);
     if let Err(error) = project_result.and_then(|()| {
         collection.automatic_cache(root, project.gc.cache_gb.get().saturating_mul(1 << 30))
@@ -363,21 +372,22 @@ impl Collection {
         }
         if let Some(mut lock) = GcLock::acquire(root)? {
             let result = self.collect(&cache, &mut lock.record)?;
-            if result.removed() {
-                eprintln!("holbuild: automatic cache gc: {result}");
+            let removed = checkpoints::collect_store(root, self.cutoff)?;
+            if result.removed() || removed > 0 {
+                eprintln!("holbuild: automatic cache gc: {result} checkpoint-families={removed}");
             }
         }
         Ok(())
     }
 
-    fn automatic_project(&self, project: &Project, work: u64) -> Result<()> {
+    fn automatic_project(&self, project: &Project, root: &Path, work: u64) -> Result<()> {
         let dir = project.holbuild_dir();
         let count = read_optional(&dir.join("gc.state"))?
             .and_then(|text| text.trim().parse::<u64>().ok())
             .unwrap_or_default();
         let count = count.saturating_add(work);
         if count >= project.gc.project_builds.get() {
-            let result = self.clean_project(&dir)?;
+            let result = self.clean_project(&dir, root, project.checkpoint_limit_gb)?;
             if result.removed() {
                 eprintln!("holbuild: automatic project gc: {result}");
             }
@@ -387,25 +397,35 @@ impl Collection {
         Ok(())
     }
 
-    pub(crate) fn project(&self, project: &Project) -> Result<()> {
+    pub(crate) fn project(
+        &self,
+        project: &Project,
+        root: &Path,
+        max_gb: Option<u64>,
+    ) -> Result<()> {
         let dir = project.holbuild_dir();
         let _lock = ProjectLock::acquire(&dir, "gc")?;
-        println!("project clean: {}", self.clean_project(&dir)?);
+        let result =
+            self.clean_project(&dir, root, max_gb.unwrap_or(project.checkpoint_limit_gb))?;
+        println!("project clean: {result}");
         Ok(())
     }
 
-    fn clean_project(&self, dir: &Path) -> Result<ProjectCounts> {
+    fn clean_project(&self, dir: &Path, root: &Path, max_gb: u64) -> Result<ProjectCounts> {
         write_atomic(&dir.join("gc.state"), "0\n")?;
         let stage = self.stale_children("stage", &dir.join("stage"))?;
         let logs = self.stale_children("logs", &dir.join("logs"))?;
         let action_specs = self.stale_children("action-specs", &dir.join("action-specs"))?
             + self.stale_children("action-deps", &dir.join("action-deps"))?;
         let run_specs = self.stale_children("run-specs", &dir.join("run-specs"))?;
+        let checkpoints =
+            checkpoints::collect_project(&dir.join("checkpoints"), root, self.cutoff, max_gb)?;
         Ok(ProjectCounts {
             stage,
             logs,
             action_specs,
             run_specs,
+            checkpoints,
         })
     }
 }
@@ -432,6 +452,7 @@ struct ProjectCounts {
     logs: usize,
     action_specs: usize,
     run_specs: usize,
+    checkpoints: checkpoints::Report,
 }
 
 impl ProjectCounts {
@@ -439,6 +460,7 @@ impl ProjectCounts {
         [self.stage, self.logs, self.action_specs, self.run_specs]
             .into_iter()
             .any(|count| count > 0)
+            || self.checkpoints.changed()
     }
 }
 
@@ -446,8 +468,8 @@ impl std::fmt::Display for ProjectCounts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "removed stage={} logs={} action_specs={} run_specs={}",
-            self.stage, self.logs, self.action_specs, self.run_specs
+            "removed stage={} logs={} action_specs={} run_specs={} {}",
+            self.stage, self.logs, self.action_specs, self.run_specs, self.checkpoints
         )
     }
 }

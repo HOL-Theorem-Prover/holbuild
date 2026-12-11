@@ -156,7 +156,7 @@ impl Selection<'_> {
     }
 
     /// A root is a logical name or a package-relative path, `.sml` optional.
-    fn root_name(&self, root: &str) -> Result<String> {
+    pub(crate) fn root_name(&self, root: &str) -> Result<String> {
         let exact = project::under(self.package_root, root);
         let mut sml = exact.clone().into_os_string();
         sml.push(".sml");

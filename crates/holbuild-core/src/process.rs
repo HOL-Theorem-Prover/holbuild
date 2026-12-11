@@ -167,6 +167,9 @@ fn supervisor_args(spec: &ChildSpec) -> Vec<OsString> {
     if let ChildOutput::File(log) = &spec.output {
         args.extend(["--log".into(), log.clone().into()]);
     }
+    if matches!(spec.output, ChildOutput::Capture) {
+        args.push("--capture".into());
+    }
     if let Some(score) = spec.oom_score {
         args.extend(["--oom-score".into(), score.to_string().into()]);
     }
@@ -195,6 +198,7 @@ pub fn run_supervisor_if_requested() {
 struct SupervisorRequest {
     dir: PathBuf,
     log: Option<PathBuf>,
+    capture: bool,
     oom_score: Option<OsString>,
     lease: Option<PathBuf>,
     program: OsString,
@@ -204,10 +208,15 @@ struct SupervisorRequest {
 impl SupervisorRequest {
     fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Self> {
         let (mut dir, mut log, mut oom_score, mut lease) = (None, None, None, None);
+        let mut capture = false;
         loop {
             let flag = args.next().ok_or_else(|| invalid("missing --"))?;
             if flag == "--" {
                 break;
+            }
+            if flag == "--capture" {
+                capture = true;
+                continue;
             }
             let value = args.next().ok_or_else(|| invalid("flag without a value"))?;
             match flag.to_str() {
@@ -221,6 +230,7 @@ impl SupervisorRequest {
         Ok(Self {
             dir: dir.ok_or_else(|| invalid("missing --dir"))?,
             log,
+            capture,
             oom_score,
             lease,
             program: args.next().ok_or_else(|| invalid("missing program"))?,
@@ -240,7 +250,16 @@ impl SupervisorRequest {
             watcher.cancel();
         });
         let _lease = self.lease.as_deref().map(lock_exclusive).transpose()?;
-        let child = supervision.start(self.command()?)?;
+        let mut child = supervision.start(self.command()?)?;
+        // A descendant can keep stdout open after its leader exits. Keep
+        // the leader unreaped and its group cancellable until that pipe ends.
+        if let Some(mut output) = child.stdout.take()
+            && let Err(error) = io::copy(&mut output, &mut io::stdout().lock())
+        {
+            supervision.cancel();
+            supervision.finish(child)?;
+            return Err(error);
+        }
         supervision.finish(child)
     }
 
@@ -253,6 +272,8 @@ impl SupervisorRequest {
         if let Some(log) = &self.log {
             let file = File::create(log)?;
             command.stdout(file.try_clone()?).stderr(file);
+        } else if self.capture {
+            command.stdout(Stdio::piped()).stdin(Stdio::null());
         }
         Ok(command)
     }
@@ -286,7 +307,7 @@ impl Supervision {
         let Some(group) = state.group else {
             std::process::exit(SETUP_FAILED)
         };
-        if state.reaped {
+        if state.reaped || state.killing {
             return;
         }
         state.killing = true;

@@ -7,7 +7,6 @@ use crate::cache_gc::DEFAULT_DAYS;
 
 pub(crate) struct BuildCache {
     pub(crate) disabled: bool,
-    pub(crate) force: bool,
     pub(crate) allow_timeout_discrepancy: bool,
     pub(crate) prefetch: Option<usize>,
 }
@@ -26,7 +25,6 @@ impl BuildCache {
             .transpose()?;
         Ok(Self {
             disabled: matches.get_flag("no-cache"),
-            force: matches.get_flag("force"),
             allow_timeout_discrepancy: matches.get_flag("allow-cache-timeout-discrepancy"),
             prefetch,
         })
@@ -54,6 +52,7 @@ pub(crate) struct Gc {
     pub(crate) days: u64,
     pub(crate) scope: GcScope,
     pub(crate) quiet: bool,
+    pub(crate) max_checkpoints_gb: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,6 +61,7 @@ pub(crate) enum GcScope {
     Project,
     Cache,
     Toolchains,
+    Actions,
 }
 
 pub(crate) fn options(command: Command) -> Command {
@@ -103,12 +103,14 @@ pub(crate) fn options(command: Command) -> Command {
                 .value_parser(value_parser!(PathBuf)),
         )
         .args([
+            Arg::new("max-checkpoints-gb")
+                .long("max-checkpoints-gb")
+                .allow_negative_numbers(true)
+                .value_name("GB"),
             flag("clean-only"),
             flag("cache-only"),
             flag("toolchains-only"),
             flag("quiet").short('q'),
-            flag("no-cache"),
-            flag("force"),
             flag("verify-cache"),
             flag("allow-cache-timeout-discrepancy"),
             Arg::new("prefetch-concurrency")
@@ -139,7 +141,7 @@ pub(crate) fn command(
                 None => bail!("cache command requires subcommand: gc"),
             }
             arguments.remove(1);
-            CommandKind::Gc(gc(matches, Some(GcScope::Cache))?)
+            CommandKind::Gc(gc(matches, Some(GcScope::Actions))?)
         }
         Some("import") => {
             if arguments.len() != 2 {
@@ -170,10 +172,21 @@ fn gc(matches: &ArgMatches, initial: Option<GcScope>) -> Result<Gc> {
             previous = flag;
         }
     }
+    let max_checkpoints_gb = matches
+        .get_one::<String>("max-checkpoints-gb")
+        .map(|value| {
+            let gb = value
+                .parse::<i64>()
+                .map_err(|_| anyhow::anyhow!("--max-checkpoints-gb requires an integer"))?;
+            u64::try_from(gb)
+                .map_err(|_| anyhow::anyhow!("--max-checkpoints-gb must be non-negative"))
+        })
+        .transpose()?;
     Ok(Gc {
         days: matches.get_one("days").copied().unwrap_or(DEFAULT_DAYS),
         scope: scope.unwrap_or(GcScope::All),
         quiet: matches.get_flag("quiet"),
+        max_checkpoints_gb,
     })
 }
 
