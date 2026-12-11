@@ -35,7 +35,7 @@ val ([old_owner, old_orphan], [rebuilding]) =
   List.partition (fn family => #mtime family = old) families;
 
 val _ = write_action "rebuild" ("blob sig shared\nblob dat orphan\n" ^ transfer_ref);
-val HolbuildCacheBackend.Published = HolbuildFSCacheBackend.consume_verified_blob (Cache.filesystem_cache cache)
+val HolbuildCacheBackend.AlreadyPresent = HolbuildFSCacheBackend.consume_verified_blob (Cache.filesystem_cache cache)
   {hash = transfer_hash, src = staged_transfer};
 val _ = List.app (fn blob => FS.setTime (blob, SOME scan_tick)) [shared, orphan];
 val _ = if HolbuildFileUtil.path_exists rebuild_lock then () else raise Fail "publisher left no lock to reclaim";

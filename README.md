@@ -1442,6 +1442,13 @@ $HOLBUILD_CACHE/git/checkouts/        # read-only dependency source checkouts
 $HOLBUILD_CACHE/analysis/             # sources' dependency analyses
 ```
 
+Restored theory data (`.dat`), signatures (`.sig`), and proof traces
+(`.tr.gz`) are hard-linked to verified, read-only cache blobs when the
+filesystem permits it. Set `HOLBUILD_NO_BLOB_HARDLINKS=1` to copy those
+files on restore. Use a separate cache for builds outside your trust
+boundary, since a process running as you can change the shared inode's
+permissions.
+
 Planning analyses each source for its dependencies (its `load`s, `use`s,
 Holdep mentions and declared extra inputs and outputs) and keeps the result in
 `.holbuild/obj` and in the cache's `analysis/` directory. An entry there is
@@ -3039,8 +3046,8 @@ sizes, and `exec-action-share-heaps` checks that restored states are linked
 from the checkpoint store. The large-cache checks run in `verified-module-record`
 and `gc`. The `deps-heap-modules` case also checks large-cache behavior when
 `HOLBUILD_TEST_REQUIRE_THEORY_MODULES=1`.
-The `bounded-writes` case skips without OpenSSL 3's `libcrypto`, which holbuild
-uses to copy cached blobs instead of linking them.
+The `bounded-writes` case needs OpenSSL 3's `libcrypto` to exercise the
+in-memory copy path for its test blob.
 
 The runner sets `HOLBUILD_PLAN_RECORD=check` unless it is already set, so
 every build in the suite that plans from a plan record is also checked

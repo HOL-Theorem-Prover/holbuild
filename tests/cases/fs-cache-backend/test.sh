@@ -8,8 +8,15 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-cleanup() { rm -rf "$tmpdir"; }
+xdev=
+cleanup() {
+  rm -rf "$tmpdir"
+  if [[ -n "$xdev" ]]; then rm -rf "$xdev"; fi
+}
 trap cleanup EXIT
+if [[ -d /dev/shm && -w /dev/shm && "$(stat -c %d /dev/shm)" != "$(stat -c %d "$tmpdir")" ]]; then
+  xdev=$(mktemp -d /dev/shm/holbuild-test.XXXXXX)
+fi
 
 cat > "$tmpdir/fs-cache-backend-test.sml" <<'SML'
 val root =
@@ -30,6 +37,9 @@ fun join (a, b) = OS.Path.concat (a, b)
 fun write_text path text =
   let val out = TextIO.openOut path
   in TextIO.output (out, text); TextIO.closeOut out end
+fun replace_text path text = (OS.FileSys.remove path; write_text path text)
+fun inode path = Posix.FileSys.ST.ino (Posix.FileSys.stat path)
+fun mode path = Posix.FileSys.S.toWord (Posix.FileSys.ST.mode (Posix.FileSys.stat path))
 
 val _ = (let
 val cache = HolbuildFSCacheBackend.filesystem (join (tmp, "cache"));
@@ -43,6 +53,9 @@ val _ =
     | result => fail "could not seed filesystem cache";
 
 val blob = HolbuildFSCacheBackend.blob_path cache hash;
+val _ = assert "published blob mode is not 0444" (mode blob = 0wx124);
+val published_inode = inode blob;
+val _ = Posix.FileSys.chmod (blob, Posix.FileSys.S.fromWord 0wx1A4);
 val old = Time.fromSeconds 10000000;
 val _ = OS.FileSys.setTime (blob, SOME old);
 val reused = HolbuildFSCacheBackend.publish_blob cache {hash = hash, src = source};
@@ -54,6 +67,14 @@ val refused =
   ((HolbuildFSCacheBackend.write_action cache {key = probe_key, text = "blob sig missing\n"}; false)
    handle HolbuildFSCacheBackend.Error _ => true);
 val _ = assert "filesystem publication did not refresh a reused blob" refreshed;
+val _ = assert "publishing did not retain and protect the legacy resident"
+  (inode blob = published_inode andalso mode blob = 0wx124);
+val staged = join (tmp, "staged");
+val _ = write_text staged "valid cache blob\n";
+val _ = assert "consuming did not retain the valid resident"
+  (HolbuildFSCacheBackend.consume_verified_blob cache {hash = hash, src = staged} =
+   HolbuildCacheBackend.AlreadyPresent andalso inode blob = published_inode andalso
+   not (OS.FileSys.access (staged, [])));
 val _ = assert "action referencing a missing blob replaced the resident manifest"
   (refused andalso HolbuildFSCacheBackend.get_action cache probe_key = SOME "resident\n");
 
@@ -74,7 +95,8 @@ val _ = assert "manifests stayed unsettled after a mutation" (HolbuildFSCacheBac
 
 (* A fetch result is trusted by generic cache transfer callers, so a corrupt
    content-addressed source must not be reported as Hit. *)
-val _ = write_text (HolbuildFSCacheBackend.blob_path cache hash) "corrupt\n";
+val _ = replace_text blob "corrupt\n";
+val corrupt_inode = inode blob;
 val corrupt_dst = join (tmp, "corrupt-dst");
 val _ =
   case HolbuildFSCacheBackend.fetch_blob cache {hash = hash, dst = corrupt_dst} of
@@ -86,12 +108,30 @@ val _ =
   case HolbuildFSCacheBackend.publish_blob cache {hash = hash, src = source} of
       HolbuildCacheBackend.Published => ()
     | result => fail "could not repair filesystem cache";
+val _ = assert "repair did not install a read-only replacement inode"
+  (inode blob <> corrupt_inode andalso mode blob = 0wx124);
 val dst = join (tmp, "dst");
 val _ =
   case HolbuildFSCacheBackend.fetch_blob cache {hash = hash, dst = dst} of
       HolbuildCacheBackend.Hit => ()
     | _ => fail "valid cache blob was not fetched";
 val _ = assert "materialized blob hash mismatch" (HolbuildHash.file_sha256 dst = hash);
+val _ = assert "generic fetch shared the cache inode" (inode dst <> inode blob);
+val _ = Posix.FileSys.chmod (blob, Posix.FileSys.S.fromWord 0wx1A4);
+val _ = assert "restore did not upgrade and link a legacy blob"
+  (HolbuildFSCacheBackend.restore_blob cache {hash = hash, dst = dst} =
+   HolbuildCacheBackend.Hit andalso inode dst = inode blob andalso mode dst = 0wx124);
+val _ =
+  case OS.Process.getEnv "FS_CACHE_BACKEND_TEST_XDEV" of
+      SOME dir =>
+        let val dst = join (dir, "dst")
+        in
+          assert "cross-filesystem restore did not copy verified bytes"
+            (HolbuildFSCacheBackend.restore_blob cache {hash = hash, dst = dst} =
+             HolbuildCacheBackend.Hit andalso HolbuildHash.file_sha256 dst = hash);
+          print "cross-filesystem restore copied verified bytes\n"
+        end
+    | NONE => ();
 
 (* Hydrating a new action can reuse blobs already held for another action. *)
 val source_cache = HolbuildFSCacheBackend.filesystem (join (tmp, "source-cache"));
@@ -113,13 +153,14 @@ fun transfer () = HolbuildCacheTransfer.copy_blob transfer_source
   (HolbuildFSCacheBackend.blobs_dir cache) hash (0, 0);
 val _ = assert "resident blob was not reused" (transfer () = (0, 1));
 val _ = assert "resident blob was downloaded again" (!fetches = 0);
-val _ = write_text (HolbuildFSCacheBackend.blob_path cache hash) "corrupt\n";
+val _ = replace_text blob "corrupt\n";
 val _ = assert "corrupt resident blob was not replaced" (transfer () = (1, 0));
 val _ = assert "repair did not fetch exactly once" (!fetches = 1);
 val _ = assert "repair left corrupt bytes" (HolbuildFSCacheBackend.verify_blob cache hash);
 val _ = assert "verified temporary blob was copied again"
   (!transferred_inode = SOME (Posix.FileSys.ST.ino
     (Posix.FileSys.stat (HolbuildFSCacheBackend.blob_path cache hash))));
+val _ = assert "consumed blob mode is not 0444" (mode blob = 0wx124);
 
 (* A missing last blob in a chunk must not discard intact neighbours, and
    a present blob with corrupt bytes must still be classified as a miss. *)
@@ -146,7 +187,7 @@ val _ = case HolbuildFSCacheBackend.publish_blob cache {hash = hash, src = sourc
     HolbuildCacheBackend.Conflict _ => ()
   | _ => fail "ordinary publication accepted an unverified source";
 val _ = OS.FileSys.remove (HolbuildFSCacheBackend.blob_path cache hash);
-val _ = write_text (HolbuildFSCacheBackend.blob_path source_cache hash) "corrupt source\n";
+val _ = replace_text (HolbuildFSCacheBackend.blob_path source_cache hash) "corrupt source\n";
 val _ = assert "corrupt transfer source was accepted"
   ((transfer (); false) handle HolbuildCacheTransfer.Error _ => true);
 val _ = assert "failed transfer published a blob" (not (HolbuildFSCacheBackend.has_blob cache hash));
@@ -272,12 +313,17 @@ exec "$real_cp" "\$@"
 CP
 chmod +x "$tmpdir/bin/cp"
 
+if [[ -n "$xdev" ]]; then export FS_CACHE_BACKEND_TEST_XDEV="$xdev"; fi
 PATH="$tmpdir/bin:$PATH" FS_CACHE_BACKEND_TEST_TMP="$tmpdir" "${HOLBUILD_POLY:-poly}" < "$tmpdir/fs-cache-backend-test.sml" > "$tmpdir/fs-cache-backend-test.log" 2>&1 || {
   cat "$tmpdir/fs-cache-backend-test.log" >&2
   exit 1
 }
 
 grep -q "filesystem cache backend tests passed" "$tmpdir/fs-cache-backend-test.log"
+if [[ -n "$xdev" ]]; then
+  require_grep "cross-filesystem restore copied verified bytes" "$tmpdir/fs-cache-backend-test.log"
+  unset FS_CACHE_BACKEND_TEST_XDEV
+fi
 
 # The same missing/corrupt chunk must work when neither libcrypto nor
 # external hashing is available.

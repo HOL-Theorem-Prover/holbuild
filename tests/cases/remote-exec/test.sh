@@ -374,7 +374,8 @@ require_no_grep "BTheory restored" "$tmpdir/settled.log"
 # restore replaces ATheory's data, and BTheory isn't taken as checked.
 cp "$project/.holbuild/obj/src/ATheory.dat" "$tmpdir/ATheory.dat"
 rm "$project/.holbuild/dep/rx/src/AScript.sml.key"
-printf '\n' >> "$project/.holbuild/obj/src/ATheory.dat"
+rm "$project/.holbuild/obj/src/ATheory.dat"
+{ cat "$tmpdir/ATheory.dat"; printf '\n'; } > "$project/.holbuild/obj/src/ATheory.dat"
 write_action_theorem "$project" C bool c_thm 'simp[] (* two *)'
 HOLBUILD_CACHE_TRACE=1 run settled-ancestor 0 build --remote-exec "$coordinator" BTheory CTheory
 require_grep "up to date during the batch: 0 of 2 nodes outside it" "$tmpdir/settled-ancestor.log"
@@ -845,7 +846,7 @@ key_a=$(awk -F= '/^input_key=/ { print $2; exit }' "$project/.holbuild/dep/rx/sr
 ac_a=$(exec_action_cache_key "$key_a")
 dat_a=$(awk '$1 == "blob" && $2 == "dat" { print $3 }' "$HOLBUILD_CACHE/actions/$key_a/manifest")
 sig_a=$(awk '$1 == "blob" && $2 == "sig" { print $3 }' "$HOLBUILD_CACHE/actions/$key_a/manifest")
-rm "$remote_root/ac/$ac_a" "$HOLBUILD_CACHE/blobs/$dat_a"
+rm "$remote_root/ac/$ac_a" "$HOLBUILD_CACHE/blobs/$dat_a" "$HOLBUILD_CACHE/blobs/$sig_a"
 printf 'corrupt local signature\n' > "$HOLBUILD_CACHE/blobs/$sig_a"
 rm -r "$project/.holbuild" "$HOLBUILD_CACHE/remote-ledger"
 run local-cache-integrity 0 build --remote-exec "$coordinator" --remote-only BTheory
