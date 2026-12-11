@@ -35,26 +35,26 @@ fun reject_json command =
     raise Error ("--json does not support " ^ command ^ " yet")
   else ()
 
-fun dispatch identity_context tc jobs args =
+fun dispatch identity_context toolchain jobs args =
   case args of
-      [] => Build.run ("build" :: identity_context) tc jobs []
-    | "execution-plan" :: rest => (reject_json "execution-plan"; HolbuildCliExecutionPlan.run Project.load tc rest)
-    | "check" :: rest => (reject_json "check"; HolbuildCliCheck.run tc jobs rest)
-    | "build" :: rest => Build.run ("build" :: identity_context) tc jobs rest
-    | "clean" :: rest => (reject_json "clean"; HolbuildCliArtifact.clean rest)
-    | "heap" :: rest => (reject_json "heap"; HolbuildCliArtifact.build_image tc jobs "heap" rest)
-    | "executable" :: rest => (reject_json "executable"; HolbuildCliArtifact.build_image tc jobs "executable" rest)
-    | "run" :: rest => (reject_json "run"; HolbuildCliSession.run tc jobs rest)
-    | "repl" :: rest => (reject_json "repl"; HolbuildCliSession.repl tc jobs rest)
+      [] => Build.run ("build" :: identity_context) toolchain jobs []
+    | "execution-plan" :: rest => (reject_json "execution-plan"; HolbuildCliExecutionPlan.run Project.load (toolchain ()) rest)
+    | "check" :: rest => (reject_json "check"; HolbuildCliCheck.run (toolchain ()) jobs rest)
+    | "build" :: rest => Build.run ("build" :: identity_context) toolchain jobs rest
+    | "clean" :: rest => (ignore (toolchain ()); reject_json "clean"; HolbuildCliArtifact.clean rest)
+    | "heap" :: rest => (reject_json "heap"; HolbuildCliArtifact.build_image (toolchain ()) jobs "heap" rest)
+    | "executable" :: rest => (reject_json "executable"; HolbuildCliArtifact.build_image (toolchain ()) jobs "executable" rest)
+    | "run" :: rest => (reject_json "run"; HolbuildCliSession.run (toolchain ()) jobs rest)
+    | "repl" :: rest => (reject_json "repl"; HolbuildCliSession.repl (toolchain ()) jobs rest)
     | "export" :: rest =>
-        (reject_json "export"; HolbuildCliArchive.export ("export" :: identity_context) tc jobs rest)
-    | "action-spec" :: rest => (reject_json "action-spec"; Build.action_spec_command tc jobs rest)
-    | "run-action" :: rest => (reject_json "run-action"; Build.run_action_command tc jobs rest)
+        (reject_json "export"; HolbuildCliArchive.export ("export" :: identity_context) (toolchain ()) jobs rest)
+    | "action-spec" :: rest => (reject_json "action-spec"; Build.action_spec_command (toolchain ()) jobs rest)
+    | "run-action" :: rest => (reject_json "run-action"; Build.run_action_command (toolchain ()) jobs rest)
     | cmd :: _ =>
         if List.exists (fn name => name = cmd) command_names then raise Error ("unknown command: " ^ cmd)
         else
           (* A first word that is no target may be a mistyped command. *)
-          Build.run ("build" :: identity_context) tc jobs args
+          Build.run ("build" :: identity_context) toolchain jobs args
           handle HolbuildBuildPlan.UnknownTarget (target, candidates) =>
             raise HolbuildBuildPlan.UnknownTarget
                     (target, if target = cmd then command_names @ candidates else candidates)
@@ -91,7 +91,7 @@ fun dispatch_with_options identity_context
                  "build" :: rest => BuildOptions.check_before_toolchain rest
                | _ => ()
          in
-           dispatch identity_context (Project.toolchain_for_command holdir maxheap jobs args) jobs args
+           dispatch identity_context (fn () => Project.toolchain_for_command holdir maxheap jobs args) jobs args
          end))
 
 fun is_broken_pipe (IO.Io {cause = OS.SysErr (msg, _), ...}) = msg = "Broken pipe"
@@ -119,9 +119,6 @@ fun main raw_args =
         fleet workers, whose cache their cap sweep bounds, keep no journal. *)
      val _ = OS.Process.atExit HolbuildFSCacheBackend.flush_growth
      val _ = HolbuildStatus.set_json_mode (List.exists (fn s => s = "--json") raw_args)
-     val _ = if List.exists (fn s => s = "--probes-may-follow") raw_args
-             then (HolbuildResubmit.track_executable (); HolbuildHolSharedCache.track_poly_selection ();
-                   HolbuildManifestUtil.track_checkout_reads ()) else ()
      val runtime_options = Options.runtime_options raw_args
      val _ =
        if HolbuildHelp.handle_global raw_args then

@@ -1172,8 +1172,8 @@ rm -f "$record_dir"/*
 # unchanged. Keep this install private to the test.
 rm -f "$record_dir"/*
 (
-  poly=$(command -v "${HOLBUILD_POLY:-poly}")
-  read -r soname library < <(ldd "$poly" | awk '$1 ~ /^libpolyml[.]so[.]/ && $2 == "=>" {print $1, $3}')
+  library=$(awk -F '\001' '/^C/ { print $9 }' "$tmpdir/marked-original")
+  soname=${library##*/}
   mkdir "$tmpdir/selected-lib" "$tmpdir/earlier-lib"
   cp "$library" "$tmpdir/selected-lib/$soname"
   export LD_LIBRARY_PATH="$tmpdir/earlier-lib:$tmpdir/selected-lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
