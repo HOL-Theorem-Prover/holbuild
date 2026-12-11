@@ -524,13 +524,17 @@ class HostTracker:
         }
         if not blocked:
             return 0
-        busy = {(lease.host, lease.worker) for lease in self._room_leases(now) if lease.kind != "check"} | claiming
+        leased = {
+            (lease.host, lease.worker) for lease in self._room_leases(now)
+            if lease.kind != "check" and lease.host in blocked
+        }
         # A stopped worker and its replacement cannot both span the same instant.
         boundary = now - MEMORY_WINDOW
         return sum(
             1 for host in blocked for worker, sighting in self.ordinary_workers(host)
             if sighting.tiers and "high" not in sighting.tiers
-            and sighting.first_seen <= boundary < sighting.at and (host, worker) not in busy
+            and sighting.first_seen <= boundary < sighting.at
+            and (host, worker) not in leased and (host, worker) not in claiming
         )
 
     def memory_short(self, host_id: str, clock: Callable[[], datetime]) -> bool:
