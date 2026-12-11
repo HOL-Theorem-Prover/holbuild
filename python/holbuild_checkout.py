@@ -383,16 +383,15 @@ def validate_checkout(
         executable = (cwd / executable).resolve(strict=True)
         script = (cwd / script).resolve(strict=True)
         directory = cwd / artifact_root / ".holbuild" / "resubmit"
-        records = sorted(
-            (
-                path
-                for path in directory.iterdir()
-                if not path.name.startswith(".") and path.suffix != ".tmp"
-            ),
-            key=lambda path: path.stat().st_mtime_ns,
-            reverse=True,
-        )
-        for path in records:
+        records: dict[Path, int] = {}
+        for path in directory.iterdir():
+            if path.name.startswith(".") or path.suffix == ".tmp":
+                continue
+            try:
+                records[path] = path.stat().st_mtime_ns
+            except OSError:
+                continue
+        for path in sorted(records, key=records.__getitem__, reverse=True):
             try:
                 record = _Record.load(path)
             except (OSError, KeyError, ValueError):
