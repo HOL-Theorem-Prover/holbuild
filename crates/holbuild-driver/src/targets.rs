@@ -2,7 +2,7 @@
 //! package's roots, else every source of the package.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
 
@@ -113,7 +113,9 @@ impl Selection<'_> {
     /// A root is a logical name or a package-relative path, `.sml` optional.
     fn root_name(&self, root: &str) -> Result<String> {
         let exact = project::under(&self.package.root, root);
-        let relative: Vec<_> = [exact.clone(), exact.with_extension("sml")]
+        let mut sml = exact.clone().into_os_string();
+        sml.push(".sml");
+        let relative: Vec<_> = [exact, PathBuf::from(sml)]
             .into_iter()
             .filter_map(|path| {
                 path.strip_prefix(&self.package.root)

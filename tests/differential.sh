@@ -2,7 +2,8 @@
 # Runs the same builds with two holbuild binaries, each with its own cold
 # cache, and compares exit status, stdout, stderr, key dumps (portable and
 # real toolchain key) and what each writes under .holbuild. A case passes
-# when both match, or when NEW refuses it as not supported by this build yet.
+# when both match, or, for a case marked REFUSABLE=1, when NEW refuses it as
+# not supported by this build yet; once NEW supports it, drop the mark.
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -60,7 +61,7 @@ run() {
 verdict() { # NAME BASE-OUT NEW-OUT
   if diff -r -u "$2" "$3" > "$TMP/$1.diff"; then
     echo "ok          $1"
-  elif [[ $(cat "$3/status") != exit=0 ]] && grep -q "$UNSUPPORTED" "$3/stderr"; then
+  elif [[ ${REFUSABLE:-} == 1 && $(cat "$3/status") != exit=0 ]] && grep -q "$UNSUPPORTED" "$3/stderr"; then
     echo "refused     $1: $(tail -n 1 "$3/stderr")"
     refused=$((refused + 1))
   else
@@ -122,6 +123,12 @@ module src/Z.sml Z
 compare roots
 compare roots-from-subdir src
 
+project root-with-a-dot '[build]
+members = ["src"]
+roots = ["src/Mod.v2"]'
+module src/Mod.sml Mod
+compare root-with-a-dot
+
 project missing-member '[build]
 members = ["src", "nosuch"]'
 module src/A.sml A
@@ -172,8 +179,8 @@ compare unknown-theory-mention
 project signature
 printf 'signature Foo = sig val x : int end\n' > "$P/src/Foo.sig"
 module src/Foo.sml Foo
-compare signature-by-path . src/Foo.sml
-compare signature-by-name . Foo
+REFUSABLE=1 compare signature-by-path . src/Foo.sml
+REFUSABLE=1 compare signature-by-name . Foo
 
 project command-word
 module src/A.sml A
