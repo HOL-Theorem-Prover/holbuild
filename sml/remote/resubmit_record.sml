@@ -304,10 +304,11 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
     fun file read path =
       let
         val before_hash = stamp path
-        val (hash, value) = read path
+        val (opened, hash, value) = read path
         val after_hash = stamp path
       in
         if HolbuildStatCache.same_ident (before_hash, after_hash) andalso
+           HolbuildStatCache.same_ident (before_hash, HolbuildStatCache.ident_of_stat opened) andalso
            (path <> executable orelse HolbuildStatCache.same_ident (before_hash, startup_stamp)) andalso
            (path <> poly orelse HolbuildStatCache.same_ident (before_hash, poly_stamp)) andalso
            (case Binarymap.peek (read_manifests, path) of SOME expected => expected = SOME hash | NONE => true)
@@ -315,10 +316,12 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
         else changed path
       end
     val (semantic_file, semantic_key) = file (fn path =>
-      let val text = File.read_regular_text path
-      in (HolbuildHash.string_sha256 text, HolbuildHolSharedCache.parse_theory_toolchain_key path text) end)
+      let val (input, opened) = File.open_regular path
+          val text = File.read_text_and_close input
+      in (opened, HolbuildHash.string_sha256 text, HolbuildHolSharedCache.parse_theory_toolchain_key path text) end)
       theory_toolchain
-    val files = semantic_file :: map (#1 o file (fn path => (File.hash_regular path, ())))
+    val files = semantic_file :: map (#1 o file (fn path =>
+      let val (opened, hash) = File.hash_regular_with_stat path in (opened, hash, ()) end))
                                 (List.filter (fn path => path <> theory_toolchain) paths)
     fun digest path =
       case List.find (fn entry => #path entry = path) files of
@@ -565,7 +568,15 @@ fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
     val {path = script, cache_path, deps} = #script record
     val recorded_hash = Option.map #hash (List.find (fn {path, ...} => path = script) (#files record))
     val marked = Option.isSome (#checkout record)
-    val hash_file = if marked then File.hash_regular else HolbuildHash.file_sha256
+    fun hash_at path expected =
+      if marked then
+        let val (opened, digest) = File.hash_regular_with_stat path
+        in if same_stamp (expected, HolbuildStatCache.ident_of_stat opened) then digest
+           else decline ("file changed while opening: " ^ path) end
+      else HolbuildHash.file_sha256 path
+      handle Thread.Interrupt => raise Thread.Interrupt
+           | e as Decline _ => raise e
+           | _ => decline ("cannot read " ^ path)
     fun file_stamp path =
       if not marked then PR.stamp path
       else
@@ -577,8 +588,9 @@ fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
     fun action () =
       let
         val at = ref (Time.now ())
-        val size = case file_stamp script of SOME {size, ...} => size | NONE => decline ("cannot stat " ^ script)
-        val hash = hash_file script handle _ => decline ("cannot read " ^ script)
+        val stamp = case file_stamp script of SOME st => st | NONE => decline ("cannot stat " ^ script)
+        val hash = hash_at script stamp
+        val size = #size stamp
         val _ =
           if SOME hash = recorded_hash then ()
           else
@@ -591,8 +603,9 @@ fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
         val action_text = BP.action_text_of (#action record) hash
         val input_key = HolbuildToolchain.hash_text action_text
         fun scratch_digest path =
-          (if marked then ignore (file_stamp path) else ();
-           (path, hash_file path handle _ => decline ("cannot read " ^ path)))
+          (path, (if marked then
+                    case file_stamp path of SOME st => hash_at path st | NONE => decline ("cannot stat " ^ path)
+                  else hash_at path stamp))
         val scratch = map scratch_digest (#scratch record)
         val scratch_hashes = map #2 scratch
         fun assemble parts =
@@ -662,7 +675,7 @@ fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
                    NONE => decline ("file vanished: " ^ path)
                  | SOME st =>
                      if not racy andalso same_stamp (st, recorded) then held
-                     else if (hash_file path handle _ => decline ("cannot read " ^ path)) = hash andalso
+                     else if hash_at path st = hash andalso
                              (case file_stamp path of SOME after_hash => same_stamp (st, after_hash) | NONE => false)
                      then false
                      else decline ("file changed: " ^ path)
