@@ -29,7 +29,8 @@ val _ = FS.setTime (staged_transfer, SOME old);
 val _ = FS.mkDir rebuild;
 val _ = FS.setTime (rebuild, SOME later);
 val _ = FS.setTime (blobs_dir, SOME old);
-val (families, []) = HolbuildBuildExecWorkerCache.local_cache_families cache (Time.now ());
+val {entries, old_orphans, young_orphans = []} = HolbuildBuildExecWorkerCache.local_cache_families cache (Time.now ());
+val families = old_orphans @ entries;
 val scan_tick = FS.modTime blobs_dir;
 val ([old_owner, old_orphan], [rebuilding]) =
   List.partition (fn family => #mtime family = old) families;
@@ -65,7 +66,7 @@ val HolbuildCacheBackend.AlreadyPresent = publish ();
 (* The publisher accepted this blob before a later inventory started. *)
 val _ = FS.setTime (Cache.blob_path cache hash, SOME old);
 val _ = FS.setTime (Cache.action_manifest cache "prior", SOME old);
-val (families, _) = HolbuildBuildExecWorkerCache.local_cache_families cache (Time.now ());
+val {entries = families, ...} = HolbuildBuildExecWorkerCache.local_cache_families cache (Time.now ());
 val [prior] = List.filter (fn family => #mtime family = old) families;
 val SOME _ = #evict prior ();
 val _ = if Cache.has_blob cache hash then raise Fail "cap did not evict the reused blob" else ();
@@ -78,7 +79,7 @@ val _ = if Cache.verify_blob cache hash andalso Cache.get_action cache "next" = 
 val next_manifest = Cache.action_manifest cache "next";
 val tick = FS.modTime next_manifest;
 val scan_start = Time.+ (tick, Time.fromMilliseconds 500);
-val (families, _) = HolbuildBuildExecWorkerCache.local_cache_families cache scan_start;
+val {entries = families, ...} = HolbuildBuildExecWorkerCache.local_cache_families cache scan_start;
 val [racy] = List.filter (fn family => #mtime family = tick) families;
 val _ =
   if Option.isSome (#evict racy ()) orelse not (HolbuildFileUtil.path_exists next_manifest)
