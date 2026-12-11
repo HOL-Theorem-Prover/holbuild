@@ -40,6 +40,7 @@ from .hosts import (
     RESULT_ROOM_TTL,
     FinishingAction,
     HostLease,
+    HostObservation,
     HostTracker,
     RoomAdmission,
     revoked_room_ttl,
@@ -110,6 +111,7 @@ logger = logging.getLogger(__name__)
 claims_logger = logging.getLogger("uvicorn.claims")
 # Each memory failure's attempt, and what became of the retries; see _log_memory.
 memory_logger = logging.getLogger("uvicorn.memory")
+scaling_logger = logging.getLogger("uvicorn.scaling")
 
 CLAIM_RECHECK_SECONDS = 5  # how often a waiting claim looks for actions another coordinator process made ready
 # How long a cache entry found is taken to still be there without asking the cache again.
@@ -648,6 +650,7 @@ class Coordinator:
         self.missing_inputs: dict[UUID, dict[str, list[str]]] = {}
         # Live burst slots sampled over the demand replay window, oldest first.
         self.live_slots: deque[tuple[datetime, int]] = deque()
+        self.shadow_demands: dict[tuple[datetime, int], int] = {}
         self.locality_index = LocalityIndex()
         self.holds = Holds()
         self.check_routes: dict[tuple[UUID, str], CheckRouting] = {}
@@ -1929,7 +1932,7 @@ class Coordinator:
     def _first_check_hosts(self, tier: str, now: datetime) -> frozenset[str]:
         kept = self._kept_hosts(1, tier, include_full_check_hosts=True)
         hosts = sorted(
-            self._waiter_rank(["high"], host, self.hosts.reports[host][1].rank)
+            self._waiter_rank(["high"], host, self.hosts.reports[host].report.rank)
             for host in kept & self.hosts.host_bases.keys() & self.hosts.reports.keys()
             if not self.hosts.memory_short(host, self.clock) and self.hosts.first_check_workers_present(host, tier, now)
         )
@@ -2329,9 +2332,10 @@ class Coordinator:
         hosts: list[str] = []
         at = self.clock()
         for kept_id in sorted(kept):
-            report = self.hosts.reports.get(kept_id)
-            short = "?" if report is None else int(bool(report[1].memory_short))
-            idle = "?" if report is None or report[1].cpu_idle_pct is None else report[1].cpu_idle_pct
+            observation = self.hosts.reports.get(kept_id)
+            report = observation.report if observation is not None else None
+            short = "?" if report is None else int(bool(report.memory_short))
+            idle = "?" if report is None or report.cpu_idle_pct is None else report.cpu_idle_pct
             live = sum(
                 (at - sighting.at).total_seconds() < HOST_REPORT_SECONDS
                 for _, sighting in self.hosts.ordinary_workers(kept_id)
@@ -2883,9 +2887,10 @@ class Coordinator:
         ]
         if not fresh or self.hosts.quarantine(host, self.clock) is not None:
             return None
-        report = self.hosts.reports.get(host)
-        rank = packing.ranks.get(host, 0 if report is None else report[1].rank)
-        slots = self._packing_slots(host, packing, None if report is None else report[1])
+        observation = self.hosts.reports.get(host)
+        report = observation.report if observation is not None else None
+        rank = packing.ranks.get(host, 0 if report is None else report.rank)
+        slots = self._packing_slots(host, packing, report)
         if not slots and not (include_full_check_hosts and host in packing.full):
             return None
         # Fuller burst hosts first, so a partly drained one lies beyond the line and empties.
@@ -3325,12 +3330,12 @@ class Coordinator:
                 for _, sighting in self.hosts.ordinary_workers(host_id)
                 if (now - sighting.at).total_seconds() < HOST_REPORT_SECONDS
             ]
-            report = self.hosts.reports.get(host_id)
+            observation = self.hosts.reports.get(host_id)
             if (
                 fresh
                 and all(fresh)
-                and report is not None
-                and report[1].rank == 0
+                and observation is not None
+                and observation.report.rank == 0
                 and self.hosts.quarantine(host_id, self.clock) is None
             ):
                 on_demand.append((-len(fresh), host_id))
@@ -3621,14 +3626,16 @@ class Coordinator:
         self._refresh_check_wakes()
         self._wake_freed_room(host_id)
 
-    def _burst_demand(self, counts: QueueCounts) -> int:
-        """Exclude quarantined capacity while keeping the burst slots for running ahead work."""
-        warm, burst = self.hosts.quarantined_workers(self.clock)
+    def _burst_demand(self, counts: QueueCounts, unavailable_warm: int, unavailable_burst: int) -> int:
+        """Exclude unavailable capacity while keeping the burst slots for running ahead work."""
         demand = burst_demand(
-            counts, max(0, self.settings.warm_workers - warm), self.settings.max_burst_workers, self.settings.run_slots
+            counts,
+            max(0, self.settings.warm_workers - unavailable_warm),
+            self.settings.max_burst_workers,
+            self.settings.run_slots,
         )
         ahead = counts.waiting_ahead_standard + counts.waiting_ahead_high
-        return min(self.settings.max_burst_workers, demand + burst) if demand > ahead else demand
+        return min(self.settings.max_burst_workers, demand + unavailable_burst) if demand > ahead else demand
 
     def report_phases(self, report: PhaseReport) -> None:
         """Take a worker's report of where its time went."""
@@ -4176,8 +4183,8 @@ class Coordinator:
         retried: bool,
     ) -> None:
         host_id, worker, tiers = ("-", "-", []) if leased is None else (leased.host, leased.worker, leased.tiers)
-        report = self.hosts.reports.get(host_id)
-        memory = self._format_host_memory(report)
+        observation = self.hosts.reports.get(host_id)
+        memory = self._format_host_memory(observation)
         others = sum(1 for other, lease in self.hosts.leases.items() if lease.host == host_id and other != token)
         memory_logger.info(
             "memory attempt batch=%s theory=%s input_key=%s attempt=%d/%d retry=%s tier=%s worker_tiers=%s cause=%s "
@@ -4201,21 +4208,21 @@ class Coordinator:
             current.published,
         )
 
-    def _format_host_memory(self, report: tuple[datetime, HostReport] | None) -> tuple[str | int, ...]:
-        if report is None:
+    def _format_host_memory(self, observation: HostObservation | None) -> tuple[str | int, ...]:
+        if observation is None:
             return ("-", "-", "-", "-", "-", "-")
-        at, host = report
+        host = observation.report
 
         def mb(amount: int | None) -> str:
             return "-" if amount is None else str(amount // (1 << 20))
 
         return (
-            round((self.clock() - at).total_seconds()),
+            round((self.clock() - observation.at).total_seconds()),
             mb(host.mem_available),
             mb(host.mem_total),
             "-" if host.leases is None else host.leases,
             mb(host.reserved),
-            "-" if host.memory_short is None else int(host.memory_short),
+            int(bool(host.memory_short)),
         )
 
     def _log_memory_outcome(
@@ -4672,17 +4679,18 @@ class Coordinator:
             counts = await self._read_counts(conn, sql.COUNT_UNFINISHED)
         now = self.clock()
         self._forget_silent_hosts(now)
-        samples.append((now, self._burst_demand(counts)))
+        warm, burst = self.hosts.quarantined_workers(lambda: now)
+        samples.append((now, self._burst_demand(counts, warm, burst)))
         desired = self._held_burst_target(samples, now)
         hosts = [
             HostStatus(
-                report,
-                round((now - at).total_seconds(), 1),
+                observation.report,
+                round((now - observation.at).total_seconds(), 1),
                 self.hosts.quarantine(host_id, self.clock),
                 len(self.hosts.workers.get(host_id, ())),
                 self.hosts.check_status(host_id),
             )
-            for host_id, (at, report) in self.hosts.reports.items()
+            for host_id, observation in self.hosts.reports.items()
         ]
         return QueueStatus(
             counts,
@@ -4841,7 +4849,11 @@ class Coordinator:
                 counts = await self._read_counts(conn, sql.COUNT_ACTIVE)
             now = self.clock()
             self._forget_silent_hosts(now)
-            demand = self._burst_demand(counts)
+            warm, burst = self.hosts.quarantined_workers(lambda: now)
+            demand = self._burst_demand(counts, warm, burst)
+            scale_cmd = self.settings.scale_cmd
+            blocked = self.hosts.memory_blocked_warm_workers(now, self.claiming.keys()) if scale_cmd is not None else 0
+            shadow_demand = self._burst_demand(counts, warm + blocked, burst) if blocked else demand
             async with self.engine.begin() as conn:
                 await conn.execute(
                     sa.text(
@@ -4855,11 +4867,23 @@ class Coordinator:
                 )
                 samples = await self._burst_samples(conn, now)
             desired = self._held_burst_target(samples, now)
+            if scale_cmd is None:
+                return
+            shadow = self._shadow_burst_target(samples, now, demand, shadow_demand)
+            scaling_logger.info(
+                "would-target=%d target=%d candidate-demand=%d demand=%d blocked-warm=%d ready-standard=%d",
+                desired if shadow is None else shadow,
+                desired,
+                shadow_demand,
+                demand,
+                blocked,
+                counts.ready_standard,
+            )
             last = self.scaler
-            if self.settings.scale_cmd is None or (last is not None and last.error is None and last.workers == desired):
+            if last is not None and last.error is None and last.workers == desired:
                 return
             try:
-                await self._scale(self.settings.scale_cmd, desired)
+                await self._scale(scale_cmd, desired)
             except (OSError, ScaleCommandError) as error:
                 logger.warning("scaling to %d burst workers failed: %s", desired, error)
                 self.scaler = ScaleRun(desired, now, str(error))
@@ -4884,6 +4908,26 @@ class Coordinator:
         since = now - timedelta(seconds=self._burst_demand_history_s)
         while self.live_slots[0][0] < since:
             self.live_slots.popleft()
+        return self._replay_burst_target(samples, now)
+
+    def _shadow_burst_target(
+        self,
+        samples: list[tuple[datetime, int]],
+        now: datetime,
+        demand: int,
+        shadow_demand: int,
+    ) -> int | None:
+        # Use the durable live sample for any time this process did not observe.
+        since = now - timedelta(seconds=self._burst_demand_history_s)
+        self.shadow_demands = {sample: value for sample, value in self.shadow_demands.items() if sample[0] >= since}
+        if shadow_demand != demand:
+            self.shadow_demands[now, demand] = shadow_demand
+        if not self.shadow_demands:
+            return None
+        shadow = ((at, self.shadow_demands.get((at, workers), workers)) for at, workers in samples)
+        return self._replay_burst_target(shadow, now)
+
+    def _replay_burst_target(self, samples: Iterable[tuple[datetime, int]], now: datetime) -> int:
         return held_target(
             samples,
             now,

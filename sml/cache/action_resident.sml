@@ -28,7 +28,7 @@ type t =
   {file : string option, entries : (string, entry) Binarymap.dict ref,
    wanted : string Binaryset.set ref, lock : Mutex.mutex}
 
-val header = "holbuild-action-resident-v1"
+val header = "holbuild-action-resident-v2"
 
 fun new file entries =
   {file = file, entries = ref entries, wanted = ref (Binaryset.empty String.compare), lock = Mutex.mutex ()}

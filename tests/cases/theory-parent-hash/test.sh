@@ -13,7 +13,7 @@ cleanup() {
     kill "$server_pid" 2>/dev/null || true
     wait "$server_pid" 2>/dev/null || true
   fi
-  rm -rf "$tmpdir"
+  cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
@@ -33,33 +33,27 @@ fun assert message condition = if condition then () else fail message
 
 val hash_a = "0123456789abcdef0123456789abcdef01234567"
 val hash_b = "abcdef0123456789abcdef0123456789abcdef01"
-val hash_dup_first = "1111111111111111111111111111111111111111"
-val hash_dup_second = "2222222222222222222222222222222222222222"
-val invalid_hash = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
-
-val crafted_dat =
-  String.concat
-    ["noise before ",
-     "(\"A\" . \"", hash_a, "\") ",
-     "(\"B\"\n\t.\r \"", hash_b, "\") ",
-     "(\"Bad\" . \"", invalid_hash, "\") ",
-     "(\"Short\" . \"123\") ",
-     "(\"Dup\" . \"", hash_dup_first, "\") ",
-     "(\"Dup\" . \"", hash_dup_second, "\") ",
-     "noise after"]
-
-val hashes = HolbuildBuildExecTheoryActions.parse_dat_parent_hashes crafted_dat
-fun recorded name = Binarymap.peek (hashes, name)
-
-val _ = assert "A hash was not parsed" (recorded "A" = SOME hash_a)
-val _ = assert "B hash with whitespace was not parsed" (recorded "B" = SOME hash_b)
-val _ = assert "invalid hash should be skipped" (recorded "Bad" = NONE)
-val _ = assert "short hash should be skipped" (recorded "Short" = NONE)
-val _ = assert "duplicate parent should keep first occurrence" (recorded "Dup" = SOME hash_dup_first)
-val _ = assert "unexpected parser map size" (Binarymap.numItems hashes = 3)
-
 val cache = valOf (OS.Process.getEnv "HOLBUILD_CACHE")
 val ready = valOf (OS.Process.getEnv "HOLBUILD_TEST_LOCK_READY")
+val dat = ready ^ ".dat"
+fun read text =
+  (HolbuildBuildExecBase.write_text dat text;
+   HolbuildBuildExecTheoryActions.read_dat_parent_hashes dat)
+fun rejects text =
+  (ignore (read text); false)
+  handle HolbuildBuildExecTheoryActions.DatParentHeaderError _ => true
+fun header parents = "(theory (\"Child\" " ^ parents ^ ") (core-data\n"
+val a = "(\"A\" . \"" ^ hash_a ^ "\")"
+val b = "(\"B\"\n\t.\r \"" ^ hash_b ^ "\")"
+val hashes = read (header ("(\"min\" . \"\") ; bootstrap\n" ^ b ^ a))
+val _ = assert "parent hashes with trivia were not read"
+  (Binarymap.listItems hashes = [("A", hash_a), ("B", hash_b)])
+val _ = assert "unexpectedly accepted an invalid parent header"
+  (List.all rejects
+    [header ("(\"min\" . \"" ^ hash_a ^ "\")"), header "(\"A\" . \"123\")",
+     header (a ^ a), "(theory (\"Child\"" ^ a ^ ") (core-data",
+     "noise before " ^ header a])
+
 val key = String.implode (List.tabulate (64, fn _ => #"a"))
 val _ = HolbuildBuildExecBase.write_text ready "ready"
 val _ = assert "busy publisher left the rejected manifest behind"
@@ -345,6 +339,29 @@ if event.get("built") != 0 or event.get("from_cache") != 1 or event.get("unchang
     raise SystemExit(f"ordering-only dependency prevented a cache restore: {event}")
 PY
 
+# Check-only must execute the proof and leave the malformed cache entry alone.
+# A replica serving the same bad entry must not block local cache repair.
+remote_control=$tmpdir/remote-control
+start_remote_cache_server "$tmpdir/remote" "$tmpdir/remote-server" "$remote_control"
+ordering_key=$(sed -n 's/^input_key=//p' "$ordering_metadata")
+rm "$ordering_project/.holbuild/obj/src/BTheory.dat"
+truncate_cached_theory_header "$HOLBUILD_CACHE" "$ordering_key"
+(cd "$ordering_project" && "$HOLBUILD_BIN" build --check-only BTheory) > "$tmpdir/bad-check.log" 2>&1
+require_grep 'BTheory built' "$tmpdir/bad-check.log"
+ordering_ac=$(exec_action_cache_key "$ordering_key")
+mkdir -p "$tmpdir/remote/"{ac,cas}
+python3 "$SCRIPT_DIR/../../fixtures/remote_cache_entry.py" \
+  "$HOLBUILD_CACHE" "$ordering_key" "$tmpdir/remote/cas" "$tmpdir/remote/ac/$ordering_ac"
+(cd "$ordering_project" && HOLBUILD_CACHE_TRACE=1 \
+  "$HOLBUILD_BIN" --remote-cache "$remote_url" build BTheory) > "$tmpdir/bad-restore.log" 2>&1
+require_grep 'cache miss: BTheory .*invalid theory parent header' "$tmpdir/bad-restore.log"
+require_grep 'BTheory built' "$tmpdir/bad-restore.log"
+require_grep "^$ordering_ac$" "$remote_control/no-cache-gets"
+rm "$remote_control/no-cache-gets"
+rm "$ordering_project/.holbuild/obj/src/BTheory.dat"
+(cd "$ordering_project" && "$HOLBUILD_BIN" build BTheory) > "$tmpdir/repaired-restore.log" 2>&1
+require_grep 'BTheory restored from cache' "$tmpdir/repaired-restore.log"
+
 # A child's key names its parents' keys, not their outputs, so a parent whose
 # build is not reproducible meets the child's cache entry with a different
 # .dat.  The restored child must be rejected and rebuilt, also when the parent
@@ -429,8 +446,6 @@ done
 # remote entry built against the parent being restored.  Dropping the local
 # entry must fall back to the remote one rather than rebuild (which
 # --remote-only, the fleet's mode, can't do).
-remote_control=$tmpdir/remote-control
-start_remote_cache_server "$tmpdir/remote" "$tmpdir/remote-server" "$remote_control"
 fallback_project=$tmpdir/fallback-project
 cp -r "$nondet_project" "$fallback_project"
 rm -rf "$fallback_project/.holbuild"
@@ -529,3 +544,46 @@ fits_log=$tmpdir/fits-restore.log
 require_grep "BTheory restored from" "$fits_log"
 [[ ! -e "$remote_control/no-cache-gets" ]] || {
   echo "a build with no misfit asked the cache to check entries:" >&2; cat "$remote_control/no-cache-gets" >&2; exit 1; }
+
+
+# HOL's export normalizer can preserve a parent hash that the header reader rejects.
+invalid_project=$tmpdir/invalid-export
+invalid_cache=$tmpdir/invalid-export-cache
+link_hol_toolchain_cache "$invalid_cache"
+write_simple_project "$invalid_project" invalid-export
+cat > "$invalid_project/src/InvalidScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Invalid";
+val _ = save_thm ("example", TRUTH);
+val _ = export_theory ();
+
+fun rewrite path old replacement =
+  let
+    val input = TextIO.openIn path
+    val text = TextIO.inputAll input before TextIO.closeIn input
+    val (prefix, suffix) = Substring.position old (Substring.full text)
+    val _ = if Substring.isEmpty suffix then raise Fail ("missing " ^ old) else ()
+    val output = TextIO.openOut path
+  in
+    TextIO.output (output, Substring.string prefix ^ replacement ^
+      Substring.string (Substring.triml (size old) suffix));
+    TextIO.closeOut output
+  end;
+
+val dat = ".hol/objs/InvalidTheory.dat";
+val sml = ".hol/objs/InvalidTheory.sml";
+val old_hash = SHA1.sha1_file {filename = dat};
+val _ = rewrite dat "\"Invalid\"" "\"Invalid\" (\"Unexpected\" . \"short\")";
+val _ = rewrite sml old_hash (SHA1.sha1_file {filename = dat});
+SML
+: > "$request_log"
+invalid_log=$tmpdir/invalid-export.log
+if (cd "$invalid_project" && HOLBUILD_CACHE="$invalid_cache" \
+  "$HOLBUILD_BIN" --remote-cache "$remote_url" build InvalidTheory) > "$invalid_log" 2>&1; then
+  echo "built a theory with a malformed parent header" >&2
+  exit 1
+fi
+require_grep 'invalid theory parent header' "$invalid_log"
+[[ ! -e "$invalid_project/.holbuild/obj/src/InvalidTheory.dat" ]]
+[[ -z "$(find "$invalid_cache" -path '*/actions/*/manifest' -print -quit)" ]]
+require_no_grep '^PUT /ac/' "$request_log"

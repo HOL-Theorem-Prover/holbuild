@@ -561,8 +561,8 @@ datatype write_outcome = Written | NotWritten of string
 val source_key = BP.source_key
 
 (* Refresh file facts and keys while reusing the prior record's graph. *)
-fun build ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, members, dirs,
-            stamps, index, targets} : context) prior plan keys : t =
+fun build dir ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, members, dirs,
+                stamps, index, targets} : context) prior plan keys : t * (unit -> unit) =
   let
     val packages = HolbuildProjectGraph.packages graph
     val hol_roots = map HolbuildProject.package_root (List.filter is_hol_package packages)
@@ -658,37 +658,72 @@ fun build ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, membe
     (* Do not record a graph that read an unsettled generator output or a file
        whose hash changed while planning. *)
     val _ = HolbuildHolSharedCache.wait_test_gate "HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE"
-    val generators = map HolbuildGenerators.settled_files packages
-    val generator_hashes = List.concat (map #settled generators)
+    val generator_packages = List.filter (not o null o HolbuildProject.package_generators) packages
+    val generator_cache =
+      if null generator_packages then NONE
+      else
+        let val path = OS.Path.concat (OS.Path.dir dir, "plan-generator-stats")
+        in SOME (SC.load {path = path}
+                 handle Overflow => SC.new_instance true (SOME path) (SC.empty_entries ())) end
+    val cached = case generator_cache of NONE => SC.empty_entries () | SOME cache => !(#entries cache)
+    fun cached_hash path st =
+      case Binarymap.peek (cached, path) of
+          SOME (saved, hash) => if SC.same_ident (st, saved) andalso not (racy st) then SOME hash else NONE
+        | NONE => NONE
+    val generators = map (HolbuildGenerators.settled_files cached_hash) generator_packages
     val _ =
       case List.find (fn path => Option.isSome (Binarymap.peek (known_hashes, path)))
              (List.concat (map #unsettled_outputs generators)) of
           SOME path => raise Unrecordable ("the plan read the output of a generator that would run: " ^ path)
         | NONE => ()
-    val _ =
-      case List.find (fn (path, hash) =>
-                        case Binarymap.peek (known_hashes, path) of SOME known => known <> hash | NONE => false)
-             generator_hashes of
-          SOME (path, _) => raise Unrecordable ("a generator's file changed while planning: " ^ path)
-        | NONE => ()
-    val generator_files = SI.sort_unique_strings (map #1 generator_hashes)
+    val settled = List.concat (map #settled generators)
+    val generator_data = List.concat (map #files settled)
+    fun add_generator_file ((path, snapshot as (_, hash)), facts) =
+      let
+        fun check prior =
+          if prior = hash then ()
+          else raise Unrecordable ("a generator's file changed while planning: " ^ path)
+        val _ = Option.app check (Binarymap.peek (known_hashes, path))
+        val _ = Option.app (check o #2) (Binarymap.peek (facts, path))
+      in
+        Binarymap.insert (facts, path, snapshot)
+      end
+    val generator_facts =
+      List.foldl add_generator_file (SC.empty_entries ()) (map #metadata settled @ generator_data)
+    val generator_entries = Binarymap.listItems generator_facts
+    fun save_generator_stats () =
+      Option.app
+        (fn cache =>
+          let
+            fun add ((path, snapshot as (st, _)), entries) =
+              if racy st then entries else Binarymap.insert (entries, path, snapshot)
+            val entries = List.foldl add (SC.empty_entries ()) generator_data
+          in
+            if Binarymap.listItems entries = Binarymap.listItems cached then ()
+            else (#entries cache := entries; SC.flush cache)
+          end)
+        generator_cache
+      handle IO.Io _ => () | OS.SysErr _ => ()
+    val known_and_generator_hashes =
+      List.foldl
+        (fn ((path, (_, hash)), hashes) => Binarymap.insert (hashes, path, hash))
+        known_hashes
+        generator_entries
     (* Restore also checks the generated SML source hashes. *)
     val file_hashes =
       List.foldl
-        (fn ((path, hash), hashes) =>
-           if Option.isSome (Binarymap.peek(hashes, path)) then hashes
-           else Binarymap.insert(hashes, path, hash))
-        (List.foldl
-           (fn (path, hashes) =>
-              if Option.isSome (Binarymap.peek(hashes, path)) then hashes
-              else Binarymap.insert(hashes, path, HolbuildHash.file_sha256 path
-                                                 handle _ => raise Unrecordable ("cannot read " ^ path)))
-           known_hashes
-           (List.concat (map (BP.generated_sources plan) (BP.generated_source_owner_nodes plan))))
-        generator_hashes
+        (fn (path, hashes) =>
+           if Option.isSome (Binarymap.peek (hashes, path)) then hashes
+           else Binarymap.insert (hashes, path, HolbuildHash.file_sha256 path
+                                               handle _ => raise Unrecordable ("cannot read " ^ path)))
+        known_and_generator_hashes
+        (List.concat (map (BP.generated_sources plan) (BP.generated_source_owner_nodes plan)))
     val file_entries =
-      map (fn (path, hash) => let val st = stamp_of path
-                              in {path = path, stamp = st, racy = racy st, hash = hash} end)
+      map (fn (path, hash) =>
+             let val st = case Binarymap.peek (generator_facts, path) of
+                              SOME (st, _) => st
+                            | NONE => stamp_of path
+             in {path = path, stamp = st, racy = racy st, hash = hash} end)
         (Binarymap.listItems file_hashes)
     val input_dir_entries =
       map (fn path => let val st = stamp_of path in {path = path, stamp = st, racy = racy st} end)
@@ -700,7 +735,7 @@ fun build ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, membe
     val hol_stamp = stamp_of (#hol toolchain)
     val state_stamp = stamp_of (#state toolchain)
   in
-    {fingerprint = fingerprint,
+    ({fingerprint = fingerprint,
      toolchain = {hol = hol_stamp, state = state_stamp,
                   racy = racy hol_stamp orelse racy state_stamp, key = #key toolchain},
      action_toolchain_key = action_toolchain_key,
@@ -708,7 +743,7 @@ fun build ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, membe
      members = members,
      dirs = dir_entries,
      files = file_entries,
-     generator_files = generator_files,
+     generator_files = map #1 generator_entries,
      input_dirs = input_dir_entries,
      expansions = map (fn (package, base, decl, {files, dirs}) =>
                          {package = package, base = base, decl = decl, files = files, dirs = dirs})
@@ -716,7 +751,8 @@ fun build ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, membe
      sources = sources,
      roots = roots,
      selected = node_entries,
-     targets = targets}
+     targets = targets},
+     save_generator_stats)
   end
 
 fun not_written (Unencodable text) = NotWritten ("a path or name holds a control character: " ^ String.toString text)
@@ -728,11 +764,12 @@ fun not_written (Unencodable text) = NotWritten ("a path or name holds a control
 
 (* Take stamps before deferring the write, or a replaced file could keep an old hash. *)
 fun writer dir context prior plan keys : t option * (unit -> write_outcome) =
-  let val record = build context prior plan keys
+  let val (record, save_generator_stats) = build dir context prior plan keys
   in
     (SOME record,
      fn () => (write_record (OS.Path.concat (dir, #fingerprint record)) (encode record);
                prune_records dir;
+               save_generator_stats ();
                Written)
               handle e => not_written e)
   end

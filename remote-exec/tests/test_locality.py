@@ -253,7 +253,7 @@ async def test_hosts_keep_their_contexts_through_a_quiet_spell_and_count_those_n
         coordinator.report_worker(host, f"{host}-w", ["standard"])
     coordinator.locality_index.host_keys = {"host-0": {D1: None}, "host-9": {D1: None, D2: None}}
     gone = coordinator.clock() - timedelta(seconds=hosts_module.HOST_REPORT_SECONDS + 1)
-    coordinator.hosts.workers["host-9"] = {"host-9-w": WorkerSighting(gone, ("high", "standard"))}
+    coordinator.hosts.workers["host-9"] = {"host-9-w": WorkerSighting(gone, gone, ("high", "standard"))}
 
     queue = (await http.get("/v1/queue", headers=CLIENT)).json()
 
