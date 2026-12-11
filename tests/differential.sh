@@ -121,6 +121,10 @@ compare_cli watch-repl-on-failure build --watch --repl-on-failure
 compare_cli watch-json --json build --watch
 compare_cli deprecated-new-ir build --new-ir --watch --dry-run
 compare_cli deprecated-new-ir-json --json build --new-ir --watch
+compare_cli deprecated-trace-steps build --dry-run --goalfrag-trace
+compare_cli deprecated-trace-steps-json --json build --goalfrag-trace
+compare_cli deprecated-skip-steps build --skip-goalfrag --tactic-timeout 0 A
+compare_cli deprecated-proof-flag-order build --skip-goalfrag --new-ir A
 compare_cli archive-modes export --closure --sources-only -o out.hbx
 compare_cli archive-import-usage import
 compare_cli check-selector check --fingerprint MissingTheory:theorem
@@ -418,6 +422,7 @@ SML
 }
 theory_chain theory-chain-plain
 compare theory-chain-plain . --skip-checkpoints --skip-proof-steps
+compare theory-deprecated-skip-steps . --skip-checkpoints --new-ir --skip-goalfrag
 theory_chain theory-chain-proof-ir
 compare theory-chain-proof-ir . --skip-checkpoints
 theory_chain theory-chain-with-signature
