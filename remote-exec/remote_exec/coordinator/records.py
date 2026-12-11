@@ -6,7 +6,7 @@ from typing import Literal, cast
 from uuid import UUID
 
 import sqlalchemy as sa
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 from sqlalchemy.dialects.postgresql import aggregate_order_by, insert
 from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlalchemy.sql.dml import Insert, ReturningInsert, ReturningUpdate, Update
@@ -211,6 +211,222 @@ fleet_spans = sa.table(
 )
 
 Counted = Literal["attempt", "interruption", "none"]
+
+
+BATCH_ID = TypeAdapter(UUID | None)
+BATCH_IDS = TypeAdapter(list[UUID])
+ACTION_KEY = TypeAdapter(str | None)
+ACTION_KEYS = TypeAdapter(list[str])
+
+
+@dataclass(frozen=True)
+class PeakHint:
+    package: str
+    theory: str
+    profile: str
+    amount: int
+    lower: bool
+
+
+class PeakReading(BaseModel):
+    theory: str
+    peak_rss_mb: int
+
+
+class ActionIdentity(BaseModel):
+    input_key: str
+    spec_sha256: str
+    action_class: str
+
+
+class InFlightAction(ActionIdentity):
+    theory: str
+    attempts: int
+    interruptions: int
+    ahead: str
+    remaining_deps: int
+    ahead_batch: bool
+
+
+class CompletingAction(InFlightAction):
+    tier: str
+    last_failure: str | None
+    profile: str
+    max_heap_mb: int | None
+    checkout: str | None
+
+
+class ExpiringAction(InFlightAction):
+    state: str
+
+
+class ExpiringLease(BaseModel):
+    input_key: str
+    worker: str
+    expires_at: datetime
+
+
+class LeaseIdentity(BaseModel):
+    attempt_token: UUID
+    batch_id: UUID
+
+
+class ReadyAction(BaseModel):
+    input_key: str
+    theory: str
+    tier: str
+    checkout: str | None
+    check_mark: str | None
+    claimable_at: datetime | None
+    last_claimed_at: datetime | None
+
+
+class NewReady(ReadyAction):
+    action_class: str
+
+
+class PeerAction(ReadyAction):
+    batch_id: UUID
+    state: str
+    ahead_batch: bool
+
+
+class AheadChild(BaseModel):
+    remaining_deps: int
+
+
+class DescendantCounts(BaseModel):
+    critical_depth: int
+    descendant_count: int
+
+
+class ActionDepth(DescendantCounts):
+    input_key: str
+
+
+class EdgeRow(BaseModel):
+    input_key: str
+    parent_key: str
+
+
+class ChangedChild(BaseModel):
+    input_key: str
+    state: str
+    old_state: str
+
+
+class ReleasableAction(BaseModel):
+    batch_id: UUID
+    input_key: str
+    parents: list[tuple[str, str]]
+
+
+class ReleaseBatch(BaseModel):
+    state: str
+    ahead_cap: int | None
+
+
+class ReleaseParent(BaseModel):
+    theory: str
+    state: str
+    attempts: int
+
+
+class CountedActions(BaseModel):
+    state: str
+    tier: str
+    action_class: str
+    prioritized: bool
+    n: int
+    batch_id: UUID | None
+    input_key: str | None
+
+
+class BurstSample(BaseModel):
+    at: datetime
+    workers: int
+
+
+class BatchSnapshot(BaseModel):
+    state: str
+    failure: str | None
+    xmin: str
+
+
+class HeldAction(BaseModel):
+    input_key: str
+    held_by: UUID
+    held_since: datetime | None
+
+
+class ClaimCandidate(BaseModel):
+    batch_id: UUID
+    action_class: str
+    tier: str
+    max_heap_mb: int | None
+    priority: int
+    checkout: str | None
+    theory: str
+    critical_depth: int
+    descendant_count: int
+    input_key: str
+    check_mark: str | None
+    check_last_claimed_at: datetime | None
+    running: int
+    last_claimed_at: datetime | None
+    created_at: datetime
+    running_priority: int
+    claimable_at: datetime | None
+
+
+class LockableAction(BaseModel):
+    input_key: str
+    spec_sha256: str
+    theory: str
+    check_mark: str | None
+    ready_at: datetime | None
+
+
+class BuildAction(LockableAction):
+    batch_id: UUID
+    checkout: str | None
+    last_claimed_at: datetime | None
+    claimable_at: datetime | None
+    ready_s: float | None
+    critical_depth: int
+
+
+class AheadAction(LockableAction):
+    outlined: bool
+    check_mark: str | None = None
+    ready_at: datetime | None = None
+
+
+class AheadCandidate(BaseModel):
+    batch_id: UUID
+    input_key: str
+    tier: str
+    priority: int
+    critical_depth: int
+    descendant_count: int
+    outlined: bool
+    spec_sha256: str
+
+
+class AheadBatch(BaseModel):
+    ahead_cap: int
+    max_heap_mb: int | None
+
+
+class AheadDependency(BaseModel):
+    input_key: str
+    spec_sha256: str
+    generation: int | None
+
+
+class KeyLeaseState(BaseModel):
+    leased: bool
+    claimable_at: datetime | None
 
 
 @dataclass(frozen=True)

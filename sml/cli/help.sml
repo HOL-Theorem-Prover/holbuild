@@ -227,15 +227,19 @@ fun command_text "build" =
     \The build runs without proof steps or checkpoints, so it reuses theories\n\
     \built by build --skip-proof-steps and applies no step timeout. With\n\
     \--remote-exec URL [--remote-only], uncached theories are built on the\n\
-    \coordinator's workers and restored from the remote cache.\n\n\
+    \coordinator's workers and restored from the remote cache. Fingerprint\n\
+    \modes also run their HOL session on a worker. Checks with configured\n\
+    \[run].loads rerun every time so those loads' output is included.\n\
+    \--remote-only requires --remote-exec. --priority N sets batch priority.\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "buildhol" =
     "Usage:\n\
-    \  holbuild [GLOBAL OPTIONS] buildhol [--trknl]\n\n\
+    \  holbuild [GLOBAL OPTIONS] buildhol [--trknl] [--remote-only]\n\n\
     \Build/reuse the declared HOL tree and print its path. Use --trknl to select\n\
     \the tracing kernel. A configured remote cache restores toolchains and\n\
     \publishes successful local builds automatically. A global -j N is passed to\n\
-    \HOL's bin/build when the toolchain is built here.\n\n\
+    \HOL's bin/build when the toolchain is built here. --remote-only prints\n\
+    \the path to a ready toolchain in the local cache or exits 75.\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "heap" =
     "Usage:\n\
@@ -356,7 +360,8 @@ fun command_text "build" =
     "Usage:\n\
     \  holbuild [GLOBAL OPTIONS] run-action --remote-exec URL [--remote-only]\n\
     \      --outputs-dir D [--profile P] --script S [--support F]... [--load L]...\n\
-    \      --output N... [--option timeout=SECONDS] [--closure] [OPTIONS] TARGET...\n\
+    \      [--stage T]... (--output N... | --streams) [--option timeout=SECONDS]\n\
+    \      [--closure] [--priority N] [OPTIONS] TARGET...\n\
     \  holbuild [GLOBAL OPTIONS] run-action --fetch-only --outputs-dir D --script S ...\n\
     \  holbuild [GLOBAL OPTIONS] run-action --export-only --script S ...\n\n\
     \Run script S in the context of each TARGET on remote workers, once per\n\
@@ -375,10 +380,15 @@ fun command_text "build" =
     \proof-step timeouts are checked by build, not by run-action.\n\n\
     \--support F     A file the script reads, under the script's directory.\n\
     \--load L        A library to load before the script, in order.\n\
+    \--stage T       With hol:bool, make a theory and its ancestors available\n\
+    \                to the script's own loads if the cache holds their outputs.\n\
     \--output N      A file the script writes; at least one.\n\
+    \--streams       Run every time and fetch STDOUT, STDERR and STATUS instead.\n\
+    \                STATUS holds 'exit N', 'timeout' or 'queued-timeout'.\n\
     \--option timeout=SECONDS  How long the run may take; not part of its key.\n\
     \--closure       Also run in the context of each project TARGET's ancestry.\n\
     \--profile P     The coordinator's memory profile for the batch.\n\
+    \--priority N    The coordinator's priority for the batch.\n\
     \--remote-only   Exit 75, not 1, when no --remote-exec is given.\n\
     \--fetch-only    Fetch what the remote cache holds; submit nothing.\n\
     \--export-only   Only write and upload each run's spec and print\n\

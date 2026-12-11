@@ -6,10 +6,12 @@ HOST_KEYS_SECONDS = 1800
 MAX_THEORY_DEPS = 10_000
 
 
-def _remember_recent[Key, Value](entries: dict[Key, Value], key: Key, value: Value) -> Value | None:
+def remember_recent[Key, Value](
+    entries: dict[Key, Value], key: Key, value: Value, *, limit: int
+) -> Value | None:
     previous = entries.pop(key, None)
     entries[key] = value
-    if len(entries) > MAX_THEORY_DEPS:
+    if len(entries) > limit:
         del entries[next(iter(entries))]
     return previous
 
@@ -38,7 +40,7 @@ class LocalityIndex:
         plain = theory.split(" ", 1)[0]
         if deps_key is None:
             return self.theory_deps.get(plain)
-        return _remember_recent(self.theory_deps, plain, deps_key)
+        return remember_recent(self.theory_deps, plain, deps_key, limit=MAX_THEORY_DEPS)
 
     def ran_on(self, host_id: str, theory: str) -> None:
         keys = self.host_keys.setdefault(host_id, {})
@@ -50,7 +52,7 @@ class LocalityIndex:
             del keys[next(iter(keys))]
 
     def remember_saver(self, host_id: str, theory: str) -> None:
-        _remember_recent(self.last_host, theory, host_id)
+        remember_recent(self.last_host, theory, host_id, limit=MAX_THEORY_DEPS)
 
     def forget_saver(self, host_id: str, theory: str) -> None:
         if self.last_host.get(theory) == host_id:

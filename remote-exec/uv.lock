@@ -97,6 +97,19 @@ wheels = [
 ]
 
 [[package]]
+name = "asyncpg-stubs"
+version = "0.31.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "asyncpg" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/f1/9e/562ab47de58afc6fa4e34530c0ed49343e2c7623a578cccbcb076fa0c8e8/asyncpg_stubs-0.31.3.tar.gz", hash = "sha256:37968e766d1e63a4993084ee1ed897e49a6c06a031767b2a3473b4ab81618b38", size = 20685, upload-time = "2026-07-10T00:18:19.222Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/03/f9/08d8ce5d312e05f3c53368ce993d2f6346519d212e8801fa9c5cdbd299a3/asyncpg_stubs-0.31.3-py3-none-any.whl", hash = "sha256:1ca28026dd36808363ece589fc3cd047f2ef1d431b18d8dd6bd9a36d539de26e", size = 27631, upload-time = "2026-07-10T00:18:20.154Z" },
+]
+
+[[package]]
 name = "basedpyright"
 version = "1.39.10"
 source = { registry = "https://pypi.org/simple" }
@@ -368,6 +381,7 @@ dependencies = [
 
 [package.dev-dependencies]
 lint = [
+    { name = "asyncpg-stubs" },
     { name = "basedpyright" },
     { name = "complexipy" },
     { name = "pre-commit" },
@@ -393,6 +407,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 lint = [
+    { name = "asyncpg-stubs", specifier = "~=0.31.0" },
     { name = "basedpyright", specifier = "<1.40" },
     { name = "complexipy" },
     { name = "pre-commit" },

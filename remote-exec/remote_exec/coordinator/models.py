@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Annotated, Literal, NamedTuple
 from uuid import UUID
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, Json, SecretStr, TypeAdapter, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .records import ClaimReading
@@ -138,13 +138,15 @@ class ActionStatus:
     last_claimed_at: datetime | None
     finished_at: datetime | None  # the latest accepted result's time; lease expiry and cancellation set none
     worker: str | None
-    timings: dict[str, int] | None  # the last result's, in milliseconds and its *-mb peaks in MiB; see formats.Result
+    timings: Json[dict[str, int]] | None  # stored as JSON text in action queries
     log_inline: str | None  # the last result's log, as hex, when it carried it; see formats.Result.log_inline
     # A ready build held back behind another batch's live lease of its key and spec (single-flight): that batch, and
     # when it claimed the key.
     held_by: UUID | None = None
     held_since: datetime | None = None
 
+
+ACTION_STATUS = TypeAdapter(ActionStatus)
 
 @dataclass(frozen=True)
 class BatchStatus:
