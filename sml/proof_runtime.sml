@@ -530,7 +530,7 @@ fun tactic_timeout span label program f x =
           release_timeout result
         end
 
-datatype proof_execution_kind = TacticExecution | SelectorScan | InternalFocus
+datatype proof_execution_kind = TacticExecution | FailureOnly | InternalFocus
 
 fun with_step_timeout kind label program f x =
   let
@@ -1524,7 +1524,7 @@ fun probe_structural_failure reported note path proof_step =
 
 (* A leaf whose tactic cannot be constructed fails the proof before its first
    step: the point is that leaf, with the state of the proof's start. *)
-fun probe_construction_failure path proof_step =
+fun probe_construction_failure reported path proof_step =
   if not (HolbuildProbePoints.enabled ()) then ()
   else
     let
@@ -1533,6 +1533,7 @@ fun probe_construction_failure path proof_step =
       val end_pos = HolbuildProofIr.step_end proof_step
       val application = HolbuildProofIr.step_label proof_step ^ " " ^ step_source (start_pos, end_pos)
     in
+      Option.app (fn used => used := true) reported;
       failed_point_emitted_ref := true;
       probe_point "failed" path (SOME (start_pos, end_pos)) "construction"
         (SOME (probe_state_here path application (length goals))) (length goals) goals
@@ -1851,19 +1852,22 @@ fun built_selector start_pos end_pos selector =
            | BuiltListTactic _ => raise Fail ("internal error: selector built as a list tactic: " ^ program))
 
 fun matching_selector_count label selector goals =
+  let fun no_match () = raise Fail ("select with no matching focused goals: " ^ label)
+  in
   case selector of
-      NONE => if null goals then NONE else SOME 1
+      NONE => if null goals then no_match () else 1
     | SOME (matching, (program, tac)) =>
-        with_step_timeout SelectorScan label program (fn () =>
+        with_step_timeout FailureOnly label program (fn () =>
         let
           val probe = HolbuildTacticCompat.run_tactic (current_proof_context ()) tac
           fun matches g = Option.isSome (Lib.total probe g)
         in
           case matching of
               HolbuildProofIr.SelectMatchingFirst _ =>
-                if List.exists matches goals then SOME 1 else NONE
-            | _ => SOME (length (List.filter matches goals))
+                if List.exists matches goals then 1 else no_match ()
+            | _ => length (List.filter matches goals)
         end) ()
+  end
 
 
 fun push_select_focus label start_pos end_pos selector =
@@ -1871,10 +1875,7 @@ fun push_select_focus label start_pos end_pos selector =
     val {goals, generated_count, tail_count, ...} = active_focus_snapshot label
     val focused_goals = take_goals generated_count goals
     val built = Option.map (fn tac => (selector, tac)) (built_selector start_pos end_pos selector)
-    val selected_count =
-      case matching_selector_count label built focused_goals of
-          SOME n => n
-        | NONE => raise Fail ("select with no matching focused goals: " ^ label)
+    val selected_count = matching_selector_count label built focused_goals
     val _ =
       case (built, HolbuildProofIr.selector_list_tactic selector) of
           (SOME (HolbuildProofIr.SelectMatchingFirst _, (_, tac)), SOME program) =>
@@ -2137,8 +2138,8 @@ fun construct_plan_leaves display_index steps =
       | construct (CompiledListTactic make) = BuiltListTactic (make ())
     fun build path d proof_step start_pos end_pos label program kind compile =
       let
-        fun reporting f =
-          f () handle Interrupt => raise Interrupt | e => (probe_construction_failure path proof_step; raise e)
+        fun reporting reported f =
+          f () handle Interrupt => raise Interrupt | e => (probe_construction_failure (reported ()) path proof_step; raise e)
         val key = leaf_key start_pos end_pos program
         val marked =
           if in_local_with_factory program then program
@@ -2157,7 +2158,7 @@ fun construct_plan_leaves display_index steps =
                     let
                       (* Marked text the compiler rejects, where the leaf as
                          written compiles, runs as written, without its holes. *)
-                      val compiled = reporting (fn () =>
+                      val compiled = reporting (fn () => NONE) (fn () =>
                         if marked = program then compile label program
                         else compile label marked handle Interrupt => raise Interrupt | _ => compile label program)
                     in compiled_leaves_ref := Binarymap.insert (!compiled_leaves_ref, compile_key, compiled);
@@ -2167,7 +2168,8 @@ fun construct_plan_leaves display_index steps =
             with_plan_position d (HolbuildProofIr.step_kind proof_step) label (start_pos, end_pos) (fn () =>
               built_leaves_ref :=
                 Binarymap.insert (!built_leaves_ref, key,
-                                  (reporting (tactic_timeout NONE label program (fn () => at_path path (fn () => construct compiled))))))
+                                  (reporting (fn () => !HolbuildProbePoints.failed_execution)
+                                    (with_step_timeout FailureOnly label program (fn () => at_path path (fn () => construct compiled))))))
           end
       end
     fun tactic label program = CompiledTactic (compile_tactic label program)

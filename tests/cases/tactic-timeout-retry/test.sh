@@ -101,16 +101,6 @@ assert deducted_proof_time_us(steps, script.index(b"Theorem u:")) == sum(
 # One selector application counts. Its earlier matching scan does not.
 assert script[steps[8].start_byte:steps[8].end_byte] == b"[`T`]"
 
-# If the first request declined, the ordinary build's result selects its own run.
-# Give the declined request an execution that would change the deduction if included.
-declined_log = (
-    "\nholbuild proof-executions-v1\tdeclined\n"
-    "holbuild proof-execution\t0\t9999\t1\t2000001\t0\tfinished\n"
-    "holbuild proof-executions-end\n\nholbuild probe-points:\nholbuild probe-points-end\n"
-)
-for combined in (declined_log + log, log + declined_log):
-    assert ProofRun.from_log(combined, run_id=run_id) == run
-    assert ProofRun.from_log(combined, run_id=None) is None
 PY
 
 # A selector whose matching scan itself times out reports its last attempt.

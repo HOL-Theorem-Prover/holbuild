@@ -1031,18 +1031,18 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
                   then raise Base.Error "the build could not record or save a probe point" else ()
           val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
           val execution_path = Path.concat (probe_points_dir, Base.proof_executions_file)
-          val executions = Base.read_proof_executions execution_path
-          val handles =
-            (let val handles =
-                   if Storage.file_exists handles_path
-                   then List.filter (String.isPrefix "holbuild probe-point\t") (Base.probe_handles (Base.read_text handles_path))
-                   else []
-             in publish_probe_points probe_store family probe_points_dir; handles end
-             handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
-          val footer = Base.proof_execution_block probe_attempt executions ^ Base.probe_block handles
-          val _ = if size footer > Base.proof_log_footer_limit then
+          val execution_block = Base.proof_execution_block probe_attempt (Base.read_proof_executions execution_path)
+          val handles_limit = Base.proof_log_footer_limit - size execution_block - size (Base.probe_block [])
+          val _ = if handles_limit < 0 then
                     raise Base.Error "the proof timing and probe points exceed the retained log tail"
                   else ()
+          val handles =
+            (let val handles =
+                   List.filter (String.isPrefix "holbuild probe-point\t")
+                     (Base.probe_handles (Base.read_probe_sidecar handles_path handles_limit))
+             in publish_probe_points probe_store family probe_points_dir; handles end
+             handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
+          val footer = execution_block ^ Base.probe_block handles
         in
           Base.remove_file handles_path;
           List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n")) handles;

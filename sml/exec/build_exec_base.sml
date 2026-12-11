@@ -269,9 +269,9 @@ val probe_failed_file = "failed"
 (* Worker uploads retain the last 48 MiB, including this entire footer. *)
 val proof_log_footer_limit = 47 * 1024 * 1024
 
-fun read_proof_executions path =
+fun read_probe_sidecar path limit =
   let
-    val invalid = Error "invalid proof execution file"
+    val invalid = Error ("not a regular probe file: " ^ OS.Path.file path)
     fun regular status = if Posix.FileSys.ST.isReg status then status else raise invalid
     fun identity status = (Posix.FileSys.ST.dev status, Posix.FileSys.ST.ino status)
     fun read expected =
@@ -280,14 +280,23 @@ fun read_proof_executions path =
         fun chunks remaining parts =
           case TextIO.inputN (input, Int.min (65536, remaining + 1)) of
               "" => String.concat (rev parts)
-            | part => if size part > remaining then raise Error "proof execution file exceeds the retained log tail"
+            | part => if size part > remaining then raise Error "the proof timing and probe points exceed the retained log tail"
                       else chunks (remaining - size part) (part :: parts)
       in
         ((if identity expected = identity opened andalso identity opened = identity (regular (Posix.FileSys.lstat path))
-          then chunks proof_log_footer_limit [] else raise invalid)
+          then chunks limit [] else raise invalid)
          before TextIO.closeIn input)
         handle e => ((TextIO.closeIn input handle _ => ()); raise e)
       end
+    val status = SOME (regular (Posix.FileSys.lstat path))
+      handle e as OS.SysErr (_, code) => if code = SOME Posix.Error.noent then NONE else raise e
+  in
+    case status of NONE => "" | SOME status => read status
+  end
+
+fun read_proof_executions path =
+  let
+    val invalid = Error "invalid proof execution row"
     fun natural text =
       case LargeInt.fromString text of
           SOME n => if n >= 0 andalso LargeInt.toString n = text then n else raise invalid
@@ -298,9 +307,7 @@ fun read_proof_executions path =
             natural first <= natural last andalso natural ended - natural began >= natural excluded andalso
             List.exists (fn state => status = state) ["finished", "failed", "reported-failure", "retried"]
         | _ => false
-    val status = SOME (regular (Posix.FileSys.lstat path))
-      handle e as OS.SysErr (_, code) => if code = SOME Posix.Error.noent then NONE else raise e
-    val text = case status of NONE => "" | SOME status => read status
+    val text = read_probe_sidecar path proof_log_footer_limit
     val lines = String.fields (fn c => c = #"\n") text
   in
     case rev lines of

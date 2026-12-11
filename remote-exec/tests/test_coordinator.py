@@ -1064,11 +1064,16 @@ async def test_the_copies_of_a_build_are_done_by_a_release_and_no_claim_takes_on
     copies = [await submit(http, ["a", "c"], [("c", "a")]) for _ in range(3)]
     monkeypatch.setattr(coordinator, "request_release", lambda batch_id=None: None)
 
-    await complete_built(http, cache, token, "a")
+    run_id = "0123456789ABCDEF"
+    cache.keys.add(ac_key("a"))
+    assert (await complete(http, token, result("a", "built", proof_attempt=run_id))).status_code == 200
     assert [await states(http, copy) for copy in copies] == [{"a": "ready", "c": "waiting"}] * 3
     assert await claim(http) is None
     await coordinator.release()
     assert [await states(http, copy) for copy in copies] == [{"a": "done", "c": "ready"}] * 3
+    for copy in copies:
+        a = next(action for action in (await batch(http, copy))["actions"] if action["theory"] == "pkg:a")
+        assert (a["log_sha256"], a["proof_attempt"]) == ("a" * 64, run_id)
     assert coordinator.peers_done == {}
 
 

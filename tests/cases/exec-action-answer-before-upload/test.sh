@@ -1073,6 +1073,7 @@ write_marked_t 2 "marked seed"
 export_t marked-seed --probes-may-follow
 worker marked-seed a1
 expect_exec_action marked-seed 1 "status=failed" "failure=proof"
+seed_log="$tmpdir/remote/cas/$(result_log_hash "$tmpdir/marked-seed.result")"
 
 extra_step='arm_goal_clock >> (fn g => (ignore (cheat g); ALL_TAC g)) >> ' write_marked_t 3 "marked early"
 export_t marked-early --probes-may-follow
@@ -1082,9 +1083,11 @@ failed marked-early "marked early"
 early_log="$tmpdir/remote/cas/$(result_log_hash "$tmpdir/marked-early.result")"
 require_grep '^holbuild probe-points-end$' "$early_log"
 expect_exec_action_inline_log marked-early
+require_no_grep '^holbuild proof-executions-v1' "$fresh_log"
+require_no_grep '^proof-attempt=' "$tmpdir/v1-local-after.result"
 
 PYTHONPATH="$HOLBUILD_ROOT/python" python3 - "$early_log" \
-  "$project/src/TScript.sml" "$tmpdir/host-a-store" "$fresh_log" "$tmpdir/marked-early.result" <<'PY'
+  "$project/src/TScript.sml" "$tmpdir/host-a-store" "$seed_log" "$tmpdir/marked-early.result" <<'PY'
 import re
 import sys
 from pathlib import Path
@@ -1093,7 +1096,7 @@ from holbuild_checkout import ProofExecutionOutcome, ProofRun, deducted_proof_ti
 
 text = Path(sys.argv[1]).read_text()
 source = Path(sys.argv[2]).read_bytes()
-assert ProofRun.from_log(Path(sys.argv[4]).read_text(), run_id=None) is None
+declined_log = Path(sys.argv[4]).read_text()
 result = Path(sys.argv[5]).read_text()
 run_id = re.search(r"^proof-attempt=(.+)$", result, re.MULTILINE).group(1)
 run = ProofRun.from_log(text, run_id=run_id)
@@ -1108,7 +1111,13 @@ saved_state = generation.read_text().splitlines()[0].split()[1]
 saved_us = (family / saved_state).stat().st_mtime_ns // 1000
 failure, = [step for step in run.executions if step.outcome is ProofExecutionOutcome.REPORTED_FAILURE]
 assert source[failure.start_byte:failure.end_byte] == b'FAIL_TAC "marked early failure"'
-assert deducted_proof_time_us(run.executions, failure.start_byte) == failure.ended_us - failure.began_us
+deduction = failure.ended_us - failure.began_us
+for combined in (declined_log + text, text + declined_log):
+    used = ProofRun.from_log(combined, run_id=run_id)
+    assert used is not None
+    assert used.executions == run.executions
+    assert deducted_proof_time_us(used.executions, failure.start_byte) == deduction
+assert ProofRun.from_log(text, run_id=None) is None
 printing = tuple(map(int, re.findall(r"^proof-step-printer-us=(\d+)$", text, re.MULTILINE)))
 nested, = [step for step in run.executions if step.probe_us > 0]
 assert any(nested.began_us <= timestamp <= nested.ended_us for timestamp in printing)

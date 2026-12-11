@@ -145,6 +145,18 @@ class ActionStatus:
     held_since: datetime | None = None
 
 
+@dataclass(frozen=True, kw_only=True)
+class MarkedActionStatus(ActionStatus):
+    proof_attempt: str
+
+
+@dataclass(frozen=True)
+class PeerResult:
+    log_sha256: str | None
+    proof_attempt: str | None
+    ahead_batch: bool
+
+
 @dataclass(frozen=True)
 class BatchStatus:
     batch_id: UUID

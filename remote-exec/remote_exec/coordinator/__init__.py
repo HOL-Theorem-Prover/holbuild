@@ -41,7 +41,8 @@ from .models import (
     INFRA_FAILURES, MAX_LEASE_HOSTS, RAN_FAILURES,
     Settings, Amount as Amount, PhaseSeconds as PhaseSeconds,
     ActionStatus, BatchStatus, LocalityCounts, QueueCounts, QueueStatus, ScaleRun,
-    Hint, Hold, HostReport, HostStatus, MemoryAttempt, MissingInputResolution, Quarantine as Quarantine,
+    Hint, Hold, HostReport, HostStatus, MarkedActionStatus, MemoryAttempt, MissingInputResolution,
+    PeerResult, Quarantine as Quarantine,
     PhaseReport, PhaseTotals, Publication, PublicationEnd,
     Claim, ClaimCtx, ClaimObservation, Claimed, Priority, RankEntry, Ranking, ReadyCheck,
     AheadRead, Outranking,
@@ -400,7 +401,7 @@ class Coordinator:
         self.unheld_releases: dict[UUID, asyncio.Task[None]] = {}
         # The copies other batches' workers built that releases are to mark done, by batch and key, with the
         # builder's log and whether the copy's batch loads ahead; see complete. Claims here pass over them meanwhile.
-        self.peers_done: dict[UUID, dict[str, tuple[str | None, bool]]] = {}
+        self.peers_done: dict[UUID, dict[str, PeerResult]] = {}
         self.hosts = HostTracker(settings.checks_above_base_per_32)
         # Also in memory, oldest first: each action's latest attempt that failed for memory, while it is retried, and
         # how many retries the shadow rule would have withheld (see _log_memory). Only logged: no retry depends on them.
@@ -594,15 +595,20 @@ class Coordinator:
             if unchanged:
                 rows += await conn.execute(sql.ACTIONS_OF_KEYS, {"batch_id": batch_id, "keys": sorted(unchanged)})
                 rows.sort(key=lambda row: (row.theory, row.input_key))
-            actions = [
-                ActionStatus(
-                    *row[:-2],
-                    json.loads(row.timings) if row.timings is not None else None,
-                    row.log_inline,
-                    *held.get(row.input_key, (None, None)),
+            actions = []
+            for row in rows:
+                make_status = (
+                    ActionStatus if row.proof_attempt is None
+                    else functools.partial(MarkedActionStatus, proof_attempt=row.proof_attempt)
                 )
-                for row in rows
-            ]
+                actions.append(
+                    make_status(
+                        *row[:-3],
+                        json.loads(row.timings) if row.timings is not None else None,
+                        row.log_inline,
+                        *held.get(row.input_key, (None, None)),
+                    )
+                )
             return BatchStatus(batch_id, batch.state, batch.failure, actions), int(batch.xmin)
 
     @contextlib.contextmanager
@@ -2709,7 +2715,11 @@ class Coordinator:
                 done = list(
                     await conn.scalars(
                         sql.FINISH_PEERS,
-                        {"batch_id": batch_id, "keys": list(queued), "logs": [log for log, _ in queued.values()]},
+                        {
+                            "batch_id": batch_id, "keys": list(queued),
+                            "logs": [peer.log_sha256 for peer in queued.values()],
+                            "proof_attempts": [peer.proof_attempt for peer in queued.values()],
+                        },
                     )
                 )
                 if done:
@@ -2726,7 +2736,7 @@ class Coordinator:
             self.peers_done.pop(batch_id, None)
         if done:
             self._batch_changed(batch_id)
-            if any(ahead for _, ahead in queued.values()):
+            if any(peer.ahead_batch for peer in queued.values()):
                 self._ahead_changed()  # their children may now be claimed ahead
 
     def report_host(self, report: HostReport) -> None:
@@ -2878,10 +2888,7 @@ class Coordinator:
         if revoked is None:
             return False
         kept = await conn.execute(
-            sa.text(
-                "UPDATE actions SET log_sha256 = COALESCE(:log, log_sha256) "
-                "WHERE batch_id = :batch_id AND input_key = :input_key AND spec_sha256 = :spec"
-            ),
+            sql.KEEP_REVOKED_LOG,
             {"log": result.log_sha256, "batch_id": batch_id, "input_key": revoked.input_key, "spec": result.spec_sha256},
         )
         if kept.rowcount != 1 or result.input_key not in (None, revoked.input_key):
@@ -2980,12 +2987,7 @@ class Coordinator:
             # which the retry rules read, as it was.
             if not gave_back:
                 await conn.execute(
-                    sa.text(
-                        "UPDATE actions SET log_sha256 = CASE WHEN CAST(:failed AS boolean) "
-                        "THEN COALESCE(:log, log_sha256) ELSE :log END, last_failure = :failure, failure_detail = :detail, "
-                        "timings = CAST(CAST(:timings AS text) AS jsonb), finished_at = now(), display_log = :log_inline "
-                        "WHERE batch_id = :batch_id AND input_key = :input_key"
-                    ),
+                    sql.COMPLETE_ACTION,
                     {
                         "failed": result.status == "failed",
                         "log": result.log_sha256,
@@ -2993,6 +2995,7 @@ class Coordinator:
                         "detail": result.detail,
                         "timings": json.dumps(result.timings) if result.timings is not None else None,
                         "log_inline": result.log_inline,
+                        "proof_attempt": result.proof_attempt,
                         "batch_id": batch_id,
                         "input_key": lease.input_key,
                     },
@@ -3110,7 +3113,9 @@ class Coordinator:
         # Marked done by a release, a transaction per batch for all the keys completed meanwhile: one per copy here
         # held the worker's request through up to a dozen batch locks, which the copies' releases also take.
         for peer in done:
-            self.peers_done.setdefault(peer.batch_id, {})[action.input_key] = (result.log_sha256, peer.ahead_batch)
+            self.peers_done.setdefault(peer.batch_id, {})[action.input_key] = PeerResult(
+                result.log_sha256, result.proof_attempt, peer.ahead_batch,
+            )
             self.request_release(peer.batch_id)
         return True
 
