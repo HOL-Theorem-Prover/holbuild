@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+use crate::remote::BatchOutcome;
+
 const MAX_RESUBMISSIONS: usize = 32;
 
 #[derive(Default)]
@@ -10,7 +12,23 @@ pub(super) struct Recovery {
 }
 
 impl Recovery {
-    pub(super) fn note(&mut self, reason: &str) -> bool {
+    pub(super) fn retry_batch(&mut self, batch: &BatchOutcome) -> bool {
+        let Some(verdict) = &batch.verdict else {
+            return false;
+        };
+        if !verdict
+            .failure
+            .as_deref()
+            .is_some_and(|reason| self.note(reason))
+        {
+            return false;
+        }
+        let reason = batch.verdict_message(verdict);
+        eprintln!("holbuild: remote execution: {reason}; resubmitting");
+        true
+    }
+
+    fn note(&mut self, reason: &str) -> bool {
         if self.attempts == MAX_RESUBMISSIONS {
             return false;
         }

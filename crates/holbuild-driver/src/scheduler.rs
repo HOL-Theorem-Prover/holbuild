@@ -57,6 +57,7 @@ pub(crate) struct Build<'a> {
 enum Mode {
     Build,
     Restore,
+    Settle,
 }
 
 #[derive(Debug)]
@@ -371,6 +372,60 @@ impl<'a> Build<'a> {
                 .is_some()
     }
 
+    pub(crate) fn cutoff_candidate(&self, index: usize) -> bool {
+        let node = &self.context.plan.nodes[index];
+        self.cache_enabled(node)
+            && self.existing(index, Mode::Build).is_some_and(|text| {
+                let own = self.context.plan.self_key(node, self.context.toolchain);
+                kv::find(&text, "self_input_key") == Some(own.as_str())
+                    && kv::find(&text, "deps_output_key").is_some()
+                    && kv::find(&text, "input_key").is_some_and(|old| {
+                        self.cache
+                            .verified_local(old, &self.policy(self.budget(node).step), |manifest| {
+                                manifest.check_extra_outputs(
+                                    node.extra_outputs.iter().map(String::as_str),
+                                )
+                            })
+                            .is_some()
+                    })
+            })
+    }
+
+    pub(crate) fn settle_cutoff(
+        &self,
+        held: &BTreeSet<usize>,
+        blocked: &BTreeSet<usize>,
+        settled: &mut BTreeSet<usize>,
+        check_only: impl Fn(usize) -> bool,
+    ) {
+        let nodes = &self.context.plan.nodes;
+        let mut needed = held.clone();
+        for (index, node) in nodes.iter().enumerate().rev() {
+            if needed.contains(&index) {
+                needed.extend(node.dependencies());
+            }
+        }
+        let cancel = Cancellation::default();
+        for index in needed {
+            if blocked.contains(&index)
+                || settled.contains(&index)
+                || !nodes[index]
+                    .dependencies()
+                    .iter()
+                    .all(|index| settled.contains(index))
+            {
+                continue;
+            }
+            // Settle may restore the current entry or alias it, but never start HOL.
+            if let Ok(outcome) = self.run_node(index, &cancel, Mode::Settle, check_only(index)) {
+                if matches!(outcome, Outcome::RestoredRemote | Outcome::RestoredLocal) {
+                    println!("{} restored from cache", nodes[index].source.logical);
+                }
+                settled.insert(index);
+            }
+        }
+    }
+
     pub(crate) fn settled(&self, index: usize) -> bool {
         let theory = self.context.plan.nodes[index].source.kind == Kind::TheoryScript;
         self.existing(index, Mode::Restore).is_some_and(|text| {
@@ -424,7 +479,7 @@ impl<'a> Build<'a> {
         }
         let cutoff = existing
             .as_deref()
-            .filter(|text| mode == Mode::Build && theory && self.unchanged_inputs(node, text));
+            .filter(|text| mode != Mode::Restore && theory && self.unchanged_inputs(node, text));
         if check_only {
             if self.remote_checks.contains(key) {
                 return Ok(Outcome::RestoredRemote);
@@ -436,12 +491,12 @@ impl<'a> Build<'a> {
                 .run_theory(node, key, budget, cancel, mode, true)
                 .map(|(outcome, _)| outcome);
         }
-        if cutoff.is_none() {
+        if cutoff.is_none() && mode != Mode::Settle {
             files.invalidate()?;
         }
         let (outcome, metadata) = if theory {
             let (outcome, built_timeout) = if let Some(text) = cutoff {
-                self.reuse_cutoff(node, key, text);
+                self.reuse_cutoff(node, key, text, mode);
                 (Outcome::Unchanged, self.reused_timeout(text, timeout)?)
             } else {
                 self.run_theory(node, key, budget, cancel, mode, false)?
@@ -458,11 +513,15 @@ impl<'a> Build<'a> {
         Ok(outcome)
     }
 
-    fn reuse_cutoff(&self, node: &Node<'_>, key: &str, text: &str) {
+    fn reuse_cutoff(&self, node: &Node<'_>, key: &str, text: &str, mode: Mode) {
         if self.cache_enabled(node)
             && let Some(old_key) = kv::find(text, "input_key")
         {
-            self.cache.alias(old_key, key);
+            if mode == Mode::Settle {
+                TheoryCache::new(self.cache_root, None).alias(old_key, key);
+            } else {
+                self.cache.alias(old_key, key);
+            }
         }
         if self.cache.tracing() {
             eprintln!(
@@ -509,14 +568,14 @@ impl<'a> Build<'a> {
             .collect();
         let files = cache_files(&paths, &extra);
         let policy = TheoryPolicy {
-            required: mode == Mode::Restore,
+            required: mode != Mode::Build,
             require_trace: self.options.tracing.theories
-                || mode == Mode::Restore && self.options.tracing.steps,
+                || mode != Mode::Build && self.options.tracing.steps,
             ..self.policy(budget.step)
         };
         let enabled = self.cache_enabled(node);
         let validate = |dat: &Path| self.context.check_cache_parents(node, dat);
-        let can_restore = enabled && (mode == Mode::Restore || !self.forced(node));
+        let can_restore = enabled && (mode != Mode::Build || !self.forced(node));
         if check_only && can_restore && self.cache.local_verdict(key, &policy, &files, validate) {
             return Ok((Outcome::RestoredLocal, budget.step));
         }
@@ -541,7 +600,7 @@ impl<'a> Build<'a> {
             return Ok((outcome, timeout));
         }
         cancel.check()?;
-        if mode == Mode::Restore {
+        if mode != Mode::Build {
             return Err(RestoreMiss(subject.clone()).into());
         }
         let metadata = self.evaluate_theory(node, key, budget, cancel, check_only)?;
@@ -664,7 +723,7 @@ impl<'a> Build<'a> {
     }
 }
 
-fn build_failures(mut failures: Vec<(&str, anyhow::Error)>) -> anyhow::Error {
+pub(crate) fn build_failures(mut failures: Vec<(&str, anyhow::Error)>) -> anyhow::Error {
     if failures.len() == 1 {
         return failures.remove(0).1;
     }

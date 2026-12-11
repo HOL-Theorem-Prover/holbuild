@@ -123,6 +123,67 @@ impl SpecExport<'_> {
         forced: &BTreeSet<String>,
         built_here: &BTreeSet<usize>,
     ) -> Result<BTreeSet<usize>> {
+        let theories = self.unsettled(built_here)?;
+        self.probe(cache, probes, quiet, forced, &theories)
+    }
+
+    fn probe(
+        &self,
+        cache: &CacheClient,
+        probes: usize,
+        quiet: bool,
+        forced: &BTreeSet<String>,
+        theories: &[usize],
+    ) -> Result<BTreeSet<usize>> {
+        if theories.is_empty() || std::env::var("HOLBUILD_OFFLINE").as_deref() == Ok("1") {
+            return Ok(theories.iter().copied().collect());
+        }
+        let total = theories.len();
+        if !quiet {
+            eprintln!("checking remote cache: 0/{total} theories");
+        }
+        let include = select_indices(theories, probes, |index| {
+            Ok(forced.contains(&self.keys[index]) || !self.cached(cache, index)?)
+        })?;
+        if !quiet {
+            eprintln!("checking remote cache: {total}/{total} theories");
+        }
+        Ok(include)
+    }
+
+    pub(crate) fn with_deferred_cutoff(
+        &self,
+        cache: &CacheClient,
+        probes: usize,
+        quiet: bool,
+        build: &crate::scheduler::Build<'_>,
+        built_here: &BTreeSet<usize>,
+    ) -> Result<(BTreeSet<usize>, BTreeSet<usize>)> {
+        let theories = self.unsettled(built_here)?;
+        let candidates: BTreeSet<_> = theories
+            .iter()
+            .copied()
+            .filter(|&index| build.cutoff_candidate(index))
+            .collect();
+        let cone = self.dependent_cone(&candidates);
+        let (held, outside): (Vec<_>, Vec<_>) = theories
+            .into_iter()
+            .partition(|&index| cone.contains(&index));
+        let forced = BTreeSet::new();
+        let mut missing = self.probe(cache, probes, quiet, &forced, &outside)?;
+        let blocked = self.dependent_cone(&missing);
+        let (wait, probe): (Vec<_>, Vec<_>) =
+            held.into_iter().partition(|index| blocked.contains(index));
+        missing.extend(wait);
+        missing.extend(self.probe(cache, probes, quiet, &forced, &probe)?);
+        let candidates = candidates.intersection(&missing).copied().collect();
+        let defer = self.dependent_cone(&candidates);
+        Ok(missing
+            .into_iter()
+            .partition(|index| !defer.contains(index)))
+    }
+
+    fn unsettled(&self, built_here: &BTreeSet<usize>) -> Result<Vec<usize>> {
         let mut theories = Vec::new();
         for (index, node) in self.plan.nodes.iter().enumerate() {
             if node.source.kind == Kind::TheoryScript {
@@ -132,20 +193,21 @@ impl SpecExport<'_> {
                 }
             }
         }
-        if theories.is_empty() || std::env::var("HOLBUILD_OFFLINE").as_deref() == Ok("1") {
-            return Ok(theories.into_iter().collect());
+        Ok(theories)
+    }
+
+    pub(crate) fn dependent_cone(&self, seed: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let mut cone = seed.clone();
+        for (index, node) in self.plan.nodes.iter().enumerate() {
+            if node
+                .dependencies()
+                .iter()
+                .any(|parent| cone.contains(parent))
+            {
+                cone.insert(index);
+            }
         }
-        let total = theories.len();
-        if !quiet {
-            eprintln!("checking remote cache: 0/{total} theories");
-        }
-        let include = select_indices(&theories, probes, |index| {
-            Ok(forced.contains(&self.keys[index]) || !self.cached(cache, index)?)
-        })?;
-        if !quiet {
-            eprintln!("checking remote cache: {total}/{total} theories");
-        }
-        Ok(include)
+        cone
     }
 
     pub(crate) fn built_here(
@@ -253,8 +315,37 @@ impl SpecExport<'_> {
     }
 
     pub(crate) fn prefetches(&self, index: usize) -> bool {
-        let node = &self.plan.nodes[index];
-        node.source.kind == Kind::TheoryScript && !self.check_targets.contains(&node.source_index())
+        self.plan.nodes[index].source.kind == Kind::TheoryScript && !self.check_only(index)
+    }
+
+    pub(crate) fn check_only(&self, index: usize) -> bool {
+        self.check_targets
+            .contains(&self.plan.nodes[index].source_index())
+    }
+
+    pub(crate) fn unpublished(
+        &self,
+        build: &crate::scheduler::Build<'_>,
+        reused: &BTreeSet<usize>,
+        probes: usize,
+    ) -> Result<BTreeSet<usize>> {
+        let theories: Vec<_> = reused
+            .iter()
+            .copied()
+            .filter(|&index| self.prefetches(index))
+            .collect();
+        select_indices(&theories, probes, |index| {
+            let key = &self.keys[index];
+            match build.cache.require_remote(key) {
+                Ok(available) => Ok(!available),
+                Err(error) => {
+                    eprintln!(
+                        "holbuild: warning: could not publish remote cache entry {key}: {error:#}"
+                    );
+                    Ok(true)
+                }
+            }
+        })
     }
 
     pub(crate) fn batch(

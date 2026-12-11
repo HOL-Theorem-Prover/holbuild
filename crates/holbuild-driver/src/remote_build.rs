@@ -1,3 +1,5 @@
+mod deferred;
+mod failure;
 mod generated;
 mod logs;
 mod options;
@@ -10,16 +12,17 @@ pub(crate) use options::{RemoteMode, RemoteOptions};
 
 use std::collections::BTreeSet;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use holbuild_core::{ActionState, BatchState, CacheClient};
 
 use crate::command_summary::{FleetSummary, Summary};
 use crate::execution_options::CheckpointMode;
-use crate::remote::{BatchOutcome, BuildRequest, Coordinator, SubmitKind, SubmitOptions};
+use crate::remote::{BuildRequest, Coordinator, SubmitKind, SubmitOptions};
 use crate::run_action::NeedsRemote;
 use crate::scheduler::Build;
 use crate::status::Status;
 use crate::theory_specs::{Ledger, SpecExport, SpecUpload};
+use deferred::Settlement;
 use options::checkout_id;
 use recovery::Recovery;
 use settled::Followed;
@@ -36,6 +39,7 @@ pub(crate) struct RemoteBuild<'a> {
 
 struct Selection {
     include: BTreeSet<usize>,
+    deferred: BTreeSet<usize>,
     ledger: Ledger,
 }
 
@@ -112,24 +116,30 @@ impl RemoteBuild<'_> {
             return self
                 .coordinator
                 .attach(batch, summary, reattach.as_deref().into())
-                .map(|batch| {
-                    Some(Followed {
-                        batch,
-                        settled: BTreeSet::new(),
-                    })
-                });
+                .map(|batch| Some(Followed::new(batch, BTreeSet::new())));
         }
         let checkout = checkout_id(&self.specs.project.root);
         let detach = matches!(self.options.mode, RemoteMode::Detach);
         let stage = tempfile::tempdir()?;
         let mut recovery = Recovery::default();
+        let mut known = Settlement::default();
         loop {
-            let Some(Selection { include, ledger }) =
-                self.select(build, detach, recovery.theories())?
+            let Some(Selection {
+                include,
+                deferred,
+                ledger,
+            }) = self.select(build, detach, recovery.theories(), &known)?
             else {
                 eprintln!("holbuild: remote execution: nothing to build remotely");
-                return Ok(None);
+                return Ok(known.previous);
             };
+            if include.is_empty() {
+                if deferred.is_empty() {
+                    return Ok(known.previous);
+                }
+                known.finish_deferred(build, self.specs, &deferred);
+                continue;
+            }
             let upload = SpecUpload {
                 ledger: Some(&ledger),
                 cache: self.cache,
@@ -137,9 +147,13 @@ impl RemoteBuild<'_> {
                 quiet: self.quiet,
             };
             let batch = self.specs.batch(&include, Some(upload), stage.path())?;
-            let submit =
-                self.submit_options(&checkout, reattach.clone(), detach, recovery.retried());
-            let outcome = self
+            let submit = self.submit_options(
+                &checkout,
+                reattach.clone(),
+                detach,
+                recovery.retried() || known.resolved,
+            );
+            let mut outcome = self
                 .submit_live(build, &batch, &include, &submit, summary, &mut || {
                     ledger.record();
                     write_record();
@@ -151,18 +165,24 @@ impl RemoteBuild<'_> {
                         error
                     }
                 })?;
-            if let Some(verdict) = &outcome.batch.verdict
-                && verdict
-                    .failure
-                    .as_deref()
-                    .is_some_and(|reason| recovery.note(reason))
-            {
-                let reason = outcome.batch.verdict_message(verdict);
-                eprintln!("holbuild: remote execution: {reason}; resubmitting");
+            if recovery.retry_batch(&outcome.batch) {
                 ledger.forget();
                 continue;
             }
-            return Ok(Some(outcome));
+            let batch_state = outcome.batch.verdict.as_ref().map(|verdict| verdict.state);
+            let continue_after_failure =
+                batch_state == Some(BatchState::Failed) && !self.specs.options.fail_fast;
+            if deferred.is_empty()
+                || !(batch_state == Some(BatchState::Done) || continue_after_failure)
+            {
+                return Ok(Some(known.combine(outcome)));
+            }
+            if batch_state == Some(BatchState::Done) {
+                self.report_completed(&outcome)?;
+                outcome.reported = true;
+            }
+            known.record(outcome, self.specs);
+            known.finish_deferred(build, self.specs, &deferred);
         }
     }
 
@@ -171,19 +191,45 @@ impl RemoteBuild<'_> {
         build: &Build<'_>,
         detach: bool,
         forced: &BTreeSet<String>,
+        known: &Settlement,
     ) -> Result<Option<Selection>> {
-        let built_here = if detach {
+        let mut built_here = if detach {
             BTreeSet::new()
         } else {
             self.specs.built_here(build, self.probes, forced)?
         };
-        let mut include =
-            self.specs
-                .uncached(self.cache, self.probes, self.quiet, forced, &built_here)?;
-        if include.is_empty() {
+        built_here.extend(&known.settled);
+        built_here.extend(&known.blocked);
+        let (mut include, deferred) = if !detach
+            && !known.resolved
+            && forced.is_empty()
+            && !self
+                .specs
+                .plan
+                .nodes
+                .iter()
+                .any(|node| self.specs.options.forces(node))
+            && !self.specs.options.tracing.steps
+        {
+            self.specs.with_deferred_cutoff(
+                self.cache,
+                self.probes,
+                self.quiet,
+                build,
+                &built_here,
+            )?
+        } else {
+            (
+                self.specs
+                    .uncached(self.cache, self.probes, self.quiet, forced, &built_here)?,
+                BTreeSet::new(),
+            )
+        };
+        if include.is_empty() && deferred.is_empty() && known.reused.is_empty() {
             return Ok(None);
         }
         let ledger = Ledger::read(build.cache_root, self.cache);
+        include.extend(self.specs.unpublished(build, &known.reused, self.probes)?);
         include.extend(self.specs.missing_dependencies(
             &include,
             &built_here,
@@ -194,7 +240,11 @@ impl RemoteBuild<'_> {
                 })
             },
         )?);
-        Ok(Some(Selection { include, ledger }))
+        Ok(Some(Selection {
+            include,
+            deferred,
+            ledger,
+        }))
     }
 
     fn submit_options<'a>(
@@ -245,72 +295,25 @@ impl RemoteBuild<'_> {
             remote_settled: &followed.settled,
             ..*build
         };
-        let progress = batch.progress();
-        if verdict.state == BatchState::Done {
-            if let Err(error) = self.restore_completed_logs(batch) {
-                return self.fallback(build, workers, status, summary, &error.to_string());
-            }
-            eprintln!("holbuild: remote execution: {progress}");
-            let options = build.options.for_remote_restore(self.options.remote_only);
-            let restored = Build {
-                options: &options,
-                ..*build
-            };
-            return self.restore(&restored, workers, status, summary);
+        if followed.prior_failure.is_some() || verdict.state != BatchState::Done {
+            return self.finish_failed(build, workers, status, summary, followed);
         }
-        let reason = batch.verdict_message(verdict);
-        if self.options.remote_only && verdict.state == BatchState::Cancelled {
-            self.restore_logs(batch);
-            bail!("remote execution: {reason}");
+        if let Err(error) = self.report_completed(followed) {
+            return self.fallback(build, workers, status, summary, &error.to_string());
         }
-        let proof = batch.actions().find(|action| {
-            action.state == ActionState::Failed
-                && matches!(
-                    action.last_failure.as_deref(),
-                    Some("proof" | "tactic-timeout")
-                )
-        });
-        if let Some(action) = proof {
-            eprintln!("holbuild: remote execution: {reason}");
-            return self.proof_failed(build, workers, status, summary, batch, action);
-        }
-        self.restore_logs(batch);
-        self.fallback(build, workers, status, summary, &reason)
+        let options = build.options.for_remote_restore(self.options.remote_only);
+        let restored = Build {
+            options: &options,
+            ..*build
+        };
+        self.restore(&restored, workers, status, summary)
     }
 
-    fn proof_failed(
-        &self,
-        build: &Build<'_>,
-        workers: usize,
-        status: &mut Status,
-        summary: &mut Summary,
-        batch: &BatchOutcome,
-        action: &holbuild_core::ActionEvent,
-    ) -> Result<u64> {
-        let name = action
-            .theory
-            .rsplit_once(':')
-            .map_or(action.theory.as_str(), |(_, leaf)| leaf);
-        let kind = action
-            .last_failure
-            .as_deref()
-            .expect("a proof or timeout failure");
-        let retained = self.fetch_log(action).ok().flatten();
-        if let Some(path) = retained {
-            let text = std::fs::read_to_string(path)?;
-            let _ = build.restore_only(workers, status, summary);
-            self.restore_logs(batch);
-            bail!("{name} failed on a remote worker: {kind}\n{text}");
+    fn report_completed(&self, followed: &Followed) -> Result<()> {
+        if !followed.reported {
+            self.restore_completed_logs(&followed.batch)?;
+            eprintln!("holbuild: remote execution: {}", followed.batch.progress());
         }
-        let missing = "could not fetch the failed theory's build log";
-        if self.options.remote_only {
-            let _ = build.restore_only(workers, status, summary);
-            self.restore_logs(batch);
-            return Err(NeedsRemote(format!("{missing}: {name} ({kind})")).into());
-        }
-        eprintln!("holbuild: warning: remote execution: {missing}; building {name} locally");
-        build.run(workers, status, summary)?;
-        self.restore_logs(batch);
-        bail!("{name} failed remotely: {kind}");
+        Ok(())
     }
 }

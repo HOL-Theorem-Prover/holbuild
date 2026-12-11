@@ -13,6 +13,7 @@ pub(super) struct Events {
 struct Seen {
     event: ActionEvent,
     order: usize,
+    retried: bool,
 }
 
 impl Events {
@@ -65,12 +66,18 @@ impl Events {
                 action.theory
             );
         }
+        let retried = action.attempts > 1
+            || self
+                .actions
+                .get(&action.input_key)
+                .is_some_and(|seen| seen.retried);
         self.sequence += 1;
         self.actions.insert(
             action.input_key.clone(),
             Seen {
                 event: action,
                 order: self.sequence,
+                retried,
             },
         );
     }
@@ -79,21 +86,19 @@ impl Events {
         let mut actions: Vec<_> = self.actions.values().collect();
         actions.sort_by_key(|seen| seen.order);
         let (mut failed, mut skipped) = (Vec::new(), Vec::new());
-        for action in actions.into_iter().map(|seen| &seen.event) {
+        for seen in actions {
+            let action = &seen.event;
             let reason = action.last_failure.as_deref().unwrap_or_default();
             if is_skipped(action) {
                 skipped.push((action, reason));
-            } else if action.state == ActionState::Failed {
-                failed.push((action, reason));
-            } else if action.state == ActionState::Cancelled
-                && action.log_sha256.is_none()
-                && action.attempts > 0
-                && state == BatchState::Cancelled
+            } else if action.state == ActionState::Failed
+                || (state == BatchState::Failed
+                    && action.state == ActionState::Cancelled
+                    && reason == "deadline")
             {
-                eprintln!(
-                    "holbuild: remote {}: stopped with no worker log yet; if its worker uploads one, holbuild build --attach {id} shows it",
-                    action.theory
-                );
+                failed.push((action, reason));
+            } else if state == BatchState::Cancelled && action.state == ActionState::Cancelled {
+                report_stopped(id, seen, reason);
             }
         }
         if !failed.is_empty() || !skipped.is_empty() {
@@ -113,6 +118,26 @@ impl Events {
         for (action, reason) in skipped {
             eprintln!("holbuild: remote {}: {reason}", action.theory);
         }
+    }
+}
+
+fn report_stopped(id: &str, seen: &Seen, reason: &str) {
+    let theory = &seen.event.theory;
+    if seen.event.log_sha256.is_some() {
+        match reason {
+            "" => {}
+            "deadline" if seen.retried => eprintln!(
+                "holbuild: remote {theory}: stopped at the batch deadline after an earlier attempt failed; the log below may be that attempt's"
+            ),
+            "deadline" => eprintln!("holbuild: remote {theory}: stopped at the batch deadline"),
+            earlier => eprintln!(
+                "holbuild: remote {theory}: cancelled after an attempt that failed ({earlier}); the log below may be that attempt's"
+            ),
+        }
+    } else if seen.event.attempts > 0 {
+        eprintln!(
+            "holbuild: remote {theory}: stopped with no worker log yet; if its worker uploads one, holbuild build --attach {id} shows it"
+        );
     }
 }
 

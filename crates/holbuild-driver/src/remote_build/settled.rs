@@ -14,6 +14,19 @@ use super::{RemoteBuild, prefetch::Prefetch};
 pub(super) struct Followed {
     pub(super) batch: BatchOutcome,
     pub(super) settled: BTreeSet<usize>,
+    pub(super) reported: bool,
+    pub(super) prior_failure: Option<BatchOutcome>,
+}
+
+impl Followed {
+    pub(super) fn new(batch: BatchOutcome, settled: BTreeSet<usize>) -> Self {
+        Self {
+            batch,
+            settled,
+            reported: false,
+            prior_failure: None,
+        }
+    }
 }
 
 impl RemoteBuild<'_> {
@@ -30,10 +43,7 @@ impl RemoteBuild<'_> {
             let batch = self
                 .coordinator
                 .run_batch(batch, options, summary, record, |_| {})?;
-            return Ok(Followed {
-                batch,
-                settled: BTreeSet::new(),
-            });
+            return Ok(Followed::new(batch, BTreeSet::new()));
         }
         let stopped = AtomicBool::new(false);
         let (prefetch, work) = Prefetch::channel(self.cache);
@@ -86,10 +96,7 @@ impl RemoteBuild<'_> {
             let settled = settled.map_or_else(BTreeSet::new, |job| {
                 job.join().expect("settled check thread panicked")
             });
-            Ok(Followed {
-                batch: response?,
-                settled,
-            })
+            Ok(Followed::new(response?, settled))
         })
     }
 }

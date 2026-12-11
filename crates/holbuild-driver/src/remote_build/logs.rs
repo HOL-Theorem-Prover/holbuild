@@ -86,13 +86,28 @@ impl RemoteBuild<'_> {
             .join("build.log")
     }
 
-    pub(super) fn restore_logs(&self, batch: &BatchOutcome) {
-        for action in batch.actions().filter(|action| action.log_sha256.is_some()) {
-            if let Err(error) = self.fetch_log(action) {
-                eprintln!(
+    pub(super) fn restore_other_logs(
+        &self,
+        batch: &BatchOutcome,
+        include: impl Fn(&ActionEvent) -> bool,
+    ) {
+        for action in batch.actions().filter(|action| include(action)) {
+            let Some(hash) = &action.log_sha256 else {
+                continue;
+            };
+            if !self.specs.keys.contains(&action.input_key) {
+                report_batch_log(self.cache, &self.specs.project.holbuild_dir(), action, hash);
+                continue;
+            }
+            match self.fetch_log(action) {
+                Ok(Some(path)) if action.state != holbuild_core::ActionState::Done => {
+                    eprintln!("{}", crate::diagnostics::log_tail(&path));
+                }
+                Err(error) => eprintln!(
                     "holbuild: warning: could not fetch the build log of {}: {error:#}",
                     action.theory
-                );
+                ),
+                Ok(_) => {}
             }
         }
     }

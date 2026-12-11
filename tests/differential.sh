@@ -816,6 +816,7 @@ PY
 
 fleet_theory() {
   local side=$1 bin=$2 release=$3 target=${4:-LeafTheory} policy=${5:-}
+  local seed=${6:-}
   local dir=$TMP/fleet-theory-$1 result=$TMP/out/fleet-theory/$1
   mkdir -p "$result"
   rm -rf "$P/.holbuild"
@@ -823,8 +824,18 @@ fleet_theory() {
       --workers 1 --keep --dir "$dir" --toolchain "$FLEET_TOOLCHAIN" \
       --client "$bin" --coordinator "$ROOT" --worker "$ROOT" \
       --release-fixture "$release" -- \
-      sh -c 'holbuild -j1 --max-heap 768 build --remote-exec "$LOCAL_FLEET_URL" \
-        --remote-only --skip-checkpoints "$@"' sh ${policy:+"$policy"} "$target") > "$dir.stdout" 2> "$dir.log"; then
+      sh -c '
+        target=$1
+        seed=$2
+        shift 2
+        if [ "$seed" = client-cutoff ]; then
+          env -u HOLBUILD_REMOTE_CACHE_URL holbuild -j1 --max-heap 768 build \
+            --skip-checkpoints "$target" >/dev/null || exit
+          sed -i "s/simp\[\]/ACCEPT_TAC TRUTH/" src/StemScript.sml || exit
+        fi
+        holbuild -j1 --max-heap 768 build --remote-exec "$LOCAL_FLEET_URL" \
+          --remote-only --skip-checkpoints "$@" "$target"
+      ' sh "$target" "$seed" ${policy:+"$policy"}) > "$dir.stdout" 2> "$dir.log"; then
     cat "$dir.stdout" "$dir.log" >&2
     return 1
   fi
@@ -843,7 +854,10 @@ fleet_theory() {
       fi
     done
   done
-  python3 - "$dir" "$result" "$target" "$policy" <<'PY'
+  if [[ $seed == client-cutoff ]]; then
+    require_grep 'early cutoff reused 1 of 1 deferred theories' "$dir.log" || return 1
+  fi
+  python3 - "$dir" "$result" "$target" "$policy" "$seed" <<'PY'
 import csv
 import hashlib
 from pathlib import Path
@@ -857,6 +871,8 @@ with (fleet / "tables" / "actions.csv").open(newline="") as stream:
 names = [row["theory"] for row in actions]
 if target == "useTheory":
     assert "order:useTheory" in names, names
+elif sys.argv[5] == "client-cutoff":
+    assert names == ["fleet-client-cutoff:StemTheory"], names
 else:
     assert names == ["fleet-theory:LeafTheory", "fleet-theory:StemTheory"], names
 rows = []
@@ -924,6 +940,17 @@ SML
      && fleet_theory check-exec "$BASE_BIN" "$release" LeafTheory --check-only; then
     verdict fleet-check-only "$TMP/out/fleet-theory/check-base" "$TMP/out/fleet-theory/check-new"
     verdict fleet-check-only-exec "$TMP/out/fleet-theory/check-base" "$TMP/out/fleet-theory/check-exec"
+  else
+    failed=1
+  fi
+  theory_chain fleet-client-cutoff
+  if fleet_theory cutoff-base "$BASE_BIN" "$ROOT" LeafTheory '' client-cutoff; then
+    write_action_theorem "$P" Stem bool stem "simp[]"
+    if fleet_theory cutoff-new "$NEW_BIN" "$ROOT" LeafTheory '' client-cutoff; then
+      verdict fleet-client-cutoff "$TMP/out/fleet-theory/cutoff-base" "$TMP/out/fleet-theory/cutoff-new"
+    else
+      failed=1
+    fi
   else
     failed=1
   fi
