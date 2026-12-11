@@ -15,10 +15,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-command -v inotifywait >/dev/null || {
-  echo "watch-large-set test requires inotifywait" >&2
-  exit 1
-}
 
 pad=$(printf 'x%.0s' $(seq 1 150))
 
@@ -112,7 +108,6 @@ run_variant() {
     wait_for_log_count "waiting for changes" "$watch_log" 4 45 "$watch_pid"
   fi
 
-  ! grep -q "inotifywait failed" "$watch_log" || { cat "$watch_log" >&2; exit 1; }
   kill -TERM "$watch_pid"
   wait "$watch_pid" 2>/dev/null || true
   watch_pid=""

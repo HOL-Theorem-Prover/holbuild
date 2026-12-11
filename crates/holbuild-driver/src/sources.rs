@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 
 use crate::kv;
-use crate::project::{self, Project};
+use crate::project::{self, Project, SourceSelection};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
@@ -121,9 +121,16 @@ impl Source {
 
 /// The sources of the project's package, sorted by package and path.
 pub(crate) fn discover(project: &Project, package: &Arc<Package>) -> Result<Vec<Source>> {
-    let filter = Filter { project, package };
+    discover_selection(&project.sources, package)
+}
+
+pub(crate) fn discover_selection(
+    selection: &SourceSelection,
+    package: &Arc<Package>,
+) -> Result<Vec<Source>> {
+    let filter = Filter { selection, package };
     let mut sources = Vec::new();
-    for member in &project.sources.members {
+    for member in &selection.members {
         let path = project::under(&package.root, member);
         if path.is_dir() {
             filter.scan(&path, &mut sources)?;
@@ -142,7 +149,7 @@ pub(crate) fn discover(project: &Project, package: &Arc<Package>) -> Result<Vec<
 }
 
 struct Filter<'a> {
-    project: &'a Project,
+    selection: &'a SourceSelection,
     package: &'a Arc<Package>,
 }
 
@@ -199,7 +206,7 @@ impl Filter<'_> {
 
     fn excluded(&self, path: &Path) -> bool {
         let relative = self.relative(path);
-        let selection = &self.project.sources;
+        let selection = self.selection;
         selection.excludes.iter().any(|prefix| {
             relative == *prefix
                 || relative
@@ -212,7 +219,7 @@ impl Filter<'_> {
     }
 }
 
-fn classify(file: &str) -> Option<(Kind, String)> {
+pub(crate) fn classify(file: &str) -> Option<(Kind, String)> {
     if file.ends_with("Theory.sml") || file.ends_with("Theory.sig") {
         return None;
     }
@@ -227,7 +234,7 @@ fn classify(file: &str) -> Option<(Kind, String)> {
 }
 
 /// `*` matches any run of characters, `/` included; `?` matches one.
-fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
+pub(crate) fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
     match pattern.split_first() {
         None => text.is_empty(),
         Some((b'*', rest)) => (0..=text.len()).any(|skip| wildcard_match(rest, &text[skip..])),

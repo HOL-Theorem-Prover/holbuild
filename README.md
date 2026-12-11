@@ -571,11 +571,9 @@ builds and `repl` take none.
   its files readable by everyone.
 
 `holbuild build --watch MyTheory` runs an initial build, then watches project
-inputs with `inotifywait` and rebuilds after changes. The directory of each
-manifest in use is watched as well (not recursively), so a `holbuild.toml` or
-`.holconfig.toml` appearing beside the manifest triggers a rebuild. Watch mode
-currently requires `inotifywait` from `inotify-tools` and does not support
-`--json`, `--dry-run`, or `--repl-on-failure`.
+inputs and rebuilds after changes. Watch mode also detects changes to manifests,
+including a new `holbuild.toml` or `.holconfig.toml` beside the active manifest.
+It does not support `--json`, `--dry-run`, or `--repl-on-failure`.
 
 `holbuild check MyTheory` builds the theory if needed, then reads the restored
 `Theory.dat` files directly, without starting HOL or loading ancestor terms.

@@ -210,22 +210,39 @@ impl<'a> Analysis<'a> {
     }
 
     fn run(&self, files: &[&Path]) -> Result<Vec<Facts>> {
-        let mut request = format!("version {PROTOCOL_VERSION}\ncommand analyse\n");
+        let mut request = ProtocolRequest::new("analyse");
         for (index, file) in files.iter().enumerate() {
-            let fields = [
-                "file".to_owned(),
-                (index + 1).to_string(),
-                file.to_string_lossy().into_owned(),
-                "deps".to_owned(),
-            ];
-            request.push_str(&fields.map(|field| escape(&field)).join(" "));
-            request.push('\n');
+            request.line(&[
+                "file",
+                &(index + 1).to_string(),
+                &file.to_string_lossy(),
+                "deps",
+            ]);
         }
-        request.push_str("end\n");
+        parse_response(&self.response(request)?, files)
+    }
+
+    pub(crate) fn inspect(&self, command: &str, record: &[&str]) -> Result<Vec<Vec<String>>> {
+        let mut request = ProtocolRequest::new(command);
+        request.line(record);
+        let text = self.response(request)?;
+        let mut lines = text.lines().map(split);
+        if lines.next() != Some(vec!["version".to_owned(), PROTOCOL_VERSION.to_owned()]) {
+            bail!("analyser response missing version header");
+        }
+        if lines.next() != Some(vec!["ok".to_owned()]) {
+            let message = lines.next().unwrap_or_default().join(" ");
+            bail!("analyser response missing ok header: {message}");
+        }
+        Ok(lines.collect())
+    }
+
+    fn response(&self, mut request: ProtocolRequest) -> Result<String> {
+        request.line(&["end"]);
         for attempt in 0..=KILL_RETRIES {
-            let (code, response) = self.attempt(&request)?;
+            let (code, response) = self.attempt(&request.0)?;
             match response {
-                Some(text) => return parse_response(&text, files),
+                Some(text) => return Ok(text),
                 None if code == SIGKILL_STATUS && attempt < KILL_RETRIES => {
                     eprintln!(
                         "holbuild-hol-analyser was killed; retrying analyser ({}/{KILL_RETRIES})",
@@ -284,6 +301,25 @@ impl<'a> Analysis<'a> {
         }
         let response = fs::read_to_string(&response_path).context("analyser wrote no response")?;
         Ok((0, Some(response)))
+    }
+}
+
+struct ProtocolRequest(String);
+
+impl ProtocolRequest {
+    fn new(command: &str) -> Self {
+        Self(format!("version {PROTOCOL_VERSION}\ncommand {command}\n"))
+    }
+
+    fn line(&mut self, fields: &[&str]) {
+        self.0.push_str(
+            &fields
+                .iter()
+                .map(|field| escape(field))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        self.0.push('\n');
     }
 }
 

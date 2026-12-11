@@ -42,6 +42,12 @@ struct Manifest {
     build: Build,
     #[serde(default)]
     dependencies: BTreeMap<String, HolDependency>,
+    #[serde(rename = "run")]
+    _run: Option<crate::project_inputs::RunInputs>,
+    #[serde(rename = "heap")]
+    _heap: Option<Vec<crate::project_inputs::Image>>,
+    #[serde(rename = "executable")]
+    _executable: Option<Vec<crate::project_inputs::Image>>,
 }
 
 #[derive(Deserialize)]
@@ -151,6 +157,9 @@ impl Project {
             project,
             build,
             mut dependencies,
+            _run: _,
+            _heap: _,
+            _executable: _,
         } = toml::from_str(&text)?;
         if let Some(table) = holbuild {
             table.check()?;

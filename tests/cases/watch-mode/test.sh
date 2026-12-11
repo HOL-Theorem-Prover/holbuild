@@ -16,10 +16,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-command -v inotifywait >/dev/null || {
-  echo "watch-mode test requires inotifywait" >&2
-  exit 1
-}
 
 # Ancestors named like directories the watch skips (_build, .holbuild, .git)
 # must not hide the project from it, and other dot-directories are watched

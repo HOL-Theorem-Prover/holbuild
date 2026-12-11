@@ -31,6 +31,12 @@ pub(crate) struct Node<'a> {
     pub(crate) loads: Vec<Load>,
 }
 
+impl Node<'_> {
+    pub(crate) fn source_hash(&self) -> &str {
+        &self.source_hash
+    }
+}
+
 /// A planned source before the plan's nodes are numbered.
 struct Found {
     artifacts: Artifacts,
