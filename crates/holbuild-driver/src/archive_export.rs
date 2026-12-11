@@ -9,9 +9,9 @@ use holbuild_core::{file_sha256, sha256_hex};
 use serde::Serialize;
 
 use crate::archive::{CACHE_FORMAT, CACHE_PART, CAPSULE_FORMAT, PACKAGE_PART, TarContents};
-use crate::files::{strip_userinfo, write_atomic};
+use crate::files::write_atomic;
 use crate::fs_cache::CacheEntry;
-use crate::project::Project;
+use crate::project::{GitDependency, PackageSnapshot, Project, display_git};
 use crate::sources::{Kind, Source};
 use crate::theory_cache::TheoryCache;
 
@@ -19,7 +19,7 @@ pub(crate) struct Export<'a> {
     pub(crate) path: &'a Path,
     pub(crate) sidecar: Option<&'a Path>,
     pub(crate) project: &'a Project,
-    pub(crate) sources: &'a [Source],
+    pub(crate) hol: &'a GitDependency,
     pub(crate) toolchain_key: &'a str,
     pub(crate) targets: &'a [String],
     pub(crate) closure: bool,
@@ -38,7 +38,7 @@ impl Export<'_> {
         actions: &[ExportAction<'_>],
     ) -> Result<()> {
         let mut contents = TarContents::default();
-        let metadata = Origin::new(self.project)?;
+        let metadata = Origin::new(self.project, self.hol)?;
         let mut descriptions = Vec::new();
         if !self.sources_only {
             if actions.is_empty() {
@@ -67,36 +67,32 @@ impl Export<'_> {
         let root = Path::new(PACKAGE_PART);
         let source_root = root.join("source");
         contents.directory(&source_root);
-        for member in &self.project.sources.members {
-            if self.project.root.join(member).is_dir() {
-                contents.directory(&source_root.join(member));
-            }
+        let PackageSnapshot { files, directories } = self.project.snapshot()?;
+        for directory in directories {
+            contents.directory(&source_root.join(directory));
         }
-        let manifest = self.project.manifest_path.as_path();
-        let mut files: Vec<_> = self
-            .sources
-            .iter()
-            .filter(|source| source.package.name == self.project.name)
-            .map(|source| source.path.as_path())
-            .collect();
-        files.push(manifest);
-        for file in files {
-            let relative = file.strip_prefix(&self.project.root)?;
-            let mode = if fs::metadata(file)?.permissions().mode() & 0o111 != 0 {
+        for relative in files {
+            let path = self.project.root.join(&relative);
+            let mode = if fs::metadata(&path)?.permissions().mode() & 0o111 != 0 {
                 0o755
             } else {
                 0o644
             };
-            contents.file(source_root.join(relative), file.to_path_buf(), mode);
+            contents.file(source_root.join(relative), path, mode);
         }
         let version = env!("CARGO_PKG_VERSION");
-        contents.text(
-            root.join("manifest"),
-            format!(
-                "{CAPSULE_FORMAT}\nname={}\ntoolchain_key={}\nholbuild_version={version}\n",
-                self.project.name, self.toolchain_key
-            ),
-        );
+        let mut lines = vec![
+            CAPSULE_FORMAT.to_owned(),
+            format!("name={}", self.project.name),
+        ];
+        if let Some(version) = self.project.capsule_version() {
+            lines.push(format!("version={version}"));
+        }
+        lines.extend([
+            format!("toolchain_key={}", self.toolchain_key),
+            format!("holbuild_version={version}"),
+        ]);
+        contents.text(root.join("manifest"), crate::kv::render(&lines));
         Ok(())
     }
 
@@ -207,11 +203,18 @@ impl Export<'_> {
             size: fs::metadata(self.path)?.len(),
             name: &self.project.name,
             toolchain_key: self.toolchain_key,
-            dependencies: [GitDependency {
-                name: "hol",
-                git: strip_userinfo(&self.project.hol.git),
-                rev: &self.project.hol.rev,
-            }],
+            version: self.project.capsule_version(),
+            dependencies: self
+                .project
+                .git_dependencies()
+                .filter(|(name, _)| *name != "hol")
+                .chain([("hol", self.hol)])
+                .map(|(name, dependency)| DependencyMetadata {
+                    name,
+                    git: display_git(&dependency.git),
+                    rev: &dependency.rev,
+                })
+                .collect(),
             targets: self.targets,
             action_count,
             holbuild_version: env!("CARGO_PKG_VERSION"),
@@ -254,7 +257,9 @@ struct Metadata<'a> {
     size: u64,
     name: &'a str,
     toolchain_key: &'a str,
-    dependencies: [GitDependency<'a>; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<&'a str>,
+    dependencies: Vec<DependencyMetadata<'a>>,
     targets: &'a [String],
     action_count: usize,
     holbuild_version: &'static str,
@@ -263,8 +268,8 @@ struct Metadata<'a> {
 }
 
 #[derive(Serialize)]
-struct GitDependency<'a> {
-    name: &'static str,
+struct DependencyMetadata<'a> {
+    name: &'a str,
     git: String,
     rev: &'a str,
 }
@@ -281,16 +286,16 @@ struct Origin {
 }
 
 impl Origin {
-    fn new(project: &Project) -> Result<Self> {
+    fn new(project: &Project, hol: &GitDependency) -> Result<Self> {
         Ok(Self {
             created_at: time::OffsetDateTime::now_utc()
                 .replace_nanosecond(0)?
                 .format(&time::format_description::well_known::Rfc3339)?,
             source_repo: git_value(&project.root, &["config", "--get", "remote.origin.url"])
-                .map(|url| strip_userinfo(&url)),
+                .map(|url| display_git(&url)),
             source_rev: git_value(&project.root, &["rev-parse", "HEAD"]),
-            hol_repo: strip_userinfo(&project.hol.git),
-            hol_rev: project.hol.rev.clone(),
+            hol_repo: display_git(&hol.git),
+            hol_rev: hol.rev.clone(),
         })
     }
 

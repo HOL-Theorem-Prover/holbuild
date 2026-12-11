@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use holbuild_core::{ChildOutput, ChildSpec, Supervised};
 
 use crate::analysis::Analysis;
+use crate::cancellation::Cancellation;
 use crate::deps_checkpoint::DepsCheckpoint;
 use crate::diagnostics;
 use crate::execution_options::{CheckpointMode, ExecutionOptions, real_text};
@@ -29,6 +30,7 @@ pub(crate) struct Theory<'a> {
     log: PathBuf,
     holbuild_dir: PathBuf,
     node: &'a Node<'a>,
+    cancel: &'a Cancellation,
 }
 
 struct TheoryRun<'a> {
@@ -46,7 +48,12 @@ struct TheoryRun<'a> {
 }
 
 impl<'a> Theory<'a> {
-    pub(crate) fn new(holbuild_dir: &Path, node: &'a Node<'a>, key: &str) -> Self {
+    pub(crate) fn new(
+        holbuild_dir: &Path,
+        node: &'a Node<'a>,
+        key: &str,
+        cancel: &'a Cancellation,
+    ) -> Self {
         let stage_root = holbuild_dir.join("stage").join(key);
         let relative = node.source.relative_dir();
         let stage = if relative.is_empty() {
@@ -65,6 +72,7 @@ impl<'a> Theory<'a> {
             log,
             holbuild_dir: holbuild_dir.to_owned(),
             node,
+            cancel,
         }
     }
 
@@ -93,11 +101,14 @@ impl<'a> Theory<'a> {
             base_state: toolchain.holdir.join("bin/hol.state"),
             timeout_marker: self.stage.join("holbuild-tactic-timeout.txt"),
         };
-        let status = if options.proof_enabled(self.node) {
-            let scan = self.proof_analysis(analysis, options)?;
+        let scan = options
+            .proof_enabled(self.node)
+            .then(|| self.proof_analysis(analysis, options))
+            .transpose()?;
+        let status = if let Some(scan) = &scan {
             let checkpoints =
                 ProofCheckpoints::new(&self.holbuild_dir, source, context, options.tactic_timeout)?;
-            let script = ProofScript::new(&run.source_text, &run.source_name, &scan, &checkpoints);
+            let script = ProofScript::new(&run.source_text, &run.source_name, scan, &checkpoints);
             if saves {
                 script.prepare_for_save()?;
             }
@@ -106,11 +117,12 @@ impl<'a> Theory<'a> {
             self.run_selected(&run, None)?
         };
         if status != 0 {
-            return Err(self.failure(&run, status)?.into());
+            return Err(self.failure(&run, scan.as_ref(), status)?.into());
         }
         if std::env::var("HOLBUILD_ECHO_CHILD_LOGS").as_deref() == Ok("1") {
             io::stdout().write_all(&fs::read(&self.log)?)?;
         }
+        self.cancel.check()?;
         let metadata = self.install(plan, options.proof_timeout(self.node))?;
         drop(fs::remove_file(
             self.log.with_file_name("instrumented-failure.log"),
@@ -380,8 +392,15 @@ impl<'a> Theory<'a> {
         let reservation = options
             .cooperation
             .as_ref()
-            .map(Cooperation::reserve)
+            .map(|cooperation| {
+                if options.fail_fast {
+                    cooperation.reserve_until(|| self.cancel.stopped())
+                } else {
+                    Cooperation::reserve(cooperation)
+                }
+            })
             .transpose()?;
+        self.cancel.check()?;
         let child = Supervised::spawn_with_reservation(
             &ChildSpec {
                 program: toolchain.holdir.join("bin/hol").into_os_string(),
@@ -395,24 +414,33 @@ impl<'a> Theory<'a> {
             reservation.as_ref(),
         )?;
         drop(reservation);
+        let guard = self.cancel.register(&self.stage_root, child.canceller());
         let status = child.wait()?.code;
+        drop(guard);
         copy_atomic(&staged_log, &self.log)?;
         Ok(status)
     }
 
-    fn failure(&self, run: &TheoryRun<'_>, code: i32) -> Result<diagnostics::Failure> {
+    fn failure(
+        &self,
+        run: &TheoryRun<'_>,
+        scan: Option<&ProofAnalysis>,
+        code: i32,
+    ) -> Result<diagnostics::Failure> {
         let log = self.log.with_file_name("instrumented-failure.log");
         copy_atomic(&self.log, &log)?;
         let text = fs::read_to_string(&log)?;
         let timeout = fs::read_to_string(&run.timeout_marker).ok();
-        Ok(diagnostics::Failure::from_log(
-            self.node.source,
-            &run.source_text,
-            &log,
-            &text,
-            timeout.as_deref(),
+        Ok(diagnostics::FailureReport {
+            source: self.node.source,
+            source_text: &run.source_text,
+            path: &log,
+            log: &text,
+            timeout: timeout.as_deref(),
+            scan,
             code,
-        ))
+        }
+        .render())
     }
 
     fn staged(&self, suffix: &str) -> PathBuf {
@@ -497,12 +525,7 @@ fn generated_loads(plan: &Plan<'_>, metadata: &TheoryMetadata) -> Vec<String> {
                 |node| {
                     let source = node.source;
                     (
-                        (
-                            source.package.tier,
-                            source.package.name.clone(),
-                            source.relative_dir().to_owned(),
-                            name.clone(),
-                        ),
+                        crate::plan::source_order(source),
                         load_stem(source).display().to_string(),
                     )
                 },

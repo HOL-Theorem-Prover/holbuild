@@ -5,6 +5,7 @@ mod cache_cli;
 mod cache_config;
 mod cache_gc;
 mod cache_prefetch;
+mod cancellation;
 mod cli;
 mod deps_checkpoint;
 mod diagnostics;
@@ -41,7 +42,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use crate::analysis::Analysis;
 use crate::cache_cli::{CommandKind, GcScope};
@@ -51,9 +52,8 @@ use crate::files::write_atomic;
 use crate::fs_cache::FileCache;
 use crate::lock::ProjectLock;
 use crate::plan::{Plan, Sigobj};
-use crate::project::Project;
-use crate::sources::{Kind, Package};
-use crate::targets::Selection;
+use crate::project::{Graph, Project};
+use crate::sources::Kind;
 use crate::theory_cache::TheoryCache;
 use crate::theory_keys::TheoryKeys;
 use crate::toolchain::Toolchain;
@@ -70,6 +70,10 @@ fn main() -> ExitCode {
 }
 
 fn run(invocation: Invocation) -> Result<()> {
+    crate::project::configure_offline(invocation.offline);
+    if invocation.holdir.is_some() {
+        bail!("--holdir is no longer supported; declare dependencies.hol");
+    }
     let root = invocation
         .cache_dir
         .as_ref()
@@ -82,6 +86,7 @@ fn run(invocation: Invocation) -> Result<()> {
 fn run_at(invocation: Invocation, root: &std::path::Path) -> Result<()> {
     match &invocation.kind {
         CommandKind::Build => build(&invocation, root),
+        CommandKind::BuildHol | CommandKind::Context => project_command(&invocation, root),
         CommandKind::Gc(options) => {
             let collection = Collection::new(options.days, options.quiet);
             if matches!(options.scope, GcScope::All | GcScope::Project) {
@@ -102,34 +107,58 @@ fn run_at(invocation: Invocation, root: &std::path::Path) -> Result<()> {
     }
 }
 
-fn build(invocation: &Invocation, cache_root: &Path) -> Result<()> {
-    let started = Instant::now();
+fn project_command(invocation: &Invocation, root: &Path) -> Result<()> {
+    let context = matches!(invocation.kind, CommandKind::Context);
+    if !invocation.targets.is_empty() {
+        let name = if context { "context" } else { "buildhol" };
+        bail!("usage: holbuild {name} [--trknl]");
+    }
     let project = Project::discover(invocation.source_dir.clone())?;
-    let holbuild_dir = project.holbuild_dir();
-    let lock = ProjectLock::acquire(&holbuild_dir, "build")?;
+    let graph = Graph::resolve(&project, root, invocation.kernel)?;
+    if context {
+        return graph.write_context();
+    }
     let remote = project
         .remote_cache
         .client(invocation.remote_cache.as_deref(), invocation.offline)?;
-    let toolchain = Toolchain::cached(
-        &project.hol,
+    let jobs = invocation.jobs.or(project.jobs).map(NonZeroUsize::get);
+    let toolchain =
+        Toolchain::ensure(graph.hol()?, root, invocation.kernel, jobs, remote.as_ref())?;
+    println!("{}", toolchain.holdir.display());
+    Ok(())
+}
+
+fn build(invocation: &Invocation, cache_root: &Path) -> Result<()> {
+    let started = Instant::now();
+    let project = Project::discover(invocation.source_dir.clone())?;
+    let graph = Graph::resolve(&project, cache_root, invocation.kernel)?;
+    let remote = project
+        .remote_cache
+        .client(invocation.remote_cache.as_deref(), invocation.offline)?;
+    let jobs = invocation.jobs.or(project.jobs).map(NonZeroUsize::get);
+    let toolchain = Toolchain::ensure(
+        graph.hol()?,
         cache_root,
+        invocation.kernel,
+        jobs,
         remote.as_ref(),
-        invocation.offline,
     )?;
     let cache = TheoryCache::new(cache_root, remote.as_ref());
-    let package = Package::of_project(&project);
-    let sources = sources::discover(&project, &package)?;
-    let targets = Selection {
-        sources: &sources,
-        package: &package,
-        roots: &project.sources.roots,
-    }
-    .resolve(&invocation.targets, invocation.first_word.as_deref())?;
-    let jobs = invocation
-        .jobs
-        .or(project.jobs)
-        .map_or_else(default_jobs, NonZeroUsize::get);
-    let analysis = Analysis::new(&toolchain, cache_root, jobs);
+    let holbuild_dir = project.holbuild_dir();
+    let operation = if invocation.dry_run {
+        "dry-run"
+    } else {
+        "build"
+    };
+    let lock = ProjectLock::acquire(&holbuild_dir, operation)?;
+    let sources = graph.sources(&toolchain)?;
+    let targets = graph.targets(
+        &sources,
+        &invocation.targets,
+        invocation.first_word.as_deref(),
+    )?;
+    let workers = jobs.unwrap_or_else(default_jobs);
+    let analysis = Analysis::new(&toolchain, cache_root, workers);
     let sigobj = toolchain.holdir.join("sigobj");
     let plan = Plan::new(&sources, &targets, &analysis, &Sigobj(&sigobj))?;
     let keys = plan.input_keys(&toolchain.action_key);
@@ -140,6 +169,10 @@ fn build(invocation: &Invocation, cache_root: &Path) -> Result<()> {
         heap_runtime: &heap_runtime,
     };
     dump_keys_if_requested(&theory_keys, &keys)?;
+    if invocation.dry_run {
+        plan.describe(&keys);
+        return Ok(());
+    }
     let result = cache.with_cpu_pressure(|| {
         scheduler::Build {
             holbuild: &holbuild_dir,
@@ -150,8 +183,9 @@ fn build(invocation: &Invocation, cache_root: &Path) -> Result<()> {
             options: &invocation.execution,
             cache: &cache,
             cache_policy: &invocation.cache_policy,
+            verbose: invocation.verbose,
         }
-        .run(jobs)
+        .run(workers)
     });
     println!(
         "holbuild finished in {:.3}s",
@@ -163,55 +197,32 @@ fn build(invocation: &Invocation, cache_root: &Path) -> Result<()> {
     result.map(|_| ())
 }
 
-fn cached_toolchain(
-    project: &Project,
-    invocation: &Invocation,
-    cache_root: &Path,
-) -> Result<Toolchain> {
+fn export(invocation: &Invocation, root: &Path, options: &cache_cli::Export) -> Result<()> {
+    let project = Project::discover(invocation.source_dir.clone())?;
+    let graph = Graph::resolve(&project, root, invocation.kernel)?;
+    let hol = graph.hol()?;
     let remote = project
         .remote_cache
         .client(invocation.remote_cache.as_deref(), invocation.offline)?;
-    Toolchain::cached(
-        &project.hol,
-        cache_root,
-        remote.as_ref(),
-        invocation.offline,
-    )
-}
-
-fn export(invocation: &Invocation, root: &Path, options: &cache_cli::Export) -> Result<()> {
-    let project = Project::discover(invocation.source_dir.clone())?;
-    let toolchain = cached_toolchain(&project, invocation, root)?;
-    let package = Package::of_project(&project);
-    let sources = sources::discover(&project, &package)?;
+    let jobs = invocation.jobs.or(project.jobs).map(NonZeroUsize::get);
+    let toolchain = Toolchain::ensure(hol, root, invocation.kernel, jobs, remote.as_ref())?;
     let export = archive_export::Export {
         path: &options.path,
         sidecar: options.sidecar.as_deref(),
         project: &project,
-        sources: &sources,
+        hol,
         toolchain_key: &toolchain.action_key,
         targets: &invocation.targets,
         closure: options.closure,
         sources_only: options.sources_only,
     };
-    let remote = project
-        .remote_cache
-        .client(invocation.remote_cache.as_deref(), invocation.offline)?;
     let cache = TheoryCache::new(root, remote.as_ref());
     if options.sources_only {
         return export.write(&cache, &[]);
     }
-    let indices = Selection {
-        sources: &sources,
-        package: &package,
-        roots: &project.sources.roots,
-    }
-    .resolve(&invocation.targets, None)?;
-    let jobs = invocation
-        .jobs
-        .or(project.jobs)
-        .map_or_else(default_jobs, NonZeroUsize::get);
-    let analysis = Analysis::new(&toolchain, root, jobs);
+    let sources = graph.sources(&toolchain)?;
+    let indices = graph.targets(&sources, &invocation.targets, None)?;
+    let analysis = Analysis::new(&toolchain, root, jobs.unwrap_or_else(default_jobs));
     let plan = Plan::new(
         &sources,
         &indices,

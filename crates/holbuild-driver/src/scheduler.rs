@@ -1,12 +1,14 @@
 use std::collections::BTreeSet;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 
 use crate::analysis::Analysis;
 use crate::cache_cli::BuildCache;
+use crate::cancellation::Cancellation;
 use crate::diagnostics::Failure;
 use crate::execution_options::ExecutionOptions;
 use crate::kv;
@@ -27,6 +29,7 @@ pub(crate) struct Build<'a> {
     pub(crate) options: &'a ExecutionOptions,
     pub(crate) cache: &'a TheoryCache<'a>,
     pub(crate) cache_policy: &'a BuildCache,
+    pub(crate) verbose: bool,
 }
 
 impl Build<'_> {
@@ -69,6 +72,7 @@ impl Build<'_> {
 
     fn schedule(&self, jobs: usize) -> Result<u64> {
         let nodes = &self.context.plan.nodes;
+        let cancel = &Cancellation::default();
         let mut pending = DependencyQueue::new(nodes);
         let mut failure = None;
         let mut active = 0;
@@ -82,7 +86,10 @@ impl Build<'_> {
                     };
                     let report = sender.clone();
                     scope.spawn(move || {
-                        report.send((index, self.run_node(index))).ok();
+                        let outcome =
+                            catch_unwind(AssertUnwindSafe(|| self.run_node(index, cancel)))
+                                .unwrap_or_else(|_| Err(anyhow!("theory build thread panicked")));
+                        report.send((index, outcome)).ok();
                     });
                     active += 1;
                 }
@@ -97,6 +104,9 @@ impl Build<'_> {
                         match outcome {
                             Outcome::Built => println!("{} built", source.logical),
                             Outcome::Restored => println!("{} restored from cache", source.logical),
+                            Outcome::Current if self.verbose => {
+                                println!("{} is up to date", source.logical);
+                            }
                             Outcome::Current => {}
                         }
                         if source.kind == Kind::TheoryScript && outcome != Outcome::Current {
@@ -105,6 +115,12 @@ impl Build<'_> {
                         pending.complete(index);
                     }
                     Err(error) => {
+                        if self.options.fail_fast {
+                            if failure.is_some() {
+                                continue;
+                            }
+                            cancel.stop();
+                        }
                         if let Some(detail) = error.downcast_ref::<Failure>() {
                             eprintln!("{} failed:\n{}", nodes[index].source.logical, detail.detail);
                         }
@@ -120,7 +136,8 @@ impl Build<'_> {
         })
     }
 
-    fn run_node(&self, index: usize) -> Result<Outcome> {
+    fn run_node(&self, index: usize, cancel: &Cancellation) -> Result<Outcome> {
+        cancel.check()?;
         let plan = self.context.plan;
         let node = &plan.nodes[index];
         let key = &self.keys[index];
@@ -150,7 +167,7 @@ impl Build<'_> {
             let (outcome, built_timeout) = if cutoff {
                 (Outcome::Current, timeout)
             } else {
-                self.run_theory(node, key, timeout)?
+                self.run_theory(node, key, timeout, cancel)?
             };
             (
                 outcome,
@@ -161,6 +178,12 @@ impl Build<'_> {
             (Outcome::Built, Vec::new())
         };
         outputs.record(&files, node, key, metadata)?;
+        if cutoff && std::env::var("HOLBUILD_CACHE_TRACE").as_deref() == Ok("1") {
+            eprintln!(
+                "holbuild: early cutoff: {} (dependency outputs unchanged)",
+                node.source.logical
+            );
+        }
         Ok(outcome)
     }
 
@@ -169,6 +192,7 @@ impl Build<'_> {
         node: &Node<'_>,
         key: &str,
         timeout: Option<f64>,
+        cancel: &Cancellation,
     ) -> Result<(Outcome, Option<f64>)> {
         let plan = self.context.plan;
         let subject = &node.source.logical;
@@ -191,8 +215,9 @@ impl Build<'_> {
             install_load_objects(plan, node, &paths, &metadata)?;
             return Ok((Outcome::Restored, metadata.proof_timeout));
         }
+        cancel.check()?;
         let context = self.context.output_context(node, self.keys);
-        let metadata = Theory::new(self.holbuild, node, key).build(
+        let metadata = Theory::new(self.holbuild, node, key, cancel).build(
             plan,
             self.toolchain,
             self.analysis,

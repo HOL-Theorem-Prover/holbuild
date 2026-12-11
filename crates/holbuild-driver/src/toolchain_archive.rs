@@ -40,16 +40,16 @@ impl<'a> ToolchainArchive<'a> {
         Ok(Self { remote, identity })
     }
 
-    pub(crate) fn prepare(
+    pub(crate) fn prepare<T>(
         &self,
         entry: &Path,
-        finish_restore: impl FnOnce(&str) -> Result<()>,
-        build: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+        finish_restore: impl FnOnce(&str) -> Result<T>,
+        build: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let mut replace = false;
         match self.restore(entry) {
             Ok(Some(digest)) => match finish_restore(&digest) {
-                Ok(()) => return Ok(()),
+                Ok(toolchain) => return Ok(toolchain),
                 Err(error) => {
                     fs::remove_dir_all(entry)?;
                     eprintln!(
@@ -66,7 +66,7 @@ impl<'a> ToolchainArchive<'a> {
                 replace = error.downcast_ref::<BadArchive>().is_some();
             }
         }
-        build()?;
+        let toolchain = build()?;
         match self.publish(entry, replace) {
             Ok(Some(digest)) => {
                 crate::files::write_atomic(&entry.join("archive-blob"), &format!("{digest}\n"))?;
@@ -78,7 +78,7 @@ impl<'a> ToolchainArchive<'a> {
                 );
             }
         }
-        Ok(())
+        Ok(toolchain)
     }
 
     fn restore(&self, final_dir: &Path) -> Result<Option<String>> {
@@ -293,7 +293,7 @@ fn sanitize_git_config(source: &Path, dest: &Path) -> Result<bool> {
         }
         let field = key.rsplit_once('.').map(|(_, field)| field);
         let value = if key.starts_with("remote.") && matches!(field, Some("url" | "pushurl")) {
-            crate::files::strip_userinfo(value)
+            crate::project::display_git(value)
         } else {
             value.to_owned()
         };

@@ -35,6 +35,8 @@ impl BuildCache {
 
 pub(crate) enum CommandKind {
     Build,
+    BuildHol,
+    Context,
     Gc(Gc),
     Import(PathBuf),
     Export(Export),
@@ -127,6 +129,8 @@ pub(crate) fn command(
     arguments: &mut Vec<String>,
 ) -> Result<Option<CommandKind>> {
     let kind = match arguments.first().map(String::as_str) {
+        Some("buildhol") => CommandKind::BuildHol,
+        Some("context") => CommandKind::Context,
         Some("gc") => CommandKind::Gc(gc(matches, None)?),
         Some("cache") => {
             match arguments.get(1).map(String::as_str) {

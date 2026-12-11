@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use holbuild_core::RecordLock;
 
+use crate::files::remove_obsolete_lock_dir;
 use crate::kv;
 
 /// Held while a command modifies the project's `.holbuild` directory.
@@ -19,6 +20,7 @@ impl ProjectLock {
         let path = holbuild_dir.join("locks/project.lock");
         let owner = path.with_extension("lock.owner");
         fs::create_dir_all(holbuild_dir.join("locks"))?;
+        remove_obsolete_lock_dir(&path, "project")?;
         let acquired = RecordLock::try_exclusive(&path).with_context(|| {
             format!(
                 "could not acquire project lock for {command}: could not acquire lock: {}",

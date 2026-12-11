@@ -1,24 +1,30 @@
+mod bootstrap;
+mod source_manifest;
+
+pub(crate) use source_manifest::read_package_manifest;
+
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow, bail};
-use rustix::fs::{Access, access};
+use rustix::fs::{Access, FlockOperation, access, flock};
 
-use crate::kv;
-use crate::project::HolDependency;
-use crate::runtime;
-use holbuild_core::{CacheClient, RecordLock, file_sha256, sha256_hex};
+use holbuild_core::{
+    CacheClient, ChildOutput, ChildSpec, RecordLock, Supervised, file_sha256, sha256_hex,
+};
 
 use crate::files::write_atomic;
+
+use crate::kv;
+use crate::project::{GitDependency, require_online};
+use crate::runtime;
 use crate::toolchain_archive::ToolchainArchive;
 
 const TOOLCHAIN_FORMAT: &str = "holbuild-hol-toolchain-v2";
-const BUILD_ARGS: &str = "--no-helpdocs --seq=tools/sequences/upto-hol";
-const SOURCE_MANIFEST_HEADER: &str = "# holbuild-hol-source-manifest-v4\n";
 const ANALYSER_FORMAT: &str = "holbuild-hol-analyser-v2";
 const ANALYSER_PROTOCOL: &str = "1";
 pub(crate) const ANALYSER_SOURCES: [&str; 20] = [
@@ -52,6 +58,28 @@ const GIT_SAFETY: [&str; 6] = [
     "protocol.file.allow=never",
 ];
 
+#[derive(Clone, Copy)]
+pub(crate) enum Kernel {
+    Standard,
+    Tracing,
+}
+
+impl Kernel {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Standard => "stdknl",
+            Self::Tracing => "trknl",
+        }
+    }
+
+    fn build_args(self) -> &'static str {
+        match self {
+            Self::Standard => "--no-helpdocs --seq=tools/sequences/upto-hol",
+            Self::Tracing => "--no-helpdocs --seq=tools/sequences/upto-hol --trknl",
+        }
+    }
+}
+
 /// A built HOL toolchain in the shared cache, and its dependency analyser.
 pub(crate) struct Toolchain {
     pub(crate) holdir: PathBuf,
@@ -60,10 +88,11 @@ pub(crate) struct Toolchain {
     /// Names the exact HOL binaries; hashed on first use, as a build with
     /// nothing to do never needs it.
     exact_key: OnceLock<String>,
-    _usage: RecordLock,
+    kernel: Kernel,
     pub(crate) analyser: PathBuf,
     /// Names what the analyser's answers depend on.
     pub(crate) analyser_identity: String,
+    _usage: RecordLock,
 }
 
 /// The `theory-toolchain` file of a built toolchain.
@@ -73,85 +102,278 @@ struct TheoryToolchain {
 }
 
 impl Toolchain {
-    /// The cached toolchain for HOL, which must already be built.
-    pub(crate) fn cached(
-        hol: &HolDependency,
+    pub(crate) fn holdir_for(
+        hol: &GitDependency,
         cache_root: &Path,
+        kernel: Kernel,
+    ) -> Result<PathBuf> {
+        Ok(Entry::new(hol, cache_root, kernel)?.holdir)
+    }
+
+    pub(crate) fn ensure(
+        hol: &GitDependency,
+        cache_root: &Path,
+        kernel: Kernel,
+        jobs: Option<usize>,
         remote: Option<&CacheClient>,
-        offline: bool,
     ) -> Result<Self> {
-        let key = local_key(&hol.rev)?;
-        let root = cache_root.join("hol-toolchains");
-        let entry = root.join(&key);
-        let locks = root.join(".locks");
-        fs::create_dir_all(&locks)?;
-        let lock_name = format!("hol-toolchain-{key}.lock");
-        let usage_path = locks.join(format!("{lock_name}.usage"));
-        let holdir = entry.join("hol");
-        let analyser_key = analyser_key()?;
-        let analyser_dir = entry.join("analysers").join(&analyser_key);
-        let analyser = analyser_dir.join("bin/holbuild-hol-analyser");
-        if !entry.join("build.ok").exists() {
-            let _lock = RecordLock::exclusive(&locks.join(lock_name))?;
-            if !entry.exists() {
-                if offline {
-                    bail!(
-                        "offline: cannot restore HOL toolchain at {}; run once without --offline (and unset HOLBUILD_OFFLINE) to prepare it",
-                        holdir.display()
-                    );
-                }
-                if let Some(remote) = remote {
-                    let _usage = RecordLock::exclusive(&usage_path)?;
-                    ToolchainArchive::new(remote, &entry, &key)?.prepare(
-                        &entry,
-                        |hash| finish_restore(&entry, &holdir, &analyser, hash),
-                        || cold_toolchain(hol, &entry),
-                    )?;
-                }
-            }
-        }
-        let usage = RecordLock::shared(&usage_path)?;
-        let theory = TheoryToolchain::read(&entry.join("theory-toolchain"));
-        let ready = entry.join("build.ok").exists()
-            && ["bin/hol", "bin/Holmake", "bin/build"]
-                .iter()
-                .all(|bin| executable(&holdir.join(bin)))
-            && holdir.join("bin/hol.state").is_file()
-            && holdir.join(".git").exists()
-            && first_line_is(
-                &entry.join("hol-source.manifest.toml"),
-                SOURCE_MANIFEST_HEADER,
-            )
-            && executable(&analyser)
-            && analyser_dir.join("build.ok").exists()
-            && clean_checkout(&holdir, offline)?;
-        let theory = match theory {
-            Some(theory) if ready => theory,
-            _ => return cold_toolchain(hol, &entry),
+        let entry = Entry::new(hol, cache_root, kernel)?;
+        let analyser = Analyser::new(&entry.dir)?;
+        let usage = entry.hold_usage()?;
+        let theory = entry.ensure_ready(hol, &analyser, jobs, remote)?;
+        fs::write(entry.dir.join("last-used"), "").ok();
+        let action_key = match kernel {
+            Kernel::Standard => theory.key,
+            Kernel::Tracing => exact_key(&entry.holdir, kernel)?,
         };
-        fs::write(entry.join("last-used"), "").ok();
         Ok(Self {
             exact_key: OnceLock::new(),
-            _usage: usage,
-            action_key: theory.key,
+            kernel,
+            action_key,
             analyser_identity: sha256_hex(format!(
-                "hol_source={}\nanalyser={analyser_key}",
-                theory.hol_source
+                "hol_source={}\nanalyser={}",
+                theory.hol_source, analyser.key
             )),
-            holdir,
-            analyser,
+            holdir: entry.holdir,
+            analyser: analyser.bin,
+            _usage: usage,
         })
     }
-}
 
-impl Toolchain {
     pub(crate) fn exact_key(&self) -> Result<&str> {
         if let Some(key) = self.exact_key.get() {
             return Ok(key);
         }
-        let key = exact_key(&self.holdir)?;
+        let key = exact_key(&self.holdir, self.kernel)?;
         Ok(self.exact_key.get_or_init(|| key))
     }
+}
+
+struct Entry {
+    dir: PathBuf,
+    holdir: PathBuf,
+    lock: PathBuf,
+    mutation: PathBuf,
+    poly: Poly,
+    material: String,
+    kernel: Kernel,
+}
+
+impl Entry {
+    fn new(hol: &GitDependency, cache_root: &Path, kernel: Kernel) -> Result<Self> {
+        let poly = Poly::discover()?;
+        let material = poly.key_material(&hol.rev, kernel);
+        let key = sha256_hex(&material);
+        let toolchains = cache_root.join("hol-toolchains");
+        let locks = toolchains.join(".locks");
+        let dir = toolchains.join(&key);
+        Ok(Self {
+            holdir: dir.join("hol"),
+            dir,
+            lock: locks.join(format!("hol-toolchain-{key}.lock")),
+            mutation: locks.join(format!("hol-toolchain-{key}.lock.mutation")),
+            poly,
+            material,
+            kernel,
+        })
+    }
+
+    fn hold_usage(&self) -> Result<RecordLock> {
+        if let Some(dir) = self.lock.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        Ok(RecordLock::shared(&self.lock.with_extension("lock.usage"))?)
+    }
+
+    fn ensure_ready(
+        &self,
+        hol: &GitDependency,
+        analyser: &Analyser,
+        jobs: Option<usize>,
+        remote: Option<&CacheClient>,
+    ) -> Result<TheoryToolchain> {
+        let theory_path = self.dir.join("theory-toolchain");
+        if self.validate(hol)?
+            && self.manifest_built()
+            && analyser.built()
+            && let Some(theory) = TheoryToolchain::read(&theory_path)
+        {
+            return Ok(theory);
+        }
+        let _lock = bootstrap::BuildLock::acquire(&self.lock)?;
+        self.await_previous_mutation()?;
+        let theory = if self.validate(hol)? {
+            TheoryToolchain::read(&theory_path)
+        } else {
+            None
+        };
+        let theory = if let Some(theory) = theory {
+            bootstrap::signal("HOLBUILD_TEST_TOOLCHAIN_REVALIDATED")?;
+            theory
+        } else {
+            self.restore_or_build(hol, jobs, remote)?
+        };
+        if !self.manifest_built() {
+            source_manifest::generate(self)?;
+        }
+        analyser.build(self)?;
+        Ok(theory)
+    }
+
+    fn restore_or_build(
+        &self,
+        hol: &GitDependency,
+        jobs: Option<usize>,
+        remote: Option<&CacheClient>,
+    ) -> Result<TheoryToolchain> {
+        require_online(&format!(
+            "prepare HOL toolchain {} at {}",
+            hol.rev,
+            self.holdir.display()
+        ))?;
+        let build = || {
+            bootstrap::signal("HOLBUILD_TEST_TOOLCHAIN_LOCAL_FALLBACK")?;
+            self.build_entry(hol, jobs)
+        };
+        let Some(remote) = remote else {
+            return build();
+        };
+        if self.dir.exists() {
+            fs::remove_dir_all(&self.dir)?;
+        }
+        let key = sha256_hex(&self.material);
+        ToolchainArchive::new(remote, &self.dir, &key)?.prepare(
+            &self.dir,
+            |digest| self.finish_restore(digest),
+            build,
+        )
+    }
+
+    fn finish_restore(&self, digest: &str) -> Result<TheoryToolchain> {
+        bootstrap::signal("HOLBUILD_TEST_TOOLCHAIN_RENAMED")?;
+        let theory = TheoryToolchain::read(&self.dir.join("theory-toolchain"));
+        if self.built()
+            && self.manifest_built()
+            && self.holdir.join(".git").exists()
+            && clean_status(&self.holdir)?.is_empty()
+            && let Some(theory) = theory
+        {
+            write_atomic(&self.dir.join("archive-blob"), &format!("{digest}\n"))?;
+            write_atomic(&self.dir.join("build.ok"), "ok\n")?;
+            return Ok(theory);
+        }
+        bail!("restored HOL toolchain failed final validation")
+    }
+
+    fn manifest_built(&self) -> bool {
+        first_line_is(
+            &self.dir.join("hol-source.manifest.toml"),
+            source_manifest::HEADER,
+        )
+    }
+
+    fn validate(&self, hol: &GitDependency) -> Result<bool> {
+        if !self.dir.join("build.ok").is_file() {
+            return Ok(false);
+        }
+        let invalid = |message: &str| {
+            require_online(&format!(
+                "repair HOL toolchain {} at {}",
+                hol.rev,
+                self.holdir.display()
+            ))?;
+            bail!(
+                "{message}\nremove it with: rm -rf {}",
+                shell_word(self.dir.as_os_str())
+            );
+        };
+        if !self.built() {
+            return invalid(&format!(
+                "broken HOL toolchain cache entry: {}",
+                self.dir.display()
+            ));
+        }
+        if !self.holdir.join(".git").exists() {
+            return Ok(false);
+        }
+        let status = clean_status(&self.holdir)?;
+        if status.is_empty() {
+            Ok(true)
+        } else {
+            invalid(&format!(
+                "dirty HOL toolchain cache entry: {}\n{status}",
+                self.dir.display()
+            ))
+        }
+    }
+
+    fn built(&self) -> bool {
+        ["bin/hol", "bin/Holmake", "bin/build"]
+            .iter()
+            .all(|bin| executable(&self.holdir.join(bin)))
+            && self.holdir.join("bin/hol.state").is_file()
+    }
+
+    fn await_previous_mutation(&self) -> Result<()> {
+        let lease = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.mutation)?;
+        flock(&lease, FlockOperation::LockExclusive).with_context(|| {
+            format!(
+                "could not acquire HOL toolchain mutation lease: {}",
+                self.mutation.display()
+            )
+        })?;
+        Ok(())
+    }
+
+    fn run(
+        &self,
+        program: &Path,
+        args: Vec<OsString>,
+        cwd: &Path,
+        env: Vec<(OsString, OsString)>,
+        redacted: Option<&str>,
+    ) -> Result<String> {
+        let temp = tempfile::Builder::new()
+            .prefix("holbuild-toolchain")
+            .tempdir()?;
+        let log = temp.path().join("output");
+        let command = std::iter::once(program.as_os_str())
+            .chain(args.iter().map(OsString::as_os_str))
+            .map(shell_word)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let status = Supervised::spawn(&ChildSpec {
+            program: program.as_os_str().to_owned(),
+            args,
+            env,
+            dir: cwd.to_owned(),
+            output: ChildOutput::File(log.clone()),
+            oom_score: None,
+            mutation_lease: Some(self.mutation.clone()),
+        })?
+        .wait()?;
+        let content = fs::read(&log)?;
+        let text = String::from_utf8_lossy(&content);
+        if status.code != 0 {
+            if let Some(redacted) = redacted {
+                bail!("{redacted}");
+            }
+            bail!(
+                "command failed: cd {} && {command}\n{text}",
+                shell_word(cwd.as_os_str())
+            );
+        }
+        Ok(text.into_owned())
+    }
+}
+
+fn shell_word(value: &OsStr) -> String {
+    format!("'{}'", value.to_string_lossy().replace('\'', "'\\''"))
 }
 
 impl TheoryToolchain {
@@ -177,22 +399,55 @@ pub(crate) fn cache_root() -> Result<PathBuf> {
     Ok(std::path::absolute(root)?)
 }
 
-fn local_key(rev: &str) -> Result<String> {
-    let poly = env::var_os("HOLBUILD_POLY").unwrap_or_else(|| OsString::from("poly"));
-    let version = Command::new(&poly)
-        .arg("-v")
-        .output()
-        .with_context(|| format!("cannot run {} -v", poly.display()))?;
-    let version = String::from_utf8_lossy(&version.stdout).trim().to_owned();
-    let rts = version
-        .split_once("RTS version:")
-        .and_then(|(_, rest)| rest.split_whitespace().next())
-        .unwrap_or(&version);
-    let poly_path = fs::canonicalize(find_program(&poly)?)?;
-    Ok(sha256_hex(format!(
-        "{TOOLCHAIN_FORMAT}\nrev={rev}\npoly_rts={rts}\npoly_path={}\nbuild_args={BUILD_ARGS}",
-        poly_path.display()
-    )))
+struct Poly {
+    command: PathBuf,
+    path: PathBuf,
+    version: String,
+}
+
+impl Poly {
+    fn discover() -> Result<Self> {
+        let command =
+            env::var_os("HOLBUILD_POLY").map_or_else(|| PathBuf::from("poly"), PathBuf::from);
+        let result = Command::new(&command)
+            .arg("-v")
+            .output()
+            .with_context(|| format!("cannot run {} -v", command.display()))?;
+        if !result.status.success() {
+            bail!(
+                "command failed: {} -v\n{}{}",
+                shell_word(command.as_os_str()),
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        let version = String::from_utf8_lossy(&result.stdout).trim().to_owned();
+        let path = fs::canonicalize(find_program(command.as_os_str())?)?;
+        Ok(Self {
+            command,
+            path,
+            version,
+        })
+    }
+
+    fn release(&self) -> &str {
+        self.version
+            .split_once("RTS version:")
+            .map_or(self.version.as_str(), |(head, _)| head.trim())
+    }
+
+    fn key_material(&self, rev: &str, kernel: Kernel) -> String {
+        let rts = self
+            .version
+            .split_once("RTS version:")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .unwrap_or(&self.version);
+        format!(
+            "{TOOLCHAIN_FORMAT}\nrev={rev}\npoly_rts={rts}\npoly_path={}\nbuild_args={}",
+            self.path.display(),
+            kernel.build_args()
+        )
+    }
 }
 
 fn find_program(name: &OsStr) -> Result<PathBuf> {
@@ -207,105 +462,135 @@ fn find_program(name: &OsStr) -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("{} not found on PATH", path.display()))
 }
 
-fn analyser_key() -> Result<String> {
-    let dir = env::var_os("HOLBUILD_ANALYSER_SRC")
-        .map_or_else(|| runtime::root().join("sml/analyser"), PathBuf::from);
-    let hashes = ANALYSER_SOURCES
-        .iter()
-        .map(|file| {
-            let path = dir.join(file);
-            let hash =
-                file_sha256(&path).with_context(|| format!("cannot read {}", path.display()))?;
-            Ok(format!("{file}={hash}"))
-        })
-        .collect::<Result<Vec<String>>>()?;
-    let source_hash = sha256_hex(hashes.join("\n"));
-    Ok(sha256_hex(format!(
-        "{ANALYSER_FORMAT}\nprotocol={ANALYSER_PROTOCOL}\nsource_hash={source_hash}"
-    )))
+struct Analyser {
+    source: PathBuf,
+    bin: PathBuf,
+    key: String,
+    material: String,
 }
 
-fn exact_key(holdir: &Path) -> Result<String> {
+impl Analyser {
+    fn new(entry: &Path) -> Result<Self> {
+        let source = env::var_os("HOLBUILD_ANALYSER_SRC")
+            .map_or_else(|| runtime::root().join("sml/analyser"), PathBuf::from);
+        let source = std::path::absolute(source)?;
+        let hashes = ANALYSER_SOURCES
+            .iter()
+            .map(|file| {
+                let path = source.join(file);
+                let hash = file_sha256(&path)
+                    .with_context(|| format!("cannot read {}", path.display()))?;
+                Ok(format!("{file}={hash}"))
+            })
+            .collect::<Result<Vec<String>>>()?;
+        let source_hash = sha256_hex(hashes.join("\n"));
+        let material =
+            format!("{ANALYSER_FORMAT}\nprotocol={ANALYSER_PROTOCOL}\nsource_hash={source_hash}");
+        let key = sha256_hex(&material);
+        let bin = entry
+            .join("analysers")
+            .join(&key)
+            .join("bin/holbuild-hol-analyser");
+        Ok(Self {
+            source,
+            bin,
+            key,
+            material,
+        })
+    }
+
+    fn dir(&self) -> &Path {
+        self.bin
+            .ancestors()
+            .nth(2)
+            .unwrap_or_else(|| unreachable!())
+    }
+
+    fn built(&self) -> bool {
+        executable(&self.bin) && self.dir().join("build.ok").is_file()
+    }
+
+    fn build(&self, entry: &Entry) -> Result<()> {
+        if self.built() {
+            return Ok(());
+        }
+        fs::create_dir_all(self.dir().join("bin"))?;
+        let polyc =
+            env::var_os("HOLBUILD_POLYC").map_or_else(|| PathBuf::from("polyc"), PathBuf::from);
+        entry.run(
+            &polyc,
+            vec![
+                "-o".into(),
+                self.bin.clone().into_os_string(),
+                self.source
+                    .join("holbuild-hol-analyser-script.sml")
+                    .into_os_string(),
+            ],
+            &entry.holdir,
+            vec![
+                (
+                    "HOLBUILD_HOLDIR".into(),
+                    entry.holdir.clone().into_os_string(),
+                ),
+                (
+                    "HOLBUILD_ANALYSER_SRC".into(),
+                    self.source.clone().into_os_string(),
+                ),
+            ],
+            None,
+        )?;
+        if !executable(&self.bin) {
+            bail!(
+                "analyser build did not produce executable: {}",
+                self.bin.display()
+            );
+        }
+        write_atomic(
+            &self.dir().join("manifest"),
+            &format!("{}\nkey={}\n", self.material, self.key),
+        )?;
+        write_atomic(&self.dir().join("build.ok"), "ok\n")?;
+        Ok(())
+    }
+}
+
+fn exact_key(holdir: &Path, kernel: Kernel) -> Result<String> {
     let hol = file_sha256(&holdir.join("bin/hol"))?;
     let state = file_sha256(&holdir.join("bin/hol.state"))?;
     Ok(sha256_hex(kv::render(&[
         "holbuild-toolchain-v1".to_owned(),
-        "kernel_variant=stdknl".to_owned(),
+        format!("kernel_variant={}", kernel.name()),
         format!("hol={hol}"),
         format!("base_state={state}"),
     ])))
 }
 
-fn clean_checkout(holdir: &Path, offline: bool) -> Result<bool> {
-    let mut git = Command::new("git");
-    git.env("GIT_OPTIONAL_LOCKS", "0");
-    if offline {
-        git.env("GIT_ALLOW_PROTOCOL", "");
-    }
-    let status = git
+fn clean_status(holdir: &Path) -> Result<String> {
+    let output = Command::new("git")
         .args(GIT_SAFETY)
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(holdir)
         .args(["status", "--porcelain", "--ignored=no"])
         .output()
         .context("cannot run git")?;
-    Ok(status.status.success() && String::from_utf8_lossy(&status.stdout).trim().is_empty())
+    if !output.status.success() {
+        bail!(
+            "command failed: git status --porcelain --ignored=no\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 fn executable(path: &Path) -> bool {
     path.is_file() && access(path, Access::EXEC_OK).is_ok()
 }
 
-fn first_line_is(path: &Path, line: &str) -> bool {
-    fs::read(path).is_ok_and(|text| text.starts_with(line.as_bytes()))
-}
-
-fn cold_toolchain<T>(hol: &HolDependency, entry: &Path) -> Result<T> {
-    bail!(
-        "HOL toolchain {} at {} is not built in {}; this holbuild cannot build HOL toolchains yet",
-        hol.git,
-        hol.rev,
-        entry.display()
-    )
-}
-
-fn finish_restore(entry: &Path, holdir: &Path, analyser: &Path, hash: &str) -> Result<()> {
-    let good = ["bin/hol", "bin/Holmake", "bin/build"]
-        .iter()
-        .all(|bin| executable(&holdir.join(bin)))
-        && holdir.join("bin/hol.state").is_file()
-        && first_line_is(
-            &entry.join("hol-source.manifest.toml"),
-            SOURCE_MANIFEST_HEADER,
-        )
-        && TheoryToolchain::read(&entry.join("theory-toolchain")).is_some();
-    if !good {
-        bail!("restored HOL toolchain failed final validation");
-    }
-    let bindir = analyser
-        .parent()
-        .context("missing analyser bin directory")?;
-    fs::create_dir_all(bindir)?;
-    let sources = env::var_os("HOLBUILD_ANALYSER_SRC")
-        .map_or_else(|| runtime::root().join("sml/analyser"), PathBuf::from);
-    let polyc = env::var_os("HOLBUILD_POLYC").unwrap_or_else(|| OsString::from("polyc"));
-    let status = Command::new(polyc)
-        .current_dir(holdir)
-        .env("HOLBUILD_HOLDIR", holdir)
-        .env("HOLBUILD_ANALYSER_SRC", &sources)
-        .arg("-o")
-        .arg(analyser)
-        .arg(sources.join("holbuild-hol-analyser-script.sml"))
-        .status()?;
-    if !status.success() || !executable(analyser) {
-        bail!(
-            "analyser build did not produce executable: {}",
-            analyser.display()
-        );
-    }
-    let analyser_dir = bindir.parent().context("missing analyser directory")?;
-    write_atomic(&analyser_dir.join("build.ok"), "ok\n")?;
-    write_atomic(&entry.join("archive-blob"), &format!("{hash}\n"))?;
-    write_atomic(&entry.join("build.ok"), "ok\n")?;
-    Ok(())
+fn first_line_is(path: &Path, expected: &str) -> bool {
+    use std::io::{BufRead, BufReader};
+    File::open(path).map(BufReader::new).is_ok_and(|mut file| {
+        let mut line = String::new();
+        file.read_line(&mut line).is_ok() && line == expected
+    })
 }

@@ -30,21 +30,29 @@ pub(crate) fn children(dir: &Path) -> io::Result<Vec<PathBuf>> {
     }
 }
 
-pub(crate) fn strip_userinfo(url: &str) -> String {
-    if let Some((scheme, rest)) = url.split_once("://") {
-        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        if let Some((_, host)) = rest[..authority_end].rsplit_once('@') {
-            return format!("{scheme}://{host}{}", &rest[authority_end..]);
-        }
-    }
-    url.to_owned()
-}
-
 pub(crate) fn copy_atomic(from: &Path, to: &Path) -> io::Result<()> {
     let directory = to.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(directory)?;
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     io::copy(&mut fs::File::open(from)?, &mut temporary)?;
     temporary.persist(to)?;
+    Ok(())
+}
+
+pub(crate) fn remove_obsolete_lock_dir(path: &Path, kind: &str) -> io::Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|info| info.is_dir()) {
+        match fs::remove_dir_all(path) {
+            Ok(()) => eprintln!(
+                "holbuild: warning: removing obsolete directory {kind} lock: {}",
+                path.display()
+            ),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
     Ok(())
 }

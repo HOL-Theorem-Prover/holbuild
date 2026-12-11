@@ -1,6 +1,8 @@
 use std::fmt::{self, Write as _};
+use std::ops::Range;
 use std::path::Path;
 
+use crate::proof_analysis::ProofAnalysis;
 use crate::sources::Source;
 
 const FAILED: &str = "hol run failed while building theory script";
@@ -10,43 +12,54 @@ pub(crate) struct Failure {
     pub(crate) detail: String,
 }
 
-impl Failure {
-    pub(crate) fn from_log(
-        source: &Source,
-        source_text: &str,
-        path: &Path,
-        log: &str,
-        timeout: Option<&str>,
-        code: i32,
-    ) -> Self {
-        let lines: Vec<_> = log.lines().collect();
-        let static_error = static_error(&source.path, source_text, &lines);
-        let mut detail = if let Some(timeout) = timeout {
-            timeout_heading(timeout, &source.logical)
+pub(crate) struct FailureReport<'a> {
+    pub(crate) source: &'a Source,
+    pub(crate) source_text: &'a str,
+    pub(crate) path: &'a Path,
+    pub(crate) log: &'a str,
+    pub(crate) timeout: Option<&'a str>,
+    pub(crate) scan: Option<&'a ProofAnalysis>,
+    pub(crate) code: i32,
+}
+
+impl FailureReport<'_> {
+    pub(crate) fn render(&self) -> Failure {
+        let lines: Vec<_> = self.log.lines().collect();
+        let static_error = static_error(&self.source.path, self.source_text, &lines);
+        let mut detail = if let Some(timeout) = self.timeout {
+            timeout_heading(timeout, &self.source.logical)
         } else {
             static_error.unwrap_or_default()
         };
+        if let Some(fragment) = self.scan.and_then(|scan| Fragment::find(scan, &lines)) {
+            fragment.write(&mut detail, &self.source.path, self.source_text);
+        }
         if let Some(position) = marker(&lines, "holbuild plan position: ") {
             writeln!(detail, "plan position: {position}").ok();
         }
         append_goals(&mut detail, &lines);
-        if timeout.is_none() {
+        if self.timeout.is_none() {
             writeln!(detail, "{FAILED}").ok();
-            if log.is_empty() {
-                writeln!(detail, "HOL exited without output (exit status {code})").ok();
+            if self.log.is_empty() {
+                writeln!(
+                    detail,
+                    "HOL exited without output (exit status {})",
+                    self.code
+                )
+                .ok();
             }
         }
-        if log.len() > 65536 {
+        if self.log.len() > 65536 {
             writeln!(
                 detail,
                 "instrumented log warning: log is {} bytes (>64 KiB); do not read the whole log. \
                  Use the summary above; only read targeted ranges if explicitly needed.",
-                log.len(),
+                self.log.len(),
             )
             .ok();
         }
-        writeln!(detail, "instrumented log: {}", path.display()).ok();
-        Self { detail }
+        writeln!(detail, "instrumented log: {}", self.path.display()).ok();
+        Failure { detail }
     }
 }
 
@@ -91,20 +104,150 @@ fn static_error(path: &Path, source: &str, lines: &[&str]) -> Option<String> {
         writeln!(text, "{line}").ok();
     }
     let (file, number) = error_location(lines[index])?;
-    if Path::new(file).file_name() == path.file_name() {
-        let lines: Vec<_> = source.split('\n').collect();
-        if (1..=lines.len()).contains(&number) {
-            writeln!(text, "source: {}:{number}", path.display()).ok();
-            let start = number.saturating_sub(2).max(1);
-            let stop = (number + 2).min(lines.len());
-            let width = stop.to_string().len();
-            for line in start..=stop {
-                let bullet = if line == number { '>' } else { ' ' };
-                writeln!(text, "{bullet} {line:>width$} | {}", lines[line - 1]).ok();
-            }
-        }
+    if Path::new(file).file_name() == path.file_name()
+        && (1..=source.lines().count()).contains(&number)
+    {
+        writeln!(text, "source: {}:{number}", path.display()).ok();
+        excerpt(&mut text, source, number, number, None);
     }
     Some(text)
+}
+
+struct Fragment<'a> {
+    unit: &'static str,
+    name: &'a str,
+    label: &'a str,
+    declaration: usize,
+    tactic: Range<usize>,
+    span: Range<usize>,
+}
+
+impl<'a> Fragment<'a> {
+    fn find(analysis: &'a ProofAnalysis, lines: &[&'a str]) -> Option<Self> {
+        let name = marker(lines, "holbuild failed theorem: ")?;
+        let label = marker(lines, "holbuild goal state at failed fragment: ")?;
+        let start = marker(lines, "holbuild failed declaration start: ")
+            .and_then(|offset| offset.parse::<usize>().ok());
+        let matches = |offset: usize, local: bool| start.map_or(!local, |start| start == offset);
+        let theorem = analysis
+            .proofs
+            .iter()
+            .map(|step| &step.declaration)
+            .find(|proof| proof.name == name && matches(proof.start, proof.local));
+        let (unit, declaration, tactic) = if let Some(theorem) = theorem {
+            let unit = if theorem.kind == "resume" {
+                "resume"
+            } else {
+                "theorem"
+            };
+            (unit, theorem.start, theorem.tactic.clone())
+        } else {
+            let termination = analysis
+                .terminations
+                .iter()
+                .map(|step| &step.declaration)
+                .find(|definition| {
+                    definition.name == name && matches(definition.start, definition.local)
+                })?;
+            ("termination", termination.start, termination.tactic.clone())
+        };
+        let maximum = tactic.end - tactic.start;
+        let span = fragment_span(lines, maximum);
+        Some(Self {
+            unit,
+            name,
+            label,
+            declaration,
+            tactic,
+            span,
+        })
+    }
+
+    fn write(&self, output: &mut String, path: &Path, text: &str) {
+        let (header, _) = locate(text, self.declaration);
+        let (proof, _) = locate(text, self.tactic.start);
+        let first = self.tactic.start + self.span.start;
+        let last = self.tactic.start + self.span.end.saturating_sub(1).max(self.span.start);
+        let (line, col) = locate(text, first);
+        let (end_line, end_col) = locate(text, last);
+        let range = if line == end_line {
+            format!("{line}:{col}-{}", end_col + 1)
+        } else {
+            format!("{line}:{col}-{end_line}:{}", end_col + 1)
+        };
+        writeln!(output, "{}: {} (line {header})", self.unit, self.name).ok();
+        writeln!(
+            output,
+            "proof: line {proof}\nfragment: {}\nsource: {}:{range}",
+            self.label,
+            path.display()
+        )
+        .ok();
+        excerpt(
+            output,
+            text,
+            line,
+            end_line,
+            (line == end_line).then_some((col, last - first + 1)),
+        );
+    }
+}
+
+fn fragment_span(lines: &[&str], max: usize) -> Range<usize> {
+    if let Some((start, end)) =
+        marker(lines, "holbuild failed fragment span: ").and_then(|span| span.split_once(' '))
+        && let (Ok(start), Ok(end)) = (start.parse::<usize>(), end.parse::<usize>())
+    {
+        return start.min(max)..end.min(max);
+    }
+    let end = marker(lines, "holbuild failed fragment end: ")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or_default();
+    let start = end.saturating_sub(1).min(max);
+    start..start + 1
+}
+
+fn locate(text: &str, offset: usize) -> (usize, usize) {
+    let before = &text.as_bytes()[..offset.min(text.len())];
+    let line = before.split(|&byte| byte == b'\n').count();
+    let column = before
+        .rsplit(|&byte| byte == b'\n')
+        .next()
+        .map_or(1, |line| line.len() + 1);
+    (line, column)
+}
+
+fn excerpt(
+    output: &mut String,
+    source: &str,
+    first: usize,
+    last: usize,
+    caret: Option<(usize, usize)>,
+) {
+    let lines: Vec<_> = source.split('\n').collect();
+    let start = first.saturating_sub(2).max(1);
+    let stop = (last + 2).min(lines.len());
+    let width = stop.to_string().len();
+    for line in start..=stop {
+        let bullet = if (first..=last).contains(&line) {
+            '>'
+        } else {
+            ' '
+        };
+        writeln!(output, "{bullet} {line:>width$} | {}", lines[line - 1]).ok();
+        if line == first
+            && let Some((column, carets)) = caret
+        {
+            writeln!(
+                output,
+                "  {} | {}{}",
+                " ".repeat(width),
+                " ".repeat(column - 1),
+                "^".repeat(carets)
+            )
+            .ok();
+        }
+    }
 }
 
 fn error_location(line: &str) -> Option<(&str, usize)> {

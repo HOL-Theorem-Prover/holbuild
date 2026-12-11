@@ -23,7 +23,7 @@ impl Reader {
         let size = match (&start[..8], word(&start, 8)) {
             (b"POLYSAVE", 2 | 4) => 88,
             (b"POLYSAVE", 5 | 6) | (b"POLYMODU", 4) => 104,
-            (b"POLYMODU", 2) => 64,
+            (b"POLYMODU", 2) => 72,
             _ => return Err(unreadable("unsupported Poly/ML header")),
         };
         if word(&start, 12) != size {
@@ -178,22 +178,12 @@ fn unreadable(message: &str) -> Unreadable {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, process::Command};
+    use std::{fs, path::Path, process::Command};
 
-    use super::{resume_parent, supports_module_heaps};
+    use super::{Reader, resume_parent, supports_module_heaps, word};
 
-    #[test]
-    fn reads_parent_and_rejects_truncated_state() {
-        let directory = tempfile::tempdir().unwrap();
-        let dir = directory.path();
-        fs::write(
-            dir.join("save.sml"),
-            r#"
-          val _ = PolyML.SaveState.saveState "base.save";
-          val _ = PolyML.SaveState.saveChild ("child.save", 1);
-        "#,
-        )
-        .unwrap();
+    fn poly(dir: &Path, text: &str) {
+        fs::write(dir.join("save.sml"), text).unwrap();
         let result = Command::new("poly")
             .args(["--gcthreads=1", "--script", "save.sml"])
             .current_dir(dir)
@@ -201,17 +191,93 @@ mod tests {
             .unwrap();
         assert!(
             result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stdout)
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr),
+        );
+    }
+
+    #[test]
+    fn reads_parent_and_rejects_truncated_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        poly(
+            dir,
+            r#"
+          val _ = PolyML.SaveState.saveState (OS.FileSys.fullPath "." ^ "/base.save");
+          val _ = PolyML.SaveState.saveChild ("child.save", 1);
+        "#,
         );
         let base = dir.join("base.save");
         let child = dir.join("child.save");
-        assert!(supports_module_heaps(&base).is_ok());
+        let header = Reader::open(&base).unwrap().header;
+        let version = word(&header, 8);
+        if let Ok(expected) = std::env::var("HOLBUILD_TEST_POLY_STATE_VERSION") {
+            assert_eq!(version.to_string(), expected);
+        }
+        assert_eq!(supports_module_heaps(&base).unwrap(), version > 2);
         assert_eq!(resume_parent(&base).unwrap(), None);
-        let parent = resume_parent(&child).unwrap().unwrap();
-        assert_eq!(parent.file_name(), base.file_name());
-        let file = fs::OpenOptions::new().write(true).open(child).unwrap();
+        assert_eq!(resume_parent(&child).unwrap(), Some(base));
+        let file = fs::OpenOptions::new().write(true).open(&child).unwrap();
         file.set_len(80).unwrap();
-        assert!(resume_parent(&dir.join("child.save")).is_err());
+        assert!(resume_parent(&child).is_err());
+    }
+
+    #[test]
+    fn reads_module_dependencies_and_rejects_missing_module() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        let version = Command::new("poly").arg("-v").output().unwrap();
+        let version = String::from_utf8_lossy(&version.stdout);
+        let team_runtime = version.contains("seq18");
+        if team_runtime {
+            poly(
+                dir,
+                r#"
+              val root = OS.FileSys.fullPath ".";
+              val _ = PolyML.SaveState.saveState (root ^ "/base.save");
+              structure First = struct val n = 17 end;
+              val first = root ^ "/first.pmo";
+              val id = PolyML.SaveState.saveModule (first,
+                {structs = ["First"], functors = [], sigs = [], onStartup = NONE});
+              structure Second = struct val n = First.n + 1 end;
+              val second = root ^ "/second.pmo";
+              val _ = PolyML.SaveState.saveDependentModule (second,
+                {structs = ["Second"], functors = [], sigs = [], onStartup = NONE}, [(id, first)]);
+            "#,
+            );
+            poly(
+                dir,
+                r#"
+              val root = OS.FileSys.fullPath ".";
+              val _ = PolyML.SaveState.loadState (root ^ "/base.save");
+              val _ = PolyML.SaveState.loadModule (root ^ "/second.pmo");
+              val _ = PolyML.SaveState.saveChildWithModules ("child.save", 1);
+            "#,
+            );
+            let state = dir.join("child.save");
+            assert_eq!(word(&Reader::open(&state).unwrap().header, 8), 6);
+            assert_eq!(resume_parent(&state).unwrap(), Some(dir.join("base.save")));
+            fs::remove_file(dir.join("first.pmo")).unwrap();
+            assert!(resume_parent(&state).is_err());
+        } else {
+            poly(
+                dir,
+                r#"
+              structure First = struct val n = 17 end;
+              val _ = PolyML.SaveState.saveModule ("first.pmo",
+                {structs = ["First"], functors = [], sigs = [], onStartup = NONE});
+            "#,
+            );
+        }
+        let name = if team_runtime {
+            "second.pmo"
+        } else {
+            "first.pmo"
+        };
+        let module = dir.join(name);
+        let header = Reader::open(&module).unwrap().header;
+        assert_eq!(&header[..8], b"POLYMODU");
+        assert!(resume_parent(&module).is_err());
     }
 }

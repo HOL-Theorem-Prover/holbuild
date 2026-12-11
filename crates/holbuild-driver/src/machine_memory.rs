@@ -55,16 +55,21 @@ impl Cooperation {
     }
 
     pub(crate) fn reserve(&self) -> Result<File> {
+        self.reserve_until(|| false)
+    }
+
+    pub(crate) fn reserve_until(&self, stopped: impl Fn() -> bool) -> Result<File> {
         fs::create_dir_all(&self.dir)?;
         let mut waiting = false;
         loop {
-            let why = match self.try_reserve()? {
+            check_running(&stopped)?;
+            let why = match self.try_reserve(&stopped)? {
                 Reservation::Acquired(file) => return Ok(file),
                 Reservation::Wait(why) => why,
             };
             if !waiting {
                 eprintln!(
-                    "holbuild: waiting for memory (needs {}, {why})",
+                    "holbuild: waiting for machine memory: needs {}, {why}",
                     mib_text(i128::from(self.charge))
                 );
                 waiting = true;
@@ -78,8 +83,8 @@ impl Cooperation {
         }
     }
 
-    fn try_reserve(&self) -> Result<Reservation> {
-        let _lock = lock(&self.dir.join("lock"))?;
+    fn try_reserve(&self, stopped: impl Fn() -> bool) -> Result<Reservation> {
+        let _lock = lock(&self.dir.join("lock"), stopped)?;
         let host = host_memory();
         let budget = self.current_budget(&host)?;
         let leases = scan_leases(&self.dir)?;
@@ -253,7 +258,14 @@ fn read_cgroup(dir: &Path) -> Option<CgroupMemory> {
     })
 }
 
-fn lock(path: &Path) -> Result<File> {
+fn check_running(stopped: impl Fn() -> bool) -> Result<()> {
+    if stopped() {
+        bail!("build stopped while waiting for machine memory");
+    }
+    Ok(())
+}
+
+fn lock(path: &Path, stopped: impl Fn() -> bool) -> Result<File> {
     let timeout = lock_timeout()?;
     let file = match File::open(path) {
         Ok(file) => file,
@@ -270,6 +282,7 @@ fn lock(path: &Path) -> Result<File> {
     let started = Instant::now();
     let mut next_report = 30;
     while !try_lock(&file)? {
+        check_running(&stopped)?;
         let seconds = started.elapsed().as_secs();
         if timeout > 0 && seconds >= timeout {
             bail!(

@@ -1,27 +1,58 @@
+mod actions;
+mod dependency;
+mod description;
+mod generators;
+mod git;
+mod graph;
+mod snapshot;
+
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use holbuild_core::ReleaseVersion;
+use indexmap::IndexMap;
 use serde::Deserialize;
 
 use crate::cache_config::{GcConfig, RemoteConfig};
 
+pub(crate) use actions::ActionRules;
+pub(crate) use dependency::GitDependency;
+use dependency::{Dependency, DependencyFields, Override, OverrideFields};
+pub(crate) use generators::Generators;
+pub(crate) use git::{configure_offline, display_git, offline, require_online};
+pub(crate) use graph::Graph;
+pub(crate) use snapshot::PackageSnapshot;
+
 const MANIFEST_NAMES: [&str; 2] = ["holbuild.toml", "holproject.toml"];
 const SUPPORTED_SCHEMA: i64 = 2;
+
+thread_local! {
+    static MANIFEST_PARSES: Cell<usize> = const { Cell::new(0) };
+}
 
 /// The project a build runs in: its manifest, where it is, and where its
 /// `.holbuild` directory goes.
 pub(crate) struct Project {
     pub(crate) root: PathBuf,
-    pub(crate) manifest_path: PathBuf,
+    manifest: PathBuf,
     pub(crate) artifact_root: PathBuf,
     pub(crate) name: String,
+    version: Option<String>,
     pub(crate) sources: SourceSelection,
-    pub(crate) hol: HolDependency,
+    dependencies: IndexMap<String, Dependency>,
+    overrides: IndexMap<String, Override>,
+    runtime: description::Runtime,
+    definition_ids: description::DefinitionIds,
+    theory_tactic_timeouts: BTreeMap<String, f64>,
+    tactic_timeout: Option<f64>,
+    actions: Arc<BTreeMap<String, ActionRules>>,
+    generators: Arc<Generators>,
     /// The local configuration's job count.
     pub(crate) jobs: Option<NonZeroUsize>,
     pub(crate) remote_cache: RemoteConfig,
@@ -36,6 +67,9 @@ pub(crate) struct SourceSelection {
     /// Patterns over package-relative paths; `*` matches across `/`.
     pub(crate) exclude_globs: Vec<String>,
     pub(crate) roots: Vec<String>,
+    pub(crate) root_groups: Vec<String>,
+    pub(crate) groups: BTreeMap<String, Group>,
+    root_tactic_timeouts: BTreeMap<String, Option<f64>>,
 }
 
 #[derive(Deserialize)]
@@ -44,9 +78,21 @@ struct Manifest {
     holbuild: Option<HolbuildTable>,
     project: ProjectTable,
     #[serde(default)]
+    run: description::Run,
+    #[serde(default)]
+    heap: Vec<description::Image>,
+    #[serde(default)]
+    executable: Vec<description::Executable>,
+    #[serde(default)]
     build: Build,
     #[serde(default)]
-    dependencies: BTreeMap<String, HolDependency>,
+    dependencies: IndexMap<String, DependencyFields>,
+    #[serde(default)]
+    actions: BTreeMap<String, actions::Declaration>,
+    #[serde(default)]
+    generate: Vec<generators::Declaration>,
+    #[serde(default)]
+    generate_templates: BTreeMap<String, generators::Template>,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +106,7 @@ struct HolbuildTable {
 #[serde(deny_unknown_fields)]
 struct ProjectTable {
     name: String,
+    version: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +120,28 @@ struct Build {
     exclude_globs: Vec<String>,
     #[serde(default)]
     roots: Vec<String>,
+    #[serde(default)]
+    root_groups: Vec<String>,
+    #[serde(default)]
+    groups: BTreeMap<String, Group>,
+    #[serde(default)]
+    root_tactic_timeouts: BTreeMap<String, f64>,
+    #[serde(default)]
+    theory_tactic_timeouts: BTreeMap<String, f64>,
+    tactic_timeout: Option<f64>,
+    #[serde(default)]
+    #[serde(rename = "install_dependencies_first")]
+    _install_dependencies_first: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Group {
+    include: Vec<String>,
+    include_globs: Vec<String>,
+    exclude: Vec<String>,
+    exclude_globs: Vec<String>,
+    pub(crate) allow_empty: bool,
 }
 
 /// `.holconfig.toml`: this checkout's own settings, never a package's.
@@ -81,7 +150,8 @@ struct Build {
 struct LocalConfig {
     #[serde(default)]
     build: LocalBuild,
-    overrides: Option<toml::Table>,
+    #[serde(default)]
+    overrides: IndexMap<String, OverrideFields>,
     #[serde(default)]
     remote_cache: RemoteConfig,
     #[serde(default)]
@@ -95,9 +165,9 @@ struct LocalBuild {
     exclude: Vec<String>,
     #[serde(default)]
     exclude_globs: Vec<String>,
-    jobs: Option<NonZeroUsize>,
-    tactic_timeout: Option<toml::Value>,
-    checkpoint_limit_gb: Option<toml::Value>,
+    jobs: Option<i64>,
+    tactic_timeout: Option<f64>,
+    checkpoint_limit_gb: Option<i64>,
 }
 
 impl Default for Build {
@@ -107,6 +177,12 @@ impl Default for Build {
             exclude: Vec::new(),
             exclude_globs: Vec::new(),
             roots: Vec::new(),
+            root_groups: Vec::new(),
+            groups: BTreeMap::new(),
+            root_tactic_timeouts: BTreeMap::new(),
+            theory_tactic_timeouts: BTreeMap::new(),
+            tactic_timeout: None,
+            _install_dependencies_first: false,
         }
     }
 }
@@ -115,20 +191,15 @@ fn default_members() -> Vec<String> {
     vec![".".to_owned()]
 }
 
-/// The HOL sources a project builds against.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct HolDependency {
-    pub(crate) git: String,
-    pub(crate) rev: String,
-}
-
 impl Project {
     /// Finds the manifest in the start directory or its parents.
     pub(crate) fn discover(source_dir: Option<PathBuf>) -> Result<Self> {
         let cwd = env::current_dir().context("cannot read the current directory")?;
         let chosen = source_dir.or_else(|| env::var_os("HOLBUILD_SOURCE_DIR").map(PathBuf::from));
-        let start = std::path::absolute(chosen.as_deref().unwrap_or(&cwd))?;
+        let original = env::var_os("HOLBUILD_ORIG_CWD").map_or(cwd, PathBuf::from);
+        let start = normalize(&std::path::absolute(
+            chosen.as_deref().unwrap_or(&original),
+        )?);
         let manifest = start
             .ancestors()
             .find_map(manifest_in)
@@ -136,7 +207,11 @@ impl Project {
         let root = manifest
             .parent()
             .map_or_else(PathBuf::new, Path::to_path_buf);
-        let artifact_root = if chosen.is_some() { cwd } else { root.clone() };
+        let artifact_root = if chosen.is_some() {
+            original
+        } else {
+            root.clone()
+        };
         let local = LocalConfig::read(&root)?;
         let project = Self::load(&manifest, root, artifact_root, local)
             .with_context(|| manifest.display().to_string())?;
@@ -153,35 +228,112 @@ impl Project {
         local: LocalConfig,
     ) -> Result<Self> {
         let text = fs::read_to_string(manifest).context("cannot read manifest")?;
+        Self::parse(&text, manifest, root, artifact_root, local)
+    }
+
+    fn parse(
+        text: &str,
+        manifest: &Path,
+        root: PathBuf,
+        artifact_root: PathBuf,
+        local: LocalConfig,
+    ) -> Result<Self> {
+        MANIFEST_PARSES.with(|count| count.set(count.get() + 1));
         let Manifest {
             holbuild,
             project,
+            run,
+            heap,
+            executable,
             build,
-            mut dependencies,
-        } = toml::from_str(&text)?;
+            dependencies,
+            actions,
+            generate,
+            generate_templates,
+        } = description::parse_toml(text, description::ConfigFile::Manifest)?;
         if let Some(table) = holbuild {
             table.check()?;
         }
-        check_safe_name(&project.name)?;
-        let sources = SourceSelection::new(build, local.build.exclude, local.build.exclude_globs)?;
-        let hol = dependencies
-            .remove("hol")
-            .ok_or_else(|| anyhow!("manifest must declare [dependencies.hol]"))?;
-        if let Some(name) = dependencies.keys().next() {
-            bail!("dependencies.{name}: package dependencies are not supported by this build yet");
+        if project.name.is_empty() {
+            bail!("project.name must not be empty");
         }
-        hol.check()?;
+        check_safe_name("project.name", &project.name)?;
+        let tactic_timeout = local.build.tactic_timeout.or(build.tactic_timeout);
+        let theory_tactic_timeouts = build.theory_tactic_timeouts.clone();
+        let mut sources = SourceSelection::new(build)?;
+        let dependencies = dependency::parse_all(dependencies)?;
+        let overrides = local
+            .overrides
+            .into_iter()
+            .map(|(name, fields)| {
+                let rule = fields.parse(&root, &name)?;
+                Ok((name, rule))
+            })
+            .collect::<Result<IndexMap<_, _>>>()?;
+        let runtime = description::Runtime::new(run, heap, executable)?;
+        let actions = Arc::new(actions::parse(actions)?);
+        let generators = Arc::new(Generators::parse(generate, &generate_templates)?);
+        let definition_ids = description::DefinitionIds::new(
+            &project,
+            &sources,
+            &dependencies,
+            &runtime,
+            &actions,
+            &generators,
+        );
+        sources.apply_local(local.build.exclude, local.build.exclude_globs)?;
         Ok(Self {
             root,
-            manifest_path: manifest.to_path_buf(),
+            manifest: manifest.to_owned(),
             artifact_root,
             name: project.name,
+            version: project.version,
+            runtime,
+            definition_ids,
+            tactic_timeout,
+            theory_tactic_timeouts,
             sources,
-            hol,
-            jobs: local.build.jobs,
+            dependencies,
+            overrides,
+            actions,
+            generators,
+            jobs: local
+                .build
+                .jobs
+                .map(|jobs| {
+                    usize::try_from(jobs)
+                        .ok()
+                        .and_then(NonZeroUsize::new)
+                        .ok_or_else(|| {
+                            anyhow!(".holconfig.toml build.jobs must be a positive integer")
+                        })
+                })
+                .transpose()?,
             remote_cache: local.remote_cache,
             gc: local.gc,
         })
+    }
+
+    fn manifest_path(&self) -> &Path {
+        &self.manifest
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<PackageSnapshot> {
+        PackageSnapshot::read(self.manifest_path())
+    }
+
+    pub(crate) fn git_dependencies(&self) -> impl Iterator<Item = (&str, &GitDependency)> {
+        self.dependencies.iter().filter_map(|(name, dependency)| {
+            if let Dependency::Git(dependency) = dependency {
+                Some((name.as_str(), dependency))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(crate) fn capsule_version(&self) -> Option<&str> {
+        self.version.as_deref()
     }
 
     pub(crate) fn holbuild_dir(&self) -> PathBuf {
@@ -195,18 +347,12 @@ impl LocalConfig {
         let Ok(text) = fs::read_to_string(&path) else {
             return Ok(Self::default());
         };
-        let config: Self = toml::from_str(&text).with_context(|| path.display().to_string())?;
-        let unsupported = [
-            ("overrides", config.overrides.is_some()),
-            (
-                "build.tactic_timeout",
-                config.build.tactic_timeout.is_some(),
-            ),
-            (
-                "build.checkpoint_limit_gb",
-                config.build.checkpoint_limit_gb.is_some(),
-            ),
-        ];
+        let config: Self = description::parse_toml(&text, description::ConfigFile::Local)
+            .with_context(|| path.display().to_string())?;
+        let unsupported = [(
+            "build.checkpoint_limit_gb",
+            config.build.checkpoint_limit_gb.is_some(),
+        )];
         if let Some((field, _)) = unsupported.iter().find(|(_, set)| *set) {
             bail!(".holconfig.toml {field}: not supported by this build yet");
         }
@@ -215,33 +361,165 @@ impl LocalConfig {
 }
 
 impl SourceSelection {
-    fn new(build: Build, local_excludes: Vec<String>, local_globs: Vec<String>) -> Result<Self> {
+    fn new(build: Build) -> Result<Self> {
         let members = package_relative_paths("build.members", build.members)?;
-        let (mut excludes, mut exclude_globs) = split_excludes("build.exclude", build.exclude)?;
+        let (excludes, mut exclude_globs) = split_excludes("build.exclude", build.exclude)?;
         exclude_globs.extend(package_relative_paths(
             "build.exclude_globs",
             build.exclude_globs,
         )?);
+        let root_groups = build
+            .root_groups
+            .iter()
+            .map(|name| Ok(group_name(name)?.to_owned()))
+            .collect::<Result<Vec<_>>>()?;
+        for (name, group) in &build.groups {
+            group.check(name)?;
+        }
         for root in &build.roots {
             if root.starts_with('@') {
-                bail!("build.roots: group roots are not supported by this build yet: {root}");
+                group_name(root)?;
+            } else {
+                package_relative("build.roots", root)?;
             }
-            package_relative("build.roots", root)?;
         }
-        let (local, local_deprecated) =
-            split_excludes(".holconfig.toml build.exclude", local_excludes)?;
-        excludes.extend(local);
-        exclude_globs.extend(local_deprecated);
-        exclude_globs.extend(package_relative_paths(
-            ".holconfig.toml build.exclude_globs",
-            local_globs,
-        )?);
+        for group in &root_groups {
+            if !build.groups.contains_key(group) {
+                bail!("unknown group in build.root_groups: {group}");
+            }
+        }
+        let root_tactic_timeouts = root_timeouts(
+            &build.roots,
+            &root_groups,
+            &build.groups,
+            build.root_tactic_timeouts,
+        )?;
         Ok(Self {
             members,
             excludes,
             exclude_globs,
             roots: build.roots,
+            root_groups,
+            groups: build.groups,
+            root_tactic_timeouts,
         })
+    }
+
+    fn apply_local(&mut self, excludes: Vec<String>, globs: Vec<String>) -> Result<()> {
+        let (paths, deprecated_globs) = split_excludes(".holconfig.toml build.exclude", excludes)?;
+        self.excludes.extend(paths);
+        self.exclude_globs.extend(deprecated_globs);
+        self.exclude_globs.extend(package_relative_paths(
+            ".holconfig.toml build.exclude_globs",
+            globs,
+        )?);
+        Ok(())
+    }
+
+    pub(crate) fn has_roots(&self) -> bool {
+        !self.roots.is_empty() || !self.root_groups.is_empty()
+    }
+}
+
+fn root_timeouts(
+    roots: &[String],
+    root_groups: &[String],
+    groups: &BTreeMap<String, Group>,
+    timeouts: BTreeMap<String, f64>,
+) -> Result<BTreeMap<String, Option<f64>>> {
+    timeouts
+        .into_iter()
+        .map(|(root, timeout)| {
+            if root.starts_with('@') {
+                bail!(
+                    "build.root_tactic_timeouts must reference a concrete root, not a group: {root}"
+                );
+            }
+            package_relative("build.root_tactic_timeouts", &root)?;
+            let in_group = root_groups
+                .iter()
+                .map(String::as_str)
+                .chain(roots.iter().filter_map(|root| root.strip_prefix('@')))
+                .filter_map(|name| groups.get(name))
+                .any(|group| group.matches(&root));
+            if !roots.contains(&root) && !in_group {
+                bail!("build.root_tactic_timeouts references unknown root: {root}");
+            }
+            if timeout < 0.0 || !timeout.is_finite() {
+                bail!("tactic_timeout must be finite and non-negative");
+            }
+            Ok((root, (timeout > 0.0).then_some(timeout)))
+        })
+        .collect()
+}
+
+pub(crate) fn group_name(token: &str) -> Result<&str> {
+    let name = token.strip_prefix('@').unwrap_or(token);
+    if !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Ok(name);
+    }
+    if token.starts_with('@') {
+        bail!("invalid group reference \"{token}\"");
+    }
+    bail!("invalid group name \"{token}\": use [A-Za-z0-9_-]");
+}
+
+impl Group {
+    fn check(&self, name: &str) -> Result<()> {
+        if name.starts_with('@') {
+            bail!("invalid group name \"{name}\": use [A-Za-z0-9_-]");
+        }
+        group_name(name)?;
+        if self.include.is_empty() && self.include_globs.is_empty() {
+            bail!("group {name}: needs a non-empty include or include_globs");
+        }
+        for (key, paths) in [("include", &self.include), ("exclude", &self.exclude)] {
+            let field = format!("build.groups.{name}.{key}");
+            for path in paths {
+                concrete_package_relative(&field, path)?;
+            }
+        }
+        for (key, paths) in [
+            ("include_globs", &self.include_globs),
+            ("exclude_globs", &self.exclude_globs),
+        ] {
+            let field = format!("build.groups.{name}.{key}");
+            for path in paths {
+                package_relative(&field, path)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn matches(&self, relative: &str) -> bool {
+        path_matches(&self.include, &self.include_globs, relative)
+            && !path_matches(&self.exclude, &self.exclude_globs, relative)
+    }
+}
+
+pub(crate) fn path_matches(paths: &[String], globs: &[String], relative: &str) -> bool {
+    paths.iter().any(|prefix| {
+        relative == prefix
+            || relative
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    }) || globs
+        .iter()
+        .any(|glob| wildcard_match(glob.as_bytes(), relative.as_bytes()))
+}
+
+/// `*` matches any run of characters, `/` included; `?` matches one.
+pub(crate) fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
+    match pattern.split_first() {
+        None => text.is_empty(),
+        Some((b'*', rest)) => (0..=text.len()).any(|skip| wildcard_match(rest, &text[skip..])),
+        Some((&head, rest)) => text.split_first().is_some_and(|(&first, tail)| {
+            (head == b'?' || head == first) && wildcard_match(rest, tail)
+        }),
     }
 }
 
@@ -301,11 +579,21 @@ fn concrete_package_relative(field: &str, path: &str) -> Result<()> {
 
 /// PATH under ROOT, where `.` names ROOT itself.
 pub(crate) fn under(root: &Path, path: &str) -> PathBuf {
-    if path == "." {
-        root.to_path_buf()
-    } else {
-        root.join(path)
+    normalize(&root.join(path))
+}
+
+fn normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::CurDir => {}
+            _ => normalized.push(component.as_os_str()),
+        }
     }
+    normalized
 }
 
 fn manifest_in(dir: &Path) -> Option<PathBuf> {
@@ -344,32 +632,25 @@ impl HolbuildTable {
     }
 }
 
-impl HolDependency {
-    fn check(&self) -> Result<()> {
-        let full_commit = self.rev.len() == 40
-            && self
-                .rev
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-        if !full_commit {
-            bail!(
-                "git dependency rev must be a full 40-character lowercase hex commit: {}",
-                self.rev
-            );
-        }
-        Ok(())
-    }
-}
-
-fn check_safe_name(name: &str) -> Result<()> {
-    if name.is_empty() {
-        bail!("project.name must not be empty");
-    }
-    let safe = name
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
+fn check_safe_name(field: &str, name: &str) -> Result<()> {
+    let safe = !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
     if !safe || name == "." || name == ".." {
-        bail!("project.name must be a safe dependency name: {name}");
+        bail!("{field} must be a safe dependency name: {name}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wildcard_match;
+
+    #[test]
+    fn stars_cross_directories() {
+        assert!(wildcard_match(b"src/*.sml", b"src/a/b.sml"));
+        assert!(wildcard_match(b"src/?.sml", b"src/a.sml"));
+        assert!(!wildcard_match(b"src/?.sml", b"src/ab.sml"));
+    }
 }

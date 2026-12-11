@@ -17,11 +17,12 @@ path = "src/main.rs"
 anyhow = "1.0.102"
 clap = { version = "4.6.10", default-features = false, features = ["std", "help", "usage", "error-context"] }
 holbuild-core = { path = "../holbuild-core" }
+indexmap = { version = "2.14.2", features = ["serde"] }
 rustix = { version = "1.1.6", features = ["fs", "process", "system"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.149"
 time = { version = "0.3.47", features = ["formatting"] }
 strsim = "0.11.1"
 tempfile = "3.27.0"
-toml = { version = "1.2.3", default-features = false, features = ["parse", "serde"] }
+toml = { version = "1.2.3", default-features = false, features = ["parse", "preserve_order", "serde"] }
 tar = "0.4.46"
