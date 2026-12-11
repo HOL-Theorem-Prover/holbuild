@@ -44,7 +44,7 @@ fun record_dir project =
 
 type invocation =
   {cwd : string, executable : string, holdir : string, poly : string,
-   argv : string, env_skip : string list, env_names : string list, env : string}
+   argv : string, env_skip : string list, env_names : string list, env : string, poly_runtime : string}
 
 type checkout =
   {invocation : invocation, absent : string list, files : PR.file list, bindings : (string * string) list}
@@ -115,9 +115,10 @@ fun encode ({fingerprint, identity, checkout, toolchain = {hol, state, racy}, me
         PR.line "z" [Int.toString selected, Int.toString universe]] @
        (case checkout of
             NONE => []
-          | SOME {invocation = {cwd, executable, holdir, poly, argv, env_skip, env_names, env}, absent, files, bindings} =>
+          | SOME {invocation = {cwd, executable, holdir, poly, argv, env_skip, env_names, env, poly_runtime},
+                  absent, files, bindings} =>
               [PR.line "C" [PR.check_text cwd, PR.check_text executable, PR.check_text holdir, PR.check_text poly, argv,
-                            PR.items env_skip, PR.items env_names, env],
+                            PR.items env_skip, PR.items env_names, env, PR.check_text poly_runtime],
                PR.line "N" [PR.items absent, PR.items (map (fn (path, real) => PR.parts [path, real]) bindings)]] @
               map (file_line "u") files) @
        map (fn (path, kind) => PR.line "M" [PR.check_text path, kind]) members @
@@ -191,10 +192,11 @@ fun decode {marked} text : record =
               | (#"x", [values]) => set scratch (split values)
               | (#"z", [selected, universe]) =>
                   set plan_size {selected = PR.parse_int selected, universe = PR.parse_int universe}
-              | (#"C", [cwd, executable, holdir, poly, argv, env_skip, env_names, env]) =>
+              | (#"C", [cwd, executable, holdir, poly, argv, env_skip, env_names, env, poly_runtime]) =>
                   (require (fn () => valid_digest argv andalso valid_digest env) "invocation digest";
                    set invocation {cwd = cwd, executable = executable, holdir = holdir, poly = poly, argv = argv,
-                                   env_skip = split env_skip, env_names = split env_names, env = env})
+                                   env_skip = split env_skip, env_names = split env_names, env = env,
+                                   poly_runtime = poly_runtime})
               | (#"N", [paths, bindings]) =>
                   set absent (split paths, map (fn item =>
                     case PR.split_parts item of [path, real] => (path, real) | _ => PR.bad "checkout path")
@@ -240,6 +242,9 @@ fun decode {marked} text : record =
                          in
                            if !duplicate orelse
                               not (stamped (#executable invocation) inputs andalso stamped (#poly invocation) inputs) orelse
+                              (#poly_runtime invocation <> "" andalso
+                               not (OS.Path.isAbsolute (#poly_runtime invocation) andalso
+                                    stamped (#poly_runtime invocation) inputs)) orelse
                               (marked andalso not (stamped (#path script) (!files)))
                            then PR.bad "checkout stamps"
                            else SOME {invocation = invocation, absent = absent, bindings = bindings, files = inputs}
@@ -255,6 +260,7 @@ fun environment_stamp excluded names =
   let
     fun included entry =
       List.exists (fn name => String.isPrefix (name ^ "=") entry) names orelse
+      String.isPrefix "LD_" entry orelse String.isPrefix "GLIBC_TUNABLES=" entry orelse
       (String.isPrefix "HOLBUILD_" entry andalso
        not (List.exists (fn prefix => String.isPrefix prefix entry) excluded))
   in
@@ -274,6 +280,66 @@ fun resolved_path path =
   handle e as OS.SysErr (_, SOME code) => if code = Posix.Error.noent then "" else raise e
 
 fun absolute cwd path = if OS.Path.isAbsolute path then path else OS.Path.concat (cwd, path)
+
+local
+  structure Cache = HolbuildHolSharedCache
+  exception Unobserved
+  fun require ok = if ok then () else raise Unobserved
+  val preload = "/etc/ld.so.preload"
+
+  fun trace_poly poly =
+    let
+      val text = Cache.command_output ("LD_DEBUG=libs " ^ Cache.quote poly ^ " -v")
+      val lines = String.tokens (fn c => c = #"\n") text
+      fun message line =
+        let val (pid, rest) = Substring.position ":\t" (Substring.full (Cache.trim line))
+        in if Substring.isEmpty pid orelse not (List.all Char.isDigit (String.explode (Substring.string pid)))
+           then "" else Cache.trim (Substring.string (Substring.triml 2 rest)) end
+      val trace = map message lines
+      fun after prefix =
+        List.mapPartial (fn line => if String.isPrefix prefix line
+          then SOME (String.extract (line, size prefix, NONE)) else NONE) trace
+      val loaded = after "calling init: "
+      val library =
+        case List.filter (String.isPrefix "libpolyml.so." o OS.Path.file) loaded of
+            [path] => path
+          | _ => raise Unobserved
+      val paths = SI.sort_unique_strings (loaded @ after "trying file=" @ after "search cache=")
+      val directories = SI.sort_unique_strings
+        (List.concat (map (String.fields (fn c => c = #":") o
+                           Substring.string o Substring.takel (fn c => c <> #"\t") o Substring.full)
+                          (after "search path=")))
+      val _ = require (after "transferring control: " = [poly] andalso
+                       List.exists (fn line => Cache.trim line = Cache.poly_version ()) lines andalso
+                       List.all OS.Path.isAbsolute (paths @ directories))
+    in (library, loaded, paths, directories) end
+in
+(* The native loader witnesses the runtime selection and the paths that
+   could shadow it. Launcher bytes alone cannot identify a wrapper's runtime. *)
+fun poly_runtime_evidence poly =
+  let
+    val _ = require (not (List.exists (fn entry => String.isPrefix "GLIBC_TUNABLES=" entry orelse
+                                (String.isPrefix "LD_" entry andalso not (String.isPrefix "LD_LIBRARY_PATH=" entry)))
+                       (Posix.ProcEnv.environ ())) andalso not (present preload))
+    val _ = require (File.with_input_stream (#1 (File.open_regular poly))
+                       (fn input => TextIO.inputN (input, 4)) = "\127ELF")
+    val observation as (library, loaded, paths, directories) = trace_poly poly
+    val (present_paths, missing) = List.partition present paths
+    fun stamp path =
+      case HolbuildStatCache.regular_ident path of
+          SOME stamp => stamp
+        | NONE => raise Unobserved
+    val files = map (fn path => (path, stamp path)) present_paths
+    val bindings = map (fn path => (path, resolved_path path)) directories
+    val absent = preload :: missing
+    val _ = require (List.all present loaded andalso observation = trace_poly poly andalso
+                     List.all (fn (path, st) => HolbuildStatCache.same_ident (st, stamp path)) files andalso
+                     List.all (not o present) absent andalso
+                     List.all (fn (path, real) => resolved_path path = real) bindings)
+  in (library, files, absent, bindings) end
+  handle Unobserved => ("", [], [], []) | OS.SysErr _ => ("", [], [], []) | IO.Io _ => ("", [], [], [])
+       | Cache.Error _ => ("", [], [], []) | HolbuildProcessGroup.Error _ => ("", [], [], [])
+end
 
 val started_executable = ref (NONE : (string * PR.stamp) option)
 
@@ -297,15 +363,17 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
       case HolbuildHolSharedCache.selected_poly () of
           SOME observed => observed
         | NONE => raise PR.Unrecordable "the Poly/ML executable changed since selecting the toolchain"
+    val (poly_runtime, loader_files, loader_absent, loader_bindings) = poly_runtime_evidence poly
     val cwd = OS.FileSys.getDir ()
     val env_skip = PR.execution_env_prefixes
     val env_names =
       SI.sort_unique_strings
-        (["HOLDIR", "HOME", "PATH", "LD_LIBRARY_PATH", "LD_PRELOAD", "XDG_CACHE_HOME",
+        (["HOLDIR", "HOME", "PATH", "XDG_CACHE_HOME",
           "HOLBUILD_TIMING_SOURCE_LOADS"] @
          Binaryset.listItems (!HolbuildManifestUtil.path_env_names))
     val invocation = {cwd = cwd, executable = executable, holdir = #holdir tc, poly = poly, argv = argv_stamp (),
-                      env_skip = env_skip, env_names = env_names, env = environment_stamp env_skip env_names}
+                      env_skip = env_skip, env_names = env_names, env = environment_stamp env_skip env_names,
+                      poly_runtime = poly_runtime}
     val read_manifests =
       case HolbuildManifestUtil.checkout_reads () of
           HolbuildManifestUtil.Untracked => raise PR.Unrecordable "no manifest read facts"
@@ -331,12 +399,12 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
     val theory_toolchain = HolbuildHolSharedCache.theory_toolchain_for_holdir (#holdir tc)
     val paths = SI.sort_unique_strings
       (executable :: poly :: HolbuildToolchain.hol tc :: HolbuildToolchain.base_state tc ::
-       runtime @ analyser @ existing @ !TheoryCache.scratch_input_files)
+       runtime @ analyser @ existing @ map #1 loader_files @ !TheoryCache.scratch_input_files)
     fun binding arg = let val path = absolute cwd arg in (path, resolved_path path) end
     val scratch = map (fn (arg, used) => (absolute cwd arg, used)) (!TheoryCache.scratch_input_bindings)
     val target_paths = List.concat (map SI.path_target_candidates (List.filter SI.is_path_target arguments))
     val bindings = (analyser_dir, analyser_root) ::
-                   (map binding (runtime_candidates @ target_paths) @ scratch)
+                   (map binding (runtime_candidates @ target_paths) @ scratch @ loader_bindings)
     val _ = List.app (fn (path, used) => if resolved_path path = used then () else changed path) scratch
     val scan = Time.toNanoseconds (Time.now ())
     fun stamp path =
@@ -353,6 +421,7 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
            HolbuildStatCache.same_ident (before_hash, HolbuildStatCache.ident_of_stat opened) andalso
            (path <> executable orelse HolbuildStatCache.same_ident (before_hash, startup_stamp)) andalso
            (path <> poly orelse HolbuildStatCache.same_ident (before_hash, poly_stamp)) andalso
+           List.all (fn (p, st) => path <> p orelse HolbuildStatCache.same_ident (before_hash, st)) loader_files andalso
            (case Binarymap.peek (read_manifests, path) of
                 SOME (SOME text) => HolbuildHash.string_sha256 text = hash
               | SOME NONE => false
@@ -383,7 +452,7 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
                HolbuildBuildExecProofSetup.runtime_files_match digest
             then () else changed root
   in
-    {invocation = invocation, absent = absent, bindings = bindings, files = files}
+    {invocation = invocation, absent = SI.sort_unique_strings (absent @ loader_absent), bindings = bindings, files = files}
   end
 
 fun save project (record : record) =
@@ -594,8 +663,9 @@ fun checkout_record project (tc : HolbuildToolchain.t) =
     val _ = mark "read"
   in
     case #checkout record of
-        SOME {absent, bindings, ...} =>
-          if List.exists present absent then decline "a configuration file appeared"
+        SOME {invocation, absent, bindings, ...} =>
+          if #poly_runtime invocation = "" then decline "cannot confirm the Poly/ML runtime"
+          else if List.exists present absent then decline "a configuration file appeared"
           else if List.exists (fn (path, recorded) => resolved_path path <> recorded) bindings
           then decline "a checkout path changed"
           else if List.exists (fn (path, recorded) => PR.member_kind path <> recorded) (#members record)
