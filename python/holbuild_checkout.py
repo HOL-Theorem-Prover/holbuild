@@ -53,7 +53,7 @@ class _Stamp:
     @classmethod
     def parse(cls, text: str) -> _Stamp:
         dev, ino, size, mtime, ctime = text.split("\x03")
-        if not _RECORD_INT.fullmatch(size):
+        if not (size.isascii() and size.isdecimal()):
             raise _Decline("stamp size")
         return cls(int(dev, 16), int(ino, 16), int(size), int(mtime), int(ctime))
 
