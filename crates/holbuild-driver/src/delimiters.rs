@@ -48,11 +48,11 @@ impl Scan<'_> {
             if self.index >= self.text.len() {
                 return candidate;
             }
-            let step = match mode {
+            let action = match mode {
                 Mode::Code(code) => self.code(code, candidate),
                 Mode::Quote(quote) => self.quote(quote),
             };
-            match step {
+            match action {
                 Control::Next => (),
                 Control::Boundary => return candidate,
                 Control::Closed => return None,
@@ -73,18 +73,29 @@ impl Scan<'_> {
                 self.index = literal_end(self.text, start, b"\"", false);
                 None
             }
-            [b'`', b'`', ..] => self.enter(b"``", b"``"),
-            [b'`', ..] => self.enter(b"`", b"`"),
-            _ if tail.starts_with("‘".as_bytes()) => self.enter("‘".as_bytes(), "’".as_bytes()),
-            _ if tail.starts_with("“".as_bytes()) => self.enter("“".as_bytes(), "”".as_bytes()),
+            [b'`', b'`', ..] => Some(self.enter(b"``", b"``")),
+            [b'`', ..] => Some(self.enter(b"`", b"`")),
+            _ if tail.starts_with("‘".as_bytes()) => {
+                Some(self.enter("‘".as_bytes(), "’".as_bytes()))
+            }
+            _ if tail.starts_with("“".as_bytes()) => {
+                Some(self.enter("“".as_bytes(), "”".as_bytes()))
+            }
             [b'(' | b'[' | b'{', ..] => {
-                code.stack.push(Opener { symbol: current, offset: self.index });
+                code.stack.push(Opener {
+                    symbol: current,
+                    offset: self.index,
+                });
                 self.index += 1;
                 None
             }
             [b')' | b']' | b'}', ..] => {
                 self.index += 1;
-                if let Some(opener) = code.stack.last().filter(|opener| closes(opener.symbol, current)) {
+                if let Some(opener) = code
+                    .stack
+                    .last()
+                    .filter(|opener| closes(opener.symbol, current))
+                {
                     if Some(*opener) == candidate {
                         return Control::Closed;
                     }
@@ -115,13 +126,20 @@ impl Scan<'_> {
         let hol_keyword = starts_line(self.text, self.index)
             && self.text.get(end) != Some(&b'.')
             && (boundary(name) || matches!(name, b"Ancestors" | b"Libs"))
-            && (name != b"Datatype" || self.text.get(skip(self.text, end, |byte| matches!(byte, b' ' | b'\t'))) == Some(&b':'));
+            && (name != b"Datatype"
+                || self
+                    .text
+                    .get(skip(self.text, end, |byte| matches!(byte, b' ' | b'\t')))
+                    == Some(&b':'));
         self.index = end;
         if hol_keyword {
             if has_opener {
                 return Control::Boundary;
             }
-            code = Code { stack: Vec::new(), pending: body(name) };
+            code = Code {
+                stack: Vec::new(),
+                pending: body(name),
+            };
             self.modes.clear();
         }
         self.modes.push(Mode::Code(code));
@@ -141,15 +159,16 @@ impl Scan<'_> {
         None
     }
 
-    fn enter(&mut self, opening: &[u8], closing: &'static [u8]) -> Option<Quotation> {
+    fn enter(&mut self, opening: &[u8], closing: &'static [u8]) -> Quotation {
         self.index += opening.len();
-        Some(Quotation::Delimited(closing))
+        Quotation::Delimited(closing)
     }
 
     fn quote(&mut self, quote: Quotation) -> Control {
         let tail = &self.text[self.index..];
         if let Quotation::Delimited(close) = quote
-            && tail.starts_with(close) && (close != b"`" || !tail.starts_with(b"``"))
+            && tail.starts_with(close)
+            && (close != b"`" || !tail.starts_with(b"``"))
         {
             self.index += close.len();
             return Control::Next;
@@ -159,13 +178,20 @@ impl Scan<'_> {
             [b'(', b'*', ..] => self.index = comment_end(self.text, self.index + 2),
             [b'`', b'`', ..] => self.index += 2,
             [b'"', ..] => self.index = literal_end(self.text, self.index + 1, b"\"", true),
-            _ if tail.starts_with("‹".as_bytes()) => self.index = literal_end(self.text, self.index + 3, "›".as_bytes(), true),
-            _ if tail.starts_with("«".as_bytes()) => self.index = literal_end(self.text, self.index + 2, "»".as_bytes(), true),
+            _ if tail.starts_with("‹".as_bytes()) => {
+                self.index = literal_end(self.text, self.index + 3, "›".as_bytes(), true);
+            }
+            _ if tail.starts_with("«".as_bytes()) => {
+                self.index = literal_end(self.text, self.index + 2, "»".as_bytes(), true);
+            }
             [b'^', b'^', ..] => self.index = skip(self.text, self.index + 2, |byte| byte == b'^'),
             [b'^', b'(', ..] => {
                 self.modes.push(Mode::Quote(quote));
                 self.modes.push(Mode::Code(Code {
-                    stack: vec![Opener { symbol: b'(', offset: self.index + 1 }],
+                    stack: vec![Opener {
+                        symbol: b'(',
+                        offset: self.index + 1,
+                    }],
                     pending: None,
                 }));
                 self.index += 2;
@@ -202,17 +228,46 @@ fn body(word: &[u8]) -> Option<Quotation> {
 
 fn boundary(word: &[u8]) -> bool {
     body(word).is_some()
-        || matches!(word, b"Theory" | b"Resume" | b"Finalise" | b"Type" | b"Overload" | b"Proof" | b"QED" | b"Termination" | b"End")
+        || matches!(
+            word,
+            b"Theory"
+                | b"Resume"
+                | b"Finalise"
+                | b"Type"
+                | b"Overload"
+                | b"Proof"
+                | b"QED"
+                | b"Termination"
+                | b"End"
+        )
 }
 
 fn ends_quote(quote: Quotation, word: &[u8]) -> bool {
     match quote {
         Quotation::Delimited(_) => false,
         Quotation::Verbatim => word == b"End",
-        Quotation::Statement | Quotation::Terms => boundary(word)
-            || matches!(word, b"val" | b"fun" | b"structure" | b"signature" | b"datatype" | b"type"
-                | b"local" | b"open" | b"include" | b"exception" | b"infix" | b"infixr" | b"nonfix"
-                | b"abstype" | b"eqtype" | b"functor"),
+        Quotation::Statement | Quotation::Terms => {
+            boundary(word)
+                || matches!(
+                    word,
+                    b"val"
+                        | b"fun"
+                        | b"structure"
+                        | b"signature"
+                        | b"datatype"
+                        | b"type"
+                        | b"local"
+                        | b"open"
+                        | b"include"
+                        | b"exception"
+                        | b"infix"
+                        | b"infixr"
+                        | b"nonfix"
+                        | b"abstype"
+                        | b"eqtype"
+                        | b"functor"
+                )
+        }
     }
 }
 
@@ -221,7 +276,8 @@ fn closes(open: u8, close: u8) -> bool {
 }
 
 fn starts_line(text: &[u8], index: usize) -> bool {
-    text.get(index.wrapping_sub(1)).is_none_or(|&byte| byte == b'\n')
+    text.get(index.wrapping_sub(1))
+        .is_none_or(|&byte| byte == b'\n')
 }
 
 fn symbolic(byte: u8) -> bool {
@@ -247,11 +303,16 @@ pub(crate) fn comment_end(text: &[u8], mut index: usize) -> usize {
     let mut depth = 1;
     while index < text.len() {
         match text[index..] {
-            [b'(', b'*', ..] => { depth += 1; index += 2; }
+            [b'(', b'*', ..] => {
+                depth += 1;
+                index += 2;
+            }
             [b'*', b')', ..] => {
                 depth -= 1;
                 index += 2;
-                if depth == 0 { return index; }
+                if depth == 0 {
+                    return index;
+                }
             }
             _ => index += 1,
         }
@@ -310,7 +371,11 @@ impl<'a> Position<'a> {
             let column = range(last).map_or(last, |(column, _)| column);
             (prefix, previous, column)
         };
-        Some(Self { path, line: decimal(line)?, column: decimal(column)? })
+        Some(Self {
+            path,
+            line: decimal(line)?,
+            column: decimal(column)?,
+        })
     }
 }
 
@@ -327,16 +392,34 @@ fn range(text: &str) -> Option<(&str, usize)> {
     Some((start, decimal(end)?))
 }
 
-pub(crate) fn append_note(out: &mut String, path: &Path, source: &str, message: &str, position: &Position<'_>) {
-    let Some(opener) = opener_at(source, message, position) else { return };
+pub(crate) fn append_note(
+    out: &mut String,
+    path: &Path,
+    source: &str,
+    message: &str,
+    position: &Position<'_>,
+) {
+    let Some(opener) = opener_at(source, message, position) else {
+        return;
+    };
     let prefix = &source[..opener.offset];
     let opened_line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
-    let opened_col = prefix.rsplit_once('\n').map_or(prefix, |(_, tail)| tail).len() + 1;
+    let opened_col = prefix
+        .rsplit_once('\n')
+        .map_or(prefix, |(_, tail)| tail)
+        .len()
+        + 1;
     let excerpt = source.split('\n').nth(opened_line - 1).unwrap_or_default();
     if !out.ends_with('\n') {
         out.push('\n');
     }
-    writeln!(out, "note: unclosed '{}' opened at {}:{opened_line}:{opened_col}\n  | {excerpt}", char::from(opener.symbol), path.display()).ok();
+    writeln!(
+        out,
+        "note: unclosed '{}' opened at {}:{opened_line}:{opened_col}\n  | {excerpt}",
+        char::from(opener.symbol),
+        path.display()
+    )
+    .ok();
 }
 
 fn opener_at(source: &str, message: &str, position: &Position<'_>) -> Option<Opener> {
@@ -344,14 +427,18 @@ fn opener_at(source: &str, message: &str, position: &Position<'_>) -> Option<Ope
     let column = position.column.checked_sub(1)?;
     let mut text = source.split_inclusive('\n');
     let offset = text.by_ref().take(lines).map(str::len).sum::<usize>();
-    let line = text.next().or_else(|| (offset == source.len()).then_some(""))?;
+    let line = text
+        .next()
+        .or_else(|| (offset == source.len()).then_some(""))?;
     if column > line.trim_end_matches('\n').len() {
         return None;
     }
     let at = offset + column;
     match message {
         "expected closing parenthesis" => unclosed(source, at, |symbol| symbol == b'('),
-        "expected close delimiter" | "expected 'QED'" | "expected 'End'" => unclosed(source, at, |_| true),
+        "expected close delimiter" | "expected 'QED'" | "expected 'End'" => {
+            unclosed(source, at, |_| true)
+        }
         _ => None,
     }
 }
@@ -364,16 +451,32 @@ mod tests {
     fn keyword_at_column_zero_inside_quote_does_not_hide_outer_opener() {
         let header = "Theorem broken:\n  T\nProof\n";
         let proof = "  (ALL_TAC >> Q.SUBGOAL_THEN `(\nval )` ASSUME_TAC\n";
-        assert!(unclosed(&format!("{header}{proof}QED\n"), header.len() + proof.len(), |_| true)
-            == Some(Opener { symbol: b'(', offset: header.len() + 2 }));
+        assert!(
+            unclosed(
+                &format!("{header}{proof}QED\n"),
+                header.len() + proof.len(),
+                |_| true
+            ) == Some(Opener {
+                symbol: b'(',
+                offset: header.len() + 2
+            })
+        );
     }
 
     #[test]
     fn hol_header_boundary_prevents_later_closer_hiding_the_opener() {
         let header = "Theory A[bare\n";
         for entry in ["Ancestors list", "Libs bossLib"] {
-            assert!(unclosed(&format!("{header}{entry}\nval next = [1];\n]\n"), header.len(), |_| true)
-                == Some(Opener { symbol: b'[', offset: "Theory A".len() }));
+            assert!(
+                unclosed(
+                    &format!("{header}{entry}\nval next = [1];\n]\n"),
+                    header.len(),
+                    |_| true
+                ) == Some(Opener {
+                    symbol: b'[',
+                    offset: "Theory A".len()
+                })
+            );
         }
     }
 
@@ -381,7 +484,15 @@ mod tests {
     fn sml_control_escape_does_not_hide_an_opener_after_the_string() {
         let prefix = "Proof\n  (fn _ => ALL_TAC) \"\\^\\\" >> ";
         let tactic = "(ALL_TAC\n";
-        assert!(unclosed(&format!("{prefix}{tactic}QED\n"), prefix.len() + tactic.len(), |_| true)
-            == Some(Opener { symbol: b'(', offset: prefix.len() }));
+        assert!(
+            unclosed(
+                &format!("{prefix}{tactic}QED\n"),
+                prefix.len() + tactic.len(),
+                |_| true
+            ) == Some(Opener {
+                symbol: b'(',
+                offset: prefix.len()
+            })
+        );
     }
 }

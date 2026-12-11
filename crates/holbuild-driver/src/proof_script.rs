@@ -11,6 +11,7 @@ use crate::proof_analysis::{Proof, ProofAnalysis, ProofPosition, Step, Terminati
 use crate::proof_checkpoints::{
     Checkpoint, DefinitionCheckpoint, ProofCheckpoint, ProofCheckpoints,
 };
+use crate::proof_deferrals::Deferrals;
 use crate::runtime;
 
 const RESUME_THEORY_CPU: &str = "val _ = if Option.isSome (!HolbuildTheoryCpuState.carried) andalso \
@@ -32,6 +33,7 @@ pub(crate) struct ScriptPolicy<'a> {
     pub(crate) save: bool,
     pub(crate) contexts: bool,
     pub(crate) share: bool,
+    pub(crate) deferrals: Option<&'a Deferrals>,
     pub(crate) timeout_marker: &'a Path,
 }
 
@@ -422,9 +424,13 @@ impl<'a> ProofScript<'a> {
             }
             result.push_str(&self.source[position..event.start()]);
             position = match event {
-                Event::Theorem(step, checkpoint) => {
-                    self.emit_theorem(&mut result, step, checkpoint, &code_pragma)
-                }
+                Event::Theorem(step, checkpoint) => self.emit_theorem(
+                    &mut result,
+                    step,
+                    checkpoint,
+                    &code_pragma,
+                    policy.deferrals,
+                ),
                 Event::Termination(step, checkpoint) => {
                     self.emit_termination(&mut result, step, checkpoint, &code_pragma, policy)
                 }
@@ -441,19 +447,37 @@ impl<'a> ProofScript<'a> {
         step: &Step<Proof>,
         checkpoint: &ProofCheckpoint,
         code: &str,
+        deferrals: Option<&Deferrals>,
     ) -> usize {
         let proof = &step.declaration;
-        text.push_str(&begin_theorem(step, checkpoint));
+        let setup = begin_theorem(step, checkpoint);
+        let defer = deferrals.and_then(|table| table.call(proof, true));
+        if defer.is_none() {
+            text.push_str(&setup);
+        }
         text.push_str(&self.location(proof.position.start));
         text.push_str(&self.source[proof.position.start..proof.position.tactic.start]);
+        if let Some(call) = &defer {
+            write!(
+                text,
+                "{call} (fn () => let {}in () end) (fn () => ",
+                setup.replace('\n', " ")
+            )
+            .ok();
+        }
         text.push_str("HolbuildProofRuntime.proof_ir_tactic (fn () => (");
         text.push_str(&self.source[proof.position.tactic.clone()]);
         text.push_str("))");
-        let factories =
-            (proof.position.local || !proof.attrs.is_empty()).then_some(step.ir.factories.as_str());
+        let factories = (proof.position.local || !proof.attrs.is_empty() || defer.is_some())
+            .then_some(step.ir.factories.as_str());
         text.push_str(&factories_arg(code, factories));
+        if defer.is_some() {
+            text.push(')');
+        }
         text.push_str(&self.source[proof.position.tactic.end..proof.position.boundary]);
-        text.push_str("\nval _ = HolbuildProofRuntime.finish_theorem_declaration();\n");
+        if defer.is_none() {
+            text.push_str("\nval _ = HolbuildProofRuntime.finish_theorem_declaration();\n");
+        }
         proof.position.boundary
     }
 

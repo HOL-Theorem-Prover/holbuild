@@ -21,6 +21,13 @@ impl Cancellation {
         }
     }
 
+    pub(crate) fn stop_child(&self, path: &Path) {
+        let children = self.children.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(child) = children.get(path) {
+            child.cancel();
+        }
+    }
+
     pub(crate) fn stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }

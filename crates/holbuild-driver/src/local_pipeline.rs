@@ -1,16 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
 
-use crate::execution_options::CheckpointMode;
+use crate::execution_options::{CheckpointMode, ExecutionOptions};
 use crate::outline::{Outline, OutlineView};
-use crate::scheduler::Build;
+use crate::plan::Plan;
 use crate::sources::Kind;
 use crate::theory::Theory;
+use crate::toolchain::Toolchain;
 
 pub(crate) struct Pipeline {
     pub(crate) enabled: bool,
@@ -33,36 +34,54 @@ struct Counts {
 }
 
 impl Pipeline {
-    pub(crate) fn new(build: &Build<'_>, jobs: usize) -> Result<Self> {
-        let options = build.options;
+    pub(crate) fn new(
+        plan: &Plan<'_>,
+        options: &ExecutionOptions,
+        toolchain: &Toolchain,
+        holbuild: &Path,
+        jobs: usize,
+    ) -> Result<Self> {
         let enabled = jobs > 1
             && std::env::var("HOLBUILD_PIPELINE").as_deref() != Ok("off")
             && !options.trace_steps
-            && fs::read_to_string(build.toolchain.holdir.join("src/1/Tactical.sig"))
+            && fs::read_to_string(toolchain.holdir.join("src/1/Tactical.sig"))
                 .is_ok_and(|text| text.contains("val TAC_PROOF_in"));
         let threads = std::env::var("HOLBUILD_PROOF_THREADS")
-            .ok().and_then(|text| text.parse::<isize>().ok())
-            .map_or_else(|| Ok(jobs.min(4)), |n| {
-                let Ok(threads) = usize::try_from(n) else {
-                    bail!("HOLBUILD_PROOF_THREADS must be a positive integer, not {n}");
-                };
-                if threads == 0 {
-                    bail!("HOLBUILD_PROOF_THREADS must be a positive integer, not {n}");
-                }
-                Ok(threads)
-            })?;
+            .ok()
+            .and_then(|text| text.parse::<isize>().ok())
+            .map_or_else(
+                || Ok(jobs.min(4)),
+                |n| {
+                    let Ok(threads) = usize::try_from(n) else {
+                        bail!("HOLBUILD_PROOF_THREADS must be a positive integer, not {n}");
+                    };
+                    if threads == 0 {
+                        bail!("HOLBUILD_PROOF_THREADS must be a positive integer, not {n}");
+                    }
+                    Ok(threads)
+                },
+            )?;
         let pruning = enabled
-            && fs::read_to_string(build.toolchain.holdir.join("src/marker/markerLib.sml"))
+            && fs::read_to_string(toolchain.holdir.join("src/marker/markerLib.sml"))
                 .is_ok_and(|text| text.contains("susp_uptodate"));
-        let skip_path = build.holbuild.join("plan/outline-skip");
-        let skips = fs::read_to_string(&skip_path).unwrap_or_default()
-            .split_ascii_whitespace().map(str::to_owned).collect();
-        let available = build.context.plan.nodes.iter().map(|node| {
-            enabled && node.source.kind == Kind::TheoryScript && !node.policy.always_reexecute
-                && !(options.checkpoints == CheckpointMode::Save
-                    && options.includes_package(node)
-                    && (node.target || options.all_checkpoints))
-        }).collect();
+        let skip_path = holbuild.join("plan/outline-skip");
+        let skips = fs::read_to_string(&skip_path)
+            .unwrap_or_default()
+            .split_ascii_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let available = plan
+            .nodes
+            .iter()
+            .map(|node| {
+                enabled
+                    && node.source.kind == Kind::TheoryScript
+                    && !node.policy.always_reexecute
+                    && !(options.checkpoints == CheckpointMode::Save
+                        && options.includes_package(node)
+                        && (node.target || options.all_checkpoints))
+            })
+            .collect();
         Ok(Self {
             enabled,
             threads,
@@ -115,7 +134,13 @@ impl Pipeline {
     }
 
     pub(crate) fn summary(&self) {
-        let Counts { outlines, outline_failures, gate_failures, attempt_failures, withheld } = self.counts;
+        let Counts {
+            outlines,
+            outline_failures,
+            gate_failures,
+            attempt_failures,
+            withheld,
+        } = self.counts;
         self.trace(format_args!(
             "summary: outlines={outlines} outline_failures={outline_failures} gate_failures={gate_failures} attempt_failures={attempt_failures} withheld={withheld}",
         ));
@@ -126,7 +151,10 @@ impl Pipeline {
             if let Some(parent) = self.skip_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let mut file = fs::OpenOptions::new().create(true).append(true).open(&self.skip_path)?;
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.skip_path)?;
             writeln!(file, "{key}")?;
         }
         Ok(())
@@ -136,7 +164,10 @@ impl Pipeline {
 pub(crate) enum Saved<'a> {
     Pending,
     Running(Option<OutlineView>),
-    Awaiting { stage: Box<Theory<'a>>, loaded: OutlineView },
+    Awaiting {
+        stage: Box<Theory<'a>>,
+        loaded: OutlineView,
+    },
     Installed,
     Failed,
 }
@@ -145,6 +176,7 @@ pub(crate) struct Slot<'a> {
     pub(crate) saved: Saved<'a>,
     pub(crate) outline: Option<Arc<Outline>>,
     pub(crate) no_speculation: bool,
+    pub(crate) no_ahead: bool,
     pub(crate) invalidated: bool,
 }
 
@@ -154,13 +186,16 @@ impl Slot<'_> {
             saved: Saved::Pending,
             outline: None,
             no_speculation: false,
+            no_ahead: false,
             invalidated: false,
         }
     }
 
     pub(crate) fn used(&self, parent: usize) -> bool {
         match &self.saved {
-            Saved::Running(Some(loaded)) | Saved::Awaiting { loaded, .. } => loaded.contains_key(&parent),
+            Saved::Running(Some(loaded)) | Saved::Awaiting { loaded, .. } => {
+                loaded.contains_key(&parent)
+            }
             _ => false,
         }
     }

@@ -182,3 +182,56 @@ impl TheoryPaths {
         })
     }
 }
+
+pub(crate) fn relocate_dat(mut sml: String, stage: &Path, installed: &Path) -> String {
+    let installed = installed.to_string_lossy();
+    sml = sml.replace(stage.to_string_lossy().as_ref(), &installed);
+    for ancestor in stage.ancestors().skip(1) {
+        if let Ok(marker) = fs::read_to_string(ancestor.join(".holpath")) {
+            let name = marker.trim_end_matches('\n');
+            if !name.is_empty()
+                && !name.chars().any(char::is_whitespace)
+                && let Ok(relative) = stage.strip_prefix(ancestor)
+            {
+                let name = format!("$({name})/{}", relative.display());
+                sml = sml.replace(&name, &installed);
+            }
+        }
+    }
+    sml
+}
+
+pub(crate) fn ordered_generated_loads(
+    plan: &Plan<'_>,
+    names: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let mut loads = names
+        .into_iter()
+        .map(|name| {
+            let node = plan.nodes.iter().find(|node| node.source.logical == name);
+            node.map_or_else(
+                || {
+                    (
+                        (0, String::new(), "sigobj".to_owned(), name.clone()),
+                        name.clone(),
+                    )
+                },
+                |node| {
+                    let source = node.source;
+                    (
+                        (
+                            source.package.tier,
+                            source.package.name.clone(),
+                            source.relative_dir().to_owned(),
+                            name.clone(),
+                        ),
+                        load_stem(source).display().to_string(),
+                    )
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    loads.sort();
+    loads.dedup();
+    loads.into_iter().map(|(_, stem)| stem).collect()
+}

@@ -49,19 +49,25 @@ pub(crate) fn preload(
     loads: &[String],
     checkpoint: Option<&[String; 2]>,
     module_heaps: bool,
+    pipeline: bool,
+    ahead: Option<&Path>,
 ) -> String {
     let root = runtime::root();
-    let runtime = runtime::SESSION_FILES
-        .iter()
-        .map(|file| format!("use {};", sml_path(&root.join(file))))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut lines = vec![runtime];
+    let mut lines = vec![session_runtime(&root)];
+    if let Some(dir) = ahead {
+        lines.extend(ahead_start(&root, dir, module_heaps));
+    }
     lines.extend(
         loads
             .iter()
             .map(|name| format!("HolbuildRuntime.load {};", sml_string(name))),
     );
+    if ahead.is_some() {
+        lines.extend([
+            "val _ = HolbuildAheadLoad.finish ();".to_owned(),
+            "structure HolbuildRuntime = HolbuildAheadPlainRuntime;".to_owned(),
+        ]);
+    }
     if let Some([path, ok]) = checkpoint {
         lines.extend(save_deps_lines(&root, path, ok, module_heaps));
     }
@@ -73,7 +79,46 @@ pub(crate) fn preload(
          if List.all (Option.isSome o #lookupVal (PolyML.NameSpace.Structures.contents modules)) \
          [\"statistics\"] then (CompilerSpecific.quietbind {statistics} handle _ => ()) else ();"
     ));
+    if pipeline {
+        lines.push(format!(
+            "val _ = HolbuildRuntime.use {};",
+            sml_path(&root.join("sml/deferred_proofs_runtime.sml")),
+        ));
+    }
     kv::render(&lines)
+}
+
+fn session_runtime(root: &Path) -> String {
+    runtime::SESSION_FILES
+        .iter()
+        .map(|file| format!("use {};", sml_path(&root.join(file))))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn ahead_start(root: &Path, dir: &Path, module_heaps: bool) -> [String; 7] {
+    let path = sml_path(dir);
+    let no_loader = sml_string("this toolchain's HOL has no Meta.loadPlan");
+    [
+        format!(
+            "val _ = if (case #lookupStruct PolyML.globalNameSpace \"Meta\" of NONE => false | SOME meta => \
+             Option.isSome (#lookupVal (PolyML.NameSpace.Structures.contents meta) \"loadPlan\")) then () \
+             else (HolbuildRuntime.write_text {} {no_loader}; OS.Process.exit OS.Process.failure);",
+            sml_path(&dir.join("abandoned")),
+        ),
+        format!("HolbuildRuntime.use {};", sml_path(&root.join("sml/ahead_load_runtime.sml"))),
+        if_structure_has("Meta", &["moduleSourceLoader"],
+            "val _ = let val loader = !Meta.moduleSourceLoader in \
+             Meta.moduleSourceLoader := (fn use => fn file => (HolbuildAheadLoad.record file; loader use file)); \
+             HolbuildAheadLoad.loader := HolbuildRuntime.load; \
+             HolbuildAheadLoad.restore := (fn () => Meta.moduleSourceLoader := loader) end;",
+        ),
+        "val _ = Meta.loadPath := List.filter (fn dir => not (String.isSubstring \"/.holbuild/checkpoints/\" (dir ^ \"/\") \
+         orelse String.isSubstring \"/.holbuild/logs/\" (dir ^ \"/\"))) (!Meta.loadPath);".to_owned(),
+        format!("val _ = HolbuildAheadLoad.start {path} false {module_heaps};"),
+        "structure HolbuildAheadPlainRuntime = HolbuildRuntime;".to_owned(),
+        "structure HolbuildRuntime = struct open HolbuildRuntime val load = HolbuildAheadLoad.load end;".to_owned(),
+    ]
 }
 
 fn save_deps_lines(root: &Path, path: &str, ok: &str, module_heaps: bool) -> [String; 2] {
@@ -150,24 +195,39 @@ pub(crate) fn script_source(source_name: &str, source: &str) -> String {
     format!("#(FILE={})\n#(LINE=0)\n{source}", sml_string(source_name))
 }
 
-pub(crate) fn export(stage: &Path, signature: &Path) -> String {
+pub(crate) fn export(stage: &Path, signature: &Path, proof_threads: Option<usize>) -> String {
     let signature = sml_path(signature);
     let parents = sml_path(&stage.join("holbuild-theory-parents.txt"));
     let mldeps = sml_path(&stage.join("holbuild-theory-mldeps.txt"));
     let rss = sml_path(&stage.join("holbuild-peak-rss.txt"));
-    kv::render(&[
+    let mut lines = vec![
         phase_marker("holscriptend"),
         format!("val _ = HolbuildRuntime.write_parent_report {parents};"),
         format!("val _ = HolbuildRuntime.write_mldeps_report {mldeps};"),
         format!("val _ = HolbuildRuntime.export_theory_if_needed {signature};"),
-        format!("val _ = HolbuildRuntime.normalize_theory_export {signature};"),
-        phase_marker("holexportend"),
-        format!(
-            "val _ = let fun find s = case TextIO.inputLine s of NONE => \"\" \
+    ];
+    lines.extend(match proof_threads {
+        Some(threads) => {
+            let outline = stage.join("holbuild-outline");
+            vec![
+                phase_marker("holexportend"),
+                format!("val _ = HolbuildDeferred.publish_outline {{sig_path = {signature}, outline_dir = {}}};", sml_path(&outline)),
+                format!("val _ = HolbuildDeferred.prove_all {threads};"),
+                format!("val _ = HolbuildDeferred.finalize {signature};"),
+                format!("val _ = HolbuildRuntime.write_text {} \"\";", sml_path(&outline.join("finalized"))),
+            ]
+        }
+        None => vec![
+            format!("val _ = HolbuildRuntime.normalize_theory_export {signature};"),
+            phase_marker("holexportend"),
+        ],
+    });
+    lines.push(format!(
+        "val _ = let fun find s = case TextIO.inputLine s of NONE => \"\" \
              | SOME l => if String.isPrefix \"VmHWM:\" l then l else find s; \
              val s = TextIO.openIn \"/proc/self/status\"; val l = find s before TextIO.closeIn s; \
              val out = TextIO.openOut {rss} \
              in TextIO.output (out, l); TextIO.closeOut out end handle _ => ();"
-        ),
-    ])
+    ));
+    kv::render(&lines)
 }

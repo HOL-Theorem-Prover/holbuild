@@ -48,7 +48,7 @@ run() {
     use_case_cache "$TMP/cache-$side"
     cd "$P/$sub" || exit
     HOLBUILD_DUMP_KEYS="$out/portable.keys" HOLBUILD_DUMP_KEYS_TOOLCHAIN_KEY=golden-toolchain-v1 \
-      "$bin" -j1 "$@" > "$out/stdout" 2> "$out/stderr"
+      "$bin" -j"${BUILD_JOBS:-1}" "$@" > "$out/stdout" 2> "$out/stderr"
     echo "exit=$?" > "$out/status"
   )
   sed -i -E 's/finished in [0-9.]+s/finished/' "$out/stdout"
@@ -79,12 +79,12 @@ compare() {
   rm -rf "$P/.holbuild"
   run base "$BASE_BIN" "$out/base" "$sub" build "$@"
   if [[ $(cat "$out/base/status") == exit=0 ]]; then
-    (use_case_cache "$TMP/cache-base"; cd "$P/$sub" && HOLBUILD_DUMP_KEYS="$out/base/real.keys" "$BASE_BIN" -j1 build "$@" > /dev/null 2>&1)
+    (use_case_cache "$TMP/cache-base"; cd "$P/$sub" && HOLBUILD_DUMP_KEYS="$out/base/real.keys" "$BASE_BIN" -j"${BUILD_JOBS:-1}" build "$@" > /dev/null 2>&1)
   fi
   rm -rf "$P/.holbuild"
   run new "$NEW_BIN" "$out/new" "$sub" build "$@"
   if [[ $(cat "$out/new/status") == exit=0 ]]; then
-    (use_case_cache "$TMP/cache-new"; cd "$P/$sub" && HOLBUILD_DUMP_KEYS="$out/new/real.keys" "$NEW_BIN" -j1 build "$@" > /dev/null 2>&1)
+    (use_case_cache "$TMP/cache-new"; cd "$P/$sub" && HOLBUILD_DUMP_KEYS="$out/new/real.keys" "$NEW_BIN" -j"${BUILD_JOBS:-1}" build "$@" > /dev/null 2>&1)
   fi
   verdict "$name" "$out/base" "$out/new"
 }
@@ -204,6 +204,10 @@ theory_chain theory-chain-plain
 compare theory-chain-plain . --skip-checkpoints --skip-proof-steps
 theory_chain theory-chain-proof-ir
 compare theory-chain-proof-ir . --skip-checkpoints
+
+theory_chain theory-chain-pipelined
+replace_once "$P/src/StemScript.sml" 'simp[]' '(OS.Process.sleep (Time.fromSeconds 1); ACCEPT_TAC TRUTH)'
+BUILD_JOBS=4 HOLBUILD_PIPELINE=on compare theory-chain-pipelined . --skip-checkpoints --skip-proof-steps
 
 project theory-static-error
 write_action_theorem "$P" Fail "" fails "unknown_tactic"

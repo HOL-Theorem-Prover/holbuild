@@ -38,7 +38,9 @@ impl<'a> Sexp<'a> {
     fn items(&self) -> Option<&[Self]> {
         match self {
             Self::Atom("nil") => Some(&[]),
-            Self::List(items, tail) if tail.as_ref().is_none_or(|tail| tail.atom() == Some("nil")) => {
+            Self::List(items, tail)
+                if tail.as_ref().is_none_or(|tail| tail.atom() == Some("nil")) =>
+            {
                 Some(items)
             }
             _ => None,
@@ -51,8 +53,17 @@ impl<'a> Sexp<'a> {
     }
 
     fn tagged_indexes(&self, result: &mut Vec<TaggedIndex<'a>>) -> Option<()> {
-        let Self::List(fields, tail) = self else { return Some(()) };
-        if let [Self::Atom("tag-th"), Self::List(tag, _), _, saved, anonymous, ..] = fields.as_slice()
+        let Self::List(fields, tail) = self else {
+            return Some(());
+        };
+        if let [
+            Self::Atom("tag-th"),
+            Self::List(tag, _),
+            _,
+            saved,
+            anonymous,
+            ..,
+        ] = fields.as_slice()
             && let [theory, index, ..] = tag.as_slice()
         {
             result.push(TaggedIndex {
@@ -99,7 +110,12 @@ impl<'a> Parser<'a> {
                     self.offset += 1;
                     return Some(Sexp::List(items, None));
                 }
-                b'.' if self.text.as_bytes().get(self.offset + 1).is_some_and(u8::is_ascii_whitespace) => {
+                b'.' if self
+                    .text
+                    .as_bytes()
+                    .get(self.offset + 1)
+                    .is_some_and(u8::is_ascii_whitespace) =>
+                {
                     self.offset += 1;
                     let tail = self.parse(depth)?;
                     self.whitespace();
@@ -113,7 +129,7 @@ impl<'a> Parser<'a> {
                             Sexp::List(items, tail)
                         }
                         Sexp::Atom("nil") => Sexp::List(items, None),
-                        value => Sexp::List(items, Some(Box::new(value))),
+                        value @ Sexp::Atom(_) => Sexp::List(items, Some(Box::new(value))),
                     });
                 }
                 _ => items.push(self.parse(depth)?),
@@ -123,7 +139,10 @@ impl<'a> Parser<'a> {
 
     fn atom(&mut self) -> Option<&'a str> {
         let start = self.offset;
-        while self.byte().is_some_and(|byte| !byte.is_ascii_whitespace() && byte != b'(' && byte != b')') {
+        while self
+            .byte()
+            .is_some_and(|byte| !byte.is_ascii_whitespace() && byte != b'(' && byte != b')')
+        {
             self.offset += 1;
         }
         self.text.get(start..self.offset)
@@ -158,36 +177,56 @@ impl<'a> Parser<'a> {
 
 impl<'a> Numbering<'a> {
     pub(crate) fn read(text: &'a str) -> io::Result<Self> {
-        Self::parse(text).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "theory data unreadable")
-        })
+        Self::parse(text)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "theory data unreadable"))
     }
 
     fn parse(text: &'a str) -> Option<Self> {
         let mut parser = Parser { text, offset: 0 };
         let data = parser.parse(0)?;
-        let [_, core, _, loadable] = data.tagged("theory")? else { return None };
-        let [Self::Atom("core-data"), tables, Self::Atom("exports"), _, _, theorems] = core.items()? else {
+        let [_, core, _, loadable] = data.tagged("theory")? else {
+            return None;
+        };
+        let [
+            Sexp::Atom("core-data"),
+            tables,
+            Sexp::Atom("exports"),
+            _,
+            _,
+            theorems,
+        ] = core.items()?
+        else {
             return None;
         };
         let strings = tables.tagged("tables")?.first()?.tagged("string-table")?;
-        let string = |index: &Sexp<'a>| {
-            strings.get(index.atom()?.parse::<usize>().ok()?)?.atom()
-        };
-        let theorems: Option<Vec<_>> = theorems.items()?.iter().map(|theorem| {
-            let [name, tag, ..] = theorem.items()? else { return None };
-            let (identity, _) = tag.items()?.split_first()?;
-            let [numbering, ..] = identity.items()? else { return None };
-            let [theory, index, ..] = numbering.items()? else { return None };
-            Some(TheoremIndex {
-                name: string(name)?,
-                theory: string(theory)?,
-                index: index.atom()?,
+        let string = |index: &Sexp<'a>| strings.get(index.atom()?.parse::<usize>().ok()?)?.atom();
+        let theorems: Option<Vec<_>> = theorems
+            .items()?
+            .iter()
+            .map(|theorem| {
+                let [name, tag, ..] = theorem.items()? else {
+                    return None;
+                };
+                let (identity, _) = tag.items()?.split_first()?;
+                let [numbering, ..] = identity.items()? else {
+                    return None;
+                };
+                let [theory, index, ..] = numbering.items()? else {
+                    return None;
+                };
+                Some(TheoremIndex {
+                    name: string(name)?,
+                    theory: string(theory)?,
+                    index: index.atom()?,
+                })
             })
-        }).collect();
+            .collect();
         let mut tagged = Vec::new();
         loadable.tagged_indexes(&mut tagged)?;
-        Some(Self { theorems: theorems?, tagged })
+        Some(Self {
+            theorems: theorems?,
+            tagged,
+        })
     }
 }
 

@@ -2,6 +2,7 @@ use std::fmt::{self, Write as _};
 use std::ops::Range;
 use std::path::Path;
 
+use crate::delimiters::{Position, append_note};
 use crate::proof_analysis::{ProofAnalysis, ProofPosition};
 use crate::sources::Source;
 
@@ -103,6 +104,37 @@ fn timeout_heading(text: &str, theory: &str) -> String {
     }
 }
 
+pub(crate) fn annotate_analysed_error(path: &Path, source: &str, text: &mut String) {
+    let source_prefix = format!("source: {}:", path.display());
+    let lines: Vec<_> = text.lines().collect();
+    if let Some((source_position, message)) = lines.windows(2).find_map(|pair| {
+        let [header, location] = pair else {
+            return None;
+        };
+        let message = header.strip_prefix("HOL source parse error: ")?;
+        if !location.starts_with(&source_prefix) {
+            return None;
+        }
+        let position = Position::parse(location.strip_prefix("source: ")?)?;
+        Some((position, message))
+    }) {
+        let mut note = String::new();
+        append_note(&mut note, path, source, message, &source_position);
+        if !note.is_empty() {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(note.trim_start_matches('\n'));
+        }
+    }
+}
+
+fn child_parse_error<'a>(path: &Path, line: &'a str) -> Option<(Position<'a>, &'a str)> {
+    let (location, message) = line.split_once(": parse error: ")?;
+    let position = Position::parse(location)?;
+    (Path::new(position.path).file_name() == path.file_name()).then_some((position, message))
+}
+
 fn static_error(path: &Path, source: &str, lines: &[&str]) -> Option<String> {
     let index = lines
         .iter()
@@ -113,6 +145,9 @@ fn static_error(path: &Path, source: &str, lines: &[&str]) -> Option<String> {
     let mut text = "static error:\n".to_owned();
     for line in block {
         writeln!(text, "{line}").ok();
+    }
+    if let Some((position, message)) = child_parse_error(path, lines[index]) {
+        append_note(&mut text, path, source, message, &position);
     }
     let (file, number) = error_location(lines[index])?;
     if Path::new(file).file_name() == path.file_name()

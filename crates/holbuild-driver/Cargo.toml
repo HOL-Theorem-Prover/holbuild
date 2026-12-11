@@ -19,6 +19,7 @@ clap = { version = "4.6.10", default-features = false, features = ["std", "help"
 holbuild-core = { path = "../holbuild-core" }
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 serde = { version = "1.0.230", features = ["derive"] }
+sha1 = { version = "0.11.0", default-features = false }
 strsim = "0.11.1"
 tempfile = "3.27.0"
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde"] }

@@ -5,8 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::kv;
-use crate::outputs::{TheoryPaths, hol_objs_copy};
-use crate::theory::relocate_dat;
+use crate::outputs::{TheoryPaths, hol_objs_copy, relocate_dat};
 use crate::theory_keys::theory_digest;
 use crate::theory_numbering::Numbering;
 
@@ -54,12 +53,19 @@ impl Outline {
         loads.push(files.sml.display().to_string());
         fs::write(paths("ui"), kv::render(&[files.sig.to_string_lossy()]))?;
         fs::write(paths("uo"), kv::render(&loads))?;
-        for path in [&files.sig, &files.sml, &files.dat, &paths("ui"), &paths("uo")] {
+        for path in [
+            &files.sig,
+            &files.sml,
+            &files.dat,
+            &paths("ui"),
+            &paths("uo"),
+        ] {
             let remapped = hol_objs_copy(path);
             fs::create_dir_all(dir.path().join(".hol/objs"))?;
             fs::hard_link(path, remapped)?;
         }
-        let matches_installed = Export::installed(installed).is_ok_and(|real| files.check(&real).is_ok());
+        let matches_installed =
+            Export::installed(installed).is_ok_and(|real| files.check(&real).is_ok());
         Ok(Self {
             dir,
             logical: logical.to_owned(),
@@ -73,17 +79,24 @@ impl Outline {
         self.files.check(finished)
     }
 
-    fn stem(&self) -> String {
+    pub(crate) fn stem(&self) -> String {
         self.dir.path().join(&self.logical).display().to_string()
     }
 }
 
 impl Export {
-    fn installed(paths: &TheoryPaths) -> io::Result<Self> {
+    pub(crate) fn installed(paths: &TheoryPaths) -> io::Result<Self> {
         let manifest = fs::read_to_string(&paths.theory_uo)?;
-        let mut loads: Vec<_> = manifest.lines().filter(|line| !line.is_empty()).map(str::to_owned).collect();
+        let mut loads: Vec<_> = manifest
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
         if loads.pop().as_deref() != Some(paths.sml.to_string_lossy().as_ref()) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "load manifest differs"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "load manifest differs",
+            ));
         }
         Ok(Self {
             sig: paths.sig.clone(),
@@ -115,10 +128,18 @@ impl Export {
     }
 }
 
-pub(crate) fn map_loads(view: &OutlineView, loads: impl IntoIterator<Item = String>) -> Vec<String> {
-    loads.into_iter().map(|load| {
-        view.values().find(|outline| outline.canonical_stem == load).map_or(load, |outline| outline.stem())
-    }).collect()
+pub(crate) fn map_loads(
+    view: &OutlineView,
+    loads: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    loads
+        .into_iter()
+        .map(|load| {
+            view.values()
+                .find(|outline| outline.canonical_stem == load)
+                .map_or(load, |outline| outline.stem())
+        })
+        .collect()
 }
 
 fn read(path: &Path) -> Result<String, String> {
