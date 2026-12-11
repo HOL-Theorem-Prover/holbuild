@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
@@ -42,7 +43,7 @@ impl ExecutionOptions {
                 Arg::new("cooperate-dir")
                     .long("cooperate-dir")
                     .value_name("DIR")
-                    .value_parser(value_parser!(PathBuf)),
+                    .value_parser(value_parser!(OsString)),
             )
             .arg(
                 Arg::new("machine-max-mem")
@@ -133,7 +134,9 @@ impl ExecutionOptions {
     pub(crate) fn read(matches: &ArgMatches) -> Result<Self> {
         let max_heap = matches.get_one::<NonZeroU32>("max-heap").copied();
         let cooperation = Cooperation::configure(
-            matches.get_one("cooperate-dir").cloned(),
+            matches
+                .get_one::<OsString>("cooperate-dir")
+                .map(PathBuf::from),
             matches.get_one("machine-max-mem").copied(),
             matches.get_one("child-charge").copied(),
             max_heap,

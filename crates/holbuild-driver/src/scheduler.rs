@@ -1,11 +1,13 @@
 use std::collections::BTreeSet;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 
 use crate::analysis::Analysis;
+use crate::cancellation::Cancellation;
 use crate::diagnostics::Failure;
 use crate::execution_options::ExecutionOptions;
 use crate::kv;
@@ -28,6 +30,7 @@ pub(crate) struct Build<'a> {
 impl Build<'_> {
     pub(crate) fn run(&self, jobs: usize) -> Result<()> {
         let nodes = &self.context.plan.nodes;
+        let cancel = &Cancellation::default();
         let mut pending = DependencyQueue::new(nodes);
         let mut failure = None;
         let mut active = 0;
@@ -40,7 +43,10 @@ impl Build<'_> {
                     };
                     let report = sender.clone();
                     scope.spawn(move || {
-                        report.send((index, self.run_node(index))).ok();
+                        let outcome =
+                            catch_unwind(AssertUnwindSafe(|| self.run_node(index, cancel)))
+                                .unwrap_or_else(|_| Err(anyhow!("theory build thread panicked")));
+                        report.send((index, outcome)).ok();
                     });
                     active += 1;
                 }
@@ -57,6 +63,12 @@ impl Build<'_> {
                         pending.complete(index);
                     }
                     Err(error) => {
+                        if self.options.fail_fast {
+                            if failure.is_some() {
+                                continue;
+                            }
+                            cancel.stop();
+                        }
                         if let Some(detail) = error.downcast_ref::<Failure>() {
                             eprintln!("{} failed:\n{}", nodes[index].source.logical, detail.detail);
                         }
@@ -72,7 +84,7 @@ impl Build<'_> {
         })
     }
 
-    fn run_node(&self, index: usize) -> Result<bool> {
+    fn run_node(&self, index: usize, cancel: &Cancellation) -> Result<bool> {
         let plan = self.context.plan;
         let node = &plan.nodes[index];
         let key = &self.keys[index];
@@ -98,7 +110,7 @@ impl Build<'_> {
         let metadata = if theory {
             if !cutoff {
                 let context = self.context.output_context(node, self.keys);
-                Theory::new(self.holbuild, node, key).build(
+                Theory::new(self.holbuild, node, key, cancel).build(
                     plan,
                     self.toolchain,
                     self.analysis,
@@ -112,6 +124,12 @@ impl Build<'_> {
             Vec::new()
         };
         outputs.record(&files, node, key, metadata)?;
+        if cutoff && std::env::var("HOLBUILD_CACHE_TRACE").as_deref() == Ok("1") {
+            eprintln!(
+                "holbuild: early cutoff: {} (dependency outputs unchanged)",
+                node.source.logical
+            );
+        }
         Ok(!cutoff)
     }
 

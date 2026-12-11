@@ -4,9 +4,10 @@ use std::io::{self, Read};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::fs::{FlockOperation, flock};
 use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
@@ -44,6 +45,11 @@ pub struct Finished {
     /// The child's exit code, 128 plus its signal, or [`SETUP_FAILED`].
     pub code: i32,
     pub output: Vec<u8>,
+}
+
+pub struct TimedFinished {
+    pub result: Finished,
+    pub timed_out: bool,
 }
 
 /// Stops a supervised child's whole process group. Dropping every
@@ -116,6 +122,35 @@ impl Supervised {
         }
         let code = exit_code(self.supervisor.wait()?);
         Ok(Finished { code, output })
+    }
+
+    /// Waits until the child finishes or cancels its group at the deadline.
+    ///
+    /// # Errors
+    /// Fails if the supervisor cannot be waited for or its output cannot be read.
+    pub fn wait_until(self, deadline: Instant) -> io::Result<TimedFinished> {
+        let cancel = self.canceller();
+        let (completed, deadline_signal) = mpsc::channel();
+        thread::scope(|scope| {
+            let timer = scope.spawn(move || {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let timed_out =
+                    deadline_signal.recv_timeout(remaining) == Err(RecvTimeoutError::Timeout);
+                if timed_out {
+                    cancel.cancel();
+                }
+                timed_out
+            });
+            let result = self.wait();
+            completed.send(()).ok();
+            let timed_out = timer
+                .join()
+                .map_err(|_| io::Error::other("child deadline thread panicked"))?;
+            Ok(TimedFinished {
+                result: result?,
+                timed_out,
+            })
+        })
     }
 }
 
@@ -306,4 +341,31 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use super::{Canceller, Supervised};
+
+    #[test]
+    fn deadline_cancels_the_parent_pipe() {
+        let mut supervisor = Command::new("/bin/sh")
+            .args(["-c", "read unused; exit 23"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let child = Supervised {
+            canceller: Canceller(Arc::new(Mutex::new(supervisor.stdin.take()))),
+            supervisor,
+        };
+        let finished = child
+            .wait_until(Instant::now() + Duration::from_millis(10))
+            .unwrap();
+        assert!(finished.timed_out);
+        assert_eq!(finished.result.code, 23);
+    }
 }

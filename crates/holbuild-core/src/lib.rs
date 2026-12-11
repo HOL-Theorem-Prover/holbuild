@@ -11,7 +11,7 @@ pub use memory::{
     Admission, CgroupMemory, HostMemory, MIB, Reservations, STARTUP_SECONDS, memory_admission,
 };
 pub use process::{
-    Canceller, ChildOutput, ChildSpec, Finished, SETUP_FAILED, Supervised,
+    Canceller, ChildOutput, ChildSpec, Finished, SETUP_FAILED, Supervised, TimedFinished,
     run_supervisor_if_requested,
 };
 pub use spec::{ActionDep, ActionPolicy, ActionText};

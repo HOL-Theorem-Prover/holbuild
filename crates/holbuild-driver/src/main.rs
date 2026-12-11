@@ -1,4 +1,5 @@
 mod analysis;
+mod cancellation;
 mod cli;
 mod deps_checkpoint;
 mod diagnostics;
