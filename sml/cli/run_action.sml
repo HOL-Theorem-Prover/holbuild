@@ -16,7 +16,7 @@ local
   fun split_build_flags args =
     let
       val parsed as ({dry_run, watch, trace_steps, repl_on_failure, use_cache, check_only,
-                     tactic_timeout_set, heavy_tactic_timeout, proof_scope, new_ir, ...}, _) =
+                     tactic_timeout_set, heavy_tactic_timeout, proof_scope, ...}, _) =
         HolbuildCliBuildOptions.split_flags args
     in
       if dry_run orelse watch orelse trace_steps orelse repl_on_failure orelse check_only then
@@ -24,8 +24,8 @@ local
       else if not use_cache then
         raise Error "run-action: a run's context comes from the cache, so --no-cache can't apply"
       else if tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse
-              proof_scope = HolbuildTacticTimeoutPolicy.ProofAll orelse new_ir then
-        raise Error "run-action does not check proof steps: remove --tactic-timeout, --heavy-tactic-timeout, --proof-scope=all and --new-ir"
+              proof_scope = HolbuildTacticTimeoutPolicy.ProofAll then
+        raise Error "run-action does not check proof steps: remove --tactic-timeout, --heavy-tactic-timeout and --proof-scope=all"
       else parsed
     end
 
