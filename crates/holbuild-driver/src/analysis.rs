@@ -10,9 +10,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use holbuild_core::{ChildOutput, ChildSpec, Supervised};
 
 use crate::files::write_atomic;
-use crate::hash::sha256_hex;
 use crate::kv;
 use crate::toolchain::Toolchain;
+use holbuild_core::sha256_hex;
 
 const CACHE_VERSION: &str = "holbuild-dependencies-cache-v4";
 const EXTRACTOR_VERSION: &str = "holbuild-hol-analyser-deps-v3";

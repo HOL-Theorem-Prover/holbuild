@@ -3,14 +3,15 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rustix::fs::{Access, access};
 
-use crate::hash::{file_sha256, sha256_hex};
 use crate::kv;
 use crate::project::HolDependency;
 use crate::runtime;
+use holbuild_core::{file_sha256, sha256_hex};
 
 const TOOLCHAIN_FORMAT: &str = "holbuild-hol-toolchain-v2";
 const BUILD_ARGS: &str = "--no-helpdocs --seq=tools/sequences/upto-hol";
@@ -53,8 +54,9 @@ pub(crate) struct Toolchain {
     pub(crate) holdir: PathBuf,
     /// Names what theory and library actions see of the toolchain.
     pub(crate) action_key: String,
-    /// Names the exact HOL binaries.
-    pub(crate) exact_key: String,
+    /// Names the exact HOL binaries; hashed on first use, as a build with
+    /// nothing to do never needs it.
+    exact_key: OnceLock<String>,
     pub(crate) analyser: PathBuf,
     /// Names what the analyser's answers depend on.
     pub(crate) analyser_identity: String,
@@ -99,7 +101,7 @@ impl Toolchain {
         };
         fs::write(entry.join("last-used"), "").ok();
         Ok(Self {
-            exact_key: exact_key(&holdir)?,
+            exact_key: OnceLock::new(),
             action_key: theory.key,
             analyser_identity: sha256_hex(format!(
                 "hol_source={}\nanalyser={analyser_key}",
@@ -108,6 +110,16 @@ impl Toolchain {
             holdir,
             analyser,
         })
+    }
+}
+
+impl Toolchain {
+    pub(crate) fn exact_key(&self) -> Result<&str> {
+        if let Some(key) = self.exact_key.get() {
+            return Ok(key);
+        }
+        let key = exact_key(&self.holdir)?;
+        Ok(self.exact_key.get_or_init(|| key))
     }
 }
 

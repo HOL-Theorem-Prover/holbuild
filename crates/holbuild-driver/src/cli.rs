@@ -1,17 +1,21 @@
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::thread;
 
+use anyhow::{Result, bail};
 use clap::{Arg, ArgAction, Command, value_parser};
 
-/// A parsed command line.
+use crate::targets::COMMANDS;
+
+/// A parsed `build` command line.
 pub(crate) struct Invocation {
-    pub(crate) jobs: usize,
+    pub(crate) jobs: Option<NonZeroUsize>,
     pub(crate) source_dir: Option<PathBuf>,
     pub(crate) targets: Vec<String>,
+    /// The first word, when `build` was left out and it may be a mistyped command.
+    pub(crate) first_word: Option<String>,
 }
 
-pub(crate) fn parse() -> Invocation {
+pub(crate) fn parse() -> Result<Invocation> {
     let matches = Command::new("holbuild")
         .version(env!("CARGO_PKG_VERSION"))
         .about("Build HOL4 projects")
@@ -43,18 +47,20 @@ pub(crate) fn parse() -> Invocation {
         .flatten()
         .cloned()
         .collect();
-    if targets.first().is_some_and(|word| word == "build") {
-        targets.remove(0);
-    }
-    Invocation {
-        jobs: matches
-            .get_one::<NonZeroUsize>("jobs")
-            .map_or_else(default_jobs, |jobs| jobs.get()),
+    let first_word = match targets.first().map(String::as_str) {
+        Some("build") => {
+            targets.remove(0);
+            None
+        }
+        Some(command) if COMMANDS.contains(&command) => {
+            bail!("holbuild {command}: not supported by this build yet")
+        }
+        _ => targets.first().cloned(),
+    };
+    Ok(Invocation {
+        jobs: matches.get_one::<NonZeroUsize>("jobs").copied(),
         source_dir: matches.get_one::<PathBuf>("source-dir").cloned(),
         targets,
-    }
-}
-
-fn default_jobs() -> usize {
-    thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).max(1))
+        first_word,
+    })
 }

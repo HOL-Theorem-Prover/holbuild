@@ -1,16 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, bail};
+use holbuild_core::{ActionDep, ActionPolicy, ActionText, file_sha256};
 
 use crate::analysis::{Analysis, Facts, Request};
-use crate::hash::{file_sha256, sha256_hex};
-use crate::kv;
-use crate::sources::{Kind, Source};
+use crate::sources::{Artifacts, Kind, Source};
 
-/// Bumped when the theory manifest format changes, so every key changes.
-const THEORY_MANIFEST_VERSION: u32 = 5;
+/// Build-wide lines in every action text. The theory manifest version is
+/// bumped when that format changes, so every key changes.
+const CONFIG: [&str; 1] = ["theory_manifest_version=5"];
 
 /// What a node loads, besides its own source.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -25,9 +24,18 @@ pub(crate) enum Load {
 
 pub(crate) struct Node<'a> {
     pub(crate) source: &'a Source,
+    pub(crate) artifacts: Artifacts,
+    pub(crate) policy: ActionPolicy,
     source_hash: String,
     /// In Holmake's load order.
     pub(crate) loads: Vec<Load>,
+}
+
+/// A planned source before the plan's nodes are numbered.
+struct Found {
+    artifacts: Artifacts,
+    source_hash: String,
+    edges: Vec<Resolved>,
 }
 
 /// The nodes a build needs, each after everything it loads.
@@ -47,46 +55,52 @@ impl Sigobj<'_> {
 }
 
 impl<'a> Plan<'a> {
+    /// Plans TARGETS, in order, and everything they load.
     pub(crate) fn new(
         sources: &'a [Source],
         targets: &[usize],
         analysis: &Analysis<'_>,
         sigobj: &Sigobj<'_>,
-        obj_dir: &Path,
     ) -> Result<Self> {
         let resolver = Resolver::new(sources, sigobj);
-        let mut found: BTreeMap<usize, (String, Vec<Resolved>)> = BTreeMap::new();
+        let mut found: BTreeMap<usize, Found> = BTreeMap::new();
         let mut frontier: Vec<usize> = targets.to_vec();
         while !frontier.is_empty() {
             frontier.retain(|index| !found.contains_key(index));
             frontier.sort_unstable();
             frontier.dedup();
-            let hashes = frontier
+            let planned = frontier
                 .iter()
-                .map(|&index| {
-                    supported(&sources[index]).and_then(|source| Ok(file_sha256(&source.path)?))
-                })
-                .collect::<Result<Vec<String>>>()?;
+                .map(|&index| resolver.plannable(index))
+                .collect::<Result<Vec<(Artifacts, String)>>>()?;
             let requests: Vec<Request> = frontier
                 .iter()
-                .zip(&hashes)
-                .map(|(&index, hash)| Request {
+                .zip(&planned)
+                .map(|(&index, (_, hash))| Request {
                     source: sources[index].path.clone(),
                     source_hash: hash.clone(),
-                    cache: deps_cache_path(obj_dir, &sources[index]),
+                    cache: deps_cache_path(&sources[index]),
                 })
                 .collect();
             let mut next = Vec::new();
-            for ((index, hash), deps) in frontier.iter().zip(hashes).zip(analysis.deps(&requests)?)
+            for ((index, (artifacts, source_hash)), facts) in
+                frontier.iter().zip(planned).zip(analysis.deps(&requests)?)
             {
-                let edges = resolver.resolve(*index, &deps)?;
+                let edges = resolver.resolve(*index, &facts)?;
                 next.extend(edges.iter().filter_map(Resolved::node));
-                found.insert(*index, (hash, edges));
+                found.insert(
+                    *index,
+                    Found {
+                        artifacts,
+                        source_hash,
+                        edges,
+                    },
+                );
             }
             frontier = next;
         }
         Ok(Self {
-            nodes: order(sources, found)?,
+            nodes: order(sources, targets, found)?,
         })
     }
 
@@ -95,46 +109,45 @@ impl<'a> Plan<'a> {
         let mut keys: Vec<String> = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
             let source = node.source;
-            let mut lines = vec![
-                "holbuild-action-v1".to_owned(),
-                format!("toolchain={toolchain_key}"),
-                format!("kind={}", source.kind.name()),
-                format!("package={}", source.package),
-                format!("logical={}", source.logical),
-                format!("source={}", source.relative_path),
-                format!("source-sha256={}", node.source_hash),
-                "cache=true".to_owned(),
-                "always_reexecute=false".to_owned(),
-                format!("theory_manifest_version={THEORY_MANIFEST_VERSION}"),
-            ];
-            lines.extend(node.loads.iter().map(|load| match load {
-                Load::Theory(name) => format!("dep=HOL:{name}"),
-                Load::Library(name) => format!("dep=HOLLIB:{name}"),
-                Load::Node(index) => {
-                    let dep = self.nodes[*index].source;
-                    format!("dep={}:{}@{}", dep.package, dep.logical, keys[*index])
-                }
-            }));
-            keys.push(sha256_hex(kv::render(&lines)));
+            let deps: Vec<ActionDep> = node
+                .loads
+                .iter()
+                .map(|load| match load {
+                    Load::Theory(name) => ActionDep::HolTheory(name.clone()),
+                    Load::Library(name) => ActionDep::HolLibrary(name.clone()),
+                    Load::Node(index) => {
+                        let dep = self.nodes[*index].source;
+                        ActionDep::Source {
+                            package: dep.package.name.clone(),
+                            logical: dep.logical.clone(),
+                            key: keys[*index].clone(),
+                        }
+                    }
+                })
+                .collect();
+            let text = ActionText {
+                toolchain: toolchain_key,
+                kind: source.kind.name(),
+                package: &source.package.name,
+                logical: &source.logical,
+                source: &source.relative_path,
+                source_sha256: &node.source_hash,
+                policy: node.policy,
+                config: &CONFIG,
+                deps: &deps,
+            };
+            keys.push(text.key());
         }
         keys
     }
 }
 
-/// `.holbuild/obj/<dir>/<name>.uo.deps`, the project's copy of a source's facts.
-fn deps_cache_path(obj_dir: &Path, source: &Source) -> PathBuf {
-    obj_dir.join(format!("{}.uo.deps", source.relative_stem()))
-}
-
-fn supported(source: &Source) -> Result<&Source> {
-    match source.kind {
-        Kind::Sml => Ok(source),
-        Kind::Sig | Kind::TheoryScript => bail!(
-            "{}: {} sources are not supported by this build yet",
-            source.label(),
-            source.kind.name()
-        ),
-    }
+/// `<obj>/<dir>/<name>.uo.deps`, the package's copy of a source's facts.
+fn deps_cache_path(source: &Source) -> PathBuf {
+    source
+        .package
+        .obj_dir
+        .join(format!("{}.uo.deps", source.relative_stem()))
 }
 
 /// A load before the plan's nodes are numbered.
@@ -169,6 +182,24 @@ impl<'a, 's> Resolver<'a, 's> {
             by_logical,
             sigobj,
         }
+    }
+
+    /// What the source builds into, and its hash, if this build can plan it.
+    fn plannable(&self, index: usize) -> Result<(Artifacts, String)> {
+        let source = &self.sources[index];
+        let label = source.label();
+        let artifacts = source.kind.artifacts(&label)?;
+        let signature = self.by_logical[source.logical.as_str()]
+            .iter()
+            .map(|&other| &self.sources[other])
+            .find(|other| other.kind == Kind::Sig && other.package.name == source.package.name);
+        if let Some(signature) = signature {
+            bail!(
+                "{label}: its signature {} is not supported by this build yet",
+                signature.label()
+            );
+        }
+        Ok((artifacts, file_sha256(&source.path)?))
     }
 
     fn resolve(&self, index: usize, deps: &Facts) -> Result<Vec<Resolved>> {
@@ -235,19 +266,21 @@ fn is_theory_name(name: &str) -> bool {
     name.len() > "Theory".len() && name.ends_with("Theory")
 }
 
-/// Numbers the found sources so each comes after what it loads, and sorts
-/// each node's loads into Holmake's order.
-fn order(
-    sources: &[Source],
-    found: BTreeMap<usize, (String, Vec<Resolved>)>,
-) -> Result<Vec<Node<'_>>> {
+/// Numbers the found sources depth first from the targets, in their order,
+/// so each comes after what it loads, and sorts each node's loads into
+/// Holmake's order.
+fn order<'a>(
+    sources: &'a [Source],
+    targets: &[usize],
+    mut found: BTreeMap<usize, Found>,
+) -> Result<Vec<Node<'a>>> {
     let mut sorted = Vec::with_capacity(found.len());
     let mut state: BTreeMap<usize, bool> = BTreeMap::new();
-    for &index in found.keys() {
+    for &target in targets {
         visit(
             sources,
             &found,
-            index,
+            target,
             &mut state,
             &mut Vec::new(),
             &mut sorted,
@@ -258,34 +291,37 @@ fn order(
         .enumerate()
         .map(|(at, &index)| (index, at))
         .collect();
-    let mut found = found;
-    sorted
+    Ok(sorted
         .iter()
         .map(|index| {
-            let (source_hash, resolved) = found
-                .remove(index)
-                .ok_or_else(|| anyhow!("planned source vanished"))?;
-            let mut loads: Vec<Load> = resolved
+            let Found {
+                artifacts,
+                source_hash,
+                edges,
+            } = found.remove(index).unwrap_or_else(|| unreachable!());
+            let mut loads: Vec<Load> = edges
                 .into_iter()
-                .map(|load| match load {
+                .map(|edge| match edge {
                     Resolved::External(load) => load,
                     Resolved::Source(source) => Load::Node(position[&source]),
                 })
                 .collect();
             loads.sort_by_cached_key(|load| load_order(sources, &sorted, load));
             loads.dedup();
-            Ok(Node {
+            Node {
                 source: &sources[*index],
+                artifacts,
+                policy: ActionPolicy::DEFAULT,
                 source_hash,
                 loads,
-            })
+            }
         })
-        .collect()
+        .collect())
 }
 
 fn visit(
     sources: &[Source],
-    found: &BTreeMap<usize, (String, Vec<Resolved>)>,
+    found: &BTreeMap<usize, Found>,
     index: usize,
     state: &mut BTreeMap<usize, bool>,
     path: &mut Vec<usize>,
@@ -309,8 +345,7 @@ fn visit(
     }
     state.insert(index, false);
     path.push(index);
-    let (_, resolved) = found.get(&index).context("planned source without facts")?;
-    for dep in resolved.iter().filter_map(Resolved::node) {
+    for dep in found[&index].edges.iter().filter_map(Resolved::node) {
         visit(sources, found, dep, state, path, sorted)?;
     }
     path.pop();
@@ -332,53 +367,12 @@ fn load_order(
         Load::Node(at) => {
             let source = &sources[sorted[*at]];
             (
-                1,
-                source.package.clone(),
+                source.package.tier,
+                source.package.name.clone(),
                 source.relative_dir().to_owned(),
                 source.logical.clone(),
                 0,
             )
         }
     }
-}
-
-/// Reads a path target's source index, or a logical name's.
-pub(crate) fn resolve_targets(
-    sources: &[Source],
-    roots: &[String],
-    targets: &[String],
-) -> Result<Vec<usize>> {
-    let names: Vec<&str> = if targets.is_empty() {
-        roots.iter().map(String::as_str).collect()
-    } else {
-        targets.iter().map(String::as_str).collect()
-    };
-    if names.is_empty() {
-        return Ok((0..sources.len()).collect());
-    }
-    names
-        .into_iter()
-        .map(|target| find_target(sources, target))
-        .collect()
-}
-
-fn find_target(sources: &[Source], target: &str) -> Result<usize> {
-    let is_path = target.contains('/')
-        || Path::new(target)
-            .extension()
-            .is_some_and(|extension| extension == "sml" || extension == "sig");
-    if !is_path {
-        return sources
-            .iter()
-            .position(|source| source.logical == target)
-            .ok_or_else(|| anyhow!("unknown build target: {target}"));
-    }
-    let path = fs::canonicalize(target)
-        .map_err(|_| anyhow!("build target path is not a known source: {target}"))?;
-    sources
-        .iter()
-        .position(|source| {
-            fs::canonicalize(&source.path).is_ok_and(|source_path| source_path == path)
-        })
-        .ok_or_else(|| anyhow!("build target path is not a known source: {target}"))
 }

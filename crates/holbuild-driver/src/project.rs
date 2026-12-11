@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use holbuild_core::ReleaseVersion;
@@ -16,8 +17,20 @@ pub(crate) struct Project {
     pub(crate) root: PathBuf,
     pub(crate) artifact_root: PathBuf,
     pub(crate) name: String,
-    pub(crate) build: Build,
+    pub(crate) sources: SourceSelection,
     pub(crate) hol: HolDependency,
+    /// The local configuration's job count.
+    pub(crate) jobs: Option<NonZeroUsize>,
+}
+
+/// Which files of the package are its sources, and which it builds by default.
+pub(crate) struct SourceSelection {
+    pub(crate) members: Vec<String>,
+    /// Package-relative paths, each excluding itself and what is under it.
+    pub(crate) excludes: Vec<String>,
+    /// Patterns over package-relative paths; `*` matches across `/`.
+    pub(crate) exclude_globs: Vec<String>,
+    pub(crate) roots: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -46,15 +59,38 @@ struct ProjectTable {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Build {
+struct Build {
     #[serde(default = "default_members")]
-    pub(crate) members: Vec<String>,
+    members: Vec<String>,
     #[serde(default)]
-    pub(crate) exclude: Vec<String>,
+    exclude: Vec<String>,
     #[serde(default)]
-    pub(crate) exclude_globs: Vec<String>,
+    exclude_globs: Vec<String>,
     #[serde(default)]
-    pub(crate) roots: Vec<String>,
+    roots: Vec<String>,
+}
+
+/// `.holconfig.toml`: this checkout's own settings, never a package's.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct LocalConfig {
+    #[serde(default)]
+    build: LocalBuild,
+    overrides: Option<toml::Table>,
+    remote_cache: Option<toml::Table>,
+    gc: Option<toml::Table>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct LocalBuild {
+    #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
+    exclude_globs: Vec<String>,
+    jobs: Option<NonZeroUsize>,
+    tactic_timeout: Option<toml::Value>,
+    checkpoint_limit_gb: Option<toml::Value>,
 }
 
 impl Default for Build {
@@ -85,9 +121,7 @@ impl Project {
     pub(crate) fn discover(source_dir: Option<PathBuf>) -> Result<Self> {
         let cwd = env::current_dir().context("cannot read the current directory")?;
         let chosen = source_dir.or_else(|| env::var_os("HOLBUILD_SOURCE_DIR").map(PathBuf::from));
-        let start_dir = chosen.as_deref().unwrap_or(&cwd);
-        let start = fs::canonicalize(start_dir)
-            .with_context(|| format!("cannot open source directory {}", start_dir.display()))?;
+        let start = std::path::absolute(chosen.as_deref().unwrap_or(&cwd))?;
         let manifest = start
             .ancestors()
             .find_map(manifest_in)
@@ -96,10 +130,21 @@ impl Project {
             .parent()
             .map_or_else(PathBuf::new, Path::to_path_buf);
         let artifact_root = if chosen.is_some() { cwd } else { root.clone() };
-        Self::load(&manifest, root, artifact_root).with_context(|| manifest.display().to_string())
+        let local = LocalConfig::read(&root)?;
+        let project = Self::load(&manifest, root, artifact_root, local)
+            .with_context(|| manifest.display().to_string())?;
+        if project.name == "hol" {
+            bail!("conflicting package identity for name hol");
+        }
+        Ok(project)
     }
 
-    fn load(manifest: &Path, root: PathBuf, artifact_root: PathBuf) -> Result<Self> {
+    fn load(
+        manifest: &Path,
+        root: PathBuf,
+        artifact_root: PathBuf,
+        local: LocalConfig,
+    ) -> Result<Self> {
         let text = fs::read_to_string(manifest).context("cannot read manifest")?;
         let Manifest {
             holbuild,
@@ -111,12 +156,7 @@ impl Project {
             table.check()?;
         }
         check_safe_name(&project.name)?;
-        for (field, paths) in [
-            ("build.members", &build.members),
-            ("build.exclude", &build.exclude),
-        ] {
-            check_relative(field, paths)?;
-        }
+        let sources = SourceSelection::new(build, local.build.exclude, local.build.exclude_globs)?;
         let hol = dependencies
             .remove("hol")
             .ok_or_else(|| anyhow!("manifest must declare [dependencies.hol]"))?;
@@ -128,13 +168,135 @@ impl Project {
             root,
             artifact_root,
             name: project.name,
-            build,
+            sources,
             hol,
+            jobs: local.build.jobs,
         })
     }
 
     pub(crate) fn holbuild_dir(&self) -> PathBuf {
         self.artifact_root.join(".holbuild")
+    }
+}
+
+impl LocalConfig {
+    fn read(root: &Path) -> Result<Self> {
+        let path = root.join(".holconfig.toml");
+        let Ok(text) = fs::read_to_string(&path) else {
+            return Ok(Self::default());
+        };
+        let config: Self = toml::from_str(&text).with_context(|| path.display().to_string())?;
+        let unsupported = [
+            ("overrides", config.overrides.is_some()),
+            ("remote_cache", config.remote_cache.is_some()),
+            ("gc", config.gc.is_some()),
+            (
+                "build.tactic_timeout",
+                config.build.tactic_timeout.is_some(),
+            ),
+            (
+                "build.checkpoint_limit_gb",
+                config.build.checkpoint_limit_gb.is_some(),
+            ),
+        ];
+        if let Some((field, _)) = unsupported.iter().find(|(_, set)| *set) {
+            bail!(".holconfig.toml {field}: not supported by this build yet");
+        }
+        Ok(config)
+    }
+}
+
+impl SourceSelection {
+    fn new(build: Build, local_excludes: Vec<String>, local_globs: Vec<String>) -> Result<Self> {
+        let members = package_relative_paths("build.members", build.members)?;
+        let (mut excludes, mut exclude_globs) = split_excludes("build.exclude", build.exclude)?;
+        exclude_globs.extend(package_relative_paths(
+            "build.exclude_globs",
+            build.exclude_globs,
+        )?);
+        for root in &build.roots {
+            if root.starts_with('@') {
+                bail!("build.roots: group roots are not supported by this build yet: {root}");
+            }
+            package_relative("build.roots", root)?;
+        }
+        let (local, local_deprecated) =
+            split_excludes(".holconfig.toml build.exclude", local_excludes)?;
+        excludes.extend(local);
+        exclude_globs.extend(local_deprecated);
+        exclude_globs.extend(package_relative_paths(
+            ".holconfig.toml build.exclude_globs",
+            local_globs,
+        )?);
+        Ok(Self {
+            members,
+            excludes,
+            exclude_globs,
+            roots: build.roots,
+        })
+    }
+}
+
+/// Splits exclude entries into paths and the patterns written there before
+/// `exclude_globs` existed, warning once about the latter.
+fn split_excludes(field: &str, entries: Vec<String>) -> Result<(Vec<String>, Vec<String>)> {
+    let (mut paths, mut globs) = (Vec::new(), Vec::new());
+    for entry in entries {
+        if entry.contains(['*', '?']) {
+            package_relative(field, &entry)?;
+            if globs.is_empty() {
+                eprintln!(
+                    "holbuild: warning: {field} glob pattern \"{entry}\" is deprecated; use {field}_globs instead"
+                );
+            }
+            globs.push(entry);
+        } else {
+            concrete_package_relative(field, &entry)?;
+            paths.push(entry);
+        }
+    }
+    Ok((paths, globs))
+}
+
+fn package_relative_paths(field: &str, paths: Vec<String>) -> Result<Vec<String>> {
+    for path in &paths {
+        package_relative(field, path)?;
+    }
+    Ok(paths)
+}
+
+fn components(path: &str) -> impl Iterator<Item = &str> {
+    path.split(['/', '\\']).filter(|part| !part.is_empty())
+}
+
+fn package_relative(field: &str, path: &str) -> Result<()> {
+    if Path::new(path).is_absolute() || components(path).any(|part| part == "..") {
+        bail!("{field} must be package-root-relative: {path}");
+    }
+    Ok(())
+}
+
+/// A package-relative path compared by string equality, so spelled one way.
+fn concrete_package_relative(field: &str, path: &str) -> Result<()> {
+    package_relative(field, path)?;
+    if path.is_empty() {
+        bail!("{field} must not be empty");
+    }
+    if path.ends_with(['/', '\\']) {
+        bail!("{field} must not have a trailing slash: {path}");
+    }
+    if components(path).any(|part| part == ".") {
+        bail!("{field} must not contain . components: {path}");
+    }
+    Ok(())
+}
+
+/// PATH under ROOT, where `.` names ROOT itself.
+pub(crate) fn under(root: &Path, path: &str) -> PathBuf {
+    if path == "." {
+        root.to_path_buf()
+    } else {
+        root.join(path)
     }
 }
 
@@ -200,18 +362,6 @@ fn check_safe_name(name: &str) -> Result<()> {
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
     if !safe || name == "." || name == ".." {
         bail!("project.name must be a safe dependency name: {name}");
-    }
-    Ok(())
-}
-
-fn check_relative(field: &str, paths: &[String]) -> Result<()> {
-    for path in paths {
-        let relative = Path::new(path)
-            .components()
-            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
-        if !relative {
-            bail!("{field} must be package-root-relative: {path}");
-        }
     }
     Ok(())
 }

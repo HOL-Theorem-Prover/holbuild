@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
+use crate::kv;
 use crate::project::{self, Project};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -21,11 +23,76 @@ impl Kind {
             Self::TheoryScript => "theory",
         }
     }
+
+    /// What building a source of this kind writes, if this build can yet.
+    pub(crate) fn artifacts(self, label: &str) -> Result<Artifacts> {
+        match self {
+            Self::Sml => Ok(Artifacts::SmlModule),
+            Self::Sig | Self::TheoryScript => bail!(
+                "{label}: {} sources are not supported by this build yet",
+                self.name()
+            ),
+        }
+    }
+}
+
+/// The objects a buildable kind compiles to.
+#[derive(Clone, Copy)]
+pub(crate) enum Artifacts {
+    /// A `.uo` listing what to load, then the source; an empty `.ui`.
+    SmlModule,
+}
+
+/// One compiled object: its extension and contents.
+pub(crate) struct Object {
+    pub(crate) extension: &'static str,
+    pub(crate) text: String,
+}
+
+impl Artifacts {
+    /// The objects, given the paths or names loaded before the source.
+    pub(crate) fn objects(self, mut loads: Vec<String>, source: &Path) -> [Object; 2] {
+        match self {
+            Self::SmlModule => {
+                loads.push(source.display().to_string());
+                [
+                    Object {
+                        extension: "uo",
+                        text: kv::render(&loads),
+                    },
+                    Object {
+                        extension: "ui",
+                        text: "\n".to_owned(),
+                    },
+                ]
+            }
+        }
+    }
+}
+
+/// A package: where its sources and objects are, and where its loads sort.
+pub(crate) struct Package {
+    pub(crate) name: String,
+    pub(crate) root: PathBuf,
+    pub(crate) obj_dir: PathBuf,
+    /// Loads sort by tier first; HOL's own objects come before every package's.
+    pub(crate) tier: u8,
+}
+
+impl Package {
+    pub(crate) fn of_project(project: &Project) -> Arc<Self> {
+        Arc::new(Self {
+            name: project.name.clone(),
+            root: project.root.clone(),
+            obj_dir: project.holbuild_dir().join("obj"),
+            tier: 1,
+        })
+    }
 }
 
 /// One source file of a package.
 pub(crate) struct Source {
-    pub(crate) package: String,
+    pub(crate) package: Arc<Package>,
     /// Package-root-relative, `/`-separated.
     pub(crate) relative_path: String,
     pub(crate) logical: String,
@@ -48,30 +115,35 @@ impl Source {
     }
 
     pub(crate) fn label(&self) -> String {
-        format!("{}:{}", self.package, self.relative_path)
+        format!("{}:{}", self.package.name, self.relative_path)
     }
 }
 
 /// The sources of the project's package, sorted by package and path.
-pub(crate) fn discover(project: &Project) -> Result<Vec<Source>> {
-    let filter = Filter { project };
+pub(crate) fn discover(project: &Project, package: &Arc<Package>) -> Result<Vec<Source>> {
+    let filter = Filter { project, package };
     let mut sources = Vec::new();
-    for member in &project.build.members {
-        let path = project.root.join(member);
+    for member in &project.sources.members {
+        let path = project::under(&package.root, member);
         if path.is_dir() {
             filter.scan(&path, &mut sources)?;
-        } else {
+        } else if File::open(&path).is_ok() {
             filter.add(&path, &mut sources);
+        } else {
+            bail!("member does not exist: {}", path.display());
         }
     }
-    sources.sort_by(|a, b| (&a.package, &a.relative_path).cmp(&(&b.package, &b.relative_path)));
-    sources.dedup_by(|a, b| a.package == b.package && a.relative_path == b.relative_path);
+    sources.sort_by(|a, b| {
+        (&a.package.name, &a.relative_path).cmp(&(&b.package.name, &b.relative_path))
+    });
+    sources.dedup_by(|a, b| a.package.name == b.package.name && a.relative_path == b.relative_path);
     check_unique_names(&sources)?;
     Ok(sources)
 }
 
 struct Filter<'a> {
     project: &'a Project,
+    package: &'a Arc<Package>,
 }
 
 impl Filter<'_> {
@@ -110,7 +182,7 @@ impl Filter<'_> {
             return;
         }
         sources.push(Source {
-            package: self.project.name.clone(),
+            package: Arc::clone(self.package),
             relative_path: self.relative(path),
             logical,
             kind,
@@ -119,7 +191,7 @@ impl Filter<'_> {
     }
 
     fn relative(&self, path: &Path) -> String {
-        path.strip_prefix(&self.project.root)
+        path.strip_prefix(&self.package.root)
             .unwrap_or(path)
             .to_string_lossy()
             .into_owned()
@@ -127,13 +199,13 @@ impl Filter<'_> {
 
     fn excluded(&self, path: &Path) -> bool {
         let relative = self.relative(path);
-        let build = &self.project.build;
-        build.exclude.iter().any(|prefix| {
+        let selection = &self.project.sources;
+        selection.excludes.iter().any(|prefix| {
             relative == *prefix
                 || relative
                     .strip_prefix(prefix.as_str())
                     .is_some_and(|rest| rest.starts_with('/'))
-        }) || build
+        }) || selection
             .exclude_globs
             .iter()
             .any(|glob| wildcard_match(glob.as_bytes(), relative.as_bytes()))
@@ -165,26 +237,27 @@ fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
     }
 }
 
+/// Two sources may share a logical name only as a module and its signature.
 fn check_unique_names(sources: &[Source]) -> Result<()> {
-    let mut seen: BTreeMap<&str, &Source> = BTreeMap::new();
+    let mut seen: BTreeMap<&str, Vec<&Source>> = BTreeMap::new();
     for source in sources {
-        if let Some(other) = seen.get(source.logical.as_str()) {
-            let companions = other.package == source.package
-                && matches!(
+        let same_name = seen.entry(&source.logical).or_default();
+        let conflict = same_name.iter().rev().find(|other| {
+            other.package.name != source.package.name
+                || !matches!(
                     (other.kind, source.kind),
                     (Kind::Sml, Kind::Sig) | (Kind::Sig, Kind::Sml)
-                );
-            if !companions {
-                bail!(
-                    "duplicate logical name {}: {} and {}",
-                    source.logical,
-                    other.label(),
-                    source.label()
-                );
-            }
-        } else {
-            seen.insert(&source.logical, source);
+                )
+        });
+        if let Some(other) = conflict {
+            bail!(
+                "duplicate logical name {}: {} and {}",
+                source.logical,
+                other.label(),
+                source.label()
+            );
         }
+        same_name.push(source);
     }
     Ok(())
 }

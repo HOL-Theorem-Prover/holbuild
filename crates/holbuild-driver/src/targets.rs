@@ -1,0 +1,214 @@
+//! The sources a build starts from: the command line's targets, else the
+//! package's roots, else every source of the package.
+
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Result, anyhow, bail};
+
+use crate::project;
+use crate::sources::{Package, Source};
+
+/// The words `holbuild` takes as commands, offered when a first word that
+/// may be a mistyped command names no target.
+pub(crate) const COMMANDS: [&str; 17] = [
+    "build",
+    "context",
+    "repl",
+    "run",
+    "execution-plan",
+    "check",
+    "buildhol",
+    "heap",
+    "executable",
+    "clean",
+    "export",
+    "import",
+    "gc",
+    "cache",
+    "action-spec",
+    "exec-action",
+    "run-action",
+];
+
+pub(crate) struct Selection<'a> {
+    pub(crate) sources: &'a [Source],
+    pub(crate) package: &'a Package,
+    pub(crate) roots: &'a [String],
+}
+
+impl Selection<'_> {
+    /// Every source each target names, in target order. `first_word` is
+    /// the command line's first word when it may be a mistyped command.
+    pub(crate) fn resolve(
+        &self,
+        targets: &[String],
+        first_word: Option<&str>,
+    ) -> Result<Vec<usize>> {
+        let names = if !targets.is_empty() {
+            targets
+                .iter()
+                .map(|target| self.command_line_name(target))
+                .collect::<Result<Vec<String>>>()?
+        } else if !self.roots.is_empty() {
+            self.roots
+                .iter()
+                .map(|root| self.root_name(root))
+                .collect::<Result<Vec<String>>>()?
+        } else {
+            self.sources
+                .iter()
+                .filter(|source| source.package.name == self.package.name)
+                .map(|source| source.logical.clone())
+                .collect()
+        };
+        let mut selected = Vec::new();
+        for name in names {
+            let before = selected.len();
+            selected.extend(
+                (0..self.sources.len()).filter(|&index| self.sources[index].logical == name),
+            );
+            if selected.len() == before {
+                bail!(self.unknown(&name, first_word));
+            }
+        }
+        Ok(selected)
+    }
+
+    /// Targets are logical names unless they look like a file path, which
+    /// is relative to the current directory.
+    fn command_line_name(&self, token: &str) -> Result<String> {
+        let source_file = Path::new(token)
+            .extension()
+            .is_some_and(|extension| extension == "sml" || extension == "sig");
+        if !source_file && !token.contains('/') {
+            return Ok(token.to_owned());
+        }
+        let candidates = if source_file {
+            vec![token.to_owned()]
+        } else {
+            vec![token.to_owned(), format!("{token}.sml")]
+        };
+        let wanted: Vec<_> = candidates
+            .iter()
+            .filter_map(|candidate| fs::canonicalize(candidate).ok())
+            .collect();
+        let file_names: Vec<_> = candidates
+            .iter()
+            .filter_map(|candidate| Path::new(candidate).file_name())
+            .collect();
+        self.unique_name(
+            |source| {
+                source
+                    .path
+                    .file_name()
+                    .is_some_and(|name| file_names.contains(&name))
+                    && fs::canonicalize(&source.path).is_ok_and(|path| wanted.contains(&path))
+            },
+            || format!("build target path is not a known source: {token}"),
+            || format!("ambiguous build target path: {token}"),
+        )
+    }
+
+    /// A root is a logical name or a package-relative path, `.sml` optional.
+    fn root_name(&self, root: &str) -> Result<String> {
+        let exact = project::under(&self.package.root, root);
+        let relative: Vec<_> = [exact.clone(), exact.with_extension("sml")]
+            .into_iter()
+            .filter_map(|path| {
+                path.strip_prefix(&self.package.root)
+                    .ok()
+                    .map(Path::to_path_buf)
+            })
+            .collect();
+        let label = format!("{}:{root}", self.package.name);
+        self.unique_name(
+            |source| {
+                source.package.name == self.package.name
+                    && (source.logical == root
+                        || relative
+                            .iter()
+                            .any(|path| path == Path::new(&source.relative_path)))
+            },
+            || format!("unknown build root: {label}"),
+            || format!("ambiguous build root: {label}"),
+        )
+    }
+
+    fn unique_name(
+        &self,
+        matches: impl Fn(&Source) -> bool,
+        none: impl FnOnce() -> String,
+        several: impl FnOnce() -> String,
+    ) -> Result<String> {
+        let mut names: Vec<&str> = self
+            .sources
+            .iter()
+            .filter(|source| matches(source))
+            .map(|source| source.logical.as_str())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        match names.as_slice() {
+            [] => Err(anyhow!(none())),
+            [name] => Ok((*name).to_owned()),
+            _ => Err(anyhow!(several())),
+        }
+    }
+
+    fn unknown(&self, target: &str, first_word: Option<&str>) -> String {
+        let commands: &[&str] = if first_word == Some(target) {
+            &COMMANDS
+        } else {
+            &[]
+        };
+        let names = self.sources.iter().map(|source| source.logical.as_str());
+        format!(
+            "unknown build target: {target}{}",
+            did_you_mean(target, commands.iter().copied().chain(names))
+        )
+    }
+}
+
+/// A line naming the candidates nearest NAME, nearest first, or nothing.
+fn did_you_mean<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> String {
+    let limit = (name.len() / 4).max(1);
+    let lower = name.to_lowercase();
+    let mut near: Vec<(usize, &str)> = candidates
+        .filter(|candidate| *candidate != name && candidate.len().abs_diff(name.len()) <= limit)
+        .map(|candidate| {
+            (
+                strsim::osa_distance(&lower, &candidate.to_lowercase()),
+                candidate,
+            )
+        })
+        .filter(|(distance, _)| *distance <= limit)
+        .collect();
+    near.sort_unstable();
+    near.dedup();
+    let names: Vec<&str> = near
+        .iter()
+        .take(3)
+        .map(|(_, candidate)| *candidate)
+        .collect();
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!("\ndid you mean {}?", names.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::did_you_mean;
+
+    #[test]
+    fn suggestions_are_the_three_nearest_within_a_quarter_of_the_length() {
+        let candidates = ["Lists", "lsit", "Lisp", "List", "Lisst", "Other"];
+        assert_eq!(
+            did_you_mean("List", candidates.into_iter()),
+            "\ndid you mean Lisp, Lisst, Lists?"
+        );
+        assert_eq!(did_you_mean("Zzz", candidates.into_iter()), "");
+    }
+}

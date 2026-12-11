@@ -5,11 +5,18 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-pub(crate) fn sha256_hex(data: impl AsRef<[u8]>) -> String {
+/// The data's SHA-256, in lowercase hex.
+#[must_use]
+pub fn sha256_hex(data: impl AsRef<[u8]>) -> String {
     hex(&Sha256::digest(data))
 }
 
-pub(crate) fn file_sha256(path: &Path) -> io::Result<String> {
+/// The file's SHA-256, in lowercase hex.
+///
+/// # Errors
+///
+/// When the file can't be opened or read.
+pub fn file_sha256(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; 1 << 16];
