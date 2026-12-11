@@ -1,8 +1,8 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
-use holbuild_core::{ActionEvent, sha256_hex};
+use holbuild_core::{ActionEvent, CacheClient, InlineBlob};
 
 use crate::files::{copy_atomic, remove_if_present, write_atomic};
 use crate::plan::Node;
@@ -110,13 +110,46 @@ impl RemoteBuild<'_> {
             return Ok(None);
         };
         let path = self.log_path(&self.specs.plan.nodes[index]);
-        if let Some(text) = &action.log_inline
-            && sha256_hex(text) == *hash
-        {
-            write_atomic(&path, text)?;
-        } else if !self.cache.fetch_blob(hash, None, &path)? {
-            return Ok(None);
-        }
-        Ok(Some(path))
+        fetch(self.cache, action, hash, &path).map(|found| found.then_some(path))
+    }
+}
+
+fn fetch(cache: &CacheClient, action: &ActionEvent, hash: &str, path: &Path) -> Result<bool> {
+    if let Some(inline) = &action.log_inline
+        && let Ok(blob) = InlineBlob::from_hex(hash, inline)
+    {
+        write_atomic(path, blob.bytes())?;
+        return Ok(true);
+    }
+    Ok(cache.fetch_blob(hash, None, path)?)
+}
+
+pub(super) fn report_batch_log(
+    cache: &CacheClient,
+    holbuild: &Path,
+    action: &ActionEvent,
+    hash: &str,
+) {
+    let warn = |reason: &str| {
+        eprintln!(
+            "holbuild: warning: remote execution: could not fetch the build log of {}: {reason}",
+            action.theory
+        );
+    };
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        warn(&format!(
+            "the coordinator named a malformed log hash: {hash}"
+        ));
+        return;
+    }
+    let path = holbuild.join("logs/remote").join(format!("{hash}.log"));
+    match fetch(cache, action, hash, &path) {
+        Ok(true) => eprintln!("{}", crate::diagnostics::log_tail(&path)),
+        Ok(false) => warn("the remote cache doesn't hold it"),
+        Err(error) => warn(&format!("{error:#}")),
     }
 }

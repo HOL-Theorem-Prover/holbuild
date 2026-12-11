@@ -47,7 +47,7 @@ pub(crate) enum SubmitKind<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum OnUnreachable<'a> {
+pub(crate) enum OnUnreachable<'a> {
     Cancel,
     LeaveRunning,
     Reattach(&'a str),
@@ -163,13 +163,13 @@ impl Coordinator {
         &self,
         id: &str,
         summary: &mut FleetSummary,
-        reattach: Option<&str>,
+        on_unreachable: OnUnreachable<'_>,
     ) -> Result<BatchOutcome> {
         let stream = HttpClient::new();
         let cancel = stream.clone();
         let interrupt = Interrupt::install(|| cancel.cancel())?;
         let result = summary.followed(id, |summary| {
-            self.follow(id, &stream, &interrupt, summary, reattach.into())
+            self.follow(id, &stream, &interrupt, summary, on_unreachable)
         });
         if interrupt.stopped() {
             self.interrupted(id);
@@ -286,7 +286,9 @@ impl Coordinator {
                 Ok(response) => {
                     let status = response.status().as_u16();
                     let text = read_http_text(response.into_body().into_reader(), REPLY_BYTES)?;
-                    let cancelled = if self.cancel(id, REQUEST_TIME) {
+                    let cancelled = if !matches!(on_unreachable, OnUnreachable::LeaveRunning)
+                        && self.cancel(id, REQUEST_TIME)
+                    {
                         ", cancelled the batch"
                     } else {
                         ""

@@ -182,34 +182,6 @@ pub(super) fn child_failure(code: i32, log: &Path) -> (ActionFailure, String) {
     (ActionFailure::Script, message)
 }
 
-pub(super) fn log_tail(path: &Path) -> String {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    let contents = (|| {
-        let mut file = File::open(path)?;
-        let bytes = file.metadata()?.len();
-        file.seek(SeekFrom::Start(bytes.saturating_sub(65_536)))?;
-        let mut tail = Vec::new();
-        file.take(65_536).read_to_end(&mut tail)?;
-        Ok::<_, std::io::Error>(tail)
-    })();
-    let Ok(tail) = contents else {
-        return format!("child log was not created: {}", path.display());
-    };
-    let prefix = tail.strip_suffix(b"\n").unwrap_or(&tail);
-    let start = prefix
-        .iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, byte)| **byte == b'\n')
-        .nth(79)
-        .map_or(0, |(index, _)| index + 1);
-    format!(
-        "--- child log tail ---\n{}\n--- end child log tail ---\nchild log: {}",
-        String::from_utf8_lossy(&tail[start..]),
-        path.display()
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::{ActionFailure, Diagnostic, LogEvidence};

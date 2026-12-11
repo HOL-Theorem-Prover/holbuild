@@ -1,8 +1,10 @@
+mod generated;
 mod logs;
 mod options;
 mod recovery;
 mod settled;
 
+pub(crate) use generated::GENERATED_REASON;
 pub(crate) use options::{RemoteMode, RemoteOptions};
 
 use std::collections::BTreeSet;
@@ -102,7 +104,7 @@ impl RemoteBuild<'_> {
             write_record();
             return self
                 .coordinator
-                .attach(batch, summary, reattach.as_deref())
+                .attach(batch, summary, reattach.as_deref().into())
                 .map(|batch| {
                     Some(Followed {
                         batch,
