@@ -260,8 +260,15 @@ fn in_repo(path: &Path) -> Command {
     command
 }
 
+static OFFLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn configure_offline(value: bool) {
+    OFFLINE.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) fn offline() -> bool {
-    env::var_os("HOLBUILD_OFFLINE").is_some_and(|value| value == OsStr::new("1"))
+    OFFLINE.load(std::sync::atomic::Ordering::Relaxed)
+        || env::var_os("HOLBUILD_OFFLINE").is_some_and(|value| value == OsStr::new("1"))
 }
 
 pub(crate) fn require_online(operation: &str) -> Result<()> {

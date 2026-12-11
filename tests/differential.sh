@@ -10,6 +10,11 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export HOLBUILD_ROOT="$ROOT"
 export HOLBUILD_TEST_GLOBAL_CACHE="${HOLBUILD_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/holbuild}"
 unset HOLBUILD_CACHE
+# Both sides build cold: neither reads from nor publishes to a remote cache or
+# exec service configured in the machine's environment.
+for remote_var in $(compgen -e HOLBUILD_REMOTE_); do
+  unset "$remote_var"
+done
 
 # shellcheck source=lib.sh
 source "$ROOT/tests/lib.sh"
@@ -52,7 +57,7 @@ run() {
       "$bin" -j1 "$@" > "$out/stdout" 2> "$out/stderr"
     echo "exit=$?" > "$out/status"
   )
-  sed -i -E 's/finished in [0-9.]+s/finished/' "$out/stdout"
+  sed -i -E 's/finished in [0-9.]+s/finished/; s/"elapsed_ms":[0-9]+/"elapsed_ms":0/; s/elapsed=[0-9.]+s/elapsed=0s/' "$out/stdout"
   sed -i -e "s|$P|PROJECT|g" -e "s|$TMP/cache-$side|CACHE|g" "$out/stdout" "$out/stderr"
   for dir in obj dep generate; do
     if [[ -d "$P/.holbuild/$dir" ]]; then cp -R "$P/.holbuild/$dir" "$out/$dir"; fi
@@ -97,6 +102,46 @@ compare() {
   verdict "$name" "$out/base" "$out/new"
 }
 
+# Commands with no build to repeat.
+compare_cli() {
+  local name=$1
+  shift
+  local out="$TMP/out/$name"
+  run base "$BASE_BIN" "$out/base" . "$@"
+  run new "$NEW_BIN" "$out/new" . "$@"
+  verdict "$name" "$out/base" "$out/new"
+}
+
+project cli
+module src/A.sml A
+compare_cli mistyped-command-help biuld --help
+compare_cli watch-dry-run build --watch --dry-run
+compare_cli watch-repl-on-failure build --watch --repl-on-failure
+compare_cli watch-json --json build --watch
+compare_cli archive-modes export --closure --sources-only -o out.hbx
+compare_cli archive-import-usage import
+compare_cli check-selector check --fingerprint MissingTheory:theorem
+compare_cli execution-plan-usage execution-plan
+compare_cli artifact-image-usage heap
+compare_cli mistyped-cache-command cache gcc
+compare_cli cached-buildhol buildhol
+printf 'val _ = print "session ok\\n";\n' > "$P/session.sml"
+compare_cli run-script run session.sml
+
+project plan-inspection
+cat > "$P/src/PlanScript.sml" <<'SML'
+Theory Plan
+Ancestors bool
+Theorem truth_thm:
+  T
+Proof
+  ACCEPT_TAC TRUTH
+QED
+SML
+compare_cli execution-plan-proof execution-plan PlanTheory:truth_thm
+compare_cli execution-plan-name execution-plan PlanTheory:theorem:truth_thn
+
+
 project plain-sml
 module src/A.sml A
 module src/sub/B.sml B 'val y = A.x + 1'
@@ -104,6 +149,9 @@ module src/C.sml C 'open listTheory val z = B.y'
 printf 'val _ = load "bossLib";\nstructure D = struct val t = boolLib.TRUTH val c = C.z end\n' > "$P/src/D.sml"
 compare plain-sml
 compare plain-sml-targets . D sub/B.sml
+compare plain-sml-dry-run . --dry-run D
+compare plain-sml-json . --json D
+HOLBUILD_STATUS=1 COLUMNS=120 compare plain-sml-status . D
 compare plain-sml-path-from-subdir src ../src/C.sml
 
 project order
@@ -186,6 +234,27 @@ module src/A.sml A
 module src/Skip.sml Skip
 printf '[build]\nexclude = ["src/Skip.sml"]\n' > "$P/.holconfig.toml"
 compare local-config
+
+project remote-cache-local-config
+module src/A.sml A
+cat > "$P/.holconfig.toml" <<'TOML'
+[remote_cache]
+url = "http://127.0.0.1:9"
+curl_config = "not-read-offline.conf"
+[gc]
+auto = false
+cache_gb = 2
+project_builds = 5
+TOML
+compare offline-project-cache-config . --offline
+
+for side in base new; do
+  bin=$BASE_BIN
+  if [[ $side == new ]]; then bin=$NEW_BIN; fi
+  run "$side" "$bin" "$TMP/out/offline-explicit-cache/$side" . \
+    --offline --remote-cache http://127.0.0.1:9 build
+done
+verdict offline-explicit-cache "$TMP/out/offline-explicit-cache/base" "$TMP/out/offline-explicit-cache/new"
 
 project symlink
 module src/A.sml A
@@ -461,6 +530,25 @@ if exported=$(
 else
   failed=1
 fi
+# Both runs use the same source and per-side cache. Each starts without outputs.
+project theory-cache
+write_action_theorem "$P" Cached "" cached "ACCEPT_TAC TRUTH"
+compare theory-cache-publish . --skip-checkpoints
+compare theory-cache-restore . --skip-checkpoints
+compare theory-cache-disabled . --skip-checkpoints --no-cache
+compare theory-cache-force . --skip-checkpoints --force
+theory_chain theory-manifest-timeouts
+cat >> "$P/holproject.toml" <<'TOML'
+tactic_timeout = 4.0
+
+[build.root_tactic_timeouts]
+"src/LeafScript.sml" = 1.5
+
+[build.theory_tactic_timeouts]
+StemTheory = 0.6
+TOML
+compare theory-manifest-timeouts . --skip-checkpoints --no-cache
+compare theory-cli-timeout-override . --skip-checkpoints --no-cache --tactic-timeout 2
 
 project theory-static-error
 write_action_theorem "$P" Fail "" fails "unknown_tactic"
@@ -470,6 +558,17 @@ project command-word
 module src/A.sml A
 module src/check.sml check
 compare target-named-like-a-command . check
+
+# Query completion without running a build or fetching HOL.
+for side in base new; do
+  bin=$BASE_BIN
+  if [[ $side == new ]]; then bin=$NEW_BIN; fi
+  out="$TMP/out/complete/$side"
+  mkdir -p "$out"
+  (cd "$P" && "$bin" __complete build "") > "$out/stdout" 2> "$out/stderr"
+  echo "exit=$?" > "$out/status"
+done
+verdict complete "$TMP/out/complete/base" "$TMP/out/complete/new"
 
 # up to date: one project built in place step by step on each side.
 for side in base new; do
@@ -534,6 +633,50 @@ assert (outputs / "CONTEXT").read_text().strip() == action["theory"]
 PY
 }
 
+fleet_theory() {
+  local side=$1 bin=$2 release=$3 dir=$TMP/fleet-theory-$1 result=$TMP/out/fleet-theory/$1
+  mkdir -p "$result"
+  rm -rf "$P/.holbuild"
+  if ! (cd "$P" && "$ROOT/remote-exec/local-fleet" --workers 1 --keep --dir "$dir" \
+      --toolchain "$FLEET_TOOLCHAIN" --client "$bin" --coordinator "$ROOT" \
+      --worker "$ROOT" --release-fixture "$release" -- \
+      sh -c 'holbuild -j1 --max-heap 768 build --remote-exec "$LOCAL_FLEET_URL" \
+        --remote-only --skip-checkpoints LeafTheory') > "$dir.stdout" 2> "$dir.log"; then
+    cat "$dir.log" >&2
+    return 1
+  fi
+  local theory extension
+  for theory in StemTheory LeafTheory; do
+    for extension in sig sml dat; do
+      test -s "$P/.holbuild/obj/src/$theory.$extension" || return 1
+      cp "$P/.holbuild/obj/src/$theory.$extension" "$result/"
+    done
+  done
+  python3 - "$dir" "$result" <<'PY'
+import csv
+import hashlib
+from pathlib import Path
+import sys
+
+fleet, result = map(Path, sys.argv[1:])
+with (fleet / "tables" / "actions.csv").open(newline="") as stream:
+    actions = sorted(csv.DictReader(stream), key=lambda row: row["theory"])
+assert [row["theory"] for row in actions] == ["fleet-theory:LeafTheory", "fleet-theory:StemTheory"]
+rows = []
+for row in actions:
+    assert row["state"] == "done" and row["attempts"] == "1", {
+        field: row[field] for field in ("theory", "state", "attempts", "last_failure")
+    }
+    label = row["theory"]
+    key, ac_key, spec = (row[field] for field in ("input_key", "ac_key", "spec_sha256"))
+    data = (fleet / "remote" / "cas" / spec).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == spec
+    (result / f"{label}.spec").write_bytes(data)
+    rows.append(f"{label} {key} {ac_key} {spec}\n")
+(result / "action-keys").write_text("".join(rows))
+PY
+}
+
 if [[ -n "$FLEET_TOOLCHAIN" ]]; then
   FLEET_TOOLCHAIN=$(realpath "$FLEET_TOOLCHAIN")
   project fleet-parity
@@ -562,6 +705,17 @@ SML
   fi
   if fleet_run rust-exec "$BASE_BIN" "$release"; then
     verdict fleet-exec-action "$TMP/out/fleet/base" "$TMP/out/fleet/rust-exec"
+  else
+    failed=1
+  fi
+  theory_chain fleet-theory
+  if fleet_theory base "$BASE_BIN" "$ROOT" && fleet_theory new "$NEW_BIN" "$ROOT"; then
+    verdict fleet-theory "$TMP/out/fleet-theory/base" "$TMP/out/fleet-theory/new"
+  else
+    failed=1
+  fi
+  if fleet_theory rust-exec "$BASE_BIN" "$release"; then
+    verdict fleet-theory-exec-action "$TMP/out/fleet-theory/base" "$TMP/out/fleet-theory/rust-exec"
   else
     failed=1
   fi

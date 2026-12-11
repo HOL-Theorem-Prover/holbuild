@@ -1,21 +1,27 @@
-use std::collections::BTreeSet;
-use std::fmt::Write as _;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context as _, Result, bail};
 use holbuild_core::{
     ActionSpec, BatchAction, ReleaseVersion, SpecDirective, SpecFile, SpecFileRole, SpecIdentity,
-    SpecOption, SpecToolchain, file_sha256, sha256_hex,
+    SpecOption, SpecTheory, SpecToolchain, file_sha256, sha256_hex,
 };
 
 use super::Options;
 use crate::project::GitDependency;
+use crate::sources::Kind;
+use crate::theory_specs::{SpecDependencies, check_remote, label, source_path, take_file};
+
+use super::selection::{Context, Library, Selection};
 use crate::toolchain::Toolchain;
 
 pub(super) struct RunSpec {
     pub(super) action: BatchAction,
     pub(super) text: String,
+    pub(super) context: String,
+    pub(super) files: BTreeMap<String, PathBuf>,
+    pub(super) theories: Vec<SpecTheory>,
 }
 
 pub(super) struct Input {
@@ -26,11 +32,10 @@ pub(super) struct Input {
 pub(super) struct RunInputs {
     pub(super) script: Input,
     pub(super) support: Vec<Input>,
-    loads: Vec<String>,
 }
 
 impl RunInputs {
-    pub(super) fn read(options: &Options, sigobj: &Path) -> Result<Self> {
+    pub(super) fn read(options: &Options) -> Result<Self> {
         let script = absolute_file("script", &options.script)?;
         let dir = script.parent().expect("an absolute file has a parent");
         let mut support = Vec::new();
@@ -54,21 +59,9 @@ impl RunInputs {
         {
             bail!("run-action: a --support file is given twice");
         }
-        let loads = options
-            .loads
-            .iter()
-            .map(|name| {
-                if name.contains(['/', ':']) || !sigobj.join(format!("{name}.uo")).exists() {
-                    bail!("run-action: {name} is not a library of the project");
-                }
-                token("library", name)?;
-                Ok(name.clone())
-            })
-            .collect::<Result<_>>()?;
         Ok(Self {
             script: Input::read(&script, String::new())?,
             support,
-            loads,
         })
     }
 
@@ -77,76 +70,37 @@ impl RunInputs {
         tc: &Toolchain,
         hol: &GitDependency,
         options: &Options,
+        selection: &Selection,
+        dependencies: &SpecDependencies<'_>,
     ) -> Result<Vec<RunSpec>> {
-        let contexts = contexts(&tc.holdir.join("sigobj"), &options.targets)?;
-        let runtime = crate::runtime::action_identity()?;
-        contexts
-            .into_iter()
-            .map(|theory| {
-                let name = format!("HOL:{theory}");
-                let text = self.key_text(&tc.action_key, &name, &options.outputs)?;
-                let run_key = sha256_hex(&text);
-                let spec = ActionSpec {
-                    version: ReleaseVersion::CURRENT,
-                    runtime: runtime.clone(),
-                    toolchain: SpecToolchain {
-                        git: hol.git.clone(),
-                        rev: hol.rev.clone(),
-                        kernel: "stdknl".to_owned(),
-                    },
-                    identity: SpecIdentity::Run {
-                        run_key: run_key.clone(),
-                    },
-                    directives: self.directives(&name, &options.outputs, options.timeout),
-                    key_text: text,
-                };
-                let text = spec.to_string();
-                let action = BatchAction::new(run_key, sha256_hex(&text), name);
-                Ok(RunSpec { action, text })
-            })
-            .collect()
-    }
-
-    fn key_text(&self, toolchain: &str, name: &str, outputs: &[String]) -> Result<String> {
-        let mut text = format!(
-            "holbuild-run-v1\ntoolchain={toolchain}\ncontext={name}\nscript={}\n",
-            self.script.file.sha256
-        );
-        for input in &self.support {
-            writeln!(text, "support={}@{}", input.file.path, input.file.sha256)?;
+        RunRequest {
+            inputs: self,
+            options,
+            dependencies,
+            libraries: &selection.libraries,
+            toolchain: &tc.action_key,
+            runtime: crate::runtime::action_identity()?,
+            hol,
         }
-        for lib in &self.loads {
-            writeln!(text, "load={lib}")?;
-        }
-        for name in outputs {
-            writeln!(text, "output={name}")?;
-        }
-        Ok(text)
+        .specs(&selection.contexts)
     }
 
     fn directives(
         &self,
-        name: &str,
         outputs: &[String],
+        loads: Vec<String>,
         timeout: Option<u64>,
     ) -> Vec<SpecDirective> {
-        let mut lines = vec![
-            SpecDirective::HolContext(name.to_owned()),
-            SpecDirective::Script {
-                sha256: self.script.file.sha256.clone(),
-                size: self.script.file.size,
-            },
-        ];
+        let mut lines = vec![SpecDirective::Script {
+            sha256: self.script.file.sha256.clone(),
+            size: self.script.file.size,
+        }];
         lines.extend(
             self.support
                 .iter()
                 .map(|input| SpecDirective::File(SpecFileRole::Support, input.file.clone())),
         );
-        lines.extend(
-            self.loads
-                .iter()
-                .map(|load| SpecDirective::RunLoad(format!("HOLLIB:{load}"))),
-        );
+        lines.extend(loads.into_iter().map(SpecDirective::RunLoad));
         lines.extend(outputs.iter().cloned().map(SpecDirective::RunOutput));
         if let Some(timeout) = timeout {
             lines.push(SpecDirective::Option(SpecOption::RunTimeout(timeout)));
@@ -157,6 +111,231 @@ impl RunInputs {
     pub(super) fn files(&self) -> impl Iterator<Item = &Input> {
         std::iter::once(&self.script).chain(&self.support)
     }
+}
+
+struct RunRequest<'a> {
+    inputs: &'a RunInputs,
+    options: &'a Options,
+    dependencies: &'a SpecDependencies<'a>,
+    libraries: &'a [Library],
+    toolchain: &'a str,
+    runtime: String,
+    hol: &'a GitDependency,
+}
+
+impl RunRequest<'_> {
+    fn specs(&self, contexts: &[Context]) -> Result<Vec<RunSpec>> {
+        let mut seen = BTreeSet::new();
+        let closure = self
+            .libraries
+            .iter()
+            .flat_map(|library| match library {
+                Library::Hol(_) => Vec::new(),
+                Library::Project(index) => {
+                    let plan = self.dependencies.plan;
+                    let mut deps = plan.dependency_order(&plan.nodes[*index]);
+                    deps.push(*index);
+                    deps
+                }
+            })
+            .filter(|index| seen.insert(*index))
+            .collect::<Vec<_>>();
+        contexts
+            .iter()
+            .map(|context| self.spec(context, &closure))
+            .collect()
+    }
+
+    fn spec(&self, context: &Context, closure: &[usize]) -> Result<RunSpec> {
+        let plan = self.dependencies.plan;
+        let name = context.label(plan);
+        token("name", &name)?;
+        let mut files = BTreeMap::new();
+        let staged = self.context(context, &name, closure, &mut files)?;
+        let text = self.key_text(&staged);
+        let run_key = sha256_hex(&text);
+        let mut directives = staged.directives;
+        directives.extend(
+            self.inputs.directives(
+                &self.options.outputs,
+                self.libraries
+                    .iter()
+                    .map(|load| match load {
+                        Library::Hol(lib) => format!("HOLLIB:{lib}"),
+                        Library::Project(index) => label(plan.nodes[*index].source),
+                    })
+                    .collect(),
+                self.options.timeout,
+            ),
+        );
+        let text = ActionSpec {
+            version: ReleaseVersion::CURRENT,
+            runtime: self.runtime.clone(),
+            toolchain: SpecToolchain {
+                git: self.hol.git.clone(),
+                rev: self.hol.rev.clone(),
+                kernel: "stdknl".to_owned(),
+            },
+            identity: SpecIdentity::Run {
+                run_key: run_key.clone(),
+            },
+            directives,
+            key_text: text,
+        }
+        .to_string();
+        let action = BatchAction::new(run_key, sha256_hex(&text), name);
+        Ok(RunSpec {
+            action,
+            text,
+            context: staged.key,
+            files,
+            theories: staged.theories,
+        })
+    }
+
+    fn key_text(&self, content: &ContextContent) -> String {
+        let mut lines = vec![
+            "holbuild-run-v1".to_owned(),
+            format!("toolchain={}", self.toolchain),
+            format!("context={}", content.key),
+        ];
+        if content.has_extra_inputs {
+            lines.push("context-input-layout=package-v1".to_owned());
+        }
+        lines.push(format!("script={}", self.inputs.script.file.sha256));
+        lines.extend(
+            self.inputs
+                .support
+                .iter()
+                .map(|input| format!("support={}@{}", input.file.path, input.file.sha256)),
+        );
+        lines.extend(self.libraries.iter().map(|library| match library {
+            Library::Hol(name) => format!("load={name}"),
+            Library::Project(index) => {
+                let source = self.dependencies.plan.nodes[*index].source;
+                if source.package.name == "hol" {
+                    format!("load={}", source.logical)
+                } else {
+                    format!("load={}@{}", label(source), self.dependencies.keys[*index])
+                }
+            }
+        }));
+        lines.extend(
+            self.options
+                .outputs
+                .iter()
+                .map(|name| format!("output={name}")),
+        );
+        crate::kv::render(&lines)
+    }
+
+    fn context(
+        &self,
+        context: &Context,
+        name: &str,
+        closure: &[usize],
+        files: &mut BTreeMap<String, PathBuf>,
+    ) -> Result<ContextContent> {
+        let Context::Project(index) = context else {
+            let mut directives = vec![SpecDirective::HolContext(name.to_owned())];
+            directives.extend(self.dependencies.dependencies(closure, files)?.directives());
+            let theories = self.theory_scripts(closure.iter().copied(), &mut directives, files)?;
+            return Ok(ContextContent {
+                key: name.to_owned(),
+                has_extra_inputs: false,
+                directives,
+                theories,
+            });
+        };
+        let node = &self.dependencies.plan.nodes[*index];
+        check_remote(node).map_err(|error| {
+            anyhow::anyhow!(
+                "{}",
+                error.to_string().replacen("action-spec:", "run-action:", 1)
+            )
+        })?;
+        let deps = self.dependencies.plan.dependency_order(node);
+        let extras = closure
+            .iter()
+            .copied()
+            .filter(|candidate| candidate != index && !deps.contains(candidate))
+            .collect::<Vec<_>>();
+        let mut lines = self.dependencies.dependencies(&deps, files)?;
+        lines.append(self.dependencies.dependencies(&extras, files)?);
+        lines.order(node.source);
+        let descriptor = self.dependencies.theory_dep(*index)?;
+        let key = format!("{name}@{}", descriptor.key);
+        let mut directives = vec![SpecDirective::TheoryContext(descriptor)];
+        directives.extend(lines.directives());
+        directives.extend(self.dependencies.loads(node, false)?);
+        let theories = self.theory_scripts(
+            std::iter::once(*index).chain(deps).chain(extras),
+            &mut directives,
+            files,
+        )?;
+        let mut seen = BTreeMap::new();
+        for input in &node.extra_inputs {
+            let path = format!(
+                ".holbuild/action-src/{}/{}",
+                node.source.package.name, input.target
+            );
+            let file = take_file(&input.path, &path, files)?;
+            if file.sha256 != input.sha256 {
+                bail!(
+                    "extra input changed since the build was planned: {}",
+                    input.path.display()
+                );
+            }
+            if let Some(previous) = seen.insert(file.path.clone(), file.sha256.clone()) {
+                if previous != file.sha256 {
+                    bail!("run-action: conflicting extra inputs for {name}");
+                }
+            } else {
+                directives.push(SpecDirective::File(SpecFileRole::Input, file));
+            }
+        }
+        let has_extra_inputs = node.extra_lines.iter().any(|line| {
+            line.starts_with("extra_dep_decl=") || line.starts_with("source_extra_dep_decl=")
+        });
+        Ok(ContextContent {
+            key,
+            has_extra_inputs,
+            directives,
+            theories,
+        })
+    }
+
+    fn theory_scripts(
+        &self,
+        indices: impl IntoIterator<Item = usize>,
+        directives: &mut Vec<SpecDirective>,
+        files: &mut BTreeMap<String, PathBuf>,
+    ) -> Result<Vec<SpecTheory>> {
+        let plan = self.dependencies.plan;
+        let mut theories = Vec::new();
+        for index in indices {
+            let node = &plan.nodes[index];
+            if node.source.kind == Kind::TheoryScript {
+                let file = take_file(&node.source.path, &source_path(node.source), files)?;
+                if file.sha256 != node.source_hash() {
+                    bail!(
+                        "theory script changed since the build was planned: {}",
+                        node.source.path.display()
+                    );
+                }
+                directives.push(SpecDirective::File(SpecFileRole::Script, file));
+                theories.push(self.dependencies.theory_dep(index)?);
+            }
+        }
+        Ok(theories)
+    }
+}
+
+struct ContextContent {
+    key: String,
+    has_extra_inputs: bool,
+    directives: Vec<SpecDirective>,
+    theories: Vec<SpecTheory>,
 }
 
 impl Input {
@@ -170,51 +349,6 @@ impl Input {
             },
         })
     }
-}
-
-fn contexts(sigobj: &Path, targets: &[String]) -> Result<Vec<String>> {
-    let mut contexts = Vec::new();
-    for target in targets {
-        token("name", target)?;
-        if target == "hol:*" {
-            let mut theories = fs::read_dir(sigobj)?
-                .filter_map(|entry| {
-                    entry
-                        .ok()
-                        .and_then(|entry| entry.file_name().into_string().ok())
-                })
-                .filter_map(|name| {
-                    name.strip_suffix(".uo")
-                        .filter(|name| theory_name(name))
-                        .map(str::to_owned)
-                })
-                .collect::<Vec<_>>();
-            theories.sort_unstable();
-            contexts.extend(theories);
-        } else if let Some(theory) = target.strip_prefix("hol:") {
-            let logical = if theory_name(theory) {
-                theory.to_owned()
-            } else {
-                format!("{theory}Theory")
-            };
-            if theory.is_empty()
-                || theory.contains(['/', ':', '\\'])
-                || !sigobj.join(format!("{logical}.uo")).exists()
-            {
-                bail!("run-action: {target} is not a theory of the project");
-            }
-            contexts.push(logical);
-        } else {
-            bail!("run-action: {target} is not a theory of the project");
-        }
-    }
-    let mut seen = BTreeSet::new();
-    contexts.retain(|name| seen.insert(name.clone()));
-    Ok(contexts)
-}
-
-fn theory_name(name: &str) -> bool {
-    name.len() > "Theory".len() && name.ends_with("Theory")
 }
 
 fn token(kind: &str, text: &str) -> Result<()> {

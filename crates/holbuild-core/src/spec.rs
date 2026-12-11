@@ -39,12 +39,6 @@ pub use result::{
 
 use crate::hash::sha256_hex;
 
-/// The Bazel action-cache address for a holbuild input key.
-#[must_use]
-pub fn remote_action_key(key: &str) -> String {
-    sha256_hex(format!("holbuild-remote-ac-v1\n{key}\n"))
-}
-
 /// How holbuild may reuse an action's result, from the project's `[actions]`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ActionPolicy {

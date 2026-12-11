@@ -39,8 +39,20 @@ pub fn prefix_sha256s(data: &[u8], offsets: impl IntoIterator<Item = usize>) -> 
 ///
 /// When the file can't be opened or read.
 pub fn file_sha256(path: &Path) -> io::Result<String> {
+    file_digest(path, Sha256::new())
+}
+
+/// The file's SHA-1, in lowercase hex, for legacy HOL theory exports.
+///
+/// # Errors
+///
+/// When the file can't be opened or read.
+pub fn file_sha1(path: &Path) -> io::Result<String> {
+    file_digest(path, Sha1::new())
+}
+
+fn file_digest(path: &Path, mut hasher: impl Digest) -> io::Result<String> {
     let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
     let mut buffer = vec![0; 1 << 16];
     loop {
         let read = file.read(&mut buffer)?;

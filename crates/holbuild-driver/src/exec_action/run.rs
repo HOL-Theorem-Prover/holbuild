@@ -6,18 +6,18 @@ use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use holbuild_core::{
-    ActionFailure, ActionResult, ChildOutput, ChildSpec, ResultStatus, SETUP_FAILED, SpecFile,
-    file_sha256,
+    ActionFailure, ActionResult, ChildOutput, ChildSpec, ResultStatus, SETUP_FAILED, file_sha256,
 };
 
 use crate::remote::{CacheBlob, CacheClient, CacheRead, RemoteAction};
 
 use super::child::Observation;
 use super::diagnostics::{Diagnostic, child_failure, log_tail, oom_kills};
-use super::spec::{RunPlan, SCRIPT_NAME};
-use super::{Failure, Options, RUN_LOG, fail, missing};
+use super::inputs::WorkerFiles;
+use super::spec::{RunContext, RunPlan, SCRIPT_NAME};
+use super::{Failure, Options, RUN_LOG, fail};
 
 pub(super) struct RunStage {
     root: PathBuf,
@@ -52,14 +52,27 @@ impl RunStage {
         holdir: &Path,
         options: &Options,
         cache: &CacheClient,
-        inline: &BTreeMap<String, &Path>,
+        inline: BTreeMap<String, &Path>,
         result: &mut ActionResult,
     ) -> Result<()> {
+        let files = WorkerFiles::with_inline(&self.root, cache, inline);
         for file in std::iter::once(&plan.script).chain(plan.support.iter().copied()) {
-            self.stage_file(file, cache, inline)?;
+            files.install_file(file, &self.src.join(&file.path))?;
         }
+        for file in &plan.staged {
+            files.install_file(file, &self.root.join(&file.path))?;
+        }
+        files.library_inputs(&plan.files)?;
+        let theory_cache = crate::theory_cache::TheoryCache::new(&options.cache_root, Some(cache));
+        files.restore_dependencies(&theory_cache, &plan.dependencies, &plan.files)?;
+        let directories = files.load_directories(&plan.dependencies, &plan.files);
+        let loads = plan
+            .loads
+            .iter()
+            .map(|name| files.run_load(name, &plan.files))
+            .collect::<Result<Vec<_>>>()?;
         let prelude = self.root.join(".holbuild/run-prelude.sml");
-        fs::write(&prelude, prelude_text(&plan.loads))?;
+        fs::write(&prelude, prelude_text(&directories, &loads))?;
         let log = self.root.join(RUN_LOG);
         let child = self.child(plan, holdir, options.max_heap, &log, &prelude);
         let oom_before = oom_kills();
@@ -87,7 +100,7 @@ impl RunStage {
                 kind,
                 message,
                 memory_cause,
-            } = Diagnostic::from_failure(default, message, &log, oom_before);
+            } = Diagnostic::from_failure(default, message, &log, oom_before, true);
             return Err(Failure {
                 kind,
                 message: format!("{message}\n{}", log_tail(&log)),
@@ -95,25 +108,6 @@ impl RunStage {
                 missing: None,
             }
             .into());
-        }
-        Ok(())
-    }
-
-    fn stage_file(
-        &self,
-        file: &SpecFile,
-        cache: &CacheClient,
-        inline: &BTreeMap<String, &Path>,
-    ) -> Result<()> {
-        let dest = self.src.join(&file.path);
-        if let Some(path) = inline.get(&file.sha256) {
-            if fs::metadata(path)?.len() != file.size {
-                bail!("inline blob {} has the wrong size", file.sha256);
-            }
-            fs::create_dir_all(dest.parent().expect("a staged file has a parent"))?;
-            fs::copy(path, &dest)?;
-        } else if !cache.fetch_blob(&file.sha256, Some(file.size), &dest)? {
-            return Err(missing(file.sha256.clone()));
         }
         Ok(())
     }
@@ -138,7 +132,12 @@ impl RunStage {
             prelude.as_os_str().to_owned(),
             SCRIPT_NAME.into(),
         ]);
-        let source = theory_script(holdir, plan.theory);
+        let source = match plan.theory {
+            RunContext::Hol(context) => theory_script(holdir, context.trim_start_matches("HOL:")),
+            RunContext::Project(_) => plan
+                .context_source
+                .map_or_else(PathBuf::new, |source| self.root.join(&source.path)),
+        };
         let mut child_env: Vec<_> = env::vars_os()
             .filter(|(name, _)| {
                 let name = name.to_string_lossy();
@@ -251,13 +250,25 @@ fn theory_script(holdir: &Path, theory: &str) -> PathBuf {
         .unwrap_or_default()
 }
 
-fn prelude_text(loads: &[&str]) -> String {
+fn prelude_text(directories: &[PathBuf], loads: &[String]) -> String {
     let root = crate::runtime::root();
     let mut prelude = String::new();
     for file in crate::runtime::SESSION_FILES {
         let file = root.join(file);
         writeln!(prelude, "use {};", sml_string(file.as_os_str()))
             .expect("writes to String succeed");
+    }
+    if !directories.is_empty() {
+        let paths = directories
+            .iter()
+            .map(|path| sml_string(path.as_os_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            prelude,
+            "val _ = Meta.loadPath := [{paths}] @ !Meta.loadPath;"
+        )
+        .expect("writes to String succeed");
     }
     for name in loads {
         writeln!(

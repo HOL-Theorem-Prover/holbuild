@@ -74,6 +74,22 @@ impl LogEvidence {
     }
 }
 
+fn below_disk_floor(path: &Path) -> bool {
+    let (bytes, inodes) = env::var("HOLBUILD_TEST_DISK_FLOOR")
+        .ok()
+        .and_then(|floor| {
+            let mut fields = floor.split_ascii_whitespace();
+            let bytes = fields.next()?.parse::<u64>().ok()?;
+            let inodes = fields.next()?.parse::<u64>().ok()?;
+            fields.next().is_none().then_some((bytes, inodes))
+        })
+        .unwrap_or((4 << 30, 1024));
+    rustix::fs::statvfs(path).is_ok_and(|stat| {
+        stat.f_bavail.saturating_mul(stat.f_frsize) < bytes
+            || (stat.f_files != 0 && stat.f_favail < inodes)
+    })
+}
+
 fn contains(text: &[u8], needle: &[u8]) -> bool {
     text.windows(needle.len()).any(|part| part == needle)
 }
@@ -90,14 +106,17 @@ impl Diagnostic {
         message: String,
         log: &Path,
         before: Option<u64>,
+        child_failed: bool,
     ) -> Self {
-        Self::classify(
-            default,
-            message,
-            LogEvidence::read(log).unwrap_or_default(),
-            before,
-            oom_kills(),
-        )
+        let mut evidence = LogEvidence::read(log).unwrap_or_default();
+        if child_failed {
+            let stage = log.parent().expect("an action log has a parent");
+            evidence.out_of_space |= below_disk_floor(stage);
+        } else {
+            evidence.out_of_space |= contains(message.as_bytes(), NO_SPACE);
+        }
+        let after = child_failed.then(oom_kills).flatten();
+        Self::classify(default, message, evidence, before, after)
     }
 
     fn classify(

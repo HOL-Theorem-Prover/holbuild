@@ -1,0 +1,747 @@
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tempfile::NamedTempFile;
+use ureq::http::header::{ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH};
+use ureq::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
+use ureq::{AsSendBody, Body};
+
+use crate::cache_breaker::CacheBreaker;
+use crate::cache_wire::{check_digest, remote_action_key};
+use crate::{CacheDiscovery, CacheNode, CacheRing, CurlConfig, HttpClient, HttpTimeout};
+use crate::{RemoteAction, file_sha256, read_http_text};
+
+const STALL: Duration = Duration::from_secs(30);
+const TOTAL: Duration = Duration::from_mins(30);
+const LARGE_BLOB: u64 = 64 * 1024 * 1024;
+const ACTION_LIMIT: u64 = 64 * 1024 * 1024;
+static PROBE_SLOTS: AtomicUsize = AtomicUsize::new(16);
+
+/// Shared blocking transport for a Bazel HTTP cache ring.
+pub struct CacheClient {
+    http: HttpClient,
+    ring: CacheRing,
+    discovery: Option<CacheDiscovery>,
+    config: Option<CurlConfig>,
+    breaker: Mutex<CacheBreaker>,
+    trace: bool,
+}
+
+/// How far to walk the ring and whether to bypass stale proxies.
+#[derive(Clone, Copy, Default)]
+pub struct CacheRead {
+    pub required: bool,
+    pub revalidate: bool,
+}
+
+struct Object<'a> {
+    kind: &'static str,
+    digest: &'a str,
+    stall: Duration,
+}
+
+impl<'a> Object<'a> {
+    fn action(digest: &'a str) -> Self {
+        Self {
+            kind: "ac",
+            digest,
+            stall: STALL,
+        }
+    }
+
+    fn blob(digest: &'a str, size: Option<u64>) -> Self {
+        let stall = if size.is_some_and(|size| size >= LARGE_BLOB) {
+            Duration::from_mins(2)
+        } else {
+            STALL
+        };
+        Self {
+            kind: "cas",
+            digest,
+            stall,
+        }
+    }
+
+    fn url(&self, node: &CacheNode) -> String {
+        format!("{}/{}/{}", node.identity(), self.kind, self.digest)
+    }
+}
+
+impl CacheClient {
+    #[must_use]
+    pub fn new(
+        ring: CacheRing,
+        config: Option<CurlConfig>,
+        discovery: Option<CacheDiscovery>,
+    ) -> Self {
+        let trace = std::env::var("HOLBUILD_CACHE_TRACE").is_ok_and(|value| value != "0");
+        Self {
+            http: HttpClient::new(),
+            ring,
+            discovery,
+            config,
+            breaker: Mutex::default(),
+            trace,
+        }
+    }
+
+    /// # Errors
+    /// HTTP errors, malformed action envelopes, and required cache reads interrupted by outages.
+    pub fn get_action(
+        &self,
+        key: &str,
+        policy: CacheRead,
+        accept: impl Fn(&RemoteAction) -> bool,
+    ) -> io::Result<Option<RemoteAction>> {
+        let digest = remote_action_key(key);
+        let object = Object::action(&digest);
+        let mut rejected = false;
+        let mut read = |policy| {
+            self.read(
+                &object,
+                &Method::GET,
+                policy,
+                || None,
+                |response| {
+                    let body = response.into_body().into_reader();
+                    let record = RemoteAction::parse(&read_http_text(body, ACTION_LIMIT)?)?;
+                    let usable = accept(&record);
+                    rejected |= !usable;
+                    Ok(usable.then_some(record))
+                },
+            )
+        };
+        let result = read(policy)?;
+        if result.is_none() && rejected && !policy.revalidate {
+            return self.get_action(
+                key,
+                CacheRead {
+                    revalidate: true,
+                    ..policy
+                },
+                accept,
+            );
+        }
+        Ok(result)
+    }
+
+    /// # Errors
+    /// Returns HTTP and integrity errors. A missing blob leaves `dst` untouched.
+    pub fn fetch_blob(&self, digest: &str, size: Option<u64>, dst: &Path) -> io::Result<bool> {
+        check_digest(digest)?;
+        let object = Object::blob(digest, size);
+        let policy = CacheRead {
+            required: true,
+            revalidate: false,
+        };
+        let downloaded = self.read(
+            &object,
+            &Method::GET,
+            policy,
+            || None,
+            |response| {
+                let compressed = response
+                    .headers()
+                    .get(CONTENT_ENCODING)
+                    .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"zstd"));
+                let body = response.into_body().into_reader();
+                let dir = dst
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                fs::create_dir_all(dir)?;
+                let mut file = NamedTempFile::new_in(dir)?;
+                let written = if compressed {
+                    decode(
+                        zstd::stream::read::Decoder::new(body)?,
+                        size,
+                        file.as_file_mut(),
+                    )?
+                } else {
+                    decode(body, size, file.as_file_mut())?
+                };
+                if size.is_some_and(|size| written != size) {
+                    return Err(io::Error::other(format!(
+                        "downloaded blob size mismatch: {digest}"
+                    )));
+                }
+                if file_sha256(file.path())? != digest {
+                    return Err(io::Error::other(format!(
+                        "downloaded blob SHA256 mismatch: {digest}"
+                    )));
+                }
+                Ok(Some(file))
+            },
+        )?;
+        let Some(file) = downloaded else {
+            return Ok(false);
+        };
+        file.persist(dst)?;
+        Ok(true)
+    }
+
+    /// Checks that every blob named by an action is available.
+    ///
+    /// # Errors
+    /// Returns transport or metadata errors when the read policy requires it.
+    pub fn has_blobs(&self, action: &RemoteAction, policy: CacheRead) -> io::Result<bool> {
+        for blob in &action.blobs {
+            if !self.head_blob(blob.digest(), policy)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// # Errors
+    /// HTTP errors or an invalid digest.
+    pub fn head_blob(&self, digest: &str, policy: CacheRead) -> io::Result<bool> {
+        check_digest(digest)?;
+        Ok(self
+            .read(
+                &Object::blob(digest, None),
+                &Method::HEAD,
+                policy,
+                || Some(()),
+                |_| Ok(Some(())),
+            )?
+            .is_some())
+    }
+
+    /// # Errors
+    /// HTTP errors, I/O errors or a source with a different digest.
+    pub fn put_blob(&self, digest: &str, src: &Path) -> io::Result<bool> {
+        check_digest(digest)?;
+        let actual = file_sha256(src)?;
+        if actual != digest {
+            return Err(io::Error::other(format!(
+                "blob SHA256 mismatch: expected {digest} got {actual}"
+            )));
+        }
+        let mut compressed = NamedTempFile::new()?;
+        let size = encode_frames(File::open(src)?, compressed.as_file_mut())?;
+        let mut headers = HeaderMap::new();
+        add_header(&mut headers, CONTENT_ENCODING, "zstd")?;
+        add_header(&mut headers, "x-digest-sizebytes", &size.to_string())?;
+        add_header(
+            &mut headers,
+            CONTENT_LENGTH,
+            &compressed.as_file().metadata()?.len().to_string(),
+        )?;
+        self.put(&Object::blob(digest, None), &headers, || {
+            File::open(compressed.path())
+        })
+    }
+
+    /// Writes a remote envelope. The caller decides which existing records may be replaced.
+    ///
+    /// # Errors
+    /// HTTP or transport errors.
+    pub fn put_action(&self, key: &str, action: &RemoteAction) -> io::Result<bool> {
+        let text = action.render();
+        self.put(
+            &Object::action(&remote_action_key(key)),
+            &HeaderMap::new(),
+            || Ok(text.as_bytes()),
+        )
+    }
+
+    fn nodes(&self) -> Vec<CacheNode> {
+        self.discovery.as_ref().map_or_else(
+            || self.ring.permanent().to_vec(),
+            |discovery| discovery.nodes(&self.http, &self.ring, self.config.is_some()),
+        )
+    }
+
+    fn read<T>(
+        &self,
+        object: &Object<'_>,
+        method: &Method,
+        policy: CacheRead,
+        complete_probe: impl Fn() -> Option<T>,
+        mut use_response: impl FnMut(Response<Body>) -> io::Result<Option<T>>,
+    ) -> io::Result<Option<T>> {
+        let Some(ticket) = self
+            .breaker
+            .lock()
+            .expect("cache breaker")
+            .admit(Instant::now())
+        else {
+            if policy.required
+                && let Some(node) = self.ring.permanent().first()
+            {
+                let url = object.url(node);
+                return Err(io::Error::other(format!(
+                    "the remote cache is disabled after repeated failures; not sent: {method} {url}"
+                )));
+            }
+            return Ok(None);
+        };
+        let nodes = self.nodes();
+        let routes = self.ring.ranked(&nodes, object.digest);
+        let ask =
+            |node: &CacheNode| self.request(object, node, method, read_headers(object, policy), ());
+        let outcome = read_routes(
+            &routes,
+            policy.required,
+            complete_probe,
+            |node| match ask(node) {
+                Ok(response) if response.status() == StatusCode::OK => use_response(response)
+                    .map_or_else(
+                        |error| body_failure(object, node, method, error),
+                        |result| {
+                            if result.is_none() && self.trace {
+                                eprintln!(
+                                    "holbuild: remote cache {method} {}: entry passed over",
+                                    object.url(node)
+                                );
+                            }
+                            result.map_or(Attempt::Rejected, Attempt::Hit)
+                        },
+                    ),
+                other => from_response(object, node, method, other),
+            },
+            |node| {
+                let response = self.request(
+                    object,
+                    node,
+                    &Method::HEAD,
+                    read_headers(object, policy),
+                    (),
+                );
+                if response
+                    .as_ref()
+                    .is_ok_and(|reply| reply.status() == StatusCode::OK)
+                {
+                    Attempt::Hit(())
+                } else {
+                    from_response(object, node, &Method::HEAD, response)
+                }
+            },
+        );
+        self.breaker.lock().expect("cache breaker").record(
+            ticket,
+            outcome.transport_error(),
+            Instant::now(),
+        );
+        outcome.value()
+    }
+
+    fn put<B: AsSendBody>(
+        &self,
+        object: &Object<'_>,
+        headers: &HeaderMap,
+        body: impl Fn() -> io::Result<B>,
+    ) -> io::Result<bool> {
+        let Some(ticket) = self
+            .breaker
+            .lock()
+            .expect("cache breaker")
+            .admit(Instant::now())
+        else {
+            return Ok(false);
+        };
+        let nodes = self.nodes();
+        let routes = self.ring.ranked(&nodes, object.digest);
+        let outcome = write_routes(&routes, |node| {
+            let body = match body() {
+                Ok(body) => body,
+                Err(error) => return Attempt::Invalid(error),
+            };
+            match self.request(object, node, &Method::PUT, headers.clone(), body) {
+                Ok(response) if matches!(response.status().as_u16(), 200 | 201 | 204) => {
+                    let mut reader = response.into_body().into_reader().take(16384);
+                    let _ = io::copy(&mut reader, &mut io::sink());
+                    Attempt::Hit(())
+                }
+                other => from_response(object, node, &Method::PUT, other),
+            }
+        });
+        self.breaker.lock().expect("cache breaker").record(
+            ticket,
+            outcome.transport_error(),
+            Instant::now(),
+        );
+        Ok(outcome.value()?.is_some())
+    }
+
+    fn request(
+        &self,
+        object: &Object<'_>,
+        node: &CacheNode,
+        method: &Method,
+        mut headers: HeaderMap,
+        body: impl AsSendBody,
+    ) -> io::Result<Response<Body>> {
+        let url = object.url(node);
+        self.config
+            .as_ref()
+            .unwrap_or(&CurlConfig::default())
+            .apply(&mut headers, node.userinfo())?;
+        let upload_bytes = content_length(&headers);
+        let mut request = Request::builder()
+            .method(method.clone())
+            .uri(&url)
+            .body(body)
+            .map_err(io::Error::other)?;
+        *request.headers_mut() = headers;
+        let start = Instant::now();
+        let result = self
+            .http
+            .send(
+                request,
+                HttpTimeout {
+                    total: Some(TOTAL),
+                    stall: Some(object.stall),
+                },
+            )
+            .map_err(io::Error::other);
+        if self.trace {
+            let outcome = match &result {
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let bytes = match *method {
+                        Method::HEAD => 0,
+                        Method::PUT => upload_bytes,
+                        _ => content_length(response.headers()),
+                    };
+                    format!("{status} bytes={bytes}")
+                }
+                Err(error) => format!("failed: {error}"),
+            };
+            eprintln!(
+                "holbuild: remote cache {method} {url} wall={}ms {outcome}",
+                start.elapsed().as_millis()
+            );
+        }
+        result
+    }
+}
+
+fn content_length(headers: &HeaderMap) -> u64 {
+    headers
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_default()
+}
+
+enum Attempt<T> {
+    Hit(T),
+    Miss,
+    Rejected,
+    Transport(String),
+    Transient(io::Error),
+    Invalid(io::Error),
+}
+
+impl<T> Attempt<T> {
+    fn transport_error(&self) -> Option<&str> {
+        if let Self::Transport(message) = self {
+            Some(message)
+        } else {
+            None
+        }
+    }
+
+    fn transient_http(&self) -> bool {
+        matches!(self, Self::Transient(_))
+    }
+
+    fn value(self) -> io::Result<Option<T>> {
+        match self {
+            Self::Hit(result) => Ok(Some(result)),
+            Self::Miss | Self::Rejected => Ok(None),
+            Self::Transport(message) => Err(io::Error::other(message)),
+            Self::Transient(error) | Self::Invalid(error) => Err(error),
+        }
+    }
+}
+
+fn read_routes<T>(
+    nodes: &[&CacheNode],
+    required: bool,
+    complete_probe: impl Fn() -> Option<T>,
+    mut ask: impl FnMut(&CacheNode) -> Attempt<T>,
+    probe: impl Fn(&CacheNode) -> Attempt<()> + Sync,
+) -> Attempt<T> {
+    let mut misses = 0;
+    let mut rejected = false;
+    let mut failure = None;
+    let mut probes = Vec::new().into_iter();
+    for (index, node) in nodes.iter().enumerate() {
+        let mut answer = match probes.next() {
+            Some(Attempt::Hit(())) => complete_probe().map_or_else(|| ask(node), Attempt::Hit),
+            None => ask(node),
+            Some(Attempt::Miss) => Attempt::Miss,
+            Some(Attempt::Transport(message)) => Attempt::Transport(message),
+            Some(Attempt::Transient(error)) => Attempt::Transient(error),
+            Some(Attempt::Invalid(error)) => Attempt::Invalid(error),
+            Some(Attempt::Rejected) => unreachable!(),
+        };
+        if nodes.len() == 1 && answer.transient_http() {
+            answer = ask(node);
+        }
+        match answer {
+            Attempt::Miss if !required && !rejected => return Attempt::Miss,
+            Attempt::Miss => {
+                misses += 1;
+                if misses == 2 {
+                    probes = probe_nodes(&nodes[index + 1..], &probe).into_iter();
+                }
+            }
+            Attempt::Rejected => rejected = true,
+            Attempt::Transport(_) | Attempt::Transient(_) => failure = Some(answer),
+            other => return other,
+        }
+    }
+    if (misses != 0 || rejected) && !required {
+        Attempt::Miss
+    } else {
+        failure.unwrap_or(Attempt::Miss)
+    }
+}
+
+fn probe_nodes(
+    nodes: &[&CacheNode],
+    probe: &(impl Fn(&CacheNode) -> Attempt<()> + Sync),
+) -> Vec<Attempt<()>> {
+    let next = AtomicUsize::new(0);
+    let results: Vec<_> = (0..nodes.len())
+        .map(|_| Mutex::new(Attempt::Miss))
+        .collect();
+    let work = || {
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(node) = nodes.get(index) else {
+                break;
+            };
+            *results[index].lock().expect("probe result") = probe(node);
+        }
+    };
+    let helpers = nodes.len().saturating_sub(1);
+    let slots = PROBE_SLOTS
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
+            Some(free - free.min(helpers))
+        })
+        .expect("probe slots")
+        .min(helpers);
+    thread::scope(|scope| {
+        for _ in 0..slots {
+            scope.spawn(work);
+        }
+        work();
+    });
+    PROBE_SLOTS.fetch_add(slots, Ordering::Relaxed);
+    results
+        .into_iter()
+        .map(|result| result.into_inner().expect("probe result"))
+        .collect()
+}
+
+fn write_routes<T>(
+    nodes: &[&CacheNode],
+    mut ask: impl FnMut(&CacheNode) -> Attempt<T>,
+) -> Attempt<T> {
+    let mut answered = false;
+    let mut last = Attempt::Miss;
+    for (index, node) in nodes.iter().enumerate() {
+        let mut result = ask(node);
+        if nodes.len() == 1 && result.transient_http() {
+            result = ask(node);
+        }
+        match result {
+            Attempt::Transport(_) => {}
+            Attempt::Transient(_) => answered = true,
+            other => return other,
+        }
+        last = result;
+        if answered && index >= 1 {
+            break;
+        }
+    }
+    last
+}
+
+fn read_headers(object: &Object<'_>, policy: CacheRead) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if policy.revalidate {
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    }
+    if object.kind == "cas" {
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("zstd"));
+    }
+    headers
+}
+
+fn body_failure<T>(
+    object: &Object<'_>,
+    node: &CacheNode,
+    method: &Method,
+    error: io::Error,
+) -> Attempt<T> {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+    ) || error
+        .get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<ureq::Error>)
+    {
+        return Attempt::Transport(format!("{method} {} failed: {error}", object.url(node)));
+    }
+    Attempt::Invalid(error)
+}
+
+fn from_response<T>(
+    object: &Object<'_>,
+    node: &CacheNode,
+    method: &Method,
+    result: io::Result<Response<Body>>,
+) -> Attempt<T> {
+    let url = object.url(node);
+    let response = match result {
+        Ok(response) => response,
+        Err(error) => return Attempt::Transport(format!("{method} {url} failed: {error}")),
+    };
+    let status = response.status();
+    let mut reader = response.into_body().into_reader().take(16384);
+    let _ = io::copy(&mut reader, &mut io::sink());
+    if status == StatusCode::NOT_FOUND && method != Method::PUT {
+        return Attempt::Miss;
+    }
+    let message = io::Error::other(format!("HTTP {} from {url}", status.as_u16()));
+    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        Attempt::Transient(message)
+    } else {
+        Attempt::Invalid(message)
+    }
+}
+
+fn add_header(
+    headers: &mut HeaderMap,
+    name: impl ureq::http::header::IntoHeaderName,
+    value: &str,
+) -> io::Result<()> {
+    headers.insert(
+        name,
+        HeaderValue::from_str(value).map_err(io::Error::other)?,
+    );
+    Ok(())
+}
+
+fn decode(mut source: impl Read, expected: Option<u64>, target: &mut File) -> io::Result<u64> {
+    if let Some(expected) = expected {
+        io::copy(&mut source.take(expected.saturating_add(1)), target)
+    } else {
+        io::copy(&mut source, target)
+    }
+}
+
+fn encode_frames(mut source: impl Read, mut target: impl Write) -> io::Result<u64> {
+    let mut buffer = vec![0; 1 << 20];
+    let mut encoder = zstd::bulk::Compressor::new(1)?;
+    let mut size = 0;
+    loop {
+        let read = source.read(&mut buffer)?;
+        if read == 0 && size != 0 {
+            return Ok(size);
+        }
+        target.write_all(&encoder.compress(&buffer[..read])?)?;
+        size += read as u64;
+        if read == 0 {
+            return Ok(size);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::{self, Cursor};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{Attempt, CacheNode, CacheRing, decode, encode_frames, read_routes, write_routes};
+
+    #[test]
+    fn required_reads_probe_every_replica_but_only_get_an_existing_blob() {
+        let nodes = six_cache_nodes();
+        let ring = CacheRing::new(nodes, Vec::new());
+        let routes = ring.ranked(ring.permanent(), "join-window");
+        let calls = AtomicUsize::new(0);
+        let request = |node: &CacheNode| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            if node == *routes.last().unwrap() {
+                Attempt::Hit(())
+            } else {
+                Attempt::Miss
+            }
+        };
+        for (required, head, expected) in [(false, false, 1), (true, false, 7), (true, true, 6)] {
+            calls.store(0, Ordering::Relaxed);
+            let result = read_routes(&routes, required, || head.then_some(()), request, request);
+            assert_eq!(result.value().unwrap().is_some(), required);
+            assert_eq!(calls.load(Ordering::Relaxed), expected);
+        }
+    }
+
+    #[test]
+    fn writes_only_pass_two_replicas_when_neither_answered() {
+        let nodes = six_cache_nodes();
+        let routes: Vec<_> = nodes.iter().collect();
+        for (answers_second, expected) in [(true, 2), (false, 3)] {
+            let mut requests = 0;
+            let result = write_routes(&routes, |_| {
+                requests += 1;
+                match requests {
+                    2 if answers_second => Attempt::Transient(io::Error::other("HTTP 503")),
+                    3 => Attempt::Hit(()),
+                    _ => Attempt::Transport("connection refused".to_owned()),
+                }
+            });
+            assert_eq!(requests, expected);
+            assert_eq!(result.value().is_ok(), !answers_second);
+        }
+    }
+
+    fn six_cache_nodes() -> Vec<CacheNode> {
+        CacheNode::parse_list(
+            "https://a.example,https://b.example,https://localhost:4403,https://localhost:4404,https://localhost:4405,https://localhost:4406",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn sized_frames_round_trip_empty_small_and_large_blobs() {
+        let large: Vec<_> = (0_u8..=u8::MAX).cycle().take((3 << 20) + 1).collect();
+        for data in [b"".as_slice(), b"abc", &large] {
+            let mut encoded = Vec::new();
+            assert_eq!(
+                encode_frames(data, &mut encoded).unwrap(),
+                data.len() as u64
+            );
+            let out = tempfile::NamedTempFile::new().unwrap();
+            let mut file = out.reopen().unwrap();
+            let input = zstd::stream::read::Decoder::new(Cursor::new(encoded)).unwrap();
+            assert_eq!(decode(input, None, &mut file).unwrap(), data.len() as u64);
+            assert_eq!(fs::read(out.path()).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn zstd_decoder_rejects_plain_and_truncated_data() {
+        let mut truncated = zstd::bulk::compress(b"three", 1).unwrap();
+        truncated.pop();
+        for encoded in [b"abc".as_slice(), &truncated] {
+            let mut input = zstd::stream::read::Decoder::new(encoded).unwrap();
+            assert!(io::copy(&mut input, &mut io::sink()).is_err());
+        }
+    }
+}

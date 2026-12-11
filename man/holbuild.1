@@ -74,11 +74,10 @@ and
 .BR run ,
 extra arguments go to HOL, except holbuild's global options and
 .BR \-h / \-\-help ,
-which holbuild takes wherever they appear, and Poly/ML runtime options
-(such as
-.BR \-\-gcthreads ", " \-\-maxheap " and " \-H ),
-which holbuild's own runtime consumes and which it rejects where it can
-detect them (Linux).
+which holbuild takes wherever they appear. Options for the driver's
+former Poly/ML heap, including
+.BR \-H ", " \-\-minheap " and " \-\-maxheap ,
+are no longer accepted by holbuild.
 holbuild itself passes
 .B \-\-holstate
 and
@@ -755,9 +754,7 @@ placed after the word
 or, when it is omitted, before the targets.
 .TP
 .B \-\-watch
-Build, then watch the project inputs with
-.B inotifywait
-(from inotify-tools) and rebuild after changes.
+Build, then watch project inputs and rebuild after changes.
 Does not support
 .BR \-\-json ,
 .B \-\-dry\-run

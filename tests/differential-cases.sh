@@ -84,6 +84,7 @@ run_case() {
   (
     export HOLBUILD_ROOT="$runtime" TMPDIR="$fixtures" XDG_CACHE_HOME="$cache" BASH_ENV="$fixture_env"
     export HOLBUILD_CASE_KEYS="$output/keys" HOLBUILD_CASE_BINARY="$binary"
+    export REAL_HOLBUILD_BIN="$binary"
     if [[ $mode == portable ]]; then
       export HOLBUILD_DUMP_KEYS_TOOLCHAIN_KEY=golden-toolchain-v1
     else
@@ -109,9 +110,22 @@ compare_case() {
   local name=$1 mode=$2
   local output="$tmp/results/$name/$mode"
   run_case "$base" "$base_root" "$name" "$mode" "$output/base"
+  if [[ $name == checkpoint-store-lease && ! -s "$output/base/plans" ]]; then
+    [[ $(cat "$output/base/status") == 0 ]] || return 1
+    printf '%s has no action plans (ported to the Rust lease race test)\n' "$name"
+    return 0
+  fi
+  # The old process case exercised the supervisor directly. Its replacement
+  # also plans a real build, so run that fixture against the base binary too.
+  if [[ $name == process-group-cancellation && ! -s "$output/base/plans" ]]; then
+    [[ $(cat "$output/base/status") == 0 ]] || return 1
+    run_case "$base" "$root" "$name" "$mode" "$output/replacement-base"
+    mv "$output/base" "$output/original-base"
+    mv "$output/replacement-base" "$output/base"
+  fi
   run_case "$new" "$root" "$name" "$mode" "$output/new"
   local differences=0
-  if [[ -s "$output/base/plans" ]] && ! diff -u "$output/base/plans" "$output/new/plans"; then
+  if ! diff -u "$output/base/plans" "$output/new/plans"; then
     differences=1
   fi
   for side in base new; do

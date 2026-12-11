@@ -18,18 +18,13 @@ pub(crate) fn cached_run(
     let Some(action) = get(cache, key, outputs, false)? else {
         return Ok(false);
     };
-    for blob in action.blobs {
-        if !cache.head_blob(
-            blob.digest(),
-            CacheRead {
-                required: true,
-                revalidate: false,
-            },
-        )? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    Ok(cache.has_blobs(
+        &action,
+        CacheRead {
+            required: true,
+            revalidate: false,
+        },
+    )?)
 }
 
 pub(super) fn fetch(
@@ -89,14 +84,14 @@ fn get(
         manifest_outputs(action, key)
             .is_some_and(|files| files.keys().copied().eq(outputs.iter().map(AsRef::as_ref)))
     };
-    cache.get_action(
+    Ok(cache.get_action(
         key,
         CacheRead {
             required,
             revalidate: false,
         },
         accept,
-    )
+    )?)
 }
 
 fn manifest_outputs<'a>(
@@ -141,10 +136,7 @@ fn stage(dir: &Path, run: &RunSpec) -> Result<(tempfile::TempDir, PathBuf)> {
         stage.path().join("KEY"),
         format!("{}\n", run.action.input_key),
     )?;
-    fs::write(
-        stage.path().join("CONTEXT"),
-        format!("{}\n", run.action.theory),
-    )?;
+    fs::write(stage.path().join("CONTEXT"), format!("{}\n", run.context))?;
     Ok((stage, parent.join(theory)))
 }
 

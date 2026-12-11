@@ -1,0 +1,385 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, FileTimes, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
+use anyhow::{Context, Result, bail};
+use holbuild_core::{RecordLock, file_sha256};
+use tempfile::NamedTempFile;
+
+use crate::files::write_atomic;
+use crate::kv;
+use crate::theory_manifest::TheoryManifest;
+
+const MANIFEST_ESTIMATE: u64 = 1 << 20;
+static MUTATING_MANIFEST: Mutex<()> = Mutex::new(());
+static PENDING_GROWTH: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+static MUTATION_ID: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) struct FileCache<'a> {
+    pub(crate) root: &'a Path,
+}
+
+pub(crate) struct CacheEntry {
+    pub(crate) key: String,
+    pub(crate) text: String,
+    pub(crate) blobs: BTreeSet<String>,
+}
+
+impl CacheEntry {
+    pub(crate) fn theory(key: String, text: String) -> Result<Self> {
+        require_digest(&key)?;
+        let manifest = TheoryManifest::parse(&text, &key)?;
+        let blobs = manifest.blobs.into_values().collect();
+        Ok(Self { key, text, blobs })
+    }
+}
+
+impl FileCache<'_> {
+    pub(crate) fn action(&self, key: &str) -> PathBuf {
+        self.root.join("actions").join(key)
+    }
+
+    pub(crate) fn blob(&self, digest: &str) -> PathBuf {
+        self.root.join("blobs").join(digest)
+    }
+
+    fn journal(&self) -> PathBuf {
+        self.root.join("locks/gc-growth.journal")
+    }
+
+    pub(crate) fn publish_blob(&self, digest: &str, source: &Path) -> Result<()> {
+        require_digest(digest)?;
+        let dest = self.blob(digest);
+        if file_sha256(&dest).is_ok_and(|hash| hash == digest) {
+            match touch(&dest) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let parent = self.root.join("blobs");
+        fs::create_dir_all(&parent)?;
+        let mut file = NamedTempFile::new_in(&parent)?;
+        let size = io::copy(
+            &mut File::open(source)
+                .with_context(|| format!("source cache blob missing: {digest}"))?,
+            file.as_file_mut(),
+        )?;
+        if file_sha256(file.path())? != digest {
+            bail!("source cache blob corrupt: {digest} (local blob SHA256 mismatch)");
+        }
+        let _threads = MUTATING_MANIFEST.lock().expect("cache mutation lock");
+        let _commit = RecordLock::shared(&self.locks()?.join("commit.lock"))?;
+        if file_sha256(&dest).is_ok_and(|hash| hash == digest) {
+            return Ok(touch(&dest)?);
+        }
+        file.persist(&dest)?;
+        self.note_growth(size);
+        Ok(())
+    }
+
+    pub(crate) fn put(&self, entry: &CacheEntry) -> Result<()> {
+        self.put_if(entry, || true).map(|_| ())
+    }
+
+    pub(crate) fn put_if(&self, entry: &CacheEntry, active: impl FnOnce() -> bool) -> Result<bool> {
+        self.with_action_lock(&entry.key, |locks| {
+            if !active() {
+                return Ok(false);
+            }
+            self.commit(locks, entry, None)?;
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn publish_theory(&self, entry: &CacheEntry, subject: &str) -> Result<()> {
+        self.with_action_lock(&entry.key, |locks| self.commit(locks, entry, Some(subject)))
+    }
+
+    pub(crate) fn drop_if_unchanged(&self, entry: &CacheEntry) -> Result<()> {
+        self.with_action_lock(&entry.key, |locks| {
+            let _manifest = RecordLock::exclusive(&locks.join("manifests.lock"))?;
+            let path = self.action(&entry.key).join("manifest");
+            if read_optional(&path)?.as_deref() == Some(entry.text.as_str()) {
+                self.bump_generation()?;
+                fs::remove_file(path)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn with_action_lock<T>(&self, key: &str, body: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+        let _threads = MUTATING_MANIFEST.lock().expect("cache mutation lock");
+        let locks = self.locks()?;
+        let action = locks.join(&key[..2]).join(format!("{key}.lock"));
+        fs::create_dir_all(action.parent().expect("action lock shard"))?;
+        let _action = loop {
+            let lock = RecordLock::exclusive(&action)?;
+            if lock.at_path(&action) {
+                break lock;
+            }
+        };
+        body(&locks)
+    }
+
+    fn commit(&self, locks: &Path, entry: &CacheEntry, subject: Option<&str>) -> Result<()> {
+        let _commit = RecordLock::shared(&locks.join("commit.lock"))?;
+        let _manifest = RecordLock::exclusive(&locks.join("manifests.lock"))?;
+        self.commit_locked(entry, subject)
+    }
+
+    fn commit_locked(&self, entry: &CacheEntry, subject: Option<&str>) -> Result<()> {
+        let path = self.action(&entry.key).join("manifest");
+        if let Some(resident) = read_optional(&path)? {
+            if resident == entry.text {
+                self.touch_entry(entry, &path);
+                return Ok(());
+            }
+            if let Ok(existing) = TheoryManifest::parse(&resident, &entry.key)
+                && !replaceable(&entry.key, &entry.text, &resident)
+                && existing
+                    .blobs
+                    .values()
+                    .all(|digest| file_sha256(&self.blob(digest)).is_ok_and(|hash| hash == *digest))
+            {
+                return report_conflict(entry, subject, &path, &existing);
+            }
+        }
+        self.bump_generation()?;
+        for blob in &entry.blobs {
+            touch(&self.blob(blob))
+                .with_context(|| format!("source cache blob missing: {blob}"))?;
+        }
+        write_atomic(&path, &entry.text)?;
+        self.note_growth(MANIFEST_ESTIMATE);
+        Ok(())
+    }
+
+    fn locks(&self) -> io::Result<PathBuf> {
+        let dir = self.root.join("action-locks");
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    pub(crate) fn mutate<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _threads = MUTATING_MANIFEST.lock().expect("manifest lock");
+        let _lock = RecordLock::exclusive(&self.locks()?.join("manifests.lock"))?;
+        body()
+    }
+
+    pub(crate) fn inventory<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _threads = MUTATING_MANIFEST.lock().expect("cache mutation lock");
+        let _commit = RecordLock::exclusive(&self.locks()?.join("commit.lock"))?;
+        body()
+    }
+
+    pub(crate) fn evict_blob(&self, body: impl FnOnce() -> Result<bool>) -> Result<bool> {
+        let _threads = MUTATING_MANIFEST.lock().expect("cache mutation lock");
+        let Some(_commit) = RecordLock::try_exclusive(&self.locks()?.join("commit.lock"))? else {
+            return Ok(false);
+        };
+        body()
+    }
+
+    pub(crate) fn bump_generation(&self) -> io::Result<()> {
+        let id = MUTATION_ID.fetch_add(1, Ordering::Relaxed);
+        write_atomic(
+            &self.root.join("action-locks/manifests.generation"),
+            &format!("{} {:?} {id}\n", std::process::id(), SystemTime::now()),
+        )
+    }
+
+    fn touch_entry(&self, entry: &CacheEntry, manifest: &Path) {
+        for blob in &entry.blobs {
+            touch(&self.blob(blob)).ok();
+        }
+        touch(manifest).ok();
+    }
+
+    fn note_growth(&self, bytes: u64) {
+        let mut growth = PENDING_GROWTH.lock().expect("cache growth lock");
+        let total = growth.entry(self.root.to_path_buf()).or_default();
+        *total = total.saturating_add(bytes);
+    }
+
+    pub(crate) fn growth(&self) -> u64 {
+        let pending = PENDING_GROWTH.lock().expect("cache growth lock");
+        fs::read_to_string(self.journal())
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.parse::<u64>().ok())
+            .fold(
+                pending.get(self.root).copied().unwrap_or_default(),
+                u64::saturating_add,
+            )
+    }
+
+    pub(crate) fn reset_growth(&self) {
+        PENDING_GROWTH
+            .lock()
+            .expect("cache growth lock")
+            .remove(self.root);
+        fs::write(self.journal(), "0\n").ok();
+    }
+
+    pub(crate) fn flush_growth(&self) -> io::Result<()> {
+        let bytes = PENDING_GROWTH
+            .lock()
+            .expect("cache growth lock")
+            .remove(self.root);
+        if let Some(bytes) = bytes.filter(|bytes| *bytes != 0) {
+            fs::create_dir_all(self.root.join("locks"))?;
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.journal())?
+                .write_all(format!("{bytes}\n").as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn replaceable(key: &str, incoming: &str, resident: &str) -> bool {
+    if retired(key, resident) {
+        return true;
+    }
+    let (Ok(left), Ok(right)) = (
+        TheoryManifest::parse(incoming, key),
+        TheoryManifest::parse(resident, key),
+    ) else {
+        return false;
+    };
+    left.metadata.proof_timeout.unwrap_or(f64::INFINITY)
+        < right.metadata.proof_timeout.unwrap_or(f64::INFINITY)
+        && equal_without_dat(left, right)
+}
+
+pub(crate) fn retired(key: &str, text: &str) -> bool {
+    kv::find(text, "input_key") == Some(key)
+        && kv::find(text, "kind") == Some("theory")
+        && (text.starts_with("holbuild-cache-action-v3\n")
+            || (text.starts_with("holbuild-cache-action-v4\n")
+                && (kv::find(text, "proof-timeout").is_none()
+                    || text
+                        .lines()
+                        .any(|line| line.starts_with("blob sml-template ")))))
+}
+
+fn report_conflict(
+    incoming: &CacheEntry,
+    subject: Option<&str>,
+    path: &Path,
+    resident: &TheoryManifest,
+) -> Result<()> {
+    let next = TheoryManifest::parse(&incoming.text, &incoming.key)?;
+    if next.blobs == resident.blobs
+        && next.metadata.parents == resident.metadata.parents
+        && next.metadata.mldeps == resident.metadata.mldeps
+    {
+        return Ok(touch(path)?);
+    }
+    let Some(subject) = subject else {
+        bail!(
+            "destination cache action conflict: {} (existing manifest differs)",
+            incoming.key
+        );
+    };
+    eprintln!(
+        "holbuild: warning: cache entry already exists with different outputs for {subject}: {}\n  existing cache entry: {}\n  existing outputs: {}\n  new outputs: {}",
+        incoming.key,
+        path.display(),
+        resident.output_summary(),
+        next.output_summary(),
+    );
+    Ok(())
+}
+
+fn equal_without_dat(mut left: TheoryManifest, mut right: TheoryManifest) -> bool {
+    left.blobs.remove("dat");
+    right.blobs.remove("dat");
+    left.blobs == right.blobs
+        && left.metadata.parents == right.metadata.parents
+        && left.metadata.mldeps == right.metadata.mldeps
+}
+
+pub(crate) fn blob_refs(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter_map(|line| {
+        if let Some(old) = line.strip_prefix("blob=") {
+            return old.split_ascii_whitespace().next();
+        }
+        let mut parts = line.split_ascii_whitespace();
+        (parts.next() == Some("blob"))
+            .then(|| parts.nth(1))
+            .flatten()
+    })
+}
+
+pub(crate) fn require_digest(value: &str) -> Result<()> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        bail!("invalid SHA256: {value}");
+    }
+    Ok(())
+}
+
+pub(crate) fn read_optional(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn touch(path: &Path) -> io::Result<()> {
+    File::open(path)?.set_times(FileTimes::new().set_modified(SystemTime::now()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use holbuild_core::sha256_hex;
+
+    use super::{CacheEntry, FileCache, MANIFEST_ESTIMATE};
+
+    #[test]
+    fn growth_counts_new_content_and_flushes_once_per_command() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let cache = FileCache { root };
+        let source = root.join("output");
+        let content = "twelve bytes";
+        let hash = sha256_hex(content);
+        fs::write(&source, content).unwrap();
+        let key = sha256_hex("action");
+        let entry = CacheEntry::theory(
+            key.clone(),
+            format!(
+                "holbuild-cache-action-v4\ninput_key={key}\nkind=theory\nproof-timeout=none\nload-metadata-v1\nblob sig {hash}\nblob sml {hash}\nblob dat {hash}\n"
+            ),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            cache.publish_blob(&hash, &source).unwrap();
+            cache.put(&entry).unwrap();
+        }
+        let expected = 12 + MANIFEST_ESTIMATE;
+        assert_eq!(cache.growth(), expected);
+        assert!(!cache.journal().exists());
+        cache.flush_growth().unwrap();
+        assert_eq!(cache.growth(), expected);
+        assert_eq!(
+            fs::read_to_string(cache.journal()).unwrap(),
+            format!("{expected}\n")
+        );
+        cache.reset_growth();
+        assert_eq!(cache.growth(), 0);
+    }
+}

@@ -156,7 +156,7 @@ impl Selection<'_> {
     }
 
     /// A root is a logical name or a package-relative path, `.sml` optional.
-    fn root_name(&self, root: &str) -> Result<String> {
+    pub(crate) fn root_name(&self, root: &str) -> Result<String> {
         let exact = project::under(self.package_root, root);
         let mut sml = exact.clone().into_os_string();
         sml.push(".sml");
@@ -218,7 +218,7 @@ impl Selection<'_> {
 }
 
 /// A line naming the candidates nearest NAME, nearest first, or nothing.
-fn did_you_mean<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> String {
+pub(crate) fn did_you_mean<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> String {
     let limit = (name.len() / 4).max(1);
     let lower = name.to_lowercase();
     let mut near: Vec<(usize, &str)> = candidates
@@ -248,6 +248,32 @@ fn did_you_mean<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> St
 #[cfg(test)]
 mod tests {
     use super::did_you_mean;
+
+    #[test]
+    fn suggestions_rank_by_distance_then_name() {
+        assert_eq!(
+            did_you_mean(
+                "fooThm",
+                ["fpoThm", "fooThn", "faoThm", "foxThm", "fooThm"].into_iter(),
+            ),
+            "\ndid you mean faoThm, fooThn, foxThm?"
+        );
+        assert_eq!(
+            did_you_mean("abcdefgh", ["abcdefaa", "abcdefgz", "abcdxxxx"].into_iter(),),
+            "\ndid you mean abcdefgz, abcdefaa?"
+        );
+        assert_eq!(
+            did_you_mean(
+                "length_append",
+                ["LENGTH_APPEND", "length_appendx"].into_iter()
+            ),
+            "\ndid you mean LENGTH_APPEND, length_appendx?"
+        );
+        assert_eq!(
+            did_you_mean("zzzzzz", ["build", "buildhol", "run"].into_iter()),
+            ""
+        );
+    }
 
     #[test]
     fn suggestions_are_the_three_nearest_within_a_quarter_of_the_length() {

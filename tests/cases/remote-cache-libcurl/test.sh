@@ -623,43 +623,6 @@ ring_server_pids=()
 project=$tmpdir/project
 write_simple_project "$project" remote-cache-libcurl-test
 write_action_theorem "$project" A bool a_thm 'simp[]'
-printf 'connect-timeout = 10\n' > "$tmpdir/connect-timeout.curl"
-
-build_with_curl_command() {
-  local name=$1
-  local expected=$2
-  shift 2
-  local log
-  start_remote_cache_server "$tmpdir/remote-$name" "$tmpdir/server-$name"
-  for run in publish restore; do
-    log=$tmpdir/$name-$run.log
-    link_hol_toolchain_cache "$tmpdir/cache-$name-$run"
-    rm -rf "$project/.holbuild"
-    (cd "$project" && env -u HOLBUILD_REMOTE_CACHE_CURL_CONFIG "$@" HOLBUILD_CACHE="$tmpdir/cache-$name-$run" HOLBUILD_CACHE_TRACE=1 \
-       "$HOLBUILD_BIN" --remote-cache "$remote_url" build ATheory) > "$log" 2>&1 || {
-      cat "$log" >&2
-      exit 1
-    }
-    require_grep "remote cache: using the curl command, since $expected" "$log"
-    if [[ $(grep -c "using the curl command" "$log") -ne 1 ]]; then
-      echo "expected one curl command note in $log" >&2
-      cat "$log" >&2
-      exit 1
-    fi
-  done
-  require_grep "remote cache published:" "$tmpdir/$name-publish.log"
-  require_grep "remote cache \(hydrated\|prefetched\):" "$tmpdir/$name-restore.log"
-  kill "$server_pid"
-  wait "$server_pid" 2>/dev/null || true
-  server_pid=
-}
-
-build_with_curl_command unloadable "libcurl could not be loaded" \
-  HOLBUILD_TEST_LIBCURL=libholbuild-test-no-such-curl.so
-build_with_curl_command no-asynchdns "libcurl .* has no asynchronous DNS resolver" \
-  HOLBUILD_TEST_LIBCURL_NO_ASYNCHDNS=1
-build_with_curl_command other-config-option "curl config .*: unsupported option connect-timeout" \
-  HOLBUILD_REMOTE_CACHE_CURL_CONFIG="$tmpdir/connect-timeout.curl"
 
 # The cache requires the credentials named in .holconfig.toml.
 mkdir -p "$tmpdir/no-curl"
@@ -687,7 +650,7 @@ for run in publish restore; do
     exit 1
   }
   if grep -q 'using the curl command\|unexpected curl command' "$log"; then
-    echo "expected libcurl requests in $log" >&2
+    echo "expected HTTP requests without curl in $log" >&2
     cat "$log" >&2
     exit 1
   fi

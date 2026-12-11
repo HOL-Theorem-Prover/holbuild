@@ -105,28 +105,22 @@ impl Input<'_> {
         let label = self.label;
         lines.push(format!("{label}_decl={}", self.path));
         files.sort_by(|left, right| left.0.cmp(&right.0));
+        let start = lines.len();
         for (relative, path) in files {
             let hash = file_sha256(&path)?;
             lines.push(format!("{label}={relative}@{hash}"));
-            let target = if Path::new(&relative).is_absolute() || self.dir.is_empty() {
-                relative
-            } else {
-                path.strip_prefix(root).map_or_else(
-                    |_| {
-                        Path::new(self.dir)
-                            .join(&relative)
-                            .to_string_lossy()
-                            .into_owned()
-                    },
-                    |relative| relative.to_string_lossy().into_owned(),
-                )
-            };
+            let target = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
             staged.push(PlannedInput {
                 path,
                 target,
                 sha256: hash,
             });
         }
+        lines[start..].sort_unstable();
         Ok(())
     }
 }

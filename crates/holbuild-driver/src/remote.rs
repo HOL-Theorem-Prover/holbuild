@@ -1,8 +1,7 @@
-mod cache;
 mod endpoint;
 mod events;
 
-pub(crate) use cache::{CacheBlob, CacheClient, CacheRead, RemoteAction};
+pub(crate) use holbuild_core::{CacheBlob, CacheClient, CacheRead, RemoteAction};
 
 use std::env;
 use std::io::BufReader;
@@ -32,19 +31,55 @@ const STREAM_STALL: Duration = Duration::from_secs(30);
 const INTERRUPT_TIME: Duration = Duration::from_secs(5);
 
 pub(crate) fn open_cache(command: &str, url: Option<&str>) -> Result<CacheClient> {
-    let url = url
-        .map(str::to_owned)
-        .or_else(|| env::var("HOLBUILD_REMOTE_CACHE_URL").ok())
-        .with_context(|| format!("{command} needs a remote cache: pass --remote-cache URL"))?;
-    CacheClient::new(&url)
+    crate::cache_config::RemoteConfig::default()
+        .client(url, crate::project::offline())?
+        .with_context(|| format!("{command} needs a remote cache: pass --remote-cache URL"))
 }
 
 pub(crate) struct SubmitOptions<'a> {
-    pub(crate) run: bool,
-    pub(crate) profile: Option<&'a str>,
+    pub(crate) kind: SubmitKind<'a>,
     pub(crate) max_heap: Option<u32>,
     pub(crate) wait_unreachable: bool,
     pub(crate) detach: bool,
+}
+
+pub(crate) enum SubmitKind<'a> {
+    Run { profile: Option<&'a str> },
+    Build(BuildRequest<'a>),
+}
+
+pub(crate) struct BuildRequest<'a> {
+    pub(crate) checkout: &'a str,
+    pub(crate) fail_fast: bool,
+    pub(crate) priority: i32,
+    pub(crate) speculative_loading: Option<u32>,
+    pub(crate) probe: bool,
+}
+
+impl SubmitKind<'_> {
+    fn query(&self, url: &mut url::Url) {
+        let mut query = url.query_pairs_mut();
+        match self {
+            Self::Run { profile } => {
+                query.append_pair("class", "run");
+                if let Some(profile) = profile {
+                    query.append_pair("profile", profile);
+                }
+            }
+            Self::Build(build) => {
+                if build.fail_fast {
+                    query.append_pair("fail_fast", "true");
+                }
+                if build.priority != 0 {
+                    query.append_pair("priority", &build.priority.to_string());
+                }
+                if let Some(limit) = build.speculative_loading {
+                    query.append_pair("speculative_loading", &limit.to_string());
+                }
+                query.append_pair("probe", if build.probe { "true" } else { "false" });
+            }
+        }
+    }
 }
 
 pub(crate) struct Coordinator {
@@ -73,7 +108,7 @@ impl Coordinator {
         let stream = HttpClient::new();
         let interrupt = Interrupt::install(stream.clone())?;
         let request_id = Uuid::new_v4().to_string();
-        let submitted = self.submit(batch, options, &request_id, &interrupt);
+        let submitted = self.submit(batch, options, &request_id, &stream, &interrupt);
         let id = submitted
             .as_ref()
             .map_or(request_id.as_str(), String::as_str);
@@ -98,36 +133,44 @@ impl Coordinator {
         result.expect("a submitted batch was handled")
     }
 
+    pub(crate) fn attach(&self, id: &str) -> Result<BatchOutcome> {
+        let stream = HttpClient::new();
+        let interrupt = Interrupt::install(stream.clone())?;
+        let result = self.follow(id, &stream, &interrupt);
+        if interrupt.stopped() {
+            self.interrupted(id);
+            bail!("interrupted");
+        }
+        result
+    }
+
     fn submit(
         &self,
         batch: &BatchSubmission,
         options: &SubmitOptions<'_>,
         id: &str,
+        client: &HttpClient,
         interrupt: &Interrupt,
     ) -> Result<String> {
         let body = batch.to_string();
         let mut url = self.service.route(&["v1", "batches"]);
-        {
-            let mut query = url.query_pairs_mut();
-            if options.run {
-                query.append_pair("class", "run");
-            }
-            if let Some(profile) = options.profile {
-                query.append_pair("profile", profile);
-            }
-            if let Some(max) = options.max_heap {
-                query.append_pair("max_heap_mb", &max.to_string());
-            }
+        options.kind.query(&mut url);
+        if let Some(max) = options.max_heap {
+            url.query_pairs_mut()
+                .append_pair("max_heap_mb", &max.to_string());
         }
         let mut delays = retry_delays().into_iter();
         loop {
-            let request = Request::post(url.as_str())
+            let mut request = Request::post(url.as_str())
                 .header("Content-Type", "text/plain")
-                .header("Holbuild-Batch-Id", id)
-                .body(body.as_bytes())?;
-            let response =
-                self.service
-                    .send(&self.requests, request, request_timeout(REQUEST_TIME));
+                .header("Holbuild-Batch-Id", id);
+            if let SubmitKind::Build(build) = &options.kind {
+                request = request.header("Holbuild-Checkout", build.checkout);
+            }
+            let request = request.body(body.as_bytes())?;
+            let response = self
+                .service
+                .send(client, request, request_timeout(REQUEST_TIME));
             let (reason, retryable) = match response {
                 Ok(response) => {
                     let status = response.status();

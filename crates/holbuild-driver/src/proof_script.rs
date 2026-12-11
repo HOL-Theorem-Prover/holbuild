@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use holbuild_core::prefix_sha256s;
 
-use crate::execution_options::{ExecutionOptions, real_text};
+use crate::execution_options::{ExecutionOptions, TacticBudget, real_text};
 use crate::prelude::{script_source, sml_string};
 use crate::proof_analysis::{Proof, ProofAnalysis, ProofPosition, Step, Termination};
 use crate::proof_checkpoints::{
@@ -29,6 +30,7 @@ pub(crate) struct ProofScript<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct ScriptPolicy<'a> {
     pub(crate) options: &'a ExecutionOptions,
+    pub(crate) budget: TacticBudget,
     pub(crate) save: bool,
     pub(crate) contexts: bool,
     pub(crate) share: bool,
@@ -179,6 +181,43 @@ impl<'a> ProofScript<'a> {
         Ok(())
     }
 
+    pub(crate) fn remove_incomplete_residue(&self) -> io::Result<()> {
+        for (checkpoint, _) in self.contexts() {
+            crate::proof_checkpoints::remove_incomplete_residue(&checkpoint.path)?;
+        }
+        for (step, checkpoint) in self.analysis.proofs.iter().zip(&self.checkpoints) {
+            if step.declaration.allows_failed_prefix() {
+                crate::proof_checkpoints::remove_incomplete_residue(&checkpoint.failed.path)?;
+            }
+        }
+        for failed in self
+            .definitions
+            .iter()
+            .flatten()
+            .filter_map(|definition| definition.failed.as_ref())
+        {
+            crate::proof_checkpoints::remove_incomplete_residue(&failed.path)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_failed_prefixes(&self) -> io::Result<()> {
+        for (step, checkpoint) in self.analysis.proofs.iter().zip(&self.checkpoints) {
+            if !step.declaration.position.local {
+                crate::proof_checkpoints::remove_checkpoint(&checkpoint.failed.path)?;
+            }
+        }
+        for failed in self
+            .definitions
+            .iter()
+            .flatten()
+            .filter_map(|definition| definition.failed.as_ref())
+        {
+            crate::proof_checkpoints::remove_checkpoint(&failed.path)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn context_replays(&self, parent: &Path) -> Vec<ContextReplay<'_>> {
         let mut candidates: Vec<_> = self.contexts().collect();
         candidates.sort_unstable_by_key(|(_, context)| context.boundary);
@@ -247,9 +286,7 @@ impl<'a> ProofScript<'a> {
             .proofs
             .iter()
             .zip(&self.checkpoints)
-            .filter(|(step, _)| {
-                !step.declaration.position.local && step.declaration.attrs.is_empty()
-            })
+            .filter(|(step, _)| step.declaration.allows_failed_prefix())
             .map(|(step, checkpoint)| (FailedStep::Theorem(step), &checkpoint.failed));
         let terminations = self
             .analysis
@@ -702,8 +739,8 @@ fn runtime_install(policy: &ScriptPolicy<'_>) -> String {
         policy.contexts,
         policy.share,
         real_text(options.checkpoint_seconds),
-        real(options.tactic_timeout),
-        real(options.heavy_tactic_timeout),
+        real(policy.budget.step),
+        real(policy.budget.heavy),
         sml_string(&policy.timeout_marker.to_string_lossy()),
         options.trace_steps,
     )

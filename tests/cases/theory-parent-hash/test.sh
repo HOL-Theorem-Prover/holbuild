@@ -31,33 +31,6 @@ fun fail message = (TextIO.output (TextIO.stdErr, message ^ "\n");
                     OS.Process.exit OS.Process.failure)
 fun assert message condition = if condition then () else fail message
 
-val hash_a = "0123456789abcdef0123456789abcdef01234567"
-val hash_b = "abcdef0123456789abcdef0123456789abcdef01"
-val hash_dup_first = "1111111111111111111111111111111111111111"
-val hash_dup_second = "2222222222222222222222222222222222222222"
-val invalid_hash = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
-
-val crafted_dat =
-  String.concat
-    ["noise before ",
-     "(\"A\" . \"", hash_a, "\") ",
-     "(\"B\"\n\t.\r \"", hash_b, "\") ",
-     "(\"Bad\" . \"", invalid_hash, "\") ",
-     "(\"Short\" . \"123\") ",
-     "(\"Dup\" . \"", hash_dup_first, "\") ",
-     "(\"Dup\" . \"", hash_dup_second, "\") ",
-     "noise after"]
-
-val hashes = HolbuildBuildExecTheoryActions.parse_dat_parent_hashes crafted_dat
-fun recorded name = Binarymap.peek (hashes, name)
-
-val _ = assert "A hash was not parsed" (recorded "A" = SOME hash_a)
-val _ = assert "B hash with whitespace was not parsed" (recorded "B" = SOME hash_b)
-val _ = assert "invalid hash should be skipped" (recorded "Bad" = NONE)
-val _ = assert "short hash should be skipped" (recorded "Short" = NONE)
-val _ = assert "duplicate parent should keep first occurrence" (recorded "Dup" = SOME hash_dup_first)
-val _ = assert "unexpected parser map size" (Binarymap.numItems hashes = 3)
-
 val cache = valOf (OS.Process.getEnv "HOLBUILD_CACHE")
 val ready = valOf (OS.Process.getEnv "HOLBUILD_TEST_LOCK_READY")
 val key = String.implode (List.tabulate (64, fn _ => #"a"))

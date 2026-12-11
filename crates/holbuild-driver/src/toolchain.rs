@@ -13,13 +13,16 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result, anyhow, bail};
 use rustix::fs::{Access, FlockOperation, access, flock};
 
-use holbuild_core::{ChildOutput, ChildSpec, RecordLock, Supervised, file_sha256, sha256_hex};
+use holbuild_core::{
+    CacheClient, ChildOutput, ChildSpec, RecordLock, Supervised, file_sha256, sha256_hex,
+};
 
 use crate::files::write_atomic;
 
 use crate::kv;
 use crate::project::{GitDependency, require_online};
 use crate::runtime;
+use crate::toolchain_archive::ToolchainArchive;
 
 const TOOLCHAIN_FORMAT: &str = "holbuild-hol-toolchain-v2";
 const ANALYSER_FORMAT: &str = "holbuild-hol-analyser-v2";
@@ -112,9 +115,21 @@ impl Toolchain {
         cache_root: &Path,
         kernel: Kernel,
         jobs: Option<usize>,
+        remote: Option<&CacheClient>,
     ) -> Result<Self> {
         Self::open(hol, cache_root, kernel, |entry, analyser| {
-            entry.ensure_ready(hol, analyser, jobs)
+            entry.ensure_ready(hol, analyser, jobs, remote, LocalToolchain::Allowed)
+        })
+    }
+
+    pub(crate) fn restore(
+        hol: &GitDependency,
+        cache_root: &Path,
+        kernel: Kernel,
+        remote: Option<&CacheClient>,
+    ) -> Result<Self> {
+        Self::open(hol, cache_root, kernel, |entry, analyser| {
+            entry.ensure_ready(hol, analyser, None, remote, LocalToolchain::Forbidden)
         })
     }
 
@@ -173,6 +188,23 @@ impl Toolchain {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalToolchain {
+    Allowed,
+    Forbidden,
+}
+
+#[derive(Debug)]
+pub(crate) struct NotRestored;
+
+impl std::fmt::Display for NotRestored {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("HOL toolchain could not be restored from a cache, and --remote-only builds nothing locally")
+    }
+}
+
+impl std::error::Error for NotRestored {}
+
 struct Entry {
     dir: PathBuf,
     holdir: PathBuf,
@@ -214,6 +246,8 @@ impl Entry {
         hol: &GitDependency,
         analyser: &Analyser,
         jobs: Option<usize>,
+        remote: Option<&CacheClient>,
+        local: LocalToolchain,
     ) -> Result<TheoryToolchain> {
         let theory_path = self.dir.join("theory-toolchain");
         if self.validate(hol)?
@@ -234,14 +268,66 @@ impl Entry {
             bootstrap::signal("HOLBUILD_TEST_TOOLCHAIN_REVALIDATED")?;
             theory
         } else {
-            bootstrap::signal("HOLBUILD_TEST_TOOLCHAIN_LOCAL_FALLBACK")?;
-            self.build_entry(hol, jobs)?
+            self.restore_or_build(hol, jobs, remote, local)?
         };
         if !self.manifest_built() {
             source_manifest::generate(self)?;
         }
         analyser.build(self)?;
         Ok(theory)
+    }
+
+    fn restore_or_build(
+        &self,
+        hol: &GitDependency,
+        jobs: Option<usize>,
+        remote: Option<&CacheClient>,
+        local: LocalToolchain,
+    ) -> Result<TheoryToolchain> {
+        if local == LocalToolchain::Forbidden && remote.is_none() {
+            return Err(NotRestored.into());
+        }
+        require_online(&format!(
+            "prepare HOL toolchain {} at {}",
+            hol.rev,
+            self.holdir.display()
+        ))?;
+        let build = || {
+            bootstrap::signal("HOLBUILD_TEST_TOOLCHAIN_LOCAL_FALLBACK")?;
+            self.build_entry(hol, jobs)
+        };
+        let Some(remote) = remote else {
+            return build();
+        };
+        if self.dir.exists() {
+            fs::remove_dir_all(&self.dir)?;
+        }
+        let key = sha256_hex(&self.material);
+        let archive = ToolchainArchive::new(remote, &self.dir, &key)?;
+        if local == LocalToolchain::Forbidden {
+            return match archive.restore_required(&self.dir, |digest| self.finish_restore(digest)) {
+                Ok(Some(theory)) => Ok(theory),
+                Ok(None) => Err(NotRestored.into()),
+                Err(error) => Err(error.context(NotRestored)),
+            };
+        }
+        archive.prepare(&self.dir, |digest| self.finish_restore(digest), build)
+    }
+
+    fn finish_restore(&self, digest: &str) -> Result<TheoryToolchain> {
+        bootstrap::signal("HOLBUILD_TEST_TOOLCHAIN_RENAMED")?;
+        let theory = TheoryToolchain::read(&self.dir.join("theory-toolchain"));
+        if self.built()
+            && self.manifest_built()
+            && self.holdir.join(".git").exists()
+            && clean_status(&self.holdir)?.is_empty()
+            && let Some(theory) = theory
+        {
+            write_atomic(&self.dir.join("archive-blob"), &format!("{digest}\n"))?;
+            write_atomic(&self.dir.join("build.ok"), "ok\n")?;
+            return Ok(theory);
+        }
+        bail!("restored HOL toolchain failed final validation")
     }
 
     fn manifest_built(&self) -> bool {

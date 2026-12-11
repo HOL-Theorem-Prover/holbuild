@@ -50,6 +50,17 @@ impl Node<'_> {
     pub(crate) fn dependencies(&self) -> &[usize] {
         &self.dependencies
     }
+
+    pub(crate) fn extra_output_dir(&self) -> PathBuf {
+        let source = self.source;
+        let package = &source.package;
+        let root = if package.is_project_root {
+            package.root.clone()
+        } else {
+            package.obj_dir.with_file_name("extra-outputs")
+        };
+        root.join(source.relative_dir())
+    }
 }
 
 /// A planned source before the plan's nodes are numbered.

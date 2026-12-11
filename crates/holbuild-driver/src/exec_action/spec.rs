@@ -1,22 +1,27 @@
 use std::collections::BTreeSet;
-use std::path::{Component, Path};
 
 use anyhow::Result;
 use holbuild_core::{
     ActionSpec, ReleaseVersion, SpecDirective, SpecFile, SpecFileRole, SpecIdentity, SpecOption,
-    sha256_hex,
+    SpecTheory, sha256_hex,
 };
 
 use crate::kv;
 use crate::run_action::output_name;
 
+use super::path::{hex_digest, object, qualified, safe_relative};
 use super::reject;
 
 pub(super) const SCRIPT_NAME: &str = "holbuild-run-script.sml";
 
 pub(super) struct RunPlan<'a> {
     pub(super) context: &'a str,
-    pub(super) theory: &'a str,
+    pub(super) theory: RunContext<'a>,
+    pub(super) toolchain_key: &'a str,
+    pub(super) dependencies: Vec<&'a SpecTheory>,
+    pub(super) files: Vec<&'a SpecDirective>,
+    pub(super) staged: Vec<&'a SpecFile>,
+    pub(super) context_source: Option<&'a SpecFile>,
     pub(super) context_key: &'a str,
     pub(super) script: SpecFile,
     pub(super) support: Vec<&'a SpecFile>,
@@ -25,21 +30,36 @@ pub(super) struct RunPlan<'a> {
     pub(super) timeout: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RunContext<'a> {
+    Hol(&'a str),
+    Project(&'a SpecTheory),
+}
+
 impl<'a> RunPlan<'a> {
     pub(super) fn read(spec: &'a ActionSpec, run_key: &str) -> Result<Self> {
         let fields = RunFields::read(&spec.directives)?;
-        let context = fields
+        let theory = fields
             .context
             .ok_or_else(|| reject("spec has no context"))?;
-        let theory = context
-            .strip_prefix("HOL:")
-            .filter(|name| logical_name(name))
-            .ok_or_else(|| reject("a toolchain context has no HOL: name"))?;
+        let (context, context_key) = match theory {
+            RunContext::Hol(context) => (context, single(&spec.key_text, "toolchain")?),
+            RunContext::Project(dep) => (dep.target.as_str(), dep.key.as_str()),
+        };
+        let mut dependencies = fields.dependencies;
+        if let RunContext::Project(dep) = theory {
+            dependencies.push(dep);
+        }
         let script = fields.script.ok_or_else(|| reject("spec has no script"))?;
         let plan = Self {
             context,
             theory,
-            context_key: single(&spec.key_text, "toolchain")?,
+            context_key,
+            toolchain_key: single(&spec.key_text, "toolchain")?,
+            dependencies,
+            files: fields.files,
+            staged: fields.staged,
+            context_source: fields.context_source,
             script,
             support: fields.support,
             loads: fields.loads,
@@ -59,8 +79,12 @@ impl<'a> RunPlan<'a> {
             text.starts_with("holbuild-run-v1\n"),
             "the run text is not a holbuild-run-v1 text",
         )?;
+        let context = match self.theory {
+            RunContext::Hol(_) => self.context.to_owned(),
+            RunContext::Project(dep) => format!("{}@{}", self.context, dep.key),
+        };
         check(
-            single(text, "context")? == self.context,
+            single(text, "context")? == context,
             "the run text names another context",
         )?;
         check(
@@ -85,7 +109,22 @@ impl<'a> RunPlan<'a> {
             "the outputs do not match the run text",
         )?;
         check(
-            kv::values(text, "load").eq(self.loads.iter().copied()),
+            kv::values(text, "load").count() == self.loads.len()
+                && kv::values(text, "load")
+                    .zip(&self.loads)
+                    .all(|(value, load)| {
+                        if let Some(name) = load
+                            .strip_prefix("HOLLIB:")
+                            .or_else(|| load.strip_prefix("hol:"))
+                        {
+                            value == name
+                        } else {
+                            value
+                                .strip_prefix(load)
+                                .and_then(|key| key.strip_prefix('@'))
+                                .is_some_and(hex_digest)
+                        }
+                    }),
             "the run-loads do not match the run text",
         )
     }
@@ -93,7 +132,11 @@ impl<'a> RunPlan<'a> {
 
 #[derive(Default)]
 struct RunFields<'a> {
-    context: Option<&'a str>,
+    context: Option<RunContext<'a>>,
+    dependencies: Vec<&'a SpecTheory>,
+    files: Vec<&'a SpecDirective>,
+    staged: Vec<&'a SpecFile>,
+    context_source: Option<&'a SpecFile>,
     script: Option<SpecFile>,
     support: Vec<&'a SpecFile>,
     loads: Vec<&'a str>,
@@ -107,8 +150,59 @@ impl<'a> RunFields<'a> {
         for directive in directives {
             match directive {
                 SpecDirective::HolContext(context) => {
-                    set(&mut fields.context, context.as_str(), "context")?;
+                    let theory = context
+                        .strip_prefix("HOL:")
+                        .filter(|name| logical_name(name));
+                    check(theory.is_some(), "a toolchain context has no HOL: name")?;
+                    set(&mut fields.context, RunContext::Hol(context), "context")?;
                 }
+                SpecDirective::TheoryContext(dependency) => {
+                    verify_dependency(dependency)?;
+                    set(
+                        &mut fields.context,
+                        RunContext::Project(dependency),
+                        "context",
+                    )?;
+                }
+                SpecDirective::Theory(dependency) => {
+                    verify_dependency(dependency)?;
+                    fields.dependencies.push(dependency);
+                }
+                SpecDirective::File(
+                    SpecFileRole::Input | SpecFileRole::Script | SpecFileRole::Library,
+                    file,
+                ) => {
+                    safe_relative(&file.path)?;
+                    check(
+                        file.path.starts_with(".holbuild/action-src/"),
+                        "a file is not a canonical action-src path",
+                    )?;
+                    check(hex_digest(&file.sha256), "a file's SHA-256 is malformed")?;
+                    fields.staged.push(file);
+                    if matches!(directive, SpecDirective::File(SpecFileRole::Script, _))
+                        && fields.context_source.is_none()
+                    {
+                        fields.context_source = Some(file);
+                    }
+                }
+                SpecDirective::Library {
+                    target,
+                    stem,
+                    loads,
+                    ..
+                } => {
+                    qualified(target)?;
+                    object(stem)?;
+                    loads.iter().try_for_each(|load| safe_relative(load))?;
+                    fields.files.push(directive);
+                }
+                SpecDirective::Order { target, .. } => {
+                    qualified(target)?;
+                }
+                SpecDirective::Load(kind, name) => match kind {
+                    holbuild_core::SpecLoad::Object => object(name)?,
+                    _ => safe_relative(name)?,
+                },
                 SpecDirective::Script { sha256, size } => set(
                     &mut fields.script,
                     SpecFile {
@@ -119,22 +213,13 @@ impl<'a> RunFields<'a> {
                     "script",
                 )?,
                 SpecDirective::File(SpecFileRole::Support, file) => fields.support.push(file),
-                SpecDirective::RunLoad(name) => {
-                    let library = name
-                        .strip_prefix("HOLLIB:")
-                        .or_else(|| name.strip_prefix("hol:"))
-                        .filter(|name| logical_name(name))
-                        .ok_or_else(|| reject("a run-load names no library of the spec"))?;
-                    fields.loads.push(library);
-                }
+                SpecDirective::RunLoad(name) => fields.loads.push(name),
                 SpecDirective::RunOutput(name) => fields.outputs.push(name),
                 SpecDirective::Option(SpecOption::RunTimeout(seconds)) => {
                     set(&mut fields.timeout, *seconds, "timeout")?;
                 }
                 _ => {
-                    return Err(reject(
-                        "exec-action: project run contexts are not supported by this build yet",
-                    ));
+                    return Err(reject("a run spec contains a theory directive"));
                 }
             }
         }
@@ -145,22 +230,27 @@ impl<'a> RunFields<'a> {
     fn validate(&mut self) -> Result<()> {
         let mut paths = BTreeSet::new();
         for file in &self.support {
-            let path = Path::new(&file.path);
-            let canonical: std::path::PathBuf = path.components().collect();
-            let safe = path
-                .components()
-                .all(|part| matches!(part, Component::Normal(_)))
-                && !file.path.is_empty()
-                && canonical.as_os_str() == path.as_os_str();
-            if !safe {
-                return Err(reject(format!("path {} leaves the action root", file.path)));
-            }
+            safe_relative(&file.path)?;
+            check(hex_digest(&file.sha256), "a file's SHA-256 is malformed")?;
             check(paths.insert(file.path.as_str()), "duplicate support paths")?;
             check(
                 file.path != SCRIPT_NAME,
                 format!("a support file is named {SCRIPT_NAME}"),
             )?;
         }
+        let mut staged = std::collections::BTreeMap::new();
+        for file in &self.staged {
+            if let Some(previous) = staged.insert(&file.path, &file.sha256) {
+                check(
+                    previous == &file.sha256,
+                    format!("conflicting files at {}", file.path),
+                )?;
+            }
+        }
+        check(self.loads.iter().all(|load| {
+            load.strip_prefix("HOLLIB:").is_some_and(logical_name)
+                || self.files.iter().any(|line| matches!(line, SpecDirective::Library { target, .. } if target == *load))
+        }), "a run-load names no library of the spec")?;
         self.outputs.sort_unstable();
         check(
             !self.outputs.is_empty()
@@ -169,6 +259,15 @@ impl<'a> RunFields<'a> {
             "the outputs are not distinct names a script can write",
         )
     }
+}
+
+fn verify_dependency(dependency: &SpecTheory) -> Result<()> {
+    qualified(&dependency.target)?;
+    object(&dependency.stem)?;
+    check(
+        hex_digest(&dependency.key),
+        "a dependency's key is not a SHA-256",
+    )
 }
 
 pub(super) fn validate(spec: &ActionSpec) -> Result<()> {

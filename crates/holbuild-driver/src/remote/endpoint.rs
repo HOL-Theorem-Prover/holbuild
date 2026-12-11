@@ -1,12 +1,9 @@
 use std::env;
-use std::fs;
+use std::path::PathBuf;
 
-use anyhow::{Context, Result, anyhow, bail};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
-use holbuild_core::http_types::header::{AUTHORIZATION, HeaderName, HeaderValue};
-use holbuild_core::http_types::{HeaderMap, Request, Response};
-use holbuild_core::{HttpBody, HttpClient, HttpSendBody, HttpTimeout};
+use anyhow::{Result, anyhow};
+use holbuild_core::http_types::{Request, Response};
+use holbuild_core::{CurlConfig, HttpBody, HttpClient, HttpSendBody, HttpTimeout};
 use url::Url;
 
 pub(super) struct Endpoint {
@@ -54,57 +51,12 @@ impl Endpoint {
         mut request: Request<T>,
         timeout: HttpTimeout,
     ) -> Result<Response<HttpBody>> {
-        configure(
-            self.curl_config,
-            self.user.as_deref(),
-            request.headers_mut(),
-        )?;
+        let config = env::var_os(self.curl_config)
+            .map(PathBuf::from)
+            .map(|path| CurlConfig::read(&path))
+            .transpose()?
+            .unwrap_or_default();
+        config.apply(request.headers_mut(), self.user.as_deref())?;
         Ok(client.send(request, timeout)?)
     }
-}
-
-fn configure(name: &str, url_user: Option<&str>, headers: &mut HeaderMap) -> Result<()> {
-    let configuration = env::var_os(name)
-        .map(fs::read_to_string)
-        .transpose()
-        .with_context(|| format!("could not read {name}"))?
-        .unwrap_or_default();
-    let mut user = None;
-    for line in configuration.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (option, value) = line
-            .split_once(|c: char| c == '=' || c == ':' || c.is_whitespace())
-            .context("malformed curl configuration")?;
-        let value = value
-            .trim_start_matches(|c: char| c == '=' || c == ':' || c.is_whitespace())
-            .trim_end();
-        let value = value
-            .strip_prefix('"')
-            .and_then(|value| value.strip_suffix('"'))
-            .unwrap_or(value);
-        match option.trim_start_matches('-') {
-            "user" => user = Some(value),
-            "header" => {
-                let (header, value) = value
-                    .split_once(':')
-                    .context("curl header requires a name and value")?;
-                headers.append(
-                    HeaderName::from_bytes(header.trim().as_bytes())?,
-                    HeaderValue::from_str(value.trim())?,
-                );
-            }
-            _ => bail!("unsupported curl configuration option {option}"),
-        }
-    }
-    if let Some(user) = url_user.or(user)
-        && !headers.contains_key(AUTHORIZATION)
-    {
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Basic {}", STANDARD.encode(user)))?,
-        );
-    }
-    Ok(())
 }

@@ -1,8 +1,8 @@
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
+use crate::cli::Invocation;
 use anyhow::{Result, bail};
-use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 
 pub(super) enum Mode {
     Export,
@@ -15,6 +15,7 @@ pub(super) enum Mode {
 
 pub(crate) struct Options {
     pub(super) source_dir: Option<PathBuf>,
+    pub(super) cache_root: PathBuf,
     pub(super) cache_url: Option<String>,
     pub(super) max_heap: Option<u32>,
     pub(super) mode: Mode,
@@ -24,55 +25,33 @@ pub(crate) struct Options {
     pub(super) outputs: Vec<String>,
     pub(super) output_dir: Option<PathBuf>,
     pub(super) held: Option<PathBuf>,
+    pub(super) closure: bool,
     pub(super) targets: Vec<String>,
     pub(super) timeout: Option<u64>,
 }
 
-pub(crate) fn command() -> Command {
-    Command::new("run-action")
-        .about("Run a script on the remote workers")
-        .args(
-            ["export-only", "fetch-only", "remote-only", "closure"]
-                .into_iter()
-                .map(|name| Arg::new(name).long(name).action(ArgAction::SetTrue)),
-        )
-        .args(
-            ["remote-exec", "profile", "option"]
-                .into_iter()
-                .map(|name| Arg::new(name).long(name)),
-        )
-        .args(["script", "outputs-dir", "held"].into_iter().map(|name| {
-            Arg::new(name)
-                .long(name)
-                .value_parser(value_parser!(PathBuf))
-        }))
-        .arg(
-            Arg::new("support")
-                .long("support")
-                .value_parser(value_parser!(PathBuf))
-                .action(ArgAction::Append),
-        )
-        .args(
-            ["load", "output"]
-                .into_iter()
-                .map(|name| Arg::new(name).long(name).action(ArgAction::Append)),
-        )
-        .arg(
-            Arg::new("targets")
-                .value_name("TARGET")
-                .action(ArgAction::Append),
-        )
-}
-
 impl Options {
-    pub(crate) fn parse(matches: &ArgMatches) -> Result<Self> {
-        let mode = mode(matches)?;
-        let script = matches
-            .get_one::<PathBuf>("script")
-            .cloned()
+    pub(crate) fn parse(invocation: &Invocation) -> Result<Self> {
+        if invocation.flag("trace-steps") || invocation.flag("check-only") {
+            bail!(
+                "run-action does not run builds: remove --dry-run, --watch, --trace-steps, --repl-on-failure and --check-only"
+            );
+        }
+        if invocation.flag("no-cache") {
+            bail!("run-action: a run's context comes from the cache, so --no-cache can't apply");
+        }
+        if invocation.flag("trknl") {
+            bail!(
+                "run-action: tracing-kernel actions key on the exact HOL executable and stay local"
+            );
+        }
+        let mode = mode(invocation)?;
+        let script = invocation
+            .value("script")
+            .map(PathBuf::from)
             .ok_or_else(|| usage("run-action needs --script"))?;
-        let mut outputs = values::<String>(matches, "output");
-        let targets = values(matches, "targets");
+        let mut outputs = values(invocation, "output");
+        let targets = invocation.targets.clone();
         if targets.is_empty() {
             bail!("run-action: name at least one TARGET");
         }
@@ -85,35 +64,44 @@ impl Options {
             bail!("run-action: an --output is declared twice");
         }
         Ok(Self {
-            source_dir: matches.get_one::<PathBuf>("source-dir").cloned(),
-            cache_url: matches.get_one::<String>("remote-cache").cloned(),
-            max_heap: matches
-                .get_one::<NonZeroU32>("max-heap")
-                .map(|heap| heap.get()),
+            source_dir: invocation.source_dir.clone(),
+            cache_root: invocation.cache_root()?,
+            cache_url: invocation.value("remote-cache").cloned(),
+            max_heap: invocation
+                .value("max-heap")
+                .map(|heap| heap.parse::<NonZeroU32>().map(NonZeroU32::get))
+                .transpose()
+                .map_err(|_| anyhow::anyhow!("--max-heap must be a positive integer"))?,
             mode,
             script,
-            support: values(matches, "support"),
-            loads: values(matches, "load"),
+            support: values(invocation, "support")
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            loads: values(invocation, "load"),
             outputs,
-            output_dir: matches.get_one::<PathBuf>("outputs-dir").cloned(),
-            held: matches.get_one::<PathBuf>("held").cloned(),
+            output_dir: invocation.value("outputs-dir").map(PathBuf::from),
+            held: invocation.value("held").map(PathBuf::from),
+            closure: invocation.flag("closure"),
             targets,
-            timeout: matches
-                .get_one::<String>("option")
+            timeout: invocation
+                .options
+                .get_many::<String>("option")
+                .and_then(Iterator::last)
                 .map(|text| timeout(text))
                 .transpose()?,
         })
     }
 }
 
-fn mode(matches: &ArgMatches) -> Result<Mode> {
-    let remote = matches.get_one::<String>("remote-exec");
-    let profile = matches.get_one::<String>("profile");
-    let output_dir = matches.get_one::<PathBuf>("outputs-dir");
-    let held = matches.get_one::<PathBuf>("held");
-    let export = matches.get_flag("export-only");
-    let fetch = matches.get_flag("fetch-only");
-    let remote_only = matches.get_flag("remote-only");
+fn mode(invocation: &Invocation) -> Result<Mode> {
+    let remote = invocation.value("remote-exec");
+    let profile = invocation.value("profile");
+    let output_dir = invocation.value("outputs-dir");
+    let held = invocation.value("held");
+    let export = invocation.flag("export-only");
+    let fetch = invocation.flag("fetch-only");
+    let remote_only = invocation.flag("remote-only");
     if export {
         if fetch
             || remote_only
@@ -157,9 +145,10 @@ fn mode(matches: &ArgMatches) -> Result<Mode> {
     })
 }
 
-fn values<T: Clone + Send + Sync + 'static>(matches: &ArgMatches, id: &str) -> Vec<T> {
-    matches
-        .get_many::<T>(id)
+fn values(invocation: &Invocation, id: &str) -> Vec<String> {
+    invocation
+        .options
+        .get_many::<String>(id)
         .into_iter()
         .flatten()
         .cloned()

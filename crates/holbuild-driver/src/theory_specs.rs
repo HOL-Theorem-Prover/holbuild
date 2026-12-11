@@ -14,9 +14,10 @@ use crate::execution_options::{CheckpointMode, ExecutionOptions};
 use crate::files::write_atomic;
 use crate::outputs::{TheoryPaths, load_stem};
 use crate::plan::{Load, Node, Plan};
-use crate::project::{GitDependency, Project};
-use crate::remote::{CacheClient, CacheRead, open_cache};
+use crate::project::{GitDependency, Project, TacticTimeouts};
 use crate::sources::{Kind, Source};
+use crate::theory_manifest::TheoryManifest;
+use holbuild_core::{CacheClient, CacheRead};
 
 pub(crate) struct SpecExport<'a> {
     pub(crate) project: &'a Project,
@@ -26,31 +27,69 @@ pub(crate) struct SpecExport<'a> {
     pub(crate) toolchain_key: &'a str,
     pub(crate) heap_runtime: &'a str,
     pub(crate) options: &'a ExecutionOptions,
+    pub(crate) tactic_timeouts: &'a TacticTimeouts,
+    pub(crate) allow_timeout_discrepancy: bool,
     pub(crate) named_targets: bool,
 }
 
-pub(crate) struct ExportOptions {
-    pub(crate) cache: Option<String>,
-    pub(crate) upload: bool,
-    pub(crate) quiet: bool,
-    pub(crate) probes: usize,
+impl<'a> SpecExport<'a> {
+    pub(crate) fn for_build(
+        project: &'a Project,
+        hol: &'a GitDependency,
+        build: &crate::scheduler::Build<'a>,
+        named_targets: bool,
+    ) -> Self {
+        Self {
+            project,
+            hol,
+            plan: build.context.plan,
+            keys: build.keys,
+            toolchain_key: &build.toolchain.action_key,
+            heap_runtime: build.context.heap_runtime,
+            options: build.options,
+            tactic_timeouts: build.tactic_timeouts,
+            allow_timeout_discrepancy: build.cache_policy.allow_timeout_discrepancy,
+            named_targets,
+        }
+    }
 }
 
 impl SpecExport<'_> {
-    pub(crate) fn print(&self, options: &ExportOptions) -> Result<()> {
-        let cache = open_cache("action-spec", options.cache.as_deref())?;
-        if options.upload && std::env::var("HOLBUILD_OFFLINE").as_deref() == Ok("1") {
-            bail!("offline: cannot upload action specs");
+    pub(crate) fn check_export(kernel: crate::toolchain::Kernel, no_cache: bool) -> Result<()> {
+        if matches!(kernel, crate::toolchain::Kernel::Tracing) {
+            bail!(
+                "action-spec: tracing-kernel actions key on the exact HOL executable and stay local"
+            );
         }
-        let include = self.uncached(&cache, options.probes, options.quiet, &BTreeSet::new())?;
+        if no_cache {
+            bail!(
+                "action-spec: a remote action's result is its cache entry, so --no-cache can't apply"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn print(
+        &self,
+        cache: Option<&CacheClient>,
+        upload_now: bool,
+        probes: usize,
+        quiet: bool,
+    ) -> Result<()> {
+        if upload_now {
+            crate::project::require_online("upload action specs")?;
+        }
+        let cache = cache.context("action-spec needs a remote cache: pass --remote-cache URL")?;
+        let include = self.uncached(cache, probes, quiet, &BTreeSet::new())?;
+        let directory = self.project.holbuild_dir().join("action-specs");
         print!(
             "{}",
-            self.batch(&include, options.upload.then_some(&cache))?
+            self.batch(&include, upload_now.then_some(cache), &directory)?
         );
         Ok(())
     }
 
-    fn uncached(
+    pub(crate) fn uncached(
         &self,
         cache: &CacheClient,
         probes: usize,
@@ -110,49 +149,36 @@ impl SpecExport<'_> {
     fn cached(&self, cache: &CacheClient, index: usize) -> Result<bool> {
         let key = &self.keys[index];
         let node = &self.plan.nodes[index];
-        if self.options.trace_steps {
+        if self.options.forces(node) || self.options.trace_steps {
             return Ok(false);
         }
-        let timeout = self.options.proof_timeout(node);
+        let timeout = self.budget(node).step;
         let policy = CacheRead {
             required: true,
             revalidate: false,
         };
         let Some(entry) = cache.get_action(key, policy, |entry| {
-            let text = &entry.manifest;
-            text.starts_with("holbuild-cache-action-v4\n")
-                && crate::kv::find(text, "kind") == Some("theory")
-                && crate::kv::find(text, "input_key") == Some(key)
-                && crate::kv::find(text, "proof-timeout").is_some_and(|built| {
-                    timeout.is_none_or(|seconds| {
-                        built.parse::<f64>().is_ok_and(|value| {
-                            value.is_finite() && value >= 0.0 && value <= seconds
-                        })
+            TheoryManifest::parse(&entry.manifest, key).is_ok_and(|manifest| {
+                self.allow_timeout_discrepancy
+                    || timeout.is_none_or(|seconds| {
+                        manifest
+                            .metadata
+                            .proof_timeout
+                            .is_some_and(|built| built <= seconds)
                     })
-                })
-                && !text
-                    .lines()
-                    .any(|line| line.starts_with("blob sml-template "))
-                && ["sig", "sml", "dat"].iter().all(|role| {
-                    let prefix = format!("blob {role} ");
-                    text.lines().any(|line| line.starts_with(&prefix))
-                })
+            })
         })?
         else {
             return Ok(false);
         };
-        for blob in entry.blobs {
-            if !cache.head_blob(blob.digest(), policy)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        Ok(cache.has_blobs(&entry, policy)?)
     }
 
-    fn batch(
+    pub(crate) fn batch(
         &self,
         include: &BTreeSet<usize>,
         cache: Option<&CacheClient>,
+        directory: &Path,
     ) -> Result<BatchSubmission> {
         let runtime = crate::runtime::action_identity()?;
         let mut batch = BatchSubmission::default();
@@ -164,11 +190,7 @@ impl SpecExport<'_> {
             let spec = self.theory(node, &key, &runtime, &mut files)?;
             let text = spec.to_string();
             let digest = sha256_hex(&text);
-            let path = self
-                .project
-                .holbuild_dir()
-                .join("action-specs")
-                .join(&digest);
+            let path = directory.join(&digest);
             write_atomic(&path, &text)?;
             files.insert(digest.clone(), path);
             batch
@@ -249,8 +271,13 @@ impl SpecExport<'_> {
             directives.push(SpecDirective::File(SpecFileRole::Input, file));
         }
         let deps = self.plan.dependency_order(node);
-        let mut deps_lines = self.dependencies(&deps, files)?;
-        deps_lines.extend(self.loads(node, false)?);
+        let serialization = SpecDependencies {
+            project: self.project,
+            plan: self.plan,
+            keys: self.keys,
+        };
+        let mut deps_lines = serialization.dependencies(&deps, files)?.directives();
+        deps_lines.extend(serialization.loads(node, false)?);
         self.bundle(deps_lines, &mut directives, files)?;
         self.outputs_and_options(node, &mut directives)?;
         Ok(ActionSpec {
@@ -276,108 +303,6 @@ impl SpecExport<'_> {
         })
     }
 
-    fn dependencies(
-        &self,
-        deps: &[usize],
-        files: &mut BTreeMap<String, PathBuf>,
-    ) -> Result<Vec<SpecDirective>> {
-        let (theories, libs): (Vec<_>, Vec<_>) = deps
-            .iter()
-            .copied()
-            .partition(|&ix| self.plan.nodes[ix].source.kind == Kind::TheoryScript);
-        let mut lines = Vec::new();
-        for &ix in &libs {
-            let src = self.plan.nodes[ix].source;
-            let file = take_file(&src.path, &source_path(src), files)?;
-            if file.sha256 != self.plan.nodes[ix].source_hash() {
-                bail!(
-                    "library changed since the build was planned: {}",
-                    src.path.display()
-                );
-            }
-            lines.push(SpecDirective::File(SpecFileRole::Library, file));
-        }
-        for ix in theories {
-            lines.push(SpecDirective::Theory(self.theory_dep(ix)?));
-            lines.push(order(self.plan.nodes[ix].source));
-        }
-        for &ix in &libs {
-            self.library(&self.plan.nodes[ix], &mut lines)?;
-        }
-        lines.extend(libs.into_iter().map(|ix| order(self.plan.nodes[ix].source)));
-        Ok(lines)
-    }
-
-    fn theory_dep(&self, index: usize) -> Result<SpecTheory> {
-        let src = self.plan.nodes[index].source;
-        Ok(SpecTheory {
-            target: label(src),
-            stem: self.relative(&load_stem(src))?,
-            key: self.keys[index].clone(),
-        })
-    }
-
-    fn library(&self, node: &Node<'_>, lines: &mut Vec<SpecDirective>) -> Result<()> {
-        let src = node.source;
-        let mut loads = self
-            .loads(node, true)?
-            .into_iter()
-            .filter_map(|line| match line {
-                SpecDirective::Load(_, name) => Some(name),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        loads.push(source_path(src));
-        let target = label(src);
-        let stem = self.relative(&load_stem(src))?;
-        let object = match src.kind {
-            Kind::Sig => LibraryObject::Signature,
-            _ => LibraryObject::Implementation,
-        };
-        lines.push(SpecDirective::Library {
-            target: target.clone(),
-            stem: stem.clone(),
-            object,
-            loads,
-        });
-        let own_signature = node.dependencies().iter().any(|&ix| {
-            let candidate = self.plan.nodes[ix].source;
-            candidate.kind == Kind::Sig
-                && candidate.package.name == src.package.name
-                && candidate.logical == src.logical
-        });
-        if src.kind == Kind::Sml && !own_signature {
-            lines.push(SpecDirective::Library {
-                target,
-                stem,
-                object: LibraryObject::Signature,
-                loads: Vec::new(),
-            });
-        }
-        Ok(())
-    }
-
-    fn loads(&self, node: &Node<'_>, library: bool) -> Result<Vec<SpecDirective>> {
-        let mut directives = Vec::new();
-        for load in &node.loads {
-            let (kind, name) = match load {
-                Load::Theory(name) => (SpecLoad::Theory, name.clone()),
-                Load::Library(name) => (SpecLoad::Library, name.clone()),
-                Load::Node(ix) => {
-                    let source = self.plan.nodes[*ix].source;
-                    if source.kind == Kind::Sig
-                        || (!library && node.source.kind != Kind::TheoryScript)
-                    {
-                        continue;
-                    }
-                    (SpecLoad::Object, self.relative(&load_stem(source))?)
-                }
-            };
-            directives.push(SpecDirective::Load(kind, name));
-        }
-        Ok(directives)
-    }
-
     fn outputs_and_options(&self, node: &Node<'_>, lines: &mut Vec<SpecDirective>) -> Result<()> {
         let paths = TheoryPaths::new(node);
         for (role, path) in [
@@ -385,7 +310,7 @@ impl SpecExport<'_> {
             (SpecOutput::Sml, paths.sml),
             (SpecOutput::Dat, paths.dat),
         ] {
-            lines.push(SpecDirective::Output(role, self.relative(&path)?));
+            lines.push(SpecDirective::Output(role, relative(self.project, &path)?));
         }
         lines.extend(
             node.extra_outputs
@@ -393,19 +318,19 @@ impl SpecExport<'_> {
                 .cloned()
                 .map(|path| SpecDirective::Output(SpecOutput::Extra, path)),
         );
-        let config = self.options.for_node(node);
+        let config = self.options;
+        let budget = self.budget(node);
         let proof = config.proof_enabled(node);
-        let timeout = config.tactic_timeout;
         let trace = proof && config.trace_steps;
         let checkpoint = config.all_checkpoints || node.target;
         lines.extend([
             switch(SpecSwitch::ProofSteps, proof),
-            SpecDirective::Option(SpecOption::TacticTimeout(timeout)),
+            SpecDirective::Option(SpecOption::TacticTimeout(budget.step)),
             switch(SpecSwitch::NewIr, proof),
         ]);
-        if config.heavy_tactic_timeout != timeout.map(|secs| secs * 2.0) && proof {
+        if budget.heavy != budget.step.map(|secs| secs * 2.0) && proof {
             lines.push(SpecDirective::Option(SpecOption::HeavyTacticTimeout(
-                config.heavy_tactic_timeout,
+                budget.heavy,
             )));
         }
         if checkpoint {
@@ -441,6 +366,14 @@ impl SpecExport<'_> {
         Ok(())
     }
 
+    fn budget(&self, node: &Node<'_>) -> crate::execution_options::TacticBudget {
+        self.options.tactic_budget(
+            node,
+            self.tactic_timeouts
+                .of(node.source, node.source.package.is_project_root),
+        )
+    }
+
     fn bundle(
         &self,
         deps: Vec<SpecDirective>,
@@ -468,16 +401,162 @@ impl SpecExport<'_> {
         }
         Ok(())
     }
+}
 
-    fn relative(&self, path: &Path) -> Result<String> {
-        let rel = path
-            .strip_prefix(&self.project.artifact_root)
-            .with_context(|| format!("{} lies outside the action root", path.display()))?;
-        token(&rel.to_string_lossy())
+pub(crate) struct SpecDependencies<'a> {
+    pub(crate) project: &'a Project,
+    pub(crate) plan: &'a Plan<'a>,
+    pub(crate) keys: &'a [String],
+}
+
+#[derive(Default)]
+pub(crate) struct DependencyLines {
+    files: Vec<SpecDirective>,
+    order: Vec<SpecDirective>,
+    libraries: Vec<SpecDirective>,
+}
+
+impl DependencyLines {
+    pub(crate) fn append(&mut self, other: Self) {
+        self.files.extend(other.files);
+        self.order.extend(other.order);
+        self.libraries.extend(other.libraries);
+    }
+
+    pub(crate) fn order(&mut self, source: &Source) {
+        self.order.push(order(source));
+    }
+
+    pub(crate) fn directives(self) -> Vec<SpecDirective> {
+        self.files
+            .into_iter()
+            .chain(self.order)
+            .chain(self.libraries)
+            .collect()
     }
 }
 
-fn check_remote(node: &Node<'_>) -> Result<()> {
+impl SpecDependencies<'_> {
+    pub(crate) fn dependencies(
+        &self,
+        deps: &[usize],
+        files: &mut BTreeMap<String, PathBuf>,
+    ) -> Result<DependencyLines> {
+        let (theories, libs): (Vec<_>, Vec<_>) = deps
+            .iter()
+            .copied()
+            .partition(|&ix| self.plan.nodes[ix].source.kind == Kind::TheoryScript);
+        let mut lines = DependencyLines::default();
+        for &ix in &libs {
+            let src = self.plan.nodes[ix].source;
+            let file = take_file(&src.path, &source_path(src), files)?;
+            if file.sha256 != self.plan.nodes[ix].source_hash() {
+                bail!(
+                    "library changed since the build was planned: {}",
+                    src.path.display()
+                );
+            }
+            lines
+                .files
+                .push(SpecDirective::File(SpecFileRole::Library, file));
+        }
+        for ix in theories {
+            lines
+                .order
+                .push(SpecDirective::Theory(self.theory_dep(ix)?));
+            lines.order.push(order(self.plan.nodes[ix].source));
+        }
+        for &ix in &libs {
+            self.library(&self.plan.nodes[ix], &mut lines.libraries)?;
+        }
+        lines
+            .libraries
+            .extend(libs.into_iter().map(|ix| order(self.plan.nodes[ix].source)));
+        Ok(lines)
+    }
+
+    pub(crate) fn theory_dep(&self, index: usize) -> Result<SpecTheory> {
+        let src = self.plan.nodes[index].source;
+        Ok(SpecTheory {
+            target: label(src),
+            stem: relative(self.project, &load_stem(src))?,
+            key: self.keys[index].clone(),
+        })
+    }
+
+    fn library(&self, node: &Node<'_>, lines: &mut Vec<SpecDirective>) -> Result<()> {
+        let src = node.source;
+        let mut loads = self
+            .loads(node, true)?
+            .into_iter()
+            .filter_map(|line| match line {
+                SpecDirective::Load(_, name) => Some(name),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        loads.push(source_path(src));
+        let target = label(src);
+        let stem = relative(self.project, &load_stem(src))?;
+        let object = match src.kind {
+            Kind::Sig => LibraryObject::Signature,
+            _ => LibraryObject::Implementation,
+        };
+        lines.push(SpecDirective::Library {
+            target: target.clone(),
+            stem: stem.clone(),
+            object,
+            loads,
+        });
+        let own_signature = node.dependencies().iter().any(|&ix| {
+            let candidate = self.plan.nodes[ix].source;
+            candidate.kind == Kind::Sig
+                && candidate.package.name == src.package.name
+                && candidate.logical == src.logical
+        });
+        if src.kind == Kind::Sml && !own_signature {
+            lines.push(SpecDirective::Library {
+                target,
+                stem,
+                object: LibraryObject::Signature,
+                loads: Vec::new(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn loads(&self, node: &Node<'_>, library: bool) -> Result<Vec<SpecDirective>> {
+        let mut directives = Vec::new();
+        for load in &node.loads {
+            let (kind, name) = match load {
+                Load::Theory(name) => (SpecLoad::Theory, name.clone()),
+                Load::Library(name) => (SpecLoad::Library, name.clone()),
+                Load::Node(ix) => {
+                    let source = self.plan.nodes[*ix].source;
+                    if source.kind == Kind::Sig
+                        || (!library && node.source.kind != Kind::TheoryScript)
+                    {
+                        continue;
+                    }
+                    (
+                        SpecLoad::Object,
+                        relative(self.project, &load_stem(source))?,
+                    )
+                }
+            };
+            directives.push(SpecDirective::Load(kind, name));
+        }
+        Ok(directives)
+    }
+}
+
+fn relative(project: &Project, path: &Path) -> Result<String> {
+    let rel = path
+        .strip_prefix(&project.artifact_root)
+        .with_context(|| format!("{} lies outside the action root", path.display()))?;
+    token(&rel.to_string_lossy())
+}
+
+pub(crate) fn check_remote(node: &Node<'_>) -> Result<()> {
     let reason = if node.policy.always_reexecute {
         "it sets always_reexecute"
     } else if !node.policy.cache {
@@ -524,11 +603,11 @@ fn escapes_package(path: &str) -> bool {
             .any(|component| component == std::path::Component::ParentDir)
 }
 
-fn label(src: &Source) -> String {
+pub(crate) fn label(src: &Source) -> String {
     format!("{}:{}", src.package.name, src.logical)
 }
 
-fn source_path(src: &Source) -> String {
+pub(crate) fn source_path(src: &Source) -> String {
     format!(
         ".holbuild/action-src/{}/{}",
         src.package.name, src.relative_path
@@ -549,7 +628,11 @@ fn order(src: &Source) -> SpecDirective {
     }
 }
 
-fn take_file(path: &Path, name: &str, files: &mut BTreeMap<String, PathBuf>) -> Result<SpecFile> {
+pub(crate) fn take_file(
+    path: &Path,
+    name: &str,
+    files: &mut BTreeMap<String, PathBuf>,
+) -> Result<SpecFile> {
     let sha256 = file_sha256(path)?;
     files
         .entry(sha256.clone())
